@@ -5,11 +5,17 @@ import { db } from "rivetkit/db";
 import { GcRaced, collectGarbage } from "./gc.ts";
 import { type Commit, type TreeEntry, encodeCommit, encodeTree, parseCommit, parseTree } from "./git.ts";
 import {
-  type Db, advertise, fullRef, getObject, getRefs, putObject, readBody, receivePack, uploadPackV1, uploadPackV2,
+  type Db, advertise, exportPage, fullRef, getObject, getRefs, parseExportPage, putObject, readBody, receivePack,
+  uploadPackV1, uploadPackV2,
 } from "./serve.ts";
 
 export interface RepoInput { defaultBranch?: string; description?: string }
 export interface ForkInput { readOnly?: boolean; defaultBranchOnly?: boolean; description?: string }
+
+/** A copy's steps, in order; the step reached and its cursor live in meta (`copy:<step>`). */
+const COPY_STEPS = ["objects", "deltas"] as const;
+// Each copyFrom call stops after this long so it stays well inside Rivet's action timeout.
+const COPY_SLICE_MS = 20_000;
 
 // How long after a failed or interrupted push its leftover objects are collected.
 const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
@@ -140,7 +146,7 @@ export const repo = actor({
     const url = new URL(req.url);
     const path = url.pathname.replace(/^.*?\/request/, "");
     const service = path === "/info/refs" ? url.searchParams.get("service") : path.slice(1);
-    if (service !== "git-upload-pack" && service !== "git-receive-pack") return new Response("not found", { status: 404 });
+    if (service !== "git-upload-pack" && service !== "git-receive-pack" && service !== "export") return new Response("not found", { status: 404 });
 
     const token = tokenFrom(req);
     const scope = token ? await c.client<any>().namespace.getOrCreate([ns]).checkToken(name, token) : null;
@@ -148,6 +154,14 @@ export const repo = actor({
     const meta = await getMeta(c.db);
     if (service === "git-receive-pack" && (scope !== "write" || meta.readOnly === "1")) {
       return new Response(meta.readOnly === "1" ? "repository is read-only" : "token is read-only", { status: 403 });
+    }
+
+    // A copy of this repository reads it page by page (see copyFrom), with a token like git's.
+    if (service === "export") {
+      const table = url.searchParams.get("table");
+      if (table === "refs") return Response.json({ refs: Object.fromEntries(await getRefs(c.db)), defaultBranch: meta.defaultBranch, description: meta.description });
+      if (table !== "objects" && table !== "deltas") return new Response("bad table", { status: 400 });
+      return new Response(await exportPage(c.db, table, url.searchParams.get("after") ?? ""), { headers: { "content-type": "application/octet-stream" } });
     }
 
     const v2 = (req.headers.get("git-protocol") ?? "").includes("version=2");
@@ -242,6 +256,60 @@ export const repo = actor({
         await scheduleGc(c, 60_000);
         return { deferred: "a write began during gc" };
       }
+    },
+    /**
+     * Fills this new repository with a copy of `source`, for a fork Rivet refuses (too deep).
+     * Resumable: the refs are captured first, then objects and deltas are copied in oid order,
+     * each page in one transaction with its cursor; the refs land last, in one transaction.
+     * Returns done=false when it stopped to stay inside the action timeout; call it again.
+     */
+    copyFrom: async (c, args: { source: string; token: string; opts: ForkInput }) => {
+      const meta = await getMeta(c.db);
+      if (meta.copiedFrom) return { done: true };
+      const src = c.client<any>().repo.get([c.key[0], args.source]);
+      const get = async (q: string) => {
+        const res = await src.fetch(`/export?${q}`, { headers: { "x-grove-authorization": `Bearer ${args.token}` } });
+        if (!res.ok) throw new Error(`copy from ${args.source}: ${res.status} ${await res.text()}`);
+        return res;
+      };
+      if (!meta["copy:refs"]) {
+        const refs = await (await get("table=refs")).json();
+        await c.db.execute("INSERT OR REPLACE INTO meta VALUES ('copy:refs', ?)", JSON.stringify(refs));
+      }
+      const started = Date.now();
+      for (const step of COPY_STEPS) {
+        let after = meta[`copy:${step}`] ?? "";
+        if (after === "done") continue;
+        for (;;) {
+          if (Date.now() - started > COPY_SLICE_MS) return { done: false };
+          const rows = parseExportPage(Buffer.from(await (await get(`table=${step}&after=${after}`)).arrayBuffer()));
+          const last = rows.at(-1)?.oid ?? "done";
+          await (c.db as any).transaction(async (tx: Db) => {
+            for (const r of rows) {
+              if (step === "objects") await tx.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", r.oid, r.type, r.size, r.z);
+              else await tx.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", r.oid, r.base, r.size, r.z);
+            }
+            await tx.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", `copy:${step}`, last);
+          });
+          if (last === "done") break;
+          after = last;
+        }
+      }
+      const captured = JSON.parse((await getMeta(c.db))["copy:refs"]) as { refs: Record<string, string>; defaultBranch: string; description: string };
+      await (c.db as any).transaction(async (tx: Db) => {
+        const keep = fullRef(captured.defaultBranch);
+        for (const [name, oid] of Object.entries(captured.refs)) {
+          if (args.opts.defaultBranchOnly && name !== keep) continue;
+          await tx.execute("INSERT OR REPLACE INTO refs (name, oid) VALUES (?, ?)", name, oid);
+        }
+        await tx.execute("INSERT OR REPLACE INTO meta VALUES ('defaultBranch', ?)", captured.defaultBranch);
+        await tx.execute("INSERT OR REPLACE INTO meta VALUES ('description', ?)", args.opts.description ?? captured.description);
+        await tx.execute("INSERT OR REPLACE INTO meta VALUES ('readOnly', ?)", args.opts.readOnly ? "1" : "0");
+        await tx.execute("INSERT OR REPLACE INTO meta VALUES ('forkedFrom', ?)", `${c.key[0]}/${args.source}`);
+        await tx.execute("INSERT OR REPLACE INTO meta VALUES ('copiedFrom', ?)", `${c.key[0]}/${args.source}`);
+        await tx.execute("DELETE FROM meta WHERE k LIKE 'copy:%'");
+      });
+      return { done: true };
     },
     destroy: (c) => { c.destroy(); return true; },
   },

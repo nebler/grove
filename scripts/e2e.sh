@@ -126,6 +126,20 @@ git clone -q "$(url $RT $R-ro)" ro 2>&1 | tail -1
 (cd ro && echo x > x && git add x && git commit -qm x && git push -q origin main >../ro.log 2>&1); RC=$?
 check "readOnly fork: clone works, push refused with 403" '[ -d ro/.git ] && [ $RC -ne 0 ] && grep -q 403 ro.log'
 
+echo "== fork past Rivet's depth of 16: a copy"
+CH=$R-ch; OUT=$(api $NS create ${CH}0); CHT=$(echo "$OUT" | field token)
+git init -q -b main chain && (cd chain && seq 1 5000 > f && git add f && git commit -qm c1 && echo x >> f && git commit -qam c2 && git push -q "$(url $CHT ${CH}0)" main 2>&1 | tail -1)
+MODES=""; CLONED=0
+for i in $(seq 1 18); do
+  OUT=$(api $NS fork $CH$((i-1)) $CH$i); MODES="$MODES $(echo "$OUT" | field mode)"; CK=$(echo "$OUT" | field token)
+  git clone -q "$(url $CK $CH$i)" chain$i 2>/dev/null && [ "$(git -C chain$i rev-parse HEAD)" = "$(git -C chain rev-parse HEAD)" ] && git -C chain$i fsck --full --strict >/dev/null 2>&1 && CLONED=$((CLONED+1))
+done
+echo "   modes:$MODES"
+check "a fork chain 18 deep: 1-16 Rivet forks, 17 a copy, 18 a fork of the copy" '[ "$(echo $MODES)" = "$(echo $(printf "fork %.0s" $(seq 16)) copy fork)" ]'
+check "all 18 clone the source's HEAD and pass git fsck --strict" '[ $CLONED = 18 ]'
+OUT=$(api $NS/${CH}17 info)
+check "the copy is marked as a copy" 'echo "$OUT" | grep -q "\"copiedFrom\": \"$NS/${CH}16\""'
+
 echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
 check "wrong token: refused" '! git ls-remote "$(url grv_wrong $R)" >/dev/null 2>&1'

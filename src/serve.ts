@@ -386,6 +386,59 @@ export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise
   return { res: report(status), clean: status.every((s) => !s.startsWith("ng ")) };
 }
 
+// ---- copying a repository (a fork past Rivet's fork depth) ----
+
+const EXPORT_BYTES = 4 << 20;
+const TYPE_CODE: Record<ObjectType, number> = { commit: 1, tree: 2, blob: 3, tag: 4 };
+const CODE_TYPE: ObjectType[] = ["blob", "commit", "tree", "blob", "tag"];
+
+/** A row of `objects` (with `type`) or `deltas` (with `base`) as it travels in an export page. */
+export interface ExportRow { oid: string; type?: ObjectType; base?: string; size: number; z: Buffer }
+
+/**
+ * One page of `objects` or `deltas` rows with oids after `after`, in oid order, about
+ * EXPORT_BYTES long: per row the oid (20 bytes), a type code (0 for a delta row, then its base's
+ * 20 bytes), the size and the compressed length (4 bytes each), and the compressed bytes.
+ */
+export async function exportPage(d: Db, table: "objects" | "deltas", after: string): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let bytes = 0;
+  while (bytes < EXPORT_BYTES) {
+    const cols = table === "objects" ? "oid, type, size, hex(z) AS zh" : "oid, base, size, hex(z) AS zh";
+    const rows = await d.execute(`SELECT ${cols} FROM ${table} WHERE oid > ? ORDER BY oid LIMIT 100`, after);
+    if (!rows.length) break;
+    for (const r of rows) {
+      const z = Buffer.from(r.zh as string, "hex");
+      const head = Buffer.alloc(r.base ? 49 : 29);
+      head.write(r.oid as string, 0, "hex");
+      if (r.base) { head[20] = 0; head.write(r.base as string, 21, "hex"); } else head[20] = TYPE_CODE[r.type as ObjectType];
+      head.writeUInt32BE(r.size as number, head.length - 8);
+      head.writeUInt32BE(z.length, head.length - 4);
+      parts.push(head, z);
+      bytes += head.length + z.length;
+      after = r.oid as string;
+    }
+  }
+  return Buffer.concat(parts);
+}
+
+export function parseExportPage(b: Buffer): ExportRow[] {
+  const out: ExportRow[] = [];
+  let p = 0;
+  while (p < b.length) {
+    const oid = b.subarray(p, p + 20).toString("hex");
+    const code = b[p + 20];
+    p += 21;
+    let base: string | undefined;
+    if (code === 0) { base = b.subarray(p, p + 20).toString("hex"); p += 20; }
+    const size = b.readUInt32BE(p), zlen = b.readUInt32BE(p + 4);
+    p += 8;
+    out.push({ oid, type: code ? CODE_TYPE[code] : undefined, base, size, z: Buffer.from(b.subarray(p, p + zlen)) });
+    p += zlen;
+  }
+  return out;
+}
+
 function report(status: string[]) {
   return new Response(Buffer.concat([...status.map((s) => pkt(s)), FLUSH]), { headers: { "content-type": "application/x-git-receive-pack-result" } });
 }

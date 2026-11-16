@@ -26,6 +26,8 @@ async function newToken(d: Db, repo: string, scope: "read" | "write", ttl: numbe
 }
 
 export const namespace = actor({
+  // A fork that falls back to a copy runs inside one fork call; a large repo takes a while.
+  options: { actionTimeout: 10 * 60_000 },
   db: db({
     onMigrate: async (d) => {
       await d.execute("CREATE TABLE IF NOT EXISTS repos (name TEXT PRIMARY KEY, state TEXT NOT NULL, description TEXT, forked_from TEXT, created_at INTEGER NOT NULL)");
@@ -64,27 +66,42 @@ export const namespace = actor({
       await c.db.execute("DELETE FROM tokens WHERE repo = ?", name);
       return true;
     },
-    /** Forks `source` into `name` with Rivet's actor fork: copy-on-write, all refs and objects. */
+    /**
+     * Forks `source` into `name` with Rivet's actor fork: copy-on-write, all refs and objects.
+     * Rivet refuses a fork of an actor already 16 forks deep; then the new repo is a copy, filled
+     * page by page (`mode: "copy"`). Its row says 'copying' first, so a retry resumes the copy.
+     */
     fork: async (c, source: string, name: string, opts: ForkInput = {}) => {
       if (!NAME.test(name)) fail("INVALID_REPO_NAME", `invalid repo name: ${name}`);
       const src = await repoRow(c.db, source);
       if (!src || src.state !== "ready") fail("NOT_FOUND", `repo ${source} not found`);
       const row = await repoRow(c.db, name);
       if (row && row.state === "ready") fail("ALREADY_EXISTS", `repo ${name} already exists`);
-      await c.db.execute("INSERT OR REPLACE INTO repos (name, state, description, forked_from, created_at) VALUES (?, 'forking', ?, ?, ?)", name, opts.description ?? src.description, source, Date.now());
       const client = c.client<any>();
-      const srcId = await client.repo.get([c.key[0], source]).resolve();
       const started = performance.now();
-      try {
-        await client.repo.fork(srcId, { key: [c.key[0], name], input: opts });
-      } catch (e: any) {
-        // The key is taken: an earlier attempt already made this fork. Rivet guarantees one child per key.
-        if (e?.code !== "duplicate_key") throw e;
+      let mode = row?.state === "copying" ? "copy" : "fork";
+      if (mode === "fork") {
+        await c.db.execute("INSERT OR REPLACE INTO repos (name, state, description, forked_from, created_at) VALUES (?, 'forking', ?, ?, ?)", name, opts.description ?? src.description, source, Date.now());
+        const srcId = await client.repo.get([c.key[0], source]).resolve();
+        try {
+          await client.repo.fork(srcId, { key: [c.key[0], name], input: opts });
+        } catch (e: any) {
+          // The key is taken: an earlier attempt already made this fork. Rivet guarantees one child per key.
+          if (e?.group === "actor" && e?.code === "fork_too_deep") mode = "copy";
+          else if (e?.code !== "duplicate_key") throw e;
+        }
+      }
+      if (mode === "copy") {
+        await c.db.execute("UPDATE repos SET state = 'copying' WHERE name = ?", name);
+        const read = await newToken(c.db, source, "read", 3600);
+        const child = client.repo.getOrCreate([c.key[0], name], { createWithInput: { description: opts.description ?? src.description } });
+        while (!(await child.copyFrom({ source, token: read.token, opts })).done) { /* the next slice */ }
+        await c.db.execute("DELETE FROM tokens WHERE id = ?", read.id);
       }
       const forkMs = Math.round(performance.now() - started);
       await c.db.execute("UPDATE repos SET state = 'ready' WHERE name = ?", name);
       const t = await newToken(c.db, name, "write", 3600);
-      return { name, forkedFrom: source, forkMs, remote: `${PUBLIC_URL}/${c.key[0]}/${name}.git`, token: t.token };
+      return { name, forkedFrom: source, mode, forkMs, remote: `${PUBLIC_URL}/${c.key[0]}/${name}.git`, token: t.token };
     },
     createToken: async (c, repo: string, scope: "read" | "write" = "write", ttl = 3600) => {
       if (!(await repoRow(c.db, repo))) fail("NOT_FOUND", `repo ${repo} not found`);
