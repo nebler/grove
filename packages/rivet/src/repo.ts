@@ -1,0 +1,205 @@
+// One repository = one Rivet actor: a grove-store Repository on the actor's SQLite. Git's smart
+// HTTP is served from onRequest; the file API, refs and upkeep are actions; every ref change is
+// broadcast as `branchMoved`.
+import { LIMITS, type ForkPolicy, applyForkPolicy, forkPolicy } from "grove-artifacts";
+import { type Access, type CommitInput, type Cursor, type RefChange, type RefMove, Repository, type Sql, gitHttp } from "grove-store";
+import { actor } from "rivetkit";
+import { db } from "rivetkit/db";
+import { action } from "./errors.js";
+import { actorLog } from "./log.js";
+import type { registry } from "./registry.js";
+import { pauseHooks, testHooksOn } from "./test-hooks.js";
+
+// How long after a failed or interrupted push its leftover objects are collected.
+const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
+
+// A gc that found a push under way, or a write that began while it marked, tries again this soon.
+const GC_RETRY_MS = 60_000;
+
+// Each copyFrom call stops after this long so it stays well inside Rivet's action timeout.
+const COPY_SLICE_MS = 20_000;
+
+export interface RepoInput {
+  defaultBranch: string;
+}
+
+interface Vars {
+  repo: Repository | null;
+  pauseArmed: boolean;
+}
+
+interface BranchMoved {
+  branch: string;
+  from: string | null;
+  to: string | null;
+}
+
+/** The part of the actor's context the helpers below use (inferring it from `repo` is circular). */
+interface Ctx {
+  db: Sql;
+  vars: Vars;
+  state: { gcAt: number };
+  key: string[];
+  schedule: { after(ms: number, action: string): Promise<string> };
+  broadcast(name: "branchMoved", event: BranchMoved): void;
+}
+
+/** This actor's Repository: one for the actor's life, since it counts the writes under way. */
+function repoOf(c: Ctx): Repository {
+  if (!c.vars.repo) {
+    const log = actorLog(c.key);
+
+    c.vars.repo = new Repository(c.db, { log, limits: LIMITS, hooks: pauseHooks(() => c.vars.pauseArmed, log) });
+  }
+
+  return c.vars.repo;
+}
+
+function announce(c: Ctx, moved: RefChange[]) {
+  for (const m of moved) c.broadcast("branchMoved", { branch: m.name, from: m.from, to: m.to });
+}
+
+/** Schedules a gc unless one is already due; `gcAt` is actor state, which survives restarts as the schedule does. */
+async function scheduleGc(c: Ctx, ms: number) {
+  if (c.state.gcAt > Date.now()) return;
+
+  await c.schedule.after(ms, "gc");
+  c.state.gcAt = Date.now() + ms;
+}
+
+function credentials(req: Request): string | null {
+  const h = req.headers.get("x-grove-authorization") ?? "";
+
+  if (h.startsWith("Bearer ")) return h.slice(7);
+
+  if (!h.startsWith("Basic ")) return null;
+
+  const s = Buffer.from(h.slice(6), "base64").toString();
+
+  return s.slice(s.indexOf(":") + 1);
+}
+
+const NO_ACCESS: Access = { read: false, write: false };
+
+export const repo = actor({
+  state: { gcAt: 0 },
+  createVars: (): Vars => ({ repo: null, pauseArmed: false }),
+  db: db({ onMigrate: (d) => new Repository(d).migrate() }),
+  onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),
+  // Runs once in a new fork, in the same commit as the fork record. Rivet gives it 5 s.
+  onFork: (c, fork) => applyForkPolicy(repoOf(c), forkPolicy(fork.input)),
+  // A push under way when the process died left objects no ref reaches.
+  onWake: async (c) => {
+    if (await repoOf(c).interruptedPush()) await scheduleGc(c, GC_DELAY_MS);
+  },
+  onRequest: async (c, req) => {
+    const url = new URL(req.url);
+
+    // A copy of this repository reads it page by page (copyFrom). Only Rivet's gateway, which
+    // takes the engine's token, reaches this path: the front door forwards git's paths alone.
+    if (url.pathname.endsWith("/export")) {
+      return new Response(new Uint8Array(await repoOf(c).exportPage(url.searchParams.get("cursor") ?? "")));
+    }
+
+    const [ns = "", name = ""] = c.key;
+    const token = credentials(req);
+    const access = token ? await c.client<typeof registry>().namespace.getOrCreate([ns]).checkToken(name, token) : null;
+    const { response, push } = await gitHttp(repoOf(c), req, access ?? NO_ACCESS);
+
+    if (push) announce(c, push.moved);
+
+    if (push && !push.clean) await scheduleGc(c, GC_DELAY_MS);
+
+    return response;
+  },
+  actions: {
+    info: (c) => action(async () => {
+      const r = repoOf(c);
+
+      return {
+        key: c.key,
+        ...(await r.settings()),
+        ...(await r.metrics()),
+        refs: Object.fromEntries(await r.refs()),
+        lastPushAt: await r.lastPushAt(),
+        copiedFrom: await r.copiedFrom(),
+        gcAt: c.state.gcAt || null,
+        forkChain: c.forkChain,
+        sqlite: (await c.db.nativeMetrics?.()) ?? null,
+      };
+    }),
+    commit: (c, input: CommitInput) => action(async () => {
+      const result = await repoOf(c).commit(input);
+
+      // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
+      announce(c, [result.moved]);
+
+      return result;
+    }),
+    updateRefs: (c, moves: RefMove[]) => action(async () => {
+      const result = await repoOf(c).updateRefs(moves);
+
+      announce(c, result.moved);
+
+      return result;
+    }),
+    read: (c, ref: string, path: string) => action(() => repoOf(c).read(ref, path)),
+    stat: (c, ref: string, path: string) => action(() => repoOf(c).stat(ref, path)),
+    list: (c, ref: string, path?: string) => action(() => repoOf(c).list(ref, path)),
+    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts)),
+    diff: (c, from: string, to: string) => action(() => repoOf(c).diff(from, to)),
+    readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid)),
+    readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid)),
+    readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid)),
+    /** Deletes objects no ref reaches; runs on a schedule after a failed or interrupted push. */
+    gc: (c) => action(async () => {
+      c.state.gcAt = 0;
+
+      const result = await repoOf(c).gc();
+
+      if ("deferred" in result) await scheduleGc(c, GC_RETRY_MS);
+
+      return result;
+    }),
+    /**
+     * Makes this new repository a copy of `source`, for a fork Rivet refuses (too deep), then
+     * applies the fork's policy. Returns done=false when it stopped to stay inside the action
+     * timeout; call it again to go on.
+     */
+    copyFrom: (c, source: string, policy: ForkPolicy) => action(async () => {
+      const r = repoOf(c);
+      const [ns = ""] = c.key;
+      const src = c.client<typeof registry>().repo.get([ns, source]);
+      const started = Date.now();
+
+      const page = async (cursor: Cursor) => {
+        const res = await src.fetch(`/export?cursor=${encodeURIComponent(cursor)}`);
+
+        if (!res.ok) throw new Error(`copy from ${source}: ${res.status} ${await res.text()}`);
+
+        return Buffer.from(await res.arrayBuffer());
+      };
+
+      for (let cursor = await r.copyFrom(`${ns}/${source}`); cursor !== null; cursor = await r.importPage(await page(cursor))) {
+        if (Date.now() - started > COPY_SLICE_MS) return { done: false };
+      }
+
+      await applyForkPolicy(r, policy);
+
+      return { done: true };
+    }),
+    /** Test runs only (GROVE_TEST_HOOKS=1): this repo's next push pauses after its first object batch. */
+    armPause: (c) => action(async () => {
+      if (!testHooksOn) throw new Error("test hooks are off");
+
+      c.vars.pauseArmed = true;
+
+      return true;
+    }),
+    destroy: (c) => {
+      c.destroy();
+
+      return true;
+    },
+  },
+});

@@ -30,7 +30,7 @@ export default defineConfig({
     {
       // The parse boundary: action arguments, a fork's input and a copy's refs arrive from the
       // network as whatever JSON a caller sent. Checking them means looking at runtime types.
-      files: ["src/input.ts"],
+      files: ["packages/artifacts/src/input.ts"],
       rules: {
         "anti-slop/no-runtime-typeof": "off",
         "anti-slop/no-unknown-parameters": "off",

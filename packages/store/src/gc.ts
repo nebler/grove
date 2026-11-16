@@ -1,8 +1,9 @@
 // Garbage collection: deletes the objects no ref reaches, such as those a push left when it was
 // killed between its object batches and its ref update. Works on a repository's SQLite only.
-import { inflateSync } from "node:zlib";
-import { type ObjectType, fit, parseCommit, parseTree, tagTarget } from "./git.ts";
-import { type Sql, marks } from "./sql.ts";
+import { type ObjectType, parseCommit, parseTree, tagTarget } from "./format/objects.js";
+import { decompress } from "./format/zlib.js";
+import type { Log } from "./seams.js";
+import { type Sql, marks } from "./sql.js";
 
 const READ_BATCH = 400;
 
@@ -56,7 +57,7 @@ async function reachable(d: Sql, roots: string[]): Promise<Set<string>> {
 
       for (const r of rows) {
         seen.add(r.oid);
-        next.push(...pointsAt(r.type, inflateSync(Buffer.from(r.zh, "hex"), fit(r.size)), seen));
+        next.push(...pointsAt(r.type, decompress(Buffer.from(r.zh, "hex"), r.size), seen));
       }
     }
 
@@ -78,7 +79,7 @@ export interface GcResult {
  * may look unreachable, so the batch is rolled back and GcRaced thrown. Each batch only removes
  * unreachable objects, so a gc killed half-way leaves a consistent repository.
  */
-export async function collectGarbage(d: Sql, unchanged: () => boolean): Promise<GcResult> {
+export async function collectGarbage(d: Sql, log: Log, unchanged: () => boolean): Promise<GcResult> {
   const t = performance.now();
   const refs = await d.execute<{ oid: string }>("SELECT oid FROM refs");
   const live = await reachable(d, refs.map((r) => r.oid));
@@ -122,7 +123,7 @@ export async function collectGarbage(d: Sql, unchanged: () => boolean): Promise<
 
   const ms = Math.round(performance.now() - t);
 
-  console.log(`GC kept ${live.size} reachable objects, deleted ${deleted}, in ${ms} ms`);
+  log.info("gc done", { reachable: live.size, deleted, ms });
 
   return { reachable: live.size, deleted, ms };
 }

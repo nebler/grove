@@ -1,0 +1,57 @@
+// pkt-lines: git's framing for its protocol, and side-band packets inside them.
+
+export function pkt(data: string | Uint8Array): Buffer {
+  const body = data instanceof Uint8Array ? Buffer.from(data) : Buffer.from(data, "utf8");
+  const len = (body.length + 4).toString(16).padStart(4, "0");
+
+  return Buffer.concat([Buffer.from(len, "ascii"), body]);
+}
+
+export const FLUSH = Buffer.from("0000", "ascii");
+
+/** A delim-pkt (0001), as `readPktLines` returns it. */
+export const DELIM = Buffer.from("0001", "ascii");
+
+export interface PktLines {
+  lines: Buffer[];
+  /** Where the next byte after the lines (and their flush) is. */
+  end: number;
+  flushed: boolean;
+}
+
+/** Reads pkt-lines from `buf` up to the first flush. A delim-pkt appears as `DELIM`. */
+export function readPktLines(buf: Buffer, start = 0): PktLines {
+  const lines: Buffer[] = [];
+  let p = start;
+
+  while (p + 4 <= buf.length) {
+    const len = parseInt(buf.subarray(p, p + 4).toString("ascii"), 16);
+
+    if (Number.isNaN(len)) throw new Error(`bad pkt-line length at ${p}`);
+
+    if (len === 0) return { lines, end: p + 4, flushed: true };
+
+    if (len === 1 || len === 2) {
+      lines.push(DELIM);
+      p += 4;
+      continue;
+    }
+
+    if (len < 4 || p + len > buf.length) throw new Error(`truncated pkt-line at ${p}`);
+
+    lines.push(buf.subarray(p + 4, p + len));
+    p += len;
+  }
+
+  return { lines, end: p, flushed: false };
+}
+
+/** Wraps data in side-band-64k packets on `band` (1 data, 2 progress, 3 error). */
+export function* sideband(band: number, data: Buffer): Generator<Buffer> {
+  const max = 65520 - 5;
+
+  for (let i = 0; i < data.length; i += max) {
+    yield pkt(Buffer.concat([Buffer.from([band]), data.subarray(i, i + max)]));
+  }
+}
+

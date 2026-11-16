@@ -1,153 +1,11 @@
-// Git's wire formats: pkt-lines, loose object encoding, and packfiles.
-// Pure functions over bytes; nothing here knows about Rivet.
+// Packfiles: reading the packs git pushes (deltas resolved, thin packs completed) and
+// streaming the packs we send.
 import { createHash } from "node:crypto";
-import { type ZlibOptions, deflateSync, inflateSync } from "node:zlib";
-
-export type ObjectType = "commit" | "tree" | "blob" | "tag";
-
-export const ZERO = "0".repeat(40);
-
-const dec = new TextDecoder();
-
-// ---- pkt-line ----
-
-export function pkt(data: string | Uint8Array): Buffer {
-  const body = data instanceof Uint8Array ? Buffer.from(data) : Buffer.from(data, "utf8");
-  const len = (body.length + 4).toString(16).padStart(4, "0");
-
-  return Buffer.concat([Buffer.from(len, "ascii"), body]);
-}
-
-export const FLUSH = Buffer.from("0000", "ascii");
-
-/** A delim-pkt (0001), as `readPktLines` returns it. */
-export const DELIM = Buffer.from("0001", "ascii");
-
-export interface PktLines {
-  lines: Buffer[];
-  /** Where the next byte after the lines (and their flush) is. */
-  end: number;
-  flushed: boolean;
-}
-
-/** Reads pkt-lines from `buf` up to the first flush. A delim-pkt appears as `DELIM`. */
-export function readPktLines(buf: Buffer, start = 0): PktLines {
-  const lines: Buffer[] = [];
-  let p = start;
-
-  while (p + 4 <= buf.length) {
-    const len = parseInt(buf.subarray(p, p + 4).toString("ascii"), 16);
-
-    if (Number.isNaN(len)) throw new Error(`bad pkt-line length at ${p}`);
-
-    if (len === 0) return { lines, end: p + 4, flushed: true };
-
-    if (len === 1 || len === 2) {
-      lines.push(DELIM);
-      p += 4;
-      continue;
-    }
-
-    if (len < 4 || p + len > buf.length) throw new Error(`truncated pkt-line at ${p}`);
-
-    lines.push(buf.subarray(p + 4, p + len));
-    p += len;
-  }
-
-  return { lines, end: p, flushed: false };
-}
-
-/** Wraps data in side-band-64k packets on `band` (1 data, 2 progress, 3 error). */
-export function* sideband(band: number, data: Buffer): Generator<Buffer> {
-  const max = 65520 - 5;
-
-  for (let i = 0; i < data.length; i += max) {
-    yield pkt(Buffer.concat([Buffer.from([band]), data.subarray(i, i + max)]));
-  }
-}
-
-// ---- objects ----
-
-export function hashObject(type: ObjectType, data: Uint8Array): string {
-  return createHash("sha1").update(`${type} ${data.length}\0`).update(data).digest("hex");
-}
-
-export interface TreeEntry {
-  mode: string;
-  name: string;
-  oid: string;
-}
-
-export function parseTree(data: Uint8Array): TreeEntry[] {
-  const b = Buffer.from(data);
-  const out: TreeEntry[] = [];
-  let p = 0;
-
-  while (p < b.length) {
-    const sp = b.indexOf(0x20, p);
-    const nul = b.indexOf(0, sp);
-
-    if (sp < 0 || nul < 0 || nul + 21 > b.length) throw new Error("truncated tree entry");
-
-    out.push({
-      mode: b.subarray(p, sp).toString("ascii"),
-      name: b.subarray(sp + 1, nul).toString("utf8"),
-      oid: b.subarray(nul + 1, nul + 21).toString("hex"),
-    });
-    p = nul + 21;
-  }
-
-  return out;
-}
-
-/** Encodes a tree in git's order: by name, with directories compared as if they ended in "/". */
-export function encodeTree(entries: TreeEntry[]): Buffer {
-  const key = (e: TreeEntry) => Buffer.from(e.mode === "40000" ? `${e.name}/` : e.name);
-  const sorted = entries.toSorted((a, b) => Buffer.compare(key(a), key(b)));
-
-  return Buffer.concat(sorted.flatMap((e) => [Buffer.from(`${e.mode} ${e.name}\0`), Buffer.from(e.oid, "hex")]));
-}
-
-export interface Commit {
-  tree: string;
-  parents: string[];
-  author: string;
-  committer: string;
-  message: string;
-}
-
-export function parseCommit(data: Uint8Array): Commit {
-  const s = dec.decode(data);
-  const split = s.indexOf("\n\n");
-  const head = split < 0 ? s : s.slice(0, split);
-  const c: Commit = { tree: "", parents: [], author: "", committer: "", message: split < 0 ? "" : s.slice(split + 2) };
-
-  for (const line of head.split("\n")) {
-    const sp = line.indexOf(" ");
-    const k = line.slice(0, sp);
-    const v = line.slice(sp + 1);
-
-    if (k === "tree") c.tree = v;
-    else if (k === "parent") c.parents.push(v);
-    else if (k === "author") c.author = v;
-    else if (k === "committer") c.committer = v;
-  }
-
-  return c;
-}
-
-export function encodeCommit(c: Commit): Buffer {
-  const lines = [`tree ${c.tree}`, ...c.parents.map((p) => `parent ${p}`), `author ${c.author}`, `committer ${c.committer}`];
-
-  return Buffer.from(`${lines.join("\n")}\n\n${c.message}`);
-}
-
-/** The object an annotated tag points at. */
-export function tagTarget(data: Uint8Array): string | null {
-  return /^object ([0-9a-f]{40})/.exec(dec.decode(data))?.[1] ?? null;
-}
-
-// ---- packfiles ----
+import { type ZlibOptions, inflateSync } from "node:zlib";
+import { LimitError } from "../errors.js";
+import { applyDelta, readVarint } from "./delta.js";
+import { type ObjectType, hashObject } from "./objects.js";
+import { compress, decompress, fit } from "./zlib.js";
 
 const TYPE_NUM = { commit: 1, tree: 2, blob: 3, tag: 4 } as const satisfies Record<ObjectType, number>;
 const NUM_TYPE = new Map<number, ObjectType>([[1, "commit"], [2, "tree"], [3, "blob"], [4, "tag"]]);
@@ -185,11 +43,6 @@ interface Entry {
   baseOid?: string;
 }
 
-// zlib's sync calls allocate output in chunks of 16 KiB by default, so inflating 30,000 small
-// objects makes ~500 MB of garbage faster than the collector frees it. The pack header gives each
-// entry's exact size, so the output buffer is sized to fit.
-export const fit = (size: number): ZlibOptions => ({ chunkSize: Math.max(64, size + 1) });
-
 interface InflateInfo {
   buffer: Buffer;
   engine: { bytesWritten: number; close(): void };
@@ -198,27 +51,6 @@ interface InflateInfo {
 // With `info: true` zlib returns the engine beside the output (Node's zlib docs); @types/node
 // only declares the Buffer, so the result is checked before use.
 const inflateWithInfo: (b: Buffer, o: ZlibOptions & { info: true }) => Buffer | InflateInfo = inflateSync;
-
-interface Varint {
-  value: number;
-  /** Where the next byte after it is. */
-  next: number;
-}
-
-/** Reads a git varint (7 bits per byte, little-endian) at `p`. */
-function readVarint(b: Buffer, p: number): Varint {
-  let value = 0;
-  let shift = 0;
-  let c;
-
-  do {
-    c = b.readUInt8(p++);
-    value += (c & 0x7f) * 2 ** shift;
-    shift += 7;
-  } while (c & 0x80);
-
-  return { value, next: p };
-}
 
 interface Inflated {
   /** Compressed bytes the stream took. */
@@ -251,9 +83,6 @@ export interface PackLimits {
   maxObjects: number;
   maxObjectBytes: number;
 }
-
-/** A pack over a limit: the message goes back to git as the unpack error. */
-export class PackLimitError extends Error {}
 
 export interface Resolved {
   type: ObjectType;
@@ -311,12 +140,12 @@ function indexPack(pack: Buffer, count: number, limits: PackLimits | undefined):
     e.start = p;
 
     // The header's size sizes zlib's output buffer, so it is checked before inflating.
-    if (limits && size > limits.maxObjectBytes) throw new PackLimitError(tooLarge(size, limits));
+    if (limits && size > limits.maxObjectBytes) throw new LimitError(tooLarge(size, limits));
 
     const { used, resultSize } = inflatedLength(pack.subarray(p), size, kind >= OFS_DELTA);
 
     if (limits && resultSize > limits.maxObjectBytes) {
-      throw new PackLimitError(tooLarge(resultSize, limits));
+      throw new LimitError(tooLarge(resultSize, limits));
     }
 
     p += used;
@@ -345,7 +174,7 @@ export async function ingestPack(
 
   const count = pack.readUInt32BE(8);
 
-  if (limits && count > limits.maxObjects) throw new PackLimitError(`${count} objects in one push, over the limit of ${limits.maxObjects}`);
+  if (limits && count > limits.maxObjects) throw new LimitError(`${count} objects in one push, over the limit of ${limits.maxObjects}`);
 
   const trailer = createHash("sha1").update(pack.subarray(0, pack.length - 20)).digest();
 
@@ -398,9 +227,9 @@ export async function ingestPack(
   };
 
   const resolveDelta = async (e: Entry, base: Resolved) => {
-    const data = applyDelta(base.data, inflateSync(pack.subarray(e.start, e.end), fit(e.size)));
+    const data = applyDelta(base.data, decompress(pack.subarray(e.start, e.end), e.size));
 
-    await done(e, base.type, data, Buffer.from(deflateSync(data, { level: 1, ...fit(data.length) })));
+    await done(e, base.type, data, Buffer.from(compress(data)));
 
     if (e.baseOffset !== undefined) release(baseUses, byOffset, e.baseOffset);
     else if (e.baseOid !== undefined) release(baseOidUses, byOid, e.baseOid);
@@ -414,7 +243,7 @@ export async function ingestPack(
     if (type !== undefined) {
       const raw = pack.subarray(e.start, e.end);
 
-      await done(e, type, inflateSync(raw, fit(e.size)), Buffer.from(raw));
+      await done(e, type, decompress(raw, e.size), Buffer.from(raw));
       continue;
     }
 
@@ -441,47 +270,6 @@ export async function ingestPack(
   }
 
   return count;
-}
-
-export function applyDelta(base: Buffer, delta: Buffer): Buffer {
-  const src = readVarint(delta, 0);
-
-  if (src.value !== base.length) throw new Error("delta base size mismatch");
-
-  const dst = readVarint(delta, src.next);
-  const out = Buffer.alloc(dst.value);
-  let p = dst.next;
-  let o = 0;
-
-  while (p < delta.length) {
-    const op = delta.readUInt8(p++);
-
-    if (op & 0x80) {
-      let off = 0;
-      let size = 0;
-
-      for (let i = 0; i < 4; i++) if (op & (1 << i)) off += delta.readUInt8(p++) * 2 ** (8 * i);
-
-      for (let i = 0; i < 3; i++) if (op & (1 << (4 + i))) size += delta.readUInt8(p++) * 2 ** (8 * i);
-
-      if (size === 0) size = 0x10000;
-
-      if (off + size > base.length || o + size > out.length) throw new Error("delta copy out of range");
-
-      base.copy(out, o, off, off + size);
-      o += size;
-    } else if (op) {
-      if (p + op > delta.length || o + op > out.length) throw new Error("delta insert out of range");
-
-      delta.copy(out, o, p, p + op);
-      o += op;
-      p += op;
-    } else throw new Error("bad delta op 0");
-  }
-
-  if (o !== out.length) throw new Error("delta result size mismatch");
-
-  return out;
 }
 
 function entryHeader(kind: number, size: number): Buffer {

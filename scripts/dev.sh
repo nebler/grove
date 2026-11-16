@@ -31,14 +31,16 @@ else
   NET="-p 127.0.0.1:$PORT:8787 -e GROVE_LISTEN=0.0.0.0 -e GROVE_PUBLIC_URL=http://127.0.0.1:$PORT"
 fi
 IMAGE=docker.io/library/node:22-bookworm-slim
+# The crash tests (scripts/e2e.sh) pause a push with test hooks; an instance not run for them sets 0.
+TEST_HOOKS=${GROVE_TEST_HOOKS:-1}
 cd "$(dirname "$0")/.."
-rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed ./ "$HOST:$DIR/"
+rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools ./ "$HOST:$DIR/"
 case "${1:-restart}" in
   restart)
     ssh "$HOST" "cd $DIR && mkdir -p data && \
       ( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile --prod' >/dev/null && cp pnpm-lock.yaml .installed) ) && \
       podman rm -f $NAME >/dev/null 2>&1; \
-      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w $IMAGE npx tsx src/server.ts >/dev/null && \
+      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; echo $NAME up $WHERE" ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;

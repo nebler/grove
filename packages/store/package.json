@@ -1,0 +1,16 @@
+{
+  "name": "grove-store",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A versioned, forkable file store on SQL, in git's formats, with git's smart HTTP protocol",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts",
+    "./format": "./src/format/index.ts",
+    "./testing": "./test/sqlite.ts"
+  },
+  "scripts": {
+    "test": "tsx --test 'test/**/*.test.ts'"
+  }
+}

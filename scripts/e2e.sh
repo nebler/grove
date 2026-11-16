@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end proof, with the real git CLI against grove. Runs on the server where grove runs.
 # Usage: scripts/e2e.sh        (BIG=1 also pushes and clones expressjs/express)
-# The instance: GROVE_CONTAINER (grove), GROVE_DIR (/root/grove), GROVE_PORT (8787, the front door).
+# The instance: GROVE_CONTAINER (grove), GROVE_PORT (8787, the front door).
 set -uo pipefail
 C=${GROVE_CONTAINER:-grove}
-D=${GROVE_DIR:-/root/grove}
 P=${GROVE_PORT:-8787}
 W=$(mktemp -d /tmp/grove-e2e.XXXX)
 # The work dir holds clones of express (hundreds of MB): removed however the run ends.
@@ -14,7 +13,10 @@ R=r$RANDOM
 NS=e2e-$R
 PASS=0; FAIL=0
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-api() { podman exec -e TIMES=${TIMES:-1} -w /w $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
+api() { podman exec -e TIMES=${TIMES:-1} -w /w/packages/rivet $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
+# grove's log lines (logfmt): the last one with msg="$1" in the last 30 s, and a field of it.
+logline() { podman logs --since 30s $C 2>&1 | grep "msg=\"$1\"" | tail -1; }
+logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
 url() { echo "http://x:$1@127.0.0.1:$P/$NS/$2.git"; }
 ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
@@ -66,32 +68,39 @@ echo "== deltas: a pushed delta is sent back as a delta"
 DR=$R-delta; OUT=$(api $NS create $DR); DT=$(echo "$OUT" | field token)
 git init -q -b main dsrc && (cd dsrc && seq 1 20000 > big.txt && git add -A && git commit -qm v1 && for i in 2 3 4 5; do sed -i "${i}000s/.*/edit $i/" big.txt && git commit -qam v$i; done && git push -q "$(url $DT $DR)" main 2>&1 | tail -1)
 git clone -q "$(url $DT $DR)" dclone 2>&1 | tail -1
-SENT=$(podman logs --since 30s $C 2>&1 | grep "FETCH streamed" | tail -1); echo "   server: $SENT"
-check "a file edited 4 times is cloned as deltas, and passes fsck" '[ "$(echo "$SENT" | sed -n "s/.*(\([0-9]*\) as deltas).*/\1/p")" -ge 4 ] && git -C dclone fsck --full --strict >/dev/null 2>&1 && cmp -s dsrc/big.txt dclone/big.txt'
+SENT=$(logline "fetch planned"); echo "   server: $SENT"
+check "a file edited 4 times is cloned as deltas, and passes fsck" '[ "$(echo "$SENT" | logfield deltas)" -ge 4 ] && git -C dclone fsck --full --strict >/dev/null 2>&1 && cmp -s dsrc/big.txt dclone/big.txt'
 
 echo "== file API"
-OUT=$(api $NS/$R read '{"path":"a/b/c/deep.txt"}')
+OUT=$(api $NS/$R read main a/b/c/deep.txt)
 check "read a nested file" 'echo "$OUT" | grep -q "deep"'
-OUT=$(api $NS/$R log '{"limit":3}')
+OUT=$(api $NS/$R log main '{"limit":3}')
 check "log matches git log" '[ "$(echo "$OUT" | field oid)" = "$(git -C src rev-parse main)" ] && echo "$OUT" | grep -q "change 3"'
 HEAD=$(git -C src rev-parse main)
-OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"files\":{\"notes/agent.md\":\"written by an agent\\n\",\"README.md\":null},\"message\":\"agent edit\",\"author\":{\"name\":\"agent\",\"email\":\"agent@grove\"}}")
+OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"changes\":{\"notes/agent.md\":\"written by an agent\\n\",\"README.md\":null},\"message\":\"agent edit\",\"author\":{\"name\":\"agent\",\"email\":\"agent@grove\"}}")
 AC=$(echo "$OUT" | field commit)
 check "commit through the API" '[ ${#AC} -eq 40 ]'
 git -C c1 pull --ff-only > pull.log 2>&1
 check "git pull gets the API commit (fast-forward)" '[ "$(git -C c1 rev-parse HEAD)" = "$AC" ]'
 check "pull negotiated: no \"no common commits\" warning" '! grep -q "no common commits" pull.log'
-SENT=$(podman logs --since 30s $C 2>&1 | grep "FETCH sending" | tail -1)
+SENT=$(logline "fetch planned")
 echo "   server: $SENT"
-check "pull sent only the new commit's objects (<= 6)" '[ "$(echo "$SENT" | sed "s/.*sending \([0-9]*\).*/\1/")" -le 6 ]'
+check "pull sent only the new commit's objects (<= 6)" '[ "$(echo "$SENT" | logfield objects)" -le 6 ]'
 check "API commit: new file there, deleted file gone, others kept" '[ "$(cat c1/notes/agent.md)" = "written by an agent" ] && [ ! -e c1/README.md ] && [ -L c1/link ] && [ -x c1/run.sh ] && cmp -s c1/blob.bin src/blob.bin'
 check "API commit passes git fsck --strict" 'git -C c1 fsck --full --strict >/dev/null 2>&1'
-OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"files\":{\"x\":\"y\"},\"message\":\"stale\"}")
+OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"changes\":{\"x\":\"y\"},\"message\":\"stale\"}")
 check "commit with a stale expect: conflict" 'echo "$OUT" | grep -q conflict'
+AC2=$(git -C c1 rev-parse HEAD~1)
+OUT=$(api $NS/$R stat main notes/agent.md); OUT2=$(api $NS/$R diff "$AC2" "$AC")
+check "stat a file; diff two commits" 'echo "$OUT" | grep -q "\"size\": 20" && echo "$OUT2" | grep -q "\"path\": \"README.md\"" && echo "$OUT2" | grep -q deleted && echo "$OUT2" | grep -q "\"path\": \"notes/agent.md\""'
+OUT=$(api $NS/$R updateRefs "[{\"name\":\"refs/heads/from-api\",\"expect\":null,\"to\":\"$AC\"}]")
+check "a branch made through updateRefs is there for git" '[ "$(git ls-remote "$(url $T $R)" refs/heads/from-api | cut -f1)" = "$AC" ]'
+OUT=$(api $NS/$R updateRefs "[{\"name\":\"refs/heads/from-api\",\"expect\":\"$HEAD\",\"to\":null}]")
+check "updateRefs with a stale expect moves nothing" 'echo "$OUT" | grep -q "stale info" && git ls-remote "$(url $T $R)" | grep -q refs/heads/from-api'
 
 echo "== incremental push (thin pack against objects the server has)"
 cd c1 && echo more >> notes/agent.md && git commit -qam "human edit" && git push -q origin main 2>&1 | tail -2; cd "$W"
-OUT=$(api $NS/$R read '{"path":"notes/agent.md"}')
+OUT=$(api $NS/$R read main notes/agent.md)
 check "incremental push lands; API reads it" 'echo "$OUT" | grep -q more'
 
 echo "== two pushes race on one branch"
@@ -145,21 +154,29 @@ echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
 check "wrong token: refused" '! git ls-remote "$(url grv_wrong $R)" >/dev/null 2>&1'
 check "a fork's token does not open the source" '! git ls-remote "$(url $FT $R)" >/dev/null 2>&1'
-OUT=$(api $NS createToken $R read 3600); RD=$(echo "$OUT" | field token); RID=$(echo "$OUT" | field id)
+OUT=$(api $NS createToken $R read 3600); RD=$(echo "$OUT" | field plaintext); RID=$(echo "$OUT" | field id)
 git clone -q "$(url $RD $R)" rd 2>&1 | tail -1
 (cd rd && echo y > y && git add y && git commit -qm y && git push -q origin main >../rd.log 2>&1); RC=$?
 check "read token: clone works, push refused with 403" '[ -d rd/.git ] && [ $RC -ne 0 ] && grep -q 403 rd.log'
-api $NS revokeToken $RID >/dev/null
+api $NS revokeToken $R $RID >/dev/null
 check "revoked token: refused" '! git ls-remote "$(url $RD $R)" >/dev/null 2>&1'
 OUT=$(api $NS createToken $R write 5)
 check "ttl below 60 s: INVALID_TTL" 'echo "$OUT" | grep -q INVALID_TTL'
 
-echo "== events: a watcher sees the API commit"
-podman exec -w /w $C npx tsx scripts/watch.ts $NS/$R-fork 1 > ev.log 2>&1 & WP=$!
+echo "== events: a watcher sees the API commit and a git push"
+watch() { podman exec -w /w/packages/rivet $C npx tsx scripts/watch.ts $NS/$R-fork 1 > $1 2>&1; }
+watch ev.log & WP=$!
 sleep 4
-api $NS/$R-fork commit '{"files":{"ev.txt":"x"},"message":"for the watcher"}' >/dev/null
+api $NS/$R-fork commit '{"changes":{"ev.txt":"x"},"message":"for the watcher"}' >/dev/null
 wait $WP
 check "branchMoved event received with the new commit" 'grep -q "branchMoved" ev.log && grep -q "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" ev.log'
+watch ev2.log & WP=$!
+sleep 4
+(cd f1 && git pull -q origin main && echo pushed > pushed.txt && git add -A && git commit -qm "for the watcher, by git" && git push -q origin main 2>&1 | tail -1)
+wait $WP
+check "branchMoved event received for a git push" 'grep -q "\"from\":\"$(git -C f1 rev-parse HEAD~1)\"" ev2.log && grep -q "$(git -C f1 rev-parse HEAD)" ev2.log'
+OUT=$(api $NS get $R-fork)
+check "get shows when a push last moved the repo" 'echo "$OUT" | grep -q "\"lastPushAt\": \"20"'
 
 echo "== crash: the server is SIGKILLed in the middle of a push"
 CR=$R-crash; OUT=$(api $NS create $CR); CT=$(echo "$OUT" | field token)
@@ -167,12 +184,11 @@ git init -q -b main crash && (cd crash && echo base > base && git add -A && git 
 BASE=$(git -C crash rev-parse HEAD)
 # 60 MB: under the 64 MiB push limit, over several 8 MiB object batches.
 (cd crash && for i in $(seq 1 300); do head -c 200000 /dev/urandom > f$i; done && git add -A && git commit -qm big)
-touch $D/data/grove-pause-push
+api $NS/$CR armPause >/dev/null
 (cd crash && git push -q "$(url $CT $CR)" main >../crash.log 2>&1) & PP=$!
-for i in $(seq 1 300); do podman logs --since 60s $C 2>&1 | grep -q "PAUSED after a batch" && break; sleep 0.1; done
-check "the push stopped at the hook (objects written, refs not yet)" 'podman logs --since 60s $C 2>&1 | grep -q "PAUSED after a batch"'
+for i in $(seq 1 300); do podman logs --since 60s $C 2>&1 | grep -q 'msg="PAUSED after a batch"' && break; sleep 0.1; done
+check "the push stopped at the hook (objects written, refs not yet)" 'podman logs --since 60s $C 2>&1 | grep -q "msg=\"PAUSED after a batch\""'
 podman kill -s KILL $C >/dev/null; wait $PP; PRC=$?
-rm -f $D/data/grove-pause-push
 podman start $C >/dev/null; wait_up
 check "the killed push failed for the client" '[ $PRC -ne 0 ]'
 OUT=$(api $NS/$CR info)
@@ -180,7 +196,7 @@ echo "   after restart: $(echo "$OUT" | field objects) objects stored (the push'
 check "after restart the branch is where it was before the push" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$BASE" ]'
 git clone -q "$(url $CT $CR)" crash-clone 2>&1 | tail -1
 check "after restart a clone passes git fsck --strict" 'git -C crash-clone fsck --full --strict >/dev/null 2>&1 && [ "$(git -C crash-clone rev-parse HEAD)" = "$BASE" ]'
-check "the repo woke with an unfinished push and scheduled a gc" 'echo "$OUT" | grep -q "\"gcAt\""'
+check "the repo woke with an unfinished push and scheduled a gc" 'echo "$OUT" | grep -q "\"gcAt\": [0-9]"'
 OUT=$(api $NS/$CR gc); echo "   gc: $(echo "$OUT" | tr -d '\n ')"
 OUT=$(api $NS/$CR info)
 check "gc removed the killed push's objects (3 left: base's commit, tree, blob)" '[ "$(echo "$OUT" | field objects)" = 3 ]'
@@ -204,7 +220,7 @@ OUT=$(api $NS create "$(printf "a%.0s" $(seq 64))"); OUT2=$(api $NS create .hidd
 check "names: 64 characters or a leading dot: INVALID_REPO_NAME (10101)" 'echo "$OUT" | grep -q "INVALID_REPO_NAME.*10101" && echo "$OUT2" | grep -q INVALID_REPO_NAME'
 UC=My.Repo_$R; OUT=$(api $NS create $UC); UT=$(echo "$OUT" | field token)
 check "names: letters of either case, digits, . _ - are accepted and git works" '[ -n "$UT" ] && git ls-remote "$(url $UT $UC)" >/dev/null 2>&1'
-E1=$(api $NS create $R); E2=$(api $NS get nothing-here); E3=$(api $NS createToken $R write 5); E4=$(api $NS create $R-x '{"defaultBranch":"bad..name"}'); E5=$(api $NS create $R-y '{"colour":"red"}')
+E1=$(api $NS create $R); E2=$(api $NS get nothing-here); E3=$(api $NS createToken $R write 5); E4=$(api $NS create $R-x '{"setDefaultBranch":"bad..name"}'); E5=$(api $NS create $R-y '{"colour":"red"}')
 check "numeric codes: ALREADY_EXISTS 10201, NOT_FOUND 10200, INVALID_TTL 10103, INVALID_INPUT 10100" 'echo "$E1" | grep -q "ALREADY_EXISTS.*10201" && echo "$E2" | grep -q "NOT_FOUND.*10200" && echo "$E3" | grep -q "INVALID_TTL.*10103" && echo "$E4" | grep -q "INVALID_INPUT.*10100" && echo "$E5" | grep -q "INVALID_INPUT.*10100"'
 OUT=$(TIMES=2 api $NS fork $R $R-twice)
 check "two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)" '[ "$(echo "$OUT" | grep -c "\"token\"")" = 1 ] && echo "$OUT" | grep -q "FORK_IN_PROGRESS.*10303"'
@@ -231,8 +247,8 @@ if [ "${BIG:-0}" = 1 ]; then
   (cd ex && git commit -q --allow-empty -m one-more && git push -q origin main 2>&1 | tail -1)
   git clone -q --bare /root/grove-work/express exb 2>/dev/null
   git -C exb fetch "$(url $ET $R-express)" main > exf.log 2>&1
-  SENT=$(podman logs --since 30s $C 2>&1 | grep "FETCH sending" | tail -1); echo "   server: $SENT"
-  check "fetch of one new commit into a full express clone sends 1 object" 'echo "$SENT" | grep -q "sending 1 objects"'
+  SENT=$(logline "fetch planned"); echo "   server: $SENT"
+  check "fetch of one new commit into a full express clone sends 1 object" '[ "$(echo "$SENT" | logfield objects)" = 1 ]'
   CG=$(podman inspect -f "{{.State.CgroupPath}}" $C)
   echo "   container memory: now $(( $(cat /sys/fs/cgroup$CG/memory.current) >> 20 )) MiB, peak since start $(( $(cat /sys/fs/cgroup$CG/memory.peak) >> 20 )) MiB"
   check "express: git fsck --full --strict" 'git -C ex fsck --full --strict >/dev/null 2>&1'

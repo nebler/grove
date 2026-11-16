@@ -2,7 +2,7 @@
 // Repo actions: tsx scripts/api.ts <namespace>/<repo> <action> [JSON args...]
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import type { registry } from "../src/server.ts";
+import type { registry } from "../src/registry.js";
 
 const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 const [target = "", name = "", ...rest] = process.argv.slice(2);
@@ -29,7 +29,8 @@ function describe(e: Error) {
 const results = await Promise.allSettled(Array.from({ length: times }, () => handle.action({ name, args })));
 
 for (const r of results) {
-  if (r.status === "fulfilled") console.log(JSON.stringify(r.value, null, 2));
+  // A file's content (read, readBlob) prints as text.
+  if (r.status === "fulfilled") console.log(r.value instanceof Uint8Array ? Buffer.from(r.value).toString("utf8") : JSON.stringify(r.value, null, 2));
   else console.log(JSON.stringify({ error: describe(r.reason instanceof Error ? r.reason : new Error(String(r.reason))) }));
 }
 

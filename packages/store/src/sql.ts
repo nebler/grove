@@ -1,4 +1,4 @@
-// The SQL a repository or namespace lives in: RivetKit's `c.db` fits as it is.
+// The SQL a repository lives in. RivetKit's `c.db` fits as it is; OpenOrange wraps `ctx.storage.sql`.
 
 export type SqlValue = string | number | bigint | Uint8Array | null;
 

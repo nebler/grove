@@ -3,12 +3,10 @@
 // With RIVET_ENDPOINT (http://<namespace>:<token>@host:6420) the node joins that control plane,
 // such as a self-hosted rivetdev/engine; without it RivetKit starts a local engine for development.
 import { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse, createServer, request } from "node:http";
-import { RivetError, setup } from "rivetkit";
+import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import { namespace } from "./namespace.ts";
-import { repo } from "./repo.ts";
+import { registry } from "./registry.js";
 
-export const registry = setup({ use: { repo, namespace } });
 
 const endpoint = new URL(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 
@@ -20,7 +18,9 @@ const PORT = Number(process.env.GROVE_PORT ?? 8787);
 
 // 0.0.0.0 when the container has its own network namespace and publishes this port.
 const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
-const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/[^?]*)(\?.*)?$/;
+
+// Git's three paths only: the rest of a repo actor's onRequest (a copy's export) stays behind Rivet's gateway.
+const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(\?.*)?$/;
 const FORWARDED = ["content-type", "content-encoding", "git-protocol", "accept"];
 const DROPPED = new Set(["content-length", "transfer-encoding", "connection"]);
 
@@ -78,13 +78,12 @@ async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) 
   req.pipe(upstream);
 }
 
-if (process.argv[1]?.endsWith("server.ts")) {
-  registry.start();
+registry.start();
 
-  const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
 
-  createServer((req, res) => {
-    proxy(client, req, res).catch((e: Error) => fail(res, e));
-  })
-    .listen(PORT, LISTEN, () => console.log(`grove: git on http://${LISTEN}:${PORT}/<namespace>/<repo>.git`));
-}
+const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
+
+createServer((req, res) => {
+  proxy(client, req, res).catch((e: Error) => fail(res, e));
+})
+  .listen(PORT, LISTEN, () => console.log(`grove: git on http://${LISTEN}:${PORT}/<namespace>/<repo>.git`));

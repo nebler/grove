@@ -3,16 +3,27 @@
 Git repositories as Rivet actors, with an API shaped like Cloudflare Artifacts.
 Prototype: built 2026-11-16 to prove the design end to end. Not published.
 
-- `src/git.ts`: git's formats (pkt-line, objects, packfiles with deltas). No Rivet code.
-- `src/repo.ts`: one repo = one actor. Objects (compressed) and refs in its SQLite; the file API (`commit`, `read`, `list`, `log`, `info`) as actions; `branchMoved` events; `onFork`.
-- `src/serve.ts`: git smart HTTP in `onRequest`: fetch over protocol v2 with negotiation (v1 for old clients), push over v1; packs stream out, with the deltas pushes brought.
-- `src/gc.ts`: deletes objects no ref reaches (a failed or killed push's), on a schedule.
-- `src/namespace.ts`: one namespace = one actor: `create`, `get`, `list`, `delete`, `fork` (a copy past Rivet's fork depth of 16), tokens.
-- `src/server.ts`: starts Rivet and a front door that maps `http://host:8787/<ns>/<repo>.git` to the repo's actor.
+Four packages ([docs/store-design.md](docs/store-design.md)), a pnpm workspace:
+
+- `packages/store` (`grove-store`): the primitive. A `Repository` on any SQL database: git's objects
+  (compressed) and refs, every ref move compare-and-set; files (`read`, `stat`, `list`, `commit`) and
+  history (`log`, `diff`, `readCommit`, `readTree`, `readBlob`) over them; packs in (`receive`) and out
+  (`send`, with the deltas pushes brought); `gc` of what no ref reaches; a page-by-page copy. `gitHttp`
+  serves git's smart HTTP (fetch over protocol v2 with negotiation, v1 for old clients; push over v1)
+  for any host. `format/`: git's formats as pure functions. Knows nothing of Rivet.
+- `packages/artifacts` (`grove-artifacts`): Cloudflare Artifacts' rules: a `Namespace` on SQL (repos,
+  their lifecycle, tokens), the create / fork (a copy past a host's fork depth) / delete flows over a
+  `RepoHost`, names, limits and error codes.
+- `packages/rivet` (`grove-rivet`): the host. One repo = one actor, one namespace = one actor, wired to
+  the two packages; `branchMoved` events for every ref change (commits, pushes, `updateRefs`); gc on a
+  schedule after a failed or interrupted push; a front door that maps `http://host:8787/<ns>/<repo>.git`
+  to the repo's actor.
+- OpenOrange's binding (`env.ARTIFACTS`) is the other host: thin Durable Objects over the store and
+  artifacts packages, in OpenOrange's branch `feat/artifacts-binding`.
 
 Run on the VPS, self-hosted: `scripts/selfhost.sh` once (a `rivetdev/engine` control plane in Podman,
 port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.sh` (grove joins as a node),
-then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. Without `SELFHOST=1`, RivetKit starts its own engine.
+then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. grove's own log lines are logfmt on stdout (`GROVE_LOG_LEVEL=warn` for fewer). Without `SELFHOST=1`, RivetKit starts its own engine.
 `MANY=1` adds 30 repos pushed to and cloned at once. A second, isolated instance (own network
 namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
 GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (71 checks with `BIG=1 MANY=1`, real git CLI,

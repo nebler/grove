@@ -21,7 +21,7 @@ export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=demo GIT_AUTHOR_EMAIL=demo@grove GI
 
 say() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 # One call to the grove API on the server, from inside grove's container.
-api() { ssh "$HOST" "podman exec -w /w grove npx tsx scripts/api.ts $(printf '%q ' "$@")" 2>/dev/null | grep -v '^level='; }
+api() { ssh "$HOST" "podman exec -w /w/packages/rivet grove npx tsx scripts/api.ts $(printf '%q ' "$@")" 2>/dev/null | grep -v '^level='; }
 json() { python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get(sys.argv[1], ""))' "$1"; }
 # The remote as this machine reaches it through the tunnel, with a token for git.
 remote() { echo "$1" | sed "s#^http://127.0.0.1:8787#$LOCAL#; s#://#://x:$2@#"; }

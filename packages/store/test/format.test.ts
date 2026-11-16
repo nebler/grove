@@ -6,10 +6,11 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import {
-  DELIM, FLUSH, type PackEntry, PackLimitError, type StoredDelta, type StoredObject, applyDelta, encodeCommit, encodeTree,
+  DELIM, FLUSH, type PackEntry, type StoredDelta, type StoredObject, applyDelta, encodeCommit, encodeTree,
   hashObject, ingestPack, packStream, parseCommit, parseTree, pkt, readPktLines, sideband, tagTarget,
-} from "./git.ts";
-import { Git, type GitObject } from "./oracle.ts";
+} from "../src/format/index.js";
+import { LimitError } from "../src/errors.js";
+import { Git, type GitObject } from "./oracle.js";
 
 describe("pkt-line", () => {
   it("encodes a line with its 4-hex-digit length", () => {
@@ -272,7 +273,7 @@ describe("reading packs git made", () => {
       handed++;
     };
 
-    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjects: 3, maxObjectBytes: 1 << 20 }), PackLimitError);
+    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjects: 3, maxObjectBytes: 1 << 20 }), LimitError);
     await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjects: 1000, maxObjectBytes: 1000 }), /per file/);
     assert.equal(handed, 0);
   });
@@ -353,7 +354,7 @@ describe("entries that lie about their size", () => {
   });
 
   it("refuses a header over the per-file limit before inflating anything", async () => {
-    await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits), PackLimitError);
+    await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits), LimitError);
   });
 });
 

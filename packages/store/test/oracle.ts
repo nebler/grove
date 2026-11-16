@@ -1,10 +1,10 @@
 // Real git, for tests: builds repositories and packs, and reads objects back, so our formats are
 // checked against git's own rather than against our idea of them.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ObjectType } from "./git.ts";
+import type { ObjectType } from "../src/format/objects.js";
 
 const ENV = {
   ...process.env,
@@ -28,6 +28,16 @@ export class Git {
 
   run(...args: string[]): string {
     return this.bytes(Buffer.alloc(0), ...args).toString("utf8").trim();
+  }
+
+  /** Runs git without blocking, for a test whose server is in this process; rejects with git's stderr. */
+  async runAsync(...args: string[]): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile("git", args, { cwd: this.dir, env: ENV, maxBuffer: 256 << 20 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`git ${args.join(" ")}: ${stderr}`));
+        else resolve(stdout.trim());
+      });
+    });
   }
 
   /** Runs git with `input` on stdin and returns stdout as bytes. */

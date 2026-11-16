@@ -1,6 +1,6 @@
 // Prints the next N branchMoved events of a repo: tsx scripts/watch.ts <namespace>/<repo> [N]
 import { createClient } from "rivetkit/client";
-import type { registry } from "../src/server.ts";
+import type { registry } from "../src/registry.js";
 
 const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 const [target = "", n = "1"] = process.argv.slice(2);

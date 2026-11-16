@@ -7,13 +7,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      rivetkit:
-        specifier: 3.1.1
-        version: 3.1.1
-      tsx:
-        specifier: 4.19.2
-        version: 4.19.2
     devDependencies:
       '@oxlint/plugins':
         specifier: 1.94.0
@@ -24,9 +17,35 @@ importers:
       oxlint:
         specifier: 1.94.0
         version: 1.94.0
+      tsx:
+        specifier: 4.19.2
+        version: 4.19.2
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+
+  packages/artifacts:
+    dependencies:
+      grove-store:
+        specifier: workspace:*
+        version: link:../store
+
+  packages/rivet:
+    dependencies:
+      grove-artifacts:
+        specifier: workspace:*
+        version: link:../artifacts
+      grove-store:
+        specifier: workspace:*
+        version: link:../store
+      rivetkit:
+        specifier: 3.1.1
+        version: 3.1.1
+      tsx:
+        specifier: 4.19.2
+        version: 4.19.2
+
+  packages/store: {}
 
 packages:
 
