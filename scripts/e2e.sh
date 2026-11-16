@@ -152,7 +152,7 @@ check "the copy is marked as a copy" 'echo "$OUT" | grep -q "\"copiedFrom\": \"$
 
 echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
-check "wrong token: refused" '! git ls-remote "$(url grv_wrong $R)" >/dev/null 2>&1'
+check "wrong token: refused" '! git ls-remote "$(url art_v1_wrong $R)" >/dev/null 2>&1'
 check "a fork's token does not open the source" '! git ls-remote "$(url $FT $R)" >/dev/null 2>&1'
 OUT=$(api $NS createToken $R read 3600); RD=$(echo "$OUT" | field plaintext); RID=$(echo "$OUT" | field id)
 git clone -q "$(url $RD $R)" rd 2>&1 | tail -1

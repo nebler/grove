@@ -64,7 +64,6 @@ const SCHEMA = [
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const now = () => new Date().toISOString();
-const inProgress = (state: RepoState) => state === "creating" || state === "forking" || state === "copying";
 
 export class Namespace {
   readonly #sql: Sql;
@@ -198,9 +197,7 @@ export class Namespace {
 
   /** Repos a crash left half-made or half-deleted. */
   async pending(): Promise<RepoRow[]> {
-    const rows = await this.#sql.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready' ORDER BY name");
-
-    return rows.filter((r) => r.state === "deleting" || inProgress(r.state));
+    return this.#sql.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready' ORDER BY name");
   }
 
   async #token(repo: string, scope: Scope, ttl: number): Promise<TokenResult> {

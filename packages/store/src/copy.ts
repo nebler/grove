@@ -5,7 +5,7 @@
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, deltaRowsAfter, getMeta, getRefs, objectRowsAfter, putStored, setMeta } from "./storage.js";
+import { deleteMeta, deltaRowsAfter, getMeta, getRefs, objectRowsAfter, putDelta, putStored, setMeta } from "./storage.js";
 
 /** Where a copy is: "refs", then "objects:<after>", then "deltas:<after>". */
 export type Cursor = string;
@@ -151,6 +151,11 @@ function decodeCaptured(b: Buffer): CapturedRefs {
   return { refs, defaultBranch };
 }
 
+/** True between a copy's first page and its last. */
+export async function copyUnderWay(d: Sql): Promise<boolean> {
+  return (await getMeta(d, "copy:source")) !== null && (await getMeta(d, "copiedFrom")) === null;
+}
+
 /** Starts a copy from `source` (a name, for the record), or finds where one stopped; null when done. */
 export async function copyCursor(d: Sql, source: string): Promise<Cursor | null> {
   if (await getMeta(d, "copiedFrom")) return null;
@@ -199,7 +204,7 @@ export async function importPage(d: Sql, page: Buffer): Promise<Cursor | null> {
 
   await d.transaction(async (tx) => {
     for (const r of rows) {
-      if ("base" in r) await tx.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", r.oid, r.base, r.size, r.z);
+      if ("base" in r) await putDelta(tx, r.oid, r);
       else await putStored(tx, r, undefined);
     }
 

@@ -21,7 +21,8 @@ export async function migrate(d: Sql) {
 const READ_BATCH = 400;
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
-// hex() makes SQLite return a string instead, which crosses into JS cheaply.
+// hex() makes SQLite return a string instead, which crosses into JS cheaply: both row types
+// read `z` as `zh`.
 type ObjectRow = { oid: string; type: ObjectType; size: number; zh: string };
 
 type DeltaRow = { oid: string; base: string; size: number; zh: string };
@@ -63,7 +64,11 @@ export async function putObject(d: Sql, type: ObjectType, data: Uint8Array): Pro
 export async function putStored(d: Sql, o: StoredObject, delta: StoredDelta | undefined) {
   await d.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
 
-  if (delta) await d.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", o.oid, delta.base, delta.size, delta.z);
+  if (delta) await putDelta(d, o.oid, delta);
+}
+
+export async function putDelta(d: Sql, oid: string, delta: StoredDelta) {
+  await d.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", oid, delta.base, delta.size, delta.z);
 }
 
 /** Loads many stored objects with one query per few hundred. */

@@ -1,13 +1,13 @@
 // A versioned, forkable file store in one SQL database: git's objects and refs, files and
 // history over them, packs in and out. One Repository per database, kept for the database's life
 // (an actor's, a Durable Object's): it counts the writes under way, which gc relies on.
-import { type Cursor, copyCursor, exportPage, importPage } from "./copy.js";
+import { type Cursor, copyCursor, copyUnderWay, exportPage, importPage } from "./copy.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "./errors.js";
 import { buildTree, commitAt, findPath, flatten, readCommitObject, resolve, SUBMODULE, TREE, validPath } from "./files.js";
 import { type Commit, type ObjectType, type TreeEntry, encodeCommit, parseTree, tagTarget } from "./format/objects.js";
 import { GcRaced, type GcResult, collectGarbage } from "./gc.js";
 import { type ReceiveResult, receive } from "./receive.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
+import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs, validRefName } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { type PackStream, type SendOptions, commonObjects, send } from "./send.js";
 import type { Sql } from "./sql.js";
@@ -177,6 +177,8 @@ export class Repository {
     const { defaultBranch } = await this.#writable();
     const branch = fullRef(c.branch ?? defaultBranch);
 
+    if (!validRefName(branch)) throw new InputError(`not a branch name: ${branch}`);
+
     for (const [path, content] of Object.entries(c.changes)) {
       if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path}`);
 
@@ -218,7 +220,8 @@ export class Repository {
       const oid = await putObject(tx, "commit", encodeCommit(commit));
       const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
-      if (!result?.ok) throw new ConflictError(branch, current, await getRef(tx, branch));
+      // The branch was read in this transaction and its name checked: the move can't be refused.
+      if (!result?.ok) throw new Error(`commit: ${result?.reason ?? "no result"}`);
 
       return { commit: oid, moved: result.change };
     });
@@ -261,7 +264,7 @@ export class Repository {
 
     for (const path of before.keys()) if (!after.has(path)) out.push({ path, status: "deleted" });
 
-    return out.toSorted((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+    return out.toSorted((x, y) => (x.path < y.path ? -1 : 1));
   }
 
   async readCommit(oid: string): Promise<CommitInfo | null> {
@@ -349,6 +352,9 @@ export class Repository {
   async gc(): Promise<GcOutcome> {
     if (this.#pushing) return { deferred: "a push is under way" };
 
+    // A copy's objects have no ref until its last page lands its refs.
+    if (await copyUnderWay(this.#sql)) return { deferred: "a copy is under way" };
+
     const writes = this.#writes;
 
     try {
@@ -372,6 +378,8 @@ export class Repository {
 
   /** Imports a page `exportPage` made; returns the next cursor, or null when the copy is complete. */
   importPage(page: Buffer): Promise<Cursor | null> {
+    this.#writes++;
+
     return importPage(this.#sql, page);
   }
 

@@ -109,6 +109,7 @@ describe("Repository: files", () => {
     }
 
     await assert.rejects(repo.commit({ changes: { big: new Uint8Array((32 << 20) + 1) }, message: "x" }), LimitError);
+    await assert.rejects(repo.commit({ branch: "bad..name", changes: { a: "x" }, message: "x" }), InputError);
   });
 
   it("refuses every write when read-only", async () => {
@@ -344,8 +345,14 @@ describe("Repository: copy", () => {
         cursor = await to.importPage(await from.exportPage(cursor));
         pages++;
 
-        // Stop half-way once, as a killed copy would, and resume from what was recorded.
-        if (pages === 2) cursor = await (await newRepo(sql)).copyFrom("ns/src");
+        // Stop half-way once, as a killed copy would, and resume from what was recorded; a gc
+        // in between must keep the objects no ref reaches yet.
+        if (pages === 2) {
+          const restarted = await newRepo(sql);
+
+          assert.deepEqual(await restarted.gc(), { deferred: "a copy is under way" });
+          cursor = await restarted.copyFrom("ns/src");
+        }
       }
 
       assert.deepEqual(await to.refs(), await from.refs());

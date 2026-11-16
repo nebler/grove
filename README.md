@@ -26,8 +26,8 @@ port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.
 then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. grove's own log lines are logfmt on stdout (`GROVE_LOG_LEVEL=warn` for fewer). Without `SELFHOST=1`, RivetKit starts its own engine.
 `MANY=1` adds 30 repos pushed to and cloned at once. A second, isolated instance (own network
 namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
-GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (71 checks with `BIG=1 MANY=1`, real git CLI,
-on such an instance with its own engine; the self-hosted section adds 5 more when `SELFHOST=1`).
+GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (79 checks with `SELFHOST=1 BIG=1`, real git CLI, on the self-hosted main
+instance, 2026-11-16). Unit tests: `pnpm check` (60, real git as the oracle).
 
 Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 [anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
@@ -38,11 +38,11 @@ Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 | | |
 |---|---|
 | push | 12-17 s |
-| clone, actor awake | 4.2 s (was 55 s before negotiation, compressed storage and the hex read) |
+| clone, actor awake | 4.0-4.3 s (was 55 s before negotiation, compressed storage and the hex read) |
 | clone, actor asleep | 12.4 s |
 | pack a clone receives | 9.5 MiB, 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
 | fetch of one new commit | 1 object sent |
-| fork | 94 ms |
+| fork | 88-110 ms (a small repo: ~40 ms) |
 | gc (marks all 32,577, deletes none) | 2.5 s |
 | grove process after a push | ~300-400 MB (the container, with the engine and file cache, ~1 GB) |
 

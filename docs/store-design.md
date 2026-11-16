@@ -139,3 +139,31 @@ function forkPolicy(opts): (repo: Repository) => Promise<void>;  // readOnly, de
 `stat`, `diff`, `readCommit`, `readTree`, `readBlob`, branch create/delete through `updateRefs`, ref changes
 from pushes, `Forker` as values, `Hooks`, `Log`, and the shared `Namespace`. Each lands with unit tests in the
 step that creates its package.
+
+## Where the build differs (2026-11-16)
+
+What the code does where it parted from the sketch above, and why:
+
+- **No `packages/openorange`.** The binding's code depends on OpenOrange's own runtime (its
+  `Request`/`Response` classes, `SqlStorage`, internal-object fetchers, the runner's fork); in grove
+  it would be a copy or a dependency on OpenOrange. It stays in OpenOrange's branch as thin Durable
+  Objects over `grove-store` and `grove-artifacts` (`file:` dependencies until published).
+- **`gitHttp` returns `{ response, push? }`**, not a bare `Response`: the host needs a push's ref
+  changes (to broadcast) and whether it left garbage (to schedule gc).
+- **The `Namespace` keeps state; the flows are functions.** `createRepo`, `forkRepo`, `deleteRepo`
+  and `finishDeletes` run a `Namespace` (or, in OpenOrange, a stub calling the namespace object)
+  against a `RepoHost` (`init`, `fork` — the `Forker` — `copy`, `destroy`). A fork that Rivet refuses
+  as too deep becomes a copy: `begin(fork)` then `becomeCopy`, so there is no separate `copy` kind.
+  `begin` also refuses a second make of a name this process is already making (FORK_IN_PROGRESS);
+  `abandon` releases it when the host fails.
+- **Copy**: `copyFrom(source)` gives the first (or resumed) cursor, `exportPage(cursor)` and
+  `importPage(page)` move one page, the refs first and landing last. `gc` defers while a copy is
+  under way, since its objects have no ref until then.
+- **`Log` on Rivet is grove's own logfmt on stdout**, not RivetKit's actor logger: RivetKit 3.1.1
+  gives its JS logger and its native layer one level, so grove's info lines would come with ~90 of
+  RivetKit's per git request.
+- **`readOnly` lives in both places**: the namespace row (Cloudflare's info, and `checkToken` gives
+  no write access) and the repository's settings (every write refuses).
+- **Names**: grove's rule (Cloudflare's: a letter or digit, then letters, digits, `.`, `_`, `-`, at most
+  63) plus no `.git` suffix; OpenOrange's binding had allowed 100. Tokens are `art_v1_…`, a day by
+  default (Cloudflare documents no default).

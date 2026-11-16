@@ -50,7 +50,7 @@ function repoOf(c: Ctx): Repository {
   if (!c.vars.repo) {
     const log = actorLog(c.key);
 
-    c.vars.repo = new Repository(c.db, { log, limits: LIMITS, hooks: pauseHooks(() => c.vars.pauseArmed, log) });
+    c.vars.repo = new Repository(c.db, { log, limits: LIMITS, hooks: pauseHooks(c.vars, log) });
   }
 
   return c.vars.repo;

@@ -12,7 +12,7 @@ PASS  clone: git fsck --full --strict
 PASS  clone: annotated tag intact
 PASS  an old client (protocol v0/v1) can clone too
 == deltas: a pushed delta is sent back as a delta
-   server: FETCH streamed 15 objects (4 as deltas), 0.0 MiB, in 3 ms
+   server: level=info repo=e2e-r15637/r15637-delta msg="fetch planned" objects=15 deltas=4 common=0 ms=4
 PASS  a file edited 4 times is cloned as deltas, and passes fsck
 == file API
 PASS  read a nested file
@@ -20,11 +20,14 @@ PASS  log matches git log
 PASS  commit through the API
 PASS  git pull gets the API commit (fast-forward)
 PASS  pull negotiated: no "no common commits" warning
-   server: FETCH sending 4 objects (client had 1 common) selected in 7 ms
+   server: level=info repo=e2e-r15637/r15637 msg="fetch planned" objects=4 deltas=0 common=1 ms=8
 PASS  pull sent only the new commit's objects (<= 6)
 PASS  API commit: new file there, deleted file gone, others kept
 PASS  API commit passes git fsck --strict
 PASS  commit with a stale expect: conflict
+PASS  stat a file; diff two commits
+PASS  a branch made through updateRefs is there for git
+PASS  updateRefs with a stale expect moves nothing
 == incremental push (thin pack against objects the server has)
 PASS  incremental push lands; API reads it
 == two pushes race on one branch
@@ -32,7 +35,7 @@ PASS  the loser was refused by the server's compare-and-set
 PASS  exactly one push wins
 PASS  the branch is the winner's commit
 == fork
-   Rivet fork: 41 ms
+   Rivet fork: 38 ms
 PASS  fork returns a token
 PASS  fork has the source's main
 PASS  defaultBranchOnly: fork has no feature branch
@@ -54,8 +57,10 @@ PASS  a fork's token does not open the source
 PASS  read token: clone works, push refused with 403
 PASS  revoked token: refused
 PASS  ttl below 60 s: INVALID_TTL
-== events: a watcher sees the API commit
+== events: a watcher sees the API commit and a git push
 PASS  branchMoved event received with the new commit
+PASS  branchMoved event received for a git push
+PASS  get shows when a push last moved the repo
 == crash: the server is SIGKILLed in the middle of a push
 PASS  the push stopped at the hook (objects written, refs not yet)
 PASS  the killed push failed for the client
@@ -63,7 +68,7 @@ PASS  the killed push failed for the client
 PASS  after restart the branch is where it was before the push
 PASS  after restart a clone passes git fsck --strict
 PASS  the repo woke with an unfinished push and scheduled a gc
-   gc: {"reachable":3,"deleted":44,"ms":216}
+   gc: {"reachable":3,"deleted":44,"ms":159}
 PASS  gc removed the killed push's objects (3 left: base's commit, tree, blob)
 PASS  after gc the repo clones and passes git fsck --strict
 PASS  the same push, retried, succeeds
@@ -81,19 +86,19 @@ PASS  list shows the repo and its forks
 PASS  deleted repo: NOT_FOUND
 PASS  deleted repo: git refused
 == a real repository: expressjs/express
-   push: 15 s
-   clone: 4305 ms
+   push: 16 s
+   clone: 3952 ms
 PASS  express clone under 10 s
    pack sent: 9748 KiB; the source repo's pack: 10132 KiB
 PASS  express: the pack sent is under 1.5x the source repo's pack (deltas reused)
 PASS  express: same HEAD, same commit count
-   server: FETCH sending 1 objects (client had 7 common) selected in 1316 ms
+   server: level=info repo=e2e-r15637/r15637-express msg="fetch planned" objects=1 deltas=0 common=7 ms=1301
 PASS  fetch of one new commit into a full express clone sends 1 object
-   container memory: now 341 MiB, peak since start 526 MiB
+   container memory: now 323 MiB, peak since start 449 MiB
 PASS  express: git fsck --full --strict
-   Rivet fork of express: 88 ms
+   Rivet fork of express: 110 ms
 PASS  express fork has the same main
-   gc of express: {"reachable":32577,"deleted":0,"ms":2495}
+   gc of express: {"reachable":32577,"deleted":0,"ms":2405}
 PASS  gc of express finds every object reachable and deletes none
 == self-hosted: grove is a node of the rivet-cp control plane
 PASS  grove runs no engine of its own
@@ -103,4 +108,4 @@ PASS  the control plane refuses calls without its token
 PASS  after a control plane restart the fork's branch is unchanged
 PASS  after a control plane restart a clone passes git fsck --strict
 
-passed 74, failed 0
+passed 79, failed 0
