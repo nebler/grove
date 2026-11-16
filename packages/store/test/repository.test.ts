@@ -127,6 +127,17 @@ describe("Repository: files", () => {
   });
 });
 
+describe("Repository: clear", () => {
+  it("empties the database for a host that can't destroy it", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { a: "1" }, message: "1" });
+    await repo.clear();
+    assert.deepEqual(await repo.refs(), new Map());
+    assert.equal((await repo.metrics()).objects, 0);
+  });
+});
+
 describe("Repository: refs", () => {
   it("creates, moves and deletes branches by compare-and-set, all or each", async () => {
     const repo = await newRepo();

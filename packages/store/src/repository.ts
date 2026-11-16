@@ -390,6 +390,13 @@ export class Repository {
     return getMeta(this.#sql, "copiedFrom");
   }
 
+  /** Empties the database (objects, refs, settings), for a host that can't destroy one. */
+  async clear(): Promise<void> {
+    await this.#sql.transaction(async (tx) => {
+      for (const table of ["objects", "deltas", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+    });
+  }
+
   async metrics(): Promise<Metrics> {
     const [n] = await this.#sql.execute<{ n: number; size: number; stored: number }>(
       "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects");
