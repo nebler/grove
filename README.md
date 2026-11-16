@@ -18,6 +18,10 @@ namespace and engine, only its front door published): `GROVE_CONTAINER=grove-har
 GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (71 checks with `BIG=1 MANY=1`, real git CLI,
 on such an instance with its own engine; the self-hosted section adds 5 more when `SELFHOST=1`).
 
+Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
+[anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
+`tools/oxlint/anti-slop/`; rules turned off, and why, are in `oxlint.config.ts`.
+
 ## Measured (VPS, 4 vCPU arm64), expressjs/express: 6,186 commits, 32,576 objects
 
 | | |

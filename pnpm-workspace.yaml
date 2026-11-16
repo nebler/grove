@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+
+# esbuild (for tsx) and cbor-extract (RivetKit) build at install, as npm let them.
+onlyBuiltDependencies:
+  - cbor-extract
+  - esbuild
