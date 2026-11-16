@@ -1,11 +1,11 @@
 // Before a ref moves, the graph it will name must be whole: every object it reaches exists and
-// is of the type that names it. Objects a push or a copy stored wait in quarantine until a ref
-// move checks them; any other object is known whole (the file API writes only whole trees, and
-// a checked object leaves quarantine), so the walk stops there, as git's connectivity check
-// stops at what the existing refs reach.
+// is of the type that names it. Every new object waits in quarantine until a ref move checks it;
+// an object out of quarantine is known whole, so the walk stops there, as git's connectivity
+// check stops at what the existing refs reach. A push's walk covers what it brought; a commit's,
+// the few objects it wrote.
 import { type ObjectType, parseCommit, parseTree, tagTarget, tagTargetType } from "./format/objects.js";
 import { type Sql, marks } from "./sql.js";
-import { getMany, inflate } from "./storage.js";
+import { decompress } from "./format/zlib.js";
 
 const READ_BATCH = 400;
 
@@ -17,7 +17,8 @@ interface Want {
 
 export type Connectivity = { ok: true; checked: string[] } | { ok: false; reason: string };
 
-type FoundRow = { oid: string; type: ObjectType; quarantined: number };
+// `zh`: a quarantined commit's, tree's or tag's content (hex, as storage.ts reads BLOBs), to walk on.
+type FoundRow = { oid: string; type: ObjectType; size: number; quarantined: number; zh: string | null };
 
 /** What a quarantined commit, tree or tag names: the objects a clone needs beside it. */
 function named(type: ObjectType, data: Buffer): Want[] {
@@ -46,7 +47,8 @@ async function found(d: Sql, oids: string[]): Promise<Map<string, FoundRow>> {
     const part = oids.slice(i, i + READ_BATCH);
 
     const rows = await d.execute<FoundRow>(
-      `SELECT o.oid, o.type, q.oid IS NOT NULL AS quarantined FROM objects o LEFT JOIN quarantine q ON q.oid = o.oid WHERE o.oid IN (${marks(part.length)})`, ...part);
+      `SELECT o.oid, o.type, o.size, q.oid IS NOT NULL AS quarantined, CASE WHEN q.oid IS NOT NULL AND o.type <> 'blob' THEN hex(o.z) END AS zh
+       FROM objects o LEFT JOIN quarantine q ON q.oid = o.oid WHERE o.oid IN (${marks(part.length)})`, ...part);
 
     for (const r of rows) out.set(r.oid, r);
   }
@@ -65,7 +67,7 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
 
   while (frontier.length) {
     const rows = await found(d, [...new Set(frontier.map((w) => w.oid))].filter((o) => !typeOf.has(o)));
-    const expand: string[] = [];
+    const next: Want[] = [];
 
     for (const w of frontier) {
       const t = typeOf.get(w.oid) ?? rows.get(w.oid)?.type;
@@ -80,13 +82,14 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
 
       typeOf.set(w.oid, t);
 
-      if (row.quarantined) {
-        checked.push(w.oid);
-        expand.push(w.oid);
-      }
+      if (!row.quarantined) continue;
+
+      checked.push(w.oid);
+
+      if (row.zh !== null) next.push(...named(t, decompress(Buffer.from(row.zh, "hex"), row.size)));
     }
 
-    frontier = [...(await getMany(d, expand)).values()].flatMap((o) => named(o.type, inflate(o)));
+    frontier = next;
   }
 
   return { ok: true, checked };

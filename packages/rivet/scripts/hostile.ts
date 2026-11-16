@@ -89,21 +89,23 @@ async function body(kind: string, arg: string): Promise<Buffer> {
     const bases = Array.from({ length: Number(arg) }, () => Buffer.concat([entryHeader(3, size), z]));
     // A delta: the base's size and the result's (git varints), then one inserted byte.
     const delta = Buffer.from([0x80, 0x80, 0x80, 0x0f, 1, 1, 0x78]);
-    let at = 12;
+    const deltas: Buffer[] = [];
+    let at = 12 + bases.reduce((n, b) => n + b.length, 0);
+    let base = 12;
 
-    const offsets = bases.map((b) => ((at += b.length), at - b.length));
-    const deltas = offsets.map((o) => {
-      const distance = at - o;
+    for (const b of bases) {
+      // An ofs-delta names its base by the distance back, in git's base-128 with +1 per byte.
+      const distance = at - base;
       const ofs = [distance & 127];
 
       for (let rest = Math.floor(distance / 128); rest > 0; rest = Math.floor(rest / 128)) ofs.unshift(128 | (--rest & 127));
 
       const entry = Buffer.concat([entryHeader(6, delta.length), Buffer.from(ofs), deflateSync(delta)]);
 
+      deltas.push(entry);
       at += entry.length;
-
-      return entry;
-    });
+      base += b.length;
+    }
 
     return pushBody("refs/heads/bases", oidOf("blob", Buffer.from("x")), pack([...bases, ...deltas]));
   }

@@ -1,8 +1,8 @@
 // Files at a commit: a commit's tree as paths, and new trees written from paths.
-import { NotFoundError } from "./errors.js";
+import { InputError, NotFoundError } from "./errors.js";
 import { type Commit, type TreeEntry, encodeTree, parseCommit, parseTree } from "./format/objects.js";
 import type { Sql } from "./sql.js";
-import { fullRef, getMeta, getObject, getRefs, putObject } from "./storage.js";
+import { fullRef, getMeta, getObject, getRefs, objectSize, putObject } from "./storage.js";
 
 export const TREE = "40000";
 export const SUBMODULE = "160000";
@@ -104,6 +104,75 @@ export async function findPath(d: Sql, treeOid: string, path: string): Promise<T
   }
 
   return entry;
+}
+
+/**
+ * Applies a commit's changes to a tree's files (path -> entry). A path is a file or a directory,
+ * never both: writing a file replaces a directory at its path and any file at one of its
+ * parents' paths; deleting a path deletes the file or the whole directory there. Writing both a
+ * path and one under it in one commit is refused.
+ */
+export async function applyChanges(files: Map<string, TreeEntry>, changes: [string, string | Uint8Array | null][], blob: (content: string | Uint8Array) => Promise<string>) {
+  const written = changes.flatMap(([path, content]) => (content === null ? [] : [path]));
+
+  for (const p of written) {
+    const under = written.find((q) => q.startsWith(`${p}/`));
+
+    if (under !== undefined) throw new InputError(`${p} and ${under}: a path can't be a file and a directory at once`);
+  }
+
+  for (const [path, content] of changes) {
+    for (const existing of [...files.keys()]) if (existing.startsWith(`${path}/`)) files.delete(existing);
+
+    if (content === null) {
+      files.delete(path);
+      continue;
+    }
+
+    for (let i = path.indexOf("/"); i > 0; i = path.indexOf("/", i + 1)) files.delete(path.slice(0, i));
+
+    files.set(path, { mode: "100644", name: path, oid: await blob(content) });
+  }
+}
+
+export interface PathStat {
+  mode: string;
+  oid: string;
+  /** A file's size; 0 for a directory or a submodule. */
+  size: number;
+}
+
+async function entryAt(d: Sql, ref: string, path: string): Promise<TreeEntry | null> {
+  const oid = await resolve(d, ref);
+  const commit = oid ? await readCommitObject(d, oid) : null;
+
+  return commit ? findPath(d, commit.tree, path) : null;
+}
+
+const isFile = (e: TreeEntry) => e.mode !== TREE && e.mode !== SUBMODULE;
+
+export async function readFile(d: Sql, ref: string, path: string): Promise<Uint8Array | null> {
+  const e = await entryAt(d, ref, path);
+
+  return e && isFile(e) ? ((await getObject(d, e.oid))?.data ?? null) : null;
+}
+
+export async function statPath(d: Sql, ref: string, path: string): Promise<PathStat | null> {
+  const e = await entryAt(d, ref, path);
+
+  if (!e) return null;
+
+  return { mode: e.mode, oid: e.oid, size: isFile(e) ? ((await objectSize(d, e.oid)) ?? 0) : 0 };
+}
+
+export async function listDir(d: Sql, ref: string, path: string): Promise<TreeEntry[]> {
+  const e = await entryAt(d, ref, path);
+
+  if (e?.mode !== TREE) return [];
+
+  const t = await getObject(d, e.oid);
+
+  return t?.type === "tree" ? parseTree(t.data) : [];
 }
 
 /** Checks a path a caller wants to write: relative, no empty, "." or ".." parts, no .git. */

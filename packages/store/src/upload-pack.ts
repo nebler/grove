@@ -1,0 +1,152 @@
+// Fetches over git's smart HTTP: protocol v2 (ls-refs, and fetch with negotiation), and v0/v1
+// for old clients (no negotiation: the whole history is sent).
+import { DELIM, FLUSH, pkt, readPktLines, sideband } from "./format/pktline.js";
+import type { Repository } from "./repository.js";
+import { UPLOAD_RESULT, bytes, text } from "./responses.js";
+import type { PackStream, SendOptions } from "./send.js";
+import { fullRef } from "./storage.js";
+
+const prefixed = (lines: string[], prefix: string) => lines.flatMap((l) => (l.startsWith(prefix) ? [l.slice(prefix.length)] : []));
+
+/**
+ * How the pack travels after the negotiation: in side-band packets of at most `packet` bytes
+ * (band 1), or raw, for a protocol v0/v1 client that asked for no side-band.
+ */
+type Framing = { packet: number } | "raw";
+
+const SIDE_BAND_64K = { packet: 65520 };
+
+/** v1's choice is the client's: side-band-64k, side-band (1000-byte packets), or neither. */
+function framingOf(caps: string[]): Framing {
+  if (caps.includes("side-band-64k")) return SIDE_BAND_64K;
+
+  return caps.includes("side-band") ? { packet: 1000 } : "raw";
+}
+
+/** The pack in side-band packets, gathered 1 MiB at a time, then a flush. */
+async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<Buffer> {
+  let buf: Buffer[] = [];
+  let size = 0;
+
+  for await (const chunk of pack.chunks) {
+    buf.push(chunk);
+    size += chunk.length;
+
+    if (size >= 1 << 20) {
+      yield* sideband(1, Buffer.concat(buf), packet);
+      buf = [];
+      size = 0;
+    }
+  }
+
+  if (size) yield* sideband(1, Buffer.concat(buf), packet);
+
+  yield FLUSH;
+}
+
+function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Response {
+  const parts = framing === "raw" ? pack.chunks : sidebandPack(pack, framing.packet);
+  let started = false;
+
+  const body = new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      if (!started) {
+        started = true;
+        ctl.enqueue(before);
+
+        return;
+      }
+
+      const { value, done } = await parts.next();
+
+      if (done) ctl.close();
+      else ctl.enqueue(value);
+    },
+    async cancel() {
+      await parts.return(undefined);
+    },
+  });
+
+  return new Response(body, { headers: { "content-type": UPLOAD_RESULT } });
+}
+
+/** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. */
+async function lsRefs(repo: Repository, args: string[], defaultBranch: string): Promise<Response> {
+  const refs = await repo.refs();
+  const prefixes = prefixed(args, "ref-prefix ");
+  const wanted = (n: string) => prefixes.length === 0 || prefixes.some((p) => n.startsWith(p));
+  const target = fullRef(defaultBranch);
+  const out: string[] = [];
+
+  if (wanted("HEAD")) {
+    const h = refs.get(target);
+    const sym = args.includes("symrefs") ? ` symref-target:${target}` : "";
+
+    if (h) out.push(`${h} HEAD${sym}`);
+    else if (args.includes("unborn")) out.push(`unborn HEAD symref-target:${target}`);
+  }
+
+  const peel = args.includes("peel");
+
+  for (const [n, o] of refs) {
+    if (!wanted(n)) continue;
+
+    const peeled = peel && n.startsWith("refs/tags/") ? await repo.peel(o) : null;
+
+    out.push(`${o} ${n}${peeled ? ` peeled:${peeled}` : ""}`);
+  }
+
+  return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);
+}
+
+const sendOptions = (args: string[]): SendOptions => ({
+  ofs: args.includes("ofs-delta"),
+  thin: args.includes("thin-pack"),
+  includeTag: args.includes("include-tag"),
+});
+
+/** Protocol v2: `command=ls-refs` or `command=fetch`. */
+async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: string): Promise<Response> {
+  const { lines } = readPktLines(body);
+  const i = lines.indexOf(DELIM);
+  const head = (i < 0 ? lines : lines.slice(0, i)).map((l) => l.toString("utf8").trim());
+  const args = (i < 0 ? [] : lines.slice(i + 1)).map((l) => l.toString("utf8").trim());
+  const command = prefixed(head, "command=")[0];
+
+  if (command === "ls-refs") return lsRefs(repo, args, defaultBranch);
+
+  if (command !== "fetch") return text(`unknown command ${command}`, 400);
+
+  const wants = prefixed(args, "want ");
+  const common = await repo.have(prefixed(args, "have "));
+
+  if (args.includes("done")) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(args)), SIDE_BAND_64K);
+
+  const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
+
+  if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
+
+  const pack = await repo.send(wants, common, sendOptions(args));
+
+  return streamResponse(Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]), pack, SIDE_BAND_64K);
+}
+
+/** Protocol v1 (old clients): no negotiation, so the whole history is sent. */
+async function uploadPackV1(repo: Repository, body: Buffer): Promise<Response> {
+  const { lines } = readPktLines(body);
+  const said = lines.map((l) => l.toString("utf8").trim());
+  const wants = prefixed(said, "want ").flatMap((s) => s.split(" ").slice(0, 1));
+
+  if (!/0009done\n|0008done/.test(body.toString("latin1"))) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
+
+  // v1 puts the client's capabilities after the first want; we don't advertise thin-pack there.
+  const caps = said[0]?.split(" ").slice(2) ?? [];
+
+  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: caps.includes("ofs-delta"), thin: false }), framingOf(caps));
+}
+
+/** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. */
+export function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean): Promise<Response> {
+  return v2 ? uploadPackV2(repo, body, defaultBranch) : uploadPackV1(repo, body);
+}
+

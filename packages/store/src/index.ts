@@ -2,7 +2,15 @@
 // smart HTTP protocol one of its doors.
 export { Repository } from "./repository.js";
 
-export type { Change, CommitInfo, CommitInput, GcOutcome, Metrics, Person, RepositoryOptions, Settings } from "./repository.js";
+export type { GcOutcome, RepositoryOptions } from "./repository.js";
+
+export type { Metrics, Settings } from "./storage.js";
+
+export type { CommitInput, Person } from "./commit.js";
+
+export type { Change, CommitInfo } from "./history.js";
+
+export type { PathStat } from "./files.js";
 
 export { type Access, type GitHttpResult, gitHttp } from "./git-http.js";
 

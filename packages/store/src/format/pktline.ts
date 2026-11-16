@@ -46,9 +46,9 @@ export function readPktLines(buf: Buffer, start = 0): PktLines {
   return { lines, end: p, flushed: false };
 }
 
-/** Wraps data in side-band-64k packets on `band` (1 data, 2 progress, 3 error). */
-export function* sideband(band: number, data: Buffer): Generator<Buffer> {
-  const max = 65520 - 5;
+/** Wraps data in side-band packets of at most `packet` bytes on `band` (1 data, 2 progress, 3 error). */
+export function* sideband(band: number, data: Buffer, packet = 65520): Generator<Buffer> {
+  const max = packet - 5;
 
   for (let i = 0; i < data.length; i += max) {
     yield pkt(Buffer.concat([Buffer.from([band]), data.subarray(i, i + max)]));

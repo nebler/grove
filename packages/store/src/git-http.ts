@@ -3,19 +3,18 @@
 import { constants } from "node:buffer";
 import { gunzipSync } from "node:zlib";
 import { ZERO } from "./format/objects.js";
-import { DELIM, FLUSH, pkt, readPktLines, sideband } from "./format/pktline.js";
+import { FLUSH, pkt, readPktLines } from "./format/pktline.js";
 import { type ReceiveResult, tooLargePush } from "./receive.js";
 import { type RefMove, oidOrNull } from "./refs.js";
 import type { Repository } from "./repository.js";
-import type { PackStream, SendOptions } from "./send.js";
+import { RECEIVE_RESULT, bytes, text } from "./responses.js";
 import { fullRef } from "./storage.js";
+import { uploadPack } from "./upload-pack.js";
 
 const AGENT = "agent=grove/0.1";
 
 // A fetch's request is its wants and haves: a few MiB even for a repository with many refs.
 const NEGOTIATION_BYTES = 8 << 20;
-const UPLOAD_RESULT = "application/x-git-upload-pack-result";
-const RECEIVE_RESULT = "application/x-git-receive-pack-result";
 
 /** What the caller's token allows; the host checked it. */
 export interface Access {
@@ -31,10 +30,6 @@ export interface GitHttpResult {
 
 type Service = "git-upload-pack" | "git-receive-pack";
 
-/** A Response with a Buffer body (Response's types want an ArrayBuffer-backed view). */
-const bytes = (b: Buffer, type: string) => new Response(new Uint8Array(b), { headers: { "content-type": type } });
-const text = (body: string, status: number, headers: Record<string, string> = {}) => new Response(`${body}\n`, { status, headers });
-const prefixed = (lines: string[], prefix: string) => lines.flatMap((l) => (l.startsWith(prefix) ? [l.slice(prefix.length)] : []));
 
 function serviceOf(url: URL): { service: Service; advertisement: boolean } | null {
   const advertisement = url.pathname.endsWith("/info/refs");
@@ -79,7 +74,7 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
   if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES >> 20} MiB`, 413) };
 
-  return { response: v2 ? await uploadPackV2(repo, body, defaultBranch) : await uploadPackV1(repo, body) };
+  return { response: await uploadPack(repo, body, defaultBranch, v2) };
 }
 
 function advertise(service: Service, refs: Map<string, string>, defaultBranch: string, v2: boolean): Buffer {
@@ -144,128 +139,6 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
 
     throw e;
   }
-}
-
-/** A side-band-64k stream (band 1) of the pack in 1 MiB packets, then a flush. */
-async function* sidebandPack(pack: PackStream): AsyncGenerator<Buffer> {
-  let buf: Buffer[] = [];
-  let size = 0;
-
-  for await (const chunk of pack.chunks) {
-    buf.push(chunk);
-    size += chunk.length;
-
-    if (size >= 1 << 20) {
-      yield* sideband(1, Buffer.concat(buf));
-      buf = [];
-      size = 0;
-    }
-  }
-
-  if (size) yield* sideband(1, Buffer.concat(buf));
-
-  yield FLUSH;
-}
-
-function streamResponse(before: Buffer, pack: PackStream): Response {
-  const parts = sidebandPack(pack);
-  let started = false;
-
-  const body = new ReadableStream<Uint8Array>({
-    async pull(ctl) {
-      if (!started) {
-        started = true;
-        ctl.enqueue(before);
-
-        return;
-      }
-
-      const { value, done } = await parts.next();
-
-      if (done) ctl.close();
-      else ctl.enqueue(value);
-    },
-    async cancel() {
-      await parts.return(undefined);
-    },
-  });
-
-  return new Response(body, { headers: { "content-type": UPLOAD_RESULT } });
-}
-
-/** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. */
-async function lsRefs(repo: Repository, args: string[], defaultBranch: string): Promise<Response> {
-  const refs = await repo.refs();
-  const prefixes = prefixed(args, "ref-prefix ");
-  const wanted = (n: string) => prefixes.length === 0 || prefixes.some((p) => n.startsWith(p));
-  const target = fullRef(defaultBranch);
-  const out: string[] = [];
-
-  if (wanted("HEAD")) {
-    const h = refs.get(target);
-    const sym = args.includes("symrefs") ? ` symref-target:${target}` : "";
-
-    if (h) out.push(`${h} HEAD${sym}`);
-    else if (args.includes("unborn")) out.push(`unborn HEAD symref-target:${target}`);
-  }
-
-  const peel = args.includes("peel");
-
-  for (const [n, o] of refs) {
-    if (!wanted(n)) continue;
-
-    const peeled = peel && n.startsWith("refs/tags/") ? await repo.peel(o) : null;
-
-    out.push(`${o} ${n}${peeled ? ` peeled:${peeled}` : ""}`);
-  }
-
-  return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);
-}
-
-const sendOptions = (args: string[]): SendOptions => ({
-  ofs: args.includes("ofs-delta"),
-  thin: args.includes("thin-pack"),
-  includeTag: args.includes("include-tag"),
-});
-
-/** Protocol v2: `command=ls-refs` or `command=fetch`. */
-async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: string): Promise<Response> {
-  const { lines } = readPktLines(body);
-  const i = lines.indexOf(DELIM);
-  const head = (i < 0 ? lines : lines.slice(0, i)).map((l) => l.toString("utf8").trim());
-  const args = (i < 0 ? [] : lines.slice(i + 1)).map((l) => l.toString("utf8").trim());
-  const command = prefixed(head, "command=")[0];
-
-  if (command === "ls-refs") return lsRefs(repo, args, defaultBranch);
-
-  if (command !== "fetch") return text(`unknown command ${command}`, 400);
-
-  const wants = prefixed(args, "want ");
-  const common = await repo.have(prefixed(args, "have "));
-
-  if (args.includes("done")) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(args)));
-
-  const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
-
-  if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
-
-  const pack = await repo.send(wants, common, sendOptions(args));
-
-  return streamResponse(Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]), pack);
-}
-
-/** Protocol v1 (old clients): no negotiation, so the whole history is sent. */
-async function uploadPackV1(repo: Repository, body: Buffer): Promise<Response> {
-  const { lines } = readPktLines(body);
-  const said = lines.map((l) => l.toString("utf8").trim());
-  const wants = prefixed(said, "want ").flatMap((s) => s.split(" ").slice(0, 1));
-
-  if (!/0009done\n|0008done/.test(body.toString("latin1"))) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
-
-  // v1 puts the client's capabilities after the first want; we don't advertise thin-pack there.
-  const caps = said[0]?.split(" ").slice(2) ?? [];
-
-  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: caps.includes("ofs-delta"), thin: false }));
 }
 
 function parseMoves(lines: Buffer[]): RefMove[] {

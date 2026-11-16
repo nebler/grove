@@ -22,6 +22,9 @@ url() { echo "http://x:$1@127.0.0.1:$P/$NS/$2.git"; }
 ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+hostile() { podman exec -w /w/packages/rivet $C npx tsx scripts/hostile.ts "$@"; }
+# post <token> <repo> <service> <body file> [curl args]: one git request, sent as curl sends it.
+post() { curl -s --max-time 300 -H "content-type: application/x-git-$3-request" "${@:5}" --data-binary @"$4" "$(url $1 $2)/git-$3"; }
 # Up: the front door answers and the engine inside the container is healthy (its port may not be on the host).
 wait_up() {
   for _ in $(seq 1 90); do
@@ -63,6 +66,9 @@ check "clone: annotated tag intact" '[ "$(git -C c1 cat-file -t v1-annotated)" =
 
 git -c protocol.version=0 clone -q "$(url $T $R)" c0 2>&1 | tail -2
 check "an old client (protocol v0/v1) can clone too" '[ "$(git -C c0 rev-parse HEAD)" = "$(git -C src rev-parse main)" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
+hostile v0-fetch "$(git -C src rev-parse main)" > v0.req; post $T $R upload-pack v0.req -o v0.out
+git init -q --bare v0r
+check "a v0 client that asks for no side-band gets the raw pack after NAK, and it indexes" 'head -c 12 v0.out | cmp -s - <(printf "0008NAK\nPACK") && tail -c +9 v0.out | git -C v0r index-pack --stdin >/dev/null 2>&1'
 
 echo "== deltas: a pushed delta is sent back as a delta"
 DR=$R-delta; OUT=$(api $NS create $DR); DT=$(echo "$OUT" | field token)
@@ -97,6 +103,11 @@ OUT=$(api $NS/$R updateRefs "[{\"name\":\"refs/heads/from-api\",\"expect\":null,
 check "a branch made through updateRefs is there for git" '[ "$(git ls-remote "$(url $T $R)" refs/heads/from-api | cut -f1)" = "$AC" ]'
 OUT=$(api $NS/$R updateRefs "[{\"name\":\"refs/heads/from-api\",\"expect\":\"$HEAD\",\"to\":null}]")
 check "updateRefs with a stale expect moves nothing" 'echo "$OUT" | grep -q "stale info" && git ls-remote "$(url $T $R)" | grep -q refs/heads/from-api'
+OUT=$(api $NS/$R commit '{"changes":{"a/b":"a file where a directory was\n"},"message":"a file over a directory"}'); FD=$(echo "$OUT" | field commit)
+OUT2=$(api $NS/$R commit '{"changes":{"x":"1","x/y":"2"},"message":"a file and a directory at once"}')
+git -C c1 pull -q --ff-only 2>/dev/null
+check "a file written over a directory replaces it, and git fsck --strict passes" '[ "$(git -C c1 rev-parse HEAD)" = "$FD" ] && [ -f c1/a/b ] && git -C c1 fsck --full --strict >/dev/null 2>&1'
+check "a path and one under it in one commit: INVALID_INPUT, nothing moves" 'echo "$OUT2" | grep -q INVALID_INPUT && [ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$FD" ]'
 
 echo "== incremental push (thin pack against objects the server has)"
 cd c1 && echo more >> notes/agent.md && git commit -qam "human edit" && git push -q origin main 2>&1 | tail -2; cd "$W"
@@ -127,7 +138,7 @@ cd f1 && echo "fork only" > forked.txt && git add -A && git commit -qm "in the f
 check "push to the fork moves the fork" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$(git -C f1 rev-parse HEAD)" ]'
 check "the source is unchanged" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$MAIN" ]'
 OUT=$(api $NS/$R-fork info)
-check "fork's info shows its fork chain" 'echo "$OUT" | grep -q forkChain && echo "$OUT" | grep -q "\"$R\""'
+check "fork's info shows its fork chain" 'echo "$OUT" | grep -q forkChain && echo "$OUT" | grep -q "\"$(api $NS get $R | field id)\""'
 OUT=$(api $NS fork $R $R-fork)
 check "fork onto a taken name: ALREADY_EXISTS" 'echo "$OUT" | grep -q ALREADY_EXISTS'
 OUT=$(api $NS fork $R $R-ro '{"readOnly":true}')
@@ -135,6 +146,11 @@ RT=$(echo "$OUT" | field token)
 git clone -q "$(url $RT $R-ro)" ro 2>&1 | tail -1
 (cd ro && echo x > x && git add x && git commit -qm x && git push -q origin main >../ro.log 2>&1); RC=$?
 check "readOnly fork: clone works, push refused with 403" '[ -d ro/.git ] && [ $RC -ne 0 ] && grep -q 403 ro.log'
+DFT=$(api $NS fork $R $R-def | field token); AFT=$(api $NS fork $R $R-all '{"defaultBranchOnly":false}' | field token)
+check "a fork keeps only the default branch unless told otherwise (Cloudflare's default)" '! git ls-remote "$(url $DFT $R-def)" | grep -q feature && git ls-remote "$(url $AFT $R-all)" | grep -q refs/heads/feature'
+ROC=$R-rocreate; ROT=$(api $NS create $ROC '{"readOnly":true}' | field token); OUT=$(api $NS/$ROC commit '{"changes":{"x":"y"},"message":"x"}')
+(git init -q -b main roc && cd roc && echo x > x && git add x && git commit -qm x && git push -q "$(url $ROT $ROC)" main > ../roc.log 2>&1); RC=$?
+check "a repo created read-only refuses the file API's commit and a push (403)" 'echo "$OUT" | grep -q read_only && [ $RC -ne 0 ] && grep -q 403 roc.log'
 
 echo "== fork past Rivet's depth of 16: a copy"
 CH=$R-ch; OUT=$(api $NS create ${CH}0); CHT=$(echo "$OUT" | field token)
@@ -148,7 +164,7 @@ echo "   modes:$MODES"
 check "a fork chain 18 deep: 1-16 Rivet forks, 17 a copy, 18 a fork of the copy" '[ "$(echo $MODES)" = "$(echo $(printf "fork %.0s" $(seq 16)) copy fork)" ]'
 check "all 18 clone the source's HEAD and pass git fsck --strict" '[ $CLONED = 18 ]'
 OUT=$(api $NS/${CH}17 info)
-check "the copy is marked as a copy" 'echo "$OUT" | grep -q "\"copiedFrom\": \"$NS/${CH}16\""'
+check "the copy is marked as a copy of the 16th fork" 'echo "$OUT" | grep -q "\"copiedFrom\": \"$(api $NS get ${CH}16 | field id)\""'
 
 echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
@@ -177,6 +193,8 @@ wait $WP
 check "branchMoved event received for a git push" 'grep -q "\"from\":\"$(git -C f1 rev-parse HEAD~1)\"" ev2.log && grep -q "$(git -C f1 rev-parse HEAD)" ev2.log'
 OUT=$(api $NS get $R-fork)
 check "get shows when a push last moved the repo" 'echo "$OUT" | grep -q "\"lastPushAt\": \"20"'
+GOT=$(echo "$OUT" | field lastPushAt); LISTED=$(api $NS list '{"limit":200}' | tr -d '\n ' | grep -o "\"name\":\"$R-fork\"[^}]*" | sed -n 's/.*"lastPushAt":"\([^"]*\)".*/\1/p')
+check "list gives the same lastPushAt as get" '[ -n "$GOT" ] && [ "$GOT" = "$LISTED" ]'
 
 echo "== crash: the server is SIGKILLed in the middle of a push"
 CR=$R-crash; OUT=$(api $NS create $CR); CT=$(echo "$OUT" | field token)
@@ -226,25 +244,23 @@ OUT=$(TIMES=2 api $NS fork $R $R-twice)
 check "two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)" '[ "$(echo "$OUT" | grep -c "\"token\"")" = 1 ] && echo "$OUT" | grep -q "FORK_IN_PROGRESS.*10303"'
 
 echo "== hostile input: bounded in memory, refused before it is trusted"
-hostile() { podman exec -w /w/packages/rivet $C npx tsx scripts/hostile.ts "$@"; }
 # The grove process's peak memory (VmHWM) in MiB: a high-water mark, so it shows what a request cost at its worst.
 hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
-post() { curl -s --max-time 300 -H "content-type: application/x-git-$2-request" "${@:4}" --data-binary @"$3" "$(url $1 $LR)/git-$2"; }
 STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
-hostile bomb 3 > bomb.req; post $LT receive-pack bomb.req > bomb.out
+hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out
 check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread" 'grep -aq "unpack zlib stream makes more than the 1 bytes" bomb.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/bomb'
-hostile bases 100 > bases.req; post $LT receive-pack bases.req > bases.out
+hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "100 delta bases of 30 MiB (3 GB to hold at once) from a 3 MiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 RQ=$(api $NS createToken $LR read 3600 | field plaintext)
 hostile gzip-fetch 3 > gz.req
-check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
+check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
 H1=$(hwm); echo "   grove's peak memory: $H0 MiB before, $H1 MiB after"
 check "the server stayed up, and its peak memory grew by under 700 MiB" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt 700 ]'
-hostile dangling > dg.req; post $LT receive-pack dg.req > dg.out
+hostile dangling > dg.req; post $LT $LR receive-pack dg.req > dg.out
 check "a branch at a commit whose tree is missing: refused, no branch" 'grep -aq "ng refs/heads/dangling missing tree 1111" dg.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/dangling'
-hostile on-dangling > od.req; post $LT receive-pack od.req > od.out
+hostile on-dangling > od.req; post $LT $LR receive-pack od.req > od.out
 check "a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)" 'grep -aq "ng refs/heads/on-dangling missing tree 1111" od.out && ! git ls-remote "$(url $LT $LR)" | grep -q on-dangling'
-hostile blob-branch > bb.req; post $LT receive-pack bb.req > bb.out
+hostile blob-branch > bb.req; post $LT $LR receive-pack bb.req > bb.out
 check "a branch at a blob: refused" 'grep -aq "ng refs/heads/blobby .* is a blob, not a commit" bb.out && ! git ls-remote "$(url $LT $LR)" | grep -q blobby'
 check "after the hostile pushes the repo still clones and fscks" 'rm -rf lim-clone && git clone -q "$(url $LT $LR)" lim-clone 2>/dev/null && git -C lim-clone fsck --full --strict >/dev/null 2>&1'
 rm -f bomb.req bases.req gz.req
@@ -256,6 +272,8 @@ api $NS delete $R-ro >/dev/null
 OUT=$(api $NS get $R-ro)
 check "deleted repo: NOT_FOUND" 'echo "$OUT" | grep -q NOT_FOUND'
 check "deleted repo: git refused" '! git ls-remote "$(url $RT $R-ro)" >/dev/null 2>&1'
+NT=$(api $NS fork $R $R-ro | field token)
+check "a fork into a deleted repo's name has the source's history; the old token stays refused" '[ -n "$NT" ] && [ "$(git ls-remote "$(url $NT $R-ro)" refs/heads/main | cut -f1)" = "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" ] && ! git ls-remote "$(url $RT $R-ro)" >/dev/null 2>&1'
 
 if [ "${BIG:-0}" = 1 ]; then
   echo "== a real repository: expressjs/express"
@@ -322,6 +340,11 @@ if [ "${SELFHOST:-0}" = 1 ]; then
   git clone -q "$(url $FT $R-fork)" after-cp 2>&1 | tail -1
   check "after a control plane restart a clone passes git fsck --strict" 'git -C after-cp fsck --full --strict >/dev/null 2>&1 && [ "$(git -C after-cp rev-parse HEAD)" = "$BEFORE" ]'
 fi
+
+echo "== cleanup: every repo this run made is deleted"
+names() { api $NS list '{"limit":200}' | sed -n 's/.*"name": "\([^"]*\)".*/\1/p'; }
+for _ in 1 2 3; do for n in $(names); do api $NS delete "$n" >/dev/null; done; done
+check "the run's namespace lists no repo after deleting them all" '[ -z "$(names)" ]'
 
 echo
 echo "passed $PASS, failed $FAIL"
