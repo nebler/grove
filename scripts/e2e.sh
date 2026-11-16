@@ -176,5 +176,5 @@ if [ "${BIG:-0}" = 1 ]; then
 fi
 
 echo
-echo "passed $PASS, failed $FAIL   (work dir $W)"
+if [ $FAIL -eq 0 ]; then cd / && rm -rf "$W"; echo "passed $PASS, failed 0"; else echo "passed $PASS, failed $FAIL   (work dir kept: $W)"; fi
 [ $FAIL -eq 0 ]
