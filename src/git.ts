@@ -237,6 +237,8 @@ function inflatedLength(b: Buffer, size: number, delta: boolean): Inflated {
 
   r.engine.close(); // otherwise each engine's native memory waits for the garbage collector
 
+  if (r.buffer.length !== size) throw new Error(`pack entry inflates to ${r.buffer.length} bytes, its header says ${size}`);
+
   if (!delta) return { used, resultSize: size };
 
   const base = readVarint(r.buffer, 0);
@@ -307,6 +309,9 @@ function indexPack(pack: Buffer, count: number, limits: PackLimits | undefined):
     }
 
     e.start = p;
+
+    // The header's size sizes zlib's output buffer, so it is checked before inflating.
+    if (limits && size > limits.maxObjectBytes) throw new PackLimitError(tooLarge(size, limits));
 
     const { used, resultSize } = inflatedLength(pack.subarray(p), size, kind >= OFS_DELTA);
 

@@ -1,0 +1,96 @@
+// Real git, for tests: builds repositories and packs, and reads objects back, so our formats are
+// checked against git's own rather than against our idea of them.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ObjectType } from "./git.ts";
+
+const ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
+  GIT_AUTHOR_DATE: "1700000000 +0000", GIT_COMMITTER_DATE: "1700000000 +0000",
+  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+};
+
+export interface GitObject {
+  type: ObjectType;
+  data: Buffer;
+}
+
+export class Git {
+  readonly dir: string;
+
+  constructor() {
+    this.dir = mkdtempSync(join(tmpdir(), "grove-oracle-"));
+    this.run("init", "-q", "-b", "main");
+  }
+
+  run(...args: string[]): string {
+    return this.bytes(Buffer.alloc(0), ...args).toString("utf8").trim();
+  }
+
+  /** Runs git with `input` on stdin and returns stdout as bytes. */
+  bytes(input: Buffer, ...args: string[]): Buffer {
+    return execFileSync("git", args, { cwd: this.dir, env: ENV, input, maxBuffer: 256 << 20 });
+  }
+
+  write(path: string, content: string | Buffer) {
+    execFileSync("mkdir", ["-p", join(this.dir, path, "..")]);
+    writeFileSync(join(this.dir, path), content);
+  }
+
+  commit(message: string): string {
+    this.run("add", "-A");
+    this.run("commit", "-q", "--allow-empty", "-m", message);
+
+    return this.run("rev-parse", "HEAD");
+  }
+
+  /** Every object in the repository, by oid. */
+  objects(): Map<string, GitObject> {
+    const out = new Map<string, GitObject>();
+    const b = this.bytes(Buffer.alloc(0), "cat-file", "--batch-all-objects", "--batch");
+    let p = 0;
+
+    while (p < b.length) {
+      const nl = b.indexOf(0x0a, p);
+      const [oid = "", type = "", size = "0"] = b.subarray(p, nl).toString("ascii").split(" ");
+      const start = nl + 1;
+      const end = start + Number(size);
+
+      out.set(oid, { type: objectType(type), data: Buffer.from(b.subarray(start, end)) });
+      p = end + 1;
+    }
+
+    return out;
+  }
+
+  /** A pack of what `revs` (rev-list arguments, one per line) reaches, made by `git pack-objects`. */
+  pack(revs: string[], ...flags: string[]): Buffer {
+    return this.bytes(Buffer.from(`${revs.join("\n")}\n`), "pack-objects", "--stdout", "--revs", "-q", ...flags);
+  }
+
+  /** Checks a pack with `git index-pack --strict` in a fresh repository, then `git fsck --strict` reaching `tip`. */
+  verifyPack(pack: Buffer, tip: string): void {
+    const other = new Git();
+
+    try {
+      other.bytes(pack, "index-pack", "--strict", "--stdin");
+      other.run("update-ref", "refs/heads/main", tip);
+      other.run("fsck", "--full", "--strict", "--no-dangling");
+    } finally {
+      other.remove();
+    }
+  }
+
+  remove() {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+function objectType(t: string): ObjectType {
+  if (t === "commit" || t === "tree" || t === "blob" || t === "tag") return t;
+
+  throw new Error(`git printed an unknown object type ${t}`);
+}
