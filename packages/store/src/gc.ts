@@ -1,5 +1,6 @@
 // Garbage collection: deletes the objects no ref reaches, such as those a push left when it was
 // killed between its object batches and its ref update. Works on a repository's SQLite only.
+import { exportRoots } from "./copy.js";
 import { type ObjectType, parseCommit, parseTree, tagTarget } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Log } from "./seams.js";
@@ -86,7 +87,8 @@ export interface GcResult {
 export async function collectGarbage(d: Sql, log: Log, unchanged: () => boolean): Promise<GcResult> {
   const t = performance.now();
   const refs = await d.execute<{ oid: string }>("SELECT oid FROM refs");
-  const live = await reachable(d, refs.map((r) => r.oid));
+  // A copy of this repository under way still needs what the refs it captured reached.
+  const live = await reachable(d, [...refs.map((r) => r.oid), ...(await exportRoots(d))]);
   const dead = new Map<string, number>();
 
   for (const r of await d.execute<{ oid: string; size: number }>("SELECT oid, size FROM objects")) {

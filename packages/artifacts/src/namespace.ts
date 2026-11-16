@@ -1,53 +1,27 @@
-// One Artifacts namespace in one SQL database: its repos, their lifecycle, and their tokens.
-// A repo being made or deleted has a row saying so before anything else happens, so a crash at
-// any step leaves a row a retry (or a restart, for deletes) finishes.
-import { createHash, randomBytes } from "node:crypto";
+// One Artifacts namespace in one SQL database: its repos, the operations that make and delete
+// them, and their tokens.
+//
+// A repo's incarnation is its id: random, never reused, and what a host addresses the repo's
+// database by, so work on a deleted repo never touches one made later under the same name.
+// Making a repo is an operation, recorded before the host does anything: its own id, all the
+// caller asked for, and a lease its runner renews while it works. A retry of the same request
+// takes the operation over once the lease lapses (its runner died); any other request for the
+// name is refused. Each step is conditional on the operation and the lease, so a runner that
+// lost its lease changes nothing. Deleting turns the row into a tombstone (`doomed`, by id)
+// before the host destroys anything; a restart finishes what a tombstone names.
+import { randomBytes } from "node:crypto";
 import type { Access, Sql } from "grove-store";
 import { fail } from "./errors.js";
 import { type Scope, checkName } from "./input.js";
+import { type Intent, type Kind, type Operation, type RepoRow, SCHEMA, STATE_OF, intentOf, isFork, isMaking, operationOf, sameIntent } from "./repos.js";
+import { type TokenInfo, type TokenResult, deleteTokens, issueToken, listTokens, revokeToken, tokenAccess } from "./tokens.js";
 
-export type RepoState = "creating" | "forking" | "copying" | "ready" | "deleting";
+export type { Intent, Kind, Operation, RepoRow, RepoState } from "./repos.js";
 
-export type RepoRow = {
-  name: string;
-  id: string;
-  state: RepoState;
-  description: string | null;
-  default_branch: string;
-  read_only: number;
-  /** Where a fork or copy came from: `artifacts:<namespace>/<repo>`. */
-  source: string | null;
-  created_at: string;
-  updated_at: string;
-};
+export type { TokenInfo, TokenResult } from "./tokens.js";
 
-/** How a repo comes to be: made empty, or forked (by the host, or as a copy when it refuses). */
-export type Kind = "create" | "fork";
-
-const STATE_OF = { create: "creating", fork: "forking" } as const satisfies Record<Kind, RepoState>;
-
-export interface Intent {
-  description: string | null;
-  defaultBranch: string;
-  readOnly: boolean;
-  source: string | null;
-}
-
-export interface TokenResult {
-  id: string;
-  /** The token itself; only its hash is kept. */
-  plaintext: string;
-  scope: Scope;
-  expiresAt: string;
-}
-
-export interface TokenInfo {
-  id: string;
-  scope: Scope;
-  createdAt: string;
-  expiresAt: string;
-  state: "active" | "expired" | "revoked";
-}
+const random = (bytes: number) => randomBytes(bytes).toString("hex");
+const now = () => new Date().toISOString();
 
 export interface ListResult {
   repos: RepoRow[];
@@ -55,21 +29,11 @@ export interface ListResult {
   cursor?: string;
 }
 
-type TokenRow = { id: string; scope: Scope; created_at: string; expires_at: number; revoked: number };
-
-const SCHEMA = [
-  "CREATE TABLE IF NOT EXISTS repos (name TEXT PRIMARY KEY, id TEXT NOT NULL, state TEXT NOT NULL, description TEXT, default_branch TEXT NOT NULL, read_only INTEGER NOT NULL, source TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, repo TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
-];
-
-const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
-const now = () => new Date().toISOString();
+/** How long a runner holds a make without renewing it before a retry may take it over. */
+export const LEASE_MS = 60_000;
 
 export class Namespace {
   readonly #sql: Sql;
-  // Names this process is making right now. A second make of one is FORK_IN_PROGRESS at once,
-  // before either reads its row; a crash empties it, and a retry then resumes from the row.
-  readonly #making = new Set<string>();
 
   constructor(sql: Sql) {
     this.#sql = sql;
@@ -79,88 +43,114 @@ export class Namespace {
     for (const statement of SCHEMA) await this.#sql.execute(statement);
   }
 
-  async #row(name: string): Promise<RepoRow | undefined> {
-    const [row] = await this.#sql.execute<RepoRow>("SELECT * FROM repos WHERE name = ?", name);
+  async #row(d: Sql, name: string): Promise<RepoRow | undefined> {
+    const [row] = await d.execute<RepoRow>("SELECT * FROM repos WHERE name = ?", name);
 
     return row;
   }
 
   /**
-   * Records that `name` is being made, before the host makes it. A retry of the same kind finds
-   * its own row and goes on from it (a fork that became a copy resumes the copy).
+   * Records that `name` is being made, before the host makes it, or takes over the same request's
+   * operation whose runner is gone. The operation it returns carries the recorded intent.
    */
-  async begin(name: string, kind: Kind, intent: Intent): Promise<RepoRow> {
+  async begin(name: string, kind: Kind, intent: Intent): Promise<Operation> {
     checkName(name);
 
-    if (this.#making.has(name)) fail("FORK_IN_PROGRESS", `repo ${name} is being made`);
+    return this.#sql.transaction(async (tx) => {
+      const row = await this.#row(tx, name);
+      const lease = random(16);
+      const until = Date.now() + LEASE_MS;
 
-    this.#making.add(name);
+      if (!row) {
+        await tx.execute(
+          `INSERT INTO repos (name, id, state, description, default_branch, read_only, source, source_id, branch_only, created_at, updated_at, op, lease, lease_until)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          name, random(16), STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
+          intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), random(16), lease, until);
 
-    try {
-      return await this.#begin(name, kind, intent);
-    } catch (e) {
-      this.#making.delete(name);
-      throw e;
-    }
+        return operationOf(await this.#mustRow(tx, name));
+      }
+
+      const sameKind = (kind === "fork") === isFork(row);
+
+      if (!isMaking(row) || !sameKind || !sameIntent(intentOf(row), intent)) fail("ALREADY_EXISTS", `repo ${name} already exists`);
+
+      if (row.lease_until > Date.now()) fail(kind === "fork" ? "FORK_IN_PROGRESS" : "ALREADY_EXISTS", `repo ${name} is being made`);
+
+      await tx.execute("UPDATE repos SET lease = ?, lease_until = ?, updated_at = ? WHERE name = ?", lease, until, now(), name);
+
+      return operationOf({ ...row, lease });
+    });
   }
 
-  async #begin(name: string, kind: Kind, intent: Intent): Promise<RepoRow> {
-    const row = await this.#row(name);
-    const state = STATE_OF[kind];
-
-    if (!row) {
-      await this.#sql.execute(
-        "INSERT INTO repos (name, id, state, description, default_branch, read_only, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        name, randomBytes(16).toString("hex"), state, intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.source, now(), now());
-
-      return this.#mustRow(name);
-    }
-
-    if (row.state !== state && !(kind === "fork" && row.state === "copying")) {
-      if (row.state === "forking" || row.state === "copying") fail("FORK_IN_PROGRESS", `repo ${name} is being forked`);
-
-      fail("ALREADY_EXISTS", `repo ${name} already exists`);
-    }
-
-    return row;
-  }
-
-  /** A fork the host refused (too deep) becomes a copy; its row says so before the copy starts. */
-  async becomeCopy(name: string): Promise<void> {
-    await this.#sql.execute("UPDATE repos SET state = 'copying', updated_at = ? WHERE name = ? AND state = 'forking'", now(), name);
-  }
-
-  async #mustRow(name: string): Promise<RepoRow> {
-    const row = await this.#row(name);
+  async #mustRow(d: Sql, name: string): Promise<RepoRow> {
+    const row = await this.#row(d, name);
 
     if (!row) throw new Error(`repo ${name} has no row`);
 
     return row;
   }
 
-  /** The host made the repo: it's ready, with a first write token. */
-  async finish(name: string): Promise<{ repo: RepoRow; token: TokenResult }> {
-    try {
-      await this.#sql.execute("UPDATE repos SET state = 'ready', updated_at = ? WHERE name = ?", now(), name);
+  /** Runs `set` on the operation's row if its runner still holds it; false if not. */
+  async #step(d: Sql, o: Operation, set: string, ...params: (string | number)[]): Promise<boolean> {
+    const rows = await d.execute(`UPDATE repos SET ${set}, updated_at = ? WHERE name = ? AND id = ? AND op = ? AND lease = ? RETURNING id`,
+      ...params, now(), o.name, o.id, o.op, o.lease);
 
-      return { repo: await this.#mustRow(name), token: await this.#token(name, "write", 86_400) };
-    } finally {
-      this.#making.delete(name);
-    }
+    return rows.length > 0;
   }
 
-  /** The host couldn't make it this time; the row stays for a retry. */
-  async abandon(name: string): Promise<void> {
-    this.#making.delete(name);
+  #lost(o: Operation): never {
+    fail("INTERNAL_ERROR", `making repo ${o.name} was taken over by a retry or a delete`);
+  }
+
+  /** Keeps the lease while the work goes on. */
+  async renew(o: Operation): Promise<void> {
+    if (!(await this.#step(this.#sql, o, "lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
+  }
+
+  /** A fork the host refused (too deep) becomes a copy; its row says so before the copy starts. */
+  async becomeCopy(o: Operation): Promise<void> {
+    if (!(await this.#step(this.#sql, o, "state = 'copying', lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
+  }
+
+  /** The host made the repo: it's ready, with a first write token. */
+  async finish(o: Operation): Promise<{ repo: RepoRow; token: TokenResult }> {
+    return this.#sql.transaction(async (tx) => {
+      if (!(await this.#step(tx, o, "state = 'ready', op = NULL, lease = NULL, lease_until = 0"))) this.#lost(o);
+
+      return { repo: await this.#mustRow(tx, o.name), token: await issueToken(tx, o.id, "write", 86_400) };
+    });
+  }
+
+  /**
+   * The runner stops: a failure, or the operation was taken over. A held lease is released, so a
+   * retry resumes at once. True when the incarnation no longer has a row (a delete took it over):
+   * then it is doomed, and the caller destroys what it made of it.
+   */
+  async abandon(o: Operation): Promise<boolean> {
+    return this.#sql.transaction(async (tx) => {
+      if (await this.#step(tx, o, "lease = NULL, lease_until = 0")) return false;
+
+      if ((await tx.execute("SELECT 1 FROM repos WHERE id = ?", o.id)).length) return false;
+
+      await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", o.id, o.name);
+
+      return true;
+    });
+  }
+
+  /** For a host whose runners all died with it (a restart): every make can be taken over now. */
+  async releaseLeases(): Promise<void> {
+    await this.#sql.execute("UPDATE repos SET lease = NULL, lease_until = 0 WHERE state <> 'ready'");
   }
 
   /** A ready repo, or NOT_FOUND / FORK_IN_PROGRESS. */
   async get(name: string): Promise<RepoRow> {
-    const row = await this.#row(name);
+    const row = await this.#row(this.#sql, name);
 
-    if (row?.state === "forking" || row?.state === "copying") fail("FORK_IN_PROGRESS", `repo ${name} is still being forked`);
+    if (row && isFork(row)) fail("FORK_IN_PROGRESS", `repo ${name} is still being forked`);
 
-    if (!row || row.state !== "ready") fail("NOT_FOUND", `repo ${name} not found`);
+    if (row?.state !== "ready") fail("NOT_FOUND", `repo ${name} not found`);
 
     return row;
   }
@@ -179,76 +169,67 @@ export class Namespace {
     return result;
   }
 
-  /** Tombstones a repo before the host destroys it; false if there is none. */
-  async beginDelete(name: string): Promise<boolean> {
-    if (!(await this.#row(name))) return false;
+  /**
+   * Turns a repo into a tombstone, with its tokens gone, before the host destroys it; the
+   * incarnation's id to destroy, or null if there is no such repo. A make whose runner still
+   * holds it is FORK_IN_PROGRESS: a delete never overtakes one.
+   */
+  async beginDelete(name: string): Promise<string | null> {
+    return this.#sql.transaction(async (tx) => {
+      const row = await this.#row(tx, name);
 
-    await this.#sql.execute("UPDATE repos SET state = 'deleting', updated_at = ? WHERE name = ?", now(), name);
+      if (!row) return null;
 
-    return true;
-  }
+      if (isMaking(row) && row.lease_until > Date.now()) fail("FORK_IN_PROGRESS", `repo ${name} is being made`);
 
-  async finishDelete(name: string): Promise<void> {
-    await this.#sql.transaction(async (tx) => {
-      await tx.execute("DELETE FROM repos WHERE name = ?", name);
-      await tx.execute("DELETE FROM tokens WHERE repo = ?", name);
+      await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", row.id, name);
+      await tx.execute("DELETE FROM repos WHERE id = ?", row.id);
+      await deleteTokens(tx, row.id);
+
+      return row.id;
     });
   }
 
-  /** Repos a crash left half-made or half-deleted. */
-  async pending(): Promise<RepoRow[]> {
-    return this.#sql.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready' ORDER BY name");
+  /** The host destroyed the incarnation. */
+  async finishDelete(id: string): Promise<void> {
+    await this.#sql.execute("DELETE FROM doomed WHERE id = ?", id);
   }
 
-  async #token(repo: string, scope: Scope, ttl: number): Promise<TokenResult> {
-    const plaintext = `art_v1_${randomBytes(30).toString("base64url")}`;
-    const id = randomBytes(12).toString("hex");
-    const expiresAt = Date.now() + ttl * 1000;
-
-    await this.#sql.execute("INSERT INTO tokens (id, repo, hash, scope, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)", id, repo, sha256(plaintext), scope, now(), expiresAt);
-
-    return { id, plaintext, scope, expiresAt: new Date(expiresAt).toISOString() };
+  /** Incarnations a delete began destroying and a crash may have stopped. */
+  async doomed(): Promise<string[]> {
+    return (await this.#sql.execute<{ id: string }>("SELECT id FROM doomed ORDER BY id")).map((r) => r.id);
   }
 
-  async createToken(repo: string, scope: Scope, ttl: number): Promise<TokenResult> {
-    await this.get(repo);
-
-    return this.#token(repo, scope, ttl);
+  async createToken(name: string, scope: Scope, ttl: number): Promise<TokenResult> {
+    return issueToken(this.#sql, (await this.get(name)).id, scope, ttl);
   }
 
-  async listTokens(repo: string): Promise<{ tokens: TokenInfo[]; total: number }> {
-    const rows = await this.#sql.execute<TokenRow>("SELECT id, scope, created_at, expires_at, revoked FROM tokens WHERE repo = ? ORDER BY created_at, id", repo);
-
-    const tokens = rows.map((t): TokenInfo => ({
-      id: t.id,
-      scope: t.scope,
-      createdAt: t.created_at,
-      expiresAt: new Date(t.expires_at).toISOString(),
-      state: t.revoked ? "revoked" : t.expires_at < Date.now() ? "expired" : "active",
-    }));
+  async listTokens(name: string): Promise<{ tokens: TokenInfo[]; total: number }> {
+    const tokens = await listTokens(this.#sql, (await this.get(name)).id);
 
     return { tokens, total: tokens.length };
   }
 
-  /** Revokes a token of `repo`, named by its id or by itself. */
-  async revokeToken(repo: string, tokenOrId: string): Promise<boolean> {
-    const before = await this.#sql.execute("SELECT 1 FROM tokens WHERE repo = ? AND revoked = 0 AND (id = ? OR hash = ?)", repo, tokenOrId, sha256(tokenOrId));
-
-    await this.#sql.execute("UPDATE tokens SET revoked = 1 WHERE repo = ? AND revoked = 0 AND (id = ? OR hash = ?)", repo, tokenOrId, sha256(tokenOrId));
-
-    return before.length > 0;
+  /** Revokes a token of `name`, named by its id or by itself. */
+  async revokeToken(name: string, tokenOrId: string): Promise<boolean> {
+    return revokeToken(this.#sql, (await this.get(name)).id, tokenOrId);
   }
 
-  /** What `token` allows on `repo`: the git route's check. Null for no token of a ready repo. */
-  async checkToken(repo: string, token: string): Promise<Access | null> {
-    const row = await this.#row(repo);
+  /** What `token` allows on the incarnation `id`: a repo host's check. Null unless it is ready. */
+  async checkToken(id: string, token: string): Promise<Access | null> {
+    const [row] = await this.#sql.execute<RepoRow>("SELECT * FROM repos WHERE id = ? AND state = 'ready'", id);
+
+    return row ? tokenAccess(this.#sql, id, token, row.read_only === 1) : null;
+  }
+
+  /** The git route's check by name: the ready repo's incarnation and what `token` allows on it. */
+  async gitAccess(name: string, token: string): Promise<{ id: string; access: Access } | null> {
+    const row = await this.#row(this.#sql, name);
 
     if (row?.state !== "ready") return null;
 
-    const [t] = await this.#sql.execute<TokenRow>("SELECT id, scope, created_at, expires_at, revoked FROM tokens WHERE hash = ? AND repo = ?", sha256(token), repo);
+    const access = await tokenAccess(this.#sql, row.id, token, row.read_only === 1);
 
-    if (!t || t.revoked || t.expires_at < Date.now()) return null;
-
-    return { read: true, write: t.scope === "write" && row.read_only === 0 };
+    return access ? { id: row.id, access } : null;
   }
 }

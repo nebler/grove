@@ -42,7 +42,7 @@ function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
 }
 
 function fail(res: ServerResponse, e: Error) {
-  const notFound = (RivetError.isRivetError(e) && e.code === "not_found") || /not.found/i.test(e.message);
+  const notFound = (RivetError.isRivetError(e) && (e.code === "not_found" || e.code === "NOT_FOUND")) || /not.found/i.test(e.message);
 
   if (res.headersSent) res.destroy(e);
   else res.writeHead(notFound ? 404 : 502).end(`${notFound ? "repository not found" : e.message}\n`);
@@ -59,9 +59,10 @@ async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) 
   }
 
   const [, ns = "", name = "", path = "", query = ""] = m;
-  const id = await client.repo.get([ns, name]).resolve();
+  // A repo's actor is keyed by its incarnation, which only the namespace knows.
+  const actor = await client.repo.get([ns, await client.namespace.getOrCreate([ns]).repoId(name)]).resolve();
   const sep = query ? "&" : "?";
-  const target = `${ENGINE}/gateway/${encodeURIComponent(id)}/request${path}${query}${sep}rvt-namespace=${encodeURIComponent(RIVET_NAMESPACE)}&rvt-token=${encodeURIComponent(ENGINE_TOKEN)}`;
+  const target = `${ENGINE}/gateway/${encodeURIComponent(actor)}/request${path}${query}${sep}rvt-namespace=${encodeURIComponent(RIVET_NAMESPACE)}&rvt-token=${encodeURIComponent(ENGINE_TOKEN)}`;
 
   const upstream = request(target, { method: req.method ?? "GET", headers: forwardedHeaders(req) }, (up) => {
     const headers: OutgoingHttpHeaders = {};

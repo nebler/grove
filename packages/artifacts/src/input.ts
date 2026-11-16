@@ -96,7 +96,8 @@ export interface CheckedFork extends ForkPolicy {
 export function forkOpts(opts: unknown): CheckedFork {
   const o = checkOpts(opts, { description: "string", readOnly: "boolean", defaultBranchOnly: "boolean" });
 
-  return { description: str(o, "description") ?? null, readOnly: bool(o, "readOnly"), defaultBranchOnly: bool(o, "defaultBranchOnly") };
+  // Cloudflare's declaration: defaultBranchOnly defaults to true.
+  return { description: str(o, "description") ?? null, readOnly: bool(o, "readOnly"), defaultBranchOnly: o.get("defaultBranchOnly") !== false };
 }
 
 /** A fork's policy as it travels to the new repo (Rivet's fork input, for one): checked again on arrival. */

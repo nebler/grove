@@ -7,6 +7,6 @@ export * from "./input.js";
 
 export { LIMITS } from "./limits.js";
 
-export { type Intent, type Kind, type ListResult, Namespace, type RepoRow, type RepoState, type TokenInfo, type TokenResult } from "./namespace.js";
+export { type Intent, type Kind, LEASE_MS, type ListResult, Namespace, type Operation, type RepoRow, type RepoState, type TokenInfo, type TokenResult } from "./namespace.js";
 
-export { repoInfo, createResult } from "./results.js";
+export { createResult, listResult, repoInfo } from "./results.js";

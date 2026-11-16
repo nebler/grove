@@ -17,7 +17,14 @@ function argument(a: string): string | number | boolean | null | object {
 }
 
 const args = rest.map(argument);
-const handle = target.includes("/") ? client.repo.get(target.split("/")) : client.namespace.getOrCreate([target]);
+
+/** A repo's actor is keyed by its incarnation's id, which its namespace gives for its name. */
+async function repoHandle(ns: string, repo: string) {
+  return client.repo.get([ns, await client.namespace.getOrCreate([ns]).repoId(repo)]);
+}
+
+const [ns = "", repo] = target.split("/");
+const handle = repo === undefined ? client.namespace.getOrCreate([ns]) : await repoHandle(ns, repo);
 
 // TIMES=n makes the same call n times at once (to test what happens when calls race).
 const times = Number(process.env.TIMES ?? 1);

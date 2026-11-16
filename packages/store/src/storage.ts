@@ -12,9 +12,12 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS deltas (oid TEXT PRIMARY KEY, base TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
   "CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-  // Objects a push or a copy stored that no ref move has checked yet (connected.ts): until then
-  // nothing says the objects they name exist.
+  // Objects no ref move has checked yet (connected.ts): until then nothing says the objects they
+  // name exist. Every new object starts here; the trigger costs no round trip per row.
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
+  "CREATE TRIGGER IF NOT EXISTS quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END",
+  // Copies of this repository under way (copy.ts): the roots each keeps from gc, until it expires.
+  "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)",
 ];
 
 export async function migrate(d: Sql) {
@@ -63,9 +66,8 @@ export async function putObject(d: Sql, type: ObjectType, data: Uint8Array): Pro
   return oid;
 }
 
-/** Stores an object as it came in a pack (in quarantine if it is new), and the delta it came as. */
+/** Stores an object as it came in a pack, and the delta it came as. */
 export async function putStored(d: Sql, o: StoredObject, delta: StoredDelta | undefined) {
-  await d.execute("INSERT OR IGNORE INTO quarantine (oid) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM objects WHERE oid = ?)", o.oid, o.oid);
   await d.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
 
   if (delta) await putDelta(d, o.oid, delta);
@@ -118,15 +120,6 @@ export async function getDeltas(d: Sql, oids: string[]): Promise<Map<string, Sto
 
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);
 
-/** Pages of `objects` or `deltas` rows in oid order, for a copy. */
-export async function objectRowsAfter(d: Sql, after: string, limit: number): Promise<StoredObject[]> {
-  return (await d.execute<ObjectRow>("SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid > ? ORDER BY oid LIMIT ?", after, limit)).map(storedObject);
-}
-
-export async function deltaRowsAfter(d: Sql, after: string, limit: number): Promise<(StoredDelta & { oid: string })[]> {
-  return (await d.execute<DeltaRow>("SELECT oid, base, size, hex(z) AS zh FROM deltas WHERE oid > ? ORDER BY oid LIMIT ?", after, limit)).map(storedDelta);
-}
-
 export async function getRefs(d: Sql): Promise<Map<string, string>> {
   const rows = await d.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs ORDER BY name");
 
@@ -155,3 +148,47 @@ export async function deleteMeta(d: Sql, k: string) {
 
 /** A branch name as a full ref name: `main` is `refs/heads/main`; a name under refs/ stays. */
 export const fullRef = (b: string) => (b.startsWith("refs/") ? b : `refs/heads/${b}`);
+
+export interface Metrics {
+  objects: number;
+  /** The objects' size as git counts it. */
+  bytes: number;
+  /** What they take compressed. */
+  storedBytes: number;
+}
+
+export async function metricsOf(d: Sql): Promise<Metrics> {
+  const [n] = await d.execute<{ n: number; size: number; stored: number }>(
+    "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects");
+
+  return { objects: n?.n ?? 0, bytes: n?.size ?? 0, storedBytes: n?.stored ?? 0 };
+}
+
+/** Empties every table. */
+export async function clearAll(d: Sql) {
+  await d.transaction(async (tx) => {
+    for (const table of ["objects", "deltas", "quarantine", "exports", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+  });
+}
+
+export interface Settings {
+  defaultBranch: string;
+  readOnly: boolean;
+}
+
+/** A new repository's settings; ones already there stay. */
+export async function initSettings(d: Sql, s: Settings) {
+  for (const [k, v] of [["defaultBranch", s.defaultBranch], ["readOnly", s.readOnly ? "1" : "0"]] as const) {
+    await d.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
+  }
+}
+
+export async function readSettings(d: Sql): Promise<Settings> {
+  return { defaultBranch: (await getMeta(d, "defaultBranch")) ?? "main", readOnly: (await getMeta(d, "readOnly")) === "1" };
+}
+
+export async function writeSettings(d: Sql, s: Partial<Settings>) {
+  if (s.defaultBranch !== undefined) await setMeta(d, "defaultBranch", s.defaultBranch);
+
+  if (s.readOnly !== undefined) await setMeta(d, "readOnly", s.readOnly ? "1" : "0");
+}

@@ -1,7 +1,9 @@
 // Repository on an in-memory SQLite, with real git making the packs pushed to it and checking
 // the packs it sends.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import { PAGE_BYTES } from "../src/copy.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
@@ -362,5 +364,57 @@ describe("Repository: copy", () => {
     } finally {
       git.remove();
     }
+  });
+
+  it("keeps what the captured refs reach when the source's gc runs mid-copy, and resumes only from its own source", async () => {
+    const git = source();
+    const from = await newRepo();
+    const to = await newRepo();
+
+    try {
+      await push(git, from, ["main", "feature", "refs/tags/v1"]);
+
+      const head = git.run("rev-parse", "main");
+      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src")) ?? ""));
+
+      // A force-push and deletes leave the captured commit unreachable from the source's refs.
+      await from.updateRefs([
+        { name: "refs/heads/main", expect: head, to: git.run("rev-parse", "main~1") },
+        { name: "refs/heads/feature", expect: head, to: null },
+        { name: "refs/tags/v1", expect: git.run("rev-parse", "v1"), to: null },
+      ]);
+      const gc = await from.gc();
+
+      assert.ok("deleted" in gc && gc.deleted === 0, `the export session keeps the captured graph: ${JSON.stringify(gc)}`);
+      await assert.rejects(to.copyFrom("ns/other"), /a copy of ns\/src, not of ns\/other/);
+
+      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor));
+
+      assert.equal(await to.resolve("main"), head);
+      assert.equal((await to.readCommit(head))?.oid, head);
+      assert.deepEqual(await to.diff(git.run("rev-parse", "main~1"), head), [{ path: "README.md", status: "modified" }]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("holds a page to PAGE_BYTES, or one row larger than that", async () => {
+    const from = await newRepo();
+    const to = await newRepo();
+    const big = () => randomBytes(3 << 20).toString("base64").slice(0, 3 << 20);
+
+    await from.commit({ changes: { a: big(), b: big(), c: big() }, message: "three files of 3 MiB" });
+
+    const sizes: number[] = [];
+
+    for (let cursor = await to.copyFrom("ns/src"); cursor !== null;) {
+      const page = await from.exportPage(cursor);
+
+      sizes.push(page.length);
+      cursor = await to.importPage(page);
+    }
+
+    assert.ok(sizes.every((n) => n <= PAGE_BYTES + 1024), `pages of ${sizes.join(", ")} bytes`);
+    assert.deepEqual(await to.refs(), await from.refs());
   });
 });

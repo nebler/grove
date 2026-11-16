@@ -22,6 +22,7 @@ const COPY_SLICE_MS = 20_000;
 
 export interface RepoInput {
   defaultBranch: string;
+  readOnly: boolean;
 }
 
 interface Vars {
@@ -104,9 +105,9 @@ export const repo = actor({
       return new Response(new Uint8Array(await repoOf(c).exportPage(url.searchParams.get("cursor") ?? "")));
     }
 
-    const [ns = "", name = ""] = c.key;
+    const [ns = "", id = ""] = c.key;
     const token = credentials(req);
-    const access = token ? await c.client<typeof registry>().namespace.getOrCreate([ns]).checkToken(name, token) : null;
+    const access = token ? await c.client<typeof registry>().namespace.getOrCreate([ns]).checkToken(id, token) : null;
     const { response, push } = await gitHttp(repoOf(c), req, access ?? NO_ACCESS);
 
     if (push) announce(c, push.moved);
@@ -165,7 +166,7 @@ export const repo = actor({
       return result;
     }),
     /**
-     * Makes this new repository a copy of `source`, for a fork Rivet refuses (too deep), then
+     * Makes this new repository a copy of `source` (an incarnation id), for a fork Rivet refuses (too deep), then
      * applies the fork's policy. Returns done=false when it stopped to stay inside the action
      * timeout; call it again to go on.
      */
@@ -183,7 +184,7 @@ export const repo = actor({
         return Buffer.from(await res.arrayBuffer());
       };
 
-      for (let cursor = await r.copyFrom(`${ns}/${source}`); cursor !== null; cursor = await r.importPage(await page(cursor))) {
+      for (let cursor = await r.copyFrom(source); cursor !== null; cursor = await r.importPage(await page(cursor))) {
         if (Date.now() - started > COPY_SLICE_MS) return { done: false };
       }
 
