@@ -9,8 +9,10 @@ Prototype: built 2026-11-16 to prove the design end to end. Not published.
 - `src/namespace.ts`: one namespace = one actor: `create`, `get`, `list`, `delete`, `fork`, tokens.
 - `src/server.ts`: starts Rivet and a front door that maps `http://host:8787/<ns>/<repo>.git` to the repo's actor.
 
-Run on the VPS: `scripts/dev.sh` (sync + restart in Podman), then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`.
-Latest result: `e2e-result.txt` (52 checks, real git CLI).
+Run on the VPS, self-hosted: `scripts/selfhost.sh` once (a `rivetdev/engine` control plane in Podman,
+port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.sh` (grove joins as a node),
+then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. Without `SELFHOST=1`, RivetKit starts its own engine.
+Latest result: `e2e-result.txt` (57 checks, real git CLI, self-hosted control plane).
 
 ## Measured (VPS, 4 vCPU arm64), expressjs/express: 6,186 commits, 32,576 objects
 

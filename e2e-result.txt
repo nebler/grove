@@ -17,7 +17,7 @@ PASS  log matches git log
 PASS  commit through the API
 PASS  git pull gets the API commit (fast-forward)
 PASS  pull negotiated: no "no common commits" warning
-   server: FETCH sending 4 objects (client had 1 common) selected in 9 ms
+   server: FETCH sending 4 objects (client had 1 common) selected in 6 ms
 PASS  pull sent only the new commit's objects (<= 6)
 PASS  API commit: new file there, deleted file gone, others kept
 PASS  API commit passes git fsck --strict
@@ -61,14 +61,21 @@ PASS  deleted repo: NOT_FOUND
 PASS  deleted repo: git refused
 == a real repository: expressjs/express
    push: 12 s
-   clone: 4359 ms
+   clone: 4428 ms
 PASS  express clone under 10 s
 PASS  express: same HEAD, same commit count
-   server: FETCH sending 1 objects (client had 7 common) selected in 1267 ms
+   server: FETCH sending 1 objects (client had 7 common) selected in 1391 ms
 PASS  fetch of one new commit into a full express clone sends 1 object
-   container memory: now 1299 MiB, peak since start 1341 MiB
+   container memory: now 599 MiB, peak since start 603 MiB
 PASS  express: git fsck --full --strict
-   Rivet fork of express: 94 ms
+   Rivet fork of express: 65 ms
 PASS  express fork has the same main
+== self-hosted: grove is a node of the rivet-cp control plane
+PASS  grove runs no engine of its own
+PASS  the control plane lists grove's node as connected
+PASS  the control plane refuses calls without its token
+   git answered again 2 s after the control plane restarted
+PASS  after a control plane restart the fork's branch is unchanged
+PASS  after a control plane restart a clone passes git fsck --strict
 
-passed 52, failed 0   (work dir /tmp/grove-e2e.a7Ar)
+passed 57, failed 0

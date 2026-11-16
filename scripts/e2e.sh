@@ -175,6 +175,21 @@ if [ "${BIG:-0}" = 1 ]; then
   check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'
 fi
 
+if podman ps --format "{{.Names}}" | grep -qx rivet-cp; then
+  echo "== self-hosted: grove is a node of the rivet-cp control plane"
+  RT=$(cat /root/rivet-cp/token)
+  check "grove runs no engine of its own" '! podman top grove comm | grep -q rivet-engine'
+  check "the control plane lists grove's node as connected" 'curl -s -H "Authorization: Bearer $RT" "http://127.0.0.1:6420/pools/default/nodes?namespace=default" | grep -q "\"connected\":true"'
+  check "the control plane refuses calls without its token" '[ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:6420/actors?namespace=default&name=repo")" = 401 ]'
+  BEFORE=$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)
+  podman restart -t 10 rivet-cp >/dev/null
+  for i in $(seq 1 120); do git ls-remote "$(url $FT $R-fork)" refs/heads/main >/dev/null 2>&1 && break; sleep 1; done
+  echo "   git answered again ${i} s after the control plane restarted"
+  check "after a control plane restart the fork's branch is unchanged" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$BEFORE" ]'
+  git clone -q "$(url $FT $R-fork)" after-cp 2>&1 | tail -1
+  check "after a control plane restart a clone passes git fsck --strict" 'git -C after-cp fsck --full --strict >/dev/null 2>&1 && [ "$(git -C after-cp rev-parse HEAD)" = "$BEFORE" ]'
+fi
+
 echo
 if [ $FAIL -eq 0 ]; then cd / && rm -rf "$W"; echo "passed $PASS, failed 0"; else echo "passed $PASS, failed $FAIL   (work dir kept: $W)"; fi
 [ $FAIL -eq 0 ]

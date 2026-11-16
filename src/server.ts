@@ -1,6 +1,7 @@
-// Starts Rivet (with its local engine) and a small front door that gives each repo a plain
+// Starts grove's actors as a Rivet node and a small front door that gives each repo a plain
 // git URL, http://host:8787/<namespace>/<repo>.git, and streams requests to its actor.
-// In production this front door is a Worker (OpenOrange) or any HTTP router.
+// With RIVET_ENDPOINT (http://<namespace>:<token>@host:6420) the node joins that control plane,
+// such as a self-hosted rivetdev/engine; without it RivetKit starts a local engine for development.
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { setup } from "rivetkit";
@@ -10,14 +11,16 @@ import { repo } from "./repo.ts";
 
 export const registry = setup({ use: { repo, namespace } });
 
-const ENGINE = process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420";
-// The local engine's token; a real deployment passes its own.
-const ENGINE_TOKEN = process.env.RIVET_TOKEN ?? "default";
+const endpoint = new URL(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
+// The namespace and token ride in the endpoint's user and password; the local engine's are "default".
+const RIVET_NAMESPACE = decodeURIComponent(endpoint.username) || "default";
+const ENGINE_TOKEN = decodeURIComponent(endpoint.password) || process.env.RIVET_TOKEN || "default";
+const ENGINE = `${endpoint.protocol}//${endpoint.host}`;
 const PORT = Number(process.env.GROVE_PORT ?? 8787);
 
 if (process.argv[1]?.endsWith("server.ts")) {
   registry.start();
-  const client = createClient<typeof registry>(ENGINE);
+  const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
 
   createServer(async (req, res) => {
     const m = /^\/([a-z0-9][a-z0-9._-]*)\/([a-z0-9][a-z0-9._-]*?)\.git(\/[^?]*)(\?.*)?$/.exec(req.url ?? "");
@@ -26,7 +29,7 @@ if (process.argv[1]?.endsWith("server.ts")) {
     try {
       const id = await client.repo.get([ns, name]).resolve();
       const sep = query ? "&" : "?";
-      const target = `${ENGINE}/gateway/${encodeURIComponent(id)}/request${path}${query ?? ""}${sep}rvt-namespace=default&rvt-token=${encodeURIComponent(ENGINE_TOKEN)}`;
+      const target = `${ENGINE}/gateway/${encodeURIComponent(id)}/request${path}${query ?? ""}${sep}rvt-namespace=${encodeURIComponent(RIVET_NAMESPACE)}&rvt-token=${encodeURIComponent(ENGINE_TOKEN)}`;
       const headers = new Headers();
       for (const h of ["content-type", "content-encoding", "git-protocol", "accept"]) {
         const v = req.headers[h];
