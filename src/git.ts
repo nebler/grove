@@ -130,13 +130,26 @@ interface Entry { offset: number; kind: number; size: number; start: number; end
 // entry's exact size, so the output buffer is sized to fit.
 export const fit = (size: number) => ({ chunkSize: Math.max(64, size + 1) });
 
-/** Inflates one zlib stream at the start of `b` and returns how many input bytes it used. */
-const inflatedLength = (b: Buffer, size: number): number => {
-  const r = inflateSync(b, { info: true, ...fit(size) }) as unknown as { engine: { bytesWritten: number; close(): void } };
-  const n = r.engine.bytesWritten;
+/**
+ * Inflates one zlib stream at the start of `b` and returns how many input bytes it used and,
+ * for a delta, the size of the object it makes (from the delta's header).
+ */
+const inflatedLength = (b: Buffer, size: number, delta: boolean): { used: number; resultSize: number } => {
+  const r = inflateSync(b, { info: true, ...fit(size) }) as unknown as { buffer: Buffer; engine: { bytesWritten: number; close(): void } };
+  const used = r.engine.bytesWritten;
   r.engine.close(); // otherwise each engine's native memory waits for the garbage collector
-  return n;
+  if (!delta) return { used, resultSize: size };
+  let p = 0;
+  const varint = () => { let v = 0, s = 0, c; do { c = r.buffer[p++]; v += (c & 0x7f) * 2 ** s; s += 7; } while (c & 0x80); return v; };
+  varint(); // the base's size
+  return { used, resultSize: varint() };
 };
+
+/** Limits a pushed pack must keep; checked before anything is stored. */
+export interface PackLimits { maxObjects: number; maxObjectBytes: number }
+
+/** A pack over a limit: the message goes back to git as the unpack error. */
+export class PackLimitError extends Error {}
 
 /**
  * Reads a packfile and hands every object to `sink`, without holding the whole pack's objects
@@ -148,10 +161,12 @@ export async function ingestPack(
   pack: Buffer,
   lookup: (oid: string) => Promise<{ type: ObjectType; data: Buffer } | null>,
   sink: (o: StoredObject, delta?: StoredDelta) => Promise<void>,
+  limits?: PackLimits,
 ): Promise<number> {
   if (pack.length === 0) return 0;
   if (pack.subarray(0, 4).toString("ascii") !== "PACK") throw new Error("not a packfile");
   const count = pack.readUInt32BE(8);
+  if (limits && count > limits.maxObjects) throw new PackLimitError(`${count} objects in one push, over the limit of ${limits.maxObjects}`);
   const trailer = createHash("sha1").update(pack.subarray(0, pack.length - 20)).digest();
   if (!trailer.equals(pack.subarray(pack.length - 20))) throw new Error("pack checksum mismatch");
 
@@ -179,7 +194,11 @@ export async function ingestPack(
       baseOidUses.set(e.baseOid, (baseOidUses.get(e.baseOid) ?? 0) + 1);
     }
     e.start = p;
-    p += inflatedLength(pack.subarray(p), size);
+    const { used, resultSize } = inflatedLength(pack.subarray(p), size, kind >= 6);
+    if (limits && resultSize > limits.maxObjectBytes) {
+      throw new PackLimitError(`an object of ${(resultSize / 1048576).toFixed(1)} MiB, over the limit of ${limits.maxObjectBytes / 1048576} MiB per file`);
+    }
+    p += used;
     e.end = p;
     entries.push(e);
   }

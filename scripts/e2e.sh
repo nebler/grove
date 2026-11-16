@@ -9,11 +9,12 @@ P=${GROVE_PORT:-8787}
 W=$(mktemp -d /tmp/grove-e2e.XXXX)
 # The work dir holds clones of express (hundreds of MB): removed however the run ends.
 trap 'cd / && rm -rf "$W"' EXIT
-NS=e2e
 R=r$RANDOM
+# A namespace per run, so listing it shows only this run's repos.
+NS=e2e-$R
 PASS=0; FAIL=0
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-api() { podman exec -w /w $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
+api() { podman exec -e TIMES=${TIMES:-1} -w /w $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
 field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
 url() { echo "http://x:$1@127.0.0.1:$P/$NS/$2.git"; }
 ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
@@ -164,7 +165,8 @@ echo "== crash: the server is SIGKILLed in the middle of a push"
 CR=$R-crash; OUT=$(api $NS create $CR); CT=$(echo "$OUT" | field token)
 git init -q -b main crash && (cd crash && echo base > base && git add -A && git commit -qm base && git push -q "$(url $CT $CR)" main)
 BASE=$(git -C crash rev-parse HEAD)
-(cd crash && for i in $(seq 1 400); do head -c 200000 /dev/urandom > f$i; done && git add -A && git commit -qm big)
+# 60 MB: under the 64 MiB push limit, over several 8 MiB object batches.
+(cd crash && for i in $(seq 1 300); do head -c 200000 /dev/urandom > f$i; done && git add -A && git commit -qm big)
 touch $D/data/grove-pause-push
 (cd crash && git push -q "$(url $CT $CR)" main >../crash.log 2>&1) & PP=$!
 for i in $(seq 1 300); do podman logs --since 60s $C 2>&1 | grep -q "PAUSED after a batch" && break; sleep 0.1; done
@@ -186,6 +188,26 @@ git clone -q "$(url $CT $CR)" crash-gc 2>&1 | tail -1
 check "after gc the repo clones and passes git fsck --strict" 'git -C crash-gc fsck --full --strict >/dev/null 2>&1 && [ "$(git -C crash-gc rev-parse HEAD)" = "$BASE" ]'
 (cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
 check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
+
+echo "== Cloudflare's limits and error codes"
+LR=$R-lim; OUT=$(api $NS create $LR); LT=$(echo "$OUT" | field token)
+git init -q -b main lim && (cd lim && echo a > a && git add a && git commit -qm a && git push -q "$(url $LT $LR)" main)
+(cd lim && git checkout -qb big && head -c 34000000 /dev/urandom > big.bin && git add big.bin && git commit -qm big && git push "$(url $LT $LR)" big >../lim-file.log 2>&1); RC=$?
+check "a file over 32 MiB: push refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "per file" lim-file.log && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/big'
+(cd lim && git checkout -q main && git checkout -qb huge && for i in 1 2 3; do head -c 25000000 /dev/urandom > h$i.bin; done && git add h?.bin && git commit -qm huge && git push "$(url $LT $LR)" huge >../lim-push.log 2>&1); RC=$?
+check "a push over 64 MiB: refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "over the limit of 64 MiB" lim-push.log && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/huge'
+(cd lim && git checkout -q main && awk 'BEGIN { for (i = 1; i <= 50000; i++) { s = i "\n"; printf "blob\nmark :%d\ndata %d\n%s\n", i, length(s), s }
+  printf "commit refs/heads/many\ncommitter t <t@t> 0 +0000\ndata 5\nmany\n\n"; for (i = 1; i <= 50000; i++) printf "M 100644 :%d f%d\n", i, i }' | git fast-import --quiet && git push "$(url $LT $LR)" many >../lim-many.log 2>&1); RC=$?
+check "a push of 50,002 objects: refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "over the limit of 50000" lim-many.log && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/many'
+check "after the refused pushes the repo still clones and fscks" 'git clone -q "$(url $LT $LR)" lim-clone 2>/dev/null && git -C lim-clone fsck --full --strict >/dev/null 2>&1 && [ "$(git -C lim-clone rev-parse HEAD)" = "$(git -C lim rev-parse main)" ]'
+OUT=$(api $NS create "$(printf "a%.0s" $(seq 64))"); OUT2=$(api $NS create .hidden)
+check "names: 64 characters or a leading dot: INVALID_REPO_NAME (10101)" 'echo "$OUT" | grep -q "INVALID_REPO_NAME.*10101" && echo "$OUT2" | grep -q INVALID_REPO_NAME'
+UC=My.Repo_$R; OUT=$(api $NS create $UC); UT=$(echo "$OUT" | field token)
+check "names: letters of either case, digits, . _ - are accepted and git works" '[ -n "$UT" ] && git ls-remote "$(url $UT $UC)" >/dev/null 2>&1'
+E1=$(api $NS create $R); E2=$(api $NS get nothing-here); E3=$(api $NS createToken $R write 5); E4=$(api $NS create $R-x '{"defaultBranch":"bad..name"}'); E5=$(api $NS create $R-y '{"colour":"red"}')
+check "numeric codes: ALREADY_EXISTS 10201, NOT_FOUND 10200, INVALID_TTL 10103, INVALID_INPUT 10100" 'echo "$E1" | grep -q "ALREADY_EXISTS.*10201" && echo "$E2" | grep -q "NOT_FOUND.*10200" && echo "$E3" | grep -q "INVALID_TTL.*10103" && echo "$E4" | grep -q "INVALID_INPUT.*10100" && echo "$E5" | grep -q "INVALID_INPUT.*10100"'
+OUT=$(TIMES=2 api $NS fork $R $R-twice)
+check "two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)" '[ "$(echo "$OUT" | grep -c "\"token\"")" = 1 ] && echo "$OUT" | grep -q "FORK_IN_PROGRESS.*10303"'
 
 echo "== list and delete"
 OUT=$(api $NS list)

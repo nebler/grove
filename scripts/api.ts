@@ -7,7 +7,12 @@ const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? "http
 const [target, action, ...rest] = process.argv.slice(2);
 const args = rest.map((a) => { try { return JSON.parse(a); } catch { return a; } });
 const handle: any = target.includes("/") ? client.repo.get(target.split("/")) : client.namespace.getOrCreate([target]);
-handle[action](...args).then(
-  (r: unknown) => { console.log(JSON.stringify(r, null, 2)); process.exit(0); },
-  (e: any) => { console.log(JSON.stringify({ error: { group: e?.group, code: e?.code, message: e?.message } })); process.exit(1); },
-);
+// TIMES=n makes the same call n times at once (to test what happens when calls race).
+const times = Number(process.env.TIMES ?? 1);
+Promise.allSettled(Array.from({ length: times }, () => handle[action](...args))).then((results) => {
+  for (const r of results) {
+    if (r.status === "fulfilled") console.log(JSON.stringify(r.value, null, 2));
+    else { const e: any = r.reason; console.log(JSON.stringify({ error: { group: e?.group, code: e?.code, message: e?.message, metadata: e?.metadata } })); }
+  }
+  process.exit(results.every((r) => r.status === "fulfilled") ? 0 : 1);
+});

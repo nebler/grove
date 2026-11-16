@@ -3,7 +3,7 @@
 import { existsSync } from "node:fs";
 import { deflateSync, gunzipSync, inflateSync } from "node:zlib";
 import {
-  type ObjectType, type PackEntry, type StoredDelta, type StoredObject, DELIM, FLUSH, ZERO, hashObject, ingestPack, packStream,
+  type ObjectType, type PackEntry, type StoredDelta, type StoredObject, DELIM, FLUSH, ZERO, PackLimitError, hashObject, ingestPack, packStream,
   fit, parseCommit, parseTree, pkt, readPktLines, sideband,
 } from "./git.ts";
 
@@ -11,6 +11,10 @@ export type Db = { execute: (sql: string, ...args: unknown[]) => Promise<Record<
 type Tx = (fn: (tx: Db) => Promise<void>) => Promise<void>;
 
 const AGENT = "agent=grove/0.1";
+// Cloudflare Artifacts' limits: all the data of one push, objects in one push, one file.
+export const MAX_PUSH_BYTES = 64 << 20;
+export const MAX_FILE_BYTES = 32 << 20;
+const LIMITS = { maxObjects: 50_000, maxObjectBytes: MAX_FILE_BYTES };
 // Well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
 // Test hook: crash tests stop a push here, after some objects and before the refs.
@@ -245,9 +249,25 @@ export function advertise(service: string, refs: Map<string, string>, defaultBra
   return Buffer.concat([...head, ...lines.map((l) => pkt(l)), FLUSH]);
 }
 
-export async function readBody(req: Request): Promise<Buffer> {
-  const b = Buffer.from(await req.arrayBuffer());
-  return req.headers.get("content-encoding") === "gzip" ? gunzipSync(b) : b;
+/**
+ * Reads a request body, keeping at most `max` bytes. Past that the rest is read and dropped,
+ * so the client still gets our answer (git reports it) rather than a broken connection.
+ */
+export async function readBody(req: Request, max = Infinity): Promise<{ body: Buffer; tooLarge: boolean }> {
+  const parts: Buffer[] = [];
+  let n = 0;
+  let tooLarge = false;
+  if (req.body) {
+    for await (const chunk of req.body as unknown as AsyncIterable<Uint8Array>) {
+      n += chunk.length;
+      if (n > max) tooLarge = true;
+      else parts.push(Buffer.from(chunk));
+    }
+  }
+  const b = Buffer.concat(parts);
+  if (tooLarge || req.headers.get("content-encoding") !== "gzip") return { body: b, tooLarge };
+  const body = gunzipSync(b, { maxOutputLength: max === Infinity ? undefined : max + 1 });
+  return { body, tooLarge: body.length > max };
 }
 
 /** Protocol v2: `command=ls-refs` or `command=fetch`. */
@@ -333,7 +353,7 @@ export async function uploadPackV1(d: Db, body: Buffer): Promise<Response> {
  * Push: objects first, in batches; then each ref moves only if it still has the value the client
  * saw. `clean` is false when objects may have been stored that no ref reaches (a gc's job).
  */
-export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise<{ res: Response; clean: boolean }> {
+export async function receivePack(d: Db, transaction: Tx, body: Buffer, tooLarge = false): Promise<{ res: Response; clean: boolean }> {
   const { lines, end } = readPktLines(body);
   const cmds = lines.map((l) => {
     const [oldOid, newOid, name] = l.toString("utf8").replace(/\n$/, "").split("\0")[0].split(" ");
@@ -341,6 +361,12 @@ export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise
   });
   const status: string[] = [];
   const t = performance.now();
+  const refuse = (why: string) => {
+    status.push(`unpack ${why}\n`);
+    for (const cmd of cmds) status.push(`ng ${cmd.name} ${why}\n`);
+    return { res: report(status), clean: true };
+  };
+  if (tooLarge) return refuse(`push is over the limit of ${MAX_PUSH_BYTES >> 20} MiB`);
   try {
     let batch: { o: StoredObject; delta?: StoredDelta }[] = [];
     let bytes = 0;
@@ -362,13 +388,15 @@ export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise
     const n = await ingestPack(body.subarray(end), (oid) => getObject(d, oid), async (o, delta) => {
       batch.push({ o, delta }); bytes += o.z.length + (delta?.z.length ?? 0) + 150;
       if (bytes >= BATCH_BYTES) await flush();
-    });
+    }, LIMITS);
     await flush();
     const m = process.memoryUsage();
     const mb = (x: number) => Math.round(x / 1048576);
     console.log(`PUSH stored ${n} objects in ${batches} transactions, ${Math.round(performance.now() - t)} ms; node rss ${mb(m.rss)} heap ${mb(m.heapUsed)}/${mb(m.heapTotal)} external ${mb(m.external)} arrayBuffers ${mb(m.arrayBuffers)} MiB`);
     status.push("unpack ok\n");
   } catch (e) {
+    // Limits are checked before the first object is stored: nothing to collect.
+    if (e instanceof PackLimitError) return refuse(e.message);
     status.push(`unpack ${String((e as Error).message).slice(0, 100)}\n`);
     for (const cmd of cmds) status.push(`ng ${cmd.name} unpack failed\n`);
     return { res: report(status), clean: false };

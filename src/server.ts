@@ -25,7 +25,7 @@ if (process.argv[1]?.endsWith("server.ts")) {
   const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
 
   createServer(async (req, res) => {
-    const m = /^\/([a-z0-9][a-z0-9._-]*)\/([a-z0-9][a-z0-9._-]*?)\.git(\/[^?]*)(\?.*)?$/.exec(req.url ?? "");
+    const m = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/[^?]*)(\?.*)?$/.exec(req.url ?? "");
     if (!m) { res.writeHead(404).end("not found\n"); return; }
     const [, ns, name, path, query] = m;
     try {

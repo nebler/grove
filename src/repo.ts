@@ -5,7 +5,7 @@ import { db } from "rivetkit/db";
 import { GcRaced, collectGarbage } from "./gc.ts";
 import { type Commit, type TreeEntry, encodeCommit, encodeTree, parseCommit, parseTree } from "./git.ts";
 import {
-  type Db, advertise, exportPage, fullRef, getObject, getRefs, parseExportPage, putObject, readBody, receivePack,
+  type Db, MAX_FILE_BYTES, MAX_PUSH_BYTES, advertise, exportPage, fullRef, getObject, getRefs, parseExportPage, putObject, readBody, receivePack,
   uploadPackV1, uploadPackV2,
 } from "./serve.ts";
 
@@ -170,13 +170,13 @@ export const repo = actor({
         headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
       });
     }
-    const body = await readBody(req);
+    const { body, tooLarge } = await readBody(req, service === "git-receive-pack" ? MAX_PUSH_BYTES : Infinity);
     if (service === "git-receive-pack") {
       c.vars.writes++;
       if (c.vars.pushing++ === 0) await c.db.execute("INSERT OR REPLACE INTO meta VALUES ('pushStarted', ?)", String(Date.now()));
       let clean = false;
       try {
-        const r = await receivePack(c.db, (fn) => (c.db as any).transaction(fn), body);
+        const r = await receivePack(c.db, (fn) => (c.db as any).transaction(fn), body, tooLarge);
         clean = r.clean;
         return r.res;
       } finally {
@@ -196,6 +196,11 @@ export const repo = actor({
     commit: async (c, args: { branch?: string; expect?: string | null; files: Record<string, string | null>; message: string; author?: { name?: string; email?: string } }) => {
       const meta = await getMeta(c.db);
       if (meta.readOnly === "1") throw new UserError("repository is read-only", { code: "read_only" });
+      for (const [path, text] of Object.entries(args.files)) {
+        if (text !== null && Buffer.byteLength(text) > MAX_FILE_BYTES) {
+          throw new UserError(`${path} is over the limit of 32 MiB per file`, { code: "INVALID_INPUT", metadata: { code: 10100 } });
+        }
+      }
       const ref = fullRef(args.branch ?? meta.defaultBranch);
       c.vars.writes++;
       const result = await (c.db as any).transaction(async (tx: Db) => {
