@@ -12,5 +12,5 @@ posted, filed or sent without Noah's go-ahead.
 | 4 | Upstream: BLOB-as-array fix (PR, with benchmark), `onFork` timeout loop and 128 MiB error (issues) | their CI passes; checked against their current source first | a contribution inside Rivet's own repo |
 | 5 | Agent demo: fork N times, N real agents (subscription CLIs, no API keys), compare, keep the best | one script end to end, a short video | why this exists |
 | 6 | Fern on grove: a Fern thread's worktree pushes to a grove repo | `lab/t3-run.sh` with a grove remote | Fern for compute, Rivet for storage |
-| 7 | Hardening: deltas in sent packs, GC of unreferenced objects, copy past fork depth 16, Cloudflare's limits and error codes, memory with many repos awake | one new e2e check each; crash tests still pass | v0.1 can ship |
+| 7 | Hardening: deltas in sent packs, GC of unreferenced objects, copy past fork depth 16, Cloudflare's limits and error codes, memory with many repos awake | one new e2e check each; crash tests still pass | done 2026-11-16: 71/71 with `BIG=1 MANY=1` on an isolated instance (`grove-hard`); express's clone pack 53.4 -> 9.5 MiB, a fork chain 18 deep, 30 awake repos ~900 -> ~660 MB. Left: deltas grove computes itself, the 1 MiB ref-update and 100,000-entries limits |
 | 8 | Release: README, docs, compat table, demo | — | public repo, post, application |

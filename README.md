@@ -5,25 +5,65 @@ Prototype: built 2026-11-16 to prove the design end to end. Not published.
 
 - `src/git.ts`: git's formats (pkt-line, objects, packfiles with deltas). No Rivet code.
 - `src/repo.ts`: one repo = one actor. Objects (compressed) and refs in its SQLite; the file API (`commit`, `read`, `list`, `log`, `info`) as actions; `branchMoved` events; `onFork`.
-- `src/serve.ts`: git smart HTTP in `onRequest`: fetch over protocol v2 with negotiation (v1 for old clients), push over v1; packs stream out.
-- `src/namespace.ts`: one namespace = one actor: `create`, `get`, `list`, `delete`, `fork`, tokens.
+- `src/serve.ts`: git smart HTTP in `onRequest`: fetch over protocol v2 with negotiation (v1 for old clients), push over v1; packs stream out, with the deltas pushes brought.
+- `src/gc.ts`: deletes objects no ref reaches (a failed or killed push's), on a schedule.
+- `src/namespace.ts`: one namespace = one actor: `create`, `get`, `list`, `delete`, `fork` (a copy past Rivet's fork depth of 16), tokens.
 - `src/server.ts`: starts Rivet and a front door that maps `http://host:8787/<ns>/<repo>.git` to the repo's actor.
 
 Run on the VPS, self-hosted: `scripts/selfhost.sh` once (a `rivetdev/engine` control plane in Podman,
 port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.sh` (grove joins as a node),
 then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. Without `SELFHOST=1`, RivetKit starts its own engine.
-Latest result: `e2e-result.txt` (57 checks, real git CLI, self-hosted control plane).
+`MANY=1` adds 30 repos pushed to and cloned at once. A second, isolated instance (own network
+namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
+GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (71 checks with `BIG=1 MANY=1`, real git CLI,
+on such an instance with its own engine; the self-hosted section adds 5 more when `SELFHOST=1`).
 
 ## Measured (VPS, 4 vCPU arm64), expressjs/express: 6,186 commits, 32,576 objects
 
 | | |
 |---|---|
-| push | 12 s |
+| push | 12-17 s |
 | clone, actor awake | 4.2 s (was 55 s before negotiation, compressed storage and the hex read) |
 | clone, actor asleep | 12.4 s |
+| pack a clone receives | 9.5 MiB, 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
 | fetch of one new commit | 1 object sent |
 | fork | 94 ms |
-| grove process after a push | ~400 MB (the container, with the engine and file cache, ~840 MB) |
+| gc (marks all 32,577, deletes none) | 2.5 s |
+| grove process after a push | ~300-400 MB (the container, with the engine and file cache, ~1 GB) |
+
+Deltas: an object pushed as a delta keeps that delta beside its whole copy (`deltas` table) and is sent
+as one when its base is in the pack (ofs-delta) or, in a thin pack, on the client; chains are cut at
+depth 50. Objects that never arrived as deltas (the file API's, or pushed whole) are sent whole: grove
+computes no deltas of its own.
+
+## Limits (Cloudflare Artifacts')
+
+| | |
+|---|---|
+| one push | 64 MiB of data, 50,000 objects: refused before anything is stored, git shows `unpack <reason>` and `ng <ref> <reason>` |
+| one file | 32 MiB (in a push, and in the file API's `commit`) |
+| repo name | a letter or digit, then letters, digits, `.`, `_`, `-`; at most 63 |
+| errors | the namespace API sends Cloudflare's numeric code as `metadata.code` beside the string `code`: INVALID_INPUT 10100, INVALID_REPO_NAME 10101, INVALID_TTL 10103, NOT_FOUND 10200, ALREADY_EXISTS 10201, FORK_IN_PROGRESS 10303, INTERNAL_ERROR 10400 |
+| fork depth | Rivet refuses a fork of an actor 16 forks deep (`fork_too_deep`); grove then copies (`mode: "copy"`, 4 MiB pages, resumable), and the copy starts a new chain |
+
+Garbage: a push marks itself in meta; a repo that wakes with the mark (the process died mid-push), or
+whose push failed, schedules `gc` (`GROVE_GC_DELAY_MS`, 10 min). It waits for pushes under way, and each
+delete transaction (at most 500 rows, 32 MiB) rolls back if a push or commit began since marking.
+
+## Memory with many repos awake (`MANY=1`: 30 repos, express's first 1,279 then 2,279 commits each)
+
+| grove's process | RivetKit's SQLite defaults | 1,024-page VFS cache (`dev.sh` default) | `GROVE_LOW_MEMORY=1` |
+|---|---|---|---|
+| 30 awake, after pushes and clones | ~900-970 MB | ~600-680 MB | ~380-420 MB |
+| the same 30, asleep | ~440 MB | ~200 MB | ~170 MB |
+| first clone of express after its push | 4.2 s | 4.2 s | 6.4-7.2 s |
+
+It doesn't grow with more requests (four rounds of 30 clones stay level) and is given back when actors
+sleep (30 s idle). What an awake repo holds is RivetKit's native SQLite page caches, which a clone fills
+with the repo's whole database; the JS heap stays at 60-100 MiB. The settings are undocumented
+RivetKit 3.1.1 environment variables (names from its native module; see `scripts/dev.sh`). The embedded
+engine grew to ~1.1-1.3 GB in the same test (~900 MB idle); in production that's the control plane's
+process, not grove's. With RivetKit's defaults, 30 busy repos hold the 2 GiB container at its cap.
 
 Two RivetKit 3.1.1 behaviours worked around here, worth reporting upstream:
 - a BLOB column comes back as a JS array of numbers: slow and large. `hex(z)` in the SQL avoids it.
@@ -31,6 +71,6 @@ Two RivetKit 3.1.1 behaviours worked around here, worth reporting upstream:
 
 ## Not in the prototype
 
-Protocol v2 for push (git doesn't use it); deltas in packs we send (packs are ~5x GitHub's size);
-limits; Cloudflare's numeric error codes; copy past fork depth 16; garbage collection of objects
-a crashed push left; the OpenOrange adapter.
+Protocol v2 for push (git doesn't use it); deltas grove computes itself (for objects that arrived
+whole); Cloudflare's 1 MiB of ref updates per push and 100,000 entries per folder; per-repo storage
+quotas; the OpenOrange adapter.
