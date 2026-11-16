@@ -44,6 +44,9 @@ check "clone: files identical (binary, symlink, exec bit)" 'diff -r --no-derefer
 check "clone: git fsck --full --strict" 'git -C c1 fsck --full --strict >/dev/null 2>&1'
 check "clone: annotated tag intact" '[ "$(git -C c1 cat-file -t v1-annotated)" = tag ]'
 
+git -c protocol.version=0 clone -q "$(url $T $R)" c0 2>&1 | tail -2
+check "an old client (protocol v0/v1) can clone too" '[ "$(git -C c0 rev-parse HEAD)" = "$(git -C src rev-parse main)" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
+
 echo "== file API"
 OUT=$(api $NS/$R read '{"path":"a/b/c/deep.txt"}')
 check "read a nested file" 'echo "$OUT" | grep -q "deep"'
@@ -53,8 +56,12 @@ HEAD=$(git -C src rev-parse main)
 OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"files\":{\"notes/agent.md\":\"written by an agent\\n\",\"README.md\":null},\"message\":\"agent edit\",\"author\":{\"name\":\"agent\",\"email\":\"agent@grove\"}}")
 AC=$(echo "$OUT" | field commit)
 check "commit through the API" '[ ${#AC} -eq 40 ]'
-git -C c1 pull -q --ff-only 2>&1 | tail -2
+git -C c1 pull --ff-only > pull.log 2>&1
 check "git pull gets the API commit (fast-forward)" '[ "$(git -C c1 rev-parse HEAD)" = "$AC" ]'
+check "pull negotiated: no \"no common commits\" warning" '! grep -q "no common commits" pull.log'
+SENT=$(podman logs --since 30s grove 2>&1 | grep "FETCH sending" | tail -1)
+echo "   server: $SENT"
+check "pull sent only the new commit's objects (<= 6)" '[ "$(echo "$SENT" | sed "s/.*sending \([0-9]*\).*/\1/")" -le 6 ]'
 check "API commit: new file there, deleted file gone, others kept" '[ "$(cat c1/notes/agent.md)" = "written by an agent" ] && [ ! -e c1/README.md ] && [ -L c1/link ] && [ -x c1/run.sh ] && cmp -s c1/blob.bin src/blob.bin'
 check "API commit passes git fsck --strict" 'git -C c1 fsck --full --strict >/dev/null 2>&1'
 OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"files\":{\"x\":\"y\"},\"message\":\"stale\"}")
@@ -152,8 +159,16 @@ if [ "${BIG:-0}" = 1 ]; then
   [ -d /root/grove-work/express ] || git clone -q --bare https://github.com/expressjs/express.git /root/grove-work/express
   OUT=$(api $NS create $R-express); ET=$(echo "$OUT" | field token)
   S=$(date +%s); git -C /root/grove-work/express push -q "$(url $ET $R-express)" master:refs/heads/main 2>&1 | tail -2; echo "   push: $(( $(date +%s) - S )) s"
-  S=$(date +%s); git clone -q "$(url $ET $R-express)" ex 2>&1 | tail -2; echo "   clone: $(( $(date +%s) - S )) s"
+  S=$(date +%s%N); git clone -q "$(url $ET $R-express)" ex 2>&1 | tail -2; CL=$(( ($(date +%s%N) - S) / 1000000 )); echo "   clone: $CL ms"
+  check "express clone under 10 s" '[ $CL -lt 10000 ]'
   check "express: same HEAD, same commit count" '[ "$(git -C ex rev-parse HEAD)" = "$(git -C /root/grove-work/express rev-parse master)" ] && [ "$(git -C ex rev-list --count HEAD)" = "$(git -C /root/grove-work/express rev-list --count master)" ]'
+  (cd ex && git commit -q --allow-empty -m one-more && git push -q origin main 2>&1 | tail -1)
+  git clone -q --bare /root/grove-work/express exb 2>/dev/null
+  git -C exb fetch "$(url $ET $R-express)" main > exf.log 2>&1
+  SENT=$(podman logs --since 30s grove 2>&1 | grep "FETCH sending" | tail -1); echo "   server: $SENT"
+  check "fetch of one new commit into a full express clone sends 1 object" 'echo "$SENT" | grep -q "sending 1 objects"'
+  CG=$(podman inspect -f "{{.State.CgroupPath}}" grove)
+  echo "   container memory: now $(( $(cat /sys/fs/cgroup$CG/memory.current) >> 20 )) MiB, peak since start $(( $(cat /sys/fs/cgroup$CG/memory.peak) >> 20 )) MiB"
   check "express: git fsck --full --strict" 'git -C ex fsck --full --strict >/dev/null 2>&1'
   OUT=$(api $NS fork $R-express $R-express-fork); echo "   Rivet fork of express: $(echo "$OUT" | field forkMs) ms"
   EFT=$(echo "$OUT" | field token)

@@ -10,12 +10,15 @@ PASS  clone: HEAD equals pushed main
 PASS  clone: files identical (binary, symlink, exec bit)
 PASS  clone: git fsck --full --strict
 PASS  clone: annotated tag intact
+PASS  an old client (protocol v0/v1) can clone too
 == file API
 PASS  read a nested file
 PASS  log matches git log
 PASS  commit through the API
-warning: no common commits
 PASS  git pull gets the API commit (fast-forward)
+PASS  pull negotiated: no "no common commits" warning
+   server: FETCH sending 4 objects (client had 1 common) selected in 9 ms
+PASS  pull sent only the new commit's objects (<= 6)
 PASS  API commit: new file there, deleted file gone, others kept
 PASS  API commit passes git fsck --strict
 PASS  commit with a stale expect: conflict
@@ -26,7 +29,7 @@ PASS  the loser was refused by the server's compare-and-set
 PASS  exactly one push wins
 PASS  the branch is the winner's commit
 == fork
-   Rivet fork: 38 ms
+   Rivet fork: 33 ms
 PASS  fork returns a token
 PASS  fork has the source's main
 PASS  defaultBranchOnly: fork has no feature branch
@@ -48,7 +51,7 @@ PASS  branchMoved event received with the new commit
 == crash: the server is SIGKILLed in the middle of a push
 PASS  the push stopped at the hook (objects written, refs not yet)
 PASS  the killed push failed for the client
-   after restart: 172 objects stored (the push's first batch stayed, unreferenced)
+   after restart: 47 objects stored (the push's first batch stayed, unreferenced)
 PASS  after restart the branch is where it was before the push
 PASS  after restart a clone passes git fsck --strict
 PASS  the same push, retried, succeeds
@@ -57,11 +60,15 @@ PASS  list shows the repo and its forks
 PASS  deleted repo: NOT_FOUND
 PASS  deleted repo: git refused
 == a real repository: expressjs/express
-   push: 13 s
-   clone: 55 s
+   push: 12 s
+   clone: 4359 ms
+PASS  express clone under 10 s
 PASS  express: same HEAD, same commit count
+   server: FETCH sending 1 objects (client had 7 common) selected in 1267 ms
+PASS  fetch of one new commit into a full express clone sends 1 object
+   container memory: now 1299 MiB, peak since start 1341 MiB
 PASS  express: git fsck --full --strict
-   Rivet fork of express: 178 ms
+   Rivet fork of express: 94 ms
 PASS  express fork has the same main
 
-passed 47, failed 0   (work dir /tmp/grove-e2e.isOt)
+passed 52, failed 0   (work dir /tmp/grove-e2e.a7Ar)

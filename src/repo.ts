@@ -1,41 +1,19 @@
-// One git repository = one Rivet actor. Its SQLite holds every object and ref.
-// Git's smart HTTP protocol (v1) is served from onRequest; the file API is actions.
+// One git repository = one Rivet actor. Its SQLite holds every object (compressed) and ref.
+// Git's smart HTTP protocol is served from onRequest (see serve.ts); the file API is actions.
 import { actor, UserError } from "rivetkit";
 import { db } from "rivetkit/db";
-import { existsSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
+import { type Commit, type TreeEntry, encodeCommit, encodeTree, parseCommit, parseTree } from "./git.ts";
 import {
-  type Commit, type ObjectType, type TreeEntry, FLUSH, ZERO, encodeCommit, encodeTree, hashObject,
-  parseCommit, parsePack, parseTree, pkt, readPktLines, references, sideband, writePack,
-} from "./git.ts";
-
-type Db = { execute: (sql: string, ...args: unknown[]) => Promise<Record<string, unknown>[]> };
-const AGENT = "agent=grove/0.1";
-// Well under Rivet's 128 MiB of changed pages per transaction (a row costs more than its bytes).
-const BATCH_BYTES = 32 << 20;
-const PAUSE_FILE = "/root/.rivetkit/grove-pause-push";
+  type Db, advertise, fullRef, getObject, getRefs, putObject, readBody, receivePack, uploadPackV1, uploadPackV2,
+} from "./serve.ts";
 
 export interface RepoInput { defaultBranch?: string; description?: string }
 export interface ForkInput { readOnly?: boolean; defaultBranchOnly?: boolean; description?: string }
 
-async function getObject(d: Db, oid: string): Promise<{ type: ObjectType; data: Buffer } | null> {
-  const r = await d.execute("SELECT type, data FROM objects WHERE oid = ?", oid);
-  return r.length ? { type: r[0].type as ObjectType, data: Buffer.from(r[0].data as Uint8Array) } : null;
-}
-async function putObject(d: Db, type: ObjectType, data: Uint8Array): Promise<string> {
-  const oid = hashObject(type, data);
-  await d.execute("INSERT OR IGNORE INTO objects (oid, type, data) VALUES (?, ?, ?)", oid, type, data);
-  return oid;
-}
 async function getMeta(d: Db): Promise<Record<string, string>> {
   const rows = await d.execute("SELECT k, v FROM meta");
   return Object.fromEntries(rows.map((r) => [r.k as string, r.v as string]));
 }
-async function getRefs(d: Db): Promise<Map<string, string>> {
-  const rows = await d.execute("SELECT name, oid FROM refs ORDER BY name");
-  return new Map(rows.map((r) => [r.name as string, r.oid as string]));
-}
-function fullRef(branch: string) { return branch.startsWith("refs/") ? branch : `refs/heads/${branch}`; }
 
 /** Flattens a tree into path -> entry (blobs, links and submodules; not directories). */
 async function flatten(d: Db, treeOid: string, prefix = "", out = new Map<string, TreeEntry>()) {
@@ -96,110 +74,6 @@ function sig(who: { name?: string; email?: string } | undefined) {
   return `${who?.name ?? "grove"} <${who?.email ?? "grove@localhost"}> ${s} +0000`;
 }
 
-// ---- git smart HTTP ----
-
-function advertise(service: string, refs: Map<string, string>, meta: Record<string, string>): Buffer {
-  const head = refs.get(fullRef(meta.defaultBranch));
-  const caps = service === "git-upload-pack"
-    ? `side-band-64k ofs-delta no-progress symref=HEAD:${fullRef(meta.defaultBranch)} ${AGENT}`
-    : `report-status delete-refs ofs-delta ${AGENT}`;
-  const lines: string[] = [];
-  const all: [string, string][] = [];
-  if (service === "git-upload-pack" && head) all.push(["HEAD", head]);
-  for (const [n, o] of refs) all.push([n, o]);
-  if (all.length === 0) lines.push(`${ZERO} capabilities^{}\0${caps}\n`);
-  all.forEach(([n, o], i) => lines.push(i === 0 ? `${o} ${n}\0${caps}\n` : `${o} ${n}\n`));
-  return Buffer.concat([pkt(`# service=${service}\n`), FLUSH, ...lines.map((l) => pkt(l)), FLUSH]);
-}
-
-async function readBody(req: Request): Promise<Buffer> {
-  const b = Buffer.from(await req.arrayBuffer());
-  return req.headers.get("content-encoding") === "gzip" ? gunzipSync(b) : b;
-}
-
-async function uploadPack(d: Db, body: Buffer): Promise<Response> {
-  const { lines } = readPktLines(body);
-  const rest = body.toString("latin1");
-  const wants: string[] = [];
-  let caps = "";
-  for (const l of lines) {
-    const s = l.toString("utf8").trim();
-    if (s.startsWith("want ")) { const [, oid, ...c] = s.split(" "); wants.push(oid); if (c.length) caps = c.join(" "); }
-  }
-  // Stateless v1 without multi_ack: answer NAK to each round of haves, and send the pack on "done".
-  if (!/0009done\n|0008done/.test(rest)) return new Response(pkt("NAK\n"), { headers: { "content-type": "application/x-git-upload-pack-result" } });
-
-  // Every object reachable from the wants. (Haves are ignored: the client gets everything again.)
-  const seen = new Set<string>();
-  const objs: { type: ObjectType; data: Buffer }[] = [];
-  const stack = [...wants];
-  while (stack.length) {
-    const oid = stack.pop()!;
-    if (seen.has(oid)) continue;
-    seen.add(oid);
-    const o = await getObject(d, oid);
-    if (!o) throw new UserError(`missing object ${oid}`, { code: "missing_object" });
-    objs.push(o);
-    stack.push(...references(o.type, o.data));
-  }
-  const pack = writePack(objs);
-  const sb = caps.includes("side-band-64k");
-  const out = sb ? [pkt("NAK\n"), ...sideband(1, pack), FLUSH] : [pkt("NAK\n"), pack];
-  return new Response(Buffer.concat(out), { headers: { "content-type": "application/x-git-upload-pack-result" } });
-}
-
-async function receivePack(c: { db: Db }, body: Buffer): Promise<Response> {
-  const d = c.db;
-  const { lines, end } = readPktLines(body);
-  const cmds = lines.map((l) => {
-    const s = l.toString("utf8").replace(/\n$/, "");
-    const [main] = s.split("\0");
-    const [oldOid, newOid, name] = main.split(" ");
-    return { oldOid, newOid, name };
-  });
-  const status: string[] = [];
-  try {
-    // Objects first, in batches: Rivet commits at most 128 MiB of pages in one transaction.
-    // A crash between batches leaves only unreferenced objects, which nothing can see.
-    const objects = await parsePack(body.subarray(end), (oid) => getObject(d, oid));
-    for (let i = 0; i < objects.length;) {
-      let bytes = 0;
-      const batch: typeof objects = [];
-      while (i < objects.length && (batch.length === 0 || bytes + objects[i].data.length < BATCH_BYTES)) {
-        bytes += objects[i].data.length + 200;
-        batch.push(objects[i++]);
-      }
-      await (c.db as any).transaction(async (tx: Db) => {
-        for (const o of batch) await tx.execute("INSERT OR IGNORE INTO objects (oid, type, data) VALUES (?, ?, ?)", o.oid, o.type, o.data);
-      });
-      // Test hook: crash tests stop a push here, after some objects and before the refs.
-      if (existsSync(PAUSE_FILE)) { console.log(`PAUSED after a batch of ${batch.length} objects`); await new Promise((r) => setTimeout(r, 60_000)); }
-    }
-    status.push("unpack ok\n");
-  } catch (e) {
-    status.push(`unpack ${String((e as Error).message).slice(0, 100)}\n`);
-    for (const cmd of cmds) status.push(`ng ${cmd.name} unpack failed\n`);
-    return report(status);
-  }
-  // Then the refs, each moved only if it still has the value the client saw.
-  await (c.db as any).transaction(async (tx: Db) => {
-    for (const cmd of cmds) {
-      const cur = (await tx.execute("SELECT oid FROM refs WHERE name = ?", cmd.name))[0]?.oid ?? ZERO;
-      if (cur !== cmd.oldOid) { status.push(`ng ${cmd.name} stale info (ref moved)\n`); continue; }
-      if (cmd.newOid === ZERO) { await tx.execute("DELETE FROM refs WHERE name = ?", cmd.name); status.push(`ok ${cmd.name}\n`); continue; }
-      const have = await tx.execute("SELECT 1 FROM objects WHERE oid = ?", cmd.newOid);
-      if (!have.length) { status.push(`ng ${cmd.name} missing object\n`); continue; }
-      await tx.execute("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", cmd.name, cmd.newOid);
-      status.push(`ok ${cmd.name}\n`);
-    }
-  });
-  return report(status);
-}
-
-function report(status: string[]) {
-  return new Response(Buffer.concat([...status.map((s) => pkt(s)), FLUSH]), { headers: { "content-type": "application/x-git-receive-pack-result" } });
-}
-
 function tokenFrom(req: Request): string | null {
   const h = req.headers.get("x-grove-authorization") ?? "";
   if (h.startsWith("Bearer ")) return h.slice(7);
@@ -212,7 +86,8 @@ function tokenFrom(req: Request): string | null {
 export const repo = actor({
   db: db({
     onMigrate: async (d) => {
-      await d.execute("CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, data BLOB NOT NULL)");
+      // z: the zlib-compressed content, which is also the object's body in a packfile.
+      await d.execute("CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)");
       await d.execute("CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)");
       await d.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     },
@@ -248,19 +123,21 @@ export const repo = actor({
       return new Response(meta.readOnly === "1" ? "repository is read-only" : "token is read-only", { status: 403 });
     }
 
+    const v2 = (req.headers.get("git-protocol") ?? "").includes("version=2");
     if (path === "/info/refs") {
-      return new Response(advertise(service, await getRefs(c.db), meta), {
+      return new Response(advertise(service, await getRefs(c.db), meta.defaultBranch, v2), {
         headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
       });
     }
     const body = await readBody(req);
-    return service === "git-upload-pack" ? uploadPack(c.db, body) : receivePack(c, body);
+    if (service === "git-receive-pack") return receivePack(c.db, (fn) => (c.db as any).transaction(fn), body);
+    return v2 ? uploadPackV2(c.db, body, meta.defaultBranch) : uploadPackV1(c.db, body);
   },
   actions: {
     info: async (c) => {
       const meta = await getMeta(c.db);
-      const n = await c.db.execute("SELECT count(*) AS n, coalesce(sum(length(data)), 0) AS bytes FROM objects");
-      return { key: c.key, ...meta, refs: Object.fromEntries(await getRefs(c.db)), objects: n[0].n, bytes: n[0].bytes, forkChain: c.forkChain };
+      const n = await c.db.execute("SELECT count(*) AS n, coalesce(sum(size), 0) AS bytes, coalesce(sum(length(z)), 0) AS stored FROM objects");
+      return { key: c.key, ...meta, refs: Object.fromEntries(await getRefs(c.db)), objects: n[0].n, bytes: n[0].bytes, storedBytes: n[0].stored, forkChain: c.forkChain };
     },
     /** Commits file changes to a branch. `files` maps a path to its new text, or null to delete it. */
     commit: async (c, args: { branch?: string; expect?: string | null; files: Record<string, string | null>; message: string; author?: { name?: string; email?: string } }) => {

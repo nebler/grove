@@ -18,7 +18,8 @@ export function pkt(data: string | Uint8Array): Buffer {
 }
 export const FLUSH = Buffer.from("0000", "ascii");
 
-/** Reads pkt-lines from `buf` up to the first flush. Returns the lines and where the flush ended. */
+/** Reads pkt-lines from `buf` up to the first flush. A delim-pkt (0001) appears as `DELIM`. */
+export const DELIM = Buffer.from("0001", "ascii");
 export function readPktLines(buf: Buffer, start = 0): { lines: Buffer[]; end: number; flushed: boolean } {
   const lines: Buffer[] = [];
   let p = start;
@@ -26,6 +27,7 @@ export function readPktLines(buf: Buffer, start = 0): { lines: Buffer[]; end: nu
     const len = parseInt(buf.subarray(p, p + 4).toString("ascii"), 16);
     if (Number.isNaN(len)) throw new Error(`bad pkt-line length at ${p}`);
     if (len === 0) return { lines, end: p + 4, flushed: true };
+    if (len === 1 || len === 2) { lines.push(DELIM); p += 4; continue; }
     if (len < 4 || p + len > buf.length) throw new Error(`truncated pkt-line at ${p}`);
     lines.push(buf.subarray(p + 4, p + len));
     p += len;
@@ -109,86 +111,117 @@ export function references(type: ObjectType, data: Uint8Array): string[] {
 const TYPE_NUM: Record<ObjectType, number> = { commit: 1, tree: 2, blob: 3, tag: 4 };
 const NUM_TYPE: Record<number, ObjectType> = { 1: "commit", 2: "tree", 3: "blob", 4: "tag" };
 
-export interface PackObject { type: ObjectType; data: Buffer; oid: string }
+/** An object as stored: its zlib-compressed content, which is also its packfile body. */
+export interface StoredObject { oid: string; type: ObjectType; size: number; z: Buffer }
 
-interface RawEntry { offset: number; kind: number; data: Buffer; baseOffset?: number; baseOid?: string }
+interface Entry { offset: number; kind: number; size: number; start: number; end: number; baseOffset?: number; baseOid?: string }
+
+// zlib's sync calls allocate output in chunks of 16 KiB by default, so inflating 30,000 small
+// objects makes ~500 MB of garbage faster than the collector frees it. The pack header gives each
+// entry's exact size, so the output buffer is sized to fit.
+export const fit = (size: number) => ({ chunkSize: Math.max(64, size + 1) });
+
+/** Inflates one zlib stream at the start of `b` and returns how many input bytes it used. */
+const inflatedLength = (b: Buffer, size: number): number => {
+  const r = inflateSync(b, { info: true, ...fit(size) }) as unknown as { engine: { bytesWritten: number; close(): void } };
+  const n = r.engine.bytesWritten;
+  r.engine.close(); // otherwise each engine's native memory waits for the garbage collector
+  return n;
+};
 
 /**
- * Parses a packfile and resolves its deltas. `lookup` finds a base object outside the pack
- * (git sends "thin" packs whose deltas point at objects the server already has).
+ * Reads a packfile and hands every object to `sink`, without holding the whole pack's objects
+ * in memory: a first pass finds where each entry is; the second resolves deltas in order and
+ * keeps a delta base only until its last delta is done. Whole objects keep the pack's own
+ * compressed bytes. `lookup` finds bases outside the pack (git sends "thin" packs).
  */
-export async function parsePack(
+export async function ingestPack(
   pack: Buffer,
   lookup: (oid: string) => Promise<{ type: ObjectType; data: Buffer } | null>,
-): Promise<PackObject[]> {
-  if (pack.length === 0) return [];
+  sink: (o: StoredObject) => Promise<void>,
+): Promise<number> {
+  if (pack.length === 0) return 0;
   if (pack.subarray(0, 4).toString("ascii") !== "PACK") throw new Error("not a packfile");
   const count = pack.readUInt32BE(8);
   const trailer = createHash("sha1").update(pack.subarray(0, pack.length - 20)).digest();
   if (!trailer.equals(pack.subarray(pack.length - 20))) throw new Error("pack checksum mismatch");
 
-  const raw: RawEntry[] = [];
+  // Pass 1: where each entry's compressed data starts and ends, and who is whose base.
+  const entries: Entry[] = [];
+  const baseUses = new Map<number, number>();
+  const baseOidUses = new Map<string, number>();
   let p = 12;
   for (let i = 0; i < count; i++) {
     const offset = p;
     let c = pack[p++];
     const kind = (c >> 4) & 7;
-    while (c & 0x80) c = pack[p++]; // the size; inflate tells us anyway
-    const e: RawEntry = { offset, kind, data: Buffer.alloc(0) };
+    let size = c & 15;
+    for (let shift = 4; c & 0x80; shift += 7) { c = pack[p++]; size += (c & 0x7f) * 2 ** shift; }
+    const e: Entry = { offset, kind, size, start: 0, end: 0 };
     if (kind === 6) {
       c = pack[p++];
       let ofs = c & 0x7f;
       while (c & 0x80) { c = pack[p++]; ofs = ((ofs + 1) << 7) | (c & 0x7f); }
       e.baseOffset = offset - ofs;
+      baseUses.set(e.baseOffset, (baseUses.get(e.baseOffset) ?? 0) + 1);
     } else if (kind === 7) {
       e.baseOid = pack.subarray(p, p + 20).toString("hex");
       p += 20;
+      baseOidUses.set(e.baseOid, (baseOidUses.get(e.baseOid) ?? 0) + 1);
     }
-    const { buffer, engine } = inflateSync(pack.subarray(p), { info: true }) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
-    e.data = buffer;
-    p += engine.bytesWritten;
-    raw.push(e);
+    e.start = p;
+    p += inflatedLength(pack.subarray(p), size);
+    e.end = p;
+    entries.push(e);
   }
 
-  const byOffset = new Map<number, RawEntry>(raw.map((e) => [e.offset, e]));
-  const resolved = new Map<number, PackObject>();
-  const byOid = new Map<string, PackObject>();
-  const put = (off: number, o: PackObject) => { resolved.set(off, o); byOid.set(o.oid, o); };
-
-  for (const e of raw) {
-    if (e.kind >= 1 && e.kind <= 4) {
-      const type = NUM_TYPE[e.kind];
-      put(e.offset, { type, data: e.data, oid: hashObject(type, e.data) });
+  // Pass 2: resolve in pack order (an ofs-delta's base always comes earlier).
+  const byOffset = new Map<number, { type: ObjectType; data: Buffer }>();
+  const byOid = new Map<string, { type: ObjectType; data: Buffer }>();
+  const offsetOid = new Map<number, string>();
+  // zlib's sync calls return slices of a larger output buffer; anything kept is copied to its
+  // exact size, or each small object would pin a whole chunk (tens of KiB) until it is freed.
+  const exact = (b: Buffer) => Buffer.from(b);
+  const done = async (e: Entry, type: ObjectType, data: Buffer, z: Buffer) => {
+    const oid = hashObject(type, data);
+    offsetOid.set(e.offset, oid);
+    await sink({ oid, type, size: data.length, z });
+    if (baseUses.has(e.offset)) byOffset.set(e.offset, { type, data: exact(data) });
+    if (baseOidUses.has(oid)) byOid.set(oid, { type, data: exact(data) });
+  };
+  const release = (e: Entry) => {
+    if (e.baseOffset !== undefined) {
+      const n = baseUses.get(e.baseOffset)! - 1;
+      if (n === 0) { baseUses.delete(e.baseOffset); byOffset.delete(e.baseOffset); } else baseUses.set(e.baseOffset, n);
+    } else if (e.baseOid) {
+      const n = baseOidUses.get(e.baseOid)! - 1;
+      if (n === 0) { baseOidUses.delete(e.baseOid); byOid.delete(e.baseOid); } else baseOidUses.set(e.baseOid, n);
     }
+  };
+  let pending: Entry[] = [];
+  for (const e of entries) {
+    const raw = pack.subarray(e.start, e.end);
+    if (e.kind >= 1 && e.kind <= 4) { await done(e, NUM_TYPE[e.kind], inflateSync(raw, fit(e.size)), Buffer.from(raw)); continue; }
+    const base = e.kind === 6 ? byOffset.get(e.baseOffset!) : (byOid.get(e.baseOid!) ?? await lookup(e.baseOid!));
+    if (!base) { pending.push(e); continue; }
+    const data = applyDelta(base.data, inflateSync(raw, fit(e.size)));
+    await done(e, base.type, data, Buffer.from(deflateSync(data, { level: 1, ...fit(data.length) })));
+    release(e);
   }
-  // Resolve deltas until nothing changes; ref-deltas may point at other deltas or outside the pack.
-  let pending = raw.filter((e) => e.kind === 6 || e.kind === 7);
+  // Deltas whose base came later in the pack (rare): repeat until nothing is left.
   while (pending.length) {
-    const next: RawEntry[] = [];
+    const next: Entry[] = [];
     for (const e of pending) {
-      let base: { type: ObjectType; data: Buffer } | null | undefined;
-      if (e.kind === 6) base = resolved.get(e.baseOffset!);
-      else base = byOid.get(e.baseOid!);
+      const base = e.kind === 6 ? byOffset.get(e.baseOffset!) : byOid.get(e.baseOid!);
       if (!base) { next.push(e); continue; }
-      const data = applyDelta(base.data, e.data);
-      put(e.offset, { type: base.type, data, oid: hashObject(base.type, data) });
+      const data = applyDelta(base.data, inflateSync(pack.subarray(e.start, e.end), fit(e.size)));
+      await done(e, base.type, data, Buffer.from(deflateSync(data, { level: 1, ...fit(data.length) })));
+      release(e);
     }
-    if (next.length === pending.length) {
-      // No progress inside the pack: fetch ref-delta bases from the repository (thin pack).
-      let found = false;
-      for (const e of next) {
-        if (e.kind !== 7 || byOid.has(e.baseOid!)) continue;
-        const ext = await lookup(e.baseOid!);
-        if (!ext) continue;
-        byOid.set(e.baseOid!, { ...ext, oid: e.baseOid! });
-        found = true;
-      }
-      if (!found) throw new Error(`unresolvable deltas: ${next.length}`);
-    }
+    if (next.length === pending.length) throw new Error(`unresolvable deltas: ${next.length}`);
     pending = next;
-    void byOffset;
   }
-  return raw.map((e) => resolved.get(e.offset)!);
+  return count;
 }
 
 function applyDelta(base: Buffer, delta: Buffer): Buffer {
@@ -216,24 +249,34 @@ function applyDelta(base: Buffer, delta: Buffer): Buffer {
   return out;
 }
 
-/** Builds a packfile with every object whole (no deltas). */
-export function writePack(objects: Iterable<{ type: ObjectType; data: Uint8Array }>): Buffer {
-  const parts: Buffer[] = [];
-  let n = 0;
-  for (const o of objects) {
-    let size = o.data.length;
-    const head: number[] = [];
-    let c = (TYPE_NUM[o.type] << 4) | (size & 15);
-    size >>= 4;
-    while (size) { head.push(c | 0x80); c = size & 0x7f; size >>= 7; }
-    head.push(c);
-    parts.push(Buffer.from(head), deflateSync(o.data));
-    n++;
-  }
+function entryHeader(type: ObjectType, size: number): Buffer {
+  const head: number[] = [];
+  let c = (TYPE_NUM[type] << 4) | (size & 15);
+  size = Math.floor(size / 16);
+  while (size) { head.push(c | 0x80); c = size & 0x7f; size = Math.floor(size / 128); }
+  head.push(c);
+  return Buffer.from(head);
+}
+
+/**
+ * Streams a packfile of `count` stored objects (no deltas). Stored objects are already
+ * compressed, so this only adds headers and the checksum.
+ */
+export async function* packStream(count: number, objects: AsyncIterable<StoredObject>): AsyncGenerator<Buffer> {
+  const sha = createHash("sha1");
   const header = Buffer.alloc(12);
   header.write("PACK", 0, "ascii");
   header.writeUInt32BE(2, 4);
-  header.writeUInt32BE(n, 8);
-  const body = Buffer.concat([header, ...parts]);
-  return Buffer.concat([body, createHash("sha1").update(body).digest()]);
+  header.writeUInt32BE(count, 8);
+  sha.update(header);
+  yield header;
+  let n = 0;
+  for await (const o of objects) {
+    const h = entryHeader(o.type, o.size);
+    sha.update(h); sha.update(o.z);
+    yield Buffer.concat([h, o.z]);
+    n++;
+  }
+  if (n !== count) throw new Error(`pack: promised ${count} objects, wrote ${n}`);
+  yield sha.digest();
 }
