@@ -156,7 +156,7 @@ describe("Repository: refs", () => {
       { name: "refs/heads/bad..name", expect: null, to: a },
     ]);
 
-    assert.deepEqual(mixed.results.map((r) => (r.ok ? "ok" : r.reason)), ["ok", "stale info (ref moved)", "missing object", "invalid ref name"]);
+    assert.deepEqual(mixed.results.map((r) => (r.ok ? "ok" : r.reason)), ["ok", "stale info (ref moved)", `missing commit ${"1".repeat(40)}`, "invalid ref name"]);
     assert.deepEqual(mixed.moved, [{ name: "refs/heads/try", from: a, to: b }]);
 
     const deleted = await repo.updateRefs([{ name: "refs/heads/try", expect: b, to: null }]);
@@ -185,7 +185,7 @@ describe("Repository: packs", () => {
     }
   });
 
-  it("refuses a stale push and a broken one; only the broken one leaves garbage", async () => {
+  it("refuses a stale push and a broken one; only the stale one leaves garbage", async () => {
     const git = source();
     const repo = await newRepo();
 
@@ -204,7 +204,7 @@ describe("Repository: packs", () => {
       const r = await repo.receive(broken, [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "main") }]);
 
       assert.notEqual(r.unpack, "ok");
-      assert.equal(r.clean, false);
+      assert.equal(r.clean, true);
       assert.deepEqual(r.moved, []);
     } finally {
       git.remove();

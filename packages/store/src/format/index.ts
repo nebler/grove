@@ -5,4 +5,8 @@ export * from "./objects.js";
 
 export * from "./pack.js";
 
+export * from "./pack-read.js";
+
+export * from "./pack-write.js";
+
 export * from "./pktline.js";

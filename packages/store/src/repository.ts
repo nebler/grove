@@ -401,7 +401,7 @@ export class Repository {
   /** Empties the database (objects, refs, settings), for a host that can't destroy one. */
   async clear(): Promise<void> {
     await this.#sql.transaction(async (tx) => {
-      for (const table of ["objects", "deltas", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+      for (const table of ["objects", "deltas", "quarantine", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
     });
   }
 

@@ -1,7 +1,8 @@
 // A push: the pack's objects first, in batches, then the refs in one compare-and-set
 // transaction. A crash in between leaves only objects no ref reaches, which gc removes.
 import { LimitError } from "./errors.js";
-import { type StoredDelta, type StoredObject, ingestPack } from "./format/pack.js";
+import type { StoredDelta, StoredObject } from "./format/pack.js";
+import { ingestPack } from "./format/pack-read.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 import type { Sql } from "./sql.js";
@@ -28,12 +29,16 @@ interface Context {
   limits: Limits;
 }
 
-/** Stores the pack's objects in transactions of about BATCH_BYTES; returns how many. */
-async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer): Promise<number> {
+/** How far a push's storing got: a refusal after the first batch leaves objects for gc. */
+interface Stored {
+  batches: number;
+}
+
+/** Stores the pack's objects in transactions of about BATCH_BYTES. */
+async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer, stored: Stored): Promise<void> {
   const t = performance.now();
   let batch: { o: StoredObject; delta: StoredDelta | undefined }[] = [];
   let size = 0;
-  let batches = 0;
 
   const flush = async () => {
     if (!batch.length) return;
@@ -45,7 +50,7 @@ async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer):
     await d.transaction(async (tx) => {
       for (const { o, delta } of b) await putStored(tx, o, delta);
     });
-    batches++;
+    stored.batches++;
     await hooks.afterObjectBatch?.(b.length);
   };
 
@@ -57,9 +62,7 @@ async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer):
   }, { maxObjects: limits.maxObjects, maxObjectBytes: limits.maxFileBytes });
 
   await flush();
-  log.info("push stored", { objects: n, transactions: batches, ms: Math.round(performance.now() - t) });
-
-  return n;
+  log.info("push stored", { objects: n, transactions: stored.batches, ms: Math.round(performance.now() - t) });
 }
 
 const refused = (moves: RefMove[], unpack: string, reason: string, clean: boolean): ReceiveResult => ({
@@ -79,17 +82,20 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
 export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
   if (pack.length > ctx.limits.maxPushBytes) return tooLargePush(moves, ctx.limits.maxPushBytes);
 
+  const stored: Stored = { batches: 0 };
+
   try {
-    await storePack(d, ctx, pack);
+    await storePack(d, ctx, pack, stored);
   } catch (e) {
-    // Limits are checked before the first object is stored: nothing to collect.
-    if (e instanceof LimitError) return refused(moves, e.message, e.message, true);
+    const clean = stored.batches === 0;
+
+    if (e instanceof LimitError) return refused(moves, e.message, e.message, clean);
 
     const why = (e instanceof Error ? e.message : String(e)).slice(0, 100);
 
     ctx.log.warn("push refused", { reason: why });
 
-    return refused(moves, why, "unpack failed", false);
+    return refused(moves, why, "unpack failed", clean);
   }
 
   await ctx.hooks.beforeRefUpdate?.();

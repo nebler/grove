@@ -12,6 +12,9 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS deltas (oid TEXT PRIMARY KEY, base TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
   "CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+  // Objects a push or a copy stored that no ref move has checked yet (connected.ts): until then
+  // nothing says the objects they name exist.
+  "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
 ];
 
 export async function migrate(d: Sql) {
@@ -60,8 +63,9 @@ export async function putObject(d: Sql, type: ObjectType, data: Uint8Array): Pro
   return oid;
 }
 
-/** Stores an object as it came in a pack, and the delta it came as. */
+/** Stores an object as it came in a pack (in quarantine if it is new), and the delta it came as. */
 export async function putStored(d: Sql, o: StoredObject, delta: StoredDelta | undefined) {
+  await d.execute("INSERT OR IGNORE INTO quarantine (oid) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM objects WHERE oid = ?)", o.oid, o.oid);
   await d.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
 
   if (delta) await putDelta(d, o.oid, delta);

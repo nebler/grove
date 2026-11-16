@@ -1,5 +1,6 @@
 // Git's smart HTTP protocol, for any host: fetch over protocol v2 (and v1 for old clients), push
 // over v1 (all git uses for push). Built on Repository's public methods only.
+import { constants } from "node:buffer";
 import { gunzipSync } from "node:zlib";
 import { ZERO } from "./format/objects.js";
 import { DELIM, FLUSH, pkt, readPktLines, sideband } from "./format/pktline.js";
@@ -10,6 +11,9 @@ import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
 
 const AGENT = "agent=grove/0.1";
+
+// A fetch's request is its wants and haves: a few MiB even for a repository with many refs.
+const NEGOTIATION_BYTES = 8 << 20;
 const UPLOAD_RESULT = "application/x-git-upload-pack-result";
 const RECEIVE_RESULT = "application/x-git-receive-pack-result";
 
@@ -49,6 +53,8 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
   const { service, advertisement } = found;
 
+  if (request.method !== (advertisement ? "GET" : "POST")) return { response: text("method not allowed", 405) };
+
   if (!access.read) return { response: text("authentication required", 401, { "www-authenticate": 'Basic realm="grove"' }) };
 
   const { readOnly, defaultBranch } = await repo.settings();
@@ -69,7 +75,9 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
   if (service === "git-receive-pack") return receivePack(repo, request);
 
-  const { body } = await readBody(request, Infinity);
+  const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
+
+  if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES >> 20} MiB`, 413) };
 
   return { response: v2 ? await uploadPackV2(repo, body, defaultBranch) : await uploadPackV1(repo, body) };
 }
@@ -105,30 +113,37 @@ interface Body {
 }
 
 /**
- * Reads a request body, keeping at most `max` bytes. Past that the rest is read and dropped,
- * so the client still gets our answer (git reports it) rather than a broken connection.
+ * Reads a request body, holding at most `max` bytes, compressed and again decompressed. Past
+ * that a push's body is read and dropped (`drain`), so git still gets our answer and reports
+ * it rather than a broken connection; any other body is left unread.
  */
-async function readBody(req: Request, max: number): Promise<Body> {
+async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
   const parts: Buffer[] = [];
   let n = 0;
-  let tooLarge = false;
 
   if (req.body) {
     for await (const chunk of req.body) {
       n += chunk.length;
 
-      if (n > max) tooLarge = true;
-      else parts.push(Buffer.from(chunk));
+      if (n <= max) parts.push(Buffer.from(chunk));
+      else if (!drain) break;
     }
   }
 
   const b = Buffer.concat(parts);
 
-  if (tooLarge || req.headers.get("content-encoding") !== "gzip") return { body: b, tooLarge };
+  // A push's commands come first, so the head of one that is too large still names its refs.
+  if (n > max) return { body: b, tooLarge: true };
 
-  const body = max === Infinity ? gunzipSync(b) : gunzipSync(b, { maxOutputLength: max + 1 });
+  if (req.headers.get("content-encoding") !== "gzip") return { body: b, tooLarge: false };
 
-  return { body, tooLarge: body.length > max };
+  try {
+    return { body: gunzipSync(b, { maxOutputLength: Math.min(max, constants.MAX_LENGTH) }), tooLarge: false };
+  } catch (e) {
+    if (e instanceof RangeError) return { body: Buffer.alloc(0), tooLarge: true };
+
+    throw e;
+  }
 }
 
 /** A side-band-64k stream (band 1) of the pack in 1 MiB packets, then a flush. */
@@ -268,7 +283,7 @@ function report(r: ReceiveResult): Response {
 }
 
 async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
-  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes);
+  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
   const { lines, end } = readPktLines(body);
   const moves = parseMoves(lines);
   const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(end), moves);

@@ -1,7 +1,8 @@
 // Which objects a fetch sends, and the pack that carries them: commits the client lacks, the
 // trees and blobs it lacks, and each object as the delta it was pushed as when that's possible.
 import { parseCommit, parseTree, tagTarget } from "./format/objects.js";
-import { type PackEntry, packStream } from "./format/pack.js";
+import type { PackEntry } from "./format/pack.js";
+import { packStream } from "./format/pack-write.js";
 import type { Log } from "./seams.js";
 import type { Sql } from "./sql.js";
 import { deltaBases, getDeltas, getMany, getRefs, inflate } from "./storage.js";

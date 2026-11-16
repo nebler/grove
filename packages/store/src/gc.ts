@@ -11,6 +11,10 @@ const READ_BATCH = 400;
 const DELETE_BYTES = 32 << 20;
 const DELETE_ROWS = 500;
 
+async function inBatches(oids: string[], n: number, fn: (part: string[]) => Promise<void>) {
+  for (let i = 0; i < oids.length; i += n) await fn(oids.slice(i, i + n));
+}
+
 /** Thrown inside a delete transaction when a write began after marking; nothing is deleted. */
 export class GcRaced extends Error {}
 
@@ -94,6 +98,13 @@ export async function collectGarbage(d: Sql, log: Log, unchanged: () => boolean)
     if (!live.has(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
   }
 
+  // A dead object may be out of quarantine (a deleted branch's) while its children go first:
+  // all of them go back into quarantine before anything is deleted, so a gc killed half-way
+  // never leaves an object that counts as whole without the objects it names.
+  await inBatches([...dead.keys()], DELETE_ROWS, async (b) => {
+    await d.execute(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(b.length)})`, ...b);
+  });
+
   let batch: string[] = [];
   let size = 0;
   let deleted = 0;
@@ -106,8 +117,7 @@ export async function collectGarbage(d: Sql, log: Log, unchanged: () => boolean)
     await d.transaction(async (tx) => {
       if (!unchanged()) throw new GcRaced("a write began during gc");
 
-      await tx.execute(`DELETE FROM objects WHERE oid IN (${marks(b.length)})`, ...b);
-      await tx.execute(`DELETE FROM deltas WHERE oid IN (${marks(b.length)})`, ...b);
+      for (const table of ["objects", "deltas", "quarantine"]) await tx.execute(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
     });
     deleted += b.length;
   };

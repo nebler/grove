@@ -225,6 +225,30 @@ check "numeric codes: ALREADY_EXISTS 10201, NOT_FOUND 10200, INVALID_TTL 10103, 
 OUT=$(TIMES=2 api $NS fork $R $R-twice)
 check "two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)" '[ "$(echo "$OUT" | grep -c "\"token\"")" = 1 ] && echo "$OUT" | grep -q "FORK_IN_PROGRESS.*10303"'
 
+echo "== hostile input: bounded in memory, refused before it is trusted"
+hostile() { podman exec -w /w/packages/rivet $C npx tsx scripts/hostile.ts "$@"; }
+# The grove process's peak memory (VmHWM) in MiB: a high-water mark, so it shows what a request cost at its worst.
+hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
+post() { curl -s --max-time 300 -H "content-type: application/x-git-$2-request" "${@:4}" --data-binary @"$3" "$(url $1 $LR)/git-$2"; }
+STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
+hostile bomb 3 > bomb.req; post $LT receive-pack bomb.req > bomb.out
+check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread" 'grep -aq "unpack zlib stream makes more than the 1 bytes" bomb.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/bomb'
+hostile bases 100 > bases.req; post $LT receive-pack bases.req > bases.out
+check "100 delta bases of 30 MiB (3 GB to hold at once) from a 3 MiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
+RQ=$(api $NS createToken $LR read 3600 | field plaintext)
+hostile gzip-fetch 3 > gz.req
+check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
+H1=$(hwm); echo "   grove's peak memory: $H0 MiB before, $H1 MiB after"
+check "the server stayed up, and its peak memory grew by under 700 MiB" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt 700 ]'
+hostile dangling > dg.req; post $LT receive-pack dg.req > dg.out
+check "a branch at a commit whose tree is missing: refused, no branch" 'grep -aq "ng refs/heads/dangling missing tree 1111" dg.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/dangling'
+hostile on-dangling > od.req; post $LT receive-pack od.req > od.out
+check "a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)" 'grep -aq "ng refs/heads/on-dangling missing tree 1111" od.out && ! git ls-remote "$(url $LT $LR)" | grep -q on-dangling'
+hostile blob-branch > bb.req; post $LT receive-pack bb.req > bb.out
+check "a branch at a blob: refused" 'grep -aq "ng refs/heads/blobby .* is a blob, not a commit" bb.out && ! git ls-remote "$(url $LT $LR)" | grep -q blobby'
+check "after the hostile pushes the repo still clones and fscks" 'rm -rf lim-clone && git clone -q "$(url $LT $LR)" lim-clone 2>/dev/null && git -C lim-clone fsck --full --strict >/dev/null 2>&1'
+rm -f bomb.req bases.req gz.req
+
 echo "== list and delete"
 OUT=$(api $NS list)
 check "list shows the repo and its forks" 'echo "$OUT" | grep -q "\"$R\"" && echo "$OUT" | grep -q "\"$R-fork\""'

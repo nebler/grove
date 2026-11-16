@@ -87,3 +87,14 @@ export function tagTarget(data: Uint8Array): string | null {
   return /^object ([0-9a-f]{40})/.exec(dec.decode(data))?.[1] ?? null;
 }
 
+const OBJECT_TYPES = new Set<string>(["commit", "tree", "blob", "tag"]);
+
+const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined && OBJECT_TYPES.has(s);
+
+/** The type an annotated tag says its object is. */
+export function tagTargetType(data: Uint8Array): ObjectType | null {
+  const t = /^type (\w+)$/m.exec(dec.decode(data))?.[1];
+
+  return isObjectType(t) ? t : null;
+}
+
