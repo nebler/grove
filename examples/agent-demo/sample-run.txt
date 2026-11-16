@@ -1,0 +1,16 @@
+18:25:26  run 1116-182526: 3 agents (haiku), namespace demo
+18:25:31  seed demo/seed-1116-182526 pushed at 95584778: FAILED (errors=13)
+18:25:33  fork demo/seed-1116-182526-try1 in 39 ms
+18:25:35  fork demo/seed-1116-182526-try2 in 38 ms
+18:25:37  fork demo/seed-1116-182526-try3 in 33 ms
+18:25:37  agents working…
+18:26:06  agents done
+
+agent  fork                     tests     changed        time     commit
+1      demo/seed-1116-182526-try1 13/13     +21 lines      22s      22c66887
+2      demo/seed-1116-182526-try2 13/13     +26 lines      28s      707a506a
+3      demo/seed-1116-182526-try3 13/13     +25 lines      18s      044b22cd
+18:26:07  winner: agent 1; demo/seed-1116-182526 main is now 22c6688
+18:26:09  deleted demo/seed-1116-182526-try2
+18:26:11  deleted demo/seed-1116-182526-try3
+18:26:12  fresh clone of demo/seed-1116-182526: OK; 2 commits; fsck ok
