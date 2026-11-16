@@ -18,12 +18,12 @@ ssh -f -N -L 18787:127.0.0.1:8787 root@<server>
 examples/agent-demo/run.sh 3          # AGENT_MODEL=haiku AGENT_SECONDS=300 by default
 ```
 
-A real run (`sample-run.txt`, 2026-11-16, 46 s end to end):
+A real run (2026-11-16, 46 s end to end; `sample-run.txt` has a later one, after the package split):
 
 ```
 agent  fork                         tests   changed     time   commit
-1      agent-demo/seed-1116-182526-try1   13/13   +21 lines   22s    22c66887
-2      agent-demo/seed-1116-182526-try2   13/13   +26 lines   28s    707a506a
-3      agent-demo/seed-1116-182526-try3   13/13   +25 lines   18s    044b22cd
+1      demo/seed-1116-182526-try1   13/13   +21 lines   22s    22c66887
+2      demo/seed-1116-182526-try2   13/13   +26 lines   28s    707a506a
+3      demo/seed-1116-182526-try3   13/13   +25 lines   18s    044b22cd
 winner: agent 1
 ```
