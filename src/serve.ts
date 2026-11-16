@@ -329,8 +329,11 @@ export async function uploadPackV1(d: Db, body: Buffer): Promise<Response> {
   return streamResponse(concat(pkt("NAK\n"), packSection(d, oids, known, { ofs: caps.includes("ofs-delta"), thin: false })), type);
 }
 
-/** Push: objects first, in batches; then each ref moves only if it still has the value the client saw. */
-export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise<Response> {
+/**
+ * Push: objects first, in batches; then each ref moves only if it still has the value the client
+ * saw. `clean` is false when objects may have been stored that no ref reaches (a gc's job).
+ */
+export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise<{ res: Response; clean: boolean }> {
   const { lines, end } = readPktLines(body);
   const cmds = lines.map((l) => {
     const [oldOid, newOid, name] = l.toString("utf8").replace(/\n$/, "").split("\0")[0].split(" ");
@@ -368,7 +371,7 @@ export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise
   } catch (e) {
     status.push(`unpack ${String((e as Error).message).slice(0, 100)}\n`);
     for (const cmd of cmds) status.push(`ng ${cmd.name} unpack failed\n`);
-    return report(status);
+    return { res: report(status), clean: false };
   }
   await transaction(async (tx) => {
     for (const cmd of cmds) {
@@ -380,7 +383,7 @@ export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise
       status.push(`ok ${cmd.name}\n`);
     }
   });
-  return report(status);
+  return { res: report(status), clean: status.every((s) => !s.startsWith("ng ")) };
 }
 
 function report(status: string[]) {

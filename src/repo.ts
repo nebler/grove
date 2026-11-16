@@ -2,6 +2,7 @@
 // Git's smart HTTP protocol is served from onRequest (see serve.ts); the file API is actions.
 import { actor, UserError } from "rivetkit";
 import { db } from "rivetkit/db";
+import { GcRaced, collectGarbage } from "./gc.ts";
 import { type Commit, type TreeEntry, encodeCommit, encodeTree, parseCommit, parseTree } from "./git.ts";
 import {
   type Db, advertise, fullRef, getObject, getRefs, putObject, readBody, receivePack, uploadPackV1, uploadPackV2,
@@ -9,6 +10,18 @@ import {
 
 export interface RepoInput { defaultBranch?: string; description?: string }
 export interface ForkInput { readOnly?: boolean; defaultBranchOnly?: boolean; description?: string }
+
+// How long after a failed or interrupted push its leftover objects are collected.
+const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
+
+/** Schedules a gc unless one is already due; `gcAt` in meta survives restarts, as the schedule does. */
+async function scheduleGc(c: { db: Db; schedule: { after(ms: number, action: string): Promise<string> } }, ms = GC_DELAY_MS) {
+  const at = Number((await c.db.execute("SELECT v FROM meta WHERE k = 'gcAt'"))[0]?.v ?? 0);
+  if (at > Date.now()) return;
+  await c.schedule.after(ms, "gc");
+  await c.db.execute("INSERT OR REPLACE INTO meta VALUES ('gcAt', ?)", String(Date.now() + ms));
+  console.log(`GC scheduled in ${Math.round(ms / 1000)} s`);
+}
 
 async function getMeta(d: Db): Promise<Record<string, string>> {
   const rows = await d.execute("SELECT k, v FROM meta");
@@ -84,6 +97,10 @@ function tokenFrom(req: Request): string | null {
 // ---- the actor ----
 
 export const repo = actor({
+  // Only this actor writes its repository, and a crash ends its pushes, so these in-memory
+  // counters are exact: `pushing` is the pushes under way, `writes` counts every push and commit
+  // begun (a gc gives up if it moved while marking).
+  createVars: () => ({ pushing: 0, writes: 0 }),
   db: db({
     onMigrate: async (d) => {
       // z: the zlib-compressed content, which is also the object's body in a packfile.
@@ -111,6 +128,13 @@ export const repo = actor({
       await c.db.execute("DELETE FROM refs WHERE name <> ?", fullRef(m.defaultBranch));
     }
   },
+  // A push that was under way when the process died left objects no ref reaches.
+  onWake: async (c) => {
+    if ((await c.db.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length) {
+      await scheduleGc(c);
+      await c.db.execute("DELETE FROM meta WHERE k = 'pushStarted'");
+    }
+  },
   onRequest: async (c, req) => {
     const [ns, name] = c.key as string[];
     const url = new URL(req.url);
@@ -133,7 +157,19 @@ export const repo = actor({
       });
     }
     const body = await readBody(req);
-    if (service === "git-receive-pack") return receivePack(c.db, (fn) => (c.db as any).transaction(fn), body);
+    if (service === "git-receive-pack") {
+      c.vars.writes++;
+      if (c.vars.pushing++ === 0) await c.db.execute("INSERT OR REPLACE INTO meta VALUES ('pushStarted', ?)", String(Date.now()));
+      let clean = false;
+      try {
+        const r = await receivePack(c.db, (fn) => (c.db as any).transaction(fn), body);
+        clean = r.clean;
+        return r.res;
+      } finally {
+        if (--c.vars.pushing === 0) await c.db.execute("DELETE FROM meta WHERE k = 'pushStarted'");
+        if (!clean) await scheduleGc(c);
+      }
+    }
     return v2 ? uploadPackV2(c.db, body, meta.defaultBranch) : uploadPackV1(c.db, body);
   },
   actions: {
@@ -147,6 +183,7 @@ export const repo = actor({
       const meta = await getMeta(c.db);
       if (meta.readOnly === "1") throw new UserError("repository is read-only", { code: "read_only" });
       const ref = fullRef(args.branch ?? meta.defaultBranch);
+      c.vars.writes++;
       const result = await (c.db as any).transaction(async (tx: Db) => {
         const cur = ((await tx.execute("SELECT oid FROM refs WHERE name = ?", ref))[0]?.oid as string | undefined) ?? null;
         if (args.expect !== undefined && args.expect !== cur) {
@@ -190,6 +227,21 @@ export const repo = actor({
         at = cm.parents[0] ?? null;
       }
       return out;
+    },
+    /** Deletes objects no ref reaches. Waits for pushes under way; runs on a schedule after a failed push. */
+    gc: async (c) => {
+      if (c.vars.pushing) { await scheduleGc(c, 60_000); return { deferred: "a push is under way" }; }
+      const writes = c.vars.writes;
+      try {
+        const r = await collectGarbage(c.db, (fn) => (c.db as any).transaction(fn), () => c.vars.writes === writes && c.vars.pushing === 0);
+        await c.db.execute("DELETE FROM meta WHERE k = 'gcAt'");
+        return r;
+      } catch (e) {
+        if (!(e instanceof GcRaced)) throw e;
+        await c.db.execute("DELETE FROM meta WHERE k = 'gcAt'");
+        await scheduleGc(c, 60_000);
+        return { deferred: "a write began during gc" };
+      }
     },
     destroy: (c) => { c.destroy(); return true; },
   },

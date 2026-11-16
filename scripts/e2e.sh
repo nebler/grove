@@ -164,6 +164,12 @@ echo "   after restart: $(echo "$OUT" | field objects) objects stored (the push'
 check "after restart the branch is where it was before the push" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$BASE" ]'
 git clone -q "$(url $CT $CR)" crash-clone 2>&1 | tail -1
 check "after restart a clone passes git fsck --strict" 'git -C crash-clone fsck --full --strict >/dev/null 2>&1 && [ "$(git -C crash-clone rev-parse HEAD)" = "$BASE" ]'
+check "the repo woke with an unfinished push and scheduled a gc" 'echo "$OUT" | grep -q "\"gcAt\""'
+OUT=$(api $NS/$CR gc); echo "   gc: $(echo "$OUT" | tr -d '\n ')"
+OUT=$(api $NS/$CR info)
+check "gc removed the killed push's objects (3 left: base's commit, tree, blob)" '[ "$(echo "$OUT" | field objects)" = 3 ]'
+git clone -q "$(url $CT $CR)" crash-gc 2>&1 | tail -1
+check "after gc the repo clones and passes git fsck --strict" 'git -C crash-gc fsck --full --strict >/dev/null 2>&1 && [ "$(git -C crash-gc rev-parse HEAD)" = "$BASE" ]'
 (cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
 check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
 
@@ -197,6 +203,8 @@ if [ "${BIG:-0}" = 1 ]; then
   OUT=$(api $NS fork $R-express $R-express-fork); echo "   Rivet fork of express: $(echo "$OUT" | field forkMs) ms"
   EFT=$(echo "$OUT" | field token)
   check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'
+  OUT=$(api $NS/$R-express gc); echo "   gc of express: $(echo "$OUT" | tr -d '\n ')"
+  check "gc of express finds every object reachable and deletes none" 'echo "$OUT" | grep -q "\"deleted\": 0"'
 fi
 
 if [ "${SELFHOST:-0}" = 1 ]; then
