@@ -1,0 +1,67 @@
+== create
+PASS  create returns a remote and a token
+PASS  create again: ALREADY_EXISTS
+PASS  bad name: INVALID_REPO_NAME
+== push a repo with dirs, a binary, an executable, a symlink, a branch and tags
+PASS  push main, feature and tags
+PASS  ls-remote equals local refs (incl. HEAD)
+== clone
+PASS  clone: HEAD equals pushed main
+PASS  clone: files identical (binary, symlink, exec bit)
+PASS  clone: git fsck --full --strict
+PASS  clone: annotated tag intact
+== file API
+PASS  read a nested file
+PASS  log matches git log
+PASS  commit through the API
+warning: no common commits
+PASS  git pull gets the API commit (fast-forward)
+PASS  API commit: new file there, deleted file gone, others kept
+PASS  API commit passes git fsck --strict
+PASS  commit with a stale expect: conflict
+== incremental push (thin pack against objects the server has)
+PASS  incremental push lands; API reads it
+== two pushes race on one branch
+PASS  the loser was refused by the server's compare-and-set
+PASS  exactly one push wins
+PASS  the branch is the winner's commit
+== fork
+   Rivet fork: 38 ms
+PASS  fork returns a token
+PASS  fork has the source's main
+PASS  defaultBranchOnly: fork has no feature branch
+PASS  source still has its feature branch
+PASS  push to the fork moves the fork
+PASS  the source is unchanged
+PASS  fork's info shows its fork chain
+PASS  fork onto a taken name: ALREADY_EXISTS
+PASS  readOnly fork: clone works, push refused with 403
+== tokens
+PASS  no token: refused with 401
+PASS  wrong token: refused
+PASS  a fork's token does not open the source
+PASS  read token: clone works, push refused with 403
+PASS  revoked token: refused
+PASS  ttl below 60 s: INVALID_TTL
+== events: a watcher sees the API commit
+PASS  branchMoved event received with the new commit
+== crash: the server is SIGKILLed in the middle of a push
+PASS  the push stopped at the hook (objects written, refs not yet)
+PASS  the killed push failed for the client
+   after restart: 172 objects stored (the push's first batch stayed, unreferenced)
+PASS  after restart the branch is where it was before the push
+PASS  after restart a clone passes git fsck --strict
+PASS  the same push, retried, succeeds
+== list and delete
+PASS  list shows the repo and its forks
+PASS  deleted repo: NOT_FOUND
+PASS  deleted repo: git refused
+== a real repository: expressjs/express
+   push: 13 s
+   clone: 55 s
+PASS  express: same HEAD, same commit count
+PASS  express: git fsck --full --strict
+   Rivet fork of express: 178 ms
+PASS  express fork has the same main
+
+passed 47, failed 0   (work dir /tmp/grove-e2e.isOt)

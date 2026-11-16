@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# End-to-end proof, with the real git CLI against grove. Runs on the server where grove runs.
+# Usage: scripts/e2e.sh        (BIG=1 also pushes and clones expressjs/express)
+set -uo pipefail
+W=$(mktemp -d /tmp/grove-e2e.XXXX)
+NS=e2e
+R=r$RANDOM
+PASS=0; FAIL=0
+export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+api() { podman exec -w /w grove npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
+field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
+url() { echo "http://x:$1@127.0.0.1:8787/$NS/$2.git"; }
+ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
+bad() { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+cd "$W"
+
+echo "== create"
+OUT=$(api $NS create $R '{"description":"e2e"}')
+T=$(echo "$OUT" | field token)
+check "create returns a remote and a token" '[ -n "$T" ] && echo "$OUT" | grep -q "/$NS/$R.git"'
+OUT=$(api $NS create $R)
+check "create again: ALREADY_EXISTS" 'echo "$OUT" | grep -q ALREADY_EXISTS'
+OUT=$(api $NS create "Bad Name!")
+check "bad name: INVALID_REPO_NAME" 'echo "$OUT" | grep -q INVALID_REPO_NAME'
+
+echo "== push a repo with dirs, a binary, an executable, a symlink, a branch and tags"
+git init -q -b main src && cd src
+mkdir -p a/b/c && echo hello > README.md && echo deep > a/b/c/deep.txt
+head -c 300000 /dev/urandom > blob.bin && printf '#!/bin/sh\necho hi\n' > run.sh && chmod +x run.sh && ln -s README.md link
+git add -A && git commit -qm "first"
+for i in 1 2 3; do echo "line $i" >> README.md; git commit -qam "change $i"; done
+git tag v1 && git tag -a v1-annotated -m "annotated tag"
+git checkout -qb feature && echo f > feature.txt && git add -A && git commit -qm feature && git checkout -q main
+git push -q "$(url $T $R)" main feature --tags 2>&1 | tail -2
+check "push main, feature and tags" '[ "$(git ls-remote "$(url $T $R)" | wc -l)" -ge 5 ]'
+check "ls-remote equals local refs (incl. HEAD)" 'diff <(git ls-remote "$(url $T $R)" | grep -v "\^{}" | sort) <( (echo "$(git rev-parse main)	HEAD"; git show-ref | awk "{print \$1\"\t\"\$2}") | sort) >/dev/null'
+cd "$W"
+
+echo "== clone"
+git clone -q "$(url $T $R)" c1 2>&1 | tail -2
+check "clone: HEAD equals pushed main" '[ "$(git -C c1 rev-parse HEAD)" = "$(git -C src rev-parse main)" ]'
+check "clone: files identical (binary, symlink, exec bit)" 'diff -r --no-dereference -x .git src c1 >/dev/null && [ -x c1/run.sh ] && [ -L c1/link ]'
+check "clone: git fsck --full --strict" 'git -C c1 fsck --full --strict >/dev/null 2>&1'
+check "clone: annotated tag intact" '[ "$(git -C c1 cat-file -t v1-annotated)" = tag ]'
+
+echo "== file API"
+OUT=$(api $NS/$R read '{"path":"a/b/c/deep.txt"}')
+check "read a nested file" 'echo "$OUT" | grep -q "deep"'
+OUT=$(api $NS/$R log '{"limit":3}')
+check "log matches git log" '[ "$(echo "$OUT" | field oid)" = "$(git -C src rev-parse main)" ] && echo "$OUT" | grep -q "change 3"'
+HEAD=$(git -C src rev-parse main)
+OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"files\":{\"notes/agent.md\":\"written by an agent\\n\",\"README.md\":null},\"message\":\"agent edit\",\"author\":{\"name\":\"agent\",\"email\":\"agent@grove\"}}")
+AC=$(echo "$OUT" | field commit)
+check "commit through the API" '[ ${#AC} -eq 40 ]'
+git -C c1 pull -q --ff-only 2>&1 | tail -2
+check "git pull gets the API commit (fast-forward)" '[ "$(git -C c1 rev-parse HEAD)" = "$AC" ]'
+check "API commit: new file there, deleted file gone, others kept" '[ "$(cat c1/notes/agent.md)" = "written by an agent" ] && [ ! -e c1/README.md ] && [ -L c1/link ] && [ -x c1/run.sh ] && cmp -s c1/blob.bin src/blob.bin'
+check "API commit passes git fsck --strict" 'git -C c1 fsck --full --strict >/dev/null 2>&1'
+OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"files\":{\"x\":\"y\"},\"message\":\"stale\"}")
+check "commit with a stale expect: conflict" 'echo "$OUT" | grep -q conflict'
+
+echo "== incremental push (thin pack against objects the server has)"
+cd c1 && echo more >> notes/agent.md && git commit -qam "human edit" && git push -q origin main 2>&1 | tail -2; cd "$W"
+OUT=$(api $NS/$R read '{"path":"notes/agent.md"}')
+check "incremental push lands; API reads it" 'echo "$OUT" | grep -q more'
+
+echo "== two pushes race on one branch"
+git clone -q "$(url $T $R)" ra; git clone -q "$(url $T $R)" rb
+(cd ra && echo a > race && git add race && git commit -qm A) ; (cd rb && echo b > race && git add race && git commit -qm B)
+(cd ra && git push origin main >../ra.log 2>&1; echo $? > ../ra.rc) & (cd rb && git push origin main >../rb.log 2>&1; echo $? > ../rb.rc) & wait
+check "the loser was refused by the server's compare-and-set" 'cat ra.log rb.log | grep -q "stale info (ref moved)"'
+check "exactly one push wins" '[ $(( $(cat ra.rc) + $(cat rb.rc) )) -ne 0 ] && { [ "$(cat ra.rc)" = 0 ] || [ "$(cat rb.rc)" = 0 ]; }'
+WIN=$( [ "$(cat ra.rc)" = 0 ] && git -C ra rev-parse HEAD || git -C rb rev-parse HEAD )
+check "the branch is the winner's commit" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$WIN" ]'
+
+echo "== fork"
+MAIN=$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)
+START=$(date +%s%N)
+OUT=$(api $NS fork $R $R-fork '{"defaultBranchOnly":true,"description":"agent try"}')
+FT=$(echo "$OUT" | field token)
+echo "   Rivet fork: $(echo "$OUT" | field forkMs) ms"
+check "fork returns a token" '[ -n "$FT" ]'
+git clone -q "$(url $FT $R-fork)" f1 2>&1 | tail -2
+check "fork has the source's main" '[ "$(git -C f1 rev-parse HEAD)" = "$MAIN" ]'
+check "defaultBranchOnly: fork has no feature branch" '! git ls-remote "$(url $FT $R-fork)" | grep -q feature'
+check "source still has its feature branch" 'git ls-remote "$(url $T $R)" | grep -q refs/heads/feature'
+cd f1 && echo "fork only" > forked.txt && git add -A && git commit -qm "in the fork" && git push -q origin main 2>&1 | tail -2; cd "$W"
+check "push to the fork moves the fork" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$(git -C f1 rev-parse HEAD)" ]'
+check "the source is unchanged" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$MAIN" ]'
+OUT=$(api $NS/$R-fork info)
+check "fork's info shows its fork chain" 'echo "$OUT" | grep -q forkChain && echo "$OUT" | grep -q "\"$R\""'
+OUT=$(api $NS fork $R $R-fork)
+check "fork onto a taken name: ALREADY_EXISTS" 'echo "$OUT" | grep -q ALREADY_EXISTS'
+OUT=$(api $NS fork $R $R-ro '{"readOnly":true}')
+RT=$(echo "$OUT" | field token)
+git clone -q "$(url $RT $R-ro)" ro 2>&1 | tail -1
+(cd ro && echo x > x && git add x && git commit -qm x && git push -q origin main >../ro.log 2>&1); RC=$?
+check "readOnly fork: clone works, push refused with 403" '[ -d ro/.git ] && [ $RC -ne 0 ] && grep -q 403 ro.log'
+
+echo "== tokens"
+check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:8787/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8787/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
+check "wrong token: refused" '! git ls-remote "$(url grv_wrong $R)" >/dev/null 2>&1'
+check "a fork's token does not open the source" '! git ls-remote "$(url $FT $R)" >/dev/null 2>&1'
+OUT=$(api $NS createToken $R read 3600); RD=$(echo "$OUT" | field token); RID=$(echo "$OUT" | field id)
+git clone -q "$(url $RD $R)" rd 2>&1 | tail -1
+(cd rd && echo y > y && git add y && git commit -qm y && git push -q origin main >../rd.log 2>&1); RC=$?
+check "read token: clone works, push refused with 403" '[ -d rd/.git ] && [ $RC -ne 0 ] && grep -q 403 rd.log'
+api $NS revokeToken $RID >/dev/null
+check "revoked token: refused" '! git ls-remote "$(url $RD $R)" >/dev/null 2>&1'
+OUT=$(api $NS createToken $R write 5)
+check "ttl below 60 s: INVALID_TTL" 'echo "$OUT" | grep -q INVALID_TTL'
+
+echo "== events: a watcher sees the API commit"
+podman exec -w /w grove npx tsx scripts/watch.ts $NS/$R-fork 1 > ev.log 2>&1 & WP=$!
+sleep 4
+api $NS/$R-fork commit '{"files":{"ev.txt":"x"},"message":"for the watcher"}' >/dev/null
+wait $WP
+check "branchMoved event received with the new commit" 'grep -q "branchMoved" ev.log && grep -q "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" ev.log'
+
+echo "== crash: the server is SIGKILLed in the middle of a push"
+CR=$R-crash; OUT=$(api $NS create $CR); CT=$(echo "$OUT" | field token)
+git init -q -b main crash && (cd crash && echo base > base && git add -A && git commit -qm base && git push -q "$(url $CT $CR)" main)
+BASE=$(git -C crash rev-parse HEAD)
+(cd crash && for i in $(seq 1 400); do head -c 200000 /dev/urandom > f$i; done && git add -A && git commit -qm big)
+touch /root/grove/data/grove-pause-push
+(cd crash && git push -q "$(url $CT $CR)" main >../crash.log 2>&1) & PP=$!
+for i in $(seq 1 300); do podman logs --since 60s grove 2>&1 | grep -q "PAUSED after a batch" && break; sleep 0.1; done
+check "the push stopped at the hook (objects written, refs not yet)" 'podman logs --since 60s grove 2>&1 | grep -q "PAUSED after a batch"'
+podman kill -s KILL grove >/dev/null; wait $PP; PRC=$?
+rm -f /root/grove/data/grove-pause-push
+podman start grove >/dev/null; for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:6420/health && curl -s -o /dev/null http://127.0.0.1:8787/ && break; sleep 1; done; sleep 2
+check "the killed push failed for the client" '[ $PRC -ne 0 ]'
+OUT=$(api $NS/$CR info)
+echo "   after restart: $(echo "$OUT" | field objects) objects stored (the push's first batch stayed, unreferenced)"
+check "after restart the branch is where it was before the push" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$BASE" ]'
+git clone -q "$(url $CT $CR)" crash-clone 2>&1 | tail -1
+check "after restart a clone passes git fsck --strict" 'git -C crash-clone fsck --full --strict >/dev/null 2>&1 && [ "$(git -C crash-clone rev-parse HEAD)" = "$BASE" ]'
+(cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
+check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
+
+echo "== list and delete"
+OUT=$(api $NS list)
+check "list shows the repo and its forks" 'echo "$OUT" | grep -q "\"$R\"" && echo "$OUT" | grep -q "\"$R-fork\""'
+api $NS delete $R-ro >/dev/null
+OUT=$(api $NS get $R-ro)
+check "deleted repo: NOT_FOUND" 'echo "$OUT" | grep -q NOT_FOUND'
+check "deleted repo: git refused" '! git ls-remote "$(url $RT $R-ro)" >/dev/null 2>&1'
+
+if [ "${BIG:-0}" = 1 ]; then
+  echo "== a real repository: expressjs/express"
+  [ -d /root/grove-work/express ] || git clone -q --bare https://github.com/expressjs/express.git /root/grove-work/express
+  OUT=$(api $NS create $R-express); ET=$(echo "$OUT" | field token)
+  S=$(date +%s); git -C /root/grove-work/express push -q "$(url $ET $R-express)" master:refs/heads/main 2>&1 | tail -2; echo "   push: $(( $(date +%s) - S )) s"
+  S=$(date +%s); git clone -q "$(url $ET $R-express)" ex 2>&1 | tail -2; echo "   clone: $(( $(date +%s) - S )) s"
+  check "express: same HEAD, same commit count" '[ "$(git -C ex rev-parse HEAD)" = "$(git -C /root/grove-work/express rev-parse master)" ] && [ "$(git -C ex rev-list --count HEAD)" = "$(git -C /root/grove-work/express rev-list --count master)" ]'
+  check "express: git fsck --full --strict" 'git -C ex fsck --full --strict >/dev/null 2>&1'
+  OUT=$(api $NS fork $R-express $R-express-fork); echo "   Rivet fork of express: $(echo "$OUT" | field forkMs) ms"
+  EFT=$(echo "$OUT" | field token)
+  check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'
+fi
+
+echo
+echo "passed $PASS, failed $FAIL   (work dir $W)"
+[ $FAIL -eq 0 ]
