@@ -1,18 +1,32 @@
 #!/usr/bin/env bash
 # End-to-end proof, with the real git CLI against grove. Runs on the server where grove runs.
 # Usage: scripts/e2e.sh        (BIG=1 also pushes and clones expressjs/express)
+# The instance: GROVE_CONTAINER (grove), GROVE_DIR (/root/grove), GROVE_PORT (8787, the front door).
 set -uo pipefail
+C=${GROVE_CONTAINER:-grove}
+D=${GROVE_DIR:-/root/grove}
+P=${GROVE_PORT:-8787}
 W=$(mktemp -d /tmp/grove-e2e.XXXX)
+# The work dir holds clones of express (hundreds of MB): removed however the run ends.
+trap 'cd / && rm -rf "$W"' EXIT
 NS=e2e
 R=r$RANDOM
 PASS=0; FAIL=0
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-api() { podman exec -w /w grove npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
+api() { podman exec -w /w $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
 field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
-url() { echo "http://x:$1@127.0.0.1:8787/$NS/$2.git"; }
+url() { echo "http://x:$1@127.0.0.1:$P/$NS/$2.git"; }
 ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# Up: the front door answers and the engine inside the container is healthy (its port may not be on the host).
+wait_up() {
+  for _ in $(seq 1 90); do
+    curl -s -o /dev/null "http://127.0.0.1:$P/" && podman exec $C node -e 'fetch("http://127.0.0.1:6420/health").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break
+    sleep 1
+  done
+  sleep 2
+}
 cd "$W"
 
 echo "== create"
@@ -47,6 +61,13 @@ check "clone: annotated tag intact" '[ "$(git -C c1 cat-file -t v1-annotated)" =
 git -c protocol.version=0 clone -q "$(url $T $R)" c0 2>&1 | tail -2
 check "an old client (protocol v0/v1) can clone too" '[ "$(git -C c0 rev-parse HEAD)" = "$(git -C src rev-parse main)" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
 
+echo "== deltas: a pushed delta is sent back as a delta"
+DR=$R-delta; OUT=$(api $NS create $DR); DT=$(echo "$OUT" | field token)
+git init -q -b main dsrc && (cd dsrc && seq 1 20000 > big.txt && git add -A && git commit -qm v1 && for i in 2 3 4 5; do sed -i "${i}000s/.*/edit $i/" big.txt && git commit -qam v$i; done && git push -q "$(url $DT $DR)" main 2>&1 | tail -1)
+git clone -q "$(url $DT $DR)" dclone 2>&1 | tail -1
+SENT=$(podman logs --since 30s $C 2>&1 | grep "FETCH streamed" | tail -1); echo "   server: $SENT"
+check "a file edited 4 times is cloned as deltas, and passes fsck" '[ "$(echo "$SENT" | sed -n "s/.*(\([0-9]*\) as deltas).*/\1/p")" -ge 4 ] && git -C dclone fsck --full --strict >/dev/null 2>&1 && cmp -s dsrc/big.txt dclone/big.txt'
+
 echo "== file API"
 OUT=$(api $NS/$R read '{"path":"a/b/c/deep.txt"}')
 check "read a nested file" 'echo "$OUT" | grep -q "deep"'
@@ -59,7 +80,7 @@ check "commit through the API" '[ ${#AC} -eq 40 ]'
 git -C c1 pull --ff-only > pull.log 2>&1
 check "git pull gets the API commit (fast-forward)" '[ "$(git -C c1 rev-parse HEAD)" = "$AC" ]'
 check "pull negotiated: no \"no common commits\" warning" '! grep -q "no common commits" pull.log'
-SENT=$(podman logs --since 30s grove 2>&1 | grep "FETCH sending" | tail -1)
+SENT=$(podman logs --since 30s $C 2>&1 | grep "FETCH sending" | tail -1)
 echo "   server: $SENT"
 check "pull sent only the new commit's objects (<= 6)" '[ "$(echo "$SENT" | sed "s/.*sending \([0-9]*\).*/\1/")" -le 6 ]'
 check "API commit: new file there, deleted file gone, others kept" '[ "$(cat c1/notes/agent.md)" = "written by an agent" ] && [ ! -e c1/README.md ] && [ -L c1/link ] && [ -x c1/run.sh ] && cmp -s c1/blob.bin src/blob.bin'
@@ -106,7 +127,7 @@ git clone -q "$(url $RT $R-ro)" ro 2>&1 | tail -1
 check "readOnly fork: clone works, push refused with 403" '[ -d ro/.git ] && [ $RC -ne 0 ] && grep -q 403 ro.log'
 
 echo "== tokens"
-check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:8787/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8787/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
+check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
 check "wrong token: refused" '! git ls-remote "$(url grv_wrong $R)" >/dev/null 2>&1'
 check "a fork's token does not open the source" '! git ls-remote "$(url $FT $R)" >/dev/null 2>&1'
 OUT=$(api $NS createToken $R read 3600); RD=$(echo "$OUT" | field token); RID=$(echo "$OUT" | field id)
@@ -119,7 +140,7 @@ OUT=$(api $NS createToken $R write 5)
 check "ttl below 60 s: INVALID_TTL" 'echo "$OUT" | grep -q INVALID_TTL'
 
 echo "== events: a watcher sees the API commit"
-podman exec -w /w grove npx tsx scripts/watch.ts $NS/$R-fork 1 > ev.log 2>&1 & WP=$!
+podman exec -w /w $C npx tsx scripts/watch.ts $NS/$R-fork 1 > ev.log 2>&1 & WP=$!
 sleep 4
 api $NS/$R-fork commit '{"files":{"ev.txt":"x"},"message":"for the watcher"}' >/dev/null
 wait $WP
@@ -130,13 +151,13 @@ CR=$R-crash; OUT=$(api $NS create $CR); CT=$(echo "$OUT" | field token)
 git init -q -b main crash && (cd crash && echo base > base && git add -A && git commit -qm base && git push -q "$(url $CT $CR)" main)
 BASE=$(git -C crash rev-parse HEAD)
 (cd crash && for i in $(seq 1 400); do head -c 200000 /dev/urandom > f$i; done && git add -A && git commit -qm big)
-touch /root/grove/data/grove-pause-push
+touch $D/data/grove-pause-push
 (cd crash && git push -q "$(url $CT $CR)" main >../crash.log 2>&1) & PP=$!
-for i in $(seq 1 300); do podman logs --since 60s grove 2>&1 | grep -q "PAUSED after a batch" && break; sleep 0.1; done
-check "the push stopped at the hook (objects written, refs not yet)" 'podman logs --since 60s grove 2>&1 | grep -q "PAUSED after a batch"'
-podman kill -s KILL grove >/dev/null; wait $PP; PRC=$?
-rm -f /root/grove/data/grove-pause-push
-podman start grove >/dev/null; for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:6420/health && curl -s -o /dev/null http://127.0.0.1:8787/ && break; sleep 1; done; sleep 2
+for i in $(seq 1 300); do podman logs --since 60s $C 2>&1 | grep -q "PAUSED after a batch" && break; sleep 0.1; done
+check "the push stopped at the hook (objects written, refs not yet)" 'podman logs --since 60s $C 2>&1 | grep -q "PAUSED after a batch"'
+podman kill -s KILL $C >/dev/null; wait $PP; PRC=$?
+rm -f $D/data/grove-pause-push
+podman start $C >/dev/null; wait_up
 check "the killed push failed for the client" '[ $PRC -ne 0 ]'
 OUT=$(api $NS/$CR info)
 echo "   after restart: $(echo "$OUT" | field objects) objects stored (the push's first batch stayed, unreferenced)"
@@ -161,13 +182,16 @@ if [ "${BIG:-0}" = 1 ]; then
   S=$(date +%s); git -C /root/grove-work/express push -q "$(url $ET $R-express)" master:refs/heads/main 2>&1 | tail -2; echo "   push: $(( $(date +%s) - S )) s"
   S=$(date +%s%N); git clone -q "$(url $ET $R-express)" ex 2>&1 | tail -2; CL=$(( ($(date +%s%N) - S) / 1000000 )); echo "   clone: $CL ms"
   check "express clone under 10 s" '[ $CL -lt 10000 ]'
+  SRCPACK=$(du -k /root/grove-work/express/objects/pack/*.pack | awk '{s+=$1} END {print s}'); GOTPACK=$(du -k ex/.git/objects/pack/*.pack | awk '{s+=$1} END {print s}')
+  echo "   pack sent: $GOTPACK KiB; the source repo's pack: $SRCPACK KiB"
+  check "express: the pack sent is under 1.5x the source repo's pack (deltas reused)" '[ $(( GOTPACK * 2 )) -lt $(( SRCPACK * 3 )) ]'
   check "express: same HEAD, same commit count" '[ "$(git -C ex rev-parse HEAD)" = "$(git -C /root/grove-work/express rev-parse master)" ] && [ "$(git -C ex rev-list --count HEAD)" = "$(git -C /root/grove-work/express rev-list --count master)" ]'
   (cd ex && git commit -q --allow-empty -m one-more && git push -q origin main 2>&1 | tail -1)
   git clone -q --bare /root/grove-work/express exb 2>/dev/null
   git -C exb fetch "$(url $ET $R-express)" main > exf.log 2>&1
-  SENT=$(podman logs --since 30s grove 2>&1 | grep "FETCH sending" | tail -1); echo "   server: $SENT"
+  SENT=$(podman logs --since 30s $C 2>&1 | grep "FETCH sending" | tail -1); echo "   server: $SENT"
   check "fetch of one new commit into a full express clone sends 1 object" 'echo "$SENT" | grep -q "sending 1 objects"'
-  CG=$(podman inspect -f "{{.State.CgroupPath}}" grove)
+  CG=$(podman inspect -f "{{.State.CgroupPath}}" $C)
   echo "   container memory: now $(( $(cat /sys/fs/cgroup$CG/memory.current) >> 20 )) MiB, peak since start $(( $(cat /sys/fs/cgroup$CG/memory.peak) >> 20 )) MiB"
   check "express: git fsck --full --strict" 'git -C ex fsck --full --strict >/dev/null 2>&1'
   OUT=$(api $NS fork $R-express $R-express-fork); echo "   Rivet fork of express: $(echo "$OUT" | field forkMs) ms"
@@ -175,10 +199,10 @@ if [ "${BIG:-0}" = 1 ]; then
   check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'
 fi
 
-if podman ps --format "{{.Names}}" | grep -qx rivet-cp; then
+if [ "${SELFHOST:-0}" = 1 ]; then
   echo "== self-hosted: grove is a node of the rivet-cp control plane"
   RT=$(cat /root/rivet-cp/token)
-  check "grove runs no engine of its own" '! podman top grove comm | grep -q rivet-engine'
+  check "grove runs no engine of its own" '! podman top $C comm | grep -q rivet-engine'
   check "the control plane lists grove's node as connected" 'curl -s -H "Authorization: Bearer $RT" "http://127.0.0.1:6420/pools/default/nodes?namespace=default" | grep -q "\"connected\":true"'
   check "the control plane refuses calls without its token" '[ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:6420/actors?namespace=default&name=repo")" = 401 ]'
   BEFORE=$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)
@@ -191,5 +215,5 @@ if podman ps --format "{{.Names}}" | grep -qx rivet-cp; then
 fi
 
 echo
-if [ $FAIL -eq 0 ]; then cd / && rm -rf "$W"; echo "passed $PASS, failed 0"; else echo "passed $PASS, failed $FAIL   (work dir kept: $W)"; fi
+echo "passed $PASS, failed $FAIL"
 [ $FAIL -eq 0 ]

@@ -3,7 +3,7 @@
 import { existsSync } from "node:fs";
 import { deflateSync, gunzipSync, inflateSync } from "node:zlib";
 import {
-  type ObjectType, type StoredObject, DELIM, FLUSH, ZERO, hashObject, ingestPack, packStream,
+  type ObjectType, type PackEntry, type StoredDelta, type StoredObject, DELIM, FLUSH, ZERO, hashObject, ingestPack, packStream,
   fit, parseCommit, parseTree, pkt, readPktLines, sideband,
 } from "./git.ts";
 
@@ -16,6 +16,9 @@ const BATCH_BYTES = 8 << 20;
 // Test hook: crash tests stop a push here, after some objects and before the refs.
 const PAUSE_FILE = "/root/.rivetkit/grove-pause-push";
 const READ_BATCH = 400;
+// Longest delta chain we send, as git's pack.depth: chains grow with each push that deltas
+// against what the server had, and a client resolves each link.
+const MAX_DEPTH = 50;
 
 // ---- storage ----
 
@@ -56,7 +59,7 @@ export const fullRef = (b: string) => (b.startsWith("refs/") ? b : `refs/heads/$
  * The objects reachable from `wants` that the client doesn't have: commits not reachable from
  * the common `haves`, and trees and blobs not already in the trees of the commits at that border.
  */
-async function selectObjects(d: Db, wants: string[], common: string[]): Promise<string[]> {
+async function selectObjects(d: Db, wants: string[], common: string[]): Promise<{ oids: string[]; known: Set<string> }> {
   // Every commit the client has: the common haves and their ancestors.
   const have = new Set<string>();
   let frontier = common;
@@ -98,7 +101,7 @@ async function selectObjects(d: Db, wants: string[], common: string[]): Promise<
   const borderTrees = [...(await getMany(d, [...border])).values()].map((o) => parseCommit(inflateSync(o.z, fit(o.size))).tree);
   await walkTrees(d, borderTrees, (oid) => { if (known.has(oid)) return false; known.add(oid); return true; });
   await walkTrees(d, roots.filter((t) => !known.has(t)), (oid) => !known.has(oid) && add(oid));
-  return list;
+  return { oids: list, known };
 }
 
 /** Visits trees breadth-first; `visit` returns false to skip an object (and a tree's contents). */
@@ -117,11 +120,74 @@ async function walkTrees(d: Db, roots: string[], visit: (oid: string) => boolean
   }
 }
 
-async function* storedObjects(d: Db, oids: string[]): AsyncGenerator<StoredObject> {
+/** What the client said it accepts in a pack. */
+export interface PackOptions { ofs: boolean; thin: boolean }
+
+/**
+ * Which objects go as deltas, and in what order. An object goes as the delta it was pushed as
+ * when its base is in this pack (sent first) or, in a thin pack, already on the client; chains
+ * longer than MAX_DEPTH are cut by sending a link whole. A loop of deltas (possible only after
+ * gc removed a base and a later push brought it back as a delta) is cut the same way.
+ */
+async function planPack(d: Db, oids: string[], known: Set<string>, thin: boolean): Promise<{ order: string[]; base: Map<string, string> }> {
+  const sending = new Set(oids);
+  const base = new Map<string, string>();
   for (let i = 0; i < oids.length; i += READ_BATCH) {
     const part = oids.slice(i, i + READ_BATCH);
-    const objs = await getMany(d, part);
+    const rows = await d.execute(`SELECT oid, base FROM deltas WHERE oid IN (${part.map(() => "?").join(",")})`, ...part);
+    for (const r of rows) {
+      const b = r.base as string;
+      if (sending.has(b) || (thin && known.has(b))) base.set(r.oid as string, b);
+    }
+  }
+  const depth = new Map<string, number>();
+  for (const oid of oids) {
+    const chain: string[] = [];
+    const onChain = new Set<string>();
+    let cur = oid;
+    while (!depth.has(cur)) {
+      const b = base.get(cur);
+      if (b === undefined) { depth.set(cur, 0); break; }
+      if (!sending.has(b)) { depth.set(cur, 1); break; }
+      if (b === cur || onChain.has(b)) { base.delete(cur); depth.set(cur, 0); break; }
+      chain.push(cur); onChain.add(cur); cur = b;
+    }
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const o = chain[i];
+      const n = depth.get(base.get(o)!)! + 1;
+      if (n > MAX_DEPTH) { base.delete(o); depth.set(o, 0); } else depth.set(o, n);
+    }
+  }
+  // Bases before their deltas: each object after the chain of in-pack bases under it.
+  const order: string[] = [];
+  const placed = new Set<string>();
+  for (const oid of oids) {
+    const chain: string[] = [];
+    for (let cur: string | undefined = oid; cur !== undefined && !placed.has(cur); cur = sending.has(base.get(cur) ?? "") ? base.get(cur) : undefined) {
+      chain.push(cur);
+    }
+    for (let i = chain.length - 1; i >= 0; i--) { placed.add(chain[i]); order.push(chain[i]); }
+  }
+  return { order, base };
+}
+
+/** Loads the stored deltas for `oids`. */
+async function getDeltas(d: Db, oids: string[]): Promise<Map<string, StoredDelta>> {
+  const out = new Map<string, StoredDelta>();
+  if (!oids.length) return out;
+  const rows = await d.execute(`SELECT oid, base, size, hex(z) AS zh FROM deltas WHERE oid IN (${oids.map(() => "?").join(",")})`, ...oids);
+  for (const r of rows) out.set(r.oid as string, { base: r.base as string, size: r.size as number, z: Buffer.from(r.zh as string, "hex") });
+  return out;
+}
+
+async function* packEntries(d: Db, order: string[], base: Map<string, string>): AsyncGenerator<PackEntry> {
+  for (let i = 0; i < order.length; i += READ_BATCH) {
+    const part = order.slice(i, i + READ_BATCH);
+    const objs = await getMany(d, part.filter((o) => !base.has(o)));
+    const deltas = await getDeltas(d, part.filter((o) => base.has(o)));
     for (const oid of part) {
+      const dl = deltas.get(oid);
+      if (dl) { yield { oid, size: dl.size, z: dl.z, base: dl.base }; continue; }
       const o = objs.get(oid);
       if (!o) throw new Error(`missing object ${oid}`);
       yield o;
@@ -130,18 +196,19 @@ async function* storedObjects(d: Db, oids: string[]): AsyncGenerator<StoredObjec
 }
 
 /** A side-band-64k stream (band 1) of the pack, then a flush. */
-async function* packSection(d: Db, oids: string[]): AsyncGenerator<Buffer> {
+async function* packSection(d: Db, oids: string[], known: Set<string>, opts: PackOptions): AsyncGenerator<Buffer> {
   let buf: Buffer[] = [];
   let size = 0;
   let total = 0;
   const t = performance.now();
-  for await (const chunk of packStream(oids.length, storedObjects(d, oids))) {
+  const { order, base } = await planPack(d, oids, known, opts.thin);
+  for await (const chunk of packStream(order.length, packEntries(d, order, base), opts.ofs)) {
     buf.push(chunk); size += chunk.length; total += chunk.length;
     if (size >= 1 << 20) { yield* sideband(1, Buffer.concat(buf)); buf = []; size = 0; }
   }
   if (size) yield* sideband(1, Buffer.concat(buf));
   yield FLUSH;
-  console.log(`FETCH streamed ${oids.length} objects, ${(total / 1048576).toFixed(1)} MiB, in ${Math.round(performance.now() - t)} ms`);
+  console.log(`FETCH streamed ${oids.length} objects (${base.size} as deltas), ${(total / 1048576).toFixed(1)} MiB, in ${Math.round(performance.now() - t)} ms`);
 }
 
 function streamResponse(parts: AsyncGenerator<Buffer>, type: string): Response {
@@ -223,16 +290,18 @@ export async function uploadPackV2(d: Db, body: Buffer, defaultBranch: string): 
       const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
       if (common.length === 0) return new Response(Buffer.concat([...acks, FLUSH]), { headers: { "content-type": type } });
       acks.push(pkt("ready\n"), DELIM);
-      return sendPack(d, wants, common, Buffer.concat(acks), args.includes("include-tag"));
+      return sendPack(d, wants, common, Buffer.concat(acks), args.includes("include-tag"), packOptions(args));
     }
-    return sendPack(d, wants, common, Buffer.alloc(0), args.includes("include-tag"));
+    return sendPack(d, wants, common, Buffer.alloc(0), args.includes("include-tag"), packOptions(args));
   }
   return new Response(`unknown command ${command}`, { status: 400 });
 }
 
-async function sendPack(d: Db, wants: string[], common: string[], before: Buffer, includeTag: boolean): Promise<Response> {
+const packOptions = (args: string[]): PackOptions => ({ ofs: args.includes("ofs-delta"), thin: args.includes("thin-pack") });
+
+async function sendPack(d: Db, wants: string[], common: string[], before: Buffer, includeTag: boolean, opts: PackOptions): Promise<Response> {
   const t = performance.now();
-  const oids = await selectObjects(d, wants, common);
+  const { oids, known } = await selectObjects(d, wants, common);
   if (includeTag) {
     // Annotated tags pointing at objects we send come along (git's "auto-follow").
     const sent = new Set(oids);
@@ -244,7 +313,7 @@ async function sendPack(d: Db, wants: string[], common: string[], before: Buffer
     }
   }
   console.log(`FETCH sending ${oids.length} objects (client had ${common.length} common) selected in ${Math.round(performance.now() - t)} ms`);
-  return streamResponse(concat(before, pkt("packfile\n"), packSection(d, oids)), "application/x-git-upload-pack-result");
+  return streamResponse(concat(before, pkt("packfile\n"), packSection(d, oids, known, opts)), "application/x-git-upload-pack-result");
 }
 
 /** Protocol v1 (old clients): no negotiation, so the whole history is sent. */
@@ -253,9 +322,11 @@ export async function uploadPackV1(d: Db, body: Buffer): Promise<Response> {
   const wants = lines.map((l) => l.toString("utf8").trim()).filter((s) => s.startsWith("want ")).map((s) => s.split(" ")[1]);
   const type = "application/x-git-upload-pack-result";
   if (!/0009done\n|0008done/.test(body.toString("latin1"))) return new Response(pkt("NAK\n"), { headers: { "content-type": type } });
-  const oids = await selectObjects(d, wants, []);
+  const { oids, known } = await selectObjects(d, wants, []);
+  // v1 puts the client's capabilities after the first want; we don't advertise thin-pack there.
+  const caps = lines[0]?.toString("utf8").split(" ").slice(2).map((c) => c.trim()) ?? [];
   console.log(`FETCH (v1) sending ${oids.length} objects`);
-  return streamResponse(concat(pkt("NAK\n"), packSection(d, oids)), type);
+  return streamResponse(concat(pkt("NAK\n"), packSection(d, oids, known, { ofs: caps.includes("ofs-delta"), thin: false })), type);
 }
 
 /** Push: objects first, in batches; then each ref moves only if it still has the value the client saw. */
@@ -268,22 +339,25 @@ export async function receivePack(d: Db, transaction: Tx, body: Buffer): Promise
   const status: string[] = [];
   const t = performance.now();
   try {
-    let batch: StoredObject[] = [];
+    let batch: { o: StoredObject; delta?: StoredDelta }[] = [];
     let bytes = 0;
     let batches = 0;
     const flush = async () => {
       if (!batch.length) return;
       const b = batch; batch = []; bytes = 0;
       await transaction(async (tx) => {
-        for (const o of b) await tx.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
+        for (const { o, delta } of b) {
+          await tx.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
+          if (delta) await tx.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", o.oid, delta.base, delta.size, delta.z);
+        }
       });
       batches++;
       const m = process.memoryUsage();
       console.log(`PUSH batch ${batches}: ${b.length} objects; rss ${Math.round(m.rss / 1048576)} heap ${Math.round(m.heapUsed / 1048576)} external ${Math.round(m.external / 1048576)} MiB`);
       if (existsSync(PAUSE_FILE)) { console.log(`PAUSED after a batch of ${b.length} objects`); await new Promise((r) => setTimeout(r, 60_000)); }
     };
-    const n = await ingestPack(body.subarray(end), (oid) => getObject(d, oid), async (o) => {
-      batch.push(o); bytes += o.z.length + 100;
+    const n = await ingestPack(body.subarray(end), (oid) => getObject(d, oid), async (o, delta) => {
+      batch.push({ o, delta }); bytes += o.z.length + (delta?.z.length ?? 0) + 150;
       if (bytes >= BATCH_BYTES) await flush();
     });
     await flush();

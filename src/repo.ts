@@ -88,6 +88,9 @@ export const repo = actor({
     onMigrate: async (d) => {
       // z: the zlib-compressed content, which is also the object's body in a packfile.
       await d.execute("CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)");
+      // The delta an object was pushed as (its base, the delta's size and compressed bytes),
+      // reused when we send it; a table of its own so reading objects never walks past it.
+      await d.execute("CREATE TABLE IF NOT EXISTS deltas (oid TEXT PRIMARY KEY, base TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)");
       await d.execute("CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)");
       await d.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     },

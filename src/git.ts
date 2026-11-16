@@ -114,6 +114,15 @@ const NUM_TYPE: Record<number, ObjectType> = { 1: "commit", 2: "tree", 3: "blob"
 /** An object as stored: its zlib-compressed content, which is also its packfile body. */
 export interface StoredObject { oid: string; type: ObjectType; size: number; z: Buffer }
 
+/**
+ * A delta an object arrived as in a pushed pack: its base, the delta's own size and its
+ * compressed bytes (the pack entry's body). Kept so packs we send can reuse it, as git does.
+ */
+export interface StoredDelta { base: string; size: number; z: Buffer }
+
+/** One entry of a pack we send: a whole object, or (with `base`) a delta against `base`. */
+export interface PackEntry { oid: string; type?: ObjectType; size: number; z: Buffer; base?: string }
+
 interface Entry { offset: number; kind: number; size: number; start: number; end: number; baseOffset?: number; baseOid?: string }
 
 // zlib's sync calls allocate output in chunks of 16 KiB by default, so inflating 30,000 small
@@ -138,7 +147,7 @@ const inflatedLength = (b: Buffer, size: number): number => {
 export async function ingestPack(
   pack: Buffer,
   lookup: (oid: string) => Promise<{ type: ObjectType; data: Buffer } | null>,
-  sink: (o: StoredObject) => Promise<void>,
+  sink: (o: StoredObject, delta?: StoredDelta) => Promise<void>,
 ): Promise<number> {
   if (pack.length === 0) return 0;
   if (pack.subarray(0, 4).toString("ascii") !== "PACK") throw new Error("not a packfile");
@@ -185,7 +194,9 @@ export async function ingestPack(
   const done = async (e: Entry, type: ObjectType, data: Buffer, z: Buffer) => {
     const oid = hashObject(type, data);
     offsetOid.set(e.offset, oid);
-    await sink({ oid, type, size: data.length, z });
+    const base = e.kind === 6 ? offsetOid.get(e.baseOffset!) : e.baseOid;
+    const delta = base && base !== oid ? { base, size: e.size, z: Buffer.from(pack.subarray(e.start, e.end)) } : undefined;
+    await sink({ oid, type, size: data.length, z }, delta);
     if (baseUses.has(e.offset)) byOffset.set(e.offset, { type, data: exact(data) });
     if (baseOidUses.has(oid)) byOid.set(oid, { type, data: exact(data) });
   };
@@ -249,20 +260,29 @@ function applyDelta(base: Buffer, delta: Buffer): Buffer {
   return out;
 }
 
-function entryHeader(type: ObjectType, size: number): Buffer {
+function entryHeader(kind: number, size: number): Buffer {
   const head: number[] = [];
-  let c = (TYPE_NUM[type] << 4) | (size & 15);
+  let c = (kind << 4) | (size & 15);
   size = Math.floor(size / 16);
   while (size) { head.push(c | 0x80); c = size & 0x7f; size = Math.floor(size / 128); }
   head.push(c);
   return Buffer.from(head);
 }
 
+/** An ofs-delta's distance to its base, in git's big-endian base-128 with the +1 per byte. */
+function ofsBytes(distance: number): Buffer {
+  const out = [distance & 127];
+  while ((distance = Math.floor(distance / 128))) { distance--; out.unshift(128 | (distance & 127)); }
+  return Buffer.from(out);
+}
+
 /**
- * Streams a packfile of `count` stored objects (no deltas). Stored objects are already
- * compressed, so this only adds headers and the checksum.
+ * Streams a packfile of `count` entries. Stored objects and deltas are already compressed, so
+ * this only adds headers and the checksum. A delta whose base was sent earlier in this pack is
+ * an ofs-delta when `ofs` is allowed; otherwise it names its base (a ref-delta), which the
+ * caller guarantees is in the pack or, for a thin pack, on the client.
  */
-export async function* packStream(count: number, objects: AsyncIterable<StoredObject>): AsyncGenerator<Buffer> {
+export async function* packStream(count: number, entries: AsyncIterable<PackEntry>, ofs = true): AsyncGenerator<Buffer> {
   const sha = createHash("sha1");
   const header = Buffer.alloc(12);
   header.write("PACK", 0, "ascii");
@@ -270,10 +290,19 @@ export async function* packStream(count: number, objects: AsyncIterable<StoredOb
   header.writeUInt32BE(count, 8);
   sha.update(header);
   yield header;
+  // Where each entry starts, for ofs-deltas: an oid string and a number per object.
+  const offsets = new Map<string, number>();
+  let pos = 12;
   let n = 0;
-  for await (const o of objects) {
-    const h = entryHeader(o.type, o.size);
+  for await (const o of entries) {
+    let h: Buffer;
+    const baseAt = o.base !== undefined ? offsets.get(o.base) : undefined;
+    if (o.base === undefined) h = entryHeader(TYPE_NUM[o.type!], o.size);
+    else if (ofs && baseAt !== undefined) h = Buffer.concat([entryHeader(6, o.size), ofsBytes(pos - baseAt)]);
+    else h = Buffer.concat([entryHeader(7, o.size), Buffer.from(o.base, "hex")]);
+    offsets.set(o.oid, pos);
     sha.update(h); sha.update(o.z);
+    pos += h.length + o.z.length;
     yield Buffer.concat([h, o.z]);
     n++;
   }
