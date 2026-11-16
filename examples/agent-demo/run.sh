@@ -12,7 +12,7 @@ HOST=${GROVE_HOST:-root@178.105.167.141}
 LOCAL=${GROVE_LOCAL:-http://127.0.0.1:18787}
 MODEL=${AGENT_MODEL:-haiku}
 LIMIT=${AGENT_SECONDS:-300}
-NS=demo
+NS=agent-demo
 RUN=$(date +%m%d-%H%M%S)
 SEED=seed-$RUN
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -66,7 +66,7 @@ wait
 say "agents done"
 
 # 4. Score each fork from a fresh clone: tests passed, then fewest changed lines, then time.
-printf '\n%-6s %-28s %-7s %-11s %-6s %s\n' agent fork tests changed time commit
+printf '\n%-6s %-34s %-7s %-11s %-6s %s\n' agent fork tests changed time commit
 SCORES=()
 for i in $(seq 1 "$N"); do
   c="$W/check$i"
@@ -79,7 +79,7 @@ print(r.testsRun - len(r.failures) - len(r.errors), r.testsRun)' 2>/dev/null || 
   changed=$(git -C "$c" diff --shortstat "$BASE" HEAD | sed 's/.* \([0-9]*\) insertion.*/\1/; s/^ *$/0/')
   t=$(cat "$W/time$i" 2>/dev/null || echo "$LIMIT")
   [ "$head" = "$BASE" ] && changed=0
-  printf '%-6s %-28s %-7s %-11s %-6s %s\n' "$i" "$NS/$SEED-try$i" "$passed/$ran" "+${changed} lines" "${t}s" "${head:0:8}"
+  printf '%-6s %-34s %-7s %-11s %-6s %s\n' "$i" "$NS/$SEED-try$i" "$passed/$ran" "+${changed} lines" "${t}s" "${head:0:8}"
   SCORES+=("$passed $(( 100000 - changed )) $(( 100000 - t )) $i")
 done
 WIN=$(printf '%s\n' "${SCORES[@]}" | sort -k1,1nr -k2,2nr -k3,3nr | head -1 | awk '{print $4}')
