@@ -8,6 +8,7 @@ import { db } from "rivetkit/db";
 import { action } from "./errors.js";
 import { actorLog } from "./log.js";
 import type { registry } from "./registry.js";
+import { checkPageCache } from "./sqlite-settings.js";
 import { pauseHooks, testHooksOn } from "./test-hooks.js";
 
 // How long after a failed or interrupted push its leftover objects are collected.
@@ -90,6 +91,8 @@ export const repo = actor({
   onFork: (c, fork) => applyForkPolicy(repoOf(c), forkPolicy(fork.input)),
   // A push under way when the process died left objects no ref reaches.
   onWake: async (c) => {
+    checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
+
     if (await repoOf(c).interruptedPush()) await scheduleGc(c, GC_DELAY_MS);
   },
   onRequest: async (c, req) => {

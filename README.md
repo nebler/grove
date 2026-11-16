@@ -76,7 +76,9 @@ delete transaction (at most 500 rows, 32 MiB) rolls back if a push or commit beg
 It doesn't grow with more requests (four rounds of 30 clones stay level) and is given back when actors
 sleep (30 s idle). What an awake repo holds is RivetKit's native SQLite page caches, which a clone fills
 with the repo's whole database; the JS heap stays at 60-100 MiB. The settings are undocumented
-RivetKit 3.1.1 environment variables (names from its native module; see `scripts/dev.sh`). The embedded
+RivetKit 3.1.1 environment variables (names from its native module; see `scripts/dev.sh`): RivetKit 3.1.1 has
+no documented option for them (its `sqlite` option only picks the backend), so the first repo that wakes checks
+the page cache's size RivetKit reports and warns if the setting was ignored. The embedded
 engine grew to ~1.1-1.3 GB in the same test (~900 MB idle); in production that's the control plane's
 process, not grove's. With RivetKit's defaults, 30 busy repos hold the 2 GiB container at its cap.
 
