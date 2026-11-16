@@ -17,6 +17,8 @@ const RIVET_NAMESPACE = decodeURIComponent(endpoint.username) || "default";
 const ENGINE_TOKEN = decodeURIComponent(endpoint.password) || process.env.RIVET_TOKEN || "default";
 const ENGINE = `${endpoint.protocol}//${endpoint.host}`;
 const PORT = Number(process.env.GROVE_PORT ?? 8787);
+// 0.0.0.0 when the container has its own network namespace and publishes this port.
+const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
 
 if (process.argv[1]?.endsWith("server.ts")) {
   registry.start();
@@ -53,5 +55,5 @@ if (process.argv[1]?.endsWith("server.ts")) {
       const notFound = e?.code === "not_found" || /not.found/i.test(String(e?.message));
       res.writeHead(notFound ? 404 : 502).end(`${notFound ? "repository not found" : String(e?.message ?? e)}\n`);
     }
-  }).listen(PORT, "127.0.0.1", () => console.log(`grove: git on http://127.0.0.1:${PORT}/<namespace>/<repo>.git`));
+  }).listen(PORT, LISTEN, () => console.log(`grove: git on http://${LISTEN}:${PORT}/<namespace>/<repo>.git`));
 }
