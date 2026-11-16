@@ -16,23 +16,13 @@ an OpenOrange PR each needs Noah's go-ahead.
 
 ## Target layout
 
-```
-grove/
-  packages/
-    store/        @<scope>/grove-store
-                  git's formats and the repository on SQL: objects, refs, packs, deltas, the git
-                  smart HTTP protocol, gc, limits. Depends on nothing from Rivet or OpenOrange.
-    rivet/        @<scope>/grove-rivet
-                  the store as RivetKit actors: the repo actor (file API, events, onFork, schedule) and the
-                  namespace actor (repos, tokens, fork, copy past depth 16), and the front door.
-    openorange/   the source of the OpenOrange binding: Durable Object classes, env.ARTIFACTS, the git route.
-                  It is what the PR to OpenOrange contains; it imports @<scope>/grove-store.
-  examples/       agent-demo (as now)
-  tests/          e2e.sh and the crash tests (as now), plus each package's unit tests beside its code
-```
+Four packages, described with their APIs in [store-design.md](store-design.md): `packages/store`
+(`@<scope>/grove-store`, the primitive), `packages/artifacts` (`@<scope>/grove-artifacts`, Cloudflare's rules),
+`packages/rivet` (`@<scope>/grove-rivet`, the actors and the front door) and `packages/openorange` (the binding's
+source, what the OpenOrange PR contains). `examples/` and `tests/` stay as they are.
 
 `<scope>` is decided at release (an npm scope under Noah's name). Until then the packages are a pnpm
-workspace, and the OpenOrange branch depends on the store with a `file:` path to the local checkout.
+workspace, and the OpenOrange branch depends on them with `file:` paths to the local checkout.
 
 ## The seams
 
@@ -67,10 +57,10 @@ self-hosted instance.
 |---|---|---|
 | 1 | Workspace and tooling: pnpm, strict tsc, oxlint + anti-slop, `pnpm check`. Fix what they find in the current files, without moving them yet. | `pnpm check` green; zero `any`; e2e green |
 | 2 | Unit tests for the formats, with real git as the oracle: pkt-line; object hashes = `git hash-object`; trees and commits byte-identical to git's; pack read (whole, ofs-delta, ref-delta, thin) of packs `git pack-objects` made; pack write read back by `git index-pack` + `git fsck`; deltas applied. | the tests pass; a fuzz of pack parsing finds nothing |
-| 3 | Split into `packages/store` and `packages/rivet` behind `Sql`, `Forker`, `Hooks`, `Log`. The pause file goes; the crash tests use `Hooks`. | e2e green, crash tests included |
+| 3 | Split into `store`, `artifacts` and `rivet` as `store-design.md` says, behind `Sql`, `Forker`, `Hooks`, `Log`, and fill its "doesn't exist yet" list (`stat`, `diff`, `readCommit`/`readTree`/`readBlob`, branches through `updateRefs`, ref changes from pushes, the shared `Namespace`), each with unit tests. The pause file goes; the crash tests use `Hooks`. | e2e green, crash tests included; `rivet` has no logic of its own |
 | 4 | Readability: one job per function, names that say it, comments that say why; a deslop pass over the whole diff (narrating comments, redundant guards, speculative error handling, unused abstractions). | review below finds no readability item it would block on |
 | 5 | Settings: the page-cache tuning uses RivetKit's documented options if they exist; otherwise the undocumented variables are named, pinned to 3.1.1 and checked at start (a warning if RivetKit ignores them). | memory test (`MANY=1`) gives the same numbers |
-| 6 | OpenOrange: the binding moves to `packages/openorange`; the OpenOrange branch replaces its engine copy with the store package (`file:` until published). Its tests (`tests/artifacts`, unit, bindings e2e) run again. | OpenOrange's typecheck and tests green with no copied engine |
+| 6 | OpenOrange: the binding moves to `packages/openorange` as thin Durable Objects over `grove-store` and `grove-artifacts`; the OpenOrange branch drops its engine copy and its own namespace rules (`file:` dependencies until published). Its tests (`tests/artifacts`, unit, bindings e2e) run again. | OpenOrange's typecheck and tests green with no copied code |
 | 7 | Independent review by an agent that didn't write the code: correctness, crash safety, security of tokens and the git route, readability. Fix or answer every finding. | no open blocking finding |
 
 About 3–4 days. Step 2 can run alongside 1; step 6 waits for 3.
