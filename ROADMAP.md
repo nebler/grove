@@ -6,7 +6,7 @@ posted, filed or sent without Noah's go-ahead.
 | # | Build | Test that proves it | Unlocks |
 |---|---|---|---|
 | 0 | Prototype: git on actors, Artifacts-shaped API, fast fetches | `scripts/e2e.sh`: 52 checks | done 2026-11-16 |
-| 1 | OpenOrange binding: `env.ARTIFACTS` in a Worker | under `orange dev`: a Worker creates a repo, real git clones and pushes through it | "Artifacts for OpenOrange", the piece Rivet doesn't have; something to show in Discord |
+| 1 | OpenOrange binding: `env.ARTIFACTS` in a Worker | under `orange dev`: a Worker creates a repo, real git clones and pushes through it | done 2026-11-16: branch `feat/artifacts-binding` in ~/code/ai/open-orange (fb8dc4a), `tests/artifacts` 6/6, their unit tests and bindings e2e still pass |
 | 2 | Rivet Cloud | `scripts/e2e.sh` against a Rivet Cloud endpoint (Noah's account) | a public demo URL |
 | 3 | Compatibility with Cloudflare Artifacts | the same calls against both; a table of matches and gaps (Noah's account) | an honest drop-in claim |
 | 4 | Upstream: BLOB-as-array fix (PR, with benchmark), `onFork` timeout loop and 128 MiB error (issues) | their CI passes; checked against their current source first | a contribution inside Rivet's own repo |
