@@ -190,7 +190,7 @@ export const repo = actor({
     info: async (c) => {
       const meta = await getMeta(c.db);
       const n = await c.db.execute("SELECT count(*) AS n, coalesce(sum(size), 0) AS bytes, coalesce(sum(length(z)), 0) AS stored FROM objects");
-      return { key: c.key, ...meta, refs: Object.fromEntries(await getRefs(c.db)), objects: n[0].n, bytes: n[0].bytes, storedBytes: n[0].stored, forkChain: c.forkChain };
+      return { key: c.key, ...meta, refs: Object.fromEntries(await getRefs(c.db)), objects: n[0].n, bytes: n[0].bytes, storedBytes: n[0].stored, forkChain: c.forkChain, sqlite: (c.db as any).nativeMetrics?.() ?? null };
     },
     /** Commits file changes to a branch. `files` maps a path to its new text, or null to delete it. */
     commit: async (c, args: { branch?: string; expect?: string | null; files: Record<string, string | null>; message: string; author?: { name?: string; email?: string } }) => {

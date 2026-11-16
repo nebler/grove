@@ -10,6 +10,17 @@ NAME=${GROVE_CONTAINER:-grove}
 DIR=${GROVE_DIR:-/root/grove}
 PORT=${GROVE_PORT:-8787}
 MEM=${GROVE_MEMORY:-2g}
+# RivetKit's native SQLite caches pages per awake actor: a VFS page cache of up to 131,072 pages
+# by default, and the pager's caches. A clone reads a repo's whole database through them, so 30
+# awake repos held ~900 MB in grove's process. A 1,024-page VFS cache brings that to ~600 MB at
+# no cost in clone time; GROVE_LOW_MEMORY=1 also shrinks the pager's caches (~400 MB), but the
+# first clone after a push is 2-3 s slower. Undocumented RivetKit 3.1.1 settings (names from its
+# native module); GROVE_SQLITE_DEFAULTS=1 leaves RivetKit's own (README, "Memory").
+SQLITE_ENV="-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024"
+if [ "${GROVE_LOW_MEMORY:-0}" = 1 ]; then
+  SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_CACHE_SIZE_KIB=1024 -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=32768 -e RIVETKIT_SQLITE_OPT_VFS_STAGING_CACHE_TTL_MS=1000"
+fi
+[ "${GROVE_SQLITE_DEFAULTS:-0}" = 1 ] && SQLITE_ENV=
 # SELFHOST=1: join the self-hosted control plane (rivet-cp, see scripts/selfhost.sh) instead of starting an engine.
 SELFHOST=${SELFHOST:-0}
 ENVFLAG=; WHERE="with its own engine"
@@ -26,7 +37,7 @@ case "${1:-restart}" in
     ssh "$HOST" "cd $DIR && mkdir -p data && \
       ( [ -d node_modules ] && cmp -s package.json .installed || (podman run --rm -v $DIR:/w -w /w docker.io/library/node:22-bookworm-slim npm install --no-audit --no-fund >/dev/null && cp package.json .installed) ) && \
       podman rm -f $NAME >/dev/null 2>&1; \
-      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $ENVFLAG ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w docker.io/library/node:22-bookworm-slim npx tsx src/server.ts >/dev/null && \
+      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w docker.io/library/node:22-bookworm-slim npx tsx src/server.ts >/dev/null && \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; echo $NAME up $WHERE" ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;

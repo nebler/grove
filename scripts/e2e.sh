@@ -243,6 +243,31 @@ if [ "${BIG:-0}" = 1 ]; then
   check "gc of express finds every object reachable and deletes none" 'echo "$OUT" | grep -q "\"deleted\": 0"'
 fi
 
+if [ "${MANY:-0}" = 1 ]; then
+  N=${MANY_REPOS:-30}
+  echo "== memory: $N repos awake at once, pushed to and cloned in parallel"
+  E=/root/grove-work/express
+  CG=/sys/fs/cgroup$(podman inspect -f "{{.State.CgroupPath}}" $C)
+  # RSS in MiB of the container's process whose command line matches $1 (not this shell's own).
+  rss() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *'"$1"'*) awk "/VmRSS/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
+  mem() { echo "container anon $(( $(awk '/^anon /{print $2}' $CG/memory.stat) >> 20 )) MiB, grove $(rss preflight.cjs) MiB, engine $(rss rivet-engine) MiB"; }
+  echo "   before: $(mem)"
+  declare -A MT
+  for i in $(seq 1 $N); do MT[$i]=$(api $NS create m$i | field token); done
+  par() { local f=$1 i; for i in $(seq 1 $N); do $f $i & if (( i % 6 == 0 )); then wait; fi; done; wait; }
+  push1() { git -C $E push -q "$(url ${MT[$1]} m$1)" master~3000:refs/heads/main 2>/dev/null; }
+  push2() { git -C $E push -q "$(url ${MT[$1]} m$1)" master~2000:refs/heads/main 2>/dev/null; }
+  clone() { rm -rf mc$1; git clone -q --bare "$(url ${MT[$1]} m$1)" mc$1 2>/dev/null; }
+  S=$(date +%s); par push1; echo "   $N pushes of 1,279 commits: $(( $(date +%s) - S )) s; $(mem)"
+  S=$(date +%s); par push2; echo "   $N pushes of 1,000 more: $(( $(date +%s) - S )) s; $(mem)"
+  S=$(date +%s); par clone; echo "   $N clones: $(( $(date +%s) - S )) s; $(mem)"; G1=$(rss preflight.cjs)
+  OKC=0; for i in $(seq 1 $N); do [ "$(git -C mc$i rev-parse main 2>/dev/null)" = "$(git -C $E rev-parse master~2000)" ] && OKC=$((OKC+1)); done
+  for r in 2 3; do par clone; done; echo "   $N clones twice more: $(mem)"; G3=$(rss preflight.cjs); rm -rf mc*
+  sleep 45; echo "   after 45 s idle (repo actors sleep after 30 s): $(mem)"; G4=$(rss preflight.cjs)
+  check "$N repos: every clone has the pushed main" '[ $OKC = $N ]'
+  check "memory: more clones of the same $N repos don't grow grove (+<10%), and when they sleep it gives back over a third" '[ $(( G3 * 10 )) -lt $(( G1 * 11 )) ] && [ $(( G4 * 3 )) -lt $(( G3 * 2 )) ]'
+fi
+
 if [ "${SELFHOST:-0}" = 1 ]; then
   echo "== self-hosted: grove is a node of the rivet-cp control plane"
   RT=$(cat /root/rivet-cp/token)
