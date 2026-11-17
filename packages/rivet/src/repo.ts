@@ -167,7 +167,7 @@ export const repo = actor({
     read: (c, ref: string, path: string) => action(() => repoOf(c).read(ref, path)),
     stat: (c, ref: string, path: string) => action(() => repoOf(c).stat(ref, path)),
     list: (c, ref: string, path?: string) => action(() => repoOf(c).list(ref, path)),
-    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts)),
+    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts ?? {})),
     diff: (c, from: string, to: string) => action(() => repoOf(c).diff(from, to)),
     readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid)),
     readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid)),

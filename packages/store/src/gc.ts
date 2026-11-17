@@ -7,11 +7,12 @@
 // It never deletes a push's or a copy's objects: no ref reaches them yet, so each transaction
 // first asks the host whether one is under way (`busy`).
 import { MOVE_ROWS, quarantine, release } from "./connected.js";
-import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseRawTree, tagTarget } from "./format/objects.js";
+import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import { pinnedRoots } from "./pins.js";
+import { readObjects, sizesOf } from "./reads.js";
 import type { Log } from "./seams.js";
-import { type Sql, chunks, inBatches, marks } from "./sql.js";
+import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
 import { generation, getMeta } from "./storage.js";
 
 // Each delete is its own transaction, well under Rivet's 128 MiB of changed pages.
@@ -39,7 +40,7 @@ function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
 
   const next: string[] = [];
 
-  for (const e of parseRawTree(data)) {
+  for (const e of rawEntries(data)) {
     if (e.mode === TREE_MODE) next.push(e.oid);
     else if (e.mode !== SUBMODULE_MODE) seen.add(e.oid);
   }
@@ -49,7 +50,7 @@ function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
 
 /**
  * Every object reachable from `roots`: commits, tags, trees and the blobs the trees name (blobs
- * never read). The walk stops at objects in `known`, which it leaves out.
+ * never read). The walk stops at objects in `known`, which it leaves out. Read a run at a time.
  */
 export async function reachable(d: Sql, roots: string[], known: ReadonlySet<string> = new Set()): Promise<Set<string>> {
   const seen = new Set<string>();
@@ -58,17 +59,16 @@ export async function reachable(d: Sql, roots: string[], known: ReadonlySet<stri
   while (frontier.length) {
     const next: string[] = [];
 
-    await inBatches([...new Set(frontier)].filter((o) => !seen.has(o) && !known.has(o)), async (part) => {
-      const rows = await d.execute<{ oid: string; type: ObjectType; size: number; zh: string }>(
-        `SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
+    for (const part of chunks([...new Set(frontier)].filter((o) => !seen.has(o) && !known.has(o)), READ_BATCH)) {
+      const sized = await sizesOf(d, part, { bodies: "nonblob" });
 
-      for (const r of rows) {
-        seen.add(r.oid);
+      for (const s of sized) seen.add(s.oid);
 
+      for await (const o of readObjects(d, sized.filter((s) => s.type !== "blob"))) {
         // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
-        for (const o of pointsAt(r.type, decompress(Buffer.from(r.zh, "hex"), r.size), seen)) next.push(o);
+        for (const n of pointsAt(o.type, decompress(o.z, o.size), seen)) next.push(n);
       }
-    });
+    }
 
     frontier = next;
   }

@@ -1,22 +1,19 @@
 // The pack a fetch gets: the objects select.ts chose, each as the delta it was pushed as when
 // its base is in the pack or on the client. A fetch may want only what the refs reach, and pins
 // its wants, and the tags it follows, (pins.ts) until its pack is sent, so a gc meanwhile can't
-// take objects from under it. Objects are read SEND_BYTES at a time, whatever their count.
+// take objects from under it. Objects are read a run (RUN_BYTES) at a time, whatever their count.
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
 import { PIN_MS, extendPin, pin, renewPin, unpin } from "./pins.js";
+import { deltaBases, getDeltas, readObjects, runs, storedSizes } from "./reads.js";
 import { type Selection, followTags, selectObjects, unreachable } from "./select.js";
 import type { Log } from "./seams.js";
-import { READ_BATCH, type Sql } from "./sql.js";
-import { deltaBases, getDeltas, getMany, storedSizes } from "./storage.js";
+import { READ_BATCH, type Sql, chunks } from "./sql.js";
 
 // Longest delta chain we send, as git's pack.depth: chains grow with each push that deltas
 // against what the server had, and a client resolves each link.
 const MAX_DEPTH = 50;
-
-// What one read of a pack's objects holds, stored: a run of objects, or one larger than this.
-const SEND_BYTES = 8 << 20;
 
 /** What the client said it accepts in a pack. */
 export interface SendOptions {
@@ -133,56 +130,33 @@ async function* packEntries(d: Sql, { order, base }: Plan, pinned: string): Asyn
   }
 }
 
-/** `oids` in order, in runs of at most `max` bytes by `size`, or one oid alone when it is larger. */
-function* runs(oids: string[], size: Map<string, number>, max: number): Generator<string[]> {
-  let run: string[] = [];
-  let bytes = 0;
-
-  for (const oid of oids) {
-    const n = size.get(oid) ?? 0;
-
-    if (run.length && bytes + n > max) {
-      yield run;
-      run = [];
-      bytes = 0;
-    }
-
-    run.push(oid);
-    bytes += n;
-  }
-
-  if (run.length) yield run;
-}
-
 async function* entriesOf(d: Sql, order: string[], base: Map<string, string>, pinned: string): AsyncGenerator<PackEntry> {
   let renewed = Date.now();
 
-  for (let i = 0; i < order.length; i += READ_BATCH) {
-    const part = order.slice(i, i + READ_BATCH);
-    const whole = part.filter((o) => !base.has(o));
-    const size = new Map([...(await storedSizes(d, "objects", whole)), ...(await storedSizes(d, "deltas", part.filter((o) => base.has(o))))]);
+  for (const part of chunks(order, READ_BATCH)) {
+    const size = new Map([...(await storedSizes(d, "objects", part.filter((o) => !base.has(o)))), ...(await storedSizes(d, "deltas", part.filter((o) => base.has(o))))]);
 
-    for (const run of runs(part, size, SEND_BYTES)) {
+    for (const run of runs(part, (o) => size.get(o) ?? 0)) {
       // A slow client keeps its pin: renewed well before it would expire, not on every run.
       if (Date.now() - renewed > PIN_MS / 4) {
         await renewPin(d, pinned);
         renewed = Date.now();
       }
 
-      const objs = await getMany(d, run.filter((o) => !base.has(o)));
-      const deltas = await getDeltas(d, run.filter((o) => base.has(o)));
+      const objs = new Map<string, PackEntry>();
 
-      for (const oid of run) {
-        const delta = deltas.get(oid);
-        const obj = objs.get(oid);
+      for await (const o of readObjects(d, run.filter((o) => !base.has(o)).map((oid) => ({ oid, stored: size.get(oid) ?? 0 })))) objs.set(o.oid, o);
 
-        if (delta) yield { oid, ...delta };
-        else if (obj) yield obj;
-        else throw new Error(`missing object ${oid}`);
-      }
+      for (const [oid, delta] of await getDeltas(d, run.filter((o) => base.has(o)))) objs.set(oid, { oid, ...delta });
+
+      for (const oid of run) yield objs.get(oid) ?? missing(oid);
     }
   }
 }
+
+const missing = (oid: string): never => {
+  throw new Error(`missing object ${oid}`);
+};
 
 /**
  * The pack of what `wants` reach beyond the `common` objects the client has; InputError (git's

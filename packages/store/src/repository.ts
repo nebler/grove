@@ -184,8 +184,9 @@ export class Repository {
 
       return await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
     } finally {
+      this.#pushing--;
       // If this throws, the push mark stays, and the next start's needsGc settles it.
-      await settlePushes(this.#sql, --this.#pushing === 0);
+      await settlePushes(this.#sql, () => this.#pushing === 0);
     }
   }
 
@@ -195,7 +196,7 @@ export class Repository {
    * schedule gc. Safe to repeat: it reads durable marks, turning a dead push's into gc's first.
    */
   async needsGc(): Promise<boolean> {
-    if (this.#pushing === 0 && (await getMeta(this.#sql, "pushStarted")) !== null) await settlePushes(this.#sql, true);
+    if (this.#pushing === 0 && (await getMeta(this.#sql, "pushStarted")) !== null) await settlePushes(this.#sql, () => this.#pushing === 0);
 
     return (await getMeta(this.#sql, "gcNeeded")) !== null;
   }
@@ -237,7 +238,7 @@ export class Repository {
 
   /** Imports a page `exportPage` made, by the runner holding `fence`; returns the next cursor, or null when the copy is complete. */
   importPage(page: Buffer, fence: number): Promise<Cursor | null> {
-    return importPage(this.#sql, page, fence);
+    return importPage(this.#sql, page, fence, this.limits.maxFileBytes);
   }
 
   /** What `copyFrom` recorded once a copy completed. */

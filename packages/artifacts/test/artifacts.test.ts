@@ -6,7 +6,7 @@ import { Repository } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { ArtifactsError } from "../src/errors.js";
 import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
-import { checkName, checkTtl, commitInput, createOpts, forkOpts, listOpts } from "../src/input.js";
+import { checkName, checkTtl, commitInput, createOpts, forkOpts, forkPolicy, listOpts } from "../src/input.js";
 import { KEEP_ENDED_MS } from "../src/tokens.js";
 import { code, repoOf, setup, withSource } from "./fake-host.js";
 
@@ -29,6 +29,15 @@ describe("names and options", () => {
     // Cloudflare's declaration: defaultBranchOnly defaults to true.
     assert.deepEqual(forkOpts(undefined), { description: null, readOnly: false, defaultBranchOnly: true });
     assert.equal(forkOpts({ defaultBranchOnly: false }).defaultBranchOnly, false);
+  });
+
+  it("takes integers only as safe ones: a fence or a limit past 2^53, NaN or Infinity is INVALID_INPUT", () => {
+    for (const n of [2 ** 60, 1e300, Number.NaN, Infinity, -Infinity, 1.5]) {
+      assert.throws(() => forkPolicy({ readOnly: false, defaultBranchOnly: true, fence: n }), code("INVALID_INPUT"), String(n));
+      assert.throws(() => listOpts({ limit: n }), code("INVALID_INPUT"), String(n));
+    }
+
+    assert.equal(forkPolicy({ readOnly: false, defaultBranchOnly: true, fence: 2 ** 53 - 1 }).fence, 2 ** 53 - 1);
   });
 
   it("a file named __proto__ is a path like any other: written as text or bytes, and deleted, in an object or as pairs; prototype names aren't options", async () => {

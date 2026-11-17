@@ -8,7 +8,7 @@
 // https://github.com/git/git/blob/v2.50.0/fsck.c
 import { isDotGit, isDotGitattributes, isDotGitmodules } from "./dotnames.js";
 import type { SpecialFile } from "./gitmodules.js";
-import { type ObjectType, type RawEntry, SUBMODULE_MODE, TREE_MODE, ZERO, isObjectType, parseRawTree, sortKey } from "./objects.js";
+import { type ObjectType, type RawEntry, SUBMODULE_MODE, TREE_MODE, ZERO, isObjectType, rawEntries, sortKey } from "./objects.js";
 
 const OID_LINE = /^[0-9a-f]{40}$/;
 
@@ -115,7 +115,8 @@ function ident(v: string): string | null {
 
   if (when[1].length > 1 && when[1].startsWith("0")) return "zero-padded date";
 
-  return BigInt(when[1]) >= 2n ** 63n - 1n ? "date out of range" : null;
+  // git's date_overflows: 2^63 - 1 has 19 digits, so a longer date is out of range uncounted.
+  return when[1].length > 19 || BigInt(when[1]) >= 2n ** 63n - 1n ? "date out of range" : null;
 }
 
 // The modes git writes, and 100664, which early git wrote.
@@ -165,24 +166,24 @@ function entryProblem(e: RawEntry): string | null {
 }
 
 /** The blobs a well-formed tree names .gitmodules or .gitattributes (as files), whose content git checks too. */
-export function specialFiles(tree: Buffer): { oid: string; kind: SpecialFile }[] {
-  return parseRawTree(tree).flatMap((e) => {
+export function* specialFiles(tree: Buffer): Generator<{ oid: string; kind: SpecialFile }> {
+  for (const e of rawEntries(tree)) {
     const kind = specialOf(e);
 
-    return kind && e.mode !== LINK_MODE ? [{ oid: e.oid, kind }] : [];
-  });
+    if (kind && e.mode !== LINK_MODE) yield { oid: e.oid, kind };
+  }
 }
 
 /** fsck.c's fsck_tree: entries parse, have git's modes and plain names, are sorted, and no name repeats. */
 function fsckTree(data: Buffer): string | null {
-  let entries: RawEntry[];
-
   try {
-    entries = parseRawTree(data);
+    return entriesProblem(rawEntries(data));
   } catch {
     return "truncated tree";
   }
+}
 
+function entriesProblem(entries: Iterable<RawEntry>): string | null {
   const names = new Set<string>();
   let previous: Buffer | null = null;
 

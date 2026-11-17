@@ -21,6 +21,8 @@ export class FakeHost implements RepoHost {
   readonly depth = new Map<string, number>();
   readonly forks: { from: string; to: string; policy: ForkPolicy }[] = [];
   failNext: Step | null = null;
+  /** Destroy as OpenOrange does: empty the repo, which stays. */
+  wipes = false;
   readonly #paused = new Map<Step, { reached: () => void; go: Promise<void> }>();
 
   constructor(readonly maxDepth = 16) {}
@@ -110,7 +112,10 @@ export class FakeHost implements RepoHost {
 
   async destroy(id: string) {
     await this.#at("destroy");
-    this.repos.delete(id);
+
+    // OpenOrange can't destroy a repo's object: it empties it in place.
+    if (this.wipes) await this.repos.get(id)?.clear();
+    else this.repos.delete(id);
   }
 }
 

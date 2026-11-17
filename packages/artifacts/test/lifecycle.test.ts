@@ -230,3 +230,38 @@ describe("lifecycle races: fenced host writes", () => {
   });
 });
 
+
+// Review 2026-11-17e: Sol 4 (a lapsed lease could still finish), Opus S2 (a copy of a source
+// deleted under it was made ready, empty).
+describe("lifecycle: a make ends only while its runner holds it", () => {
+  it("a runner whose lease lapsed can't finish or renew: its make stays unready until a retry takes it over", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
+    const s = await withSource();
+    const paused = s.host.pause("fork");
+    const stalled = forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({}));
+
+    await paused.reached;
+    t.mock.timers.tick(LEASE_MS + 1);
+    paused.release();
+    await assert.rejects(stalled, code("INTERNAL_ERROR"));
+    await assert.rejects(s.ns.get("f"), code("NOT_FOUND"));
+    assert.equal((await forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({}))).repo.state, "ready", "the retry resumes it");
+  });
+
+  it("a fork copied from a source deleted under it (OpenOrange empties a deleted repo in place) fails NOT_FOUND; nothing is ready", async () => {
+    const s = await withSource();
+
+    s.host.wipes = true;
+    s.host.depth.set((await s.ns.get("src")).id, 16);
+
+    const paused = s.host.pause("copy");
+    const forking = forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({}));
+
+    await paused.reached;
+    assert.equal(await deleteRepo(s.ns, s.host, "src"), true);
+    paused.release();
+    await assert.rejects(forking, code("NOT_FOUND"));
+    await assert.rejects(s.ns.get("f"), code("NOT_FOUND"));
+  });
+});

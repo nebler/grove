@@ -5,7 +5,7 @@ import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { ReadOnlyError } from "../src/errors.js";
-import type { Sql } from "../src/sql.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { newRepo, push, source, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
@@ -66,6 +66,51 @@ describe("writes", () => {
     await assert.rejects(repo.receive(Buffer.alloc(0), []), /disk busy/);
     assert.deepEqual(await repo.receive(Buffer.alloc(0), []), { unpack: "ok", results: [], moved: [] });
     assert.ok("deleted" in (await repo.gc()));
+  });
+
+  it("needsGc keeps the mark of a push that began while it read an old one (Opus S3)", async () => {
+    const inner = memorySql();
+    let racer: (() => void) | null = null;
+
+    // When needsGc reads the push mark a killed push left, a new push begins before it answers.
+    const sql: Sql = {
+      execute: async <R extends Row = Row>(q: string, ...p: SqlValue[]) => {
+        const rows = await inner.execute<R>(q, ...p);
+        const race = racer;
+
+        if (race && q.startsWith("SELECT v FROM meta") && p[0] === "pushStarted") {
+          racer = null;
+          race();
+          await new Promise((r) => setImmediate(r));
+        }
+
+        return rows;
+      },
+      transaction: (fn) => inner.transaction(fn),
+    };
+
+    const held = Promise.withResolvers<void>();
+    const repo = await newRepo(sql, { beforeRefUpdate: () => held.promise });
+    const git = source();
+    const mark = async () => (await inner.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length;
+
+    try {
+      await inner.execute("INSERT INTO meta (k, v) VALUES ('pushStarted', '1')");
+
+      let pushing: Promise<unknown> = Promise.resolve();
+
+      racer = () => {
+        pushing = push(git, repo, ["main"]);
+      };
+
+      await repo.needsGc();
+      assert.equal(await mark(), 1, "the new push's mark stays while it runs");
+      held.resolve();
+      await pushing;
+      assert.equal(await mark(), 0);
+    } finally {
+      git.remove();
+    }
   });
 
   it("a commit keeps an executable file executable, and reads, logs and diffs at an annotated tag's name", async () => {

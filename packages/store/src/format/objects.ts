@@ -30,9 +30,9 @@ export interface RawEntry {
 export const TREE_MODE = "40000";
 export const SUBMODULE_MODE = "160000";
 
-export function parseRawTree(data: Uint8Array): RawEntry[] {
-  const b = Buffer.from(data);
-  const out: RawEntry[] = [];
+/** A tree's entries one at a time, so a walk holds one entry of a large tree, not all of them. */
+export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
+  const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   let p = 0;
 
   while (p < b.length) {
@@ -41,12 +41,12 @@ export function parseRawTree(data: Uint8Array): RawEntry[] {
 
     if (sp < 0 || nul < 0 || nul + 21 > b.length) throw new Error("truncated tree entry");
 
-    out.push({ mode: b.subarray(p, sp).toString("latin1"), name: b.subarray(sp + 1, nul), oid: b.subarray(nul + 1, nul + 21).toString("hex") });
+    yield { mode: b.subarray(p, sp).toString("latin1"), name: b.subarray(sp + 1, nul), oid: b.subarray(nul + 1, nul + 21).toString("hex") };
     p = nul + 21;
   }
-
-  return out;
 }
+
+export const parseRawTree = (data: Uint8Array): RawEntry[] => [...rawEntries(data)];
 
 export function parseTree(data: Uint8Array): TreeEntry[] {
   return parseRawTree(data).map((e) => ({ mode: e.mode, name: e.name.toString("utf8"), oid: e.oid }));

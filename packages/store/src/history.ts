@@ -1,5 +1,6 @@
 // The file API's reads of history: commits along a branch, the paths two commits differ in,
 // and single objects by id.
+import { InputError } from "./errors.js";
 import { commitAt, pathOf, readCommitObject, resolve } from "./files.js";
 import type { Commit, ObjectType } from "./format/objects.js";
 import type { Sql } from "./sql.js";
@@ -24,10 +25,20 @@ export function commitInfo(oid: string, c: Commit): CommitInfo {
   return { oid, tree: c.tree, parents: c.parents, author: c.author, committer: c.committer, message: c.message };
 }
 
+// The most commits one `log` call returns.
+const MAX_LOG = 1000;
+
+/** `n` if it is a whole number from `min` to `max`; InputError otherwise (NaN, Infinity and 1e300 included). */
+function count(n: number, what: string, min: number, max: number): number {
+  if (!Number.isSafeInteger(n) || n < min || n > max) throw new InputError(`${what} must be a whole number from ${min} to ${max}`);
+
+  return n;
+}
+
 /** Commits from `ref` back along first parents, newest first. */
-export async function log(d: Sql, ref: string, opts: { limit?: number; offset?: number }): Promise<CommitInfo[]> {
-  const limit = opts.limit ?? 20;
-  const skip = opts.offset ?? 0;
+export async function log(d: Sql, ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
+  const limit = count(opts.limit ?? 20, "limit", 1, MAX_LOG);
+  const skip = count(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
   const out: CommitInfo[] = [];
   let at = await resolve(d, ref);
 

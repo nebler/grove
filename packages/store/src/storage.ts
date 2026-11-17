@@ -3,7 +3,7 @@
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
-import { type Sql, inBatches, marks } from "./sql.js";
+import type { Sql } from "./sql.js";
 
 const SCHEMA = [
   // z: the zlib-compressed content, which is also the object's body in a packfile.
@@ -19,6 +19,10 @@ const SCHEMA = [
   // Reads under way that gc must not pull objects from under: a copy of this repository
   // (copy.ts) or a fetch (send.ts). Each keeps what its roots reach until it expires.
   "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)",
+  // A pin's roots (pins.ts), a row each; `exports.roots` is no longer written.
+  "CREATE TABLE IF NOT EXISTS pinned (id TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (id, oid))",
+  // The refs a copy into this repository captured from its source, by export session (copy.ts).
+  "CREATE TABLE IF NOT EXISTS captured (session TEXT NOT NULL, name TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (session, name))",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
   // parsed once in its life (connected.ts): a verdict is a function of the bytes alone.
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
@@ -31,12 +35,12 @@ export async function migrate(d: Sql) {
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
 // hex() makes SQLite return a string instead, which crosses into JS cheaply: both row types
 // read `z` as `zh`.
-type ObjectRow = { oid: string; type: ObjectType; size: number; zh: string };
+export type ObjectRow = { oid: string; type: ObjectType; size: number; zh: string };
 
-type DeltaRow = { oid: string; base: string; size: number; zh: string };
+export type DeltaRow = { oid: string; base: string; size: number; zh: string };
 
-const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
-const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
+export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
+export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
 
 export interface GitObject {
   type: ObjectType;
@@ -86,58 +90,6 @@ export async function putDelta(d: Sql, oid: string, delta: StoredDelta) {
   await d.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", oid, delta.base, delta.size, delta.z);
 }
 
-/** Loads many stored objects with one query per few hundred; with `types`, only objects of those types. */
-export async function getMany(d: Sql, oids: string[], types?: ObjectType[]): Promise<Map<string, StoredObject>> {
-  const out = new Map<string, StoredObject>();
-  const only = types ? ` AND type IN (${types.map((t) => `'${t}'`).join(",")})` : "";
-
-  await inBatches(oids, async (part) => {
-    const rows = await d.execute<ObjectRow>(`SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(part.length)})${only}`, ...part);
-
-    for (const r of rows) out.set(r.oid, storedObject(r));
-  });
-
-  return out;
-}
-
-/** What each of `oids` takes stored (compressed) in `table`, without reading it. */
-export async function storedSizes(d: Sql, table: "objects" | "deltas", oids: string[]): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
-
-  await inBatches(oids, async (part) => {
-    const rows = await d.execute<{ oid: string; n: number }>(`SELECT oid, length(z) AS n FROM ${table} WHERE oid IN (${marks(part.length)})`, ...part);
-
-    for (const r of rows) out.set(r.oid, r.n);
-  });
-
-  return out;
-}
-
-/** The bases of the stored deltas of `oids`. */
-export async function deltaBases(d: Sql, oids: string[]): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-
-  await inBatches(oids, async (part) => {
-    const rows = await d.execute<{ oid: string; base: string }>(`SELECT oid, base FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
-
-    for (const r of rows) out.set(r.oid, r.base);
-  });
-
-  return out;
-}
-
-export async function getDeltas(d: Sql, oids: string[]): Promise<Map<string, StoredDelta>> {
-  const out = new Map<string, StoredDelta>();
-
-  await inBatches(oids, async (part) => {
-    const rows = await d.execute<DeltaRow>(`SELECT oid, base, size, hex(z) AS zh FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
-
-    for (const r of rows) out.set(r.oid, storedDelta(r));
-  });
-
-  return out;
-}
-
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);
 
 export async function getRefs(d: Sql): Promise<Map<string, string>> {
@@ -175,8 +127,15 @@ export async function generation(d: Sql): Promise<number> {
   return Number((await getMeta(d, "generation")) ?? 0);
 }
 
+const bump = (tx: Sql, k: string) => tx.execute("INSERT INTO meta (k, v) VALUES (?, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1", k);
+
 export async function bumpGeneration(tx: Sql) {
-  await tx.execute("INSERT INTO meta (k, v) VALUES ('generation', '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1");
+  await bump(tx, "generation");
+}
+
+/** Advanced with every ref move: a copy's refs pages (copy-export.ts) need it unchanged while they are read. */
+export async function bumpRefsVersion(tx: Sql) {
+  await bump(tx, "refsVersion");
 }
 
 /**
@@ -184,7 +143,7 @@ export async function bumpGeneration(tx: Sql) {
  * no write set it again while the gc ran.
  */
 export async function needGc(d: Sql) {
-  await d.execute("INSERT INTO meta (k, v) VALUES ('gcNeeded', '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1");
+  await bump(d, "gcNeeded");
 }
 
 /** A branch name as a full ref name: `main` is `refs/heads/main`; a name under refs/ stays. */
@@ -213,7 +172,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 /** Empties every table, then runs `after` in the same transaction. */
 export async function clearAll(d: Sql, after: (tx: Sql) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "special", "exports", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "special", "exports", "pinned", "captured", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
 
     await after(tx);
   });

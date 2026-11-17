@@ -80,6 +80,12 @@ interface EntryHeader {
   next: number;
 }
 
+// An entry's size and an ofs-delta's offset in at most 8 bytes: 53 bits or more, past any size
+// or offset JavaScript counts exactly. A longer one is refused before it is summed.
+const HEADER_BYTES = 8;
+
+const tooLong = (offset: number) => new Error(`pack entry at ${offset}: a number over ${HEADER_BYTES} bytes`);
+
 /** Reads an entry's header at `offset`: its kind and size, and where its base is for a delta. */
 function readEntryHeader(pack: Buffer, offset: number): EntryHeader {
   let p = offset;
@@ -87,9 +93,11 @@ function readEntryHeader(pack: Buffer, offset: number): EntryHeader {
   const kind = (c >> 4) & 7;
   let size = c & 15;
 
-  for (let shift = 4; c & 0x80; shift += 7) {
+  for (let i = 1; c & 0x80; i++) {
+    if (i === HEADER_BYTES) throw tooLong(offset);
+
     c = pack.readUInt8(p++);
-    size += (c & 0x7f) * 2 ** shift;
+    size += (c & 0x7f) * 2 ** (7 * i - 3);
   }
 
   const e: Entry = { offset, kind, size, start: 0, end: 0 };
@@ -98,7 +106,9 @@ function readEntryHeader(pack: Buffer, offset: number): EntryHeader {
     c = pack.readUInt8(p++);
     let ofs = c & 0x7f;
 
-    while (c & 0x80) {
+    for (let i = 1; c & 0x80; i++) {
+      if (i === HEADER_BYTES) throw tooLong(offset);
+
       c = pack.readUInt8(p++);
       ofs = (ofs + 1) * 128 + (c & 0x7f);
     }

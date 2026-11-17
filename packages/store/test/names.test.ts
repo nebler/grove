@@ -64,6 +64,7 @@ const MODULES = [
   ['[submodule.Foo]\n\tpath = -x\n', "an old-style section with a bad path"],
   ['[submodule "a"]\r\n\tpath = -x\r\n', "CRLF lines with a bad path"],
   ['﻿[submodule ".."]\n\tpath = x\n', "a BOM, then a bad name"],
+  ['﻿[submodule "x"]\n\tpath = x\n\turl = https://example.com/x\n', "a BOM, then a good config"],
   ['[submodule]\n\turl = -x\n', "no subsection"],
   ['[submodule "a"]\n\tpath = "unterminated\n[submodule ".."]\n\turl = x\n', "a bad name after a line git can't parse"],
   ['[core]\n\teditor = -x\n', "another section"],
@@ -72,9 +73,9 @@ const MODULES = [
 const ATTRIBUTES = [[`${"a".repeat(2047)}\n`, "a line of 2,047 bytes"], [`*.c text\n${"a".repeat(2048)}\n`, "a line of 2,048 bytes"], [`x\0${"a".repeat(3000)}`, "a long line after a NUL"]];
 
 // git reads a blob's config through a `char`: where that is signed (x86, Apple's arm64) a BOM is
-// a parse error and git reads nothing more; where unsigned (Linux on arm64) the BOM is skipped
-// and the name refused. grove refuses it everywhere.
-const STRICTER = new Set([".gitmodules: a BOM, then a bad name"]);
+// a parse error (only noted) and git reads nothing more; where unsigned (Linux on arm64) the BOM
+// is skipped and the rest read. grove refuses a BOM everywhere.
+const STRICTER = new Set([".gitmodules: a BOM, then a bad name", ".gitmodules: a BOM, then a good config"]);
 
 function cases(b: Base): [string, Judged][] {
   const entry = (mode: string, name: string | Buffer, oid: string): Judged => ({ type: "tree", data: tree([[mode, name, oid]]) });

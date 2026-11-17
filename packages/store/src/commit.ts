@@ -37,6 +37,15 @@ const plain = (s: string) => !/[<>\n\0]/.test(s);
 /** The most directories a commit's path goes through: git's core.maxTreeDepth, 2,048. */
 export const MAX_PATH_DEPTH = 2048;
 
+/** How many "/" `path` holds, counted up to `max + 1`. */
+function slashes(path: string, max: number): number {
+  let n = 0;
+
+  for (let i = path.indexOf("/"); i >= 0 && n <= max; i = path.indexOf("/", i + 1)) n++;
+
+  return n;
+}
+
 /**
  * Refuses a commit before anything is read: a bad branch, path, author or message, a path deeper
  * than MAX_PATH_DEPTH, a file over the limit, or more in all than a push may carry.
@@ -51,18 +60,19 @@ export function checkCommit(c: CommitInput, branch: string, limits: Limits) {
   let total = Buffer.byteLength(c.message);
 
   for (const [path, content] of Object.entries(c.changes)) {
-    if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path}`);
+    // Counted before the path is split: a deep one would make a string per directory first.
+    if (slashes(path, MAX_PATH_DEPTH) > MAX_PATH_DEPTH) throw new InputError(`${path.slice(0, 100)}…: over ${MAX_PATH_DEPTH} directories deep`);
 
-    if (path.split("/").length > MAX_PATH_DEPTH + 1) throw new InputError(`${path.slice(0, 100)}…: over ${MAX_PATH_DEPTH} directories deep`);
+    if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path.slice(0, 100)}`);
 
     const size = content === null ? 0 : Buffer.byteLength(content);
 
     if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes >> 20} MiB per file`);
 
     total += size + Buffer.byteLength(path);
-  }
 
-  if (total > limits.maxPushBytes) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes >> 20} MiB a push may carry`);
+    if (total > limits.maxPushBytes) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes >> 20} MiB a push may carry`);
+  }
 
   // With "/" as NUL (which no path holds), a path sorts right before the paths under it.
   const written = Object.entries(c.changes).flatMap(([path, content]) => (content === null ? [] : [path.replaceAll("/", "\0")])).sort();

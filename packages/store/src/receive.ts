@@ -98,11 +98,14 @@ export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove
   return { unpack: "ok", results, moved: changesOf(results) };
 }
 
-/** At a push's end: gc is needed if anything is left in quarantine; the push mark goes with the last push under way. */
-export async function settlePushes(d: Sql, last: boolean): Promise<void> {
+/**
+ * At a push's end: gc is needed if anything is left in quarantine; the push mark goes if `idle`,
+ * asked inside the transaction: a push that begins after writes its mark after it.
+ */
+export async function settlePushes(d: Sql, idle: () => boolean): Promise<void> {
   await d.transaction(async (tx) => {
     if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
 
-    if (last) await deleteMeta(tx, "pushStarted");
+    if (idle()) await deleteMeta(tx, "pushStarted");
   });
 }

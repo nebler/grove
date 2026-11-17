@@ -90,3 +90,33 @@ export async function forkSql(source: Sql): Promise<Sql> {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+/** What a query returned of objects' and deltas' stored bytes (`zh`, as hex): the most one query returned, and in all. */
+export interface Reads {
+  most: number;
+  total: number;
+}
+
+export interface Counted {
+  sql: Sql;
+  reads: Reads;
+}
+
+/** `sql`, counting in `reads` the stored bytes each query returns. */
+export function counted(sql: Sql, reads: Reads = { most: 0, total: 0 }): Counted {
+  const count = <R extends Row>(rows: R[]) => {
+    const n = rows.reduce((sum, r) => sum + ("zh" in r ? String(r.zh).length / 2 : 0), 0);
+
+    reads.most = Math.max(reads.most, n);
+    reads.total += n;
+
+    return rows;
+  };
+
+  const wrap = (s: Sql): Sql => ({
+    execute: async <R extends Row = Row>(q: string, ...p: SqlValue[]) => count(await s.execute<R>(q, ...p)),
+    transaction: (fn) => s.transaction((tx) => fn(wrap(tx))),
+  });
+
+  return { sql: wrap(sql), reads };
+}

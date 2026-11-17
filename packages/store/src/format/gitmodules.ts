@@ -133,24 +133,11 @@ function sectionName(s: Source): string | null {
  */
 function readConfig(blob: Buffer, entry: (section: string, key: string, value: string | null) => void): void {
   const s = new Source(blob);
-  const bom = [0xef, 0xbb, 0xbf];
-  let bomAt = 0;
   let comment = false;
   let section = "";
 
   for (;;) {
     const c = s.next();
-
-    if (bomAt >= 0 && bomAt < 3) {
-      if (c === bom[bomAt]) {
-        bomAt++;
-        continue;
-      }
-
-      if (bomAt > 0) return;
-
-      bomAt = -1;
-    }
 
     if (c === 0x0a) {
       if (s.eof) return;
@@ -205,12 +192,18 @@ const goodName = (name: string) => name !== "" && !name.split(/[/\\]/).includes(
  */
 export const GITMODULES_BYTES = 1 << 20;
 
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
 /** Why a .gitmodules says something git's fsck refuses, or null. */
 function gitmodulesProblem(blob: Buffer): string | null {
   if (blob.length > GITMODULES_BYTES) return `.gitmodules over ${GITMODULES_BYTES >> 20} MiB`;
 
   // A NUL cuts git's strings short; grove refuses it rather than guess what git read.
   if (blob.includes(0)) return "NUL in .gitmodules";
+
+  // git skips a BOM only where `char` is unsigned; elsewhere it reads nothing past it. Refused
+  // everywhere, rather than pass what one git would refuse.
+  if (blob.subarray(0, 3).equals(BOM)) return ".gitmodules starts with a BOM";
 
   let problem: string | null = null;
   // git's parse_config_key(var, "submodule", &name, &key): the name is everything after

@@ -2,9 +2,9 @@
 // whole graph (connected.ts). Each call that moves a ref advances the repository's generation, in
 // the same transaction, which is how gc learns a ref moved under it (gc.ts).
 import { type Budget, budget, checkConnected, release } from "./connected.js";
-import { ZERO } from "./format/objects.js";
+import { type ObjectType, ZERO } from "./format/objects.js";
 import { type Sql, marks } from "./sql.js";
-import { bumpGeneration, getRef, needGc } from "./storage.js";
+import { bumpGeneration, bumpRefsVersion, getRef, needGc } from "./storage.js";
 
 /** Move `name` from `expect` to `to`; null is "doesn't exist" on either side. */
 export interface RefMove {
@@ -22,12 +22,17 @@ export interface RefChange {
 
 export type RefResult = { name: string; ok: true; change: RefChange } | { name: string; ok: false; reason: string };
 
+// git keeps a ref as a file: Linux's PATH_MAX. Also bounds the lookups a new ref's place takes.
+const MAX_REF_NAME = 4096;
+
 /**
  * git's check-ref-format, for a full ref name: under refs/; no component empty, starting with
  * "." or ending in ".lock"; no "..", "@{", control characters, space or any of ~ ^ : ? * [ \;
- * not ending in "/" or ".".
+ * not ending in "/" or "."; and at most MAX_REF_NAME bytes.
  */
 export function validRefName(name: string): boolean {
+  if (Buffer.byteLength(name) > MAX_REF_NAME) return false;
+
   if (!name.startsWith("refs/") || name.endsWith(".") || name.includes("..") || name.includes("@{")) return false;
 
   if (/[\0-\x20\x7f~^:?*[\\]/.test(name)) return false;
@@ -36,19 +41,18 @@ export function validRefName(name: string): boolean {
 }
 
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
-async function checkMove(tx: Sql, m: RefMove, current: string | null, left: Budget): Promise<{ reason: string } | { checked: string[]; trusted: Set<string> }> {
+async function checkMove(tx: Sql, m: RefMove, current: string | null, left: Budget): Promise<{ reason: string } | { checked: string[]; reached: ReadonlyMap<string, ObjectType> }> {
   if (!validRefName(m.name)) return { reason: "invalid ref name" };
 
   if (current !== m.expect) return { reason: "stale info (ref moved)" };
 
-  if (m.to === null) return { checked: [], trusted: new Set() };
+  if (m.to === null) return { checked: [], reached: new Map() };
 
   if (current === null) {
     // A ref can't sit where another ref's directory is, or under one: git keeps refs as files.
     // Lookups by the primary key: a ref at one of its directories, or one under its own name
     // (names under `x/` sort between `x/` and `x0`, since '0' is the byte after '/').
-    const parts = m.name.split("/");
-    const dirs = parts.slice(1, -1).map((_, i) => parts.slice(0, i + 2).join("/"));
+    const dirs = [...m.name.matchAll(/\//g)].slice(1).map((s) => m.name.slice(0, s.index));
 
     const [clash] = await tx.execute<{ name: string }>(
       `SELECT name FROM refs WHERE name IN (${marks(dirs.length)}) OR (name > ? AND name < ?) LIMIT 1`, ...dirs, `${m.name}/`, `${m.name}0`);
@@ -58,7 +62,7 @@ async function checkMove(tx: Sql, m: RefMove, current: string | null, left: Budg
 
   const c = await checkConnected(tx, [{ oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }], { budget: left });
 
-  return c.ok ? { checked: c.checked, trusted: c.trusted } : { reason: c.reason };
+  return c.ok ? { checked: c.checked, reached: c.reached } : { reason: c.reason };
 }
 
 /**
@@ -87,12 +91,15 @@ export async function moveRefs(tx: Sql, moves: RefMove[]): Promise<RefResult[]> 
     if (m.to === null) await tx.execute("DELETE FROM refs WHERE name = ?", m.name);
     else await tx.execute("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);
 
-    if (current !== null && current !== m.to && !r.checked.includes(current) && !r.trusted.has(current)) orphans = true;
+    if (current !== null && current !== m.to && !r.reached.has(current)) orphans = true;
 
     results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
   }
 
-  if ([...results.values()].some((r) => r.ok)) await bumpGeneration(tx);
+  if ([...results.values()].some((r) => r.ok)) {
+    await bumpGeneration(tx);
+    await bumpRefsVersion(tx);
+  }
 
   if (orphans) await needGc(tx);
 

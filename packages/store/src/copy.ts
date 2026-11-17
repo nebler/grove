@@ -1,105 +1,37 @@
-// Copying a repository page by page, over any transport: the source exports a page for a
-// cursor, the copy imports it and says which cursor comes next.
+// Copying a repository page by page, over any transport: the source exports a page for a cursor
+// (copy-export.ts), the copy imports it and says which cursor comes next.
 //
-// The first page captures the source's refs and pins them (pins.ts) as its export session, so the
-// source's gc keeps what they reach while the pages follow. A cursor names its session; one that
-// expired gets a fresh refs page, and the copy starts over (what it has stays). Each page lands in
-// one transaction with its cursor and its runner's fence (lifecycle.ts). Last, the captured refs'
-// graphs are checked (connected.ts) and taken out of quarantine a batch at a time, then the refs
-// land a batch at a time.
-import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, decodeCaptured, decodePage, decodeRows, encodeCaptured, encodePage, encodeRow } from "./copy-pages.js";
+// The refs pages come first, each kept in `captured` under its export session; then the objects
+// and deltas. Each page lands in one transaction with its cursor and its runner's fence
+// (lifecycle.ts). Last, the captured refs' graphs are checked (connected.ts) and taken out of
+// quarantine a batch at a time, then the refs land a batch at a time.
+import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type CapturedRefs, type Row, decodeCaptured, decodePage, decodeRows } from "./copy-pages.js";
 import { MOVE_ROWS, type Want, checkConnected, release } from "./connected.js";
+import type { Cursor } from "./copy-export.js";
 import { hashObject } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import { checkFence } from "./lifecycle.js";
-import { pin, renewPin } from "./pins.js";
 import { type RefMove, moveRefs } from "./refs.js";
 import { type Sql, chunks } from "./sql.js";
-import { deleteMeta, getDeltas, getMany, getMeta, getRef, getRefs, needGc, putDelta, putStored, setMeta } from "./storage.js";
+import { deleteMeta, getMeta, getRef, needGc, putDelta, putStored, setMeta } from "./storage.js";
 
-/** Where a copy is: "refs", then "objects:<session>:<after>", then "deltas:<session>:<after>". */
-export type Cursor = string;
-
-// A page is at most this many bytes, or one row and its framing when that row alone is larger:
-// each page is one transaction on the copy, so this bounds it whatever the rows are.
-export const PAGE_BYTES = 4 << 20;
-
-// What a row adds to its compressed bytes in a page (copy-pages.ts): at most a delta row's head.
-const ROW_FRAMING = 49;
-
-const ROWS_PER_QUERY = 100;
-
-type Table = "objects" | "deltas";
-
-/** The oids of the next rows of `table` after `after`, as many as fit in PAGE_BYTES (at least one). */
-async function pageOids(d: Sql, table: Table, after: string): Promise<string[]> {
-  const picked: string[] = [];
-  // The page's own head: its kind and its session.
-  let size = 17;
-  let last = after;
-
-  for (;;) {
-    const rows = await d.execute<{ oid: string; n: number }>(`SELECT oid, length(z) AS n FROM ${table} WHERE oid > ? ORDER BY oid LIMIT ?`, last, ROWS_PER_QUERY);
-
-    for (const r of rows) {
-      if (picked.length && size + r.n + ROW_FRAMING > PAGE_BYTES) return picked;
-
-      picked.push(r.oid);
-      size += r.n + ROW_FRAMING;
-      last = r.oid;
-    }
-
-    if (rows.length < ROWS_PER_QUERY) return picked;
-  }
-}
-
-async function pageRows(d: Sql, table: Table, after: string): Promise<Row[]> {
-  const oids = await pageOids(d, table, after);
-  const rows = table === "objects" ? await getMany(d, oids) : await getDeltas(d, oids);
-
-  return oids.flatMap((oid): Row[] => {
-    const r = rows.get(oid);
-
-    return r ? [{ ...r, oid }] : [];
-  });
-}
-
-/** Captures the refs and pins what they reach, as one session. */
-async function refsPage(d: Sql): Promise<Buffer> {
-  let refs: [string, string][] = [];
-
-  const { id } = await pin(d, async (tx) => {
-    refs = [...(await getRefs(tx))];
-
-    return refs.map(([, oid]) => oid);
-  });
-
-  return encodePage(KIND_REFS, id, [encodeCaptured({ refs, defaultBranch: (await getMeta(d, "defaultBranch")) ?? "main" })]);
-}
-
-/** One page for `cursor`: the refs and a new session, or about PAGE_BYTES of rows. An empty page of rows ends its table. */
-export async function exportPage(d: Sql, cursor: Cursor): Promise<Buffer> {
-  if (cursor === "refs") return refsPage(d);
-
-  const [table, session = "", after = ""] = cursor.split(":");
-
-  if ((table !== "objects" && table !== "deltas") || !/^[0-9a-f]{32}$/.test(session)) throw new Error(`copy: bad cursor ${cursor}`);
-
-  if (!(await renewPin(d, session))) return refsPage(d);
-
-  const rows = await pageRows(d, table, after);
-
-  return encodePage(table === "objects" ? KIND_OBJECTS : KIND_DELTAS, session, rows.flatMap(encodeRow));
-}
+export { type Cursor, PAGE_BYTES, exportPage } from "./copy-export.js";
 
 /** True between a copy's first page and its last. */
 export async function copyUnderWay(d: Sql): Promise<boolean> {
   return (await getMeta(d, "copy:source")) !== null && (await getMeta(d, "copiedFrom")) === null;
 }
 
+/** Deletes what a finished copy captured, MOVE_ROWS a statement. */
+async function dropCaptured(d: Sql) {
+  for (let n = MOVE_ROWS; n === MOVE_ROWS;) {
+    n = (await d.execute("DELETE FROM captured WHERE rowid IN (SELECT rowid FROM captured LIMIT ?) RETURNING 1", MOVE_ROWS)).length;
+  }
+}
+
 /** Starts a copy from `source` (the source's name for this host), or finds where one from it stopped; null when done. */
 export async function copyCursor(d: Sql, source: string, fence: number): Promise<Cursor | null> {
-  return d.transaction(async (tx) => {
+  const cursor = await d.transaction(async (tx) => {
     await checkFence(tx, fence);
 
     const recorded = (await getMeta(tx, "copiedFrom")) ?? (await getMeta(tx, "copy:source"));
@@ -108,14 +40,19 @@ export async function copyCursor(d: Sql, source: string, fence: number): Promise
 
     if (await getMeta(tx, "copiedFrom")) return null;
 
-    const cursor = await getMeta(tx, "copy:cursor");
+    const at = await getMeta(tx, "copy:cursor");
 
-    if (cursor) return cursor;
+    if (at) return at;
 
     await setMeta(tx, "copy:source", source);
 
     return "refs";
   });
+
+  // A copy that finished before a crash may have left some.
+  if (cursor === null) await dropCaptured(d);
+
+  return cursor;
 }
 
 async function saveCursor(d: Sql, cursor: Cursor): Promise<Cursor> {
@@ -124,33 +61,46 @@ async function saveCursor(d: Sql, cursor: Cursor): Promise<Cursor> {
   return cursor;
 }
 
-/** An object row lands only under its own hash, as every other way in checks; a delta row is sent as it is, and git's index-pack checks what it makes. */
+/** An object row lands only under its own hash; a delta row is sent as it is, and git's index-pack checks what it makes. */
 function checkRow(r: Row) {
   if (!("base" in r) && hashObject(r.type, decompress(r.z, r.size)) !== r.oid) throw new Error(`copy: a row claims to be ${r.oid}, which it isn't`);
 }
 
-/** Imports one page and returns the cursor of the next, or null when the copy is complete. */
-export async function importPage(d: Sql, page: Buffer, fence: number): Promise<Cursor | null> {
-  const { kind, session, body } = decodePage(page);
-  const rows = kind === KIND_REFS ? [] : decodeRows(body);
+/** Keeps a refs page's refs under its session; after the last, the objects come next. */
+async function importRefs(tx: Sql, session: string, c: CapturedRefs): Promise<Cursor> {
+  for (const part of chunks(c.refs, 300)) {
+    await tx.execute(`INSERT OR REPLACE INTO captured (session, name, oid) VALUES ${part.map(() => "(?, ?, ?)").join(",")}`, ...part.flatMap(([name, oid]) => [session, name, oid]));
+  }
 
-  if (kind === KIND_REFS) decodeCaptured(body);
+  if (!c.last) return saveCursor(tx, `refs:${session}:${c.version}:${c.refs.at(-1)?.[0] ?? ""}`);
+
+  await setMeta(tx, "copy:session", session);
+  await setMeta(tx, "copy:defaultBranch", c.defaultBranch);
+
+  return saveCursor(tx, `objects:${session}:`);
+}
+
+/**
+ * Imports one page and returns the cursor of the next, or null when the copy is complete. A row
+ * over `maxSize` (the copy's per-file limit) is refused before it is inflated.
+ */
+export async function importPage(d: Sql, page: Buffer, fence: number, maxSize = Infinity): Promise<Cursor | null> {
+  const { kind, session, body } = decodePage(page);
+
+  if (kind !== KIND_REFS && kind !== KIND_OBJECTS && kind !== KIND_DELTAS) throw new Error(`copy: bad page kind ${kind}`);
+
+  const captured = kind === KIND_REFS ? decodeCaptured(body) : null;
+  const rows = kind === KIND_REFS ? [] : decodeRows(body, maxSize);
 
   for (const r of rows) checkRow(r);
 
   try {
-    if (kind === KIND_DELTAS && rows.length === 0) return await land(d, fence);
+    if (kind === KIND_DELTAS && rows.length === 0) return await land(d, session, fence);
 
     return await d.transaction(async (tx) => {
       await checkFence(tx, fence);
 
-      if (kind === KIND_REFS) {
-        await setMeta(tx, "copy:refs", body.toString("hex"));
-
-        return saveCursor(tx, `objects:${session}:`);
-      }
-
-      const table = kind === KIND_OBJECTS ? "objects" : "deltas";
+      if (captured) return importRefs(tx, session, captured);
 
       if (rows.length === 0) return saveCursor(tx, `deltas:${session}:`);
 
@@ -159,7 +109,7 @@ export async function importPage(d: Sql, page: Buffer, fence: number): Promise<C
         else await putStored(tx, r, undefined);
       }
 
-      return saveCursor(tx, `${table}:${session}:${rows.at(-1)?.oid ?? ""}`);
+      return saveCursor(tx, `${kind === KIND_OBJECTS ? "objects" : "deltas"}:${session}:${rows.at(-1)?.oid ?? ""}`);
     });
   } catch (e) {
     if (!(e instanceof CopyGap)) throw e;
@@ -173,19 +123,30 @@ export async function importPage(d: Sql, page: Buffer, fence: number): Promise<C
   }
 }
 
+/** The refs `session` captured after `after`, MOVE_ROWS at most. */
+const capturedAfter = (d: Sql, session: string, after: string) =>
+  d.execute<{ name: string; oid: string }>("SELECT name, oid FROM captured WHERE session = ? AND name > ? ORDER BY name LIMIT ?", session, after, MOVE_ROWS);
+
 /**
  * The last page: the captured refs' graphs are checked in one walk, and what it found whole is
- * taken out of quarantine MOVE_ROWS at a time (a transaction for every object at once could pass
- * Rivet's limit). The walk goes on through objects already out of quarantine: after a crash
- * between two of those transactions, part of the graph is released and the rest isn't, and the
- * retry must find the rest. Then the refs land MOVE_ROWS a transaction (each one not yet where it
- * was captured), and last the copy is marked done. What the copy holds that they don't reach (the
- * source's dead objects) is left for gc. A gap (an export session that expired between pages)
- * lands no ref: CopyGap. Each step reads what is left from the database, so any can be repeated.
+ * released MOVE_ROWS a transaction (one for everything could pass Rivet's limit). The walk goes
+ * on through objects already out of quarantine (`through`): a crash between those transactions
+ * leaves part of the graph released, and the retry must find the rest. Then the refs land
+ * MOVE_ROWS a transaction, and last the copy is marked done. What the copy holds that they don't
+ * reach (the source's dead objects) is left for gc. A gap (an export session that expired
+ * between pages) lands no ref: CopyGap. Each step reads what is left, so any can be repeated.
  */
-async function land(d: Sql, fence: number): Promise<null> {
-  const captured = decodeCaptured(Buffer.from((await getMeta(d, "copy:refs")) ?? "", "hex"));
-  const roots = captured.refs.map(([name, oid]): Want => ({ oid, type: name.startsWith("refs/heads/") ? "commit" : null }));
+async function land(d: Sql, session: string, fence: number): Promise<null> {
+  const defaultBranch = await getMeta(d, "copy:defaultBranch");
+
+  if ((await getMeta(d, "copy:session")) !== session || defaultBranch === null) throw new CopyGap(`no refs captured for session ${session}`);
+
+  const roots: Want[] = [];
+
+  for (let page = await capturedAfter(d, session, ""); page.length; page = await capturedAfter(d, session, page.at(-1)?.name ?? "")) {
+    for (const r of page) roots.push({ oid: r.oid, type: r.name.startsWith("refs/heads/") ? "commit" : null });
+  }
+
   // What the source holds, which it checked: unbounded here (each special file parsed once, whatever the retries).
   const c = await checkConnected(d, roots, { budget: { special: Infinity, inflate: Infinity }, through: true });
 
@@ -198,33 +159,41 @@ async function land(d: Sql, fence: number): Promise<null> {
     });
   }
 
-  for (const part of chunks(captured.refs, MOVE_ROWS)) {
-    await d.transaction(async (tx) => {
+  for (let from = ""; ;) {
+    const page = await d.transaction(async (tx) => {
       await checkFence(tx, fence);
 
+      const refs = await capturedAfter(tx, session, from);
       const moves: RefMove[] = [];
 
-      for (const [name, oid] of part) {
+      for (const { name, oid } of refs) {
         const at = await getRef(tx, name);
 
         if (at !== oid) moves.push({ name, expect: at, to: oid });
       }
 
       for (const r of await moveRefs(tx, moves)) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
+
+      return refs;
     });
+
+    if (page.length < MOVE_ROWS) break;
+
+    from = page.at(-1)?.name ?? "";
   }
 
-  return d.transaction(async (tx) => {
+  await d.transaction(async (tx) => {
     await checkFence(tx, fence);
-    await setMeta(tx, "defaultBranch", captured.defaultBranch);
+    await setMeta(tx, "defaultBranch", defaultBranch);
     await setMeta(tx, "copiedFrom", (await getMeta(tx, "copy:source")) ?? "");
 
-    for (const k of ["copy:refs", "copy:cursor", "copy:source"]) await deleteMeta(tx, k);
+    for (const k of ["copy:session", "copy:defaultBranch", "copy:cursor", "copy:source"]) await deleteMeta(tx, k);
 
     if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
-
-    return null;
   });
+  await dropCaptured(d);
+
+  return null;
 }
 
 class CopyGap extends Error {}

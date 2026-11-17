@@ -6,19 +6,27 @@ export interface Varint {
   next: number;
 }
 
-/** Reads a git varint (7 bits per byte, little-endian) at `p`. */
+// 8 bytes hold 56 bits, past any size JavaScript counts exactly (2^53); a longer varint is
+// refused before its sum can become Infinity, and Infinity times a zero byte NaN.
+const VARINT_BYTES = 8;
+
+/** Reads a git varint (7 bits per byte, little-endian) at `p`: a safe integer, or an Error. */
 export function readVarint(b: Buffer, p: number): Varint {
   let value = 0;
-  let shift = 0;
-  let c;
 
-  do {
-    c = b.readUInt8(p++);
-    value += (c & 0x7f) * 2 ** shift;
-    shift += 7;
-  } while (c & 0x80);
+  for (let i = 0; i < VARINT_BYTES; i++) {
+    const c = b.readUInt8(p++);
 
-  return { value, next: p };
+    value += (c & 0x7f) * 2 ** (7 * i);
+
+    if (!(c & 0x80)) {
+      if (!Number.isSafeInteger(value)) throw new Error(`delta size ${value} past 2^53`);
+
+      return { value, next: p };
+    }
+  }
+
+  throw new Error(`delta size varint over ${VARINT_BYTES} bytes`);
 }
 
 /** Builds the object a delta describes from its base. */

@@ -45,7 +45,8 @@ function checkOpts(opts: unknown, fields: Record<string, Kind>): Map<string, Val
 
     if (kind === "branch" && (typeof v !== "string" || !BRANCH.test(v) || !validRefName(fullRef(v)))) fail("INVALID_INPUT", `${k} is not a valid branch name`);
 
-    if (kind === "integer" && !Number.isInteger(v)) fail("INVALID_INPUT", `${k} must be an integer`);
+    // Safe: an integer past 2^53 isn't the number it says, and every bound below assumes one that is.
+    if (kind === "integer" && !Number.isSafeInteger(v)) fail("INVALID_INPUT", `${k} must be an integer`);
 
     if (typeof v === "string" || typeof v === "boolean" || typeof v === "number") out.set(k, v);
   }

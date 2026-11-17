@@ -39,6 +39,23 @@ interface RepoHandle {
   destroy(): Promise<boolean>;
 }
 
+/**
+ * Runs `step` again while Rivet's storage answers "overloaded" (a volume in transition, as a
+ * source's is for a moment after it was forked; it asks for 100 ms), at most 50 times. Only for
+ * steps safe to repeat.
+ */
+async function retryingOverload<T>(step: () => Promise<T>): Promise<T> {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await step();
+    } catch (e) {
+      if (!(RivetError.isRivetError(e) && e.code === "overloaded") || tries === 50) throw e;
+
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+}
+
 /** Rivet as the host: repo actors keyed [namespace, incarnation id]. */
 function rivetHost(repos: RepoActors, ns: string): RepoHost {
   return {
@@ -50,7 +67,8 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
       let outcome: "forked" | "exists" = "forked";
 
       try {
-        await repos.fork(source, { key: [ns, to] });
+        // Safe to repeat: Rivet makes one child per key.
+        await retryingOverload(() => repos.fork(source, { key: [ns, to] }));
       } catch (e) {
         if (!RivetError.isRivetError(e)) throw e;
 
@@ -64,7 +82,7 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
 
       // Not in onFork, which runs at the fork's first start with a few seconds for it: keeping
       // only the default branch walks what it reaches. Nothing reads the fork before it is ready.
-      await repos.get([ns, to]).seal(policy);
+      await retryingOverload(() => repos.get([ns, to]).seal(policy));
 
       return outcome;
     },

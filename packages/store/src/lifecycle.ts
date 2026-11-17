@@ -39,40 +39,39 @@ export interface SealOptions {
 }
 
 /**
- * The last writes of making a repository, each fenced: the refs it drops (MOVE_ROWS a
- * transaction, read again each time, so a retry drops what is left) and the source's pins gone
- * (a fork's readers are the source's), then, if it dropped any, a gc of what only they reached,
- * then its settings and its fence retired. Nothing reads or writes a repository being made, so
- * the dropped history is gone before anyone can name it. Each step is safe to repeat, by this
- * runner or a later one.
+ * The last writes of making a repository, each fenced and safe to repeat: the refs it drops
+ * (MOVE_ROWS a transaction) with the source's pins (a fork's readers are the source's), a gc of
+ * what only they reached, then its settings, its fence retired. Nothing reads a repository being
+ * made, so the dropped history is gone before anyone can name it.
  */
 export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): Promise<void> {
   const keep = fullRef((await readSettings(d)).defaultBranch);
 
-  for (let more = true; more;) {
-    more = await d.transaction(async (tx) => {
-      await checkFence(tx, fence);
-      await tx.execute("DELETE FROM exports");
+  /** Drops up to MOVE_ROWS of the refs not kept; false once none is left. */
+  const dropSome = () => d.transaction(async (tx) => {
+    await checkFence(tx, fence);
+    await tx.execute("DELETE FROM exports");
 
-      const left = opts.defaultBranchOnly ? await tx.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs WHERE name <> ? LIMIT ?", keep, MOVE_ROWS) : [];
+    const left = opts.defaultBranchOnly ? await tx.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs WHERE name <> ? LIMIT ?", keep, MOVE_ROWS) : [];
 
-      if (left.length) {
-        const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })))).find((r) => !r.ok);
-
-        if (refused) throw new ConflictError(refused.name, null, null);
-
-        // On disk, so a retry after a crash still collects what the dropped refs reached.
-        await setMeta(tx, "sealGc", "1");
-
-        return true;
-      }
-
+    if (!left.length) {
       // A copy, or a fork of a repository with a push under way, holds objects no ref reaches.
       if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
 
       return false;
-    });
-  }
+    }
+
+    const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })))).find((r) => !r.ok);
+
+    if (refused) throw new ConflictError(refused.name, null, null);
+
+    // On disk, so a retry after a crash still collects what the dropped refs reached.
+    await setMeta(tx, "sealGc", "1");
+
+    return true;
+  });
+
+  while (await dropSome());
 
   if ((await getMeta(d, "sealGc")) !== null) {
     await collectGarbage(d, {

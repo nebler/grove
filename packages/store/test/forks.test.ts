@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { PAGE_BYTES } from "../src/copy.js";
-import { decodePage, decodeRows } from "../src/copy-pages.js";
+import { KIND_REFS, decodePage, decodeRows } from "../src/copy-pages.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
@@ -224,6 +224,37 @@ describe("copies, page by page", () => {
 
     assert.equal(over.length, 1, `pages of ${pages.map((p) => p.length).join(", ")} bytes`);
     assert.equal(decodeRows(decodePage(over[0] ?? Buffer.alloc(0)).body).length, 1, "the large page holds that row alone");
+    assert.deepEqual(await to.refs(), await from.refs());
+  });
+
+  it("captures 40,001 refs in pages of at most PAGE_BYTES (it sent them in one), at one moment: a ref moved meanwhile starts it over", async () => {
+    const sql = memorySql();
+    const from = await newRepo(sql);
+    const to = await newRepo();
+    const { commit } = await from.commit({ changes: { a: "a" }, message: "a" });
+
+    // As successive pushes, each under its limit, leave them; inserted directly to keep the test light.
+    await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000) INSERT INTO refs SELECT printf('refs/tags/v%0100d', i), ? FROM n", commit);
+
+    const refsPages: Buffer[] = [];
+    let cursor = await to.copyFrom("ns/src", 1);
+
+    while (cursor !== null) {
+      const page = await from.exportPage(cursor);
+
+      if (decodePage(page).kind === KIND_REFS) refsPages.push(page);
+
+      // After the first refs page, a push moves a ref: the capture so far is of another moment.
+      if (refsPages.length === 1 && cursor === "refs") await from.updateRefs([{ name: "refs/heads/late", expect: null, to: commit }]);
+
+      cursor = await to.importPage(page, 1);
+    }
+
+    const sessions = new Set(refsPages.map((p) => decodePage(p).session));
+
+    assert.ok(refsPages.every((p) => p.length <= PAGE_BYTES), `refs pages of ${refsPages.map((p) => p.length).join(", ")} bytes`);
+    assert.equal(sessions.size, 2, "the moved ref began a new session");
+    assert.ok(refsPages.length > 2);
     assert.deepEqual(await to.refs(), await from.refs());
   });
 

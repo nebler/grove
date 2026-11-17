@@ -99,32 +99,37 @@ export class Namespace {
     return row;
   }
 
-  /** Runs `set` on the operation's row if its runner still holds it; false if not. */
-  async #step(d: Sql, o: Operation, set: string, ...params: (string | number)[]): Promise<boolean> {
-    const rows = await d.execute(`UPDATE repos SET ${set}, updated_at = ? WHERE name = ? AND id = ? AND op = ? AND lease = ? RETURNING id`,
-      ...params, now(), o.name, o.id, o.op, o.lease);
+  /** Runs `set` on the operation's row if its runner holds it (`held`: and its lease hasn't lapsed); false if not. */
+  async #step(d: Sql, o: Operation, held: boolean, set: string, ...params: (string | number)[]): Promise<boolean> {
+    const rows = await d.execute(`UPDATE repos SET ${set}, updated_at = ? WHERE name = ? AND id = ? AND op = ? AND lease = ?${held ? " AND lease_until > ?" : ""} RETURNING id`,
+      ...params, now(), o.name, o.id, o.op, o.lease, ...(held ? [Date.now()] : []));
 
     return rows.length > 0;
   }
 
   #lost(o: Operation): never {
-    fail("INTERNAL_ERROR", `making repo ${o.name} was taken over by a retry or a delete`);
+    fail("INTERNAL_ERROR", `making repo ${o.name} lost its lease, or was taken over by a retry or a delete`);
   }
 
   /** Keeps the lease while the work goes on. */
   async renew(o: Operation): Promise<void> {
-    if (!(await this.#step(this.#sql, o, "lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
+    if (!(await this.#step(this.#sql, o, true, "lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
   }
 
   /** A fork the host refused (too deep) becomes a copy; its row says so before the copy starts. */
   async becomeCopy(o: Operation): Promise<void> {
-    if (!(await this.#step(this.#sql, o, "state = 'copying', lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
+    if (!(await this.#step(this.#sql, o, true, "state = 'copying', lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
   }
 
-  /** The host made the repo: it's ready, with a first write token. */
+  /** The host made the repo: it's ready, with a first write token. A fork whose source was deleted meanwhile is NOT_FOUND. */
   async finish(o: Operation): Promise<{ repo: RepoRow; token: TokenResult }> {
     return this.#sql.transaction(async (tx) => {
-      if (!(await this.#step(tx, o, "state = 'ready', op = NULL, lease = NULL, lease_until = 0"))) this.#lost(o);
+      const source = o.intent.fork?.sourceId;
+
+      // OpenOrange empties a deleted repo in place: a copy of it would have copied nothing.
+      if (source && !(await tx.execute("SELECT 1 FROM repos WHERE id = ? AND state = 'ready'", source)).length) fail("NOT_FOUND", `repo ${o.name}: its source was deleted`);
+
+      if (!(await this.#step(tx, o, true, "state = 'ready', op = NULL, lease = NULL, lease_until = 0"))) this.#lost(o);
 
       return { repo: await this.#mustRow(tx, o.name), token: await issueToken(tx, o.id, "write", 86_400) };
     });
@@ -137,7 +142,7 @@ export class Namespace {
    */
   async abandon(o: Operation): Promise<boolean> {
     return this.#sql.transaction(async (tx) => {
-      if (await this.#step(tx, o, "lease = NULL, lease_until = 0")) return false;
+      if (await this.#step(tx, o, false, "lease = NULL, lease_until = 0")) return false;
 
       if ((await tx.execute("SELECT 1 FROM repos WHERE id = ?", o.id)).length) return false;
 
