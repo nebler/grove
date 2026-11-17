@@ -179,7 +179,15 @@ What the code does where it parted from the sketch above, and why:
   drops nothing walks nothing.
 - **No transaction of everything** (review 2026-11-17c). gc, `seal` and a copy's last step move
   objects into or out of quarantine 2,000 a transaction (`MOVE_ROWS`) and delete 500 a transaction,
-  whatever the repository holds; `test/transactions.test.ts` counts the rows each transaction changes.
+  whatever the repository holds; `seal` drops refs and a copy lands them 2,000 a transaction too;
+  `test/transactions.test.ts` counts the rows each transaction changes. Each such step reads what
+  is left from the database when retried (review 2026-11-17d), never "from where it stopped";
+  `test/batches.test.ts` fails each one at each of its transactions and runs it again.
+- **Bounded per request** (review 2026-11-17d): every input's bound and its test is the table in
+  guarantees.md §2. The two a pack's bounds don't cover are what a ref move's walk reads beyond the
+  pack: objects earlier refused pushes left in quarantine (1 GiB of commits, trees and tags per
+  call) and special files stored before (64 MiB per call, and each blob's verdict kept in the
+  `special` table, so it is parsed once in its life).
 - **Each object pushed as a delta is stored twice**: whole (what reads and the walks use) and as the
   delta it came as (what fetches send, so a clone gets deltas without grove computing any). For
   express the deltas take 3.3 MiB beside 53.3 MiB of whole objects, about 6% more (`metrics().deltaBytes`,
@@ -187,8 +195,9 @@ What the code does where it parted from the sketch above, and why:
 - **Copy**: `copyFrom(source, fence)` gives the first (or resumed) cursor, `exportPage(cursor)` and
   `importPage(page, fence)` move one page, the refs first and landing last. The refs page pins the
   captured refs on the source (`pins.ts`) until the pin expires; pages are bounded by bytes, framing
-  included, not rows, and each object row is hashed. The last step walks each captured ref, releases
-  what it found whole in batches, then lands the refs. `gc` on the copy defers while it is under way,
+  included, not rows, and each object row is hashed. The last step walks the captured refs in one walk that
+  goes on through objects already released (a retry after a crash between two release batches must
+  find the rest), releases what it found whole in batches, then lands the refs in batches. `gc` on the copy defers while it is under way,
   since its objects have no ref until then; the source's dead objects it copied wait for its gc.
 - **`Log` on Rivet is grove's own logfmt on stdout**, not RivetKit's actor logger: RivetKit 3.1.1
   gives its JS logger and its native layer one level, so grove's info lines would come with ~90 of
