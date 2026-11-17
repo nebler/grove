@@ -159,7 +159,7 @@ export async function collectGarbage(sql: Sql, log: Log): Promise<GcResult> {
     ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Db) => quarantine(tx, part)),
     ...chunks(held, MOVE_ROWS).map((part) => (tx: Db) => release(tx, part)),
     ...batchesOf(dead).map((b) => async (tx: Db) => {
-      for (const table of ["objects", "deltas", "quarantine", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
+      for (const table of ["objects", "deltas", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
     }),
     (tx) => deleteMeta(tx, "gcNeeded"),
   ];

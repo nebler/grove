@@ -86,6 +86,8 @@ async function walkCommits(d: Db, wants: string[], common: string[]) {
   };
 
   let wantNext = wants;
+  const tagOf = new Map<string, string | null>();
+  const types = new Map<string, Sized["type"]>();
 
   for (;;) {
     // Each once: a commit two children name would otherwise double what is under it each level.
@@ -95,9 +97,11 @@ async function walkCommits(d: Db, wants: string[], common: string[]) {
 
     if (!wantRound.length && !haveRound.length) break;
 
-    const unread = [...new Set([...haveRound, ...wantRound])].filter((o) => !commits.has(o));
-    const tagOf = new Map<string, string | null>();
-    const types = new Map<string, Sized["type"]>();
+    let unread = [...new Set([...haveRound, ...wantRound])].filter((o) => !commits.has(o));
+
+    // With nothing of the client's to stop at (a clone), the wants' whole history is sent: the
+    // parents index names it in one query, so it is read a batch at a time, not a level.
+    if (!had.size && unread.length) unread = (await d.ancestors(unread)).filter((o) => !commits.has(o));
 
     haveNext = [];
 

@@ -9,6 +9,7 @@
 // (`objects`). No level of a walk is read whole.
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
+import { parseCommit } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { READ_BATCH, type Sql, type SqlValue, chunks, inBatches, marks } from "./sql.js";
@@ -70,6 +71,9 @@ interface SizeOptions {
 }
 
 const PUBLISHED = " AND oid NOT IN (SELECT oid FROM quarantine)";
+
+/** What an id an index walk returns is charged: about its row. */
+const ID_BYTES = 100;
 
 /** Refs a query reads. */
 const REF_PAGE = 2000;
@@ -276,6 +280,48 @@ export class Db {
     return out;
   }
 
+  /**
+   * The commits `oids` reach, them included, through the parents index: one query for a whole
+   * history. Each id is charged as ID_BYTES before the next one past what is left is read.
+   * Non-commits among `oids` come back as they are.
+   */
+  async ancestors(oids: string[]): Promise<string[]> {
+    const most = Math.floor(this.meter.left("bytes") / ID_BYTES) + 1;
+
+    const rows = await this.#sql.execute<{ oid: string }>(
+      `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
+       SELECT oid FROM walk WHERE oid <> ''`, JSON.stringify(oids), most);
+
+    this.meter.charge("bytes", rows.length * ID_BYTES);
+
+    return rows.map((r) => r.oid);
+  }
+
+  /**
+   * Whether the parents index lacks the last commit (by id): a repository stored before the
+   * index, or one whose filling (migrate, in id order) stopped.
+   */
+  async unindexed(): Promise<boolean> {
+    const rows = await this.#sql.execute(`SELECT 1 FROM (SELECT oid FROM objects WHERE type = 'commit' ORDER BY oid DESC LIMIT 1) c
+      WHERE NOT EXISTS (SELECT 1 FROM parents p WHERE p.oid = c.oid)`);
+
+    return rows.length > 0;
+  }
+
+  /** The commits after `after` by id, READ_BATCH of them, charged as they come. */
+  async commitsAfter(after: string): Promise<StoredObject[]> {
+    const rows = await this.#sql.execute<ObjectRow>(
+      `SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid > ? AND type = 'commit' ORDER BY oid LIMIT ${READ_BATCH}`, after);
+
+    return rows.map((r) => {
+      const o = storedObject(r);
+
+      this.meter.charge("bytes", cost({ stored: o.z.length, size: o.size }));
+
+      return o;
+    });
+  }
+
   /** The verdicts kept on `oids` as special files, by `${oid} ${kind}` (connected.ts). */
   async verdicts(oids: string[]): Promise<Map<string, string | null>> {
     const out = new Map<string, string | null>();
@@ -294,6 +340,23 @@ export class Db {
     const [r] = await this.#sql.execute<{ v: string }>("SELECT v FROM meta WHERE k = ?", k);
 
     return r?.v ?? null;
+  }
+}
+
+/**
+ * Indexes each commit's parents, for walks of history in one query (`ancestors`). A root commit's
+ * one row names '', so every commit has a row. Only ever a hint: a walk reads each commit it
+ * sends, and follows the parents the commit names.
+ */
+export async function putParents(d: Db, commits: StoredObject[]): Promise<void> {
+  const links = commits.flatMap((o) => {
+    const ps = parseCommit(decompress(o.z, o.size)).parents;
+
+    return (ps.length ? ps : [""]).map((p) => [o.oid, p]);
+  });
+
+  for (const rows of chunks(links, 2 * INSERT_ROWS)) {
+    await d.run(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
   }
 }
 
@@ -324,6 +387,8 @@ export class Tx extends Db {
         WHERE column1 NOT IN (SELECT oid FROM objects)`, ...oids);
       await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${part.map(() => "(?, ?, ?, ?)").join(",")}`,
         ...part.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
+
+      await putParents(this, part.flatMap(({ o }) => (o.type === "commit" ? [o] : [])));
 
       const deltas = part.flatMap(({ o, delta }) => (delta ? [[o.oid, delta.base, delta.size, delta.z]] : []));
 

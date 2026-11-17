@@ -226,7 +226,7 @@ describe("what a request reads", () => {
     }
   });
 
-  it("a clone of 40 merges in a row reads each commit once", async () => {
+  it("a clone of 40 merges in a row reads each commit once, its history named by one query", async () => {
     const git = new Git();
 
     const step = (i: number) => `commit refs/heads/side\nmark :${2 * i}\ncommitter t <t@t> ${i} +0000\ndata 1\ns\nfrom :${2 * i - 1}\n\n` +
@@ -234,18 +234,24 @@ describe("what a request reads", () => {
 
     git.bytes(Buffer.from(`commit refs/heads/main\nmark :1\ncommitter t <t@t> 0 +0000\ndata 1\nr\nM 100644 inline f\ndata 1\nx\n\n${Array.from({ length: 40 }, (_, i) => step(i + 1)).join("")}`), "fast-import", "--quiet");
 
-    let read = 0;
-    const sql = spied(memorySql(), (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length));
+    let [read, queries] = [0, 0];
+    const inner = memorySql();
+    const sql = spied(inner, (_q, rows) => void ((read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length), queries++));
     const repo = await newRepo(sql);
 
     try {
       await push(git, repo, ["main"]);
-      read = 0;
+      [read, queries] = [0, 0];
 
       const { objects } = await fetchInto(repo, [git.run("rev-parse", "main")]);
 
       assert.equal(objects, 81 + 2, "81 commits, a tree and a blob");
       assert.ok(read <= 2 * objects, `read ${read} objects`);
+      assert.ok(queries <= 15, `${queries} queries: the history is one, not one per level (41)`);
+
+      // The index is a hint: without it the walk goes a level a query, and sends the same.
+      await inner.execute("DELETE FROM parents");
+      assert.equal((await fetchInto(repo, [git.run("rev-parse", "main")])).objects, objects);
     } finally {
       git.remove();
     }

@@ -1,6 +1,6 @@
 // A repository's tables, and reading and writing them. Every object is stored compressed, as its
 // body in a packfile; a delta it was pushed as is kept beside it for the packs we send.
-import type { Db, Tx } from "./db.js";
+import { type Db, type Tx, putParents } from "./db.js";
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
@@ -18,6 +18,8 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
   // Older repositories filled quarantine by a trigger, a statement per row.
   "DROP TRIGGER IF EXISTS quarantine_new",
+  // Each commit's parents (Tx.putObjects writes them with the commit, gc deletes them with it).
+  "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
   // parsed once in its life (connected.ts): a verdict is a function of the bytes alone.
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
@@ -32,8 +34,16 @@ export async function migrate(d: Db) {
   // What older repositories keep: read pins and their counters, a page-by-page copy's state, fences.
   for (const table of ["exports", "pinned", "captured"]) await d.run(`DROP TABLE IF EXISTS ${table}`);
 
+  await indexParents(d);
   await d.run(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom')
     OR k LIKE 'copy:%'`);
+}
+
+/** Fills the parents index of a repository stored before it, in id order (`unindexed`); safe to repeat. */
+async function indexParents(d: Db) {
+  if (!(await d.unindexed())) return;
+
+  for (let page = await d.commitsAfter(""); page.length; page = await d.commitsAfter(page.at(-1)?.oid ?? "")) await putParents(d, page);
 }
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
@@ -95,7 +105,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 /** Empties every table, then runs `after` in the same transaction. */
 export async function clearAll(d: Db, after: (tx: Db) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "special", "refs", "meta"]) await tx.run(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "parents", "special", "refs", "meta"]) await tx.run(`DELETE FROM ${table}`);
 
     await after(tx);
   });

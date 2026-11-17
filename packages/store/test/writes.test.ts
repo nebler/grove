@@ -5,6 +5,8 @@ import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
+import { parseCommit } from "../src/format/objects.js";
+import { decompress } from "../src/format/zlib.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -127,6 +129,52 @@ describe("writes", () => {
         await write(broken).catch(() => undefined);
         assert.deepEqual(await inner.execute("SELECT oid FROM objects"), []);
       }
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("the parents index never disagrees with the commits: after a push, a file-API commit, a clone by bundle, a gc, and migrate's filling", async () => {
+    // Every commit's parents as its body names them ('' for none), against the index's rows.
+    const agrees = async (sql: Sql) => {
+      const commits = await sql.execute<{ oid: string; size: number; z: Uint8Array }>("SELECT oid, size, z FROM objects WHERE type = 'commit'");
+
+      const want = commits.flatMap((c) => {
+        const ps = parseCommit(decompress(Buffer.from(c.z), c.size)).parents;
+
+        return (ps.length ? ps : [""]).map((p) => `${c.oid} ${p}`);
+      });
+
+      const index = (await sql.execute<{ oid: string; parent: string }>("SELECT oid, parent FROM parents")).map((r) => `${r.oid} ${r.parent}`);
+
+      assert.ok(commits.length > 0);
+      assert.deepEqual(index.toSorted(), want.toSorted());
+    };
+
+    const git = source();
+
+    try {
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+
+      await push(git, repo, ["main", "feature"]);
+      await agrees(sql);
+      await repo.commit({ branch: "feature", changes: { x: "x" }, message: "x" });
+      await agrees(sql);
+
+      const cloned = memorySql();
+
+      await (await newRepo(cloned)).unbundle(await repo.bundle());
+      await agrees(cloned);
+
+      await repo.updateRefs([{ name: "refs/heads/feature", expect: await repo.resolve("feature"), to: null }]);
+      await repo.gc();
+      await agrees(sql);
+
+      // A repository stored before the index: migrate fills it, and the walk sends the same.
+      await sql.execute("DELETE FROM parents");
+      await new Repository(sql).migrate();
+      await agrees(sql);
     } finally {
       git.remove();
     }
