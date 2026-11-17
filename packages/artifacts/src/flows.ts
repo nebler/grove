@@ -83,19 +83,20 @@ export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: st
   };
 
   const o = await ns.begin(name, "fork", intent);
-  const from = o.intent.fork?.sourceId ?? fail("INTERNAL_ERROR", `repo ${name} is being made, not forked`);
-  const policy: ForkPolicy = { readOnly: o.intent.readOnly, defaultBranchOnly: o.intent.fork?.defaultBranchOnly ?? true };
+  // begin resumes only a fork with this intent, so the recorded one has its source.
+  const fork = o.intent.fork ?? fail("INTERNAL_ERROR", `repo ${name} is being made, not forked`);
+  const policy: ForkPolicy = { readOnly: o.intent.readOnly, defaultBranchOnly: fork.defaultBranchOnly };
 
   return make(ns, host, o, async () => {
     const started = performance.now();
     let mode: "fork" | "copy" = o.state === "copying" ? "copy" : "fork";
 
-    if (mode === "fork" && (await host.fork(from, o.id, policy)) === "too-deep") mode = "copy";
+    if (mode === "fork" && (await host.fork(fork.sourceId, o.id, policy)) === "too-deep") mode = "copy";
 
     if (mode === "copy") {
       if (o.state !== "copying") await ns.becomeCopy(o);
 
-      await host.copy(from, o.id, policy, () => ns.renew(o));
+      await host.copy(fork.sourceId, o.id, policy, () => ns.renew(o));
     }
 
     return { mode, forkMs: Math.round(performance.now() - started) };

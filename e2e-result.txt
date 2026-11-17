@@ -11,8 +11,9 @@ PASS  clone: files identical (binary, symlink, exec bit)
 PASS  clone: git fsck --full --strict
 PASS  clone: annotated tag intact
 PASS  an old client (protocol v0/v1) can clone too
+PASS  a v0 client that asks for no side-band gets the raw pack after NAK, and it indexes
 == deltas: a pushed delta is sent back as a delta
-   server: level=info repo=e2e-r15637/r15637-delta msg="fetch planned" objects=15 deltas=4 common=0 ms=4
+   server: level=info repo=e2e-r6063/66298b604a0c2106c57f7391fca7ae15 msg="fetch planned" objects=15 deltas=4 common=0 ms=4
 PASS  a file edited 4 times is cloned as deltas, and passes fsck
 == file API
 PASS  read a nested file
@@ -20,7 +21,7 @@ PASS  log matches git log
 PASS  commit through the API
 PASS  git pull gets the API commit (fast-forward)
 PASS  pull negotiated: no "no common commits" warning
-   server: level=info repo=e2e-r15637/r15637 msg="fetch planned" objects=4 deltas=0 common=1 ms=8
+   server: level=info repo=e2e-r6063/2de1db14f77b42e0aa961b5134c50c00 msg="fetch planned" objects=4 deltas=0 common=1 ms=8
 PASS  pull sent only the new commit's objects (<= 6)
 PASS  API commit: new file there, deleted file gone, others kept
 PASS  API commit passes git fsck --strict
@@ -28,6 +29,8 @@ PASS  commit with a stale expect: conflict
 PASS  stat a file; diff two commits
 PASS  a branch made through updateRefs is there for git
 PASS  updateRefs with a stale expect moves nothing
+PASS  a file written over a directory replaces it, and git fsck --strict passes
+PASS  a path and one under it in one commit: INVALID_INPUT, nothing moves
 == incremental push (thin pack against objects the server has)
 PASS  incremental push lands; API reads it
 == two pushes race on one branch
@@ -35,7 +38,7 @@ PASS  the loser was refused by the server's compare-and-set
 PASS  exactly one push wins
 PASS  the branch is the winner's commit
 == fork
-   Rivet fork: 38 ms
+   Rivet fork: 52 ms
 PASS  fork returns a token
 PASS  fork has the source's main
 PASS  defaultBranchOnly: fork has no feature branch
@@ -45,11 +48,13 @@ PASS  the source is unchanged
 PASS  fork's info shows its fork chain
 PASS  fork onto a taken name: ALREADY_EXISTS
 PASS  readOnly fork: clone works, push refused with 403
+PASS  a fork keeps only the default branch unless told otherwise (Cloudflare's default)
+PASS  a repo created read-only refuses the file API's commit and a push (403)
 == fork past Rivet's depth of 16: a copy
    modes: fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork copy fork
 PASS  a fork chain 18 deep: 1-16 Rivet forks, 17 a copy, 18 a fork of the copy
 PASS  all 18 clone the source's HEAD and pass git fsck --strict
-PASS  the copy is marked as a copy
+PASS  the copy is marked as a copy of the 16th fork
 == tokens
 PASS  no token: refused with 401
 PASS  wrong token: refused
@@ -61,6 +66,7 @@ PASS  ttl below 60 s: INVALID_TTL
 PASS  branchMoved event received with the new commit
 PASS  branchMoved event received for a git push
 PASS  get shows when a push last moved the repo
+PASS  list gives the same lastPushAt as get
 == crash: the server is SIGKILLed in the middle of a push
 PASS  the push stopped at the hook (objects written, refs not yet)
 PASS  the killed push failed for the client
@@ -68,7 +74,7 @@ PASS  the killed push failed for the client
 PASS  after restart the branch is where it was before the push
 PASS  after restart a clone passes git fsck --strict
 PASS  the repo woke with an unfinished push and scheduled a gc
-   gc: {"reachable":3,"deleted":44,"ms":159}
+   gc: {"reachable":3,"deleted":44,"ms":192}
 PASS  gc removed the killed push's objects (3 left: base's commit, tree, blob)
 PASS  after gc the repo clones and passes git fsck --strict
 PASS  the same push, retried, succeeds
@@ -81,24 +87,35 @@ PASS  names: 64 characters or a leading dot: INVALID_REPO_NAME (10101)
 PASS  names: letters of either case, digits, . _ - are accepted and git works
 PASS  numeric codes: ALREADY_EXISTS 10201, NOT_FOUND 10200, INVALID_TTL 10103, INVALID_INPUT 10100
 PASS  two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)
+== hostile input: bounded in memory, refused before it is trusted
+PASS  a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread
+PASS  100 delta bases of 30 MiB (3 GB to hold at once) from a 3 MiB pack: refused at 256 MiB
+PASS  a fetch body that gunzips to 3 GiB, sent with a read token: 413
+   grove's peak memory: 377 MiB before, 629 MiB after
+PASS  the server stayed up, and its peak memory grew by under 700 MiB
+PASS  a branch at a commit whose tree is missing: refused, no branch
+PASS  a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)
+PASS  a branch at a blob: refused
+PASS  after the hostile pushes the repo still clones and fscks
 == list and delete
 PASS  list shows the repo and its forks
 PASS  deleted repo: NOT_FOUND
 PASS  deleted repo: git refused
+PASS  a fork into a deleted repo's name has the source's history; the old token stays refused
 == a real repository: expressjs/express
-   push: 16 s
-   clone: 3952 ms
+   push: 20 s
+   clone: 4552 ms
 PASS  express clone under 10 s
    pack sent: 9748 KiB; the source repo's pack: 10132 KiB
 PASS  express: the pack sent is under 1.5x the source repo's pack (deltas reused)
 PASS  express: same HEAD, same commit count
-   server: level=info repo=e2e-r15637/r15637-express msg="fetch planned" objects=1 deltas=0 common=7 ms=1301
+   server: level=info repo=e2e-r6063/2855b3bf1bf395bb3d29687d389142d7 msg="fetch planned" objects=1 deltas=0 common=7 ms=1343
 PASS  fetch of one new commit into a full express clone sends 1 object
-   container memory: now 323 MiB, peak since start 449 MiB
+   container memory: now 341 MiB, peak since start 761 MiB
 PASS  express: git fsck --full --strict
-   Rivet fork of express: 110 ms
+   Rivet fork of express: 125 ms
 PASS  express fork has the same main
-   gc of express: {"reachable":32577,"deleted":0,"ms":2405}
+   gc of express: {"reachable":32577,"deleted":0,"ms":2538}
 PASS  gc of express finds every object reachable and deletes none
 == self-hosted: grove is a node of the rivet-cp control plane
 PASS  grove runs no engine of its own
@@ -107,5 +124,7 @@ PASS  the control plane refuses calls without its token
    git answered again 2 s after the control plane restarted
 PASS  after a control plane restart the fork's branch is unchanged
 PASS  after a control plane restart a clone passes git fsck --strict
+== cleanup: every repo this run made is deleted
+PASS  the run's namespace lists no repo after deleting them all
 
-passed 79, failed 0
+passed 95, failed 0

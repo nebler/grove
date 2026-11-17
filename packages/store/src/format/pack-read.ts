@@ -17,7 +17,7 @@ export interface Resolved {
 
 // Delta bases wait in memory until their last delta. A pack can make many large ones from few
 // bytes (32 MiB of zeros compresses to 32 KiB), so what is held at once has its own bound.
-export const HELD_BYTES = 256 << 20;
+const HELD_BYTES = 256 << 20;
 
 const NO_LIMITS: PackLimits = { maxObjects: Infinity, maxObjectBytes: Infinity };
 

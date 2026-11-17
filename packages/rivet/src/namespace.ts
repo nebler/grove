@@ -17,7 +17,6 @@ interface NamespaceVars {
   ns: Namespace | null;
 }
 
-/** This actor's Namespace. */
 function nsOf(c: { db: Sql; vars: NamespaceVars }): Namespace {
   c.vars.ns ??= new Namespace(c.db);
 

@@ -61,7 +61,7 @@ self-hosted instance.
 | 4 | Readability: one job per function, names that say it, comments that say why; a deslop pass over the whole diff (narrating comments, redundant guards, speculative error handling, unused abstractions). | review below finds no readability item it would block on |
 | 5 | Settings: the page-cache tuning uses RivetKit's documented options if they exist; otherwise the undocumented variables are named, pinned to 3.1.1 and checked at start (a warning if RivetKit ignores them). | memory test (`MANY=1`) gives the same numbers |
 | 6 | OpenOrange: the binding moves to `packages/openorange` as thin Durable Objects over `grove-store` and `grove-artifacts`; the OpenOrange branch drops its engine copy and its own namespace rules (`file:` dependencies until published). Its tests (`tests/artifacts`, unit, bindings e2e) run again. | OpenOrange's typecheck and tests green with no copied code |
-| 7 | Independent review by an agent that didn't write the code: correctness, crash safety, security of tokens and the git route, readability. Fix or answer every finding. | no open blocking finding |
+| 7 | Independent review by an agent that didn't write the code: correctness, crash safety, security of tokens and the git route, readability. Fix or answer every finding. | no open blocking finding (done 2026-11-17: [review](review-2026-11-16.md), all 17 fixed, [guarantees](guarantees.md)) |
 
 About 3–4 days. Step 2 can run alongside 1; step 6 waits for 3.
 

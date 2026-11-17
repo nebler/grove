@@ -33,8 +33,8 @@ type ObjectRow = { oid: string; type: ObjectType; size: number; zh: string };
 
 type DeltaRow = { oid: string; base: string; size: number; zh: string };
 
-export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
-export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
+const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
+const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
 
 export interface GitObject {
   type: ObjectType;
@@ -52,10 +52,6 @@ export async function objectSize(d: Sql, oid: string): Promise<number | null> {
   const [r] = await d.execute<{ size: number }>("SELECT size FROM objects WHERE oid = ?", oid);
 
   return r?.size ?? null;
-}
-
-export async function hasObject(d: Sql, oid: string): Promise<boolean> {
-  return (await d.execute("SELECT 1 FROM objects WHERE oid = ?", oid)).length > 0;
 }
 
 export async function putObject(d: Sql, type: ObjectType, data: Uint8Array): Promise<string> {

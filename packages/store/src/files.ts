@@ -4,8 +4,8 @@ import { type Commit, type TreeEntry, encodeTree, parseCommit, parseTree } from 
 import type { Sql } from "./sql.js";
 import { fullRef, getMeta, getObject, getRefs, objectSize, putObject } from "./storage.js";
 
-export const TREE = "40000";
-export const SUBMODULE = "160000";
+const TREE = "40000";
+const SUBMODULE = "160000";
 
 export async function readCommitObject(d: Sql, oid: string): Promise<Commit | null> {
   const c = await getObject(d, oid);
@@ -89,7 +89,7 @@ export async function buildTree(d: Sql, files: Map<string, TreeEntry>): Promise<
 }
 
 /** The entry at `path` in `treeOid` ("" is the tree itself), or null. */
-export async function findPath(d: Sql, treeOid: string, path: string): Promise<TreeEntry | null> {
+async function findPath(d: Sql, treeOid: string, path: string): Promise<TreeEntry | null> {
   let entry: TreeEntry = { mode: TREE, name: "", oid: treeOid };
 
   for (const part of path.split("/").filter(Boolean)) {

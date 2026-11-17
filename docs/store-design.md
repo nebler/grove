@@ -147,23 +147,33 @@ What the code does where it parted from the sketch above, and why:
 - **No `packages/openorange`.** The binding's code depends on OpenOrange's own runtime (its
   `Request`/`Response` classes, `SqlStorage`, internal-object fetchers, the runner's fork); in grove
   it would be a copy or a dependency on OpenOrange. It stays in OpenOrange's branch as thin Durable
-  Objects over `grove-store` and `grove-artifacts` (`file:` dependencies until published).
+  Objects over `grove-store` and `grove-artifacts` (`file:` dependencies until published, which its runtime build bundles).
 - **`gitHttp` returns `{ response, push? }`**, not a bare `Response`: the host needs a push's ref
   changes (to broadcast) and whether it left garbage (to schedule gc).
 - **The `Namespace` keeps state; the flows are functions.** `createRepo`, `forkRepo`, `deleteRepo`
   and `finishDeletes` run a `Namespace` (or, in OpenOrange, a stub calling the namespace object)
   against a `RepoHost` (`init`, `fork` — the `Forker` — `copy`, `destroy`). A fork that Rivet refuses
   as too deep becomes a copy: `begin(fork)` then `becomeCopy`, so there is no separate `copy` kind.
-  `begin` also refuses a second make of a name this process is already making (FORK_IN_PROGRESS);
-  `abandon` releases it when the host fails.
+- **Repos by incarnation, makes as operations** (review 2026-11-16, findings 1, 6, 8, 10). A repo's
+  id is its incarnation: hosts address its database by it, never by name, and tokens belong to it.
+  `begin` records an operation (its id, the full intent, a lease) and returns it; `renew`,
+  `becomeCopy`, `finish` and `abandon` take it and act only while its runner holds the lease. A
+  retry resumes only the same request after the lease lapses; a delete tombstones by id
+  (`beginDelete` returns the id, `finishDelete(id)`, `doomed()`) and never overtakes a held make.
+  The in-memory "making" set is gone: OpenOrange's flows run in the Worker, apart from the namespace
+  object, so ownership had to outlive both. See [guarantees.md](guarantees.md).
+- **Refs only on whole graphs.** New objects wait in a quarantine table until a ref move walks
+  them (`connected.ts`); gc puts what it will delete back first.
 - **Copy**: `copyFrom(source)` gives the first (or resumed) cursor, `exportPage(cursor)` and
-  `importPage(page)` move one page, the refs first and landing last. `gc` defers while a copy is
-  under way, since its objects have no ref until then.
+  `importPage(page)` move one page, the refs first and landing last. The refs page opens an export
+  session on the source whose captured roots its gc keeps until the session expires; pages are
+  bounded by bytes, not rows. `gc` on the copy defers while it is under way, since its objects have
+  no ref until then.
 - **`Log` on Rivet is grove's own logfmt on stdout**, not RivetKit's actor logger: RivetKit 3.1.1
   gives its JS logger and its native layer one level, so grove's info lines would come with ~90 of
   RivetKit's per git request.
 - **`readOnly` lives in both places**: the namespace row (Cloudflare's info, and `checkToken` gives
-  no write access) and the repository's settings (every write refuses).
+  no write access) and the repository's settings (every write refuses), from create (`init`) or fork.
 - **Names**: grove's rule (Cloudflare's: a letter or digit, then letters, digits, `.`, `_`, `-`, at most
   63) plus no `.git` suffix; OpenOrange's binding had allowed 100. Tokens are `art_v1_…`, a day by
   default (Cloudflare documents no default).
