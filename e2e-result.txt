@@ -19,7 +19,7 @@ PASS  clone: annotated tag intact
 PASS  an old client (protocol v0/v1) can clone too
 PASS  a v0 client that asks for no side-band gets the raw pack after NAK, and it indexes
 == deltas: a pushed delta is sent back as a delta
-   server: level=info repo=e2e-r2684/2b253d38d3fb72691552f78fe83f357b msg="fetch planned" objects=15 deltas=4 common=0 ms=18
+   server: level=info repo=e2e-r2440/8fdcd316732dbec5d949cab1918596a8 msg="fetch planned" objects=15 deltas=4 common=0 ms=10
 PASS  a file edited 4 times is cloned as deltas, and passes fsck
 == file API
 PASS  read a nested file
@@ -27,7 +27,7 @@ PASS  log matches git log
 PASS  commit through the API
 PASS  git pull gets the API commit (fast-forward)
 PASS  pull negotiated: no "no common commits" warning
-   server: level=info repo=e2e-r2684/692123714cdf4e5503c68affd435b22c msg="fetch planned" objects=4 deltas=0 common=1 ms=16
+   server: level=info repo=e2e-r2440/a6ffd0e795e8416b67cb30892b152617 msg="fetch planned" objects=4 deltas=0 common=1 ms=18
 PASS  pull sent only the new commit's objects (<= 6)
 PASS  API commit: new file there, deleted file gone, others kept
 PASS  API commit passes git fsck --strict
@@ -47,7 +47,7 @@ PASS  the loser was refused by the server's compare-and-set
 PASS  exactly one push wins
 PASS  the branch is the winner's commit
 == fork
-   Rivet fork: 191 ms
+   Rivet fork: 216 ms
 PASS  fork returns a token
 PASS  fork has the source's main
 PASS  defaultBranchOnly: fork has no feature branch
@@ -65,7 +65,7 @@ PASS  a repo created read-only refuses the file API's commit and a push (403)
 == fork past Rivet's depth of 16: a copy
    modes: fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork copy fork
 PASS  a fork chain 18 deep: 1-16 Rivet forks, 17 a copy, 18 a fork of the copy
-PASS  all 18 clone the source's HEAD and pass git fsck --strict
+PASS  all 18 clone the source's HEAD (a file-API commit) and pass git fsck --strict
 PASS  the copy is marked as a copy of the 16th fork
 == tokens
 PASS  no token: refused with 401
@@ -89,7 +89,7 @@ PASS  the killed push failed for the client
 PASS  after restart the branch is where it was before the push
 PASS  after restart a clone passes git fsck --strict
 PASS  the repo woke with an unfinished push and scheduled a gc
-   gc: {"reachable":3,"deleted":44,"ms":223}
+   gc: {"reachable":3,"deleted":44,"ms":207}
 PASS  gc removed the killed push's objects (3 left: base's commit, tree, blob)
 PASS  after gc the repo clones and passes git fsck --strict
 PASS  the same push, retried, succeeds
@@ -111,14 +111,14 @@ PASS  64 MiB of empty pkt-lines gzipped to 63 KiB: refused at 1 MiB of ref updat
 PASS  a fetch of 8 MiB of empty pkt-lines: refused at 262,144 lines, as they are read
 PASS  a fetch body that gunzips to 3 GiB, sent with a read token: 413
 PASS  a body that isn't gzip: 400, for a fetch and a push
-   grove's peak memory: 376 MiB before, 560 MiB after
+   grove's peak memory: 409 MiB before, 562 MiB after
 PASS  the server stayed up, and its peak memory grew by under 700 MiB
 PASS  a branch at a commit whose tree is missing: refused, no branch
 PASS  a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)
 PASS  a branch at a blob: refused
 PASS  a commit with two tree lines (git reads the first, a missing one): refused as malformed, no branch
 PASS  the refused commit can't be fetched by id, or read through the file API
-   8,000 ref-deltas stored: 3678 ms in pack order, 3618 ms last first (storing 8,001 rows is most of either)
+   8,000 ref-deltas stored: 4299 ms in pack order, 4270 ms last first (storing 8,001 rows is most of either)
 PASS  8,000 ref-deltas sent last first: resolved in linear time (as fast as in order, within 1.5x)
 PASS  ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused
 PASS  a pack with bytes after its last entry: refused, as git's index-pack does, no branch
@@ -126,14 +126,14 @@ PASS  a pkt-line length of 00zz: git's ERR, not read as a flush
 PASS  a push that lands but brings an object no ref reaches schedules a gc
 PASS  after the hostile pushes the repo still clones and fscks
 == fetch negotiation: bounded, and acknowledging only what refs reach
-   150,000 haves naming 100 blobs of 1 MiB and 300 ids of nothing (7324 KiB): grove 469 MiB before, peak 469 MiB during
+   150,000 haves naming 100 blobs of 1 MiB and 300 ids of nothing (7324 KiB): grove 424 MiB before, peak 431 MiB during
 PASS  a read token's fetch whose haves name 100 MiB of blobs: nothing acknowledged, and grove's peak grew by under 64 MiB
 PASS  a have past the first 256 is ignored (a real commit of main, sent last: NAK)
-   a fetch sending 100 MiB of blobs: grove 374 MiB before, peak 479 MiB during (RivetKit holds what it hasn't sent yet)
+   a fetch sending 100 MiB of blobs: grove 431 MiB before, peak 478 MiB during (RivetKit holds what it hasn't sent yet)
 PASS  the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB
 PASS  a have of a deleted branch's commit, or of a refused push's: not acknowledged
 == a tree naming one subtree twice at every level: 31 trees, 2^30 paths
-   a commit and two diffs over it: 6799 ms
+   a commit and two diffs over it: 7071 ms
 PASS  the push lands: git accepts such trees
 PASS  a file-API commit beside it rewrites only the root, and its diff is the one file
 PASS  a diff that would list 2^30 paths: INVALID_INPUT at 250,000 entries, at once (all three under 10 s)
@@ -155,20 +155,20 @@ PASS  deleted repo: NOT_FOUND
 PASS  deleted repo: git refused
 PASS  a fork into a deleted repo's name has the source's history; the old token stays refused
 == a real repository: expressjs/express
-   push: 23 s
-   clone: 4796 ms
+   push: 24 s
+   clone: 5191 ms
 PASS  express clone under 10 s
    pack sent: 9748 KiB; the source repo's pack: 10132 KiB
 PASS  express: the pack sent is under 1.5x the source repo's pack (deltas reused)
 PASS  express: same HEAD, same commit count
-   server: level=info repo=e2e-r2684/0985f16ab353cc8996db0e0a42e4fc38 msg="fetch planned" objects=1 deltas=0 common=7 ms=1569
+   server: level=info repo=e2e-r2440/b9c24a1682989435b2edb09211970d27 msg="fetch planned" objects=1 deltas=0 common=7 ms=1607
 PASS  fetch of one new commit into a full express clone sends 1 object
-   container memory: now 310 MiB, peak since start 607 MiB
+   container memory: now 344 MiB, peak since start 607 MiB
 PASS  express: git fsck --full --strict
    stored: objects 54600 KiB, the deltas they came as 3407 KiB beside them
-   Rivet fork of express: 208 ms
+   Rivet fork of express: 194 ms
 PASS  express fork has the same main
-   gc of express: {"reachable":32577,"deleted":0,"ms":3064}
+   gc of express: {"reachable":32577,"deleted":0,"ms":3186}
 PASS  gc of express finds every object reachable and deletes none
 == self-hosted: grove is a node of the rivet-cp control plane
 PASS  grove runs no engine of its own
