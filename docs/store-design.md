@@ -188,14 +188,23 @@ What the code does where it parted from the sketch above, and why:
   pack: objects earlier refused pushes left in quarantine (1 GiB of commits, trees and tags per
   call) and special files stored before (64 MiB per call, and each blob's verdict kept in the
   `special` table, so it is parsed once in its life).
+- **A limit is checked before the work it caps** (review 2026-11-17e, where a NaN delta size and
+  reads charged after they were done broke two bounds). A number from a caller is a safe integer in
+  its range before it is used (`readVarint` takes at most 8 bytes). Objects are sized first
+  (`reads.ts`'s `sizesOf`: type, size and stored length, and a body only if it is at most 20 KiB,
+  so 400 of them are 8 MiB) and the rest read in runs of 8 MiB stored (`readObjects`,
+  `eachObject`): every walk and fetch reads that way, and a budget is charged from the sizes before
+  anything is inflated. Small bodies come with their sizes so a walk takes no more queries than before. Nothing reads "a whole level, then parses it".
 - **Each object pushed as a delta is stored twice**: whole (what reads and the walks use) and as the
   delta it came as (what fetches send, so a clone gets deltas without grove computing any). For
   express the deltas take 3.3 MiB beside 53.3 MiB of whole objects, about 6% more (`metrics().deltaBytes`,
   `e2e.sh` with `BIG=1`): git's deltas are small, so this is far from twice.
-- **Copy**: `copyFrom(source, fence)` gives the first (or resumed) cursor, `exportPage(cursor)` and
-  `importPage(page, fence)` move one page, the refs first and landing last. The refs page pins the
-  captured refs on the source (`pins.ts`) until the pin expires; pages are bounded by bytes, framing
-  included, not rows, and each object row is hashed. The last step walks the captured refs in one walk that
+- **Copy**: `copyFrom(source, fence)` gives the first (or resumed) cursor, `exportPage(cursor)`
+  (`copy-export.ts`) and `importPage(page, fence)` (`copy.ts`) move one page, the refs first and
+  landing last. The refs come in pages too, each pinning its refs on the source (`pins.ts`, a row per
+  root) in the transaction that reads them, and each needing the refs unmoved since the session's
+  first (`refsVersion`), so the capture is one moment; the copy keeps them as rows (`captured`).
+  Pages are bounded by bytes, framing included, not rows, and each object row is hashed. The last step walks the captured refs in one walk that
   goes on through objects already released (a retry after a crash between two release batches must
   find the rest), releases what it found whole in batches, then lands the refs in batches. `gc` on the copy defers while it is under way,
   since its objects have no ref until then; the source's dead objects it copied wait for its gc.

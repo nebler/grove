@@ -37,18 +37,18 @@ Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 [anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
 `tools/oxlint/anti-slop/`; rules turned off, and why, are in `oxlint.config.ts`.
 
-## Measured (VPS, 4 vCPU arm64, 2026-11-17), expressjs/express: 6,186 commits, 32,576 objects
+## Measured (VPS, 4 vCPU arm64, 2026-11-17, sixth pass), expressjs/express: 6,186 commits, 32,576 objects
 
 | | |
 |---|---|
-| push | 23 s this pass (24-25 s and 21-25 s the passes before): storing 15.5 s (measured two passes ago), then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
-| clone, actor awake | 4.9 s this pass (5.0-5.1 s, 4.5-4.7 s and 4.0-4.1 s the passes before; the node varies) (was 55 s before negotiation, compressed storage and the hex read) |
+| push | 26 s this pass, in both runs (23 s, 24-25 s and 21-25 s the passes before; the same locally before and after this pass's changes, 2.2 s on in-memory SQLite): storing 15.5 s (measured two passes ago), then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
+| clone, actor awake | 5.5 s this pass (4.9 s, 5.0-5.1 s, 4.5-4.7 s and 4.0-4.1 s the passes before; the node varies; locally 4% slower than before this pass: every walk now sizes objects before reading them) (was 55 s before negotiation, compressed storage and the hex read) |
 | clone, actor asleep | 12.4 s |
 | pack a clone receives | 9.5 MiB (9,748 KiB), 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
 | fetch of one new commit | 1 object sent |
-| fork | 212 ms for express (219 ms last pass) (it has one branch, so `defaultBranchOnly` drops nothing and walks nothing; a fork that drops branches runs a gc of what only they reached before it is ready); 171 ms for a small repo |
-| gc (marks all 32,577, deletes none) | 2.5 s (2.7-2.8 s last pass) |
-| grove process after a push | ~300-400 MB (325 MiB after this pass's run, 691 MiB peak) (the container, with the engine and file cache, ~1 GB) |
+| fork | 263 ms for express this pass (212 ms and 219 ms the passes before) (it has one branch, so `defaultBranchOnly` drops nothing and walks nothing; a fork that drops branches runs a gc of what only they reached before it is ready); 205 ms for a small repo |
+| gc (marks all 32,577, deletes none) | 3.0 s this pass (2.5 s and 2.7-2.8 s the passes before; locally 9% slower than before it) |
+| grove process after a push | ~300-400 MB (316 MiB after this pass's run, 615 MiB peak) (the container, with the engine and file cache, ~1 GB) |
 
 Deltas: an object pushed as a delta keeps that delta beside its whole copy (`deltas` table) and is sent
 as one when its base is in the pack (ofs-delta) or, in a thin pack, on the client; chains are cut at
@@ -63,7 +63,7 @@ computes no deltas of its own.
 | one file | 32 MiB (in a push, and in the file API's `commit`) |
 | repo name | a letter or digit, then letters, digits, `.`, `_`, `-`; at most 63 |
 | errors | the namespace API sends Cloudflare's numeric code as `metadata.code` beside the string `code`: INVALID_INPUT 10100, INVALID_REPO_NAME 10101, INVALID_TTL 10103, NOT_FOUND 10200, ALREADY_EXISTS 10201, FORK_IN_PROGRESS 10303, INTERNAL_ERROR 10400 |
-| what a request may cost | a fetch's body 8 MiB (and again gunzipped), a push's 64 MiB; each pack entry inflated only up to the size its header claims; delta bases held at once 256 MiB; a pack's objects and deltas 1 GiB inflated in all; deltas resolved in linear time in any order; a ref move's checks read at most 1 GiB of commits, trees and tags and 64 MiB of `.gitmodules`/`.gitattributes` not checked before (each is parsed once, its verdict kept); a `.gitmodules` at most 1 MiB. Over: refused. Every bound and its test: [guarantees.md §2](docs/guarantees.md) |
+| what a request may cost | a fetch's body 8 MiB (and again gunzipped), a push's 64 MiB; each pack entry inflated only up to the size its header claims; delta bases held at once 256 MiB; a pack's objects and deltas 1 GiB inflated in all; deltas resolved in linear time in any order; a ref move's checks read at most 1 GiB of commits, trees and tags and 64 MiB of `.gitmodules`/`.gitattributes` not checked before (each is parsed once, its verdict kept), each object charged before it is read; every walk and fetch reads stored objects 8 MiB a query; a want or have is looked for in at most 256 MiB of commits below the refs; a `.gitmodules` at most 1 MiB; a ref name at most 4,096 bytes; every number a caller sends a safe integer in its range before it is used. Over: refused. Every bound and its test: [guarantees.md §2](docs/guarantees.md) |
 | fork depth | Rivet refuses a fork of an actor 16 forks deep (`fork_too_deep`); grove then copies (`mode: "copy"`, 4 MiB pages, resumable), and the copy starts a new chain |
 
 Garbage: the repository keeps a `gcNeeded` mark on disk whenever it may hold objects no ref reaches (a
@@ -97,6 +97,9 @@ process, not grove's. With RivetKit's defaults, 30 busy repos hold the 2 GiB con
 Two RivetKit 3.1.1 behaviours worked around here, worth reporting upstream:
 - a BLOB column comes back as a JS array of numbers: slow and large. `hex(z)` in the SQL avoids it.
 - Rivet's gateway reads `Authorization` as its own token, so git's credentials travel as `x-grove-authorization`.
+- a fork of an actor forked moments before can be refused with `overloaded` ("volume_transition; retry
+  after 100 ms"): a fork into a deleted repo's name failed in 1 of 3 tries. The host retries the fork and
+  its `seal` (both safe to repeat) up to 50 times, 100 ms apart.
 - an `onRequest` response stream holds what it hasn't sent on yet without pushing back: grove reads a
   pack's objects 8 MiB at a time, but a 100 MiB pack to a fast client still grew grove's process by
   73-109 MiB in two runs (`e2e.sh`, "the same commit as the only have…").
