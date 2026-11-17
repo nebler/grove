@@ -2,8 +2,14 @@
 import { InputError, LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
 
+/** git's LARGE_PACKET_DATA_MAX: a packet is at most 65,520 bytes, its length included. */
+const MAX_PAYLOAD = 65516;
+
 export function pkt(data: string | Uint8Array): Buffer {
   const body = data instanceof Uint8Array ? Buffer.from(data) : Buffer.from(data, "utf8");
+
+  if (body.length > MAX_PAYLOAD) throw new Error(`a pkt-line of ${body.length} bytes is over ${MAX_PAYLOAD}`);
+
   const len = (body.length + 4).toString(16).padStart(4, "0");
 
   return Buffer.concat([Buffer.from(len, "ascii"), body]);

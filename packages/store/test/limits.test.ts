@@ -8,7 +8,7 @@ import { InputError, LimitError } from "../src/errors.js";
 import { listDir, readFile } from "../src/files.js";
 import { type Commit, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
 import { ingestPack } from "../src/format/pack-read.js";
-import { readPktLines } from "../src/format/pktline.js";
+import { DELIM, FLUSH, pkt, readPktLines } from "../src/format/pktline.js";
 import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
 import { pushMeter } from "../src/meter.js";
@@ -311,5 +311,31 @@ describe("arguments checked at the door, before any work", () => {
     ]) await assert.rejects(call(), InputError);
 
     assert.equal(n.statements, 0);
+  });
+
+  it("a protocol-v2 advertisement reads no ref; v0's lists them", async () => {
+    const { repo, sql } = await countedRepo();
+    let refReads = 0;
+    const spy = spied(sql, (q) => void (refReads += q.includes("FROM refs") ? 1 : 0));
+    const watched = new Repository(spy, { limits: LIMITS });
+    const get = (v2: boolean) => new Request("http://x/r.git/info/refs?service=git-upload-pack", { headers: v2 ? { "git-protocol": "version=2" } : {} });
+
+    await repo.commit({ changes: { a: "a" }, message: "a" });
+    assert.match(await answer(watched, get(true)), /version 2/);
+    assert.equal(refReads, 0);
+    assert.match(await answer(watched, get(false)), /refs\/heads\/main/);
+    assert.ok(refReads > 0);
+  });
+
+  it("pkt() refuses a payload over 65,516 bytes, and an ERR line echoes a short prefix of what the client sent", async () => {
+    assert.equal(pkt(Buffer.alloc(65516)).length, 65520);
+    assert.throws(() => pkt(Buffer.alloc(65517)), /over 65516/);
+
+    const repo = await newRepo();
+    const body = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${"a".repeat(60_000)}\n`), pkt("done\n"), FLUSH]);
+    const got = await answer(repo, post("git-upload-pack", body, { "git-protocol": "version=2" }));
+
+    assert.match(got, /^[0-9a-f]{4}ERR upload-pack: not an object id: a{100}\n$/);
+    assert.equal(Number.parseInt(got.slice(0, 4), 16), got.length);
   });
 });

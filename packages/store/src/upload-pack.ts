@@ -149,7 +149,7 @@ async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: strin
 
   if (command === "ls-refs") return lsRefs(repo, args, defaultBranch, meter);
 
-  if (command !== "fetch") return text(`unknown command ${command}`, 400);
+  if (command !== "fetch") return text(`unknown command ${command?.slice(0, 100)}`, 400);
 
   const wants = prefixed(args, "want ");
   const common = await repo.have(prefixed(args, "have "), meter);
@@ -186,7 +186,8 @@ export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: 
   try {
     return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter) : uploadPackV1(repo, body, meter));
   } catch (e) {
-    if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message}\n`), UPLOAD_RESULT);
+    // A message may echo what the client sent: a short prefix of it is enough.
+    if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message.slice(0, 1000)}\n`), UPLOAD_RESULT);
 
     throw e;
   }

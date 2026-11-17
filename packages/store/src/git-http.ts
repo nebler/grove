@@ -77,9 +77,11 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
   }
 }
 
-/** The refs, read with a fetch's allowance for either service: an advertisement reads nothing else. */
+/** The refs, read with a fetch's allowance for either service; protocol v2's lists none (ls-refs does). */
 async function advertisementOf(repo: Repository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
-  return new Response(new Uint8Array(advertise(service, await repo.refs(fetchMeter()), defaultBranch, v2)), {
+  const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(fetchMeter());
+
+  return new Response(new Uint8Array(advertise(service, refs, defaultBranch, v2)), {
     headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
   });
 }
