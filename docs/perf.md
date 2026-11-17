@@ -1,0 +1,201 @@
+# grove against plain git (2026-11-17, provisional)
+
+What grove costs next to plain git on the same machine, and where grove's time goes. Change 6 of
+[simplify-plan.md](simplify-plan.md). These numbers are **provisional**: another agent ran an
+end-to-end suite on the same VPS during the run (below). The official run comes later on a quiet
+machine, and again after the store is simplified: `scripts/perf.sh` reruns everything.
+
+## How it was measured
+
+- **Code:** commit `81210b1` (exported with `git archive`, not the working tree), as an isolated
+  instance `grove-perf` with its own engine, 1500 MiB memory limit, test hooks off
+  (`GROVE_TEST_HOOKS=0`), dev.sh's default SQLite settings (1,024-page VFS cache).
+- **Baseline:** `git http-backend` 2.39.5 as a CGI behind lighttpd 1.4.69, in a Podman container
+  (`grove-perf-git`, same 1500 MiB limit, 127.0.0.1 only), with `receive.fsckObjects=true` and
+  `transfer.fsckObjects=true`. lighttpd buffers a push's body before the CGI starts (git sends it
+  chunked; a CGI needs its length), and streams responses.
+- **Client:** the host's git 2.53.0 for both, over HTTP on 127.0.0.1.
+- **Repository:** expressjs/express, `master` (6,186 commits, 3,916 on the first-parent line, 485
+  merges; 32,576 objects; pack 9.9 MiB), from the bare clone `/root/grove-work/express`.
+- **Machine:** the VPS, 4 vCPU arm64, 8 GB, Linux 7.0. 1-minute load during the run: min 0.44,
+  median 1.81, max 5.90 (the other agent's e2e suite). The git half ran first, at lower load.
+- **Runs:** each value is the median of 5 runs, except clone asleep and 10 clones at once (3) and
+  the logical disk size (1). "server cpu" is the CPU time of the server's whole container (its
+  cgroup): grove's process and its engine; lighttpd and every git process.
+
+## The table
+
+| metric | runs | grove | plain git | grove / git |
+|---|---|---|---|---|
+| push, whole repository | 5 | 23.6 s | 0.97 s | 24x |
+| push, whole repository: server CPU | 5 | 33.9 s | 1.34 s | 25x |
+| push, one small commit | 5 | 117 ms | 66 ms | 1.8x |
+| clone, awake | 5 | 4.9 s | 0.64 s (0.75 s before `git gc`) | 7.7x |
+| clone, awake: server CPU | 5 | 5.4 s | 0.10 s (0.24 s before `git gc`) | 53x |
+| clone, asleep (after 45 s idle) | 3 | 13.6 s | no such state: 0.64 s | 21x |
+| clone, asleep: server CPU | 3 | 18.1 s | | |
+| fetch, one new commit, into a full clone | 5 | 1.66 s | 64 ms | 26x |
+| fetch, one new commit: server CPU | 5 | 1.89 s | 26 ms | 73x |
+| ls-remote | 5 | 82 ms | 37 ms | 2.2x |
+| fork | 5 | 164 ms (server's `forkMs`; 1.7 s through `api.ts`, mostly npx) | none | |
+| 10 clones at once: total | 3 | 27.6 s | 2.96 s | 9.3x |
+| 10 clones at once: server CPU | 3 | 47.8 s | 0.84 s | 57x |
+| 10 clones at once: peak memory (container, anon) | 3 | 1,347 MiB | 21 MiB | 64x |
+| memory after a push (container, anon) | 5 | 1,143 MiB (grove's process: 395 MiB RSS) | under 1 MiB (lighttpd idle) | |
+| disk a repository takes | | 56 MiB of objects + deltas; the data dir grew 81 MiB on a fresh instance | 10 MiB as pushed, 10 MiB after `git gc` | 5.6x (logical) to 8x |
+
+grove's own log on the same runs: storing a push's objects ("push stored") 16.4 s; planning a
+clone's pack ("fetch planned") 2.8 s; planning the one-commit fetch 1.5 s.
+
+Plain git serves a clone from a repository that `git gc` packed and gave a bitmap, as a git host
+does; before gc it is 0.75 s. Plain git has no asleep state, so its awake time stands in.
+
+## Where grove's time goes
+
+From `scripts/perf.sh profile`: V8's CPU profile of grove's process (sampled every 0.5 ms), the CPU
+time of each thread of grove's process and its engine, and `perf` by library. Two profile runs
+agreed within 3%. The profiler slows grove by about 45% (a push takes 34 s under it), so shares
+are given, not seconds; the seconds below are the shares applied to the unprofiled medians.
+
+**How grove's process spends a push:** on the main thread, JavaScript runs 46% of the time; the
+rest it waits. The waiting is for SQLite: RivetKit runs it on native threads in the same process
+(`tokio-rt-worker` 14.6 CPU-s and `sqlite-pool` 6.5 CPU-s during one push, against 25.2 CPU-s on
+the main thread), and the engine adds 4.9 CPU-s. `perf` shows that native time spread thin across
+kernel locking, syscalls, SQLite's parser and pager: the cost of many small cross-thread calls,
+not of one hot loop.
+
+### Push of the whole repository (23.6 s)
+
+| phase | when (profiled run) | share | ≈ s | what fills it |
+|---|---|---|---|---|
+| receive the body | 0 – 0.9 s | 3% | 0.7 | idle: the upload |
+| index the pack | 0.9 – 1.9 s | 3% | 0.7 | inflating every entry to learn its size (41%), GC |
+| store the objects | 1.9 – 26.1 s | 70% | 16.4 | idle 63%, RivetKit's SQL calls 14%, other JS 14% (deflate of resolved deltas, buffers) |
+| check the graph (connectivity + strict fsck) | 26.1 – 34.4 s | 24% | 5.7 | idle 35%, fsck checks 32%, other JS 12%, inflate 7% |
+
+The top five costs of the push:
+
+1. **Waiting on one SQL statement per object and per delta while storing: ~44% (~10 s).** 32,576
+   object rows and 18,552 delta rows, each its own awaited `execute` (`putStored`, `putDelta`),
+   each with the quarantine trigger's insert: about 0.3 ms per statement. The main thread is idle
+   63% of this phase.
+2. **The graph check after storing: ~24% (~5.7 s).** `walkGraph` reads back, inflates and parses
+   every new commit and tree, a batch per level; the strict fsck is a third of it, and the dot-name
+   checks (`isHfsDot`, `isNtfsDot`, per tree entry) alone are ~5% of the push.
+3. **RivetKit's JavaScript side of each SQL call: ~10% (~2.3 s).** `actorSqlTransactionExecute`
+   is 2.5 s of self time in the profiled push.
+4. **Deflating every object that came as a delta: ~6% (~1.4 s).** `ingestPack` resolves each delta
+   and stores the whole object compressed again (`compress`, level 1): `deflate_fast`,
+   `compress_block` and `longest_match` are among the hottest native symbols in `perf`.
+5. **Indexing the pack before storing: ~3% (~0.7 s)**, plus the upload, ~3%.
+
+### Clone, actor awake (4.9 s)
+
+| phase | when (profiled run) | share | what fills it |
+|---|---|---|---|
+| request, refs, negotiation | 0 – 0.65 s | ~9% | idle 86% |
+| walk the commits (`selectObjects`) | 0.65 – 3.07 s | ~38% | idle 53%, SQL calls 16%, JS 11%, inflate 9% |
+| walk the trees (`walkTrees`) | 3.07 – 3.98 s | ~14% | JS 38% (parsing tree entries), inflate 21%, idle 18% |
+| plan the pack (`planPack`: the delta bases) | 3.98 – 4.55 s | ~9% | idle 44%, SQL calls 27% |
+| read and send the stored bytes (`entriesOf`) | 4.55 – 6.45 s | ~30% | idle 62%, JS 18%, SQL calls 9% |
+
+The top five costs of the clone: (1) the commit walk, one query per level of history, and
+express's history is 3,916 levels deep on its first-parent line: ~38%; (2) reading the 32,576
+rows back in runs to send them: ~30%; (3) the tree walk, inflating and parsing every tree: ~14%;
+(4) the request and negotiation before the walk, mostly waiting: ~9%; (5) the delta-base query
+of `planPack`: ~9%. Planning (1, 3, 5) is 2.8 s of the 4.9 s in grove's own log.
+
+### Clone, actor asleep (13.6 s)
+
+The same phases, slower where they read the database: the commit walk 3.3 s (2.4 awake), the tree
+walk 5.0 s (0.9), sending 3.7 s (1.9). The engine's CPU during the clone is 11.5 s (0.6 s awake),
+and grove's main thread is idle 76%: a woken actor's page cache is empty, and SQLite fetches
+pages from the engine as it reads them.
+
+### Fetch of one new commit (1.66 s)
+
+`commitsHad` (select.ts) builds the set of every commit the client has by walking all the history
+under the common commit: 6,186 commits, read and inflated one level (one query) at a time. That is
+1.5 s of the 1.66 s. Plain git answers from the commit graph in 64 ms.
+
+## What would most likely close the gap (suggestions; no store code was changed)
+
+Ranked by the time they would likely save on the metrics above. Gains are rough guesses.
+
+1. **Write a batch of objects per statement.** Evidence: storing is 70% of a push, the main thread
+   waits 63% of it, ~51,000 single-row statements at ~0.3 ms each, and the native SQLite threads
+   burn 21 CPU-s mostly in call overhead. A multi-row `INSERT` (a few hundred rows a statement)
+   for objects and for deltas, and the quarantine filled by one `INSERT ... SELECT` per batch
+   instead of a trigger per row. Guess: storing 16 s → 2-4 s; push 24 s → 10-12 s.
+2. **Stop walking commits one level per query.** Evidence: the commit walk is ~38% of a clone,
+   and `commitsHad` is ~90% of a one-commit fetch, which reads the whole history to send one
+   object. Walk from the wants down only until the common commits (as git does, by commit date or
+   generation), and read many levels per query (a recursive query over stored parents). Keeping
+   each commit's parents (and generation) in a column or table makes that one query; that is a
+   new table, so it needs the plan's say-so. Guess: fetch 1.7 s → under 0.2 s; clone −1.5 to −2 s.
+3. **Check the graph while the pack is in memory, not after storing it.** Evidence: the walk after
+   storing is ~24% of a push (5.7 s) and reads back, inflates and parses what `ingestPack` had in
+   hand. Parse commits and trees and run fsck during ingest, and leave only the "names exist out of
+   quarantine" lookup for the end; give the dot-name checks a fast path (only names that start with
+   `.` or contain `~` can match `.git` on HFS or NTFS). Guess: push −3 to −4 s.
+4. **Stored packs instead of one row per object, for what clones read.** Evidence: a clone costs
+   grove 5.4 CPU-s against git's 0.1, ten at once 48 CPU-s and 1.3 GiB; 30% of a clone is reading
+   rows back and the planning walks are most of the rest. git sends a clone by reusing its pack's
+   bytes. Keeping each push's pack (in chunks) with its index, and serving a full clone from it,
+   would remove the walks and the per-row reads for the commonest request. This is the largest
+   change and the largest lever; the numbers above should decide it against 1-3 first.
+   Guess: clone 4.9 s → ~1 s; asleep clone gains most.
+5. **Keep the walks' pages apart from the blobs' bytes.** Evidence: an asleep clone is 8.7 s slower
+   than an awake one, the engine burning 11.5 CPU-s serving pages, the tree walk 5.5x slower. The
+   `objects` table holds every body inline, so walking commits and trees pulls pages full of blobs
+   through a 1,024-page cache. Bodies in their own table (or commits and trees apart from blobs)
+   keep the walk's pages few and hot. Guess: asleep clone 13.6 s → 6-8 s.
+6. **Don't deflate resolved deltas again on push.** Evidence: ~6% of a push in `compress` (level 1).
+   Store the delta alone and resolve on read, or defer it. Guess: push −1 to −1.5 s.
+
+Ranked low on this evidence:
+
+- **Reading BLOBs through `hex()`.** `hexSlice` and `hexWrite` are under 1% of a push and of a
+  clone. The calls around them matter (items 1, 2, 4); the encoding does not.
+- **Inflating objects in JavaScript.** About 3% of a push's storing phase and 9-21% of the clone's
+  walk phases, ~0.4 s a clone: secondary to the round trips, and items 2 and 4 remove most of it.
+- **The quarantine trigger on its own.** The README's A/B put it at ~5 s of storing; here it is
+  inside the SQL time and can't be separated without changing the code. Item 1 replaces it.
+
+## What this run could not measure
+
+- **Absolute numbers on a quiet machine.** Load reached 5.9 during the grove half. Pushes matched
+  the README's 23-26 s and an earlier smoke run at load ~1 (23.6 s), so the medians look stable,
+  but the factors are provisional.
+- **The quarantine trigger's cost in isolation**, and any other A/B: that needs a code change.
+- **Inside RivetKit's native layer and the engine.** Only thread CPU and `perf` by library and
+  symbol; no breakdown of where an SQL call's 0.3 ms goes (thread handoff, parse, page cache).
+- **Disk per grove repository.** The engine doesn't give a repository's size, and the data dir
+  doesn't shrink when a repository is deleted: it grew 81 MiB for the first push on a fresh
+  instance and a median 189 MiB across five (deleted repositories' space was not reused). The
+  logical size (56 MiB) is from grove's `info`.
+- **Whether the actor really slept.** Not checked directly; the 45 s wait is 15 s past RivetKit's
+  30 s, and the asleep clone's engine CPU (11.5 s against 0.6 s) shows a cold cache.
+- **Plain git's memory peaks.** Sampled every 50 ms; short peaks of git's processes can be missed.
+- **Fork against git:** plain git has no fork; `forkMs` is grove's own timing.
+
+## Rerun
+
+On the server (from the Mac through dev.sh, as e2e.sh):
+
+```sh
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh'
+# the phase breakdown: restart grove with the profiler preloaded, then
+GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/profiler.cjs" GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh profile'
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh clean'
+```
+
+`perf.sh` writes `runs.tsv` (every run), `table.md` (medians and factors), `notes.txt` and
+`load.txt` to `PERF_OUT` (default `/tmp/grove-perf-<time>`); `profile` writes per operation a
+`.cpuprofile`, its summary (`scripts/perf/cpuprofile.mjs`), CPU per thread and `perf` reports.
+Run counts: `RUNS`, `BIG_RUNS`, `SLEEP_RUNS`, `CONC_RUNS`; it refuses the main instance (`grove`)
+unless `PERF_ON_MAIN=1`. On a fresh `GROVE_DIR`, dev.sh's `pnpm install --prod` leaves
+`packages/artifacts` without its `grove-store` link (a devDependency there); this run linked it by
+hand (`ln -s ../../store packages/artifacts/node_modules/grove-store`).
