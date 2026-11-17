@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
-import { checkConnected } from "../src/connected.js";
+import { Held, checkConnected } from "../src/connected.js";
 import { RUN_BYTES } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -15,7 +15,7 @@ import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { uploadPack } from "../src/upload-pack.js";
 import { fetchMeter } from "../src/meter.js";
-import { dbOf, fetchInto, meterOf, newRepo, stored } from "./repos.js";
+import { dbOf, fetchInto, meterOf, newRepo, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -194,5 +194,39 @@ describe("CPU bounds", () => {
     await repo.commit({ changes: { ".gitattributes": "*.bin binary\n".repeat(160_000) }, message: "large" });
     await assert.rejects(repo.commit({ changes: { ".gitattributes": `${"x".repeat(2048)}\n` }, message: "long line" }), /too long lines/);
     await repo.commit({ changes: { ".gitattributes": `${"x".repeat(2047)}\n` }, message: "under it" });
+  });
+
+  it("a push's check walks what it holds of its own objects and reads back the rest: the same verdict, whatever it could hold", async () => {
+    const git = source();
+    const sql = memorySql();
+
+    try {
+      await newRepo(sql);
+
+      const objects = git.objects();
+
+      for (const [, o] of objects) await stored(sql, o.type, o.data);
+
+      const tip = git.run("rev-parse", "main");
+      const verdicts = [];
+
+      for (const most of [0, 300, Infinity]) {
+        const held = new Held(most);
+
+        for (const [oid, o] of objects) held.add(oid, o.type, o.data);
+
+        let read = 0;
+        const c = await checkConnected(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), [{ oid: tip, type: "commit" }], held);
+
+        assert.ok(c.ok);
+        assert.equal(read > 0, most !== Infinity, `${read} bodies read back, holding ${most} bytes`);
+        verdicts.push(c.ok && c.checked.toSorted());
+      }
+
+      assert.deepEqual(verdicts[0], verdicts[2]);
+      assert.deepEqual(verdicts[1], verdicts[2]);
+    } finally {
+      git.remove();
+    }
   });
 });

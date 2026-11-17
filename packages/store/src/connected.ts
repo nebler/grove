@@ -83,14 +83,56 @@ class Level {
   }
 }
 
+// What a push holds of its own commits', trees' and tags' bodies for its check, at most: express's
+// are about 15 MiB.
+const HELD_BYTES = 64 << 20;
+
 /**
- * Walks what `roots` reach through quarantined objects, breadth first, a level READ_BATCH ids
- * at a time, a run (RUN_BYTES) a query. Ok with the quarantined objects it found whole (for
- * `release`), or the first missing, mistyped or malformed object, or a spent meter.
+ * A push's own objects, as its pack was read (each hashed, so its id is its content), and stored
+ * before any ref moves: each one's type, and the body of each commit, tree and tag within
+ * HELD_BYTES (`most`). The check walks them here instead of reading them back. No gc runs while the push
+ * holds its share of the lock, so each is still stored when its ref moves.
  */
-export async function checkConnected(d: Db, roots: Want[]): Promise<Connectivity> {
+export class Held {
+  readonly #objects = new Map<string, { type: ObjectType; data?: Buffer }>();
+  // Found whole by a ref move of this push: a later move's walk stops there, as at an object out of quarantine.
+  readonly #released = new Set<string>();
+  readonly #most: number;
+  #bytes = 0;
+
+  constructor(most = HELD_BYTES) {
+    this.#most = most;
+  }
+
+  add(oid: string, type: ObjectType, data: Buffer) {
+    const keep = type !== "blob" && this.#bytes + data.length <= this.#most;
+
+    if (keep) this.#bytes += data.length;
+
+    // A slice of zlib's output buffer would pin all of it: copied to its size.
+    this.#objects.set(oid, keep ? { type, data: Buffer.from(data) } : { type });
+  }
+
+  get(oid: string): { type: ObjectType; data?: Buffer; released: boolean } | undefined {
+    const o = this.#objects.get(oid);
+
+    return o && { ...o, released: this.#released.has(oid) };
+  }
+
+  release(oids: string[]) {
+    for (const oid of oids) this.#released.add(oid);
+  }
+}
+
+/**
+ * Walks what `roots` reach through quarantined objects, breadth first: through the push's own
+ * objects (`held`) in memory as far as they go, the rest a level READ_BATCH ids at a time, a run
+ * (RUN_BYTES) a query. Ok with the objects it found whole (for `release`), or the first missing,
+ * mistyped or malformed object, or a spent meter.
+ */
+export async function checkConnected(d: Db, roots: Want[], held?: Held): Promise<Connectivity> {
   try {
-    return await walkGraph(d, roots);
+    return await walkGraph(d, roots, held);
   } catch (e) {
     if (e instanceof LimitError) return { ok: false, reason: e.message };
 
@@ -98,12 +140,30 @@ export async function checkConnected(d: Db, roots: Want[]): Promise<Connectivity
   }
 }
 
-async function walkGraph(d: Db, roots: Want[]): Promise<Connectivity> {
+async function walkGraph(d: Db, roots: Want[], held: Held | undefined): Promise<Connectivity> {
   const typeOf = new Map<string, ObjectType>();
   const checked: string[] = [];
   // Each special file's blob, with every name it has.
   const special = new Map<string, Set<SpecialFile>>();
   let level = new Level();
+
+  /** Checks a commit, tree or tag; each name it has that the walk hasn't met goes to `meet`. */
+  const visit = (oid: string, type: ObjectType, data: Buffer, meet: (w: Want) => string | null): string | null => {
+    const problem = fsckObject(type, data);
+
+    if (problem !== null) return `${type} ${oid}: ${problem}`;
+
+    if (type === "tree") for (const f of specialFiles(data)) special.set(f.oid, (special.get(f.oid) ?? new Set()).add(f.kind));
+
+    for (const n of named(type, data)) {
+      const t = typeOf.get(n.oid);
+      const why = t === undefined ? meet(n) : n.type !== null && t !== n.type ? `${n.oid} is a ${t}, not a ${n.type}` : null;
+
+      if (why !== null) return why;
+    }
+
+    return null;
+  };
 
   for (const w of roots) {
     const problem = level.add(w);
@@ -113,8 +173,40 @@ async function walkGraph(d: Db, roots: Want[]): Promise<Connectivity> {
 
   while (level.wants.size) {
     const next = new Level();
+    // The push's own objects first, as far as they go: only what they name outside them waits for a query.
+    const stack: Want[] = [...level.wants].map(([oid, type]) => ({ oid, type }));
+    const stored = new Level();
 
-    for (const part of chunks([...level.wants], READ_BATCH)) {
+    for (let w = stack.pop(); w !== undefined; w = stack.pop()) {
+      const t = typeOf.get(w.oid);
+      const h = held?.get(w.oid);
+
+      if (t !== undefined) {
+        if (w.type !== null && t !== w.type) return { ok: false, reason: `${w.oid} is a ${t}, not a ${w.type}` };
+      } else if (!h || (h.type !== "blob" && !h.data && !h.released)) {
+        const why = stored.add(w);
+
+        if (why !== null) return { ok: false, reason: why };
+      } else if (w.type !== null && h.type !== w.type) {
+        return { ok: false, reason: `${w.oid} is a ${h.type}, not a ${w.type}` };
+      } else {
+        typeOf.set(w.oid, h.type);
+
+        if (h.released) continue;
+
+        checked.push(w.oid);
+
+        const why = h.data ? visit(w.oid, h.type, h.data, (n) => {
+          stack.push(n);
+
+          return null;
+        }) : null;
+
+        if (why !== null) return { ok: false, reason: why };
+      }
+    }
+
+    for (const part of chunks([...stored.wants], READ_BATCH)) {
       const sized = new Map((await d.sizes(part.map(([oid]) => oid), { bodies: "quarantined", quarantine: true })).map((s) => [s.oid, s]));
       const toRead: Sized[] = [];
 
@@ -135,19 +227,9 @@ async function walkGraph(d: Db, roots: Want[]): Promise<Connectivity> {
       }
 
       for await (const o of d.objects(toRead)) {
-        const data = inflate(o);
-        const problem = fsckObject(o.type, data);
+        const why = visit(o.oid, o.type, inflate(o), (n) => next.add(n));
 
-        if (problem !== null) return { ok: false, reason: `${o.type} ${o.oid}: ${problem}` };
-
-        if (o.type === "tree") for (const f of specialFiles(data)) special.set(f.oid, (special.get(f.oid) ?? new Set()).add(f.kind));
-
-        for (const n of named(o.type, data)) {
-          const t = typeOf.get(n.oid);
-          const why = t === undefined ? next.add(n) : n.type !== null && t !== n.type ? `${n.oid} is a ${t}, not a ${n.type}` : null;
-
-          if (why !== null) return { ok: false, reason: why };
-        }
+        if (why !== null) return { ok: false, reason: why };
       }
     }
 

@@ -1,6 +1,6 @@
 // Refs: every move is compare-and-set, all of one call in one transaction, and lands only on a
 // whole graph (connected.ts).
-import { checkConnected, release } from "./connected.js";
+import { type Held, checkConnected, release } from "./connected.js";
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { type ObjectType, ZERO } from "./format/objects.js";
@@ -65,7 +65,7 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
 }
 
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
-async function checkMove(tx: Db, m: RefMove, current: string | null): Promise<{ reason: string } | { checked: string[]; reached: ReadonlyMap<string, ObjectType> }> {
+async function checkMove(tx: Db, m: RefMove, current: string | null, held: Held | undefined): Promise<{ reason: string } | { checked: string[]; reached: ReadonlyMap<string, ObjectType> }> {
   if (!validRefName(m.name)) return { reason: "invalid ref name" };
 
   if (current !== m.expect) return { reason: "stale info (ref moved)" };
@@ -82,7 +82,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null): Promise<{ 
     if (clash !== null) return { reason: `conflicts with ${clash}` };
   }
 
-  const c = await checkConnected(tx, [{ oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }]);
+  const c = await checkConnected(tx, [{ oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }], held);
 
   return c.ok ? { checked: c.checked, reached: c.reached } : { reason: c.reason };
 }
@@ -93,13 +93,13 @@ async function checkMove(tx: Db, m: RefMove, current: string | null): Promise<{ 
  * ref with one under its name. A move that may leave history no ref reaches (a deletion, or a
  * target whose walk never met the old one) marks the repository as needing gc.
  */
-export async function moveRefs(tx: Db, moves: RefMove[]): Promise<RefResult[]> {
+export async function moveRefs(tx: Db, moves: RefMove[], held?: Held): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
   let orphans = false;
 
   for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
     const current = await tx.ref(m.name);
-    const r = await checkMove(tx, m, current);
+    const r = await checkMove(tx, m, current, held);
 
     if ("reason" in r) {
       results.set(m, { name: m.name, ok: false, reason: r.reason });
@@ -107,6 +107,7 @@ export async function moveRefs(tx: Db, moves: RefMove[]): Promise<RefResult[]> {
     }
 
     await release(tx, r.checked);
+    held?.release(r.checked);
 
     if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
     else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);

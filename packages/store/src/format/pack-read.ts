@@ -131,7 +131,7 @@ export type Lookup = (oid: string) => Promise<Resolved | null>;
 export async function ingestPack(
   pack: Buffer,
   lookup: Lookup,
-  sink: (o: StoredObject, delta: StoredDelta | undefined) => Promise<void>,
+  sink: (o: StoredObject, delta: StoredDelta | undefined, data: Buffer) => Promise<void>,
   limits: PackLimits,
   meter: Meter,
 ): Promise<number> {
@@ -155,7 +155,7 @@ export async function ingestPack(
     const base = e.baseOffset === undefined ? e.baseOid : offsetOid.get(e.baseOffset);
     const delta = base !== undefined && base !== oid ? { base, size: e.size, z: Buffer.from(pack.subarray(e.start, e.end)) } : undefined;
 
-    await sink({ oid, type, size: data.length, z }, delta);
+    await sink({ oid, type, size: data.length, z }, delta, data);
 
     if (byOffset.needs(e.offset)) byOffset.hold(e.offset, { type, data });
 

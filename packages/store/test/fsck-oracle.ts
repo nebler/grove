@@ -3,10 +3,13 @@
 // fresh repository, and by grove's quarantine check (a ref move); the two verdicts must agree.
 import { cpSync } from "node:fs";
 import { join } from "node:path";
-import type { ObjectType } from "../src/format/objects.js";
+import { deflateSync } from "node:zlib";
+import { type ObjectType, hashObject } from "../src/format/objects.js";
+import { TYPE_NUM } from "../src/format/pack.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
+import { entryHead, pack } from "./packs.js";
 import { stored } from "./repos.js";
 
 const BLOB = Buffer.from("x\n");
@@ -64,22 +67,28 @@ export async function gitAccepts(template: Git, o: Judged): Promise<boolean> {
   }
 }
 
-/** grove's verdict: does a ref move to the object pass the quarantine check? */
+/**
+ * grove's verdict: does a ref move to the object pass the quarantine check? Asked twice, of the
+ * objects stored by the file API (the check reads them back) and pushed in a pack (it walks the
+ * push's own): the two must agree.
+ */
 export async function groveAccepts(b: Base, o: Judged): Promise<boolean> {
-  const sql = memorySql();
-  const repo = new Repository(sql);
+  const objects: [ObjectType, Buffer][] = [["blob", BLOB], ["tree", tree([["100644", "a", b.blob]])], ["commit", baseCommit(b.tree)],
+    ...(o.blobs ?? []).map((x): [ObjectType, Buffer] => ["blob", x]), [o.type, o.data]];
 
-  await repo.init({ defaultBranch: "main" });
-  await stored(sql, "blob", BLOB);
-  await stored(sql, "tree", tree([["100644", "a", b.blob]]));
-  await stored(sql, "commit", baseCommit(b.tree));
+  const move = [{ name: "refs/tags/x", expect: null, to: hashObject(o.type, o.data) }];
+  const [stores, pushes] = [memorySql(), memorySql()];
 
-  for (const blob of o.blobs ?? []) await stored(sql, "blob", blob);
+  for (const sql of [stores, pushes]) await new Repository(sql).init({ defaultBranch: "main" });
 
-  const oid = await stored(sql, o.type, o.data);
-  const { results } = await repo.updateRefs([{ name: "refs/tags/x", expect: null, to: oid }]);
+  for (const [type, data] of objects) await stored(stores, type, data);
 
-  return results[0]?.ok === true;
+  const viaStore = (await new Repository(stores).updateRefs(move)).results[0]?.ok === true;
+  const viaPush = (await new Repository(pushes).receive(pack(objects.map(([t, d]) => [entryHead(TYPE_NUM[t], d.length), deflateSync(d)])), move)).results[0]?.ok === true;
+
+  if (viaStore !== viaPush) throw new Error(`stored, the check ${viaStore ? "accepts" : "refuses"} it; pushed, it doesn't`);
+
+  return viaStore;
 }
 
 /** The cases where grove's verdict isn't git's, given each case's name and the verdicts it should have. */
