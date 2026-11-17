@@ -1,6 +1,6 @@
 # What grove promises
 
-2026-11-17 (sixth pass). What `grove-store` (the primitive) and `grove-artifacts` (Cloudflare Artifacts' rules)
+2026-11-17 (seventh pass). What `grove-store` (the primitive) and `grove-artifacts` (Cloudflare Artifacts' rules)
 guarantee to whoever hosts them, and the tests that prove each. Tests named `e2e:` are checks in
 [`scripts/e2e.sh`](../scripts/e2e.sh) (real git and curl against the running self-hosted instance);
 `unit:` are in `packages/*/test/` (`pnpm check`); `orange:` are in OpenOrange's
@@ -42,7 +42,8 @@ tree names `.gitmodules` or `.gitattributes`, new or not, and checks it as each 
 has (`format/gitmodules.ts`: one blob can be both), and releases them only if nothing is missing,
 mistyped or malformed; an object out of quarantine is known whole, so the walk stops there. What a
 blob's check found is kept (the `special` table, by blob and name), so a blob is parsed at most
-once in its life (2). Pushes, `updateRefs`, the file API's `commit`, a copy's last step and a
+once in its life (2): a refused file-API commit, like a refused push, commits its transaction with
+its objects in quarantine (for gc) and its verdicts kept, and only then is refused. Pushes, `updateRefs`, the file API's `commit`, a copy's last step and a
 fork's `seal` all move refs through one function; a copy's last step first walks the captured
 refs' graphs the same way, on through what it released before (5), and releases what it found whole
 a batch at a time (6). Before gc deletes anything, every object it will delete
@@ -55,6 +56,7 @@ without the objects it names. gc never deletes what a ref needs: see 8.
 - e2e: "a file-API commit of a .gitmodules whose url is an option: INVALID_INPUT, nothing moves"
 - unit: "the same blob as .gitmodules and .gitattributes, …: git refuses it, and so do a push and a commit" (in one tree, and either name at the root with the other below; `git fsck --strict` the judge)
 - unit: "a blob stored before as a plain file, then named .gitmodules: git refuses it, and so do a push and a commit"
+- unit: "a refused commit keeps what checking it learned: a blob is parsed as .gitmodules once, however often it is refused"
 - e2e: "the same blob as .gitmodules and as sub/.gitattributes: git refuses the push (gitmodulesName), grove too; no branch"
 - e2e: "a blob committed as a plain file, then as .gitmodules: the second commit is refused, the branch stays"
 - e2e: "a commit with two tree lines (git reads the first, a missing one): refused as malformed, no branch"
@@ -67,92 +69,78 @@ without the objects it names. gc never deletes what a ref needs: see 8.
 
 ## 2. Hostile input is bounded before it is trusted, and refused unread when the caller isn't allowed
 
-- A push's body is held up to its limit (64 MiB), a fetch's up to 8 MiB; each again after gunzip.
-  Past its limit a push's body is read and dropped up to twice the limit (so git shows our error),
-  then left unread. A body that isn't gzip though it says so is a 400. In OpenOrange, RivetKit's
-  actor fetch reads a request body whole before the repo object gets it, so the git route holds at
-  most one byte past the same limit, drops a push's body past it up to twice the limit, leaves the
-  rest unread, and forwards what it held.
-- Every number read from what a caller sends is refused unless it is a safe whole number within its
-  bound, before it is used: a pack entry's size and an ofs-delta's offset, a delta's two sizes (each
-  at most 8 bytes, so none sums to Infinity or NaN), a pkt-line's length (four hex digits), a
-  commit's or tag's date (its digits counted before it is converted), a copy page's row sizes
-  (within the page, and the copy's per-file limit), `log`'s limit (1 to 1,000) and offset, and an
-  option that is an integer (a fence, a listing's limit: safe integers only).
-- Every inflate of a pack entry is bounded by the size its header claims, and that size by the
-  per-file limit (32 MiB) before anything is allocated; a delta's result size is checked the same way.
-  What a pack holds at once as delta bases is bounded by 256 MiB, and what it inflates to in all
-  (its objects and deltas) by 1 GiB.
-- The limits (64 MiB, 50,000 objects, 32 MiB a file, 1 MiB of ref update commands) are checked
-  before the first object is stored. A pack with bytes between its last entry and its trailer is
-  refused, as git's index-pack does, and a pkt-line's length must be four hex digits.
-- Every read of stored objects is sized first and charged before it is done: a walk (a ref move's
-  check, a fetch's planning, gc's marking) takes a level's ids 400 at a time, learns each object's
-  size in one query, which brings along only bodies of at most 20 KiB stored (400 of them are
-  8 MiB), and reads the rest 8 MiB of stored bytes a query (`RUN_BYTES`), or one larger object
-  alone; a fetch's pack is read the same way. Beyond that a walk holds the ids of what it
-  reached (about 100 bytes each, as git's own server does), never an object's body, and never the
-  id of an object it found missing.
-- A fetch's negotiation reads at most its first 256 distinct `have` lines (the rest are ignored, as
-  if never sent: the client only gets a larger pack), looks each up by id alone, never reading an
-  object, and acknowledges only commits a ref reaches. A want or a have is looked for in at most
-  256 MiB of commits and tags below the refs (`REACH_BYTES`, about a million commits): past that, a
-  have isn't acknowledged and a want is "not our ref".
-- A commit opens only the trees on its changed paths and keeps every other subtree by id (a valid
-  tree can name one subtree under two names at every level: 31 trees, 2^30 paths); a diff skips
-  subtrees both sides share and stops with INVALID_INPUT after visiting 250,000 tree entries.
-- The token is checked before a body is read; a read token's push is refused (403) before it. In
-  OpenOrange the git route accepts only git's three requests and checks the token and its write
-  scope before it reads a byte of the body.
-- The front door makes nothing for a request: an unknown namespace or repo answers 404, a name no
-  repo can have 400, a fork under way 409, and anything else a 502 with a fixed body.
+**The rule:** every git request and every host call gets one `Budget` (`packages/store/src/budget.ts`),
+made once at the door from the limits; every parser and storage read below it takes the budget as
+a required parameter and charges it before doing the work, so the work past a counter's allowance
+is never done (LimitError: git's unpack error, an ERR line or a 413; INVALID_INPUT for a call).
 
-What untrusted input makes grove compute, and the bound on it for one request, enforced before the
-work it bounds; each test fails without its check (each was run with the check removed). No walk
-recurses on what it reads (each is breadth first or keeps an explicit stack; a commit's tree edit
-recurses once per directory of its own paths, at most 2,048), and none passes a list it read as a
-call's arguments, whose number JavaScript limits.
+Each counter, what charges it, and its allowance per request. "Push" and "fetch" are git's
+requests; "call" a host's call (the file API, `updateRefs`, a copy's page). Each unit test below
+fails with the check it names removed: `npx tsx scripts/mutations.ts` removes each of the 34 checks
+in turn, runs its test, and puts it back (all 34 fail, 2026-11-17f).
 
-| Input | Bound per request | Test |
+| Counter | Charged with | Push | Fetch | Call | Test |
+|---|---|---|---|---|---|
+| `body` | a body's bytes as they are held, plain or as they gunzip; a commit's message, its author twice (author and committer), paths and contents; a copy's page | 64 MiB | 8 MiB | 64 MiB | unit: "a body is read only with the access it needs, and then at most to its limit, again after gunzip"; "a commit's message and author count toward its size…"; "a commit's paths deeper than 2,048 directories…, or over a push's size in all…"; "a copy page is charged to the call's budget before it is decoded" |
+| `lines` | every pkt-line read, a flush, delim or empty one too | 262,144 | 262,144 | — | unit: "a body of empty pkt-lines is refused as it is read…" (the fetch) |
+| `commands` | a pkt-line's bytes, as it is read | 1 MiB (git's ref updates) | 8 MiB | — | unit: "a push's ref updates over its limit are refused as they are read…"; "a body of empty pkt-lines…" (the pushes) |
+| `objects` | a pack's entry count, from its header | 50,000 | — | — | unit: "checks the limits before handing over any object" |
+| `inflate` | each pack entry by the size its header claims, and a delta by its result's, before either is made; each stored object by its size before its body is read: a thin pack's bases, the connectivity walk, a fetch's planning and the tags it follows, the file API's reads, a copy row's hash check | 1 GiB | 4 GiB | 1 GiB | unit: "40 honest entries of 32 MiB of zeros…"; "delta results are charged before they are made…"; "thin-pack bases are charged before they are read…"; "a walk charges each object to its budget before it reads it…" |
+| `read` | each stored object or delta by its stored bytes, before its body is read: the same reads, and a fetch's pack, which is sent as stored | 1 GiB | 4 GiB | 1 GiB | unit: "a fetch's pack is charged to its budget as it is read…"; "thin-pack bases are charged before they are read…" |
+| `special` | a `.gitmodules` or `.gitattributes` not checked before, by its size, before it is read and parsed (its verdict is then kept, a refused commit's too: §1) | 64 MiB | — | 64 MiB | unit: "a ref move checks at most 64 MiB of special files not checked before…"; "a refused commit keeps what checking it learned…" |
+| `reach` | each commit and tag read below the refs looking for a fetch's wants and haves; past it, what is left counts as not reached (a have isn't acknowledged, a want is "not our ref") | — | 256 MiB | 256 MiB | unit: "a want or have is looked for in at most REACH_BYTES of commits below the refs…" |
+| `entries` | each tree's entries as a diff visits it; each commit a `log` walks, skipped ones too | — | — | 250,000 | unit: "a diff of a tree naming one subtree twice at every level (2^30 paths) stops at 250,000 entries…"; "a log's walk, skipped commits too, is charged to the budget…" |
+
+A host's own jobs over the whole repository (gc, a fork's `seal`, a copy's export and its last
+step, whose source checked it all) run on an unbounded budget, a run at a time: gc's marking reads
+8 MiB of stored objects a query, never a blob, and pages its tables 2,000 rows a query.
+
+Each kind of input, what bounds it before the counters, and what it is charged:
+
+| Input | Bound | Test |
 |---|---|---|
-| A push's or fetch's body | not read at all without the access it needs; held up to 64 MiB / 8 MiB, again after gunzip; a push's read and dropped up to 128 MiB | unit: "a body is read only with the access it needs, and then at most to its limit, again after gunzip"; e2e: "a push over 64 MiB…"; "a fetch body that gunzips to 3 GiB…: 413" |
-| A pack's entries | each header's numbers at most 8 bytes; each inflated up to the size its header claims, at most 32 MiB; 1 GiB inflated in all; 256 MiB of delta bases held | unit: "refuses a header over the per-file limit before inflating anything"; "40 honest entries of 32 MiB of zeros…"; "9 delta bases of 30 MiB…"; "each parser refuses NaN, Infinity, negative, fractional and over-long numbers…"; e2e: "a blob whose header says 1 byte…"; "10 delta bases of 30 MiB…"; "100 of them…" |
-| Delta resolution | linear: each delta resolved once, right after its base, from an explicit stack | unit: "8,000 ref-deltas in a chain resolve in linear time…"; e2e: "8,000 ref-deltas sent last first…" |
-| A push's ref updates | 1 MiB of commands, refused before anything is stored (they move in one transaction) | unit: "a push's ref updates over its limit are refused before anything is stored" |
-| The connectivity walk | each object it reaches in quarantine read and checked once, breadth first; each one's size charged to the call's budget before it is read, and read 8 MiB a query: at most 1 GiB of commits, trees and tags per call that moves refs, shared by its moves (a walk can reach what earlier refused pushes left in quarantine, until gc deletes it); a tree's entries read one at a time | unit: "a walk charges each object to its budget before it reads it…"; "a tree of 130,000 entries lands, is collected around and is sent" |
-| fsck of a commit, tree or tag | one pass over its bytes (a date's digits counted before it is converted); a tree entry's name at most 4,096 bytes | unit: "a commit's date of 16 million digits is refused in one pass" (the other checks are one pass by construction, `format/fsck.ts`) |
-| `.gitmodules` and `.gitattributes` | each (blob, name) parsed at most once in its life (its verdict kept, and deleted with the blob by gc); at most 64 MiB not checked before, per call that moves refs (a push, `updateRefs`, `commit`); a `.gitmodules` at most 1 MiB, parsed in linear time (a section's name checked once, not once per key) | unit: "a ref move checks at most 64 MiB of special files not checked before…"; "a .gitmodules of one long section and many keys parses in linear time" |
-| Where a new ref sits | a name of at most 4,096 bytes; lookups by key: a ref at each of its directories, and one range probe for refs under it | unit: "a new ref's place is checked by lookups, not by reading every ref…"; "a ref name over 4,096 bytes is refused before its place is looked up" |
-| `ls-refs` | its prefixes sorted once, each ref matched by one binary search (65,536 or more are ignored, as git's ls-refs does); at most 100 tag reads for each tag ref it peels | unit: "ls-refs with 30,000 refs and 30,000 prefixes compares each ref with one prefix" |
-| Negotiation | the first 256 distinct haves, looked up by id; the walk that acknowledges them (and checks wants) reads only commits and tags, from the refs, at most 256 MiB of them, and stops once all are found | unit: "a fetch's negotiation looks at its first 256 distinct haves…"; "a want or have is looked for in at most REACH_BYTES of commits below the refs…"; e2e: "a have past the first 256 is ignored…"; "a read token's fetch whose haves name 100 MiB of blobs…" |
-| A fetch's planning and pack | read 8 MiB of stored objects a query, the tags it follows included | unit: "a fetch, its planning and the walks before it read a run of objects at a time…"; e2e: "the same commit as the only have: …grows grove's peak by under 160 MiB" (RivetKit's response stream holds what it hasn't sent: README) |
-| gc's marking | read 8 MiB of stored objects a query; blobs never read | unit: "a fetch, its planning and the walks before it…" (its gc) |
-| A diff | at most 250,000 tree entries visited, from an explicit stack | unit: "a diff of a tree naming one subtree twice at every level (2^30 paths) stops at 250,000 entries…"; e2e: "a diff that would list 2^30 paths: INVALID_INPUT at 250,000 entries…" |
-| A commit's input | paths sorted once for the file-and-directory check; at most 2,048 directories deep (git's `core.maxTreeDepth`), counted before a path is split; a file at most 32 MiB and the commit at most a push's 64 MiB, summed as it is read; only the trees on its paths opened | unit: "finds a path written as a file and a directory among 200,000 others…"; "a commit's paths deeper than 2,048 directories, or over a push's size in all…"; e2e: "a file-API commit beside it rewrites only the root…" |
-| A copy's page | at most 4 MiB, framing included, its refs pages too; each object row hashed once, its sizes checked first. Pages come only from the host's own export of the source | unit: "holds a page to PAGE_BYTES, or one row larger than that, framing included"; "captures 40,001 refs in pages of at most PAGE_BYTES…" |
-| A token | one SHA-256 and one lookup by a unique index, before the body is read | unit: "a body is read only with the access it needs…"; e2e: "read token: clone works, push refused with 403"; "no token: refused with 401" |
+| A body | not read at all without the access it needs; past `body`, a push's plain body read and dropped up to twice the limit (so git shows our error), the rest unread; a gzip body's compressed bytes within the same limit; not gzip though it says so: 400. In OpenOrange the git route holds at most one byte past the same limit and forwards what it held | unit: "a body is read only with the access it needs…"; "answers a body that isn't gzip with 400…"; orange: "a git body of 4 GiB sent as fast as it goes is answered within grove's bounds…" |
+| pkt-lines | a length is four hex digits; `lines` and `commands` charged as each is read, so a push's ref updates are refused before the first is parsed (with git's unpack line alone); a push's command that isn't `old new ref` is git's protocol error (400) | unit: "a body of empty pkt-lines is refused as it is read: 16 MiB to push, 64 MiB gzipped, 8 MiB to fetch (each took GBs)"; "each parser refuses NaN, Infinity…" |
+| A pack's entries | each header's numbers at most 8 bytes; each entry's size and a delta's result's at most 32 MiB, before it is inflated; `objects`, `inflate` | unit: "refuses a header over the per-file limit before inflating anything"; "each parser refuses NaN, Infinity, negative, fractional and over-long numbers…" |
+| Delta bases held | at most 256 MiB at once, each held once however often the pack holds it, each until its last delta | unit: "9 delta bases of 30 MiB…"; "an entry a pack holds twice is held once as a delta base…" |
+| Delta resolution | linear: each delta resolved once, right after its base, from an explicit stack | unit: "8,000 ref-deltas in a chain resolve in linear time…" |
+| A thin pack's bases | each found once, sized in the query that reads it (its body comes only if it fits), charged `inflate` and `read`, then inflated | unit: "thin-pack bases are charged before they are read: 40 of 32 MiB from a 4 KiB pack are refused at 1 GiB inflated" |
+| The connectivity walk | each object it reaches in quarantine read and checked once, breadth first, charged before it is read, 8 MiB a query; shared by a call's moves (it can reach what earlier refused pushes left, until gc) | unit: "a walk charges each object to its budget before it reads it…"; "a tree of 130,000 entries lands, is collected around and is sent" |
+| fsck of a commit, tree or tag | one pass over its bytes (a date's digits counted before it is converted); a tree entry's name at most 4,096 bytes | unit: "a commit's date of 16 million digits is refused in one pass" |
+| `.gitmodules` and `.gitattributes` | at most 1 MiB, parsed in linear time; `special` | unit: "a .gitmodules of one long section and many keys parses in linear time" |
+| Where a new ref sits | a name of at most 4,096 bytes; lookups by key | unit: "a new ref's place is checked by lookups…"; "a ref name over 4,096 bytes is refused before its place is looked up" |
+| `ls-refs` | prefixes sorted once, each ref matched by one binary search (65,536 or more ignored, as git's ls-refs does); at most 100 tag reads a tag ref, charged | unit: "ls-refs with 30,000 refs and 30,000 prefixes compares each ref with one prefix" |
+| Negotiation | the first 256 distinct haves, looked up by id; `reach` | unit: "a fetch's negotiation looks at its first 256 distinct haves…" |
+| A fetch's planning, include-tag and pack | 8 MiB of stored objects a query; a tag chain followed at most 100 deep; `inflate` and `read` | unit: "a fetch, its planning and the walks before it read a run of objects at a time…"; "a fetch's pack is charged…" |
+| A commit's input | at most 2,048 directories deep (git's `core.maxTreeDepth`), counted before a path is split; a file at most 32 MiB; paths sorted once for the file-and-directory and delete-and-write checks; only the trees on its paths opened; `body` | unit: "finds a path written as a file and a directory among 200,000 others…"; "a commit's paths deeper than 2,048 directories…" |
+| The file API's reads | a path's depth counted before it is split; `inflate`, `read` | unit: "a log's walk…; a deep path is refused before it is split" |
+| `log` | its limit 1 to 1,000; its offset walked, charged `entries` | unit: "a log's walk, skipped commits too…"; "each parser refuses NaN…" (`log`'s limit and offset) |
+| A copy's page | at most 4 MiB, framing included, its refs pages too, or one row; each row's sizes checked (the copy's per-file limit) and charged before it is hashed. Pages come only from the host's own export of the source | unit: "holds a page to PAGE_BYTES, or one row larger than that, framing included"; "captures 40,001 refs in pages of at most PAGE_BYTES…"; "a copy page whose row isn't the object it claims lands nothing" |
+| A token | one SHA-256 and one lookup by a unique index, before the body is read; a read token's push is refused (403) before it. In OpenOrange the git route accepts only git's three requests and checks the token and its write scope before it reads a byte | unit: "a body is read only with the access it needs…"; orange: "refuses a read token's push, and a path that isn't git's, before reading the body" |
+| Any number a caller sends | refused unless a safe whole number within its bound, before it is used: a pack entry's size and an ofs-delta's offset, a delta's two sizes (each at most 8 bytes), a pkt-line's length, a date, a copy row's sizes, `log`'s limit and offset, a fence or a listing's limit | unit: "each parser refuses NaN, Infinity, negative, fractional and over-long numbers before using them"; "takes integers only as safe ones…" |
+| The front door | makes nothing for a request: an unknown namespace or repo answers 404, a name no repo can have 400, a fork under way 409, anything else a 502 with a fixed body | e2e: "an anonymous request for a namespace nobody made: 404…"; "a repo name git can't have (x.git): 400…" |
 
+No walk recurses on what it reads (each is breadth first or keeps an explicit stack; a commit's
+tree edit recurses once per directory of its own paths, at most 2,048), and none passes a list it
+read as a call's arguments, whose number JavaScript limits.
 
+The same, end to end against the running server:
+- e2e: "64 MiB of empty pkt-lines gzipped to … KiB: refused at 1 MiB of ref updates, as they are read"; "a fetch of 8 MiB of empty pkt-lines: refused at 262,144 lines, as they are read"
+- e2e: "40 thin deltas of 2 bytes on 32 MiB blobs the repo has (… bytes): refused at 1 GiB inflated, each base charged before it is read"
 - e2e: "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread"
 - e2e: "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB"
 - e2e: "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all"
 - e2e: "8,000 ref-deltas sent last first: resolved in linear time (as fast as in order, within 1.5x)"
-- e2e: "a fetch body that gunzips to 3 GiB, sent with a read token: 413"
-- e2e: "a body that isn't gzip: 400, for a fetch and a push"; unit: "answers a body that isn't gzip with 400, for a fetch and a push"
-- unit: "finds a path written as a file and a directory among 200,000 others without comparing every pair" (under 3 s; pairwise it took minutes)
-- orange: "a git body of 4 GiB sent as fast as it goes is answered within grove's bounds, never held whole" (a push answered, and a fetch 413, each after under 1 GiB was sent)
+- e2e: "a fetch body that gunzips to 3 GiB, sent with a read token: 413"; "a body that isn't gzip: 400, for a fetch and a push"
 - e2e: "the server stayed up, and its peak memory grew by under 700 MiB"
-- e2e: "a read token's fetch whose haves name 100 MiB of blobs: nothing acknowledged, and grove's peak grew by under 64 MiB"
-- e2e: "a have past the first 256 is ignored (a real commit of main, sent last: NAK)"
-- e2e: "the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB"
+- e2e: "a read token's fetch whose haves name 100 MiB of blobs: nothing acknowledged, and grove's peak grew by under 64 MiB"; "a have past the first 256 is ignored (a real commit of main, sent last: NAK)"
+- e2e: "the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB" (RivetKit's response stream holds what it hasn't sent: README)
 - e2e: "a file-API commit beside it rewrites only the root, and its diff is the one file"; "a diff that would list 2^30 paths: INVALID_INPUT at 250,000 entries, at once (all three under 10 s)"
 - e2e: "a pack with bytes after its last entry: refused, as git's index-pack does, no branch"; "a pkt-line length of 00zz: git's ERR, not read as a flush"
 - e2e: "a file over 32 MiB…", "a push over 64 MiB…", "a push of 50,002 objects: refused with git's unpack error, no branch"
 - e2e: "read token: clone works, push refused with 403"; "no token: refused with 401"
-- e2e: "an anonymous request for a namespace nobody made: 404, and no namespace is made"; "a repo name git can't have (x.git): 400 with the name's error, not a 502"
-- orange: "refuses a read token's push, and a path that isn't git's, before reading the body"; "a fetch body over 8 MiB: 413"
-- unit: "300 mutated packs: each is read or refused with an Error, under the limits"; "refuses a header over the per-file limit before inflating anything"
-- unit: "each parser refuses NaN, Infinity, negative, fractional and over-long numbers before using them" (a delta size of 149 bytes made NaN, which turned the 1 GiB bound off: review 2026-11-17e); "takes integers only as safe ones: a fence or a limit past 2^53, NaN or Infinity is INVALID_INPUT"
+- orange: "a fetch body over 8 MiB: 413"
+- unit: "300 mutated packs: each is read or refused with an Error, under the limits"
 
 ## 3. Every ref move is compare-and-set, on a name git accepts
 
@@ -236,7 +224,7 @@ transactions in turn, run it again, and check the result.
 |---|---|---|---|
 | a push's mark, written or not (an error writing it) | the mark, or nothing | the push isn't counted as under way however the write ended, so gc isn't put off; a push's end, or a start's `needsGc`, clears the mark only if no push is counted, asked in the transaction that clears it | unit: "a push whose mark fails to be written leaves no push counted: gc runs after it"; "needsGc keeps the mark of a push that began while it read an old one" |
 | a push's object batch (killed), any of them | objects in quarantine; the `pushStarted` mark | `needsGc` on the next start turns the mark into the `gcNeeded` mark, and the host schedules gc (Rivet: actor schedule; OpenOrange: durable alarm); a crash before it schedules leaves `gcNeeded`, and the next start asks again. git's retry stores what is missing (objects already there are kept as they are) | unit: "a push killed between its objects and its refs…"; "a push of several object batches: git's retry lands it whichever transaction failed…"; e2e: the "crash: the server is SIGKILLed in the middle of a push" section |
-| a push's objects, then an error before or in its ref move | objects in quarantine | the push's end records `gcNeeded` and clears its mark in one transaction (if that fails, the mark stays: the row above) | unit: "a push that throws between its objects and its refs…" |
+| a push's objects, then an error before or in its ref move | objects in quarantine | the push's end records `gcNeeded` and clears its mark in one transaction (if that fails, the mark stays: the row above; the push's own answer stands, its refs moved or not) | unit: "a push that throws between its objects and its refs…"; unit: "a push whose refs moved stays a success when settling its mark fails" |
 | a push refused, or landed with objects no ref reaches | objects in quarantine; `gcNeeded` | the host schedules gc after the push | e2e: "a push that lands but brings an object no ref reaches schedules a gc"; orange: "collects what a refused push stored, on an alarm that survives a restart" |
 | a branch deleted, or moved off its history | `gcNeeded`, in the move's transaction | the host schedules gc | unit: "seal with defaultBranchOnly: …gc deletes only the dropped" |
 | a create or fork's record | the row with its operation | once its lease lapses: the caller's retry of the same request resumes it; any other create or fork of the name replaces it (the old incarnation tombstoned and destroyed); a delete clears it | unit: "finishes a create a crash interrupted when it is retried"; "a make whose runner died…"; "a failed make holds no name…" |
@@ -310,7 +298,9 @@ way when it was emptied lands no ref.
   then deletes what only those refs reached, before the fork is ready, so no read, ref move or
   push can name it. What the kept branch reaches reads by id at once. A branch deleted in the same
   repo stays readable by id, to holders of that repo's tokens, until a gc after no read under way
-  pins it. `ls-refs` peels a tag of a tag to what it finally names, as git does (up to 100 tags deep).
+  pins it. `ls-refs` peels a tag of a tag to what it finally names, as git does (up to 100 tags deep),
+  and include-tag sends every tag a tag ref reaches through tags of tags whose chain ends at an
+  object sent, the inner ones too, as git's pack-objects does, whatever the refs' order.
 - gc never deletes what a ref or a reader needs, nor a push's or a copy's own objects. A fetch pins its
   wants, checked and pinned in one transaction, and the annotated tags it follows (include-tag),
   read and pinned in one transaction, until its pack is sent; the pin lasts 10 minutes and is renewed as the pack streams,
@@ -340,6 +330,7 @@ way when it was emptied lands no ref.
 
 - unit: "a fetch planned before its branch is deleted and gc runs still sends its whole pack"
 - unit: "a fetch planned with include-tag before its tag is deleted and gc runs still sends the tag"
+- unit: "include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does" (git's pack-objects --include-tag, which its upload-pack runs, the judge)
 - unit: "a push that begins while gc marks lands whole: gc deletes nothing while it is under way"
 - unit: "refuses wants and by-id reads of what no ref reaches: a refused push's objects"
 - unit: "seal with defaultBranchOnly: the dropped branch's objects are deleted before the fork is ready, so no read or write can name them; the kept branch reads at once" (an `updateRefs` to the dropped commit: missing)

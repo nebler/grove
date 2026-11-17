@@ -30,25 +30,25 @@ port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.
 then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. grove's own log lines are logfmt on stdout (`GROVE_LOG_LEVEL=warn` for fewer). Without `SELFHOST=1`, RivetKit starts its own engine.
 `MANY=1` adds 30 repos pushed to and cloned at once. A run deletes every repo it made. A second, isolated instance (own network
 namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
-GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (125 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
-instance, 2026-11-17, fifth pass). Unit tests: `pnpm check` (112, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host, `git fsck --strict` the judge of 143 objects, names and trees).
+GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (128 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
+instance, 2026-11-17, seventh pass). Unit tests: `pnpm check` (142, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host, `git fsck --strict` the judge of 143 objects, names and trees).
 
 Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 [anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
 `tools/oxlint/anti-slop/`; rules turned off, and why, are in `oxlint.config.ts`.
 
-## Measured (VPS, 4 vCPU arm64, 2026-11-17, sixth pass), expressjs/express: 6,186 commits, 32,576 objects
+## Measured (VPS, 4 vCPU arm64, 2026-11-17, seventh pass), expressjs/express: 6,186 commits, 32,576 objects
 
 | | |
 |---|---|
-| push | 26 s this pass, in both runs (23 s, 24-25 s and 21-25 s the passes before; the same locally before and after this pass's changes, 2.2 s on in-memory SQLite): storing 15.5 s (measured two passes ago), then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
-| clone, actor awake | 5.5 s this pass (4.9 s, 5.0-5.1 s, 4.5-4.7 s and 4.0-4.1 s the passes before; the node varies; locally 4% slower than before this pass: every walk now sizes objects before reading them) (was 55 s before negotiation, compressed storage and the hex read) |
-| clone, actor asleep | 12.4 s |
+| push | 23 s this pass (26 s, 23 s, 24-25 s and 21-25 s the passes before: the node varies; the budget costs no extra query, its sizes come with the reads they bound): storing 15.5 s (measured two passes ago), then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
+| clone, actor awake | 4.8 s this pass (5.5 s, 4.9 s, 5.0-5.1 s, 4.5-4.7 s and 4.0-4.1 s the passes before; the node varies) (was 55 s before negotiation, compressed storage and the hex read) |
+| clone, actor asleep | 12.4 s (measured before; not by e2e.sh) |
 | pack a clone receives | 9.5 MiB (9,748 KiB), 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
 | fetch of one new commit | 1 object sent |
-| fork | 263 ms for express this pass (212 ms and 219 ms the passes before) (it has one branch, so `defaultBranchOnly` drops nothing and walks nothing; a fork that drops branches runs a gc of what only they reached before it is ready); 205 ms for a small repo |
-| gc (marks all 32,577, deletes none) | 3.0 s this pass (2.5 s and 2.7-2.8 s the passes before; locally 9% slower than before it) |
-| grove process after a push | ~300-400 MB (316 MiB after this pass's run, 615 MiB peak) (the container, with the engine and file cache, ~1 GB) |
+| fork | 208 ms for express this pass (263 ms, 212 ms and 219 ms the passes before) (it has one branch, so `defaultBranchOnly` drops nothing and walks nothing; a fork that drops branches runs a gc of what only they reached before it is ready); 191 ms for a small repo |
+| gc (marks all 32,577, deletes none) | 3.1 s this pass (3.0 s, 2.5 s and 2.7-2.8 s the passes before; its marking now pages the tables 2,000 rows a query) |
+| grove process after a push | ~300-400 MB (310 MiB after this pass's run, 607 MiB peak) (the container, with the engine and file cache, ~1 GB) |
 
 Deltas: an object pushed as a delta keeps that delta beside its whole copy (`deltas` table) and is sent
 as one when its base is in the pack (ofs-delta) or, in a thin pack, on the client; chains are cut at
@@ -59,11 +59,11 @@ computes no deltas of its own.
 
 | | |
 |---|---|
-| one push | 64 MiB of data, 50,000 objects, 1 MiB of ref update commands: refused before anything is stored, git shows `unpack <reason>` and `ng <ref> <reason>` |
+| one push | 64 MiB of data, 50,000 objects, 1 MiB of ref update commands: refused before anything is stored, git shows `unpack <reason>` and `ng <ref> <reason>` (ref updates over their limit: `unpack <reason>` alone, as they are never read whole) |
 | one file | 32 MiB (in a push, and in the file API's `commit`) |
 | repo name | a letter or digit, then letters, digits, `.`, `_`, `-`; at most 63 |
 | errors | the namespace API sends Cloudflare's numeric code as `metadata.code` beside the string `code`: INVALID_INPUT 10100, INVALID_REPO_NAME 10101, INVALID_TTL 10103, NOT_FOUND 10200, ALREADY_EXISTS 10201, FORK_IN_PROGRESS 10303, INTERNAL_ERROR 10400 |
-| what a request may cost | a fetch's body 8 MiB (and again gunzipped), a push's 64 MiB; each pack entry inflated only up to the size its header claims; delta bases held at once 256 MiB; a pack's objects and deltas 1 GiB inflated in all; deltas resolved in linear time in any order; a ref move's checks read at most 1 GiB of commits, trees and tags and 64 MiB of `.gitmodules`/`.gitattributes` not checked before (each is parsed once, its verdict kept), each object charged before it is read; every walk and fetch reads stored objects 8 MiB a query; a want or have is looked for in at most 256 MiB of commits below the refs; a `.gitmodules` at most 1 MiB; a ref name at most 4,096 bytes; every number a caller sends a safe integer in its range before it is used. Over: refused. Every bound and its test: [guarantees.md §2](docs/guarantees.md) |
+| what a request may cost | one budget a request or call, made at the door and charged by every parser and read below it before the work (`budget.ts`): a body 64 MiB for a push and a call (a commit's message, author, paths and contents too), 8 MiB for a fetch, again as it gunzips; 262,144 pkt-lines, 1 MiB of a push's ref updates, read and charged a line at a time; 50,000 objects; 1 GiB inflated and 1 GiB read for a push or a call (a pack's entries and deltas' results, a thin pack's bases, the connectivity walk, the file API), 4 GiB each for a fetch (its planning and its pack); 64 MiB of `.gitmodules`/`.gitattributes` not checked before (each parsed once, its verdict kept); 256 MiB of commits below the refs to find a want or have; 250,000 tree entries a diff visits or commits a log walks. Besides: each pack entry at most 32 MiB before it is inflated, delta bases held at once 256 MiB, deltas resolved in linear time, every walk 8 MiB of stored objects a query, a ref name at most 4,096 bytes, every number a caller sends a safe integer in its range. Over: refused. Every counter and its test: [guarantees.md §2](docs/guarantees.md) |
 | fork depth | Rivet refuses a fork of an actor 16 forks deep (`fork_too_deep`); grove then copies (`mode: "copy"`, 4 MiB pages, resumable), and the copy starts a new chain |
 
 Garbage: the repository keeps a `gcNeeded` mark on disk whenever it may hold objects no ref reaches (a
