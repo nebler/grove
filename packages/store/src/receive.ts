@@ -1,6 +1,6 @@
 // A push: the pack's objects first, in batches, then the refs in one compare-and-set
 // transaction. Whatever it stored that no ref reached stays in quarantine, unread, for gc
-// (Repository.receive records that gc is needed).
+// (Repository.needsGc sees it there, after a crash too).
 import type { Budget } from "./budget.js";
 import { LimitError } from "./errors.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
@@ -8,7 +8,7 @@ import { ingestPack } from "./format/pack-read.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, getPublished, needGc, putStored, readSettings, setMeta } from "./storage.js";
+import { getPublished, putStored } from "./storage.js";
 
 // Well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
@@ -93,58 +93,7 @@ export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove
 
   await ctx.hooks.beforeRefUpdate?.();
 
-  // Read again with the move: a repository emptied meanwhile (`clear`) is read-only.
-  const results = await d.transaction(async (tx) =>
-    (await readSettings(tx)).readOnly ? moves.map((m): RefResult => ({ name: m.name, ok: false, reason: "repository is read-only" })) : moveRefs(tx, moves, budget));
+  const results = await d.transaction((tx) => moveRefs(tx, moves, budget));
 
   return { unpack: "ok", results, moved: changesOf(results) };
-}
-
-/**
- * At a push's end: gc is needed if anything is left in quarantine; the push mark goes if `idle`,
- * asked inside the transaction: a push that begins after writes its mark after it.
- */
-export async function settlePushes(d: Sql, idle: () => boolean): Promise<void> {
-  await d.transaction(async (tx) => {
-    if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
-
-    if (idle()) await deleteMeta(tx, "pushStarted");
-  });
-}
-
-/**
- * The pushes under way in this process (a crash ends them all). gc deletes nothing while one is,
- * or it could refuse the push by deleting its objects first (gc.ts).
- */
-export class Pushes {
-  #count = 0;
-
-  idle(): boolean {
-    return this.#count === 0;
-  }
-
-  /**
-   * Runs `push` once its `pushStarted` mark is on disk: each push writes it (the same row), so
-   * none writes an object without it, whatever happened to another's. At its end, however it
-   * ends, gc's mark is set if anything is left in quarantine, and the push mark cleared if no
-   * other push is under way. Counted before the mark's write, uncounted however that ends.
-   */
-  async run<T>(d: Sql, log: Log, push: () => Promise<T>): Promise<T> {
-    this.#count++;
-
-    try {
-      await setMeta(d, "pushStarted", String(Date.now()));
-
-      return await push();
-    } finally {
-      this.#count--;
-
-      try {
-        await settlePushes(d, () => this.idle());
-      } catch (e) {
-        // The push's own result stands, its refs may have moved: the mark stays, and the next needsGc settles it.
-        log.warn("push mark not settled", { error: e instanceof Error ? e.message : String(e) });
-      }
-    }
-  }
 }

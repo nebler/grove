@@ -17,11 +17,6 @@ const SCHEMA = [
   // name exist. Every new object starts here; the trigger costs no round trip per row.
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
   "CREATE TRIGGER IF NOT EXISTS quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END",
-  // Reads under way that gc must not pull objects from under: a copy of this repository
-  // (copy.ts) or a fetch (send.ts). Each keeps what its roots reach until it expires.
-  "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
-  // A pin's roots (pins.ts), a row each.
-  "CREATE TABLE IF NOT EXISTS pinned (id TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (id, oid))",
   // The refs a copy into this repository captured from its source, by export session (copy.ts).
   "CREATE TABLE IF NOT EXISTS captured (session TEXT NOT NULL, name TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (session, name))",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
@@ -32,8 +27,10 @@ const SCHEMA = [
 export async function migrate(d: Sql) {
   for (const statement of SCHEMA) await d.execute(statement);
 
-  // A column repositories made before 2026-11-17f have, which nothing writes or reads.
-  if ((await d.execute("SELECT 1 FROM pragma_table_info('exports') WHERE name = 'roots'")).length) await d.execute("ALTER TABLE exports DROP COLUMN roots");
+  // What repositories made before gc held the lock alone keep: read pins, and their counters.
+  for (const table of ["exports", "pinned"]) await d.execute(`DROP TABLE IF EXISTS ${table}`);
+
+  await d.execute("DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted')");
 }
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
@@ -163,32 +160,9 @@ export async function deleteMeta(d: Sql, k: string) {
   await d.execute("DELETE FROM meta WHERE k = ?", k);
 }
 
-/**
- * The generation: advanced in the transaction of every ref move and every new read pin, read by
- * gc inside each of its delete transactions. Transactions run one at a time (sql.ts), so a gc
- * that finds it unchanged knows nothing it marked dead has become reachable since.
- */
-export async function generation(d: Sql): Promise<number> {
-  return Number((await getMeta(d, "generation")) ?? 0);
-}
-
-const bump = (tx: Sql, k: string) => tx.execute("INSERT INTO meta (k, v) VALUES (?, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1", k);
-
-export async function bumpGeneration(tx: Sql) {
-  await bump(tx, "generation");
-}
-
-/** Advanced with every ref move: a copy's refs pages (copy-export.ts) need it unchanged while they are read. */
-export async function bumpRefsVersion(tx: Sql) {
-  await bump(tx, "refsVersion");
-}
-
-/**
- * Records, durably, that objects no ref reaches may be stored. A count, so a gc clears it only if
- * no write set it again while the gc ran.
- */
+/** Records, durably, that objects no ref reaches may be stored, until a gc completes. */
 export async function needGc(d: Sql) {
-  await bump(d, "gcNeeded");
+  await setMeta(d, "gcNeeded", "1");
 }
 
 /** A branch name as a full ref name: `main` is `refs/heads/main`; a name under refs/ stays. */
@@ -217,7 +191,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 /** Empties every table, then runs `after` in the same transaction. */
 export async function clearAll(d: Sql, after: (tx: Sql) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "special", "exports", "pinned", "captured", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "special", "captured", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
 
     await after(tx);
   });

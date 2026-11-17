@@ -1,14 +1,12 @@
 // A repository's side of a copy of it (copy.ts imports what this exports): pages of its refs,
 // then of its objects and deltas, each at most PAGE_BYTES, framing included, or one row alone.
 //
-// The first refs page begins an export session, a pin (pins.ts); each refs page adds its refs'
-// targets to it in the transaction that reads them, so the source's gc keeps what they reach
-// until the session expires. A later refs page needs the refs unmoved since the first
-// (`refsVersion`), so the copy captures one moment: otherwise, or once the session expired, the
-// copy gets the first refs page of a new session.
+// The first refs page begins an export session, an id the copy files its pages under. Each page
+// is read under a share of the source's lock (Repository.exportPage); a gc between pages may take
+// what a captured ref reached, which the copy's last step finds and starts over from.
+import { randomBytes } from "node:crypto";
 import { type Budget, unboundedJob } from "./budget.js";
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, encodeCaptured, encodePage, encodeRow, refBytes } from "./copy-pages.js";
-import { pinRoots, renewPin, startPin, unpin } from "./pins.js";
 import { getDeltas, readObjects } from "./reads.js";
 import type { Sql } from "./sql.js";
 import { getMeta } from "./storage.js";
@@ -95,20 +93,14 @@ interface Session {
   after: string;
 }
 
-/** The refs page after `from`, or the first of a new session when `from` is null, ended, or its refs have moved since. */
+/** The refs page after `from`, or the first of a new session when `from` is null. */
 async function refsPage(d: Sql, from: Session | null): Promise<Buffer> {
   return d.transaction(async (tx) => {
-    const version = (await getMeta(tx, "refsVersion")) ?? "0";
+    const version = "0";
     const defaultBranch = (await getMeta(tx, "defaultBranch")) ?? "main";
-    const going = from !== null && from.version === version && (await renewPin(tx, from.session));
-
-    if (from !== null && !going) await unpin(tx, from.session);
-
-    const session = going ? from.session : await startPin(tx);
+    const session = from?.session ?? randomBytes(16).toString("hex");
     const head = HEAD + encodeCaptured({ refs: [], defaultBranch, version, last: true }).length;
-    const { refs, last } = await refsAfter(tx, going ? from.after : "", head);
-
-    await pinRoots(tx, session, refs.map(([, oid]) => oid));
+    const { refs, last } = await refsAfter(tx, from?.after ?? "", head);
 
     return encodePage(KIND_REFS, session, [encodeCaptured({ refs, defaultBranch, version, last })]);
   });
@@ -123,8 +115,6 @@ export async function exportPage(d: Sql, cursor: Cursor): Promise<Buffer> {
   if (!["refs", "objects", "deltas"].includes(table) || !/^[0-9a-f]{32}$/.test(session)) throw new Error(`copy: bad cursor ${cursor}`);
 
   if (table === "refs") return refsPage(d, { session, version: after, after: name.join(":") });
-
-  if (!(await renewPin(d, session))) return refsPage(d, null);
 
   // The host's own copy of the whole repository, a page at a time.
   const rows = await pageRows(d, table === "objects" ? "objects" : "deltas", after, unboundedJob());

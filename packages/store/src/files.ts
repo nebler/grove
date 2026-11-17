@@ -8,31 +8,13 @@ import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { isDotGit } from "./format/dotnames.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
 import type { Sql } from "./sql.js";
-import { fullRef, generation, getMeta, getObject, getPublished, getRef, objectSize, typeOf } from "./storage.js";
+import { fullRef, getMeta, getObject, getPublished, getRef, objectSize, typeOf } from "./storage.js";
 
 /** A path as its bytes, one character per byte. */
 export type PathKey = string;
 
 export const keyOf = (path: string): PathKey => Buffer.from(path, "utf8").toString("latin1");
 export const pathOf = (key: PathKey): string => Buffer.from(key, "latin1").toString("utf8");
-
-/**
- * Runs a read of the file API, again if it found an object missing (MissingObject) and a ref moved
- * or a pin was made meanwhile (the generation): a gc may have collected what it began with. With
- * the generation unchanged, every ref it read reached what it read, so no gc took any of it. Each
- * try charges the same budget, which bounds the tries.
- */
-export async function steady<T>(d: Sql, read: () => Promise<T>): Promise<T> {
-  for (;;) {
-    const before = await generation(d);
-
-    try {
-      return await read();
-    } catch (e) {
-      if (!(e instanceof MissingObject) || (await generation(d)) === before) throw e;
-    }
-  }
-}
 
 /** Object `oid`, which the graph names: MissingObject if it isn't stored. */
 async function named(d: Sql, oid: string, budget: Budget) {

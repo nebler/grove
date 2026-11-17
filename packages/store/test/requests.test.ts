@@ -193,36 +193,4 @@ describe("what a request reads", () => {
     assert.equal(walked, 0);
   });
 
-  it("a ref moved while a fetch looked for its want: it looks again, so a want a deleted branch and a gc took is not our ref, not an empty pack", async () => {
-    const inner = memorySql();
-    let before: (() => Promise<void>) | null = null;
-
-    // Runs `before` right before the next transaction opens: the fetch's pin, once its walk found the want.
-    const sql: Sql = {
-      execute: (q, ...p) => inner.execute(q, ...p),
-      transaction: async (fn) => {
-        const f = before;
-
-        before = null;
-        await f?.();
-
-        return inner.transaction(fn);
-      },
-    };
-
-    const repo = await newRepo(sql);
-    const call = () => callBudget(repo.limits);
-
-    await repo.commit({ changes: { a: "main" }, message: "main" }, call());
-
-    const x = (await repo.commit({ branch: "x", expect: null, changes: { x: "1" }, message: "x" }, call())).commit;
-    const y = (await repo.commit({ branch: "x", changes: { x: "2" }, message: "y" }, call())).commit;
-
-    before = async () => {
-      await repo.updateRefs([{ name: "refs/heads/x", expect: y, to: null }], call());
-      assert.ok("deleted" in (await repo.gc()));
-    };
-
-    await assert.rejects(repo.send([x], [], { ofs: true, thin: false }, fetchBudget()), /not our ref/);
-  });
 });

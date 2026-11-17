@@ -1,11 +1,10 @@
 // Refs: every move is compare-and-set, all of one call in one transaction, and lands only on a
-// whole graph (connected.ts). Each call that moves a ref advances the repository's generation, in
-// the same transaction, which is how gc learns a ref moved under it (gc.ts).
+// whole graph (connected.ts).
 import type { Budget } from "./budget.js";
 import { checkConnected, release } from "./connected.js";
 import { type ObjectType, ZERO } from "./format/objects.js";
 import { type Sql, marks } from "./sql.js";
-import { bumpGeneration, bumpRefsVersion, getRef, needGc } from "./storage.js";
+import { getRef, needGc } from "./storage.js";
 
 /** Move `name` from `expect` to `to`; null is "doesn't exist" on either side. */
 export interface RefMove {
@@ -102,11 +101,6 @@ export async function moveRefs(tx: Sql, moves: RefMove[], budget: Budget): Promi
     if (current !== null && current !== m.to && !r.reached.has(current)) orphans = true;
 
     results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
-  }
-
-  if ([...results.values()].some((r) => r.ok)) {
-    await bumpGeneration(tx);
-    await bumpRefsVersion(tx);
   }
 
   if (orphans) await needGc(tx);

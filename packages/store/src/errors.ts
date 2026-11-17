@@ -37,8 +37,5 @@ export class FencedError extends Error {
   }
 }
 
-/**
- * An object the graph names isn't stored: a read raced a gc that collected what it began with
- * (files.ts's `steady` reads again), or the database is broken.
- */
+/** An object the graph names isn't stored: the database is broken. */
 export class MissingObject extends Error {}

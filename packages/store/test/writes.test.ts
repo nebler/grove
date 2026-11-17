@@ -1,21 +1,21 @@
-// The file API's writes against what can land beside them (an emptying, a failed mark), and what
+// The file API's writes against what can land beside them (an emptying), and what
 // they keep of what they touch.
 import assert from "node:assert/strict";
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
+import { callBudget, fetchBudget } from "../src/budget.js";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
-import type { Row, Sql, SqlValue } from "../src/sql.js";
+import type { Sql } from "../src/sql.js";
 import { newRepo, push, source, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 describe("writes", () => {
-  it("a commit or updateRefs whose transaction starts after a clear lands nothing: read-only is read in it", async () => {
+  it("a clear asked for during a write waits for it, empties what it wrote, and every write after it is refused", async () => {
     const inner = memorySql();
-    let before: (() => Promise<void>) | null = null;
+    let before: (() => void) | null = null;
 
     // Runs `before` (the clear) right before the next transaction a write opens.
     const sql: Sql = {
@@ -24,96 +24,23 @@ describe("writes", () => {
         const f = before;
 
         before = null;
-        await f?.();
+        f?.();
 
         return inner.transaction(fn);
       },
     };
 
-    for (const write of ["commit", "updateRefs"] as const) {
-      const repo = await newRepo(sql);
-      const { commit } = await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
-
-      before = () => repo.clear();
-
-      const attempt = write === "commit"
-        ? repo.commit({ changes: { b: "after the clear" }, message: "2" }, callBudget(repo.limits))
-        : repo.updateRefs([{ name: "refs/heads/x", expect: null, to: commit }], callBudget(repo.limits));
-
-      await assert.rejects(attempt, ReadOnlyError, write);
-      assert.deepEqual(await repo.refs(callBudget(repo.limits)), new Map(), write);
-      assert.equal((await repo.metrics()).objects, 0, write);
-      await inner.execute("DELETE FROM meta");
-    }
-  });
-
-  it("a push whose mark fails to be written leaves no push counted: gc runs after it", async () => {
-    const inner = memorySql();
-    let fail = true;
-
-    const sql: Sql = {
-      execute: (q, ...p) => {
-        if (fail && p[0] === "pushStarted") {
-          fail = false;
-
-          return Promise.reject(new Error("disk busy"));
-        }
-
-        return inner.execute(q, ...p);
-      },
-      transaction: (fn) => inner.transaction(fn),
-    };
-
     const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
+    let clearing: Promise<void> = Promise.resolve();
 
-    await assert.rejects(repo.receive(Buffer.alloc(0), [], pushBudget(repo.limits)), /disk busy/);
-    assert.deepEqual(await repo.receive(Buffer.alloc(0), [], pushBudget(repo.limits)), { unpack: "ok", results: [], moved: [] });
-    assert.ok("deleted" in (await repo.gc()));
-  });
-
-  it("needsGc keeps the mark of a push that began while it read an old one (Opus S3)", async () => {
-    const inner = memorySql();
-    let racer: (() => void) | null = null;
-
-    // When needsGc reads the push mark a killed push left, a new push begins before it answers.
-    const sql: Sql = {
-      execute: async <R extends Row = Row>(q: string, ...p: SqlValue[]) => {
-        const rows = await inner.execute<R>(q, ...p);
-        const race = racer;
-
-        if (race && q.startsWith("SELECT v FROM meta") && p[0] === "pushStarted") {
-          racer = null;
-          race();
-          await new Promise((r) => setImmediate(r));
-        }
-
-        return rows;
-      },
-      transaction: (fn) => inner.transaction(fn),
-    };
-
-    const held = Promise.withResolvers<void>();
-    const repo = await newRepo(sql, { beforeRefUpdate: () => held.promise });
-    const git = source();
-    const mark = async () => (await inner.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length;
-
-    try {
-      await inner.execute("INSERT INTO meta (k, v) VALUES ('pushStarted', '1')");
-
-      let pushing: Promise<unknown> = Promise.resolve();
-
-      racer = () => {
-        pushing = push(git, repo, ["main"]);
-      };
-
-      await repo.needsGc();
-      assert.equal(await mark(), 1, "the new push's mark stays while it runs");
-      held.resolve();
-      await pushing;
-      assert.equal(await mark(), 0);
-    } finally {
-      git.remove();
-    }
+    before = () => void (clearing = repo.clear());
+    await repo.commit({ changes: { b: "during the clear" }, message: "2" }, callBudget(repo.limits));
+    await clearing;
+    assert.deepEqual(await repo.refs(callBudget(repo.limits)), new Map());
+    assert.equal((await repo.metrics()).objects, 0);
+    await assert.rejects(repo.commit({ changes: { c: "after" }, message: "3" }, callBudget(repo.limits)), ReadOnlyError);
+    await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: commit }], callBudget(repo.limits)), ReadOnlyError);
   });
 
   it("a commit keeps an executable file executable, and reads, logs and diffs at an annotated tag's name", async () => {
@@ -175,10 +102,11 @@ describe("writes", () => {
     }
   });
 
-  it("a repository made before the pins' table lost a column still pins a fetch", async () => {
+  it("a repository made when fetches pinned loses the pins' tables on migrate, and still fetches", async () => {
     const sql = memorySql();
 
     await sql.execute("CREATE TABLE exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)");
+    await sql.execute("CREATE TABLE pinned (id TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (id, oid))");
 
     const repo = new Repository(sql, { limits: unlimited });
 
@@ -187,37 +115,7 @@ describe("writes", () => {
     const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
 
     assert.equal((await repo.send([commit], [], { ofs: true, thin: false }, fetchBudget())).objects, 3);
-  });
-  it("every push writes its mark before it stores anything: one that begins while another's mark fails to be written has it on disk (Opus N4)", async () => {
-    const inner = memorySql();
-    const reached = Promise.withResolvers<void>();
-    const held = Promise.withResolvers<void>();
-    let first = true;
-
-    // The first push's mark: held until the second push is under way, then it fails.
-    const sql: Sql = {
-      execute: async <R extends Row = Row>(q: string, ...p: SqlValue[]) => {
-        if (first && q.startsWith("INSERT") && p[0] === "pushStarted") {
-          first = false;
-          reached.resolve();
-          await held.promise;
-          throw new Error("disk busy");
-        }
-
-        return inner.execute<R>(q, ...p);
-      },
-      transaction: (fn) => inner.transaction(fn),
-    };
-
-    let marked = -1;
-    const repo = await newRepo(sql, { beforeRefUpdate: async () => void (marked = (await inner.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length) });
-    const failed = repo.receive(Buffer.alloc(0), [], pushBudget(repo.limits));
-
-    await reached.promise;
-    await repo.receive(Buffer.alloc(0), [], pushBudget(repo.limits));
-    held.resolve();
-    await assert.rejects(failed, /disk busy/);
-    assert.equal(marked, 1, "the second push ran with the mark on disk");
+    assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE name IN ('exports', 'pinned')"), []);
   });
 
   it("every object the file API makes fits the per-file limit, as a push's and a copy's must: a 40 MiB message is refused, and nothing lands", async () => {

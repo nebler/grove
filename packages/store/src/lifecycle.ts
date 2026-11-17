@@ -9,7 +9,7 @@ import { collectGarbage } from "./gc.js";
 import { moveRefs } from "./refs.js";
 import type { Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, fullRef, getMeta, needGc, readSettings, setMeta, writeSettings } from "./storage.js";
+import { deleteMeta, fullRef, getMeta, readSettings, setMeta, writeSettings } from "./storage.js";
 
 /** Refuses a write whose fence is older than the last that landed, or as old as one that sealed. */
 export async function checkFence(tx: Sql, fence: number): Promise<void> {
@@ -41,9 +41,10 @@ export interface SealOptions {
 
 /**
  * The last writes of making a repository, each fenced and safe to repeat: the refs it drops
- * (MOVE_ROWS a transaction) with the source's pins (a fork's readers are the source's), a gc of
- * what only they reached, then its settings, its fence retired. Nothing reads a repository being
- * made, so the dropped history is gone before anyone can name it.
+ * (MOVE_ROWS a transaction), a gc of what only they reached, then its settings, its fence
+ * retired. Nothing reads a repository being made, so the dropped history is gone before anyone
+ * can name it. The caller holds the lock alone (Repository.seal), so once the fence passed in the
+ * last drop, no other runner writes until the gc is over.
  */
 export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): Promise<void> {
   const keep = fullRef((await readSettings(d)).defaultBranch);
@@ -51,16 +52,10 @@ export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): 
   /** Drops up to MOVE_ROWS of the refs not kept; false once none is left. */
   const dropSome = () => d.transaction(async (tx) => {
     await checkFence(tx, fence);
-    await tx.execute("DELETE FROM exports");
 
     const left = opts.defaultBranchOnly ? await tx.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs WHERE name <> ? LIMIT ?", keep, MOVE_ROWS) : [];
 
-    if (!left.length) {
-      // A copy, or a fork of a repository with a push under way, holds objects no ref reaches.
-      if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
-
-      return false;
-    }
+    if (!left.length) return false;
 
     const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })), unboundedJob())).find((r) => !r.ok);
 
@@ -75,14 +70,7 @@ export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): 
   while (await dropSome());
 
   if ((await getMeta(d, "sealGc")) !== null) {
-    await collectGarbage(d, {
-      log,
-      busy: async (tx) => {
-        await checkFence(tx, fence);
-
-        return null;
-      },
-    });
+    await collectGarbage(d, log);
   }
 
   await d.transaction(async (tx) => {

@@ -96,7 +96,7 @@ describe("Repository: files", () => {
 });
 
 describe("Repository: clear", () => {
-  it("empties the database for a host that can't destroy it, and a push under way then lands no ref", async () => {
+  it("empties the database for a host that can't destroy it once a push under way has landed, and refuses every write after", async () => {
     const git = source();
     const sql = memorySql();
     const atRefs = Promise.withResolvers<void>();
@@ -110,12 +110,15 @@ describe("Repository: clear", () => {
     try {
       await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
 
-      const pushing = push(git, repo, ["main"]);
+      const pushing = push(git, repo, ["side=main"]);
 
       await atRefs.promise;
-      await repo.clear();
+
+      const clearing = repo.clear();
+
       go.resolve();
-      assert.ok((await pushing).results.every((r) => !r.ok && r.reason === "repository is read-only"));
+      assert.ok((await pushing).results.every((r) => r.ok));
+      await clearing;
       assert.deepEqual(await repo.refs(callBudget(repo.limits)), new Map());
       assert.equal((await repo.metrics()).objects, 0);
       await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits)), ReadOnlyError);

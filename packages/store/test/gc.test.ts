@@ -1,13 +1,13 @@
-// A push or a gc stopped or overlapping at each of their steps: what is left, and what recovers it.
+// gc and the requests around it: a push stopped half-way, and what waits for what (lock.ts).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { callBudget } from "../src/budget.js";
-import type { Sql } from "../src/sql.js";
+import { callBudget, fetchBudget } from "../src/budget.js";
+import { Lock, heldUntilRead } from "../src/lock.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 describe("Repository: crashes and gc", () => {
-  it("a push killed between its objects and its refs: its mark is on disk; a restart turns it into a gc that clears it", async () => {
+  it("a push killed between its objects and its refs: its objects wait in quarantine; a restart sees them and its gc clears them", async () => {
     const git = source();
     const sql = memorySql();
 
@@ -30,7 +30,7 @@ describe("Repository: crashes and gc", () => {
 
       void push(git, dying, ["main"]);
       await atHook;
-      assert.equal((await sql.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length, 1);
+      assert.ok((await sql.execute("SELECT 1 FROM quarantine")).length > 0);
 
       const restarted = await newRepo(sql);
 
@@ -68,109 +68,72 @@ describe("Repository: crashes and gc", () => {
     }
   });
 
-  it("gc gives up when a ref moves while it marks, and deletes nothing the move needs", async () => {
-    const inner = memorySql();
-    let release = () => {};
-    let marked = () => {};
+  it("gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed", async () => {
+    const repo = await newRepo();
+    const call = () => callBudget(repo.limits);
+    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" }, call());
+    const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" }, call());
+    const order: string[] = [];
 
-    const marking = new Promise<void>((r) => {
-      marked = r;
-    });
+    const stream = await repo.send([gone], [], { ofs: true, thin: false }, fetchBudget());
 
-    // Holds gc after its marking (its last read is of the deltas) until a commit has begun.
-    const sql: Sql = {
-      transaction: (fn) => inner.transaction(fn),
-      execute: async (query, ...params) => {
-        if (query.startsWith("SELECT oid, size AS size FROM deltas")) {
-          marked();
-          await new Promise<void>((r) => {
-            release = r;
-          });
-        }
+    await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }], call());
 
-        return inner.execute(query, ...params);
-      },
-    };
+    const gc = repo.gc().then((r) => (order.push("gc"), r));
+    const read = repo.read(a, "a", call()).then((r) => (order.push("read"), r));
 
-    const repo = await newRepo(sql);
-    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(order, [], "the gc waits for the fetch, the read for the gc");
 
-    await repo.updateRefs([{ name: "refs/heads/main", expect: a, to: null }], callBudget(repo.limits));
+    let objects = 0;
 
-    const racing = repo.gc();
+    for await (const c of stream.chunks) objects += c.length > 0 ? 1 : 0;
 
-    await marking;
+    assert.ok(objects > 0, "the fetch's pack was sent whole while the branch was gone");
 
-    // The commit reuses the blob of `a`, which gc marked dead.
-    const { commit: b } = await repo.commit({ changes: { b: "1" }, message: "2" }, callBudget(repo.limits));
+    const done = await gc;
 
-    release();
-    assert.deepEqual(await racing, { deferred: "a ref moved or a read began during gc" });
-    assert.equal(text(await repo.read(b, "b", callBudget(repo.limits))), "1");
+    assert.ok("deleted" in done && done.deleted > 0, JSON.stringify(done));
+    assert.equal(text(await read), "1");
+    assert.deepEqual(order, ["gc", "read"]);
   });
 
-  it("a push that begins while gc marks lands whole: gc deletes nothing while it is under way", async () => {
-    const git = source();
-    const inner = memorySql();
-    let release = () => {};
-    let marked = () => {};
-    let stored = () => {};
-    let gcDone = () => {};
+  it("a gc that waits longer than its limit for the requests under way gives up and holds nothing", async () => {
+    const lock = new Lock();
+    const fetch = await lock.share();
 
-    const marking = new Promise<void>((r) => {
-      marked = r;
-    });
+    assert.equal(await lock.alone(20), null);
 
-    const storedAll = new Promise<void>((r) => {
-      stored = r;
-    });
+    // The gc that gave up left the queue: a share after it is not held behind it.
+    const next = await lock.share();
 
-    const gcOver = new Promise<void>((r) => {
-      gcDone = r;
-    });
+    fetch();
+    next();
+    assert.ok((await lock.alone(20)) !== null);
+  });
 
-    // Holds gc after it walked what the refs reach and before it lists every object.
-    const sql: Sql = {
-      transaction: (fn) => inner.transaction(fn),
-      execute: async (query, ...params) => {
-        if (query.startsWith("SELECT oid, size AS size FROM objects")) {
-          marked();
-          await new Promise<void>((r) => {
-            release = r;
-          });
-        }
+  it("a fetch whose pack nobody reads is aborted after its idle limit and frees its share", async () => {
+    const lock = new Lock();
+    let returned = false;
 
-        return inner.execute(query, ...params);
-      },
-    };
-
-    // The push stores its objects while gc is held, then waits for gc to end before its refs move.
-    const repo = await newRepo(sql, { beforeRefUpdate: async () => {
-      stored();
-      await gcOver;
-    } });
-
-    try {
-      await push(git, await newRepo(sql), ["main=main~1"]);
-
-      const racing = repo.gc();
-
-      await marking;
-
-      const pushing = push(git, repo, ["next=main"]);
-
-      await storedAll;
-      release();
-      assert.deepEqual(await racing, { deferred: "a push is under way" });
-      gcDone();
-
-      const result = await pushing;
-
-      assert.ok(result.results.every((r) => r.ok), JSON.stringify(result.results));
-      git.verifyPack((await fetchInto(repo, [git.run("rev-parse", "main")])).pack, git.run("rev-parse", "main"));
-    } finally {
-      git.remove();
+    async function* pack() {
+      try {
+        yield Buffer.from("PACK");
+        yield Buffer.from("rest");
+      } finally {
+        returned = true;
+      }
     }
+
+    const chunks = heldUntilRead(pack(), await lock.share(), 20);
+
+    assert.equal((await chunks.next()).value?.toString(), "PACK");
+
+    const gc = await lock.alone(1000);
+
+    assert.ok(gc !== null, "the stream left unread freed its share");
+    assert.ok(returned, "and its pack was ended");
+    await assert.rejects(chunks.next(), /not read for/);
+    gc();
   });
 });
-

@@ -1,4 +1,4 @@
-// What a reader can get: only what refs reach, and all of it, even while gc runs.
+// What a reader can get: only what refs reach, and all of it; a gc waits for the reads under way.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
@@ -48,7 +48,7 @@ async function drain(chunks: AsyncGenerator<Buffer>): Promise<Buffer> {
 }
 
 describe("reads", () => {
-  it("a fetch planned before its branch is deleted and gc runs still sends its whole pack, and the gc after it collects the branch", async () => {
+  it("a fetch planned before its branch is deleted still sends its whole pack; the gc waiting for it then collects the branch", async () => {
     const git = source();
     const repo = await newRepo();
 
@@ -60,14 +60,11 @@ describe("reads", () => {
 
       await repo.updateRefs([{ name: "refs/heads/other", expect: other, to: null }], callBudget(repo.limits));
 
-      const kept = await repo.gc();
+      const gc = repo.gc();
 
-      assert.ok("deleted" in kept && kept.deleted === 0, `the fetch's pin keeps its objects: ${JSON.stringify(kept)}`);
-      assert.equal(await repo.needsGc(), true, "kept only for a reader: the mark stays for the gc after it");
       git.verifyPack(await drain(stream.chunks), other);
 
-      // Sent: the pin is gone, and the next gc takes the branch's own objects.
-      const after = await repo.gc();
+      const after = await gc;
 
       assert.ok("deleted" in after && after.deleted === 3, JSON.stringify(after));
       assert.equal(await repo.needsGc(), false);
@@ -151,7 +148,7 @@ describe("reads", () => {
     }
   });
 
-  it("a fetch planned with include-tag before its tag is deleted and gc runs still sends the tag", async () => {
+  it("a fetch planned with include-tag before its tag is deleted still sends the tag, and the gc waits for it", async () => {
     const git = source();
     const repo = await newRepo();
 
@@ -167,9 +164,11 @@ describe("reads", () => {
       const pack = await repo.send([main], [], { ofs: true, thin: false, includeTag: true }, fetchBudget());
 
       await repo.updateRefs([{ name: "refs/tags/v1", expect: tag, to: null }], callBudget(repo.limits));
-      assert.ok("deleted" in (await repo.gc()));
 
+      const gc = repo.gc();
       const bytes = await drain(pack.chunks);
+
+      assert.ok("deleted" in (await gc));
       const got = new Git();
 
       try {
@@ -182,15 +181,15 @@ describe("reads", () => {
       git.remove();
     }
   });
-  it("a read under way when its branch moves and gc collects what it began with reads again: read, stat, list and log never answer as if the file weren't there", async () => {
+  it("a read under way when its branch moves answers as of where it began; the gc waits for it, then collects what it read", async () => {
     type Read = string | number | string[] | null | undefined;
 
-    // Each reader, and what it reads once main is the new commit.
+    // Each reader, and what it reads at the old commit.
     const readers: [string, (r: Repository) => Promise<Read>, Read][] = [
-      ["read", async (r) => text(await r.read("main", "a", callBudget(r.limits))), "new"],
+      ["read", async (r) => text(await r.read("main", "a", callBudget(r.limits))), "old"],
       ["stat", async (r) => (await r.stat("main", "a", callBudget(r.limits)))?.size, 3],
       ["list", async (r) => (await r.list("main", "", callBudget(r.limits))).map((e) => e.name), ["a"]],
-      ["log", async (r) => (await r.log("main", {}, callBudget(r.limits))).map((c) => c.message), ["new\n"]],
+      ["log", async (r) => (await r.log("main", {}, callBudget(r.limits))).map((c) => c.message), ["old\n"]],
     ];
 
     for (const [name, reader, want] of readers) {
@@ -211,11 +210,14 @@ describe("reads", () => {
       await g.reached;
       await repo.updateRefs([{ name: "refs/heads/main", expect: old.commit, to: fresh.commit }], callBudget(repo.limits));
 
-      const gc = await repo.gc();
+      const gc = repo.gc();
 
-      assert.ok("deleted" in gc && gc.deleted === 3, `${name}: gc collected the old commit, its tree and its blob`);
       g.release();
       assert.deepEqual(await reading, want, name);
+
+      const done = await gc;
+
+      assert.ok("deleted" in done && done.deleted === 3, `${name}: gc collected the old commit, its tree and its blob`);
     }
   });
 });
