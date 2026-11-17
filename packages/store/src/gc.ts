@@ -1,10 +1,10 @@
 // Garbage collection: deletes the objects no ref reaches, such as a refused push's. It runs
 // holding the repository's lock alone (Repository.gc), so no ref moves, no push stores and no
 // fetch reads while it marks and deletes: what it marks dead stays dead until it is gone.
-import { type Budget, unboundedJob } from "./budget.js";
 import { MOVE_ROWS, quarantine, release } from "./connected.js";
+import { Db } from "./db.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
-import { readObjects, sizesOf } from "./reads.js";
+import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
 import { deleteMeta, inflate } from "./storage.js";
@@ -43,7 +43,7 @@ function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
  * Every object reachable from `roots`: commits, tags, trees and the blobs the trees name (blobs
  * never read). Read a run at a time.
  */
-async function reachable(d: Sql, roots: string[], budget: Budget): Promise<Set<string>> {
+async function reachable(d: Db, roots: string[]): Promise<Set<string>> {
   const seen = new Set<string>();
   let frontier = roots;
 
@@ -51,11 +51,11 @@ async function reachable(d: Sql, roots: string[], budget: Budget): Promise<Set<s
     const next: string[] = [];
 
     for (const part of chunks([...new Set(frontier)].filter((o) => !seen.has(o)), READ_BATCH)) {
-      const sized = await sizesOf(d, part, budget, { bodies: "nonblob" });
+      const sized = await d.sizes(part, { bodies: "nonblob" });
 
       for (const s of sized) seen.add(s.oid);
 
-      for await (const o of readObjects(d, sized.filter((s) => s.type !== "blob"), budget)) {
+      for await (const o of d.objects(sized.filter((s) => s.type !== "blob"))) {
         // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
         for (const n of pointsAt(o.type, inflate(o), seen)) next.push(n);
       }
@@ -83,7 +83,10 @@ interface Marked {
   held: string[];
 }
 
-/** Every row of `table`, MOVE_ROWS a query in key order: no query returns a whole table. */
+/**
+ * Every row of `table`, MOVE_ROWS a query in key order: no query returns a whole table. Read
+ * past the meter: gc is the store's own job, and it reads ids and sizes, no body.
+ */
 async function* pages(d: Sql, table: "objects" | "deltas" | "quarantine" | "refs"): AsyncGenerator<{ oid: string; size: number }> {
   const [key, size] = table === "refs" ? ["name", "0"] : table === "quarantine" ? ["oid", "0"] : ["oid", "size"];
 
@@ -97,25 +100,23 @@ async function* pages(d: Sql, table: "objects" | "deltas" | "quarantine" | "refs
   }
 }
 
-async function mark(d: Sql): Promise<Marked> {
-  // A job over the whole repository, not a request's: the host schedules it.
-  const budget = unboundedJob();
+async function mark(sql: Sql, d: Db): Promise<Marked> {
   const roots: string[] = [];
 
-  for await (const r of pages(d, "refs")) roots.push(r.oid);
+  for await (const r of pages(sql, "refs")) roots.push(r.oid);
 
-  const live = await reachable(d, roots, budget);
+  const live = await reachable(d, roots);
   const dead = new Map<string, number>();
 
-  for await (const r of pages(d, "objects")) if (!live.has(r.oid)) dead.set(r.oid, r.size);
+  for await (const r of pages(sql, "objects")) if (!live.has(r.oid)) dead.set(r.oid, r.size);
 
   // A delta row of a dead object (or one whose object is already gone) goes too.
-  for await (const r of pages(d, "deltas")) if (!live.has(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
+  for await (const r of pages(sql, "deltas")) if (!live.has(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
 
   const held: string[] = [];
 
   // Quarantine ends empty: what a ref reaches leaves it, the rest is deleted with it.
-  for await (const r of pages(d, "quarantine")) {
+  for await (const r of pages(sql, "quarantine")) {
     if (live.has(r.oid)) held.push(r.oid);
     else if (!dead.has(r.oid)) dead.set(r.oid, 0);
   }
@@ -149,15 +150,16 @@ function batchesOf(dead: Map<string, number>): string[][] {
  * it names), takes what a ref reaches out of it, deletes the dead in batches, and clears the
  * mark. A crash between steps leaves the mark or the quarantine for the next gc.
  */
-export async function collectGarbage(d: Sql, log: Log): Promise<GcResult> {
+export async function collectGarbage(sql: Sql, log: Log): Promise<GcResult> {
   const t = performance.now();
-  const { live, dead, held } = await mark(d);
+  const d = new Db(sql, unmetered());
+  const { live, dead, held } = await mark(sql, d);
 
-  const steps: ((tx: Sql) => Promise<void>)[] = [
-    ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Sql) => quarantine(tx, part)),
-    ...chunks(held, MOVE_ROWS).map((part) => (tx: Sql) => release(tx, part)),
-    ...batchesOf(dead).map((b) => async (tx: Sql) => {
-      for (const table of ["objects", "deltas", "quarantine", "special"]) await tx.execute(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
+  const steps: ((tx: Db) => Promise<void>)[] = [
+    ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Db) => quarantine(tx, part)),
+    ...chunks(held, MOVE_ROWS).map((part) => (tx: Db) => release(tx, part)),
+    ...batchesOf(dead).map((b) => async (tx: Db) => {
+      for (const table of ["objects", "deltas", "quarantine", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
     }),
     (tx) => deleteMeta(tx, "gcNeeded"),
   ];

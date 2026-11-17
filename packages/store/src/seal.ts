@@ -2,10 +2,10 @@
 // branch if asked. Nothing reads a repository being made, so the dropped history is gone before
 // anyone can name it. A seal that fails fails the make, whose incarnation is then destroyed: it
 // is never resumed.
-import { unboundedJob } from "./budget.js";
+import { Db } from "./db.js";
 import { ConflictError } from "./errors.js";
-import { MOVE_ROWS } from "./connected.js";
 import { collectGarbage } from "./gc.js";
+import { unmetered } from "./meter.js";
 import { moveRefs } from "./refs.js";
 import type { Log } from "./seams.js";
 import type { Sql } from "./sql.js";
@@ -17,27 +17,22 @@ export interface SealOptions {
   defaultBranchOnly: boolean;
 }
 
-/** Drops the refs not kept, MOVE_ROWS a transaction (Rivet's limit on one), collects what only they reached, then writes the settings. The caller holds the lock alone. */
-export async function seal(d: Sql, opts: SealOptions, log: Log): Promise<void> {
+/** Drops the refs not kept, a page a transaction (Rivet's limit on one), collects what only they reached, then writes the settings. The caller holds the lock alone. */
+export async function seal(sql: Sql, opts: SealOptions, log: Log): Promise<void> {
+  const d = new Db(sql, unmetered());
   const keep = fullRef((await readSettings(d)).defaultBranch);
   let dropped = false;
 
-  /** Drops up to MOVE_ROWS of the refs not kept; false once none is left. */
-  const dropSome = () => d.transaction(async (tx) => {
-    const left = opts.defaultBranchOnly ? await tx.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs WHERE name <> ? LIMIT ?", keep, MOVE_ROWS) : [];
-
-    if (!left.length) return false;
-
-    const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })), unboundedJob())).find((r) => !r.ok);
+  for await (const page of opts.defaultBranchOnly ? d.refPages() : []) {
+    const drop = page.filter((r) => r.name !== keep).map((r) => ({ name: r.name, expect: r.oid, to: null }));
+    const refused = (await d.transaction((tx) => moveRefs(tx, drop))).find((r) => !r.ok);
 
     if (refused) throw new ConflictError(refused.name, null, null);
 
-    return true;
-  });
+    dropped ||= drop.length > 0;
+  }
 
-  while (await dropSome()) dropped = true;
-
-  if (dropped) await collectGarbage(d, log);
+  if (dropped) await collectGarbage(sql, log);
 
   await d.transaction(async (tx) => {
     await writeSettings(tx, { readOnly: opts.readOnly });

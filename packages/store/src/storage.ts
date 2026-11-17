@@ -1,6 +1,6 @@
 // A repository's tables, and reading and writing them. Every object is stored compressed, as its
 // body in a packfile; a delta it was pushed as is kept beside it for the packs we send.
-import type { Budget } from "./budget.js";
+import type { Db } from "./db.js";
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
@@ -22,16 +22,16 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
 ];
 
-export async function migrate(d: Sql) {
-  for (const statement of SCHEMA) await d.execute(statement);
+export async function migrate(d: Db) {
+  for (const statement of SCHEMA) await d.run(statement);
 
   // A repository emptied before the "emptied" mark had its fences retired instead: it keeps refusing writes.
-  await d.execute("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
+  await d.run("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
 
   // What older repositories keep: read pins and their counters, a page-by-page copy's state, fences.
-  for (const table of ["exports", "pinned", "captured"]) await d.execute(`DROP TABLE IF EXISTS ${table}`);
+  for (const table of ["exports", "pinned", "captured"]) await d.run(`DROP TABLE IF EXISTS ${table}`);
 
-  await d.execute(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom')
+  await d.run(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom')
     OR k LIKE 'copy:%'`);
 }
 
@@ -45,125 +45,37 @@ export type DeltaRow = { oid: string; base: string; size: number; zh: string };
 export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
 export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
 
-export interface GitObject {
-  type: ObjectType;
-  data: Buffer;
-}
-
-/**
- * One object, sized and charged before it is read: the query brings its body only if it fits
- * what is left of the budget, which is charged its stored and inflated size before it inflates.
- */
-async function readCharged(d: Sql, oid: string, budget: Budget, published: boolean): Promise<GitObject | null> {
-  const [r] = await d.execute<{ type: ObjectType; size: number; stored: number; zh: string | null }>(
-    `SELECT type, size, length(z) AS stored, CASE WHEN length(z) <= ? AND size <= ? THEN hex(z) END AS zh FROM objects
-     WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, budget.left("read"), budget.left("inflate"), oid);
-
-  if (!r) return null;
-
-  budget.charge("read", r.stored);
-  budget.charge("inflate", r.size);
-
-  return { type: r.type, data: decompress(Buffer.from(r.zh ?? "", "hex"), r.size) };
-}
-
-export const getObject = (d: Sql, oid: string, budget: Budget) => readCharged(d, oid, budget, false);
-
-/**
- * An object a caller names by id: only one out of quarantine, which a ref has reached. Objects a
- * refused push left stay unreadable until gc decides.
- */
-export const getPublished = (d: Sql, oid: string, budget: Budget) => readCharged(d, oid, budget, true);
-
-/** A stored object's type, without reading it; only one out of quarantine if `published`. */
-export async function typeOf(d: Sql, oid: string, published: boolean): Promise<ObjectType | null> {
-  const [r] = await d.execute<{ type: ObjectType }>(`SELECT type FROM objects WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, oid);
-
-  return r?.type ?? null;
-}
-
-/** The size of a stored object, without reading it. */
-export async function objectSize(d: Sql, oid: string): Promise<number | null> {
-  const [r] = await d.execute<{ size: number }>("SELECT size FROM objects WHERE oid = ?", oid);
-
-  return r?.size ?? null;
-}
-
-export async function putObject(d: Sql, type: ObjectType, data: Uint8Array): Promise<string> {
+export async function putObject(d: Db, type: ObjectType, data: Uint8Array): Promise<string> {
   const oid = hashObject(type, data);
 
-  await d.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", oid, type, data.length, compress(data));
+  await d.run("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", oid, type, data.length, compress(data));
 
   return oid;
 }
 
 /** Stores an object as it came in a pack, and the delta it came as. */
-export async function putStored(d: Sql, o: StoredObject, delta: StoredDelta | undefined) {
-  await d.execute("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
+export async function putStored(d: Db, o: StoredObject, delta: StoredDelta | undefined) {
+  await d.run("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
 
   if (delta) await putDelta(d, o.oid, delta);
 }
 
-export async function putDelta(d: Sql, oid: string, delta: StoredDelta) {
-  await d.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", oid, delta.base, delta.size, delta.z);
+export async function putDelta(d: Db, oid: string, delta: StoredDelta) {
+  await d.run("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", oid, delta.base, delta.size, delta.z);
 }
 
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);
 
-/** Refs a query reads. */
-const REF_PAGE = 2000;
-
-/**
- * The refs under `prefix`, a page at a time in name order, each page charged to the budget's
- * `refs` as it is read: a page asks for at most one ref past what is left, which is then refused.
- */
-export async function* refPages(d: Sql, budget: Budget, prefix = "refs/"): AsyncGenerator<{ name: string; oid: string }[]> {
-  const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
-
-  for (let after = prefix, n = REF_PAGE; n === REF_PAGE;) {
-    const rows = await d.execute<{ name: string; oid: string }>(
-      "SELECT name, oid FROM refs WHERE name > ? AND name < ? ORDER BY name LIMIT ?", after, end, Math.min(REF_PAGE, budget.left("refs") + 1));
-
-    budget.charge("refs", rows.length);
-
-    if (rows.length) yield rows;
-
-    n = rows.length;
-    after = rows.at(-1)?.name ?? after;
-  }
+export async function setMeta(d: Db, k: string, v: string) {
+  await d.run("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
 }
 
-/** Every ref, charged as `refPages` does. */
-export async function readRefs(d: Sql, budget: Budget): Promise<Map<string, string>> {
-  const refs = new Map<string, string>();
-
-  for await (const page of refPages(d, budget)) for (const r of page) refs.set(r.name, r.oid);
-
-  return refs;
-}
-
-export async function getRef(d: Sql, name: string): Promise<string | null> {
-  const [r] = await d.execute<{ oid: string }>("SELECT oid FROM refs WHERE name = ?", name);
-
-  return r?.oid ?? null;
-}
-
-export async function getMeta(d: Sql, k: string): Promise<string | null> {
-  const [r] = await d.execute<{ v: string }>("SELECT v FROM meta WHERE k = ?", k);
-
-  return r?.v ?? null;
-}
-
-export async function setMeta(d: Sql, k: string, v: string) {
-  await d.execute("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
-}
-
-export async function deleteMeta(d: Sql, k: string) {
-  await d.execute("DELETE FROM meta WHERE k = ?", k);
+export async function deleteMeta(d: Db, k: string) {
+  await d.run("DELETE FROM meta WHERE k = ?", k);
 }
 
 /** Records, durably, that objects no ref reaches may be stored, until a gc completes. */
-export async function needGc(d: Sql) {
+export async function needGc(d: Db) {
   await setMeta(d, "gcNeeded", "1");
 }
 
@@ -191,9 +103,9 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 }
 
 /** Empties every table, then runs `after` in the same transaction. */
-export async function clearAll(d: Sql, after: (tx: Sql) => Promise<void>) {
+export async function clearAll(d: Db, after: (tx: Db) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "special", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "special", "refs", "meta"]) await tx.run(`DELETE FROM ${table}`);
 
     await after(tx);
   });
@@ -205,17 +117,17 @@ export interface Settings {
 }
 
 /** A new repository's settings; ones already there stay. */
-export async function initSettings(d: Sql, s: Settings) {
+export async function initSettings(d: Db, s: Settings) {
   for (const [k, v] of [["defaultBranch", s.defaultBranch], ["readOnly", s.readOnly ? "1" : "0"]] as const) {
-    await d.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
+    await d.run("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
   }
 }
 
-export async function readSettings(d: Sql): Promise<Settings> {
-  return { defaultBranch: (await getMeta(d, "defaultBranch")) ?? "main", readOnly: (await getMeta(d, "readOnly")) === "1" };
+export async function readSettings(d: Db): Promise<Settings> {
+  return { defaultBranch: (await d.meta("defaultBranch")) ?? "main", readOnly: (await d.meta("readOnly")) === "1" };
 }
 
-export async function writeSettings(d: Sql, s: Partial<Settings>) {
+export async function writeSettings(d: Db, s: Partial<Settings>) {
   if (s.defaultBranch !== undefined) await setMeta(d, "defaultBranch", s.defaultBranch);
 
   if (s.readOnly !== undefined) await setMeta(d, "readOnly", s.readOnly ? "1" : "0");

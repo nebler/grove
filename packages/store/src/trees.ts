@@ -2,19 +2,17 @@
 // expands to: a valid tree can name one subtree under two names at every level, so 30 small
 // trees can stand for a billion paths. A commit opens only the trees on its changed paths and
 // keeps every other subtree by its id; a diff skips subtrees both sides share. Each entry of a
-// tree read is charged to the budget's `entries` as it is parsed, and again each time a diff
-// visits the tree.
-import type { Budget } from "./budget.js";
+// tree read is charged as an item as it is parsed, and again each time a diff visits the tree.
+import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
 import { type PathKey, treeEntries } from "./files.js";
-import type { Sql } from "./sql.js";
 import { putObject } from "./storage.js";
 
-async function readTree(d: Sql, oid: string, budget: Budget): Promise<Map<PathKey, RawEntry>> {
+async function readTree(d: Db, oid: string): Promise<Map<PathKey, RawEntry>> {
   const out = new Map<PathKey, RawEntry>();
 
-  for await (const e of treeEntries(d, oid, budget)) out.set(e.name.toString("latin1"), e);
+  for await (const e of treeEntries(d, oid)) out.set(e.name.toString("latin1"), e);
 
   return out;
 }
@@ -26,8 +24,8 @@ interface Dir {
 
 const isDir = (e: RawEntry | Dir | undefined): e is Dir => e !== undefined && "entries" in e;
 
-async function openDir(d: Sql, oid: string, budget: Budget): Promise<Dir> {
-  return { entries: await readTree(d, oid, budget) };
+async function openDir(d: Db, oid: string): Promise<Dir> {
+  return { entries: await readTree(d, oid) };
 }
 
 export type Content = string | Uint8Array;
@@ -37,7 +35,7 @@ export type Content = string | Uint8Array;
  * directory at its path and any file at one of its parents' paths; deleting a path deletes the
  * file or the whole directory there.
  */
-async function applyChange(d: Sql, root: Dir, path: PathKey, content: Content | null, blob: (c: Content) => Promise<string>, budget: Budget) {
+async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, blob: (c: Content) => Promise<string>) {
   const parts = path.split("/");
   const name = parts.pop() ?? path;
   let dir = root;
@@ -45,7 +43,7 @@ async function applyChange(d: Sql, root: Dir, path: PathKey, content: Content | 
   for (const part of parts) {
     let e = dir.entries.get(part);
 
-    if (!isDir(e) && e?.mode === TREE_MODE) e = await openDir(d, e.oid, budget);
+    if (!isDir(e) && e?.mode === TREE_MODE) e = await openDir(d, e.oid);
 
     if (!isDir(e)) {
       // Nothing to delete under a file, or under nothing.
@@ -70,7 +68,7 @@ async function applyChange(d: Sql, root: Dir, path: PathKey, content: Content | 
  * Writes the trees of the directories a commit opened; an empty one is left out, as git can't hold
  * it. LimitError for a tree over `max` bytes: a push or a clone of the repository would refuse it.
  */
-async function writeDir(d: Sql, dir: Dir, max: number): Promise<string | null> {
+async function writeDir(d: Db, dir: Dir, max: number): Promise<string | null> {
   const entries: RawEntry[] = [];
 
   for (const [name, e] of dir.entries) {
@@ -90,10 +88,10 @@ async function writeDir(d: Sql, dir: Dir, max: number): Promise<string | null> {
 }
 
 /** The tree `root` (null: none) with `changes` applied, in order, each tree at most `max` bytes; returns the new tree's id. */
-export async function editTree(d: Sql, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number, budget: Budget): Promise<string> {
-  const dir = root === null ? { entries: new Map() } : await openDir(d, root, budget);
+export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number): Promise<string> {
+  const dir = root === null ? { entries: new Map() } : await openDir(d, root);
 
-  for (const [path, content] of changes) await applyChange(d, dir, path, content, blob, budget);
+  for (const [path, content] of changes) await applyChange(d, dir, path, content, blob);
 
   return (await writeDir(d, dir, max)) ?? putObject(d, "tree", encodeTree([]));
 }
@@ -104,7 +102,7 @@ export interface PathChange {
 }
 
 /** The files (blobs, links, submodules) that differ between trees `a` and `b`, in no order. */
-export async function diffTrees(d: Sql, a: string, b: string, budget: Budget): Promise<PathChange[]> {
+export async function diffTrees(d: Db, a: string, b: string): Promise<PathChange[]> {
   const out: PathChange[] = [];
   const read = new Map<string, Map<PathKey, RawEntry>>();
 
@@ -115,12 +113,12 @@ export async function diffTrees(d: Sql, a: string, b: string, budget: Budget): P
 
     // A tree visited again is charged again: one subtree named twice at every level is many paths.
     if (seen) {
-      budget.charge("entries", seen.size);
+      d.meter.charge("items", seen.size);
 
       return seen;
     }
 
-    const t = await readTree(d, oid, budget);
+    const t = await readTree(d, oid);
 
     read.set(oid, t);
 

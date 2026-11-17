@@ -1,7 +1,6 @@
 // gc and the requests around it: a push stopped half-way, and what waits for what (lock.ts).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { callBudget, fetchBudget } from "../src/budget.js";
 import { Lock, heldUntilRead } from "../src/lock.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -26,7 +25,7 @@ describe("Repository: crashes and gc", () => {
     try {
       await push(git, await newRepo(sql), ["main=main~1"]);
 
-      const before = await dying.refs(callBudget(dying.limits));
+      const before = await dying.refs();
 
       void push(git, dying, ["main"]);
       await atHook;
@@ -34,7 +33,7 @@ describe("Repository: crashes and gc", () => {
 
       const restarted = await newRepo(sql);
 
-      assert.deepEqual(await restarted.refs(callBudget(restarted.limits)), before);
+      assert.deepEqual(await restarted.refs(), before);
       assert.equal(await restarted.needsGc(), true);
       // Repeatable until a gc completes: a host that crashed before scheduling it asks again.
       assert.equal(await restarted.needsGc(), true);
@@ -70,17 +69,16 @@ describe("Repository: crashes and gc", () => {
 
   it("gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed", async () => {
     const repo = await newRepo();
-    const call = () => callBudget(repo.limits);
-    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" }, call());
-    const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" }, call());
+    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" });
+    const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" });
     const order: string[] = [];
 
-    const stream = await repo.send([gone], [], { ofs: true, thin: false }, fetchBudget());
+    const stream = await repo.send([gone], [], { ofs: true, thin: false });
 
-    await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }], call());
+    await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
 
     const gc = repo.gc().then((r) => (order.push("gc"), r));
-    const read = repo.read(a, "a", call()).then((r) => (order.push("read"), r));
+    const read = repo.read(a, "a").then((r) => (order.push("read"), r));
 
     await new Promise((r) => setImmediate(r));
     assert.deepEqual(order, [], "the gc waits for the fetch, the read for the gc");

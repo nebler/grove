@@ -4,18 +4,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
-import { callBudget, pushBudget } from "../src/budget.js";
 import { InputError } from "../src/errors.js";
 import { applyDelta, readVarint } from "../src/format/delta.js";
 import { fsckObject } from "../src/format/fsck.js";
 import { ingestPack } from "../src/format/pack-read.js";
 import { readPktLines } from "../src/format/pktline.js";
 import { validRefName } from "../src/refs.js";
-import { unlimited } from "../src/seams.js";
 import { entryHead, pack } from "./packs.js";
-import { budgetOf, newRepo } from "./repos.js";
+import { meterOf, newRepo } from "./repos.js";
 
-const ingest = (p: Buffer) => ingestPack(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20 }, pushBudget({ ...unlimited, maxObjects: 1000 }));
+const ingest = (p: Buffer) => ingestPack(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
 
 /** A parse to try: what it returns doesn't matter, only whether it throws. */
 type Attempt = () => Promise<void>;
@@ -40,9 +38,9 @@ describe("numbers read from what callers send", () => {
       ["an ofs-delta's offset over 8 bytes", tried(() => ingest(pack([[entryHead(6, 1), Buffer.from([...Array.from({ length: 8 }, () => 0xff), 1])]]))), /a number over 8 bytes/],
       // The NaN made `inflated` NaN, so 40 entries of 32 MiB of zeros were all inflated, twice.
       ["a NaN delta first, then 1.25 GiB of zeros", tried(() => ingest(pack([[entryHead(7, NAN_VARINT.length + 1), Buffer.alloc(20, 1), deflateSync(Buffer.from([0, ...NAN_VARINT]))], ...Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])]))), /over 8 bytes/],
-      ...["00zz", "-001", "+004", " 0x4", "1e3 "].map((h): [string, Attempt, typeof InputError] => [`a pkt-line length ${JSON.stringify(h)}`, tried(() => readPktLines(Buffer.from(`${h}abcdefgh`), 0, budgetOf())), InputError]),
-      ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n }, callBudget(repo.limits))), InputError]),
-      ...[Number.NaN, -Infinity, -1, 0.5, 2 ** 53].map((n): [string, Attempt, typeof InputError] => [`log's offset ${n}`, tried(() => repo.log("main", { offset: n }, callBudget(repo.limits))), InputError]),
+      ...["00zz", "-001", "+004", " 0x4", "1e3 "].map((h): [string, Attempt, typeof InputError] => [`a pkt-line length ${JSON.stringify(h)}`, tried(() => readPktLines(Buffer.from(`${h}abcdefgh`), 0, meterOf())), InputError]),
+      ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n })), InputError]),
+      ...[Number.NaN, -Infinity, -1, 0.5, 2 ** 53].map((n): [string, Attempt, typeof InputError] => [`log's offset ${n}`, tried(() => repo.log("main", { offset: n })), InputError]),
     ];
 
     for (const [what, parse, error] of refused) {

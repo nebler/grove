@@ -4,7 +4,6 @@
 // once would show.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { callBudget } from "../src/budget.js";
 import { MOVE_ROWS } from "../src/connected.js";
 import { Git } from "./oracle.js";
 import { newRepo, push } from "./repos.js";
@@ -61,7 +60,7 @@ describe("transactions stay small whatever the repository holds", () => {
       const sealed = await fork.measure(() => fork.repo.seal({ readOnly: false, defaultBranchOnly: true }));
 
       await push(git, third.repo, ["main", "big"]);
-      await third.repo.updateRefs([{ name: "refs/heads/big", expect: git.run("rev-parse", "big"), to: null }], callBudget(third.repo.limits));
+      await third.repo.updateRefs([{ name: "refs/heads/big", expect: git.run("rev-parse", "big"), to: null }]);
 
       const gc = await third.measure(() => third.repo.gc());
 

@@ -1,11 +1,8 @@
 // The file API's reads of history: commits along a branch, the paths two commits differ in,
 // and single objects by id.
-import type { Budget } from "./budget.js";
-import { InputError } from "./errors.js";
+import type { Db } from "./db.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
 import type { Commit, TreeEntry } from "./format/objects.js";
-import type { Sql } from "./sql.js";
-import { getPublished, typeOf } from "./storage.js";
 import { diffTrees } from "./trees.js";
 
 export interface CommitInfo {
@@ -27,26 +24,17 @@ export function commitInfo(oid: string, c: Commit): CommitInfo {
 }
 
 // The most commits one `log` call returns.
-const MAX_LOG = 1000;
+export const MAX_LOG = 1000;
 
-/** `n` if it is a whole number from `min` to `max`; InputError otherwise (NaN, Infinity and 1e300 included). */
-function count(n: number, what: string, min: number, max: number): number {
-  if (!Number.isSafeInteger(n) || n < min || n > max) throw new InputError(`${what} must be a whole number from ${min} to ${max}`);
-
-  return n;
-}
-
-/** Commits from `ref` back along first parents, newest first; each commit walked, skipped ones too, charged to the budget's `entries`. */
-export async function log(d: Sql, ref: string, opts: { limit?: number; offset?: number }, budget: Budget): Promise<CommitInfo[]> {
-  const limit = count(opts.limit ?? 20, "limit", 1, MAX_LOG);
-  const skip = count(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
+/** `limit` commits from `ref` back along first parents after `skip`, newest first; each walked, skipped ones too, charged as an item. */
+export async function log(d: Db, ref: string, limit: number, skip: number): Promise<CommitInfo[]> {
   const out: CommitInfo[] = [];
-  let at = await resolve(d, ref, budget);
+  let at = await resolve(d, ref);
 
   for (let i = 0; at && out.length < limit; i++) {
-    budget.charge("entries", 1);
+    d.meter.charge("items", 1);
 
-    const c = await readCommitObject(d, at, budget);
+    const c = await readCommitObject(d, at);
 
     if (!c) break;
 
@@ -58,27 +46,27 @@ export async function log(d: Sql, ref: string, opts: { limit?: number; offset?: 
   return out;
 }
 
-/** The paths that differ between two commits (or refs), sorted; LimitError past the budget's `entries` (trees.ts). */
-export async function diff(d: Sql, from: string, to: string, budget: Budget): Promise<Change[]> {
-  const [a, b] = [await commitAt(d, from, budget), await commitAt(d, to, budget)];
-  const changes = await diffTrees(d, a.commit.tree, b.commit.tree, budget);
+/** The paths that differ between two commits (or refs), sorted. */
+export async function diff(d: Db, from: string, to: string): Promise<Change[]> {
+  const [a, b] = [await commitAt(d, from), await commitAt(d, to)];
+  const changes = await diffTrees(d, a.commit.tree, b.commit.tree);
 
   return changes.map((c) => ({ path: pathOf(c.path), status: c.status })).toSorted((x, y) => (x.path < y.path ? -1 : 1));
 }
 
 /** The commit `oid`; null if there is none a ref has reached (out of quarantine). */
-export async function commitById(d: Sql, oid: string, budget: Budget): Promise<CommitInfo | null> {
-  const c = (await resolve(d, oid, budget)) === oid ? await readCommitObject(d, oid, budget) : null;
+export async function commitById(d: Db, oid: string): Promise<CommitInfo | null> {
+  const c = (await resolve(d, oid)) === oid ? await readCommitObject(d, oid) : null;
 
   return c ? commitInfo(oid, c) : null;
 }
 
-/** The tree `oid`'s entries (`entries` charged); null if there is none a ref has reached. */
-export async function treeById(d: Sql, oid: string, budget: Budget): Promise<TreeEntry[] | null> {
-  return (await typeOf(d, oid, true)) === "tree" ? listTree(d, oid, budget) : null;
+/** The tree `oid`'s entries; null if there is none a ref has reached. */
+export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> {
+  return (await d.typeOf(oid, true)) === "tree" ? listTree(d, oid) : null;
 }
 
 /** The blob `oid`; null if there is none a ref has reached. */
-export async function blobById(d: Sql, oid: string, budget: Budget): Promise<Buffer | null> {
-  return (await typeOf(d, oid, true)) === "blob" ? ((await getPublished(d, oid, budget))?.data ?? null) : null;
+export async function blobById(d: Db, oid: string): Promise<Buffer | null> {
+  return (await d.typeOf(oid, true)) === "blob" ? ((await d.object(oid, true))?.data ?? null) : null;
 }

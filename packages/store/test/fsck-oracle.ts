@@ -3,12 +3,12 @@
 // fresh repository, and by grove's quarantine check (a ref move); the two verdicts must agree.
 import { cpSync } from "node:fs";
 import { join } from "node:path";
-import { callBudget } from "../src/budget.js";
 import type { ObjectType } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import { putObject } from "../src/storage.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
+import { dbOf } from "./repos.js";
 
 const BLOB = Buffer.from("x\n");
 
@@ -71,14 +71,14 @@ export async function groveAccepts(b: Base, o: Judged): Promise<boolean> {
   const repo = new Repository(sql);
 
   await repo.init({ defaultBranch: "main" });
-  await putObject(sql, "blob", BLOB);
-  await putObject(sql, "tree", tree([["100644", "a", b.blob]]));
-  await putObject(sql, "commit", baseCommit(b.tree));
+  await putObject(dbOf(sql), "blob", BLOB);
+  await putObject(dbOf(sql), "tree", tree([["100644", "a", b.blob]]));
+  await putObject(dbOf(sql), "commit", baseCommit(b.tree));
 
-  for (const blob of o.blobs ?? []) await putObject(sql, "blob", blob);
+  for (const blob of o.blobs ?? []) await putObject(dbOf(sql), "blob", blob);
 
-  const oid = await putObject(sql, o.type, o.data);
-  const { results } = await repo.updateRefs([{ name: "refs/tags/x", expect: null, to: oid }], callBudget(repo.limits));
+  const oid = await putObject(dbOf(sql), o.type, o.data);
+  const { results } = await repo.updateRefs([{ name: "refs/tags/x", expect: null, to: oid }]);
 
   return results[0]?.ok === true;
 }

@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { callBudget } from "../src/budget.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { fetchInto, newRepo, push } from "./repos.js";
@@ -63,9 +62,9 @@ async function failAtEach(make: () => Promise<Case>): Promise<number> {
 /** A repository with main (one file) and `big` (FILES more), on `sql`. */
 async function withBig(sql: Sql = memorySql()) {
   const repo = await newRepo(sql);
-  const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" }, callBudget(repo.limits));
+  const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
   const changes = Object.fromEntries(Array.from({ length: FILES }, (_, i) => [`f${i}`, `${i}`]));
-  const { commit: big } = await repo.commit({ branch: "big", changes, message: "big" }, callBudget(repo.limits));
+  const { commit: big } = await repo.commit({ branch: "big", changes, message: "big" });
 
   return { repo, main, big };
 }
@@ -76,7 +75,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       const { sql, arm } = killable();
       const { repo, main, big } = await withBig(sql);
 
-      await repo.updateRefs([{ name: "refs/heads/big", expect: big, to: null }], callBudget(repo.limits));
+      await repo.updateRefs([{ name: "refs/heads/big", expect: big, to: null }]);
 
       return {
         arm,
@@ -112,7 +111,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
           arm,
           run: async () => {
             // A retry after the ref moved (a failure after the move) finds it there, as git would.
-            if ((await repo.refs(callBudget(repo.limits))).get("refs/heads/main") === tip) return;
+            if ((await repo.refs()).get("refs/heads/main") === tip) return;
 
             const r = await push(git, repo, ["main"]);
 

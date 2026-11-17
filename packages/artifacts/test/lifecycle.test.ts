@@ -6,7 +6,7 @@ import { createRepo, deleteRepo, forkRepo } from "../src/flows.js";
 import { createOpts, forkOpts } from "../src/input.js";
 import { LEASE_MS } from "../src/namespace.js";
 import { code, repoOf, setup, withSource, withTwoSources } from "./fake-host.js";
-import { callBudget, unlimited } from "grove-store";
+import { unlimited } from "grove-store";
 
 // Each race below is one schedule forced with the paused host. A make is never resumed: a retry
 // starts over on a new incarnation, and the old one is destroyed.
@@ -198,7 +198,7 @@ describe("lifecycle: a lapsed make is replaced, never resumed", () => {
     // Its seal (keep only main) ran on its own incarnation, then its finish matched no row.
     await assert.rejects(stale, code("INTERNAL_ERROR"));
     assert.equal((await s.ns.get("f")).id, retry.repo.id);
-    assert.deepEqual([...(await fork.refs(callBudget(fork.limits))).keys()], ["refs/heads/feature", "refs/heads/main"]);
+    assert.deepEqual([...(await fork.refs()).keys()], ["refs/heads/feature", "refs/heads/main"]);
     assert.deepEqual([...s.host.repos.keys()].sort(), [(await s.ns.get("src")).id, retry.repo.id].sort(), "the stale incarnation is destroyed");
     assert.deepEqual(await s.ns.doomed(), []);
   });
@@ -234,13 +234,13 @@ describe("lifecycle: a fork past the host's depth is a clone", () => {
     const clone = await repoOf(s, "f");
 
     assert.equal(f.mode, "clone");
-    assert.deepEqual(await clone.refs(callBudget(clone.limits)), await s.src.refs(callBudget(s.src.limits)));
+    assert.deepEqual(await clone.refs(), await s.src.refs());
   });
 
   it("a source over the clone cap is refused with INVALID_INPUT, and nothing is left", async () => {
     const s = await withSource();
 
-    await s.src.commit({ changes: { big: randomBytes(100_000) }, message: "100 KB" }, callBudget(s.src.limits));
+    await s.src.commit({ changes: { big: randomBytes(100_000) }, message: "100 KB" });
     s.host.depth.set((await s.ns.get("src")).id, 16);
     s.host.limits = { ...unlimited, maxPushBytes: 64 << 10 };
     await assert.rejects(forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({})), { ...code("INVALID_INPUT"), message: /too large to fork this deep/ });

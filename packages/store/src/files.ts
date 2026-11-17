@@ -3,12 +3,12 @@
 // A git name is bytes, not necessarily UTF-8. Paths here are kept as those bytes, one character
 // per byte (latin1 strings, `PathKey`), so a commit rewrites the names it doesn't touch exactly
 // as they were; callers' paths (UTF-8 text) become keys with `keyOf`.
-import type { Budget } from "./budget.js";
-import { InputError, MissingObject, NotFoundError } from "./errors.js";
+import type { Db } from "./db.js";
+import { MissingObject, NotFoundError } from "./errors.js";
 import { isDotGit } from "./format/dotnames.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
-import type { Sql } from "./sql.js";
-import { fullRef, getMeta, getObject, getPublished, getRef, objectSize, typeOf } from "./storage.js";
+import { isOid } from "./refs.js";
+import { fullRef } from "./storage.js";
 
 /** A path as its bytes, one character per byte. */
 export type PathKey = string;
@@ -17,8 +17,8 @@ export const keyOf = (path: string): PathKey => Buffer.from(path, "utf8").toStri
 export const pathOf = (key: PathKey): string => Buffer.from(key, "latin1").toString("utf8");
 
 /** Object `oid`, which the graph names: MissingObject if it isn't stored. */
-async function named(d: Sql, oid: string, budget: Budget) {
-  return (await getObject(d, oid, budget)) ?? missing(oid);
+async function named(d: Db, oid: string) {
+  return (await d.object(oid)) ?? missing(oid);
 }
 
 const missing = (oid: string): never => {
@@ -26,23 +26,23 @@ const missing = (oid: string): never => {
 };
 
 /** The commit `oid`; null if it is another object; MissingObject if none is stored. */
-export async function readCommitObject(d: Sql, oid: string, budget: Budget): Promise<Commit | null> {
-  const c = await named(d, oid, budget);
+export async function readCommitObject(d: Db, oid: string): Promise<Commit | null> {
+  const c = await named(d, oid);
 
   return c.type === "commit" ? parseCommit(c.data) : null;
 }
 
 /**
- * The entries of tree `oid`, each charged to the budget's `entries` as it is parsed: a large tree
- * is refused before it is held whole. MissingObject if it isn't stored.
+ * The entries of tree `oid`, each charged as an item as it is parsed: a large tree is refused
+ * before it is held whole. MissingObject if it isn't stored.
  */
-export async function* treeEntries(d: Sql, oid: string, budget: Budget): AsyncGenerator<RawEntry> {
-  const t = await named(d, oid, budget);
+export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry> {
+  const t = await named(d, oid);
 
   if (t.type !== "tree") throw new Error(`${oid} is a ${t.type}, not a tree`);
 
   for (const e of rawEntries(t.data)) {
-    budget.charge("entries", 1);
+    d.meter.charge("items", 1);
     yield e;
   }
 }
@@ -51,14 +51,14 @@ export async function* treeEntries(d: Sql, oid: string, budget: Budget): AsyncGe
 export const MAX_PEEL = 100;
 
 /** What a published annotated tag names through any tags of tags, as git peels; null if `oid` isn't one, or is over MAX_PEEL deep. */
-export async function peel(d: Sql, oid: string, budget: Budget): Promise<string | null> {
+export async function peel(d: Db, oid: string): Promise<string | null> {
   let target: string | null = oid;
 
   for (let depth = 0; target !== null && depth <= MAX_PEEL; depth++) {
     // Only a tag is read: a commit's type is enough.
-    if ((await typeOf(d, target, true)) !== "tag") return depth === 0 ? null : target;
+    if ((await d.typeOf(target, true)) !== "tag") return depth === 0 ? null : target;
 
-    const t = await getPublished(d, target, budget);
+    const t = await d.object(target, true);
 
     target = t ? tagTarget(t.data) : null;
   }
@@ -69,61 +69,45 @@ export async function peel(d: Sql, oid: string, budget: Budget): Promise<string 
 /**
  * A commit id for `ref`: a branch, a tag (peeled to its commit), a full ref name, HEAD (the
  * default branch) or a commit id. A commit named by id must be out of quarantine: one a ref has
- * reached (storage.getPublished).
+ * reached.
  */
-export async function resolve(d: Sql, ref: string, budget: Budget): Promise<string | null> {
-  if (/^[0-9a-f]{40}$/.test(ref)) return (await typeOf(d, ref, true)) === "commit" ? ref : null;
+export async function resolve(d: Db, ref: string): Promise<string | null> {
+  if (isOid(ref)) return (await d.typeOf(ref, true)) === "commit" ? ref : null;
 
-  const name = ref === "HEAD" ? fullRef((await getMeta(d, "defaultBranch")) ?? "main") : ref;
-  const oid = (await getRef(d, fullRef(name))) ?? (await getRef(d, name)) ?? (await getRef(d, `refs/tags/${name}`));
+  const name = ref === "HEAD" ? fullRef((await d.meta("defaultBranch")) ?? "main") : ref;
+  const oid = (await d.ref(fullRef(name))) ?? (await d.ref(name)) ?? (await d.ref(`refs/tags/${name}`));
 
-  return (oid !== null && (await peel(d, oid, budget))) || oid;
+  return (oid !== null && (await peel(d, oid))) || oid;
 }
 
 /** The commit at `ref`, or NotFoundError. */
-export async function commitAt(d: Sql, ref: string, budget: Budget): Promise<{ oid: string; commit: Commit }> {
-  const oid = await resolve(d, ref, budget);
-  const commit = oid === null ? null : await readCommitObject(d, oid, budget);
+export async function commitAt(d: Db, ref: string): Promise<{ oid: string; commit: Commit }> {
+  const oid = await resolve(d, ref);
+  const commit = oid === null ? null : await readCommitObject(d, oid);
 
   if (oid === null || commit === null) throw new NotFoundError(`no commit at ${ref}`);
 
   return { oid, commit };
 }
 
-/** The most directories a path goes through: git's core.maxTreeDepth, 2,048. */
-export const MAX_PATH_DEPTH = 2048;
-
-/** How many "/" `path` holds, counted up to `max + 1`. */
-export function slashes(path: string, max: number): number {
-  let n = 0;
-
-  for (let i = path.indexOf("/"); i >= 0 && n <= max; i = path.indexOf("/", i + 1)) n++;
-
-  return n;
-}
-
-/** InputError for a path deeper than MAX_PATH_DEPTH, counted before it is split: a deep one would make a string per directory first. */
-export function checkDepth(path: string) {
-  if (slashes(path, MAX_PATH_DEPTH) > MAX_PATH_DEPTH) throw new InputError(`${path.slice(0, 100)}…: over ${MAX_PATH_DEPTH} directories deep`);
-}
+/** The longest path a caller may name: Linux's PATH_MAX, as for a ref. It bounds a path's depth too. */
+export const MAX_PATH = 4096;
 
 /** The entry named `name` in tree `oid`, read up to it. */
-async function entryNamed(d: Sql, oid: string, name: Buffer, budget: Budget): Promise<RawEntry | null> {
-  for await (const e of treeEntries(d, oid, budget)) if (e.name.equals(name)) return e;
+async function entryNamed(d: Db, oid: string, name: Buffer): Promise<RawEntry | null> {
+  for await (const e of treeEntries(d, oid)) if (e.name.equals(name)) return e;
 
   return null;
 }
 
 /** The entry at `path` in `treeOid` ("" is the tree itself), or null. */
-async function findPath(d: Sql, treeOid: string, path: string, budget: Budget): Promise<RawEntry | null> {
+async function findPath(d: Db, treeOid: string, path: string): Promise<RawEntry | null> {
   let entry: RawEntry | null = { mode: TREE_MODE, name: Buffer.alloc(0), oid: treeOid };
-
-  checkDepth(path);
 
   for (const part of path.split("/").filter(Boolean)) {
     if (entry.mode !== TREE_MODE) return null;
 
-    entry = await entryNamed(d, entry.oid, Buffer.from(part, "utf8"), budget);
+    entry = await entryNamed(d, entry.oid, Buffer.from(part, "utf8"));
 
     if (entry === null) return null;
   }
@@ -138,40 +122,40 @@ export interface PathStat {
   size: number;
 }
 
-async function entryAt(d: Sql, ref: string, path: string, budget: Budget): Promise<RawEntry | null> {
-  const oid = await resolve(d, ref, budget);
-  const commit = oid === null ? null : await readCommitObject(d, oid, budget);
+async function entryAt(d: Db, ref: string, path: string): Promise<RawEntry | null> {
+  const oid = await resolve(d, ref);
+  const commit = oid === null ? null : await readCommitObject(d, oid);
 
-  return commit ? findPath(d, commit.tree, path, budget) : null;
+  return commit ? findPath(d, commit.tree, path) : null;
 }
 
 const isFile = (e: RawEntry) => e.mode !== TREE_MODE && e.mode !== SUBMODULE_MODE;
 
-export async function readFile(d: Sql, ref: string, path: string, budget: Budget): Promise<Uint8Array | null> {
-  const e = await entryAt(d, ref, path, budget);
+export async function readFile(d: Db, ref: string, path: string): Promise<Uint8Array | null> {
+  const e = await entryAt(d, ref, path);
 
-  return e && isFile(e) ? (await named(d, e.oid, budget)).data : null;
+  return e && isFile(e) ? (await named(d, e.oid)).data : null;
 }
 
-export async function statPath(d: Sql, ref: string, path: string, budget: Budget): Promise<PathStat | null> {
-  const e = await entryAt(d, ref, path, budget);
+export async function statPath(d: Db, ref: string, path: string): Promise<PathStat | null> {
+  const e = await entryAt(d, ref, path);
 
   if (!e) return null;
 
-  return { mode: e.mode, oid: e.oid, size: isFile(e) ? ((await objectSize(d, e.oid)) ?? missing(e.oid)) : 0 };
+  return { mode: e.mode, oid: e.oid, size: isFile(e) ? ((await d.sizeOf(e.oid)) ?? missing(e.oid)) : 0 };
 }
 
-export async function listDir(d: Sql, ref: string, path: string, budget: Budget): Promise<TreeEntry[]> {
-  const e = await entryAt(d, ref, path, budget);
+export async function listDir(d: Db, ref: string, path: string): Promise<TreeEntry[]> {
+  const e = await entryAt(d, ref, path);
 
-  return e?.mode === TREE_MODE ? listTree(d, e.oid, budget) : [];
+  return e?.mode === TREE_MODE ? listTree(d, e.oid) : [];
 }
 
-/** A tree's entries with their names as text, each charged to the budget's `entries` (`treeEntries`). */
-export async function listTree(d: Sql, oid: string, budget: Budget): Promise<TreeEntry[]> {
+/** A tree's entries with their names as text. */
+export async function listTree(d: Db, oid: string): Promise<TreeEntry[]> {
   const out: TreeEntry[] = [];
 
-  for await (const e of treeEntries(d, oid, budget)) out.push({ mode: e.mode, name: e.name.toString("utf8"), oid: e.oid });
+  for await (const e of treeEntries(d, oid)) out.push({ mode: e.mode, name: e.name.toString("utf8"), oid: e.oid });
 
   return out;
 }

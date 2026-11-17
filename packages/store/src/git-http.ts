@@ -1,11 +1,12 @@
 // Git's smart HTTP protocol, for any host: fetch over protocol v2 (and v1 for old clients), push
-// over v1 (all git uses for push). Built on Repository's public methods only.
+// over v1 (all git uses for push). Built on Repository's public methods, each given the request's
+// one meter.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { type Budget, NEGOTIATION_BYTES, fetchBudget, pushBudget } from "./budget.js";
 import { ZERO } from "./format/objects.js";
 import { InputError, LimitError } from "./errors.js";
 import { FLUSH, pkt, readPktLines } from "./format/pktline.js";
+import { fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
 import { type RefMove, oidOrNull } from "./refs.js";
 import type { Repository } from "./repository.js";
@@ -15,7 +16,8 @@ import { uploadPack } from "./upload-pack.js";
 
 const AGENT = "agent=grove/0.1";
 
-export { NEGOTIATION_BYTES } from "./budget.js";
+/** A fetch's body: its wants and haves, a few MiB even for a repository with many refs. */
+export const NEGOTIATION_BYTES = 8 << 20;
 
 /** What the caller's token allows; the host checked it. */
 export interface Access {
@@ -77,18 +79,17 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
 /** The refs, read with a fetch's allowance for either service: an advertisement reads nothing else. */
 async function advertisementOf(repo: Repository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
-  return new Response(new Uint8Array(advertise(service, await repo.refs(fetchBudget()), defaultBranch, v2)), {
+  return new Response(new Uint8Array(advertise(service, await repo.refs(fetchMeter()), defaultBranch, v2)), {
     headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
   });
 }
 
 async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
-  const budget = fetchBudget();
-  const { body, tooLarge } = await readBody(request, budget, false);
+  const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
 
   if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES >> 20} MiB`, 413) };
 
-  return { response: await uploadPack(repo, body, defaultBranch, v2, budget) };
+  return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter()) };
 }
 
 function advertise(service: Service, refs: Map<string, string>, defaultBranch: string, v2: boolean): Buffer {
@@ -122,15 +123,14 @@ interface Body {
 }
 
 /**
- * Reads a request body, holding at most what `budget` allows of it (its `body`), compressed and
- * again as it gunzips. Past that a push's plain body is read and dropped (`drain`) up to twice
- * the limit, so git still gets our answer and reports it rather than a broken connection; past
- * that, or for any other body, the rest is left unread and the host closes the connection.
+ * Reads a request body, holding at most `max` bytes of it, compressed and again as it gunzips.
+ * Past that a push's plain body is read and dropped (`drain`) up to twice the limit, so git
+ * still gets our answer and reports it rather than a broken connection; past that, or for any
+ * other body, the rest is left unread and the host closes the connection.
  */
-async function readBody(req: Request, budget: Budget, drain: boolean): Promise<Body> {
-  if (req.headers.get("content-encoding") === "gzip") return gunzipBody(req, budget);
+async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
+  if (req.headers.get("content-encoding") === "gzip") return gunzipBody(req, max);
 
-  const max = budget.left("body");
   const parts: Buffer[] = [];
   let n = 0;
   let tooLarge = false;
@@ -140,9 +140,8 @@ async function readBody(req: Request, budget: Budget, drain: boolean): Promise<B
 
     // A push's commands come first, so the head of one that is too large still names its refs.
     if (!tooLarge) {
-      const fit = Math.min(chunk.length, budget.left("body"));
+      const fit = Math.min(chunk.length, max - (n - chunk.length));
 
-      budget.charge("body", fit);
       parts.push(Buffer.from(chunk.subarray(0, fit)));
       tooLarge = fit < chunk.length;
     }
@@ -153,11 +152,11 @@ async function readBody(req: Request, budget: Budget, drain: boolean): Promise<B
   return { body: Buffer.concat(parts), tooLarge };
 }
 
-/** A gzipped body, gunzipped as it streams: its compressed bytes and what they make each within the budget's `body`. */
-async function gunzipBody(req: Request, budget: Budget): Promise<Body> {
-  const max = budget.left("body");
+/** A gzipped body, gunzipped as it streams: its compressed bytes and what they make each within `max`. */
+async function gunzipBody(req: Request, max: number): Promise<Body> {
   const parts: Buffer[] = [];
   let wire = 0;
+  let held = 0;
 
   if (!req.body) throw new InputError("the body isn't gzip: it is empty");
 
@@ -176,7 +175,10 @@ async function gunzipBody(req: Request, budget: Budget): Promise<Body> {
       createGunzip(),
       async (out: AsyncIterable<Buffer>) => {
         for await (const c of out) {
-          budget.charge("body", c.length);
+          held += c.length;
+
+          if (held > max) throw new LimitError("body over the limit");
+
           parts.push(c);
         }
       },
@@ -209,13 +211,12 @@ function report(r: ReceiveResult): Response {
 }
 
 async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
-  const budget = pushBudget(repo.limits);
-  const { body, tooLarge } = await readBody(request, budget, true);
+  const meter = pushMeter();
+  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
   let commands;
 
   try {
-    // Every ref moves in one transaction, so their commands are bounded as they are read.
-    commands = readPktLines(body, 0, budget);
+    commands = readPktLines(body, 0, meter, repo.limits.maxRefBytes);
   } catch (e) {
     if (!(e instanceof LimitError)) throw e;
 
@@ -224,7 +225,7 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
   }
 
   const moves = parseMoves(commands.lines);
-  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(commands.end), moves, budget);
+  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(commands.end), moves, meter);
 
   return { response: report(push), push };
 }

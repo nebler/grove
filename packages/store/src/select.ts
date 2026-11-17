@@ -1,21 +1,20 @@
 // Which objects a fetch sends: the commits the client lacks, and the trees and blobs it lacks
 // beyond the trees of the commits it has at the border.
-import type { Budget } from "./budget.js";
+import type { Db, Sized } from "./db.js";
 import { MAX_PEEL } from "./files.js";
 import { SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
-import { type Sized, eachObject, readObjects, sizesOf } from "./reads.js";
-import { READ_BATCH, type Sql, chunks } from "./sql.js";
-import { inflate, refPages } from "./storage.js";
+import { READ_BATCH, chunks } from "./sql.js";
+import { inflate } from "./storage.js";
 
 /** Every commit the client has: the common haves and their ancestors. */
-async function commitsHad(d: Sql, common: string[], budget: Budget): Promise<Set<string>> {
+async function commitsHad(d: Db, common: string[]): Promise<Set<string>> {
   const have = new Set<string>();
   let frontier = common;
 
   while (frontier.length) {
     const next: string[] = [];
 
-    for await (const o of eachObject(d, frontier.filter((c) => !have.has(c)), budget, ["commit"])) {
+    for await (const o of d.eachObject(frontier.filter((c) => !have.has(c)), ["commit"])) {
       if (have.has(o.oid)) continue;
 
       have.add(o.oid);
@@ -31,13 +30,13 @@ async function commitsHad(d: Sql, common: string[], budget: Budget): Promise<Set
 }
 
 /** Visits trees breadth-first; `visit` returns false to skip an object (and a tree's contents). */
-async function walkTrees(d: Sql, roots: string[], budget: Budget, visit: (oid: string) => boolean) {
+async function walkTrees(d: Db, roots: string[], visit: (oid: string) => boolean) {
   let frontier = roots.filter(visit);
 
   while (frontier.length) {
     const next: string[] = [];
 
-    for await (const o of eachObject(d, frontier, budget)) {
+    for await (const o of d.eachObject(frontier)) {
       for (const e of rawEntries(inflate(o))) {
         if (e.mode === SUBMODULE_MODE || !visit(e.oid)) continue;
 
@@ -60,8 +59,8 @@ export interface Selection {
  * the common `haves`, and trees and blobs not already in the trees of the commits at that border.
  * Trees are walked after the commits; nothing is read but commits, tags and trees, a run at a time.
  */
-export async function selectObjects(d: Sql, wants: string[], common: string[], budget: Budget): Promise<Selection> {
-  const have = await commitsHad(d, common, budget);
+export async function selectObjects(d: Db, wants: string[], common: string[]): Promise<Selection> {
+  const have = await commitsHad(d, common);
   const list: string[] = [];
   const seen = new Set<string>();
 
@@ -85,12 +84,12 @@ export async function selectObjects(d: Sql, wants: string[], common: string[], b
       const toRead: Sized[] = [];
 
       // A tree is a root of the tree walk below, read there; a blob is sent as it is.
-      for (const s of await sizesOf(d, part, budget, { bodies: "nonblob" })) {
+      for (const s of await d.sizes(part, { bodies: "nonblob" })) {
         if (s.type === "tree") roots.push(s.oid);
         else if (add(s.oid) && s.type !== "blob") toRead.push(s);
       }
 
-      for await (const o of readObjects(d, toRead, budget)) {
+      for await (const o of d.objects(toRead)) {
         if (o.type === "tag") {
           const target = tagTarget(inflate(o));
 
@@ -114,16 +113,16 @@ export async function selectObjects(d: Sql, wants: string[], common: string[], b
   const known = new Set<string>();
   const borderTrees: string[] = [];
 
-  for await (const o of eachObject(d, [...border], budget, ["commit"])) borderTrees.push(parseCommit(inflate(o)).tree);
+  for await (const o of d.eachObject([...border], ["commit"])) borderTrees.push(parseCommit(inflate(o)).tree);
 
-  await walkTrees(d, borderTrees, budget, (oid) => {
+  await walkTrees(d, borderTrees, (oid) => {
     if (known.has(oid)) return false;
 
     known.add(oid);
 
     return true;
   });
-  await walkTrees(d, roots.filter((t) => !known.has(t)), budget, (oid) => !known.has(oid) && add(oid));
+  await walkTrees(d, roots.filter((t) => !known.has(t)), (oid) => !known.has(oid) && add(oid));
 
   return { oids: list, known };
 }
@@ -133,19 +132,19 @@ export async function selectObjects(d: Sql, wants: string[], common: string[], b
  * the inner ones too, whose chain ends at an object in `oids`, and that isn't in it yet. Read a
  * level of the chains at a time; the result doesn't depend on the refs' order.
  */
-export async function followTags(d: Sql, oids: string[], budget: Budget): Promise<string[]> {
+export async function followTags(d: Db, oids: string[]): Promise<string[]> {
   const sent = new Set(oids);
   const target = new Map<string, string>();
   const tips = new Set<string>();
 
-  for await (const page of refPages(d, budget, "refs/tags/")) for (const r of page) tips.add(r.oid);
+  for await (const page of d.refPages("refs/tags/")) for (const r of page) tips.add(r.oid);
 
   let frontier = [...tips];
 
   for (let depth = 0; frontier.length && depth < MAX_PEEL; depth++) {
     const next: string[] = [];
 
-    for await (const o of eachObject(d, frontier, budget, ["tag"])) {
+    for await (const o of d.eachObject(frontier, ["tag"])) {
       const t = tagTarget(inflate(o));
 
       if (t === null || target.has(o.oid)) continue;

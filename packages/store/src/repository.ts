@@ -3,26 +3,28 @@
 // database's life (an actor's, a Durable Object's): its lock (lock.ts) is what keeps gc apart
 // from every request, so every public method takes it, and none calls another.
 //
-// Every method whose work untrusted input sizes takes the request's Budget (budget.ts), which the
-// host makes at its door, one a request: `callBudget`, `fetchBudget` or `pushBudget`.
-import type { Budget } from "./budget.js";
+// Each public method is a door: it checks its arguments before any work, and makes its request's
+// Db with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp passes
+// its own, so one git request is metered as one across every method it calls.
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
+import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
-import { type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
+import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
 import type { TreeEntry } from "./format/objects.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
+import { type Meter, callMeter, fetchMeter, pushMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
-import { type Change, type CommitInfo, blobById, commitById, diff, log, treeById } from "./history.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, chargeMoves, moveRefs } from "./refs.js";
+import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, log, treeById } from "./history.js";
+import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes, validRefName } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
-import { commonCommits } from "./negotiation.js";
+import { MAX_HAVES, commonCommits } from "./negotiation.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";
 import {
-  type Metrics, type Settings, clearAll, fullRef, getMeta, initSettings, metricsOf, migrate, readRefs, readSettings, setMeta,
+  type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
 } from "./storage.js";
 
 export type GcOutcome = GcResult | { deferred: string };
@@ -44,14 +46,41 @@ export interface RepositoryOptions {
  * Where every write begins: ReadOnlyError once the repository was emptied (`clear`, a host's
  * delete), whoever writes, and while it is read-only, except a new repository's own last write.
  */
-async function writable(d: Sql, sealing = false): Promise<Settings> {
-  if ((await getMeta(d, "emptied")) !== null) throw new ReadOnlyError("repository was deleted");
+async function writable(d: Db, sealing = false): Promise<Settings> {
+  if ((await d.meta("emptied")) !== null) throw new ReadOnlyError("repository was deleted");
 
   const s = await readSettings(d);
 
   if (s.readOnly && !sealing) throw new ReadOnlyError();
 
   return s;
+}
+
+function checkRef(ref: string) {
+  if (overBytes(ref, MAX_REF_NAME)) throw new InputError(`${ref.slice(0, 100)}…: a ref is at most ${MAX_REF_NAME} bytes`);
+}
+
+function checkPath(path: string) {
+  if (overBytes(path, MAX_PATH)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+}
+
+function checkOid(oid: string) {
+  if (!isOid(oid)) throw new InputError(`not an object id: ${oid.slice(0, 100)}`);
+}
+
+/** Each of `oids` charged as an item and checked, before any is looked up. */
+function checkOids(oids: string[], meter: Meter) {
+  for (const oid of oids) {
+    meter.charge("items", 1);
+    checkOid(oid);
+  }
+}
+
+/** `n` if it is a whole number from `min` to `max`; InputError otherwise (NaN, Infinity and 1e300 included). */
+function count(n: number, what: string, min: number, max: number): number {
+  if (!Number.isSafeInteger(n) || n < min || n > max) throw new InputError(`${what} must be a whole number from ${min} to ${max}`);
+
+  return n;
 }
 
 export class Repository {
@@ -79,6 +108,16 @@ export class Repository {
     }
   }
 
+  /** Runs `fn` holding a share of the lock, on a Db charged to `meter`. */
+  #request<T>(meter: Meter, fn: (d: Db) => Promise<T>): Promise<T> {
+    return this.#shared(() => fn(new Db(this.#sql, meter)));
+  }
+
+  /** The store's own work, or a host's diagnostics: lookups and writes, no reads a request sizes. */
+  #job(): Db {
+    return new Db(this.#sql, unmetered());
+  }
+
   /** Runs `fn` holding the lock alone, however long that takes to get. */
   async #alone<T>(fn: () => Promise<T>): Promise<T> {
     const release = await this.#lock.alone();
@@ -92,45 +131,49 @@ export class Repository {
 
   /** Creates the tables. Safe to repeat; a host runs it on every start. */
   migrate(): Promise<void> {
-    return this.#shared(() => migrate(this.#sql));
+    return this.#shared(() => migrate(this.#job()));
   }
 
   /** Creates the tables and sets a new repository's settings. Safe to repeat: settings already there stay. */
   init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
     return this.#shared(async () => {
-      await migrate(this.#sql);
-      await writable(this.#sql, true);
-      await initSettings(this.#sql, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
+      const d = this.#job();
+
+      await migrate(d);
+      await writable(d, true);
+      await initSettings(d, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
     });
   }
 
   settings(): Promise<Settings> {
-    return this.#shared(() => readSettings(this.#sql));
+    return this.#shared(() => readSettings(this.#job()));
   }
 
-  /** Every ref, read a page at a time and charged to the budget's `refs`. */
-  refs(budget: Budget): Promise<Map<string, string>> {
-    return this.#shared(() => readRefs(this.#sql, budget));
+  /** Every ref, read a page at a time. `meter`: gitHttp's request's; a host leaves it out. */
+  refs(meter: Meter = callMeter()): Promise<Map<string, string>> {
+    return this.#request(meter, (d) => d.refs());
   }
 
   /** A commit id for a branch, a full ref name, HEAD or a commit id; null if there is none. */
-  resolve(ref: string, budget: Budget): Promise<string | null> {
-    return this.#shared(() => resolve(this.#sql, ref, budget));
+  async resolve(ref: string): Promise<string | null> {
+    checkRef(ref);
+
+    return this.#request(callMeter(), (d) => resolve(d, ref));
   }
 
   /**
    * Moves refs in one transaction, each only if it is where the caller expects and its target is
    * a whole graph; each move succeeds or is refused on its own (see `results`), not all or none.
-   * Every move is charged to the budget before any is looked at.
+   * No more moves than a push's ref updates carry (`checkMoves`).
    */
-  updateRefs(moves: RefMove[], budget: Budget): Promise<{ results: RefResult[]; moved: RefChange[] }> {
-    return this.#shared(async () => {
-      chargeMoves(moves, budget);
+  async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
+    checkMoves(moves, this.limits.maxRefBytes);
 
-      const results = await this.#sql.transaction(async (tx) => {
+    return this.#request(callMeter(), async (d) => {
+      const results = await d.transaction(async (tx) => {
         await writable(tx);
 
-        return moveRefs(tx, moves, budget);
+        return moveRefs(tx, moves);
       });
 
       return { results, moved: changesOf(results) };
@@ -140,34 +183,47 @@ export class Repository {
   /** A new repository's last write (seal.ts). Holds the lock alone, for the gc it may run. */
   seal(opts: SealOptions): Promise<void> {
     return this.#alone(async () => {
-      await writable(this.#sql, true);
+      await writable(this.#job(), true);
       await seal(this.#sql, opts, this.#log);
     });
   }
 
   /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
-  read(ref: string, path: string, budget: Budget): Promise<Uint8Array | null> {
-    return this.#shared(() => readFile(this.#sql, ref, path, budget));
+  async read(ref: string, path: string): Promise<Uint8Array | null> {
+    checkRef(ref);
+    checkPath(path);
+
+    return this.#request(callMeter(), (d) => readFile(d, ref, path));
   }
 
-  stat(ref: string, path: string, budget: Budget): Promise<PathStat | null> {
-    return this.#shared(() => statPath(this.#sql, ref, path, budget));
+  async stat(ref: string, path: string): Promise<PathStat | null> {
+    checkRef(ref);
+    checkPath(path);
+
+    return this.#request(callMeter(), (d) => statPath(d, ref, path));
   }
 
   /** The entries of the directory at `path` ("" is the root). */
-  list(ref: string, path: string, budget: Budget): Promise<TreeEntry[]> {
-    return this.#shared(() => listDir(this.#sql, ref, path, budget));
+  async list(ref: string, path: string): Promise<TreeEntry[]> {
+    checkRef(ref);
+    checkPath(path);
+
+    return this.#request(callMeter(), (d) => listDir(d, ref, path));
   }
 
   /** Commits `changes` on top of the branch, moving it only if it is still where it was read. */
-  commit(c: CommitInput, budget: Budget): Promise<{ commit: string; moved: RefChange }> {
-    return this.#shared(async () => {
-      const { defaultBranch } = await writable(this.#sql);
+  async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
+    if (c.branch !== undefined) checkRef(c.branch);
+
+    checkCommit(c, this.limits);
+
+    return this.#request(callMeter(), async (d) => {
+      const { defaultBranch } = await writable(d);
       const branch = fullRef(c.branch ?? defaultBranch);
 
-      checkCommit(c, branch, this.limits, budget);
+      if (!validRefName(branch)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
 
-      const written = await this.#sql.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes, budget));
+      const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));
 
       if ("refused" in written) throw new InputError(written.refused);
 
@@ -176,36 +232,61 @@ export class Repository {
   }
 
   /** Commits from `ref` back along first parents, newest first. */
-  log(ref: string, opts: { limit?: number; offset?: number }, budget: Budget): Promise<CommitInfo[]> {
-    return this.#shared(() => log(this.#sql, ref, opts, budget));
+  async log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
+    checkRef(ref);
+
+    const limit = count(opts.limit ?? 20, "limit", 1, MAX_LOG);
+    const skip = count(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
+
+    return this.#request(callMeter(), (d) => log(d, ref, limit, skip));
   }
 
   /** The paths that differ between two commits (or refs), sorted. */
-  diff(from: string, to: string, budget: Budget): Promise<Change[]> {
-    return this.#shared(() => diff(this.#sql, from, to, budget));
+  async diff(from: string, to: string): Promise<Change[]> {
+    checkRef(from);
+    checkRef(to);
+
+    return this.#request(callMeter(), (d) => diff(d, from, to));
   }
 
   /** The commit, tree or blob `oid`; null if there is none of that type a ref has reached. */
-  readCommit(oid: string, budget: Budget): Promise<CommitInfo | null> {
-    return this.#shared(() => commitById(this.#sql, oid, budget));
+  async readCommit(oid: string): Promise<CommitInfo | null> {
+    checkOid(oid);
+
+    return this.#request(callMeter(), (d) => commitById(d, oid));
   }
 
-  readTree(oid: string, budget: Budget): Promise<TreeEntry[] | null> {
-    return this.#shared(() => treeById(this.#sql, oid, budget));
+  async readTree(oid: string): Promise<TreeEntry[] | null> {
+    checkOid(oid);
+
+    return this.#request(callMeter(), (d) => treeById(d, oid));
   }
 
-  readBlob(oid: string, budget: Budget): Promise<Uint8Array | null> {
-    return this.#shared(() => blobById(this.#sql, oid, budget));
+  async readBlob(oid: string): Promise<Uint8Array | null> {
+    checkOid(oid);
+
+    return this.#request(callMeter(), (d) => blobById(d, oid));
   }
 
   /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. */
-  peel(oid: string, budget: Budget): Promise<string | null> {
-    return this.#shared(() => peel(this.#sql, oid, budget));
+  async peel(oid: string, meter: Meter = callMeter()): Promise<string | null> {
+    checkOid(oid);
+
+    return this.#request(meter, (d) => peel(d, oid));
   }
 
-  /** Of the commits a fetching client says it has (the first MAX_HAVES), the ones a ref here reaches. */
-  have(oids: string[], budget: Budget): Promise<string[]> {
-    return this.#shared(() => commonCommits(this.#sql, oids, budget));
+  /** Of the commits a fetching client says it has (the first MAX_HAVES of them), the ones a ref here reaches. */
+  async have(oids: string[], meter: Meter = fetchMeter()): Promise<string[]> {
+    const asked = new Set<string>();
+
+    for (const oid of oids) {
+      if (asked.size === MAX_HAVES) break;
+
+      checkOids([oid], meter);
+      asked.add(oid);
+    }
+
+    return this.#request(meter, (d) => commonCommits(d, [...asked]));
   }
 
   /**
@@ -213,11 +294,14 @@ export class Repository {
    * for a want no ref reaches. Its share is held until the pack is read to its end, fails, is
    * returned, or goes unread for STREAM_IDLE_MS: gc can't take an object from under it.
    */
-  async send(want: string[], common: string[], opts: SendOptions, budget: Budget): Promise<PackStream> {
+  async send(want: string[], common: string[], opts: SendOptions, meter: Meter = fetchMeter()): Promise<PackStream> {
+    checkOids(want, meter);
+    checkOids(common, meter);
+
     const release = await this.#lock.share();
 
     try {
-      const pack = await send(this.#sql, this.#log, want, common, opts, budget);
+      const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
 
       return { ...pack, chunks: heldUntilRead(pack.chunks, release, STREAM_IDLE_MS) };
     } catch (e) {
@@ -230,12 +314,13 @@ export class Repository {
    * Everything the refs reach, as a git bundle (format/bundle.ts) for a clone of this repository:
    * the refs, then one pack, made by `send`. Its share is held until it is read, as `send`'s is.
    */
-  async bundle(budget: Budget): Promise<AsyncGenerator<Buffer>> {
+  async bundle(): Promise<AsyncGenerator<Buffer>> {
     const release = await this.#lock.share();
 
     try {
-      const refs = await readRefs(this.#sql, budget);
-      const pack = await send(this.#sql, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false }, budget);
+      const d = new Db(this.#sql, fetchMeter());
+      const refs = await d.refs();
+      const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
 
       return heldUntilRead(withHead(bundleHead(refs), pack.chunks), release, STREAM_IDLE_MS);
     } catch (e) {
@@ -245,20 +330,22 @@ export class Repository {
   }
 
   /** Fills this new, empty repository with a `bundle` of another, as a push does (receive.ts). */
-  unbundle(bundle: AsyncIterable<Uint8Array>, budget: Budget): Promise<RefChange[]> {
-    return this.#shared(async () => {
-      await writable(this.#sql);
+  unbundle(bundle: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
+    return this.#request(pushMeter(), async (d) => {
+      await writable(d);
 
-      return receiveBundle(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle, budget);
+      return receiveBundle(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle);
     });
   }
 
-  /** Stores a pushed pack, then moves the refs. */
-  receive(pack: Buffer, moves: RefMove[], budget: Budget): Promise<ReceiveResult> {
-    return this.#shared(async () => {
-      await writable(this.#sql);
+  /** Stores a pushed pack, then moves the refs: no more than a push's ref updates carry (`checkMoves`). */
+  async receive(pack: Buffer, moves: RefMove[], meter: Meter = pushMeter()): Promise<ReceiveResult> {
+    checkMoves(moves, this.limits.maxRefBytes);
 
-      return receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves, budget);
+    return this.#request(meter, async (d) => {
+      await writable(d);
+
+      return receive(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
     });
   }
 
@@ -270,7 +357,7 @@ export class Repository {
    */
   needsGc(): Promise<boolean> {
     return this.#shared(async () =>
-      (await getMeta(this.#sql, "gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0);
+      (await this.#job().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0);
   }
 
   /**
@@ -294,7 +381,7 @@ export class Repository {
    * is refused (`writable`). Holds the lock alone, so a request under way finishes first.
    */
   clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#sql, (tx) => setMeta(tx, "emptied", "1")));
+    return this.#alone(() => clearAll(this.#job(), (tx) => setMeta(tx, "emptied", "1")));
   }
 
   metrics(): Promise<Metrics> {

@@ -1,7 +1,7 @@
 // A fake host whose repos are real Repositories, for the flows' tests: a fork copies through a
 // bundle, as a clone does, and any step can be paused or made to fail once, to force a schedule.
 import assert from "node:assert/strict";
-import { type Limits, Repository, callBudget, fetchBudget, pushBudget, unlimited } from "grove-store";
+import { type Limits, Repository, unlimited } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { type ForkOutcome, type RepoHost, applyForkPolicy, createRepo } from "../src/flows.js";
 import { type ForkPolicy, createOpts, forkPolicy } from "../src/input.js";
@@ -80,7 +80,7 @@ export class FakeHost implements RepoHost {
 
     await target.init({ defaultBranch: (await this.repo(from).settings()).defaultBranch });
     this.repos.set(to, target);
-    await target.unbundle(await this.repo(from).bundle(fetchBudget()), pushBudget(target.limits));
+    await target.unbundle(await this.repo(from).bundle());
     this.depth.set(to, (this.depth.get(from) ?? 0) + 1);
     await this.#at("seal");
     // The policy travels as a host's request does (JSON), and the repo checks it on arrival.
@@ -94,7 +94,7 @@ export class FakeHost implements RepoHost {
 
     const target = this.repo(to);
 
-    await target.unbundle(await this.repo(from).bundle(fetchBudget()), pushBudget(target.limits));
+    await target.unbundle(await this.repo(from).bundle());
     await this.#at("seal");
     await applyForkPolicy(target, policy);
   }
@@ -129,9 +129,9 @@ export async function withSource() {
   await createRepo(s.ns, s.host, "src", createOpts({ description: "source" }));
 
   const src = await repoOf(s, "src");
-  const { commit } = await src.commit({ changes: { a: "1" }, message: "1" }, callBudget(src.limits));
+  const { commit } = await src.commit({ changes: { a: "1" }, message: "1" });
 
-  await src.updateRefs([{ name: "refs/heads/feature", expect: null, to: commit }], callBudget(src.limits));
+  await src.updateRefs([{ name: "refs/heads/feature", expect: null, to: commit }]);
 
   return { ...s, src, commit };
 }
@@ -142,7 +142,7 @@ export async function withTwoSources() {
 
   for (const name of ["a", "b"]) {
     await createRepo(s.ns, s.host, name, createOpts({}));
-    await (await repoOf(s, name)).commit({ changes: { [name]: name }, message: name }, callBudget(((await repoOf(s, name))).limits));
+    await (await repoOf(s, name)).commit({ changes: { [name]: name }, message: name });
   }
 
   return s;

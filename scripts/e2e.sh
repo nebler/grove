@@ -301,7 +301,7 @@ check "40 thin deltas of 2 bytes on 32 MiB blobs the repo has ($(wc -c < thin.re
 hostile empty-lines 64 > el.req; post $LT $LR receive-pack el.req -H "content-encoding: gzip" > el.out
 check "64 MiB of empty pkt-lines gzipped to $(( $(wc -c < el.req) >> 10 )) KiB: refused at 1 MiB of ref updates, as they are read" 'grep -aq "unpack ref updates over 1024 KiB" el.out'
 hostile empty-lines 8 > ef.req; post $LT $LR upload-pack ef.req -H "content-encoding: gzip" -H "git-protocol: version=2" > ef.out
-check "a fetch of 8 MiB of empty pkt-lines: refused at 262,144 lines, as they are read" 'grep -aq "ERR upload-pack: over 262144 pkt-lines" ef.out'
+check "a fetch of 8 MiB of empty pkt-lines: refused at 1,048,576 lines, as they are read" 'grep -aq "ERR upload-pack: over 1048576 pkt-lines" ef.out'
 RQ=$(api $NS createToken $LR read 3600 | field plaintext)
 hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'

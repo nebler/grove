@@ -1,15 +1,14 @@
 // A push, or a clone's bundle: the pack's objects first, in batches, then the refs in one
 // compare-and-set transaction. Whatever it stored that no ref reached stays in quarantine, unread,
 // for gc (Repository.needsGc sees it there, after a crash too).
-import type { Budget } from "./budget.js";
+import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { parseBundle } from "./format/bundle.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { ingestPack } from "./format/pack-read.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, chargeMoves, moveRefs } from "./refs.js";
+import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
-import type { Sql } from "./sql.js";
-import { getPublished, putStored } from "./storage.js";
+import { putStored } from "./storage.js";
 
 // Well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
@@ -31,7 +30,7 @@ interface Context {
 }
 
 /** Stores the pack's objects in transactions of about BATCH_BYTES. */
-async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer, budget: Budget): Promise<void> {
+async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): Promise<void> {
   const t = performance.now();
   let batches = 0;
   let batch: { o: StoredObject; delta: StoredDelta | undefined }[] = [];
@@ -52,12 +51,12 @@ async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer, 
   };
 
   // A thin pack's bases are what a client can have: objects out of quarantine.
-  const n = await ingestPack(pack, (oid, b) => getPublished(d, oid, b), async (o, delta) => {
+  const n = await ingestPack(pack, (oid) => d.object(oid, true), async (o, delta) => {
     batch.push({ o, delta });
     size += o.z.length + (delta?.z.length ?? 0) + ROW_BYTES;
 
     if (size >= BATCH_BYTES) await flush();
-  }, { maxObjectBytes: limits.maxFileBytes }, budget);
+  }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
 
   await flush();
   log.info("push stored", { objects: n, transactions: batches, ms: Math.round(performance.now() - t) });
@@ -76,12 +75,12 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
   return refused(moves, why, why);
 }
 
-/** A push: its pack's objects stored, then its refs moved, all charged to `budget`. */
-export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove[], budget: Budget): Promise<ReceiveResult> {
+/** A push: its pack's objects stored, then its refs moved. Its moves were checked at the door (`checkMoves`). */
+export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
   if (pack.length > ctx.limits.maxPushBytes) return tooLargePush(moves, ctx.limits.maxPushBytes);
 
   try {
-    await storePack(d, ctx, pack, budget);
+    await storePack(d, ctx, pack);
   } catch (e) {
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
@@ -94,31 +93,36 @@ export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove
 
   await ctx.hooks.beforeRefUpdate?.();
 
-  const results = await d.transaction((tx) => moveRefs(tx, moves, budget));
+  const results = await d.transaction((tx) => moveRefs(tx, moves));
 
   return { unpack: "ok", results, moved: changesOf(results) };
 }
 
 /**
- * A clone: the whole bundle read into memory, as a push's pack is, so over the budget's `body` (a
- * push's limit, the clone cap) it is LimitError before anything is stored; then its pack stored
- * and its refs made, each where none was. Throws if any is refused: a clone lands whole or not.
+ * A clone: the whole bundle read into memory, as a push's pack is, so over a push's limit (the
+ * clone cap) it is LimitError before anything is stored; then its pack stored and its refs made,
+ * each where none was. Throws if any is refused: a clone lands whole or not.
  */
-export async function receiveBundle(d: Sql, ctx: Context, chunks: AsyncIterable<Uint8Array>, budget: Budget): Promise<RefChange[]> {
+export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
+  const max = ctx.limits.maxPushBytes;
   const parts: Buffer[] = [];
+  let n = 0;
 
   for await (const chunk of chunks) {
-    budget.charge("body", chunk.length);
+    n += chunk.length;
+
+    if (n > max) throw new LimitError(`the request is over the limit of ${max / 2 ** 20} MiB`);
+
     parts.push(Buffer.from(chunk));
   }
 
   const { refs, pack } = parseBundle(Buffer.concat(parts));
   const moves = [...refs].map(([name, to]) => ({ name, expect: null, to }));
 
-  chargeMoves(moves, budget);
-  await storePack(d, ctx, pack, budget);
+  checkMoves(moves, ctx.limits.maxRefBytes);
+  await storePack(d, ctx, pack);
 
-  const results = await d.transaction((tx) => moveRefs(tx, moves, budget));
+  const results = await d.transaction((tx) => moveRefs(tx, moves));
   const refused = results.find((r) => !r.ok);
 
   if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);

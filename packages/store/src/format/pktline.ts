@@ -1,6 +1,6 @@
 // pkt-lines: git's framing for its protocol, and side-band packets inside them.
-import type { Budget } from "../budget.js";
-import { InputError } from "../errors.js";
+import { InputError, LimitError } from "../errors.js";
+import type { Meter } from "../meter.js";
 
 export function pkt(data: string | Uint8Array): Buffer {
   const body = data instanceof Uint8Array ? Buffer.from(data) : Buffer.from(data, "utf8");
@@ -23,10 +23,10 @@ export interface PktLines {
 
 /**
  * Reads pkt-lines from `buf` up to the first flush. A delim-pkt appears as `DELIM`. Each line,
- * a flush or an empty one too, is charged to `budget` (its bytes as commands, and a line) before
- * it is kept.
+ * a flush or an empty one too, is charged (an item, and its bytes) before it is kept, and the
+ * lines end within `max` bytes (a push's ref updates, all in one transaction) or LimitError.
  */
-export function readPktLines(buf: Buffer, start: number, budget: Budget): PktLines {
+export function readPktLines(buf: Buffer, start: number, meter: Meter, max = Infinity): PktLines {
   const lines: Buffer[] = [];
   let p = start;
 
@@ -38,8 +38,10 @@ export function readPktLines(buf: Buffer, start: number, budget: Budget): PktLin
 
     const len = Number.parseInt(head, 16);
 
-    budget.charge("commands", Math.max(4, len));
-    budget.charge("lines", 1);
+    if (p - start + Math.max(4, len) > max) throw new LimitError(`ref updates over ${max / 1024} KiB`);
+
+    meter.charge("items", 1);
+    meter.charge("bytes", Math.max(4, len));
 
     if (len === 0) return { lines, end: p + 4, flushed: true };
 

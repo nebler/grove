@@ -3,7 +3,7 @@
 // broadcast as `branchMoved`.
 import { LIMITS, type ForkPolicy, applyForkPolicy, commitInput, forkPolicy, refMoves } from "grove-artifacts";
 import {
-  type Access, type CommitInput, LimitError, type RefChange, type RefMove, Repository, type Sql, callBudget, fetchBudget, gitHttp, pushBudget,
+  type Access, type CommitInput, LimitError, type RefChange, type RefMove, Repository, type Sql, gitHttp,
 } from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
@@ -92,9 +92,6 @@ function credentials(req: Request): string | null {
 
 const NO_ACCESS: Access = { read: false, write: false };
 
-/** What one action may make the repository do (grove-store's budget.ts): its input may be a user's. */
-const call = () => callBudget(LIMITS);
-
 export const repo = actor({
   // RivetKit's action timeout (60 s by default) bounds onRequest too. A clone's first read of a
   // source 16 forks deep goes through the fork chain: planning express's pack took 59 s on the
@@ -118,7 +115,7 @@ export const repo = actor({
     // A fork past Rivet's depth is a clone: the new repo (/clone) pulls the source's bundle
     // (/bundle). Only Rivet's gateway, which takes the engine's token, reaches these paths: the
     // front door forwards git's paths alone.
-    if (url.pathname.endsWith("/bundle")) return new Response(streamOf(await repoOf(c).bundle(fetchBudget())));
+    if (url.pathname.endsWith("/bundle")) return new Response(streamOf(await repoOf(c).bundle()));
 
     if (url.pathname.endsWith("/clone")) {
       const from = url.searchParams.get("from") ?? "";
@@ -128,7 +125,7 @@ export const repo = actor({
 
       try {
         // Reading it stops at the cap, which cancels the source's stream and frees its share.
-        await repoOf(c).unbundle(res.body, pushBudget(LIMITS));
+        await repoOf(c).unbundle(res.body);
       } catch (e) {
         if (e instanceof LimitError) return new Response(e.message, { status: 413 });
 
@@ -166,14 +163,14 @@ export const repo = actor({
         key: c.key,
         ...(await r.settings()),
         ...(await r.metrics()),
-        refs: Object.fromEntries(await r.refs(call())),
+        refs: Object.fromEntries(await r.refs()),
         gcAt: c.state.gcAt || null,
         forkChain: c.forkChain,
         sqlite: (await c.db.nativeMetrics?.()) ?? null,
       };
     }),
     commit: (c, input: CommitInput) => action(async () => {
-      const result = await repoOf(c).commit(commitInput(input), call());
+      const result = await repoOf(c).commit(commitInput(input));
 
       // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
       announce(c, [result.moved]);
@@ -182,21 +179,21 @@ export const repo = actor({
       return result;
     }),
     updateRefs: (c, moves: RefMove[]) => action(async () => {
-      const result = await repoOf(c).updateRefs(refMoves(moves), call());
+      const result = await repoOf(c).updateRefs(refMoves(moves));
 
       announce(c, result.moved);
       await gcIfNeeded(c);
 
       return result;
     }),
-    read: (c, ref: string, path: string) => action(() => repoOf(c).read(ref, path, call())),
-    stat: (c, ref: string, path: string) => action(() => repoOf(c).stat(ref, path, call())),
-    list: (c, ref: string, path?: string) => action(() => repoOf(c).list(ref, path ?? "", call())),
-    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts ?? {}, call())),
-    diff: (c, from: string, to: string) => action(() => repoOf(c).diff(from, to, call())),
-    readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid, call())),
-    readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid, call())),
-    readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid, call())),
+    read: (c, ref: string, path: string) => action(() => repoOf(c).read(ref, path)),
+    stat: (c, ref: string, path: string) => action(() => repoOf(c).stat(ref, path)),
+    list: (c, ref: string, path?: string) => action(() => repoOf(c).list(ref, path ?? "")),
+    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts ?? {})),
+    diff: (c, from: string, to: string) => action(() => repoOf(c).diff(from, to)),
+    readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid)),
+    readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid)),
+    readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid)),
     /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
     gc: (c) => action(async () => {
       c.state.gcAt = 0;

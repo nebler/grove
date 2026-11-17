@@ -2,15 +2,14 @@
 // its base is in the pack or on the client. A fetch may want only what the refs reach; no gc runs
 // until its pack is sent (Repository.send holds its share of the lock until then). Objects are
 // read a run (RUN_BYTES) at a time, whatever their count.
-import type { Budget } from "./budget.js";
+import { type Db, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
-import { deltaBases, getDeltas, readObjects, runs, storedSizes } from "./reads.js";
 import { unreachable } from "./negotiation.js";
 import { type Selection, followTags, selectObjects } from "./select.js";
 import type { Log } from "./seams.js";
-import { READ_BATCH, type Sql, chunks } from "./sql.js";
+import { READ_BATCH, chunks } from "./sql.js";
 
 // Longest delta chain we send, as git's pack.depth: chains grow with each push that deltas
 // against what the server had, and a client resolves each link.
@@ -89,11 +88,11 @@ interface Plan {
  * longer than MAX_DEPTH are cut by sending a link whole. A loop of deltas (possible only after
  * gc removed a base and a later push brought it back as a delta) is cut the same way.
  */
-async function planPack(d: Sql, { oids, known }: Selection, thin: boolean): Promise<Plan> {
+async function planPack(d: Db, { oids, known }: Selection, thin: boolean): Promise<Plan> {
   const sending = new Set(oids);
   const base = new Map<string, string>();
 
-  for (const [oid, b] of await deltaBases(d, oids)) {
+  for (const [oid, b] of await d.deltaBases(oids)) {
     if (sending.has(b) || (thin && known.has(b))) base.set(oid, b);
   }
 
@@ -123,18 +122,18 @@ async function planPack(d: Sql, { oids, known }: Selection, thin: boolean): Prom
   return { order, base };
 }
 
-/** The pack's entries a run at a time, each run charged to the budget's `read` before it is read (sent as stored, not inflated). */
-async function* entriesOf(d: Sql, { order, base }: Plan, budget: Budget): AsyncGenerator<PackEntry> {
+/** The pack's entries a run at a time, each run charged before it is read (as stored: it is sent so). */
+async function* entriesOf(d: Db, { order, base }: Plan): AsyncGenerator<PackEntry> {
   for (const part of chunks(order, READ_BATCH)) {
-    const size = new Map([...(await storedSizes(d, "objects", part.filter((o) => !base.has(o)))), ...(await storedSizes(d, "deltas", part.filter((o) => base.has(o))))]);
+    const size = new Map([...(await d.storedSizes("objects", part.filter((o) => !base.has(o)))), ...(await d.storedSizes("deltas", part.filter((o) => base.has(o))))]);
     const sized = (oid: string) => ({ oid, stored: size.get(oid)?.stored ?? 0, size: size.get(oid)?.size ?? 0 });
 
     for (const run of runs(part, (o) => size.get(o)?.stored ?? 0)) {
       const objs = new Map<string, PackEntry>();
 
-      for await (const o of readObjects(d, run.filter((o) => !base.has(o)).map(sized), budget, false)) objs.set(o.oid, o);
+      for await (const o of d.objects(run.filter((o) => !base.has(o)).map(sized), false)) objs.set(o.oid, o);
 
-      for (const [oid, delta] of await getDeltas(d, run.filter((o) => base.has(o)).map(sized), budget)) objs.set(oid, { oid, ...delta });
+      for (const [oid, delta] of await d.deltas(run.filter((o) => base.has(o)).map(sized))) objs.set(oid, { oid, ...delta });
 
       for (const oid of run) yield objs.get(oid) ?? missing(oid);
     }
@@ -147,22 +146,22 @@ const missing = (oid: string): never => {
 
 /**
  * The pack of what `wants` reach beyond the `common` objects the client has; InputError (git's
- * "not our ref") for a want no ref reaches. Its planning and its pack are charged to `budget`.
+ * "not our ref") for a want no ref reaches. Its planning and its pack are charged to `d`'s meter.
  */
-export async function send(d: Sql, log: Log, wants: string[], common: string[], opts: SendOptions, budget: Budget): Promise<PackStream> {
+export async function send(d: Db, log: Log, wants: string[], common: string[], opts: SendOptions): Promise<PackStream> {
   const t = performance.now();
 
-  const stray = await unreachable(d, wants, budget);
+  const stray = await unreachable(d, wants);
 
   if (stray !== undefined) throw new InputError(`not our ref ${stray}`);
 
-  const selection = await selectObjects(d, wants, common, budget);
+  const selection = await selectObjects(d, wants, common);
 
-  if (opts.includeTag) for (const tag of await followTags(d, selection.oids, budget)) selection.oids.push(tag);
+  if (opts.includeTag) for (const tag of await followTags(d, selection.oids)) selection.oids.push(tag);
 
   const plan = await planPack(d, selection, opts.thin);
 
   log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
 
-  return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, entriesOf(d, plan, budget), opts.ofs) };
+  return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, entriesOf(d, plan), opts.ofs) };
 }

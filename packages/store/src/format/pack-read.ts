@@ -1,8 +1,8 @@
 // Reading the packs git pushes: deltas resolved, thin packs completed, every object handed on
 // without holding the whole pack's objects in memory.
 import { createHash } from "node:crypto";
-import type { Budget } from "../budget.js";
 import { LimitError } from "../errors.js";
+import type { Meter } from "../meter.js";
 import { applyDelta } from "./delta.js";
 import { type ObjectType, hashObject } from "./objects.js";
 import { type StoredDelta, type StoredObject, NUM_TYPE } from "./pack.js";
@@ -68,12 +68,12 @@ class HeldBases<K> {
   }
 }
 
-function checkHeader(pack: Buffer, budget: Budget): number {
+function checkHeader(pack: Buffer, limits: PackLimits): number {
   if (pack.length < 32 || pack.subarray(0, 4).toString("ascii") !== "PACK") throw new Error("not a packfile");
 
   const count = pack.readUInt32BE(8);
 
-  budget.charge("objects", count);
+  if (count > limits.maxObjects) throw new LimitError(`over the limit of ${limits.maxObjects} objects in one push`);
 
   const trailer = createHash("sha1").update(pack.subarray(0, pack.length - 20)).digest();
 
@@ -115,8 +115,8 @@ class Waiting<K> {
   }
 }
 
-/** Finds a thin pack's base outside it, null if there is none; it charges `budget` for what it reads before reading it. */
-export type Lookup = (oid: string, budget: Budget) => Promise<Resolved | null>;
+/** Finds a thin pack's base outside it (charged as it is read), null if there is none. */
+export type Lookup = (oid: string) => Promise<Resolved | null>;
 
 /**
  * Reads a packfile and hands every object to `sink`: a first pass finds where each entry is; the
@@ -126,20 +126,19 @@ export type Lookup = (oid: string, budget: Budget) => Promise<Resolved | null>;
  * whatever order the pack has. A delta base is held only until its last delta is done. Whole
  * objects keep the pack's own compressed bytes. A ref-delta whose base the pack never made has
  * its base outside it (git sends "thin" packs): `lookup` finds each such base once, after the
- * pass, charged to the budget before it is read. Memory is bounded by the limits and HELD_BYTES,
- * whatever the pack says.
+ * pass. Memory is bounded by the limits and HELD_BYTES, whatever the pack says.
  */
 export async function ingestPack(
   pack: Buffer,
   lookup: Lookup,
   sink: (o: StoredObject, delta: StoredDelta | undefined) => Promise<void>,
   limits: PackLimits,
-  budget: Budget,
+  meter: Meter,
 ): Promise<number> {
   if (pack.length === 0) return 0;
 
-  const count = checkHeader(pack, budget);
-  const { entries, baseUses, baseOidUses } = indexPack(pack, count, limits, budget);
+  const count = checkHeader(pack, limits);
+  const { entries, baseUses, baseOidUses } = indexPack(pack, count, limits, meter);
   const total = { bytes: 0 };
   const byOffset = new HeldBases(baseUses, total);
   const byOid = new HeldBases(baseOidUses, total);
@@ -211,7 +210,7 @@ export async function ingestPack(
 
   for (const oid of waitingOid.keys()) {
     // Resolving an earlier one may have resolved this one's base inside the pack.
-    const base = waitingOid.has(oid) ? await lookup(oid, budget) : null;
+    const base = waitingOid.has(oid) ? await lookup(oid) : null;
 
     if (base) for (const e of waitingOid.take(oid)) await settle(e, base);
   }

@@ -4,15 +4,14 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
-import { callBudget, fetchBudget } from "../src/budget.js";
 import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
-import { RUN_BYTES } from "../src/reads.js";
+import { RUN_BYTES } from "../src/db.js";
 import { Repository } from "../src/repository.js";
 import { unreachable } from "../src/negotiation.js";
 import type { Sql } from "../src/sql.js";
 import { putObject } from "../src/storage.js";
-import { budgetOf, newRepo } from "./repos.js";
+import { dbOf, meterOf, newRepo } from "./repos.js";
 import { counted, gated, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -26,32 +25,32 @@ interface StreamInit extends RequestInit {
 async function commitOf(sql: Sql, tree: string): Promise<string> {
   const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
 
-  return putObject(sql, "commit", encodeCommit(c));
+  return putObject(dbOf(sql), "commit", encodeCommit(c));
 }
 
 describe("what a request reads", () => {
   it("a fetch, its planning and the walks before it read a run of objects at a time: a merge of 40 large commits, 20 large tags", async () => {
     const { sql, reads } = counted(memorySql());
     const repo = await newRepo(sql);
-    const tree = await putObject(sql, "tree", encodeTree([]));
+    const tree = await putObject(dbOf(sql), "tree", encodeTree([]));
     const large = () => `${randomBytes(300 << 10).toString("base64")}\n`;
     const parents: string[] = [];
 
-    for (let i = 0; i < 40; i++) parents.push(await putObject(sql, "commit", encodeCommit({ tree, parents: [], author: WHO, committer: WHO, message: large() })));
+    for (let i = 0; i < 40; i++) parents.push(await putObject(dbOf(sql), "commit", encodeCommit({ tree, parents: [], author: WHO, committer: WHO, message: large() })));
 
-    const merge = await putObject(sql, "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message: "merge\n" }));
+    const merge = await putObject(dbOf(sql), "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message: "merge\n" }));
     const tags = [];
 
-    for (let i = 0; i < 20; i++) tags.push({ name: `refs/tags/t${i}`, expect: null, to: await putObject(sql, "tag", Buffer.from(`object ${merge}\ntype commit\ntag t${i}\ntagger ${WHO}\n\n${large()}`)) });
+    for (let i = 0; i < 20; i++) tags.push({ name: `refs/tags/t${i}`, expect: null, to: await putObject(dbOf(sql), "tag", Buffer.from(`object ${merge}\ntype commit\ntag t${i}\ntagger ${WHO}\n\n${large()}`)) });
 
-    assert.ok((await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: merge }, ...tags], callBudget(repo.limits))).results.every((r) => r.ok));
+    assert.ok((await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: merge }, ...tags])).results.every((r) => r.ok));
 
     const stored = (await sql.execute<{ n: number }>("SELECT sum(length(z)) AS n FROM objects"))[0]?.n ?? 0;
 
     reads.most = 0;
-    assert.deepEqual(await repo.have([parents[0] ?? ""], fetchBudget()), [parents[0]]);
+    assert.deepEqual(await repo.have([parents[0] ?? ""]), [parents[0]]);
 
-    const pack = await repo.send([merge], [], { ofs: true, thin: false, includeTag: true }, fetchBudget());
+    const pack = await repo.send([merge], [], { ofs: true, thin: false, includeTag: true });
 
     assert.ok(reads.most <= RUN_BYTES, `planning read ${reads.most} bytes in one query, of ${stored} stored`);
 
@@ -65,46 +64,46 @@ describe("what a request reads", () => {
   it("a want or have is looked for in at most REACH_BYTES of commits below the refs (one no ref reaches cost a walk of the whole history)", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    let tip = (await repo.commit({ changes: { a: "0" }, message: "0" }, callBudget(repo.limits))).commit;
+    let tip = (await repo.commit({ changes: { a: "0" }, message: "0" })).commit;
     const first = tip;
 
-    for (let i = 1; i < 200; i++) tip = (await repo.commit({ changes: { a: String(i) }, message: String(i) }, callBudget(repo.limits))).commit;
+    for (let i = 1; i < 200; i++) tip = (await repo.commit({ changes: { a: String(i) }, message: String(i) })).commit;
 
     // Reading every commit above the first finds it.
     const needed = (await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type = 'commit' AND oid <> ?", first))[0]?.n ?? 0;
 
-    assert.equal(await unreachable(sql, [first], budgetOf({ reach: needed })), undefined, "within the bound: reached");
-    assert.equal(await unreachable(sql, [first], budgetOf({ reach: needed - 1 })), first, "past it: not reached, though a ref reaches it");
-    assert.equal(await unreachable(sql, [tip], budgetOf({ reach: 0 })), undefined, "a ref's own target costs nothing");
+    assert.equal(await unreachable(dbOf(sql, meterOf({ reach: needed })), [first]), undefined, "within the bound: reached");
+    assert.equal(await unreachable(dbOf(sql, meterOf({ reach: needed - 1 })), [first]), first, "past it: not reached, though a ref reaches it");
+    assert.equal(await unreachable(dbOf(sql, meterOf({ reach: 0 })), [tip]), undefined, "a ref's own target costs nothing");
   });
 
-  it("a diff of a tree naming one subtree twice at every level (2^30 paths) stops at 250,000 entries; one beside it is one file", async () => {
+  it("a diff of a tree naming one subtree twice at every level (2^30 paths) stops at 262,144 entries; one beside it is one file", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    let tree = await putObject(sql, "tree", encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: await putObject(sql, "blob", Buffer.from("leaf\n")) }]));
+    let tree = await putObject(dbOf(sql), "tree", encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: await putObject(dbOf(sql), "blob", Buffer.from("leaf\n")) }]));
 
-    for (let i = 0; i < 30; i++) tree = await putObject(sql, "tree", encodeTree(["a", "b"].map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: tree }))));
+    for (let i = 0; i < 30; i++) tree = await putObject(dbOf(sql), "tree", encodeTree(["a", "b"].map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: tree }))));
 
     const dag = await commitOf(sql, tree);
 
-    await repo.updateRefs([{ name: "refs/heads/dag", expect: null, to: dag }], callBudget(repo.limits));
+    await repo.updateRefs([{ name: "refs/heads/dag", expect: null, to: dag }]);
 
     const t = performance.now();
-    const { commit } = await repo.commit({ branch: "dag", changes: { "note.txt": "x" }, message: "beside it" }, callBudget(repo.limits));
-    const plain = (await repo.commit({ branch: "plain", changes: { f: "x" }, message: "plain" }, callBudget(repo.limits))).commit;
+    const { commit } = await repo.commit({ branch: "dag", changes: { "note.txt": "x" }, message: "beside it" });
+    const plain = (await repo.commit({ branch: "plain", changes: { f: "x" }, message: "plain" })).commit;
 
-    assert.deepEqual(await repo.diff(dag, commit, callBudget(repo.limits)), [{ path: "note.txt", status: "added" }]);
-    await assert.rejects(repo.diff(plain, commit, callBudget(repo.limits)), /over 250000 tree entries or commits to visit/);
+    assert.deepEqual(await repo.diff(dag, commit), [{ path: "note.txt", status: "added" }]);
+    await assert.rejects(repo.diff(plain, commit), /over 262144 pkt-lines, refs, tree entries or commits/);
     assert.ok(performance.now() - t < 5000, `${performance.now() - t} ms`);
   });
 
   it("a fetch's negotiation looks at its first 256 distinct haves: a real commit after them is ignored", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
     const others = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(40, "0"));
 
-    assert.deepEqual(await repo.have([...others, ...others, commit], fetchBudget()), []);
-    assert.deepEqual(await repo.have([...others.slice(1), commit], fetchBudget()), [commit]);
+    assert.deepEqual(await repo.have([...others, ...others, commit]), []);
+    assert.deepEqual(await repo.have([...others.slice(1), commit]), [commit]);
   });
 
   it("a body is read only with the access it needs, and then at most to its limit, again after gunzip", async () => {
@@ -157,22 +156,21 @@ describe("what a request reads", () => {
   it("a fetch's walk for a want no ref reaches holds no transaction: a commit lands while the walk is held", async () => {
     const g = gated(memorySql(), (q) => q.includes("o.type IN ('commit','tag')"));
     const repo = await newRepo(g.sql);
-    const call = () => callBudget(repo.limits);
 
-    for (let i = 0; i < 3; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) }, call());
+    for (let i = 0; i < 3; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
 
-    const gone = (await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" }, call())).commit;
+    const gone = (await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" })).commit;
 
-    await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }], call());
+    await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
 
-    const fetching = repo.send([gone], [], { ofs: true, thin: false }, fetchBudget());
+    const fetching = repo.send([gone], [], { ofs: true, thin: false });
 
     await g.reached;
 
     let timer: NodeJS.Timeout | undefined;
 
     const landed = await Promise.race([
-      repo.commit({ changes: { b: "while the fetch walks" }, message: "w" }, call()).then(() => true),
+      repo.commit({ changes: { b: "while the fetch walks" }, message: "w" }).then(() => true),
       new Promise<boolean>((resolve) => void (timer = setTimeout(() => resolve(false), 2000))),
     ]);
 
@@ -187,9 +185,9 @@ describe("what a request reads", () => {
     const sql = spied(memorySql(), (q) => void (walked += /FROM refs|o\.type IN/.test(q) ? 1 : 0));
     const repo = await newRepo(sql);
 
-    await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
+    await repo.commit({ changes: { a: "a" }, message: "a" });
     walked = 0;
-    await assert.rejects(repo.send(["0123".repeat(10)], [], { ofs: true, thin: false }, fetchBudget()), /not our ref/);
+    await assert.rejects(repo.send(["0123".repeat(10)], [], { ofs: true, thin: false }), /not our ref/);
     assert.equal(walked, 0);
   });
 

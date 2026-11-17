@@ -9,11 +9,9 @@ import {
   DELIM, FLUSH, type PackEntry, type StoredDelta, type StoredObject, applyDelta, encodeCommit, encodeTree, parseRawTree,
   hashObject, ingestPack, packStream, parseCommit, parseTree, pkt, readPktLines, sideband, tagTarget,
 } from "../src/format/index.js";
-import { pushBudget } from "../src/budget.js";
 import { LimitError } from "../src/errors.js";
-import { unlimited } from "../src/seams.js";
 import { Git, type GitObject } from "./oracle.js";
-import { budgetOf } from "./repos.js";
+import { meterOf } from "./repos.js";
 
 describe("pkt-line", () => {
   it("encodes a line with its 4-hex-digit length", () => {
@@ -24,7 +22,7 @@ describe("pkt-line", () => {
 
   it("reads lines up to the flush, a delim-pkt as DELIM", () => {
     const buf = Buffer.from("0006a\n0005b00010000rest");
-    const r = readPktLines(buf, 0, budgetOf());
+    const r = readPktLines(buf, 0, meterOf());
 
     assert.deepEqual(r.lines.map((l) => (l === DELIM ? "DELIM" : l.toString())), ["a\n", "b", "DELIM"]);
     assert.equal(r.flushed, true);
@@ -32,22 +30,22 @@ describe("pkt-line", () => {
   });
 
   it("stops at the end without a flush", () => {
-    const r = readPktLines(Buffer.from("0006a\n"), 0, budgetOf());
+    const r = readPktLines(Buffer.from("0006a\n"), 0, meterOf());
 
     assert.equal(r.flushed, false);
     assert.equal(r.lines.length, 1);
   });
 
   it("refuses a bad length and a truncated line", () => {
-    assert.throws(() => readPktLines(Buffer.from("zzzz"), 0, budgetOf()), /bad pkt-line length/);
-    assert.throws(() => readPktLines(Buffer.from("0009ab"), 0, budgetOf()), /truncated/);
-    assert.throws(() => readPktLines(Buffer.from("0003"), 0, budgetOf()), /truncated/);
+    assert.throws(() => readPktLines(Buffer.from("zzzz"), 0, meterOf()), /bad pkt-line length/);
+    assert.throws(() => readPktLines(Buffer.from("0009ab"), 0, meterOf()), /truncated/);
+    assert.throws(() => readPktLines(Buffer.from("0003"), 0, meterOf()), /truncated/);
   });
 
   it("splits side-band data into packets of at most 65520 bytes", () => {
     const data = Buffer.alloc(150_000, 7);
     const packets = [...sideband(1, data)];
-    const { lines } = readPktLines(Buffer.concat([...packets, FLUSH]), 0, budgetOf());
+    const { lines } = readPktLines(Buffer.concat([...packets, FLUSH]), 0, meterOf());
 
     assert.equal(packets.length, 3);
     assert.ok(packets.every((p) => p.length <= 65520));
@@ -174,7 +172,7 @@ async function ingest(pack: Buffer, outside = new Map<string, GitObject>()): Pro
     got.objects.set(o.oid, o);
 
     if (delta) got.deltas.set(o.oid, delta);
-  }, { maxObjectBytes: Infinity }, budgetOf());
+  }, { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf());
 
   return got;
 }
@@ -276,8 +274,8 @@ describe("reading packs git made", () => {
       handed++;
     };
 
-    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjectBytes: 1 << 20 }, budgetOf({ objects: 3 })), LimitError);
-    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjectBytes: 1000 }, budgetOf({ objects: 1000 })), /per file/);
+    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjectBytes: 1 << 20, maxObjects: 3 }, meterOf()), LimitError);
+    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjectBytes: 1000, maxObjects: 1000 }, meterOf()), /per file/);
     assert.equal(handed, 0);
   });
 });
@@ -342,10 +340,10 @@ function lyingPack(size: number, content: string): Buffer {
 }
 
 describe("entries that lie about their size", () => {
-  const limits = { maxObjectBytes: 32 << 20 };
+  const limits = { maxObjectBytes: 32 << 20, maxObjects: 10 };
 
   it("refuses an entry whose content isn't the size its header says, as git index-pack does", async () => {
-    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, budgetOf({ objects: 10 })), /inflates to 2 bytes, its header says 1000/);
+    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /inflates to 2 bytes, its header says 1000/);
 
     const git = new Git();
 
@@ -357,7 +355,7 @@ describe("entries that lie about their size", () => {
   });
 
   it("refuses a header over the per-file limit before inflating anything", async () => {
-    await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits, budgetOf({ objects: 10 })), LimitError);
+    await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits, meterOf()), LimitError);
   });
 });
 
@@ -496,7 +494,7 @@ describe("fuzzing pack parsing", () => {
       }
 
       try {
-        await ingestPack(resign(pack), async (oid) => objects.get(oid) ?? null, async () => {}, { maxObjectBytes: 32 << 20 }, pushBudget({ ...unlimited, maxObjects: 50_000 }));
+        await ingestPack(resign(pack), async (oid) => objects.get(oid) ?? null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, meterOf());
       } catch (e) {
         assert.ok(e instanceof Error, `run ${run}: threw a non-Error ${String(e)}`);
       }

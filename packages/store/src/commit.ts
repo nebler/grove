@@ -1,13 +1,12 @@
 // The file API's writes: a commit of changed paths on top of a branch, in one transaction that
 // moves the branch only if it is still where it was read.
-import type { Budget } from "./budget.js";
+import type { Db } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
-import { type PathKey, checkDepth, commitAt, keyOf, validPath } from "./files.js";
+import { MAX_PATH, type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit } from "./format/objects.js";
-import { type RefChange, moveRefs, validRefName } from "./refs.js";
+import { type RefChange, isOid, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
-import type { Sql } from "./sql.js";
-import { getRef, needGc, putObject } from "./storage.js";
+import { needGc, putObject } from "./storage.js";
 import { type Content, editTree } from "./trees.js";
 
 export interface Person {
@@ -35,38 +34,46 @@ function signature(who: Person, at: Date): string {
 /** Git's rule for a name or an email in a commit: no "<", ">", newline or NUL, which would break its header line. */
 const plain = (s: string) => !/[<>\n\0]/.test(s);
 
-/** Charges the bytes a commit holds to the budget's `body`: a push's limit. */
-const charge = (budget: Budget, s: string | Uint8Array) => budget.charge("body", Buffer.byteLength(s));
+/** `s`'s size in bytes, or its length when that is already over `max`: a long string isn't scanned. */
+const bytesOf = (s: string | Uint8Array, max: number) => (s instanceof Uint8Array || s.length > max ? s.length : Buffer.byteLength(s));
 
 /**
- * Refuses a commit before anything is read: a bad branch, path, author or message, a path deeper
- * than MAX_PATH_DEPTH, a file over the limit, a path both deleted and written under, or more in
+ * Refuses a commit before anything is read: a bad expect, path, author or message, a path
+ * over MAX_PATH bytes, a file over the limit, a path both deleted and written under, or more in
  * all (its message, its author twice, as author and committer, its paths and contents) than a
- * push may carry.
+ * push may carry. Each string's length is checked before it is scanned.
  */
-export function checkCommit(c: CommitInput, branch: string, limits: Limits, budget: Budget) {
-  if (!validRefName(branch)) throw new InputError(`not a branch name: ${branch}`);
+export function checkCommit(c: CommitInput, limits: Limits) {
+  if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
+
+  let left = limits.maxPushBytes;
+
+  const hold = (s: string | Uint8Array) => {
+    left -= bytesOf(s, left);
+
+    if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes >> 20} MiB of a push`);
+  };
+
+  for (const s of c.author ? [c.author.name, c.author.email, c.author.name, c.author.email] : []) hold(s);
+
+  hold(c.message);
 
   if (c.author && !(plain(c.author.name) && plain(c.author.email))) throw new InputError("an author's name and email can't hold <, >, a newline or NUL");
 
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
-  charge(budget, c.message);
-
-  for (const s of c.author ? [c.author.name, c.author.email, c.author.name, c.author.email] : []) charge(budget, s);
-
   for (const [path, content] of Object.entries(c.changes)) {
-    checkDepth(path);
+    if (overBytes(path, MAX_PATH)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
 
     if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path.slice(0, 100)}`);
 
-    const size = content === null ? 0 : Buffer.byteLength(content);
+    hold(path);
+
+    const size = content === null ? 0 : bytesOf(content, limits.maxFileBytes);
 
     if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes >> 20} MiB per file`);
 
-    charge(budget, path);
-
-    if (content !== null) charge(budget, content);
+    if (content !== null) hold(content);
   }
 
   // With "/" as NUL (which no path holds), a path sorts right before the paths under it, so the
@@ -99,14 +106,14 @@ export type Written = { commit: string; moved: RefChange } | { refused: string }
  * learned (special files' verdicts) is kept: the caller throws after the transaction. Every object
  * it makes is at most `max` bytes, as a push's and a clone's are, or LimitError rolls it all back.
  */
-export async function writeCommit(tx: Sql, branch: string, c: CommitInput, max: number, budget: Budget): Promise<Written> {
+export async function writeCommit(tx: Db, branch: string, c: CommitInput, max: number): Promise<Written> {
   const at = new Date();
-  const current = await getRef(tx, branch);
+  const current = await tx.ref(branch);
 
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current, budget)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)), max, budget);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)), max);
   const who = c.author ?? GROVE;
 
   const commit: Commit = {
@@ -122,7 +129,7 @@ export async function writeCommit(tx: Sql, branch: string, c: CommitInput, max: 
   if (body.length > max) throw new LimitError(`the commit is over the limit of ${max >> 20} MiB per object`);
 
   const oid = await putObject(tx, "commit", body);
-  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], budget);
+  const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
   // The branch was read in this transaction and its name checked; what can still refuse the move
   // is git's check of what the commit holds, such as a .gitmodules git would refuse.

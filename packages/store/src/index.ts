@@ -2,8 +2,6 @@
 // smart HTTP protocol one of its doors.
 export { Repository } from "./repository.js";
 
-export { Budget, callBudget, fetchBudget, pushBudget } from "./budget.js";
-
 export type { GcOutcome, RepositoryOptions } from "./repository.js";
 
 export type { Metrics, Settings } from "./storage.js";
