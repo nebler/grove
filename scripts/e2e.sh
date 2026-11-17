@@ -128,7 +128,7 @@ echo "== two pushes race on one branch"
 git clone -q "$(url $T $R)" ra; git clone -q "$(url $T $R)" rb
 (cd ra && echo a > race && git add race && git commit -qm A) ; (cd rb && echo b > race && git add race && git commit -qm B)
 (cd ra && git push origin main >../ra.log 2>&1; echo $? > ../ra.rc) & (cd rb && git push origin main >../rb.log 2>&1; echo $? > ../rb.rc) & wait
-check "the loser was refused by the server's compare-and-set" 'cat ra.log rb.log | grep -q "stale info (ref moved)"'
+check "the loser was refused by the server's compare-and-set" 'grep -q "stale info (ref moved)" ra.log rb.log'
 check "exactly one push wins" '[ $(( $(cat ra.rc) + $(cat rb.rc) )) -ne 0 ] && { [ "$(cat ra.rc)" = 0 ] || [ "$(cat rb.rc)" = 0 ]; }'
 WIN=$( [ "$(cat ra.rc)" = 0 ] && git -C ra rev-parse HEAD || git -C rb rev-parse HEAD )
 check "the branch is the winner's commit" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$WIN" ]'
@@ -247,6 +247,16 @@ git clone -q "$(url $CT $CR)" crash-gc 2>&1 | tail -1
 check "after gc the repo clones and passes git fsck --strict" 'git -C crash-gc fsck --full --strict >/dev/null 2>&1 && [ "$(git -C crash-gc rev-parse HEAD)" = "$BASE" ]'
 (cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
 check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
+
+echo "== gc while clones keep coming: it waits its turn, then runs whole"
+GR=$R-busy; OUT=$(api $NS create $GR); GT=$(echo "$OUT" | field token)
+git init -q -b main busy && (cd busy && echo a > a && git add -A && git commit -qm a && git checkout -qb gone && echo g > g && git add -A && git commit -qm gone \
+  && git push -q "$(url $GT $GR)" main gone 2>&1 | tail -1 && git push -q "$(url $GT $GR)" :gone 2>&1 | tail -1)
+( for i in $(seq 1 40); do git clone -q "$(url $GT $GR)" busy-c$i 2>/dev/null & if (( i % 4 == 0 )); then wait; fi; done; wait ) & BP=$!
+sleep 1
+OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
+check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
+check "every clone made around the gc is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
 echo "== Cloudflare's limits and error codes"
 LR=$R-lim; OUT=$(api $NS create $LR); LT=$(echo "$OUT" | field token)

@@ -15,10 +15,11 @@ import { pauseHooks, testHooksOn } from "./test-hooks.js";
 // deleted or rewound branch) a gc collects them. Many writes share one gc.
 const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
 
-// A fork or copy may hold its source's dead objects: collected soon after it is made.
+// A fork or copy may hold its source's dead objects, a crash may leave objects in quarantine:
+// collected soon after.
 const GC_SOON_MS = 1000;
 
-// A gc that found a push under way, or a write that began while it marked, tries again this soon.
+// A gc that waited too long for the requests under way (Repository.gc) tries again this soon.
 const GC_RETRY_MS = 60_000;
 
 // Each copyFrom call stops after this long so it stays well inside Rivet's action timeout.
@@ -50,7 +51,7 @@ interface Ctx {
   broadcast(name: "branchMoved", event: BranchMoved): void;
 }
 
-/** This actor's Repository: one for the actor's life, since it counts the writes under way. */
+/** This actor's Repository: one for the actor's life, since its lock keeps gc apart from every request. */
 function repoOf(c: Ctx): Repository {
   if (!c.vars.repo) {
     const log = actorLog(c.key);
@@ -100,10 +101,11 @@ export const repo = actor({
   createVars: (): Vars => ({ repo: null, pauseArmed: false }),
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
   onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),
-  // A push under way when the process died, or a gc a crash never ran, left objects no ref reaches.
+  // A push or a gc that a crash stopped half-way left objects in quarantine: collected soon, since
+  // a ref move meanwhile may reach some of them, which by-id reads miss until gc releases them.
   onWake: async (c) => {
     checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
-    await gcIfNeeded(c);
+    await gcIfNeeded(c, GC_SOON_MS);
   },
   onRequest: async (c, req) => {
     const url = new URL(req.url);
@@ -181,9 +183,7 @@ export const repo = actor({
 
       const result = await repoOf(c).gc();
 
-      // Deferred, or done but with objects kept only for a read under way: the mark stays.
       if ("deferred" in result) await scheduleGc(c, GC_RETRY_MS);
-      else await gcIfNeeded(c);
 
       return result;
     }),
