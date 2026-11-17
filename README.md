@@ -30,8 +30,8 @@ port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.
 then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. grove's own log lines are logfmt on stdout (`GROVE_LOG_LEVEL=warn` for fewer). Without `SELFHOST=1`, RivetKit starts its own engine.
 `MANY=1` adds 30 repos pushed to and cloned at once. A run deletes every repo it made. A second, isolated instance (own network
 namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
-GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (118 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
-instance, 2026-11-17). Unit tests: `pnpm check` (78, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host, `git fsck --strict` the judge of 139 objects and names).
+GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (124 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
+instance, 2026-11-17, fourth pass). Unit tests: `pnpm check` (96, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host, `git fsck --strict` the judge of 143 objects, names and trees).
 
 Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 [anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
@@ -41,13 +41,13 @@ Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 
 | | |
 |---|---|
-| push | 21-25 s: storing 15.5 s, then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
-| clone, actor awake | 4.5-4.7 s (4.0-4.1 s last pass; the node varies) (was 55 s before negotiation, compressed storage and the hex read) |
+| push | 24-25 s this pass (21-25 s last): storing 15.5 s, then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
+| clone, actor awake | 5.0-5.1 s this pass (4.5-4.7 s and 4.0-4.1 s the passes before; the node varies) (was 55 s before negotiation, compressed storage and the hex read) |
 | clone, actor asleep | 12.4 s |
-| pack a clone receives | 9.5 MiB, 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
+| pack a clone receives | 9.5 MiB (9,748 KiB), 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
 | fetch of one new commit | 1 object sent |
-| fork | 175-223 ms (a small repo: ~140 ms with defaultBranchOnly, which now walks what the kept branch reaches when it drops others); 125-160 ms last pass |
-| gc (marks all 32,577, deletes none) | 2.4-2.6 s |
+| fork | 219 ms for express (it has one branch, so `defaultBranchOnly` drops nothing and walks nothing; a fork that drops branches runs a gc of what only they reached before it is ready); 200 ms for a small repo |
+| gc (marks all 32,577, deletes none) | 2.7-2.8 s (2.4-2.6 s last pass) |
 | grove process after a push | ~300-400 MB (the container, with the engine and file cache, ~1 GB) |
 
 Deltas: an object pushed as a delta keeps that delta beside its whole copy (`deltas` table) and is sent
@@ -71,8 +71,11 @@ refused, failed or killed push, a push that brought more than its refs reach, a 
 off its history, a fork's dropped branches); the host asks `needsGc()` on start and after each write and
 schedules `gc` (`GROVE_GC_DELAY_MS`, 10 min, a second for a fork; OpenOrange: a durable alarm,
 `ORANGE_ARTIFACTS_GC_DELAY_MS`). gc keeps what fetches (with the tags they follow) and copies under way
-pinned, and each delete transaction (at most 500 rows, 32 MiB) deletes nothing if a ref moved or a pin
-was made since marking (a generation in the database, `gc.ts`), or while a push or a copy is under way.
+pinned (what only a pin keeps waits, with the mark, for the gc after the read), and no transaction of
+its own moves more than 2,000 objects into or out of quarantine or deletes more than 500 (32 MiB); each
+changes nothing if a ref moved or a pin was made since marking (a generation in the database,
+`gc.ts`), or while a push or a copy is under way. A fork's `seal` and a copy's last step keep the same
+bound (`test/transactions.test.ts` counts the rows each transaction changes).
 
 ## Memory with many repos awake (`MANY=1`: 30 repos, express's first 1,279 then 2,279 commits each)
 

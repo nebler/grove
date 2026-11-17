@@ -43,7 +43,7 @@ class Repository {
   constructor(sql: Sql, opts?: { log?: Log; hooks?: Hooks; limits?: Limits });
   migrate(): Promise<void>;                                                // every start
   init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void>; // idempotent
-  settings(): Promise<Settings>; configure(s: Partial<Settings>): Promise<void>;
+  settings(): Promise<Settings>;
 
   // refs: every move compare-and-set, each landing or refused on its own, only on whole graphs
   refs(): Promise<Map<string, string>>;
@@ -55,7 +55,7 @@ class Repository {
   commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }>;
   log(ref, opts?): Promise<CommitInfo[]>; diff(from, to): Promise<Change[]>;  // diff: at most 250,000 tree entries
   readCommit(oid): Promise<CommitInfo | null>; readTree(oid): Promise<TreeEntry[] | null>;
-  readBlob(oid): Promise<Uint8Array | null>; peel(oid): Promise<string | null>;  // by id: only what a ref reached
+  readBlob(oid): Promise<Uint8Array | null>; peel(oid): Promise<string | null>;  // by id: only what a ref reached; peel: through tags of tags
 
   // packs (what git's protocol is made of; usable without HTTP)
   have(oids: string[]): Promise<string[]>;      // the first 256 distinct, by id: the commits a ref reaches
@@ -93,7 +93,7 @@ class Namespace {                                   // one per Artifacts namespa
   constructor(sql: Sql);
   begin(name, kind: "create" | "fork", intent: Intent): Promise<Operation>;   // records the operation; a new fence
   renew(o), becomeCopy(o), finish(o): Promise<{ repo; token }>, abandon(o): Promise<boolean>;
-  get(name, id?): Promise<RepoRow>;                 // NOT_FOUND / FORK_IN_PROGRESS; `id` holds it to one incarnation
+  get(name, id?): Promise<RepoRow>;                 // FORK_IN_PROGRESS while a fork's lease holds, else NOT_FOUND unless ready; `id` holds it to one incarnation
   list(opts): Promise<ListResult>;                  // rows alone: lastPushAt is a column
   pushed(id, at);                                   // a repo's host records a push that moved a ref
   beginDelete(name): Promise<string | null>; finishDelete(id); doomed(): Promise<string[]>;
@@ -103,7 +103,7 @@ class Namespace {                                   // one per Artifacts namespa
 createRepo, forkRepo, deleteRepo, finishDeletes, applyForkPolicy;
 const LIMITS: Limits;                               // 64 MiB and 50,000 objects per push, 32 MiB per file
 class ArtifactsError { code; numericCode }; toArtifactsError(e);   // Cloudflare's codes, one table
-checkName, createOpts, forkOpts, listOpts, commitInput, refMoves;  // every caller's input, checked
+checkName, createOpts, forkOpts, listOpts, commitInput, refMoves;  // every caller's input, checked; commitInput takes changes as an object or [path, content] pairs
 ```
 
 ## Every Artifacts operation, built from the two
@@ -155,9 +155,11 @@ What the code does where it parted from the sketch above, and why:
 - **Repos by incarnation, makes as operations** (review 2026-11-16, findings 1, 6, 8, 10). A repo's
   id is its incarnation: hosts address its database by it, never by name, and tokens belong to it.
   `begin` records an operation (its id, the full intent, a lease) and returns it; `renew`,
-  `becomeCopy`, `finish` and `abandon` take it and act only while its runner holds the lease. A
-  retry resumes only the same request after the lease lapses; a delete tombstones by id
-  (`beginDelete` returns the id, `finishDelete(id)`, `doomed()`) and never overtakes a held make.
+  `becomeCopy`, `finish` and `abandon` take it and act only while its runner holds the lease. Once
+  the lease lapses the make holds no name: the same request resumes it, any other replaces it (the
+  old incarnation tombstoned, `Operation.replaced`, and destroyed by the new runner), and `get` and
+  `list` don't show it. A delete tombstones by id (`beginDelete` returns the id, `finishDelete(id)`,
+  `doomed()`) and never overtakes a held make.
   The in-memory "making" set is gone: OpenOrange's flows run in the Worker, apart from the namespace
   object, so ownership had to outlive both. See [guarantees.md](guarantees.md).
 - **Refs only on whole graphs.** New objects wait in a quarantine table until a ref move walks
@@ -169,10 +171,15 @@ What the code does where it parted from the sketch above, and why:
   is under way (the one count kept in memory: pushes end with the process).
 - **Making a repo is fenced** (review 2026-11-17b). `begin` hands each runner a fence, a number
   larger than any before it in the namespace; every write the host makes on the new repo (copy
-  pages, `seal`) carries it and lands only if no larger one has, in its own transaction. `seal` is the
-  fork's policy as one transaction, applied by the runner after the host's fork (not in Rivet's
-  `onFork`, which runs at the fork's first start with a few seconds: keeping only the default branch
-  walks what it reaches, as gc marks, so the kept branch reads by id at once).
+  pages, `seal`'s steps) carries it and lands only if no larger one has, in its own transaction.
+  `seal` is the fork's policy, applied by the runner after the host's fork (not in Rivet's `onFork`,
+  which runs at the fork's first start with a few seconds): it drops the other refs and the source's
+  pins, then, if it dropped any (a `sealGc` mark says so, for a retry), runs a gc, fenced, so what
+  only the dropped refs reached is gone before the fork is ready; last its settings. A fork that
+  drops nothing walks nothing.
+- **No transaction of everything** (review 2026-11-17c). gc, `seal` and a copy's last step move
+  objects into or out of quarantine 2,000 a transaction (`MOVE_ROWS`) and delete 500 a transaction,
+  whatever the repository holds; `test/transactions.test.ts` counts the rows each transaction changes.
 - **Each object pushed as a delta is stored twice**: whole (what reads and the walks use) and as the
   delta it came as (what fetches send, so a clone gets deltas without grove computing any). For
   express the deltas take 3.3 MiB beside 53.3 MiB of whole objects, about 6% more (`metrics().deltaBytes`,
@@ -180,8 +187,9 @@ What the code does where it parted from the sketch above, and why:
 - **Copy**: `copyFrom(source, fence)` gives the first (or resumed) cursor, `exportPage(cursor)` and
   `importPage(page, fence)` move one page, the refs first and landing last. The refs page pins the
   captured refs on the source (`pins.ts`) until the pin expires; pages are bounded by bytes, framing
-  included, not rows. `gc` on the copy defers while it is under way, since its objects have
-  no ref until then.
+  included, not rows, and each object row is hashed. The last step walks each captured ref, releases
+  what it found whole in batches, then lands the refs. `gc` on the copy defers while it is under way,
+  since its objects have no ref until then; the source's dead objects it copied wait for its gc.
 - **`Log` on Rivet is grove's own logfmt on stdout**, not RivetKit's actor logger: RivetKit 3.1.1
   gives its JS logger and its native layer one level, so grove's info lines would come with ~90 of
   RivetKit's per git request.
