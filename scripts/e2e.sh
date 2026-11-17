@@ -188,6 +188,8 @@ check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.
 check "wrong token: refused" '! git ls-remote "$(url art_v1_wrong $R)" >/dev/null 2>&1'
 GHOST=ghost-$R; CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$GHOST/x.git/info/refs?service=git-upload-pack")
 check "an anonymous request for a namespace nobody made: 404, and no namespace is made" '[ "$CODE" = 404 ] && [ "$(api $GHOST exists)" = false ]'
+BODY=$(curl -s -w " %{http_code}" "http://127.0.0.1:$P/$NS/x.git.git/info/refs?service=git-upload-pack")
+check "a repo name git can't have (x.git): 400 with the name's error, not a 502" 'echo "$BODY" | grep -q " 400$" && ! echo "$BODY" | grep -qi rivet'
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$(url $T $R)/info/refs?service=git-upload-pack&rvt-namespace=other&rvt-token=x")
 check "the client's own rvt- parameters don't reach the gateway: the request still answers 200" '[ "$CODE" = 200 ]'
 check "a fork's token does not open the source" '! git ls-remote "$(url $FT $R)" >/dev/null 2>&1'

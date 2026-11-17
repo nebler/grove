@@ -5,7 +5,7 @@
 // as they were; callers' paths (UTF-8 text) become keys with `keyOf`.
 import { NotFoundError } from "./errors.js";
 import { isDotGit } from "./format/dotnames.js";
-import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, parseRawTree, parseTree } from "./format/objects.js";
+import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, parseRawTree, parseTree, tagTarget } from "./format/objects.js";
 import type { Sql } from "./sql.js";
 import { fullRef, getMeta, getObject, getPublished, getRefs, objectSize } from "./storage.js";
 
@@ -21,17 +21,37 @@ export async function readCommitObject(d: Sql, oid: string): Promise<Commit | nu
   return c?.type === "commit" ? parseCommit(c.data) : null;
 }
 
+// A chain of tags deeper than this isn't peeled: each level is a read.
+const MAX_PEEL = 100;
+
+/** What a published annotated tag names through any tags of tags, as git peels; null if `oid` isn't one, or is over MAX_PEEL deep. */
+export async function peel(d: Sql, oid: string): Promise<string | null> {
+  let target: string | null = oid;
+
+  for (let depth = 0; target !== null && depth <= MAX_PEEL; depth++) {
+    const t = await getPublished(d, target);
+
+    if (t?.type !== "tag") return depth === 0 ? null : target;
+
+    target = tagTarget(t.data);
+  }
+
+  return null;
+}
+
 /**
- * A commit id for `ref`: a branch, a full ref name, HEAD (the default branch) or a commit id.
- * A commit named by id must be out of quarantine: one a ref has reached (storage.getPublished).
+ * A commit id for `ref`: a branch, a tag (peeled to its commit), a full ref name, HEAD (the
+ * default branch) or a commit id. A commit named by id must be out of quarantine: one a ref has
+ * reached (storage.getPublished).
  */
 export async function resolve(d: Sql, ref: string): Promise<string | null> {
   if (/^[0-9a-f]{40}$/.test(ref)) return (await getPublished(d, ref))?.type === "commit" ? ref : null;
 
   const refs = await getRefs(d);
   const name = ref === "HEAD" ? fullRef((await getMeta(d, "defaultBranch")) ?? "main") : ref;
+  const oid = refs.get(fullRef(name)) ?? refs.get(name) ?? refs.get(`refs/tags/${name}`) ?? null;
 
-  return refs.get(fullRef(name)) ?? refs.get(name) ?? null;
+  return (oid !== null && (await peel(d, oid))) || oid;
 }
 
 /** The commit at `ref`, or NotFoundError. */

@@ -71,11 +71,43 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
   return new Response(body, { headers: { "content-type": UPLOAD_RESULT } });
 }
 
+// ls-refs.c's TOO_MANY_PREFIXES: from this many on, git ignores them and sends every ref.
+const TOO_MANY_PREFIXES = 65536;
+
+/**
+ * Whether a name starts with one of `prefixes`, in O(log n) per name. Once the prefixes that
+ * start with another are left out, the only one that can start a name is the greatest one not
+ * after it: any string between a prefix and a name it starts starts with that prefix too.
+ */
+function prefixMatcher(prefixes: string[]): (name: string) => boolean {
+  if (prefixes.length === 0 || prefixes.length >= TOO_MANY_PREFIXES) return () => true;
+
+  const kept: string[] = [];
+
+  for (const p of prefixes.toSorted()) {
+    const last = kept.at(-1);
+
+    if (last === undefined || !p.startsWith(last)) kept.push(p);
+  }
+
+  return (name) => {
+    let [lo, hi] = [0, kept.length];
+
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+
+      if ((kept[mid] ?? "") <= name) lo = mid + 1;
+      else hi = mid;
+    }
+
+    return lo > 0 && name.startsWith(kept[lo - 1] ?? "");
+  };
+}
+
 /** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. */
 async function lsRefs(repo: Repository, args: string[], defaultBranch: string): Promise<Response> {
   const refs = await repo.refs();
-  const prefixes = prefixed(args, "ref-prefix ");
-  const wanted = (n: string) => prefixes.length === 0 || prefixes.some((p) => n.startsWith(p));
+  const wanted = prefixMatcher(prefixed(args, "ref-prefix "));
   const target = fullRef(defaultBranch);
   const out: string[] = [];
 

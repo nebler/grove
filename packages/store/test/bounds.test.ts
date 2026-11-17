@@ -1,0 +1,172 @@
+// What a request makes grove do is bounded by the request: each test is a case that took seconds
+// or threw before its bound (guarantees.md §2).
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { SPECIAL_BYTES, checkConnected } from "../src/connected.js";
+import { InputError, LimitError } from "../src/errors.js";
+import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
+import { specialFileProblem } from "../src/format/gitmodules.js";
+import { DELIM, FLUSH, pkt } from "../src/format/pktline.js";
+import { gitHttp } from "../src/git-http.js";
+import { Repository } from "../src/repository.js";
+import { putObject } from "../src/storage.js";
+import { uploadPack } from "../src/upload-pack.js";
+import { fetchInto, newRepo } from "./repos.js";
+import { memorySql } from "./sqlite.js";
+
+const WHO = "t <t@t> 0 +0000";
+
+/** A commit of `tree`, stored, not yet named by a ref. */
+async function commitOf(sql: ReturnType<typeof memorySql>, tree: string): Promise<string> {
+  const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
+
+  return putObject(sql, "commit", encodeCommit(c));
+}
+
+const timed = (f: () => void) => {
+  const t = performance.now();
+
+  f();
+
+  return performance.now() - t;
+};
+
+describe("CPU bounds", () => {
+  it("a .gitmodules of one long section and many keys parses in linear time (it took 17 s)", () => {
+    const blob = Buffer.from(`[submodule "${"a".repeat(1 << 18)}"]\n${"path=x\n".repeat(1 << 14)}`);
+
+    assert.ok(timed(() => assert.equal(specialFileProblem("gitmodules", blob), null)) < 1000);
+    assert.match(specialFileProblem("gitmodules", Buffer.alloc((1 << 20) + 1, 0x20)) ?? "", /over 1 MiB/);
+  });
+
+  it("ls-refs with 30,000 refs and 30,000 prefixes compares each ref with one prefix (it took seconds)", async () => {
+    const sql = memorySql();
+    const repo = new Repository(sql);
+
+    await repo.init({ defaultBranch: "main" });
+
+    for (let i = 0; i < 30_000; i++) await sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", `refs/tags/t${i}`, "1".repeat(40));
+
+    const prefixes = Array.from({ length: 30_000 }, (_, i) => pkt(`ref-prefix refs/heads/p${i}\n`));
+    const body = Buffer.concat([pkt("command=ls-refs\n"), DELIM, ...prefixes, pkt("ref-prefix refs/tags/t2999\n"), FLUSH]);
+    const t = performance.now();
+    const res = await uploadPack(repo, body, "main", true);
+    const text = Buffer.from(await res.arrayBuffer()).toString("latin1");
+
+    assert.ok(performance.now() - t < 1000, `${performance.now() - t} ms`);
+    assert.deepEqual(text.match(/refs\/tags\/\S+/g), ["refs/tags/t2999", ...Array.from({ length: 10 }, (_, i) => `refs/tags/t2999${i}`)]);
+  });
+
+  it("a tree of 130,000 entries lands, is collected around and is sent (it threw: too many arguments)", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const empty = await putObject(sql, "tree", encodeTree([]));
+    const names = Array.from({ length: 130_000 }, (_, i) => `d${String(i).padStart(6, "0")}`);
+    const wide = await putObject(sql, "tree", encodeTree(names.map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: empty }))));
+    const tip = await commitOf(sql, wide);
+    const { results } = await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: tip }]);
+
+    assert.ok(results[0]?.ok, JSON.stringify(results));
+    assert.deepEqual(await repo.gc().then((g) => "deleted" in g && g.deleted), 0);
+    assert.equal((await fetchInto(repo, [tip])).objects, 3);
+  });
+
+  it("a ref move checks at most 64 MiB of special files not checked before; one checked before costs nothing", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const blobs: string[] = [];
+
+    for (let i = 0; i < 3; i++) blobs.push(await putObject(sql, "blob", Buffer.from(`# ${i}\n${"*.x binary\n".repeat(Math.ceil((25 << 20) / 11))}`)));
+
+    // New trees each time (a tree out of quarantine isn't walked again), naming the same blobs.
+    const moves = async (salt: string, which: string[]) => Promise.all(which.map(async (oid, i) => {
+      const tree = encodeTree([{ mode: "100644", name: Buffer.from(".gitattributes"), oid }, { mode: "100644", name: Buffer.from(salt), oid }]);
+
+      return { name: `refs/heads/${salt}${i}`, expect: null, to: await commitOf(sql, await putObject(sql, "tree", tree)) };
+    }));
+
+    const first = await repo.updateRefs(await moves("a", blobs));
+
+    assert.deepEqual(first.results.map((r) => r.ok || r.reason), [true, true, "over 64 MiB of .gitmodules and .gitattributes to check at once"]);
+    await repo.updateRefs(await moves("b", blobs.slice(2)));
+
+    const t = performance.now();
+    const again = await repo.updateRefs(await moves("c", blobs));
+
+    assert.deepEqual(again.results.map((r) => r.ok), [true, true, true], "each blob's verdict was kept");
+    assert.ok(performance.now() - t < 1000);
+  });
+
+  it("a walk reads at most its budget of commits, trees and tags: what refused pushes left is read again by each", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+
+    const blob = await putObject(sql, "blob", Buffer.from("x"));
+    const tree = await putObject(sql, "tree", encodeTree([{ mode: "100644", name: Buffer.from("x"), oid: blob }]));
+    const tip = await commitOf(sql, tree);
+    const sizes = await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type <> 'blob'");
+    const all = sizes[0]?.n ?? 0;
+    const walk = (inflate: number) => checkConnected(sql, [{ oid: tip, type: "commit" }], { budget: { special: SPECIAL_BYTES, inflate } });
+
+    assert.equal((await walk(all)).ok, true);
+    assert.deepEqual(await walk(all - 1), { ok: false, reason: "over 1024 MiB of commits, trees and tags to check at once" });
+  });
+
+  it("a new ref's place is checked by lookups, not by reading every ref: 2,000 new among 30,000 (it took seconds)", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+
+    await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) INSERT INTO refs SELECT 'refs/tags/x/' || i, ? FROM n", commit);
+
+    const t = performance.now();
+    const { results } = await repo.updateRefs(Array.from({ length: 2000 }, (_, i) => ({ name: `refs/tags/y${i}`, expect: null, to: commit })));
+
+    assert.ok(results.every((r) => r.ok));
+    assert.ok(performance.now() - t < 2000, `${performance.now() - t} ms`);
+
+    const clashes = await repo.updateRefs([
+      { name: "refs/heads/main/b", expect: null, to: commit },
+      { name: "refs/tags/x", expect: null, to: commit },
+      { name: "refs/tags/x/1/2", expect: null, to: commit },
+    ]);
+
+    assert.deepEqual(clashes.results.map((r) => r.ok || r.reason), ["conflicts with refs/heads/main", "conflicts with refs/tags/x/1", "conflicts with refs/tags/x/1"]);
+
+    const replaced = await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }, { name: "refs/heads/main/b", expect: null, to: commit }]);
+
+    assert.ok(replaced.results.every((r) => r.ok), "deletions go first");
+  });
+
+  it("a push's ref updates over its limit are refused before anything is stored", async () => {
+    const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 1 << 20, maxRefBytes: 4 << 10 } });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const commands = Array.from({ length: 60 }, (_, i) => pkt(`${ZERO} ${"1".repeat(40)} refs/heads/b${i}${i ? "" : "\0report-status"}\n`));
+    const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: Buffer.concat([...commands, FLUSH]) });
+    const { response, push } = await gitHttp(repo, request, { read: true, write: true });
+
+    assert.match(Buffer.from(await response.arrayBuffer()).toString(), /unpack ref updates over 4 KiB/);
+    assert.equal(push?.results.length, 60);
+    assert.equal((await repo.metrics()).objects, 0);
+  });
+
+  it("a commit's paths deeper than 2,048 directories, or over a push's size in all, are refused before anything is written", async () => {
+    const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 512 << 10, maxRefBytes: 1 << 20 } });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const deep = (n: number) => `${"d/".repeat(n)}f`;
+
+    await repo.commit({ changes: { [deep(2048)]: "at git's depth" }, message: "deep" });
+    assert.equal(Buffer.from((await repo.read("main", deep(2048))) ?? []).toString(), "at git's depth");
+    await assert.rejects(repo.commit({ changes: { [deep(20_000)]: "x" }, message: "deeper" }), InputError);
+
+    const third = "x".repeat(400 << 10);
+
+    await assert.rejects(repo.commit({ changes: { a: third, b: third, c: third }, message: "1.2 MiB" }), LimitError);
+    assert.equal((await repo.log("main")).length, 1);
+  });
+});

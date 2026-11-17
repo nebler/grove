@@ -24,7 +24,7 @@ export async function commonCommits(d: Sql, haves: string[]): Promise<string[]> 
     const rows = await d.execute<{ oid: string }>(
       `SELECT oid FROM objects WHERE type = 'commit' AND oid IN (${marks(part.length)}) AND oid NOT IN (SELECT oid FROM quarantine)`, ...part);
 
-    commits.push(...rows.map((r) => r.oid));
+    for (const r of rows) commits.push(r.oid);
   });
 
   const found = await reached(d, commits);
@@ -45,7 +45,9 @@ async function commitsHad(d: Sql, common: string[]): Promise<Set<string>> {
       if (have.has(oid)) continue;
 
       have.add(oid);
-      next.push(...parseCommit(inflate(o)).parents);
+
+      // A loop, not push(...): a commit's parents can outnumber what a call takes as arguments.
+      for (const p of parseCommit(inflate(o)).parents) next.push(p);
     }
 
     frontier = next;

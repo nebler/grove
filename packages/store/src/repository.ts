@@ -4,11 +4,11 @@
 import { type Cursor, copyCursor, copyUnderWay, exportPage, importPage } from "./copy.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { ReadOnlyError } from "./errors.js";
-import { type PathStat, listDir, readCommitObject, readFile, resolve, statPath } from "./files.js";
+import { type PathStat, listDir, peel, readCommitObject, readFile, resolve, statPath } from "./files.js";
 import { type TreeEntry, parseTree } from "./format/objects.js";
 import { GcRaced, type GcResult, collectGarbage } from "./gc.js";
 import { type ReceiveResult, receive, settlePushes } from "./receive.js";
-import { type Change, type CommitInfo, commitInfo, diff, log, peel, readObject } from "./history.js";
+import { type Change, type CommitInfo, commitInfo, diff, log, readObject } from "./history.js";
 import { type SealOptions, retireFences, seal } from "./lifecycle.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
@@ -25,6 +25,15 @@ export interface RepositoryOptions {
   log?: Log;
   hooks?: Hooks;
   limits?: Limits;
+}
+
+/** The settings, or ReadOnlyError. Read again in the transaction that writes: `clear` may land between. */
+async function writable(d: Sql): Promise<Settings> {
+  const s = await readSettings(d);
+
+  if (s.readOnly) throw new ReadOnlyError();
+
+  return s;
 }
 
 export class Repository {
@@ -72,9 +81,11 @@ export class Repository {
    * a whole graph; each move succeeds or is refused on its own (see `results`), not all or none.
    */
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
-    await this.#writable();
+    const results = await this.#sql.transaction(async (tx) => {
+      await writable(tx);
 
-    const results = await this.#sql.transaction((tx) => moveRefs(tx, moves));
+      return moveRefs(tx, moves);
+    });
 
     return { results, moved: changesOf(results) };
   }
@@ -104,12 +115,16 @@ export class Repository {
 
   /** Commits `changes` on top of the branch, moving it only if it is still where it was read. */
   async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
-    const { defaultBranch } = await this.#writable();
+    const { defaultBranch } = await writable(this.#sql);
     const branch = fullRef(c.branch ?? defaultBranch);
 
     checkCommit(c, branch, this.limits);
 
-    return this.#sql.transaction((tx) => writeCommit(tx, branch, c));
+    return this.#sql.transaction(async (tx) => {
+      await writable(tx);
+
+      return writeCommit(tx, branch, c);
+    });
   }
 
   /** Commits from `ref` back along first parents, newest first. */
@@ -159,11 +174,14 @@ export class Repository {
    * its end, however it ends, gc's mark is set if anything is left in quarantine, and the push mark cleared.
    */
   async receive(pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
-    await this.#writable();
+    await writable(this.#sql);
 
-    if (this.#pushing++ === 0) await setMeta(this.#sql, "pushStarted", String(Date.now()));
+    // Counted before the mark is written, and uncounted in `finally` however the mark's write ends.
+    this.#pushing++;
 
     try {
+      if (this.#pushing === 1) await setMeta(this.#sql, "pushStarted", String(Date.now()));
+
       return await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
     } finally {
       // If this throws, the push mark stays, and the next start's needsGc settles it.
@@ -180,14 +198,6 @@ export class Repository {
     if (this.#pushing === 0 && (await getMeta(this.#sql, "pushStarted")) !== null) await settlePushes(this.#sql, true);
 
     return (await getMeta(this.#sql, "gcNeeded")) !== null;
-  }
-
-  async #writable(): Promise<Settings> {
-    const s = await this.settings();
-
-    if (s.readOnly) throw new ReadOnlyError();
-
-    return s;
   }
 
   /** Why gc must wait: a push or a copy under way (a copy's objects have no ref until its last page lands them). */

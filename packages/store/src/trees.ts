@@ -59,8 +59,12 @@ async function applyChange(d: Sql, root: Dir, path: PathKey, content: Content | 
     dir = e;
   }
 
+  // An executable file stays executable; anything else written becomes a regular file.
+  const was = dir.entries.get(name);
+  const mode = !isDir(was) && was?.mode === "100755" ? "100755" : "100644";
+
   if (content === null) dir.entries.delete(name);
-  else dir.entries.set(name, { mode: "100644", name: Buffer.from(name, "latin1"), oid: await blob(content) });
+  else dir.entries.set(name, { mode, name: Buffer.from(name, "latin1"), oid: await blob(content) });
 }
 
 /** Writes the trees of the directories a commit opened; an empty one is left out, as git can't hold it. */
@@ -114,8 +118,13 @@ export async function diffTrees(d: Sql, a: string, b: string): Promise<PathChang
     return t;
   };
 
-  const walk = async (x: string | null, y: string | null, prefix: PathKey): Promise<void> => {
-    if (x === y) return;
+  // Pairs of trees still to compare, from an explicit stack: however deep the trees, no recursion.
+  const todo: [string | null, string | null, PathKey][] = [[a, b, ""]];
+
+  for (let item = todo.pop(); item; item = todo.pop()) {
+    const [x, y, prefix] = item;
+
+    if (x === y) continue;
 
     const [xs, ys] = [await entries(x), await entries(y)];
 
@@ -130,11 +139,9 @@ export async function diffTrees(d: Sql, a: string, b: string): Promise<PathChang
 
       const [ed, fd] = [e?.mode === TREE_MODE ? e.oid : null, f?.mode === TREE_MODE ? f.oid : null];
 
-      await walk(ed, fd, `${path}/`);
+      todo.push([ed, fd, `${path}/`]);
     }
-  };
-
-  await walk(a, b, "");
+  }
 
   return out;
 }

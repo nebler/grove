@@ -205,7 +205,9 @@ export async function send(d: Sql, log: Log, wants: string[], common: string[], 
     const selection = await selectObjects(d, wants, common);
 
     // The tags followed are read and pinned in one transaction: a tag deleted before it isn't sent, and gc keeps one that is.
-    if (opts.includeTag) selection.oids.push(...(await extendPin(d, pinned.id, (tx) => followTags(tx, selection.oids))));
+    const tags = opts.includeTag ? await extendPin(d, pinned.id, (tx) => followTags(tx, selection.oids)) : [];
+
+    for (const t of tags) selection.oids.push(t);
 
     const plan = await planPack(d, selection, opts.thin);
 

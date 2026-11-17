@@ -27,7 +27,9 @@ export interface Limits {
   maxObjects: number;
   /** One file (blob), in a push or a commit. */
   maxFileBytes: number;
+  /** A push's ref update commands, in all. */
+  maxRefBytes: number;
 }
 
 /** No limit: for tests and for hosts that enforce none. */
-export const unlimited: Limits = { maxPushBytes: Infinity, maxObjects: Infinity, maxFileBytes: Infinity };
+export const unlimited: Limits = { maxPushBytes: Infinity, maxObjects: Infinity, maxFileBytes: Infinity, maxRefBytes: Infinity };

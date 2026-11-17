@@ -126,11 +126,12 @@ function sectionName(s: Source): string | null {
 }
 
 /**
- * git_parse_source: calls `entry` with each `section.sub.key` (or `section.key`) and its value
- * (null for a key alone), in order, until the end or the first line git can't parse, where git
- * stops too (fsck notes that only at info level).
+ * git_parse_source: calls `entry` with each key's section (`section` or `section.sub`, as git
+ * joins them), its key and its value (null for a key alone), in order, until the end or the first
+ * line git can't parse, where git stops too (fsck notes that only at info level). The section is
+ * passed as it is, never joined with each key: a long one costs once, however many keys follow.
  */
-function readConfig(blob: Buffer, entry: (name: string, value: string | null) => void): void {
+function readConfig(blob: Buffer, entry: (section: string, key: string, value: string | null) => void): void {
   const s = new Source(blob);
   const bom = [0xef, 0xbb, 0xbf];
   let bomAt = 0;
@@ -164,19 +165,19 @@ function readConfig(blob: Buffer, entry: (name: string, value: string | null) =>
 
       if (!name) return;
 
-      section = `${name}.`;
-    } else if (!isAlpha(c) || !keyValue(s, section + lower(c), entry)) {
+      section = name;
+    } else if (!isAlpha(c) || !keyValue(s, lower(c), (key, value) => entry(section, key, value))) {
       return;
     }
   }
 }
 
 /** get_value: the rest of a key, then `= value` or the end of the line. False: git's parse error. */
-function keyValue(s: Source, start: string, entry: (name: string, value: string | null) => void): boolean {
-  let name = start;
+function keyValue(s: Source, start: string, entry: (key: string, value: string | null) => void): boolean {
+  let key = start;
   let c = s.next();
 
-  for (; !s.eof && isKeyChar(c); c = s.next()) name += lower(c);
+  for (; !s.eof && isKeyChar(c); c = s.next()) key += lower(c);
 
   while (c === 0x20 || c === 0x09) c = s.next();
 
@@ -190,7 +191,7 @@ function keyValue(s: Source, start: string, entry: (name: string, value: string 
     if (value === null) return false;
   }
 
-  entry(name, value);
+  entry(key, value);
 
   return true;
 }
@@ -198,21 +199,35 @@ function keyValue(s: Source, start: string, entry: (name: string, value: string 
 /** check_submodule_name: not empty, and no `..` path component (either slash separates). */
 const goodName = (name: string) => name !== "" && !name.split(/[/\\]/).includes("..");
 
+/**
+ * The largest .gitmodules grove reads. git refuses only one too large to load; real ones are a few
+ * KiB, and this bounds what one costs to parse.
+ */
+export const GITMODULES_BYTES = 1 << 20;
+
 /** Why a .gitmodules says something git's fsck refuses, or null. */
 function gitmodulesProblem(blob: Buffer): string | null {
+  if (blob.length > GITMODULES_BYTES) return `.gitmodules over ${GITMODULES_BYTES >> 20} MiB`;
+
   // A NUL cuts git's strings short; grove refuses it rather than guess what git read.
   if (blob.includes(0)) return "NUL in .gitmodules";
 
   let problem: string | null = null;
+  // git's parse_config_key(var, "submodule", &name, &key): the name is everything after
+  // "submodule." in the section. Checked once per section, not once per key.
+  let section = "";
+  let good = true;
 
-  readConfig(blob, (name, value) => {
-    const m = /^submodule\.(.*)\.([^.]*)$/s.exec(name);
+  readConfig(blob, (at, key, value) => {
+    if (problem !== null || !at.startsWith("submodule.")) return;
 
-    if (problem !== null || !m) return;
+    // The same string while the section lasts, so this compares by reference.
+    if (at !== section) {
+      section = at;
+      good = goodName(at.slice("submodule.".length));
+    }
 
-    const [, sub = "", key] = m;
-
-    if (!goodName(sub)) problem = `disallowed submodule name: ${sub}`;
+    if (!good) problem = `disallowed submodule name: ${at.slice("submodule.".length)}`;
     else if (key === "url" && value !== null && !goodUrl(value)) problem = `disallowed submodule url: ${value}`;
     else if (key === "path" && value?.startsWith("-")) problem = `disallowed submodule path: ${value}`;
     else if (key === "update" && value?.startsWith("!")) problem = `disallowed submodule update setting: ${value}`;

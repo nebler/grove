@@ -1,0 +1,93 @@
+// The file API's writes against what can land beside them (an emptying, a failed mark), and what
+// they keep of what they touch.
+import assert from "node:assert/strict";
+import { chmodSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { ReadOnlyError } from "../src/errors.js";
+import type { Sql } from "../src/sql.js";
+import { newRepo, push, source, text } from "./repos.js";
+import { memorySql } from "./sqlite.js";
+
+describe("writes", () => {
+  it("a commit or updateRefs whose transaction starts after a clear lands nothing: read-only is read in it", async () => {
+    const inner = memorySql();
+    let before: (() => Promise<void>) | null = null;
+
+    // Runs `before` (the clear) right before the next transaction a write opens.
+    const sql: Sql = {
+      execute: (q, ...p) => inner.execute(q, ...p),
+      transaction: async (fn) => {
+        const f = before;
+
+        before = null;
+        await f?.();
+
+        return inner.transaction(fn);
+      },
+    };
+
+    for (const write of ["commit", "updateRefs"] as const) {
+      const repo = await newRepo(sql);
+      const { commit } = await repo.commit({ changes: { a: "1" }, message: "1" });
+
+      before = () => repo.clear();
+
+      const attempt = write === "commit"
+        ? repo.commit({ changes: { b: "after the clear" }, message: "2" })
+        : repo.updateRefs([{ name: "refs/heads/x", expect: null, to: commit }]);
+
+      await assert.rejects(attempt, ReadOnlyError, write);
+      assert.deepEqual(await repo.refs(), new Map(), write);
+      assert.equal((await repo.metrics()).objects, 0, write);
+      await inner.execute("DELETE FROM meta");
+    }
+  });
+
+  it("a push whose mark fails to be written leaves no push counted: gc runs after it", async () => {
+    const inner = memorySql();
+    let fail = true;
+
+    const sql: Sql = {
+      execute: (q, ...p) => {
+        if (fail && p[0] === "pushStarted") {
+          fail = false;
+
+          return Promise.reject(new Error("disk busy"));
+        }
+
+        return inner.execute(q, ...p);
+      },
+      transaction: (fn) => inner.transaction(fn),
+    };
+
+    const repo = await newRepo(sql);
+
+    await assert.rejects(repo.receive(Buffer.alloc(0), []), /disk busy/);
+    assert.deepEqual(await repo.receive(Buffer.alloc(0), []), { unpack: "ok", results: [], moved: [] });
+    assert.ok("deleted" in (await repo.gc()));
+  });
+
+  it("a commit keeps an executable file executable, and reads, logs and diffs at an annotated tag's name", async () => {
+    const git = source();
+    const repo = await newRepo();
+
+    try {
+      git.write("run.sh", "#!/bin/sh\n");
+      chmodSync(join(git.dir, "run.sh"), 0o755);
+      git.commit("executable");
+      git.run("tag", "-a", "v2", "-m", "v2");
+      await push(git, repo, ["main", "refs/tags/v1=v1", "refs/tags/v2=v2"]);
+      await repo.commit({ changes: { "run.sh": "#!/bin/sh\necho hi\n", "README.md": "new" }, message: "edit" });
+
+      assert.equal((await repo.stat("main", "run.sh"))?.mode, "100755");
+      assert.equal((await repo.stat("main", "README.md"))?.mode, "100644");
+      assert.equal(text(await repo.read("v1", "README.md")), "hello again\n");
+      assert.equal(text(await repo.read("refs/tags/v2", "run.sh")), "#!/bin/sh\n");
+      assert.deepEqual((await repo.log("v2")).map((c) => c.message), ["executable\n", "second\n", "first\n"]);
+      assert.deepEqual(await repo.diff("v1", "v2"), [{ path: "run.sh", status: "added" }]);
+    } finally {
+      git.remove();
+    }
+  });
+});

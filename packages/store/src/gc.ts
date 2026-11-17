@@ -64,7 +64,9 @@ export async function reachable(d: Sql, roots: string[], known: ReadonlySet<stri
 
       for (const r of rows) {
         seen.add(r.oid);
-        next.push(...pointsAt(r.type, decompress(Buffer.from(r.zh, "hex"), r.size), seen));
+
+        // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
+        for (const o of pointsAt(r.type, decompress(Buffer.from(r.zh, "hex"), r.size), seen)) next.push(o);
       }
     });
 
@@ -155,7 +157,7 @@ export async function collectGarbage(d: Sql, { log, busy }: GcContext): Promise<
     ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Sql) => quarantine(tx, part)),
     ...chunks(held, MOVE_ROWS).map((part) => (tx: Sql) => release(tx, part)),
     ...batchesOf(dead).map((b) => async (tx: Sql) => {
-      for (const table of ["objects", "deltas", "quarantine"]) await tx.execute(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
+      for (const table of ["objects", "deltas", "quarantine", "special"]) await tx.execute(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
     }),
   ];
 

@@ -51,7 +51,7 @@ describe("gitHttp, with git as the client", () => {
   const pushes: GitHttpResult["push"][] = [];
 
   before(async () => {
-    repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 1000, maxFileBytes: 256 << 10 } });
+    repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 1000, maxFileBytes: 256 << 10, maxRefBytes: 4 << 10 } });
     await repo.init({ defaultBranch: "main" });
     server = createServer((req, res) => {
       const origin = `http://${req.headers.host ?? "localhost"}`;

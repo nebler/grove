@@ -40,11 +40,23 @@ function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
   return headers;
 }
 
+// The namespace's ArtifactsError codes, as HTTP statuses; anything else is a 502 with a fixed body.
+const STATUS = new Map([["INVALID_REPO_NAME", 400], ["INVALID_INPUT", 400], ["FORK_IN_PROGRESS", 409], ["IMPORT_IN_PROGRESS", 409]]);
+
+function statusOf(e: Error): number {
+  // RivetKit's own "not found" (an actor or namespace nobody made) has codes of its own.
+  if (/not.found/i.test(RivetError.isRivetError(e) ? e.code : "") || /not.found/i.test(e.message)) return 404;
+
+  return (RivetError.isRivetError(e) ? STATUS.get(e.code) : undefined) ?? 502;
+}
+
 function fail(res: ServerResponse, e: Error) {
-  const notFound = (RivetError.isRivetError(e) && (e.code === "not_found" || e.code === "NOT_FOUND")) || /not.found/i.test(e.message);
+  const status = statusOf(e);
+
+  if (status === 502) console.error("front door: request failed", e);
 
   if (res.headersSent) res.destroy(e);
-  else res.writeHead(notFound ? 404 : 502).end(`${notFound ? "repository not found" : e.message}\n`);
+  else res.writeHead(status).end(`${status === 404 ? "repository not found" : status === 502 ? "upstream failed" : e.message}\n`);
 }
 
 /** Streams one git request to its repo's actor through Rivet's gateway, both ways. */

@@ -61,7 +61,7 @@ async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer):
   log.info("push stored", { objects: n, transactions: batches, ms: Math.round(performance.now() - t) });
 }
 
-const refused = (moves: RefMove[], unpack: string, reason: string): ReceiveResult => ({
+export const refused = (moves: RefMove[], unpack: string, reason: string): ReceiveResult => ({
   unpack,
   results: moves.map((m) => ({ name: m.name, ok: false, reason })),
   moved: [],

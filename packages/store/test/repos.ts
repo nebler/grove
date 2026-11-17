@@ -10,7 +10,7 @@ export const text = (b: Uint8Array | null) => (b === null ? null : Buffer.from(b
 export const author = { name: "agent", email: "agent@grove" };
 
 export async function newRepo(sql: Sql = memorySql(), hooks: Hooks = {}): Promise<Repository> {
-  const repo = new Repository(sql, { hooks, limits: { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20 } });
+  const repo = new Repository(sql, { hooks, limits: { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 } });
 
   await repo.init({ defaultBranch: "main" });
 

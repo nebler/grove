@@ -5,16 +5,17 @@
 // source's gc keeps what they reach while the pages follow. A cursor names its session; one that
 // expired gets a fresh refs page, and the copy starts over (what it has stays). Each page lands in
 // one transaction with its cursor and its runner's fence (lifecycle.ts). Last, the captured refs'
-// graphs are checked (connected.ts) and taken out of quarantine a batch at a time, then the refs land.
+// graphs are checked (connected.ts) and taken out of quarantine a batch at a time, then the refs
+// land a batch at a time.
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, decodeCaptured, decodePage, decodeRows, encodeCaptured, encodePage, encodeRow } from "./copy-pages.js";
-import { MOVE_ROWS, checkConnected, release } from "./connected.js";
+import { MOVE_ROWS, type Want, checkConnected, release } from "./connected.js";
 import { hashObject } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import { checkFence } from "./lifecycle.js";
 import { pin, renewPin } from "./pins.js";
-import { moveRefs } from "./refs.js";
+import { type RefMove, moveRefs } from "./refs.js";
 import { type Sql, chunks } from "./sql.js";
-import { deleteMeta, getDeltas, getMany, getMeta, getRefs, needGc, putDelta, putStored, setMeta } from "./storage.js";
+import { deleteMeta, getDeltas, getMany, getMeta, getRef, getRefs, needGc, putDelta, putStored, setMeta } from "./storage.js";
 
 /** Where a copy is: "refs", then "objects:<session>:<after>", then "deltas:<session>:<after>". */
 export type Cursor = string;
@@ -173,35 +174,48 @@ export async function importPage(d: Sql, page: Buffer, fence: number): Promise<C
 }
 
 /**
- * The last page: each captured ref's graph is checked, and what it found whole is taken out of
- * quarantine MOVE_ROWS at a time (a transaction for every object at once could pass Rivet's limit).
- * A ref's walk stops at what an earlier one released. Then the refs land in one transaction, and
- * what the copy holds that they don't reach (the source's dead objects) is left for gc. A gap (an
- * export session that expired between pages) lands no ref: CopyGap.
+ * The last page: the captured refs' graphs are checked in one walk, and what it found whole is
+ * taken out of quarantine MOVE_ROWS at a time (a transaction for every object at once could pass
+ * Rivet's limit). The walk goes on through objects already out of quarantine: after a crash
+ * between two of those transactions, part of the graph is released and the rest isn't, and the
+ * retry must find the rest. Then the refs land MOVE_ROWS a transaction (each one not yet where it
+ * was captured), and last the copy is marked done. What the copy holds that they don't reach (the
+ * source's dead objects) is left for gc. A gap (an export session that expired between pages)
+ * lands no ref: CopyGap. Each step reads what is left from the database, so any can be repeated.
  */
 async function land(d: Sql, fence: number): Promise<null> {
   const captured = decodeCaptured(Buffer.from((await getMeta(d, "copy:refs")) ?? "", "hex"));
+  const roots = captured.refs.map(([name, oid]): Want => ({ oid, type: name.startsWith("refs/heads/") ? "commit" : null }));
+  // What the source holds, which it checked: unbounded here (each special file parsed once, whatever the retries).
+  const c = await checkConnected(d, roots, { budget: { special: Infinity, inflate: Infinity }, through: true });
 
-  for (const [name, oid] of captured.refs) {
-    const c = await checkConnected(d, oid, name.startsWith("refs/heads/") ? "commit" : null);
+  if (!c.ok) throw new CopyGap(c.reason);
 
-    if (!c.ok) throw new CopyGap(`${name}: ${c.reason}`);
+  for (const part of chunks(c.checked, MOVE_ROWS)) {
+    await d.transaction(async (tx) => {
+      await checkFence(tx, fence);
+      await release(tx, part);
+    });
+  }
 
-    for (const part of chunks(c.checked, MOVE_ROWS)) {
-      await d.transaction(async (tx) => {
-        await checkFence(tx, fence);
-        await release(tx, part);
-      });
-    }
+  for (const part of chunks(captured.refs, MOVE_ROWS)) {
+    await d.transaction(async (tx) => {
+      await checkFence(tx, fence);
+
+      const moves: RefMove[] = [];
+
+      for (const [name, oid] of part) {
+        const at = await getRef(tx, name);
+
+        if (at !== oid) moves.push({ name, expect: at, to: oid });
+      }
+
+      for (const r of await moveRefs(tx, moves)) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
+    });
   }
 
   return d.transaction(async (tx) => {
     await checkFence(tx, fence);
-
-    const results = await moveRefs(tx, captured.refs.map(([name, oid]) => ({ name, expect: null, to: oid })));
-
-    for (const r of results) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
-
     await setMeta(tx, "defaultBranch", captured.defaultBranch);
     await setMeta(tx, "copiedFrom", (await getMeta(tx, "copy:source")) ?? "");
 

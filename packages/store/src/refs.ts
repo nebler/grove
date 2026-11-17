@@ -1,9 +1,9 @@
 // Refs: every move is compare-and-set, all of one call in one transaction, and lands only on a
 // whole graph (connected.ts). Each call that moves a ref advances the repository's generation, in
 // the same transaction, which is how gc learns a ref moved under it (gc.ts).
-import { checkConnected, release } from "./connected.js";
+import { type Budget, budget, checkConnected, release } from "./connected.js";
 import { ZERO } from "./format/objects.js";
-import type { Sql } from "./sql.js";
+import { type Sql, marks } from "./sql.js";
 import { bumpGeneration, getRef, needGc } from "./storage.js";
 
 /** Move `name` from `expect` to `to`; null is "doesn't exist" on either side. */
@@ -36,7 +36,7 @@ export function validRefName(name: string): boolean {
 }
 
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
-async function checkMove(tx: Sql, m: RefMove, current: string | null): Promise<{ reason: string } | { checked: string[]; trusted: Set<string> }> {
+async function checkMove(tx: Sql, m: RefMove, current: string | null, left: Budget): Promise<{ reason: string } | { checked: string[]; trusted: Set<string> }> {
   if (!validRefName(m.name)) return { reason: "invalid ref name" };
 
   if (current !== m.expect) return { reason: "stale info (ref moved)" };
@@ -45,15 +45,18 @@ async function checkMove(tx: Sql, m: RefMove, current: string | null): Promise<{
 
   if (current === null) {
     // A ref can't sit where another ref's directory is, or under one: git keeps refs as files.
-    // Names under `x/` sort between `x/` and `x0`, since '0' is the byte after '/'.
+    // Lookups by the primary key: a ref at one of its directories, or one under its own name
+    // (names under `x/` sort between `x/` and `x0`, since '0' is the byte after '/').
+    const parts = m.name.split("/");
+    const dirs = parts.slice(1, -1).map((_, i) => parts.slice(0, i + 2).join("/"));
+
     const [clash] = await tx.execute<{ name: string }>(
-      "SELECT name FROM refs WHERE (? > name || '/' AND ? < name || '0') OR (name > ? || '/' AND name < ? || '0') LIMIT 1",
-      m.name, m.name, m.name, m.name);
+      `SELECT name FROM refs WHERE name IN (${marks(dirs.length)}) OR (name > ? AND name < ?) LIMIT 1`, ...dirs, `${m.name}/`, `${m.name}0`);
 
     if (clash) return { reason: `conflicts with ${clash.name}` };
   }
 
-  const c = await checkConnected(tx, m.to, m.name.startsWith("refs/heads/") ? "commit" : null);
+  const c = await checkConnected(tx, [{ oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }], { budget: left });
 
   return c.ok ? { checked: c.checked, trusted: c.trusted } : { reason: c.reason };
 }
@@ -62,15 +65,17 @@ async function checkMove(tx: Sql, m: RefMove, current: string | null): Promise<{
  * Applies `moves` in `tx`: each moves only if it is still at `expect` and its target's graph is
  * whole; the others are refused, each on its own. Deletions go first, so one call can replace a
  * ref with one under its name. A move that may leave history no ref reaches (a deletion, or a
- * target whose walk never met the old one) marks the repository as needing gc.
+ * target whose walk never met the old one) marks the repository as needing gc. The moves share
+ * one budget of what their walks read (connected.ts).
  */
 export async function moveRefs(tx: Sql, moves: RefMove[]): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
+  const left = budget();
   let orphans = false;
 
   for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
     const current = await getRef(tx, m.name);
-    const r = await checkMove(tx, m, current);
+    const r = await checkMove(tx, m, current, left);
 
     if ("reason" in r) {
       results.set(m, { name: m.name, ok: false, reason: r.reason });

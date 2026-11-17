@@ -19,6 +19,9 @@ const SCHEMA = [
   // Reads under way that gc must not pull objects from under: a copy of this repository
   // (copy.ts) or a fetch (send.ts). Each keeps what its roots reach until it expires.
   "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)",
+  // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
+  // parsed once in its life (connected.ts): a verdict is a function of the bytes alone.
+  "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
 ];
 
 export async function migrate(d: Sql) {
@@ -210,7 +213,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 /** Empties every table, then runs `after` in the same transaction. */
 export async function clearAll(d: Sql, after: (tx: Sql) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "exports", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "special", "exports", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
 
     await after(tx);
   });

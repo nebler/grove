@@ -3,15 +3,16 @@
 // New objects wait in quarantine until a ref move checks them; one out of quarantine is known
 // whole, so the walk stops there, as git's stops at what the refs reach. Each blob a new tree
 // names .gitmodules or .gitattributes is checked as that file, new or not, as git's fsck_finish
-// does: one blob can have both names.
+// does (one blob can have both names), at most once in its life: its verdict is kept.
 import { fsckObject, specialFiles } from "./format/fsck.js";
 import { type SpecialFile, specialFileProblem } from "./format/gitmodules.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseRawTree, parseTag } from "./format/objects.js";
+import { INFLATE_BYTES } from "./format/pack-index.js";
 import { decompress } from "./format/zlib.js";
 import { type Sql, inBatches, marks } from "./sql.js";
-import { getObject } from "./storage.js";
+import { getObject, objectSize } from "./storage.js";
 
-interface Want {
+export interface Want {
   oid: string;
   /** The type whatever names it says it is; null for a ref outside refs/heads/. */
   type: ObjectType | null;
@@ -22,7 +23,32 @@ export type Connectivity =
   | { ok: true; checked: string[]; trusted: Set<string> }
   | { ok: false; reason: string };
 
-// `zh`: a quarantined commit's, tree's or tag's content (hex, as storage.ts reads BLOBs), to walk on.
+/**
+ * What one call that moves refs may read to check them. A push's walk can reach objects stored
+ * before, which its pack's bounds don't cover: special files (a blob's verdict is kept once
+ * parsed, in the `special` table, so it costs nothing again), and what earlier refused pushes left
+ * in quarantine, read again by every walk that reaches it until gc.
+ */
+export interface Budget {
+  /** Bytes of .gitmodules and .gitattributes not checked before. */
+  special: number;
+  /** Bytes of commits, trees and tags inflated: a pack's own bound (INFLATE_BYTES). */
+  inflate: number;
+}
+
+export const SPECIAL_BYTES = 64 << 20;
+
+/** A call's budget, shared by its moves. */
+export const budget = (): Budget => ({ special: SPECIAL_BYTES, inflate: INFLATE_BYTES });
+
+export interface Walk {
+  /** What is left of the call's budget. */
+  budget: Budget;
+  /** Walk on through objects out of quarantine too: a copy's last step, which may have released part of its graph before a crash. */
+  through?: boolean;
+}
+
+// `zh`: a commit's, tree's or tag's content to check (hex, as storage.ts reads BLOBs), to walk on.
 type FoundRow = { oid: string; type: ObjectType; size: number; quarantined: number; zh: string | null };
 
 /** What a well-formed commit, tree or tag names: the objects a clone needs beside it. */
@@ -45,13 +71,13 @@ function named(type: ObjectType, data: Buffer): Want[] {
   return parseRawTree(data).flatMap((e): Want[] => (e.mode === SUBMODULE_MODE ? [] : [{ oid: e.oid, type: e.mode === TREE_MODE ? "tree" : "blob" }]));
 }
 
-async function found(d: Sql, oids: string[]): Promise<Map<string, FoundRow>> {
+async function found(d: Sql, oids: string[], through: boolean): Promise<Map<string, FoundRow>> {
   const out = new Map<string, FoundRow>();
 
   await inBatches(oids, async (part) => {
     const rows = await d.execute<FoundRow>(
-      `SELECT o.oid, o.type, o.size, q.oid IS NOT NULL AS quarantined, CASE WHEN q.oid IS NOT NULL AND o.type <> 'blob' THEN hex(o.z) END AS zh
-       FROM objects o LEFT JOIN quarantine q ON q.oid = o.oid WHERE o.oid IN (${marks(part.length)})`, ...part);
+      `SELECT o.oid, o.type, o.size, q.oid IS NOT NULL AS quarantined, CASE WHEN (q.oid IS NOT NULL OR ?) AND o.type <> 'blob' THEN hex(o.z) END AS zh
+       FROM objects o LEFT JOIN quarantine q ON q.oid = o.oid WHERE o.oid IN (${marks(part.length)})`, through ? 1 : 0, ...part);
 
     for (const r of rows) out.set(r.oid, r);
   });
@@ -60,19 +86,63 @@ async function found(d: Sql, oids: string[]): Promise<Map<string, FoundRow>> {
 }
 
 /**
- * Walks what `tip` reaches through quarantined objects. Ok with the quarantined objects it
- * found whole (for `release`), or the first missing, mistyped or malformed object.
+ * Checks each special file's blob as each name it has, as git's fsck_finish does. A verdict kept
+ * from before is used as it is; a blob not checked before is read, charged to the budget, and its
+ * verdict kept. One at a time: each is at most a file's limit.
  */
-export async function checkConnected(d: Sql, tip: string, type: ObjectType | null): Promise<Connectivity> {
+async function checkSpecial(d: Sql, special: Map<string, Set<SpecialFile>>, budget: Budget): Promise<string | null> {
+  const kept = new Map<string, string | null>();
+
+  await inBatches([...special.keys()], async (part) => {
+    const rows = await d.execute<{ oid: string; kind: string; problem: string | null }>(
+      `SELECT oid, kind, problem FROM special WHERE oid IN (${marks(part.length)})`, ...part);
+
+    for (const r of rows) kept.set(`${r.oid} ${r.kind}`, r.problem);
+  });
+
+  for (const [oid, kinds] of special) {
+    let data: Buffer | null = null;
+
+    for (const kind of kinds) {
+      let problem = kept.get(`${oid} ${kind}`);
+
+      if (problem === undefined) {
+        if (data === null) {
+          const size = (await objectSize(d, oid)) ?? 0;
+
+          if (size > budget.special) return `over ${SPECIAL_BYTES >> 20} MiB of .gitmodules and .gitattributes to check at once`;
+
+          budget.special -= size;
+          data = (await getObject(d, oid))?.data ?? Buffer.alloc(0);
+        }
+
+        problem = specialFileProblem(kind, data);
+        await d.execute("INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
+      }
+
+      if (problem !== null) return `blob ${oid}: ${problem}`;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Walks what `roots` reach through quarantined objects (all objects, `through`), breadth first.
+ * Ok with the quarantined objects it found whole (for `release`), or the first missing,
+ * mistyped or malformed object. Linear in what it walks: each object is read and checked once.
+ */
+export async function checkConnected(d: Sql, roots: Want[], walk: Walk): Promise<Connectivity> {
+  const through = walk.through ?? false;
   const typeOf = new Map<string, ObjectType>();
   const checked: string[] = [];
   const trusted = new Set<string>();
   // Each special file's blob, with every name it has.
   const special = new Map<string, Set<SpecialFile>>();
-  let frontier: Want[] = [{ oid: tip, type }];
+  let frontier: Want[] = roots;
 
   while (frontier.length) {
-    const rows = await found(d, [...new Set(frontier.map((w) => w.oid))].filter((o) => !typeOf.has(o)));
+    const rows = await found(d, [...new Set(frontier.map((w) => w.oid))].filter((o) => !typeOf.has(o)), through);
     const next: Want[] = [];
 
     for (const w of frontier) {
@@ -88,14 +158,14 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
 
       typeOf.set(w.oid, t);
 
-      if (!row.quarantined) {
-        trusted.add(w.oid);
-        continue;
-      }
-
-      checked.push(w.oid);
+      if (row.quarantined) checked.push(w.oid);
+      else trusted.add(w.oid);
 
       if (row.zh === null) continue;
+
+      if (row.size > walk.budget.inflate) return { ok: false, reason: `over ${INFLATE_BYTES >> 20} MiB of commits, trees and tags to check at once` };
+
+      walk.budget.inflate -= row.size;
 
       const data = decompress(Buffer.from(row.zh, "hex"), row.size);
       const problem = fsckObject(t, data);
@@ -104,24 +174,16 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
 
       if (t === "tree") for (const f of specialFiles(data)) special.set(f.oid, (special.get(f.oid) ?? new Set()).add(f.kind));
 
-      next.push(...named(t, data));
+      // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
+      for (const n of named(t, data)) next.push(n);
     }
 
     frontier = next;
   }
 
-  // One at a time: each is at most a file's limit. The walk found them all.
-  for (const [oid, kinds] of special) {
-    const data = (await getObject(d, oid))?.data ?? Buffer.alloc(0);
+  const problem = await checkSpecial(d, special, walk.budget);
 
-    for (const kind of kinds) {
-      const problem = specialFileProblem(kind, data);
-
-      if (problem !== null) return { ok: false, reason: `blob ${oid}: ${problem}` };
-    }
-  }
-
-  return { ok: true, checked, trusted };
+  return problem === null ? { ok: true, checked, trusted } : { ok: false, reason: problem };
 }
 
 /**

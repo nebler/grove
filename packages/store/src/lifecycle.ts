@@ -3,14 +3,18 @@
 // number larger for each runner, and lands only if no larger one has: a fencing token. `seal`,
 // the last, retires its fence too.
 import { ConflictError, FencedError } from "./errors.js";
+import { MOVE_ROWS } from "./connected.js";
 import { collectGarbage } from "./gc.js";
 import { moveRefs } from "./refs.js";
 import type { Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, fullRef, getMeta, getRefs, needGc, readSettings, setMeta, writeSettings } from "./storage.js";
+import { deleteMeta, fullRef, getMeta, needGc, readSettings, setMeta, writeSettings } from "./storage.js";
 
 /** Refuses a write whose fence is older than the last that landed, or as old as one that sealed. */
 export async function checkFence(tx: Sql, fence: number): Promise<void> {
+  // NaN fails every comparison below, so it would pass unrecorded.
+  if (!Number.isSafeInteger(fence) || fence < 1) throw new Error(`not a fence: ${fence}`);
+
   const current = Number((await getMeta(tx, "fence")) ?? 0);
 
   if (fence < current || (fence === current && (await getMeta(tx, "sealed")) !== null)) throw new FencedError(fence, current);
@@ -35,32 +39,40 @@ export interface SealOptions {
 }
 
 /**
- * The last writes of making a repository, each fenced: the refs it drops and the source's pins
- * gone (a fork's readers are the source's), then, if it dropped any, a gc of what only they
- * reached, then its settings and its fence retired. Nothing reads or writes a
- * repository being made, so the dropped history is gone before anyone can name it. Each step is
- * safe to repeat, by this runner or a later one.
+ * The last writes of making a repository, each fenced: the refs it drops (MOVE_ROWS a
+ * transaction, read again each time, so a retry drops what is left) and the source's pins gone
+ * (a fork's readers are the source's), then, if it dropped any, a gc of what only they reached,
+ * then its settings and its fence retired. Nothing reads or writes a repository being made, so
+ * the dropped history is gone before anyone can name it. Each step is safe to repeat, by this
+ * runner or a later one.
  */
 export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): Promise<void> {
   const keep = fullRef((await readSettings(d)).defaultBranch);
 
-  await d.transaction(async (tx) => {
-    await checkFence(tx, fence);
-    await tx.execute("DELETE FROM exports");
+  for (let more = true; more;) {
+    more = await d.transaction(async (tx) => {
+      await checkFence(tx, fence);
+      await tx.execute("DELETE FROM exports");
 
-    if (opts.defaultBranchOnly) {
-      const drop = [...(await getRefs(tx))].flatMap(([name, oid]) => (name === keep ? [] : [{ name, expect: oid, to: null }]));
-      const refused = (await moveRefs(tx, drop)).find((r) => !r.ok);
+      const left = opts.defaultBranchOnly ? await tx.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs WHERE name <> ? LIMIT ?", keep, MOVE_ROWS) : [];
 
-      if (refused) throw new ConflictError(refused.name, null, null);
+      if (left.length) {
+        const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })))).find((r) => !r.ok);
 
-      // On disk, so a retry after a crash still collects what the dropped refs reached.
-      if (drop.length) await setMeta(tx, "sealGc", "1");
-    }
+        if (refused) throw new ConflictError(refused.name, null, null);
 
-    // A copy, or a fork of a repository with a push under way, holds objects no ref reaches.
-    if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
-  });
+        // On disk, so a retry after a crash still collects what the dropped refs reached.
+        await setMeta(tx, "sealGc", "1");
+
+        return true;
+      }
+
+      // A copy, or a fork of a repository with a push under way, holds objects no ref reaches.
+      if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
+
+      return false;
+    });
+  }
 
   if ((await getMeta(d, "sealGc")) !== null) {
     await collectGarbage(d, {

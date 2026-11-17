@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib";
 import { ZERO } from "./format/objects.js";
 import { InputError } from "./errors.js";
 import { FLUSH, pkt, readPktLines } from "./format/pktline.js";
-import { type ReceiveResult, tooLargePush } from "./receive.js";
+import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
 import { type RefMove, oidOrNull } from "./refs.js";
 import type { Repository } from "./repository.js";
 import { RECEIVE_RESULT, bytes, text } from "./responses.js";
@@ -169,7 +169,10 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
   const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
   const { lines, end } = readPktLines(body);
   const moves = parseMoves(lines);
-  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(end), moves);
+  const { maxPushBytes, maxRefBytes } = repo.limits;
+  // Every ref moves in one transaction, so their number is bounded here, before anything is stored.
+  const refsWhy = `ref updates over ${maxRefBytes >> 10} KiB`;
+  const push = end > maxRefBytes ? refused(moves, refsWhy, refsWhy) : tooLarge ? tooLargePush(moves, maxPushBytes) : await repo.receive(body.subarray(end), moves);
 
   return { response: report(push), push };
 }
