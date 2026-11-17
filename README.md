@@ -7,9 +7,10 @@ Four packages ([docs/store-design.md](docs/store-design.md)), a pnpm workspace. 
 and the test behind each promise: [docs/guarantees.md](docs/guarantees.md).
 
 - `packages/store` (`grove-store`): the primitive. A `Repository` on any SQL database: git's objects
-  (compressed) and refs, every ref move compare-and-set and only onto a whole graph; files (`read`, `stat`, `list`, `commit`) and
+  (compressed) and refs, every ref move compare-and-set and only onto a whole graph that passes
+  `git fsck --strict`'s checks; files (`read`, `stat`, `list`, `commit`) and
   history (`log`, `diff`, `readCommit`, `readTree`, `readBlob`) over them; packs in (`receive`) and out
-  (`send`, with the deltas pushes brought); `gc` of what no ref reaches; a page-by-page copy. `gitHttp`
+  (`send`, with the deltas pushes brought; only what refs reach); `gc` of what no ref or reader reaches; a page-by-page copy. `gitHttp`
   serves git's smart HTTP (fetch over protocol v2 with negotiation, v1 for old clients; push over v1)
   for any host. `format/`: git's formats as pure functions. Knows nothing of Rivet.
 - `packages/artifacts` (`grove-artifacts`): Cloudflare Artifacts' rules: a `Namespace` on SQL (repos
@@ -17,8 +18,8 @@ and the test behind each promise: [docs/guarantees.md](docs/guarantees.md).
   a host's fork depth) / delete flows over a `RepoHost`, names, limits and error codes.
 - `packages/rivet` (`grove-rivet`): the host. One repo incarnation = one actor, one namespace = one actor, wired to
   the two packages; `branchMoved` events for every ref change (commits, pushes, `updateRefs`); gc on a
-  schedule after a failed or interrupted push; a front door that maps `http://host:8787/<ns>/<repo>.git`
-  to the repo's actor.
+  schedule whenever the repository says it may hold objects no ref reaches (`needsGc`); a front door
+  that maps `http://host:8787/<ns>/<repo>.git` to the repo's actor, and makes no actor itself.
 - OpenOrange's binding (`env.ARTIFACTS`) is the other host: thin Durable Objects over the store and
   artifacts packages, in OpenOrange's branch `feat/artifacts-binding`; its runtime build bundles them.
 
@@ -27,8 +28,8 @@ port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.
 then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. grove's own log lines are logfmt on stdout (`GROVE_LOG_LEVEL=warn` for fewer). Without `SELFHOST=1`, RivetKit starts its own engine.
 `MANY=1` adds 30 repos pushed to and cloned at once. A run deletes every repo it made. A second, isolated instance (own network
 namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
-GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (95 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
-instance, 2026-11-17). Unit tests: `pnpm check` (66, real git as the oracle; the lifecycle races forced with a paused host).
+GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (106 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
+instance, 2026-11-17). Unit tests: `pnpm check` (72, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host).
 
 Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 [anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
@@ -60,13 +61,16 @@ computes no deltas of its own.
 | one file | 32 MiB (in a push, and in the file API's `commit`) |
 | repo name | a letter or digit, then letters, digits, `.`, `_`, `-`; at most 63 |
 | errors | the namespace API sends Cloudflare's numeric code as `metadata.code` beside the string `code`: INVALID_INPUT 10100, INVALID_REPO_NAME 10101, INVALID_TTL 10103, NOT_FOUND 10200, ALREADY_EXISTS 10201, FORK_IN_PROGRESS 10303, INTERNAL_ERROR 10400 |
-| what a request may cost | a fetch's body 8 MiB (and again gunzipped), a push's 64 MiB; each pack entry inflated only up to the size its header claims; delta bases held at once 256 MiB. Over: refused, nothing stored |
+| what a request may cost | a fetch's body 8 MiB (and again gunzipped), a push's 64 MiB; each pack entry inflated only up to the size its header claims; delta bases held at once 256 MiB; a pack's objects and deltas 1 GiB inflated in all; deltas resolved in linear time in any order. Over: refused, nothing stored |
 | fork depth | Rivet refuses a fork of an actor 16 forks deep (`fork_too_deep`); grove then copies (`mode: "copy"`, 4 MiB pages, resumable), and the copy starts a new chain |
 
-Garbage: a push marks itself in meta; a repo that wakes with the mark (the process died mid-push), or
-whose push failed, schedules `gc` (`GROVE_GC_DELAY_MS`, 10 min; OpenOrange: a durable alarm,
-`ORANGE_ARTIFACTS_GC_DELAY_MS`). It waits for pushes under way, keeps what copies under way captured,
-and each delete transaction (at most 500 rows, 32 MiB) rolls back if a push or commit began since marking.
+Garbage: the repository keeps a `gcNeeded` mark on disk whenever it may hold objects no ref reaches (a
+refused, failed or killed push, a push that brought more than its refs reach, a branch deleted or moved
+off its history, a fork's dropped branches); the host asks `needsGc()` on start and after each write and
+schedules `gc` (`GROVE_GC_DELAY_MS`, 10 min, a second for a fork; OpenOrange: a durable alarm,
+`ORANGE_ARTIFACTS_GC_DELAY_MS`). gc waits for pushes and copies under way, keeps what fetches and copies
+under way pinned, and each delete transaction (at most 500 rows, 32 MiB) deletes nothing if a ref moved or
+a pin was made since marking (a generation in the database, `gc.ts`).
 
 ## Memory with many repos awake (`MANY=1`: 30 repos, express's first 1,279 then 2,279 commits each)
 
@@ -92,6 +96,7 @@ Two RivetKit 3.1.1 behaviours worked around here, worth reporting upstream:
 ## Not in the prototype
 
 Protocol v2 for push (git doesn't use it); deltas grove computes itself (for objects that arrived
-whole); Cloudflare's 1 MiB of ref updates per push and 100,000 entries per folder; per-repo storage
+whole); checks of what a `.gitmodules` file says (git's fsck checks its URLs and paths; grove only that it
+is a file); Cloudflare's 1 MiB of ref updates per push and 100,000 entries per folder; per-repo storage
 quotas; Cloudflare's `import()`; published packages (OpenOrange bundles grove's source at build
 time); migrating data from before 2026-11-17 (repos were addressed by name then).
