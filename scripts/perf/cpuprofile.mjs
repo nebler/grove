@@ -32,11 +32,17 @@ function kind(id) {
     const { url, functionName } = byId.get(cur).callFrame;
 
     if (!url) continue;
+
     if (/zlib/.test(url)) return "zlib (node:zlib)";
+
     if (/crypto|hash/.test(url) || /hash/i.test(functionName)) return "hashing (node:crypto)";
+
     if (/rivetkit/.test(url)) return "RivetKit (incl. its SQLite binding)";
+
     if (/\/store\/src\//.test(url)) return "grove-store JS";
+
     if (/\/(rivet|artifacts)\/src\//.test(url)) return "grove host JS";
+
     if (url.startsWith("node:")) return `node internals (${url.split("/")[0]})`;
 
     return "other dependencies";
@@ -81,9 +87,15 @@ const pct = (ms) => `${((100 * ms) / wall).toFixed(1)}%`;
 const top = (m, n) => [...m].sort((a, b) => (b[1].ms ?? b[1]) - (a[1].ms ?? a[1])).slice(0, n);
 
 console.log(`profile: ${wall.toFixed(0)} ms, ${p.samples.length} samples\n`);
+
 console.log("by kind of work (the leaf's nearest JS frame)\tms\tshare");
+
 for (const [k, ms] of top(kinds, 99)) console.log(`${k}\t${ms.toFixed(0)}\t${pct(ms)}`);
+
 console.log(`\ngrove's functions, inclusive\tms\tshare\tfirst s\tlast s`);
+
 for (const [l, e] of top(incl, rows)) console.log(`${l}\t${e.ms.toFixed(0)}\t${pct(e.ms)}\t${(e.first / 1000).toFixed(2)}\t${(e.last / 1000).toFixed(2)}`);
+
 console.log("\nself time\tms\tshare");
+
 for (const [l, ms] of top(self, rows)) console.log(`${l}\t${ms.toFixed(0)}\t${pct(ms)}`);
