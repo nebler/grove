@@ -1,4 +1,5 @@
-// Git's objects: their ids, and the encodings of trees, commits and tags.
+// Git's objects: their ids, and the encodings of trees, commits and tags, read the way git reads
+// them. What makes one well formed is fsck.ts's job; these read what is there.
 import { createHash } from "node:crypto";
 
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
@@ -12,15 +13,26 @@ export function hashObject(type: ObjectType, data: Uint8Array): string {
   return createHash("sha1").update(`${type} ${data.length}\0`).update(data).digest("hex");
 }
 
+/** A tree entry as callers see it: its name as text (UTF-8; other bytes become U+FFFD). */
 export interface TreeEntry {
   mode: string;
   name: string;
   oid: string;
 }
 
-export function parseTree(data: Uint8Array): TreeEntry[] {
+/** A tree entry with its name as the bytes git stores, which need not be UTF-8. */
+export interface RawEntry {
+  mode: string;
+  name: Buffer;
+  oid: string;
+}
+
+export const TREE_MODE = "40000";
+export const SUBMODULE_MODE = "160000";
+
+export function parseRawTree(data: Uint8Array): RawEntry[] {
   const b = Buffer.from(data);
-  const out: TreeEntry[] = [];
+  const out: RawEntry[] = [];
   let p = 0;
 
   while (p < b.length) {
@@ -29,23 +41,25 @@ export function parseTree(data: Uint8Array): TreeEntry[] {
 
     if (sp < 0 || nul < 0 || nul + 21 > b.length) throw new Error("truncated tree entry");
 
-    out.push({
-      mode: b.subarray(p, sp).toString("ascii"),
-      name: b.subarray(sp + 1, nul).toString("utf8"),
-      oid: b.subarray(nul + 1, nul + 21).toString("hex"),
-    });
+    out.push({ mode: b.subarray(p, sp).toString("latin1"), name: b.subarray(sp + 1, nul), oid: b.subarray(nul + 1, nul + 21).toString("hex") });
     p = nul + 21;
   }
 
   return out;
 }
 
-/** Encodes a tree in git's order: by name, with directories compared as if they ended in "/". */
-export function encodeTree(entries: TreeEntry[]): Buffer {
-  const key = (e: TreeEntry) => Buffer.from(e.mode === "40000" ? `${e.name}/` : e.name);
-  const sorted = entries.toSorted((a, b) => Buffer.compare(key(a), key(b)));
+export function parseTree(data: Uint8Array): TreeEntry[] {
+  return parseRawTree(data).map((e) => ({ mode: e.mode, name: e.name.toString("utf8"), oid: e.oid }));
+}
 
-  return Buffer.concat(sorted.flatMap((e) => [Buffer.from(`${e.mode} ${e.name}\0`), Buffer.from(e.oid, "hex")]));
+/** The key git sorts a tree's entries by: the name, with a directory's compared as if it ended in "/". */
+export const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, Buffer.from("/")]) : e.name);
+
+/** Encodes a tree in git's order. */
+export function encodeTree(entries: RawEntry[]): Buffer {
+  const sorted = entries.toSorted((a, b) => Buffer.compare(sortKey(a), sortKey(b)));
+
+  return Buffer.concat(sorted.flatMap((e) => [Buffer.from(`${e.mode} `), e.name, Buffer.from([0]), Buffer.from(e.oid, "hex")]));
 }
 
 export interface Commit {
@@ -56,21 +70,38 @@ export interface Commit {
   message: string;
 }
 
-export function parseCommit(data: Uint8Array): Commit {
-  const s = dec.decode(data);
+/** A commit's or tag's header lines (before the first blank line, one character per byte), and what follows. */
+interface Header {
+  lines: string[];
+  body: string;
+}
+
+function headerOf(data: Uint8Array): Header {
+  const s = Buffer.from(data).toString("latin1");
   const split = s.indexOf("\n\n");
-  const head = split < 0 ? s : s.slice(0, split);
-  const c: Commit = { tree: "", parents: [], author: "", committer: "", message: split < 0 ? "" : s.slice(split + 2) };
+  const head = split < 0 ? s.replace(/\n$/, "") : s.slice(0, split);
 
-  for (const line of head.split("\n")) {
-    const sp = line.indexOf(" ");
-    const k = line.slice(0, sp);
-    const v = line.slice(sp + 1);
+  return { lines: head.split("\n"), body: split < 0 ? "" : s.slice(split + 2) };
+}
 
-    if (k === "tree") c.tree = v;
-    else if (k === "parent") c.parents.push(v);
-    else if (k === "author") c.author = v;
-    else if (k === "committer") c.committer = v;
+const text = (latin1: string) => dec.decode(Buffer.from(latin1, "latin1"));
+
+/**
+ * Reads a commit as git does (commit.c's parse_commit_buffer): the tree on the first line, the
+ * parents on the lines right after it, then the first author and committer lines.
+ */
+export function parseCommit(data: Uint8Array): Commit {
+  const { lines, body } = headerOf(data);
+  const c: Commit = { tree: "", parents: [], author: "", committer: "", message: text(body) };
+  let i = 0;
+
+  if (lines[0]?.startsWith("tree ")) c.tree = lines[i++]?.slice(5) ?? "";
+
+  for (; lines[i]?.startsWith("parent ") === true; i++) c.parents.push(lines[i]?.slice(7) ?? "");
+
+  for (const line of lines.slice(i)) {
+    if (!c.author && line.startsWith("author ")) c.author = text(line.slice(7));
+    else if (!c.committer && line.startsWith("committer ")) c.committer = text(line.slice(10));
   }
 
   return c;
@@ -82,19 +113,23 @@ export function encodeCommit(c: Commit): Buffer {
   return Buffer.from(`${lines.join("\n")}\n\n${c.message}`);
 }
 
-/** The object an annotated tag points at. */
-export function tagTarget(data: Uint8Array): string | null {
-  return /^object ([0-9a-f]{40})/.exec(dec.decode(data))?.[1] ?? null;
-}
-
 const OBJECT_TYPES = new Set<string>(["commit", "tree", "blob", "tag"]);
 
-const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined && OBJECT_TYPES.has(s);
+export const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined && OBJECT_TYPES.has(s);
 
-/** The type an annotated tag says its object is. */
-export function tagTargetType(data: Uint8Array): ObjectType | null {
-  const t = /^type (\w+)$/m.exec(dec.decode(data))?.[1];
-
-  return isObjectType(t) ? t : null;
+export interface Tag {
+  object: string;
+  type: ObjectType;
 }
 
+/** An annotated tag's object and the type it says that is, from its first two lines as git reads them; null if they aren't there. */
+export function parseTag(data: Uint8Array): Tag | null {
+  const { lines } = headerOf(data);
+  const object = /^object ([0-9a-f]{40})$/.exec(lines[0] ?? "")?.[1];
+  const type = /^type (.*)$/.exec(lines[1] ?? "")?.[1];
+
+  return object !== undefined && isObjectType(type) ? { object, type } : null;
+}
+
+/** The object an annotated tag points at. */
+export const tagTarget = (data: Uint8Array): string | null => parseTag(data)?.object ?? null;

@@ -1,13 +1,14 @@
 // The pack a fetch gets: the objects select.ts chose, each as the delta it was pushed as when
-// its base is in the pack or on the client.
+// its base is in the pack or on the client. A fetch may want only what the refs reach, and pins
+// its wants (pins.ts) until its pack is sent, so a gc meanwhile can't take objects from under it.
+import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
-import { type Selection, followTags, selectObjects } from "./select.js";
+import { PIN_MS, pin, renewPin, unpin } from "./pins.js";
+import { type Selection, followTags, selectObjects, unreachable } from "./select.js";
 import type { Log } from "./seams.js";
-import type { Sql } from "./sql.js";
+import { READ_BATCH, type Sql } from "./sql.js";
 import { deltaBases, getDeltas, getMany } from "./storage.js";
-
-const READ_BATCH = 400;
 
 // Longest delta chain we send, as git's pack.depth: chains grow with each push that deltas
 // against what the server had, and a client resolves each link.
@@ -120,8 +121,24 @@ async function planPack(d: Sql, { oids, known }: Selection, thin: boolean): Prom
   return { order, base };
 }
 
-async function* packEntries(d: Sql, { order, base }: Plan): AsyncGenerator<PackEntry> {
+async function* packEntries(d: Sql, { order, base }: Plan, pinned: string): AsyncGenerator<PackEntry> {
+  try {
+    yield* entriesOf(d, order, base, pinned);
+  } finally {
+    await unpin(d, pinned);
+  }
+}
+
+async function* entriesOf(d: Sql, order: string[], base: Map<string, string>, pinned: string): AsyncGenerator<PackEntry> {
+  let renewed = Date.now();
+
   for (let i = 0; i < order.length; i += READ_BATCH) {
+    // A slow client keeps its pin: renewed well before it would expire, not on every batch.
+    if (Date.now() - renewed > PIN_MS / 4) {
+      await renewPin(d, pinned);
+      renewed = Date.now();
+    }
+
     const part = order.slice(i, i + READ_BATCH);
     const objs = await getMany(d, part.filter((o) => !base.has(o)));
     const deltas = await getDeltas(d, part.filter((o) => base.has(o)));
@@ -137,16 +154,35 @@ async function* packEntries(d: Sql, { order, base }: Plan): AsyncGenerator<PackE
   }
 }
 
-/** The pack of what `wants` reach beyond the `common` objects the client has. */
+/**
+ * The pack of what `wants` reach beyond the `common` objects the client has; InputError (git's
+ * "not our ref") for a want no ref reaches. The wants stay pinned until the pack is sent, the pin
+ * renewed as it streams; a stream dropped unread lets it lapse PIN_MS after its last renewal.
+ */
 export async function send(d: Sql, log: Log, wants: string[], common: string[], opts: SendOptions): Promise<PackStream> {
   const t = performance.now();
-  const selection = await selectObjects(d, wants, common);
 
-  if (opts.includeTag) selection.oids.push(...(await followTags(d, selection.oids)));
+  // Checked and pinned in one transaction: no ref can move between the two.
+  const pinned = await pin(d, async (tx) => {
+    const stray = await unreachable(tx, wants);
 
-  const plan = await planPack(d, selection, opts.thin);
+    if (stray !== undefined) throw new InputError(`not our ref ${stray}`);
 
-  log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
+    return wants;
+  });
 
-  return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, packEntries(d, plan), opts.ofs) };
+  try {
+    const selection = await selectObjects(d, wants, common);
+
+    if (opts.includeTag) selection.oids.push(...(await followTags(d, selection.oids)));
+
+    const plan = await planPack(d, selection, opts.thin);
+
+    log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
+
+    return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, packEntries(d, plan, pinned.id), opts.ofs) };
+  } catch (e) {
+    await unpin(d, pinned.id);
+    throw e;
+  }
 }

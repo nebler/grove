@@ -65,7 +65,13 @@ export function intentOf(row: RepoRow): Intent {
   return { description: row.description, defaultBranch: row.default_branch, readOnly: row.read_only === 1, fork };
 }
 
-export const sameIntent = (a: Intent, b: Intent) => JSON.stringify(a) === JSON.stringify(b);
+export function sameIntent(a: Intent, b: Intent): boolean {
+  const sameFork = a.fork === null || b.fork === null
+    ? a.fork === b.fork
+    : a.fork.source === b.fork.source && a.fork.sourceId === b.fork.sourceId && a.fork.defaultBranchOnly === b.fork.defaultBranchOnly;
+
+  return sameFork && a.description === b.description && a.defaultBranch === b.defaultBranch && a.readOnly === b.readOnly;
+}
 
 export function operationOf(row: RepoRow): Operation {
   if (row.op === null || row.lease === null) throw new Error(`repo ${row.name} has no operation`);

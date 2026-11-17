@@ -1,5 +1,6 @@
 // Calls the API from the command line: tsx scripts/api.ts <namespace> <action> [JSON args...]
 // Repo actions: tsx scripts/api.ts <namespace>/<repo> <action> [JSON args...]
+// Whether a namespace's actor exists, making none: tsx scripts/api.ts <namespace> exists
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
 import type { registry } from "../src/registry.js";
@@ -24,6 +25,14 @@ async function repoHandle(ns: string, repo: string) {
 }
 
 const [ns = "", repo] = target.split("/");
+
+if (repo === undefined && name === "exists") {
+  const found = await client.namespace.get([ns]).resolve().then(() => true, () => false);
+
+  console.log(found);
+  process.exit(0);
+}
+
 const handle = repo === undefined ? client.namespace.getOrCreate([ns]) : await repoHandle(ns, repo);
 
 // TIMES=n makes the same call n times at once (to test what happens when calls race).

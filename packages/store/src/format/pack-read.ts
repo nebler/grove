@@ -80,11 +80,48 @@ function checkHeader(pack: Buffer, limits: PackLimits): number {
   return count;
 }
 
+/** Deltas waiting for a base not resolved yet, by that base's key (its offset, or its oid). */
+class Waiting<K> {
+  readonly #by = new Map<K, Entry[]>();
+
+  add(key: K, e: Entry) {
+    const list = this.#by.get(key);
+
+    if (list) list.push(e);
+    else this.#by.set(key, [e]);
+  }
+
+  /** The deltas waiting on `key`, which no longer wait. */
+  take(key: K): Entry[] {
+    const list = this.#by.get(key) ?? [];
+
+    this.#by.delete(key);
+
+    return list;
+  }
+
+  keys(): K[] {
+    return [...this.#by.keys()];
+  }
+
+  has(key: K): boolean {
+    return this.#by.has(key);
+  }
+
+  get size() {
+    return this.#by.size;
+  }
+}
+
 /**
  * Reads a packfile and hands every object to `sink`: a first pass finds where each entry is; the
- * second resolves deltas in order and keeps a delta base only until its last delta is done.
- * Whole objects keep the pack's own compressed bytes. `lookup` finds bases outside the pack
- * (git sends "thin" packs). Memory is bounded by the limits and HELD_BYTES, whatever the pack says.
+ * second resolves each object as soon as its base is, as git's index-pack does. A delta whose
+ * base comes later waits, indexed by that base, and is resolved right after it (with all that
+ * wait on it in turn, from an explicit stack), so every entry is resolved once: linear time,
+ * whatever order the pack has. A delta base is held only until its last delta is done. Whole
+ * objects keep the pack's own compressed bytes. A ref-delta whose base the pack never made has
+ * its base outside it (git sends "thin" packs): `lookup` finds each such base once, after the
+ * pass. Memory is bounded by the limits and HELD_BYTES, whatever the pack says.
  */
 export async function ingestPack(
   pack: Buffer,
@@ -100,8 +137,11 @@ export async function ingestPack(
   const byOffset = new HeldBases(baseUses, total);
   const byOid = new HeldBases(baseOidUses, total);
   const offsetOid = new Map<number, string>();
+  const waitingOffset = new Waiting<number>();
+  const waitingOid = new Waiting<string>();
 
-  const done = async (e: Entry, type: ObjectType, data: Buffer, z: Buffer) => {
+  /** Stores an object and holds it if deltas will need it; returns its oid. */
+  const done = async (e: Entry, type: ObjectType, data: Buffer, z: Buffer): Promise<string> => {
     const oid = hashObject(type, data);
 
     offsetOid.set(e.offset, oid);
@@ -114,59 +154,62 @@ export async function ingestPack(
     if (byOffset.needs(e.offset)) byOffset.hold(e.offset, { type, data });
 
     if (byOid.needs(oid)) byOid.hold(oid, { type, data });
+
+    return oid;
   };
 
-  const baseOf = async (e: Entry, outside: boolean): Promise<Resolved | null> => {
-    if (e.baseOffset !== undefined) return byOffset.get(e.baseOffset) ?? null;
+  /** Resolves `first` (with its base, for a delta), then every delta waiting on what it made. */
+  const settle = async (first: Entry, firstBase: Resolved | null) => {
+    const stack: [Entry, Resolved | null][] = [[first, firstBase]];
 
-    if (e.baseOid === undefined) return null;
-
-    return byOid.get(e.baseOid) ?? (outside ? await lookup(e.baseOid) : null);
-  };
-
-  const resolveDelta = async (e: Entry, base: Resolved) => {
-    const data = applyDelta(base.data, decompress(pack.subarray(e.start, e.end), e.size));
-
-    await done(e, base.type, data, Buffer.from(compress(data)));
-
-    if (e.baseOffset !== undefined) byOffset.release(e.baseOffset);
-    else if (e.baseOid !== undefined) byOid.release(e.baseOid);
-  };
-
-  let pending: Entry[] = [];
-
-  // In pack order: an ofs-delta's base always comes earlier.
-  for (const e of entries) {
-    const type = NUM_TYPE.get(e.kind);
-
-    if (type !== undefined) {
+    for (let item = stack.pop(); item; item = stack.pop()) {
+      const [e, base] = item;
       const raw = pack.subarray(e.start, e.end);
+      const type = NUM_TYPE.get(e.kind);
+      let oid: string;
 
-      await done(e, type, decompress(raw, e.size), Buffer.from(raw));
-      continue;
+      if (type !== undefined) {
+        oid = await done(e, type, decompress(raw, e.size), Buffer.from(raw));
+      } else if (base === null) {
+        throw new Error(`delta at ${e.offset} lost its base`);
+      } else {
+        const data = applyDelta(base.data, decompress(raw, e.size));
+
+        oid = await done(e, base.type, data, Buffer.from(compress(data)));
+
+        if (e.baseOffset !== undefined) byOffset.release(e.baseOffset);
+        else if (e.baseOid !== undefined) byOid.release(e.baseOid);
+      }
+
+      for (const child of waitingOffset.take(e.offset)) stack.push([child, byOffset.get(e.offset) ?? null]);
+
+      for (const child of waitingOid.take(oid)) stack.push([child, byOid.get(oid) ?? null]);
     }
+  };
 
-    const base = await baseOf(e, true);
+  for (const e of entries) {
+    if (NUM_TYPE.has(e.kind)) await settle(e, null);
+    else if (e.baseOffset !== undefined) {
+      const base = byOffset.get(e.baseOffset);
 
-    if (base) await resolveDelta(e, base);
-    else pending.push(e);
+      if (base) await settle(e, base);
+      else waitingOffset.add(e.baseOffset, e);
+    } else if (e.baseOid !== undefined) {
+      const base = byOid.get(e.baseOid);
+
+      if (base) await settle(e, base);
+      else waitingOid.add(e.baseOid, e);
+    }
   }
 
-  // Deltas whose base came later in the pack (rare): repeat until nothing is left.
-  while (pending.length) {
-    const next: Entry[] = [];
+  for (const oid of waitingOid.keys()) {
+    // Resolving an earlier one may have resolved this one's base inside the pack.
+    const base = waitingOid.has(oid) ? await lookup(oid) : null;
 
-    for (const e of pending) {
-      const base = await baseOf(e, false);
-
-      if (base) await resolveDelta(e, base);
-      else next.push(e);
-    }
-
-    if (next.length === pending.length) throw new Error(`unresolvable deltas: ${next.length}`);
-
-    pending = next;
+    if (base) for (const e of waitingOid.take(oid)) await settle(e, base);
   }
+
+  if (waitingOffset.size || waitingOid.size) throw new Error(`unresolvable deltas: bases of ${waitingOffset.size + waitingOid.size} never resolved`);
 
   return count;
 }

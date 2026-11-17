@@ -1,14 +1,14 @@
 // Copying a repository page by page, over any transport: the source exports a page for a
 // cursor, the copy imports it and says which cursor comes next.
 //
-// The first page captures the source's refs and opens an export session: until it expires
-// (renewed by every page), the source's gc keeps what the captured refs reach, so the pages
-// that follow can't miss an object those refs need. A cursor names its session; one that
+// The first page captures the source's refs and pins them (pins.ts) as its export session: until
+// it expires (renewed by every page), the source's gc keeps what the captured refs reach, so
+// the pages that follow can't miss an object those refs need. A cursor names its session; one that
 // expired gets a fresh refs page, and the copy starts over (what it already has stays). The
 // refs land last, in one transaction, and only on objects the copy has (connected.ts).
 // Every page is imported in one transaction with its cursor, so a copy resumes where it stopped.
-import { randomBytes } from "node:crypto";
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, decodeCaptured, decodePage, decodeRows, encodeCaptured, encodePage, encodeRow } from "./copy-pages.js";
+import { pin, renewPin } from "./pins.js";
 import { moveRefs } from "./refs.js";
 import type { Sql } from "./sql.js";
 import { deleteMeta, getDeltas, getMany, getMeta, getRefs, putDelta, putStored, setMeta } from "./storage.js";
@@ -16,12 +16,12 @@ import { deleteMeta, getDeltas, getMany, getMeta, getRefs, putDelta, putStored, 
 /** Where a copy is: "refs", then "objects:<session>:<after>", then "deltas:<session>:<after>". */
 export type Cursor = string;
 
-// A page is about this many bytes of rows, or one row larger than that: each page is one
-// transaction on the copy, so this bounds it whatever the rows are.
+// A page is at most this many bytes, or one row and its framing when that row alone is larger:
+// each page is one transaction on the copy, so this bounds it whatever the rows are.
 export const PAGE_BYTES = 4 << 20;
 
-// An export session outlives its last page by this much.
-const SESSION_MS = 10 * 60_000;
+// What a row adds to its compressed bytes in a page (copy-pages.ts): at most a delta row's head.
+const ROW_FRAMING = 49;
 
 const ROWS_PER_QUERY = 100;
 
@@ -30,17 +30,18 @@ type Table = "objects" | "deltas";
 /** The oids of the next rows of `table` after `after`, as many as fit in PAGE_BYTES (at least one). */
 async function pageOids(d: Sql, table: Table, after: string): Promise<string[]> {
   const picked: string[] = [];
-  let size = 0;
+  // The page's own head: its kind and its session.
+  let size = 17;
   let last = after;
 
   for (;;) {
     const rows = await d.execute<{ oid: string; n: number }>(`SELECT oid, length(z) AS n FROM ${table} WHERE oid > ? ORDER BY oid LIMIT ?`, last, ROWS_PER_QUERY);
 
     for (const r of rows) {
-      if (picked.length && size + r.n > PAGE_BYTES) return picked;
+      if (picked.length && size + r.n + ROW_FRAMING > PAGE_BYTES) return picked;
 
       picked.push(r.oid);
-      size += r.n;
+      size += r.n + ROW_FRAMING;
       last = r.oid;
     }
 
@@ -59,19 +60,17 @@ async function pageRows(d: Sql, table: Table, after: string): Promise<Row[]> {
   });
 }
 
-/** Captures the refs and opens a session that keeps what they reach from gc. */
+/** Captures the refs and pins what they reach, as one session. */
 async function refsPage(d: Sql): Promise<Buffer> {
-  const session = randomBytes(16).toString("hex");
-  const refs = [...(await getRefs(d))];
+  let refs: [string, string][] = [];
 
-  await d.execute("INSERT INTO exports (id, roots, expires) VALUES (?, ?, ?)", session, refs.map(([, oid]) => oid).join(" "), Date.now() + SESSION_MS);
+  const { id } = await pin(d, async (tx) => {
+    refs = [...(await getRefs(tx))];
 
-  return encodePage(KIND_REFS, session, [encodeCaptured({ refs, defaultBranch: (await getMeta(d, "defaultBranch")) ?? "main" })]);
-}
+    return refs.map(([, oid]) => oid);
+  });
 
-/** Renews `session`; false if it has expired or never was. */
-async function renewSession(d: Sql, session: string): Promise<boolean> {
-  return (await d.execute("UPDATE exports SET expires = ? WHERE id = ? AND expires > ? RETURNING id", Date.now() + SESSION_MS, session, Date.now())).length > 0;
+  return encodePage(KIND_REFS, id, [encodeCaptured({ refs, defaultBranch: (await getMeta(d, "defaultBranch")) ?? "main" })]);
 }
 
 /** One page for `cursor`: the refs and a new session, or about PAGE_BYTES of rows. An empty page of rows ends its table. */
@@ -82,18 +81,11 @@ export async function exportPage(d: Sql, cursor: Cursor): Promise<Buffer> {
 
   if ((table !== "objects" && table !== "deltas") || !/^[0-9a-f]{32}$/.test(session)) throw new Error(`copy: bad cursor ${cursor}`);
 
-  if (!(await renewSession(d, session))) return refsPage(d);
+  if (!(await renewPin(d, session))) return refsPage(d);
 
   const rows = await pageRows(d, table, after);
 
   return encodePage(table === "objects" ? KIND_OBJECTS : KIND_DELTAS, session, rows.flatMap(encodeRow));
-}
-
-/** The roots export sessions keep from gc; expired sessions are dropped. */
-export async function exportRoots(d: Sql): Promise<string[]> {
-  await d.execute("DELETE FROM exports WHERE expires <= ?", Date.now());
-
-  return (await d.execute<{ roots: string }>("SELECT roots FROM exports")).flatMap((r) => r.roots.split(" ").filter(Boolean));
 }
 
 /** True between a copy's first page and its last. */

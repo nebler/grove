@@ -143,3 +143,35 @@ export async function followTags(d: Sql, oids: string[]): Promise<string[]> {
   return out;
 }
 
+
+/**
+ * The first of `wants` no ref reaches, if any. A want must be what a ref names, what an annotated
+ * tag there points at, or a commit in their history (trees and blobs are wanted only through
+ * their commits). The walk reads commits and tags only, and stops once every want is found.
+ */
+export async function unreachable(d: Sql, wants: string[]): Promise<string | undefined> {
+  const tips = [...(await getRefs(d)).values()];
+  const reached = new Set(tips);
+  const left = new Set(wants.filter((w) => !reached.has(w)));
+  let frontier = tips;
+
+  while (left.size && frontier.length) {
+    const next: string[] = [];
+
+    for (const [, o] of await getMany(d, frontier)) {
+      const named = o.type === "commit" ? parseCommit(inflate(o)).parents : o.type === "tag" ? [tagTarget(inflate(o)) ?? ""] : [];
+
+      for (const n of named) {
+        if (!n || reached.has(n)) continue;
+
+        reached.add(n);
+        left.delete(n);
+        next.push(n);
+      }
+    }
+
+    frontier = next;
+  }
+
+  return [...left][0];
+}

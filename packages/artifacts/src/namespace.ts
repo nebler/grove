@@ -144,9 +144,14 @@ export class Namespace {
     await this.#sql.execute("UPDATE repos SET lease = NULL, lease_until = 0 WHERE state <> 'ready'");
   }
 
-  /** A ready repo, or NOT_FOUND / FORK_IN_PROGRESS. */
-  async get(name: string): Promise<RepoRow> {
+  /**
+   * A ready repo, or NOT_FOUND / FORK_IN_PROGRESS. With `id`, only that incarnation: a handle read
+   * before a delete never reaches a repo made later under the same name.
+   */
+  async get(name: string, id?: string): Promise<RepoRow> {
     const row = await this.#row(this.#sql, name);
+
+    if (row && id !== undefined && row.id !== id) fail("NOT_FOUND", `repo ${name} not found`);
 
     if (row && isFork(row)) fail("FORK_IN_PROGRESS", `repo ${name} is still being forked`);
 
@@ -200,19 +205,20 @@ export class Namespace {
     return (await this.#sql.execute<{ id: string }>("SELECT id FROM doomed ORDER BY id")).map((r) => r.id);
   }
 
-  async createToken(name: string, scope: Scope, ttl: number): Promise<TokenResult> {
-    return issueToken(this.#sql, (await this.get(name)).id, scope, ttl);
+  /** A new token for `name` (only the incarnation `id`, if given, as for `get`). */
+  async createToken(name: string, scope: Scope, ttl: number, id?: string): Promise<TokenResult> {
+    return issueToken(this.#sql, (await this.get(name, id)).id, scope, ttl);
   }
 
-  async listTokens(name: string): Promise<{ tokens: TokenInfo[]; total: number }> {
-    const tokens = await listTokens(this.#sql, (await this.get(name)).id);
+  async listTokens(name: string, id?: string): Promise<{ tokens: TokenInfo[]; total: number }> {
+    const tokens = await listTokens(this.#sql, (await this.get(name, id)).id);
 
     return { tokens, total: tokens.length };
   }
 
   /** Revokes a token of `name`, named by its id or by itself. */
-  async revokeToken(name: string, tokenOrId: string): Promise<boolean> {
-    return revokeToken(this.#sql, (await this.get(name)).id, tokenOrId);
+  async revokeToken(name: string, tokenOrId: string, id?: string): Promise<boolean> {
+    return revokeToken(this.#sql, (await this.get(name, id)).id, tokenOrId);
   }
 
   /** What `token` allows on the incarnation `id`: a repo host's check. Null unless it is ready. */

@@ -6,6 +6,12 @@ import { readVarint } from "./delta.js";
 import { NUM_TYPE, OFS_DELTA, REF_DELTA } from "./pack.js";
 import { bounded, inflateOptions } from "./zlib.js";
 
+// What one pack may inflate to in all, its objects and its deltas: bounds a push's CPU (each
+// byte is inflated twice and a delta's result compressed again), however small the pack. A
+// 64 MiB pack of an ordinary repository makes 10 to 20 times its size (expressjs/express: 11 MiB
+// of packs, 158 MiB of objects).
+export const INFLATE_BYTES = 1 << 30;
+
 /** Limits a pushed pack must keep; checked before anything is stored. */
 export interface PackLimits {
   maxObjects: number;
@@ -117,6 +123,7 @@ export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits):
   const baseUses = new Map<number, number>();
   const baseOidUses = new Map<string, number>();
   let p = 12;
+  let inflated = 0;
 
   for (let i = 0; i < entryCount; i++) {
     const { e, next } = readEntryHeader(pack, p);
@@ -126,6 +133,10 @@ export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits):
     const { used, resultSize } = inflatedLength(pack.subarray(next), e.size, e.kind >= OFS_DELTA);
 
     if (resultSize > limits.maxObjectBytes) throw new LimitError(tooLarge(resultSize, limits));
+
+    inflated += e.kind >= OFS_DELTA ? e.size + resultSize : e.size;
+
+    if (inflated > INFLATE_BYTES) throw new LimitError(`the pack inflates to over ${INFLATE_BYTES >> 20} MiB`);
 
     if (e.baseOffset !== undefined) count(baseUses, e.baseOffset);
 

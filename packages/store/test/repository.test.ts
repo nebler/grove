@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { PAGE_BYTES } from "../src/copy.js";
+import { decodePage, decodeRows } from "../src/copy-pages.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
@@ -177,7 +178,7 @@ describe("Repository: packs", () => {
       const r = await push(git, repo, ["main", "feature", "refs/tags/v1"]);
 
       assert.equal(r.unpack, "ok");
-      assert.equal(r.clean, true);
+      assert.equal(await repo.needsGc(), false);
       assert.deepEqual(r.moved.map((m) => m.name), ["refs/heads/main", "refs/heads/feature", "refs/tags/v1"]);
       assert.equal(text(await repo.read("main", "a/b/deep.txt")), "deep\n");
       assert.equal(await repo.peel(git.run("rev-parse", "v1")), git.run("rev-parse", "main"));
@@ -197,16 +198,17 @@ describe("Repository: packs", () => {
       const stale = await repo.receive(git.pack(["main"]), [{ name: "refs/heads/main", expect: ZERO.replace(/0/g, "1"), to: git.run("rev-parse", "main") }]);
 
       assert.deepEqual(stale.results, [{ name: "refs/heads/main", ok: false, reason: "stale info (ref moved)" }]);
-      assert.equal(stale.clean, false);
+      assert.equal(await repo.needsGc(), true);
 
       const broken = git.pack(["main"]);
 
       broken.writeUInt32BE(broken.readUInt32BE(8) + 1, 8);
 
-      const r = await repo.receive(broken, [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "main") }]);
+      const clean = await newRepo();
+      const r = await clean.receive(broken, [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "main") }]);
 
       assert.notEqual(r.unpack, "ok");
-      assert.equal(r.clean, true);
+      assert.equal(await clean.needsGc(), false);
       assert.deepEqual(r.moved, []);
     } finally {
       git.remove();
@@ -223,7 +225,7 @@ describe("Repository: packs", () => {
       const r = await push(git, repo, ["main"]);
 
       assert.match(r.unpack, /over the limit of 3/);
-      assert.equal(r.clean, true);
+      assert.equal(await repo.needsGc(), false);
       assert.equal((await repo.metrics()).objects, 0);
     } finally {
       git.remove();
@@ -257,31 +259,42 @@ describe("Repository: packs", () => {
 });
 
 describe("Repository: crashes and gc", () => {
-  it("a push stopped between its objects and its refs leaves the refs; a restart finds it; gc clears it", async () => {
+  it("a push killed between its objects and its refs: its mark is on disk; a restart turns it into a gc that clears it", async () => {
     const git = source();
     const sql = memorySql();
-    // The crash: the hook throws where the process would die, after the objects, before the refs.
-    const crashed = await newRepo(sql, { beforeRefUpdate: async () => Promise.reject(new Error("killed")) });
+
+    let reached = () => {};
+
+    const atHook = new Promise<void>((r) => {
+      reached = r;
+    });
+
+    // The process dies here: the push never goes on, so nothing after this point runs.
+    const dying = await newRepo(sql, { beforeRefUpdate: async () => {
+      reached();
+      await new Promise<never>(() => {});
+    } });
 
     try {
       await push(git, await newRepo(sql), ["main=main~1"]);
 
-      const before = await crashed.refs();
+      const before = await dying.refs();
 
-      await assert.rejects(push(git, crashed, ["main"]).then(() => undefined), /killed/);
-      assert.deepEqual(await crashed.refs(), before);
-
-      // A new process: the mark is still there, since the dying one never cleared it.
-      await sql.execute("INSERT OR REPLACE INTO meta VALUES ('pushStarted', '1')");
+      void push(git, dying, ["main"]);
+      await atHook;
+      assert.equal((await sql.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length, 1);
 
       const restarted = await newRepo(sql);
 
-      assert.equal(await restarted.interruptedPush(), true);
-      assert.equal(await restarted.interruptedPush(), false);
+      assert.deepEqual(await restarted.refs(), before);
+      assert.equal(await restarted.needsGc(), true);
+      // Repeatable until a gc completes: a host that crashed before scheduling it asks again.
+      assert.equal(await restarted.needsGc(), true);
 
       const gc = await restarted.gc();
 
       assert.ok("deleted" in gc && gc.deleted === 3, JSON.stringify(gc));
+      assert.equal(await restarted.needsGc(), false);
 
       const main1 = git.run("rev-parse", "main~1");
 
@@ -291,7 +304,23 @@ describe("Repository: crashes and gc", () => {
     }
   });
 
-  it("gc gives up when a write begins while it marks", async () => {
+  it("a push that throws between its objects and its refs leaves the refs and marks the repository for gc", async () => {
+    const git = source();
+    const sql = memorySql();
+    const failing = await newRepo(sql, { beforeRefUpdate: async () => Promise.reject(new Error("database gone")) });
+
+    try {
+      await push(git, await newRepo(sql), ["main=main~1"]);
+      await assert.rejects(push(git, failing, ["main"]).then(() => undefined), /database gone/);
+      assert.equal(await failing.needsGc(), true);
+      assert.ok("deleted" in (await failing.gc()));
+      assert.equal(await failing.needsGc(), false);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("gc gives up when a ref moves while it marks, and deletes nothing the move needs", async () => {
     const inner = memorySql();
     let release = () => {};
     let marked = () => {};
@@ -324,9 +353,12 @@ describe("Repository: crashes and gc", () => {
 
     await marking;
 
-    await repo.commit({ changes: { b: "1" }, message: "2" });
+    // The commit reuses the blob of `a`, which gc marked dead.
+    const { commit: b } = await repo.commit({ changes: { b: "1" }, message: "2" });
+
     release();
-    assert.deepEqual(await racing, { deferred: "a write began during gc" });
+    assert.deepEqual(await racing, { deferred: "a ref moved or a read began during gc" });
+    assert.equal(text(await repo.read(b, "b")), "1");
   });
 });
 
@@ -398,23 +430,53 @@ describe("Repository: copy", () => {
     }
   });
 
-  it("holds a page to PAGE_BYTES, or one row larger than that", async () => {
+  it("holds a page to PAGE_BYTES, or one row larger than that, framing included", async () => {
     const from = await newRepo();
     const to = await newRepo();
     const big = () => randomBytes(3 << 20).toString("base64").slice(0, 3 << 20);
+    // Random bytes don't compress: this row alone is over a page.
+    const huge = randomBytes(5 << 20);
 
-    await from.commit({ changes: { a: big(), b: big(), c: big() }, message: "three files of 3 MiB" });
+    await from.commit({ changes: { a: big(), b: big(), c: big(), d: huge }, message: "three files of 3 MiB and one of 5" });
 
-    const sizes: number[] = [];
+    const pages: Buffer[] = [];
 
     for (let cursor = await to.copyFrom("ns/src"); cursor !== null;) {
       const page = await from.exportPage(cursor);
 
-      sizes.push(page.length);
+      pages.push(page);
       cursor = await to.importPage(page);
     }
 
-    assert.ok(sizes.every((n) => n <= PAGE_BYTES + 1024), `pages of ${sizes.join(", ")} bytes`);
+    const over = pages.filter((p) => p.length > PAGE_BYTES);
+
+    assert.equal(over.length, 1, `pages of ${pages.map((p) => p.length).join(", ")} bytes`);
+    assert.equal(decodeRows(decodePage(over[0] ?? Buffer.alloc(0)).body).length, 1, "the large page holds that row alone");
     assert.deepEqual(await to.refs(), await from.refs());
+  });
+
+  it("starts over when its session expires between pages, and still lands only whole graphs", async () => {
+    const git = source();
+    const sql = memorySql();
+    const from = await newRepo(sql);
+    const to = await newRepo();
+
+    try {
+      await push(git, from, ["main", "feature"]);
+
+      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src")) ?? ""));
+
+      // The copy stalls past its session, the source moves on, and its gc runs.
+      await sql.execute("UPDATE exports SET expires = 0");
+      await from.updateRefs([{ name: "refs/heads/feature", expect: git.run("rev-parse", "feature"), to: null }]);
+      assert.ok("deleted" in (await from.gc()));
+
+      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor));
+
+      assert.deepEqual(await to.refs(), await from.refs());
+      git.verifyPack((await fetchInto(to, [git.run("rev-parse", "main")])).pack, git.run("rev-parse", "main"));
+    } finally {
+      git.remove();
+    }
   });
 });

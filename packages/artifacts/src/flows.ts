@@ -71,9 +71,10 @@ export async function createRepo(ns: NamespaceState, host: RepoHost, name: strin
  * Forks `source` into `name` with the host's fork (copy-on-write, all refs and objects). When
  * the host refuses (too deep), the new repo is a copy instead; its row says so first, so a
  * retry resumes the copy. A retry goes on with the recorded intent, which it must match.
+ * `sourceId`, from a handle, holds the fork to the incarnation the handle was read as.
  */
-export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: string, source: string, name: string, opts: CheckedFork): Promise<Forked> {
-  const src = await ns.get(source);
+export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: string, source: string, name: string, opts: CheckedFork, sourceId?: string): Promise<Forked> {
+  const src = await ns.get(source, sourceId);
 
   const intent: Intent = {
     description: opts.description ?? src.description,
@@ -124,13 +125,8 @@ export async function applyForkPolicy(repo: Repository, policy: ForkPolicy): Pro
   // The source may have been read-only; the fork's refs are trimmed before its own setting lands.
   await repo.configure({ readOnly: false });
 
-  if (policy.defaultBranchOnly) {
-    const keep = fullRef((await repo.settings()).defaultBranch);
-    const drop = [...(await repo.refs())].flatMap(([name, oid]) => (name === keep ? [] : [{ name, expect: oid, to: null }]));
-    const { results } = await repo.updateRefs(drop);
-
-    if (results.some((r) => !r.ok)) fail("INTERNAL_ERROR", "a fork's refs moved while it was being made");
-  }
+  // The dropped branches' objects are set aside unreadable, and the host's gc removes them.
+  if (policy.defaultBranchOnly) await repo.keepOnly(fullRef((await repo.settings()).defaultBranch));
 
   await repo.configure({ readOnly: policy.readOnly });
   await repo.clearPushTime();

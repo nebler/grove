@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import {
-  DELIM, FLUSH, type PackEntry, type StoredDelta, type StoredObject, applyDelta, encodeCommit, encodeTree,
+  DELIM, FLUSH, type PackEntry, type StoredDelta, type StoredObject, applyDelta, encodeCommit, encodeTree, parseRawTree,
   hashObject, ingestPack, packStream, parseCommit, parseTree, pkt, readPktLines, sideband, tagTarget,
 } from "../src/format/index.js";
 import { LimitError } from "../src/errors.js";
@@ -100,7 +100,7 @@ describe("objects", () => {
     assert.ok(trees.length >= 3);
 
     for (const t of trees) {
-      const entries = parseTree(t.data);
+      const entries = parseRawTree(t.data);
 
       assert.deepEqual(encodeTree(entries.toReversed()), t.data);
     }

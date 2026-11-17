@@ -1,5 +1,6 @@
 // Fetches over git's smart HTTP: protocol v2 (ls-refs, and fetch with negotiation), and v0/v1
 // for old clients (no negotiation: the whole history is sent).
+import { InputError } from "./errors.js";
 import { DELIM, FLUSH, pkt, readPktLines, sideband } from "./format/pktline.js";
 import type { Repository } from "./repository.js";
 import { UPLOAD_RESULT, bytes, text } from "./responses.js";
@@ -145,8 +146,14 @@ async function uploadPackV1(repo: Repository, body: Buffer): Promise<Response> {
   return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: caps.includes("ofs-delta"), thin: false }), framingOf(caps));
 }
 
-/** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. */
-export function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean): Promise<Response> {
-  return v2 ? uploadPackV2(repo, body, defaultBranch) : uploadPackV1(repo, body);
+/** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. A want no ref reaches gets git's ERR line. */
+export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean): Promise<Response> {
+  try {
+    return await (v2 ? uploadPackV2(repo, body, defaultBranch) : uploadPackV1(repo, body));
+  } catch (e) {
+    if (e instanceof InputError) return bytes(pkt(`ERR upload-pack: ${e.message}\n`), UPLOAD_RESULT);
+
+    throw e;
+  }
 }
 

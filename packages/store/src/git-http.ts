@@ -30,7 +30,6 @@ export interface GitHttpResult {
 
 type Service = "git-upload-pack" | "git-receive-pack";
 
-
 function serviceOf(url: URL): { service: Service; advertisement: boolean } | null {
   const advertisement = url.pathname.endsWith("/info/refs");
   const name = advertisement ? url.searchParams.get("service") : url.pathname.slice(url.pathname.lastIndexOf("/") + 1);
@@ -109,8 +108,9 @@ interface Body {
 
 /**
  * Reads a request body, holding at most `max` bytes, compressed and again decompressed. Past
- * that a push's body is read and dropped (`drain`), so git still gets our answer and reports
- * it rather than a broken connection; any other body is left unread.
+ * that a push's body is read and dropped (`drain`) up to twice `max`, so git still gets our
+ * answer and reports it rather than a broken connection; past that, or for any other body, the
+ * rest is left unread and the host closes the connection.
  */
 async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
   const parts: Buffer[] = [];
@@ -121,7 +121,7 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
       n += chunk.length;
 
       if (n <= max) parts.push(Buffer.from(chunk));
-      else if (!drain) break;
+      else if (!drain || n > 2 * max) break;
     }
   }
 

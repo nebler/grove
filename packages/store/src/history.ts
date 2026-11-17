@@ -1,9 +1,9 @@
 // The file API's reads of history: commits along a branch, the paths two commits differ in,
 // and single objects by id.
-import { commitAt, flatten, readCommitObject, resolve } from "./files.js";
+import { commitAt, flatten, pathOf, readCommitObject, resolve } from "./files.js";
 import type { Commit, ObjectType } from "./format/objects.js";
 import type { Sql } from "./sql.js";
-import { getObject } from "./storage.js";
+import { getPublished } from "./storage.js";
 
 export interface CommitInfo {
   oid: string;
@@ -52,18 +52,18 @@ export async function diff(d: Sql, from: string, to: string): Promise<Change[]> 
   for (const [path, e] of after) {
     const old = before.get(path);
 
-    if (!old) out.push({ path, status: "added" });
-    else if (old.oid !== e.oid || old.mode !== e.mode) out.push({ path, status: "modified" });
+    if (!old) out.push({ path: pathOf(path), status: "added" });
+    else if (old.oid !== e.oid || old.mode !== e.mode) out.push({ path: pathOf(path), status: "modified" });
   }
 
-  for (const path of before.keys()) if (!after.has(path)) out.push({ path, status: "deleted" });
+  for (const path of before.keys()) if (!after.has(path)) out.push({ path: pathOf(path), status: "deleted" });
 
   return out.toSorted((x, y) => (x.path < y.path ? -1 : 1));
 }
 
-/** The content of `oid` if it is an object of `type`. */
+/** The content of `oid` if it is an object of `type` a ref has reached (out of quarantine). */
 export async function readObject(d: Sql, oid: string, type: ObjectType): Promise<Buffer | null> {
-  const o = await getObject(d, oid);
+  const o = await getPublished(d, oid);
 
   return o?.type === type ? o.data : null;
 }

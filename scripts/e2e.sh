@@ -108,6 +108,15 @@ OUT2=$(api $NS/$R commit '{"changes":{"x":"1","x/y":"2"},"message":"a file and a
 git -C c1 pull -q --ff-only 2>/dev/null
 check "a file written over a directory replaces it, and git fsck --strict passes" '[ "$(git -C c1 rev-parse HEAD)" = "$FD" ] && [ -f c1/a/b ] && git -C c1 fsck --full --strict >/dev/null 2>&1'
 check "a path and one under it in one commit: INVALID_INPUT, nothing moves" 'echo "$OUT2" | grep -q INVALID_INPUT && [ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$FD" ]'
+OUT=$(api $NS/$R commit '{"changes":{"x":"y"},"message":"m","author":{"name":"x\ngpgsig y","email":"e"}}'); OUT2=$(api $NS/$R commit '{"changes":{"x":5},"message":"m"}')
+check "an author with a newline, and a content that is a number: INVALID_INPUT, nothing moves" 'echo "$OUT" | grep -q INVALID_INPUT && echo "$OUT2" | grep -q INVALID_INPUT && [ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$FD" ]'
+
+echo "== a file name that isn't UTF-8 survives a commit of another file"
+NU=$R-bytes; NUT=$(api $NS create $NU | field token); FF=$(printf '\377')
+git init -q -b main nsrc && (cd nsrc && echo raw > "$FF" && echo a > a && git add -A && git commit -qm bytes && git push -q "$(url $NUT $NU)" main 2>&1 | tail -1)
+api $NS/$NU commit '{"changes":{"other":"b"},"message":"another file"}' >/dev/null
+git clone -q "$(url $NUT $NU)" nclone 2>&1 | tail -1
+check "the name's byte (ff) and content are as pushed, and the commit passes git fsck --strict" '[ "$(git -C nclone ls-tree -z --name-only HEAD | tr -cd "\0" | wc -c)" = 3 ] && [ "$(cat "nclone/$FF")" = raw ] && git -C nclone fsck --full --strict >/dev/null 2>&1'
 
 echo "== incremental push (thin pack against objects the server has)"
 cd c1 && echo more >> notes/agent.md && git commit -qam "human edit" && git push -q origin main 2>&1 | tail -2; cd "$W"
@@ -134,6 +143,9 @@ git clone -q "$(url $FT $R-fork)" f1 2>&1 | tail -2
 check "fork has the source's main" '[ "$(git -C f1 rev-parse HEAD)" = "$MAIN" ]'
 check "defaultBranchOnly: fork has no feature branch" '! git ls-remote "$(url $FT $R-fork)" | grep -q feature'
 check "source still has its feature branch" 'git ls-remote "$(url $T $R)" | grep -q refs/heads/feature'
+FEAT=$(git ls-remote "$(url $T $R)" refs/heads/feature | cut -f1); OUT=$(api $NS/$R-fork readCommit $FEAT)
+hostile v2-fetch $FEAT > fw.req; post $FT $R-fork upload-pack fw.req -H "git-protocol: version=2" > fw.out
+check "defaultBranchOnly: the dropped branch's commit can't be read by id or fetched from the fork" '[ "$OUT" = null ] && grep -aq "ERR upload-pack: not our ref $FEAT" fw.out'
 cd f1 && echo "fork only" > forked.txt && git add -A && git commit -qm "in the fork" && git push -q origin main 2>&1 | tail -2; cd "$W"
 check "push to the fork moves the fork" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$(git -C f1 rev-parse HEAD)" ]'
 check "the source is unchanged" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$MAIN" ]'
@@ -169,6 +181,10 @@ check "the copy is marked as a copy of the 16th fork" 'echo "$OUT" | grep -q "\"
 echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
 check "wrong token: refused" '! git ls-remote "$(url art_v1_wrong $R)" >/dev/null 2>&1'
+GHOST=ghost-$R; CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$GHOST/x.git/info/refs?service=git-upload-pack")
+check "an anonymous request for a namespace nobody made: 404, and no namespace is made" '[ "$CODE" = 404 ] && [ "$(api $GHOST exists)" = false ]'
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$(url $T $R)/info/refs?service=git-upload-pack&rvt-namespace=other&rvt-token=x")
+check "the client's own rvt- parameters don't reach the gateway: the request still answers 200" '[ "$CODE" = 200 ]'
 check "a fork's token does not open the source" '! git ls-remote "$(url $FT $R)" >/dev/null 2>&1'
 OUT=$(api $NS createToken $R read 3600); RD=$(echo "$OUT" | field plaintext); RID=$(echo "$OUT" | field id)
 git clone -q "$(url $RD $R)" rd 2>&1 | tail -1
@@ -249,8 +265,10 @@ hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && c
 STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
 hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out
 check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread" 'grep -aq "unpack zlib stream makes more than the 1 bytes" bomb.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/bomb'
+hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
+check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
-check "100 delta bases of 30 MiB (3 GB to hold at once) from a 3 MiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
+check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the pack inflates to over 1024 MiB" bases.out'
 RQ=$(api $NS createToken $LR read 3600 | field plaintext)
 hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
@@ -262,8 +280,22 @@ hostile on-dangling > od.req; post $LT $LR receive-pack od.req > od.out
 check "a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)" 'grep -aq "ng refs/heads/on-dangling missing tree 1111" od.out && ! git ls-remote "$(url $LT $LR)" | grep -q on-dangling'
 hostile blob-branch > bb.req; post $LT $LR receive-pack bb.req > bb.out
 check "a branch at a blob: refused" 'grep -aq "ng refs/heads/blobby .* is a blob, not a commit" bb.out && ! git ls-remote "$(url $LT $LR)" | grep -q blobby'
+LMAIN=$(git -C lim rev-parse main)
+hostile double-tree "$(git -C lim rev-parse main^{tree})" > dt.req; post $LT $LR receive-pack dt.req > dt.out
+check "a commit with two tree lines (git reads the first, a missing one): refused as malformed, no branch" 'grep -aq "ng refs/heads/double commit .*: missing author line" dt.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/double'
+DQ=$(grep -ao "commit [0-9a-f]\{40\}" dt.out | head -1 | cut -d" " -f2); hostile v2-fetch "$DQ" > dq.req; post $RQ $LR upload-pack dq.req -H "git-protocol: version=2" > dq.out
+check "the refused commit can't be fetched by id, or read through the file API" 'grep -aq "ERR upload-pack: not our ref $DQ" dq.out && [ "$(api $NS/$LR readCommit $DQ)" = null ]'
+hostile forward 8000 > fw8.req; post $LT $LR receive-pack fw8.req > fw8.out; FWD=$(logline "push stored" | logfield ms)
+hostile reversed 8000 > rv.req; post $LT $LR receive-pack rv.req > rv.out; STORED=$(logline "push stored"); REV=$(echo "$STORED" | logfield ms)
+echo "   8,000 ref-deltas stored: $FWD ms in pack order, $REV ms last first (storing 8,001 rows is most of either)"
+check "8,000 ref-deltas sent last first: resolved in linear time (as fast as in order, within 1.5x)" 'grep -aq "ok refs/tags/reversed" rv.out && [ "$(echo "$STORED" | logfield objects)" = 8001 ] && [ $(( REV * 2 )) -lt $(( FWD * 3 )) ]'
+for ref in refs/heads/a.lock/b refs/heads/x..y; do hostile refname $ref $LMAIN > rn.req; post $LT $LR receive-pack rn.req >> rn.out; done
+(cd lim && git push "$(url $LT $LR)" main:refs/heads/main/child > ../rn-git.log 2>&1)
+check "ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused" '[ "$(grep -ac "invalid ref name" rn.out)" = 2 ] && grep -q "conflicts with refs/heads/main" rn-git.log && ! git ls-remote "$(url $LT $LR)" | grep -q "a.lock\|main/child"'
+hostile extra-blob $LMAIN > xb.req; post $LT $LR receive-pack xb.req > xb.out; OUT=$(api $NS/$LR info)
+check "a push that lands but brings an object no ref reaches schedules a gc" 'grep -aq "ok refs/heads/extra" xb.out && echo "$OUT" | grep -q "\"gcAt\": [0-9]"'
 check "after the hostile pushes the repo still clones and fscks" 'rm -rf lim-clone && git clone -q "$(url $LT $LR)" lim-clone 2>/dev/null && git -C lim-clone fsck --full --strict >/dev/null 2>&1'
-rm -f bomb.req bases.req gz.req
+rm -f bomb.req bases.req gz.req rv.req fw8.req
 
 echo "== list and delete"
 OUT=$(api $NS list)

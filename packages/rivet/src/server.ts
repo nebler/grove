@@ -7,7 +7,6 @@ import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
 import { registry } from "./registry.js";
 
-
 const endpoint = new URL(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 
 // The namespace and token ride in the endpoint's user and password; the local engine's are "default".
@@ -20,7 +19,7 @@ const PORT = Number(process.env.GROVE_PORT ?? 8787);
 const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
 
 // Git's three paths only: the rest of a repo actor's onRequest (a copy's export) stays behind Rivet's gateway.
-const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(\?.*)?$/;
+const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(?:\?(.*))?$/;
 const FORWARDED = ["content-type", "content-encoding", "git-protocol", "accept"];
 const DROPPED = new Set(["content-length", "transfer-encoding", "connection"]);
 
@@ -59,10 +58,16 @@ async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) 
   }
 
   const [, ns = "", name = "", path = "", query = ""] = m;
-  // A repo's actor is keyed by its incarnation, which only the namespace knows.
-  const actor = await client.repo.get([ns, await client.namespace.getOrCreate([ns]).repoId(name)]).resolve();
-  const sep = query ? "&" : "?";
-  const target = `${ENGINE}/gateway/${encodeURIComponent(actor)}/request${path}${query}${sep}rvt-namespace=${encodeURIComponent(RIVET_NAMESPACE)}&rvt-token=${encodeURIComponent(ENGINE_TOKEN)}`;
+  // A repo's actor is keyed by its incarnation, which only the namespace knows. `get`, not
+  // getOrCreate: an anonymous request for a namespace nobody made answers 404 and makes nothing.
+  const actor = await client.repo.get([ns, await client.namespace.get([ns]).repoId(name)]).resolve();
+  // Only git's own parameter goes on: the gateway's (rvt-*) are ours to set.
+  const service = new URLSearchParams(query).get("service");
+  const params = new URLSearchParams({ "rvt-namespace": RIVET_NAMESPACE, "rvt-token": ENGINE_TOKEN });
+
+  if (service !== null) params.set("service", service);
+
+  const target = `${ENGINE}/gateway/${encodeURIComponent(actor)}/request${path}?${params}`;
 
   const upstream = request(target, { method: req.method ?? "GET", headers: forwardedHeaders(req) }, (up) => {
     const headers: OutgoingHttpHeaders = {};
@@ -80,7 +85,6 @@ async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) 
 }
 
 registry.start();
-
 
 const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
 

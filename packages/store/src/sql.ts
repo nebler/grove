@@ -5,6 +5,16 @@ export type SqlValue = string | number | bigint | Uint8Array | null;
 /** A result row. Callers name its columns; the tables are ours, so the names and types are known. */
 export type Row = Record<string, SqlValue>;
 
+/**
+ * What the store relies on:
+ * - `transaction(fn)` applies fn's statements all or none, and transactions run one at a time.
+ * - A transaction is isolated: a statement run outside it (`execute`) never runs inside it. It
+ *   waits until the transaction ends (RivetKit's db.transaction), or the host refuses it
+ *   (OpenOrange's storage.transaction holds other events at its input gate).
+ * - `execute` alone is one atomic statement.
+ * gc's safety rests on the first two (see gc.ts); nothing relies on statements outside a
+ * transaction seeing each other in any order but the one they were awaited in.
+ */
 export interface Sql {
   execute<R extends Row = Row>(sql: string, ...params: SqlValue[]): Promise<R[]>;
   transaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T>;
@@ -12,3 +22,11 @@ export interface Sql {
 
 /** `?, ?, ?` for an IN list of `n` values. */
 export const marks = (n: number) => Array.from({ length: n }, () => "?").join(",");
+
+/** How many oids one IN list names: well under SQLite's limit of bound parameters. */
+export const READ_BATCH = 400;
+
+/** Runs `fn` on `items` READ_BATCH (or `n`) at a time. */
+export async function inBatches<T>(items: T[], fn: (part: T[]) => Promise<void>, n = READ_BATCH): Promise<void> {
+  for (let i = 0; i < items.length; i += n) await fn(items.slice(i, i + n));
+}

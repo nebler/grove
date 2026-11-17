@@ -127,7 +127,7 @@ describe("gitHttp, with git as the client", () => {
     work.write("big.bin", Buffer.alloc(300 << 10, 1));
     work.commit("big");
     await assert.rejects(work.runAsync("push", "-q", url("w"), "main"), /per file/);
-    assert.equal(pushes.at(-1)?.clean, true);
+    assert.equal(await repo.needsGc(), false);
   });
 
   it("refuses a read-only repository's push with 403", async () => {

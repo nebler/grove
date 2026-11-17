@@ -1,7 +1,7 @@
 // One repository = one Rivet actor: a grove-store Repository on the actor's SQLite. Git's smart
 // HTTP is served from onRequest; the file API, refs and upkeep are actions; every ref change is
 // broadcast as `branchMoved`.
-import { LIMITS, type ForkPolicy, applyForkPolicy, forkPolicy } from "grove-artifacts";
+import { LIMITS, type ForkPolicy, applyForkPolicy, commitInput, forkPolicy, refMoves } from "grove-artifacts";
 import { type Access, type CommitInput, type Cursor, type RefChange, type RefMove, Repository, type Sql, gitHttp } from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
@@ -11,8 +11,12 @@ import type { registry } from "./registry.js";
 import { checkPageCache } from "./sqlite-settings.js";
 import { pauseHooks, testHooksOn } from "./test-hooks.js";
 
-// How long after a failed or interrupted push its leftover objects are collected.
+// How long after a write that may have left objects no ref reaches (a refused or killed push, a
+// deleted or rewound branch) a gc collects them. Many writes share one gc.
 const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
+
+// A fork that kept only its default branch holds every object in quarantine until its gc runs.
+const GC_SOON_MS = 1000;
 
 // A gc that found a push under way, or a write that began while it marked, tries again this soon.
 const GC_RETRY_MS = 60_000;
@@ -61,12 +65,17 @@ function announce(c: Ctx, moved: RefChange[]) {
   for (const m of moved) c.broadcast("branchMoved", { branch: m.name, from: m.from, to: m.to });
 }
 
-/** Schedules a gc unless one is already due; `gcAt` is actor state, which survives restarts as the schedule does. */
+/** Schedules a gc unless one is due by then; `gcAt` is actor state, which survives restarts as the schedule does. */
 async function scheduleGc(c: Ctx, ms: number) {
-  if (c.state.gcAt > Date.now()) return;
+  if (c.state.gcAt > Date.now() && c.state.gcAt <= Date.now() + ms) return;
 
   await c.schedule.after(ms, "gc");
   c.state.gcAt = Date.now() + ms;
+}
+
+/** After a write, and on wake: a gc if the repository says one is needed (Repository.needsGc). Safe to repeat. */
+async function gcIfNeeded(c: Ctx, ms = GC_DELAY_MS) {
+  if (await repoOf(c).needsGc()) await scheduleGc(c, ms);
 }
 
 function credentials(req: Request): string | null {
@@ -89,12 +98,14 @@ export const repo = actor({
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
   onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),
   // Runs once in a new fork, in the same commit as the fork record. Rivet gives it 5 s.
-  onFork: (c, fork) => applyForkPolicy(repoOf(c), forkPolicy(fork.input)),
-  // A push under way when the process died left objects no ref reaches.
+  onFork: async (c, fork) => {
+    await applyForkPolicy(repoOf(c), forkPolicy(fork.input));
+    await gcIfNeeded(c, GC_SOON_MS);
+  },
+  // A push under way when the process died, or a gc a crash never ran, left objects no ref reaches.
   onWake: async (c) => {
     checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
-
-    if (await repoOf(c).interruptedPush()) await scheduleGc(c, GC_DELAY_MS);
+    await gcIfNeeded(c);
   },
   onRequest: async (c, req) => {
     const url = new URL(req.url);
@@ -107,14 +118,18 @@ export const repo = actor({
 
     const [ns = "", id = ""] = c.key;
     const token = credentials(req);
-    const access = token ? await c.client<typeof registry>().namespace.getOrCreate([ns]).checkToken(id, token) : null;
-    const { response, push } = await gitHttp(repoOf(c), req, access ?? NO_ACCESS);
+    const access = token ? await c.client<typeof registry>().namespace.get([ns]).checkToken(id, token) : null;
 
-    if (push) announce(c, push.moved);
+    try {
+      const { response, push } = await gitHttp(repoOf(c), req, access ?? NO_ACCESS);
 
-    if (push && !push.clean) await scheduleGc(c, GC_DELAY_MS);
+      if (push) announce(c, push.moved);
 
-    return response;
+      return response;
+    } finally {
+      // A push that threw, too: what it stored waits in quarantine.
+      if (url.pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c);
+    }
   },
   actions: {
     info: (c) => action(async () => {
@@ -133,17 +148,19 @@ export const repo = actor({
       };
     }),
     commit: (c, input: CommitInput) => action(async () => {
-      const result = await repoOf(c).commit(input);
+      const result = await repoOf(c).commit(commitInput(input));
 
       // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
       announce(c, [result.moved]);
+      await gcIfNeeded(c);
 
       return result;
     }),
     updateRefs: (c, moves: RefMove[]) => action(async () => {
-      const result = await repoOf(c).updateRefs(moves);
+      const result = await repoOf(c).updateRefs(refMoves(moves));
 
       announce(c, result.moved);
+      await gcIfNeeded(c);
 
       return result;
     }),
@@ -155,7 +172,7 @@ export const repo = actor({
     readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid)),
     readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid)),
     readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid)),
-    /** Deletes objects no ref reaches; runs on a schedule after a failed or interrupted push. */
+    /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
     gc: (c) => action(async () => {
       c.state.gcAt = 0;
 
@@ -189,6 +206,7 @@ export const repo = actor({
       }
 
       await applyForkPolicy(r, policy);
+      await gcIfNeeded(c, GC_SOON_MS);
 
       return { done: true };
     }),

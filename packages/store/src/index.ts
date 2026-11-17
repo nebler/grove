@@ -18,7 +18,7 @@ export type { Cursor } from "./copy.js";
 
 export type { ReceiveResult } from "./receive.js";
 
-export type { RefChange, RefMove, RefResult } from "./refs.js";
+export { type RefChange, type RefMove, type RefResult, validRefName } from "./refs.js";
 
 export type { PackStream, SendOptions } from "./send.js";
 

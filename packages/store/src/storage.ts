@@ -3,7 +3,7 @@
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
-import { type Sql, marks } from "./sql.js";
+import { type Sql, inBatches, marks } from "./sql.js";
 
 const SCHEMA = [
   // z: the zlib-compressed content, which is also the object's body in a packfile.
@@ -16,15 +16,14 @@ const SCHEMA = [
   // name exist. Every new object starts here; the trigger costs no round trip per row.
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
   "CREATE TRIGGER IF NOT EXISTS quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END",
-  // Copies of this repository under way (copy.ts): the roots each keeps from gc, until it expires.
+  // Reads under way that gc must not pull objects from under: a copy of this repository
+  // (copy.ts) or a fetch (send.ts). Each keeps what its roots reach until it expires.
   "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)",
 ];
 
 export async function migrate(d: Sql) {
   for (const statement of SCHEMA) await d.execute(statement);
 }
-
-const READ_BATCH = 400;
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
 // hex() makes SQLite return a string instead, which crosses into JS cheaply: both row types
@@ -43,6 +42,17 @@ export interface GitObject {
 
 export async function getObject(d: Sql, oid: string): Promise<GitObject | null> {
   const [r] = await d.execute<ObjectRow>("SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid = ?", oid);
+
+  return r ? { type: r.type, data: decompress(Buffer.from(r.zh, "hex"), r.size) } : null;
+}
+
+/**
+ * An object a caller names by id: only one out of quarantine, which a ref has reached. Objects a
+ * refused push left, or a fork set aside (`keepOnly`), stay unreadable until gc decides.
+ */
+export async function getPublished(d: Sql, oid: string): Promise<GitObject | null> {
+  const [r] = await d.execute<ObjectRow>(
+    "SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine)", oid);
 
   return r ? { type: r.type, data: decompress(Buffer.from(r.zh, "hex"), r.size) } : null;
 }
@@ -77,12 +87,11 @@ export async function putDelta(d: Sql, oid: string, delta: StoredDelta) {
 export async function getMany(d: Sql, oids: string[]): Promise<Map<string, StoredObject>> {
   const out = new Map<string, StoredObject>();
 
-  for (let i = 0; i < oids.length; i += READ_BATCH) {
-    const part = oids.slice(i, i + READ_BATCH);
+  await inBatches(oids, async (part) => {
     const rows = await d.execute<ObjectRow>(`SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
 
     for (const r of rows) out.set(r.oid, storedObject(r));
-  }
+  });
 
   return out;
 }
@@ -91,12 +100,11 @@ export async function getMany(d: Sql, oids: string[]): Promise<Map<string, Store
 export async function deltaBases(d: Sql, oids: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
 
-  for (let i = 0; i < oids.length; i += READ_BATCH) {
-    const part = oids.slice(i, i + READ_BATCH);
+  await inBatches(oids, async (part) => {
     const rows = await d.execute<{ oid: string; base: string }>(`SELECT oid, base FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
 
     for (const r of rows) out.set(r.oid, r.base);
-  }
+  });
 
   return out;
 }
@@ -104,12 +112,11 @@ export async function deltaBases(d: Sql, oids: string[]): Promise<Map<string, st
 export async function getDeltas(d: Sql, oids: string[]): Promise<Map<string, StoredDelta>> {
   const out = new Map<string, StoredDelta>();
 
-  for (let i = 0; i < oids.length; i += READ_BATCH) {
-    const part = oids.slice(i, i + READ_BATCH);
+  await inBatches(oids, async (part) => {
     const rows = await d.execute<DeltaRow>(`SELECT oid, base, size, hex(z) AS zh FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
 
     for (const r of rows) out.set(r.oid, storedDelta(r));
-  }
+  });
 
   return out;
 }
@@ -140,6 +147,27 @@ export async function setMeta(d: Sql, k: string, v: string) {
 
 export async function deleteMeta(d: Sql, k: string) {
   await d.execute("DELETE FROM meta WHERE k = ?", k);
+}
+
+/**
+ * The generation: advanced in the transaction of every ref move and every new read pin, read by
+ * gc inside each of its delete transactions. Transactions run one at a time (sql.ts), so a gc
+ * that finds it unchanged knows nothing it marked dead has become reachable since.
+ */
+export async function generation(d: Sql): Promise<number> {
+  return Number((await getMeta(d, "generation")) ?? 0);
+}
+
+export async function bumpGeneration(tx: Sql) {
+  await tx.execute("INSERT INTO meta (k, v) VALUES ('generation', '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1");
+}
+
+/**
+ * Records, durably, that objects no ref reaches may be stored. A count, so a gc clears it only if
+ * no write set it again while the gc ran.
+ */
+export async function needGc(d: Sql) {
+  await d.execute("INSERT INTO meta (k, v) VALUES ('gcNeeded', '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1");
 }
 
 /** A branch name as a full ref name: `main` is `refs/heads/main`; a name under refs/ stays. */

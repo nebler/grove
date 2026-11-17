@@ -1,5 +1,7 @@
-// Parses what callers send: repo names, options objects, token scopes and lifetimes. Calls arrive
-// as whatever JSON a client sent, whatever their declared types say, so everything is checked.
+// Parses what callers send: repo names, options objects, token scopes and lifetimes, and a host's
+// file-API calls (commits, ref moves). Calls arrive as whatever JSON a client sent, whatever their
+// declared types say, so everything is checked.
+import { type CommitInput, type RefMove, fullRef, validRefName } from "grove-store";
 import { fail } from "./errors.js";
 
 // Cloudflare Artifacts' rule: a letter or digit, then letters, digits, '.', '_' and '-'; at most 63.
@@ -40,7 +42,7 @@ function checkOpts(opts: unknown, fields: Record<string, Kind>): Map<string, Val
 
     if (kind === "string" && (typeof v !== "string" || v.length > MAX_TEXT)) fail("INVALID_INPUT", `${k} must be a string of at most ${MAX_TEXT} characters`);
 
-    if (kind === "branch" && (typeof v !== "string" || !BRANCH.test(v))) fail("INVALID_INPUT", `${k} is not a valid branch name`);
+    if (kind === "branch" && (typeof v !== "string" || !BRANCH.test(v) || !validRefName(fullRef(v)))) fail("INVALID_INPUT", `${k} is not a valid branch name`);
 
     if (kind === "integer" && !Number.isInteger(v)) fail("INVALID_INPUT", `${k} must be an integer`);
 
@@ -144,4 +146,57 @@ export function checkText(value: unknown, what: string): string {
   if (typeof value !== "string" || value.length === 0 || value.length > MAX_TEXT) fail("INVALID_INPUT", `${what} must be a non-empty string`);
 
   return value;
+}
+
+const isText = (v: unknown): v is string => typeof v === "string";
+const isOid = (v: unknown): v is string => isText(v) && /^[0-9a-f]{40}$/.test(v);
+
+function record(v: unknown, what: string): Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) fail("INVALID_INPUT", `${what} must be an object`);
+
+  return Object.fromEntries(Object.entries(v));
+}
+
+/** A commit call's input: string or byte contents (null deletes), a message, maybe a branch, expect and author. */
+export function commitInput(input: unknown): CommitInput {
+  const o = record(input, "a commit");
+  const changes: Record<string, string | Uint8Array | null> = {};
+
+  for (const [path, content] of Object.entries(record(o.changes, "changes"))) {
+    if (content !== null && !isText(content) && !(content instanceof Uint8Array)) fail("INVALID_INPUT", `the content of ${path.slice(0, 80)} must be a string, bytes or null`);
+
+    changes[path] = content;
+  }
+
+  if (!isText(o.message)) fail("INVALID_INPUT", "message must be a string");
+
+  const c: CommitInput = { changes, message: o.message };
+
+  if (o.branch !== undefined) c.branch = isText(o.branch) ? o.branch : fail("INVALID_INPUT", "branch must be a string");
+
+  if (o.expect !== undefined) c.expect = o.expect === null || isOid(o.expect) ? o.expect : fail("INVALID_INPUT", "expect must be a commit id or null");
+
+  if (o.author !== undefined) {
+    const a = record(o.author, "author");
+
+    if (!isText(a.name) || !isText(a.email)) fail("INVALID_INPUT", "author needs a name and an email");
+
+    c.author = { name: a.name, email: a.email };
+  }
+
+  return c;
+}
+
+/** An updateRefs call's input: moves of a ref name from a commit id (or null) to one (or null). */
+export function refMoves(input: unknown): RefMove[] {
+  if (!Array.isArray(input)) fail("INVALID_INPUT", "moves must be a list");
+
+  return input.map((m: unknown) => {
+    const o = record(m, "a move");
+    const oidOrNull = (v: unknown) => (v === null || isOid(v) ? v : fail("INVALID_INPUT", "expect and to must be commit ids or null"));
+
+    if (!isText(o.name)) fail("INVALID_INPUT", "a move needs a ref name");
+
+    return { name: o.name, expect: oidOrNull(o.expect), to: oidOrNull(o.to) };
+  });
 }

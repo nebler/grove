@@ -40,6 +40,18 @@ export class Git {
     });
   }
 
+  /** Runs git without blocking, with `input` on stdin; resolves with stdout as bytes, rejects on failure. */
+  async bytesAsync(input: Buffer, ...args: string[]): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const child = execFile("git", args, { cwd: this.dir, env: ENV, encoding: "buffer", maxBuffer: 256 << 20 }, (error, stdout) => {
+        if (error) reject(error);
+        else resolve(stdout);
+      });
+
+      child.stdin?.end(input);
+    });
+  }
+
   /** Runs git with `input` on stdin and returns stdout as bytes. */
   bytes(input: Buffer, ...args: string[]): Buffer {
     return execFileSync("git", args, { cwd: this.dir, env: ENV, input, maxBuffer: 256 << 20 });
