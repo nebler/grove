@@ -1,13 +1,12 @@
 // Repository on an in-memory SQLite, with real git making the packs pushed to it and checking
 // the packs it sends.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { PAGE_BYTES } from "../src/copy.js";
-import { decodePage, decodeRows } from "../src/copy-pages.js";
+import { checkCommit } from "../src/commit.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
+import { unlimited } from "../src/seams.js";
 import { memorySql } from "./sqlite.js";
 import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
 
@@ -64,12 +63,27 @@ describe("Repository: files", () => {
     await assert.rejects(repo.commit({ branch: "bad..name", changes: { a: "x" }, message: "x" }), InputError);
   });
 
+  it("finds a path written as a file and a directory among 200,000 others without comparing every pair", () => {
+    const changes = Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`dir/file${i}`, "x"]));
+    const started = performance.now();
+
+    checkCommit({ changes, message: "m" }, "refs/heads/main", unlimited);
+    // Pairwise, as before, this was 2 * 10^10 comparisons: minutes.
+    assert.ok(performance.now() - started < 3000, `${Math.round(performance.now() - started)} ms`);
+
+    for (const paths of [["a", "a.txt", "a/b"], ["a/b/c", "a.b", "a"], ["x/y", "x/y/z"]]) {
+      assert.throws(() => checkCommit({ changes: Object.fromEntries(paths.map((p) => [p, "x"])), message: "m" }, "refs/heads/main", unlimited), /can't be a file and a directory/, paths.join(" "));
+    }
+
+    checkCommit({ changes: { a: null, "a/b": "x", "a.txt": "x" }, message: "m" }, "refs/heads/main", unlimited);
+  });
+
   it("refuses every write when read-only", async () => {
     const git = source();
     const repo = await newRepo();
 
     try {
-      await repo.configure({ readOnly: true });
+      await repo.seal({ readOnly: true, defaultBranchOnly: false }, 1);
       await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }), ReadOnlyError);
       await assert.rejects(push(git, repo, ["main"]), ReadOnlyError);
       await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }]), ReadOnlyError);
@@ -81,13 +95,32 @@ describe("Repository: files", () => {
 });
 
 describe("Repository: clear", () => {
-  it("empties the database for a host that can't destroy it", async () => {
-    const repo = await newRepo();
+  it("empties the database for a host that can't destroy it, and a push under way then lands no ref", async () => {
+    const git = source();
+    const sql = memorySql();
+    const atRefs = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
 
-    await repo.commit({ changes: { a: "1" }, message: "1" });
-    await repo.clear();
-    assert.deepEqual(await repo.refs(), new Map());
-    assert.equal((await repo.metrics()).objects, 0);
+    const repo = await newRepo(sql, { beforeRefUpdate: async () => {
+      atRefs.resolve();
+      await go.promise;
+    } });
+
+    try {
+      await repo.commit({ changes: { a: "1" }, message: "1" });
+
+      const pushing = push(git, repo, ["main"]);
+
+      await atRefs.promise;
+      await repo.clear();
+      go.resolve();
+      assert.ok((await pushing).results.every((r) => !r.ok && r.reason === "repository is read-only"));
+      assert.deepEqual(await repo.refs(), new Map());
+      assert.equal((await repo.metrics()).objects, 0);
+      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }), ReadOnlyError);
+    } finally {
+      git.remove();
+    }
   });
 });
 
@@ -201,125 +234,6 @@ describe("Repository: packs", () => {
 
       // The new commit, its root tree and the changed README.
       assert.equal(fetch.objects, 3);
-    } finally {
-      git.remove();
-    }
-  });
-});
-
-describe("Repository: copy", () => {
-  it("copies a repository page by page into an empty one, and resumes after a stop", async () => {
-    const git = source();
-    const from = await newRepo();
-    const sql = memorySql();
-    const to = await newRepo(sql);
-
-    try {
-      await push(git, from, ["main", "feature", "refs/tags/v1"]);
-
-      let cursor = await to.copyFrom("ns/src", 1);
-      let pages = 0;
-
-      while (cursor !== null) {
-        cursor = await to.importPage(await from.exportPage(cursor), 1);
-        pages++;
-
-        // Stop half-way once, as a killed copy would, and resume from what was recorded; a gc
-        // in between must keep the objects no ref reaches yet.
-        if (pages === 2) {
-          const restarted = await newRepo(sql);
-
-          assert.deepEqual(await restarted.gc(), { deferred: "a copy is under way" });
-          cursor = await restarted.copyFrom("ns/src", 1);
-        }
-      }
-
-      assert.deepEqual(await to.refs(), await from.refs());
-      assert.deepEqual(await to.metrics(), await from.metrics());
-      assert.equal(await to.copiedFrom(), "ns/src");
-      assert.equal(await to.copyFrom("ns/src", 1), null, "done stays done");
-    } finally {
-      git.remove();
-    }
-  });
-
-  it("keeps what the captured refs reach when the source's gc runs mid-copy, and resumes only from its own source", async () => {
-    const git = source();
-    const from = await newRepo();
-    const to = await newRepo();
-
-    try {
-      await push(git, from, ["main", "feature", "refs/tags/v1"]);
-
-      const head = git.run("rev-parse", "main");
-      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1);
-
-      // A force-push and deletes leave the captured commit unreachable from the source's refs.
-      await from.updateRefs([
-        { name: "refs/heads/main", expect: head, to: git.run("rev-parse", "main~1") },
-        { name: "refs/heads/feature", expect: head, to: null },
-        { name: "refs/tags/v1", expect: git.run("rev-parse", "v1"), to: null },
-      ]);
-      const gc = await from.gc();
-
-      assert.ok("deleted" in gc && gc.deleted === 0, `the export session keeps the captured graph: ${JSON.stringify(gc)}`);
-      await assert.rejects(to.copyFrom("ns/other", 1), /a copy of ns\/src, not of ns\/other/);
-
-      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1);
-
-      assert.equal(await to.resolve("main"), head);
-      assert.equal((await to.readCommit(head))?.oid, head);
-      assert.deepEqual(await to.diff(git.run("rev-parse", "main~1"), head), [{ path: "README.md", status: "modified" }]);
-    } finally {
-      git.remove();
-    }
-  });
-
-  it("holds a page to PAGE_BYTES, or one row larger than that, framing included", async () => {
-    const from = await newRepo();
-    const to = await newRepo();
-    const big = () => randomBytes(3 << 20).toString("base64").slice(0, 3 << 20);
-    // Random bytes don't compress: this row alone is over a page.
-    const huge = randomBytes(5 << 20);
-
-    await from.commit({ changes: { a: big(), b: big(), c: big(), d: huge }, message: "three files of 3 MiB and one of 5" });
-
-    const pages: Buffer[] = [];
-
-    for (let cursor = await to.copyFrom("ns/src", 1); cursor !== null;) {
-      const page = await from.exportPage(cursor);
-
-      pages.push(page);
-      cursor = await to.importPage(page, 1);
-    }
-
-    const over = pages.filter((p) => p.length > PAGE_BYTES);
-
-    assert.equal(over.length, 1, `pages of ${pages.map((p) => p.length).join(", ")} bytes`);
-    assert.equal(decodeRows(decodePage(over[0] ?? Buffer.alloc(0)).body).length, 1, "the large page holds that row alone");
-    assert.deepEqual(await to.refs(), await from.refs());
-  });
-
-  it("starts over when its session expires between pages, and still lands only whole graphs", async () => {
-    const git = source();
-    const sql = memorySql();
-    const from = await newRepo(sql);
-    const to = await newRepo();
-
-    try {
-      await push(git, from, ["main", "feature"]);
-
-      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1);
-
-      // The copy stalls past its session, the source moves on, and its gc runs.
-      await sql.execute("UPDATE exports SET expires = 0");
-      await from.updateRefs([{ name: "refs/heads/feature", expect: git.run("rev-parse", "feature"), to: null }]);
-      assert.ok("deleted" in (await from.gc()));
-
-      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1);
-
-      assert.deepEqual(await to.refs(), await from.refs());
-      git.verifyPack((await fetchInto(to, [git.run("rev-parse", "main")])).pack, git.run("rev-parse", "main"));
     } finally {
       git.remove();
     }

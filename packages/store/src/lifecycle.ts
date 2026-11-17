@@ -1,15 +1,13 @@
-// The writes that make a repository (a copy's pages, a fork's settings), fenced. Making one is an
-// operation whose runner can be overtaken: its lease lapses, a retry takes over, and the old
-// runner, paused somewhere, wakes up. So every such write carries its runner's fence, a number
-// the namespace makes larger for each runner, and lands only if no larger one has, checked in the
-// write's own transaction: a classic fencing token. `seal`, the last, also retires its fence, so
-// no write of that runner lands after the repository is ready either.
-import { release } from "./connected.js";
+// The writes that make a repository (a copy's pages, a fork's settings), fenced. A runner can be
+// overtaken by a retry and wake up later, so each such write carries its runner's fence, a
+// number larger for each runner, and lands only if no larger one has: a fencing token. `seal`,
+// the last, retires its fence too.
 import { ConflictError, FencedError } from "./errors.js";
-import { reachable } from "./gc.js";
+import { collectGarbage } from "./gc.js";
 import { moveRefs } from "./refs.js";
+import type { Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, fullRef, generation, getMeta, getRefs, needGc, readSettings, setMeta, writeSettings } from "./storage.js";
+import { deleteMeta, fullRef, getMeta, getRefs, needGc, readSettings, setMeta, writeSettings } from "./storage.js";
 
 /** Refuses a write whose fence is older than the last that landed, or as old as one that sealed. */
 export async function checkFence(tx: Sql, fence: number): Promise<void> {
@@ -32,43 +30,54 @@ export async function retireFences(tx: Sql): Promise<void> {
 /** What making a repository leaves it with. */
 export interface SealOptions {
   readOnly: boolean;
-  /** Keep only the default branch: what only the other refs reach goes back into quarantine, unreadable, for gc. */
+  /** Keep only the default branch: what only the other refs reached is deleted. */
   defaultBranchOnly: boolean;
 }
 
 /**
- * The last write of making a repository: its settings, the refs it keeps, and its fence retired.
- * With `defaultBranchOnly`, what the default branch reaches is walked first (as gc marks), so
- * only what the dropped refs alone reached is set aside, and the kept branch stays readable by
- * id. Safe to repeat by a later runner.
+ * The last writes of making a repository, each fenced: the refs it drops and the source's pins
+ * gone (a fork's readers are the source's), then, if it dropped any, a gc of what only they
+ * reached, then its settings and its fence retired. Nothing reads or writes a
+ * repository being made, so the dropped history is gone before anyone can name it. Each step is
+ * safe to repeat, by this runner or a later one.
  */
-export async function seal(d: Sql, opts: SealOptions, fence: number): Promise<void> {
+export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): Promise<void> {
   const keep = fullRef((await readSettings(d)).defaultBranch);
-  const refs = await getRefs(d);
-  const drop = opts.defaultBranchOnly ? [...refs].flatMap(([name, oid]) => (name === keep ? [] : [{ name, expect: oid, to: null }])) : [];
-  const gen = await generation(d);
-  const tip = refs.get(keep);
-  const live = drop.length ? await reachable(d, tip === undefined ? [] : [tip]) : new Set<string>();
 
   await d.transaction(async (tx) => {
     await checkFence(tx, fence);
+    await tx.execute("DELETE FROM exports");
 
-    if (drop.length) {
-      // Nothing else writes a repository being made; a move since the walk is a retry's to redo.
-      if ((await generation(tx)) !== gen) throw new ConflictError(keep, tip ?? null, null);
-
-      await tx.execute("INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects");
-      await release(tx, [...live]);
-
+    if (opts.defaultBranchOnly) {
+      const drop = [...(await getRefs(tx))].flatMap(([name, oid]) => (name === keep ? [] : [{ name, expect: oid, to: null }]));
       const refused = (await moveRefs(tx, drop)).find((r) => !r.ok);
 
       if (refused) throw new ConflictError(refused.name, null, null);
 
-      await needGc(tx);
+      // On disk, so a retry after a crash still collects what the dropped refs reached.
+      if (drop.length) await setMeta(tx, "sealGc", "1");
     }
 
+    // A copy, or a fork of a repository with a push under way, holds objects no ref reaches.
+    if ((await tx.execute("SELECT 1 FROM quarantine LIMIT 1")).length) await needGc(tx);
+  });
+
+  if ((await getMeta(d, "sealGc")) !== null) {
+    await collectGarbage(d, {
+      log,
+      busy: async (tx) => {
+        await checkFence(tx, fence);
+
+        return null;
+      },
+    });
+  }
+
+  await d.transaction(async (tx) => {
+    await checkFence(tx, fence);
     await writeSettings(tx, { readOnly: opts.readOnly });
     await deleteMeta(tx, "lastPushAt");
+    await deleteMeta(tx, "sealGc");
     await setMeta(tx, "sealed", "1");
   });
 }

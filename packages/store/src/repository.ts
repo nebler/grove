@@ -5,10 +5,10 @@ import { type Cursor, copyCursor, copyUnderWay, exportPage, importPage } from ".
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { ReadOnlyError } from "./errors.js";
 import { type PathStat, listDir, readCommitObject, readFile, resolve, statPath } from "./files.js";
-import { type TreeEntry, parseTree, tagTarget } from "./format/objects.js";
+import { type TreeEntry, parseTree } from "./format/objects.js";
 import { GcRaced, type GcResult, collectGarbage } from "./gc.js";
 import { type ReceiveResult, receive, settlePushes } from "./receive.js";
-import { type Change, type CommitInfo, commitInfo, diff, log, readObject } from "./history.js";
+import { type Change, type CommitInfo, commitInfo, diff, log, peel, readObject } from "./history.js";
 import { type SealOptions, retireFences, seal } from "./lifecycle.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
@@ -58,10 +58,6 @@ export class Repository {
     return readSettings(this.#sql);
   }
 
-  configure(s: Partial<Settings>): Promise<void> {
-    return writeSettings(this.#sql, s);
-  }
-
   refs(): Promise<Map<string, string>> {
     return getRefs(this.#sql);
   }
@@ -84,12 +80,12 @@ export class Repository {
   }
 
   /**
-   * The last write of making this repository, by the runner holding `fence` (lifecycle.ts): its
-   * settings, only its default branch if asked (what only the others reached set aside for gc,
-   * unreadable), and `fence` retired. FencedError if a later runner's write landed first.
+   * The last writes of making this repository, by the runner holding `fence` (lifecycle.ts): its
+   * settings, only its default branch if asked (what only the others reached deleted), and
+   * `fence` retired. FencedError if a later runner's write landed first.
    */
   seal(opts: SealOptions, fence: number): Promise<void> {
-    return seal(this.#sql, opts, fence);
+    return seal(this.#sql, opts, fence, this.#log);
   }
 
   /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
@@ -143,11 +139,9 @@ export class Repository {
     return readObject(this.#sql, oid, "blob");
   }
 
-  /** The object an annotated tag points at, or null if `oid` isn't one. */
-  async peel(oid: string): Promise<string | null> {
-    const t = await readObject(this.#sql, oid, "tag");
-
-    return t ? tagTarget(t) : null;
+  /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. */
+  peel(oid: string): Promise<string | null> {
+    return peel(this.#sql, oid);
   }
 
   /** Of the commits a fetching client says it has (the first MAX_HAVES), the ones a ref here reaches. */
@@ -241,9 +235,15 @@ export class Repository {
     return getMeta(this.#sql, "copiedFrom");
   }
 
-  /** Empties the database (objects, refs, settings), for a host that can't destroy one; no lifecycle write lands on it again. */
+  /**
+   * Empties the database, for a host that can't destroy one: read-only from now on, so a push
+   * under way lands no ref, and no lifecycle write lands either.
+   */
   clear(): Promise<void> {
-    return clearAll(this.#sql, retireFences);
+    return clearAll(this.#sql, async (tx) => {
+      await retireFences(tx);
+      await writeSettings(tx, { readOnly: true });
+    });
   }
 
   metrics(): Promise<Metrics> {

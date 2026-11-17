@@ -1,19 +1,17 @@
-// Garbage collection: deletes the objects no ref (and no pin) reaches, such as those a refused or
-// killed push left. Works on a repository's SQLite only.
+// Garbage collection: deletes the objects no ref or pin reaches, such as a refused push's.
 //
-// Why it never deletes what a ref needs: an object dead when gc marked becomes reachable again
-// only through a ref move or a new pin, and both advance the generation in their own
-// transaction. gc reads the generation before marking and again inside every delete
-// transaction; transactions run one at a time (sql.ts), so a delete that finds it unchanged
-// runs before any such move, and one that finds it changed deletes nothing (GcRaced).
-// Why it never fails a push or a copy: their objects are new, so no ref reaches them while gc
-// marks. Every delete transaction first asks the host whether one is under way (`busy`), and
-// deletes nothing if so; one that began after a delete stores its objects after it.
+// It never deletes what a ref needs: a dead object becomes reachable again only through a ref
+// move or a new pin, and both advance the generation in their transaction. gc reads it before
+// marking and again in each of its transactions, which run one at a time (sql.ts): one that finds
+// it changed changes nothing (GcRaced).
+// It never deletes a push's or a copy's objects: no ref reaches them yet, so each transaction
+// first asks the host whether one is under way (`busy`).
+import { MOVE_ROWS, quarantine, release } from "./connected.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseRawTree, tagTarget } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import { pinnedRoots } from "./pins.js";
 import type { Log } from "./seams.js";
-import { type Sql, inBatches, marks } from "./sql.js";
+import { type Sql, chunks, inBatches, marks } from "./sql.js";
 import { generation, getMeta } from "./storage.js";
 
 // Each delete is its own transaction, well under Rivet's 128 MiB of changed pages.
@@ -49,15 +47,18 @@ function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
   return next;
 }
 
-/** Every object reachable from `roots`: commits, tags, trees and the blobs the trees name (blobs never read). */
-export async function reachable(d: Sql, roots: string[]): Promise<Set<string>> {
+/**
+ * Every object reachable from `roots`: commits, tags, trees and the blobs the trees name (blobs
+ * never read). The walk stops at objects in `known`, which it leaves out.
+ */
+export async function reachable(d: Sql, roots: string[], known: ReadonlySet<string> = new Set()): Promise<Set<string>> {
   const seen = new Set<string>();
   let frontier = roots;
 
   while (frontier.length) {
     const next: string[] = [];
 
-    await inBatches([...new Set(frontier)].filter((o) => !seen.has(o)), async (part) => {
+    await inBatches([...new Set(frontier)].filter((o) => !seen.has(o) && !known.has(o)), async (part) => {
       const rows = await d.execute<{ oid: string; type: ObjectType; size: number; zh: string }>(
         `SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
 
@@ -79,41 +80,47 @@ export interface GcResult {
   ms: number;
 }
 
-/** What marking found: the dead (oid -> size), and the live objects still in quarantine. */
+/** What marking found. */
 interface Marked {
-  live: Set<string>;
+  /** What the refs reach, and what only pins (reads under way) keep. */
+  byRefs: Set<string>;
+  byPins: Set<string>;
+  /** The rest (oid -> size). */
   dead: Map<string, number>;
+  /** Objects in quarantine that a ref reaches. */
   held: string[];
 }
 
 async function mark(d: Sql): Promise<Marked> {
   const refs = await d.execute<{ oid: string }>("SELECT oid FROM refs");
-  const live = await reachable(d, [...refs.map((r) => r.oid), ...(await pinnedRoots(d))]);
+  const byRefs = await reachable(d, refs.map((r) => r.oid));
+  const byPins = await reachable(d, await pinnedRoots(d), byRefs);
+  const live = (oid: string) => byRefs.has(oid) || byPins.has(oid);
   const dead = new Map<string, number>();
 
   for (const r of await d.execute<{ oid: string; size: number }>("SELECT oid, size FROM objects")) {
-    if (!live.has(r.oid)) dead.set(r.oid, r.size);
+    if (!live(r.oid)) dead.set(r.oid, r.size);
   }
 
   // A delta row of a dead object (or one whose object is already gone) goes too.
   for (const r of await d.execute<{ oid: string; size: number }>("SELECT oid, size FROM deltas")) {
-    if (!live.has(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
+    if (!live(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
   }
 
-  const held = (await d.execute<{ oid: string }>("SELECT oid FROM quarantine")).flatMap((r) => (live.has(r.oid) ? [r.oid] : []));
+  const held = (await d.execute<{ oid: string }>("SELECT oid FROM quarantine")).flatMap((r) => (byRefs.has(r.oid) ? [r.oid] : []));
 
-  return { live, dead, held };
+  return { byRefs, byPins, dead, held };
 }
 
-/** Splits the dead into delete batches of about DELETE_BYTES or DELETE_ROWS. */
+/** Splits the dead into delete batches of about DELETE_BYTES or DELETE_ROWS; none for none. */
 function batchesOf(dead: Map<string, number>): string[][] {
-  const out: string[][] = [[]];
+  const out: string[][] = [];
   let size = 0;
 
   for (const [oid, n] of dead) {
-    const last = out.at(-1) ?? [];
+    const last = out.at(-1);
 
-    if (last.length && (size + n > DELETE_BYTES || last.length >= DELETE_ROWS)) {
+    if (!last || size + n > DELETE_BYTES || last.length >= DELETE_ROWS) {
       out.push([oid]);
       size = n;
     } else {
@@ -127,26 +134,36 @@ function batchesOf(dead: Map<string, number>): string[][] {
 
 export interface GcContext {
   log: Log;
-  /** Why gc must not delete now (a push or a copy under way), or null; asked inside each delete transaction. */
+  /** Why gc must not change anything now (a push or a copy under way), or null; asked inside each of its transactions. */
   busy(tx: Sql): Promise<string | null>;
 }
 
 /**
- * Marks what the refs and pins reach, then deletes everything else in batches, each in a
- * transaction that first checks the generation and that nothing is `busy`. The first one also puts every dead object back
- * into quarantine, so a gc stopped half-way never leaves an object counted whole without the
- * objects it names, and takes live ones out of it (a ref reaches them, so they are whole). The
- * last one clears the repository's gc mark, if no write set it again meanwhile.
+ * Marks what the refs and pins reach, then, a transaction per step: puts every dead object back
+ * into quarantine (so a gc stopped half-way never leaves an object counted whole without the
+ * objects it names), takes what a ref reaches out of it, and deletes the dead in batches. What
+ * only a pin keeps stays as it is, and so does the gc mark, for the gc after the read ends; the
+ * last step clears the mark otherwise, unless a write set it again meanwhile.
  */
 export async function collectGarbage(d: Sql, { log, busy }: GcContext): Promise<GcResult> {
   const t = performance.now();
   const gen = await generation(d);
   const flag = await getMeta(d, "gcNeeded");
-  const { live, dead, held } = await mark(d);
-  const batches = batchesOf(dead);
-  let deleted = 0;
+  const { byRefs, byPins, dead, held } = await mark(d);
 
-  for (const [i, b] of batches.entries()) {
+  const steps: ((tx: Sql) => Promise<void>)[] = [
+    ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Sql) => quarantine(tx, part)),
+    ...chunks(held, MOVE_ROWS).map((part) => (tx: Sql) => release(tx, part)),
+    ...batchesOf(dead).map((b) => async (tx: Sql) => {
+      for (const table of ["objects", "deltas", "quarantine"]) await tx.execute(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
+    }),
+  ];
+
+  if (flag !== null && byPins.size === 0) steps.push(async (tx) => {
+    await tx.execute("DELETE FROM meta WHERE k = 'gcNeeded' AND v = ?", flag);
+  });
+
+  for (const step of steps) {
     await d.transaction(async (tx) => {
       if ((await generation(tx)) !== gen) throw new GcRaced("a ref moved or a read began during gc");
 
@@ -154,27 +171,14 @@ export async function collectGarbage(d: Sql, { log, busy }: GcContext): Promise<
 
       if (why !== null) throw new GcRaced(why);
 
-      if (i === 0) {
-        await inBatches([...dead.keys()], async (part) => {
-          await tx.execute(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
-        });
-        await inBatches(held, async (part) => {
-          await tx.execute(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
-        });
-      }
-
-      if (b.length) {
-        for (const table of ["objects", "deltas", "quarantine"]) await tx.execute(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
-      }
-
-      if (i === batches.length - 1 && flag !== null) await tx.execute("DELETE FROM meta WHERE k = 'gcNeeded' AND v = ?", flag);
+      await step(tx);
     });
-    deleted += b.length;
   }
 
+  const deleted = dead.size;
   const ms = Math.round(performance.now() - t);
 
-  log.info("gc done", { reachable: live.size, deleted, ms });
+  log.info("gc done", { reachable: byRefs.size + byPins.size, deleted, ms });
 
-  return { reachable: live.size, deleted, ms };
+  return { reachable: byRefs.size + byPins.size, deleted, ms };
 }

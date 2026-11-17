@@ -1,11 +1,36 @@
 // An in-memory SQLite `Sql` for tests, on node:sqlite (built into Node 22.5 and later). It keeps
 // sql.ts's contract as RivetKit does: transactions run one at a time, and a statement outside a
 // transaction waits for the open one to end rather than run inside it.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 
-export function memorySql(): Sql {
+export interface MemoryOptions {
+  /** A database file to start from (it is read into memory). */
+  from?: string;
+  /** Called after each transaction commits, with the rows it changed (triggers' included). */
+  committed?(rows: number): void;
+}
+
+export function memorySql(opts: MemoryOptions = {}): Sql {
   const db = new DatabaseSync(":memory:");
+
+  if (opts.from !== undefined) {
+    db.exec(`ATTACH DATABASE '${opts.from}' AS f`);
+
+    const tables = db.prepare("SELECT name, sql FROM f.sqlite_master WHERE type = 'table'").all();
+
+    for (const t of tables) {
+      db.exec(String(t.sql));
+      db.exec(`INSERT INTO main."${String(t.name)}" SELECT * FROM f."${String(t.name)}"`);
+    }
+
+    db.exec("DETACH DATABASE f");
+  }
+
+  const changes = () => Number(db.prepare("SELECT total_changes() AS n").get()?.n ?? 0);
   let queue: Promise<void> = Promise.resolve();
 
   const run = <R extends Row>(query: string, params: SqlValue[]) => {
@@ -34,12 +59,15 @@ export function memorySql(): Sql {
   return {
     execute: <R extends Row = Row>(query: string, ...params: SqlValue[]) => queued(async () => run<R>(query, params)),
     transaction: (fn) => queued(async () => {
+      const before = changes();
+
       db.exec("BEGIN");
 
       try {
         const result = await fn(tx);
 
         db.exec("COMMIT");
+        opts.committed?.(changes() - before);
 
         return result;
       } catch (e) {
@@ -48,4 +76,17 @@ export function memorySql(): Sql {
       }
     }),
   };
+}
+
+/** A copy of `source` as it is now, as a host's fork of a database is (Rivet's actor fork). */
+export async function forkSql(source: Sql): Promise<Sql> {
+  const dir = mkdtempSync(join(tmpdir(), "grove-fork-"));
+
+  try {
+    await source.execute("VACUUM INTO ?", join(dir, "db"));
+
+    return memorySql({ from: join(dir, "db") });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

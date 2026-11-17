@@ -88,6 +88,29 @@ describe("gitHttp, with git as the client", () => {
     assert.equal(Buffer.from((await repo.read("main", "README.md")) ?? []).toString(), "hello\n");
   });
 
+  it("ls-remote peels a tag of a tag to its commit, as git's own server does", async () => {
+    work.run("tag", "-a", "v1-of-v1", "-m", "a tag of a tag", "v1");
+    await work.runAsync("push", "-q", url("w"), "--tags");
+
+    const peeled = (out: string) => out.split("\n").filter((l) => l.endsWith("^{}")).sort();
+
+    assert.deepEqual(peeled(await work.runAsync("-c", "protocol.version=2", "ls-remote", url("r"))), peeled(work.run("ls-remote", work.dir)));
+    assert.equal(peeled(work.run("ls-remote", work.dir)).length, 2);
+  });
+
+  it("answers a body that isn't gzip with 400, for a fetch and a push", async () => {
+    for (const service of ["git-upload-pack", "git-receive-pack"]) {
+      const res = await fetch(`${url("w").replace("x:w@", "")}/${service}`, {
+        method: "POST",
+        headers: { authorization: `Basic ${Buffer.from("x:w").toString("base64")}`, "content-encoding": "gzip", "content-type": `application/x-${service}-request` },
+        body: "not gzip at all",
+      });
+
+      assert.equal(res.status, 400, service);
+      assert.match(await res.text(), /isn't gzip/);
+    }
+  });
+
   it("clones over protocol v2 and v0, and the clones pass fsck", async () => {
     for (const version of ["2", "0"]) {
       const clone = new Git();
@@ -131,12 +154,13 @@ describe("gitHttp, with git as the client", () => {
   });
 
   it("refuses a read-only repository's push with 403", async () => {
-    await repo.configure({ readOnly: true });
+    // A fork made read-only, then by a later runner (fence 2) writable again.
+    await repo.seal({ readOnly: true, defaultBranchOnly: false }, 1);
 
     try {
       await assert.rejects(work.runAsync("push", "-q", url("w"), "HEAD~1:refs/heads/other"), /403/);
     } finally {
-      await repo.configure({ readOnly: false });
+      await repo.seal({ readOnly: false, defaultBranchOnly: false }, 2);
     }
   });
 });

@@ -7,7 +7,7 @@ import { ingestPack } from "./format/pack-read.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, getObject, needGc, putStored } from "./storage.js";
+import { deleteMeta, getPublished, needGc, putStored, readSettings } from "./storage.js";
 
 // Well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
@@ -49,7 +49,8 @@ async function storePack(d: Sql, { log, hooks, limits }: Context, pack: Buffer):
     await hooks.afterObjectBatch?.(b.length);
   };
 
-  const n = await ingestPack(pack, (oid) => getObject(d, oid), async (o, delta) => {
+  // A thin pack's bases are what a client can have: objects out of quarantine.
+  const n = await ingestPack(pack, (oid) => getPublished(d, oid), async (o, delta) => {
     batch.push({ o, delta });
     size += o.z.length + (delta?.z.length ?? 0) + ROW_BYTES;
 
@@ -90,7 +91,9 @@ export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove
 
   await ctx.hooks.beforeRefUpdate?.();
 
-  const results = await d.transaction((tx) => moveRefs(tx, moves));
+  // Read again with the move: a repository emptied meanwhile (`clear`) is read-only.
+  const results = await d.transaction(async (tx) =>
+    (await readSettings(tx)).readOnly ? moves.map((m): RefResult => ({ name: m.name, ok: false, reason: "repository is read-only" })) : moveRefs(tx, moves));
 
   return { unpack: "ok", results, moved: changesOf(results) };
 }

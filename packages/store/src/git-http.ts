@@ -15,7 +15,7 @@ import { uploadPack } from "./upload-pack.js";
 const AGENT = "agent=grove/0.1";
 
 // A fetch's request is its wants and haves: a few MiB even for a repository with many refs.
-const NEGOTIATION_BYTES = 8 << 20;
+export const NEGOTIATION_BYTES = 8 << 20;
 
 /** What the caller's token allows; the host checked it. */
 export interface Access {
@@ -68,15 +68,17 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
     return { response };
   }
 
-  if (service === "git-receive-pack") {
-    // A malformed pkt-line in the commands: a bad request, not the server's failure.
-    return receivePack(repo, request).catch((e: Error) => {
-      if (e instanceof InputError) return { response: text(e.message, 400) };
+  try {
+    return service === "git-receive-pack" ? await receivePack(repo, request) : await fetchPack(repo, request, defaultBranch, v2);
+  } catch (e) {
+    // A body that isn't gzip, or a malformed pkt-line in a push's commands: the caller's fault.
+    if (e instanceof InputError) return { response: text(e.message, 400) };
 
-      throw e;
-    });
+    throw e;
   }
+}
 
+async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
   const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
 
   if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES >> 20} MiB`, 413) };
@@ -145,7 +147,7 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
   } catch (e) {
     if (e instanceof RangeError) return { body: Buffer.alloc(0), tooLarge: true };
 
-    throw e;
+    throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 

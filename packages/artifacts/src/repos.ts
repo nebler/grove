@@ -1,6 +1,6 @@
 // A namespace's repo rows: the incarnation each name has, and the make under way for it.
 import type { Sql } from "grove-store";
-import { TOKENS_SCHEMA } from "./tokens.js";
+import { TOKENS_SCHEMA, deleteTokens } from "./tokens.js";
 
 export type RepoState = "creating" | "forking" | "copying" | "ready";
 
@@ -53,6 +53,8 @@ export interface Operation {
   state: RepoState;
   /** The intent as recorded: what a resumed operation goes on with. */
   intent: Intent;
+  /** A failed make's incarnation this one took the name from: a tombstone, for the runner to destroy. */
+  replaced?: string;
 }
 
 const SCHEMA = [
@@ -105,3 +107,10 @@ export function operationOf(row: RepoRow, fence: number): Operation {
   return { name: row.name, id: row.id, op: row.op, lease: row.lease, fence, state: row.state, intent: intentOf(row) };
 }
 
+
+/** The row becomes a tombstone, and its tokens go: the name is free, and the incarnation is the host's to destroy. */
+export async function tombstone(tx: Sql, row: RepoRow): Promise<void> {
+  await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", row.id, row.name);
+  await tx.execute("DELETE FROM repos WHERE id = ?", row.id);
+  await deleteTokens(tx, row.id);
+}

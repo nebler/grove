@@ -12,7 +12,7 @@ export type { Change, CommitInfo } from "./history.js";
 
 export type { PathStat } from "./files.js";
 
-export { type Access, type GitHttpResult, gitHttp } from "./git-http.js";
+export { type Access, type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "./git-http.js";
 
 export type { Cursor } from "./copy.js";
 

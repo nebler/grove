@@ -42,20 +42,21 @@ export function checkCommit(c: CommitInput, branch: string, limits: Limits) {
 
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
-  const written = Object.entries(c.changes).flatMap(([path, content]) => (content === null ? [] : [path]));
-
-  for (const p of written) {
-    const under = written.find((q) => q.startsWith(`${p}/`));
-
-    if (under !== undefined) throw new InputError(`${p} and ${under}: a path can't be a file and a directory at once`);
-  }
-
   for (const [path, content] of Object.entries(c.changes)) {
     if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path}`);
 
     if (content !== null && Buffer.byteLength(content) > limits.maxFileBytes) {
       throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes >> 20} MiB per file`);
     }
+  }
+
+  // With "/" as NUL (which no path holds), a path sorts right before the paths under it.
+  const written = Object.entries(c.changes).flatMap(([path, content]) => (content === null ? [] : [path.replaceAll("/", "\0")])).sort();
+
+  for (const [i, p] of written.entries()) {
+    const next = written[i + 1];
+
+    if (next?.startsWith(`${p}\0`)) throw new InputError(`${p.replaceAll("\0", "/")} and ${next.replaceAll("\0", "/")}: a path can't be a file and a directory at once`);
   }
 }
 

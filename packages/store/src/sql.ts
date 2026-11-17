@@ -30,3 +30,12 @@ export const READ_BATCH = 400;
 export async function inBatches<T>(items: T[], fn: (part: T[]) => Promise<void>, n = READ_BATCH): Promise<void> {
   for (let i = 0; i < items.length; i += n) await fn(items.slice(i, i + n));
 }
+
+/** `items` in lists of at most `n`. */
+export function chunks<T>(items: T[], n: number): T[][] {
+  const out: T[][] = [];
+
+  for (let i = 0; i < items.length; i += n) out.push(items.slice(i, i + n));
+
+  return out;
+}

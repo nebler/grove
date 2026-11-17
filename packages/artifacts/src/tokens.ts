@@ -20,14 +20,23 @@ export interface TokenInfo {
   state: "active" | "expired" | "revoked";
 }
 
+// revoked: 0, or when it was revoked (ms).
 type TokenRow = { id: string; scope: Scope; created_at: string; expires_at: number; revoked: number };
+
+/** How long a token that expired or was revoked is still listed (as such) before it is deleted. */
+export const KEEP_ENDED_MS = 30 * 86_400_000;
 
 export const TOKENS_SCHEMA =
   "CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
+/** Issues a token; the repo's tokens that ended over KEEP_ENDED_MS ago go, so the table doesn't grow with every one issued. */
 export async function issueToken(d: Sql, repoId: string, scope: Scope, ttl: number): Promise<TokenResult> {
+  const ended = Date.now() - KEEP_ENDED_MS;
+
+  await d.execute("DELETE FROM tokens WHERE repo_id = ? AND (expires_at < ? OR (revoked > 0 AND revoked < ?))", repoId, ended, ended);
+
   const plaintext = `art_v1_${randomBytes(30).toString("base64url")}`;
   const id = randomBytes(12).toString("hex");
   const expiresAt = Date.now() + ttl * 1000;
@@ -52,7 +61,7 @@ export async function listTokens(d: Sql, repoId: string): Promise<TokenInfo[]> {
 
 /** Revokes a token named by its id or by itself; false if no active one matched. */
 export async function revokeToken(d: Sql, repoId: string, tokenOrId: string): Promise<boolean> {
-  const revoked = await d.execute("UPDATE tokens SET revoked = 1 WHERE repo_id = ? AND revoked = 0 AND (id = ? OR hash = ?) RETURNING id", repoId, tokenOrId, sha256(tokenOrId));
+  const revoked = await d.execute("UPDATE tokens SET revoked = ? WHERE repo_id = ? AND revoked = 0 AND (id = ? OR hash = ?) RETURNING id", Date.now(), repoId, tokenOrId, sha256(tokenOrId));
 
   return revoked.length > 0;
 }

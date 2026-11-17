@@ -31,7 +31,8 @@ function checkOpts(opts: unknown, fields: Record<string, Kind>): Map<string, Val
   if (typeof opts !== "object" || Array.isArray(opts)) fail("INVALID_INPUT", "options must be an object");
 
   for (const [k, v] of Object.entries(opts)) {
-    const kind = fields[k];
+    // An own field only: `constructor` and `__proto__` are names a caller can send.
+    const kind = Object.hasOwn(fields, k) ? fields[k] : undefined;
 
     if (!kind) fail("INVALID_INPUT", `unknown option: ${k}`);
 
@@ -165,16 +166,27 @@ function record(v: unknown, what: string): Record<string, unknown> {
   return Object.fromEntries(Object.entries(v));
 }
 
-/** A commit call's input: string or byte contents (null deletes), a message, maybe a branch, expect and author. */
+/**
+ * A commit call's input: string or byte contents (null deletes), a message, maybe a branch, expect
+ * and author. `changes` is an object of path to content, or a list of [path, content] pairs: a
+ * transport may lose a key named `__proto__` (RivetKit's CBOR does), but never a pair.
+ */
 export function commitInput(input: unknown): CommitInput {
   const o = record(input, "a commit");
-  const changes: Record<string, string | Uint8Array | null> = {};
+  const pairs: unknown[] = Array.isArray(o.changes) ? o.changes : Object.entries(record(o.changes, "changes"));
 
-  for (const [path, content] of Object.entries(record(o.changes, "changes"))) {
+  // fromEntries defines each path as a key, `__proto__` too, where assigning it would set the prototype.
+  const changes = Object.fromEntries(pairs.map((pair): [string, string | Uint8Array | null] => {
+    if (!Array.isArray(pair) || pair.length !== 2) fail("INVALID_INPUT", "a change must be a [path, content] pair");
+
+    const [path, content]: unknown[] = pair;
+
+    if (!isText(path)) fail("INVALID_INPUT", "a change's path must be a string");
+
     if (content !== null && !isText(content) && !(content instanceof Uint8Array)) fail("INVALID_INPUT", `the content of ${path.slice(0, 80)} must be a string, bytes or null`);
 
-    changes[path] = content;
-  }
+    return [path, content];
+  }));
 
   if (!isText(o.message)) fail("INVALID_INPUT", "message must be a string");
 

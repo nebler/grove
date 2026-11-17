@@ -64,18 +64,82 @@ describe("lifecycle races", () => {
 
   it("a retry resumes only the same request, with what was recorded", async () => {
     const s = await withTwoSources();
-
-    s.host.failNext = "fork";
-    await assert.rejects(forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({ readOnly: true })), /fork crashed/);
-    await assert.rejects(forkRepo(s.ns, s.host, "default", "b", "x", forkOpts({ readOnly: false })), code("ALREADY_EXISTS"));
-    await assert.rejects(forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({ readOnly: false })), code("ALREADY_EXISTS"));
-
-    const f = await forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({ readOnly: true }));
     const a = (await s.ns.get("a")).id;
 
-    assert.ok(s.host.forks.every((call) => call.from === a && call.policy.readOnly), JSON.stringify(s.host.forks));
+    s.host.failNext = "seal";
+    await assert.rejects(forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({ readOnly: true })), /seal crashed/);
+
+    const f = await forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({ readOnly: true }));
+
+    assert.equal(s.host.forks.length, 2);
+    assert.ok(s.host.forks.every((call) => call.from === a && call.to === f.repo.id && call.policy.readOnly), JSON.stringify(s.host.forks));
     assert.equal(f.repo.source, "artifacts:default/a");
     assert.equal(f.repo.read_only, 1);
+  });
+
+  it("a failed make holds no name: get and list don't show it, another request replaces it, and a fork whose source is gone leaves the name free", async () => {
+    const s = await withTwoSources();
+
+    s.host.failNext = "seal";
+    await assert.rejects(forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({})), /seal crashed/);
+
+    const failed = [...s.host.repos.keys()].at(-1) ?? "";
+
+    await deleteRepo(s.ns, s.host, "a");
+    await assert.rejects(s.ns.get("x"), code("NOT_FOUND"));
+    assert.deepEqual((await s.ns.list({ limit: 10, cursor: null })).repos.map((r) => r.name), ["b"]);
+    await assert.rejects(forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({})), code("NOT_FOUND"), "its source is gone");
+
+    const other = await forkRepo(s.ns, s.host, "default", "b", "x", forkOpts({}));
+
+    assert.equal(other.repo.source, "artifacts:default/b");
+    assert.equal(s.host.repos.has(failed), false, "the failed fork's incarnation is destroyed");
+    assert.deepEqual(await s.ns.doomed(), []);
+
+    s.host.failNext = "init";
+    await assert.rejects(createRepo(s.ns, s.host, "y", createOpts({})), /init crashed/);
+    assert.equal((await createRepo(s.ns, s.host, "y", createOpts({ description: "another" }))).repo.description, "another");
+  });
+
+  it("a make whose runner holds its lease refuses other requests for the name", async () => {
+    const s = await withTwoSources();
+    const paused = s.host.pause("fork");
+    const making = forkRepo(s.ns, s.host, "default", "a", "x", forkOpts({}));
+
+    await paused.reached;
+    await assert.rejects(forkRepo(s.ns, s.host, "default", "b", "x", forkOpts({})), code("ALREADY_EXISTS"));
+    await assert.rejects(createRepo(s.ns, s.host, "x", createOpts({})), code("ALREADY_EXISTS"));
+    await assert.rejects(s.ns.get("x"), code("FORK_IN_PROGRESS"));
+    paused.release();
+    assert.equal((await making).repo.state, "ready");
+  });
+
+  it("a renewal that fails once doesn't fail a make whose lease is still held", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+
+    const s = await withSource();
+    const renew = s.ns.renew.bind(s.ns);
+    let failures = 1;
+
+    s.ns.renew = async (o) => {
+      if (failures-- > 0) throw new Error("the namespace blinked");
+
+      return renew(o);
+    };
+
+    const paused = s.host.pause("fork");
+    const making = forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({}));
+
+    await paused.reached;
+
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(LEASE_MS / 3);
+      await new Promise((r) => setImmediate(r));
+    }
+
+    paused.release();
+    assert.equal((await making).repo.state, "ready");
+    assert.equal(failures, -1, "both renewals ran");
   });
 
   it("a make whose runner died is FORK_IN_PROGRESS until its lease lapses, then its retry resumes it", async (t) => {

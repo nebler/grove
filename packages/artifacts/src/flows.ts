@@ -50,23 +50,16 @@ async function destroyDoomed(ns: NamespaceState, host: RepoHost, id: string) {
 
 /**
  * Runs `work` with `o`'s lease renewed every third of its length, so a delete or a retry doesn't
- * take over a runner waiting on a slow host (a large fork). A renewal that finds the make taken
- * over makes the work fail once it returns; the host's writes are fenced meanwhile.
+ * take over a runner waiting on a slow host (a large fork). A renewal that fails is not an
+ * error: `finish` checks the lease, and the host's writes are fenced meanwhile.
  */
 async function renewing<T>(ns: NamespaceState, o: Operation, work: () => Promise<T>): Promise<T> {
-  const lost: Error[] = [];
-
   const timer = setInterval(() => {
-    ns.renew(o).catch((e: Error) => lost.push(e));
+    ns.renew(o).catch(() => undefined);
   }, LEASE_MS / 3);
 
   try {
-    const result = await work();
-    const [e] = lost;
-
-    if (e) throw e;
-
-    return result;
+    return await work();
   } finally {
     clearInterval(timer);
   }
@@ -74,6 +67,9 @@ async function renewing<T>(ns: NamespaceState, o: Operation, work: () => Promise
 
 /** Runs a make's host work and finishes it; on any failure the runner lets go, and destroys what it made if a delete took the repo over meanwhile. */
 async function make<T>(ns: NamespaceState, host: RepoHost, o: Operation, work: () => Promise<T>): Promise<T & Made> {
+  // What a failed make left under the name. One whose destroy fails stays a tombstone, for finishDeletes.
+  if (o.replaced !== undefined) await destroyDoomed(ns, host, o.replaced).catch(() => undefined);
+
   try {
     const extra = await renewing(ns, o, work);
 
@@ -145,8 +141,8 @@ export async function deleteRepo(ns: NamespaceState, host: RepoHost, name: strin
 
 /**
  * Finishes the deletes a crash interrupted, each on its own: one whose destroy fails stays a
- * tombstone for the next try and doesn't stop the others. Returns the failures. Half-made repos
- * wait for their caller's retry, or a delete.
+ * tombstone for the next try and doesn't stop the others. Returns the failures. A half-made repo
+ * waits for its caller's retry, or for any create, fork or delete of its name.
  */
 export async function finishDeletes(ns: NamespaceState, host: RepoHost): Promise<Error[]> {
   const failed: Error[] = [];

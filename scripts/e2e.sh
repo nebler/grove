@@ -50,11 +50,12 @@ mkdir -p a/b/c && echo hello > README.md && echo deep > a/b/c/deep.txt
 head -c 300000 /dev/urandom > blob.bin && printf '#!/bin/sh\necho hi\n' > run.sh && chmod +x run.sh && ln -s README.md link
 git add -A && git commit -qm "first"
 for i in 1 2 3; do echo "line $i" >> README.md; git commit -qam "change $i"; done
-git tag v1 && git tag -a v1-annotated -m "annotated tag"
+git tag v1 && git tag -a v1-annotated -m "annotated tag" && git tag -a v1-of-v1 -m "a tag of a tag" v1-annotated
 git checkout -qb feature && echo f > feature.txt && git add -A && git commit -qm feature && git checkout -q main
 git push -q "$(url $T $R)" main feature --tags 2>&1 | tail -2
 check "push main, feature and tags" '[ "$(git ls-remote "$(url $T $R)" | wc -l)" -ge 5 ]'
 check "ls-remote equals local refs (incl. HEAD)" 'diff <(git ls-remote "$(url $T $R)" | grep -v "\^{}" | sort) <( (echo "$(git rev-parse main)	HEAD"; git show-ref | awk "{print \$1\"\t\"\$2}") | sort) >/dev/null'
+check "ls-remote peels a tag of a tag to its commit, as git's own server does" '[ "$(git ls-remote . | grep -c "\^{}")" = 2 ] && diff <(git ls-remote "$(url $T $R)" | grep "\^{}" | sort) <(git ls-remote . | grep "\^{}" | sort) >/dev/null'
 cd "$W"
 
 echo "== clone"
@@ -148,6 +149,8 @@ check "source still has its feature branch" 'git ls-remote "$(url $T $R)" | grep
 FEAT=$(git ls-remote "$(url $T $R)" refs/heads/feature | cut -f1); OUT=$(api $NS/$R-fork readCommit $FEAT)
 hostile v2-fetch $FEAT > fw.req; post $FT $R-fork upload-pack fw.req -H "git-protocol: version=2" > fw.out
 check "defaultBranchOnly: the dropped branch's commit can't be read by id or fetched from the fork" '[ "$OUT" = null ] && grep -aq "ERR upload-pack: not our ref $FEAT" fw.out'
+OUT=$(api $NS/$R-fork updateRefs "[{\"name\":\"refs/heads/back\",\"expect\":null,\"to\":\"$FEAT\"}]")
+check "defaultBranchOnly: the fork was made without it, so updateRefs to it is refused (missing), no branch" 'echo "$OUT" | grep -q "missing commit $FEAT" && ! git ls-remote "$(url $FT $R-fork)" | grep -q refs/heads/back'
 cd f1 && echo "fork only" > forked.txt && git add -A && git commit -qm "in the fork" && git push -q origin main 2>&1 | tail -2; cd "$W"
 check "push to the fork moves the fork" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$(git -C f1 rev-parse HEAD)" ]'
 check "the source is unchanged" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$MAIN" ]'
@@ -274,6 +277,8 @@ check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving
 RQ=$(api $NS createToken $LR read 3600 | field plaintext)
 hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
+echo "not gzip" > nogz.req
+check "a body that isn't gzip: 400, for a fetch and a push" '[ "$(post $RQ $LR upload-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ] && [ "$(post $LT $LR receive-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ]'
 H1=$(hwm); echo "   grove's peak memory: $H0 MiB before, $H1 MiB after"
 check "the server stayed up, and its peak memory grew by under 700 MiB" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt 700 ]'
 hostile dangling > dg.req; post $LT $LR receive-pack dg.req > dg.out
@@ -350,6 +355,17 @@ git init -q --bare gm-strict.git && git -C gm-strict.git config receive.fsckObje
 OUT=$(api $NS/$GM commit '{"changes":{".gitmodules":"[submodule \"x\"]\n\turl = --upload-pack=touch /tmp/pwned\n"},"message":"m"}')
 check "a submodule named ../../hooks: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gm-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gm-grove.log && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/main'
 check "a file-API commit of a .gitmodules whose url is an option: INVALID_INPUT, nothing moves" 'echo "$OUT" | grep -q "INVALID_INPUT" && echo "$OUT" | grep -q "disallowed submodule url" && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/main'
+git init -q -b main gma && (cd gma && mkdir sub && cp ../gm/.gitmodules . && cp .gitmodules sub/.gitattributes && git add -A && git commit -qm "one blob, two names")
+git init -q --bare gma-strict.git && git -C gma-strict.git config receive.fsckObjects true
+(cd gma && git push -q ../gma-strict.git main > ../gma-git.log 2>&1); GRC=$?
+(cd gma && git push -q "$(url $GMT $GM)" main:refs/heads/alias > ../gma-grove.log 2>&1); RC=$?
+check "the same blob as .gitmodules and as sub/.gitattributes: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gma-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gma-grove.log && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/alias'
+OUT=$(api $NS/$GM commit '{"branch":"plain","changes":{"notes.txt":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"a plain file"}')
+OUT2=$(api $NS/$GM commit '{"branch":"plain","changes":{".gitmodules":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"the same blob as .gitmodules"}')
+check "a blob committed as a plain file, then as .gitmodules: the second commit is refused, the branch stays" '[ -n "$(echo "$OUT" | field commit)" ] && echo "$OUT2" | grep -q "disallowed submodule name" && [ "$(git ls-remote "$(url $GMT $GM)" refs/heads/plain | cut -f1)" = "$(echo "$OUT" | field commit)" ]'
+# As [path, content] pairs: RivetKit's CBOR (cbor-x) loses an object key named __proto__ on the way.
+OUT=$(api $NS/$GM commit '{"branch":"proto","changes":[["__proto__","hello"]],"message":"a file named __proto__"}'); OUT2=$(api $NS/$GM read proto __proto__)
+check "a file named __proto__ through the file API, as a [path, content] pair, is written like any other" '[ -n "$(echo "$OUT" | field commit)" ] && [ "$OUT2" = hello ]'
 
 echo "== list and delete"
 OUT=$(api $NS list)

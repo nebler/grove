@@ -1,21 +1,20 @@
 // One Artifacts namespace in one SQL database: its repos, the operations that make and delete
 // them, and their tokens.
 //
-// A repo's incarnation is its id: random, never reused, and what a host addresses the repo's
-// database by, so work on a deleted repo never touches one made later under the same name.
-// Making a repo is an operation, recorded before the host does anything: its own id, all the
-// caller asked for, and a lease its runner renews while it works. A retry of the same request
-// takes the operation over once the lease lapses (its runner died); any other request for the
-// name is refused. Each step here is conditional on the operation and the lease, and each write
-// the host makes on the new repo on the runner's fence (Operation.fence), so a runner that lost
-// its lease changes nothing. Deleting turns the row into a tombstone (`doomed`, by id) before the
-// host destroys anything; a restart finishes what a tombstone names.
+// A repo's incarnation is its id: random, never reused, and what a host addresses its database
+// by. Making a repo is an operation, recorded before the host does anything: its id, all the
+// caller asked for, and a lease its runner renews while it works. While the lease holds, other
+// requests for the name are refused. Once it lapses (the make failed, or its runner died) the
+// make holds no name: the same request resumes it, any other replaces it (the old incarnation
+// becomes a tombstone), and get and list don't show it. Each step is conditional on the
+// operation and the lease, and each host write on the runner's fence (Operation.fence). Deleting
+// turns the row into a tombstone (`doomed`, by id) before the host destroys anything.
 import { randomBytes } from "node:crypto";
 import type { Access, Sql } from "grove-store";
 import { fail } from "./errors.js";
 import { type Scope, checkName } from "./input.js";
-import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, intentOf, isFork, isMaking, migrate, nextFence, operationOf, sameIntent } from "./repos.js";
-import { type TokenInfo, type TokenResult, deleteTokens, issueToken, listTokens, revokeToken, tokenAccess } from "./tokens.js";
+import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, intentOf, isFork, isMaking, migrate, nextFence, operationOf, sameIntent, tombstone } from "./repos.js";
+import { type TokenInfo, type TokenResult, issueToken, listTokens, revokeToken, tokenAccess } from "./tokens.js";
 
 export type { Intent, Kind, Operation, RepoRow, RepoState } from "./repos.js";
 
@@ -51,37 +50,45 @@ export class Namespace {
   }
 
   /**
-   * Records that `name` is being made, before the host makes it, or takes over the same request's
-   * operation whose runner is gone. The operation it returns carries the recorded intent.
+   * Records that `name` is being made, before the host makes it, or takes over a make whose lease
+   * lapsed: the same request's resumes, with what was recorded; another's is replaced, and the
+   * operation names the incarnation it replaced (`replaced`), for the caller to destroy.
    */
   async begin(name: string, kind: Kind, intent: Intent): Promise<Operation> {
     checkName(name);
 
     return this.#sql.transaction(async (tx) => {
       const row = await this.#row(tx, name);
-      const lease = random(16);
-      const until = Date.now() + LEASE_MS;
+      const same = row !== undefined && (kind === "fork") === isFork(row) && sameIntent(intentOf(row), intent);
 
-      if (!row) {
-        await tx.execute(
-          `INSERT INTO repos (name, id, state, description, default_branch, read_only, source, source_id, branch_only, created_at, updated_at, op, lease, lease_until)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          name, random(16), STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
-          intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), random(16), lease, until);
+      if (row && isMaking(row) && row.lease_until <= Date.now() && !same) {
+        await tombstone(tx, row);
 
-        return operationOf(await this.#mustRow(tx, name), await nextFence(tx));
+        return { ...(await this.#insert(tx, name, kind, intent)), replaced: row.id };
       }
 
-      const sameKind = (kind === "fork") === isFork(row);
+      if (!row) return this.#insert(tx, name, kind, intent);
 
-      if (!isMaking(row) || !sameKind || !sameIntent(intentOf(row), intent)) fail("ALREADY_EXISTS", `repo ${name} already exists`);
+      if (!isMaking(row) || !same) fail("ALREADY_EXISTS", `repo ${name} already exists`);
 
       if (row.lease_until > Date.now()) fail(kind === "fork" ? "FORK_IN_PROGRESS" : "ALREADY_EXISTS", `repo ${name} is being made`);
 
-      await tx.execute("UPDATE repos SET lease = ?, lease_until = ?, updated_at = ? WHERE name = ?", lease, until, now(), name);
+      const lease = random(16);
+
+      await tx.execute("UPDATE repos SET lease = ?, lease_until = ?, updated_at = ? WHERE name = ?", lease, Date.now() + LEASE_MS, now(), name);
 
       return operationOf({ ...row, lease }, await nextFence(tx));
     });
+  }
+
+  async #insert(tx: Sql, name: string, kind: Kind, intent: Intent): Promise<Operation> {
+    await tx.execute(
+      `INSERT INTO repos (name, id, state, description, default_branch, read_only, source, source_id, branch_only, created_at, updated_at, op, lease, lease_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      name, random(16), STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
+      intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), random(16), random(16), Date.now() + LEASE_MS);
+
+    return operationOf(await this.#mustRow(tx, name), await nextFence(tx));
   }
 
   async #mustRow(d: Sql, name: string): Promise<RepoRow> {
@@ -140,21 +147,21 @@ export class Namespace {
     });
   }
 
-  /** For a host whose runners all died with it (a restart): every make can be taken over now. */
+  /** For a host whose runners all died with it (Rivet's namespace actor restarting): every make can be taken over now. */
   async releaseLeases(): Promise<void> {
     await this.#sql.execute("UPDATE repos SET lease = NULL, lease_until = 0 WHERE state <> 'ready'");
   }
 
   /**
-   * A ready repo, or NOT_FOUND / FORK_IN_PROGRESS. With `id`, only that incarnation: a handle read
-   * before a delete never reaches a repo made later under the same name.
+   * A ready repo; FORK_IN_PROGRESS for a fork whose runner holds it; else NOT_FOUND. With `id`,
+   * only that incarnation: a handle read before a delete never reaches a later repo of the name.
    */
   async get(name: string, id?: string): Promise<RepoRow> {
     const row = await this.#row(this.#sql, name);
 
     if (row && id !== undefined && row.id !== id) fail("NOT_FOUND", `repo ${name} not found`);
 
-    if (row && isFork(row)) fail("FORK_IN_PROGRESS", `repo ${name} is still being forked`);
+    if (row && isFork(row) && row.lease_until > Date.now()) fail("FORK_IN_PROGRESS", `repo ${name} is still being forked`);
 
     if (row?.state !== "ready") fail("NOT_FOUND", `repo ${name} not found`);
 
@@ -188,9 +195,7 @@ export class Namespace {
 
       if (isMaking(row) && row.lease_until > Date.now()) fail("FORK_IN_PROGRESS", `repo ${name} is being made`);
 
-      await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", row.id, name);
-      await tx.execute("DELETE FROM repos WHERE id = ?", row.id);
-      await deleteTokens(tx, row.id);
+      await tombstone(tx, row);
 
       return row.id;
     });

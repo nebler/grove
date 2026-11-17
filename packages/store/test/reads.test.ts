@@ -47,7 +47,7 @@ async function drain(chunks: AsyncGenerator<Buffer>): Promise<Buffer> {
 }
 
 describe("reads", () => {
-  it("a fetch planned before its branch is deleted and gc runs still sends its whole pack", async () => {
+  it("a fetch planned before its branch is deleted and gc runs still sends its whole pack, and the gc after it collects the branch", async () => {
     const git = source();
     const repo = await newRepo();
 
@@ -62,12 +62,14 @@ describe("reads", () => {
       const kept = await repo.gc();
 
       assert.ok("deleted" in kept && kept.deleted === 0, `the fetch's pin keeps its objects: ${JSON.stringify(kept)}`);
+      assert.equal(await repo.needsGc(), true, "kept only for a reader: the mark stays for the gc after it");
       git.verifyPack(await drain(stream.chunks), other);
 
       // Sent: the pin is gone, and the next gc takes the branch's own objects.
       const after = await repo.gc();
 
       assert.ok("deleted" in after && after.deleted === 3, JSON.stringify(after));
+      assert.equal(await repo.needsGc(), false);
     } finally {
       git.remove();
     }
@@ -93,7 +95,32 @@ describe("reads", () => {
     }
   });
 
-  it("seal with defaultBranchOnly: the dropped branch can't be read by id or fetched, the kept one can at once, and gc deletes only the dropped", async () => {
+  it("a thin pack's delta base must be out of quarantine: a refused push's object can't be one", async () => {
+    const git = new Git();
+    const repo = await newRepo();
+
+    try {
+      git.write("big.txt", `${"a line of text that deltas well\n".repeat(2000)}`);
+      git.commit("base");
+      git.write("big.txt", `${"a line of text that deltas well\n".repeat(2000)}one more\n`);
+      git.commit("edit");
+
+      const base = git.run("rev-parse", "HEAD~1");
+      const edit = git.run("rev-parse", "HEAD");
+
+      // Refused (a branch at a tree): the base commit's objects stay in quarantine.
+      await repo.receive(git.pack(["HEAD~1"]), [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "HEAD~1^{tree}") }]);
+
+      const thin = await repo.receive(git.pack([edit, `^${base}`], "--thin"), [{ name: "refs/heads/main", expect: null, to: edit }]);
+
+      assert.match(thin.unpack, /base/, JSON.stringify(thin));
+      assert.deepEqual(await repo.refs(), new Map());
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("seal with defaultBranchOnly: the dropped branch's objects are deleted before the fork is ready, so no read or write can name them; the kept branch reads at once", async () => {
     const git = source();
     const repo = await newRepo();
 
@@ -102,22 +129,21 @@ describe("reads", () => {
 
       const main = git.run("rev-parse", "main");
       const other = git.run("rev-parse", "other");
+      const before = (await repo.metrics()).objects;
 
       await repo.seal({ defaultBranchOnly: true, readOnly: false }, 1);
       assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
-      assert.equal(await repo.readBlob(git.run("rev-parse", "other:secret.txt")), null);
+      assert.equal((await repo.metrics()).objects, before - 3, "the dropped commit, tree and blob are gone");
+      assert.equal(await repo.needsGc(), false);
       assert.equal(await repo.readCommit(other), null);
       await assert.rejects(repo.send([other], [], { ofs: true, thin: false }), /not our ref/);
-      assert.equal((await repo.readCommit(main))?.oid, main, "the kept branch reads by id before any gc");
+
+      const { results } = await repo.updateRefs([{ name: "refs/heads/back", expect: null, to: other }]);
+
+      assert.deepEqual(results, [{ name: "refs/heads/back", ok: false, reason: `missing commit ${other}` }], "a writer who knows the oid can't bring it back");
+      assert.equal((await repo.readCommit(main))?.oid, main);
       assert.equal(text(await repo.readBlob(git.run("rev-parse", "main:README.md"))), "hello again\n");
       assert.equal((await repo.log(main)).length, 2);
-      assert.equal(await repo.needsGc(), true);
-
-      const gc = await repo.gc();
-
-      assert.ok("deleted" in gc && gc.deleted === 3, JSON.stringify(gc));
-      assert.equal((await repo.readCommit(main))?.oid, main);
-      assert.equal(await repo.needsGc(), false);
       git.verifyPack(await drain((await repo.send([main], [], { ofs: true, thin: false })).chunks), main);
     } finally {
       git.remove();

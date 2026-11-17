@@ -2,9 +2,12 @@
 // fake host whose repos are real Repositories (fake-host.ts). The races are in lifecycle.test.ts.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { Repository } from "grove-store";
+import { memorySql } from "grove-store/testing";
 import { ArtifactsError } from "../src/errors.js";
 import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
-import { checkName, checkTtl, createOpts, forkOpts, listOpts } from "../src/input.js";
+import { checkName, checkTtl, commitInput, createOpts, forkOpts, listOpts } from "../src/input.js";
+import { KEEP_ENDED_MS } from "../src/tokens.js";
 import { code, repoOf, setup, withSource } from "./fake-host.js";
 
 describe("names and options", () => {
@@ -26,6 +29,27 @@ describe("names and options", () => {
     // Cloudflare's declaration: defaultBranchOnly defaults to true.
     assert.deepEqual(forkOpts(undefined), { description: null, readOnly: false, defaultBranchOnly: true });
     assert.equal(forkOpts({ defaultBranchOnly: false }).defaultBranchOnly, false);
+  });
+
+  it("a file named __proto__ is a path like any other: written as text or bytes, and deleted, in an object or as pairs; prototype names aren't options", async () => {
+    const repo = new Repository(memorySql());
+    // As a host gets it: JSON.parse makes `__proto__` an own key.
+    const as = (json: string) => commitInput(JSON.parse(json));
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.commit(as('{"changes":{"__proto__":"hello","constructor":"c"},"message":"m"}'));
+    assert.equal(Buffer.from((await repo.read("main", "__proto__")) ?? "").toString(), "hello");
+    await repo.commit(commitInput({ changes: Object.fromEntries([["__proto__", new Uint8Array([1, 2])]]), message: "bytes" }));
+    assert.deepEqual([...((await repo.read("main", "__proto__")) ?? [])], [1, 2]);
+    await repo.commit(as('{"changes":{"__proto__":null},"message":"gone"}'));
+    assert.equal(await repo.read("main", "__proto__"), null);
+    assert.equal(Buffer.from((await repo.read("main", "constructor")) ?? "").toString(), "c");
+    // As pairs, which no transport can lose.
+    await repo.commit(as('{"changes":[["__proto__","again"]],"message":"pairs"}'));
+    assert.equal(Buffer.from((await repo.read("main", "__proto__")) ?? "").toString(), "again");
+    assert.throws(() => commitInput({ changes: [["a"]], message: "m" }), code("INVALID_INPUT"));
+
+    for (const json of ['{"__proto__":true}', '{"constructor":true}', '{"toString":"x"}']) assert.throws(() => createOpts(JSON.parse(json)), code("INVALID_INPUT"), json);
   });
 
   it("takes token lifetimes from a minute to a year", () => {
@@ -156,5 +180,27 @@ describe("tokens", () => {
     assert.equal(await ns.checkToken(repo.id, read.plaintext), null);
     assert.deepEqual((await ns.listTokens("r")).tokens.map((t) => t.state), ["revoked", "revoked"]);
     await assert.rejects(ns.createToken("nope", "read", 60), code("NOT_FOUND"));
+  });
+
+  it("deletes a repo's tokens that ended over 30 days ago when it issues one", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
+    const { ns, host } = await setup();
+
+    await createRepo(ns, host, "r", createOpts({}));
+
+    const short = await ns.createToken("r", "read", 60);
+    const revoked = await ns.createToken("r", "read", 31_536_000);
+
+    await ns.revokeToken("r", revoked.id);
+    t.mock.timers.tick(KEEP_ENDED_MS);
+    await ns.createToken("r", "read", 60);
+    assert.equal((await ns.listTokens("r")).total, 4, "ended, but not 30 days ago: still listed");
+    t.mock.timers.tick(60_000 + 1);
+
+    const last = await ns.createToken("r", "write", 31_536_000);
+    const ids = (await ns.listTokens("r")).tokens.map((x) => x.id);
+
+    assert.ok(!ids.includes(short.id) && !ids.includes(revoked.id) && ids.includes(last.id), JSON.stringify(ids));
   });
 });

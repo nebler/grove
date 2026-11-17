@@ -15,7 +15,7 @@ import { pauseHooks, testHooksOn } from "./test-hooks.js";
 // deleted or rewound branch) a gc collects them. Many writes share one gc.
 const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
 
-// A fork that kept only its default branch holds every object in quarantine until its gc runs.
+// A fork or copy may hold its source's dead objects: collected soon after it is made.
 const GC_SOON_MS = 1000;
 
 // A gc that found a push under way, or a write that began while it marked, tries again this soon.
@@ -178,7 +178,9 @@ export const repo = actor({
 
       const result = await repoOf(c).gc();
 
+      // Deferred, or done but with objects kept only for a read under way: the mark stays.
       if ("deferred" in result) await scheduleGc(c, GC_RETRY_MS);
+      else await gcIfNeeded(c);
 
       return result;
     }),

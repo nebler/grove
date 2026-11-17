@@ -1,10 +1,9 @@
 // Before a ref moves, the graph it will name must be whole and well formed: every object it
-// reaches exists, is of the type that names it, and (a commit, tree or tag) passes git's strict
-// checks (format/fsck.ts). Every new object waits in quarantine until a ref move checks it; an
-// object out of quarantine is known whole, so the walk stops there, as git's connectivity check
-// stops at what the existing refs reach. A push's walk covers what it brought; a commit's, the
-// few objects it wrote. A new tree's .gitmodules and .gitattributes are read and checked too,
-// new or not, as git's fsck_finish does.
+// reaches exists, has the type that names it, and passes git's strict checks (format/fsck.ts).
+// New objects wait in quarantine until a ref move checks them; one out of quarantine is known
+// whole, so the walk stops there, as git's stops at what the refs reach. Each blob a new tree
+// names .gitmodules or .gitattributes is checked as that file, new or not, as git's fsck_finish
+// does: one blob can have both names.
 import { fsckObject, specialFiles } from "./format/fsck.js";
 import { type SpecialFile, specialFileProblem } from "./format/gitmodules.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseRawTree, parseTag } from "./format/objects.js";
@@ -68,7 +67,8 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
   const typeOf = new Map<string, ObjectType>();
   const checked: string[] = [];
   const trusted = new Set<string>();
-  const special = new Map<string, SpecialFile>();
+  // Each special file's blob, with every name it has.
+  const special = new Map<string, Set<SpecialFile>>();
   let frontier: Want[] = [{ oid: tip, type }];
 
   while (frontier.length) {
@@ -102,7 +102,7 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
 
       if (problem !== null) return { ok: false, reason: `${t} ${w.oid}: ${problem}` };
 
-      if (t === "tree") for (const f of specialFiles(data)) special.set(f.oid, f.kind);
+      if (t === "tree") for (const f of specialFiles(data)) special.set(f.oid, (special.get(f.oid) ?? new Set()).add(f.kind));
 
       next.push(...named(t, data));
     }
@@ -111,18 +111,36 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
   }
 
   // One at a time: each is at most a file's limit. The walk found them all.
-  for (const [oid, kind] of special) {
-    const problem = specialFileProblem(kind, (await getObject(d, oid))?.data ?? Buffer.alloc(0));
+  for (const [oid, kinds] of special) {
+    const data = (await getObject(d, oid))?.data ?? Buffer.alloc(0);
 
-    if (problem !== null) return { ok: false, reason: `blob ${oid}: ${problem}` };
+    for (const kind of kinds) {
+      const problem = specialFileProblem(kind, data);
+
+      if (problem !== null) return { ok: false, reason: `blob ${oid}: ${problem}` };
+    }
   }
 
   return { ok: true, checked, trusted };
 }
 
+/**
+ * How many objects one transaction moves into or out of quarantine, at most, when there can be
+ * many (a copy, gc): each row changes at most a page of the table and one of its index, so
+ * 16 MiB, far under Rivet's 128 MiB of changed pages per transaction.
+ */
+export const MOVE_ROWS = 2000;
+
 /** Takes objects a ref move found whole out of quarantine. */
 export async function release(d: Sql, oids: string[]) {
   await inBatches(oids, async (part) => {
     await d.execute(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
+  });
+}
+
+/** Puts stored objects back into quarantine: gc's first step before it deletes them. */
+export async function quarantine(d: Sql, oids: string[]) {
+  await inBatches(oids, async (part) => {
+    await d.execute(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
   });
 }
