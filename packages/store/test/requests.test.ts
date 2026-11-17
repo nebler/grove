@@ -8,10 +8,10 @@ import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/
 import { NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
 import { RUN_BYTES } from "../src/reads.js";
 import { Repository } from "../src/repository.js";
-import { unreachable } from "../src/select.js";
+import { unreachable } from "../src/negotiation.js";
 import type { Sql } from "../src/sql.js";
 import { putObject } from "../src/storage.js";
-import { newRepo } from "./repos.js";
+import { budgetOf, newRepo } from "./repos.js";
 import { counted, memorySql } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -72,9 +72,9 @@ describe("what a request reads", () => {
     // Reading every commit above the first finds it.
     const needed = (await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type = 'commit' AND oid <> ?", first))[0]?.n ?? 0;
 
-    assert.equal(await unreachable(sql, [first], needed), undefined, "within the bound: reached");
-    assert.equal(await unreachable(sql, [first], needed - 1), first, "past it: not reached, though a ref reaches it");
-    assert.equal(await unreachable(sql, [tip], 0), undefined, "a ref's own target costs nothing");
+    assert.equal(await unreachable(sql, [first], budgetOf({ reach: needed })), undefined, "within the bound: reached");
+    assert.equal(await unreachable(sql, [first], budgetOf({ reach: needed - 1 })), first, "past it: not reached, though a ref reaches it");
+    assert.equal(await unreachable(sql, [tip], budgetOf({ reach: 0 })), undefined, "a ref's own target costs nothing");
   });
 
   it("a diff of a tree naming one subtree twice at every level (2^30 paths) stops at 250,000 entries; one beside it is one file", async () => {
@@ -93,7 +93,7 @@ describe("what a request reads", () => {
     const plain = (await repo.commit({ branch: "plain", changes: { f: "x" }, message: "plain" })).commit;
 
     assert.deepEqual(await repo.diff(dag, commit), [{ path: "note.txt", status: "added" }]);
-    await assert.rejects(repo.diff(plain, commit), /visits over 250000 tree entries/);
+    await assert.rejects(repo.diff(plain, commit), /over 250000 tree entries or commits to visit/);
     assert.ok(performance.now() - t < 5000, `${performance.now() - t} ms`);
   });
 

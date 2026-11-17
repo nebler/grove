@@ -6,14 +6,14 @@
 // it changed changes nothing (GcRaced).
 // It never deletes a push's or a copy's objects: no ref reaches them yet, so each transaction
 // first asks the host whether one is under way (`busy`).
+import { type Budget, jobBudget } from "./budget.js";
 import { MOVE_ROWS, quarantine, release } from "./connected.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
-import { decompress } from "./format/zlib.js";
 import { pinnedRoots } from "./pins.js";
 import { readObjects, sizesOf } from "./reads.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
-import { generation, getMeta } from "./storage.js";
+import { generation, getMeta, inflate } from "./storage.js";
 
 // Each delete is its own transaction, well under Rivet's 128 MiB of changed pages.
 const DELETE_BYTES = 32 << 20;
@@ -52,7 +52,7 @@ function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
  * Every object reachable from `roots`: commits, tags, trees and the blobs the trees name (blobs
  * never read). The walk stops at objects in `known`, which it leaves out. Read a run at a time.
  */
-export async function reachable(d: Sql, roots: string[], known: ReadonlySet<string> = new Set()): Promise<Set<string>> {
+export async function reachable(d: Sql, roots: string[], budget: Budget, known: ReadonlySet<string> = new Set()): Promise<Set<string>> {
   const seen = new Set<string>();
   let frontier = roots;
 
@@ -60,13 +60,13 @@ export async function reachable(d: Sql, roots: string[], known: ReadonlySet<stri
     const next: string[] = [];
 
     for (const part of chunks([...new Set(frontier)].filter((o) => !seen.has(o) && !known.has(o)), READ_BATCH)) {
-      const sized = await sizesOf(d, part, { bodies: "nonblob" });
+      const sized = await sizesOf(d, part, budget, { bodies: "nonblob" });
 
       for (const s of sized) seen.add(s.oid);
 
-      for await (const o of readObjects(d, sized.filter((s) => s.type !== "blob"))) {
+      for await (const o of readObjects(d, sized.filter((s) => s.type !== "blob"), budget)) {
         // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
-        for (const n of pointsAt(o.type, decompress(o.z, o.size), seen)) next.push(n);
+        for (const n of pointsAt(o.type, inflate(o), seen)) next.push(n);
       }
     }
 
@@ -93,23 +93,36 @@ interface Marked {
   held: string[];
 }
 
+/** Every row of `table`, MOVE_ROWS a query in oid order: no query returns a whole table. */
+async function* pages(d: Sql, table: "objects" | "deltas" | "quarantine"): AsyncGenerator<{ oid: string; size: number }> {
+  const size = table === "quarantine" ? "0" : "size";
+
+  for (let after = "", n = MOVE_ROWS; n === MOVE_ROWS;) {
+    const rows = await d.execute<{ oid: string; size: number }>(`SELECT oid, ${size} AS size FROM ${table} WHERE oid > ? ORDER BY oid LIMIT ?`, after, MOVE_ROWS);
+
+    yield* rows;
+    n = rows.length;
+    after = rows.at(-1)?.oid ?? after;
+  }
+}
+
 async function mark(d: Sql): Promise<Marked> {
+  // A job over the whole repository, not a request's: the host schedules it.
+  const budget = jobBudget();
   const refs = await d.execute<{ oid: string }>("SELECT oid FROM refs");
-  const byRefs = await reachable(d, refs.map((r) => r.oid));
-  const byPins = await reachable(d, await pinnedRoots(d), byRefs);
+  const byRefs = await reachable(d, refs.map((r) => r.oid), budget);
+  const byPins = await reachable(d, await pinnedRoots(d), budget, byRefs);
   const live = (oid: string) => byRefs.has(oid) || byPins.has(oid);
   const dead = new Map<string, number>();
 
-  for (const r of await d.execute<{ oid: string; size: number }>("SELECT oid, size FROM objects")) {
-    if (!live(r.oid)) dead.set(r.oid, r.size);
-  }
+  for await (const r of pages(d, "objects")) if (!live(r.oid)) dead.set(r.oid, r.size);
 
   // A delta row of a dead object (or one whose object is already gone) goes too.
-  for (const r of await d.execute<{ oid: string; size: number }>("SELECT oid, size FROM deltas")) {
-    if (!live(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
-  }
+  for await (const r of pages(d, "deltas")) if (!live(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
 
-  const held = (await d.execute<{ oid: string }>("SELECT oid FROM quarantine")).flatMap((r) => (byRefs.has(r.oid) ? [r.oid] : []));
+  const held: string[] = [];
+
+  for await (const r of pages(d, "quarantine")) if (byRefs.has(r.oid)) held.push(r.oid);
 
   return { byRefs, byPins, dead, held };
 }

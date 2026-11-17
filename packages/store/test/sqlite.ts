@@ -120,3 +120,25 @@ export function counted(sql: Sql, reads: Reads = { most: 0, total: 0 }): Counted
 
   return { sql: wrap(sql), reads };
 }
+
+/** `sql`, with `spy` seeing each statement and the rows it returned, in transactions too. */
+export function spied(sql: Sql, spy: (q: string, rows: Row[]) => void): Sql {
+  return {
+    execute: async <R extends Row>(q: string, ...p: SqlValue[]) => {
+      const rows = await sql.execute<R>(q, ...p);
+
+      spy(q, rows);
+
+      return rows;
+    },
+    transaction: (fn) => sql.transaction((tx) => fn(spied(tx, spy))),
+  };
+}
+
+/** `sql`, with every statement that starts with `bad` failing, in transactions too. */
+export function failing(sql: Sql, bad: string): Sql {
+  return {
+    execute: <R extends Row>(q: string, ...p: SqlValue[]) => (q.startsWith(bad) ? Promise.reject(new Error("disk I/O error")) : sql.execute<R>(q, ...p)),
+    transaction: (fn) => sql.transaction((tx) => fn(failing(tx, bad))),
+  };
+}

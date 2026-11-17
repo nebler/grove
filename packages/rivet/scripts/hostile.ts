@@ -20,11 +20,15 @@
 //                      deep over one file: n+1 small trees that a path walk expands to 2^n files
 //   junk <commit>      push: refs/heads/junk at <commit> (the server has it), with bytes after the pack's last entry
 //   bad-pkt            fetch: a pkt-line whose length is "00zz"
+//   empty-lines <MiB>  any request: <MiB> of empty pkt-lines (0004), gzipped
+//   zeros <n> <from>   push: refs/heads/zeros<from> at a commit of n blobs of 32 MiB - i zeros, i from <from>
+//   thin <n>           push: n ref-deltas making 2 bytes each, on the first n of those blobs: a thin pack
 import { createHash } from "node:crypto";
-import { createDeflate, createGzip, deflateSync } from "node:zlib";
+import { createDeflate, createGzip, deflateSync, gzipSync } from "node:zlib";
 
 const ZERO = "0".repeat(40);
 const MIB = 1 << 20;
+const ZEROS = 32 * MIB;
 
 const pkt = (s: string | Buffer) => {
   const body = Buffer.from(s);
@@ -92,22 +96,19 @@ const dangling = commit("1".repeat(40), []);
 /** A tree of [mode, name, oid] entries, given in git's order. */
 const tree = (entries: [string, string, string][]) => Buffer.concat(entries.flatMap(([mode, name, oid]) => [Buffer.from(`${mode} ${name}\0`), Buffer.from(oid, "hex")]));
 
+/** A delta's size, in git's base-128 varint. */
+function varint(n: number): number[] {
+  const out: number[] = [];
+
+  for (let rest = n; ; rest = Math.floor(rest / 128)) {
+    if (rest < 128) return [...out, rest];
+
+    out.push(0x80 | (rest & 127));
+  }
+}
+
 /** A delta that makes `base` plus one byte: copy all of the base, then insert "y". */
 function appendDelta(baseSize: number): Buffer {
-  const varint = (n: number) => {
-    const out: number[] = [];
-
-    for (let rest = n; ; rest = Math.floor(rest / 128)) {
-      if (rest < 128) {
-        out.push(rest);
-
-        return out;
-      }
-
-      out.push(0x80 | (rest & 127));
-    }
-  };
-
   return Buffer.from([...varint(baseSize), ...varint(baseSize + 1), 0x80 | 0x10 | 0x20, baseSize & 0xff, (baseSize >> 8) & 0xff, 1, 0x79]);
 }
 
@@ -220,6 +221,27 @@ async function body(kind: string, arg: string, extra: string): Promise<Buffer> {
     const withJunk = Buffer.concat([body, createHash("sha1").update(body).digest()]);
 
     return pushBody("refs/heads/junk", arg, withJunk);
+  }
+
+  if (kind === "empty-lines") return gzipSync(Buffer.from("0004".repeat((Number(arg) * MIB) / 4)));
+
+  if (kind === "zeros") {
+    const from = Number(extra);
+    const blobs = Array.from({ length: Number(arg) }, (_, i) => Buffer.alloc(ZEROS - from - i));
+    const t = tree(blobs.map((b, i): [string, string, string] => ["100644", `z${String(from + i).padStart(3, "0")}`, oidOf("blob", b)]));
+    const c = commit(oidOf("tree", t), []);
+
+    return pushBody(`refs/heads/zeros${from}`, oidOf("commit", c), pack([...blobs.map((b) => whole(3, b)), whole(2, t), whole(1, c)]));
+  }
+
+  if (kind === "thin") {
+    const deltas = Array.from({ length: Number(arg) }, (_, i) => {
+      const d = Buffer.from([...varint(ZEROS - i), 2, 2, 0x78, 0x30 + (i % 10)]);
+
+      return Buffer.concat([entryHeader(7, d.length), Buffer.from(oidOf("blob", Buffer.alloc(ZEROS - i)), "hex"), deflateSync(d)]);
+    });
+
+    return pushBody("refs/tags/thin", oidOf("blob", Buffer.from("x0")), pack(deltas));
   }
 
   if (kind === "bad-pkt") return Buffer.concat([Buffer.from("00zz"), pkt("command=fetch\n"), FLUSH]);

@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
-import { SPECIAL_BYTES, checkConnected } from "../src/connected.js";
+import { fetchBudget } from "../src/budget.js";
+import { checkConnected } from "../src/connected.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { fsckObject } from "../src/format/fsck.js";
@@ -15,7 +16,7 @@ import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { putObject } from "../src/storage.js";
 import { uploadPack } from "../src/upload-pack.js";
-import { fetchInto, newRepo } from "./repos.js";
+import { budgetOf, fetchInto, newRepo } from "./repos.js";
 import { counted, memorySql } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -54,7 +55,7 @@ describe("CPU bounds", () => {
     const prefixes = Array.from({ length: 30_000 }, (_, i) => pkt(`ref-prefix refs/heads/p${i}\n`));
     const body = Buffer.concat([pkt("command=ls-refs\n"), DELIM, ...prefixes, pkt("ref-prefix refs/tags/t2999\n"), FLUSH]);
     const t = performance.now();
-    const res = await uploadPack(repo, body, "main", true);
+    const res = await uploadPack(repo, body, "main", true, fetchBudget());
     const text = Buffer.from(await res.arrayBuffer()).toString("latin1");
 
     assert.ok(performance.now() - t < 1000, `${performance.now() - t} ms`);
@@ -91,7 +92,7 @@ describe("CPU bounds", () => {
 
     const first = await repo.updateRefs(await moves("a", blobs));
 
-    assert.match(first.results.map((r) => r.ok || r.reason).join(), /^true,true,the call's budget of .gitmodules and .gitattributes to check is spent: \d+ bytes more, \d+ left$/);
+    assert.match(first.results.map((r) => r.ok || r.reason).join(), /^true,true,over 64 MiB of .gitmodules and .gitattributes to check$/);
     await repo.updateRefs(await moves("b", blobs.slice(2)));
 
     const t = performance.now();
@@ -113,14 +114,14 @@ describe("CPU bounds", () => {
 
     const root = await putObject(sql, "tree", encodeTree(junk.map((oid, i) => ({ mode: TREE_MODE, name: Buffer.from(`d${i}`), oid }))));
     const tip = await commitOf(sql, root);
-    const walk = (inflate: number) => checkConnected(sql, [{ oid: tip, type: "commit" }], { budget: { special: SPECIAL_BYTES, inflate } });
+    const walk = (inflate: number) => checkConnected(sql, [{ oid: tip, type: "commit" }], { budget: budgetOf({ inflate }) });
 
     reads.most = reads.total = 0;
 
     const refused = await walk(1 << 20);
 
     assert.ok(reads.total < 4096, `read ${reads.total} bytes to refuse it (it read all 32 MiB in one query)`);
-    assert.match(refused.ok ? "" : refused.reason, /^the call's budget of commits, trees and tags to check is spent: 4194304 bytes more, \d+ left$/);
+    assert.match(refused.ok ? "" : refused.reason, /^the request inflates to over 1 MiB$/);
     assert.equal((await walk(64 << 20)).ok, false, "with the budget for it, the junk is read and refused as malformed");
     assert.ok(reads.most <= RUN_BYTES + (4 << 20), `${reads.most} bytes in one query`);
   });
@@ -167,7 +168,7 @@ describe("CPU bounds", () => {
     assert.ok(performance.now() - t < 100, `${performance.now() - t} ms`);
   });
 
-  it("a push's ref updates over its limit are refused before anything is stored", async () => {
+  it("a push's ref updates over its limit are refused as they are read, before anything is stored", async () => {
     const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 1 << 20, maxRefBytes: 4 << 10 } });
 
     await repo.init({ defaultBranch: "main" });
@@ -176,8 +177,8 @@ describe("CPU bounds", () => {
     const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: Buffer.concat([...commands, FLUSH]) });
     const { response, push } = await gitHttp(repo, request, { read: true, write: true });
 
-    assert.match(Buffer.from(await response.arrayBuffer()).toString(), /unpack ref updates over 4 KiB/);
-    assert.equal(push?.results.length, 60);
+    assert.match(Buffer.from(await response.arrayBuffer()).toString(), /^[0-9a-f]{4}unpack ref updates over 4 KiB\n0000$/);
+    assert.equal(push?.results.length, 0, "no line per ref: the commands past the limit were never read");
     assert.equal((await repo.metrics()).objects, 0);
   });
 

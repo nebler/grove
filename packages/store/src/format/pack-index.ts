@@ -1,20 +1,14 @@
 // The first pass over a pushed pack: where each entry is, what it makes, and how many deltas
 // use each base. Every entry is inflated once here, bounded by the size its header claims.
 import { type ZlibOptions, inflateSync } from "node:zlib";
+import type { Budget } from "../budget.js";
 import { LimitError } from "../errors.js";
 import { readVarint } from "./delta.js";
 import { NUM_TYPE, OFS_DELTA, REF_DELTA } from "./pack.js";
 import { bounded, inflateOptions } from "./zlib.js";
 
-// What one pack may inflate to in all, its objects and its deltas: bounds a push's CPU (each
-// byte is inflated twice and a delta's result compressed again), however small the pack. A
-// 64 MiB pack of an ordinary repository makes 10 to 20 times its size (expressjs/express: 11 MiB
-// of packs, 158 MiB of objects).
-export const INFLATE_BYTES = 1 << 30;
-
-/** Limits a pushed pack must keep; checked before anything is stored. */
+/** The most one pack entry, or what a delta makes, may be: the per-file limit. */
 export interface PackLimits {
-  maxObjects: number;
   maxObjectBytes: number;
 }
 
@@ -128,26 +122,32 @@ function readEntryHeader(pack: Buffer, offset: number): EntryHeader {
 
 const count = <K>(uses: Map<K, number>, key: K) => uses.set(key, (uses.get(key) ?? 0) + 1);
 
-export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits): PackIndex {
+/**
+ * Indexes every entry, each inflated within the size its header claims and charged to the
+ * budget's `inflate` before its second pass is done: its own size, and a delta's result's. That
+ * bounds a push's CPU (each byte is inflated twice and a delta's result compressed again),
+ * however small the pack. A 64 MiB pack of an ordinary repository makes 10 to 20 times its size
+ * (expressjs/express: 11 MiB of packs, 158 MiB of objects).
+ */
+export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits, budget: Budget): PackIndex {
   const entries: Entry[] = [];
   const baseUses = new Map<number, number>();
   const baseOidUses = new Map<string, number>();
   let p = 12;
-  let inflated = 0;
 
   for (let i = 0; i < entryCount; i++) {
     const { e, next } = readEntryHeader(pack, p);
 
     if (!Number.isSafeInteger(e.size) || e.size > limits.maxObjectBytes) throw new LimitError(tooLarge(e.size, limits));
 
+    budget.charge("inflate", e.size);
+
     // An entry ends before the trailer: its stream is read from the entries' bytes alone.
     const { used, resultSize } = inflatedLength(pack.subarray(next, pack.length - 20), e.size, e.kind >= OFS_DELTA);
 
     if (resultSize > limits.maxObjectBytes) throw new LimitError(tooLarge(resultSize, limits));
 
-    inflated += e.kind >= OFS_DELTA ? e.size + resultSize : e.size;
-
-    if (inflated > INFLATE_BYTES) throw new LimitError(`the pack inflates to over ${INFLATE_BYTES >> 20} MiB`);
+    if (e.kind >= OFS_DELTA) budget.charge("inflate", resultSize);
 
     if (e.baseOffset !== undefined) count(baseUses, e.baseOffset);
 

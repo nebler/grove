@@ -1,7 +1,8 @@
 // Refs: every move is compare-and-set, all of one call in one transaction, and lands only on a
 // whole graph (connected.ts). Each call that moves a ref advances the repository's generation, in
 // the same transaction, which is how gc learns a ref moved under it (gc.ts).
-import { type Budget, budget, checkConnected, release } from "./connected.js";
+import type { Budget } from "./budget.js";
+import { checkConnected, release } from "./connected.js";
 import { type ObjectType, ZERO } from "./format/objects.js";
 import { type Sql, marks } from "./sql.js";
 import { bumpGeneration, bumpRefsVersion, getRef, needGc } from "./storage.js";
@@ -70,16 +71,15 @@ async function checkMove(tx: Sql, m: RefMove, current: string | null, left: Budg
  * whole; the others are refused, each on its own. Deletions go first, so one call can replace a
  * ref with one under its name. A move that may leave history no ref reaches (a deletion, or a
  * target whose walk never met the old one) marks the repository as needing gc. The moves share
- * one budget of what their walks read (connected.ts).
+ * the call's budget for what their walks read (connected.ts).
  */
-export async function moveRefs(tx: Sql, moves: RefMove[]): Promise<RefResult[]> {
+export async function moveRefs(tx: Sql, moves: RefMove[], budget: Budget): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
-  const left = budget();
   let orphans = false;
 
   for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
     const current = await getRef(tx, m.name);
-    const r = await checkMove(tx, m, current, left);
+    const r = await checkMove(tx, m, current, budget);
 
     if ("reason" in r) {
       results.set(m, { name: m.name, ok: false, reason: r.reason });

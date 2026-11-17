@@ -1,9 +1,10 @@
 // A versioned, forkable file store in one SQL database: git's objects and refs, files and
 // history over them, packs in and out. One Repository per database, kept for the database's life
 // (an actor's, a Durable Object's): it counts the pushes under way, so gc waits for them.
+import { type Budget, callBudget, fetchBudget, pushBudget } from "./budget.js";
 import { type Cursor, copyCursor, copyUnderWay, exportPage, importPage } from "./copy.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
-import { ReadOnlyError } from "./errors.js";
+import { InputError, ReadOnlyError } from "./errors.js";
 import { type PathStat, listDir, peel, readCommitObject, readFile, resolve, statPath } from "./files.js";
 import { type TreeEntry, parseTree } from "./format/objects.js";
 import { GcRaced, type GcResult, collectGarbage } from "./gc.js";
@@ -12,7 +13,7 @@ import { type Change, type CommitInfo, commitInfo, diff, log, readObject } from 
 import { type SealOptions, retireFences, seal } from "./lifecycle.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
-import { commonCommits } from "./select.js";
+import { commonCommits } from "./negotiation.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";
 import {
@@ -71,9 +72,14 @@ export class Repository {
     return getRefs(this.#sql);
   }
 
+  /** A budget for one call from this repository's limits (budget.ts). */
+  #call(): Budget {
+    return callBudget(this.limits);
+  }
+
   /** A commit id for a branch, a full ref name, HEAD or a commit id; null if there is none. */
   resolve(ref: string): Promise<string | null> {
-    return resolve(this.#sql, ref);
+    return resolve(this.#sql, ref, this.#call());
   }
 
   /**
@@ -81,10 +87,12 @@ export class Repository {
    * a whole graph; each move succeeds or is refused on its own (see `results`), not all or none.
    */
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
+    const budget = this.#call();
+
     const results = await this.#sql.transaction(async (tx) => {
       await writable(tx);
 
-      return moveRefs(tx, moves);
+      return moveRefs(tx, moves, budget);
     });
 
     return { results, moved: changesOf(results) };
@@ -101,79 +109,85 @@ export class Repository {
 
   /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
   read(ref: string, path: string): Promise<Uint8Array | null> {
-    return readFile(this.#sql, ref, path);
+    return readFile(this.#sql, ref, path, this.#call());
   }
 
   stat(ref: string, path: string): Promise<PathStat | null> {
-    return statPath(this.#sql, ref, path);
+    return statPath(this.#sql, ref, path, this.#call());
   }
 
   /** The entries of the directory at `path` ("" or left out: the root). */
   list(ref: string, path = ""): Promise<TreeEntry[]> {
-    return listDir(this.#sql, ref, path);
+    return listDir(this.#sql, ref, path, this.#call());
   }
 
   /** Commits `changes` on top of the branch, moving it only if it is still where it was read. */
   async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
     const { defaultBranch } = await writable(this.#sql);
     const branch = fullRef(c.branch ?? defaultBranch);
+    const budget = this.#call();
 
-    checkCommit(c, branch, this.limits);
+    checkCommit(c, branch, this.limits, budget);
 
-    return this.#sql.transaction(async (tx) => {
+    const written = await this.#sql.transaction(async (tx) => {
       await writable(tx);
 
-      return writeCommit(tx, branch, c);
+      return writeCommit(tx, branch, c, budget);
     });
+
+    if ("refused" in written) throw new InputError(written.refused);
+
+    return written;
   }
 
   /** Commits from `ref` back along first parents, newest first. */
   log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
-    return log(this.#sql, ref, opts);
+    return log(this.#sql, ref, opts, this.#call());
   }
 
   /** The paths that differ between two commits (or refs), sorted. */
   diff(from: string, to: string): Promise<Change[]> {
-    return diff(this.#sql, from, to);
+    return diff(this.#sql, from, to, this.#call());
   }
 
   /** The commit `oid`; null if there is none a ref has reached. */
   async readCommit(oid: string): Promise<CommitInfo | null> {
-    const c = (await resolve(this.#sql, oid)) === oid ? await readCommitObject(this.#sql, oid) : null;
+    const budget = this.#call();
+    const c = (await resolve(this.#sql, oid, budget)) === oid ? await readCommitObject(this.#sql, oid, budget) : null;
 
     return c ? commitInfo(oid, c) : null;
   }
 
   async readTree(oid: string): Promise<TreeEntry[] | null> {
-    const t = await readObject(this.#sql, oid, "tree");
+    const t = await readObject(this.#sql, oid, "tree", this.#call());
 
     return t ? parseTree(t) : null;
   }
 
   readBlob(oid: string): Promise<Uint8Array | null> {
-    return readObject(this.#sql, oid, "blob");
+    return readObject(this.#sql, oid, "blob", this.#call());
   }
 
-  /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. */
-  peel(oid: string): Promise<string | null> {
-    return peel(this.#sql, oid);
+  /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. A fetch passes its request's budget. */
+  peel(oid: string, budget = this.#call()): Promise<string | null> {
+    return peel(this.#sql, oid, budget);
   }
 
   /** Of the commits a fetching client says it has (the first MAX_HAVES), the ones a ref here reaches. */
-  have(oids: string[]): Promise<string[]> {
-    return commonCommits(this.#sql, oids);
+  have(oids: string[], budget = fetchBudget()): Promise<string[]> {
+    return commonCommits(this.#sql, oids, budget);
   }
 
   /** A pack of what `want` reaches beyond `common` (objects the client has, from `have`); InputError for a want no ref reaches. */
-  send(want: string[], common: string[], opts: SendOptions): Promise<PackStream> {
-    return send(this.#sql, this.#log, want, common, opts);
+  send(want: string[], common: string[], opts: SendOptions, budget = fetchBudget()): Promise<PackStream> {
+    return send(this.#sql, this.#log, want, common, opts, budget);
   }
 
   /**
    * Stores a pushed pack, then moves the refs. A `pushStarted` mark is on disk while it runs; at
    * its end, however it ends, gc's mark is set if anything is left in quarantine, and the push mark cleared.
    */
-  async receive(pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
+  async receive(pack: Buffer, moves: RefMove[], budget = pushBudget(this.limits)): Promise<ReceiveResult> {
     await writable(this.#sql);
 
     // Counted before the mark is written, and uncounted in `finally` however the mark's write ends.
@@ -182,11 +196,16 @@ export class Repository {
     try {
       if (this.#pushing === 1) await setMeta(this.#sql, "pushStarted", String(Date.now()));
 
-      return await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
+      return await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves, budget);
     } finally {
       this.#pushing--;
-      // If this throws, the push mark stays, and the next start's needsGc settles it.
-      await settlePushes(this.#sql, () => this.#pushing === 0);
+
+      try {
+        await settlePushes(this.#sql, () => this.#pushing === 0);
+      } catch (e) {
+        // The push's own result stands, its refs may have moved: the mark stays, and the next needsGc settles it.
+        this.#log.warn("push mark not settled", { error: e instanceof Error ? e.message : String(e) });
+      }
     }
   }
 
@@ -238,7 +257,7 @@ export class Repository {
 
   /** Imports a page `exportPage` made, by the runner holding `fence`; returns the next cursor, or null when the copy is complete. */
   importPage(page: Buffer, fence: number): Promise<Cursor | null> {
-    return importPage(this.#sql, page, fence, this.limits.maxFileBytes);
+    return importPage(this.#sql, page, fence, this.limits.maxFileBytes, this.#call());
   }
 
   /** What `copyFrom` recorded once a copy completed. */

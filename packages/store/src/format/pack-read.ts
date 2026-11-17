@@ -1,6 +1,7 @@
 // Reading the packs git pushes: deltas resolved, thin packs completed, every object handed on
 // without holding the whole pack's objects in memory.
 import { createHash } from "node:crypto";
+import type { Budget } from "../budget.js";
 import { LimitError } from "../errors.js";
 import { applyDelta } from "./delta.js";
 import { type ObjectType, hashObject } from "./objects.js";
@@ -18,8 +19,6 @@ export interface Resolved {
 // Delta bases wait in memory until their last delta. A pack can make many large ones from few
 // bytes (32 MiB of zeros compresses to 32 KiB), so what is held at once has its own bound.
 const HELD_BYTES = 256 << 20;
-
-const NO_LIMITS: PackLimits = { maxObjects: Infinity, maxObjectBytes: Infinity };
 
 /** The bases deltas still need, each until its last delta is done, within HELD_BYTES. */
 class HeldBases<K> {
@@ -41,6 +40,9 @@ class HeldBases<K> {
   }
 
   hold(key: K, o: Resolved) {
+    // An entry the pack holds twice is held once, and released once.
+    if (this.#held.has(key)) return;
+
     this.#total.bytes += o.data.length;
 
     if (this.#total.bytes > HELD_BYTES) throw new LimitError(`the pack's delta bases need over ${HELD_BYTES >> 20} MiB held at once`);
@@ -66,12 +68,12 @@ class HeldBases<K> {
   }
 }
 
-function checkHeader(pack: Buffer, limits: PackLimits): number {
+function checkHeader(pack: Buffer, budget: Budget): number {
   if (pack.length < 32 || pack.subarray(0, 4).toString("ascii") !== "PACK") throw new Error("not a packfile");
 
   const count = pack.readUInt32BE(8);
 
-  if (count > limits.maxObjects) throw new LimitError(`${count} objects in one push, over the limit of ${limits.maxObjects}`);
+  budget.charge("objects", count);
 
   const trailer = createHash("sha1").update(pack.subarray(0, pack.length - 20)).digest();
 
@@ -113,6 +115,9 @@ class Waiting<K> {
   }
 }
 
+/** Finds a thin pack's base outside it, null if there is none; it charges `budget` for what it reads before reading it. */
+export type Lookup = (oid: string, budget: Budget) => Promise<Resolved | null>;
+
 /**
  * Reads a packfile and hands every object to `sink`: a first pass finds where each entry is; the
  * second resolves each object as soon as its base is, as git's index-pack does. A delta whose
@@ -121,18 +126,20 @@ class Waiting<K> {
  * whatever order the pack has. A delta base is held only until its last delta is done. Whole
  * objects keep the pack's own compressed bytes. A ref-delta whose base the pack never made has
  * its base outside it (git sends "thin" packs): `lookup` finds each such base once, after the
- * pass. Memory is bounded by the limits and HELD_BYTES, whatever the pack says.
+ * pass, charged to the budget before it is read. Memory is bounded by the limits and HELD_BYTES,
+ * whatever the pack says.
  */
 export async function ingestPack(
   pack: Buffer,
-  lookup: (oid: string) => Promise<Resolved | null>,
+  lookup: Lookup,
   sink: (o: StoredObject, delta: StoredDelta | undefined) => Promise<void>,
-  limits: PackLimits = NO_LIMITS,
+  limits: PackLimits,
+  budget: Budget,
 ): Promise<number> {
   if (pack.length === 0) return 0;
 
-  const count = checkHeader(pack, limits);
-  const { entries, baseUses, baseOidUses } = indexPack(pack, count, limits);
+  const count = checkHeader(pack, budget);
+  const { entries, baseUses, baseOidUses } = indexPack(pack, count, limits, budget);
   const total = { bytes: 0 };
   const byOffset = new HeldBases(baseUses, total);
   const byOid = new HeldBases(baseOidUses, total);
@@ -204,7 +211,7 @@ export async function ingestPack(
 
   for (const oid of waitingOid.keys()) {
     // Resolving an earlier one may have resolved this one's base inside the pack.
-    const base = waitingOid.has(oid) ? await lookup(oid) : null;
+    const base = waitingOid.has(oid) ? await lookup(oid, budget) : null;
 
     if (base) for (const e of waitingOid.take(oid)) await settle(e, base);
   }

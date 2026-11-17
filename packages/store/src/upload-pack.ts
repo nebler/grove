@@ -1,6 +1,7 @@
 // Fetches over git's smart HTTP: protocol v2 (ls-refs, and fetch with negotiation), and v0/v1
 // for old clients (no negotiation: the whole history is sent).
-import { InputError } from "./errors.js";
+import type { Budget } from "./budget.js";
+import { InputError, LimitError } from "./errors.js";
 import { DELIM, FLUSH, pkt, readPktLines, sideband } from "./format/pktline.js";
 import type { Repository } from "./repository.js";
 import { UPLOAD_RESULT, bytes, text } from "./responses.js";
@@ -105,7 +106,7 @@ function prefixMatcher(prefixes: string[]): (name: string) => boolean {
 }
 
 /** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. */
-async function lsRefs(repo: Repository, args: string[], defaultBranch: string): Promise<Response> {
+async function lsRefs(repo: Repository, args: string[], defaultBranch: string, budget: Budget): Promise<Response> {
   const refs = await repo.refs();
   const wanted = prefixMatcher(prefixed(args, "ref-prefix "));
   const target = fullRef(defaultBranch);
@@ -124,7 +125,7 @@ async function lsRefs(repo: Repository, args: string[], defaultBranch: string): 
   for (const [n, o] of refs) {
     if (!wanted(n)) continue;
 
-    const peeled = peel && n.startsWith("refs/tags/") ? await repo.peel(o) : null;
+    const peeled = peel && n.startsWith("refs/tags/") ? await repo.peel(o, budget) : null;
 
     out.push(`${o} ${n}${peeled ? ` peeled:${peeled}` : ""}`);
   }
@@ -139,51 +140,53 @@ const sendOptions = (args: string[]): SendOptions => ({
 });
 
 /** Protocol v2: `command=ls-refs` or `command=fetch`. */
-async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: string): Promise<Response> {
-  const { lines } = readPktLines(body);
+async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: string, budget: Budget): Promise<Response> {
+  const { lines } = readPktLines(body, 0, budget);
   const i = lines.indexOf(DELIM);
   const head = (i < 0 ? lines : lines.slice(0, i)).map((l) => l.toString("utf8").trim());
   const args = (i < 0 ? [] : lines.slice(i + 1)).map((l) => l.toString("utf8").trim());
   const command = prefixed(head, "command=")[0];
 
-  if (command === "ls-refs") return lsRefs(repo, args, defaultBranch);
+  if (command === "ls-refs") return lsRefs(repo, args, defaultBranch, budget);
 
   if (command !== "fetch") return text(`unknown command ${command}`, 400);
 
   const wants = prefixed(args, "want ");
-  const common = await repo.have(prefixed(args, "have "));
+  const common = await repo.have(prefixed(args, "have "), budget);
 
-  if (args.includes("done")) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(args)), SIDE_BAND_64K);
+  if (args.includes("done")) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(args), budget), SIDE_BAND_64K);
 
   const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
 
   if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
 
-  const pack = await repo.send(wants, common, sendOptions(args));
+  const pack = await repo.send(wants, common, sendOptions(args), budget);
 
   return streamResponse(Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]), pack, SIDE_BAND_64K);
 }
 
 /** Protocol v1 (old clients): no negotiation, so the whole history is sent. */
-async function uploadPackV1(repo: Repository, body: Buffer): Promise<Response> {
-  const { lines } = readPktLines(body);
-  const said = lines.map((l) => l.toString("utf8").trim());
+async function uploadPackV1(repo: Repository, body: Buffer, budget: Budget): Promise<Response> {
+  const first = readPktLines(body, 0, budget);
+  const said = first.lines.map((l) => l.toString("utf8").trim());
   const wants = prefixed(said, "want ").flatMap((s) => s.split(" ").slice(0, 1));
+  // The haves after the wants' flush are ignored: v1 gets the whole history.
+  const rest = readPktLines(body, first.end, budget);
 
-  if (!/0009done\n|0008done/.test(body.toString("latin1"))) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
+  if (!rest.lines.some((l) => l.toString("latin1").trim() === "done")) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
 
   // v1 puts the client's capabilities after the first want; we don't advertise thin-pack there.
   const caps = said[0]?.split(" ").slice(2) ?? [];
 
-  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: caps.includes("ofs-delta"), thin: false }), framingOf(caps));
+  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: caps.includes("ofs-delta"), thin: false }, budget), framingOf(caps));
 }
 
 /** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. A want no ref reaches gets git's ERR line. */
-export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean): Promise<Response> {
+export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean, budget: Budget): Promise<Response> {
   try {
-    return await (v2 ? uploadPackV2(repo, body, defaultBranch) : uploadPackV1(repo, body));
+    return await (v2 ? uploadPackV2(repo, body, defaultBranch, budget) : uploadPackV1(repo, body, budget));
   } catch (e) {
-    if (e instanceof InputError) return bytes(pkt(`ERR upload-pack: ${e.message}\n`), UPLOAD_RESULT);
+    if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message}\n`), UPLOAD_RESULT);
 
     throw e;
   }

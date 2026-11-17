@@ -1,47 +1,21 @@
 // Which objects a fetch sends: the commits the client lacks, and the trees and blobs it lacks
 // beyond the trees of the commits it has at the border.
+import type { Budget } from "./budget.js";
+import { MAX_PEEL } from "./files.js";
 import { SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
 import { type Sized, eachObject, readObjects, sizesOf } from "./reads.js";
-import { READ_BATCH, type Sql, chunks, inBatches, marks } from "./sql.js";
+import { READ_BATCH, type Sql, chunks } from "./sql.js";
 import { getRefs, inflate } from "./storage.js";
 
-/**
- * How many of a request's `have` lines are looked at; the rest are ignored, as if the client
- * hadn't sent them, which costs it only a larger pack. git's client sends at most 32 a round
- * over a connection it keeps, more over stateless HTTP; 256 holds a client's usual recent commits.
- */
-export const MAX_HAVES = 256;
-
-/**
- * Of a fetch's `haves`, the first MAX_HAVES (without repeats), the commits a ref reaches: our
- * common ground with the client. Looked up by id alone (no object is read), and no object no
- * ref reaches is acknowledged, so a client learns nothing of a refused push or a dropped branch.
- */
-export async function commonCommits(d: Sql, haves: string[]): Promise<string[]> {
-  const asked = [...new Set(haves)].slice(0, MAX_HAVES);
-  const commits: string[] = [];
-
-  await inBatches(asked, async (part) => {
-    const rows = await d.execute<{ oid: string }>(
-      `SELECT oid FROM objects WHERE type = 'commit' AND oid IN (${marks(part.length)}) AND oid NOT IN (SELECT oid FROM quarantine)`, ...part);
-
-    for (const r of rows) commits.push(r.oid);
-  });
-
-  const found = await reached(d, commits);
-
-  return commits.filter((c) => found.has(c));
-}
-
 /** Every commit the client has: the common haves and their ancestors. */
-async function commitsHad(d: Sql, common: string[]): Promise<Set<string>> {
+async function commitsHad(d: Sql, common: string[], budget: Budget): Promise<Set<string>> {
   const have = new Set<string>();
   let frontier = common;
 
   while (frontier.length) {
     const next: string[] = [];
 
-    for await (const o of eachObject(d, frontier.filter((c) => !have.has(c)), { types: ["commit"] })) {
+    for await (const o of eachObject(d, frontier.filter((c) => !have.has(c)), budget, ["commit"])) {
       if (have.has(o.oid)) continue;
 
       have.add(o.oid);
@@ -57,13 +31,13 @@ async function commitsHad(d: Sql, common: string[]): Promise<Set<string>> {
 }
 
 /** Visits trees breadth-first; `visit` returns false to skip an object (and a tree's contents). */
-async function walkTrees(d: Sql, roots: string[], visit: (oid: string) => boolean) {
+async function walkTrees(d: Sql, roots: string[], budget: Budget, visit: (oid: string) => boolean) {
   let frontier = roots.filter(visit);
 
   while (frontier.length) {
     const next: string[] = [];
 
-    for await (const o of eachObject(d, frontier)) {
+    for await (const o of eachObject(d, frontier, budget)) {
       for (const e of rawEntries(inflate(o))) {
         if (e.mode === SUBMODULE_MODE || !visit(e.oid)) continue;
 
@@ -86,8 +60,8 @@ export interface Selection {
  * the common `haves`, and trees and blobs not already in the trees of the commits at that border.
  * Trees are walked after the commits; nothing is read but commits, tags and trees, a run at a time.
  */
-export async function selectObjects(d: Sql, wants: string[], common: string[]): Promise<Selection> {
-  const have = await commitsHad(d, common);
+export async function selectObjects(d: Sql, wants: string[], common: string[], budget: Budget): Promise<Selection> {
+  const have = await commitsHad(d, common, budget);
   const list: string[] = [];
   const seen = new Set<string>();
 
@@ -111,12 +85,12 @@ export async function selectObjects(d: Sql, wants: string[], common: string[]): 
       const toRead: Sized[] = [];
 
       // A tree is a root of the tree walk below, read there; a blob is sent as it is.
-      for (const s of await sizesOf(d, part, { bodies: "nonblob" })) {
+      for (const s of await sizesOf(d, part, budget, { bodies: "nonblob" })) {
         if (s.type === "tree") roots.push(s.oid);
         else if (add(s.oid) && s.type !== "blob") toRead.push(s);
       }
 
-      for await (const o of readObjects(d, toRead)) {
+      for await (const o of readObjects(d, toRead, budget)) {
         if (o.type === "tag") {
           const target = tagTarget(inflate(o));
 
@@ -140,85 +114,63 @@ export async function selectObjects(d: Sql, wants: string[], common: string[]): 
   const known = new Set<string>();
   const borderTrees: string[] = [];
 
-  for await (const o of eachObject(d, [...border], { types: ["commit"] })) borderTrees.push(parseCommit(inflate(o)).tree);
+  for await (const o of eachObject(d, [...border], budget, ["commit"])) borderTrees.push(parseCommit(inflate(o)).tree);
 
-  await walkTrees(d, borderTrees, (oid) => {
+  await walkTrees(d, borderTrees, budget, (oid) => {
     if (known.has(oid)) return false;
 
     known.add(oid);
 
     return true;
   });
-  await walkTrees(d, roots.filter((t) => !known.has(t)), (oid) => !known.has(oid) && add(oid));
+  await walkTrees(d, roots.filter((t) => !known.has(t)), budget, (oid) => !known.has(oid) && add(oid));
 
   return { oids: list, known };
 }
 
-/** Annotated tags (from refs) pointing at objects in `oids` that aren't in it yet: git's auto-follow. */
-export async function followTags(d: Sql, oids: string[]): Promise<string[]> {
+/**
+ * git's auto-follow (include-tag): every annotated tag a tag ref reaches through tags of tags,
+ * the inner ones too, whose chain ends at an object in `oids`, and that isn't in it yet. Read a
+ * level of the chains at a time; the result doesn't depend on the refs' order.
+ */
+export async function followTags(d: Sql, oids: string[], budget: Budget): Promise<string[]> {
   const sent = new Set(oids);
-  const tagRefs = [...(await getRefs(d))].flatMap(([n, o]) => (n.startsWith("refs/tags/") ? [o] : []));
-  const out: string[] = [];
+  const target = new Map<string, string>();
+  let frontier = [...new Set([...(await getRefs(d))].flatMap(([n, o]) => (n.startsWith("refs/tags/") ? [o] : [])))];
 
-  for await (const o of eachObject(d, tagRefs, { types: ["tag"] })) {
-    const target = tagTarget(inflate(o));
-
-    if (target && sent.has(target) && !sent.has(o.oid)) {
-      out.push(o.oid);
-      sent.add(o.oid);
-    }
-  }
-
-  return out;
-}
-
-/**
- * How far below the refs a want or have is looked for: commits and tags inflated, per request.
- * One that no ref reaches (a deleted branch's commit, until gc) would otherwise cost a walk of the
- * whole history every time it is asked; past this it counts as unreachable. 256 MiB is about a
- * million commits.
- */
-export const REACH_BYTES = 256 << 20;
-
-/**
- * Which of `targets` the refs reach: a ref's own object, what an annotated tag there points at,
- * or a commit in their history. The walk reads commits and tags only, at most `limit` bytes of
- * them, and stops once every target is found.
- */
-async function reached(d: Sql, targets: string[], limit = REACH_BYTES): Promise<Set<string>> {
-  const tips = [...(await getRefs(d)).values()];
-  const seen = new Set(tips);
-  const left = new Set(targets.filter((w) => !seen.has(w)));
-  let budget = limit;
-  let frontier = tips;
-
-  const charge = (s: Sized) => (budget -= s.size) >= 0;
-
-  while (left.size && frontier.length && budget >= 0) {
+  for (let depth = 0; frontier.length && depth < MAX_PEEL; depth++) {
     const next: string[] = [];
 
-    // A ref may name a blob: only commits and tags are read.
-    for await (const o of eachObject(d, frontier, { types: ["commit", "tag"], charge })) {
-      const named = o.type === "commit" ? parseCommit(inflate(o)).parents : [tagTarget(inflate(o)) ?? ""];
+    for await (const o of eachObject(d, frontier, budget, ["tag"])) {
+      const t = tagTarget(inflate(o));
 
-      for (const n of named) {
-        if (!n || seen.has(n)) continue;
+      if (t === null || target.has(o.oid)) continue;
 
-        seen.add(n);
-        left.delete(n);
-        next.push(n);
-      }
+      target.set(o.oid, t);
+      next.push(t);
     }
 
-    frontier = next;
+    frontier = next.filter((t) => !target.has(t));
   }
 
-  return new Set(targets.filter((t) => !left.has(t)));
-}
+  /** Where a tag's chain ends, or undefined past MAX_PEEL. */
+  const peeled = (tag: string): string | undefined => {
+    let at: string | undefined = tag;
 
-/** The first of `wants` no ref reaches, if any (trees and blobs are wanted only through their commits). */
-export async function unreachable(d: Sql, wants: string[], limit = REACH_BYTES): Promise<string | undefined> {
-  const found = await reached(d, wants, limit);
+    for (let i = 0; at !== undefined && target.has(at); i++) at = i < MAX_PEEL ? target.get(at) : undefined;
 
-  return wants.find((w) => !found.has(w));
+    return at;
+  };
+
+  const out: string[] = [];
+
+  for (const tag of target.keys()) {
+    const end = peeled(tag);
+
+    if (end !== undefined && sent.has(end) && !sent.has(tag)) out.push(tag);
+  }
+
+  for (const t of out) sent.add(t);
+
+  return out;
 }

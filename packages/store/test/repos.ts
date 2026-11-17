@@ -1,10 +1,16 @@
 // What the Repository tests share: a repository on in-memory SQLite, a git source, and pushing
 // and fetching as git does.
+import { type Allowance, Budget } from "../src/budget.js";
 import { Repository } from "../src/repository.js";
 import type { Hooks } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
+
+const ALL: Allowance = { body: Infinity, lines: Infinity, commands: Infinity, objects: Infinity, inflate: Infinity, read: Infinity, special: Infinity, reach: Infinity, entries: Infinity };
+
+/** A budget with no bound but the ones `over` sets. */
+export const budgetOf = (over: Partial<Allowance> = {}) => new Budget({ ...ALL, ...over });
 
 export const text = (b: Uint8Array | null) => (b === null ? null : Buffer.from(b).toString("utf8"));
 export const author = { name: "agent", email: "agent@grove" };

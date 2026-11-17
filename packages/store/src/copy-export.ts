@@ -6,6 +6,7 @@
 // until the session expires. A later refs page needs the refs unmoved since the first
 // (`refsVersion`), so the copy captures one moment: otherwise, or once the session expired, the
 // copy gets the first refs page of a new session.
+import { type Budget, jobBudget } from "./budget.js";
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, encodeCaptured, encodePage, encodeRow, refBytes } from "./copy-pages.js";
 import { pinRoots, renewPin, startPin, unpin } from "./pins.js";
 import { getDeltas, readObjects } from "./reads.js";
@@ -29,17 +30,17 @@ const ROWS_PER_QUERY = 100;
 type Table = "objects" | "deltas";
 
 /** The next rows of `table` after `after`, with their stored sizes, as many as fit in a page (at least one). */
-async function pageSizes(d: Sql, table: Table, after: string): Promise<{ oid: string; stored: number }[]> {
-  const picked: { oid: string; stored: number }[] = [];
+async function pageSizes(d: Sql, table: Table, after: string): Promise<{ oid: string; stored: number; size: number }[]> {
+  const picked: { oid: string; stored: number; size: number }[] = [];
   let size = HEAD;
 
   for (let last = after; ;) {
-    const rows = await d.execute<{ oid: string; n: number }>(`SELECT oid, length(z) AS n FROM ${table} WHERE oid > ? ORDER BY oid LIMIT ?`, last, ROWS_PER_QUERY);
+    const rows = await d.execute<{ oid: string; n: number; size: number }>(`SELECT oid, length(z) AS n, size FROM ${table} WHERE oid > ? ORDER BY oid LIMIT ?`, last, ROWS_PER_QUERY);
 
     for (const r of rows) {
       if (picked.length && size + r.n + ROW_FRAMING > PAGE_BYTES) return picked;
 
-      picked.push({ oid: r.oid, stored: r.n });
+      picked.push({ oid: r.oid, stored: r.n, size: r.size });
       size += r.n + ROW_FRAMING;
       last = r.oid;
     }
@@ -48,11 +49,11 @@ async function pageSizes(d: Sql, table: Table, after: string): Promise<{ oid: st
   }
 }
 
-async function pageRows(d: Sql, table: Table, after: string): Promise<Row[]> {
+async function pageRows(d: Sql, table: Table, after: string, budget: Budget): Promise<Row[]> {
   const picked = await pageSizes(d, table, after);
 
   if (table === "deltas") {
-    const deltas = await getDeltas(d, picked.map((p) => p.oid));
+    const deltas = await getDeltas(d, picked, budget);
 
     return picked.flatMap(({ oid }): Row[] => {
       const r = deltas.get(oid);
@@ -63,7 +64,7 @@ async function pageRows(d: Sql, table: Table, after: string): Promise<Row[]> {
 
   const rows: Row[] = [];
 
-  for await (const o of readObjects(d, picked)) rows.push(o);
+  for await (const o of readObjects(d, picked, budget, false)) rows.push(o);
 
   return rows;
 }
@@ -125,7 +126,8 @@ export async function exportPage(d: Sql, cursor: Cursor): Promise<Buffer> {
 
   if (!(await renewPin(d, session))) return refsPage(d, null);
 
-  const rows = await pageRows(d, table === "objects" ? "objects" : "deltas", after);
+  // The host's own copy of the whole repository, a page at a time.
+  const rows = await pageRows(d, table === "objects" ? "objects" : "deltas", after, jobBudget());
 
   return encodePage(table === "objects" ? KIND_OBJECTS : KIND_DELTAS, session, rows.flatMap(encodeRow));
 }

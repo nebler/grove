@@ -1,5 +1,6 @@
 // A repository's tables, and reading and writing them. Every object is stored compressed, as its
 // body in a packfile; a delta it was pushed as is kept beside it for the packs we send.
+import type { Budget } from "./budget.js";
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
@@ -18,8 +19,8 @@ const SCHEMA = [
   "CREATE TRIGGER IF NOT EXISTS quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END",
   // Reads under way that gc must not pull objects from under: a copy of this repository
   // (copy.ts) or a fetch (send.ts). Each keeps what its roots reach until it expires.
-  "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)",
-  // A pin's roots (pins.ts), a row each; `exports.roots` is no longer written.
+  "CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)",
+  // A pin's roots (pins.ts), a row each.
   "CREATE TABLE IF NOT EXISTS pinned (id TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (id, oid))",
   // The refs a copy into this repository captured from its source, by export session (copy.ts).
   "CREATE TABLE IF NOT EXISTS captured (session TEXT NOT NULL, name TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (session, name))",
@@ -30,6 +31,9 @@ const SCHEMA = [
 
 export async function migrate(d: Sql) {
   for (const statement of SCHEMA) await d.execute(statement);
+
+  // A column repositories made before 2026-11-17f have, which nothing writes or reads.
+  if ((await d.execute("SELECT 1 FROM pragma_table_info('exports') WHERE name = 'roots'")).length) await d.execute("ALTER TABLE exports DROP COLUMN roots");
 }
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
@@ -47,22 +51,30 @@ export interface GitObject {
   data: Buffer;
 }
 
-export async function getObject(d: Sql, oid: string): Promise<GitObject | null> {
-  const [r] = await d.execute<ObjectRow>("SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid = ?", oid);
+/**
+ * One object, sized and charged before it is read: the query brings its body only if it fits
+ * what is left of the budget, which is charged its stored and inflated size before it inflates.
+ */
+async function readCharged(d: Sql, oid: string, budget: Budget, published: boolean): Promise<GitObject | null> {
+  const [r] = await d.execute<{ type: ObjectType; size: number; stored: number; zh: string | null }>(
+    `SELECT type, size, length(z) AS stored, CASE WHEN length(z) <= ? AND size <= ? THEN hex(z) END AS zh FROM objects
+     WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, budget.left("read"), budget.left("inflate"), oid);
 
-  return r ? { type: r.type, data: decompress(Buffer.from(r.zh, "hex"), r.size) } : null;
+  if (!r) return null;
+
+  budget.charge("read", r.stored);
+  budget.charge("inflate", r.size);
+
+  return { type: r.type, data: decompress(Buffer.from(r.zh ?? "", "hex"), r.size) };
 }
+
+export const getObject = (d: Sql, oid: string, budget: Budget) => readCharged(d, oid, budget, false);
 
 /**
  * An object a caller names by id: only one out of quarantine, which a ref has reached. Objects a
  * refused push left, or a fork set aside (lifecycle.ts's `seal`), stay unreadable until gc decides.
  */
-export async function getPublished(d: Sql, oid: string): Promise<GitObject | null> {
-  const [r] = await d.execute<ObjectRow>(
-    "SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine)", oid);
-
-  return r ? { type: r.type, data: decompress(Buffer.from(r.zh, "hex"), r.size) } : null;
-}
+export const getPublished = (d: Sql, oid: string, budget: Budget) => readCharged(d, oid, budget, true);
 
 /** The size of a stored object, without reading it. */
 export async function objectSize(d: Sql, oid: string): Promise<number | null> {

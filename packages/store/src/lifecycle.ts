@@ -2,6 +2,7 @@
 // overtaken by a retry and wake up later, so each such write carries its runner's fence, a
 // number larger for each runner, and lands only if no larger one has: a fencing token. `seal`,
 // the last, retires its fence too.
+import { jobBudget } from "./budget.js";
 import { ConflictError, FencedError } from "./errors.js";
 import { MOVE_ROWS } from "./connected.js";
 import { collectGarbage } from "./gc.js";
@@ -61,7 +62,7 @@ export async function seal(d: Sql, opts: SealOptions, fence: number, log: Log): 
       return false;
     }
 
-    const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })))).find((r) => !r.ok);
+    const refused = (await moveRefs(tx, left.map((r) => ({ name: r.name, expect: r.oid, to: null })), jobBudget())).find((r) => !r.ok);
 
     if (refused) throw new ConflictError(refused.name, null, null);
 

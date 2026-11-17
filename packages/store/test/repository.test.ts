@@ -8,7 +8,7 @@ import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import { memorySql } from "./sqlite.js";
-import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
+import { author, budgetOf, fetchInto, newRepo, push, source, text } from "./repos.js";
 
 describe("Repository: files", () => {
   it("commits files and reads them back", async () => {
@@ -67,15 +67,15 @@ describe("Repository: files", () => {
     const changes = Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`dir/file${i}`, "x"]));
     const started = performance.now();
 
-    checkCommit({ changes, message: "m" }, "refs/heads/main", unlimited);
+    checkCommit({ changes, message: "m" }, "refs/heads/main", unlimited, budgetOf());
     // Pairwise, as before, this was 2 * 10^10 comparisons: minutes.
     assert.ok(performance.now() - started < 3000, `${Math.round(performance.now() - started)} ms`);
 
     for (const paths of [["a", "a.txt", "a/b"], ["a/b/c", "a.b", "a"], ["x/y", "x/y/z"]]) {
-      assert.throws(() => checkCommit({ changes: Object.fromEntries(paths.map((p) => [p, "x"])), message: "m" }, "refs/heads/main", unlimited), /can't be a file and a directory/, paths.join(" "));
+      assert.throws(() => checkCommit({ changes: Object.fromEntries(paths.map((p) => [p, "x"])), message: "m" }, "refs/heads/main", unlimited, budgetOf()), /can't be a file and a directory/, paths.join(" "));
     }
 
-    checkCommit({ changes: { a: null, "a/b": "x", "a.txt": "x" }, message: "m" }, "refs/heads/main", unlimited);
+    checkCommit({ changes: { "a/b": null, a: "x", "a.txt": "x" }, message: "m" }, "refs/heads/main", unlimited, budgetOf());
   });
 
   it("refuses every write when read-only", async () => {

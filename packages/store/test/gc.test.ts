@@ -80,7 +80,7 @@ describe("Repository: crashes and gc", () => {
     const sql: Sql = {
       transaction: (fn) => inner.transaction(fn),
       execute: async (query, ...params) => {
-        if (query === "SELECT oid, size FROM deltas") {
+        if (query.startsWith("SELECT oid, size AS size FROM deltas")) {
           marked();
           await new Promise<void>((r) => {
             release = r;
@@ -132,7 +132,7 @@ describe("Repository: crashes and gc", () => {
     const sql: Sql = {
       transaction: (fn) => inner.transaction(fn),
       execute: async (query, ...params) => {
-        if (query === "SELECT oid, size FROM objects") {
+        if (query.startsWith("SELECT oid, size AS size FROM objects")) {
           marked();
           await new Promise<void>((r) => {
             release = r;

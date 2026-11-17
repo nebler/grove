@@ -5,9 +5,11 @@ import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { ReadOnlyError } from "../src/errors.js";
+import { Repository } from "../src/repository.js";
+import { unlimited } from "../src/seams.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { newRepo, push, source, text } from "./repos.js";
-import { memorySql } from "./sqlite.js";
+import { failing, memorySql, spied } from "./sqlite.js";
 
 describe("writes", () => {
   it("a commit or updateRefs whose transaction starts after a clear lands nothing: read-only is read in it", async () => {
@@ -134,5 +136,55 @@ describe("writes", () => {
     } finally {
       git.remove();
     }
+  });
+
+  it("a refused commit keeps what checking it learned: a blob is parsed as .gitmodules once, however often it is refused", async () => {
+    let parsed = 0;
+    const sql = spied(memorySql(), (q) => void (parsed += q.startsWith("INSERT OR REPLACE INTO special") ? 1 : 0));
+    const repo = await newRepo(sql);
+    const bad = `[submodule "../../hooks"]\npath = x\nurl = https://x/y\n`;
+
+    await repo.commit({ changes: { plain: bad }, message: "plain" });
+
+    for (let i = 0; i < 3; i++) await assert.rejects(repo.commit({ changes: { ".gitmodules": bad }, message: "bad" }), /commit refused/);
+
+    assert.equal(parsed, 1);
+    assert.equal((await repo.log("main")).length, 1);
+    assert.equal(await repo.needsGc(), true, "the refused commit's objects wait for gc");
+  });
+
+  it("a push whose refs moved stays a success when settling its mark fails", async () => {
+    const repo = await newRepo(failing(memorySql(), "SELECT 1 FROM quarantine"));
+    const git = source();
+    const r = await push(git, repo, ["main"]);
+
+    assert.equal(r.unpack, "ok");
+    assert.ok(r.results.every((x) => x.ok));
+    assert.equal(await repo.resolve("main"), git.run("rev-parse", "main"));
+    git.remove();
+  });
+
+  it("a commit that deletes a path and writes under it is refused in either key order", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { "a/b": "x" }, message: "a/b" });
+
+    for (const changes of [{ a: null, "a/c": "y" }, { "a/c": "y", a: null }, { 1: null, "1/c": "y" }]) {
+      await assert.rejects(repo.commit({ changes, message: "both" }), /deleted and .* written under it/);
+    }
+  });
+
+  it("a repository made before the pins' table lost a column still pins a fetch", async () => {
+    const sql = memorySql();
+
+    await sql.execute("CREATE TABLE exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)");
+
+    const repo = new Repository(sql, { limits: unlimited });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+
+    assert.equal((await repo.send([commit], [], { ofs: true, thin: false })).objects, 3);
   });
 });

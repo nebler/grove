@@ -14,7 +14,7 @@ export const PIN_MS = 10 * 60_000;
 export async function startPin(tx: Sql): Promise<string> {
   const id = randomBytes(16).toString("hex");
 
-  await tx.execute("INSERT INTO exports (id, roots, expires) VALUES (?, '', ?)", id, Date.now() + PIN_MS);
+  await tx.execute("INSERT INTO exports (id, expires) VALUES (?, ?)", id, Date.now() + PIN_MS);
   await bumpGeneration(tx);
 
   return id;

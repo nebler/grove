@@ -1,4 +1,5 @@
 // pkt-lines: git's framing for its protocol, and side-band packets inside them.
+import type { Budget } from "../budget.js";
 import { InputError } from "../errors.js";
 
 export function pkt(data: string | Uint8Array): Buffer {
@@ -20,8 +21,12 @@ export interface PktLines {
   flushed: boolean;
 }
 
-/** Reads pkt-lines from `buf` up to the first flush. A delim-pkt appears as `DELIM`. */
-export function readPktLines(buf: Buffer, start = 0): PktLines {
+/**
+ * Reads pkt-lines from `buf` up to the first flush. A delim-pkt appears as `DELIM`. Each line,
+ * a flush or an empty one too, is charged to `budget` (its bytes as commands, and a line) before
+ * it is kept.
+ */
+export function readPktLines(buf: Buffer, start: number, budget: Budget): PktLines {
   const lines: Buffer[] = [];
   let p = start;
 
@@ -32,6 +37,9 @@ export function readPktLines(buf: Buffer, start = 0): PktLines {
     if (!/^[0-9a-fA-F]{4}$/.test(head)) throw new InputError(`bad pkt-line length at ${p}`);
 
     const len = Number.parseInt(head, 16);
+
+    budget.charge("commands", Math.max(4, len));
+    budget.charge("lines", 1);
 
     if (len === 0) return { lines, end: p + 4, flushed: true };
 

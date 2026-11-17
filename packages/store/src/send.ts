@@ -2,12 +2,14 @@
 // its base is in the pack or on the client. A fetch may want only what the refs reach, and pins
 // its wants, and the tags it follows, (pins.ts) until its pack is sent, so a gc meanwhile can't
 // take objects from under it. Objects are read a run (RUN_BYTES) at a time, whatever their count.
+import type { Budget } from "./budget.js";
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
 import { PIN_MS, extendPin, pin, renewPin, unpin } from "./pins.js";
 import { deltaBases, getDeltas, readObjects, runs, storedSizes } from "./reads.js";
-import { type Selection, followTags, selectObjects, unreachable } from "./select.js";
+import { unreachable } from "./negotiation.js";
+import { type Selection, followTags, selectObjects } from "./select.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks } from "./sql.js";
 
@@ -122,21 +124,23 @@ async function planPack(d: Sql, { oids, known }: Selection, thin: boolean): Prom
   return { order, base };
 }
 
-async function* packEntries(d: Sql, { order, base }: Plan, pinned: string): AsyncGenerator<PackEntry> {
+async function* packEntries(d: Sql, { order, base }: Plan, pinned: string, budget: Budget): AsyncGenerator<PackEntry> {
   try {
-    yield* entriesOf(d, order, base, pinned);
+    yield* entriesOf(d, order, base, pinned, budget);
   } finally {
     await unpin(d, pinned);
   }
 }
 
-async function* entriesOf(d: Sql, order: string[], base: Map<string, string>, pinned: string): AsyncGenerator<PackEntry> {
+/** The pack's entries a run at a time, each run charged to the budget's `read` before it is read (sent as stored, not inflated). */
+async function* entriesOf(d: Sql, order: string[], base: Map<string, string>, pinned: string, budget: Budget): AsyncGenerator<PackEntry> {
   let renewed = Date.now();
 
   for (const part of chunks(order, READ_BATCH)) {
     const size = new Map([...(await storedSizes(d, "objects", part.filter((o) => !base.has(o)))), ...(await storedSizes(d, "deltas", part.filter((o) => base.has(o))))]);
+    const sized = (oid: string) => ({ oid, stored: size.get(oid)?.stored ?? 0, size: size.get(oid)?.size ?? 0 });
 
-    for (const run of runs(part, (o) => size.get(o) ?? 0)) {
+    for (const run of runs(part, (o) => size.get(o)?.stored ?? 0)) {
       // A slow client keeps its pin: renewed well before it would expire, not on every run.
       if (Date.now() - renewed > PIN_MS / 4) {
         await renewPin(d, pinned);
@@ -145,9 +149,9 @@ async function* entriesOf(d: Sql, order: string[], base: Map<string, string>, pi
 
       const objs = new Map<string, PackEntry>();
 
-      for await (const o of readObjects(d, run.filter((o) => !base.has(o)).map((oid) => ({ oid, stored: size.get(oid) ?? 0 })))) objs.set(o.oid, o);
+      for await (const o of readObjects(d, run.filter((o) => !base.has(o)).map(sized), budget, false)) objs.set(o.oid, o);
 
-      for (const [oid, delta] of await getDeltas(d, run.filter((o) => base.has(o)))) objs.set(oid, { oid, ...delta });
+      for (const [oid, delta] of await getDeltas(d, run.filter((o) => base.has(o)).map(sized), budget)) objs.set(oid, { oid, ...delta });
 
       for (const oid of run) yield objs.get(oid) ?? missing(oid);
     }
@@ -161,14 +165,15 @@ const missing = (oid: string): never => {
 /**
  * The pack of what `wants` reach beyond the `common` objects the client has; InputError (git's
  * "not our ref") for a want no ref reaches. The wants stay pinned until the pack is sent, the pin
- * renewed as it streams; a stream dropped unread lets it lapse PIN_MS after its last renewal.
+ * renewed as it streams; a stream dropped unread lets it lapse PIN_MS after its last renewal. Its
+ * planning and its pack are charged to `budget`.
  */
-export async function send(d: Sql, log: Log, wants: string[], common: string[], opts: SendOptions): Promise<PackStream> {
+export async function send(d: Sql, log: Log, wants: string[], common: string[], opts: SendOptions, budget: Budget): Promise<PackStream> {
   const t = performance.now();
 
   // Checked and pinned in one transaction: no ref can move between the two.
   const pinned = await pin(d, async (tx) => {
-    const stray = await unreachable(tx, wants);
+    const stray = await unreachable(tx, wants, budget);
 
     if (stray !== undefined) throw new InputError(`not our ref ${stray}`);
 
@@ -176,10 +181,10 @@ export async function send(d: Sql, log: Log, wants: string[], common: string[], 
   });
 
   try {
-    const selection = await selectObjects(d, wants, common);
+    const selection = await selectObjects(d, wants, common, budget);
 
     // The tags followed are read and pinned in one transaction: a tag deleted before it isn't sent, and gc keeps one that is.
-    const tags = opts.includeTag ? await extendPin(d, pinned.id, (tx) => followTags(tx, selection.oids)) : [];
+    const tags = opts.includeTag ? await extendPin(d, pinned.id, (tx) => followTags(tx, selection.oids, budget)) : [];
 
     for (const t of tags) selection.oids.push(t);
 
@@ -187,7 +192,7 @@ export async function send(d: Sql, log: Log, wants: string[], common: string[], 
 
     log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
 
-    return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, packEntries(d, plan, pinned.id), opts.ofs) };
+    return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, packEntries(d, plan, pinned.id, budget), opts.ofs) };
   } catch (e) {
     await unpin(d, pinned.id);
     throw e;

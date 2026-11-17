@@ -4,14 +4,14 @@
 // whole, so the walk stops there, as git's stops at what the refs reach. Each blob a new tree
 // names .gitmodules or .gitattributes is checked as that file, new or not, as git's fsck_finish
 // does (one blob can have both names), at most once in its life: its verdict is kept.
+import type { Budget } from "./budget.js";
+import { LimitError } from "./errors.js";
 import { fsckObject, specialFiles } from "./format/fsck.js";
 import { type SpecialFile, specialFileProblem } from "./format/gitmodules.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseTag, rawEntries } from "./format/objects.js";
-import { INFLATE_BYTES } from "./format/pack-index.js";
-import { decompress } from "./format/zlib.js";
 import { type Sized, readObjects, sizesOf } from "./reads.js";
 import { READ_BATCH, type Sql, chunks, inBatches, marks } from "./sql.js";
-import { getObject, objectSize } from "./storage.js";
+import { getObject, inflate, objectSize } from "./storage.js";
 
 export interface Want {
   oid: string;
@@ -24,26 +24,8 @@ export type Connectivity =
   | { ok: true; checked: string[]; reached: ReadonlyMap<string, ObjectType> }
   | { ok: false; reason: string };
 
-/**
- * What one call that moves refs may read to check them. A push's walk can reach objects stored
- * before, which its pack's bounds don't cover: special files (a blob's verdict is kept once
- * parsed, in the `special` table, so it costs nothing again), and what earlier refused pushes left
- * in quarantine, read again by every walk that reaches it until gc.
- */
-export interface Budget {
-  /** Bytes of .gitmodules and .gitattributes not checked before. */
-  special: number;
-  /** Bytes of commits, trees and tags inflated: a pack's own bound (INFLATE_BYTES). */
-  inflate: number;
-}
-
-export const SPECIAL_BYTES = 64 << 20;
-
-/** A call's budget, shared by its moves. */
-export const budget = (): Budget => ({ special: SPECIAL_BYTES, inflate: INFLATE_BYTES });
-
 export interface Walk {
-  /** What is left of the call's budget. */
+  /** What is left of the call's budget, shared by its moves. */
   budget: Budget;
   /** Walk on through objects out of quarantine too: a copy's last step, which may have released part of its graph before a crash. */
   through?: boolean;
@@ -69,8 +51,8 @@ function* named(type: ObjectType, data: Buffer): Generator<Want> {
 
 /**
  * Checks each special file's blob as each name it has, as git's fsck_finish does. A verdict kept
- * from before is used as it is; a blob not checked before is charged to the budget, then read,
- * and its verdict kept. One at a time: each is at most a file's limit.
+ * from before is used as it is; a blob not checked before is charged to the budget (`special`,
+ * and the read), then read, and its verdict kept. One at a time: each is at most a file's limit.
  */
 async function checkSpecial(d: Sql, special: Map<string, Set<SpecialFile>>, budget: Budget): Promise<string | null> {
   const kept = new Map<string, string | null>();
@@ -90,12 +72,8 @@ async function checkSpecial(d: Sql, special: Map<string, Set<SpecialFile>>, budg
 
       if (problem === undefined) {
         if (data === null) {
-          const size = (await objectSize(d, oid)) ?? 0;
-
-          if (size > budget.special) return spent(".gitmodules and .gitattributes", size, budget.special);
-
-          budget.special -= size;
-          data = (await getObject(d, oid))?.data ?? Buffer.alloc(0);
+          budget.charge("special", (await objectSize(d, oid)) ?? 0);
+          data = (await getObject(d, oid, budget))?.data ?? Buffer.alloc(0);
         }
 
         problem = specialFileProblem(kind, data);
@@ -108,8 +86,6 @@ async function checkSpecial(d: Sql, special: Map<string, Set<SpecialFile>>, budg
 
   return null;
 }
-
-const spent = (what: string, size: number, left: number) => `the call's budget of ${what} to check is spent: ${size} bytes more, ${left} left`;
 
 /** Each object a level of the walk names once, with the type its names say, or why two names disagree. */
 class Level {
@@ -128,11 +104,21 @@ class Level {
 
 /**
  * Walks what `roots` reach through quarantined objects (all objects, `through`), breadth first,
- * a level READ_BATCH ids at a time: each object's size is charged to the budget before it is read,
- * and objects are read a run (RUN_BYTES) at a time. Ok with the quarantined objects it found whole
- * (for `release`), or the first missing, mistyped or malformed object, or a spent budget.
+ * a level READ_BATCH ids at a time: each object is charged to the budget before it is read
+ * (reads.ts), a run (RUN_BYTES) at a time. Ok with the quarantined objects it found whole (for
+ * `release`), or the first missing, mistyped or malformed object, or a spent budget.
  */
 export async function checkConnected(d: Sql, roots: Want[], walk: Walk): Promise<Connectivity> {
+  try {
+    return await walkGraph(d, roots, walk);
+  } catch (e) {
+    if (e instanceof LimitError) return { ok: false, reason: e.message };
+
+    throw e;
+  }
+}
+
+async function walkGraph(d: Sql, roots: Want[], walk: Walk): Promise<Connectivity> {
   const typeOf = new Map<string, ObjectType>();
   const checked: string[] = [];
   // Each special file's blob, with every name it has.
@@ -149,7 +135,7 @@ export async function checkConnected(d: Sql, roots: Want[], walk: Walk): Promise
     const next = new Level();
 
     for (const part of chunks([...level.wants], READ_BATCH)) {
-      const sized = new Map((await sizesOf(d, part.map(([oid]) => oid), { bodies: walk.through ? "nonblob" : "quarantined", quarantine: true })).map((s) => [s.oid, s]));
+      const sized = new Map((await sizesOf(d, part.map(([oid]) => oid), walk.budget, { bodies: walk.through ? "nonblob" : "quarantined", quarantine: true })).map((s) => [s.oid, s]));
       const toRead: Sized[] = [];
 
       for (const [oid, type] of part) {
@@ -165,16 +151,11 @@ export async function checkConnected(d: Sql, roots: Want[], walk: Walk): Promise
 
         if (s.quarantined) checked.push(oid);
 
-        if (s.type === "blob" || !(s.quarantined || walk.through)) continue;
-
-        if (s.size > walk.budget.inflate) return { ok: false, reason: spent("commits, trees and tags", s.size, walk.budget.inflate) };
-
-        walk.budget.inflate -= s.size;
-        toRead.push(s);
+        if (s.type !== "blob" && (s.quarantined || walk.through)) toRead.push(s);
       }
 
-      for await (const o of readObjects(d, toRead)) {
-        const data = decompress(o.z, o.size);
+      for await (const o of readObjects(d, toRead, walk.budget)) {
+        const data = inflate(o);
         const problem = fsckObject(o.type, data);
 
         if (problem !== null) return { ok: false, reason: `${o.type} ${o.oid}: ${problem}` };

@@ -3,12 +3,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
+import { pushBudget } from "../src/budget.js";
 import { LimitError } from "../src/errors.js";
 import { hashObject } from "../src/format/objects.js";
 import { ingestPack } from "../src/format/pack-read.js";
+import { unlimited } from "../src/seams.js";
 import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
 
-const limits = { maxObjects: 50_000, maxObjectBytes: 32 << 20 };
+const limits = { maxObjectBytes: 32 << 20 };
 
 /** Ingests `p`, counting the objects handed on; the count, or the error. */
 async function ingest(p: Buffer): Promise<{ handed: number; error?: unknown; ms: number }> {
@@ -18,7 +20,7 @@ async function ingest(p: Buffer): Promise<{ handed: number; error?: unknown; ms:
   try {
     await ingestPack(p, async () => null, async () => {
       handed++;
-    }, limits);
+    }, limits, pushBudget({ ...unlimited, maxObjects: 50_000 }));
 
     return { handed, ms: performance.now() - t };
   } catch (error) {

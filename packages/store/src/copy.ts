@@ -5,6 +5,7 @@
 // and deltas. Each page lands in one transaction with its cursor and its runner's fence
 // (lifecycle.ts). Last, the captured refs' graphs are checked (connected.ts) and taken out of
 // quarantine a batch at a time, then the refs land a batch at a time.
+import { type Budget, jobBudget } from "./budget.js";
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type CapturedRefs, type Row, decodeCaptured, decodePage, decodeRows } from "./copy-pages.js";
 import { MOVE_ROWS, type Want, checkConnected, release } from "./connected.js";
 import type { Cursor } from "./copy-export.js";
@@ -61,9 +62,13 @@ async function saveCursor(d: Sql, cursor: Cursor): Promise<Cursor> {
   return cursor;
 }
 
-/** An object row lands only under its own hash; a delta row is sent as it is, and git's index-pack checks what it makes. */
-function checkRow(r: Row) {
-  if (!("base" in r) && hashObject(r.type, decompress(r.z, r.size)) !== r.oid) throw new Error(`copy: a row claims to be ${r.oid}, which it isn't`);
+/** An object row lands only under its own hash, charged to the budget before it inflates; a delta row is sent as it is, and git's index-pack checks what it makes. */
+function checkRow(r: Row, budget: Budget) {
+  if ("base" in r) return;
+
+  budget.charge("inflate", r.size);
+
+  if (hashObject(r.type, decompress(r.z, r.size)) !== r.oid) throw new Error(`copy: a row claims to be ${r.oid}, which it isn't`);
 }
 
 /** Keeps a refs page's refs under its session; after the last, the objects come next. */
@@ -81,10 +86,13 @@ async function importRefs(tx: Sql, session: string, c: CapturedRefs): Promise<Cu
 }
 
 /**
- * Imports one page and returns the cursor of the next, or null when the copy is complete. A row
- * over `maxSize` (the copy's per-file limit) is refused before it is inflated.
+ * Imports one page and returns the cursor of the next, or null when the copy is complete. The
+ * page is charged to the budget's `body`, and each row's size checked against `maxSize` (the
+ * copy's per-file limit) and charged before it is inflated.
  */
-export async function importPage(d: Sql, page: Buffer, fence: number, maxSize = Infinity): Promise<Cursor | null> {
+export async function importPage(d: Sql, page: Buffer, fence: number, maxSize: number, budget: Budget): Promise<Cursor | null> {
+  budget.charge("body", page.length);
+
   const { kind, session, body } = decodePage(page);
 
   if (kind !== KIND_REFS && kind !== KIND_OBJECTS && kind !== KIND_DELTAS) throw new Error(`copy: bad page kind ${kind}`);
@@ -92,7 +100,7 @@ export async function importPage(d: Sql, page: Buffer, fence: number, maxSize = 
   const captured = kind === KIND_REFS ? decodeCaptured(body) : null;
   const rows = kind === KIND_REFS ? [] : decodeRows(body, maxSize);
 
-  for (const r of rows) checkRow(r);
+  for (const r of rows) checkRow(r, budget);
 
   try {
     if (kind === KIND_DELTAS && rows.length === 0) return await land(d, session, fence);
@@ -147,8 +155,9 @@ async function land(d: Sql, session: string, fence: number): Promise<null> {
     for (const r of page) roots.push({ oid: r.oid, type: r.name.startsWith("refs/heads/") ? "commit" : null });
   }
 
-  // What the source holds, which it checked: unbounded here (each special file parsed once, whatever the retries).
-  const c = await checkConnected(d, roots, { budget: { special: Infinity, inflate: Infinity }, through: true });
+  // What the source holds, which it checked: a job over the whole copy (each special file parsed once, whatever the retries).
+  const budget = jobBudget();
+  const c = await checkConnected(d, roots, { budget, through: true });
 
   if (!c.ok) throw new CopyGap(c.reason);
 
@@ -172,7 +181,7 @@ async function land(d: Sql, session: string, fence: number): Promise<null> {
         if (at !== oid) moves.push({ name, expect: at, to: oid });
       }
 
-      for (const r of await moveRefs(tx, moves)) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
+      for (const r of await moveRefs(tx, moves, budget)) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
 
       return refs;
     });

@@ -275,7 +275,15 @@ check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unr
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
-check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the pack inflates to over 1024 MiB" bases.out'
+check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the request inflates to over 1024 MiB" bases.out'
+ZR=$R-thin; ZT=$(api $NS create $ZR | field token)
+hostile zeros 20 0 > z0.req; post $ZT $ZR receive-pack z0.req > z0.out; hostile zeros 20 20 > z1.req; post $ZT $ZR receive-pack z1.req > z1.out; rm -f z?.req
+hostile thin 40 > thin.req; post $ZT $ZR receive-pack thin.req > thin.out
+check "40 thin deltas of 2 bytes on 32 MiB blobs the repo has ($(wc -c < thin.req) bytes): refused at 1 GiB inflated, each base charged before it is read" 'grep -aq "ok refs/heads/zeros0" z0.out && grep -aq "ok refs/heads/zeros20" z1.out && grep -aq "unpack the request inflates to over 1024 MiB" thin.out'
+hostile empty-lines 64 > el.req; post $LT $LR receive-pack el.req -H "content-encoding: gzip" > el.out
+check "64 MiB of empty pkt-lines gzipped to $(( $(wc -c < el.req) >> 10 )) KiB: refused at 1 MiB of ref updates, as they are read" 'grep -aq "unpack ref updates over 1024 KiB" el.out'
+hostile empty-lines 8 > ef.req; post $LT $LR upload-pack ef.req -H "content-encoding: gzip" -H "git-protocol: version=2" > ef.out
+check "a fetch of 8 MiB of empty pkt-lines: refused at 262,144 lines, as they are read" 'grep -aq "ERR upload-pack: over 262144 pkt-lines" ef.out'
 RQ=$(api $NS createToken $LR read 3600 | field plaintext)
 hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
