@@ -6,7 +6,7 @@
 // until the session expires. A later refs page needs the refs unmoved since the first
 // (`refsVersion`), so the copy captures one moment: otherwise, or once the session expired, the
 // copy gets the first refs page of a new session.
-import { type Budget, jobBudget } from "./budget.js";
+import { type Budget, unboundedJob } from "./budget.js";
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, encodeCaptured, encodePage, encodeRow, refBytes } from "./copy-pages.js";
 import { pinRoots, renewPin, startPin, unpin } from "./pins.js";
 import { getDeltas, readObjects } from "./reads.js";
@@ -127,7 +127,7 @@ export async function exportPage(d: Sql, cursor: Cursor): Promise<Buffer> {
   if (!(await renewPin(d, session))) return refsPage(d, null);
 
   // The host's own copy of the whole repository, a page at a time.
-  const rows = await pageRows(d, table === "objects" ? "objects" : "deltas", after, jobBudget());
+  const rows = await pageRows(d, table === "objects" ? "objects" : "deltas", after, unboundedJob());
 
   return encodePage(table === "objects" ? KIND_OBJECTS : KIND_DELTAS, session, rows.flatMap(encodeRow));
 }

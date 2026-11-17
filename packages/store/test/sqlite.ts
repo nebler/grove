@@ -142,3 +142,32 @@ export function failing(sql: Sql, bad: string): Sql {
     transaction: (fn) => sql.transaction((tx) => fn(failing(tx, bad))),
   };
 }
+
+export interface Gated {
+  sql: Sql;
+  /** Resolves once the first statement `match` names is waiting, before it runs. */
+  reached: Promise<void>;
+  release(): void;
+}
+
+/** `sql`, with the first statement `match` names, in a transaction or not, held until `release`. */
+export function gated(sql: Sql, match: (q: string, params: SqlValue[]) => boolean): Gated {
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let armed = true;
+
+  const wrap = (s: Sql): Sql => ({
+    execute: async <R extends Row>(q: string, ...p: SqlValue[]) => {
+      if (armed && match(q, p)) {
+        armed = false;
+        reached.resolve();
+        await gate.promise;
+      }
+
+      return s.execute<R>(q, ...p);
+    },
+    transaction: (fn) => s.transaction((tx) => fn(wrap(tx))),
+  });
+
+  return { sql: wrap(sql), reached: reached.promise, release: () => gate.resolve() };
+}

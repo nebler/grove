@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { after, before, describe, it } from "node:test";
+import { callBudget, pushBudget } from "../src/budget.js";
 import { type Base, type Judged, base, disagreements, tree } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 import { newRepo, push } from "./repos.js";
@@ -139,7 +140,7 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
         const pushed = await push(git, await newRepo(), ["main"]);
 
         assert.match(pushed.results[0]?.ok === false ? pushed.results[0].reason : "landed", /disallowed submodule name/);
-        await assert.rejects((await newRepo()).commit({ changes: files, message: "m" }), /disallowed submodule name/);
+        await assert.rejects((await newRepo()).commit({ changes: files, message: "m" }, callBudget(((await newRepo())).limits)), /disallowed submodule name/);
       } finally {
         git.remove();
       }
@@ -156,17 +157,17 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
       git.commit("a plain file");
       assert.equal(await gitAccepts(git), true);
       assert.ok((await push(git, repo, ["main"])).results[0]?.ok);
-      await other.commit({ changes: { "notes.txt": BAD_MODULES }, message: "a plain file" });
+      await other.commit({ changes: { "notes.txt": BAD_MODULES }, message: "a plain file" }, callBudget(other.limits));
 
       git.write(".gitmodules", BAD_MODULES);
       git.commit("the same blob as .gitmodules");
       assert.equal(await gitAccepts(git), false);
 
       const main = git.run("rev-parse", "main");
-      const { results } = await repo.receive(git.pack(["main", "^main~1"]), [{ name: "refs/heads/main", expect: git.run("rev-parse", "main~1"), to: main }]);
+      const { results } = await repo.receive(git.pack(["main", "^main~1"]), [{ name: "refs/heads/main", expect: git.run("rev-parse", "main~1"), to: main }], pushBudget(repo.limits));
 
       assert.match(results[0]?.ok === false ? results[0].reason : "landed", /disallowed submodule name/);
-      await assert.rejects(other.commit({ changes: { ".gitmodules": BAD_MODULES }, message: "m" }), /disallowed submodule name/);
+      await assert.rejects(other.commit({ changes: { ".gitmodules": BAD_MODULES }, message: "m" }, callBudget(other.limits)), /disallowed submodule name/);
     } finally {
       git.remove();
     }

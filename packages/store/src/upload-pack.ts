@@ -107,7 +107,7 @@ function prefixMatcher(prefixes: string[]): (name: string) => boolean {
 
 /** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. */
 async function lsRefs(repo: Repository, args: string[], defaultBranch: string, budget: Budget): Promise<Response> {
-  const refs = await repo.refs();
+  const refs = await repo.refs(budget);
   const wanted = prefixMatcher(prefixed(args, "ref-prefix "));
   const target = fullRef(defaultBranch);
   const out: string[] = [];

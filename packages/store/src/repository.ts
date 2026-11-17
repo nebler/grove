@@ -1,23 +1,26 @@
 // A versioned, forkable file store in one SQL database: git's objects and refs, files and
 // history over them, packs in and out. One Repository per database, kept for the database's life
 // (an actor's, a Durable Object's): it counts the pushes under way, so gc waits for them.
-import { type Budget, callBudget, fetchBudget, pushBudget } from "./budget.js";
+//
+// Every method whose work untrusted input sizes takes the request's Budget (budget.ts), which the
+// host makes at its door, one a request: `callBudget`, `fetchBudget` or `pushBudget`.
+import type { Budget } from "./budget.js";
 import { type Cursor, copyCursor, copyUnderWay, exportPage, importPage } from "./copy.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { InputError, ReadOnlyError } from "./errors.js";
-import { type PathStat, listDir, peel, readCommitObject, readFile, resolve, statPath } from "./files.js";
-import { type TreeEntry, parseTree } from "./format/objects.js";
+import { type PathStat, listDir, peel, readFile, resolve, statPath, steady } from "./files.js";
+import type { TreeEntry } from "./format/objects.js";
 import { GcRaced, type GcResult, collectGarbage } from "./gc.js";
-import { type ReceiveResult, receive, settlePushes } from "./receive.js";
-import { type Change, type CommitInfo, commitInfo, diff, log, readObject } from "./history.js";
+import { Pushes, type ReceiveResult, receive, settlePushes } from "./receive.js";
+import { type Change, type CommitInfo, blobById, commitById, diff, log, treeById } from "./history.js";
 import { type SealOptions, retireFences, seal } from "./lifecycle.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
+import { type RefChange, type RefMove, type RefResult, changesOf, chargeMoves, moveRefs } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { commonCommits } from "./negotiation.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";
 import {
-  type Metrics, type Settings, clearAll, fullRef, getMeta, getRefs, initSettings, metricsOf, migrate, readSettings, setMeta, writeSettings,
+  type Metrics, type Settings, clearAll, fullRef, getMeta, initSettings, metricsOf, migrate, readRefs, readSettings, writeSettings,
 } from "./storage.js";
 
 export type GcOutcome = GcResult | { deferred: string };
@@ -42,9 +45,7 @@ export class Repository {
   readonly #log: Log;
   readonly #hooks: Hooks;
   readonly limits: Limits;
-  // Pushes under way in this process (a crash ends them all). gc deletes nothing while one is,
-  // or it could refuse the push by deleting its objects first (gc.ts).
-  #pushing = 0;
+  readonly #pushes = new Pushes();
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
     this.#sql = sql;
@@ -68,26 +69,23 @@ export class Repository {
     return readSettings(this.#sql);
   }
 
-  refs(): Promise<Map<string, string>> {
-    return getRefs(this.#sql);
-  }
-
-  /** A budget for one call from this repository's limits (budget.ts). */
-  #call(): Budget {
-    return callBudget(this.limits);
+  /** Every ref, read a page at a time and charged to the budget's `refs`. */
+  refs(budget: Budget): Promise<Map<string, string>> {
+    return readRefs(this.#sql, budget);
   }
 
   /** A commit id for a branch, a full ref name, HEAD or a commit id; null if there is none. */
-  resolve(ref: string): Promise<string | null> {
-    return resolve(this.#sql, ref, this.#call());
+  resolve(ref: string, budget: Budget): Promise<string | null> {
+    return resolve(this.#sql, ref, budget);
   }
 
   /**
    * Moves refs in one transaction, each only if it is where the caller expects and its target is
    * a whole graph; each move succeeds or is refused on its own (see `results`), not all or none.
+   * Every move is charged to the budget before any is looked at.
    */
-  async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
-    const budget = this.#call();
+  async updateRefs(moves: RefMove[], budget: Budget): Promise<{ results: RefResult[]; moved: RefChange[] }> {
+    chargeMoves(moves, budget);
 
     const results = await this.#sql.transaction(async (tx) => {
       await writable(tx);
@@ -108,31 +106,30 @@ export class Repository {
   }
 
   /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
-  read(ref: string, path: string): Promise<Uint8Array | null> {
-    return readFile(this.#sql, ref, path, this.#call());
+  read(ref: string, path: string, budget: Budget): Promise<Uint8Array | null> {
+    return steady(this.#sql, () => readFile(this.#sql, ref, path, budget));
   }
 
-  stat(ref: string, path: string): Promise<PathStat | null> {
-    return statPath(this.#sql, ref, path, this.#call());
+  stat(ref: string, path: string, budget: Budget): Promise<PathStat | null> {
+    return steady(this.#sql, () => statPath(this.#sql, ref, path, budget));
   }
 
-  /** The entries of the directory at `path` ("" or left out: the root). */
-  list(ref: string, path = ""): Promise<TreeEntry[]> {
-    return listDir(this.#sql, ref, path, this.#call());
+  /** The entries of the directory at `path` ("" is the root). */
+  list(ref: string, path: string, budget: Budget): Promise<TreeEntry[]> {
+    return steady(this.#sql, () => listDir(this.#sql, ref, path, budget));
   }
 
   /** Commits `changes` on top of the branch, moving it only if it is still where it was read. */
-  async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
+  async commit(c: CommitInput, budget: Budget): Promise<{ commit: string; moved: RefChange }> {
     const { defaultBranch } = await writable(this.#sql);
     const branch = fullRef(c.branch ?? defaultBranch);
-    const budget = this.#call();
 
     checkCommit(c, branch, this.limits, budget);
 
     const written = await this.#sql.transaction(async (tx) => {
       await writable(tx);
 
-      return writeCommit(tx, branch, c, budget);
+      return writeCommit(tx, branch, c, this.limits.maxFileBytes, budget);
     });
 
     if ("refused" in written) throw new InputError(written.refused);
@@ -141,72 +138,49 @@ export class Repository {
   }
 
   /** Commits from `ref` back along first parents, newest first. */
-  log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
-    return log(this.#sql, ref, opts, this.#call());
+  log(ref: string, opts: { limit?: number; offset?: number }, budget: Budget): Promise<CommitInfo[]> {
+    return steady(this.#sql, () => log(this.#sql, ref, opts, budget));
   }
 
   /** The paths that differ between two commits (or refs), sorted. */
-  diff(from: string, to: string): Promise<Change[]> {
-    return diff(this.#sql, from, to, this.#call());
+  diff(from: string, to: string, budget: Budget): Promise<Change[]> {
+    return steady(this.#sql, () => diff(this.#sql, from, to, budget));
   }
 
-  /** The commit `oid`; null if there is none a ref has reached. */
-  async readCommit(oid: string): Promise<CommitInfo | null> {
-    const budget = this.#call();
-    const c = (await resolve(this.#sql, oid, budget)) === oid ? await readCommitObject(this.#sql, oid, budget) : null;
-
-    return c ? commitInfo(oid, c) : null;
+  /** The commit, tree or blob `oid`; null if there is none of that type a ref has reached. */
+  readCommit(oid: string, budget: Budget): Promise<CommitInfo | null> {
+    return steady(this.#sql, () => commitById(this.#sql, oid, budget));
   }
 
-  async readTree(oid: string): Promise<TreeEntry[] | null> {
-    const t = await readObject(this.#sql, oid, "tree", this.#call());
-
-    return t ? parseTree(t) : null;
+  readTree(oid: string, budget: Budget): Promise<TreeEntry[] | null> {
+    return steady(this.#sql, () => treeById(this.#sql, oid, budget));
   }
 
-  readBlob(oid: string): Promise<Uint8Array | null> {
-    return readObject(this.#sql, oid, "blob", this.#call());
+  readBlob(oid: string, budget: Budget): Promise<Uint8Array | null> {
+    return blobById(this.#sql, oid, budget);
   }
 
-  /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. A fetch passes its request's budget. */
-  peel(oid: string, budget = this.#call()): Promise<string | null> {
+  /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. */
+  peel(oid: string, budget: Budget): Promise<string | null> {
     return peel(this.#sql, oid, budget);
   }
 
   /** Of the commits a fetching client says it has (the first MAX_HAVES), the ones a ref here reaches. */
-  have(oids: string[], budget = fetchBudget()): Promise<string[]> {
+  have(oids: string[], budget: Budget): Promise<string[]> {
     return commonCommits(this.#sql, oids, budget);
   }
 
   /** A pack of what `want` reaches beyond `common` (objects the client has, from `have`); InputError for a want no ref reaches. */
-  send(want: string[], common: string[], opts: SendOptions, budget = fetchBudget()): Promise<PackStream> {
+  send(want: string[], common: string[], opts: SendOptions, budget: Budget): Promise<PackStream> {
     return send(this.#sql, this.#log, want, common, opts, budget);
   }
 
-  /**
-   * Stores a pushed pack, then moves the refs. A `pushStarted` mark is on disk while it runs; at
-   * its end, however it ends, gc's mark is set if anything is left in quarantine, and the push mark cleared.
-   */
-  async receive(pack: Buffer, moves: RefMove[], budget = pushBudget(this.limits)): Promise<ReceiveResult> {
+  /** Stores a pushed pack, then moves the refs, with a `pushStarted` mark on disk while it runs (receive.ts's Pushes). */
+  async receive(pack: Buffer, moves: RefMove[], budget: Budget): Promise<ReceiveResult> {
     await writable(this.#sql);
 
-    // Counted before the mark is written, and uncounted in `finally` however the mark's write ends.
-    this.#pushing++;
-
-    try {
-      if (this.#pushing === 1) await setMeta(this.#sql, "pushStarted", String(Date.now()));
-
-      return await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves, budget);
-    } finally {
-      this.#pushing--;
-
-      try {
-        await settlePushes(this.#sql, () => this.#pushing === 0);
-      } catch (e) {
-        // The push's own result stands, its refs may have moved: the mark stays, and the next needsGc settles it.
-        this.#log.warn("push mark not settled", { error: e instanceof Error ? e.message : String(e) });
-      }
-    }
+    return this.#pushes.run(this.#sql, this.#log, () =>
+      receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves, budget));
   }
 
   /**
@@ -215,14 +189,14 @@ export class Repository {
    * schedule gc. Safe to repeat: it reads durable marks, turning a dead push's into gc's first.
    */
   async needsGc(): Promise<boolean> {
-    if (this.#pushing === 0 && (await getMeta(this.#sql, "pushStarted")) !== null) await settlePushes(this.#sql, () => this.#pushing === 0);
+    if (this.#pushes.idle() && (await getMeta(this.#sql, "pushStarted")) !== null) await settlePushes(this.#sql, () => this.#pushes.idle());
 
     return (await getMeta(this.#sql, "gcNeeded")) !== null;
   }
 
   /** Why gc must wait: a push or a copy under way (a copy's objects have no ref until its last page lands them). */
   async #busy(d: Sql): Promise<string | null> {
-    if (this.#pushing) return "a push is under way";
+    if (!this.#pushes.idle()) return "a push is under way";
 
     return (await copyUnderWay(d)) ? "a copy is under way" : null;
   }
@@ -256,8 +230,8 @@ export class Repository {
   }
 
   /** Imports a page `exportPage` made, by the runner holding `fence`; returns the next cursor, or null when the copy is complete. */
-  importPage(page: Buffer, fence: number): Promise<Cursor | null> {
-    return importPage(this.#sql, page, fence, this.limits.maxFileBytes, this.#call());
+  importPage(page: Buffer, fence: number, budget: Budget): Promise<Cursor | null> {
+    return importPage(this.#sql, page, fence, this.limits.maxFileBytes, budget);
   }
 
   /** What `copyFrom` recorded once a copy completed. */
@@ -280,4 +254,3 @@ export class Repository {
     return metricsOf(this.#sql);
   }
 }
-

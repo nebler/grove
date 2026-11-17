@@ -1,7 +1,7 @@
 // A fake host whose repos are real Repositories, for the flows' tests: forks copy, and any step can
 // be paused or made to fail once, to force a schedule.
 import assert from "node:assert/strict";
-import { Repository } from "grove-store";
+import { callBudget, Repository } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { type ForkOutcome, type RepoHost, applyForkPolicy, createRepo } from "../src/flows.js";
 import { type ForkPolicy, createOpts, forkPolicy } from "../src/input.js";
@@ -105,7 +105,7 @@ export class FakeHost implements RepoHost {
     this.repos.set(to, target);
 
     for (let c = await target.copyFrom(from, fence); c !== null;) {
-      c = await target.importPage(await this.repo(from).exportPage(c), fence);
+      c = await target.importPage(await this.repo(from).exportPage(c), fence, callBudget(target.limits));
       await keepAlive();
     }
   }
@@ -140,9 +140,9 @@ export async function withSource() {
   await createRepo(s.ns, s.host, "src", createOpts({ description: "source" }));
 
   const src = await repoOf(s, "src");
-  const { commit } = await src.commit({ changes: { a: "1" }, message: "1" });
+  const { commit } = await src.commit({ changes: { a: "1" }, message: "1" }, callBudget(src.limits));
 
-  await src.updateRefs([{ name: "refs/heads/feature", expect: null, to: commit }]);
+  await src.updateRefs([{ name: "refs/heads/feature", expect: null, to: commit }], callBudget(src.limits));
 
   return { ...s, src, commit };
 }
@@ -153,7 +153,7 @@ export async function withTwoSources() {
 
   for (const name of ["a", "b"]) {
     await createRepo(s.ns, s.host, name, createOpts({}));
-    await (await repoOf(s, name)).commit({ changes: { [name]: name }, message: name });
+    await (await repoOf(s, name)).commit({ changes: { [name]: name }, message: name }, callBudget(((await repoOf(s, name))).limits));
   }
 
   return s;

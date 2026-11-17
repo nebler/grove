@@ -2,10 +2,10 @@
 // and single objects by id.
 import type { Budget } from "./budget.js";
 import { InputError } from "./errors.js";
-import { commitAt, pathOf, readCommitObject, resolve } from "./files.js";
-import type { Commit, ObjectType } from "./format/objects.js";
+import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
+import type { Commit, TreeEntry } from "./format/objects.js";
 import type { Sql } from "./sql.js";
-import { getPublished } from "./storage.js";
+import { getPublished, typeOf } from "./storage.js";
 import { diffTrees } from "./trees.js";
 
 export interface CommitInfo {
@@ -66,9 +66,19 @@ export async function diff(d: Sql, from: string, to: string, budget: Budget): Pr
   return changes.map((c) => ({ path: pathOf(c.path), status: c.status })).toSorted((x, y) => (x.path < y.path ? -1 : 1));
 }
 
-/** The content of `oid` if it is an object of `type` a ref has reached (out of quarantine). */
-export async function readObject(d: Sql, oid: string, type: ObjectType, budget: Budget): Promise<Buffer | null> {
-  const o = await getPublished(d, oid, budget);
+/** The commit `oid`; null if there is none a ref has reached (out of quarantine). */
+export async function commitById(d: Sql, oid: string, budget: Budget): Promise<CommitInfo | null> {
+  const c = (await resolve(d, oid, budget)) === oid ? await readCommitObject(d, oid, budget) : null;
 
-  return o?.type === type ? o.data : null;
+  return c ? commitInfo(oid, c) : null;
+}
+
+/** The tree `oid`'s entries (`entries` charged); null if there is none a ref has reached. */
+export async function treeById(d: Sql, oid: string, budget: Budget): Promise<TreeEntry[] | null> {
+  return (await typeOf(d, oid, true)) === "tree" ? listTree(d, oid, budget) : null;
+}
+
+/** The blob `oid`; null if there is none a ref has reached. */
+export async function blobById(d: Sql, oid: string, budget: Budget): Promise<Buffer | null> {
+  return (await typeOf(d, oid, true)) === "blob" ? ((await getPublished(d, oid, budget))?.data ?? null) : null;
 }

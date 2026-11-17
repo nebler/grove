@@ -5,7 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { MOVE_ROWS } from "./connected.js";
 import { type Sql, inBatches } from "./sql.js";
-import { bumpGeneration } from "./storage.js";
+import { bumpGeneration, getMeta } from "./storage.js";
 
 /** A pin outlives its last renewal by this much; a read that stalls longer may lose objects to gc. */
 export const PIN_MS = 10 * 60_000;
@@ -31,29 +31,28 @@ export async function pinRoots(tx: Sql, id: string, roots: string[]): Promise<vo
 }
 
 /**
- * Pins the roots `rootsOf` reads, in the transaction that makes the pin, so they are read and
- * pinned at one point; returns the pin's id and the roots.
+ * Pins what `find` returns (to pin `id`, or to a new one) as of one point: `find` runs outside any
+ * transaction, so no write waits for its reads, and the pin lands in a transaction only if no ref
+ * moved since `find` began (`refsVersion`); `find` runs again otherwise, and charges its budget
+ * again, which bounds the retries. Returns the pin's id and what it pinned.
  */
-export async function pin(d: Sql, rootsOf: (tx: Sql) => Promise<string[]>): Promise<{ id: string; roots: string[] }> {
-  return d.transaction(async (tx) => {
-    const roots = await rootsOf(tx);
-    const id = await startPin(tx);
+export async function pinUnmoved(d: Sql, id: string | null, find: () => Promise<string[]>): Promise<{ id: string; roots: string[] }> {
+  for (;;) {
+    const version = await getMeta(d, "refsVersion");
+    const roots = await find();
 
-    await pinRoots(tx, id, roots);
+    const pinned = await d.transaction(async (tx) => {
+      if ((await getMeta(tx, "refsVersion")) !== version) return null;
 
-    return { id, roots };
-  });
-}
+      const pin = id ?? (await startPin(tx));
 
-/** Adds the roots `rootsOf` reads to pin `id`, in the transaction that reads them; returns them. */
-export async function extendPin(d: Sql, id: string, rootsOf: (tx: Sql) => Promise<string[]>): Promise<string[]> {
-  return d.transaction(async (tx) => {
-    const roots = await rootsOf(tx);
+      await pinRoots(tx, pin, roots);
 
-    await pinRoots(tx, id, roots);
+      return pin;
+    });
 
-    return roots;
-  });
+    if (pinned !== null) return { id: pinned, roots };
+  }
 }
 
 /** Renews pin `id`; false if it has expired or never was. */

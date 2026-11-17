@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { deflateSync, gzipSync } from "node:zlib";
-import { pushBudget } from "../src/budget.js";
+import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
 import { importPage } from "../src/copy.js";
 import { InputError, LimitError } from "../src/errors.js";
-import { hashObject } from "../src/format/objects.js";
+import { type Commit, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
 import { ingestPack } from "../src/format/pack-read.js";
 import { gitHttp } from "../src/git-http.js";
 import { log } from "../src/history.js";
@@ -79,7 +79,7 @@ describe("one budget a request", () => {
     for (let i = 0; i < 40; i++) {
       const data = Buffer.alloc(size - i);
 
-      await repo.commit({ message: `m${i}`, author, changes: { [`f${i}`]: data } });
+      await repo.commit({ message: `m${i}`, author, changes: { [`f${i}`]: data } }, callBudget(repo.limits));
 
       const delta = Buffer.from([...varint(size - i), 2, 2, 120, 48 + (i % 10)]);
 
@@ -89,12 +89,12 @@ describe("one budget a request", () => {
     const thin = pack(entries);
 
     assert.ok(thin.length < 4096);
-    assert.equal((await repo.receive(thin, [])).unpack, "the request inflates to over 1024 MiB");
+    assert.equal((await repo.receive(thin, [], pushBudget(repo.limits))).unpack, "the request inflates to over 1024 MiB");
   });
 
   it("a fetch's pack is charged to its budget as it is read, though sent as stored: a 1 MiB blob doesn't fit 512 KiB", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { big: randomBytes(1 << 20) }, message: "big" });
+    const { commit } = await repo.commit({ changes: { big: randomBytes(1 << 20) }, message: "big" }, callBudget(repo.limits));
 
     const drain = async (read: number) => {
       for await (const c of (await repo.send([commit], [], { ofs: true, thin: false }, budgetOf({ read }))).chunks) void c;
@@ -120,13 +120,13 @@ describe("one budget a request", () => {
   });
 
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {
-    const repo = new Repository(memorySql(), { limits: { ...LIMITS, maxPushBytes: 1024, maxFileBytes: 512 } });
+    const repo = new Repository(memorySql(), { limits: { ...LIMITS, maxPushBytes: 1024 } });
 
     await repo.init({ defaultBranch: "main" });
-    await assert.rejects(repo.commit({ changes: {}, message: "m".repeat(2048) }), LimitError);
-    await assert.rejects(repo.commit({ changes: { a: "x" }, message: "m", author: { name: "n".repeat(600), email: "e" } }), LimitError);
+    await assert.rejects(repo.commit({ changes: {}, message: "m".repeat(2048) }, callBudget(repo.limits)), LimitError);
+    await assert.rejects(repo.commit({ changes: { a: "x" }, message: "m", author: { name: "n".repeat(600), email: "e" } }, callBudget(repo.limits)), LimitError);
     assert.equal((await repo.metrics()).objects, 0);
-    await repo.commit({ changes: { a: "x" }, message: "m", author });
+    await repo.commit({ changes: { a: "x" }, message: "m", author }, callBudget(repo.limits));
   });
 
   it("include-tag sends a tag of a tag, the inner one too, whatever the refs' order, as git's pack-objects does", async () => {
@@ -140,7 +140,7 @@ describe("one budget a request", () => {
 
       assert.ok((await push(git, repo, ["main", ...refs])).results.every((r) => r.ok));
 
-      const stream = await repo.send([tip ?? ""], [], { ofs: true, thin: false, includeTag: true });
+      const stream = await repo.send([tip ?? ""], [], { ofs: true, thin: false, includeTag: true }, fetchBudget());
       const parts: Buffer[] = [];
 
       for await (const c of stream.chunks) parts.push(c);
@@ -173,14 +173,14 @@ describe("one budget a request", () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 20; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+    for (let i = 0; i < 20; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) }, callBudget(repo.limits));
 
     assert.equal((await log(sql, "main", { offset: 9, limit: 1 }, budgetOf({ entries: 10 }))).length, 1);
     await assert.rejects(log(sql, "main", { offset: 15, limit: 1 }, budgetOf({ entries: 10 })), /over 10 tree entries or commits/);
 
     const t = performance.now();
 
-    await assert.rejects(repo.read("main", `${"d/".repeat(8 << 20)}f`), InputError);
+    await assert.rejects(repo.read("main", `${"d/".repeat(8 << 20)}f`, callBudget(repo.limits)), InputError);
     assert.ok(performance.now() - t < 200, `${Math.round(performance.now() - t)} ms`);
   });
 
@@ -195,4 +195,80 @@ describe("one budget a request", () => {
     assert.deepEqual(oids, [oid, oid, hashObject("blob", Buffer.from("x"))]);
   });
 
+  it("refs are read a page at a time, each charged before more are read: a fetch with no haves reads none (it read all 10,001), one with a have at most one past its allowance", async () => {
+    let rows = 0;
+    const sql = spied(memorySql(), (q, r) => void (rows += q.includes("FROM refs") ? r.length : 0));
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
+
+    for (let i = 0; i < 10_000; i += 500) {
+      await sql.execute(`INSERT INTO refs (name, oid) VALUES ${Array.from({ length: 500 }, (_, j) => `('refs/tags/t${i + j}', '${commit}')`).join(",")}`);
+    }
+
+    const none = budgetOf({ body: 0, lines: 0, commands: 0, objects: 0, inflate: 0, read: 0, special: 0, reach: 0, entries: 0, refs: 0 });
+
+    rows = 0;
+    assert.deepEqual(await repo.have([], none), []);
+    assert.equal(rows, 0, "no have, no ref read");
+    await assert.rejects(repo.have([commit], budgetOf({ refs: 100 })), /over 100 refs to read/);
+    await assert.rejects(repo.refs(budgetOf({ refs: 10_000 })), /over 10000 refs to read/);
+    assert.ok(rows <= 101 + 10_001, `${rows} rows`);
+    assert.equal((await repo.refs(budgetOf({ refs: 10_001 }))).size, 10_001);
+  });
+
+  it("updateRefs charges every move as a push's ref update, before it looks at any: 1,000 deletions of absent refs are over 1 KiB, and nothing is read", async () => {
+    let statements = 0;
+    const sql = spied(memorySql(), () => void statements++);
+    const repo = await newRepo(sql);
+    const moves = Array.from({ length: 1000 }, (_, i) => ({ name: `refs/heads/no${i}`, expect: null, to: null }));
+
+    statements = 0;
+    await assert.rejects(repo.updateRefs(moves, budgetOf({ commands: 1024 })), /ref updates over 1 KiB/);
+    assert.equal(statements, 0);
+    assert.equal((await repo.updateRefs(moves.slice(0, 10), budgetOf({ commands: 1024 }))).results.length, 10);
+  });
+
+  it("a tree's entries are charged as they are parsed: a listing or a diff of a tree past the allowance is refused before the parser reaches its end", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const blob = await putObject(sql, "blob", Buffer.from("x"));
+    // 20 entries, then bytes no tree entry is: only a parser that reads past the 10th meets them.
+    const tree = await putObject(sql, "tree", Buffer.concat([encodeTree(Array.from({ length: 20 }, (_, i) => ({ mode: "100644", name: Buffer.from(`f${i}`), oid: blob }))), Buffer.from("junk")]));
+
+    const commitOf = (t: string, parents: string[]) => {
+      const c: Commit = { tree: t, parents, author: "t <t@t> 0 +0000", committer: "t <t@t> 0 +0000", message: "x\n" };
+
+      return putObject(sql, "commit", encodeCommit(c));
+    };
+
+    const empty = await commitOf(await putObject(sql, "tree", encodeTree([])), []);
+    const junk = await commitOf(tree, [empty]);
+
+    await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", junk);
+    await sql.execute("DELETE FROM quarantine");
+
+    await assert.rejects(repo.list("main", "", budgetOf({ entries: 10 })), /over 10 tree entries/);
+    await assert.rejects(repo.readTree(tree, budgetOf({ entries: 10 })), /over 10 tree entries/);
+    await assert.rejects(repo.diff(empty, junk, budgetOf({ entries: 10 })), /over 10 tree entries/);
+  });
+
+  it("a read at a branch looks up that ref alone and reads its tip once: three objects read, the commit, its tree and the file", async () => {
+    let bodies = 0;
+    let refScans = 0;
+
+    const sql = spied(memorySql(), (q, rows) => {
+      refScans += q.includes("SELECT name, oid FROM refs") ? 1 : 0;
+      bodies += rows.filter((r) => q.includes("hex(z)") && r.zh !== null).length;
+    });
+
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
+
+    await repo.updateRefs([{ name: "refs/heads/other", expect: null, to: commit }], callBudget(repo.limits));
+    bodies = 0;
+    refScans = 0;
+    assert.equal(Buffer.from((await repo.read("main", "a", callBudget(repo.limits))) ?? "").toString(), "a");
+    assert.equal(bodies, 3);
+    assert.equal(refScans, 0);
+  });
 });

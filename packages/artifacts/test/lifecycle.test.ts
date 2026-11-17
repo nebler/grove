@@ -1,11 +1,11 @@
 // The lifecycle's races, each one schedule forced with the paused host.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { FencedError } from "grove-store";
 import { createRepo, deleteRepo, forkRepo } from "../src/flows.js";
 import { createOpts, forkOpts } from "../src/input.js";
 import { LEASE_MS } from "../src/namespace.js";
 import { code, repoOf, setup, withSource, withTwoSources } from "./fake-host.js";
+import { callBudget, FencedError } from "grove-store";
 
 // Each race below is one schedule forced with the paused host: the interleaving that broke the
 // lifecycle before operations, incarnations and leases (review 2026-11-16, findings 1, 6, 10).
@@ -171,19 +171,19 @@ describe("lifecycle races: fenced host writes", () => {
 
     const retry = await forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({}));
     const fork = await repoOf(s, "f");
-    const { commit } = await fork.commit({ branch: "feature", changes: { b: "2" }, message: "made after the fork was ready" });
+    const { commit } = await fork.commit({ branch: "feature", changes: { b: "2" }, message: "made after the fork was ready" }, callBudget(fork.limits));
 
     paused.release();
     await assert.rejects(stale, FencedError);
     assert.equal(retry.repo.state, "ready");
-    assert.equal(await fork.resolve("feature"), commit, "the stale runner's keep-only-main never landed");
+    assert.equal(await fork.resolve("feature", callBudget(fork.limits)), commit, "the stale runner's keep-only-main never landed");
     assert.equal((await s.ns.get("f")).id, retry.repo.id);
 
     // Sealing retired the retry's fence too: a late repeat of its own write is refused.
     const fence = s.host.forks.at(-1)?.policy.fence ?? 0;
 
     await assert.rejects(fork.seal({ readOnly: false, defaultBranchOnly: true }, fence), FencedError);
-    assert.equal(await fork.resolve("feature"), commit);
+    assert.equal(await fork.resolve("feature", callBudget(fork.limits)), commit);
   });
 
   it("a stale copy runner's pages and policy land nothing once a later runner has written", async (t) => {
@@ -206,7 +206,7 @@ describe("lifecycle races: fenced host writes", () => {
     const staleFence = s.host.forks[0]?.policy.fence ?? 0;
 
     await assert.rejects(copy.copyFrom((await s.ns.get("src")).id, staleFence), FencedError);
-    assert.deepEqual([...(await copy.refs()).keys()], ["refs/heads/feature", "refs/heads/main"]);
+    assert.deepEqual([...(await copy.refs(callBudget(copy.limits))).keys()], ["refs/heads/feature", "refs/heads/main"]);
   });
 
   it("a fork the host takes longer than a lease over keeps its lease: a delete meanwhile is FORK_IN_PROGRESS", async (t) => {

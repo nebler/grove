@@ -6,7 +6,7 @@
 // it changed changes nothing (GcRaced).
 // It never deletes a push's or a copy's objects: no ref reaches them yet, so each transaction
 // first asks the host whether one is under way (`busy`).
-import { type Budget, jobBudget } from "./budget.js";
+import { type Budget, unboundedJob } from "./budget.js";
 import { MOVE_ROWS, quarantine, release } from "./connected.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
 import { pinnedRoots } from "./pins.js";
@@ -108,7 +108,7 @@ async function* pages(d: Sql, table: "objects" | "deltas" | "quarantine"): Async
 
 async function mark(d: Sql): Promise<Marked> {
   // A job over the whole repository, not a request's: the host schedules it.
-  const budget = jobBudget();
+  const budget = unboundedJob();
   const refs = await d.execute<{ oid: string }>("SELECT oid FROM refs");
   const byRefs = await reachable(d, refs.map((r) => r.oid), budget);
   const byPins = await reachable(d, await pinnedRoots(d), budget, byRefs);

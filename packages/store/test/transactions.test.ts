@@ -4,6 +4,7 @@
 // once would show.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { callBudget } from "../src/budget.js";
 import { MOVE_ROWS } from "../src/connected.js";
 import { Git } from "./oracle.js";
 import { newRepo, push } from "./repos.js";
@@ -64,8 +65,8 @@ describe("transactions stay small whatever the repository holds", () => {
         const page = await source.repo.exportPage(cursor);
 
         // An empty deltas page ends the copy: the step that checks and releases everything.
-        if (cursor.startsWith("deltas:") && page.length === 17) last = await copy.measure(async () => (cursor = await copy.repo.importPage(page, 1)));
-        else cursor = await copy.repo.importPage(page, 1);
+        if (cursor.startsWith("deltas:") && page.length === 17) last = await copy.measure(async () => (cursor = await copy.repo.importPage(page, 1, callBudget(copy.repo.limits))));
+        else cursor = await copy.repo.importPage(page, 1, callBudget(copy.repo.limits));
       }
 
       const sealed = await copy.measure(() => copy.repo.seal({ readOnly: false, defaultBranchOnly: true }, 1));
@@ -74,7 +75,7 @@ describe("transactions stay small whatever the repository holds", () => {
       const third = await measured();
 
       await push(git, third.repo, ["main", "big"]);
-      await third.repo.updateRefs([{ name: "refs/heads/big", expect: git.run("rev-parse", "big"), to: null }]);
+      await third.repo.updateRefs([{ name: "refs/heads/big", expect: git.run("rev-parse", "big"), to: null }], callBudget(third.repo.limits));
 
       const gc = await third.measure(() => third.repo.gc());
 

@@ -1,7 +1,7 @@
 // What one request, or one call, may make grove do. Everything untrusted input reaches is charged
-// here before it is done: made once per request from the limits, at the door (gitHttp, or a
-// Repository method), and passed to every parser and read below it as a required parameter, so no
-// path runs without one. guarantees.md §2 lists each counter.
+// here before it is done: made once per request from the limits, at the door (gitHttp, or the
+// host calling a Repository method), and passed to every parser and read below it as a required
+// parameter, so no path runs without one. guarantees.md §2 lists each counter.
 import { LimitError } from "./errors.js";
 import type { Limits } from "./seams.js";
 
@@ -12,7 +12,7 @@ export type Kind =
   | "lines"
   /** Bytes of pkt-lines read: a push's ref update commands, a fetch's commands. */
   | "commands"
-  /** A push's pack entries, and the objects outside it its thin deltas name. */
+  /** A push's pack entries, by the count its header claims. */
   | "objects"
   /** Bytes inflated: pack entries, deltas' results, and every stored object a call inflates. */
   | "inflate"
@@ -22,8 +22,10 @@ export type Kind =
   | "special"
   /** Bytes of commits and tags read below the refs, looking for a fetch's wants and haves. */
   | "reach"
-  /** Tree entries a diff visits, and commits a log walks. */
-  | "entries";
+  /** Tree entries a call parses, again as a diff revisits them, and commits a log walks. */
+  | "entries"
+  /** Refs read a page at a time: an advertisement, ls-refs, a fetch's walks from the refs. */
+  | "refs";
 
 export type Allowance = Record<Kind, number>;
 
@@ -39,6 +41,7 @@ const SAY: Record<Kind, (limit: number) => string> = {
   special: (l) => `over ${mib(l)} of .gitmodules and .gitattributes to check`,
   reach: (l) => `over ${mib(l)} of commits and tags to look through`,
   entries: (l) => `over ${l} tree entries or commits to visit`,
+  refs: (l) => `over ${l} refs to read`,
 };
 
 export class Budget {
@@ -94,7 +97,10 @@ export const REACH_BYTES = 256 << 20;
 /** Tree entries a diff visits, or commits a log walks: a diff of a 100,000-file tree against an empty one fits. */
 export const MAX_ENTRIES = 250_000;
 
-const NONE: Allowance = { body: 0, lines: 0, commands: 0, objects: 0, inflate: 0, read: 0, special: 0, reach: 0, entries: 0 };
+/** Refs one request reads: each name is at most 4 KiB, so at most 4 GiB of names, as a fetch's `read`. */
+export const MAX_REFS = 1 << 20;
+
+const NONE: Allowance = { body: 0, lines: 0, commands: 0, objects: 0, inflate: 0, read: 0, special: 0, reach: 0, entries: 0, refs: 0 };
 
 /** A push over git's HTTP. */
 export const pushBudget = (l: Limits) => new Budget({
@@ -104,18 +110,22 @@ export const pushBudget = (l: Limits) => new Budget({
 
 /** A fetch (or ls-refs) over git's HTTP. */
 export const fetchBudget = () => new Budget({
-  ...NONE, body: NEGOTIATION_BYTES, lines: MAX_LINES, commands: NEGOTIATION_BYTES, inflate: FETCH_BYTES, read: FETCH_BYTES, reach: REACH_BYTES,
-});
-
-/** A host's call: the file API, updateRefs, a copy's page. */
-export const callBudget = (l: Limits) => new Budget({
-  ...NONE, body: l.maxPushBytes, inflate: INFLATE_BYTES, read: INFLATE_BYTES, special: SPECIAL_BYTES, entries: MAX_ENTRIES,
+  ...NONE, body: NEGOTIATION_BYTES, lines: MAX_LINES, commands: NEGOTIATION_BYTES, inflate: FETCH_BYTES, read: FETCH_BYTES, reach: REACH_BYTES, refs: MAX_REFS,
 });
 
 /**
- * A host's job over the whole repository, not a request's: gc, a fork's seal, a copy's export and
- * its last step (the source checked it all). Unbounded; each still reads a run at a time.
+ * A host's call: the file API, `updateRefs` (its moves as a push's ref updates: `commands`), the
+ * refs, a copy's page. Its input may be a user's: a host makes one for each request it serves.
  */
-export const jobBudget = () => new Budget({
-  body: Infinity, lines: Infinity, commands: Infinity, objects: Infinity, inflate: Infinity, read: Infinity, special: Infinity, reach: Infinity, entries: Infinity,
+export const callBudget = (l: Limits) => new Budget({
+  ...NONE, body: l.maxPushBytes, commands: l.maxRefBytes, inflate: INFLATE_BYTES, read: INFLATE_BYTES, special: SPECIAL_BYTES, reach: REACH_BYTES,
+  entries: MAX_ENTRIES, refs: MAX_REFS,
+});
+
+/**
+ * Unbounded: only for the store's own jobs over the whole repository, never a request's: gc, a
+ * fork's seal, a copy's export and its last step (the source checked it all). Each still reads a run at a time.
+ */
+export const unboundedJob = () => new Budget({
+  body: Infinity, lines: Infinity, commands: Infinity, objects: Infinity, inflate: Infinity, read: Infinity, special: Infinity, reach: Infinity, entries: Infinity, refs: Infinity,
 });

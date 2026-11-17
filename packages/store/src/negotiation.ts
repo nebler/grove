@@ -4,7 +4,7 @@ import type { Budget } from "./budget.js";
 import { parseCommit, tagTarget } from "./format/objects.js";
 import { readObjects, sizesOf } from "./reads.js";
 import { READ_BATCH, type Sql, chunks, inBatches, marks } from "./sql.js";
-import { getRefs, inflate } from "./storage.js";
+import { inflate, refPages } from "./storage.js";
 
 /**
  * How many of a request's `have` lines are looked at; the rest are ignored, as if the client
@@ -36,15 +36,31 @@ export async function commonCommits(d: Sql, haves: string[], budget: Budget): Pr
 
 /**
  * Which of `targets` the refs reach: a ref's own object, what an annotated tag there points at,
- * or a commit in their history. The walk reads commits and tags only, charged to the budget's
- * `reach` before each is read, and stops once every target is found, or the budget is spent.
+ * or a commit in their history. The refs are read a page at a time (charged to the budget's
+ * `refs`) until every target is among them, or all are read; then the walk reads commits and
+ * tags only, charged to its `reach` before each is read, and stops once every target is found,
+ * or the budget is spent. Each statement is its own: a write waits for none of it.
  */
 async function reached(d: Sql, targets: string[], budget: Budget): Promise<Set<string>> {
-  const tips = [...(await getRefs(d)).values()];
-  const seen = new Set(tips);
-  const left = new Set(targets.filter((w) => !seen.has(w)));
-  let frontier = tips;
+  const left = new Set(targets);
+
+  if (!left.size) return left;
+
+  const seen = new Set<string>();
+  let frontier: string[] = [];
   let spent = false;
+
+  for await (const page of refPages(d, budget)) {
+    for (const { oid } of page) {
+      if (seen.has(oid)) continue;
+
+      seen.add(oid);
+      left.delete(oid);
+      frontier.push(oid);
+    }
+
+    if (!left.size) break;
+  }
 
   while (left.size && frontier.length && !spent) {
     const next: string[] = [];
@@ -78,8 +94,23 @@ async function reached(d: Sql, targets: string[], budget: Budget): Promise<Set<s
   return new Set(targets.filter((t) => !left.has(t)));
 }
 
-/** The first of `wants` no ref reaches, if any (trees and blobs are wanted only through their commits). */
+/**
+ * The first of `wants` no ref reaches, if any (trees and blobs are wanted only through their
+ * commits). One that isn't stored out of quarantine is found by one lookup, with no walk.
+ */
 export async function unreachable(d: Sql, wants: string[], budget: Budget): Promise<string | undefined> {
+  const published = new Set<string>();
+
+  await inBatches([...new Set(wants)], async (part) => {
+    const rows = await d.execute<{ oid: string }>(`SELECT oid FROM objects WHERE oid IN (${marks(part.length)}) AND oid NOT IN (SELECT oid FROM quarantine)`, ...part);
+
+    for (const r of rows) published.add(r.oid);
+  });
+
+  const absent = wants.find((w) => !published.has(w));
+
+  if (absent !== undefined) return absent;
+
   const found = await reached(d, wants, budget);
 
   return wants.find((w) => !found.has(w));

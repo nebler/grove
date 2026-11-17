@@ -2,6 +2,7 @@
 // the packs it sends.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
 import { checkCommit } from "../src/commit.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
@@ -13,54 +14,54 @@ import { author, budgetOf, fetchInto, newRepo, push, source, text } from "./repo
 describe("Repository: files", () => {
   it("commits files and reads them back", async () => {
     const repo = await newRepo();
-    const first = await repo.commit({ changes: { "README.md": "hi\n", "src/a.ts": "a", "src/b/c.ts": new Uint8Array([1, 2]) }, message: "first", author });
+    const first = await repo.commit({ changes: { "README.md": "hi\n", "src/a.ts": "a", "src/b/c.ts": new Uint8Array([1, 2]) }, message: "first", author }, callBudget(repo.limits));
 
     assert.deepEqual(first.moved, { name: "refs/heads/main", from: null, to: first.commit });
-    assert.equal(text(await repo.read("main", "README.md")), "hi\n");
-    assert.equal(text(await repo.read("HEAD", "src/a.ts")), "a");
-    assert.deepEqual(await repo.read(first.commit, "src/b/c.ts"), Buffer.from([1, 2]));
-    assert.equal(await repo.read("main", "missing"), null);
-    assert.equal(await repo.read("main", "src"), null, "a directory is not a file");
-    assert.deepEqual((await repo.list("main")).map((e) => e.name), ["README.md", "src"]);
-    assert.deepEqual((await repo.list("main", "src")).map((e) => [e.name, e.mode]), [["a.ts", "100644"], ["b", "40000"]]);
-    assert.deepEqual(await repo.stat("main", "src/a.ts"), { mode: "100644", oid: (await repo.list("main", "src"))[0]?.oid, size: 1 });
-    assert.equal(await repo.stat("nope", "a"), null);
+    assert.equal(text(await repo.read("main", "README.md", callBudget(repo.limits))), "hi\n");
+    assert.equal(text(await repo.read("HEAD", "src/a.ts", callBudget(repo.limits))), "a");
+    assert.deepEqual(await repo.read(first.commit, "src/b/c.ts", callBudget(repo.limits)), Buffer.from([1, 2]));
+    assert.equal(await repo.read("main", "missing", callBudget(repo.limits)), null);
+    assert.equal(await repo.read("main", "src", callBudget(repo.limits)), null, "a directory is not a file");
+    assert.deepEqual((await repo.list("main", "", callBudget(repo.limits))).map((e) => e.name), ["README.md", "src"]);
+    assert.deepEqual((await repo.list("main", "src", callBudget(repo.limits))).map((e) => [e.name, e.mode]), [["a.ts", "100644"], ["b", "40000"]]);
+    assert.deepEqual(await repo.stat("main", "src/a.ts", callBudget(repo.limits)), { mode: "100644", oid: (await repo.list("main", "src", callBudget(repo.limits)))[0]?.oid, size: 1 });
+    assert.equal(await repo.stat("nope", "a", callBudget(repo.limits)), null);
 
-    const second = await repo.commit({ expect: first.commit, changes: { "src/a.ts": null, "new.txt": "n" }, message: "second" });
+    const second = await repo.commit({ expect: first.commit, changes: { "src/a.ts": null, "new.txt": "n" }, message: "second" }, callBudget(repo.limits));
 
-    assert.deepEqual(await repo.diff(first.commit, second.commit), [
+    assert.deepEqual(await repo.diff(first.commit, second.commit, callBudget(repo.limits)), [
       { path: "new.txt", status: "added" },
       { path: "src/a.ts", status: "deleted" },
     ]);
 
-    const log = await repo.log("main");
+    const log = await repo.log("main", {}, callBudget(repo.limits));
 
     assert.deepEqual(log.map((c) => c.message), ["second\n", "first\n"]);
     assert.deepEqual(log[0]?.parents, [first.commit]);
-    assert.equal((await repo.log("main", { offset: 1 }))[0]?.oid, first.commit);
-    assert.equal((await repo.readCommit(second.commit))?.author.startsWith("grove <grove@localhost>"), true);
-    assert.equal(await repo.readBlob(second.commit), null, "a commit is not a blob");
+    assert.equal((await repo.log("main", { offset: 1 }, callBudget(repo.limits)))[0]?.oid, first.commit);
+    assert.equal((await repo.readCommit(second.commit, callBudget(repo.limits)))?.author.startsWith("grove <grove@localhost>"), true);
+    assert.equal(await repo.readBlob(second.commit, callBudget(repo.limits)), null, "a commit is not a blob");
   });
 
   it("refuses a commit onto a branch that moved, and leaves the branch alone", async () => {
     const repo = await newRepo();
-    const first = await repo.commit({ changes: { a: "1" }, message: "1" });
+    const first = await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
 
-    await repo.commit({ changes: { a: "2" }, message: "2" });
-    await assert.rejects(repo.commit({ expect: first.commit, changes: { a: "3" }, message: "3" }), ConflictError);
-    await assert.rejects(repo.commit({ expect: null, changes: { a: "3" }, message: "3" }), ConflictError);
-    assert.equal(text(await repo.read("main", "a")), "2");
+    await repo.commit({ changes: { a: "2" }, message: "2" }, callBudget(repo.limits));
+    await assert.rejects(repo.commit({ expect: first.commit, changes: { a: "3" }, message: "3" }, callBudget(repo.limits)), ConflictError);
+    await assert.rejects(repo.commit({ expect: null, changes: { a: "3" }, message: "3" }, callBudget(repo.limits)), ConflictError);
+    assert.equal(text(await repo.read("main", "a", callBudget(repo.limits))), "2");
   });
 
   it("refuses paths a commit can't write and files over the limit", async () => {
     const repo = await newRepo();
 
     for (const path of ["../x", "/abs", "a//b", ".git/config", "a/./b"]) {
-      await assert.rejects(repo.commit({ changes: { [path]: "x" }, message: "x" }), InputError, path);
+      await assert.rejects(repo.commit({ changes: { [path]: "x" }, message: "x" }, callBudget(repo.limits)), InputError, path);
     }
 
-    await assert.rejects(repo.commit({ changes: { big: new Uint8Array((32 << 20) + 1) }, message: "x" }), LimitError);
-    await assert.rejects(repo.commit({ branch: "bad..name", changes: { a: "x" }, message: "x" }), InputError);
+    await assert.rejects(repo.commit({ changes: { big: new Uint8Array((32 << 20) + 1) }, message: "x" }, callBudget(repo.limits)), LimitError);
+    await assert.rejects(repo.commit({ branch: "bad..name", changes: { a: "x" }, message: "x" }, callBudget(repo.limits)), InputError);
   });
 
   it("finds a path written as a file and a directory among 200,000 others without comparing every pair", () => {
@@ -84,9 +85,9 @@ describe("Repository: files", () => {
 
     try {
       await repo.seal({ readOnly: true, defaultBranchOnly: false }, 1);
-      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }), ReadOnlyError);
+      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits)), ReadOnlyError);
       await assert.rejects(push(git, repo, ["main"]), ReadOnlyError);
-      await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }]), ReadOnlyError);
+      await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }], callBudget(repo.limits)), ReadOnlyError);
       assert.deepEqual(await repo.settings(), { defaultBranch: "main", readOnly: true });
     } finally {
       git.remove();
@@ -107,7 +108,7 @@ describe("Repository: clear", () => {
     } });
 
     try {
-      await repo.commit({ changes: { a: "1" }, message: "1" });
+      await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
 
       const pushing = push(git, repo, ["main"]);
 
@@ -115,9 +116,9 @@ describe("Repository: clear", () => {
       await repo.clear();
       go.resolve();
       assert.ok((await pushing).results.every((r) => !r.ok && r.reason === "repository is read-only"));
-      assert.deepEqual(await repo.refs(), new Map());
+      assert.deepEqual(await repo.refs(callBudget(repo.limits)), new Map());
       assert.equal((await repo.metrics()).objects, 0);
-      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }), ReadOnlyError);
+      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits)), ReadOnlyError);
     } finally {
       git.remove();
     }
@@ -127,10 +128,10 @@ describe("Repository: clear", () => {
 describe("Repository: refs", () => {
   it("creates, moves and deletes branches by compare-and-set, all or each", async () => {
     const repo = await newRepo();
-    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" });
-    const { commit: b } = await repo.commit({ changes: { f: "2" }, message: "2" });
+    const { commit: a } = await repo.commit({ changes: { f: "1" }, message: "1" }, callBudget(repo.limits));
+    const { commit: b } = await repo.commit({ changes: { f: "2" }, message: "2" }, callBudget(repo.limits));
 
-    const created = await repo.updateRefs([{ name: "refs/heads/try", expect: null, to: a }]);
+    const created = await repo.updateRefs([{ name: "refs/heads/try", expect: null, to: a }], callBudget(repo.limits));
 
     assert.deepEqual(created.moved, [{ name: "refs/heads/try", from: null, to: a }]);
 
@@ -139,15 +140,15 @@ describe("Repository: refs", () => {
       { name: "refs/heads/main", expect: a, to: null },
       { name: "refs/heads/ghost", expect: null, to: "1".repeat(40) },
       { name: "refs/heads/bad..name", expect: null, to: a },
-    ]);
+    ], callBudget(repo.limits));
 
     assert.deepEqual(mixed.results.map((r) => (r.ok ? "ok" : r.reason)), ["ok", "stale info (ref moved)", `missing commit ${"1".repeat(40)}`, "invalid ref name"]);
     assert.deepEqual(mixed.moved, [{ name: "refs/heads/try", from: a, to: b }]);
 
-    const deleted = await repo.updateRefs([{ name: "refs/heads/try", expect: b, to: null }]);
+    const deleted = await repo.updateRefs([{ name: "refs/heads/try", expect: b, to: null }], callBudget(repo.limits));
 
     assert.deepEqual(deleted.moved, [{ name: "refs/heads/try", from: b, to: null }]);
-    assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
+    assert.deepEqual([...(await repo.refs(callBudget(repo.limits))).keys()], ["refs/heads/main"]);
   });
 });
 
@@ -162,8 +163,8 @@ describe("Repository: packs", () => {
       assert.equal(r.unpack, "ok");
       assert.equal(await repo.needsGc(), false);
       assert.deepEqual(r.moved.map((m) => m.name), ["refs/heads/main", "refs/heads/feature", "refs/tags/v1"]);
-      assert.equal(text(await repo.read("main", "a/b/deep.txt")), "deep\n");
-      assert.equal(await repo.peel(git.run("rev-parse", "v1")), git.run("rev-parse", "main"));
+      assert.equal(text(await repo.read("main", "a/b/deep.txt", callBudget(repo.limits))), "deep\n");
+      assert.equal(await repo.peel(git.run("rev-parse", "v1"), callBudget(repo.limits)), git.run("rev-parse", "main"));
       assert.equal((await repo.metrics()).objects, git.objects().size);
     } finally {
       git.remove();
@@ -177,7 +178,7 @@ describe("Repository: packs", () => {
     try {
       await push(git, repo, ["main=main~1"]);
 
-      const stale = await repo.receive(git.pack(["main"]), [{ name: "refs/heads/main", expect: ZERO.replace(/0/g, "1"), to: git.run("rev-parse", "main") }]);
+      const stale = await repo.receive(git.pack(["main"]), [{ name: "refs/heads/main", expect: ZERO.replace(/0/g, "1"), to: git.run("rev-parse", "main") }], pushBudget(repo.limits));
 
       assert.deepEqual(stale.results, [{ name: "refs/heads/main", ok: false, reason: "stale info (ref moved)" }]);
       assert.equal(await repo.needsGc(), true);
@@ -187,7 +188,7 @@ describe("Repository: packs", () => {
       broken.writeUInt32BE(broken.readUInt32BE(8) + 1, 8);
 
       const clean = await newRepo();
-      const r = await clean.receive(broken, [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "main") }]);
+      const r = await clean.receive(broken, [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "main") }], pushBudget(clean.limits));
 
       assert.notEqual(r.unpack, "ok");
       assert.equal(await clean.needsGc(), false);
@@ -226,7 +227,7 @@ describe("Repository: packs", () => {
 
       git.verifyPack(clone.pack, main);
 
-      const common = await repo.have([git.run("rev-parse", "main~1"), "f".repeat(40)]);
+      const common = await repo.have([git.run("rev-parse", "main~1"), "f".repeat(40)], fetchBudget());
 
       assert.deepEqual(common, [git.run("rev-parse", "main~1")]);
 

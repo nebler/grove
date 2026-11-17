@@ -2,7 +2,7 @@
 // fake host whose repos are real Repositories (fake-host.ts). The races are in lifecycle.test.ts.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Repository } from "grove-store";
+import { callBudget, Repository } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { ArtifactsError } from "../src/errors.js";
 import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
@@ -46,16 +46,16 @@ describe("names and options", () => {
     const as = (json: string) => commitInput(JSON.parse(json));
 
     await repo.init({ defaultBranch: "main" });
-    await repo.commit(as('{"changes":{"__proto__":"hello","constructor":"c"},"message":"m"}'));
-    assert.equal(Buffer.from((await repo.read("main", "__proto__")) ?? "").toString(), "hello");
-    await repo.commit(commitInput({ changes: Object.fromEntries([["__proto__", new Uint8Array([1, 2])]]), message: "bytes" }));
-    assert.deepEqual([...((await repo.read("main", "__proto__")) ?? [])], [1, 2]);
-    await repo.commit(as('{"changes":{"__proto__":null},"message":"gone"}'));
-    assert.equal(await repo.read("main", "__proto__"), null);
-    assert.equal(Buffer.from((await repo.read("main", "constructor")) ?? "").toString(), "c");
+    await repo.commit(as('{"changes":{"__proto__":"hello","constructor":"c"},"message":"m"}'), callBudget(repo.limits));
+    assert.equal(Buffer.from((await repo.read("main", "__proto__", callBudget(repo.limits))) ?? "").toString(), "hello");
+    await repo.commit(commitInput({ changes: Object.fromEntries([["__proto__", new Uint8Array([1, 2])]]), message: "bytes" }), callBudget(repo.limits));
+    assert.deepEqual([...((await repo.read("main", "__proto__", callBudget(repo.limits))) ?? [])], [1, 2]);
+    await repo.commit(as('{"changes":{"__proto__":null},"message":"gone"}'), callBudget(repo.limits));
+    assert.equal(await repo.read("main", "__proto__", callBudget(repo.limits)), null);
+    assert.equal(Buffer.from((await repo.read("main", "constructor", callBudget(repo.limits))) ?? "").toString(), "c");
     // As pairs, which no transport can lose.
-    await repo.commit(as('{"changes":[["__proto__","again"]],"message":"pairs"}'));
-    assert.equal(Buffer.from((await repo.read("main", "__proto__")) ?? "").toString(), "again");
+    await repo.commit(as('{"changes":[["__proto__","again"]],"message":"pairs"}'), callBudget(repo.limits));
+    assert.equal(Buffer.from((await repo.read("main", "__proto__", callBudget(repo.limits))) ?? "").toString(), "again");
     assert.throws(() => commitInput({ changes: [["a"]], message: "m" }), code("INVALID_INPUT"));
 
     for (const json of ['{"__proto__":true}', '{"constructor":true}', '{"toString":"x"}']) assert.throws(() => createOpts(JSON.parse(json)), code("INVALID_INPUT"), json);
@@ -132,9 +132,9 @@ describe("fork", () => {
     assert.equal(f.mode, "fork");
     assert.equal(f.repo.source, "artifacts:default/src");
     assert.equal(f.repo.description, "source");
-    assert.deepEqual(await fork.refs(), new Map([["refs/heads/main", s.commit]]));
+    assert.deepEqual(await fork.refs(callBudget(fork.limits)), new Map([["refs/heads/main", s.commit]]));
     assert.equal((await fork.settings()).readOnly, true);
-    assert.deepEqual([...(await s.src.refs()).keys()], ["refs/heads/feature", "refs/heads/main"]);
+    assert.deepEqual([...(await s.src.refs(callBudget(s.src.limits))).keys()], ["refs/heads/feature", "refs/heads/main"]);
     assert.deepEqual(await s.ns.checkToken(f.repo.id, f.token.plaintext), { read: true, write: false });
   });
 
@@ -165,7 +165,7 @@ describe("fork", () => {
 
     assert.deepEqual(modes, [...Array.from({ length: 16 }, () => "fork"), "copy", "fork"]);
     assert.equal(await (await repoOf(s, "c17")).copiedFrom(), (await s.ns.get("c16")).id);
-    assert.equal(await (await repoOf(s, "c18")).resolve("main"), s.commit);
+    assert.equal(await (await repoOf(s, "c18")).resolve("main", callBudget(((await repoOf(s, "c18"))).limits)), s.commit);
   });
 });
 

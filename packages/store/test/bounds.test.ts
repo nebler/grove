@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
-import { fetchBudget } from "../src/budget.js";
+import { callBudget, fetchBudget } from "../src/budget.js";
 import { checkConnected } from "../src/connected.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -69,7 +69,7 @@ describe("CPU bounds", () => {
     const names = Array.from({ length: 130_000 }, (_, i) => `d${String(i).padStart(6, "0")}`);
     const wide = await putObject(sql, "tree", encodeTree(names.map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: empty }))));
     const tip = await commitOf(sql, wide);
-    const { results } = await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: tip }]);
+    const { results } = await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: tip }], callBudget(repo.limits));
 
     assert.ok(results[0]?.ok, JSON.stringify(results));
     assert.deepEqual(await repo.gc().then((g) => "deleted" in g && g.deleted), 0);
@@ -90,13 +90,13 @@ describe("CPU bounds", () => {
       return { name: `refs/heads/${salt}${i}`, expect: null, to: await commitOf(sql, await putObject(sql, "tree", tree)) };
     }));
 
-    const first = await repo.updateRefs(await moves("a", blobs));
+    const first = await repo.updateRefs(await moves("a", blobs), callBudget(repo.limits));
 
     assert.match(first.results.map((r) => r.ok || r.reason).join(), /^true,true,over 64 MiB of .gitmodules and .gitattributes to check$/);
-    await repo.updateRefs(await moves("b", blobs.slice(2)));
+    await repo.updateRefs(await moves("b", blobs.slice(2)), callBudget(repo.limits));
 
     const t = performance.now();
-    const again = await repo.updateRefs(await moves("c", blobs));
+    const again = await repo.updateRefs(await moves("c", blobs), callBudget(repo.limits));
 
     assert.deepEqual(again.results.map((r) => r.ok), [true, true, true], "each blob's verdict was kept");
     assert.ok(performance.now() - t < 1000);
@@ -135,12 +135,12 @@ describe("CPU bounds", () => {
   it("a new ref's place is checked by lookups, not by reading every ref: 2,000 new among 30,000 (it took seconds)", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
 
     await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) INSERT INTO refs SELECT 'refs/tags/x/' || i, ? FROM n", commit);
 
     const t = performance.now();
-    const { results } = await repo.updateRefs(Array.from({ length: 2000 }, (_, i) => ({ name: `refs/tags/y${i}`, expect: null, to: commit })));
+    const { results } = await repo.updateRefs(Array.from({ length: 2000 }, (_, i) => ({ name: `refs/tags/y${i}`, expect: null, to: commit })), callBudget(repo.limits));
 
     assert.ok(results.every((r) => r.ok));
     assert.ok(performance.now() - t < 2000, `${performance.now() - t} ms`);
@@ -149,20 +149,20 @@ describe("CPU bounds", () => {
       { name: "refs/heads/main/b", expect: null, to: commit },
       { name: "refs/tags/x", expect: null, to: commit },
       { name: "refs/tags/x/1/2", expect: null, to: commit },
-    ]);
+    ], callBudget(repo.limits));
 
     assert.deepEqual(clashes.results.map((r) => r.ok || r.reason), ["conflicts with refs/heads/main", "conflicts with refs/tags/x/1", "conflicts with refs/tags/x/1"]);
 
-    const replaced = await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }, { name: "refs/heads/main/b", expect: null, to: commit }]);
+    const replaced = await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }, { name: "refs/heads/main/b", expect: null, to: commit }], callBudget(repo.limits));
 
     assert.ok(replaced.results.every((r) => r.ok), "deletions go first");
   });
 
   it("a ref name over 4,096 bytes is refused before its place is looked up (20,000 directories took O(n^2))", async () => {
     const repo = await newRepo();
-    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" }, callBudget(repo.limits));
     const t = performance.now();
-    const { results } = await repo.updateRefs([{ name: `refs/tags/${"a/".repeat(20_000)}z`, expect: null, to: commit }]);
+    const { results } = await repo.updateRefs([{ name: `refs/tags/${"a/".repeat(20_000)}z`, expect: null, to: commit }], callBudget(repo.limits));
 
     assert.deepEqual(results.map((r) => r.ok || r.reason), ["invalid ref name"]);
     assert.ok(performance.now() - t < 100, `${performance.now() - t} ms`);
@@ -189,19 +189,26 @@ describe("CPU bounds", () => {
 
     const deep = (n: number) => `${"d/".repeat(n)}f`;
 
-    await repo.commit({ changes: { [deep(2048)]: "at git's depth" }, message: "deep" });
-    assert.equal(Buffer.from((await repo.read("main", deep(2048))) ?? []).toString(), "at git's depth");
-    await assert.rejects(repo.commit({ changes: { [deep(20_000)]: "x" }, message: "deeper" }), InputError);
+    await repo.commit({ changes: { [deep(2048)]: "at git's depth" }, message: "deep" }, callBudget(repo.limits));
+    assert.equal(Buffer.from((await repo.read("main", deep(2048), callBudget(repo.limits))) ?? []).toString(), "at git's depth");
+    await assert.rejects(repo.commit({ changes: { [deep(20_000)]: "x" }, message: "deeper" }, callBudget(repo.limits)), InputError);
 
     // Refused before it is split: 8 million directories made 8 million strings first.
     const t = performance.now();
 
-    await assert.rejects(repo.commit({ changes: { [deep(8 << 20)]: "x" }, message: "far deeper" }), /over 2048 directories deep/);
+    await assert.rejects(repo.commit({ changes: { [deep(8 << 20)]: "x" }, message: "far deeper" }, callBudget(repo.limits)), /over 2048 directories deep/);
     assert.ok(performance.now() - t < 200, `${performance.now() - t} ms`);
 
     const third = "x".repeat(400 << 10);
 
-    await assert.rejects(repo.commit({ changes: { a: third, b: third, c: third }, message: "1.2 MiB" }), LimitError);
-    assert.equal((await repo.log("main")).length, 1);
+    await assert.rejects(repo.commit({ changes: { a: third, b: third, c: third }, message: "1.2 MiB" }, callBudget(repo.limits)), LimitError);
+    assert.equal((await repo.log("main", {}, callBudget(repo.limits))).length, 1);
+  });
+  it("a .gitattributes is bounded as git's fsck bounds it: 2 MiB of short lines lands (git reads up to 100 MiB), a line of 2,048 bytes is refused", async () => {
+    const repo = await newRepo();
+
+    await repo.commit({ changes: { ".gitattributes": "*.bin binary\n".repeat(160_000) }, message: "large" }, callBudget(repo.limits));
+    await assert.rejects(repo.commit({ changes: { ".gitattributes": `${"x".repeat(2048)}\n` }, message: "long line" }, callBudget(repo.limits)), /too long lines/);
+    await repo.commit({ changes: { ".gitattributes": `${"x".repeat(2047)}\n` }, message: "under it" }, callBudget(repo.limits));
   });
 });

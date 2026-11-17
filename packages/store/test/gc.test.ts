@@ -1,6 +1,7 @@
 // A push or a gc stopped or overlapping at each of their steps: what is left, and what recovers it.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { callBudget } from "../src/budget.js";
 import type { Sql } from "../src/sql.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -25,7 +26,7 @@ describe("Repository: crashes and gc", () => {
     try {
       await push(git, await newRepo(sql), ["main=main~1"]);
 
-      const before = await dying.refs();
+      const before = await dying.refs(callBudget(dying.limits));
 
       void push(git, dying, ["main"]);
       await atHook;
@@ -33,7 +34,7 @@ describe("Repository: crashes and gc", () => {
 
       const restarted = await newRepo(sql);
 
-      assert.deepEqual(await restarted.refs(), before);
+      assert.deepEqual(await restarted.refs(callBudget(restarted.limits)), before);
       assert.equal(await restarted.needsGc(), true);
       // Repeatable until a gc completes: a host that crashed before scheduling it asks again.
       assert.equal(await restarted.needsGc(), true);
@@ -92,20 +93,20 @@ describe("Repository: crashes and gc", () => {
     };
 
     const repo = await newRepo(sql);
-    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" });
+    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits));
 
-    await repo.updateRefs([{ name: "refs/heads/main", expect: a, to: null }]);
+    await repo.updateRefs([{ name: "refs/heads/main", expect: a, to: null }], callBudget(repo.limits));
 
     const racing = repo.gc();
 
     await marking;
 
     // The commit reuses the blob of `a`, which gc marked dead.
-    const { commit: b } = await repo.commit({ changes: { b: "1" }, message: "2" });
+    const { commit: b } = await repo.commit({ changes: { b: "1" }, message: "2" }, callBudget(repo.limits));
 
     release();
     assert.deepEqual(await racing, { deferred: "a ref moved or a read began during gc" });
-    assert.equal(text(await repo.read(b, "b")), "1");
+    assert.equal(text(await repo.read(b, "b", callBudget(repo.limits))), "1");
   });
 
   it("a push that begins while gc marks lands whole: gc deletes nothing while it is under way", async () => {

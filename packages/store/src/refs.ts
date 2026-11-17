@@ -41,6 +41,14 @@ export function validRefName(name: string): boolean {
   return name.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
 }
 
+/**
+ * Charges a host's moves to the budget's `commands` before any is looked at, each as git's ref
+ * update line would be (`old new name`, at least 82 bytes): one call moves no more than a push may.
+ */
+export function chargeMoves(moves: RefMove[], budget: Budget) {
+  for (const m of moves) budget.charge("commands", 82 + Buffer.byteLength(m.name));
+}
+
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
 async function checkMove(tx: Sql, m: RefMove, current: string | null, left: Budget): Promise<{ reason: string } | { checked: string[]; reached: ReadonlyMap<string, ObjectType> }> {
   if (!validRefName(m.name)) return { reason: "invalid ref name" };

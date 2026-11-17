@@ -2,7 +2,7 @@
 // HTTP is served from onRequest; the file API, refs and upkeep are actions; every ref change is
 // broadcast as `branchMoved`.
 import { LIMITS, type ForkPolicy, applyForkPolicy, commitInput, forkPolicy, refMoves } from "grove-artifacts";
-import { type Access, type CommitInput, type Cursor, type RefChange, type RefMove, Repository, type Sql, gitHttp } from "grove-store";
+import { type Access, type CommitInput, type Cursor, type RefChange, type RefMove, Repository, type Sql, callBudget, gitHttp } from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
@@ -92,6 +92,9 @@ function credentials(req: Request): string | null {
 
 const NO_ACCESS: Access = { read: false, write: false };
 
+/** What one action may make the repository do (grove-store's budget.ts): its input may be a user's. */
+const call = () => callBudget(LIMITS);
+
 export const repo = actor({
   state: { gcAt: 0 },
   createVars: (): Vars => ({ repo: null, pauseArmed: false }),
@@ -140,7 +143,7 @@ export const repo = actor({
         key: c.key,
         ...(await r.settings()),
         ...(await r.metrics()),
-        refs: Object.fromEntries(await r.refs()),
+        refs: Object.fromEntries(await r.refs(call())),
         copiedFrom: await r.copiedFrom(),
         gcAt: c.state.gcAt || null,
         forkChain: c.forkChain,
@@ -148,7 +151,7 @@ export const repo = actor({
       };
     }),
     commit: (c, input: CommitInput) => action(async () => {
-      const result = await repoOf(c).commit(commitInput(input));
+      const result = await repoOf(c).commit(commitInput(input), call());
 
       // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
       announce(c, [result.moved]);
@@ -157,21 +160,21 @@ export const repo = actor({
       return result;
     }),
     updateRefs: (c, moves: RefMove[]) => action(async () => {
-      const result = await repoOf(c).updateRefs(refMoves(moves));
+      const result = await repoOf(c).updateRefs(refMoves(moves), call());
 
       announce(c, result.moved);
       await gcIfNeeded(c);
 
       return result;
     }),
-    read: (c, ref: string, path: string) => action(() => repoOf(c).read(ref, path)),
-    stat: (c, ref: string, path: string) => action(() => repoOf(c).stat(ref, path)),
-    list: (c, ref: string, path?: string) => action(() => repoOf(c).list(ref, path)),
-    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts ?? {})),
-    diff: (c, from: string, to: string) => action(() => repoOf(c).diff(from, to)),
-    readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid)),
-    readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid)),
-    readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid)),
+    read: (c, ref: string, path: string) => action(() => repoOf(c).read(ref, path, call())),
+    stat: (c, ref: string, path: string) => action(() => repoOf(c).stat(ref, path, call())),
+    list: (c, ref: string, path?: string) => action(() => repoOf(c).list(ref, path ?? "", call())),
+    log: (c, ref: string, opts?: { limit?: number; offset?: number }) => action(() => repoOf(c).log(ref, opts ?? {}, call())),
+    diff: (c, from: string, to: string) => action(() => repoOf(c).diff(from, to, call())),
+    readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid, call())),
+    readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid, call())),
+    readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid, call())),
     /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
     gc: (c) => action(async () => {
       c.state.gcAt = 0;
@@ -209,7 +212,7 @@ export const repo = actor({
         return Buffer.from(await res.arrayBuffer());
       };
 
-      for (let cursor = await r.copyFrom(source, policy.fence); cursor !== null; cursor = await r.importPage(await page(cursor), policy.fence)) {
+      for (let cursor = await r.copyFrom(source, policy.fence); cursor !== null; cursor = await r.importPage(await page(cursor), policy.fence, call())) {
         if (Date.now() - started > COPY_SLICE_MS) return { done: false };
       }
 

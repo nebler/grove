@@ -1,6 +1,7 @@
-// Removes each check guarantees.md §2 names, one at a time, runs the test that names it, and
-// puts the check back: each test must fail without its check. Usage: npx tsx scripts/mutations.ts [row…]
-import { spawnSync } from "node:child_process";
+// Removes each check guarantees.md names (§2's bounds, and the order they are charged in), one at a
+// time, runs the test that names it, and puts the check back: each test must fail without its
+// check. A Ctrl-C puts the check back too. Usage: npx tsx scripts/mutations.ts [row…]
+import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 
 const STORE = new URL("../packages/store/", import.meta.url).pathname;
@@ -28,14 +29,26 @@ const MUTATIONS: [string, string, string, string, string, string][] = [
   ["read: deltas", "src/reads.ts", "  for (const i of items) budget.charge(\"read\", i.stored);\n", "", "budget.test.ts", "fetch's pack is charged"],
   ["special", "src/connected.ts", "          budget.charge(\"special\", (await objectSize(d, oid)) ?? 0);\n", "", "bounds.test.ts", "at most 64 MiB of special files"],
   ["reach", "src/negotiation.ts", "!budget.take(\"reach\", s.size)", "false", "requests.test.ts", "looked for in at most REACH_BYTES"],
-  ["entries: diff", "src/trees.ts", "    budget.charge(\"entries\", t.size);\n", "", "requests.test.ts", "a diff of a tree naming one subtree twice"],
+  ["entries: diff (a tree visited again)", "src/trees.ts", "      budget.charge(\"entries\", seen.size);\n", "", "requests.test.ts", "a diff of a tree naming one subtree twice"],
+  ["entries: each tree entry parsed", "src/files.ts", "    budget.charge(\"entries\", 1);\n    yield e;", "    yield e;", "budget.test.ts", "charged as they are parsed"],
+  ["entries: charged before the parse, not after it", "src/files.ts", "  for (const e of rawEntries(t.data)) {\n    budget.charge(\"entries\", 1);\n    yield e;\n  }", "  const all = [...rawEntries(t.data)];\n\n  budget.charge(\"entries\", all.length);\n  yield* all;", "budget.test.ts", "charged as they are parsed"],
+  ["refs", "src/storage.ts", "    budget.charge(\"refs\", rows.length);\n", "", "budget.test.ts", "refs are read a page at a time"],
+  ["refs: none read for no haves", "src/negotiation.ts", "  if (!left.size) return left;\n", "", "budget.test.ts", "refs are read a page at a time"],
+  ["commands: a call's moves", "src/repository.ts", "    chargeMoves(moves, budget);\n", "", "budget.test.ts", "updateRefs charges every move"],
+  ["want: one lookup", "src/negotiation.ts", "  if (absent !== undefined) return absent;\n", "", "requests.test.ts", "one lookup"],
+  ["want: pinned only if no ref moved", "src/pins.ts", "      if ((await getMeta(tx, \"refsVersion\")) !== version) return null;\n", "", "requests.test.ts", "looks again"],
+  ["object size: commit", "src/commit.ts", "  if (body.length > max) throw", "  if (false) throw", "writes.test.ts", "40 MiB message"],
+  ["object size: tree", "src/trees.ts", "  if (tree.length > max) throw", "  if (false) throw", "writes.test.ts", "grows to the per-file limit"],
+  ["reads: again after a gc", "src/files.ts", "      if (!(e instanceof MissingObject) || (await generation(d)) === before) throw e;", "      throw e;", "reads.test.ts", "reads again"],
+  ["push mark: each push", "src/receive.ts", "      await setMeta(d, \"pushStarted\", String(Date.now()));\n", "      if (this.#count === 1) await setMeta(d, \"pushStarted\", String(Date.now()));\n", "writes.test.ts", "writes its mark before"],
+  [".gitattributes lines", "src/format/gitmodules.ts", "if (stop - start >= ATTR_LINE) return", "if (false) return", "bounds.test.ts", "bounded as git"],
   ["entries: log", "src/history.ts", "    budget.charge(\"entries\", 1);\n", "", "budget.test.ts", "a log's walk"],
   ["depth: file reads", "src/files.ts", "  checkDepth(path);\n\n  for (const part", "  for (const part", "budget.test.ts", "a log's walk"],
   ["depth: commit", "src/commit.ts", "    checkDepth(path);\n", "", "bounds.test.ts", "deeper than 2,048"],
   ["first 256 haves", "src/negotiation.ts", ".slice(0, MAX_HAVES)", "", "requests.test.ts", "first 256 distinct haves"],
   ["include-tag chains", "src/select.ts", "depth < MAX_PEEL; depth++", "depth < 1; depth++", "budget.test.ts", "include-tag sends a tag of a tag"],
   ["verdicts kept", "src/commit.ts", "  await needGc(tx);\n\n  return { refused:", "  throw new InputError(`x`);\n\n  return { refused:", "writes.test.ts", "a refused commit keeps"],
-  ["settle caught", "src/repository.ts", "      } catch (e) {\n        // The push's own", "      } catch (e) {\n        throw e;\n        // The push's own", "writes.test.ts", "settling its mark fails"],
+  ["settle caught", "src/receive.ts", "      } catch (e) {\n        // The push's own", "      } catch (e) {\n        throw e;\n        // The push's own", "writes.test.ts", "settling its mark fails"],
   ["gc pages", "src/gc.ts", "WHERE oid > ? ORDER BY oid LIMIT ?`, after, MOVE_ROWS)", "WHERE oid > ? ORDER BY oid`, after)", "budget.test.ts", "gc's marking pages"],
   ["delete then write", "src/commit.ts", "if (a && p.written) {", "if (a && p.written && a.written) {", "writes.test.ts", "deletes a path and writes under it"],
   ["migration", "src/storage.ts", "await d.execute(\"ALTER TABLE exports DROP COLUMN roots\");", "{}", "writes.test.ts", "lost a column"],
@@ -45,6 +58,54 @@ const MUTATIONS: [string, string, string, string, string, string][] = [
 
 const only = process.argv.slice(2);
 const unproven: string[] = [];
+
+// The file a check is out of, and its source: put back on Ctrl-C as well as after its test.
+let mutated: { path: string; source: string } | null = null;
+
+// The test running, in its own process group.
+let running = 0;
+
+const restore = () => {
+  if (mutated) writeFileSync(mutated.path, mutated.source);
+
+  mutated = null;
+};
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.on(signal, () => {
+    restore();
+
+    if (running) process.kill(-running, "SIGKILL");
+
+    process.exit(130);
+  });
+}
+
+// A test still running after this has lost its bound (a diff of 2^30 paths): it fails.
+const TEST_MS = 120_000;
+
+/** Runs one test file's tests named `name`: true if one failed, or it ran past TEST_MS. */
+function fails(file: string, name: string): Promise<boolean> {
+  // Its own process group, so a hung test's processes all go with it.
+  const child = spawn("npx", ["tsx", "--test", `--test-name-pattern=${name}`, `${STORE}test/${file}`], { stdio: ["ignore", "pipe", "ignore"], detached: true });
+  let out = "";
+  let hung = false;
+
+  running = child.pid ?? 0;
+
+  const timer = setTimeout(() => {
+    hung = true;
+    process.kill(-running, "SIGKILL");
+  }, TEST_MS);
+
+  child.stdout.on("data", (c: Buffer) => void (out += c.toString()));
+
+  return new Promise((resolve) => child.on("close", () => {
+    clearTimeout(timer);
+    running = 0;
+    resolve(hung || /^ℹ fail [1-9]/m.test(out));
+  }));
+}
 
 for (const [row, file, check, without, test, name] of MUTATIONS) {
   if (only.length && !only.some((o) => row.includes(o))) continue;
@@ -58,17 +119,17 @@ for (const [row, file, check, without, test, name] of MUTATIONS) {
     continue;
   }
 
+  mutated = { path, source };
   writeFileSync(path, source.replace(check, without));
 
   try {
-    const run = spawnSync("npx", ["tsx", "--test", `--test-name-pattern=${name}`, `${STORE}test/${test}`], { encoding: "utf8" });
-    const failed = /^ℹ fail [1-9]/m.test(run.stdout);
+    const failed = await fails(test, name);
 
     console.log(`${failed ? "ok   " : "FAIL "} ${row}: ${failed ? "its test fails without it" : "its test passes without it"}`);
 
     if (!failed) unproven.push(row);
   } finally {
-    writeFileSync(path, source);
+    restore();
   }
 }
 

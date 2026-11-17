@@ -60,22 +60,26 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
   const v2 = (request.headers.get("git-protocol") ?? "").includes("version=2");
 
-  if (advertisement) {
-    const response = new Response(new Uint8Array(advertise(service, await repo.refs(), defaultBranch, v2)), {
-      headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
-    });
-
-    return { response };
-  }
-
   try {
+    if (advertisement) return { response: await advertisementOf(repo, service, defaultBranch, v2) };
+
     return service === "git-receive-pack" ? await receivePack(repo, request) : await fetchPack(repo, request, defaultBranch, v2);
   } catch (e) {
     // A body that isn't gzip, or a malformed pkt-line in a push's commands: the caller's fault.
     if (e instanceof InputError) return { response: text(e.message, 400) };
 
+    // More refs than one request may read (the advertisement's are read before any byte is sent).
+    if (e instanceof LimitError) return { response: text(e.message, 413) };
+
     throw e;
   }
+}
+
+/** The refs, read with a fetch's allowance for either service: an advertisement reads nothing else. */
+async function advertisementOf(repo: Repository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
+  return new Response(new Uint8Array(advertise(service, await repo.refs(fetchBudget()), defaultBranch, v2)), {
+    headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
+  });
 }
 
 async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {

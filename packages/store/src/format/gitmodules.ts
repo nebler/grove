@@ -229,14 +229,26 @@ function gitmodulesProblem(blob: Buffer): string | null {
   return problem;
 }
 
-/** git reads .gitattributes lines of under 2,048 bytes, up to a NUL, from a file of at most 100 MiB. */
+/**
+ * git reads .gitattributes lines of under 2,048 bytes, up to a NUL, from a file of at most 100 MiB
+ * (which the per-file limit keeps it under). One pass over the bytes, holding nothing.
+ */
 function gitattributesProblem(blob: Buffer): string | null {
   if (blob.length > ATTR_FILE) return ".gitattributes too large to parse";
 
-  const end = blob.indexOf(0);
-  const text = blob.subarray(0, end < 0 ? blob.length : end);
+  const nul = blob.indexOf(0);
+  const end = nul < 0 ? blob.length : nul;
 
-  return text.toString("latin1").split("\n").some((line) => line.length >= ATTR_LINE) ? ".gitattributes has too long lines to parse" : null;
+  for (let start = 0; start <= end;) {
+    const newline = blob.indexOf(0x0a, start);
+    const stop = newline < 0 || newline > end ? end : newline;
+
+    if (stop - start >= ATTR_LINE) return ".gitattributes has too long lines to parse";
+
+    start = stop + 1;
+  }
+
+  return null;
 }
 
 export type SpecialFile = "gitmodules" | "gitattributes";

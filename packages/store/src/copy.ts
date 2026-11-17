@@ -5,7 +5,7 @@
 // and deltas. Each page lands in one transaction with its cursor and its runner's fence
 // (lifecycle.ts). Last, the captured refs' graphs are checked (connected.ts) and taken out of
 // quarantine a batch at a time, then the refs land a batch at a time.
-import { type Budget, jobBudget } from "./budget.js";
+import { type Budget, unboundedJob } from "./budget.js";
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type CapturedRefs, type Row, decodeCaptured, decodePage, decodeRows } from "./copy-pages.js";
 import { MOVE_ROWS, type Want, checkConnected, release } from "./connected.js";
 import type { Cursor } from "./copy-export.js";
@@ -156,7 +156,7 @@ async function land(d: Sql, session: string, fence: number): Promise<null> {
   }
 
   // What the source holds, which it checked: a job over the whole copy (each special file parsed once, whatever the retries).
-  const budget = jobBudget();
+  const budget = unboundedJob();
   const c = await checkConnected(d, roots, { budget, through: true });
 
   if (!c.ok) throw new CopyGap(c.reason);

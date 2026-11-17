@@ -8,7 +8,7 @@ import { ingestPack } from "./format/pack-read.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, getPublished, needGc, putStored, readSettings } from "./storage.js";
+import { deleteMeta, getPublished, needGc, putStored, readSettings, setMeta } from "./storage.js";
 
 // Well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
@@ -110,4 +110,41 @@ export async function settlePushes(d: Sql, idle: () => boolean): Promise<void> {
 
     if (idle()) await deleteMeta(tx, "pushStarted");
   });
+}
+
+/**
+ * The pushes under way in this process (a crash ends them all). gc deletes nothing while one is,
+ * or it could refuse the push by deleting its objects first (gc.ts).
+ */
+export class Pushes {
+  #count = 0;
+
+  idle(): boolean {
+    return this.#count === 0;
+  }
+
+  /**
+   * Runs `push` once its `pushStarted` mark is on disk: each push writes it (the same row), so
+   * none writes an object without it, whatever happened to another's. At its end, however it
+   * ends, gc's mark is set if anything is left in quarantine, and the push mark cleared if no
+   * other push is under way. Counted before the mark's write, uncounted however that ends.
+   */
+  async run<T>(d: Sql, log: Log, push: () => Promise<T>): Promise<T> {
+    this.#count++;
+
+    try {
+      await setMeta(d, "pushStarted", String(Date.now()));
+
+      return await push();
+    } finally {
+      this.#count--;
+
+      try {
+        await settlePushes(d, () => this.idle());
+      } catch (e) {
+        // The push's own result stands, its refs may have moved: the mark stays, and the next needsGc settles it.
+        log.warn("push mark not settled", { error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+  }
 }

@@ -5,7 +5,7 @@ import { MAX_PEEL } from "./files.js";
 import { SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
 import { type Sized, eachObject, readObjects, sizesOf } from "./reads.js";
 import { READ_BATCH, type Sql, chunks } from "./sql.js";
-import { getRefs, inflate } from "./storage.js";
+import { inflate, refPages } from "./storage.js";
 
 /** Every commit the client has: the common haves and their ancestors. */
 async function commitsHad(d: Sql, common: string[], budget: Budget): Promise<Set<string>> {
@@ -136,7 +136,11 @@ export async function selectObjects(d: Sql, wants: string[], common: string[], b
 export async function followTags(d: Sql, oids: string[], budget: Budget): Promise<string[]> {
   const sent = new Set(oids);
   const target = new Map<string, string>();
-  let frontier = [...new Set([...(await getRefs(d))].flatMap(([n, o]) => (n.startsWith("refs/tags/") ? [o] : [])))];
+  const tips = new Set<string>();
+
+  for await (const page of refPages(d, budget, "refs/tags/")) for (const r of page) tips.add(r.oid);
+
+  let frontier = [...tips];
 
   for (let depth = 0; frontier.length && depth < MAX_PEEL; depth++) {
     const next: string[] = [];

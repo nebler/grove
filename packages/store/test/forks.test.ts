@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import { callBudget, fetchBudget } from "../src/budget.js";
 import { PAGE_BYTES } from "../src/copy.js";
 import { KIND_REFS, decodePage, decodeRows } from "../src/copy-pages.js";
 import { Repository } from "../src/repository.js";
@@ -30,7 +31,7 @@ async function drain(chunks: AsyncGenerator<Buffer>) {
 }
 
 async function copy(from: Repository, to: Repository) {
-  for (let c = await to.copyFrom("src", 1); c !== null;) c = await to.importPage(await from.exportPage(c), 1);
+  for (let c = await to.copyFrom("src", 1); c !== null;) c = await to.importPage(await from.exportPage(c), 1, callBudget(to.limits));
 }
 
 describe("forks and copies", () => {
@@ -43,16 +44,16 @@ describe("forks and copies", () => {
       await push(git, source, ["main", "other"]);
 
       const other = git.run("rev-parse", "other");
-      const fetching = await source.send([other], [], { ofs: true, thin: false });
+      const fetching = await source.send([other], [], { ofs: true, thin: false }, fetchBudget());
       // As a host forks a database: all of it, the source's pin (its exports row) included.
       const fork = new Repository(await forkSql(sql));
 
       await fork.migrate();
       await drain(fetching.chunks);
       await fork.seal({ readOnly: false, defaultBranchOnly: true }, 1);
-      assert.equal(await fork.readCommit(other), null);
+      assert.equal(await fork.readCommit(other, callBudget(fork.limits)), null);
       assert.ok("deleted" in (await fork.gc()));
-      assert.equal(await fork.readCommit(other), null, "gc kept it for no reader, and published it");
+      assert.equal(await fork.readCommit(other, callBudget(fork.limits)), null, "gc kept it for no reader, and published it");
       assert.equal((await fork.metrics()).objects, 3);
       assert.equal(await fork.needsGc(), false);
     } finally {
@@ -78,7 +79,7 @@ describe("forks and copies", () => {
       await push(git, repo, ["main", "other"]);
       failAt = transactions + 1;
       await assert.rejects(repo.seal({ readOnly: false, defaultBranchOnly: true }, 1), /killed/);
-      assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"], "the first step landed");
+      assert.deepEqual([...(await repo.refs(callBudget(repo.limits))).keys()], ["refs/heads/main"], "the first step landed");
       assert.equal((await repo.metrics()).objects, 6, "its gc didn't");
       await repo.seal({ readOnly: false, defaultBranchOnly: true }, 2);
       assert.equal((await repo.metrics()).objects, 3);
@@ -98,10 +99,10 @@ describe("forks and copies", () => {
       const other = git.run("rev-parse", "other");
 
       // Deleted, not yet collected: still in the source's tables, and so in its pages.
-      await source.updateRefs([{ name: "refs/heads/other", expect: other, to: null }]);
+      await source.updateRefs([{ name: "refs/heads/other", expect: other, to: null }], callBudget(source.limits));
       await copy(source, target);
       assert.equal((await target.metrics()).objects, 6);
-      assert.equal(await target.readCommit(other), null);
+      assert.equal(await target.readCommit(other, callBudget(target.limits)), null);
       assert.equal(await target.needsGc(), true);
 
       const gc = await target.gc();
@@ -121,12 +122,12 @@ describe("forks and copies", () => {
     try {
       await push(git, source, ["main"]);
 
-      const refs = await target.importPage(await source.exportPage(await target.copyFrom("src", 1) ?? ""), 1);
+      const refs = await target.importPage(await source.exportPage(await target.copyFrom("src", 1) ?? ""), 1, callBudget(target.limits));
       const page = await source.exportPage(refs ?? "");
 
       // The first row's oid (after the page's 17-byte head), one bit off.
       page.writeUInt8(page.readUInt8(17) ^ 1, 17);
-      await assert.rejects(target.importPage(page, 1), /claims to be/);
+      await assert.rejects(target.importPage(page, 1, callBudget(target.limits)), /claims to be/);
       assert.equal((await target.metrics()).objects, 0);
     } finally {
       git.remove();
@@ -148,7 +149,7 @@ describe("copies, page by page", () => {
       let pages = 0;
 
       while (cursor !== null) {
-        cursor = await to.importPage(await from.exportPage(cursor), 1);
+        cursor = await to.importPage(await from.exportPage(cursor), 1, callBudget(to.limits));
         pages++;
 
         // Stop half-way once, as a killed copy would, and resume from what was recorded; a gc
@@ -161,7 +162,7 @@ describe("copies, page by page", () => {
         }
       }
 
-      assert.deepEqual(await to.refs(), await from.refs());
+      assert.deepEqual(await to.refs(callBudget(to.limits)), await from.refs(callBudget(from.limits)));
       assert.deepEqual(await to.metrics(), await from.metrics());
       assert.equal(await to.copiedFrom(), "ns/src");
       assert.equal(await to.copyFrom("ns/src", 1), null, "done stays done");
@@ -179,24 +180,24 @@ describe("copies, page by page", () => {
       await push(git, from, ["main", "feature", "refs/tags/v1"]);
 
       const head = git.run("rev-parse", "main");
-      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1);
+      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1, callBudget(to.limits));
 
       // A force-push and deletes leave the captured commit unreachable from the source's refs.
       await from.updateRefs([
         { name: "refs/heads/main", expect: head, to: git.run("rev-parse", "main~1") },
         { name: "refs/heads/feature", expect: head, to: null },
         { name: "refs/tags/v1", expect: git.run("rev-parse", "v1"), to: null },
-      ]);
+      ], callBudget(from.limits));
       const gc = await from.gc();
 
       assert.ok("deleted" in gc && gc.deleted === 0, `the export session keeps the captured graph: ${JSON.stringify(gc)}`);
       await assert.rejects(to.copyFrom("ns/other", 1), /a copy of ns\/src, not of ns\/other/);
 
-      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1);
+      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1, callBudget(to.limits));
 
-      assert.equal(await to.resolve("main"), head);
-      assert.equal((await to.readCommit(head))?.oid, head);
-      assert.deepEqual(await to.diff(git.run("rev-parse", "main~1"), head), [{ path: "README.md", status: "modified" }]);
+      assert.equal(await to.resolve("main", callBudget(to.limits)), head);
+      assert.equal((await to.readCommit(head, callBudget(to.limits)))?.oid, head);
+      assert.deepEqual(await to.diff(git.run("rev-parse", "main~1"), head, callBudget(to.limits)), [{ path: "README.md", status: "modified" }]);
     } finally {
       git.remove();
     }
@@ -209,7 +210,7 @@ describe("copies, page by page", () => {
     // Random bytes don't compress: this row alone is over a page.
     const huge = randomBytes(5 << 20);
 
-    await from.commit({ changes: { a: big(), b: big(), c: big(), d: huge }, message: "three files of 3 MiB and one of 5" });
+    await from.commit({ changes: { a: big(), b: big(), c: big(), d: huge }, message: "three files of 3 MiB and one of 5" }, callBudget(from.limits));
 
     const pages: Buffer[] = [];
 
@@ -217,21 +218,21 @@ describe("copies, page by page", () => {
       const page = await from.exportPage(cursor);
 
       pages.push(page);
-      cursor = await to.importPage(page, 1);
+      cursor = await to.importPage(page, 1, callBudget(to.limits));
     }
 
     const over = pages.filter((p) => p.length > PAGE_BYTES);
 
     assert.equal(over.length, 1, `pages of ${pages.map((p) => p.length).join(", ")} bytes`);
     assert.equal(decodeRows(decodePage(over[0] ?? Buffer.alloc(0)).body).length, 1, "the large page holds that row alone");
-    assert.deepEqual(await to.refs(), await from.refs());
+    assert.deepEqual(await to.refs(callBudget(to.limits)), await from.refs(callBudget(from.limits)));
   });
 
   it("captures 40,001 refs in pages of at most PAGE_BYTES (it sent them in one), at one moment: a ref moved meanwhile starts it over", async () => {
     const sql = memorySql();
     const from = await newRepo(sql);
     const to = await newRepo();
-    const { commit } = await from.commit({ changes: { a: "a" }, message: "a" });
+    const { commit } = await from.commit({ changes: { a: "a" }, message: "a" }, callBudget(from.limits));
 
     // As successive pushes, each under its limit, leave them; inserted directly to keep the test light.
     await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000) INSERT INTO refs SELECT printf('refs/tags/v%0100d', i), ? FROM n", commit);
@@ -245,9 +246,9 @@ describe("copies, page by page", () => {
       if (decodePage(page).kind === KIND_REFS) refsPages.push(page);
 
       // After the first refs page, a push moves a ref: the capture so far is of another moment.
-      if (refsPages.length === 1 && cursor === "refs") await from.updateRefs([{ name: "refs/heads/late", expect: null, to: commit }]);
+      if (refsPages.length === 1 && cursor === "refs") await from.updateRefs([{ name: "refs/heads/late", expect: null, to: commit }], callBudget(from.limits));
 
-      cursor = await to.importPage(page, 1);
+      cursor = await to.importPage(page, 1, callBudget(to.limits));
     }
 
     const sessions = new Set(refsPages.map((p) => decodePage(p).session));
@@ -255,7 +256,7 @@ describe("copies, page by page", () => {
     assert.ok(refsPages.every((p) => p.length <= PAGE_BYTES), `refs pages of ${refsPages.map((p) => p.length).join(", ")} bytes`);
     assert.equal(sessions.size, 2, "the moved ref began a new session");
     assert.ok(refsPages.length > 2);
-    assert.deepEqual(await to.refs(), await from.refs());
+    assert.deepEqual(await to.refs(callBudget(to.limits)), await from.refs(callBudget(from.limits)));
   });
 
   it("starts over when its session expires between pages, and still lands only whole graphs", async () => {
@@ -267,16 +268,16 @@ describe("copies, page by page", () => {
     try {
       await push(git, from, ["main", "feature"]);
 
-      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1);
+      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1, callBudget(to.limits));
 
       // The copy stalls past its session, the source moves on, and its gc runs.
       await sql.execute("UPDATE exports SET expires = 0");
-      await from.updateRefs([{ name: "refs/heads/feature", expect: git.run("rev-parse", "feature"), to: null }]);
+      await from.updateRefs([{ name: "refs/heads/feature", expect: git.run("rev-parse", "feature"), to: null }], callBudget(from.limits));
       assert.ok("deleted" in (await from.gc()));
 
-      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1);
+      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1, callBudget(to.limits));
 
-      assert.deepEqual(await to.refs(), await from.refs());
+      assert.deepEqual(await to.refs(callBudget(to.limits)), await from.refs(callBudget(from.limits)));
       git.verifyPack((await fetchInto(to, [git.run("rev-parse", "main")])).pack, git.run("rev-parse", "main"));
     } finally {
       git.remove();

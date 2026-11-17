@@ -96,16 +96,17 @@ export type Written = { commit: string; moved: RefChange } | { refused: string }
 /**
  * Commits `c` on `branch` (a full ref name) in `tx`. A commit git's checks refuse lands nothing
  * but leaves its objects in quarantine for gc, as a refused push does, and what checking it
- * learned (special files' verdicts) is kept: the caller throws after the transaction.
+ * learned (special files' verdicts) is kept: the caller throws after the transaction. Every object
+ * it makes is at most `max` bytes, as a push's and a copy's are, or LimitError rolls it all back.
  */
-export async function writeCommit(tx: Sql, branch: string, c: CommitInput, budget: Budget): Promise<Written> {
+export async function writeCommit(tx: Sql, branch: string, c: CommitInput, max: number, budget: Budget): Promise<Written> {
   const at = new Date();
   const current = await getRef(tx, branch);
 
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current, budget)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)), budget);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current, budget)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)), max, budget);
   const who = c.author ?? GROVE;
 
   const commit: Commit = {
@@ -116,7 +117,11 @@ export async function writeCommit(tx: Sql, branch: string, c: CommitInput, budge
     message: c.message.endsWith("\n") ? c.message : `${c.message}\n`,
   };
 
-  const oid = await putObject(tx, "commit", encodeCommit(commit));
+  const body = encodeCommit(commit);
+
+  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max >> 20} MiB per object`);
+
+  const oid = await putObject(tx, "commit", body);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }], budget);
 
   // The branch was read in this transaction and its name checked; what can still refuse the move

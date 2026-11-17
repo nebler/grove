@@ -6,7 +6,7 @@ import type { Budget } from "./budget.js";
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
-import { PIN_MS, extendPin, pin, renewPin, unpin } from "./pins.js";
+import { PIN_MS, pinUnmoved, renewPin, unpin } from "./pins.js";
 import { deltaBases, getDeltas, readObjects, runs, storedSizes } from "./reads.js";
 import { unreachable } from "./negotiation.js";
 import { type Selection, followTags, selectObjects } from "./select.js";
@@ -171,9 +171,9 @@ const missing = (oid: string): never => {
 export async function send(d: Sql, log: Log, wants: string[], common: string[], opts: SendOptions, budget: Budget): Promise<PackStream> {
   const t = performance.now();
 
-  // Checked and pinned in one transaction: no ref can move between the two.
-  const pinned = await pin(d, async (tx) => {
-    const stray = await unreachable(tx, wants, budget);
+  // Checked and pinned as of one point (pinUnmoved): no ref moved between the two.
+  const { id: pinned } = await pinUnmoved(d, null, async () => {
+    const stray = await unreachable(d, wants, budget);
 
     if (stray !== undefined) throw new InputError(`not our ref ${stray}`);
 
@@ -183,8 +183,8 @@ export async function send(d: Sql, log: Log, wants: string[], common: string[], 
   try {
     const selection = await selectObjects(d, wants, common, budget);
 
-    // The tags followed are read and pinned in one transaction: a tag deleted before it isn't sent, and gc keeps one that is.
-    const tags = opts.includeTag ? await extendPin(d, pinned.id, (tx) => followTags(tx, selection.oids, budget)) : [];
+    // The tags followed are read and pinned as of one point: a tag deleted before it isn't sent, and gc keeps one that is.
+    const tags = opts.includeTag ? (await pinUnmoved(d, pinned, () => followTags(d, selection.oids, budget))).roots : [];
 
     for (const t of tags) selection.oids.push(t);
 
@@ -192,9 +192,9 @@ export async function send(d: Sql, log: Log, wants: string[], common: string[], 
 
     log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
 
-    return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, packEntries(d, plan, pinned.id, budget), opts.ofs) };
+    return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, packEntries(d, plan, pinned, budget), opts.ofs) };
   } catch (e) {
-    await unpin(d, pinned.id);
+    await unpin(d, pinned);
     throw e;
   }
 }

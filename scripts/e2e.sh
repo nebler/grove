@@ -172,14 +172,16 @@ check "a repo created read-only refuses the file API's commit and a push (403)" 
 echo "== fork past Rivet's depth of 16: a copy"
 CH=$R-ch; OUT=$(api $NS create ${CH}0); CHT=$(echo "$OUT" | field token)
 git init -q -b main chain && (cd chain && seq 1 5000 > f && git add f && git commit -qm c1 && echo x >> f && git commit -qam c2 && git push -q "$(url $CHT ${CH}0)" main 2>&1 | tail -1)
+# The tip the chain copies is the file API's commit: every object it makes fits the per-file limit, so it copies.
+CHEAD=$(api $NS/${CH}0 commit '{"changes":{"api.txt":"made by the file API\n"},"message":"api"}' | field commit)
 MODES=""; CLONED=0
 for i in $(seq 1 18); do
   OUT=$(api $NS fork $CH$((i-1)) $CH$i); MODES="$MODES $(echo "$OUT" | field mode)"; CK=$(echo "$OUT" | field token)
-  git clone -q "$(url $CK $CH$i)" chain$i 2>/dev/null && [ "$(git -C chain$i rev-parse HEAD)" = "$(git -C chain rev-parse HEAD)" ] && git -C chain$i fsck --full --strict >/dev/null 2>&1 && CLONED=$((CLONED+1))
+  git clone -q "$(url $CK $CH$i)" chain$i 2>/dev/null && [ "$(git -C chain$i rev-parse HEAD)" = "$CHEAD" ] && git -C chain$i fsck --full --strict >/dev/null 2>&1 && CLONED=$((CLONED+1))
 done
 echo "   modes:$MODES"
 check "a fork chain 18 deep: 1-16 Rivet forks, 17 a copy, 18 a fork of the copy" '[ "$(echo $MODES)" = "$(echo $(printf "fork %.0s" $(seq 16)) copy fork)" ]'
-check "all 18 clone the source's HEAD and pass git fsck --strict" '[ $CLONED = 18 ]'
+check "all 18 clone the source's HEAD (a file-API commit) and pass git fsck --strict" '[ ${#CHEAD} = 40 ] && [ $CLONED = 18 ]'
 OUT=$(api $NS/${CH}17 info)
 check "the copy is marked as a copy of the 16th fork" 'echo "$OUT" | grep -q "\"copiedFrom\": \"$(api $NS get ${CH}16 | field id)\""'
 

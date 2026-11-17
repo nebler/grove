@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
+import { callBudget, fetchBudget } from "../src/budget.js";
 import { type Access, type GitHttpResult, gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -85,7 +86,7 @@ describe("gitHttp, with git as the client", () => {
     await work.runAsync("push", "-q", url("w"), "main", "--tags");
 
     assert.deepEqual(pushes.at(-1)?.moved.map((m) => m.name), ["refs/heads/main", "refs/tags/v1"]);
-    assert.equal(Buffer.from((await repo.read("main", "README.md")) ?? []).toString(), "hello\n");
+    assert.equal(Buffer.from((await repo.read("main", "README.md", callBudget(repo.limits))) ?? []).toString(), "hello\n");
   });
 
   it("ls-remote peels a tag of a tag to its commit, as git's own server does", async () => {
@@ -136,7 +137,7 @@ describe("gitHttp, with git as the client", () => {
       await work.runAsync("push", "-q", url("w"), "main");
       await clone.runAsync("fetch", "-q", url("r"), "main:refs/remotes/origin/main");
       assert.equal(clone.run("rev-parse", "origin/main"), work.run("rev-parse", "main"));
-      assert.equal((await repo.send([work.run("rev-parse", "main")], await repo.have([work.run("rev-parse", "main~1")]), { ofs: true, thin: true })).objects, 3);
+      assert.equal((await repo.send([work.run("rev-parse", "main")], await repo.have([work.run("rev-parse", "main~1")], fetchBudget()), { ofs: true, thin: true }, fetchBudget())).objects, 3);
     } finally {
       clone.remove();
     }

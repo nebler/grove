@@ -1,13 +1,13 @@
 // What the Repository tests share: a repository on in-memory SQLite, a git source, and pushing
 // and fetching as git does.
-import { type Allowance, Budget } from "../src/budget.js";
+import { type Allowance, Budget, fetchBudget, pushBudget } from "../src/budget.js";
 import { Repository } from "../src/repository.js";
 import type { Hooks } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
 
-const ALL: Allowance = { body: Infinity, lines: Infinity, commands: Infinity, objects: Infinity, inflate: Infinity, read: Infinity, special: Infinity, reach: Infinity, entries: Infinity };
+const ALL: Allowance = { body: Infinity, lines: Infinity, commands: Infinity, objects: Infinity, inflate: Infinity, read: Infinity, special: Infinity, reach: Infinity, entries: Infinity, refs: Infinity };
 
 /** A budget with no bound but the ones `over` sets. */
 export const budgetOf = (over: Partial<Allowance> = {}) => new Budget({ ...ALL, ...over });
@@ -48,12 +48,12 @@ export async function push(git: Git, repo: Repository, refs: string[]) {
 
   const pack = git.pack(pairs.map((p) => p.rev), "--delta-base-offset");
 
-  return repo.receive(pack, pairs.map((p) => ({ name: p.name, expect: null, to: git.run("rev-parse", p.rev) })));
+  return repo.receive(pack, pairs.map((p) => ({ name: p.name, expect: null, to: git.run("rev-parse", p.rev) })), pushBudget(repo.limits));
 }
 
 /** Reads a pack `repo` sends into a fresh git repository, which fsck checks; returns its object count. */
 export async function fetchInto(repo: Repository, want: string[], common: string[] = [], thin = false): Promise<{ objects: number; pack: Buffer }> {
-  const stream = await repo.send(want, common, { ofs: true, thin });
+  const stream = await repo.send(want, common, { ofs: true, thin }, fetchBudget());
   const parts: Buffer[] = [];
 
   for await (const c of stream.chunks) parts.push(c);

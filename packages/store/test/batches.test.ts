@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import { callBudget } from "../src/budget.js";
 import { MOVE_ROWS } from "../src/connected.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
@@ -64,9 +65,9 @@ async function failAtEach(make: () => Promise<Case>): Promise<number> {
 /** A repository with main (one file) and `big` (FILES more), on `sql`. */
 async function withBig(sql: Sql = memorySql()) {
   const repo = await newRepo(sql);
-  const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
+  const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" }, callBudget(repo.limits));
   const changes = Object.fromEntries(Array.from({ length: FILES }, (_, i) => [`f${i}`, `${i}`]));
-  const { commit: big } = await repo.commit({ branch: "big", changes, message: "big" });
+  const { commit: big } = await repo.commit({ branch: "big", changes, message: "big" }, callBudget(repo.limits));
 
   return { repo, main, big };
 }
@@ -94,14 +95,14 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       return {
         arm,
         run: async () => {
-          for (let c = await copy.copyFrom("src", 1); c !== null;) c = await copy.importPage(await source.repo.exportPage(c), 1);
+          for (let c = await copy.copyFrom("src", 1); c !== null;) c = await copy.importPage(await source.repo.exportPage(c), 1, callBudget(copy.limits));
         },
         check: async () => {
-          const blobs = (await copy.readTree((await copy.readCommit(source.big))?.tree ?? "")) ?? [];
-          const unreadable = (await Promise.all(blobs.map((e) => copy.readBlob(e.oid)))).filter((b) => b === null);
+          const blobs = (await copy.readTree((await copy.readCommit(source.big, callBudget(copy.limits)))?.tree ?? "", callBudget(copy.limits))) ?? [];
+          const unreadable = (await Promise.all(blobs.map((e) => copy.readBlob(e.oid, callBudget(copy.limits))))).filter((b) => b === null);
 
           assert.equal(blobs.length, FILES);
-          assert.equal((await copy.refs()).size, 4102);
+          assert.equal((await copy.refs(callBudget(copy.limits))).size, 4102);
           assert.equal(unreadable.length, 0, "released by the first try or by its retry");
           assert.equal(await quarantined(sql), 0);
         },
@@ -129,8 +130,8 @@ describe("multi-batch steps resume after a failure between any two batches", () 
         },
         check: async () => {
           assert.ok(most.rows <= MOVE_ROWS + 10, `a transaction changed ${most.rows} rows`);
-          assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
-          assert.equal(await repo.readCommit(big), null);
+          assert.deepEqual([...(await repo.refs(callBudget(repo.limits))).keys()], ["refs/heads/main"]);
+          assert.equal(await repo.readCommit(big, callBudget(repo.limits)), null);
           assert.equal((await repo.metrics()).objects, 3);
           assert.equal(await repo.needsGc(), false);
         },
@@ -145,7 +146,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       const { sql, arm } = killable();
       const { repo, main, big } = await withBig(sql);
 
-      await repo.updateRefs([{ name: "refs/heads/big", expect: big, to: null }]);
+      await repo.updateRefs([{ name: "refs/heads/big", expect: big, to: null }], callBudget(repo.limits));
 
       return {
         arm,
@@ -181,7 +182,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
           arm,
           run: async () => {
             // A retry after the ref moved (a failure after the move) finds it there, as git would.
-            if ((await repo.refs()).get("refs/heads/main") === tip) return;
+            if ((await repo.refs(callBudget(repo.limits))).get("refs/heads/main") === tip) return;
 
             const r = await push(git, repo, ["main"]);
 

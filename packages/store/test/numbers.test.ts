@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
-import { pushBudget } from "../src/budget.js";
+import { callBudget, pushBudget } from "../src/budget.js";
 import { decodeCaptured, decodePage, decodeRows, encodeCaptured, encodeRow } from "../src/copy-pages.js";
 import { InputError } from "../src/errors.js";
 import { applyDelta, readVarint } from "../src/format/delta.js";
@@ -48,8 +48,8 @@ describe("numbers read from what callers send", () => {
       ["a copy row's length past the page", tried(() => decodeRows(page.subarray(0, -1))), /truncated/],
       ["a refs page's name length past the page", tried(() => decodeCaptured(refs.subarray(0, -3))), /truncated/],
       ["a page shorter than its head", tried(() => decodePage(Buffer.alloc(5))), /truncated/],
-      ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n })), InputError]),
-      ...[Number.NaN, -Infinity, -1, 0.5, 2 ** 53].map((n): [string, Attempt, typeof InputError] => [`log's offset ${n}`, tried(() => repo.log("main", { offset: n })), InputError]),
+      ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n }, callBudget(repo.limits))), InputError]),
+      ...[Number.NaN, -Infinity, -1, 0.5, 2 ** 53].map((n): [string, Attempt, typeof InputError] => [`log's offset ${n}`, tried(() => repo.log("main", { offset: n }, callBudget(repo.limits))), InputError]),
     ];
 
     for (const [what, parse, error] of refused) {

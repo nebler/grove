@@ -76,6 +76,13 @@ export const getObject = (d: Sql, oid: string, budget: Budget) => readCharged(d,
  */
 export const getPublished = (d: Sql, oid: string, budget: Budget) => readCharged(d, oid, budget, true);
 
+/** A stored object's type, without reading it; only one out of quarantine if `published`. */
+export async function typeOf(d: Sql, oid: string, published: boolean): Promise<ObjectType | null> {
+  const [r] = await d.execute<{ type: ObjectType }>(`SELECT type FROM objects WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, oid);
+
+  return r?.type ?? null;
+}
+
 /** The size of a stored object, without reading it. */
 export async function objectSize(d: Sql, oid: string): Promise<number | null> {
   const [r] = await d.execute<{ size: number }>("SELECT size FROM objects WHERE oid = ?", oid);
@@ -104,10 +111,36 @@ export async function putDelta(d: Sql, oid: string, delta: StoredDelta) {
 
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);
 
-export async function getRefs(d: Sql): Promise<Map<string, string>> {
-  const rows = await d.execute<{ name: string; oid: string }>("SELECT name, oid FROM refs ORDER BY name");
+/** Refs a query reads. */
+const REF_PAGE = 2000;
 
-  return new Map(rows.map((r) => [r.name, r.oid]));
+/**
+ * The refs under `prefix`, a page at a time in name order, each page charged to the budget's
+ * `refs` as it is read: a page asks for at most one ref past what is left, which is then refused.
+ */
+export async function* refPages(d: Sql, budget: Budget, prefix = "refs/"): AsyncGenerator<{ name: string; oid: string }[]> {
+  const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+
+  for (let after = prefix, n = REF_PAGE; n === REF_PAGE;) {
+    const rows = await d.execute<{ name: string; oid: string }>(
+      "SELECT name, oid FROM refs WHERE name > ? AND name < ? ORDER BY name LIMIT ?", after, end, Math.min(REF_PAGE, budget.left("refs") + 1));
+
+    budget.charge("refs", rows.length);
+
+    if (rows.length) yield rows;
+
+    n = rows.length;
+    after = rows.at(-1)?.name ?? after;
+  }
+}
+
+/** Every ref, charged as `refPages` does. */
+export async function readRefs(d: Sql, budget: Budget): Promise<Map<string, string>> {
+  const refs = new Map<string, string>();
+
+  for await (const page of refPages(d, budget)) for (const r of page) refs.set(r.name, r.oid);
+
+  return refs;
 }
 
 export async function getRef(d: Sql, name: string): Promise<string | null> {

@@ -36,3 +36,9 @@ export class FencedError extends Error {
     super(`fence ${fence} is older than ${current}: a later runner is making this repository`);
   }
 }
+
+/**
+ * An object the graph names isn't stored: a read raced a gc that collected what it began with
+ * (files.ts's `steady` reads again), or the database is broken.
+ */
+export class MissingObject extends Error {}
