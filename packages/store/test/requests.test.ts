@@ -10,8 +10,7 @@ import { RUN_BYTES } from "../src/db.js";
 import { Repository } from "../src/repository.js";
 import { unreachable } from "../src/negotiation.js";
 import type { Sql } from "../src/sql.js";
-import { putObject } from "../src/storage.js";
-import { dbOf, meterOf, newRepo } from "./repos.js";
+import { dbOf, meterOf, newRepo, stored } from "./repos.js";
 import { counted, gated, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -25,40 +24,40 @@ interface StreamInit extends RequestInit {
 async function commitOf(sql: Sql, tree: string): Promise<string> {
   const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
 
-  return putObject(dbOf(sql), "commit", encodeCommit(c));
+  return stored(sql, "commit", encodeCommit(c));
 }
 
 describe("what a request reads", () => {
   it("a fetch, its planning and the walks before it read a run of objects at a time: a merge of 40 large commits, 20 large tags", async () => {
     const { sql, reads } = counted(memorySql());
     const repo = await newRepo(sql);
-    const tree = await putObject(dbOf(sql), "tree", encodeTree([]));
+    const tree = await stored(sql, "tree", encodeTree([]));
     const large = () => `${randomBytes(300 << 10).toString("base64")}\n`;
     const parents: string[] = [];
 
-    for (let i = 0; i < 40; i++) parents.push(await putObject(dbOf(sql), "commit", encodeCommit({ tree, parents: [], author: WHO, committer: WHO, message: large() })));
+    for (let i = 0; i < 40; i++) parents.push(await stored(sql, "commit", encodeCommit({ tree, parents: [], author: WHO, committer: WHO, message: large() })));
 
-    const merge = await putObject(dbOf(sql), "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message: "merge\n" }));
+    const merge = await stored(sql, "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message: "merge\n" }));
     const tags = [];
 
-    for (let i = 0; i < 20; i++) tags.push({ name: `refs/tags/t${i}`, expect: null, to: await putObject(dbOf(sql), "tag", Buffer.from(`object ${merge}\ntype commit\ntag t${i}\ntagger ${WHO}\n\n${large()}`)) });
+    for (let i = 0; i < 20; i++) tags.push({ name: `refs/tags/t${i}`, expect: null, to: await stored(sql, "tag", Buffer.from(`object ${merge}\ntype commit\ntag t${i}\ntagger ${WHO}\n\n${large()}`)) });
 
     assert.ok((await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: merge }, ...tags])).results.every((r) => r.ok));
 
-    const stored = (await sql.execute<{ n: number }>("SELECT sum(length(z)) AS n FROM objects"))[0]?.n ?? 0;
+    const total = (await sql.execute<{ n: number }>("SELECT sum(length(z)) AS n FROM objects"))[0]?.n ?? 0;
 
     reads.most = 0;
     assert.deepEqual(await repo.have([parents[0] ?? ""]), [parents[0]]);
 
     const pack = await repo.send([merge], [], { ofs: true, thin: false, includeTag: true });
 
-    assert.ok(reads.most <= RUN_BYTES, `planning read ${reads.most} bytes in one query, of ${stored} stored`);
+    assert.ok(reads.most <= RUN_BYTES, `planning read ${reads.most} bytes in one query, of ${total} stored`);
 
     for await (const c of pack.chunks) void c;
 
     assert.equal(pack.objects, 62);
     assert.ok("deleted" in (await repo.gc()));
-    assert.ok(stored > 2 * RUN_BYTES && reads.most <= RUN_BYTES, `${reads.most} bytes in one query, of ${stored} stored`);
+    assert.ok(total > 2 * RUN_BYTES && reads.most <= RUN_BYTES, `${reads.most} bytes in one query, of ${total} stored`);
   });
 
   it("a want or have is looked for in at most REACH_BYTES of commits below the refs (one no ref reaches cost a walk of the whole history)", async () => {
@@ -80,9 +79,9 @@ describe("what a request reads", () => {
   it("a diff of a tree naming one subtree twice at every level (2^30 paths) stops at 262,144 entries; one beside it is one file", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    let tree = await putObject(dbOf(sql), "tree", encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: await putObject(dbOf(sql), "blob", Buffer.from("leaf\n")) }]));
+    let tree = await stored(sql, "tree", encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: await stored(sql, "blob", Buffer.from("leaf\n")) }]));
 
-    for (let i = 0; i < 30; i++) tree = await putObject(dbOf(sql), "tree", encodeTree(["a", "b"].map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: tree }))));
+    for (let i = 0; i < 30; i++) tree = await stored(sql, "tree", encodeTree(["a", "b"].map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: tree }))));
 
     const dag = await commitOf(sql, tree);
 

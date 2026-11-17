@@ -1,6 +1,6 @@
 // The file API's writes: a commit of changed paths on top of a branch, in one transaction that
 // moves the branch only if it is still where it was read.
-import type { Db } from "./db.js";
+import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { MAX_PATH, type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit } from "./format/objects.js";
@@ -106,7 +106,7 @@ export type Written = { commit: string; moved: RefChange } | { refused: string }
  * learned (special files' verdicts) is kept: the caller throws after the transaction. Every object
  * it makes is at most `max` bytes, as a push's and a clone's are, or LimitError rolls it all back.
  */
-export async function writeCommit(tx: Db, branch: string, c: CommitInput, max: number): Promise<Written> {
+export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: number): Promise<Written> {
   const at = new Date();
   const current = await tx.ref(branch);
 

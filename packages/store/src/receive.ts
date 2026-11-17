@@ -1,14 +1,12 @@
 // A push, or a clone's bundle: the pack's objects first, in batches, then the refs in one
 // compare-and-set transaction. Whatever it stored that no ref reached stays in quarantine, unread,
 // for gc (Repository.needsGc sees it there, after a crash too).
-import type { Db } from "./db.js";
+import type { Db, NewObject } from "./db.js";
 import { LimitError } from "./errors.js";
 import { parseBundle } from "./format/bundle.js";
-import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { ingestPack } from "./format/pack-read.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
-import { putStored } from "./storage.js";
 
 // Well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
@@ -33,7 +31,7 @@ interface Context {
 async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): Promise<void> {
   const t = performance.now();
   let batches = 0;
-  let batch: { o: StoredObject; delta: StoredDelta | undefined }[] = [];
+  let batch: NewObject[] = [];
   let size = 0;
 
   const flush = async () => {
@@ -43,9 +41,7 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): 
 
     batch = [];
     size = 0;
-    await d.transaction(async (tx) => {
-      for (const { o, delta } of b) await putStored(tx, o, delta);
-    });
+    await d.transaction((tx) => tx.putObjects(b));
     batches++;
     await hooks.afterObjectBatch?.(b.length);
   };

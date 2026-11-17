@@ -91,6 +91,57 @@ describe("writes", () => {
     git.remove();
   });
 
+  it("no object is ever stored outside quarantine: a push refused, a commit refused, and either one whose quarantine insert fails", async () => {
+    const outside = (sql: Sql) => sql.execute("SELECT oid FROM objects WHERE oid NOT IN (SELECT oid FROM quarantine)");
+    const git = source();
+
+    try {
+      // A refused push (the branch names a tree) leaves every object it stored in quarantine.
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const tree = git.run("rev-parse", "main^{tree}");
+      const r = await repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: tree }]);
+
+      assert.equal(r.results[0]?.ok, false);
+      assert.ok((await sql.execute("SELECT 1 FROM objects")).length > 5);
+      assert.deepEqual(await outside(sql), []);
+
+      // The same pack again, after a push that published it: what was published stays out.
+      await push(git, repo, ["main"]);
+      await repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: tree }]);
+      assert.deepEqual(await sql.execute("SELECT oid FROM quarantine"), []);
+
+      // A refused commit (a .gitmodules git would refuse).
+      const sql2 = memorySql();
+      const repo2 = await newRepo(sql2);
+
+      await assert.rejects(repo2.commit({ changes: { ".gitmodules": `[submodule "../../x"]\npath = x\nurl = https://x/y\n` }, message: "bad" }), /commit refused/);
+      assert.ok((await sql2.execute("SELECT 1 FROM objects")).length > 0);
+      assert.deepEqual(await outside(sql2), []);
+
+      // Quarantine's insert fails: the object's insert, in the same transaction, never lands.
+      for (const write of [(x: Repository) => push(git, x, ["main"]), (x: Repository) => x.commit({ changes: { a: "a" }, message: "a" })]) {
+        const inner = memorySql();
+        const broken = await newRepo(failing(inner, "INSERT OR IGNORE INTO quarantine"));
+
+        await write(broken).catch(() => undefined);
+        assert.deepEqual(await inner.execute("SELECT oid FROM objects"), []);
+      }
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a repository made when a trigger filled quarantine loses it on migrate", async () => {
+    const sql = memorySql();
+
+    await sql.execute("CREATE TABLE objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)");
+    await sql.execute("CREATE TABLE quarantine (oid TEXT PRIMARY KEY)");
+    await sql.execute("CREATE TRIGGER quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END");
+    await newRepo(sql);
+    assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+  });
+
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {
     const repo = await newRepo();
 

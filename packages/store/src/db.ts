@@ -87,8 +87,8 @@ export class Db {
   }
 
   /** `fn` in one transaction (sql.ts), charged to the same meter. */
-  transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
-    return this.#sql.transaction((tx) => fn(new Db(tx, this.meter)));
+  transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.#sql.transaction((tx) => fn(new Tx(tx, this.meter)));
   }
 
   /** A statement whose rows nobody reads: a write. */
@@ -294,5 +294,40 @@ export class Db {
     const [r] = await this.#sql.execute<{ v: string }>("SELECT v FROM meta WHERE k = ?", k);
 
     return r?.v ?? null;
+  }
+}
+
+/** A row of `objects`, and the delta it came as in a pushed pack, if it did. */
+export interface NewObject {
+  o: StoredObject;
+  delta?: StoredDelta | undefined;
+}
+
+// Rows one INSERT names: 4 bound values each, under SQLite's oldest limit of 999.
+const INSERT_ROWS = 200;
+
+/**
+ * A Db inside a transaction: the only one that can store objects, so an object and its
+ * quarantine row always land together or not at all.
+ */
+export class Tx extends Db {
+  /**
+   * Stores `rows`, each new object in quarantine (connected.ts) first, a few statements per
+   * INSERT_ROWS rather than one per row. An object stored already keeps its place in or out of
+   * quarantine, as does its delta.
+   */
+  async putObjects(rows: NewObject[]): Promise<void> {
+    for (const part of chunks(rows, INSERT_ROWS)) {
+      const oids = part.map((r) => r.o.oid);
+
+      await this.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT column1 FROM (VALUES ${oids.map(() => "(?)").join(",")})
+        WHERE column1 NOT IN (SELECT oid FROM objects)`, ...oids);
+      await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${part.map(() => "(?, ?, ?, ?)").join(",")}`,
+        ...part.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
+
+      const deltas = part.flatMap(({ o, delta }) => (delta ? [[o.oid, delta.base, delta.size, delta.z]] : []));
+
+      if (deltas.length) await this.run(`INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES ${deltas.map(() => "(?, ?, ?, ?)").join(",")}`, ...deltas.flat());
+    }
   }
 }

@@ -3,7 +3,7 @@
 // trees can stand for a billion paths. A commit opens only the trees on its changed paths and
 // keeps every other subtree by its id; a diff skips subtrees both sides share. Each entry of a
 // tree read is charged as an item as it is parsed, and again each time a diff visits the tree.
-import type { Db } from "./db.js";
+import type { Db, Tx } from "./db.js";
 import { LimitError } from "./errors.js";
 import { type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
 import { type PathKey, treeEntries } from "./files.js";
@@ -68,7 +68,7 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
  * Writes the trees of the directories a commit opened; an empty one is left out, as git can't hold
  * it. LimitError for a tree over `max` bytes: a push or a clone of the repository would refuse it.
  */
-async function writeDir(d: Db, dir: Dir, max: number): Promise<string | null> {
+async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
   const entries: RawEntry[] = [];
 
   for (const [name, e] of dir.entries) {
@@ -88,7 +88,7 @@ async function writeDir(d: Db, dir: Dir, max: number): Promise<string | null> {
 }
 
 /** The tree `root` (null: none) with `changes` applied, in order, each tree at most `max` bytes; returns the new tree's id. */
-export async function editTree(d: Db, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number): Promise<string> {
+export async function editTree(d: Tx, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number): Promise<string> {
   const dir = root === null ? { entries: new Map() } : await openDir(d, root);
 
   for (const [path, content] of changes) await applyChange(d, dir, path, content, blob);

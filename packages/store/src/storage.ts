@@ -1,6 +1,6 @@
 // A repository's tables, and reading and writing them. Every object is stored compressed, as its
 // body in a packfile; a delta it was pushed as is kept beside it for the packs we send.
-import type { Db } from "./db.js";
+import type { Db, Tx } from "./db.js";
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
@@ -14,9 +14,10 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
   // Objects no ref move has checked yet (connected.ts): until then nothing says the objects they
-  // name exist. Every new object starts here; the trigger costs no round trip per row.
+  // name exist. Every new object starts here, in the transaction that stores it (Tx.putObjects).
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
-  "CREATE TRIGGER IF NOT EXISTS quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END",
+  // Older repositories filled quarantine by a trigger, a statement per row.
+  "DROP TRIGGER IF EXISTS quarantine_new",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
   // parsed once in its life (connected.ts): a verdict is a function of the bytes alone.
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
@@ -45,23 +46,12 @@ export type DeltaRow = { oid: string; base: string; size: number; zh: string };
 export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
 export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
 
-export async function putObject(d: Db, type: ObjectType, data: Uint8Array): Promise<string> {
+export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Promise<string> {
   const oid = hashObject(type, data);
 
-  await d.run("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", oid, type, data.length, compress(data));
+  await tx.putObjects([{ o: { oid, type, size: data.length, z: compress(data) } }]);
 
   return oid;
-}
-
-/** Stores an object as it came in a pack, and the delta it came as. */
-export async function putStored(d: Db, o: StoredObject, delta: StoredDelta | undefined) {
-  await d.run("INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES (?, ?, ?, ?)", o.oid, o.type, o.size, o.z);
-
-  if (delta) await putDelta(d, o.oid, delta);
-}
-
-export async function putDelta(d: Db, oid: string, delta: StoredDelta) {
-  await d.run("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", oid, delta.base, delta.size, delta.z);
 }
 
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);

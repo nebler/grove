@@ -13,10 +13,9 @@ import { DELIM, FLUSH, pkt } from "../src/format/pktline.js";
 import { gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
-import { putObject } from "../src/storage.js";
 import { uploadPack } from "../src/upload-pack.js";
 import { fetchMeter } from "../src/meter.js";
-import { dbOf, fetchInto, meterOf, newRepo } from "./repos.js";
+import { dbOf, fetchInto, meterOf, newRepo, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -25,7 +24,7 @@ const WHO = "t <t@t> 0 +0000";
 async function commitOf(sql: Sql, tree: string): Promise<string> {
   const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
 
-  return putObject(dbOf(sql), "commit", encodeCommit(c));
+  return stored(sql, "commit", encodeCommit(c));
 }
 
 const timed = (f: () => void) => {
@@ -65,9 +64,9 @@ describe("CPU bounds", () => {
   it("a tree of 130,000 entries lands, is collected around and is sent (it threw: too many arguments)", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
-    const empty = await putObject(dbOf(sql), "tree", encodeTree([]));
+    const empty = await stored(sql, "tree", encodeTree([]));
     const names = Array.from({ length: 130_000 }, (_, i) => `d${String(i).padStart(6, "0")}`);
-    const wide = await putObject(dbOf(sql), "tree", encodeTree(names.map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: empty }))));
+    const wide = await stored(sql, "tree", encodeTree(names.map((n) => ({ mode: TREE_MODE, name: Buffer.from(n), oid: empty }))));
     const tip = await commitOf(sql, wide);
     const { results } = await repo.updateRefs([{ name: "refs/heads/main", expect: null, to: tip }]);
 
@@ -82,13 +81,13 @@ describe("CPU bounds", () => {
     const repo = await newRepo(sql);
     const blobs: string[] = [];
 
-    for (let i = 0; i < 3; i++) blobs.push(await putObject(dbOf(sql), "blob", Buffer.from(`# ${i}\n${"*.x binary\n".repeat(1000)}`)));
+    for (let i = 0; i < 3; i++) blobs.push(await stored(sql, "blob", Buffer.from(`# ${i}\n${"*.x binary\n".repeat(1000)}`)));
 
     // New trees each time (a tree out of quarantine isn't walked again), naming the same blobs.
     const moves = async (salt: string) => Promise.all(blobs.map(async (oid, i) => {
       const tree = encodeTree([{ mode: "100644", name: Buffer.from(".gitattributes"), oid }, { mode: "100644", name: Buffer.from(salt), oid }]);
 
-      return { name: `refs/heads/${salt}${i}`, expect: null, to: await commitOf(sql, await putObject(dbOf(sql), "tree", tree)) };
+      return { name: `refs/heads/${salt}${i}`, expect: null, to: await commitOf(sql, await stored(sql, "tree", tree)) };
     }));
 
     assert.ok((await repo.updateRefs(await moves("a"))).results.every((r) => r.ok));
@@ -105,9 +104,9 @@ describe("CPU bounds", () => {
     // As refused pushes leave them in quarantine: incompressible "trees", named by one root tree.
     const junk: string[] = [];
 
-    for (let i = 0; i < 8; i++) junk.push(await putObject(dbOf(sql), "tree", randomBytes(4 << 20)));
+    for (let i = 0; i < 8; i++) junk.push(await stored(sql, "tree", randomBytes(4 << 20)));
 
-    const root = await putObject(dbOf(sql), "tree", encodeTree(junk.map((oid, i) => ({ mode: TREE_MODE, name: Buffer.from(`d${i}`), oid }))));
+    const root = await stored(sql, "tree", encodeTree(junk.map((oid, i) => ({ mode: TREE_MODE, name: Buffer.from(`d${i}`), oid }))));
     const tip = await commitOf(sql, root);
     const walk = (bytes: number) => checkConnected(dbOf(sql, meterOf({ bytes })), [{ oid: tip, type: "commit" }]);
 

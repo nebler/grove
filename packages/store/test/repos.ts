@@ -3,8 +3,10 @@
 import { Db } from "../src/db.js";
 import { type Allowance, Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
+import type { ObjectType } from "../src/format/objects.js";
 import type { Hooks } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
+import { putObject } from "../src/storage.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
 
@@ -13,6 +15,9 @@ export const meterOf = (over: Partial<Allowance> = {}) => new Meter({ bytes: Inf
 
 /** `sql` as a request's Db, charged to `meter`. */
 export const dbOf = (sql: Sql, meter = meterOf()) => new Db(sql, meter);
+
+/** Stores one object as a host's write does, in its own transaction; returns its id. */
+export const stored = (sql: Sql, type: ObjectType, data: Uint8Array) => dbOf(sql).transaction((tx) => putObject(tx, type, data));
 
 export const text = (b: Uint8Array | null) => (b === null ? null : Buffer.from(b).toString("utf8"));
 export const author = { name: "agent", email: "agent@grove" };

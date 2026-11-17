@@ -13,9 +13,8 @@ import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
 import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
-import { putObject } from "../src/storage.js";
 import { blobEntry, entryHead, pack, varint } from "./packs.js";
-import { author, dbOf, meterOf, newRepo, push, source } from "./repos.js";
+import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -179,7 +178,7 @@ describe("limits charged where bytes are read", () => {
     const sql = spied(memorySql(), (_, rows) => void (most = Math.max(most, rows.length)));
     const repo = await newRepo(sql);
 
-    for (let i = 0; i < 5000; i++) await putObject(dbOf(sql), "blob", Buffer.from(`dead ${i}`));
+    for (let i = 0; i < 5000; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
 
     most = 0;
 
@@ -231,21 +230,19 @@ describe("limits charged where bytes are read", () => {
 
   it("a tree's entries are charged as they are parsed: a listing or a diff of a tree past the meter is refused before the parser reaches its end", async () => {
     const sql = memorySql();
-    const d = dbOf(sql);
-
     await newRepo(sql);
 
-    const blob = await putObject(d, "blob", Buffer.from("x"));
+    const blob = await stored(sql, "blob", Buffer.from("x"));
     // 20 entries, then bytes no tree entry is: only a parser that reads past the 10th meets them.
-    const tree = await putObject(d, "tree", Buffer.concat([encodeTree(Array.from({ length: 20 }, (_, i) => ({ mode: "100644", name: Buffer.from(`f${i}`), oid: blob }))), Buffer.from("junk")]));
+    const tree = await stored(sql, "tree", Buffer.concat([encodeTree(Array.from({ length: 20 }, (_, i) => ({ mode: "100644", name: Buffer.from(`f${i}`), oid: blob }))), Buffer.from("junk")]));
 
     const commitOf = (t: string, parents: string[]) => {
       const c: Commit = { tree: t, parents, author: "t <t@t> 0 +0000", committer: "t <t@t> 0 +0000", message: "x\n" };
 
-      return putObject(d, "commit", encodeCommit(c));
+      return stored(sql, "commit", encodeCommit(c));
     };
 
-    const empty = await commitOf(await putObject(d, "tree", encodeTree([])), []);
+    const empty = await commitOf(await stored(sql, "tree", encodeTree([])), []);
     const junk = await commitOf(tree, [empty]);
 
     await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", junk);
