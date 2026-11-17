@@ -7,7 +7,7 @@ import type { ObjectType } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
-import { dbOf, stored } from "./repos.js";
+import { stored } from "./repos.js";
 
 const BLOB = Buffer.from("x\n");
 

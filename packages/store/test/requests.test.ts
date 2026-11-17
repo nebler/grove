@@ -10,7 +10,8 @@ import { RUN_BYTES } from "../src/db.js";
 import { Repository } from "../src/repository.js";
 import { unreachable } from "../src/negotiation.js";
 import type { Sql } from "../src/sql.js";
-import { dbOf, meterOf, newRepo, stored } from "./repos.js";
+import { Git } from "./oracle.js";
+import { dbOf, fetchInto, meterOf, newRepo, push, stored } from "./repos.js";
 import { counted, gated, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
@@ -190,4 +191,63 @@ describe("what a request reads", () => {
     assert.equal(walked, 0);
   });
 
+
+  it("a fetch of one new commit on a long history reads a few objects, not the history; a want the client has sends nothing", async () => {
+    const git = new Git();
+    const n = 400;
+    const commits = Array.from({ length: n }, (_, i) => `commit refs/heads/main\ncommitter t <t@t> ${i} +0000\ndata 2\n${i % 10}\nM 100644 inline f\ndata ${String(i).length}\n${i}\n\n`);
+
+    git.bytes(Buffer.from(commits.join("")), "fast-import", "--quiet");
+    git.run("branch", "old", "main~300");
+
+    let read = 0;
+    const sql = spied(memorySql(), (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length));
+    const repo = await newRepo(sql);
+
+    try {
+      await push(git, repo, ["main", "old"]);
+
+      const tip = git.run("rev-parse", "main");
+      const { commit } = await repo.commit({ changes: { g: "new" }, message: "new" });
+
+      read = 0;
+
+      const common = await repo.have([tip]);
+      const { objects } = await fetchInto(repo, [commit], common);
+
+      assert.deepEqual(common, [tip]);
+      assert.equal(objects, 3, "the commit, its tree and its blob");
+      assert.ok(read <= 12, `read ${read} objects`);
+
+      // The old branch is below main: everything it reaches the client has.
+      assert.equal((await fetchInto(repo, [git.run("rev-parse", "old")], [commit])).objects, 0);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a clone of 40 merges in a row reads each commit once", async () => {
+    const git = new Git();
+
+    const step = (i: number) => `commit refs/heads/side\nmark :${2 * i}\ncommitter t <t@t> ${i} +0000\ndata 1\ns\nfrom :${2 * i - 1}\n\n` +
+      `commit refs/heads/main\nmark :${2 * i + 1}\ncommitter t <t@t> ${i} +0000\ndata 1\nm\nfrom :${2 * i - 1}\nmerge :${2 * i}\n\n`;
+
+    git.bytes(Buffer.from(`commit refs/heads/main\nmark :1\ncommitter t <t@t> 0 +0000\ndata 1\nr\nM 100644 inline f\ndata 1\nx\n\n${Array.from({ length: 40 }, (_, i) => step(i + 1)).join("")}`), "fast-import", "--quiet");
+
+    let read = 0;
+    const sql = spied(memorySql(), (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length));
+    const repo = await newRepo(sql);
+
+    try {
+      await push(git, repo, ["main"]);
+      read = 0;
+
+      const { objects } = await fetchInto(repo, [git.run("rev-parse", "main")]);
+
+      assert.equal(objects, 81 + 2, "81 commits, a tree and a blob");
+      assert.ok(read <= 2 * objects, `read ${read} objects`);
+    } finally {
+      git.remove();
+    }
+  });
 });
