@@ -29,14 +29,14 @@ every Cloudflare Artifacts operation is built from it.
 | Seam | Shape | Rivet | OpenOrange | Tests |
 |---|---|---|---|---|
 | `Sql` | `execute(sql, ...params): Promise<Row[]>`, `transaction(fn)`: all or nothing, one at a time, isolated (its doc comment) | `c.db` (reads `hex(z)`: RivetKit 3.1.1 returns BLOBs as JS arrays) | `ctx.storage.sql` + `storage.transaction` | in-memory SQLite |
-| `RepoHost` | `init`, `fork(from, to, policy): Promise<"forked" \| "exists" \| "too-deep">`, `copy`, `destroy` | `client.repo.fork` (`duplicate_key` → `exists`, `fork_too_deep` → `too-deep`) | the runner's actor fork | a fake that copies |
+| `RepoHost` | `init`, `fork(from, to, policy): Promise<"forked" \| "exists" \| "too-deep">` (then the fenced `seal`, "exists" too), `copy`, `destroy` | `client.repo.fork` (`duplicate_key` → `exists`, `fork_too_deep` → `too-deep`), then the child's `seal` action | the runner's actor fork, then `configureFork` | a fake that copies |
 | `Hooks` | `afterObjectBatch(n)`, `beforeRefUpdate()` | none | none | crash tests stop here (replaces the pause file) |
 | `Log` | `info(msg, fields)`, `warn(msg, fields)` | grove's own logfmt on stdout (`rivet/src/log.ts`) | runtime log | silent |
 
 ## `grove-store`: the API
 
 One `Repository` per SQL database (one actor, one Durable Object), kept for the database's life. As
-the code has it (2026-11-17; `packages/store/src/repository.ts` is the source):
+the code has it (2026-11-17, after review b; `packages/store/src/repository.ts` is the source):
 
 ```ts
 class Repository {
@@ -49,25 +49,28 @@ class Repository {
   refs(): Promise<Map<string, string>>;
   resolve(ref: string): Promise<string | null>;                            // branch, ref, HEAD, or a published id
   updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }>;
-  keepOnly(ref: string): Promise<void>;                                    // a fork's defaultBranchOnly
 
   // files at a ref, and history
   read(ref, path): Promise<Uint8Array | null>; stat(ref, path): Promise<PathStat | null>; list(ref, path?): Promise<TreeEntry[]>;
   commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }>;
-  log(ref, opts?): Promise<CommitInfo[]>; diff(from, to): Promise<Change[]>;
+  log(ref, opts?): Promise<CommitInfo[]>; diff(from, to): Promise<Change[]>;  // diff: at most 250,000 tree entries
   readCommit(oid): Promise<CommitInfo | null>; readTree(oid): Promise<TreeEntry[] | null>;
   readBlob(oid): Promise<Uint8Array | null>; peel(oid): Promise<string | null>;  // by id: only what a ref reached
 
   // packs (what git's protocol is made of; usable without HTTP)
-  have(oids: string[]): Promise<string[]>;
+  have(oids: string[]): Promise<string[]>;      // the first 256 distinct, by id: the commits a ref reaches
   send(want: string[], common: string[], opts: SendOptions): Promise<PackStream>;  // wants must be reachable
   receive(pack: Buffer, moves: RefMove[]): Promise<ReceiveResult>;
 
   // upkeep
   needsGc(): Promise<boolean>;                    // a host asks on start and after writes, and schedules gc
   gc(): Promise<GcResult | { deferred: string }>;
-  copyFrom(source: string): Promise<Cursor | null>; exportPage(cursor: Cursor): Promise<Buffer>; importPage(page: Buffer): Promise<Cursor | null>;
-  lastPushAt(), clearPushTime(), copiedFrom(), clear(), metrics();
+
+  // making a repository: each write carries its runner's fence (lifecycle.ts), the last retires it
+  copyFrom(source: string, fence: number): Promise<Cursor | null>; exportPage(cursor: Cursor): Promise<Buffer>;
+  importPage(page: Buffer, fence: number): Promise<Cursor | null>;
+  seal(opts: { readOnly: boolean; defaultBranchOnly: boolean }, fence: number): Promise<void>;
+  copiedFrom(), clear(), metrics();
 }
 
 // git's smart HTTP, for any host: the caller has checked the token and says what it allows
@@ -88,10 +91,11 @@ Rules the store keeps, whoever hosts it (each with its test in [guarantees.md](g
 ```ts
 class Namespace {                                   // one per Artifacts namespace, on its own Sql
   constructor(sql: Sql);
-  begin(name, kind: "create" | "fork", intent: Intent): Promise<Operation>;   // records the operation
+  begin(name, kind: "create" | "fork", intent: Intent): Promise<Operation>;   // records the operation; a new fence
   renew(o), becomeCopy(o), finish(o): Promise<{ repo; token }>, abandon(o): Promise<boolean>;
   get(name, id?): Promise<RepoRow>;                 // NOT_FOUND / FORK_IN_PROGRESS; `id` holds it to one incarnation
-  list(opts): Promise<ListResult>;
+  list(opts): Promise<ListResult>;                  // rows alone: lastPushAt is a column
+  pushed(id, at);                                   // a repo's host records a push that moved a ref
   beginDelete(name): Promise<string | null>; finishDelete(id); doomed(): Promise<string[]>;
   createToken / listTokens / revokeToken(name, …, id?); checkToken(id, token); gitAccess(name, token);
 }
@@ -107,11 +111,11 @@ checkName, createOpts, forkOpts, listOpts, commitInput, refMoves;  // every call
 | Operation | Namespace (`grove-artifacts`) | Repository (`grove-store`) | Host |
 |---|---|---|---|
 | `create(name, opts)` | `checkName`, `begin(create)` … `finish` → token | `init({defaultBranch})` | make the repo actor / object |
-| `get(name)` → handle | `get` | `refs`, `metrics` for `info()` | — |
+| `get(name)` → handle | `get` (the row, `last_push_at` included) | — | — |
 | `list`, `delete`, tokens | `list`, `beginDelete`/`finishDelete`, token methods | delete: host destroys the database | destroy the actor / wipe the object |
-| `repo.fork(name, opts)` | `begin(fork)` … `finish` | `forkPolicy(opts)` in the child; on `too-deep`: `exportPage`/`importPage` | `RepoHost.fork(from, to, policy)` |
+| `repo.fork(name, opts)` | `begin(fork)` … `finish` | `seal(policy, fence)` in the child; on `too-deep`: `exportPage`/`importPage(page, fence)` first | `RepoHost.fork(from, to, policy)` |
 | `git clone` / `fetch` | `checkToken` → read | `gitHttp` → `send(want, have)` | route `/<ns>/<repo>.git` to the repo |
-| `git push` | `checkToken` → write; `LIMITS` | `gitHttp` → `receive` → `RefChange[]` | broadcast the changes; schedule `gc` if a push failed |
+| `git push` | `checkToken` → write; `LIMITS`; `pushed(id, at)` | `gitHttp` → `receive` → `RefChange[]` | broadcast the changes; schedule `gc` if a push failed |
 | `repo.log`, `readCommit`, `readTree`, `readBlob`, `readFile` (Cloudflare's newer binding) | — | `log`, `readCommit`, `readTree`, `readBlob`, `read` | — |
 | `import({source})` (later) | `begin(import)` … `finish` | `receive` of a pack fetched from the source (a git client in the store) | — |
 | agent file API (ours, not Cloudflare's) | — | `read`, `stat`, `list`, `commit`, `diff`, `log` | actions on the repo actor; `branchMoved` events |
@@ -159,11 +163,22 @@ What the code does where it parted from the sketch above, and why:
 - **Refs only on whole graphs.** New objects wait in a quarantine table until a ref move walks
   them (`connected.ts`) and checks each as `git fsck --strict` would (`format/fsck.ts`); gc puts
   what it will delete back first. By-id reads and fetches see only what refs reached.
-- **gc and writers agree through the database, not memory.** Every ref move and every read pin (a
-  fetch's wants, a copy's captured refs) advances a generation in its transaction; gc checks it inside
-  each delete transaction (`gc.ts`).
-- **Copy**: `copyFrom(source)` gives the first (or resumed) cursor, `exportPage(cursor)` and
-  `importPage(page)` move one page, the refs first and landing last. The refs page pins the
+- **gc and writers agree through the database.** Every ref move and every read pin (a fetch's wants
+  and the tags it follows, a copy's captured refs) advances a generation in its transaction; gc checks
+  it inside each delete transaction (`gc.ts`), and there also asks the host whether a push or a copy
+  is under way (the one count kept in memory: pushes end with the process).
+- **Making a repo is fenced** (review 2026-11-17b). `begin` hands each runner a fence, a number
+  larger than any before it in the namespace; every write the host makes on the new repo (copy
+  pages, `seal`) carries it and lands only if no larger one has, in its own transaction. `seal` is the
+  fork's policy as one transaction, applied by the runner after the host's fork (not in Rivet's
+  `onFork`, which runs at the fork's first start with a few seconds: keeping only the default branch
+  walks what it reaches, as gc marks, so the kept branch reads by id at once).
+- **Each object pushed as a delta is stored twice**: whole (what reads and the walks use) and as the
+  delta it came as (what fetches send, so a clone gets deltas without grove computing any). For
+  express the deltas take 3.3 MiB beside 53.3 MiB of whole objects, about 6% more (`metrics().deltaBytes`,
+  `e2e.sh` with `BIG=1`): git's deltas are small, so this is far from twice.
+- **Copy**: `copyFrom(source, fence)` gives the first (or resumed) cursor, `exportPage(cursor)` and
+  `importPage(page, fence)` move one page, the refs first and landing last. The refs page pins the
   captured refs on the source (`pins.ts`) until the pin expires; pages are bounded by bytes, framing
   included, not rows. `gc` on the copy defers while it is under way, since its objects have
   no ref until then.

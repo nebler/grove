@@ -19,7 +19,9 @@ and the test behind each promise: [docs/guarantees.md](docs/guarantees.md).
 - `packages/rivet` (`grove-rivet`): the host. One repo incarnation = one actor, one namespace = one actor, wired to
   the two packages; `branchMoved` events for every ref change (commits, pushes, `updateRefs`); gc on a
   schedule whenever the repository says it may hold objects no ref reaches (`needsGc`); a front door
-  that maps `http://host:8787/<ns>/<repo>.git` to the repo's actor, and makes no actor itself.
+  that maps `http://host:8787/<ns>/<repo>.git` to the repo's actor, and makes no actor itself. A repo
+  actor tells its namespace when a push moves a ref, so `list` and `get` read `lastPushAt` from the
+  namespace and wake no repo.
 - OpenOrange's binding (`env.ARTIFACTS`) is the other host: thin Durable Objects over the store and
   artifacts packages, in OpenOrange's branch `feat/artifacts-binding`; its runtime build bundles them.
 
@@ -28,8 +30,8 @@ port 6420 on localhost, token kept on the server), then `SELFHOST=1 scripts/dev.
 then `scripts/dev.sh sh 'BIG=1 bash scripts/e2e.sh'`. grove's own log lines are logfmt on stdout (`GROVE_LOG_LEVEL=warn` for fewer). Without `SELFHOST=1`, RivetKit starts its own engine.
 `MANY=1` adds 30 repos pushed to and cloned at once. A run deletes every repo it made. A second, isolated instance (own network
 namespace and engine, only its front door published): `GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard
-GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (106 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
-instance, 2026-11-17). Unit tests: `pnpm check` (72, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host).
+GROVE_PORT=8788 scripts/dev.sh`. Latest result: `e2e-result.txt` (118 checks with `SELFHOST=1 BIG=1`, real git CLI and curl, on the self-hosted main
+instance, 2026-11-17). Unit tests: `pnpm check` (78, real git as the oracle, `git fsck --strict` the judge of hostile objects; the lifecycle races forced with a paused host, `git fsck --strict` the judge of 139 objects and names).
 
 Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 [anti-slop](https://github.com/dmmulroy/anti-slop) by Dillon Mulroy (MIT), vendored in
@@ -39,13 +41,13 @@ Checks: `pnpm check` (strict `tsc`, Oxlint, unit tests). Lint rules: Oxlint with
 
 | | |
 |---|---|
-| push | 20-21 s: storing 15.5 s, then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
-| clone, actor awake | 4.0-4.1 s (was 55 s before negotiation, compressed storage and the hex read) |
+| push | 21-25 s: storing 15.5 s, then the walk that checks the graph is whole before the ref moves (was 12-17 s; the quarantine trigger costs ~5 s of the storing, measured A/B) |
+| clone, actor awake | 4.5-4.7 s (4.0-4.1 s last pass; the node varies) (was 55 s before negotiation, compressed storage and the hex read) |
 | clone, actor asleep | 12.4 s |
 | pack a clone receives | 9.5 MiB, 18,552 objects as deltas (was 53.4 MiB, all whole; the source repo's own pack is 9.9 MiB) |
 | fetch of one new commit | 1 object sent |
-| fork | 125-160 ms (a small repo: ~50 ms); 88-110 ms when last measured, 131 ms already before the lifecycle changes, so the drift is the node's, not the code's |
-| gc (marks all 32,577, deletes none) | 2.5 s |
+| fork | 175-223 ms (a small repo: ~140 ms with defaultBranchOnly, which now walks what the kept branch reaches when it drops others); 125-160 ms last pass |
+| gc (marks all 32,577, deletes none) | 2.4-2.6 s |
 | grove process after a push | ~300-400 MB (the container, with the engine and file cache, ~1 GB) |
 
 Deltas: an object pushed as a delta keeps that delta beside its whole copy (`deltas` table) and is sent
@@ -68,9 +70,9 @@ Garbage: the repository keeps a `gcNeeded` mark on disk whenever it may hold obj
 refused, failed or killed push, a push that brought more than its refs reach, a branch deleted or moved
 off its history, a fork's dropped branches); the host asks `needsGc()` on start and after each write and
 schedules `gc` (`GROVE_GC_DELAY_MS`, 10 min, a second for a fork; OpenOrange: a durable alarm,
-`ORANGE_ARTIFACTS_GC_DELAY_MS`). gc waits for pushes and copies under way, keeps what fetches and copies
-under way pinned, and each delete transaction (at most 500 rows, 32 MiB) deletes nothing if a ref moved or
-a pin was made since marking (a generation in the database, `gc.ts`).
+`ORANGE_ARTIFACTS_GC_DELAY_MS`). gc keeps what fetches (with the tags they follow) and copies under way
+pinned, and each delete transaction (at most 500 rows, 32 MiB) deletes nothing if a ref moved or a pin
+was made since marking (a generation in the database, `gc.ts`), or while a push or a copy is under way.
 
 ## Memory with many repos awake (`MANY=1`: 30 repos, express's first 1,279 then 2,279 commits each)
 
@@ -92,11 +94,14 @@ process, not grove's. With RivetKit's defaults, 30 busy repos hold the 2 GiB con
 Two RivetKit 3.1.1 behaviours worked around here, worth reporting upstream:
 - a BLOB column comes back as a JS array of numbers: slow and large. `hex(z)` in the SQL avoids it.
 - Rivet's gateway reads `Authorization` as its own token, so git's credentials travel as `x-grove-authorization`.
+- an `onRequest` response stream holds what it hasn't sent on yet without pushing back: grove reads a
+  pack's objects 8 MiB at a time, but a 100 MiB pack to a fast client still grew grove's process by
+  73-109 MiB in two runs (`e2e.sh`, "the same commit as the only have…").
 
 ## Not in the prototype
 
 Protocol v2 for push (git doesn't use it); deltas grove computes itself (for objects that arrived
-whole); checks of what a `.gitmodules` file says (git's fsck checks its URLs and paths; grove only that it
-is a file); Cloudflare's 1 MiB of ref updates per push and 100,000 entries per folder; per-repo storage
+whole); the depth at which git's receive-pack stops walking trees (`core.maxTreeDepth`, 2,048);
+Cloudflare's 1 MiB of ref updates per push and 100,000 entries per folder; per-repo storage
 quotas; Cloudflare's `import()`; published packages (OpenOrange bundles grove's source at build
 time); migrating data from before 2026-11-17 (repos were addressed by name then).
