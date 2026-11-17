@@ -372,7 +372,7 @@ PC=$(api $NS/$DG commit '{"branch":"plain","changes":{"f":"x"},"message":"plain"
 MS=$(( ($(date +%s%N) - S) / 1000000 )); echo "   a commit and two diffs over it: $MS ms"
 check "the push lands: git accepts such trees" 'grep -aq "ok refs/heads/dag" dag.out && git clone -q --bare "$(url $DGT $DG)" dagb 2>/dev/null && git -C dagb fsck --strict >/dev/null 2>&1'
 check "a file-API commit beside it rewrites only the root, and its diff is the one file" '[ ${#DC} -eq 40 ] && [ "$(echo "$OUT" | grep -c "\"path\"")" = 1 ] && echo "$OUT" | grep -q "note.txt"'
-check "a diff that would list 2^30 paths: INVALID_INPUT at 250,000 entries, at once (all three under 10 s)" 'echo "$OUT2" | grep -q "INVALID_INPUT.*250000" && [ $MS -lt 10000 ]'
+check "a diff that would list 2^30 paths: INVALID_INPUT at 262,144 entries, at once (all three under 10 s)" 'echo "$OUT2" | grep -q "INVALID_INPUT.*262144" && [ $MS -lt 10000 ]'
 
 echo "== a .gitmodules git refuses (receive.fsckObjects), grove refuses too"
 GM=$R-gm; GMT=$(api $NS create $GM | field token)
