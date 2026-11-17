@@ -142,6 +142,8 @@ check "fork returns a token" '[ -n "$FT" ]'
 git clone -q "$(url $FT $R-fork)" f1 2>&1 | tail -2
 check "fork has the source's main" '[ "$(git -C f1 rev-parse HEAD)" = "$MAIN" ]'
 check "defaultBranchOnly: fork has no feature branch" '! git ls-remote "$(url $FT $R-fork)" | grep -q feature'
+OUT=$(api $NS/$R-fork readCommit $MAIN)
+check "defaultBranchOnly: the kept branch's commit reads by id at once" 'echo "$OUT" | grep -q "\"oid\": \"$MAIN\""'
 check "source still has its feature branch" 'git ls-remote "$(url $T $R)" | grep -q refs/heads/feature'
 FEAT=$(git ls-remote "$(url $T $R)" refs/heads/feature | cut -f1); OUT=$(api $NS/$R-fork readCommit $FEAT)
 hostile v2-fetch $FEAT > fw.req; post $FT $R-fork upload-pack fw.req -H "git-protocol: version=2" > fw.out
@@ -292,10 +294,62 @@ check "8,000 ref-deltas sent last first: resolved in linear time (as fast as in 
 for ref in refs/heads/a.lock/b refs/heads/x..y; do hostile refname $ref $LMAIN > rn.req; post $LT $LR receive-pack rn.req >> rn.out; done
 (cd lim && git push "$(url $LT $LR)" main:refs/heads/main/child > ../rn-git.log 2>&1)
 check "ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused" '[ "$(grep -ac "invalid ref name" rn.out)" = 2 ] && grep -q "conflicts with refs/heads/main" rn-git.log && ! git ls-remote "$(url $LT $LR)" | grep -q "a.lock\|main/child"'
+hostile junk $LMAIN > jk.req; post $LT $LR receive-pack jk.req > jk.out
+check "a pack with bytes after its last entry: refused, as git's index-pack does, no branch" 'grep -aq "unpack pack has junk at the end" jk.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/junk'
+hostile bad-pkt > bp.req; post $RQ $LR upload-pack bp.req -H "git-protocol: version=2" > bp.out
+check "a pkt-line length of 00zz: git's ERR, not read as a flush" 'grep -aq "ERR upload-pack: bad pkt-line length" bp.out'
 hostile extra-blob $LMAIN > xb.req; post $LT $LR receive-pack xb.req > xb.out; OUT=$(api $NS/$LR info)
 check "a push that lands but brings an object no ref reaches schedules a gc" 'grep -aq "ok refs/heads/extra" xb.out && echo "$OUT" | grep -q "\"gcAt\": [0-9]"'
 check "after the hostile pushes the repo still clones and fscks" 'rm -rf lim-clone && git clone -q "$(url $LT $LR)" lim-clone 2>/dev/null && git -C lim-clone fsck --full --strict >/dev/null 2>&1'
 rm -f bomb.req bases.req gz.req rv.req fw8.req
+
+echo "== fetch negotiation: bounded, and acknowledging only what refs reach"
+# grove's VmRSS now, and its peak since the last reset_peak (clear_refs 5 resets VmHWM).
+grove_pid() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) echo ${p#/proc/}; break;; esac; done'; }
+reset_peak() { podman exec $C sh -c "echo 5 > /proc/$(grove_pid)/clear_refs"; podman exec $C awk '/VmRSS/{print int($2/1024)}' /proc/$(grove_pid)/status; }
+NG=$R-neg; NGT=$(api $NS create $NG | field token); NGR=$(api $NS createToken $NG read 3600 | field plaintext)
+git init -q -b main neg && (cd neg && echo base > base && git add -A && git commit -qm base && git push -q "$(url $NGT $NG)" main && for b in 1 2; do for i in $(seq 1 50); do head -c 1048576 /dev/urandom > big$b-$i; done; git add -A && git commit -qm "big $b" && git push -q "$(url $NGT $NG)" main 2>&1 | tail -1; done)
+NMAIN=$(git -C neg rev-parse main); NFIRST=$(git -C neg rev-parse main~2); BLOBS=$(git -C neg ls-tree main | awk '/big/{print $3}' | paste -sd, -)
+# 400 distinct ids: the 100 blobs, then 300 ids of nothing; a real commit of main last, past the first 256.
+FAKE=$(for i in $(seq 1 300); do printf '%040x\n' $i; done | paste -sd, -)
+hostile haves $NMAIN 150000 "$BLOBS,$FAKE" $NFIRST > hv.req
+R0=$(reset_peak); post $NGR $NG upload-pack hv.req -H "git-protocol: version=2" > hv.out; P1=$(hwm)
+echo "   150,000 haves naming 100 blobs of 1 MiB and 300 ids of nothing ($(( $(wc -c < hv.req) >> 10 )) KiB): grove $R0 MiB before, peak $P1 MiB during"
+check "a read token's fetch whose haves name 100 MiB of blobs: nothing acknowledged, and grove's peak grew by under 64 MiB" 'grep -aq "0008NAK" hv.out && ! grep -aq "ACK" hv.out && [ $(( P1 - R0 )) -lt 64 ]'
+check "a have past the first 256 is ignored (a real commit of main, sent last: NAK)" 'grep -aq "0008NAK" hv.out'
+hostile haves $NMAIN 0 x $NFIRST > hv1.req; R0=$(reset_peak); post $NGR $NG upload-pack hv1.req -H "git-protocol: version=2" -o hv1.out; P1=$(hwm)
+echo "   a fetch sending 100 MiB of blobs: grove $R0 MiB before, peak $P1 MiB during (RivetKit holds what it hasn't sent yet)"
+# grove reads the pack's objects 8 MiB at a time (it read up to 400 at once before, here all 100 MiB);
+# RivetKit 3.1.1's response stream holds what hasn't been sent on yet, up to the whole pack.
+check "the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB" 'grep -aq "ACK $NFIRST" hv1.out && [ $(( P1 - R0 )) -lt 160 ]'
+GONE=$(api $NS/$NG commit '{"branch":"gone","changes":{"g":"g"},"message":"soon unreachable"}' | field commit); api $NS/$NG updateRefs "[{\"name\":\"refs/heads/gone\",\"expect\":\"$GONE\",\"to\":null}]" >/dev/null
+hostile double-tree "$(git -C neg rev-parse main^{tree})" > ndt.req; post $NGT $NG receive-pack ndt.req > ndt.out; NDQ=$(grep -ao "commit [0-9a-f]\{40\}" ndt.out | head -1 | cut -d" " -f2)
+hostile haves $NMAIN 0 x $GONE > hg.req; post $NGR $NG upload-pack hg.req -H "git-protocol: version=2" > hg.out
+hostile haves $NMAIN 0 x $NDQ > hq.req; post $NGR $NG upload-pack hq.req -H "git-protocol: version=2" > hq.out
+check "a have of a deleted branch's commit, or of a refused push's: not acknowledged" '[ -n "$GONE" ] && [ -n "$NDQ" ] && grep -aq "0008NAK" hg.out && grep -aq "0008NAK" hq.out'
+rm -f hv.req hv1.out
+
+echo "== a tree naming one subtree twice at every level: 31 trees, 2^30 paths"
+DG=$R-dag; DGT=$(api $NS create $DG | field token)
+hostile dag 30 > dag.req; post $DGT $DG receive-pack dag.req > dag.out; DAGC=$(git ls-remote "$(url $DGT $DG)" refs/heads/dag | cut -f1)
+S=$(date +%s%N)
+DC=$(api $NS/$DG commit '{"branch":"dag","changes":{"note.txt":"x"},"message":"an unrelated file"}' | field commit)
+OUT=$(api $NS/$DG diff "$DAGC" "$DC")
+PC=$(api $NS/$DG commit '{"branch":"plain","changes":{"f":"x"},"message":"plain"}' | field commit); OUT2=$(api $NS/$DG diff "$PC" "$DC")
+MS=$(( ($(date +%s%N) - S) / 1000000 )); echo "   a commit and two diffs over it: $MS ms"
+check "the push lands: git accepts such trees" 'grep -aq "ok refs/heads/dag" dag.out && git clone -q --bare "$(url $DGT $DG)" dagb 2>/dev/null && git -C dagb fsck --strict >/dev/null 2>&1'
+check "a file-API commit beside it rewrites only the root, and its diff is the one file" '[ ${#DC} -eq 40 ] && [ "$(echo "$OUT" | grep -c "\"path\"")" = 1 ] && echo "$OUT" | grep -q "note.txt"'
+check "a diff that would list 2^30 paths: INVALID_INPUT at 250,000 entries, at once (all three under 10 s)" 'echo "$OUT2" | grep -q "INVALID_INPUT.*250000" && [ $MS -lt 10000 ]'
+
+echo "== a .gitmodules git refuses (receive.fsckObjects), grove refuses too"
+GM=$R-gm; GMT=$(api $NS create $GM | field token)
+git init -q -b main gm && (cd gm && printf '[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n' > .gitmodules && echo a > a && git add -A && git commit -qm gm)
+git init -q --bare gm-strict.git && git -C gm-strict.git config receive.fsckObjects true
+(cd gm && git push -q ../gm-strict.git main > ../gm-git.log 2>&1); GRC=$?
+(cd gm && git push -q "$(url $GMT $GM)" main > ../gm-grove.log 2>&1); RC=$?
+OUT=$(api $NS/$GM commit '{"changes":{".gitmodules":"[submodule \"x\"]\n\turl = --upload-pack=touch /tmp/pwned\n"},"message":"m"}')
+check "a submodule named ../../hooks: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gm-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gm-grove.log && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/main'
+check "a file-API commit of a .gitmodules whose url is an option: INVALID_INPUT, nothing moves" 'echo "$OUT" | grep -q "INVALID_INPUT" && echo "$OUT" | grep -q "disallowed submodule url" && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/main'
 
 echo "== list and delete"
 OUT=$(api $NS list)
@@ -326,6 +380,7 @@ if [ "${BIG:-0}" = 1 ]; then
   CG=$(podman inspect -f "{{.State.CgroupPath}}" $C)
   echo "   container memory: now $(( $(cat /sys/fs/cgroup$CG/memory.current) >> 20 )) MiB, peak since start $(( $(cat /sys/fs/cgroup$CG/memory.peak) >> 20 )) MiB"
   check "express: git fsck --full --strict" 'git -C ex fsck --full --strict >/dev/null 2>&1'
+  OUT=$(api $NS/$R-express info); echo "   stored: objects $(( $(echo "$OUT" | field storedBytes) >> 10 )) KiB, the deltas they came as $(( $(echo "$OUT" | field deltaBytes) >> 10 )) KiB beside them"
   OUT=$(api $NS fork $R-express $R-express-fork); echo "   Rivet fork of express: $(echo "$OUT" | field forkMs) ms"
   EFT=$(echo "$OUT" | field token)
   check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'

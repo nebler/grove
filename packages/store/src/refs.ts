@@ -2,10 +2,9 @@
 // whole graph (connected.ts). Each call that moves a ref advances the repository's generation, in
 // the same transaction, which is how gc learns a ref moved under it (gc.ts).
 import { checkConnected, release } from "./connected.js";
-import { ConflictError } from "./errors.js";
 import { ZERO } from "./format/objects.js";
 import type { Sql } from "./sql.js";
-import { bumpGeneration, getRef, getRefs, needGc } from "./storage.js";
+import { bumpGeneration, getRef, needGc } from "./storage.js";
 
 /** Move `name` from `expect` to `to`; null is "doesn't exist" on either side. */
 export interface RefMove {
@@ -46,6 +45,7 @@ async function checkMove(tx: Sql, m: RefMove, current: string | null): Promise<{
 
   if (current === null) {
     // A ref can't sit where another ref's directory is, or under one: git keeps refs as files.
+    // Names under `x/` sort between `x/` and `x0`, since '0' is the byte after '/'.
     const [clash] = await tx.execute<{ name: string }>(
       "SELECT name FROM refs WHERE (? > name || '/' AND ? < name || '0') OR (name > ? || '/' AND name < ? || '0') LIMIT 1",
       m.name, m.name, m.name, m.name);
@@ -92,22 +92,6 @@ export async function moveRefs(tx: Sql, moves: RefMove[]): Promise<RefResult[]> 
   if (orphans) await needGc(tx);
 
   return moves.map((m) => results.get(m) ?? { name: m.name, ok: false, reason: "not applied" });
-}
-
-/** Deletes every ref but `keep`, after putting every object back into quarantine (Repository.keepOnly). */
-export async function keepOnly(d: Sql, keep: string): Promise<void> {
-  const drop = [...(await getRefs(d))].flatMap(([name, oid]) => (name === keep ? [] : [{ name, expect: oid, to: null }]));
-
-  if (!drop.length) return;
-
-  await d.execute("INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects");
-  await d.transaction(async (tx) => {
-    const refused = (await moveRefs(tx, drop)).find((r) => !r.ok);
-
-    if (refused) throw new ConflictError(refused.name, null, null);
-
-    await needGc(tx);
-  });
 }
 
 /** The changes among `results`: refs that moved to somewhere new. */

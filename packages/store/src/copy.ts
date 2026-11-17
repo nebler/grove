@@ -6,8 +6,10 @@
 // the pages that follow can't miss an object those refs need. A cursor names its session; one that
 // expired gets a fresh refs page, and the copy starts over (what it already has stays). The
 // refs land last, in one transaction, and only on objects the copy has (connected.ts).
-// Every page is imported in one transaction with its cursor, so a copy resumes where it stopped.
+// Every page is imported in one transaction with its cursor, so a copy resumes where it stopped,
+// and with its runner's fence checked (lifecycle.ts), so a runner a retry overtook writes nothing.
 import { KIND_DELTAS, KIND_OBJECTS, KIND_REFS, type Row, decodeCaptured, decodePage, decodeRows, encodeCaptured, encodePage, encodeRow } from "./copy-pages.js";
+import { checkFence } from "./lifecycle.js";
 import { pin, renewPin } from "./pins.js";
 import { moveRefs } from "./refs.js";
 import type { Sql } from "./sql.js";
@@ -94,20 +96,24 @@ export async function copyUnderWay(d: Sql): Promise<boolean> {
 }
 
 /** Starts a copy from `source` (the source's name for this host), or finds where one from it stopped; null when done. */
-export async function copyCursor(d: Sql, source: string): Promise<Cursor | null> {
-  const recorded = (await getMeta(d, "copiedFrom")) ?? (await getMeta(d, "copy:source"));
+export async function copyCursor(d: Sql, source: string, fence: number): Promise<Cursor | null> {
+  return d.transaction(async (tx) => {
+    await checkFence(tx, fence);
 
-  if (recorded !== null && recorded !== source) throw new Error(`this repository is a copy of ${recorded}, not of ${source}`);
+    const recorded = (await getMeta(tx, "copiedFrom")) ?? (await getMeta(tx, "copy:source"));
 
-  if (await getMeta(d, "copiedFrom")) return null;
+    if (recorded !== null && recorded !== source) throw new Error(`this repository is a copy of ${recorded}, not of ${source}`);
 
-  const cursor = await getMeta(d, "copy:cursor");
+    if (await getMeta(tx, "copiedFrom")) return null;
 
-  if (cursor) return cursor;
+    const cursor = await getMeta(tx, "copy:cursor");
 
-  await setMeta(d, "copy:source", source);
+    if (cursor) return cursor;
 
-  return "refs";
+    await setMeta(tx, "copy:source", source);
+
+    return "refs";
+  });
 }
 
 async function saveCursor(d: Sql, cursor: Cursor): Promise<Cursor> {
@@ -117,64 +123,64 @@ async function saveCursor(d: Sql, cursor: Cursor): Promise<Cursor> {
 }
 
 /** Imports one page and returns the cursor of the next, or null when the copy is complete. */
-export async function importPage(d: Sql, page: Buffer): Promise<Cursor | null> {
+export async function importPage(d: Sql, page: Buffer, fence: number): Promise<Cursor | null> {
   const { kind, session, body } = decodePage(page);
+  const rows = kind === KIND_REFS ? [] : decodeRows(body);
 
-  if (kind === KIND_REFS) {
-    decodeCaptured(body);
+  if (kind === KIND_REFS) decodeCaptured(body);
 
-    return d.transaction(async (tx) => {
-      await setMeta(tx, "copy:refs", body.toString("hex"));
-
-      return saveCursor(tx, `objects:${session}:`);
-    });
-  }
-
-  const rows = decodeRows(body);
-  const table = kind === KIND_OBJECTS ? "objects" : "deltas";
-
-  if (rows.length === 0 && table === "objects") return saveCursor(d, `deltas:${session}:`);
-
-  if (rows.length === 0) {
-    await finish(d);
-
-    return null;
-  }
-
-  return d.transaction(async (tx) => {
-    for (const r of rows) {
-      if ("base" in r) await putDelta(tx, r.oid, r);
-      else await putStored(tx, r, undefined);
-    }
-
-    return saveCursor(tx, `${table}:${session}:${rows.at(-1)?.oid ?? ""}`);
-  });
-}
-
-/**
- * The captured refs land, each only on a whole graph, and the copy is marked done, in one
- * transaction. A graph with a gap (an export session that expired between pages) lands
- * nothing: the copy starts over from the refs.
- */
-async function finish(d: Sql) {
   try {
-    await d.transaction(async (tx) => {
-      const captured = decodeCaptured(Buffer.from((await getMeta(tx, "copy:refs")) ?? "", "hex"));
-      const results = await moveRefs(tx, captured.refs.map(([name, oid]) => ({ name, expect: null, to: oid })));
+    return await d.transaction(async (tx) => {
+      await checkFence(tx, fence);
 
-      for (const r of results) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
+      if (kind === KIND_REFS) {
+        await setMeta(tx, "copy:refs", body.toString("hex"));
 
-      await setMeta(tx, "defaultBranch", captured.defaultBranch);
-      await setMeta(tx, "copiedFrom", (await getMeta(tx, "copy:source")) ?? "");
+        return saveCursor(tx, `objects:${session}:`);
+      }
 
-      for (const k of ["copy:refs", "copy:cursor", "copy:source"]) await deleteMeta(tx, k);
+      const table = kind === KIND_OBJECTS ? "objects" : "deltas";
+
+      if (rows.length === 0 && table === "objects") return saveCursor(tx, `deltas:${session}:`);
+
+      if (rows.length === 0) return finish(tx);
+
+      for (const r of rows) {
+        if ("base" in r) await putDelta(tx, r.oid, r);
+        else await putStored(tx, r, undefined);
+      }
+
+      return saveCursor(tx, `${table}:${session}:${rows.at(-1)?.oid ?? ""}`);
     });
   } catch (e) {
     if (!(e instanceof CopyGap)) throw e;
 
-    await saveCursor(d, "refs");
+    // The gap's transaction landed nothing; the copy starts over from a new refs page.
+    await d.transaction(async (tx) => {
+      await checkFence(tx, fence);
+      await saveCursor(tx, "refs");
+    });
     throw new Error(`the copy is missing objects (${e.message}); it starts over`);
   }
+}
+
+/**
+ * The captured refs land, each only on a whole graph, and the copy is marked done, in the last
+ * page's transaction. A graph with a gap (an export session that expired between pages) lands
+ * nothing: CopyGap rolls the transaction back.
+ */
+async function finish(tx: Sql): Promise<null> {
+  const captured = decodeCaptured(Buffer.from((await getMeta(tx, "copy:refs")) ?? "", "hex"));
+  const results = await moveRefs(tx, captured.refs.map(([name, oid]) => ({ name, expect: null, to: oid })));
+
+  for (const r of results) if (!r.ok) throw new CopyGap(`${r.name}: ${r.reason}`);
+
+  await setMeta(tx, "defaultBranch", captured.defaultBranch);
+  await setMeta(tx, "copiedFrom", (await getMeta(tx, "copy:source")) ?? "");
+
+  for (const k of ["copy:refs", "copy:cursor", "copy:source"]) await deleteMeta(tx, k);
+
+  return null;
 }
 
 class CopyGap extends Error {}

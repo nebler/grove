@@ -97,11 +97,6 @@ export const repo = actor({
   createVars: (): Vars => ({ repo: null, pauseArmed: false }),
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
   onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),
-  // Runs once in a new fork, in the same commit as the fork record. Rivet gives it 5 s.
-  onFork: async (c, fork) => {
-    await applyForkPolicy(repoOf(c), forkPolicy(fork.input));
-    await gcIfNeeded(c, GC_SOON_MS);
-  },
   // A push under way when the process died, or a gc a crash never ran, left objects no ref reaches.
   onWake: async (c) => {
     checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
@@ -123,7 +118,13 @@ export const repo = actor({
     try {
       const { response, push } = await gitHttp(repoOf(c), req, access ?? NO_ACCESS);
 
-      if (push) announce(c, push.moved);
+      if (push?.moved.length) {
+        announce(c, push.moved);
+        // The namespace shows it as lastPushAt, so listing repos wakes none of them. The push
+        // landed whatever this does: a failure costs only a stale lastPushAt.
+        await c.client<typeof registry>().namespace.get([ns]).pushed(id, new Date().toISOString())
+          .catch((e: Error) => actorLog(c.key).warn("lastPushAt not recorded", { error: e.message }));
+      }
 
       return response;
     } finally {
@@ -140,7 +141,6 @@ export const repo = actor({
         ...(await r.settings()),
         ...(await r.metrics()),
         refs: Object.fromEntries(await r.refs()),
-        lastPushAt: await r.lastPushAt(),
         copiedFrom: await r.copiedFrom(),
         gcAt: c.state.gcAt || null,
         forkChain: c.forkChain,
@@ -182,12 +182,18 @@ export const repo = actor({
 
       return result;
     }),
+    /** A new fork's last write: its policy, with the runner's fence (Repository.seal); a gc soon for what it set aside. */
+    seal: (c, policy: ForkPolicy) => action(async () => {
+      await applyForkPolicy(repoOf(c), forkPolicy(policy));
+      await gcIfNeeded(c, GC_SOON_MS);
+    }),
     /**
      * Makes this new repository a copy of `source` (an incarnation id), for a fork Rivet refuses (too deep), then
      * applies the fork's policy. Returns done=false when it stopped to stay inside the action
-     * timeout; call it again to go on.
+     * timeout; call it again to go on. Every page carries the runner's fence.
      */
-    copyFrom: (c, source: string, policy: ForkPolicy) => action(async () => {
+    copyFrom: (c, source: string, input: ForkPolicy) => action(async () => {
+      const policy = forkPolicy(input);
       const r = repoOf(c);
       const [ns = ""] = c.key;
       const src = c.client<typeof registry>().repo.get([ns, source]);
@@ -201,7 +207,7 @@ export const repo = actor({
         return Buffer.from(await res.arrayBuffer());
       };
 
-      for (let cursor = await r.copyFrom(source); cursor !== null; cursor = await r.importPage(await page(cursor))) {
+      for (let cursor = await r.copyFrom(source, policy.fence); cursor !== null; cursor = await r.importPage(await page(cursor), policy.fence)) {
         if (Date.now() - started > COPY_SLICE_MS) return { done: false };
       }
 

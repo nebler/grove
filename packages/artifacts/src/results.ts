@@ -16,7 +16,7 @@ export function createResult(row: RepoRow, token: TokenResult, remote: string) {
 }
 
 /** A repo as `list()` gives it: its info without the remote. */
-function listedInfo(row: RepoRow, lastPushAt: string | null) {
+function listedInfo(row: RepoRow) {
   return {
     id: row.id,
     name: row.name,
@@ -26,13 +26,13 @@ function listedInfo(row: RepoRow, lastPushAt: string | null) {
     source: row.source,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    lastPushAt,
+    lastPushAt: row.last_push_at,
   };
 }
 
-/** `info()`: the repo as the namespace knows it, its remote, and when a push last moved it. */
-export function repoInfo(row: RepoRow, remote: string, lastPushAt: string | null) {
-  return { ...listedInfo(row, lastPushAt), remote };
+/** `info()`: the repo as the namespace knows it (when a push last moved it included), and its remote. */
+export function repoInfo(row: RepoRow, remote: string) {
+  return { ...listedInfo(row), remote };
 }
 
 export interface ListedRepos {
@@ -41,10 +41,10 @@ export interface ListedRepos {
   cursor?: string;
 }
 
-/** `list()`: a page of repos, with `lastPushAt[i]` the time of `page.repos[i]`'s last push. */
-export function listResult(page: ListResult, lastPushAt: (string | null)[]): ListedRepos {
+/** `list()`: a page of repos, from their rows alone: no repo is woken. */
+export function listResult(page: ListResult): ListedRepos {
   const result: ListedRepos = {
-    repos: page.repos.map((r, i) => listedInfo(r, lastPushAt[i] ?? null)),
+    repos: page.repos.map(listedInfo),
     total: page.total,
   };
 

@@ -14,6 +14,12 @@
 //   gzip-fetch <GiB>   fetch: a gzip body that inflates to <GiB> of zeros
 //   v0-fetch <oid>     fetch: protocol v0, want <oid> with no side-band capability
 //   v2-fetch <oid>     fetch: protocol v2, want <oid>, done
+//   haves <want> <n> <oid,oid,…> [last]  fetch: protocol v2, want <want>, then n have lines cycling through
+//                      the oids, then a have of [last], and no done
+//   dag <n>            push: refs/heads/dag at a commit whose tree has a/ and b/ naming one tree, n levels
+//                      deep over one file: n+1 small trees that a path walk expands to 2^n files
+//   junk <commit>      push: refs/heads/junk at <commit> (the server has it), with bytes after the pack's last entry
+//   bad-pkt            fetch: a pkt-line whose length is "00zz"
 import { createHash } from "node:crypto";
 import { createDeflate, createGzip, deflateSync } from "node:zlib";
 
@@ -82,6 +88,9 @@ const commit = (tree: string, parents: string[]) =>
   Buffer.from([`tree ${tree}`, ...parents.map((p) => `parent ${p}`), "author t <t@t> 0 +0000", "committer t <t@t> 0 +0000", "", "x", ""].join("\n"));
 
 const dangling = commit("1".repeat(40), []);
+
+/** A tree of [mode, name, oid] entries, given in git's order. */
+const tree = (entries: [string, string, string][]) => Buffer.concat(entries.flatMap(([mode, name, oid]) => [Buffer.from(`${mode} ${name}\0`), Buffer.from(oid, "hex")]));
 
 /** A delta that makes `base` plus one byte: copy all of the base, then insert "y". */
 function appendDelta(baseSize: number): Buffer {
@@ -180,6 +189,41 @@ async function body(kind: string, arg: string, extra: string): Promise<Buffer> {
 
   if (kind === "extra-blob") return pushBody("refs/heads/extra", arg, pack([whole(3, Buffer.from(`unrelated ${Date.now()}\n`))]));
 
+  if (kind === "haves") {
+    const [n = "0", oids = "", last] = extra.split(" ");
+    const list = oids.split(",");
+    const haves = Array.from({ length: Number(n) }, (_, i) => pkt(`have ${list[i % list.length] ?? ""}\n`));
+
+    return Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${arg}\n`), ...haves, ...(last ? [pkt(`have ${last}\n`)] : []), FLUSH]);
+  }
+
+  if (kind === "dag") {
+    const blob = Buffer.from("leaf\n");
+    let t = tree([["100644", "f", oidOf("blob", blob)]]);
+    const objects = [whole(3, blob), whole(2, t)];
+
+    for (let i = 0; i < Number(arg); i++) {
+      const sub = oidOf("tree", t);
+
+      t = tree([["40000", "a", sub], ["40000", "b", sub]]);
+      objects.push(whole(2, t));
+    }
+
+    const c = commit(oidOf("tree", t), []);
+
+    return pushBody("refs/heads/dag", oidOf("commit", c), pack([...objects, whole(1, c)]));
+  }
+
+  if (kind === "junk") {
+    const p = pack([whole(3, Buffer.from(`junk ${Date.now()}\n`))]);
+    const body = Buffer.concat([p.subarray(0, p.length - 20), Buffer.from("trailing junk")]);
+    const withJunk = Buffer.concat([body, createHash("sha1").update(body).digest()]);
+
+    return pushBody("refs/heads/junk", arg, withJunk);
+  }
+
+  if (kind === "bad-pkt") return Buffer.concat([Buffer.from("00zz"), pkt("command=fetch\n"), FLUSH]);
+
   if (kind === "v2-fetch") return Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${arg}\n`), pkt("done\n"), FLUSH]);
 
   if (kind === "gzip-fetch") return zeros(Number(arg) * 1024 * MIB, true);
@@ -189,6 +233,7 @@ async function body(kind: string, arg: string, extra: string): Promise<Buffer> {
   throw new Error(`unknown kind ${kind}`);
 }
 
-const [kind = "", arg = "", extra = ""] = process.argv.slice(2);
+const [kind = "", arg = "", ...rest] = process.argv.slice(2);
+const extra = rest.join(" ");
 
 process.stdout.write(await body(kind, arg, extra));

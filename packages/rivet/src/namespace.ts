@@ -8,6 +8,7 @@ import type { Sql } from "grove-store";
 import { RivetError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
+import { actorLog } from "./log.js";
 import type { registry } from "./registry.js";
 import type { RepoInput } from "./repo.js";
 
@@ -27,13 +28,14 @@ function nsOf(c: { db: Sql; vars: NamespaceVars }): Namespace {
 interface RepoActors {
   get(key: string[]): RepoHandle;
   getOrCreate(key: string[], opts: { createWithInput: RepoInput }): RepoHandle;
-  fork(actorId: string, opts: { key: string[]; input: ForkPolicy }): Promise<object>;
+  fork(actorId: string, opts: { key: string[] }): Promise<object>;
 }
 
 interface RepoHandle {
   resolve(): Promise<string>;
   copyFrom(source: string, policy: ForkPolicy): Promise<{ done: boolean }>;
-  info(): Promise<{ lastPushAt: string | null }>;
+  seal(policy: ForkPolicy): Promise<void>;
+  info(): Promise<object>;
   destroy(): Promise<boolean>;
 }
 
@@ -45,21 +47,26 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
     },
     fork: async (from, to, policy) => {
       const source = await repos.get([ns, from]).resolve();
+      let outcome: "forked" | "exists" = "forked";
 
       try {
-        await repos.fork(source, { key: [ns, to], input: policy });
-
-        return "forked";
+        await repos.fork(source, { key: [ns, to] });
       } catch (e) {
         if (!RivetError.isRivetError(e)) throw e;
 
         if (e.code === "fork_too_deep") return "too-deep";
 
         // The key is taken: an earlier try already made this fork. Rivet makes one child per key.
-        if (e.code === "duplicate_key") return "exists";
+        if (e.code !== "duplicate_key") throw e;
 
-        throw e;
+        outcome = "exists";
       }
+
+      // Not in onFork, which runs at the fork's first start with a few seconds for it: keeping
+      // only the default branch walks what it reaches. Nothing reads the fork before it is ready.
+      await repos.get([ns, to]).seal(policy);
+
+      return outcome;
     },
     copy: async (from, to, policy, keepAlive) => {
       const child = repos.getOrCreate([ns, to], { createWithInput: { defaultBranch: "main", readOnly: false } });
@@ -87,7 +94,11 @@ export const namespace = actor({
   // once, and the deletes a crash interrupted are finished.
   onWake: async (c) => {
     await nsOf(c).releaseLeases();
-    await finishDeletes(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""));
+
+    // One that fails stays a tombstone for the next wake; the rest go on.
+    for (const e of await finishDeletes(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""))) {
+      actorLog(c.key).warn("a delete a crash interrupted failed again", { error: e.message });
+    }
   },
   actions: {
     create: (c, name: string, opts?: CreateOpts) => action(async () => {
@@ -97,17 +108,11 @@ export const namespace = actor({
     }),
     get: (c, name: string) => action(async () => {
       const row = await nsOf(c).get(checkName(name));
-      const live = await c.client<typeof registry>().repo.get([c.key[0] ?? "", row.id]).info();
 
-      return { ...live, ...repoInfo(row, remote(c, row.name), live.lastPushAt) };
+      return repoInfo(row, remote(c, row.name));
     }),
-    list: (c, opts?: ListOpts) => action(async () => {
-      const repos = c.client<typeof registry>().repo;
-      const page = await nsOf(c).list(listOpts(opts));
-      const pushed = await Promise.all(page.repos.map(async (r) => (await repos.get([c.key[0] ?? "", r.id]).info()).lastPushAt));
-
-      return listResult(page, pushed);
-    }),
+    // From the rows alone: listing wakes no repo.
+    list: (c, opts?: ListOpts) => action(async () => listResult(await nsOf(c).list(listOpts(opts)))),
     /** The incarnation id a repo's actor is keyed by: the front door's lookup. */
     repoId: (c, name: string) => action(async () => (await nsOf(c).get(checkName(name))).id),
     delete: (c, name: string) => action(() => deleteRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), checkName(name))),
@@ -121,5 +126,7 @@ export const namespace = actor({
     revokeToken: (c, repo: string, tokenOrId: string) => action(() => nsOf(c).revokeToken(checkName(repo), checkText(tokenOrId, "tokenOrId"))),
     /** A repo actor's check on every git request: what the token allows on its incarnation, or null. */
     checkToken: (c, id: string, token: string) => nsOf(c).checkToken(id, token),
+    /** A repo actor's note that a push moved a ref of incarnation `id` at `at`. */
+    pushed: (c, id: string, at: string) => nsOf(c).pushed(checkText(id, "id"), checkText(at, "at")),
   },
 });

@@ -1,12 +1,13 @@
 // The file API's writes: a commit of changed paths on top of a branch, in one transaction that
 // moves the branch only if it is still where it was read.
 import { ConflictError, InputError, LimitError } from "./errors.js";
-import { type PathKey, applyChanges, buildTree, commitAt, flatten, keyOf, validPath } from "./files.js";
-import { type Commit, type RawEntry, encodeCommit } from "./format/objects.js";
+import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
+import { type Commit, encodeCommit } from "./format/objects.js";
 import { type RefChange, moveRefs, validRefName } from "./refs.js";
 import type { Limits } from "./seams.js";
 import type { Sql } from "./sql.js";
 import { getRef, putObject } from "./storage.js";
+import { type Content, editTree } from "./trees.js";
 
 export interface Person {
   name: string;
@@ -41,6 +42,14 @@ export function checkCommit(c: CommitInput, branch: string, limits: Limits) {
 
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
+  const written = Object.entries(c.changes).flatMap(([path, content]) => (content === null ? [] : [path]));
+
+  for (const p of written) {
+    const under = written.find((q) => q.startsWith(`${p}/`));
+
+    if (under !== undefined) throw new InputError(`${p} and ${under}: a path can't be a file and a directory at once`);
+  }
+
   for (const [path, content] of Object.entries(c.changes)) {
     if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path}`);
 
@@ -57,15 +66,12 @@ export async function writeCommit(tx: Sql, branch: string, c: CommitInput): Prom
 
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
-  const files = current ? await flatten(tx, (await commitAt(tx, current)).commit.tree) : new Map<PathKey, RawEntry>();
-  const changes = Object.entries(c.changes).map(([path, content]): [PathKey, string | Uint8Array | null] => [keyOf(path), content]);
-
-  await applyChanges(files, changes, (content) => putObject(tx, "blob", Buffer.from(content)));
-
+  const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)));
   const who = c.author ?? GROVE;
 
   const commit: Commit = {
-    tree: await buildTree(tx, files),
+    tree,
     parents: current ? [current] : [],
     author: signature(who, at),
     committer: signature(who, at),
@@ -75,8 +81,9 @@ export async function writeCommit(tx: Sql, branch: string, c: CommitInput): Prom
   const oid = await putObject(tx, "commit", encodeCommit(commit));
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
-  // The branch was read in this transaction, its name checked and its objects written whole: the move can't be refused.
-  if (!result?.ok) throw new Error(`commit: ${result?.reason ?? "no result"}`);
+  // The branch was read in this transaction and its name checked; what can still refuse the move
+  // is git's check of what the commit holds, such as a .gitmodules git would refuse.
+  if (!result?.ok) throw new InputError(`commit refused: ${result?.reason ?? "no result"}`);
 
   return { commit: oid, moved: result.change };
 }

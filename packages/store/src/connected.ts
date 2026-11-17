@@ -3,11 +3,14 @@
 // checks (format/fsck.ts). Every new object waits in quarantine until a ref move checks it; an
 // object out of quarantine is known whole, so the walk stops there, as git's connectivity check
 // stops at what the existing refs reach. A push's walk covers what it brought; a commit's, the
-// few objects it wrote.
-import { fsckObject } from "./format/fsck.js";
+// few objects it wrote. A new tree's .gitmodules and .gitattributes are read and checked too,
+// new or not, as git's fsck_finish does.
+import { fsckObject, specialFiles } from "./format/fsck.js";
+import { type SpecialFile, specialFileProblem } from "./format/gitmodules.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseRawTree, parseTag } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import { type Sql, inBatches, marks } from "./sql.js";
+import { getObject } from "./storage.js";
 
 interface Want {
   oid: string;
@@ -65,6 +68,7 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
   const typeOf = new Map<string, ObjectType>();
   const checked: string[] = [];
   const trusted = new Set<string>();
+  const special = new Map<string, SpecialFile>();
   let frontier: Want[] = [{ oid: tip, type }];
 
   while (frontier.length) {
@@ -98,10 +102,19 @@ export async function checkConnected(d: Sql, tip: string, type: ObjectType | nul
 
       if (problem !== null) return { ok: false, reason: `${t} ${w.oid}: ${problem}` };
 
+      if (t === "tree") for (const f of specialFiles(data)) special.set(f.oid, f.kind);
+
       next.push(...named(t, data));
     }
 
     frontier = next;
+  }
+
+  // One at a time: each is at most a file's limit. The walk found them all.
+  for (const [oid, kind] of special) {
+    const problem = specialFileProblem(kind, (await getObject(d, oid))?.data ?? Buffer.alloc(0));
+
+    if (problem !== null) return { ok: false, reason: `blob ${oid}: ${problem}` };
   }
 
   return { ok: true, checked, trusted };

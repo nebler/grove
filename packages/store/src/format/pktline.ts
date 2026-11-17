@@ -1,4 +1,5 @@
 // pkt-lines: git's framing for its protocol, and side-band packets inside them.
+import { InputError } from "../errors.js";
 
 export function pkt(data: string | Uint8Array): Buffer {
   const body = data instanceof Uint8Array ? Buffer.from(data) : Buffer.from(data, "utf8");
@@ -25,9 +26,12 @@ export function readPktLines(buf: Buffer, start = 0): PktLines {
   let p = start;
 
   while (p + 4 <= buf.length) {
-    const len = parseInt(buf.subarray(p, p + 4).toString("ascii"), 16);
+    const head = buf.subarray(p, p + 4).toString("latin1");
 
-    if (Number.isNaN(len)) throw new Error(`bad pkt-line length at ${p}`);
+    // Four hex digits exactly, as git's packet_length: parseInt alone takes "00zz" as 0.
+    if (!/^[0-9a-fA-F]{4}$/.test(head)) throw new InputError(`bad pkt-line length at ${p}`);
+
+    const len = Number.parseInt(head, 16);
 
     if (len === 0) return { lines, end: p + 4, flushed: true };
 
@@ -37,7 +41,7 @@ export function readPktLines(buf: Buffer, start = 0): PktLines {
       continue;
     }
 
-    if (len < 4 || p + len > buf.length) throw new Error(`truncated pkt-line at ${p}`);
+    if (len < 4 || p + len > buf.length) throw new InputError(`truncated pkt-line at ${p}`);
 
     lines.push(buf.subarray(p + 4, p + len));
     p += len;

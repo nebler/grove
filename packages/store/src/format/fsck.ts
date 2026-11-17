@@ -1,10 +1,13 @@
 // Whether a commit, tree or tag is well formed, by the rules `git fsck --strict` and
-// `git index-pack --strict` apply (git's fsck.c: its errors, and the warnings --strict makes
-// errors). An object git would refuse is refused; in a few corners this is stricter than git: an
-// uppercase oid, a date with a leading space, and a file mode git only notes (it reads 100645 as
-// 100644; here only 100664, which old git wrote, passes). Not checked: what a .gitmodules or
-// .gitattributes blob says (only that it is a file and not a symlink).
-// https://github.com/git/git/blob/v2.47.0/fsck.c
+// `git index-pack --strict` (as `receive.fsckObjects` runs it) apply: git's fsck.c errors, and
+// the warnings --strict makes errors. What a .gitmodules or .gitattributes says is
+// gitmodules.ts's, checked once the walk (connected.ts) knows which blobs have those names. An
+// object git refuses is refused; in a few corners this is stricter than git: an uppercase oid, a
+// date with a leading space, a file mode git only notes (it reads 100645 as 100644; here only
+// 100664, which old git wrote, passes), and a .gitattributes that is a symlink (git notes it).
+// https://github.com/git/git/blob/v2.50.0/fsck.c
+import { isDotGit, isDotGitattributes, isDotGitmodules } from "./dotnames.js";
+import type { SpecialFile } from "./gitmodules.js";
 import { type ObjectType, type RawEntry, SUBMODULE_MODE, TREE_MODE, ZERO, isObjectType, parseRawTree, sortKey } from "./objects.js";
 
 const OID_LINE = /^[0-9a-f]{40}$/;
@@ -120,53 +123,54 @@ const MODES = new Set(["100644", "100755", "100664", "120000", TREE_MODE, SUBMOD
 
 const LINK_MODE = "120000";
 
-// HFS+ ignores these code points in names, so ".g‌it" is .git there.
-const HFS_IGNORED = /[‌-‏‪-‮⁪-⁯﻿]/g;
+// fsck.c's max_tree_entry_len: a longer name is git's largePathname.
+const MAX_NAME = 4096;
 
-/**
- * Whether `name` is `.<base>` on some filesystem: case-insensitively, with HFS+'s ignored code
- * points or NTFS's trailing dots and spaces and stream suffix, or as NTFS's short name.
- */
-function isDotName(name: Buffer, base: string, shorts: RegExp): boolean {
-  const hfs = name.toString("utf8").replace(HFS_IGNORED, "").toLowerCase();
+/** The special file an entry's name makes it, if any. */
+function specialOf(e: RawEntry): SpecialFile | null {
+  if (isDotGitmodules(e.name)) return "gitmodules";
 
-  if (hfs === `.${base}`) return true;
-
-  return name.toString("latin1").split("\\").some((part) => {
-    const ntfs = part.split(":")[0]?.toLowerCase().replace(/[. ]+$/, "") ?? "";
-
-    return ntfs === `.${base}` || shorts.test(ntfs);
-  });
+  return isDotGitattributes(e.name) ? "gitattributes" : null;
 }
-
-/** Whether a name is .git on some filesystem (HFS+'s and NTFS's spellings included). */
-export const isDotGit = (name: Buffer) => isDotName(name, "git", /^git~1$/);
 
 /** .gitmodules and .gitattributes: git reads them, so each must be a file, and not a symlink. */
 function specialFile(e: RawEntry): string | null {
-  const gitmodules = isDotName(e.name, "gitmodules", /^(gitmod|gi7eba)~[1-9]$/);
+  const kind = specialOf(e);
 
-  if (!gitmodules && !isDotName(e.name, "gitattributes", /^(gitatt|gi7d29)~[1-9]$/)) return null;
+  if (kind === null) return null;
 
-  const what = gitmodules ? ".gitmodules" : ".gitattributes";
+  if (e.mode === LINK_MODE) return `.${kind} is a symbolic link`;
 
-  if (e.mode === LINK_MODE) return `${what} is a symbolic link`;
-
-  return e.mode === TREE_MODE || e.mode === SUBMODULE_MODE ? `${what} is not a file` : null;
+  return e.mode === TREE_MODE || e.mode === SUBMODULE_MODE ? `.${kind} is not a file` : null;
 }
 
 function entryProblem(e: RawEntry): string | null {
+  const name = e.name.toString("latin1");
+
   if (!/^[0-7]+$/.test(e.mode)) return "malformed mode";
 
-  if (!MODES.has(e.mode)) return e.mode.startsWith("0") ? "zero-padded mode" : `bad mode ${e.mode}`;
+  if (e.mode.startsWith("0")) return "zero-padded mode";
 
-  const name = e.name.toString("latin1");
+  if (!MODES.has(e.mode)) return `bad mode ${e.mode}`;
 
   if (name === "" || name === "." || name === ".." || name.includes("/")) return `bad name "${name}"`;
 
+  if (e.name.length > MAX_NAME) return `a name over ${MAX_NAME} bytes`;
+
   if (isDotGit(e.name)) return "an entry named .git";
 
-  return e.oid === ZERO ? "a null oid" : specialFile(e);
+  if (e.oid === ZERO) return "a null oid";
+
+  return specialFile(e);
+}
+
+/** The blobs a well-formed tree names .gitmodules or .gitattributes (as files), whose content git checks too. */
+export function specialFiles(tree: Buffer): { oid: string; kind: SpecialFile }[] {
+  return parseRawTree(tree).flatMap((e) => {
+    const kind = specialOf(e);
+
+    return kind && e.mode !== LINK_MODE ? [{ oid: e.oid, kind }] : [];
+  });
 }
 
 /** fsck.c's fsck_tree: entries parse, have git's modes and plain names, are sorted, and no name repeats. */

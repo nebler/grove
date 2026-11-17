@@ -48,7 +48,7 @@ export async function getObject(d: Sql, oid: string): Promise<GitObject | null> 
 
 /**
  * An object a caller names by id: only one out of quarantine, which a ref has reached. Objects a
- * refused push left, or a fork set aside (`keepOnly`), stay unreadable until gc decides.
+ * refused push left, or a fork set aside (lifecycle.ts's `seal`), stay unreadable until gc decides.
  */
 export async function getPublished(d: Sql, oid: string): Promise<GitObject | null> {
   const [r] = await d.execute<ObjectRow>(
@@ -83,14 +83,28 @@ export async function putDelta(d: Sql, oid: string, delta: StoredDelta) {
   await d.execute("INSERT OR IGNORE INTO deltas (oid, base, size, z) VALUES (?, ?, ?, ?)", oid, delta.base, delta.size, delta.z);
 }
 
-/** Loads many stored objects with one query per few hundred. */
-export async function getMany(d: Sql, oids: string[]): Promise<Map<string, StoredObject>> {
+/** Loads many stored objects with one query per few hundred; with `types`, only objects of those types. */
+export async function getMany(d: Sql, oids: string[], types?: ObjectType[]): Promise<Map<string, StoredObject>> {
   const out = new Map<string, StoredObject>();
+  const only = types ? ` AND type IN (${types.map((t) => `'${t}'`).join(",")})` : "";
 
   await inBatches(oids, async (part) => {
-    const rows = await d.execute<ObjectRow>(`SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
+    const rows = await d.execute<ObjectRow>(`SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(part.length)})${only}`, ...part);
 
     for (const r of rows) out.set(r.oid, storedObject(r));
+  });
+
+  return out;
+}
+
+/** What each of `oids` takes stored (compressed) in `table`, without reading it. */
+export async function storedSizes(d: Sql, table: "objects" | "deltas", oids: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+
+  await inBatches(oids, async (part) => {
+    const rows = await d.execute<{ oid: string; n: number }>(`SELECT oid, length(z) AS n FROM ${table} WHERE oid IN (${marks(part.length)})`, ...part);
+
+    for (const r of rows) out.set(r.oid, r.n);
   });
 
   return out;
@@ -179,19 +193,26 @@ export interface Metrics {
   bytes: number;
   /** What they take compressed. */
   storedBytes: number;
+  /** What the deltas they were pushed as take beside them, compressed. */
+  deltaBytes: number;
 }
 
+/** Counts and sums over every object: a scan of the tables, for a host's diagnostics, not a request's path. */
 export async function metricsOf(d: Sql): Promise<Metrics> {
   const [n] = await d.execute<{ n: number; size: number; stored: number }>(
     "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects");
 
-  return { objects: n?.n ?? 0, bytes: n?.size ?? 0, storedBytes: n?.stored ?? 0 };
+  const [dz] = await d.execute<{ stored: number }>("SELECT coalesce(sum(length(z)), 0) AS stored FROM deltas");
+
+  return { objects: n?.n ?? 0, bytes: n?.size ?? 0, storedBytes: n?.stored ?? 0, deltaBytes: dz?.stored ?? 0 };
 }
 
-/** Empties every table. */
-export async function clearAll(d: Sql) {
+/** Empties every table, then runs `after` in the same transaction. */
+export async function clearAll(d: Sql, after: (tx: Sql) => Promise<void>) {
   await d.transaction(async (tx) => {
     for (const table of ["objects", "deltas", "quarantine", "exports", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+
+    await after(tx);
   });
 }
 

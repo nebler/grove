@@ -8,59 +8,8 @@ import { decodePage, decodeRows } from "../src/copy-pages.js";
 import { ConflictError, InputError, LimitError, ReadOnlyError } from "../src/errors.js";
 import { ZERO } from "../src/format/objects.js";
 import { Repository } from "../src/repository.js";
-import type { Hooks } from "../src/seams.js";
-import type { Sql } from "../src/sql.js";
-import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
-
-const text = (b: Uint8Array | null) => (b === null ? null : Buffer.from(b).toString("utf8"));
-const author = { name: "agent", email: "agent@grove" };
-
-async function newRepo(sql: Sql = memorySql(), hooks: Hooks = {}): Promise<Repository> {
-  const repo = new Repository(sql, { hooks, limits: { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20 } });
-
-  await repo.init({ defaultBranch: "main" });
-
-  return repo;
-}
-
-/** A git repository with two commits on main, a branch and an annotated tag. */
-function source(): Git {
-  const git = new Git();
-
-  git.write("README.md", "hello\n");
-  git.write("a/b/deep.txt", "deep\n");
-  git.commit("first");
-  git.write("README.md", "hello again\n");
-  git.commit("second");
-  git.run("branch", "feature");
-  git.run("tag", "-a", "v1", "-m", "tag");
-
-  return git;
-}
-
-/** Pushes `git`'s revisions to `repo` as git would: a pack of all of them, then each ref (`ref` or `ref=rev`) created. */
-async function push(git: Git, repo: Repository, refs: string[]) {
-  const pairs = refs.map((r) => {
-    const [name = r, rev = r] = r.split("=");
-
-    return { name: name.startsWith("refs/") ? name : `refs/heads/${name}`, rev };
-  });
-
-  const pack = git.pack(pairs.map((p) => p.rev), "--delta-base-offset");
-
-  return repo.receive(pack, pairs.map((p) => ({ name: p.name, expect: null, to: git.run("rev-parse", p.rev) })));
-}
-
-/** Reads a pack `repo` sends into a fresh git repository, which fsck checks; returns its object count. */
-async function fetchInto(repo: Repository, want: string[], common: string[] = [], thin = false): Promise<{ objects: number; pack: Buffer }> {
-  const stream = await repo.send(want, common, { ofs: true, thin });
-  const parts: Buffer[] = [];
-
-  for await (const c of stream.chunks) parts.push(c);
-
-  return { objects: stream.objects, pack: Buffer.concat(parts) };
-}
+import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
 
 describe("Repository: files", () => {
   it("commits files and reads them back", async () => {
@@ -258,110 +207,6 @@ describe("Repository: packs", () => {
   });
 });
 
-describe("Repository: crashes and gc", () => {
-  it("a push killed between its objects and its refs: its mark is on disk; a restart turns it into a gc that clears it", async () => {
-    const git = source();
-    const sql = memorySql();
-
-    let reached = () => {};
-
-    const atHook = new Promise<void>((r) => {
-      reached = r;
-    });
-
-    // The process dies here: the push never goes on, so nothing after this point runs.
-    const dying = await newRepo(sql, { beforeRefUpdate: async () => {
-      reached();
-      await new Promise<never>(() => {});
-    } });
-
-    try {
-      await push(git, await newRepo(sql), ["main=main~1"]);
-
-      const before = await dying.refs();
-
-      void push(git, dying, ["main"]);
-      await atHook;
-      assert.equal((await sql.execute("SELECT 1 FROM meta WHERE k = 'pushStarted'")).length, 1);
-
-      const restarted = await newRepo(sql);
-
-      assert.deepEqual(await restarted.refs(), before);
-      assert.equal(await restarted.needsGc(), true);
-      // Repeatable until a gc completes: a host that crashed before scheduling it asks again.
-      assert.equal(await restarted.needsGc(), true);
-
-      const gc = await restarted.gc();
-
-      assert.ok("deleted" in gc && gc.deleted === 3, JSON.stringify(gc));
-      assert.equal(await restarted.needsGc(), false);
-
-      const main1 = git.run("rev-parse", "main~1");
-
-      git.verifyPack((await fetchInto(restarted, [main1])).pack, main1);
-    } finally {
-      git.remove();
-    }
-  });
-
-  it("a push that throws between its objects and its refs leaves the refs and marks the repository for gc", async () => {
-    const git = source();
-    const sql = memorySql();
-    const failing = await newRepo(sql, { beforeRefUpdate: async () => Promise.reject(new Error("database gone")) });
-
-    try {
-      await push(git, await newRepo(sql), ["main=main~1"]);
-      await assert.rejects(push(git, failing, ["main"]).then(() => undefined), /database gone/);
-      assert.equal(await failing.needsGc(), true);
-      assert.ok("deleted" in (await failing.gc()));
-      assert.equal(await failing.needsGc(), false);
-    } finally {
-      git.remove();
-    }
-  });
-
-  it("gc gives up when a ref moves while it marks, and deletes nothing the move needs", async () => {
-    const inner = memorySql();
-    let release = () => {};
-    let marked = () => {};
-
-    const marking = new Promise<void>((r) => {
-      marked = r;
-    });
-
-    // Holds gc after its marking (its last read is of the deltas) until a commit has begun.
-    const sql: Sql = {
-      transaction: (fn) => inner.transaction(fn),
-      execute: async (query, ...params) => {
-        if (query === "SELECT oid, size FROM deltas") {
-          marked();
-          await new Promise<void>((r) => {
-            release = r;
-          });
-        }
-
-        return inner.execute(query, ...params);
-      },
-    };
-
-    const repo = await newRepo(sql);
-    const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" });
-
-    await repo.updateRefs([{ name: "refs/heads/main", expect: a, to: null }]);
-
-    const racing = repo.gc();
-
-    await marking;
-
-    // The commit reuses the blob of `a`, which gc marked dead.
-    const { commit: b } = await repo.commit({ changes: { b: "1" }, message: "2" });
-
-    release();
-    assert.deepEqual(await racing, { deferred: "a ref moved or a read began during gc" });
-    assert.equal(text(await repo.read(b, "b")), "1");
-  });
-});
-
 describe("Repository: copy", () => {
   it("copies a repository page by page into an empty one, and resumes after a stop", async () => {
     const git = source();
@@ -372,11 +217,11 @@ describe("Repository: copy", () => {
     try {
       await push(git, from, ["main", "feature", "refs/tags/v1"]);
 
-      let cursor = await to.copyFrom("ns/src");
+      let cursor = await to.copyFrom("ns/src", 1);
       let pages = 0;
 
       while (cursor !== null) {
-        cursor = await to.importPage(await from.exportPage(cursor));
+        cursor = await to.importPage(await from.exportPage(cursor), 1);
         pages++;
 
         // Stop half-way once, as a killed copy would, and resume from what was recorded; a gc
@@ -385,14 +230,14 @@ describe("Repository: copy", () => {
           const restarted = await newRepo(sql);
 
           assert.deepEqual(await restarted.gc(), { deferred: "a copy is under way" });
-          cursor = await restarted.copyFrom("ns/src");
+          cursor = await restarted.copyFrom("ns/src", 1);
         }
       }
 
       assert.deepEqual(await to.refs(), await from.refs());
       assert.deepEqual(await to.metrics(), await from.metrics());
       assert.equal(await to.copiedFrom(), "ns/src");
-      assert.equal(await to.copyFrom("ns/src"), null, "done stays done");
+      assert.equal(await to.copyFrom("ns/src", 1), null, "done stays done");
     } finally {
       git.remove();
     }
@@ -407,7 +252,7 @@ describe("Repository: copy", () => {
       await push(git, from, ["main", "feature", "refs/tags/v1"]);
 
       const head = git.run("rev-parse", "main");
-      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src")) ?? ""));
+      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1);
 
       // A force-push and deletes leave the captured commit unreachable from the source's refs.
       await from.updateRefs([
@@ -418,9 +263,9 @@ describe("Repository: copy", () => {
       const gc = await from.gc();
 
       assert.ok("deleted" in gc && gc.deleted === 0, `the export session keeps the captured graph: ${JSON.stringify(gc)}`);
-      await assert.rejects(to.copyFrom("ns/other"), /a copy of ns\/src, not of ns\/other/);
+      await assert.rejects(to.copyFrom("ns/other", 1), /a copy of ns\/src, not of ns\/other/);
 
-      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor));
+      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1);
 
       assert.equal(await to.resolve("main"), head);
       assert.equal((await to.readCommit(head))?.oid, head);
@@ -441,11 +286,11 @@ describe("Repository: copy", () => {
 
     const pages: Buffer[] = [];
 
-    for (let cursor = await to.copyFrom("ns/src"); cursor !== null;) {
+    for (let cursor = await to.copyFrom("ns/src", 1); cursor !== null;) {
       const page = await from.exportPage(cursor);
 
       pages.push(page);
-      cursor = await to.importPage(page);
+      cursor = await to.importPage(page, 1);
     }
 
     const over = pages.filter((p) => p.length > PAGE_BYTES);
@@ -464,14 +309,14 @@ describe("Repository: copy", () => {
     try {
       await push(git, from, ["main", "feature"]);
 
-      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src")) ?? ""));
+      let cursor = await to.importPage(await from.exportPage((await to.copyFrom("ns/src", 1)) ?? ""), 1);
 
       // The copy stalls past its session, the source moves on, and its gc runs.
       await sql.execute("UPDATE exports SET expires = 0");
       await from.updateRefs([{ name: "refs/heads/feature", expect: git.run("rev-parse", "feature"), to: null }]);
       assert.ok("deleted" in (await from.gc()));
 
-      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor));
+      while (cursor !== null) cursor = await to.importPage(await from.exportPage(cursor), 1);
 
       assert.deepEqual(await to.refs(), await from.refs());
       git.verifyPack((await fetchInto(to, [git.run("rev-parse", "main")])).pack, git.run("rev-parse", "main"));

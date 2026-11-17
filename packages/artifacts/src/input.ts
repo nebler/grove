@@ -86,12 +86,17 @@ export interface ForkOpts {
 }
 
 /** What a fork does to the new repo: Cloudflare's fork options that change it. */
-export interface ForkPolicy {
+export interface ForkOptions {
   readOnly: boolean;
   defaultBranchOnly: boolean;
 }
 
-export interface CheckedFork extends ForkPolicy {
+/** The options as they travel to the host, with the runner's fence (Operation.fence), which each write they make carries. */
+export interface ForkPolicy extends ForkOptions {
+  fence: number;
+}
+
+export interface CheckedFork extends ForkOptions {
   description: string | null;
 }
 
@@ -102,11 +107,14 @@ export function forkOpts(opts: unknown): CheckedFork {
   return { description: str(o, "description") ?? null, readOnly: bool(o, "readOnly"), defaultBranchOnly: o.get("defaultBranchOnly") !== false };
 }
 
-/** A fork's policy as it travels to the new repo (Rivet's fork input, for one): checked again on arrival. */
+/** A fork's policy as it travels to the new repo (a host's request): checked again on arrival. */
 export function forkPolicy(input: unknown): ForkPolicy {
-  const { readOnly, defaultBranchOnly } = forkOpts(input);
+  const o = checkOpts(input, { readOnly: "boolean", defaultBranchOnly: "boolean", fence: "integer" });
+  const fence = o.get("fence");
 
-  return { readOnly, defaultBranchOnly };
+  if (typeof fence !== "number" || fence < 1) fail("INVALID_INPUT", "a fork's policy needs its fence");
+
+  return { readOnly: bool(o, "readOnly"), defaultBranchOnly: bool(o, "defaultBranchOnly"), fence };
 }
 
 export interface ListOpts {

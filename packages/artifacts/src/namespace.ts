@@ -6,14 +6,15 @@
 // Making a repo is an operation, recorded before the host does anything: its own id, all the
 // caller asked for, and a lease its runner renews while it works. A retry of the same request
 // takes the operation over once the lease lapses (its runner died); any other request for the
-// name is refused. Each step is conditional on the operation and the lease, so a runner that
-// lost its lease changes nothing. Deleting turns the row into a tombstone (`doomed`, by id)
-// before the host destroys anything; a restart finishes what a tombstone names.
+// name is refused. Each step here is conditional on the operation and the lease, and each write
+// the host makes on the new repo on the runner's fence (Operation.fence), so a runner that lost
+// its lease changes nothing. Deleting turns the row into a tombstone (`doomed`, by id) before the
+// host destroys anything; a restart finishes what a tombstone names.
 import { randomBytes } from "node:crypto";
 import type { Access, Sql } from "grove-store";
 import { fail } from "./errors.js";
 import { type Scope, checkName } from "./input.js";
-import { type Intent, type Kind, type Operation, type RepoRow, SCHEMA, STATE_OF, intentOf, isFork, isMaking, operationOf, sameIntent } from "./repos.js";
+import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, intentOf, isFork, isMaking, migrate, nextFence, operationOf, sameIntent } from "./repos.js";
 import { type TokenInfo, type TokenResult, deleteTokens, issueToken, listTokens, revokeToken, tokenAccess } from "./tokens.js";
 
 export type { Intent, Kind, Operation, RepoRow, RepoState } from "./repos.js";
@@ -39,8 +40,8 @@ export class Namespace {
     this.#sql = sql;
   }
 
-  async migrate(): Promise<void> {
-    for (const statement of SCHEMA) await this.#sql.execute(statement);
+  migrate(): Promise<void> {
+    return migrate(this.#sql);
   }
 
   async #row(d: Sql, name: string): Promise<RepoRow | undefined> {
@@ -68,7 +69,7 @@ export class Namespace {
           name, random(16), STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
           intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), random(16), lease, until);
 
-        return operationOf(await this.#mustRow(tx, name));
+        return operationOf(await this.#mustRow(tx, name), await nextFence(tx));
       }
 
       const sameKind = (kind === "fork") === isFork(row);
@@ -79,7 +80,7 @@ export class Namespace {
 
       await tx.execute("UPDATE repos SET lease = ?, lease_until = ?, updated_at = ? WHERE name = ?", lease, until, now(), name);
 
-      return operationOf({ ...row, lease });
+      return operationOf({ ...row, lease }, await nextFence(tx));
     });
   }
 
@@ -193,6 +194,11 @@ export class Namespace {
 
       return row.id;
     });
+  }
+
+  /** A push moved a ref of the incarnation `id` at `at` (an ISO date): what list and get show as lastPushAt. */
+  async pushed(id: string, at: string): Promise<void> {
+    await this.#sql.execute("UPDATE repos SET last_push_at = ? WHERE id = ? AND (last_push_at IS NULL OR last_push_at < ?)", at, id, at);
   }
 
   /** The host destroyed the incarnation. */

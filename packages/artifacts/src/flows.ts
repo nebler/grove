@@ -2,24 +2,28 @@
 // the namespace, has the host do the work on the repo's incarnation, then finishes. Hosts give
 // the work (`RepoHost`) and the namespace's state (`NamespaceState`: a local Namespace, or a
 // stub calling one elsewhere).
-import { type Repository, fullRef } from "grove-store";
+import type { Repository } from "grove-store";
 import { fail } from "./errors.js";
 import type { CheckedCreate, CheckedFork, ForkPolicy } from "./input.js";
-import type { Intent, Namespace, Operation, RepoRow, TokenResult } from "./namespace.js";
+import { type Intent, LEASE_MS, type Namespace, type Operation, type RepoRow, type TokenResult } from "./namespace.js";
 
 export type NamespaceState = Pick<Namespace, "begin" | "renew" | "becomeCopy" | "finish" | "abandon" | "get" | "beginDelete" | "finishDelete" | "doomed">;
 
 /** What a host's fork of a repo's database came to. */
 export type ForkOutcome = "forked" | "exists" | "too-deep";
 
-/** The work only a host can do on a repo's database, addressed by its incarnation's id. */
+/**
+ * The work only a host can do on a repo's database, addressed by its incarnation's id. Every
+ * write on a fork or copy carries `policy.fence` (Repository.seal, copyFrom, importPage), so a
+ * runner a retry overtook lands nothing; `init` only fills in what a new database lacks.
+ */
 export interface RepoHost {
   /** Makes the empty database of `id`, with its settings. Safe to repeat. */
   init(id: string, opts: { defaultBranch: string; readOnly: boolean }): Promise<void>;
   /**
-   * Forks `from`'s database into `to`'s, with `policy` applied before it resolves. "exists": an
-   * earlier try of this operation made it (no one else uses `to`). "too-deep": the host refuses
-   * to fork this one; it gets copied.
+   * Forks `from`'s database into `to`'s, then applies `policy` (`applyForkPolicy`), "exists"
+   * included, before it resolves. "exists": an earlier try of this operation made it (no one
+   * else uses `to`). "too-deep": the host refuses to fork this one; it gets copied.
    */
   fork(from: string, to: string, policy: ForkPolicy): Promise<ForkOutcome>;
   /** Copies `from` into the new `to` (see Repository.copyFrom), then applies `policy`. Resumable; calls `keepAlive` as it goes. */
@@ -44,10 +48,34 @@ async function destroyDoomed(ns: NamespaceState, host: RepoHost, id: string) {
   await ns.finishDelete(id);
 }
 
+/**
+ * Runs `work` with `o`'s lease renewed every third of its length, so a delete or a retry doesn't
+ * take over a runner waiting on a slow host (a large fork). A renewal that finds the make taken
+ * over makes the work fail once it returns; the host's writes are fenced meanwhile.
+ */
+async function renewing<T>(ns: NamespaceState, o: Operation, work: () => Promise<T>): Promise<T> {
+  const lost: Error[] = [];
+
+  const timer = setInterval(() => {
+    ns.renew(o).catch((e: Error) => lost.push(e));
+  }, LEASE_MS / 3);
+
+  try {
+    const result = await work();
+    const [e] = lost;
+
+    if (e) throw e;
+
+    return result;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 /** Runs a make's host work and finishes it; on any failure the runner lets go, and destroys what it made if a delete took the repo over meanwhile. */
 async function make<T>(ns: NamespaceState, host: RepoHost, o: Operation, work: () => Promise<T>): Promise<T & Made> {
   try {
-    const extra = await work();
+    const extra = await renewing(ns, o, work);
 
     return { ...extra, ...(await ns.finish(o)) };
   } catch (e) {
@@ -86,7 +114,7 @@ export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: st
   const o = await ns.begin(name, "fork", intent);
   // begin resumes only a fork with this intent, so the recorded one has its source.
   const fork = o.intent.fork ?? fail("INTERNAL_ERROR", `repo ${name} is being made, not forked`);
-  const policy: ForkPolicy = { readOnly: o.intent.readOnly, defaultBranchOnly: fork.defaultBranchOnly };
+  const policy: ForkPolicy = { readOnly: o.intent.readOnly, defaultBranchOnly: fork.defaultBranchOnly, fence: o.fence };
 
   return make(ns, host, o, async () => {
     const started = performance.now();
@@ -115,19 +143,20 @@ export async function deleteRepo(ns: NamespaceState, host: RepoHost, name: strin
   return true;
 }
 
-/** Finishes the deletes a crash interrupted. Half-made repos wait for their caller's retry, or a delete. */
-export async function finishDeletes(ns: NamespaceState, host: RepoHost): Promise<void> {
-  for (const id of await ns.doomed()) await destroyDoomed(ns, host, id);
+/**
+ * Finishes the deletes a crash interrupted, each on its own: one whose destroy fails stays a
+ * tombstone for the next try and doesn't stop the others. Returns the failures. Half-made repos
+ * wait for their caller's retry, or a delete.
+ */
+export async function finishDeletes(ns: NamespaceState, host: RepoHost): Promise<Error[]> {
+  const failed: Error[] = [];
+
+  for (const id of await ns.doomed()) await destroyDoomed(ns, host, id).catch((e: Error) => failed.push(e));
+
+  return failed;
 }
 
-/** Applies a fork's options to the new repo: only the default branch kept, and read-only last. */
+/** Applies a fork's options to the new repo, as its last write: only the default branch kept, read-only or not (Repository.seal). */
 export async function applyForkPolicy(repo: Repository, policy: ForkPolicy): Promise<void> {
-  // The source may have been read-only; the fork's refs are trimmed before its own setting lands.
-  await repo.configure({ readOnly: false });
-
-  // The dropped branches' objects are set aside unreadable, and the host's gc removes them.
-  if (policy.defaultBranchOnly) await repo.keepOnly(fullRef((await repo.settings()).defaultBranch));
-
-  await repo.configure({ readOnly: policy.readOnly });
-  await repo.clearPushTime();
+  await repo.seal({ readOnly: policy.readOnly, defaultBranchOnly: policy.defaultBranchOnly }, policy.fence);
 }

@@ -1,39 +1,11 @@
-// Git as the oracle for which objects a ref may name: every object below is judged by
-// `git fsck --strict` in a fresh repository and by grove's quarantine check (a ref move), and
-// the two verdicts must agree, except where grove is stricter on purpose (STRICTER).
+// Git as the oracle for commits, tags and trees: each is judged by `git fsck --strict` and by
+// grove's quarantine check, and the verdicts must agree, except where grove is stricter on
+// purpose (STRICTER). Names and special files are in names.test.ts.
 import assert from "node:assert/strict";
-import { cpSync } from "node:fs";
-import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { ObjectType } from "../src/format/objects.js";
-import { Repository } from "../src/repository.js";
-import { putObject } from "../src/storage.js";
+import { type Base, base, disagreements, raw, tree } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
-import { memorySql } from "./sqlite.js";
-
-const BLOB = Buffer.from("x\n");
-const raw = (s: string) => Buffer.from(s, "latin1");
-
-/** A tree of `entries` as given (mode, name, oid), in that order: no sorting, no checks. */
-function tree(entries: [string, string, string][]): Buffer {
-  return Buffer.concat(entries.flatMap(([mode, name, oid]) => [raw(`${mode} ${name}\0`), Buffer.from(oid, "hex")]));
-}
-
-interface Base {
-  blob: string;
-  tree: string;
-  commit: string;
-}
-
-/** The objects every case may name: a blob, a tree holding it, a commit of that tree. */
-function base(git: Git): Base {
-  const blob = git.bytes(BLOB, "hash-object", "-w", "--stdin").toString().trim();
-  const t = tree([["100644", "a", blob]]);
-  const treeOid = git.bytes(t, "hash-object", "-w", "-t", "tree", "--stdin").toString().trim();
-  const commit = git.bytes(raw(`tree ${treeOid}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nc\n`), "hash-object", "-w", "-t", "commit", "--stdin").toString().trim();
-
-  return { blob, tree: treeOid, commit };
-}
 
 type Case = [string, ObjectType, (b: Base) => Buffer];
 
@@ -98,42 +70,6 @@ const CASES: Case[] = [
   ["a truncated entry", "tree", (b) => tree([["100644", "a", b.blob]]).subarray(0, 20)],
 ];
 
-/** Git's verdict: does `git fsck --strict` pass with a ref at the object, in a copy of `template`? */
-async function gitAccepts(template: Git, b: Base, type: ObjectType, make: Case[2]): Promise<boolean> {
-  const git = new Git();
-
-  try {
-    cpSync(join(template.dir, ".git"), join(git.dir, ".git"), { recursive: true });
-
-    const oid = (await git.bytesAsync(make(b), "hash-object", "--literally", "-w", "-t", type, "--stdin")).toString().trim();
-
-    await git.bytesAsync(Buffer.alloc(0), "update-ref", "refs/tags/x", oid);
-    await git.bytesAsync(Buffer.alloc(0), "fsck", "--strict", "--no-dangling");
-
-    return true;
-  } catch {
-    return false;
-  } finally {
-    git.remove();
-  }
-}
-
-/** grove's verdict: does a ref move to the object pass the quarantine check? */
-async function groveAccepts(b: Base, type: ObjectType, make: Case[2]): Promise<boolean> {
-  const sql = memorySql();
-  const repo = new Repository(sql);
-
-  await repo.init({ defaultBranch: "main" });
-  await putObject(sql, "blob", BLOB);
-  await putObject(sql, "tree", tree([["100644", "a", b.blob]]));
-  await putObject(sql, "commit", raw(`tree ${b.tree}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nc\n`));
-
-  const oid = await putObject(sql, type, make(b));
-  const { results } = await repo.updateRefs([{ name: "refs/tags/x", expect: null, to: oid }]);
-
-  return results[0]?.ok === true;
-}
-
 describe("objects a ref may name, judged by git fsck --strict", () => {
   const template = new Git();
   let b: Base;
@@ -145,16 +81,8 @@ describe("objects a ref may name, judged by git fsck --strict", () => {
   after(() => template.remove());
 
   it(`agrees with git on ${CASES.length} commits, tags and trees, well formed and not`, async () => {
-    const disagree: string[] = [];
-    const verdicts = await Promise.all(CASES.map(([, type, make]) => gitAccepts(template, b, type, make)));
+    const judged = CASES.map(([what, type, make]): [string, { type: ObjectType; data: Buffer }] => [what, { type, data: make(b) }]);
 
-    for (const [i, [what, type, make]] of CASES.entries()) {
-      const g = verdicts[i] === true;
-      const expected = g && !STRICTER.has(what);
-
-      if ((await groveAccepts(b, type, make)) !== expected) disagree.push(`${what}: git ${g ? "accepts" : "refuses"} it`);
-    }
-
-    assert.deepEqual(disagree, []);
+    assert.deepEqual(await disagreements(template, b, judged, STRICTER), []);
   });
 });

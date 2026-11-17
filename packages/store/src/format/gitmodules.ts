@@ -1,0 +1,237 @@
+// What a .gitmodules or .gitattributes file may say, by git's fsck (fsck_blob): a .gitmodules is
+// git config, and each submodule's name, url, path and update setting is checked against the
+// options injection and path escapes git has had CVEs for; a .gitattributes line must fit git's
+// parser. A port of git v2.50.0, reading the config as git does (config.c's git_parse_source):
+// https://github.com/git/git/blob/v2.50.0/fsck.c (fsck_gitmodules_fn, fsck_blob)
+// https://github.com/git/git/blob/v2.50.0/submodule-config.c (check_submodule_name; URLs: urls.ts)
+import { goodUrl } from "./urls.js";
+
+// attr.h's ATTR_MAX_LINE_LENGTH and ATTR_MAX_FILE_SIZE.
+const ATTR_LINE = 2048;
+const ATTR_FILE = 100 << 20;
+
+const isSpace = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
+const isAlpha = (c: number) => (c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a;
+const isKeyChar = (c: number) => isAlpha(c) || (c >= 0x30 && c <= 0x39) || c === 0x2d;
+const lower = (c: number) => String.fromCharCode(c >= 0x41 && c <= 0x5a ? c + 32 : c);
+
+/** git's config_source: bytes one at a time, CRLF read as LF, the end as an endless LF. */
+class Source {
+  #p = 0;
+  eof = false;
+
+  constructor(readonly b: Buffer) {}
+
+  next(): number {
+    let c = this.b[this.#p++];
+
+    if (c === 0x0d && this.b[this.#p] === 0x0a) c = this.b[this.#p++];
+
+    if (c !== undefined) return c;
+
+    this.eof = true;
+
+    return 0x0a;
+  }
+}
+
+// What a backslash and the next character mean in a value: \t \b \n \\ \".
+const ESCAPES = new Map([[0x74, "\t"], [0x62, "\b"], [0x6e, "\n"], [0x5c, "\\"], [0x22, '"']]);
+
+/** parse_value: quotes, escapes, comments, and whitespace trimmed at the end. Null: git's parse error. */
+function parseValue(s: Source): string | null {
+  let quote = false;
+  let comment = false;
+  let v = "";
+  let trim = 0;
+
+  for (;;) {
+    let c = s.next();
+
+    if (c === 0x0a) return quote ? null : trim ? v.slice(0, trim) : v;
+
+    if (comment) continue;
+
+    if (isSpace(c) && !quote) {
+      if (!trim) trim = v.length;
+
+      if (v) v += String.fromCharCode(c);
+
+      continue;
+    }
+
+    if (!quote && (c === 0x3b || c === 0x23)) {
+      comment = true;
+      continue;
+    }
+
+    trim = 0;
+
+    if (c === 0x5c) {
+      c = s.next();
+
+      if (c === 0x0a) continue;
+
+      const escaped = ESCAPES.get(c);
+
+      if (escaped === undefined) return null;
+
+      v += escaped;
+    } else if (c === 0x22) {
+      quote = !quote;
+    } else {
+      v += String.fromCharCode(c);
+    }
+  }
+}
+
+/** get_base_var and get_extended_base_var: `[section]`, `[section.sub]` (lowercased) or `[section "sub"]`. */
+function sectionName(s: Source): string | null {
+  let name = "";
+
+  for (;;) {
+    let c = s.next();
+
+    if (s.eof) return null;
+
+    if (c === 0x5d) return name;
+
+    if (!isSpace(c)) {
+      if (!isKeyChar(c) && c !== 0x2e) return null;
+
+      name += lower(c);
+      continue;
+    }
+
+    while (isSpace(c)) {
+      if (c === 0x0a) return null;
+
+      c = s.next();
+    }
+
+    if (c !== 0x22) return null;
+
+    name += ".";
+
+    for (c = s.next(); c !== 0x22; c = s.next()) {
+      if (c === 0x5c) c = s.next();
+
+      if (c === 0x0a) return null;
+
+      name += String.fromCharCode(c);
+    }
+
+    return s.next() === 0x5d ? name : null;
+  }
+}
+
+/**
+ * git_parse_source: calls `entry` with each `section.sub.key` (or `section.key`) and its value
+ * (null for a key alone), in order, until the end or the first line git can't parse, where git
+ * stops too (fsck notes that only at info level).
+ */
+function readConfig(blob: Buffer, entry: (name: string, value: string | null) => void): void {
+  const s = new Source(blob);
+  const bom = [0xef, 0xbb, 0xbf];
+  let bomAt = 0;
+  let comment = false;
+  let section = "";
+
+  for (;;) {
+    const c = s.next();
+
+    if (bomAt >= 0 && bomAt < 3) {
+      if (c === bom[bomAt]) {
+        bomAt++;
+        continue;
+      }
+
+      if (bomAt > 0) return;
+
+      bomAt = -1;
+    }
+
+    if (c === 0x0a) {
+      if (s.eof) return;
+
+      comment = false;
+    } else if (comment || isSpace(c)) {
+      continue;
+    } else if (c === 0x23 || c === 0x3b) {
+      comment = true;
+    } else if (c === 0x5b) {
+      const name = sectionName(s);
+
+      if (!name) return;
+
+      section = `${name}.`;
+    } else if (!isAlpha(c) || !keyValue(s, section + lower(c), entry)) {
+      return;
+    }
+  }
+}
+
+/** get_value: the rest of a key, then `= value` or the end of the line. False: git's parse error. */
+function keyValue(s: Source, start: string, entry: (name: string, value: string | null) => void): boolean {
+  let name = start;
+  let c = s.next();
+
+  for (; !s.eof && isKeyChar(c); c = s.next()) name += lower(c);
+
+  while (c === 0x20 || c === 0x09) c = s.next();
+
+  let value: string | null = null;
+
+  if (c !== 0x0a) {
+    if (c !== 0x3d) return false;
+
+    value = parseValue(s);
+
+    if (value === null) return false;
+  }
+
+  entry(name, value);
+
+  return true;
+}
+
+/** check_submodule_name: not empty, and no `..` path component (either slash separates). */
+const goodName = (name: string) => name !== "" && !name.split(/[/\\]/).includes("..");
+
+/** Why a .gitmodules says something git's fsck refuses, or null. */
+function gitmodulesProblem(blob: Buffer): string | null {
+  // A NUL cuts git's strings short; grove refuses it rather than guess what git read.
+  if (blob.includes(0)) return "NUL in .gitmodules";
+
+  let problem: string | null = null;
+
+  readConfig(blob, (name, value) => {
+    const m = /^submodule\.(.*)\.([^.]*)$/s.exec(name);
+
+    if (problem !== null || !m) return;
+
+    const [, sub = "", key] = m;
+
+    if (!goodName(sub)) problem = `disallowed submodule name: ${sub}`;
+    else if (key === "url" && value !== null && !goodUrl(value)) problem = `disallowed submodule url: ${value}`;
+    else if (key === "path" && value?.startsWith("-")) problem = `disallowed submodule path: ${value}`;
+    else if (key === "update" && value?.startsWith("!")) problem = `disallowed submodule update setting: ${value}`;
+  });
+
+  return problem;
+}
+
+/** git reads .gitattributes lines of under 2,048 bytes, up to a NUL, from a file of at most 100 MiB. */
+function gitattributesProblem(blob: Buffer): string | null {
+  if (blob.length > ATTR_FILE) return ".gitattributes too large to parse";
+
+  const end = blob.indexOf(0);
+  const text = blob.subarray(0, end < 0 ? blob.length : end);
+
+  return text.toString("latin1").split("\n").some((line) => line.length >= ATTR_LINE) ? ".gitattributes has too long lines to parse" : null;
+}
+
+export type SpecialFile = "gitmodules" | "gitattributes";
+
+/** Why a blob named as `kind` says what git refuses, or null. */
+export const specialFileProblem = (kind: SpecialFile, blob: Buffer) => (kind === "gitmodules" ? gitmodulesProblem(blob) : gitattributesProblem(blob));

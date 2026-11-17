@@ -6,6 +6,9 @@
 // transaction. gc reads the generation before marking and again inside every delete
 // transaction; transactions run one at a time (sql.ts), so a delete that finds it unchanged
 // runs before any such move, and one that finds it changed deletes nothing (GcRaced).
+// Why it never fails a push or a copy: their objects are new, so no ref reaches them while gc
+// marks. Every delete transaction first asks the host whether one is under way (`busy`), and
+// deletes nothing if so; one that began after a delete stores its objects after it.
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseRawTree, tagTarget } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import { pinnedRoots } from "./pins.js";
@@ -46,8 +49,8 @@ function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
   return next;
 }
 
-/** Every object reachable from `roots`: commits, tags, trees and the blobs the trees name. */
-async function reachable(d: Sql, roots: string[]): Promise<Set<string>> {
+/** Every object reachable from `roots`: commits, tags, trees and the blobs the trees name (blobs never read). */
+export async function reachable(d: Sql, roots: string[]): Promise<Set<string>> {
   const seen = new Set<string>();
   let frontier = roots;
 
@@ -122,14 +125,20 @@ function batchesOf(dead: Map<string, number>): string[][] {
   return out;
 }
 
+export interface GcContext {
+  log: Log;
+  /** Why gc must not delete now (a push or a copy under way), or null; asked inside each delete transaction. */
+  busy(tx: Sql): Promise<string | null>;
+}
+
 /**
  * Marks what the refs and pins reach, then deletes everything else in batches, each in a
- * transaction that first checks the generation. The first one also puts every dead object back
+ * transaction that first checks the generation and that nothing is `busy`. The first one also puts every dead object back
  * into quarantine, so a gc stopped half-way never leaves an object counted whole without the
  * objects it names, and takes live ones out of it (a ref reaches them, so they are whole). The
  * last one clears the repository's gc mark, if no write set it again meanwhile.
  */
-export async function collectGarbage(d: Sql, log: Log): Promise<GcResult> {
+export async function collectGarbage(d: Sql, { log, busy }: GcContext): Promise<GcResult> {
   const t = performance.now();
   const gen = await generation(d);
   const flag = await getMeta(d, "gcNeeded");
@@ -140,6 +149,10 @@ export async function collectGarbage(d: Sql, log: Log): Promise<GcResult> {
   for (const [i, b] of batches.entries()) {
     await d.transaction(async (tx) => {
       if ((await generation(tx)) !== gen) throw new GcRaced("a ref moved or a read began during gc");
+
+      const why = await busy(tx);
+
+      if (why !== null) throw new GcRaced(why);
 
       if (i === 0) {
         await inBatches([...dead.keys()], async (part) => {

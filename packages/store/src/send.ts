@@ -1,18 +1,22 @@
 // The pack a fetch gets: the objects select.ts chose, each as the delta it was pushed as when
 // its base is in the pack or on the client. A fetch may want only what the refs reach, and pins
-// its wants (pins.ts) until its pack is sent, so a gc meanwhile can't take objects from under it.
+// its wants, and the tags it follows, (pins.ts) until its pack is sent, so a gc meanwhile can't
+// take objects from under it. Objects are read SEND_BYTES at a time, whatever their count.
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
-import { PIN_MS, pin, renewPin, unpin } from "./pins.js";
+import { PIN_MS, extendPin, pin, renewPin, unpin } from "./pins.js";
 import { type Selection, followTags, selectObjects, unreachable } from "./select.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql } from "./sql.js";
-import { deltaBases, getDeltas, getMany } from "./storage.js";
+import { deltaBases, getDeltas, getMany, storedSizes } from "./storage.js";
 
 // Longest delta chain we send, as git's pack.depth: chains grow with each push that deltas
 // against what the server had, and a client resolves each link.
 const MAX_DEPTH = 50;
+
+// What one read of a pack's objects holds, stored: a run of objects, or one larger than this.
+const SEND_BYTES = 8 << 20;
 
 /** What the client said it accepts in a pack. */
 export interface SendOptions {
@@ -129,27 +133,53 @@ async function* packEntries(d: Sql, { order, base }: Plan, pinned: string): Asyn
   }
 }
 
+/** `oids` in order, in runs of at most `max` bytes by `size`, or one oid alone when it is larger. */
+function* runs(oids: string[], size: Map<string, number>, max: number): Generator<string[]> {
+  let run: string[] = [];
+  let bytes = 0;
+
+  for (const oid of oids) {
+    const n = size.get(oid) ?? 0;
+
+    if (run.length && bytes + n > max) {
+      yield run;
+      run = [];
+      bytes = 0;
+    }
+
+    run.push(oid);
+    bytes += n;
+  }
+
+  if (run.length) yield run;
+}
+
 async function* entriesOf(d: Sql, order: string[], base: Map<string, string>, pinned: string): AsyncGenerator<PackEntry> {
   let renewed = Date.now();
 
   for (let i = 0; i < order.length; i += READ_BATCH) {
-    // A slow client keeps its pin: renewed well before it would expire, not on every batch.
-    if (Date.now() - renewed > PIN_MS / 4) {
-      await renewPin(d, pinned);
-      renewed = Date.now();
-    }
-
     const part = order.slice(i, i + READ_BATCH);
-    const objs = await getMany(d, part.filter((o) => !base.has(o)));
-    const deltas = await getDeltas(d, part.filter((o) => base.has(o)));
+    const whole = part.filter((o) => !base.has(o));
+    const size = new Map([...(await storedSizes(d, "objects", whole)), ...(await storedSizes(d, "deltas", part.filter((o) => base.has(o))))]);
 
-    for (const oid of part) {
-      const delta = deltas.get(oid);
-      const whole = objs.get(oid);
+    for (const run of runs(part, size, SEND_BYTES)) {
+      // A slow client keeps its pin: renewed well before it would expire, not on every run.
+      if (Date.now() - renewed > PIN_MS / 4) {
+        await renewPin(d, pinned);
+        renewed = Date.now();
+      }
 
-      if (delta) yield { oid, ...delta };
-      else if (whole) yield whole;
-      else throw new Error(`missing object ${oid}`);
+      const objs = await getMany(d, run.filter((o) => !base.has(o)));
+      const deltas = await getDeltas(d, run.filter((o) => base.has(o)));
+
+      for (const oid of run) {
+        const delta = deltas.get(oid);
+        const obj = objs.get(oid);
+
+        if (delta) yield { oid, ...delta };
+        else if (obj) yield obj;
+        else throw new Error(`missing object ${oid}`);
+      }
     }
   }
 }
@@ -174,7 +204,8 @@ export async function send(d: Sql, log: Log, wants: string[], common: string[], 
   try {
     const selection = await selectObjects(d, wants, common);
 
-    if (opts.includeTag) selection.oids.push(...(await followTags(d, selection.oids)));
+    // The tags followed are read and pinned in one transaction: a tag deleted before it isn't sent, and gc keeps one that is.
+    if (opts.includeTag) selection.oids.push(...(await extendPin(d, pinned.id, (tx) => followTags(tx, selection.oids))));
 
     const plan = await planPack(d, selection, opts.thin);
 

@@ -6,6 +6,8 @@ import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
 
+const text = (b: Uint8Array | null) => (b === null ? null : Buffer.from(b).toString("utf8"));
+
 async function newRepo(): Promise<Repository> {
   const repo = new Repository(memorySql());
 
@@ -91,7 +93,7 @@ describe("reads", () => {
     }
   });
 
-  it("keepOnly: a fork's dropped branch can't be read by id or fetched; gc deletes it and frees the kept one", async () => {
+  it("seal with defaultBranchOnly: the dropped branch can't be read by id or fetched, the kept one can at once, and gc deletes only the dropped", async () => {
     const git = source();
     const repo = await newRepo();
 
@@ -101,18 +103,54 @@ describe("reads", () => {
       const main = git.run("rev-parse", "main");
       const other = git.run("rev-parse", "other");
 
-      await repo.keepOnly("refs/heads/main");
+      await repo.seal({ defaultBranchOnly: true, readOnly: false }, 1);
       assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
       assert.equal(await repo.readBlob(git.run("rev-parse", "other:secret.txt")), null);
+      assert.equal(await repo.readCommit(other), null);
       await assert.rejects(repo.send([other], [], { ofs: true, thin: false }), /not our ref/);
+      assert.equal((await repo.readCommit(main))?.oid, main, "the kept branch reads by id before any gc");
+      assert.equal(text(await repo.readBlob(git.run("rev-parse", "main:README.md"))), "hello again\n");
+      assert.equal((await repo.log(main)).length, 2);
       assert.equal(await repo.needsGc(), true);
 
       const gc = await repo.gc();
 
       assert.ok("deleted" in gc && gc.deleted === 3, JSON.stringify(gc));
-      assert.equal((await repo.readCommit(main))?.oid, main, "what main reaches is out of quarantine again");
+      assert.equal((await repo.readCommit(main))?.oid, main);
       assert.equal(await repo.needsGc(), false);
       git.verifyPack(await drain((await repo.send([main], [], { ofs: true, thin: false })).chunks), main);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a fetch planned with include-tag before its tag is deleted and gc runs still sends the tag", async () => {
+    const git = source();
+    const repo = await newRepo();
+
+    try {
+      git.run("tag", "-a", "v1", "-m", "v1", "main");
+      await pushAll(git, repo);
+
+      const tag = git.run("rev-parse", "v1");
+
+      await repo.receive(git.pack(["v1"]), [{ name: "refs/tags/v1", expect: null, to: tag }]);
+
+      const main = git.run("rev-parse", "main");
+      const pack = await repo.send([main], [], { ofs: true, thin: false, includeTag: true });
+
+      await repo.updateRefs([{ name: "refs/tags/v1", expect: tag, to: null }]);
+      assert.ok("deleted" in (await repo.gc()));
+
+      const bytes = await drain(pack.chunks);
+      const got = new Git();
+
+      try {
+        got.bytes(bytes, "index-pack", "--stdin");
+        assert.equal(got.run("cat-file", "-t", tag), "tag");
+      } finally {
+        got.remove();
+      }
     } finally {
       git.remove();
     }

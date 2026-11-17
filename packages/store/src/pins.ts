@@ -25,6 +25,20 @@ export async function pin(d: Sql, rootsOf: (tx: Sql) => Promise<string[]>): Prom
   });
 }
 
+/** Adds the roots `rootsOf` reads to pin `id`, in the transaction that reads them; returns them. */
+export async function extendPin(d: Sql, id: string, rootsOf: (tx: Sql) => Promise<string[]>): Promise<string[]> {
+  return d.transaction(async (tx) => {
+    const roots = await rootsOf(tx);
+
+    if (roots.length) {
+      await tx.execute("UPDATE exports SET roots = roots || ' ' || ? WHERE id = ?", roots.join(" "), id);
+      await bumpGeneration(tx);
+    }
+
+    return roots;
+  });
+}
+
 /** Renews pin `id`; false if it has expired or never was. */
 export async function renewPin(d: Sql, id: string): Promise<boolean> {
   return (await d.execute("UPDATE exports SET expires = ? WHERE id = ? AND expires > ? RETURNING id", Date.now() + PIN_MS, id, Date.now())).length > 0;

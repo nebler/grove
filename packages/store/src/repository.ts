@@ -9,13 +9,14 @@ import { type TreeEntry, parseTree, tagTarget } from "./format/objects.js";
 import { GcRaced, type GcResult, collectGarbage } from "./gc.js";
 import { type ReceiveResult, receive, settlePushes } from "./receive.js";
 import { type Change, type CommitInfo, commitInfo, diff, log, readObject } from "./history.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, keepOnly, moveRefs } from "./refs.js";
+import { type SealOptions, retireFences, seal } from "./lifecycle.js";
+import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
-import { commonObjects } from "./select.js";
+import { commonCommits } from "./select.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";
 import {
-  type Metrics, type Settings, clearAll, deleteMeta, fullRef, getMeta, getRefs, initSettings, metricsOf, migrate, readSettings, setMeta, writeSettings,
+  type Metrics, type Settings, clearAll, fullRef, getMeta, getRefs, initSettings, metricsOf, migrate, readSettings, setMeta, writeSettings,
 } from "./storage.js";
 
 export type GcOutcome = GcResult | { deferred: string };
@@ -31,8 +32,8 @@ export class Repository {
   readonly #log: Log;
   readonly #hooks: Hooks;
   readonly limits: Limits;
-  // Pushes under way in this process (a crash ends them all). gc waits for them, or it could refuse
-  // one by deleting its objects first; gc's safety rests on the generation, not this (gc.ts).
+  // Pushes under way in this process (a crash ends them all). gc deletes nothing while one is,
+  // or it could refuse the push by deleting its objects first (gc.ts).
   #pushing = 0;
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
@@ -83,12 +84,12 @@ export class Repository {
   }
 
   /**
-   * Keeps only the ref `keep` (a fork's defaultBranchOnly): every object goes back into quarantine
-   * first, so nothing the dropped refs reached is served, then gc keeps what `keep` reaches. Safe to repeat.
+   * The last write of making this repository, by the runner holding `fence` (lifecycle.ts): its
+   * settings, only its default branch if asked (what only the others reached set aside for gc,
+   * unreadable), and `fence` retired. FencedError if a later runner's write landed first.
    */
-  async keepOnly(keep: string): Promise<void> {
-    await this.#writable();
-    await keepOnly(this.#sql, keep);
+  seal(opts: SealOptions, fence: number): Promise<void> {
+    return seal(this.#sql, opts, fence);
   }
 
   /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
@@ -149,9 +150,9 @@ export class Repository {
     return t ? tagTarget(t) : null;
   }
 
-  /** Of the objects a fetching client says it has, the ones this repository has too. */
+  /** Of the commits a fetching client says it has (the first MAX_HAVES), the ones a ref here reaches. */
   have(oids: string[]): Promise<string[]> {
-    return commonObjects(this.#sql, oids);
+    return commonCommits(this.#sql, oids);
   }
 
   /** A pack of what `want` reaches beyond `common` (objects the client has, from `have`); InputError for a want no ref reaches. */
@@ -169,11 +170,7 @@ export class Repository {
     if (this.#pushing++ === 0) await setMeta(this.#sql, "pushStarted", String(Date.now()));
 
     try {
-      const result = await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
-
-      if (result.moved.length) await setMeta(this.#sql, "lastPushAt", new Date().toISOString());
-
-      return result;
+      return await receive(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
     } finally {
       // If this throws, the push mark stays, and the next start's needsGc settles it.
       await settlePushes(this.#sql, --this.#pushing === 0);
@@ -182,7 +179,7 @@ export class Repository {
 
   /**
    * True while objects no ref reaches may be stored (a refused, failed or killed push, a ref moved
-   * off its history, `keepOnly`), until a gc completes. Hosts ask on start and after writes, and
+   * off its history, a fork's dropped branches), until a gc completes. Hosts ask on start and after writes, and
    * schedule gc. Safe to repeat: it reads durable marks, turning a dead push's into gc's first.
    */
   async needsGc(): Promise<boolean> {
@@ -199,15 +196,21 @@ export class Repository {
     return s;
   }
 
-  /** Deletes objects no ref or pin reaches. Waits for pushes and copies under way, and gives up if a ref moved or a read began while it marked. */
-  async gc(): Promise<GcOutcome> {
-    if (this.#pushing) return { deferred: "a push is under way" };
+  /** Why gc must wait: a push or a copy under way (a copy's objects have no ref until its last page lands them). */
+  async #busy(d: Sql): Promise<string | null> {
+    if (this.#pushing) return "a push is under way";
 
-    // A copy's objects have no ref until its last page lands its refs.
-    if (await copyUnderWay(this.#sql)) return { deferred: "a copy is under way" };
+    return (await copyUnderWay(d)) ? "a copy is under way" : null;
+  }
+
+  /** Deletes objects no ref or pin reaches. Gives up if a push or copy is under way, or a ref moved or a read began while it marked. */
+  async gc(): Promise<GcOutcome> {
+    const busy = await this.#busy(this.#sql);
+
+    if (busy !== null) return { deferred: busy };
 
     try {
-      return await collectGarbage(this.#sql, this.#log);
+      return await collectGarbage(this.#sql, { log: this.#log, busy: (tx) => this.#busy(tx) });
     } catch (e) {
       if (e instanceof GcRaced) return { deferred: e.message };
 
@@ -220,24 +223,17 @@ export class Repository {
     return exportPage(this.#sql, cursor);
   }
 
-  /** Starts making this repository a copy of `source` (a name, kept as `copiedFrom`) or resumes it: the cursor to export next, or null when done. */
-  copyFrom(source: string): Promise<Cursor | null> {
-    return copyCursor(this.#sql, source);
+  /**
+   * Starts making this repository a copy of `source` (a name, kept as `copiedFrom`) or resumes it,
+   * by the runner holding `fence`: the cursor to export next, or null when done.
+   */
+  copyFrom(source: string, fence: number): Promise<Cursor | null> {
+    return copyCursor(this.#sql, source, fence);
   }
 
-  /** Imports a page `exportPage` made; returns the next cursor, or null when the copy is complete. */
-  importPage(page: Buffer): Promise<Cursor | null> {
-    return importPage(this.#sql, page);
-  }
-
-  /** When a push last moved a ref, as an ISO date; null if none has. */
-  lastPushAt(): Promise<string | null> {
-    return getMeta(this.#sql, "lastPushAt");
-  }
-
-  /** Forgets the last push's time: a fork starts without one. */
-  async clearPushTime(): Promise<void> {
-    await deleteMeta(this.#sql, "lastPushAt");
+  /** Imports a page `exportPage` made, by the runner holding `fence`; returns the next cursor, or null when the copy is complete. */
+  importPage(page: Buffer, fence: number): Promise<Cursor | null> {
+    return importPage(this.#sql, page, fence);
   }
 
   /** What `copyFrom` recorded once a copy completed. */
@@ -245,9 +241,9 @@ export class Repository {
     return getMeta(this.#sql, "copiedFrom");
   }
 
-  /** Empties the database (objects, refs, settings), for a host that can't destroy one. */
+  /** Empties the database (objects, refs, settings), for a host that can't destroy one; no lifecycle write lands on it again. */
   clear(): Promise<void> {
-    return clearAll(this.#sql);
+    return clearAll(this.#sql, retireFences);
   }
 
   metrics(): Promise<Metrics> {

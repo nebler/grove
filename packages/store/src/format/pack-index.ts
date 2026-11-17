@@ -130,7 +130,8 @@ export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits):
 
     if (!Number.isSafeInteger(e.size) || e.size > limits.maxObjectBytes) throw new LimitError(tooLarge(e.size, limits));
 
-    const { used, resultSize } = inflatedLength(pack.subarray(next), e.size, e.kind >= OFS_DELTA);
+    // An entry ends before the trailer: its stream is read from the entries' bytes alone.
+    const { used, resultSize } = inflatedLength(pack.subarray(next, pack.length - 20), e.size, e.kind >= OFS_DELTA);
 
     if (resultSize > limits.maxObjectBytes) throw new LimitError(tooLarge(resultSize, limits));
 
@@ -147,6 +148,9 @@ export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits):
     p = e.end;
     entries.push(e);
   }
+
+  // As git's index-pack: nothing between the last entry and the trailer.
+  if (p !== pack.length - 20) throw new Error("pack has junk at the end");
 
   return { entries, baseUses, baseOidUses };
 }

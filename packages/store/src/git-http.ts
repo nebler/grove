@@ -3,6 +3,7 @@
 import { constants } from "node:buffer";
 import { gunzipSync } from "node:zlib";
 import { ZERO } from "./format/objects.js";
+import { InputError } from "./errors.js";
 import { FLUSH, pkt, readPktLines } from "./format/pktline.js";
 import { type ReceiveResult, tooLargePush } from "./receive.js";
 import { type RefMove, oidOrNull } from "./refs.js";
@@ -67,7 +68,14 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
     return { response };
   }
 
-  if (service === "git-receive-pack") return receivePack(repo, request);
+  if (service === "git-receive-pack") {
+    // A malformed pkt-line in the commands: a bad request, not the server's failure.
+    return receivePack(repo, request).catch((e: Error) => {
+      if (e instanceof InputError) return { response: text(e.message, 400) };
+
+      throw e;
+    });
+  }
 
   const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
 
