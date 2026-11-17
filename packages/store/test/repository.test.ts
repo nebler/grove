@@ -1,6 +1,7 @@
 // Repository on an in-memory SQLite, with real git making the packs pushed to it and checking
 // the packs it sends.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
 import { checkCommit } from "../src/commit.js";
@@ -84,7 +85,7 @@ describe("Repository: files", () => {
     const repo = await newRepo();
 
     try {
-      await repo.seal({ readOnly: true, defaultBranchOnly: false }, 1);
+      await repo.seal({ readOnly: true, defaultBranchOnly: false });
       await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits)), ReadOnlyError);
       await assert.rejects(push(git, repo, ["main"]), ReadOnlyError);
       await assert.rejects(repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }], callBudget(repo.limits)), ReadOnlyError);
@@ -92,6 +93,21 @@ describe("Repository: files", () => {
     } finally {
       git.remove();
     }
+  });
+});
+
+describe("Repository: bundle and unbundle (a clone)", () => {
+  it("a bundle over the clone cap (one push's limit) is refused before anything is stored, and frees its source", async () => {
+    const from = await newRepo();
+    const to = new Repository(memorySql(), { limits: { ...unlimited, maxPushBytes: 64 << 10 } });
+
+    await from.commit({ changes: { big: randomBytes(100_000) }, message: "100 KB that doesn't compress" }, callBudget(from.limits));
+    await to.init({ defaultBranch: "main" });
+    await assert.rejects(to.unbundle(await from.bundle(fetchBudget()), pushBudget(to.limits)), (e) => e instanceof LimitError && /over the limit of 0.0625 MiB/.test(e.message));
+    assert.equal((await to.metrics()).objects, 0);
+    assert.deepEqual(await to.refs(callBudget(to.limits)), new Map());
+    // The source's share went with its stream: a gc takes the lock alone at once.
+    assert.ok("deleted" in (await from.gc()));
   });
 });
 
@@ -121,7 +137,25 @@ describe("Repository: clear", () => {
       await clearing;
       assert.deepEqual(await repo.refs(callBudget(repo.limits)), new Map());
       assert.equal((await repo.metrics()).objects, 0);
-      await assert.rejects(repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits)), ReadOnlyError);
+
+      // Every way a write begins, a late runner's included, is refused: nothing lands again.
+      const other = await newRepo();
+
+      await other.commit({ changes: { b: "2" }, message: "2" }, callBudget(other.limits));
+
+      const writes: [string, () => Promise<object | void>][] = [
+        ["commit", () => repo.commit({ changes: { a: "1" }, message: "1" }, callBudget(repo.limits))],
+        ["push", () => push(git, repo, ["main"])],
+        ["updateRefs", () => repo.updateRefs([{ name: "refs/heads/x", expect: null, to: null }], callBudget(repo.limits))],
+        ["init", () => repo.init({ defaultBranch: "main" })],
+        ["seal", () => repo.seal({ readOnly: false, defaultBranchOnly: false })],
+        ["unbundle", async () => repo.unbundle(await other.bundle(fetchBudget()), pushBudget(repo.limits))],
+      ];
+
+      for (const [what, write] of writes) await assert.rejects(write, ReadOnlyError, what);
+
+      assert.equal((await repo.metrics()).objects, 0);
+      assert.deepEqual(await repo.refs(callBudget(repo.limits)), new Map());
     } finally {
       git.remove();
     }

@@ -1,13 +1,13 @@
-// A fake host whose repos are real Repositories, for the flows' tests: forks copy, and any step can
-// be paused or made to fail once, to force a schedule.
+// A fake host whose repos are real Repositories, for the flows' tests: a fork copies through a
+// bundle, as a clone does, and any step can be paused or made to fail once, to force a schedule.
 import assert from "node:assert/strict";
-import { callBudget, Repository } from "grove-store";
+import { type Limits, Repository, callBudget, fetchBudget, pushBudget, unlimited } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { type ForkOutcome, type RepoHost, applyForkPolicy, createRepo } from "../src/flows.js";
 import { type ForkPolicy, createOpts, forkPolicy } from "../src/input.js";
 import { Namespace } from "../src/namespace.js";
 
-type Step = "init" | "fork" | "copy" | "seal" | "destroy";
+type Step = "init" | "fork" | "clone" | "seal" | "destroy";
 
 interface Pause {
   /** Resolves once the paused call is there. */
@@ -15,12 +15,13 @@ interface Pause {
   release: () => void;
 }
 
-/** Repos in memory, by incarnation id. A fork copies; one of a repo already `maxDepth` forks deep is refused. */
+/** Repos in memory, by incarnation id. A fork of a repo already `maxDepth` forks deep is refused. */
 export class FakeHost implements RepoHost {
   readonly repos = new Map<string, Repository>();
   readonly depth = new Map<string, number>();
-  readonly forks: { from: string; to: string; policy: ForkPolicy }[] = [];
   failNext: Step | null = null;
+  /** The limits of the repos it makes from now on. */
+  limits: Limits = unlimited;
   /** Destroy as OpenOrange does: empty the repo, which stays. */
   wipes = false;
   readonly #paused = new Map<Step, { reached: () => void; go: Promise<void> }>();
@@ -63,51 +64,39 @@ export class FakeHost implements RepoHost {
   async init(id: string, opts: { defaultBranch: string; readOnly: boolean }) {
     await this.#at("init");
 
-    const r = this.repos.get(id) ?? new Repository(memorySql());
+    const r = this.repos.get(id) ?? new Repository(memorySql(), { limits: this.limits });
 
     await r.init(opts);
     this.repos.set(id, r);
   }
 
-  /** As OpenOrange's host does: fork the database (here by copying it), then apply the policy, "exists" too. */
+  /** As OpenOrange's host does: fork the database (here by copying what its refs reach), then apply the policy. */
   async fork(from: string, to: string, policy: ForkPolicy): Promise<ForkOutcome> {
-    this.forks.push({ from, to, policy });
+    if ((this.depth.get(from) ?? 0) >= this.maxDepth) return "too-deep";
 
-    let outcome: ForkOutcome = "exists";
+    await this.#at("fork");
 
-    if (!this.repos.has(to)) {
-      if ((this.depth.get(from) ?? 0) >= this.maxDepth) return "too-deep";
+    const target = new Repository(memorySql(), { limits: this.limits });
 
-      await this.#at("fork");
-      await this.#copyData(from, to, policy.fence, async () => {});
-      this.depth.set(to, (this.depth.get(from) ?? 0) + 1);
-      outcome = "forked";
-    }
-
+    await target.init({ defaultBranch: (await this.repo(from).settings()).defaultBranch });
+    this.repos.set(to, target);
+    await target.unbundle(await this.repo(from).bundle(fetchBudget()), pushBudget(target.limits));
+    this.depth.set(to, (this.depth.get(from) ?? 0) + 1);
     await this.#at("seal");
     // The policy travels as a host's request does (JSON), and the repo checks it on arrival.
-    await applyForkPolicy(this.repo(to), forkPolicy(JSON.parse(JSON.stringify(policy))));
+    await applyForkPolicy(target, forkPolicy(JSON.parse(JSON.stringify(policy))));
 
-    return outcome;
+    return "forked";
   }
 
-  async copy(from: string, to: string, policy: ForkPolicy, keepAlive: () => Promise<void>) {
-    await this.#at("copy");
-    await this.#copyData(from, to, policy.fence, keepAlive);
+  async clone(from: string, to: string, policy: ForkPolicy) {
+    await this.#at("clone");
+
+    const target = this.repo(to);
+
+    await target.unbundle(await this.repo(from).bundle(fetchBudget()), pushBudget(target.limits));
     await this.#at("seal");
-    await applyForkPolicy(this.repo(to), policy);
-  }
-
-  async #copyData(from: string, to: string, fence: number, keepAlive: () => Promise<void>) {
-    const target = this.repos.get(to) ?? new Repository(memorySql());
-
-    await target.migrate();
-    this.repos.set(to, target);
-
-    for (let c = await target.copyFrom(from, fence); c !== null;) {
-      c = await target.importPage(await this.repo(from).exportPage(c), fence, callBudget(target.limits));
-      await keepAlive();
-    }
+    await applyForkPolicy(target, policy);
   }
 
   async destroy(id: string) {

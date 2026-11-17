@@ -6,7 +6,7 @@ import { LimitError } from "./errors.js";
 import type { Limits } from "./seams.js";
 
 export type Kind =
-  /** Bytes of input held: a request's body after gunzip, a commit's input, a copy's page. */
+  /** Bytes of input held: a request's body after gunzip, a commit's input, a clone's bundle. */
   | "body"
   /** pkt-lines read, flushes and empty ones too. */
   | "lines"
@@ -115,7 +115,7 @@ export const fetchBudget = () => new Budget({
 
 /**
  * A host's call: the file API, `updateRefs` (its moves as a push's ref updates: `commands`), the
- * refs, a copy's page. Its input may be a user's: a host makes one for each request it serves.
+ * refs. Its input may be a user's: a host makes one for each request it serves.
  */
 export const callBudget = (l: Limits) => new Budget({
   ...NONE, body: l.maxPushBytes, commands: l.maxRefBytes, inflate: INFLATE_BYTES, read: INFLATE_BYTES, special: SPECIAL_BYTES, reach: REACH_BYTES,
@@ -124,7 +124,7 @@ export const callBudget = (l: Limits) => new Budget({
 
 /**
  * Unbounded: only for the store's own jobs over the whole repository, never a request's: gc, a
- * fork's seal, a copy's export and its last step (the source checked it all). Each still reads a run at a time.
+ * fork's seal. Each still reads a run at a time.
  */
 export const unboundedJob = () => new Budget({
   body: Infinity, lines: Infinity, commands: Infinity, objects: Infinity, inflate: Infinity, read: Infinity, special: Infinity, reach: Infinity, entries: Infinity, refs: Infinity,

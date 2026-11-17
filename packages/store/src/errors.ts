@@ -16,8 +16,8 @@ export class ConflictError extends Error {
 
 /** The repository is read-only; nothing moves. */
 export class ReadOnlyError extends Error {
-  constructor() {
-    super("repository is read-only");
+  constructor(message = "repository is read-only") {
+    super(message);
   }
 }
 
@@ -26,16 +26,6 @@ export class NotFoundError extends Error {}
 
 /** Input the store can't take, such as a path no commit may write. */
 export class InputError extends Error {}
-
-/**
- * A lifecycle write carried an older fence than one that already landed: a later runner took
- * the making of this repository over (or finished it), so this one stops, having changed nothing.
- */
-export class FencedError extends Error {
-  constructor(readonly fence: number, readonly current: number) {
-    super(`fence ${fence} is older than ${current}: a later runner is making this repository`);
-  }
-}
 
 /** An object the graph names isn't stored: the database is broken. */
 export class MissingObject extends Error {}

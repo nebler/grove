@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { callBudget, fetchBudget } from "../src/budget.js";
+import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
@@ -118,7 +118,7 @@ describe("writes", () => {
     assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE name IN ('exports', 'pinned')"), []);
   });
 
-  it("every object the file API makes fits the per-file limit, as a push's and a copy's must: a 40 MiB message is refused, and nothing lands", async () => {
+  it("every object the file API makes fits the per-file limit, as a push's and a clone's must: a 40 MiB message is refused, and nothing lands", async () => {
     const repo = await newRepo();
 
     await assert.rejects(repo.commit({ changes: { a: "a" }, message: "m".repeat(40 << 20) }, callBudget(repo.limits)), (e) => e instanceof LimitError && /commit is over the limit of 32 MiB per object/.test(e.message));
@@ -126,7 +126,7 @@ describe("writes", () => {
     assert.equal((await repo.metrics()).objects, 0);
   });
 
-  it("a directory the file API grows to the per-file limit refuses the commit that would pass it, and the repository still copies whole", async () => {
+  it("a directory the file API grows to the per-file limit refuses the commit that would pass it, and the repository still clones whole", async () => {
     const limits = { ...unlimited, maxFileBytes: 64 << 10 };
     const repo = new Repository(memorySql(), { limits });
     let refused: unknown;
@@ -145,12 +145,10 @@ describe("writes", () => {
 
     assert.ok(refused instanceof LimitError && /a directory's tree of \d+ entries is over the limit/.test(refused.message), String(refused));
 
-    const copy = new Repository(memorySql(), { limits });
+    const clone = new Repository(memorySql(), { limits });
 
-    await copy.init({ defaultBranch: "main" });
-
-    for (let c = await copy.copyFrom("src", 1); c !== null;) c = await copy.importPage(await repo.exportPage(c), 1, callBudget(limits));
-
-    assert.deepEqual(await copy.refs(callBudget(limits)), await repo.refs(callBudget(limits)));
+    await clone.init({ defaultBranch: "main" });
+    await clone.unbundle(await repo.bundle(fetchBudget()), pushBudget(limits));
+    assert.deepEqual(await clone.refs(callBudget(limits)), await repo.refs(callBudget(limits)));
   });
 });

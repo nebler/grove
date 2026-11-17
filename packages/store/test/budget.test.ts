@@ -5,7 +5,6 @@ import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { deflateSync, gzipSync } from "node:zlib";
 import { callBudget, fetchBudget, pushBudget } from "../src/budget.js";
-import { importPage } from "../src/copy.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { type Commit, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
 import { ingestPack } from "../src/format/pack-read.js";
@@ -113,10 +112,6 @@ describe("one budget a request", () => {
     const deltas = Array.from({ length: 35 }, () => [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)]);
 
     await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20 }, pushBudget(LIMITS)), /inflates to over 1024 MiB/);
-  });
-
-  it("a copy page is charged to the call's budget before it is decoded", async () => {
-    await assert.rejects(importPage(memorySql(), Buffer.alloc(200), 1, 32 << 20, budgetOf({ body: 100 })), LimitError);
   });
 
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {

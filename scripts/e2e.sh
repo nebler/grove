@@ -169,21 +169,27 @@ ROC=$R-rocreate; ROT=$(api $NS create $ROC '{"readOnly":true}' | field token); O
 (git init -q -b main roc && cd roc && echo x > x && git add x && git commit -qm x && git push -q "$(url $ROT $ROC)" main > ../roc.log 2>&1); RC=$?
 check "a repo created read-only refuses the file API's commit and a push (403)" 'echo "$OUT" | grep -q read_only && [ $RC -ne 0 ] && grep -q 403 roc.log'
 
-echo "== fork past Rivet's depth of 16: a copy"
+echo "== fork past Rivet's depth of 16: a clone"
+# forks16 <repo> <prefix>: Rivet forks <prefix>1 .. <prefix>16, each of the one before.
+forks16() { local i; api $NS fork $1 ${2}1 >/dev/null; for i in $(seq 2 16); do api $NS fork $2$((i-1)) $2$i >/dev/null; done; }
 CH=$R-ch; OUT=$(api $NS create ${CH}0); CHT=$(echo "$OUT" | field token)
-git init -q -b main chain && (cd chain && seq 1 5000 > f && git add f && git commit -qm c1 && echo x >> f && git commit -qam c2 && git push -q "$(url $CHT ${CH}0)" main 2>&1 | tail -1)
-# The tip the chain copies is the file API's commit: every object it makes fits the per-file limit, so it copies.
+git init -q -b main chain && (cd chain && seq 1 5000 > f && git add f && git commit -qm c1 && echo x >> f && git commit -qam c2 && git tag -a v1 -m v1 && git checkout -qb side && echo s > s && git add s && git commit -qm side \
+  && git checkout -q main && git push -q "$(url $CHT ${CH}0)" main side v1 2>&1 | tail -1)
+# The tip is the file API's commit, so the clone carries objects grove made as well as git's.
 CHEAD=$(api $NS/${CH}0 commit '{"changes":{"api.txt":"made by the file API\n"},"message":"api"}' | field commit)
 MODES=""; CLONED=0
 for i in $(seq 1 18); do
-  OUT=$(api $NS fork $CH$((i-1)) $CH$i); MODES="$MODES $(echo "$OUT" | field mode)"; CK=$(echo "$OUT" | field token)
+  OUT=$(api $NS fork $CH$((i-1)) $CH$i '{"defaultBranchOnly":false}'); MODES="$MODES $(echo "$OUT" | field mode)"; CK=$(echo "$OUT" | field token); [ $i = 17 ] && CLONE_MS=$(echo "$OUT" | field forkMs)
   git clone -q "$(url $CK $CH$i)" chain$i 2>/dev/null && [ "$(git -C chain$i rev-parse HEAD)" = "$CHEAD" ] && git -C chain$i fsck --full --strict >/dev/null 2>&1 && CLONED=$((CLONED+1))
 done
-echo "   modes:$MODES"
-check "a fork chain 18 deep: 1-16 Rivet forks, 17 a copy, 18 a fork of the copy" '[ "$(echo $MODES)" = "$(echo $(printf "fork %.0s" $(seq 16)) copy fork)" ]'
+echo "   modes:$MODES; the clone: $CLONE_MS ms"
+check "a fork chain 18 deep: 1-16 Rivet forks, 17 a clone, 18 a fork of the clone" '[ "$(echo $MODES)" = "$(echo $(printf "fork %.0s" $(seq 16)) clone fork)" ]'
 check "all 18 clone the source's HEAD (a file-API commit) and pass git fsck --strict" '[ ${#CHEAD} = 40 ] && [ $CLONED = 18 ]'
-OUT=$(api $NS/${CH}17 info)
-check "the copy is marked as a copy of the 16th fork" 'echo "$OUT" | grep -q "\"copiedFrom\": \"$(api $NS get ${CH}16 | field id)\""'
+CK16=$(api $NS createToken ${CH}16 read 3600 | field plaintext); CK17=$(api $NS createToken ${CH}17 read 3600 | field plaintext)
+check "the clone has the source's refs (a branch, an annotated tag) and history, commit for commit" 'diff <(git ls-remote "$(url $CK16 ${CH}16)") <(git ls-remote "$(url $CK17 ${CH}17)") >/dev/null && [ "$(git ls-remote "$(url $CK17 ${CH}17)" | wc -l)" = 5 ] \
+  && git -C chain17 fetch -q origin side && diff <(git -C chain16 rev-list --all) <(git -C chain17 rev-list --all) >/dev/null'
+OUT=$(api $NS fork ${CH}16 ${CH}-one)
+check "a clone keeps only the default branch unless told otherwise, as a fork does" '[ "$(echo "$OUT" | field mode)" = clone ] && ! git ls-remote "$(url $(echo "$OUT" | field token) ${CH}-one)" | grep -q side'
 
 echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
@@ -424,6 +430,21 @@ if [ "${BIG:-0}" = 1 ]; then
   check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'
   OUT=$(api $NS/$R-express gc); echo "   gc of express: $(echo "$OUT" | tr -d '\n ')"
   check "gc of express finds every object reachable and deletes none" 'echo "$OUT" | grep -q "\"deleted\": 0"'
+
+  echo "== a fork past Rivet's depth of a large repository: a clone, up to one push's limits"
+  forks16 $R-express $R-exd; OUT=$(api $NS fork $R-exd16 $R-exd17); XT=$(echo "$OUT" | field token)
+  echo "   clone of express: $(echo "$OUT" | field forkMs) ms"
+  git clone -q "$(url $XT $R-exd17)" exd 2>&1 | tail -1
+  check "express, 17 forks deep: a clone with the same history, and git fsck --strict passes" '[ "$(echo "$OUT" | field mode)" = clone ] && [ "$(git -C exd rev-parse HEAD)" = "$(git -C ex rev-parse HEAD)" ] && [ "$(git -C exd rev-list --count HEAD)" = "$(git -C ex rev-list --count HEAD)" ] && git -C exd fsck --full --strict >/dev/null 2>&1'
+  # cap <repo> <MB>: a repository of two pushes of <MB>/2 MB of random files, which no delta shrinks.
+  cap() { local t; t=$(api $NS create $1 | field token); git init -q -b main $1 && (cd $1 && for half in a b; do for i in $(seq 1 $(( $2 * 5 / 2 ))); do head -c 200000 /dev/urandom > $half$i; done; git add -A && git commit -qm $half && git push -q "$(url $t $1)" main 2>&1 | tail -1; done); }
+  cap $R-cap60 66; forks16 $R-cap60 $R-c60-; OUT=$(api $NS fork $R-c60-16 $R-c60-17); CT60=$(echo "$OUT" | field token)
+  echo "   clone of 66 MB: $(echo "$OUT" | field forkMs) ms; container memory peak since start $(( $(cat /sys/fs/cgroup$(podman inspect -f "{{.State.CgroupPath}}" $C)/memory.peak) >> 20 )) MiB"
+  git clone -q "$(url $CT60 $R-c60-17)" c60 2>&1 | tail -1
+  check "66 MB (63 MiB) of files that don't compress, 17 forks deep: a clone, whole (git fsck --strict)" '[ "$(echo "$OUT" | field mode)" = clone ] && [ "$(git -C c60 rev-parse HEAD)" = "$(git -C $R-cap60 rev-parse HEAD)" ] && git -C c60 fsck --full --strict >/dev/null 2>&1'
+  cap $R-cap70 70; forks16 $R-cap70 $R-c70-; OUT=$(api $NS fork $R-c70-16 $R-c70-17); GOT=$(api $NS get $R-c70-17)
+  check "70 MB, 17 forks deep: refused with INVALID_INPUT, over the clone cap of 64 MiB; nothing is left under the name" 'echo "$OUT" | grep -q "INVALID_INPUT.*too large to fork this deep.*over the limit of 64 MiB" && echo "$GOT" | grep -q NOT_FOUND'
+  rm -rf $R-cap60 $R-cap70 c60
 fi
 
 if [ "${MANY:-0}" = 1 ]; then

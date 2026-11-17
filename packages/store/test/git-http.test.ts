@@ -155,13 +155,13 @@ describe("gitHttp, with git as the client", () => {
   });
 
   it("refuses a read-only repository's push with 403", async () => {
-    // A fork made read-only, then by a later runner (fence 2) writable again.
-    await repo.seal({ readOnly: true, defaultBranchOnly: false }, 1);
+    // Sealed read-only, then writable again for the tests after this one.
+    await repo.seal({ readOnly: true, defaultBranchOnly: false });
 
     try {
       await assert.rejects(work.runAsync("push", "-q", url("w"), "HEAD~1:refs/heads/other"), /403/);
     } finally {
-      await repo.seal({ readOnly: false, defaultBranchOnly: false }, 2);
+      await repo.seal({ readOnly: false, defaultBranchOnly: false });
     }
   });
 });

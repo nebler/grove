@@ -16,9 +16,7 @@ export type { PathStat } from "./files.js";
 
 export { type Access, type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "./git-http.js";
 
-export type { Cursor } from "./copy.js";
-
-export type { SealOptions } from "./lifecycle.js";
+export type { SealOptions } from "./seal.js";
 
 export type { ReceiveResult } from "./receive.js";
 
@@ -30,7 +28,7 @@ export type { GcResult } from "./gc.js";
 
 export type { TreeEntry, ObjectType } from "./format/objects.js";
 
-export { ConflictError, FencedError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
+export { ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
 
 export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 

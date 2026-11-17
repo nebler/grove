@@ -2,18 +2,18 @@
 // them, and their tokens.
 //
 // A repo's incarnation is its id: random, never reused, and what a host addresses its database
-// by. Making a repo is an operation, recorded before the host does anything: its id, all the
-// caller asked for, and a lease its runner renews while it works. While the lease holds, other
-// requests for the name are refused. Once it lapses (the make failed, or its runner died) the
-// make holds no name: the same request resumes it, any other replaces it (the old incarnation
-// becomes a tombstone), and get and list don't show it. Each step is conditional on the
-// operation and the lease, and each host write on the runner's fence (Operation.fence). Deleting
-// turns the row into a tombstone (`doomed`, by id) before the host destroys anything.
+// by. Making a repo is an operation, recorded before the host does anything: a new incarnation,
+// all the caller asked for, and a lease its runner renews while it works. While the lease holds,
+// other requests for the name are refused. A make is never resumed: once its lease lapsed (its
+// runner died or hung) or it failed, its incarnation becomes a tombstone and any request for the
+// name starts over on a new one. A runner that wakes up late can then only write to an orphan
+// nobody addresses, and its `finish` matches no row. Deleting turns the row into a tombstone
+// (`doomed`, by id) before the host destroys anything.
 import { randomBytes } from "node:crypto";
 import type { Access, Sql } from "grove-store";
 import { fail } from "./errors.js";
 import { type Scope, checkName } from "./input.js";
-import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, intentOf, isFork, isMaking, migrate, nextFence, operationOf, sameIntent, tombstone } from "./repos.js";
+import { type Intent, type Kind, type Operation, type RepoRow, STATE_OF, isFork, isMaking, migrate, tombstone } from "./repos.js";
 import { type TokenInfo, type TokenResult, issueToken, listTokens, revokeToken, tokenAccess } from "./tokens.js";
 
 export type { Intent, Kind, Operation, RepoRow, RepoState } from "./repos.js";
@@ -29,7 +29,7 @@ export interface ListResult {
   cursor?: string;
 }
 
-/** How long a runner holds a make without renewing it before a retry may take it over. */
+/** How long a runner holds a make without renewing it before another request may replace it. */
 export const LEASE_MS = 60_000;
 
 export class Namespace {
@@ -50,45 +50,64 @@ export class Namespace {
   }
 
   /**
-   * Records that `name` is being made, before the host makes it, or takes over a make whose lease
-   * lapsed: the same request's resumes, with what was recorded; another's is replaced, and the
-   * operation names the incarnation it replaced (`replaced`), for the caller to destroy.
+   * Records that `name` is being made, on a new incarnation, before the host makes it. A make
+   * whose lease lapsed is replaced: the operation names its incarnation (`replaced`), now a
+   * tombstone, for the caller to destroy.
    */
   async begin(name: string, kind: Kind, intent: Intent): Promise<Operation> {
     checkName(name);
 
     return this.#sql.transaction(async (tx) => {
       const row = await this.#row(tx, name);
-      const same = row !== undefined && (kind === "fork") === isFork(row) && sameIntent(intentOf(row), intent);
 
-      if (row && isMaking(row) && row.lease_until <= Date.now() && !same) {
-        await tombstone(tx, row);
+      if (row && !isMaking(row)) fail("ALREADY_EXISTS", `repo ${name} already exists`);
 
-        return { ...(await this.#insert(tx, name, kind, intent)), replaced: row.id };
-      }
+      if (row && row.lease_until > Date.now()) fail(kind === "fork" && isFork(row) ? "FORK_IN_PROGRESS" : "ALREADY_EXISTS", `repo ${name} is being made`);
 
-      if (!row) return this.#insert(tx, name, kind, intent);
+      if (row) await tombstone(tx, row);
 
-      if (!isMaking(row) || !same) fail("ALREADY_EXISTS", `repo ${name} already exists`);
+      const id = random(16);
 
-      if (row.lease_until > Date.now()) fail(kind === "fork" ? "FORK_IN_PROGRESS" : "ALREADY_EXISTS", `repo ${name} is being made`);
+      await tx.execute(
+        `INSERT INTO repos (name, id, state, description, default_branch, read_only, source, source_id, branch_only, created_at, updated_at, lease_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        name, id, STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
+        intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), Date.now() + LEASE_MS);
 
-      const lease = random(16);
-
-      await tx.execute("UPDATE repos SET lease = ?, lease_until = ?, updated_at = ? WHERE name = ?", lease, Date.now() + LEASE_MS, now(), name);
-
-      return operationOf({ ...row, lease }, await nextFence(tx));
+      return row ? { name, id, replaced: row.id } : { name, id };
     });
   }
 
-  async #insert(tx: Sql, name: string, kind: Kind, intent: Intent): Promise<Operation> {
-    await tx.execute(
-      `INSERT INTO repos (name, id, state, description, default_branch, read_only, source, source_id, branch_only, created_at, updated_at, op, lease, lease_until)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      name, random(16), STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
-      intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), random(16), random(16), Date.now() + LEASE_MS);
+  /** Runs `set` on the operation's row while its lease holds; false if it doesn't. */
+  async #held(d: Sql, o: Operation, set: string, ...params: (string | number)[]): Promise<boolean> {
+    const rows = await d.execute(`UPDATE repos SET ${set}, updated_at = ? WHERE id = ? AND state <> 'ready' AND lease_until > ? RETURNING id`,
+      ...params, now(), o.id, Date.now());
 
-    return operationOf(await this.#mustRow(tx, name), await nextFence(tx));
+    return rows.length > 0;
+  }
+
+  #lost(o: Operation): never {
+    fail("INTERNAL_ERROR", `making repo ${o.name} lost its lease, or was replaced by a retry or a delete`);
+  }
+
+  /** Keeps the lease while the work goes on. */
+  async renew(o: Operation): Promise<void> {
+    if (!(await this.#held(this.#sql, o, "lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
+  }
+
+  /** The host made the repo: it's ready, with a first write token. A fork whose source was deleted meanwhile is NOT_FOUND. */
+  async finish(o: Operation): Promise<{ repo: RepoRow; token: TokenResult }> {
+    return this.#sql.transaction(async (tx) => {
+      const [row] = await tx.execute<RepoRow>("SELECT * FROM repos WHERE id = ?", o.id);
+      const source = row?.source_id;
+
+      // OpenOrange empties a deleted repo in place: a fork of it would have copied nothing.
+      if (source && !(await tx.execute("SELECT 1 FROM repos WHERE id = ? AND state = 'ready'", source)).length) fail("NOT_FOUND", `repo ${o.name}: its source was deleted`);
+
+      if (!(await this.#held(tx, o, "state = 'ready', lease_until = 0"))) this.#lost(o);
+
+      return { repo: await this.#mustRow(tx, o.name), token: await issueToken(tx, o.id, "write", 86_400) };
+    });
   }
 
   async #mustRow(d: Sql, name: string): Promise<RepoRow> {
@@ -99,62 +118,29 @@ export class Namespace {
     return row;
   }
 
-  /** Runs `set` on the operation's row if its runner holds it (`held`: and its lease hasn't lapsed); false if not. */
-  async #step(d: Sql, o: Operation, held: boolean, set: string, ...params: (string | number)[]): Promise<boolean> {
-    const rows = await d.execute(`UPDATE repos SET ${set}, updated_at = ? WHERE name = ? AND id = ? AND op = ? AND lease = ?${held ? " AND lease_until > ?" : ""} RETURNING id`,
-      ...params, now(), o.name, o.id, o.op, o.lease, ...(held ? [Date.now()] : []));
-
-    return rows.length > 0;
-  }
-
-  #lost(o: Operation): never {
-    fail("INTERNAL_ERROR", `making repo ${o.name} lost its lease, or was taken over by a retry or a delete`);
-  }
-
-  /** Keeps the lease while the work goes on. */
-  async renew(o: Operation): Promise<void> {
-    if (!(await this.#step(this.#sql, o, true, "lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
-  }
-
-  /** A fork the host refused (too deep) becomes a copy; its row says so before the copy starts. */
-  async becomeCopy(o: Operation): Promise<void> {
-    if (!(await this.#step(this.#sql, o, true, "state = 'copying', lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
-  }
-
-  /** The host made the repo: it's ready, with a first write token. A fork whose source was deleted meanwhile is NOT_FOUND. */
-  async finish(o: Operation): Promise<{ repo: RepoRow; token: TokenResult }> {
-    return this.#sql.transaction(async (tx) => {
-      const source = o.intent.fork?.sourceId;
-
-      // OpenOrange empties a deleted repo in place: a copy of it would have copied nothing.
-      if (source && !(await tx.execute("SELECT 1 FROM repos WHERE id = ? AND state = 'ready'", source)).length) fail("NOT_FOUND", `repo ${o.name}: its source was deleted`);
-
-      if (!(await this.#step(tx, o, true, "state = 'ready', op = NULL, lease = NULL, lease_until = 0"))) this.#lost(o);
-
-      return { repo: await this.#mustRow(tx, o.name), token: await issueToken(tx, o.id, "write", 86_400) };
-    });
-  }
-
   /**
-   * The runner stops: a failure, or the operation was taken over. A held lease is released, so a
-   * retry resumes at once. True when the incarnation no longer has a row (a delete took it over):
-   * then it is doomed, and the caller destroys what it made of it.
+   * The runner stops without finishing: its incarnation becomes a tombstone, and the name is free.
+   * True unless the repo is ready (a `finish` whose answer was lost): then the caller destroys
+   * the incarnation, which a late runner may have written to after a delete or retry destroyed it.
    */
   async abandon(o: Operation): Promise<boolean> {
     return this.#sql.transaction(async (tx) => {
-      if (await this.#step(tx, o, false, "lease = NULL, lease_until = 0")) return false;
+      const [row] = await tx.execute<RepoRow>("SELECT * FROM repos WHERE id = ?", o.id);
 
-      if ((await tx.execute("SELECT 1 FROM repos WHERE id = ?", o.id)).length) return false;
+      if (row?.state === "ready") return false;
 
-      await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", o.id, o.name);
+      if (row) await tombstone(tx, row);
+      else await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", o.id, o.name);
 
       return true;
     });
   }
 
-  /** For a host whose runners all died with it (Rivet's namespace actor restarting): every make can be taken over now. */
-  async releaseLeases(): Promise<void> {
-    await this.#sql.execute("UPDATE repos SET lease = NULL, lease_until = 0 WHERE state <> 'ready'");
+  /** For a host whose runners all died with it (Rivet's namespace actor restarting): every unfinished make becomes a tombstone. */
+  async abandonMakes(): Promise<void> {
+    await this.#sql.transaction(async (tx) => {
+      for (const row of await tx.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready'")) await tombstone(tx, row);
+    });
   }
 
   /**

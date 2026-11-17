@@ -1,10 +1,10 @@
 // One Artifacts namespace = one Rivet actor: a grove-artifacts Namespace on the actor's SQLite,
-// with Rivet as the host that makes, forks, copies and destroys the repo actors.
+// with Rivet as the host that makes, forks, clones and destroys the repo actors.
 import {
   type CreateOpts, type ForkOpts, type ForkPolicy, type ListOpts, Namespace, type RepoHost, checkName, checkScope, checkText, checkTtl,
   createOpts, createRepo, createResult, deleteRepo, finishDeletes, forkOpts, forkRepo, listOpts, listResult, repoInfo,
 } from "grove-artifacts";
-import type { Sql } from "grove-store";
+import { LimitError, type Sql } from "grove-store";
 import { RivetError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
@@ -33,8 +33,8 @@ interface RepoActors {
 
 interface RepoHandle {
   resolve(): Promise<string>;
-  copyFrom(source: string, policy: ForkPolicy): Promise<{ done: boolean }>;
   seal(policy: ForkPolicy): Promise<void>;
+  fetch(path: string, init?: RequestInit): Promise<Response>;
   info(): Promise<object>;
   destroy(): Promise<boolean>;
 }
@@ -64,32 +64,34 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
     },
     fork: async (from, to, policy) => {
       const source = await repos.get([ns, from]).resolve();
-      let outcome: "forked" | "exists" = "forked";
 
       try {
-        // Safe to repeat: Rivet makes one child per key.
         await retryingOverload(() => repos.fork(source, { key: [ns, to] }));
       } catch (e) {
         if (!RivetError.isRivetError(e)) throw e;
 
         if (e.code === "fork_too_deep") return "too-deep";
 
-        // The key is taken: an earlier try already made this fork. Rivet makes one child per key.
+        // An overloaded try made it before it answered: Rivet makes one child per key.
         if (e.code !== "duplicate_key") throw e;
-
-        outcome = "exists";
       }
 
       // Not in onFork, which runs at the fork's first start with a few seconds for it: keeping
       // only the default branch walks what it reaches. Nothing reads the fork before it is ready.
       await retryingOverload(() => repos.get([ns, to]).seal(policy));
 
-      return outcome;
+      return "forked";
     },
-    copy: async (from, to, policy, keepAlive) => {
-      const child = repos.getOrCreate([ns, to], { createWithInput: { defaultBranch: "main", readOnly: false } });
+    // Over the repo actor's HTTP, as a push is: the new repo pulls the source's bundle (repo.ts).
+    clone: async (from, to, policy) => {
+      const child = repos.get([ns, to]);
+      const res = await child.fetch(`/clone?from=${encodeURIComponent(from)}`, { method: "POST" });
 
-      while (!(await child.copyFrom(from, policy)).done) await keepAlive();
+      if (res.status === 413) throw new LimitError(await res.text());
+
+      if (!res.ok) throw new Error(`clone of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+
+      await child.seal(policy);
     },
     destroy: async (id) => {
       try {
@@ -104,14 +106,14 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
 const remote = (c: { key: string[] }, name: string) => `${PUBLIC_URL}/${c.key[0] ?? ""}/${name}.git`;
 
 export const namespace = actor({
-  // A fork that falls back to a copy runs inside one fork call; a large repo takes a while.
+  // A fork that falls back to a clone runs inside one fork call; a large repo takes a while.
   options: { actionTimeout: 10 * 60_000 },
   createVars: (): NamespaceVars => ({ ns: null }),
   db: db({ onMigrate: (d) => new Namespace(d).migrate() }),
-  // The flows run in this actor, so a restart ended every runner: their makes can be resumed at
-  // once, and the deletes a crash interrupted are finished.
+  // The flows run in this actor, so a restart ended every runner: their makes are abandoned, and
+  // destroyed with the deletes a crash interrupted.
   onWake: async (c) => {
-    await nsOf(c).releaseLeases();
+    await nsOf(c).abandonMakes();
 
     // One that fails stays a tombstone for the next wake; the rest go on.
     for (const e of await finishDeletes(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""))) {

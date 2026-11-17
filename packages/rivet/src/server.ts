@@ -18,7 +18,7 @@ const PORT = Number(process.env.GROVE_PORT ?? 8787);
 // 0.0.0.0 when the container has its own network namespace and publishes this port.
 const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
 
-// Git's three paths only: the rest of a repo actor's onRequest (a copy's export) stays behind Rivet's gateway.
+// Git's three paths only: the rest of a repo actor's onRequest (a clone's bundle) stays behind Rivet's gateway.
 const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(?:\?(.*))?$/;
 const FORWARDED = ["content-type", "content-encoding", "git-protocol", "accept"];
 const DROPPED = new Set(["content-length", "transfer-encoding", "connection"]);

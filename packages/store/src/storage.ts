@@ -17,8 +17,6 @@ const SCHEMA = [
   // name exist. Every new object starts here; the trigger costs no round trip per row.
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
   "CREATE TRIGGER IF NOT EXISTS quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END",
-  // The refs a copy into this repository captured from its source, by export session (copy.ts).
-  "CREATE TABLE IF NOT EXISTS captured (session TEXT NOT NULL, name TEXT NOT NULL, oid TEXT NOT NULL, PRIMARY KEY (session, name))",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
   // parsed once in its life (connected.ts): a verdict is a function of the bytes alone.
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
@@ -27,10 +25,14 @@ const SCHEMA = [
 export async function migrate(d: Sql) {
   for (const statement of SCHEMA) await d.execute(statement);
 
-  // What repositories made before gc held the lock alone keep: read pins, and their counters.
-  for (const table of ["exports", "pinned"]) await d.execute(`DROP TABLE IF EXISTS ${table}`);
+  // A repository emptied before the "emptied" mark had its fences retired instead: it keeps refusing writes.
+  await d.execute("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
 
-  await d.execute("DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted')");
+  // What older repositories keep: read pins and their counters, a page-by-page copy's state, fences.
+  for (const table of ["exports", "pinned", "captured"]) await d.execute(`DROP TABLE IF EXISTS ${table}`);
+
+  await d.execute(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom')
+    OR k LIKE 'copy:%'`);
 }
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
@@ -69,7 +71,7 @@ export const getObject = (d: Sql, oid: string, budget: Budget) => readCharged(d,
 
 /**
  * An object a caller names by id: only one out of quarantine, which a ref has reached. Objects a
- * refused push left, or a fork set aside (lifecycle.ts's `seal`), stay unreadable until gc decides.
+ * refused push left stay unreadable until gc decides.
  */
 export const getPublished = (d: Sql, oid: string, budget: Budget) => readCharged(d, oid, budget, true);
 
@@ -191,7 +193,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 /** Empties every table, then runs `after` in the same transaction. */
 export async function clearAll(d: Sql, after: (tx: Sql) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "special", "captured", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "special", "refs", "meta"]) await tx.execute(`DELETE FROM ${table}`);
 
     await after(tx);
   });

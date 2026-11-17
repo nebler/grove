@@ -1,12 +1,10 @@
-// Every step made of many transactions (a copy's last step, seal, gc, a push) finishes after a
+// Every step made of many transactions (gc, a push) finishes after a
 // failure between any two of them: for each boundary, a fresh repository whose step fails there,
 // then runs again from what the database holds.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { callBudget } from "../src/budget.js";
-import { MOVE_ROWS } from "../src/connected.js";
-import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { fetchInto, newRepo, push } from "./repos.js";
@@ -72,75 +70,7 @@ async function withBig(sql: Sql = memorySql()) {
   return { repo, main, big };
 }
 
-/** 4,100 tags at `oid`, written directly: updateRefs would check each one's graph, slowly, for a fixture. */
-async function tags(sql: Sql, oid: string) {
-  await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4100) INSERT INTO refs SELECT 'refs/tags/t' || i, ? FROM n", oid);
-}
-
-const quarantined = async (sql: Sql) => (await sql.execute<{ n: number }>("SELECT count(*) AS n FROM quarantine"))[0]?.n;
-
 describe("multi-batch steps resume after a failure between any two batches", () => {
-  it("a copy's last step: every ref lands, and every object they reach reads by id", async () => {
-    const sourceSql = memorySql();
-    const source = await withBig(sourceSql);
-
-    await tags(sourceSql, source.main);
-
-    const failed = await failAtEach(async () => {
-      const { sql, arm } = killable();
-      const copy = new Repository(sql);
-
-      await copy.init({ defaultBranch: "main" });
-
-      return {
-        arm,
-        run: async () => {
-          for (let c = await copy.copyFrom("src", 1); c !== null;) c = await copy.importPage(await source.repo.exportPage(c), 1, callBudget(copy.limits));
-        },
-        check: async () => {
-          const blobs = (await copy.readTree((await copy.readCommit(source.big, callBudget(copy.limits)))?.tree ?? "", callBudget(copy.limits))) ?? [];
-          const unreadable = (await Promise.all(blobs.map((e) => copy.readBlob(e.oid, callBudget(copy.limits))))).filter((b) => b === null);
-
-          assert.equal(blobs.length, FILES);
-          assert.equal((await copy.refs(callBudget(copy.limits))).size, 4102);
-          assert.equal(unreadable.length, 0, "released by the first try or by its retry");
-          assert.equal(await quarantined(sql), 0);
-        },
-      };
-    });
-
-    assert.ok(failed >= 7, `${failed} boundaries`);
-  });
-
-  it("seal: drops 4,100 refs and deletes what only they reached, whichever of its transactions fails", async () => {
-    const failed = await failAtEach(async () => {
-      // The most rows one of seal's transactions changed.
-      const most = { on: false, rows: 0 };
-      const { sql, arm } = killable((n) => (most.rows = most.on ? Math.max(most.rows, n) : most.rows));
-      const { repo, main, big } = await withBig(sql);
-      let fence = 1;
-
-      await tags(sql, main);
-
-      return {
-        arm,
-        run: async () => {
-          most.on = true;
-          await repo.seal({ readOnly: false, defaultBranchOnly: true }, fence++).finally(() => (most.on = false));
-        },
-        check: async () => {
-          assert.ok(most.rows <= MOVE_ROWS + 10, `a transaction changed ${most.rows} rows`);
-          assert.deepEqual([...(await repo.refs(callBudget(repo.limits))).keys()], ["refs/heads/main"]);
-          assert.equal(await repo.readCommit(big, callBudget(repo.limits)), null);
-          assert.equal((await repo.metrics()).objects, 3);
-          assert.equal(await repo.needsGc(), false);
-        },
-      };
-    });
-
-    assert.ok(failed >= 15, `${failed} boundaries`);
-  });
-
   it("gc: deletes a dropped branch whichever of its transactions fails", async () => {
     const failed = await failAtEach(async () => {
       const { sql, arm } = killable();
@@ -202,11 +132,5 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     } finally {
       git.remove();
     }
-  });
-
-  it("refuses a fence that isn't a positive integer: NaN would pass every comparison", async () => {
-    const repo = await newRepo();
-
-    for (const fence of [Number.NaN, 0, 1.5]) await assert.rejects(repo.copyFrom("src", fence), /not a fence/);
   });
 });

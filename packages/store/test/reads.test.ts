@@ -129,7 +129,7 @@ describe("reads", () => {
       const other = git.run("rev-parse", "other");
       const before = (await repo.metrics()).objects;
 
-      await repo.seal({ defaultBranchOnly: true, readOnly: false }, 1);
+      await repo.seal({ defaultBranchOnly: true, readOnly: false });
       assert.deepEqual([...(await repo.refs(callBudget(repo.limits))).keys()], ["refs/heads/main"]);
       assert.equal((await repo.metrics()).objects, before - 3, "the dropped commit, tree and blob are gone");
       assert.equal(await repo.needsGc(), false);

@@ -97,7 +97,7 @@ export type Written = { commit: string; moved: RefChange } | { refused: string }
  * Commits `c` on `branch` (a full ref name) in `tx`. A commit git's checks refuse lands nothing
  * but leaves its objects in quarantine for gc, as a refused push does, and what checking it
  * learned (special files' verdicts) is kept: the caller throws after the transaction. Every object
- * it makes is at most `max` bytes, as a push's and a copy's are, or LimitError rolls it all back.
+ * it makes is at most `max` bytes, as a push's and a clone's are, or LimitError rolls it all back.
  */
 export async function writeCommit(tx: Sql, branch: string, c: CommitInput, max: number, budget: Budget): Promise<Written> {
   const at = new Date();

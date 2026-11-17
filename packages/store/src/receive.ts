@@ -1,11 +1,12 @@
-// A push: the pack's objects first, in batches, then the refs in one compare-and-set
-// transaction. Whatever it stored that no ref reached stays in quarantine, unread, for gc
-// (Repository.needsGc sees it there, after a crash too).
+// A push, or a clone's bundle: the pack's objects first, in batches, then the refs in one
+// compare-and-set transaction. Whatever it stored that no ref reached stays in quarantine, unread,
+// for gc (Repository.needsGc sees it there, after a crash too).
 import type { Budget } from "./budget.js";
 import { LimitError } from "./errors.js";
+import { parseBundle } from "./format/bundle.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { ingestPack } from "./format/pack-read.js";
-import { type RefChange, type RefMove, type RefResult, changesOf, moveRefs } from "./refs.js";
+import { type RefChange, type RefMove, type RefResult, changesOf, chargeMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 import type { Sql } from "./sql.js";
 import { getPublished, putStored } from "./storage.js";
@@ -96,4 +97,31 @@ export async function receive(d: Sql, ctx: Context, pack: Buffer, moves: RefMove
   const results = await d.transaction((tx) => moveRefs(tx, moves, budget));
 
   return { unpack: "ok", results, moved: changesOf(results) };
+}
+
+/**
+ * A clone: the whole bundle read into memory, as a push's pack is, so over the budget's `body` (a
+ * push's limit, the clone cap) it is LimitError before anything is stored; then its pack stored
+ * and its refs made, each where none was. Throws if any is refused: a clone lands whole or not.
+ */
+export async function receiveBundle(d: Sql, ctx: Context, chunks: AsyncIterable<Uint8Array>, budget: Budget): Promise<RefChange[]> {
+  const parts: Buffer[] = [];
+
+  for await (const chunk of chunks) {
+    budget.charge("body", chunk.length);
+    parts.push(Buffer.from(chunk));
+  }
+
+  const { refs, pack } = parseBundle(Buffer.concat(parts));
+  const moves = [...refs].map(([name, to]) => ({ name, expect: null, to }));
+
+  chargeMoves(moves, budget);
+  await storePack(d, ctx, pack, budget);
+
+  const results = await d.transaction((tx) => moveRefs(tx, moves, budget));
+  const refused = results.find((r) => !r.ok);
+
+  if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);
+
+  return changesOf(results);
 }

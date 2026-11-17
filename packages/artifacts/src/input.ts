@@ -88,17 +88,12 @@ export interface ForkOpts {
 }
 
 /** What a fork does to the new repo: Cloudflare's fork options that change it. */
-export interface ForkOptions {
+export interface ForkPolicy {
   readOnly: boolean;
   defaultBranchOnly: boolean;
 }
 
-/** The options as they travel to the host, with the runner's fence (Operation.fence), which each write they make carries. */
-export interface ForkPolicy extends ForkOptions {
-  fence: number;
-}
-
-export interface CheckedFork extends ForkOptions {
+export interface CheckedFork extends ForkPolicy {
   description: string | null;
 }
 
@@ -111,12 +106,9 @@ export function forkOpts(opts: unknown): CheckedFork {
 
 /** A fork's policy as it travels to the new repo (a host's request): checked again on arrival. */
 export function forkPolicy(input: unknown): ForkPolicy {
-  const o = checkOpts(input, { readOnly: "boolean", defaultBranchOnly: "boolean", fence: "integer" });
-  const fence = o.get("fence");
+  const o = checkOpts(input, { readOnly: "boolean", defaultBranchOnly: "boolean" });
 
-  if (typeof fence !== "number" || fence < 1) fail("INVALID_INPUT", "a fork's policy needs its fence");
-
-  return { readOnly: bool(o, "readOnly"), defaultBranchOnly: bool(o, "defaultBranchOnly"), fence };
+  return { readOnly: bool(o, "readOnly"), defaultBranchOnly: bool(o, "defaultBranchOnly") };
 }
 
 export interface ListOpts {

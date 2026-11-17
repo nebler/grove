@@ -6,23 +6,23 @@
 // Every method whose work untrusted input sizes takes the request's Budget (budget.ts), which the
 // host makes at its door, one a request: `callBudget`, `fetchBudget` or `pushBudget`.
 import type { Budget } from "./budget.js";
-import { type Cursor, copyCursor, copyUnderWay, exportPage, importPage } from "./copy.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { InputError, ReadOnlyError } from "./errors.js";
 import { type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
 import type { TreeEntry } from "./format/objects.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock, heldUntilRead } from "./lock.js";
-import { type ReceiveResult, receive } from "./receive.js";
+import { bundleHead } from "./format/bundle.js";
+import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, blobById, commitById, diff, log, treeById } from "./history.js";
-import { type SealOptions, retireFences, seal } from "./lifecycle.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, chargeMoves, moveRefs } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { commonCommits } from "./negotiation.js";
+import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";
 import {
-  type Metrics, type Settings, clearAll, fullRef, getMeta, initSettings, metricsOf, migrate, readRefs, readSettings, writeSettings,
+  type Metrics, type Settings, clearAll, fullRef, getMeta, initSettings, metricsOf, migrate, readRefs, readSettings, setMeta,
 } from "./storage.js";
 
 export type GcOutcome = GcResult | { deferred: string };
@@ -40,11 +40,16 @@ export interface RepositoryOptions {
   limits?: Limits;
 }
 
-/** The settings, or ReadOnlyError. */
-async function writable(d: Sql): Promise<Settings> {
+/**
+ * Where every write begins: ReadOnlyError once the repository was emptied (`clear`, a host's
+ * delete), whoever writes, and while it is read-only, except a new repository's own last write.
+ */
+async function writable(d: Sql, sealing = false): Promise<Settings> {
+  if ((await getMeta(d, "emptied")) !== null) throw new ReadOnlyError("repository was deleted");
+
   const s = await readSettings(d);
 
-  if (s.readOnly) throw new ReadOnlyError();
+  if (s.readOnly && !sealing) throw new ReadOnlyError();
 
   return s;
 }
@@ -94,6 +99,7 @@ export class Repository {
   init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
     return this.#shared(async () => {
       await migrate(this.#sql);
+      await writable(this.#sql, true);
       await initSettings(this.#sql, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
     });
   }
@@ -131,14 +137,12 @@ export class Repository {
     });
   }
 
-  /**
-   * The last writes of making this repository, by the runner holding `fence` (lifecycle.ts): its
-   * settings, only its default branch if asked (what only the others reached deleted), and
-   * `fence` retired. FencedError if a later runner's write landed first. Holds the lock alone,
-   * for the gc it may run.
-   */
-  seal(opts: SealOptions, fence: number): Promise<void> {
-    return this.#alone(() => seal(this.#sql, opts, fence, this.#log));
+  /** A new repository's last write (seal.ts). Holds the lock alone, for the gc it may run. */
+  seal(opts: SealOptions): Promise<void> {
+    return this.#alone(async () => {
+      await writable(this.#sql, true);
+      await seal(this.#sql, opts, this.#log);
+    });
   }
 
   /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
@@ -222,6 +226,33 @@ export class Repository {
     }
   }
 
+  /**
+   * Everything the refs reach, as a git bundle (format/bundle.ts) for a clone of this repository:
+   * the refs, then one pack, made by `send`. Its share is held until it is read, as `send`'s is.
+   */
+  async bundle(budget: Budget): Promise<AsyncGenerator<Buffer>> {
+    const release = await this.#lock.share();
+
+    try {
+      const refs = await readRefs(this.#sql, budget);
+      const pack = await send(this.#sql, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false }, budget);
+
+      return heldUntilRead(withHead(bundleHead(refs), pack.chunks), release, STREAM_IDLE_MS);
+    } catch (e) {
+      release();
+      throw e;
+    }
+  }
+
+  /** Fills this new, empty repository with a `bundle` of another, as a push does (receive.ts). */
+  unbundle(bundle: AsyncIterable<Uint8Array>, budget: Budget): Promise<RefChange[]> {
+    return this.#shared(async () => {
+      await writable(this.#sql);
+
+      return receiveBundle(this.#sql, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle, budget);
+    });
+  }
+
   /** Stores a pushed pack, then moves the refs. */
   receive(pack: Buffer, moves: RefMove[], budget: Budget): Promise<ReceiveResult> {
     return this.#shared(async () => {
@@ -233,8 +264,8 @@ export class Repository {
 
   /**
    * True while objects no ref reaches may be stored, until a gc completes: a ref moved off its
-   * history (a durable mark), or anything left in quarantine (a refused or killed push, a
-   * fork's dropped branches, a gc stopped half-way). Hosts ask on start and after writes, and
+   * history (a durable mark), or anything left in quarantine (a refused or killed push, a gc
+   * stopped half-way). Hosts ask on start and after writes, and
    * schedule gc.
    */
   needsGc(): Promise<boolean> {
@@ -244,8 +275,7 @@ export class Repository {
 
   /**
    * Deletes objects no ref reaches, holding the lock alone: it waits for the requests under way,
-   * and those that come after wait for it. Deferred if they take longer than GC_WAIT_MS, or a
-   * copy into this repository is under way (its objects have no ref until its last page).
+   * and those that come after wait for it. Deferred if they take longer than GC_WAIT_MS.
    */
   async gc(): Promise<GcOutcome> {
     const release = await this.#lock.alone(GC_WAIT_MS);
@@ -253,49 +283,26 @@ export class Repository {
     if (release === null) return { deferred: "requests under way" };
 
     try {
-      if (await copyUnderWay(this.#sql)) return { deferred: "a copy is under way" };
-
       return await collectGarbage(this.#sql, this.#log);
     } finally {
       release();
     }
   }
 
-  /** One page of this repository for a copy of it (see `copyFrom`). */
-  exportPage(cursor: Cursor): Promise<Buffer> {
-    return this.#shared(() => exportPage(this.#sql, cursor));
-  }
-
   /**
-   * Starts making this repository a copy of `source` (a name, kept as `copiedFrom`) or resumes it,
-   * by the runner holding `fence`: the cursor to export next, or null when done.
-   */
-  copyFrom(source: string, fence: number): Promise<Cursor | null> {
-    return this.#shared(() => copyCursor(this.#sql, source, fence));
-  }
-
-  /** Imports a page `exportPage` made, by the runner holding `fence`; returns the next cursor, or null when the copy is complete. */
-  importPage(page: Buffer, fence: number, budget: Budget): Promise<Cursor | null> {
-    return this.#shared(() => importPage(this.#sql, page, fence, this.limits.maxFileBytes, budget));
-  }
-
-  /** What `copyFrom` recorded once a copy completed. */
-  copiedFrom(): Promise<string | null> {
-    return this.#shared(() => getMeta(this.#sql, "copiedFrom"));
-  }
-
-  /**
-   * Empties the database, for a host that can't destroy one: read-only from now on, so no
-   * lifecycle write lands. Holds the lock alone, so a fetch under way finishes first.
+   * Empties the database, for a host that can't destroy one, and marks it so every write after
+   * is refused (`writable`). Holds the lock alone, so a request under way finishes first.
    */
   clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#sql, async (tx) => {
-      await retireFences(tx);
-      await writeSettings(tx, { readOnly: true });
-    }));
+    return this.#alone(() => clearAll(this.#sql, (tx) => setMeta(tx, "emptied", "1")));
   }
 
   metrics(): Promise<Metrics> {
     return this.#shared(() => metricsOf(this.#sql));
   }
+}
+
+async function* withHead(head: Buffer, rest: AsyncGenerator<Buffer>): AsyncGenerator<Buffer> {
+  yield head;
+  yield* rest;
 }

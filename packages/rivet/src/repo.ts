@@ -2,7 +2,9 @@
 // HTTP is served from onRequest; the file API, refs and upkeep are actions; every ref change is
 // broadcast as `branchMoved`.
 import { LIMITS, type ForkPolicy, applyForkPolicy, commitInput, forkPolicy, refMoves } from "grove-artifacts";
-import { type Access, type CommitInput, type Cursor, type RefChange, type RefMove, Repository, type Sql, callBudget, gitHttp } from "grove-store";
+import {
+  type Access, type CommitInput, LimitError, type RefChange, type RefMove, Repository, type Sql, callBudget, fetchBudget, gitHttp, pushBudget,
+} from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
@@ -15,15 +17,12 @@ import { pauseHooks, testHooksOn } from "./test-hooks.js";
 // deleted or rewound branch) a gc collects them. Many writes share one gc.
 const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
 
-// A fork or copy may hold its source's dead objects, a crash may leave objects in quarantine:
-// collected soon after.
+// A fork may hold its source's dead objects, a crash may leave objects in quarantine: collected
+// soon after.
 const GC_SOON_MS = 1000;
 
 // A gc that waited too long for the requests under way (Repository.gc) tries again this soon.
 const GC_RETRY_MS = 60_000;
-
-// Each copyFrom call stops after this long so it stays well inside Rivet's action timeout.
-const COPY_SLICE_MS = 20_000;
 
 export interface RepoInput {
   defaultBranch: string;
@@ -97,6 +96,10 @@ const NO_ACCESS: Access = { read: false, write: false };
 const call = () => callBudget(LIMITS);
 
 export const repo = actor({
+  // RivetKit's action timeout (60 s by default) bounds onRequest too. A clone's first read of a
+  // source 16 forks deep goes through the fork chain: planning express's pack took 59 s on the
+  // VPS. Ten minutes, as the namespace's fork action that waits for it.
+  options: { actionTimeout: 10 * 60_000 },
   state: { gcAt: 0 },
   createVars: (): Vars => ({ repo: null, pauseArmed: false }),
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
@@ -110,13 +113,31 @@ export const repo = actor({
   onRequest: async (c, req) => {
     const url = new URL(req.url);
 
-    // A copy of this repository reads it page by page (copyFrom). Only Rivet's gateway, which
-    // takes the engine's token, reaches this path: the front door forwards git's paths alone.
-    if (url.pathname.endsWith("/export")) {
-      return new Response(new Uint8Array(await repoOf(c).exportPage(url.searchParams.get("cursor") ?? "")));
+    const [ns = "", id = ""] = c.key;
+
+    // A fork past Rivet's depth is a clone: the new repo (/clone) pulls the source's bundle
+    // (/bundle). Only Rivet's gateway, which takes the engine's token, reaches these paths: the
+    // front door forwards git's paths alone.
+    if (url.pathname.endsWith("/bundle")) return new Response(streamOf(await repoOf(c).bundle(fetchBudget())));
+
+    if (url.pathname.endsWith("/clone")) {
+      const from = url.searchParams.get("from") ?? "";
+      const res = await c.client<typeof registry>().repo.get([ns, from]).fetch("/bundle");
+
+      if (!res.ok || !res.body) throw new Error(`bundle of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+
+      try {
+        // Reading it stops at the cap, which cancels the source's stream and frees its share.
+        await repoOf(c).unbundle(res.body, pushBudget(LIMITS));
+      } catch (e) {
+        if (e instanceof LimitError) return new Response(e.message, { status: 413 });
+
+        throw e;
+      }
+
+      return new Response(null, { status: 204 });
     }
 
-    const [ns = "", id = ""] = c.key;
     const token = credentials(req);
     const access = token ? await c.client<typeof registry>().namespace.get([ns]).checkToken(id, token) : null;
 
@@ -146,7 +167,6 @@ export const repo = actor({
         ...(await r.settings()),
         ...(await r.metrics()),
         refs: Object.fromEntries(await r.refs(call())),
-        copiedFrom: await r.copiedFrom(),
         gcAt: c.state.gcAt || null,
         forkChain: c.forkChain,
         sqlite: (await c.db.nativeMetrics?.()) ?? null,
@@ -187,39 +207,10 @@ export const repo = actor({
 
       return result;
     }),
-    /** A new fork's last write: its policy, with the runner's fence (Repository.seal); a gc soon for what it set aside. */
+    /** A new fork's or clone's last write: its policy (Repository.seal); a gc soon for what a fork holds of its source's dead objects. */
     seal: (c, policy: ForkPolicy) => action(async () => {
       await applyForkPolicy(repoOf(c), forkPolicy(policy));
       await gcIfNeeded(c, GC_SOON_MS);
-    }),
-    /**
-     * Makes this new repository a copy of `source` (an incarnation id), for a fork Rivet refuses (too deep), then
-     * applies the fork's policy. Returns done=false when it stopped to stay inside the action
-     * timeout; call it again to go on. Every page carries the runner's fence.
-     */
-    copyFrom: (c, source: string, input: ForkPolicy) => action(async () => {
-      const policy = forkPolicy(input);
-      const r = repoOf(c);
-      const [ns = ""] = c.key;
-      const src = c.client<typeof registry>().repo.get([ns, source]);
-      const started = Date.now();
-
-      const page = async (cursor: Cursor) => {
-        const res = await src.fetch(`/export?cursor=${encodeURIComponent(cursor)}`);
-
-        if (!res.ok) throw new Error(`copy from ${source}: ${res.status} ${await res.text()}`);
-
-        return Buffer.from(await res.arrayBuffer());
-      };
-
-      for (let cursor = await r.copyFrom(source, policy.fence); cursor !== null; cursor = await r.importPage(await page(cursor), policy.fence, call())) {
-        if (Date.now() - started > COPY_SLICE_MS) return { done: false };
-      }
-
-      await applyForkPolicy(r, policy);
-      await gcIfNeeded(c, GC_SOON_MS);
-
-      return { done: true };
     }),
     /** Test runs only (GROVE_TEST_HOOKS=1): this repo's next push pauses after its first object batch. */
     armPause: (c) => action(async () => {
@@ -236,3 +227,17 @@ export const repo = actor({
     },
   },
 });
+
+function streamOf(chunks: AsyncGenerator<Buffer>): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      const { value, done } = await chunks.next();
+
+      if (done) ctl.close();
+      else ctl.enqueue(value);
+    },
+    async cancel() {
+      await chunks.return(undefined);
+    },
+  });
+}

@@ -50,41 +50,27 @@ async function measured() {
 }
 
 describe("transactions stay small whatever the repository holds", () => {
-  it(`a copy's last page, a seal that drops a branch of ${FILES} files, and the gc of one: at most MOVE_ROWS rows a transaction`, async () => {
+  it(`a seal that drops a branch of ${FILES} files, and the gc of one: at most MOVE_ROWS rows a transaction`, async () => {
     const git = bigBranch();
-    const source = await measured();
-    const copy = await measured();
+    const fork = await measured();
+    const third = await measured();
 
     try {
-      await push(git, source.repo, ["main", "big"]);
+      await push(git, fork.repo, ["main", "big"]);
 
-      let cursor = await copy.repo.copyFrom("src", 1);
-      let last = { max: 0, total: 0 };
-
-      while (cursor !== null) {
-        const page = await source.repo.exportPage(cursor);
-
-        // An empty deltas page ends the copy: the step that checks and releases everything.
-        if (cursor.startsWith("deltas:") && page.length === 17) last = await copy.measure(async () => (cursor = await copy.repo.importPage(page, 1, callBudget(copy.repo.limits))));
-        else cursor = await copy.repo.importPage(page, 1, callBudget(copy.repo.limits));
-      }
-
-      const sealed = await copy.measure(() => copy.repo.seal({ readOnly: false, defaultBranchOnly: true }, 1));
-
-      // On a repository of its own: the copy's export session keeps the source's `big` for a while.
-      const third = await measured();
+      const sealed = await fork.measure(() => fork.repo.seal({ readOnly: false, defaultBranchOnly: true }));
 
       await push(git, third.repo, ["main", "big"]);
       await third.repo.updateRefs([{ name: "refs/heads/big", expect: git.run("rev-parse", "big"), to: null }], callBudget(third.repo.limits));
 
       const gc = await third.measure(() => third.repo.gc());
 
-      for (const [what, m] of Object.entries({ "the copy's last page": last, seal: sealed, gc })) {
+      for (const [what, m] of Object.entries({ seal: sealed, gc })) {
         assert.ok(m.total > 3 * MOVE_ROWS, `${what} changed ${m.total} rows: enough to need batches`);
         assert.ok(m.max <= MOVE_ROWS + 10, `${what}: a transaction changed ${m.max} rows`);
       }
 
-      assert.equal((await copy.repo.metrics()).objects, 3);
+      assert.equal((await fork.repo.metrics()).objects, 3);
       assert.equal((await third.repo.metrics()).objects, 3);
     } finally {
       git.remove();

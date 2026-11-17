@@ -68,7 +68,7 @@ async function applyChange(d: Sql, root: Dir, path: PathKey, content: Content | 
 
 /**
  * Writes the trees of the directories a commit opened; an empty one is left out, as git can't hold
- * it. LimitError for a tree over `max` bytes: a push or a copy of the repository would refuse it.
+ * it. LimitError for a tree over `max` bytes: a push or a clone of the repository would refuse it.
  */
 async function writeDir(d: Sql, dir: Dir, max: number): Promise<string | null> {
   const entries: RawEntry[] = [];

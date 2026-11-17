@@ -27,8 +27,6 @@ export type Connectivity =
 export interface Walk {
   /** What is left of the call's budget, shared by its moves. */
   budget: Budget;
-  /** Walk on through objects out of quarantine too: a copy's last step, which may have released part of its graph before a crash. */
-  through?: boolean;
 }
 
 /** What a well-formed commit, tree or tag names: the objects a clone needs beside it. */
@@ -103,7 +101,7 @@ class Level {
 }
 
 /**
- * Walks what `roots` reach through quarantined objects (all objects, `through`), breadth first,
+ * Walks what `roots` reach through quarantined objects, breadth first,
  * a level READ_BATCH ids at a time: each object is charged to the budget before it is read
  * (reads.ts), a run (RUN_BYTES) at a time. Ok with the quarantined objects it found whole (for
  * `release`), or the first missing, mistyped or malformed object, or a spent budget.
@@ -135,7 +133,7 @@ async function walkGraph(d: Sql, roots: Want[], walk: Walk): Promise<Connectivit
     const next = new Level();
 
     for (const part of chunks([...level.wants], READ_BATCH)) {
-      const sized = new Map((await sizesOf(d, part.map(([oid]) => oid), walk.budget, { bodies: walk.through ? "nonblob" : "quarantined", quarantine: true })).map((s) => [s.oid, s]));
+      const sized = new Map((await sizesOf(d, part.map(([oid]) => oid), walk.budget, { bodies: "quarantined", quarantine: true })).map((s) => [s.oid, s]));
       const toRead: Sized[] = [];
 
       for (const [oid, type] of part) {
@@ -151,7 +149,7 @@ async function walkGraph(d: Sql, roots: Want[], walk: Walk): Promise<Connectivit
 
         if (s.quarantined) checked.push(oid);
 
-        if (s.type !== "blob" && (s.quarantined || walk.through)) toRead.push(s);
+        if (s.type !== "blob" && s.quarantined) toRead.push(s);
       }
 
       for await (const o of readObjects(d, toRead, walk.budget)) {
@@ -181,7 +179,7 @@ async function walkGraph(d: Sql, roots: Want[], walk: Walk): Promise<Connectivit
 
 /**
  * How many objects one transaction moves into or out of quarantine, at most, when there can be
- * many (a copy, gc): each row changes at most a page of the table and one of its index, so
+ * many (gc): each row changes at most a page of the table and one of its index, so
  * 16 MiB, far under Rivet's 128 MiB of changed pages per transaction.
  */
 export const MOVE_ROWS = 2000;
