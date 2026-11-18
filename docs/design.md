@@ -293,8 +293,8 @@ tell such a release from none). `changes` checks both releases the same way.
 
 **Watch** (`RivetWatch`): the app actor's `branchMoved` events for `refs/heads/active`, over one
 connection. Events sent while no connection is open are lost (a broadcast), so every open calls
-`changed`, the first included, and a move made before the watch was live is never missed; it costs
-a reload. RivetKit reconnects a dropped connection itself, with backoff up to 30 s (16 s after a
+`changed`, the first included, and a move made while no connection was open is not missed; it
+costs a reload. A move sent on an open connection is the connection's to deliver. RivetKit reconnects a dropped connection itself, with backoff up to 30 s (16 s after a
 4 s outage in the e2e check). Where it gives up (the app has no actor yet, an actor destroyed, a
 refused token) the watch connects again 2 s later, until unsubscribed. A late event from a
 connection the watch has disposed does nothing. `watch` resolves at the first open, or once the

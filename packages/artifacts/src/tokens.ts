@@ -59,7 +59,7 @@ export async function listTokens(d: Sql, repoId: string): Promise<TokenInfo[]> {
   }));
 }
 
-/** Revokes a token named by its id or by itself; false if no active one matched. */
+/** Revokes a token named by its id or by itself; false if none matched that wasn't revoked already (an expired one still can be). */
 export async function revokeToken(d: Sql, repoId: string, tokenOrId: string): Promise<boolean> {
   const revoked = await d.execute("UPDATE tokens SET revoked = ? WHERE repo_id = ? AND revoked = 0 AND (id = ? OR hash = ?) RETURNING id", Date.now(), repoId, tokenOrId, sha256(tokenOrId));
 
