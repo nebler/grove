@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Releases demo</title>
+<style>
+  :root { --bg: #fafaf9; --fg: #1c1917; --muted: #78716c; --line: #e7e5e4; --accent: #0f766e; --card: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1c1917; --fg: #f5f5f4; --muted: #a8a29e; --line: #44403c; --accent: #2dd4bf; --card: #292524; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 24px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
+  input { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); min-width: 200px; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--bg); cursor: pointer; }
+  button.ghost { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: progress; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 8px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); }
+  th { border-top: 0; color: var(--muted); font-weight: 500; font-size: 13px; }
+  tr.active td { font-weight: 600; }
+  .tag { color: var(--accent); }
+  code, pre { font: 13px/1.5 ui-monospace, monospace; }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-all; }
+  ol { margin: 0; padding-left: 20px; }
+  li span.ms { color: var(--accent); font-variant-numeric: tabular-nums; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Dynamic Apps on grove-releases</h1>
+  <p class="sub">Every deploy kept, one active. Rollback moves a ref; a remix is a fork of the app's actor.</p>
+
+  <div class="row">
+    <input id="app" aria-label="App id" placeholder="app id">
+    <button id="deploy">Deploy next version</button>
+    <button id="rollback" class="ghost">Roll back</button>
+    <button id="remix" class="ghost">Remix</button>
+  </div>
+
+  <section>
+    <h2>The app answers <a id="open" target="_blank"></a></h2>
+    <pre id="answer">no answer yet</pre>
+  </section>
+
+  <section>
+    <h2>History</h2>
+    <table>
+      <thead><tr><th>Release</th><th>Source</th><th>Published</th><th></th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Steps</h2>
+    <ol id="steps"></ol>
+  </section>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  $("app").value = params.get("app") ?? `demo-${Date.now().toString(36)}`;
+  const app = () => $("app").value.trim();
+  const short = (id) => (id ? id.slice(0, 10) : "none");
+
+  function step(text, ms) {
+    const li = document.createElement("li");
+    li.innerHTML = ms === undefined ? "" : `<span class="ms">${ms} ms</span> `;
+    li.append(text);
+    $("steps").append(li);
+  }
+
+  async function api(method, path) {
+    const res = await fetch(path, { method });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error ?? res.status);
+    return body;
+  }
+
+  async function answer() {
+    const t = performance.now();
+    const res = await fetch(`/apps/${app()}/`);
+    const text = await res.text();
+    $("answer").textContent = `${res.status} ${text}`;
+    return Math.round(performance.now() - t);
+  }
+
+  async function loadHistory() {
+    const { history } = await api("GET", `/api/apps/${app()}`);
+    $("open").textContent = `/apps/${app()}/`;
+    $("open").href = `/apps/${app()}/`;
+    $("history").replaceChildren(...history.map((r) => {
+      const tr = document.createElement("tr");
+      tr.className = r.active ? "active" : "";
+      tr.innerHTML = `<td><code>${short(r.release)}</code></td><td><code>${short(r.source)}</code></td><td>${new Date(r.createdAt).toLocaleTimeString()}</td><td class="tag">${r.active ? "active" : ""}</td>`;
+      return tr;
+    }));
+    return history;
+  }
+
+  /** Requests the app until its answer changes from `before`: how long the watch takes to reload it. */
+  async function until(before) {
+    const t = performance.now();
+    for (let i = 0; i < 50; i++) {
+      await answer();
+      if ($("answer").textContent !== before) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return Math.round(performance.now() - t);
+  }
+
+  async function run(button, fn) {
+    for (const b of document.querySelectorAll("button")) b.disabled = true;
+    try { await fn(); } catch (e) { step(`failed: ${e.message}`); }
+    for (const b of document.querySelectorAll("button")) b.disabled = false;
+  }
+
+  $("deploy").onclick = () => run($("deploy"), async () => {
+    step(`deploying the next version of ${app()} (build and publish)...`);
+    const r = await api("POST", `/api/apps/${app()}/deploy`);
+    step(`deployed version ${r.version}: release ${short(r.release)}, source ${short(r.source)} (saved in ${r.saveMs} ms)`, r.deployMs);
+    const h = await loadHistory();
+    const ms = await answer();
+    step("the app answers", ms);
+    if (h.length > 1) {
+      const c = await api("GET", `/api/apps/${app()}/changes?from=${h[1].release}&to=${h[0].release}`);
+      step(`what changed since the release before: ${c.changes.map((x) => `${x.path} ${x.status}`).join(", ") || "nothing"}`, c.ms);
+    }
+  });
+
+  $("rollback").onclick = () => run($("rollback"), async () => {
+    const before = $("answer").textContent;
+    const r = await api("POST", `/api/apps/${app()}/rollback`);
+    step(`rolled back: release ${short(r.release)} is active`, r.ms);
+    await loadHistory();
+    step("the app answers with it (its watch reloaded it)", await until(before));
+  });
+
+  $("remix").onclick = () => run($("remix"), async () => {
+    const r = await api("POST", `/api/apps/${app()}/remix`);
+    step(`remixed as ${r.app} (Rivet's fork of the actor, no build)`, r.ms);
+    $("app").value = r.app;
+    window.history.replaceState(null, "", `?app=${r.app}`);
+    await loadHistory();
+    step(`${r.app} answers`, await answer());
+  });
+
+  loadHistory().then(() => answer()).catch(() => {});
+</script>
+</body>
+</html>
