@@ -142,6 +142,7 @@ fn checks_every_limit_before_handing_on_any_object() {
         max_objects,
         max_object_bytes,
         max_total_bytes,
+        max_base_bytes: usize::MAX,
     };
     // `new` does the first pass: an error there comes before the first step.
     let refused = |limits| Reader::new(&pack, limits).err().unwrap();
@@ -404,6 +405,7 @@ fn reads_or_refuses_300_mutated_packs_never_panicking() {
         max_object_bytes: 32 << 20,
         max_objects: 50_000,
         max_total_bytes: 1 << 30,
+        max_base_bytes: BASE_BYTES,
     };
     // A fixed sequence, so a failure happens again on the next run.
     let mut seed = 1u64;
@@ -464,7 +466,10 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
     let pack = write_pack(&entries, true);
 
     assert!(9 * size > BASE_BYTES);
-    assert_eq!(read(&pack).err(), Some(ReadError::BasesTooLarge));
+    assert_eq!(
+        read_all(&pack, &HashMap::new(), base_bound(BASE_BYTES)).err(),
+        Some(ReadError::BasesTooLarge { max: BASE_BYTES })
+    );
 }
 
 /// Blobs "x", "xy", "xyy" and so on: each the one before it and a "y".
@@ -590,4 +595,145 @@ fn counts_the_bases_the_caller_gives_against_the_same_budget() {
     );
     assert!(read_all(&pack, &bases, limits(21 + 3 * (1 << 20))).is_ok());
     assert_eq!(Reader::new(&pack, NO_LIMITS).unwrap().charged(), 21);
+}
+
+/// A blob of `size` copies of `byte`, its zlib stream, and a delta on it that makes "x": the
+/// delta's size and its zlib stream.
+fn blob_and_delta(size: usize, byte: u8) -> (Vec<u8>, Vec<u8>, (usize, Vec<u8>)) {
+    let data = vec![byte; size];
+    let delta = [&varint(size)[..], &varint(1), &[1, b'x']].concat();
+    let (z, delta_z) = (deflate(&data).unwrap(), deflate(&delta).unwrap());
+
+    (data, z, (delta.len(), delta_z))
+}
+
+/// The limits with only `max_base_bytes` set.
+fn base_bound(max_base_bytes: usize) -> Limits {
+    Limits {
+        max_base_bytes,
+        ..NO_LIMITS
+    }
+}
+
+#[test]
+fn holds_a_base_exactly_at_the_bound_and_refuses_one_byte_more() {
+    let (data, z, delta) = blob_and_delta(1000, 0);
+    let id = hash(ObjectType::Blob, &data);
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id,
+                kind: ObjectType::Blob,
+                size: 1000,
+                z: &z,
+            },
+            Entry::Delta {
+                id: ObjectId::ZERO,
+                base: id,
+                size: delta.0,
+                z: &delta.1,
+            },
+        ],
+        true,
+    );
+
+    assert!(read_all(&pack, &HashMap::new(), base_bound(1000)).is_ok());
+    assert_eq!(
+        read_all(&pack, &HashMap::new(), base_bound(999)).err(),
+        Some(ReadError::BasesTooLarge { max: 999 })
+    );
+}
+
+#[test]
+fn holds_and_counts_a_base_once_for_each_way_it_is_named() {
+    let (data, z, delta) = blob_and_delta(1000, 0);
+    let id = hash(ObjectType::Blob, &data);
+    // The writer knows the blob by a made-up id, so the delta on it by that id is an ofs-delta
+    // and the one on its real id a ref-delta.
+    let made_up = ObjectId([1; 20]);
+    let delta_on = |base| Entry::Delta {
+        id: ObjectId::ZERO,
+        base,
+        size: delta.0,
+        z: &delta.1,
+    };
+    let blob = Entry::Whole {
+        id: made_up,
+        kind: ObjectType::Blob,
+        size: 1000,
+        z: &z,
+    };
+    let pack = write_pack(&[blob, delta_on(made_up), delta_on(id)], true);
+
+    assert!(read_all(&pack, &HashMap::new(), base_bound(2000)).is_ok());
+    assert_eq!(
+        read_all(&pack, &HashMap::new(), base_bound(1999)).err(),
+        Some(ReadError::BasesTooLarge { max: 1999 })
+    );
+}
+
+#[test]
+fn holds_an_entry_the_pack_holds_twice_once_and_releases_it_once() {
+    let (x, x_z, delta) = blob_and_delta(1000, 0);
+    let (y, y_z, _) = blob_and_delta(1000, 1);
+    let [x_id, y_id] = [&x, &y].map(|data| hash(ObjectType::Blob, data));
+    let whole = |id, z| Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size: 1000,
+        z,
+    };
+    let delta_on = |base| Entry::Delta {
+        id: ObjectId::ZERO,
+        base,
+        size: delta.0,
+        z: &delta.1,
+    };
+    // Ref-deltas on x's id, after x twice; then y and a delta on it, which fits only if x was
+    // released, and released once (twice would wrap the count of bytes held).
+    let pack = write_pack(
+        &[
+            whole(x_id, &x_z),
+            whole(x_id, &x_z),
+            delta_on(x_id),
+            delta_on(x_id),
+            whole(y_id, &y_z),
+            delta_on(y_id),
+        ],
+        false,
+    );
+
+    assert!(read_all(&pack, &HashMap::new(), base_bound(1000)).is_ok());
+}
+
+#[test]
+fn releases_each_base_after_its_last_delta() {
+    // 12 blobs of 30 MiB, each followed by a delta on it: 360 MiB of bases in all, but one at
+    // a time.
+    let size = 30 << 20;
+    let (_, z, delta) = blob_and_delta(size, 0);
+    let mut entries = Vec::new();
+
+    for i in 0..12u8 {
+        entries.push(Entry::Whole {
+            id: ObjectId([i; 20]),
+            kind: ObjectType::Blob,
+            size,
+            z: &z,
+        });
+        entries.push(Entry::Delta {
+            id: ObjectId::ZERO,
+            base: ObjectId([i; 20]),
+            size: delta.0,
+            z: &delta.1,
+        });
+    }
+
+    assert!(12 * size > BASE_BYTES);
+    assert!(read_all(
+        &write_pack(&entries, true),
+        &HashMap::new(),
+        base_bound(BASE_BYTES)
+    )
+    .is_ok());
 }

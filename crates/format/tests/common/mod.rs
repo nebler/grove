@@ -18,6 +18,7 @@ pub const NO_LIMITS: Limits = Limits {
     max_object_bytes: usize::MAX,
     max_objects: u32::MAX,
     max_total_bytes: u64::MAX,
+    max_base_bytes: usize::MAX,
 };
 
 /// A repository in a directory of its own, removed when it is dropped.

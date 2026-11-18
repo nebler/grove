@@ -9,7 +9,8 @@
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
 //! base, and is resolved right after it, with everything waiting on it in turn. So each entry is
 //! resolved once, in linear time, whatever the pack's order. A base is held in memory only until
-//! its last delta is done, and what is held at once is bounded by [`BASE_BYTES`].
+//! its last delta is done, and what is held at once is bounded by
+//! [`Limits::max_base_bytes`].
 //!
 //! The reader does no I/O and calls nothing back. The caller drives it one step at a time, and a
 //! step is an object to store, a question (the base of a thin pack's delta, which only the
@@ -23,8 +24,7 @@ use sha1::{Digest, Sha1};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
-/// The most bytes of delta bases held at once. A pack can make many large ones from few bytes
-/// (32 MiB of zeros compresses to 32 KiB), so what waits for its deltas has its own bound.
+/// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
 pub const BASE_BYTES: usize = 256 << 20;
 
 /// The most bytes an entry's size or an ofs-delta's distance may take. 8 bytes hold at most 57
@@ -48,6 +48,10 @@ pub struct Limits {
     /// it, for a delta also the object it makes, which the second pass builds, and every base
     /// the caller gives. It bounds a push's CPU and memory however small the pack.
     pub max_total_bytes: u64,
+    /// The most bytes of delta bases held at once. A pack can make many large ones from few
+    /// bytes (32 MiB of zeros compresses to 32 KiB), so what waits for its deltas has its own
+    /// bound; a small host lowers it.
+    pub max_base_bytes: usize,
 }
 
 /// Why a pack was refused.
@@ -81,8 +85,10 @@ pub enum ReadError {
     Delta { offset: usize, error: DeltaError },
     /// Bytes between the last entry and the checksum.
     Junk,
-    /// The bases deltas still need are over [`BASE_BYTES`].
-    BasesTooLarge,
+    /// The bases deltas still need are over [`Limits::max_base_bytes`].
+    BasesTooLarge { max: usize },
+    /// No memory could be had to hold a base of `size` bytes.
+    OutOfMemory { size: usize },
     /// The delta at `offset` came to be resolved without its base. It does not happen; it is
     /// an error rather than a panic all the same.
     LostBase { offset: usize },
@@ -102,7 +108,7 @@ impl ReadError {
             Self::TooManyObjects { .. }
                 | Self::ObjectTooLarge { .. }
                 | Self::TotalTooLarge { .. }
-                | Self::BasesTooLarge
+                | Self::BasesTooLarge { .. }
         )
     }
 }
@@ -144,11 +150,12 @@ impl fmt::Display for ReadError {
             Self::Zlib { offset, error } => write!(f, "pack entry at {offset}: {error}"),
             Self::Delta { offset, error } => write!(f, "delta at {offset}: {error}"),
             Self::Junk => write!(f, "pack has junk at the end"),
-            Self::BasesTooLarge => write!(
+            Self::BasesTooLarge { max } => write!(
                 f,
                 "the pack's delta bases need over {} MiB held at once",
-                BASE_BYTES >> 20
+                *max as f64 / MIB
             ),
+            Self::OutOfMemory { size } => write!(f, "no memory to hold a base of {size} bytes"),
             Self::LostBase { offset } => write!(f, "delta at {offset} lost its base"),
             Self::MissingBase(id) => write!(f, "unresolvable delta: no base {id}"),
             Self::Unresolved { deltas } => {
@@ -242,29 +249,39 @@ struct Base {
     data: Vec<u8>,
 }
 
-/// The bases deltas still need, each until its last delta is done, within [`BASE_BYTES`].
+/// The bases deltas still need, each until its last delta is done, within
+/// [`Limits::max_base_bytes`].
+///
+/// A base is held once for each key a delta names it by: an object that is the base of an
+/// ofs-delta and of a ref-delta is held twice, and counted twice. A pack that names one base
+/// both ways is rare, and sharing one copy would cost a reference count on every base.
 struct HeldBases {
     /// How many deltas not yet resolved name each base.
     uses: HashMap<Key, u32>,
-    held: HashMap<Key, Base>,
+    bases: HashMap<Key, Base>,
     bytes: usize,
+    max: usize,
 }
 
 impl HeldBases {
     /// Whether a delta needs `key` and it is not held yet. An entry the pack holds twice is held
     /// once, and released once.
     fn wants(&self, key: Key) -> bool {
-        self.uses.contains_key(&key) && !self.held.contains_key(&key)
+        self.uses.contains_key(&key) && !self.bases.contains_key(&key)
+    }
+
+    /// The bytes held once `len` more are, or [`ReadError::BasesTooLarge`] if that is over the
+    /// bound.
+    fn room_for(&self, len: usize) -> Result<usize, ReadError> {
+        self.bytes
+            .checked_add(len)
+            .filter(|&bytes| bytes <= self.max)
+            .ok_or(ReadError::BasesTooLarge { max: self.max })
     }
 
     fn hold(&mut self, key: Key, base: Base) -> Result<(), ReadError> {
-        self.bytes += base.data.len();
-
-        if self.bytes > BASE_BYTES {
-            return Err(ReadError::BasesTooLarge);
-        }
-
-        self.held.insert(key, base);
+        self.bytes = self.room_for(base.data.len())?;
+        self.bases.insert(key, base);
 
         Ok(())
     }
@@ -276,7 +293,7 @@ impl HeldBases {
             _ => {
                 self.uses.remove(&key);
 
-                if let Some(base) = self.held.remove(&key) {
+                if let Some(base) = self.bases.remove(&key) {
                     self.bytes -= base.data.len();
                 }
             }
@@ -333,8 +350,9 @@ impl<'p> Reader<'p> {
             waiting: HashMap::new(),
             held: HeldBases {
                 uses: HashMap::new(),
-                held: HashMap::new(),
+                bases: HashMap::new(),
                 bytes: 0,
+                max: limits.max_base_bytes,
             },
             budget: Budget {
                 charged: 0,
@@ -362,7 +380,8 @@ impl<'p> Reader<'p> {
     ///
     /// # Errors
     ///
-    /// A [`ReadError`] for an entry that cannot be resolved, or bases over [`BASE_BYTES`].
+    /// A [`ReadError`] for an entry that cannot be resolved, or bases over
+    /// [`Limits::max_base_bytes`].
     #[allow(clippy::should_implement_trait)] // Not an iterator: it also asks questions.
     pub fn next(&mut self) -> Result<Step<'p>, ReadError> {
         if let Some(error) = &self.failed {
@@ -438,7 +457,7 @@ impl<'p> Reader<'p> {
                 self.next_entry += 1;
 
                 match e.base() {
-                    Some(key) if !self.held.held.contains_key(&key) => {
+                    Some(key) if !self.held.bases.contains_key(&key) => {
                         self.waiting.entry(key).or_default().push(e);
                     }
                     _ => self.ready.push(e),
@@ -507,10 +526,14 @@ impl<'p> Reader<'p> {
 
         for key in [Key::Offset(e.offset), Key::Id(object.id)] {
             if self.held.wants(key) {
+                // The room is checked before the copy is made, so memory never goes over the
+                // bound, not even by the one object.
+                self.held.room_for(object.data.len())?;
+
                 let base = Base {
                     kind: object.kind,
                     id: object.id,
-                    data: object.data.clone(),
+                    data: copy(&object.data)?,
                 };
 
                 self.held.hold(key, base)?;
@@ -539,7 +562,7 @@ impl<'p> Reader<'p> {
     ) -> Result<Object<'p>, ReadError> {
         let base = self
             .held
-            .held
+            .bases
             .get(&key)
             .ok_or(ReadError::LostBase { offset: e.offset })?;
         let data = delta::apply(&base.data, delta, self.max_object_bytes).map_err(|error| {
@@ -564,6 +587,17 @@ impl<'p> Reader<'p> {
             delta,
         })
     }
+}
+
+/// A copy of `data`, in an allocation of its size that may fail without aborting.
+fn copy(data: &[u8]) -> Result<Vec<u8>, ReadError> {
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(data.len())
+        .map_err(|_| ReadError::OutOfMemory { size: data.len() })?;
+    out.extend_from_slice(data);
+
+    Ok(out)
 }
 
 /// Checks the signature, version, count and checksum; returns the count.
