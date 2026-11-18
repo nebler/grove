@@ -1,0 +1,270 @@
+//! Real git, for tests: builds repositories and packs and reads objects back, so the crate is
+//! checked against git's own formats rather than against our idea of them. As
+//! `packages/store/test/oracle.ts`.
+
+// Each test file uses its own share of these.
+#![allow(dead_code)]
+
+use grove_format::object::{ObjectId, ObjectType};
+use grove_format::pack::{Entry, Limits, ReadError, Reader, Step, Writer};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// No limit worth the name, for packs git made.
+pub const NO_LIMITS: Limits = Limits {
+    max_object_bytes: usize::MAX,
+    max_objects: u32::MAX,
+    max_inflated_bytes: u64::MAX,
+};
+
+/// A repository in a directory of its own, removed when it is dropped.
+pub struct Git {
+    pub dir: PathBuf,
+}
+
+impl Git {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "grove-format-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let git = Self { dir };
+
+        git.run(&["init", "-q", "-b", "main"]);
+
+        git
+    }
+
+    /// Runs git with `input` on stdin; its stdout, or `Err` with its stderr if it fails.
+    pub fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(&self.dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs([
+                ("GIT_AUTHOR_NAME", "t"),
+                ("GIT_AUTHOR_EMAIL", "t@t"),
+                ("GIT_COMMITTER_NAME", "t"),
+                ("GIT_COMMITTER_EMAIL", "t@t"),
+                ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        // git may stop reading stdin before the end (refusing what it read): the write then
+        // fails, and the exit status is the answer.
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output().unwrap();
+        let _ = writer.join();
+
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    pub fn bytes(&self, input: &[u8], args: &[&str]) -> Vec<u8> {
+        self.try_bytes(input, args)
+            .unwrap_or_else(|stderr| panic!("git {args:?}: {stderr}"))
+    }
+
+    pub fn run(&self, args: &[&str]) -> String {
+        String::from_utf8(self.bytes(b"", args))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    pub fn write(&self, path: &str, content: &[u8]) {
+        let path = self.dir.join(path);
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    pub fn commit(&self, message: &str) -> ObjectId {
+        self.run(&["add", "-A"]);
+        self.run(&["commit", "-q", "--allow-empty", "-m", message]);
+        self.id("HEAD")
+    }
+
+    pub fn id(&self, rev: &str) -> ObjectId {
+        ObjectId::from_hex(self.run(&["rev-parse", rev]).as_bytes()).unwrap()
+    }
+
+    /// Every object in the repository, as `git cat-file --batch-all-objects --batch` prints it.
+    pub fn objects(&self) -> HashMap<ObjectId, (ObjectType, Vec<u8>)> {
+        let out = self.bytes(b"", &["cat-file", "--batch-all-objects", "--batch"]);
+        let mut rest = &out[..];
+        let mut objects = HashMap::new();
+
+        while !rest.is_empty() {
+            let nl = rest.iter().position(|&b| b == b'\n').unwrap();
+            let line = std::str::from_utf8(&rest[..nl]).unwrap();
+            let [id, kind, size] = line.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("cat-file printed {line}");
+            };
+            let size: usize = size.parse().unwrap();
+            let data = rest[nl + 1..nl + 1 + size].to_vec();
+            let kind = ObjectType::from_name(kind.as_bytes()).unwrap();
+
+            objects.insert(ObjectId::from_hex(id.as_bytes()).unwrap(), (kind, data));
+            rest = &rest[nl + 1 + size + 1..];
+        }
+
+        objects
+    }
+
+    /// A pack of what `revs` reach, made by `git pack-objects`.
+    pub fn pack(&self, revs: &[&str], flags: &[&str]) -> Vec<u8> {
+        let input = revs.join("\n") + "\n";
+        let args = [&["pack-objects", "--stdout", "--revs", "-q"][..], flags].concat();
+
+        self.bytes(input.as_bytes(), &args)
+    }
+
+    /// Checks a pack with `git index-pack --strict` in a fresh repository, then
+    /// `git fsck --strict` of everything `tip` reaches.
+    pub fn verify_pack(pack: &[u8], tip: ObjectId) {
+        let other = Git::new();
+
+        other.bytes(pack, &["index-pack", "--strict", "--stdin"]);
+        other.run(&["update-ref", "refs/heads/main", &tip.to_hex()]);
+        other.run(&["fsck", "--full", "--strict", "--no-dangling"]);
+    }
+
+    /// How many objects of `pack` are deltas, from `git verify-pack -v`'s chain lengths.
+    pub fn deltas_in(pack: &[u8]) -> usize {
+        let other = Git::new();
+        let file = other.dir.join("test.pack");
+
+        std::fs::write(&file, pack).unwrap();
+        other.run(&["index-pack", path(&file)]);
+
+        let stats = other.run(&["verify-pack", "-v", path(&file.with_extension("idx"))]);
+
+        stats
+            .lines()
+            .filter_map(|l| l.strip_prefix("chain length = "))
+            .filter_map(|l| l.split(' ').nth(1)?.parse::<usize>().ok())
+            .sum()
+    }
+}
+
+fn path(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+impl Drop for Git {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A repository whose packs have deltas: one large file edited in place, commit after commit,
+/// and an annotated tag.
+pub fn history_with_deltas() -> Git {
+    let git = Git::new();
+    let mut lines: Vec<String> = (0..4000).map(|i| format!("line {i}")).collect();
+
+    for i in 0..6 {
+        lines[i * 500] = format!("edited in commit {i}");
+        git.write("big.txt", format!("{}\n", lines.join("\n")).as_bytes());
+        git.write(&format!("f{i}.txt"), format!("file {i}\n").as_bytes());
+        git.commit(&format!("commit {i}"));
+    }
+
+    git.run(&["tag", "-a", "v1", "-m", "tag"]);
+
+    git
+}
+
+/// An object read from a pack, owned, with the delta it came as.
+pub struct Read {
+    pub kind: ObjectType,
+    pub data: Vec<u8>,
+    /// The pack's zlib stream of a whole object.
+    pub z: Option<Vec<u8>>,
+    /// The base, size and zlib stream of the delta it came as.
+    pub delta: Option<(ObjectId, usize, Vec<u8>)>,
+}
+
+/// What reading a pack handed on.
+pub struct ReadAll {
+    pub objects: HashMap<ObjectId, Read>,
+    /// Ids in the order they were handed on.
+    pub order: Vec<ObjectId>,
+    /// The bases asked for, in order.
+    pub asked: Vec<ObjectId>,
+}
+
+/// Reads `pack` to the end, answering each base asked for from `outside`.
+pub fn read_all(
+    pack: &[u8],
+    outside: &HashMap<ObjectId, (ObjectType, Vec<u8>)>,
+    limits: Limits,
+) -> Result<ReadAll, ReadError> {
+    let mut reader = Reader::new(pack, limits)?;
+    let mut all = ReadAll {
+        objects: HashMap::new(),
+        order: Vec::new(),
+        asked: Vec::new(),
+    };
+
+    loop {
+        match reader.next()? {
+            Step::Object(o) => {
+                all.order.push(o.id);
+                all.objects.insert(
+                    o.id,
+                    Read {
+                        kind: o.kind,
+                        data: o.data,
+                        z: o.z.map(<[u8]>::to_vec),
+                        delta: o.delta.map(|d| (d.base, d.size, d.z.to_vec())),
+                    },
+                );
+            }
+            Step::NeedBase(id) => {
+                all.asked.push(id);
+
+                match outside.get(&id) {
+                    Some((kind, data)) => reader.give_base(*kind, data.clone()),
+                    None => reader.no_base(),
+                }
+            }
+            Step::Done(_) => return Ok(all),
+        }
+    }
+}
+
+/// A whole pack from `entries`, written with [`Writer`].
+pub fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
+    let (mut writer, header) = Writer::new(entries.len() as u32, ofs);
+    let mut pack = header.to_vec();
+
+    for e in entries {
+        pack.extend(writer.entry(e));
+    }
+
+    pack.extend(writer.finish().unwrap());
+
+    pack
+}

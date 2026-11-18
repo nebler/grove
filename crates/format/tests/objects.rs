@@ -1,0 +1,94 @@
+//! Objects of a small history git made: their ids, trees, commits and tags, read and written
+//! back as git does.
+
+mod common;
+
+use common::Git;
+use grove_format::object::{
+    encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target, ObjectType,
+};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+
+/// Two branches merged, a nested tree, an executable, a symlink and an annotated tag.
+fn small_history() -> Git {
+    let git = Git::new();
+
+    git.write("README", b"hello\n");
+    git.write("src/a.rs", b"fn a() {}\n");
+    git.write("src.txt", b"sorts before src/ in a tree\n");
+    git.commit("first\n\nwith a body");
+    git.run(&["checkout", "-q", "-b", "side"]);
+    git.write("side.txt", b"side\n");
+    git.commit("side");
+    git.run(&["checkout", "-q", "main"]);
+    git.write("run.sh", b"#!/bin/sh\n");
+    std::fs::set_permissions(git.dir.join("run.sh"), Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("README", git.dir.join("link")).unwrap();
+    git.commit("main");
+    git.run(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    git.run(&["tag", "-a", "v1", "-m", "a tag"]);
+
+    git
+}
+
+#[test]
+fn hashes_every_object_as_git_does() {
+    let git = small_history();
+    let objects = git.objects();
+
+    assert!(objects.len() > 10);
+
+    for (id, (kind, data)) in &objects {
+        assert_eq!(hash(*kind, data), *id, "{} {id}", kind.name());
+    }
+}
+
+#[test]
+fn parses_and_re_encodes_every_tree_byte_for_byte_in_gits_order() {
+    let git = small_history();
+    let mut modes = Vec::new();
+
+    for (kind, data) in git.objects().values() {
+        if *kind == ObjectType::Tree {
+            let mut entries = parse_tree(data).unwrap();
+
+            modes.extend(entries.iter().map(|e| e.mode.to_vec()));
+            // Whatever order they are given in, they are written in git's.
+            entries.reverse();
+            assert_eq!(encode_tree(&entries), *data);
+        }
+    }
+
+    modes.sort();
+    modes.dedup();
+    assert_eq!(modes, [&b"100644"[..], b"100755", b"120000", b"40000"]);
+}
+
+#[test]
+fn parses_and_re_encodes_commits_merges_included_byte_for_byte() {
+    let git = small_history();
+    let merge = git.id("main");
+
+    for (id, (kind, data)) in &git.objects() {
+        if *kind == ObjectType::Commit {
+            let commit = parse_commit(data).unwrap();
+
+            assert_eq!(encode_commit(&commit), *data);
+            assert_eq!(commit.tree, git.id(&format!("{id}^{{tree}}")));
+
+            if *id == merge {
+                assert_eq!(commit.parents, [git.id("main^1"), git.id("main^2")]);
+            }
+        }
+    }
+}
+
+#[test]
+fn finds_an_annotated_tags_target() {
+    let git = small_history();
+    let tag = git.id("v1");
+    let (_, data) = &git.objects()[&tag];
+
+    assert_eq!(tag_target(data), Some(git.id("main")));
+}

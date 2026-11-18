@@ -1,0 +1,468 @@
+//! Reading packs: the ones git makes, and the hostile ones a pusher could send instead.
+
+mod common;
+
+use common::{history_with_deltas, read_all, write_pack, Git, ReadAll, NO_LIMITS};
+use grove_format::object::{hash, ObjectId, ObjectType};
+use grove_format::pack::{Entry, Limits, ReadError, Reader, Step, BASE_BYTES};
+use grove_format::zlib::{deflate, ZlibError};
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+
+type Objects = HashMap<ObjectId, (ObjectType, Vec<u8>)>;
+
+/// A pack read with no base outside it and no limits.
+fn read(pack: &[u8]) -> Result<ReadAll, ReadError> {
+    read_all(pack, &HashMap::new(), NO_LIMITS)
+}
+
+/// Every object read is git's, type and content, and every one of git's was read.
+fn assert_same_objects(read: &ReadAll, git: &Objects) {
+    let mut ids: Vec<_> = read.objects.keys().collect();
+    let mut want: Vec<_> = git.keys().collect();
+
+    ids.sort();
+    want.sort();
+    assert_eq!(ids, want);
+
+    for (id, o) in &read.objects {
+        assert_eq!((o.kind, &o.data), (git[id].0, &git[id].1), "{id}");
+    }
+}
+
+fn deltas(read: &ReadAll) -> usize {
+    read.objects.values().filter(|o| o.delta.is_some()).count()
+}
+
+#[test]
+fn reads_a_pack_of_whole_objects() {
+    let git = history_with_deltas();
+    let read = read(&git.pack(&["main", "v1"], &["--window=0"])).unwrap();
+
+    assert_same_objects(&read, &git.objects());
+    assert_eq!(deltas(&read), 0);
+}
+
+#[test]
+fn reads_ofs_deltas_and_keeps_each_delta_with_its_base() {
+    let git = history_with_deltas();
+    let objects = git.objects();
+    let pack = git.pack(&["main", "v1"], &["--delta-base-offset"]);
+    let read = read(&pack).unwrap();
+
+    assert_same_objects(&read, &objects);
+    assert_eq!(deltas(&read), Git::deltas_in(&pack));
+    assert!(deltas(&read) >= 4);
+
+    for o in read.objects.values() {
+        if let Some((base, _, _)) = &o.delta {
+            assert!(objects.contains_key(base));
+        }
+    }
+}
+
+#[test]
+fn reads_ref_deltas() {
+    let git = history_with_deltas();
+    let pack = git.pack(&["main", "v1"], &[]);
+    let read = read(&pack).unwrap();
+
+    assert_same_objects(&read, &git.objects());
+    assert_eq!(deltas(&read), Git::deltas_in(&pack));
+    assert!(read.asked.is_empty());
+}
+
+#[test]
+fn reads_a_thin_pack_asking_for_the_bases_outside_it() {
+    let git = history_with_deltas();
+    let objects = git.objects();
+    let thin = git.pack(&["main", "^main~1"], &["--thin"]);
+    let read = read_all(&thin, &objects, NO_LIMITS).unwrap();
+
+    assert!(
+        !read.asked.is_empty(),
+        "the thin pack names a base it does not hold"
+    );
+    assert!(deltas(&read) > 0);
+
+    for (id, o) in &read.objects {
+        assert_eq!((o.kind, &o.data), (objects[id].0, &objects[id].1));
+    }
+}
+
+#[test]
+fn refuses_a_thin_pack_whose_bases_the_caller_does_not_have() {
+    let git = history_with_deltas();
+    let thin = git.pack(&["main", "^main~1"], &["--thin"]);
+
+    assert!(matches!(read(&thin), Err(ReadError::MissingBase(_))));
+}
+
+#[test]
+fn refuses_a_bad_checksum_something_that_is_not_a_pack_and_another_version() {
+    let git = history_with_deltas();
+    let pack = git.pack(&["main"], &[]);
+    let with = |at: usize, byte: u8| {
+        let mut other = pack.clone();
+
+        other[at] = byte;
+        other
+    };
+
+    assert_eq!(
+        read(&with(40, pack[40] ^ 1)).err(),
+        Some(ReadError::BadChecksum)
+    );
+    assert_eq!(
+        read(b"not a pack at all, not at all, no").err(),
+        Some(ReadError::NotAPack)
+    );
+    assert_eq!(
+        read(&with(7, 4)).err(),
+        Some(ReadError::UnsupportedVersion(4))
+    );
+    assert!(
+        read(&signed(&with(7, 3)[..pack.len() - 20])).is_ok(),
+        "version 3 reads as 2 does"
+    );
+}
+
+#[test]
+fn reads_an_empty_pack_as_no_objects() {
+    let mut reader = Reader::new(b"", NO_LIMITS).unwrap();
+
+    assert_eq!(reader.next(), Ok(Step::Done(0)));
+}
+
+#[test]
+fn checks_every_limit_before_handing_on_any_object() {
+    let git = history_with_deltas();
+    let pack = git.pack(&["main"], &["--delta-base-offset"]);
+    let limits = |max_objects, max_object_bytes, max_inflated_bytes| Limits {
+        max_objects,
+        max_object_bytes,
+        max_inflated_bytes,
+    };
+    // `new` does the first pass: an error there comes before the first step.
+    let refused = |limits| Reader::new(&pack, limits).err().unwrap();
+
+    assert!(matches!(
+        refused(limits(3, usize::MAX, u64::MAX)),
+        ReadError::TooManyObjects { max: 3, .. }
+    ));
+    assert!(matches!(
+        refused(limits(1000, 1000, u64::MAX)),
+        ReadError::ObjectTooLarge { max: 1000, .. }
+    ));
+    assert!(matches!(
+        refused(limits(1000, usize::MAX, 100_000)),
+        ReadError::InflatedTooLarge { max: 100_000 }
+    ));
+    assert!(refused(limits(3, usize::MAX, u64::MAX)).is_limit());
+}
+
+/// A pack whose one blob entry says `size` and holds `content`.
+fn lying_pack(size: usize, content: &[u8]) -> Vec<u8> {
+    let z = deflate(content).unwrap();
+    let blob = Entry::Whole {
+        id: ObjectId::ZERO,
+        kind: ObjectType::Blob,
+        size,
+        z: &z,
+    };
+
+    write_pack(&[blob], true)
+}
+
+#[test]
+fn refuses_an_entry_that_is_not_the_size_its_header_says_as_git_does() {
+    let zlib = |pack: &[u8]| match Reader::new(pack, NO_LIMITS).err() {
+        Some(ReadError::Zlib { error, .. }) => error,
+        other => panic!("{other:?}"),
+    };
+
+    assert_eq!(
+        zlib(&lying_pack(1000, b"hi")),
+        ZlibError::WrongSize {
+            made: 2,
+            size: 1000
+        }
+    );
+    assert_eq!(zlib(&lying_pack(1, b"hi")), ZlibError::TooLarge { size: 1 });
+
+    for pack in [lying_pack(1000, b"hi"), lying_pack(1, b"hi")] {
+        assert!(Git::new()
+            .try_bytes(&pack, &["index-pack", "--stdin"])
+            .is_err());
+    }
+}
+
+#[test]
+fn refuses_a_header_over_the_per_file_limit_before_inflating_anything() {
+    let limits = Limits {
+        max_object_bytes: 32 << 20,
+        ..NO_LIMITS
+    };
+    // 4 GB claimed, and a stream of 2 bytes: refused for the claim, not the stream.
+    let pack = lying_pack(4_000_000_000, b"hi");
+
+    assert_eq!(
+        Reader::new(&pack, limits).err(),
+        Some(ReadError::ObjectTooLarge {
+            size: 4_000_000_000,
+            max: 32 << 20
+        })
+    );
+}
+
+/// A git varint, 7 bits a byte, lowest first.
+fn varint(mut n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    while n >= 0x80 {
+        out.push((n & 0x7f) as u8 | 0x80);
+        n >>= 7;
+    }
+
+    out.push(n as u8);
+    out
+}
+
+/// A delta that copies all of a base of `base` bytes (at most 64 KiB) and adds `extra`.
+fn append_delta(base: usize, extra: &[u8]) -> Vec<u8> {
+    let copy: &[u8] = &[0x80 | 0x10 | 0x20, base as u8, (base >> 8) as u8];
+    let copy = if base > 0 { copy } else { &[] };
+
+    [
+        &varint(base)[..],
+        &varint(base + extra.len()),
+        copy,
+        &[extra.len() as u8],
+        extra,
+    ]
+    .concat()
+}
+
+#[test]
+fn resolves_8000_ref_deltas_in_a_chain_each_right_after_its_base_whatever_their_order() {
+    let mut data = b"x".to_vec();
+    let mut chain = vec![hash(ObjectType::Blob, &data)];
+    let mut zs = vec![deflate(&data).unwrap()];
+
+    for _ in 0..8000 {
+        zs.push(deflate(&append_delta(data.len(), b"y")).unwrap());
+        data.push(b'y');
+        chain.push(hash(ObjectType::Blob, &data));
+    }
+
+    let mut entries = vec![Entry::Whole {
+        id: chain[0],
+        kind: ObjectType::Blob,
+        size: 1,
+        z: &zs[0],
+    }];
+
+    for i in 1..zs.len() {
+        // The delta's size is its own, as git's header says.
+        let size = append_delta(i, b"y").len();
+
+        entries.push(Entry::Delta {
+            id: chain[i],
+            base: chain[i - 1],
+            size,
+            z: &zs[i],
+        });
+    }
+
+    let in_order = read(&write_pack(&entries, false)).unwrap();
+
+    entries[1..].reverse();
+    entries.rotate_left(1);
+
+    let last_first = read(&write_pack(&entries, false)).unwrap();
+
+    assert_eq!(in_order.order, chain);
+    assert_eq!(last_first.order, chain);
+}
+
+#[test]
+fn asks_for_the_base_a_chain_of_deltas_starts_from_and_refuses_it_if_missing() {
+    let (a, b, c) = (b"x".to_vec(), b"xy".to_vec(), b"xyy".to_vec());
+    let [a_id, b_id, c_id] = [&a, &b, &c].map(|data| hash(ObjectType::Blob, data));
+    let (b_delta, c_delta) = (append_delta(1, b"y"), append_delta(2, b"y"));
+    let (b_z, c_z) = (deflate(&b_delta).unwrap(), deflate(&c_delta).unwrap());
+    // b is a delta of a, which is not in the pack; c is a delta of b.
+    let pack = write_pack(
+        &[
+            Entry::Delta {
+                id: b_id,
+                base: a_id,
+                size: b_delta.len(),
+                z: &b_z,
+            },
+            Entry::Delta {
+                id: c_id,
+                base: b_id,
+                size: c_delta.len(),
+                z: &c_z,
+            },
+        ],
+        false,
+    );
+    let outside = HashMap::from([(a_id, (ObjectType::Blob, a))]);
+    let read_with_a = read_all(&pack, &outside, NO_LIMITS).unwrap();
+
+    assert_eq!(read_with_a.asked, [a_id]);
+    assert_eq!(read_with_a.order, [b_id, c_id]);
+    assert_eq!(read(&pack).err(), Some(ReadError::MissingBase(a_id)));
+}
+
+#[test]
+fn refuses_deltas_of_each_other() {
+    let delta = append_delta(1, b"y");
+    let z = deflate(&delta).unwrap();
+    let (d, e) = (ObjectId([4; 20]), ObjectId([5; 20]));
+    let size = delta.len();
+    let cycle = [
+        Entry::Delta {
+            id: d,
+            base: e,
+            size,
+            z: &z,
+        },
+        Entry::Delta {
+            id: e,
+            base: d,
+            size,
+            z: &z,
+        },
+    ];
+
+    // Neither base is ever made: each is asked for outside, and nobody has them.
+    assert_eq!(
+        read(&write_pack(&cycle, false)).err(),
+        Some(ReadError::MissingBase(e))
+    );
+}
+
+#[test]
+fn refuses_an_ofs_delta_whose_base_is_no_entry() {
+    let blob = deflate(b"x").unwrap();
+    let delta = append_delta(1, b"y");
+    let z = deflate(&delta).unwrap();
+    let whole = Entry::Whole {
+        id: ObjectId::ZERO,
+        kind: ObjectType::Blob,
+        size: 1,
+        z: &blob,
+    };
+    let mut body = write_pack(&[whole], true);
+
+    body.truncate(body.len() - 20);
+    body[11] = 2;
+    // An ofs-delta whose base is 1 byte after the blob's start: inside it, where no entry
+    // starts.
+    body.extend([0x60 | delta.len() as u8, (body.len() - 13) as u8]);
+    body.extend(&z);
+
+    assert_eq!(
+        read(&signed(&body)).err(),
+        Some(ReadError::Unresolved { deltas: 1 })
+    );
+}
+
+/// `body` with the SHA-1 of it after it, as a pack ends.
+fn signed(body: &[u8]) -> Vec<u8> {
+    [body, &Sha1::digest(body)].concat()
+}
+
+#[test]
+fn refuses_every_prefix_of_a_pack_with_an_error_never_a_panic() {
+    let git = history_with_deltas();
+    let pack = git.pack(&["main~4"], &["--delta-base-offset"]);
+
+    for end in 1..pack.len() {
+        let prefix = &pack[..end];
+        // The prefix with a checksum that matches, so its entries are read as far as they go.
+        // The one of all the entries is the pack itself.
+        let signed = signed(prefix);
+
+        assert!(read(prefix).is_err(), "prefix of {end} bytes");
+        assert!(
+            read(&signed).is_err() || signed == pack,
+            "signed prefix of {end} bytes"
+        );
+    }
+}
+
+#[test]
+fn reads_or_refuses_300_mutated_packs_never_panicking() {
+    let git = history_with_deltas();
+    let original = git.pack(&["main~3"], &["--delta-base-offset"]);
+    let objects = git.objects();
+    let limits = Limits {
+        max_object_bytes: 32 << 20,
+        max_objects: 50_000,
+        max_inflated_bytes: 1 << 30,
+    };
+    // A fixed sequence, so a failure happens again on the next run.
+    let mut seed = 1u64;
+    let mut random = |below: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % below
+    };
+
+    for _ in 0..300 {
+        let mut pack = original.clone();
+
+        for _ in 0..1 + random(4) {
+            // Half the changes hit the header and first entries, where the sizes and types are.
+            let at = if random(2) == 0 {
+                8 + random(64)
+            } else {
+                random(pack.len() - 20)
+            };
+
+            pack[at] = random(256) as u8;
+        }
+
+        let _ = read_all(&signed(&pack[..pack.len() - 20]), &objects, limits);
+    }
+}
+
+#[test]
+fn refuses_delta_bases_over_256_mib_held_at_once() {
+    // 9 blobs of 30 MiB, then a delta of each: all 9 wait to be held at once.
+    let size = 30 << 20;
+    let blob = deflate(&vec![0; size]).unwrap();
+    let delta = [&varint(size)[..], &varint(1), &[1, b'x']].concat();
+    let z = deflate(&delta).unwrap();
+    let ids: Vec<ObjectId> = (0..9u8).map(|i| ObjectId([i; 20])).collect();
+    let mut entries = Vec::new();
+
+    for &id in &ids {
+        entries.push(Entry::Whole {
+            id,
+            kind: ObjectType::Blob,
+            size,
+            z: &blob,
+        });
+    }
+
+    for &id in &ids {
+        entries.push(Entry::Delta {
+            id: ObjectId([0xff; 20]),
+            base: id,
+            size: delta.len(),
+            z: &z,
+        });
+    }
+
+    // Written as ofs-deltas: the 9 blobs are the same object, but at 9 offsets.
+    let pack = write_pack(&entries, true);
+
+    assert!(9 * size > BASE_BYTES);
+    assert_eq!(read(&pack).err(), Some(ReadError::BasesTooLarge));
+}
