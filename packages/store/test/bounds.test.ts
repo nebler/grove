@@ -13,7 +13,7 @@ import { DELIM, FLUSH, pkt } from "../src/format/pktline.js";
 import { gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
-import { uploadPack } from "../src/upload-pack.js";
+import { uploadPack } from "../src/git-http.js";
 import { fetchMeter } from "../src/meter.js";
 import { dbOf, fetchInto, meterOf, newRepo, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";

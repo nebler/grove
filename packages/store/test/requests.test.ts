@@ -8,7 +8,7 @@ import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/
 import { NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
 import { RUN_BYTES } from "../src/db.js";
 import { Repository } from "../src/repository.js";
-import { unreachable } from "../src/negotiation.js";
+import { unreachable } from "../src/select.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, fetchInto, meterOf, newRepo, push, stored } from "./repos.js";

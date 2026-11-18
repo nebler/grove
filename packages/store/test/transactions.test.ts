@@ -4,7 +4,7 @@
 // once would show.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MOVE_ROWS } from "../src/connected.js";
+import { MOVE_ROWS } from "../src/gc.js";
 import { Git } from "./oracle.js";
 import { newRepo, push } from "./repos.js";
 import { memorySql } from "./sqlite.js";

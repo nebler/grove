@@ -241,23 +241,9 @@ async function walkGraph(d: Db, roots: Want[], held: Held | undefined): Promise<
   return problem === null ? { ok: true, checked, reached: typeOf } : { ok: false, reason: problem };
 }
 
-/**
- * How many objects one transaction moves into or out of quarantine, at most, when there can be
- * many (gc): each row changes at most a page of the table and one of its index, so
- * 16 MiB, far under Rivet's 128 MiB of changed pages per transaction.
- */
-export const MOVE_ROWS = 2000;
-
 /** Takes objects a ref move found whole out of quarantine. */
 export async function release(d: Db, oids: string[]) {
   await inBatches(oids, async (part) => {
     await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
-  });
-}
-
-/** Puts stored objects back into quarantine: gc's first step before it deletes them. */
-export async function quarantine(d: Db, oids: string[]) {
-  await inBatches(oids, async (part) => {
-    await d.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
   });
 }

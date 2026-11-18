@@ -1,13 +1,27 @@
 // Garbage collection: deletes the objects no ref reaches, such as a refused push's. It runs
 // holding the repository's lock alone (Repository.gc), so no ref moves, no push stores and no
 // fetch reads while it marks and deletes: what it marks dead stays dead until it is gone.
-import { MOVE_ROWS, quarantine, release } from "./connected.js";
+import { release } from "./connected.js";
 import { Db } from "./db.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
-import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
+import { READ_BATCH, type Sql, chunks, inBatches, marks } from "./sql.js";
 import { deleteMeta, inflate } from "./storage.js";
+
+/**
+ * How many objects one transaction moves into or out of quarantine, at most, when there can be
+ * many (gc): each row changes at most a page of the table and one of its index, so
+ * 16 MiB, far under Rivet's 128 MiB of changed pages per transaction.
+ */
+export const MOVE_ROWS = 2000;
+
+/** Puts stored objects back into quarantine: gc's first step before it deletes them. */
+export async function quarantine(d: Db, oids: string[]) {
+  await inBatches(oids, async (part) => {
+    await d.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
+  });
+}
 
 // Each delete is its own transaction, well under Rivet's 128 MiB of changed pages.
 const DELETE_BYTES = 32 << 20;

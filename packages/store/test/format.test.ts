@@ -5,10 +5,12 @@ import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
-import {
-  DELIM, FLUSH, type PackEntry, type StoredDelta, type StoredObject, applyDelta, encodeCommit, encodeTree, parseRawTree,
-  hashObject, ingestPack, packStream, parseCommit, parseTree, pkt, readPktLines, sideband, tagTarget,
-} from "../src/format/index.js";
+import { applyDelta } from "../src/format/delta.js";
+import { encodeCommit, encodeTree, hashObject, parseCommit, parseRawTree, parseTree, tagTarget } from "../src/format/objects.js";
+import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
+import { ingestPack } from "../src/format/pack-read.js";
+import { packStream } from "../src/format/pack-write.js";
+import { DELIM, FLUSH, pkt, readPktLines, sideband } from "../src/format/pktline.js";
 import { LimitError } from "../src/errors.js";
 import { Git, type GitObject } from "./oracle.js";
 import { meterOf } from "./repos.js";

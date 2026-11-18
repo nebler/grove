@@ -19,7 +19,7 @@ import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, log, treeById } from "./history.js";
 import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes, validRefName } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
-import { MAX_HAVES, commonCommits } from "./negotiation.js";
+import { MAX_HAVES, commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";

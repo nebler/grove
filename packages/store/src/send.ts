@@ -6,8 +6,8 @@ import { type Db, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
-import { unreachable } from "./negotiation.js";
-import { type Selection, followTags, selectObjects } from "./select.js";
+
+import { type Selection, followTags, selectObjects, unreachable } from "./select.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, chunks } from "./sql.js";
 
