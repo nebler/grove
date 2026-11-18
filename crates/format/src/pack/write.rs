@@ -74,9 +74,10 @@ impl std::error::Error for WriteError {}
 /// entry's bytes and [`Writer::finish`] the checksum. The caller sends each piece on as it
 /// comes, so the pack is never held whole.
 ///
-/// Its allocations are not fallible: an entry's header is at most a few dozen bytes, and the
-/// offsets hold one item for each entry, at most the count the caller promised for objects it
-/// already holds.
+/// Its allocations are not fallible. An entry's header is at most a few dozen bytes, a size
+/// the format fixes. The offsets are a map, which the standard library cannot grow fallibly, of
+/// one item for each entry, at most the count the caller promised: AGENTS.md's exception for
+/// bookkeeping that the caller's count bounds.
 pub struct Writer {
     sha: Sha1,
     /// Where each entry written so far starts, when ofs-deltas are allowed. A `BTreeMap`, as the

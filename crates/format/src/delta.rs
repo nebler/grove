@@ -156,7 +156,10 @@ impl<'a> Reader<'a> {
                 }
 
                 value |= moved;
-                #[expect(clippy::arithmetic_side_effects, reason = "under 64 + 7 here")]
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "shift is under 64 in this branch, so the sum is under 71"
+                )]
                 let next = (shift + 7).min(SIZE_BITS);
 
                 shift = next;
