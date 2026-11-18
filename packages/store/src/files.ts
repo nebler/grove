@@ -16,7 +16,7 @@ export type PathKey = string;
 export const keyOf = (path: string): PathKey => Buffer.from(path, "utf8").toString("latin1");
 export const pathOf = (key: PathKey): string => Buffer.from(key, "latin1").toString("utf8");
 
-/** Object `oid`, which the graph names: MissingObject if it isn't stored. */
+/** Object `oid`, which the graph names, so it must be stored: MissingObject if it isn't. */
 async function mustRead(d: Db, oid: string) {
   return (await d.object(oid)) ?? missing(oid);
 }
@@ -50,12 +50,12 @@ export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry>
 /** A chain of tags deeper than this isn't peeled or followed: each level is a read. */
 export const MAX_PEEL = 100;
 
-/** What a published annotated tag names through any tags of tags, as git peels; null if `oid` isn't one, or is over MAX_PEEL deep. */
+/** What an annotated tag a ref has reached names, through any tags of tags, as git peels it; null if `oid` isn't one, or the chain is over MAX_PEEL deep. */
 export async function peel(d: Db, oid: string): Promise<string | null> {
   let target: string | null = oid;
 
   for (let depth = 0; target !== null && depth <= MAX_PEEL; depth++) {
-    // Only a tag is read: a commit's type is enough.
+    // A lookup of the type first: only a tag's body is read.
     if ((await d.publishedType(target)) !== "tag") return depth === 0 ? null : target;
 
     const t = await d.publishedObject(target);

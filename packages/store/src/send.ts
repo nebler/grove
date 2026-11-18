@@ -1,18 +1,20 @@
-// The pack a fetch gets: the objects select.ts chose, each as the delta it was pushed as when
-// its base is in the pack or on the client. A fetch may want only what the refs reach; no gc runs
-// until its pack is sent (Repository.send holds its share of the lock until then). Objects are
-// read a run (RUN_BYTES) at a time, whatever their count.
+// The pack a fetch gets, in four steps (`send`):
+//   1. Refuse a want no ref reaches (select.ts).
+//   2. Choose the objects (select.ts), and the tags of them if asked.
+//   3. Plan the pack: which objects go as the delta they were pushed as, and in what order.
+//   4. Stream it: each object's stored bytes, read a run (RUN_BYTES) at a time, behind its
+//      header (format/pack-write.ts). Nothing is inflated or compressed again.
+// No gc runs until the pack is sent: Repository.send holds its share of the lock until then.
 import { type Db, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
-
 import { type Selection, followTags, selectObjects, unreachable } from "./select.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, chunks } from "./sql.js";
 
-// Longest delta chain we send, as git's pack.depth: chains grow with each push that deltas
-// against what the server had, and a client resolves each link.
+// The longest delta chain we send, as git's pack.depth. Chains grow with each push that deltas
+// against what the server had, and a client resolves every link.
 const MAX_DEPTH = 50;
 
 /** What the client said it accepts in a pack. */
@@ -32,7 +34,26 @@ export interface PackStream {
   chunks: AsyncGenerator<Buffer>;
 }
 
-/** Cuts chains longer than MAX_DEPTH, and loops, by sending a link whole. */
+/** The pack of what `wants` reach beyond the `common` commits the client has; InputError ("not our ref") for a want no ref reaches. */
+export async function send(d: Db, log: Log, wants: string[], common: string[], opts: SendOptions): Promise<PackStream> {
+  const t = performance.now();
+
+  const stray = await unreachable(d, wants);
+
+  if (stray !== undefined) throw new InputError(`not our ref ${stray}`);
+
+  const selection = await selectObjects(d, wants, common);
+
+  if (opts.includeTag) for (const tag of await followTags(d, selection.oids)) selection.oids.push(tag);
+
+  const plan = await planPack(d, selection, opts.thin);
+
+  log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
+
+  return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, entriesOf(d, plan), opts.ofs) };
+}
+
+/** Cuts chains longer than MAX_DEPTH, and loops, by sending one link of each whole (deleting its `base`). */
 function cutChains(oids: string[], sending: Set<string>, base: Map<string, string>) {
   const depth = new Map<string, number>();
 
@@ -84,9 +105,9 @@ interface Plan {
 
 /**
  * Which objects go as deltas, and in what order. An object goes as the delta it was pushed as
- * when its base is in this pack (sent first) or, in a thin pack, already on the client; chains
- * longer than MAX_DEPTH are cut by sending a link whole. A loop of deltas (possible only after
- * gc removed a base and a later push brought it back as a delta) is cut the same way.
+ * when its base is in this pack (and is sent before it) or, in a thin pack, already on the
+ * client. A loop of deltas can happen only after gc deleted a base and a later push brought it
+ * back as a delta of its own delta; it is cut like a chain that is too long.
  */
 async function planPack(d: Db, { oids, known }: Selection, thin: boolean): Promise<Plan> {
   const sending = new Set(oids);
@@ -122,7 +143,7 @@ async function planPack(d: Db, { oids, known }: Selection, thin: boolean): Promi
   return { order, base };
 }
 
-/** The pack's entries a run at a time, each run charged before it is read (as stored: it is sent so). */
+/** The pack's entries in plan order, a run at a time, each run charged as stored before it is read. */
 async function* entriesOf(d: Db, { order, base }: Plan): AsyncGenerator<PackEntry> {
   for (const part of chunks(order, READ_BATCH)) {
     const size = new Map([...(await d.objectSizes(part.filter((o) => !base.has(o)))), ...(await d.deltaSizes(part.filter((o) => base.has(o))))]);
@@ -143,25 +164,3 @@ async function* entriesOf(d: Db, { order, base }: Plan): AsyncGenerator<PackEntr
 const missing = (oid: string): never => {
   throw new Error(`missing object ${oid}`);
 };
-
-/**
- * The pack of what `wants` reach beyond the `common` objects the client has; InputError (git's
- * "not our ref") for a want no ref reaches. Its planning and its pack are charged to `d`'s meter.
- */
-export async function send(d: Db, log: Log, wants: string[], common: string[], opts: SendOptions): Promise<PackStream> {
-  const t = performance.now();
-
-  const stray = await unreachable(d, wants);
-
-  if (stray !== undefined) throw new InputError(`not our ref ${stray}`);
-
-  const selection = await selectObjects(d, wants, common);
-
-  if (opts.includeTag) for (const tag of await followTags(d, selection.oids)) selection.oids.push(tag);
-
-  const plan = await planPack(d, selection, opts.thin);
-
-  log.info("fetch planned", { objects: plan.order.length, deltas: plan.base.size, common: common.length, ms: Math.round(performance.now() - t) });
-
-  return { objects: plan.order.length, deltas: plan.base.size, chunks: packStream(plan.order.length, entriesOf(d, plan), opts.ofs) };
-}

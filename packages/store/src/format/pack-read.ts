@@ -79,8 +79,8 @@ interface EntryHeader {
   next: number;
 }
 
-// An entry's size and an ofs-delta's offset in at most 8 bytes: 53 bits or more, past any size
-// or offset JavaScript counts exactly. A longer one is refused before it is summed.
+// An entry's size and an ofs-delta's offset take at most 8 bytes: 53 bits or more, past any
+// number JavaScript counts exactly. A longer one is refused before it is summed.
 const HEADER_BYTES = 8;
 
 const tooLong = (offset: number) => new Error(`pack entry at ${offset}: a number over ${HEADER_BYTES} bytes`);
@@ -128,11 +128,11 @@ function readEntryHeader(pack: Buffer, offset: number): EntryHeader {
 const count = <K>(uses: Map<K, number>, key: K) => uses.set(key, (uses.get(key) ?? 0) + 1);
 
 /**
- * Indexes every entry, each inflated within the size its header claims and charged to the
- * meter before its second pass is done: its own size, and a delta's result's. That
- * bounds a push's CPU (each byte is inflated twice and a delta's result compressed again),
- * however small the pack. A 64 MiB pack of an ordinary repository makes 10 to 20 times its size
- * (expressjs/express: 11 MiB of packs, 158 MiB of objects).
+ * The first pass: every entry's place, each inflated within the size its header claims. Each is
+ * charged to the meter before the second pass does the work: its own size, and for a delta its
+ * result's. That bounds a push's CPU however small the pack (each entry is inflated twice, and a
+ * delta's result compressed again). A 64 MiB pack of an ordinary repository makes 10 to 20 times
+ * its size: expressjs/express is 11 MiB of packs and 158 MiB of objects.
  */
 export function indexPack(pack: Buffer, entryCount: number, limits: PackLimits, meter: Meter): PackIndex {
   const entries: Entry[] = [];
@@ -278,14 +278,16 @@ class Waiting<K> {
 export type Lookup = (oid: string) => Promise<Resolved | null>;
 
 /**
- * Reads a packfile and hands every object to `sink`: a first pass finds where each entry is; the
- * second resolves each object as soon as its base is, as git's index-pack does. A delta whose
- * base comes later waits, indexed by that base, and is resolved right after it (with all that
- * wait on it in turn, from an explicit stack), so every entry is resolved once: linear time,
- * whatever order the pack has. A delta base is held only until its last delta is done. Whole
- * objects keep the pack's own compressed bytes. A ref-delta whose base the pack never made has
- * its base outside it (git sends "thin" packs): `lookup` finds each such base once, after the
- * pass. Memory is bounded by the limits and BASE_BYTES, whatever the pack says.
+ * Reads a packfile and hands every object to `sink`. After the first pass (`indexPack`), the
+ * second resolves each object as soon as its base is, as git's index-pack does: a delta whose base
+ * comes later waits, filed under that base, and is resolved right after it, with everything
+ * waiting on it in turn (from an explicit stack). So every entry is resolved once, in linear time,
+ * whatever the pack's order. A base is held in memory only until its last delta is done. A whole
+ * object keeps the pack's own compressed bytes; a delta's result is compressed again.
+ *
+ * A ref-delta whose base the pack never made has its base outside the pack (git sends "thin"
+ * packs): `lookup` finds each such base once, after the pass. Memory is bounded by the limits and
+ * BASE_BYTES, whatever the pack claims.
  */
 export async function ingestPack(
   pack: Buffer,

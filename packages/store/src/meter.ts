@@ -1,7 +1,10 @@
-// What one request may make grove do. Made at the door (gitHttp, or a Repository method) and
-// carried by the request's Db (db.ts), whose reads charge it before they read: bytes a request
-// reads or inflates, and items it walks (pkt-lines, refs, tree entries, commits). `reach` is the
-// one counter whose end is not an error: past it, a fetch's want or have counts as not reached.
+// What one request may make grove do: the one place untrusted work is bounded. A meter is made
+// at the door (gitHttp, or a Repository method) and carried by the request's Db (db.ts), whose
+// reads charge it before they read. Three counters:
+// - bytes: what a request reads or inflates;
+// - items: what it walks one by one (pkt-lines, refs, tree entries, commits of a log);
+// - reach: how far below the refs a fetch looks for a want or a have. Running out of reach is
+//   not an error: what wasn't found counts as not reached.
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -44,19 +47,19 @@ export class Meter {
   }
 }
 
-/** A push: its pack inflated (each byte twice, deltas' results too), thin bases and its connectivity walk read. */
+/** A push: its pack inflated (each entry twice, and each delta's result), its thin-pack bases and its graph check's reads. */
 const PUSH_BYTES = 1 << 30;
 
 /** A fetch: its planning and its pack, a clone of a repository up to this. */
 const FETCH_BYTES = 2 ** 32;
 
 /**
- * How far below the refs a want or have is looked for. One no ref reaches (a deleted branch's
- * commit, until gc) would otherwise cost a walk of the whole history. About a million commits.
+ * How far below the refs a want or have is looked for: about a million commits. One no ref
+ * reaches (a deleted branch's commit, until gc) would otherwise cost a walk of the whole history.
  */
 const REACH_BYTES = 256 << 20;
 
-/** A push's pkt-lines; a host's call: a diff of a 100,000-file tree against an empty one fits. */
+/** A push's pkt-lines, and a host call's items: a diff of a tree of 100,000 files against an empty one fits. */
 const ITEMS = 1 << 18;
 
 /** A fetch's refs (each name at most 4 KiB) and pkt-lines (150,000 haves fit). */

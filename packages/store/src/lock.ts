@@ -1,11 +1,11 @@
-// The repository's read/write lock, in memory: requests share it, gc and a fork's seal take it
-// alone. This is sound because a host keeps one Repository per database at a time (an actor, a
-// Durable Object), so every request on the database passes through this lock.
+// The repository's read/write lock, in memory: requests share it; gc, a fork's seal and clear
+// take it alone. A lock in memory is enough because a host keeps one Repository per database at
+// a time (an actor, a Durable Object), so every request on the database passes through it.
 //
-// Waiters are served first come, first served: a request that arrives after a waiting gc waits
-// behind it, so a steady stream of requests cannot starve gc. A request holds its share from the
-// public method's start to its end; a share is never taken while one is held (a share requested
-// behind a queued gc while holding one would wait forever).
+// Waiters are served in the order they came: a request that arrives after a waiting gc waits
+// behind it, so a steady stream of requests can't starve gc. A request holds its share from the
+// start of the public method to its end, and never asks for a second one: a second share asked
+// for behind a waiting gc would wait for the gc, which waits for the first share.
 
 type Release = () => void;
 
@@ -24,7 +24,7 @@ export class Lock {
     return new Promise((grant) => this.#enqueue({ alone: false, grant }));
   }
 
-  /** Waits up to `ms` to hold the lock alone; resolves with its release, or null if it waited too long (and then holds nothing). */
+  /** Waits up to `ms` to hold the lock alone; resolves with its release, or with null (holding nothing) if it waited longer. */
   alone(ms = Infinity): Promise<Release | null> {
     return new Promise((resolve) => {
       const w: Waiter = { alone: true, grant: (release) => {
@@ -52,9 +52,12 @@ export class Lock {
     this.#serve();
   }
 
+  /** Grants the waiters at the head of the queue that can run now. */
   #serve() {
-    for (let w = this.#queue[0]; w !== undefined; w = this.#queue[0]) {
-      if (this.#alone || (w.alone && this.#shares > 0)) return;
+    while (this.#queue.length) {
+      const w = this.#queue[0];
+
+      if (w === undefined || this.#alone || (w.alone && this.#shares > 0)) return;
 
       this.#queue.shift();
 
@@ -83,10 +86,9 @@ export class Lock {
 }
 
 /**
- * `chunks`, which frees `release` when it ends, fails or is returned, or when nobody asks for its
- * next chunk for `idleMs` (counted from now, so a stream never read is freed too): a client that
- * stops reading must not keep gc waiting. Once freed by the timeout it is returned, and the next
- * read fails.
+ * `chunks`, calling `release` once it ends, fails or is returned, or once nobody has asked for its
+ * next chunk for `idleMs` (counted from now, so a stream never read is released too): a client
+ * that stops reading must not keep gc waiting. After the timeout, the next read fails.
  */
 export function heldUntilRead(chunks: AsyncGenerator<Buffer>, release: Release, idleMs: number): AsyncGenerator<Buffer> {
   let idle = false;

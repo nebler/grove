@@ -1,6 +1,6 @@
 // What a host gives a repository besides its SQL.
 
-/** Structured logging: the host's logger (RivetKit's actor logger, OpenOrange's runtime log). */
+/** Structured logging, the host's: grove-rivet's logfmt lines, OpenOrange's runtime log. */
 export interface Log {
   info(msg: string, fields?: Record<string, string | number | boolean>): void;
   warn(msg: string, fields?: Record<string, string | number | boolean>): void;
@@ -8,10 +8,7 @@ export interface Log {
 
 export const silent: Log = { info: () => {}, warn: () => {} };
 
-/**
- * Fixed points inside multi-step changes, where crash tests stop the process. Nothing in
- * production implements them.
- */
+/** Points inside a push where crash tests stop the process. Nothing in production sets them. */
 export interface Hooks {
   /** A push stored a batch of `n` objects; its refs haven't moved yet. */
   afterObjectBatch?(n: number): Promise<void>;

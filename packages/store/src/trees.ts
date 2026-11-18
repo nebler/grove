@@ -1,8 +1,8 @@
-// The file API's work on trees, bounded by what it touches rather than by how many paths a tree
-// expands to: a valid tree can name one subtree under two names at every level, so 30 small
-// trees can stand for a billion paths. A commit opens only the trees on its changed paths and
-// keeps every other subtree by its id; a diff skips subtrees both sides share. Each entry of a
-// tree read is charged as an item as it is parsed, and again each time a diff visits the tree.
+// The file API's work on trees, bounded by the trees it touches, not by the paths a tree stands
+// for: a valid tree can name one subtree under two names at every level, so 30 small trees can
+// stand for a billion paths. A commit opens only the trees on its changed paths and keeps every
+// other subtree by its id; a diff skips subtrees both sides share. Each entry of a tree read is
+// charged as an item as it is parsed, and again each time a diff visits that tree.
 import type { Db, Tx } from "./db.js";
 import { LimitError } from "./errors.js";
 import { type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";

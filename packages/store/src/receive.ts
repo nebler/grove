@@ -1,6 +1,10 @@
-// A push, or a clone's bundle: the pack's objects first, in batches, then the refs in one
-// compare-and-set transaction. Whatever it stored that no ref reached stays in quarantine, unread,
-// for gc (Repository.needsGc sees it there, after a crash too).
+// A push, and a clone's bundle, which lands the same way:
+//   1. Read the pack (format/pack-read.ts) and store its objects in transactions of about
+//      BATCH_BYTES, each new object in quarantine.
+//   2. Move the refs in one transaction, each by compare-and-set, and each only once the graph it
+//      names is whole (refs.ts, connected.ts). The objects a move checked leave quarantine.
+// What the push stored that no ref reached stays in quarantine, which nothing reads, until gc
+// deletes it. A crash between the steps leaves the same: Repository.needsGc sees it on start.
 import { PushedObjects } from "./connected.js";
 import type { Db, NewObject } from "./db.js";
 import { LimitError } from "./errors.js";
@@ -9,7 +13,7 @@ import { ingestPack } from "./format/pack-read.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 
-// Well under Rivet's 128 MiB of changed pages per transaction.
+// A batch's size: well under Rivet's 128 MiB of changed pages per transaction.
 const BATCH_BYTES = 8 << 20;
 
 // What a row costs beyond its compressed bytes, roughly: the oid, the type and the index entry.
@@ -28,7 +32,7 @@ interface Context {
   limits: Limits;
 }
 
-/** Stores the pack's objects in transactions of about BATCH_BYTES; returns what the check of its refs can use (connected.ts). */
+/** Stores the pack's objects in transactions of about BATCH_BYTES; returns them, for the check of the ref moves to walk in memory. */
 async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): Promise<PushedObjects> {
   const pushed = new PushedObjects();
   const t = performance.now();
@@ -48,7 +52,7 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): 
     await hooks.afterObjectBatch?.(b.length);
   };
 
-  // A thin pack's bases are what a client can have: objects out of quarantine.
+  // A thin pack's bases are objects the client has: only those out of quarantine.
   const n = await ingestPack(pack, (oid) => d.publishedObject(oid), async (o, delta, data) => {
     pushed.add(o.oid, o.type, data);
     batch.push({ o, delta });
@@ -76,7 +80,7 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
   return refused(moves, why, why);
 }
 
-/** A push: its pack's objects stored, then its refs moved. Its moves were checked at the door (`checkMoves`). */
+/** A push: its pack's objects stored, then its refs moved. The door checked its moves (`checkMoves`). */
 export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
   if (pack.length > ctx.limits.maxPushBytes) return tooLargePush(moves, ctx.limits.maxPushBytes);
 
@@ -105,9 +109,10 @@ export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[
 }
 
 /**
- * A clone: the whole bundle read into memory, as a push's pack is, so over a push's limit (the
- * clone cap) it is LimitError before anything is stored; then its pack stored and its refs made,
- * each where none was. Throws if any is refused: a clone lands whole or not.
+ * A clone: the whole bundle read into memory, as a push's pack is, so a bundle over a push's
+ * limit (the clone cap) is LimitError before anything is stored. Then its pack is stored and its
+ * refs made, each where none was. Throws if any ref is refused: the make then fails and its
+ * repository is destroyed.
  */
 export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
   const max = ctx.limits.maxPushBytes;

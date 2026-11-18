@@ -102,7 +102,7 @@ export const repo = actor({
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
   onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),
   // A push or a gc that a crash stopped half-way left objects in quarantine: collected soon, since
-  // a ref move meanwhile may reach some of them, which by-id reads miss until gc releases them.
+  // a ref move meanwhile may reach some of them, which reads by id miss until gc takes them out of quarantine.
   onWake: async (c) => {
     checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
     await gcIfNeeded(c, GC_SOON_MS);

@@ -1,5 +1,6 @@
-// A repository's tables, and reading and writing them. Every object is stored compressed, as its
-// body in a packfile; a delta it was pushed as is kept beside it for the packs we send.
+// A repository's tables, migrate, and its settings. Every object is stored zlib-compressed, which
+// is also its body in a packfile; the delta it was pushed as is kept beside it, so the packs we
+// send can reuse it.
 import { type Db, type Tx, putParents } from "./db.js";
 import { type ObjectType, hashObject } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
@@ -9,27 +10,33 @@ import type { Sql } from "./sql.js";
 const SCHEMA = [
   // z: the zlib-compressed content, which is also the object's body in a packfile.
   "CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
-  // A table of its own so reading objects never walks past the deltas.
+  // A delta an object was pushed as. A table of its own, so reading objects never pages past deltas.
   "CREATE TABLE IF NOT EXISTS deltas (oid TEXT PRIMARY KEY, base TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
   "CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-  // Objects no ref move has checked yet (connected.ts): until then nothing says the objects they
-  // name exist. Every new object starts here, in the transaction that stores it (Tx.putObjects).
+  // Objects no ref move has checked yet (connected.ts): until one does, nothing says the objects
+  // they name exist, so no fetch or read by id may name them. Every new object starts here, in the
+  // transaction that stores it (Tx.putObjects).
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
-  // Each commit's parents (Tx.putObjects writes them with the commit, gc deletes them with it).
+  // Each commit's parents, so a clone names its whole history in one query (Db.ancestors).
+  // Tx.putObjects writes a commit's rows with it; gc deletes them with it.
   "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
-  // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
-  // parsed once in its life (connected.ts): a verdict is a function of the bytes alone.
+  // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing wrong). A
+  // verdict depends on the bytes alone, so each blob is parsed as each kind once in its life.
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
 ];
 
+/**
+ * Creates the tables, and brings a repository made by older code up to date. Safe to repeat; a
+ * host runs it on every start, so it reads no row of the large tables to decide anything.
+ */
 export async function migrate(d: Db) {
   for (const statement of SCHEMA) await d.run(statement);
 
-  // A repository emptied before the "emptied" mark had its fences retired instead: it keeps refusing writes.
+  // Older code marked an emptied repository by retiring its fence: it keeps refusing writes.
   await d.run("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
 
-  // What older repositories keep: read pins and their counters, a page-by-page copy's state, fences.
+  // Tables and keys older code kept: read pins, a page-by-page copy's state, fences.
   for (const table of ["exports", "pinned", "captured"]) await d.run(`DROP TABLE IF EXISTS ${table}`);
 
   await indexParents(d);
@@ -38,21 +45,30 @@ export async function migrate(d: Db) {
 }
 
 /**
- * Fills the parents index of a repository stored before it. Those filled quarantine by a trigger,
- * a statement per row: the trigger goes once the index is whole, so a fill a crash stopped is done
- * again, and a start reads no row to know (it would page the tables in, through a fork's chain).
+ * Fills the parents index of a repository made before it. Such a repository still has the
+ * trigger older code filled quarantine with, and the trigger is dropped only once the index is
+ * whole: its presence is how a start knows to fill (a fill a crash stopped is done again) without
+ * reading a row, which would page the tables in through a fork's whole chain.
  */
 async function indexParents(d: Db) {
   if (!(await d.hasTrigger("quarantine_new"))) return;
 
-  for (let page = await d.commitsAfter(""); page.length; page = await d.commitsAfter(page.at(-1)?.oid ?? "")) await putParents(d, page);
+  let after = "";
+
+  for (;;) {
+    const page = await d.commitsAfter(after);
+
+    if (!page.length) break;
+
+    await putParents(d, page);
+    after = page.at(-1)?.oid ?? after;
+  }
 
   await d.run("DROP TRIGGER quarantine_new");
 }
 
-// RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;
-// hex() makes SQLite return a string instead, which crosses into JS cheaply: both row types
-// read `z` as `zh`.
+// RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large; hex()
+// makes SQLite return a string, which crosses into JS cheaply. So rows read `z` as `zh`.
 export type ObjectRow = { oid: string; type: ObjectType; size: number; zh: string };
 
 export type DeltaRow = { oid: string; base: string; size: number; zh: string };
@@ -78,7 +94,7 @@ export async function deleteMeta(d: Db, k: string) {
   await d.run("DELETE FROM meta WHERE k = ?", k);
 }
 
-/** Records, durably, that objects no ref reaches may be stored, until a gc completes. */
+/** Records, durably, that objects no ref reaches may be stored; a gc that completes clears it. */
 export async function markGcNeeded(d: Db) {
   await setMeta(d, "gcNeeded", "1");
 }
@@ -96,7 +112,7 @@ export interface Metrics {
   deltaBytes: number;
 }
 
-/** Counts and sums over every object: a scan of the tables, for a host's diagnostics, not a request's path. */
+/** Counts and sums over every object: a scan of the tables, for a host's diagnostics, never on a request's path. */
 export async function metricsOf(d: Sql): Promise<Metrics> {
   const [n] = await d.execute<{ n: number; size: number; stored: number }>(
     "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects");

@@ -1,11 +1,11 @@
-// A versioned, forkable file store in one SQL database: git's objects and refs, files and
-// history over them, packs in and out. One Repository per database at a time, kept for the
-// database's life (an actor's, a Durable Object's): its lock (lock.ts) is what keeps gc apart
-// from every request, so every public method takes it, and none calls another.
+// A repository in one SQL database: git's objects and refs, files and history over them, packs in
+// and out. A host keeps one Repository per database for the database's life (an actor's, a Durable
+// Object's), because its lock (lock.ts) is what keeps gc apart from every request: every public
+// method takes the lock, and none calls another.
 //
-// Each public method is a door: it checks its arguments before any work, and makes its request's
-// Db with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp passes
-// its own, so one git request is metered as one across every method it calls.
+// Each public method is a door. It checks its arguments before any work, then makes the request's
+// Db (db.ts) with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp
+// passes one meter to every method a git request calls.
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
@@ -30,10 +30,10 @@ import {
 export type GcOutcome = GcResult | { deferred: string };
 
 // How long gc waits for the requests under way before it answers "deferred": well inside a host's
-// action timeout (RivetKit's default is 60 s), leaving the rest for gc itself.
+// action timeout (RivetKit's default is 60 s), so gc itself has the rest.
 const GC_WAIT_MS = 15_000;
 
-// A fetch whose pack nobody reads for this long is aborted, so it frees its share.
+// A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
 const STREAM_IDLE_MS = 30_000;
 
 export interface RepositoryOptions {
@@ -70,7 +70,7 @@ function checkOid(oid: string) {
   if (!isOid(oid)) throw new InputError(`not an object id: ${oid.slice(0, 100)}`);
 }
 
-/** Each of `oids` charged as an item and checked, before any is looked up. */
+/** Charges each of `oids` as an item and checks it is an id, before any is looked up. */
 function checkOids(oids: string[], meter: Meter) {
   for (const oid of oids) {
     meter.charge("items", 1);
@@ -99,7 +99,6 @@ export class Repository {
     this.limits = opts.limits ?? unlimited;
   }
 
-  /** Runs `fn` holding a share of the lock. */
   async #shared<T>(fn: () => Promise<T>): Promise<T> {
     const release = await this.#lock.share();
 
@@ -110,17 +109,17 @@ export class Repository {
     }
   }
 
-  /** Runs `fn` holding a share of the lock, on a Db charged to `meter`. */
+  /** Runs `fn` holding a share of the lock, on a Db that charges `meter`. */
   #request<T>(meter: Meter, fn: (d: Db) => Promise<T>): Promise<T> {
     return this.#shared(() => fn(new Db(this.#sql, meter)));
   }
 
-  /** The store's own work, or a host's diagnostics: lookups and writes, no reads a request sizes. */
+  /** A Db for the store's own work and a host's settings: lookups and writes, none sized by a request. */
   #unmetered(): Db {
     return new Db(this.#sql, unmetered());
   }
 
-  /** Runs `fn` holding the lock alone, however long that takes to get. */
+  /** Runs `fn` holding the lock alone, however long it waits for it. */
   async #alone<T>(fn: () => Promise<T>): Promise<T> {
     const release = await this.#lock.alone();
 
@@ -151,7 +150,7 @@ export class Repository {
     return this.#shared(() => readSettings(this.#unmetered()));
   }
 
-  /** Every ref, read a page at a time. `meter`: gitHttp's request's; a host leaves it out. */
+  /** Every ref, read a page at a time. gitHttp passes its request's meter; a host leaves it out. */
   refs(meter: Meter = callMeter()): Promise<Map<string, string>> {
     return this.#request(meter, (d) => d.refs());
   }
@@ -165,8 +164,8 @@ export class Repository {
 
   /**
    * Moves refs in one transaction, each only if it is where the caller expects and its target is
-   * a whole graph; each move succeeds or is refused on its own (see `results`), not all or none.
-   * No more moves than a push's ref updates carry (`checkMoves`).
+   * a whole graph. Each move lands or is refused on its own (`results`), not all or none. At most
+   * as many moves as a push's ref updates may carry (`checkMoves`).
    */
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
     checkMoves(moves, this.limits.maxRefBytes);
@@ -182,7 +181,7 @@ export class Repository {
     });
   }
 
-  /** A new repository's last write (seal.ts). Holds the lock alone, for the gc it may run. */
+  /** A new repository's last write (seal.ts). Holds the lock alone, since it may run a gc. */
   seal(opts: SealOptions): Promise<void> {
     return this.#alone(async () => {
       await checkNotDeleted(this.#unmetered());
@@ -251,7 +250,7 @@ export class Repository {
     return this.#request(callMeter(), (d) => diff(d, from, to));
   }
 
-  /** The commit, tree or blob `oid`; null if there is none of that type a ref has reached. */
+  /** The commit `oid`; null unless a ref has reached a commit of that id. readTree and readBlob likewise. */
   async readCommit(oid: string): Promise<CommitInfo | null> {
     checkOid(oid);
 
@@ -270,14 +269,14 @@ export class Repository {
     return this.#request(callMeter(), (d) => blobById(d, oid));
   }
 
-  /** What an annotated tag points at through any tags of tags, as git peels; null if `oid` isn't a tag. */
+  /** What an annotated tag points at through any tags of tags, as git peels it; null if `oid` isn't a tag. */
   async peel(oid: string, meter: Meter = callMeter()): Promise<string | null> {
     checkOid(oid);
 
     return this.#request(meter, (d) => peel(d, oid));
   }
 
-  /** Of the commits a fetching client says it has (the first MAX_HAVES of them), the ones a ref here reaches. */
+  /** Of the commits a fetching client says it has (the first MAX_HAVES distinct ones), those a ref here reaches. */
   async have(oids: string[], meter: Meter = fetchMeter()): Promise<string[]> {
     const asked = new Set<string>();
 
@@ -292,9 +291,9 @@ export class Repository {
   }
 
   /**
-   * A pack of what `want` reaches beyond `common` (objects the client has, from `have`); InputError
-   * for a want no ref reaches. Its share is held until the pack is read to its end, fails, is
-   * returned, or goes unread for STREAM_IDLE_MS: gc can't take an object from under it.
+   * A pack of what `want` reaches beyond `common` (commits the client has, from `have`); InputError
+   * for a want no ref reaches. The share of the lock is held until the pack is read to its end,
+   * fails, is returned, or goes unread for STREAM_IDLE_MS, so gc can't delete an object it sends.
    */
   async send(want: string[], common: string[], opts: SendOptions, meter: Meter = fetchMeter()): Promise<PackStream> {
     checkOids(want, meter);
@@ -313,8 +312,8 @@ export class Repository {
   }
 
   /**
-   * Everything the refs reach, as a git bundle (format/bundle.ts) for a clone of this repository:
-   * the refs, then one pack, made by `send`. Its share is held until it is read, as `send`'s is.
+   * Everything the refs reach, as a git bundle (format/bundle.ts): the refs, then one pack made by
+   * `send`. What a fork past the host's depth clones. Its share is held as `send`'s is.
    */
   async bundle(): Promise<AsyncGenerator<Buffer>> {
     const release = await this.#lock.share();
@@ -331,7 +330,7 @@ export class Repository {
     }
   }
 
-  /** Fills this new, empty repository with a `bundle` of another, as a push does (receive.ts). */
+  /** Fills this new, empty repository with another's `bundle`, as a push does (receive.ts). Over the clone cap (a push's limit): LimitError, and nothing is stored. */
   unbundle(bundle: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
     return this.#request(pushMeter(), async (d) => {
       await checkWritable(d);
@@ -340,7 +339,7 @@ export class Repository {
     });
   }
 
-  /** Stores a pushed pack, then moves the refs: no more than a push's ref updates carry (`checkMoves`). */
+  /** A push: stores the pack, then moves the refs (receive.ts). */
   async receive(pack: Buffer, moves: RefMove[], meter: Meter = pushMeter()): Promise<ReceiveResult> {
     checkMoves(moves, this.limits.maxRefBytes);
 
@@ -352,10 +351,9 @@ export class Repository {
   }
 
   /**
-   * True while objects no ref reaches may be stored, until a gc completes: a ref moved off its
-   * history (a durable mark), or anything left in quarantine (a refused or killed push, a gc
-   * stopped half-way). Hosts ask on start and after writes, and
-   * schedule gc.
+   * Whether objects no ref reaches may be stored: a ref moved off its history (the durable
+   * "gcNeeded" mark), or something is in quarantine (a refused or killed push, a gc stopped
+   * half-way). True until a gc completes. Hosts ask on start and after writes, and schedule a gc.
    */
   needsGc(): Promise<boolean> {
     return this.#shared(async () =>
@@ -363,8 +361,8 @@ export class Repository {
   }
 
   /**
-   * Deletes objects no ref reaches, holding the lock alone: it waits for the requests under way,
-   * and those that come after wait for it. Deferred if they take longer than GC_WAIT_MS.
+   * Deletes the objects no ref reaches (gc.ts), holding the lock alone: it waits for the requests
+   * under way, and requests that come after wait for it. "Deferred" if the wait passes GC_WAIT_MS.
    */
   async gc(): Promise<GcOutcome> {
     const release = await this.#lock.alone(GC_WAIT_MS);
@@ -379,8 +377,8 @@ export class Repository {
   }
 
   /**
-   * Empties the database, for a host that can't destroy one, and marks it so every write after
-   * is refused (`writable`). Holds the lock alone, so a request under way finishes first.
+   * Empties the database, for a host that can't destroy one, and marks it emptied so every later
+   * write is refused (`checkNotDeleted`). Holds the lock alone, so a request under way finishes first.
    */
   clear(): Promise<void> {
     return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, "emptied", "1")));

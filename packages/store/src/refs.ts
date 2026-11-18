@@ -1,5 +1,5 @@
-// Refs: every move is compare-and-set, all of one call in one transaction, and lands only on a
-// whole graph (connected.ts).
+// Ref moves. Every move is compare-and-set, all the moves of one call run in one transaction, and
+// a move lands only on a whole graph (connected.ts).
 import { type PushedObjects, checkConnected, publish } from "./connected.js";
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
@@ -22,10 +22,11 @@ export interface RefChange {
 
 export type RefResult = { name: string; ok: true; change: RefChange } | { name: string; ok: false; reason: string };
 
-// git keeps a ref as a file: Linux's PATH_MAX. Also bounds the lookups a new ref's place takes.
+// git keeps a ref as a file, so its name is at most Linux's PATH_MAX. This also bounds the
+// lookups that check a new ref's place (one a directory).
 export const MAX_REF_NAME = 4096;
 
-/** Whether `s` is over `max` bytes as UTF-8: a string longer than that is, without being scanned. */
+/** Whether `s` is over `max` bytes as UTF-8. A string of more than `max` characters is, without being scanned. */
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
 const OID = /^[0-9a-f]{40}$/;
@@ -48,9 +49,9 @@ export function validRefName(name: string): boolean {
 }
 
 /**
- * Refuses moves no push could carry, before any is looked at: an id that isn't one, or more in all
- * than `maxBytes` of git's ref update lines (`old new name`, 82 bytes and the name). A name too
- * long to be a ref counts as one byte past the limit: it is refused on its own (`moveRefs`).
+ * Refuses moves no push could carry, before any is looked at: an id that isn't one, or more than
+ * `maxBytes` in all of git's ref update lines (`old new name`: 82 bytes and the name). A name over
+ * MAX_REF_NAME counts as MAX_REF_NAME + 1 bytes without being scanned; `moveRefs` refuses it.
  */
 export function checkMoves(moves: RefMove[], maxBytes: number) {
   let n = 0;
@@ -73,9 +74,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
   if (m.to === null) return { checked: [], reached: new Map() };
 
   if (current === null) {
-    // A ref can't sit where another ref's directory is, or under one: git keeps refs as files.
-    // Lookups by the primary key: a ref at one of its directories, or one under its own name
-    // (names under `x/` sort between `x/` and `x0`, since '0' is the byte after '/').
+    // git keeps refs as files: a new ref can't be where another ref's directory is, or under another ref.
     const dirs = [...m.name.matchAll(/\//g)].slice(1).map((s) => m.name.slice(0, s.index));
     const clash = await tx.clashingRef(dirs, m.name);
 
@@ -88,7 +87,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
 }
 
 /**
- * Applies `moves` in `tx`: each moves only if it is still at `expect` and its target's graph is
+ * Applies `moves` in `tx`. Each moves only if it is still at `expect` and its target's graph is
  * whole; the others are refused, each on its own. Deletions go first, so one call can replace a
  * ref with one under its name. A move that may leave history no ref reaches (a deletion, or a
  * target whose walk never met the old one) marks the repository as needing gc.

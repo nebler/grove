@@ -8,12 +8,11 @@ export type Row = Record<string, SqlValue>;
 /**
  * What the store relies on:
  * - `transaction(fn)` applies fn's statements all or none, and transactions run one at a time.
- * - A transaction is isolated: a statement run outside it (`execute`) never runs inside it, but
- *   waits until the transaction ends (RivetKit's db.transaction does; OpenOrange's adapter queues
- *   statements behind an open storage.transaction, which would otherwise refuse them).
+ * - A statement run outside a transaction (`execute`) never runs inside an open one: it waits
+ *   until that ends. RivetKit's db.transaction does this; OpenOrange's adapter queues statements
+ *   behind an open storage.transaction, which would otherwise refuse them.
  * - `execute` alone is one atomic statement.
- * gc's safety rests on the first two (see gc.ts); nothing relies on statements outside a
- * transaction seeing each other in any order but the one they were awaited in.
+ * Statements outside a transaction are seen in the order they were awaited, and no other order.
  */
 export interface Sql {
   execute<R extends Row = Row>(sql: string, ...params: SqlValue[]): Promise<R[]>;

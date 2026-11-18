@@ -76,10 +76,10 @@ export function checkCommit(c: CommitInput, limits: Limits) {
     if (content !== null) hold(content);
   }
 
-  // With "/" as NUL (which no path holds), a path sorts right before the paths under it, so the
-  // stack holds the paths above the one at hand. Nothing may be written under a path written as a
-  // file, or deleted: the result would depend on the order of the keys, which JavaScript puts
-  // integers first in.
+  // Nothing may be written under a path that is also written as a file, or deleted: the result
+  // would depend on the order of the keys, and JavaScript puts integer keys first. Sorted with "/"
+  // read as NUL (which no path holds), a path comes right before the paths under it, so a stack
+  // holds the paths above the one at hand.
   const paths = Object.entries(c.changes).map(([path, content]) => ({ key: path.replaceAll("/", "\0"), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   const above: typeof paths = [];
 
@@ -131,8 +131,8 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   const oid = await putObject(tx, "commit", body);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
-  // The branch was read in this transaction and its name checked; what can still refuse the move
-  // is git's check of what the commit holds, such as a .gitmodules git would refuse.
+  // The branch was read in this transaction and its name checked, so what can still refuse the
+  // move is the graph check of what the commit holds, such as a .gitmodules git would refuse.
   if (result?.ok) return { commit: oid, moved: result.change };
 
   await markGcNeeded(tx);
