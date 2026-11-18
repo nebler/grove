@@ -68,6 +68,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
         PktError::LineTooLong { at: 1, len: 65524 },
         PktError::TooMuch,
         PktError::OutOfMemory,
+        PktError::Invariant("what"),
     ]
     .into_iter()
     .map(|e| {
@@ -79,6 +80,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
             PktError::LineTooLong { .. } => "pktline.line_too_long",
             PktError::TooMuch => "pktline.too_much",
             PktError::OutOfMemory => "pktline.out_of_memory",
+            PktError::Invariant(_) => "pktline.invariant",
         };
 
         (e, code)
@@ -217,12 +219,14 @@ fn write_errors() -> Vec<(WriteError, &'static str)> {
             written: 1,
         },
         WriteError::TooManyEntries { promised: 0 },
+        WriteError::Invariant("what"),
     ]
     .into_iter()
     .map(|e| {
         let code = match e {
             WriteError::WrongCount { .. } => "pack.wrong_count",
             WriteError::TooManyEntries { .. } => "pack.too_many_entries",
+            WriteError::Invariant(_) => "pack.write_invariant",
         };
 
         (e, code)

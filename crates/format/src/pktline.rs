@@ -54,6 +54,9 @@ pub enum PktError {
     TooMuch,
     /// No memory could be had for a line to write, or for the lines read.
     OutOfMemory,
+    /// This module's own invariant broke: `what` says which. No input reaches it; it is an
+    /// error rather than a panic, or a fallback that would read as valid input, all the same.
+    Invariant(&'static str),
 }
 
 impl PktError {
@@ -68,6 +71,7 @@ impl PktError {
             Self::LineTooLong { .. } => "pktline.line_too_long",
             Self::TooMuch => "pktline.too_much",
             Self::OutOfMemory => "pktline.out_of_memory",
+            Self::Invariant(_) => "pktline.invariant",
         }
     }
 }
@@ -87,6 +91,7 @@ impl fmt::Display for PktError {
             }
             Self::TooMuch => write!(f, "pkt-lines over the bound"),
             Self::OutOfMemory => write!(f, "no memory for pkt-lines"),
+            Self::Invariant(what) => write!(f, "the pkt-line reader is broken: {what}"),
         }
     }
 }
@@ -140,8 +145,12 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     }
 
     let mut out = Vec::new();
+    let len = data
+        .len()
+        .checked_add(4)
+        .ok_or(PktError::Invariant("a line within the most past usize"))?;
 
-    out.try_reserve_exact(MAX_PACKET.min(data.len().saturating_add(4)))
+    out.try_reserve_exact(len)
         .map_err(|_| PktError::OutOfMemory)?;
     frame(&mut out, &[], data);
 
@@ -151,8 +160,11 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
 /// Writes into `out` a pkt-line of `head` then `data`, which together are at most
 /// [`MAX_PAYLOAD`] bytes.
 fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) {
-    // At most MAX_PACKET: the callers see to it.
-    let len = head.len().saturating_add(data.len()).saturating_add(4);
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the callers keep head and data within MAX_PAYLOAD, so this is at most MAX_PACKET"
+    )]
+    let len = head.len() + data.len() + 4;
 
     out.extend_from_slice(format!("{len:04x}").as_bytes());
     out.extend_from_slice(head);
@@ -184,20 +196,27 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
     let mut at = start;
     let mut bytes = 0usize;
 
-    while let Some(head) = buf.get(at..at.saturating_add(4)) {
+    // A start past the address space has no line after it, as one past the end of `buf`.
+    while let Some(head) = at.checked_add(4).and_then(|end| buf.get(at..end)) {
         let len = hex4(head).ok_or(PktError::BadLength { at })?;
 
         if len > MAX_LINE {
             return Err(PktError::LineTooLong { at, len });
         }
-        // The 4 bytes of `head` are in `buf`, so neither of these saturates.
-        let after_head = at.saturating_add(4);
 
-        // A flush or a delim takes its 4 bytes, whatever its length says. The count is at most
-        // the bytes read, so it does not saturate either.
-        bytes = bytes.saturating_add(len.max(4));
+        // The 4 bytes of `head` are in `buf`.
+        let after_head = at.checked_add(4).ok_or(PktError::Invariant(
+            "a line's length past the address space",
+        ))?;
 
-        if lines.len() >= bound.lines || bytes > bound.bytes {
+        // A flush or a delim takes its 4 bytes, whatever its length says. A count past the
+        // address space is past any bound.
+        bytes = bytes
+            .checked_add(len.max(4))
+            .filter(|&bytes| bytes <= bound.bytes)
+            .ok_or(PktError::TooMuch)?;
+
+        if lines.len() >= bound.lines {
             return Err(PktError::TooMuch);
         }
 
@@ -216,8 +235,8 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
                 at = after_head;
             }
             _ => {
-                // `len` is at most 0xffff: a sum past the address space is not a line in `buf`.
-                let end = at.saturating_add(len);
+                // A line ending past the address space ends past `buf` too.
+                let end = at.checked_add(len).ok_or(PktError::Truncated { at })?;
                 let line = buf
                     .get(after_head..end)
                     .filter(|_| len >= 4)

@@ -234,8 +234,12 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
             return Err(DeltaError::ReservedOp);
         };
 
-        // What is left to make: `out` never holds more than `size`, so it does not saturate.
-        if piece.len() > size.saturating_sub(out.len()) {
+        // More than is left to make; a sum past the address space is more than any size.
+        if out
+            .len()
+            .checked_add(piece.len())
+            .is_none_or(|made| made > size)
+        {
             return Err(DeltaError::WrongSize);
         }
 

@@ -37,6 +37,9 @@ pub enum WriteError {
     WrongCount { promised: u32, written: u64 },
     /// An entry past the `promised` the header gave.
     TooManyEntries { promised: u32 },
+    /// The writer's own invariant broke: `what` says which. No input reaches it; it is an error
+    /// rather than a panic, or a pack with a wrong offset in it, all the same.
+    Invariant(&'static str),
 }
 
 impl WriteError {
@@ -46,6 +49,7 @@ impl WriteError {
         match *self {
             Self::WrongCount { .. } => "pack.wrong_count",
             Self::TooManyEntries { .. } => "pack.too_many_entries",
+            Self::Invariant(_) => "pack.write_invariant",
         }
     }
 }
@@ -59,6 +63,7 @@ impl fmt::Display for WriteError {
             Self::TooManyEntries { promised } => {
                 write!(f, "pack: promised {promised} objects, given more")
             }
+            Self::Invariant(what) => write!(f, "the pack writer is broken: {what}"),
         }
     }
 }
@@ -157,12 +162,16 @@ impl Writer {
         }
 
         // `usize` is at most 64 bits on every target Rust has, so these casts lose nothing. No
-        // pack reaches 2^64 bytes or entries, so none of the sums saturates.
+        // pack reaches 2^64 bytes, and `written` is under `promised`, a `u32`.
         self.at = self
             .at
-            .saturating_add(header.len() as u64)
-            .saturating_add(stream.len() as u64);
-        self.written = self.written.saturating_add(1);
+            .checked_add(header.len() as u64)
+            .and_then(|at| at.checked_add(stream.len() as u64))
+            .ok_or(WriteError::Invariant("a pack past 2^64 bytes"))?;
+        self.written = self
+            .written
+            .checked_add(1)
+            .ok_or(WriteError::Invariant("more entries than a u64 counts"))?;
 
         Ok(EntryBytes { header, stream })
     }

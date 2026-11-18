@@ -389,20 +389,24 @@ impl HeldBases {
     }
 
     /// One delta of `key` is done; the base goes once its last one is.
-    fn release(&mut self, key: Key) {
+    fn release(&mut self, key: Key) -> Result<(), ReadError> {
         if let Some(n) = self.uses.get_mut(&key)
             && let Some(left) = n.checked_sub(1).filter(|&left| left > 0)
         {
             *n = left;
-            return;
+            return Ok(());
         }
 
         self.uses.remove(&key);
 
         if let Some(base) = self.bases.remove(&key) {
-            // Every base held is counted in `bytes`, so this does not saturate.
-            self.bytes = self.bytes.saturating_sub(base.data.len());
+            self.bytes = self
+                .bytes
+                .checked_sub(base.data.len())
+                .ok_or(ReadError::Invariant("a base released that was not counted"))?;
         }
+
+        Ok(())
     }
 }
 
@@ -537,8 +541,10 @@ impl Reader {
             for base in reader.entries.iter().filter_map(Indexed::base) {
                 let uses = reader.held.uses.entry(base).or_insert(0);
 
-                // At most the count of entries, a `u32`, so this does not saturate.
-                *uses = uses.saturating_add(1);
+                // At most the count of entries, a `u32`.
+                *uses = uses
+                    .checked_add(1)
+                    .ok_or(ReadError::Invariant("more deltas on a base than entries"))?;
             }
         }
 
@@ -642,8 +648,11 @@ impl Reader {
             // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
             // is held (or it has none), and otherwise waits for it.
             if let Some(&e) = self.entries.get(self.next_entry) {
-                // At most `entries.len()`, so this does not saturate.
-                self.next_entry = self.next_entry.saturating_add(1);
+                // At most `entries.len()`.
+                self.next_entry = self
+                    .next_entry
+                    .checked_add(1)
+                    .ok_or(ReadError::Invariant("an entry past the address space"))?;
 
                 match e.base() {
                     Some(key) if !self.held.bases.contains_key(&key) => {
@@ -660,8 +669,11 @@ impl Reader {
             // outside it. Resolving one may make another's base inside the pack, so each is
             // asked for only if it still waits.
             if let Some(&e) = self.entries.get(self.next_outside) {
-                // At most `entries.len()`, so this does not saturate.
-                self.next_outside = self.next_outside.saturating_add(1);
+                // At most `entries.len()`.
+                self.next_outside = self
+                    .next_outside
+                    .checked_add(1)
+                    .ok_or(ReadError::Invariant("an entry past the address space"))?;
 
                 let named = match e.kind {
                     Kind::RefDelta(id) => Some(id),
@@ -739,7 +751,7 @@ impl Reader {
         }
 
         if let Some(key) = e.base() {
-            self.held.release(key);
+            self.held.release(key)?;
         }
 
         for key in [Key::Offset(e.offset), Key::Id(object.id)] {
@@ -997,7 +1009,12 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
             while c & 0x80 != 0 {
                 more.next().ok_or(ReadError::NumberTooLong { offset })?;
                 c = bytes.byte()?;
-                distance = (distance.saturating_add(1) << 7) | u64::from(c & 0x7f);
+
+                let plus_one = distance
+                    .checked_add(1)
+                    .ok_or(ReadError::Invariant("a distance of 8 bytes past 64 bits"))?;
+
+                distance = (plus_one << 7) | u64::from(c & 0x7f);
             }
 
             // A distance past the address space (on wasm32) is before the pack too.
