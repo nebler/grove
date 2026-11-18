@@ -63,10 +63,10 @@ export async function commitById(d: Db, oid: string): Promise<CommitInfo | null>
 
 /** The tree `oid`'s entries; null if there is none a ref has reached. */
 export async function treeById(d: Db, oid: string): Promise<TreeEntry[] | null> {
-  return (await d.typeOf(oid, true)) === "tree" ? listTree(d, oid) : null;
+  return (await d.publishedType(oid)) === "tree" ? listTree(d, oid) : null;
 }
 
 /** The blob `oid`; null if there is none a ref has reached. */
 export async function blobById(d: Db, oid: string): Promise<Buffer | null> {
-  return (await d.typeOf(oid, true)) === "blob" ? ((await d.object(oid, true))?.data ?? null) : null;
+  return (await d.publishedType(oid)) === "blob" ? ((await d.publishedObject(oid))?.data ?? null) : null;
 }

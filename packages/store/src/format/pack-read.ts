@@ -177,9 +177,9 @@ export interface Resolved {
 
 // Delta bases wait in memory until their last delta. A pack can make many large ones from few
 // bytes (32 MiB of zeros compresses to 32 KiB), so what is held at once has its own bound.
-const HELD_BYTES = 256 << 20;
+const BASE_BYTES = 256 << 20;
 
-/** The bases deltas still need, each until its last delta is done, within HELD_BYTES. */
+/** The bases deltas still need, each until its last delta is done, within BASE_BYTES. */
 class HeldBases<K> {
   readonly #uses: Map<K, number>;
   readonly #held = new Map<K, Resolved>();
@@ -204,7 +204,7 @@ class HeldBases<K> {
 
     this.#total.bytes += o.data.length;
 
-    if (this.#total.bytes > HELD_BYTES) throw new LimitError(`the pack's delta bases need over ${HELD_BYTES >> 20} MiB held at once`);
+    if (this.#total.bytes > BASE_BYTES) throw new LimitError(`the pack's delta bases need over ${BASE_BYTES >> 20} MiB held at once`);
 
     // zlib's sync calls return slices of a larger output buffer; a kept one is copied to its
     // exact size, or each small object would pin a whole chunk until it is freed.
@@ -285,7 +285,7 @@ export type Lookup = (oid: string) => Promise<Resolved | null>;
  * whatever order the pack has. A delta base is held only until its last delta is done. Whole
  * objects keep the pack's own compressed bytes. A ref-delta whose base the pack never made has
  * its base outside it (git sends "thin" packs): `lookup` finds each such base once, after the
- * pass. Memory is bounded by the limits and HELD_BYTES, whatever the pack says.
+ * pass. Memory is bounded by the limits and BASE_BYTES, whatever the pack says.
  */
 export async function ingestPack(
   pack: Buffer,

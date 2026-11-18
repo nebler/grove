@@ -1,7 +1,7 @@
 // A push, or a clone's bundle: the pack's objects first, in batches, then the refs in one
 // compare-and-set transaction. Whatever it stored that no ref reached stays in quarantine, unread,
 // for gc (Repository.needsGc sees it there, after a crash too).
-import { Held } from "./connected.js";
+import { PushedObjects } from "./connected.js";
 import type { Db, NewObject } from "./db.js";
 import { LimitError } from "./errors.js";
 import { parseBundle } from "./format/bundle.js";
@@ -29,8 +29,8 @@ interface Context {
 }
 
 /** Stores the pack's objects in transactions of about BATCH_BYTES; returns what the check of its refs can use (connected.ts). */
-async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): Promise<Held> {
-  const held = new Held();
+async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): Promise<PushedObjects> {
+  const pushed = new PushedObjects();
   const t = performance.now();
   let batches = 0;
   let batch: NewObject[] = [];
@@ -49,8 +49,8 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): 
   };
 
   // A thin pack's bases are what a client can have: objects out of quarantine.
-  const n = await ingestPack(pack, (oid) => d.object(oid, true), async (o, delta, data) => {
-    held.add(o.oid, o.type, data);
+  const n = await ingestPack(pack, (oid) => d.publishedObject(oid), async (o, delta, data) => {
+    pushed.add(o.oid, o.type, data);
     batch.push({ o, delta });
     size += o.z.length + (delta?.z.length ?? 0) + ROW_BYTES;
 
@@ -60,7 +60,7 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): 
   await flush();
   log.info("push stored", { objects: n, transactions: batches, ms: Math.round(performance.now() - t) });
 
-  return held;
+  return pushed;
 }
 
 export const refused = (moves: RefMove[], unpack: string, reason: string): ReceiveResult => ({
@@ -80,10 +80,10 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
 export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
   if (pack.length > ctx.limits.maxPushBytes) return tooLargePush(moves, ctx.limits.maxPushBytes);
 
-  let held: Held;
+  let pushed: PushedObjects;
 
   try {
-    held = await storePack(d, ctx, pack);
+    pushed = await storePack(d, ctx, pack);
   } catch (e) {
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
@@ -97,7 +97,7 @@ export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[
   await ctx.hooks.beforeRefUpdate?.();
 
   const t = performance.now();
-  const results = await d.transaction((tx) => moveRefs(tx, moves, held));
+  const results = await d.transaction((tx) => moveRefs(tx, moves, pushed));
 
   ctx.log.info("push checked", { refs: moves.length, ms: Math.round(performance.now() - t) });
 
@@ -126,8 +126,8 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
   const moves = [...refs].map(([name, to]) => ({ name, expect: null, to }));
 
   checkMoves(moves, ctx.limits.maxRefBytes);
-  const held = await storePack(d, ctx, pack);
-  const results = await d.transaction((tx) => moveRefs(tx, moves, held));
+  const pushed = await storePack(d, ctx, pack);
+  const results = await d.transaction((tx) => moveRefs(tx, moves, pushed));
   const refused = results.find((r) => !r.ok);
 
   if (refused && !refused.ok) throw new Error(`clone: ${refused.name}: ${refused.reason}`);

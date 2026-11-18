@@ -79,7 +79,7 @@ export async function deleteMeta(d: Db, k: string) {
 }
 
 /** Records, durably, that objects no ref reaches may be stored, until a gc completes. */
-export async function needGc(d: Db) {
+export async function markGcNeeded(d: Db) {
   await setMeta(d, "gcNeeded", "1");
 }
 

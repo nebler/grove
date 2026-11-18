@@ -1,18 +1,19 @@
 // A request's view of its repository's database: the SQL handle and the request's meter, made at
-// the door and passed down in their place. Its methods are the only way below the door to get
-// rows: each read of stored objects, deltas or refs is sized first and charged before it is read,
-// and the lookups by key return no bodies. Writes return nothing. So no caller can read without
-// charging: there is nothing else to call.
+// the door (repository.ts) and passed down in their place. Below the door these methods are the
+// only way to read rows, and each read of an object's, a delta's or a ref's bytes is charged to
+// the meter before the query that returns them runs. Lookups by key return ids and sizes, never a
+// body. So no caller can read without charging: there is nothing else to call.
 //
-// One query of a batch of ids (`sizes`) brings each object's sizes, and the bodies asked for that
-// are small (INLINE_BYTES: READ_BATCH of them make RUN_BYTES); the rest are read RUN_BYTES a query
-// (`objects`). No level of a walk is read whole.
+// A walk reads objects a batch of ids at a time (READ_BATCH): one `lookUp` query gives each
+// object's sizes, and the body too when it is small (INLINE_BYTES), which most commits and trees
+// are. Larger bodies are read RUN_BYTES a query (`objects`). No query returns more than about
+// RUN_BYTES of bodies.
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { parseCommit } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
-import { READ_BATCH, type Sql, type SqlValue, chunks, inBatches, marks } from "./sql.js";
+import { READ_BATCH, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
 
 export interface GitObject {
@@ -20,7 +21,7 @@ export interface GitObject {
   data: Buffer;
 }
 
-/** A stored object's sizes, and its body if the query that sized it read that too. */
+/** A stored object's sizes, and its body if the query that sized it brought that too. */
 export interface Sized {
   oid: string;
   type: ObjectType;
@@ -28,6 +29,7 @@ export interface Sized {
   size: number;
   /** Compressed, as stored. */
   stored: number;
+  /** Only `lookUpForCheck` says; false from the others. */
   quarantined: boolean;
   z?: Buffer;
 }
@@ -54,32 +56,28 @@ export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number, max = RUN_
   if (run.length) yield run;
 }
 
-// A body small enough to come with its size: most commits and trees are, so a walk of them takes
-// one query a batch.
+// A body this small comes with its sizes: READ_BATCH of them make RUN_BYTES.
 const INLINE_BYTES = Math.floor(RUN_BYTES / READ_BATCH);
 
-/** Whose bodies `sizes` reads along: commits, trees and tags, or only those in quarantine. */
-export type Bodies = "none" | "nonblob" | "quarantined";
+// Each lookUp query brings a small body only if it fits what is left of the meter (the `?`
+// before the ids), so READ_BATCH of them can never bring more than the meter allows.
+const LOOK_UP = `SELECT oid, type, size, length(z) AS stored, 0 AS q,
+  CASE WHEN type <> 'blob' AND length(z) <= ${INLINE_BYTES} AND max(length(z), size) <= ? THEN hex(z) END AS zh FROM objects`;
 
-const WANTED: Record<Bodies, string> = { none: "0", nonblob: "o.type <> 'blob'", quarantined: "o.type <> 'blob' AND q.oid IS NOT NULL" };
+const LOOK_UP_FOR_CHECK = `SELECT o.oid, o.type, o.size, length(o.z) AS stored, q.oid IS NOT NULL AS q,
+  CASE WHEN o.type <> 'blob' AND q.oid IS NOT NULL AND length(o.z) <= ${INLINE_BYTES} AND max(length(o.z), o.size) <= ? THEN hex(o.z) END AS zh
+  FROM objects o LEFT JOIN quarantine q ON q.oid = o.oid`;
 
-/** `quarantine`: say which are in quarantine (a join only the connectivity walk needs). */
-interface SizeOptions {
-  types?: ObjectType[];
-  bodies?: Bodies;
-  quarantine?: boolean;
-}
+type SizedRow = { oid: string; type: ObjectType; size: number; stored: number; q: number; zh: string | null };
 
-const PUBLISHED = " AND oid NOT IN (SELECT oid FROM quarantine)";
-
-/** What an id an index walk returns is charged: about its row. */
+// What an id read from the parents index is charged: about its row.
 const ID_BYTES = 100;
 
-/** Refs a query reads. */
+// Refs one query reads.
 const REF_PAGE = 2000;
 
-/** What reading an object costs: what it inflates to, or as stored when it isn't inflated. */
-const cost = (o: { stored: number; size: number }, inflates = true) => (inflates ? Math.max(o.stored, o.size) : o.stored);
+// Reading an object costs what it inflates to, or what it takes stored if that is more.
+const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
 
 export class Db {
   readonly #sql: Sql;
@@ -100,39 +98,62 @@ export class Db {
     await this.#sql.execute(query, ...params);
   }
 
-  /** One object; only one out of quarantine (one a ref has reached) if `published`. Its body comes only if it fits the meter. */
-  async object(oid: string, published = false): Promise<GitObject | null> {
-    const [r] = await this.#sql.execute<{ type: ObjectType; size: number; stored: number; zh: string | null }>(
-      `SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS zh FROM objects
-       WHERE oid = ?${published ? PUBLISHED : ""}`, this.meter.left("bytes"), oid);
+  /** A stored object, in quarantine or not; its body comes only if it fits the meter. */
+  async object(oid: string): Promise<GitObject | null> {
+    return this.#one("SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS zh FROM objects WHERE oid = ?", oid);
+  }
+
+  /** An object out of quarantine: one a ref has reached. */
+  async publishedObject(oid: string): Promise<GitObject | null> {
+    return this.#one(`SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS zh FROM objects
+      WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine)`, oid);
+  }
+
+  async #one(query: string, oid: string): Promise<GitObject | null> {
+    const [r] = await this.#sql.execute<{ type: ObjectType; size: number; stored: number; zh: string | null }>(query, this.meter.left("bytes"), oid);
 
     if (!r) return null;
 
-    this.meter.charge("bytes", cost(r));
+    // Over the meter the query brought no body, and this throws before one is read.
+    this.meter.charge("bytes", inflatedCost(r));
 
     return { type: r.type, data: decompress(Buffer.from(r.zh ?? "", "hex"), r.size) };
   }
 
-  /**
-   * Each of `oids` (at most READ_BATCH) that is stored, of `types` if given, with its sizes, and
-   * the small bodies `bodies` asks for, charged as they come. A body is asked for only if
-   * READ_BATCH of its size fit the meter, so a query never brings more.
-   */
-  async sizes(oids: string[], opts: SizeOptions = {}): Promise<Sized[]> {
-    const only = opts.types ? ` AND o.type IN (${opts.types.map((t) => `'${t}'`).join(",")})` : "";
-    const joined = opts.quarantine === true || opts.bodies === "quarantined";
-    const fits = Math.floor(this.meter.left("bytes") / READ_BATCH);
+  /** The stored objects among `oids` (at most READ_BATCH), each with its sizes and, for a small commit, tree or tag, its body. */
+  lookUp(oids: string[]): Promise<Sized[]> {
+    return this.#sized(`${LOOK_UP} WHERE oid IN (${marks(oids.length)})`, this.#fits(), ...oids);
+  }
 
-    const rows = await this.#sql.execute<{ oid: string; type: ObjectType; size: number; stored: number; q: number; zh: string | null }>(
-      `SELECT o.oid, o.type, o.size, length(o.z) AS stored, ${joined ? "q.oid IS NOT NULL" : "0"} AS q,
-         CASE WHEN ${WANTED[opts.bodies ?? "none"]} AND length(o.z) <= ${INLINE_BYTES} AND max(length(o.z), o.size) <= ? THEN hex(o.z) END AS zh
-       FROM objects o${joined ? " LEFT JOIN quarantine q ON q.oid = o.oid" : ""} WHERE o.oid IN (${marks(oids.length)})${only}`, fits, ...oids);
+  /** As `lookUp`, only those of `type`. */
+  lookUpOfType(oids: string[], type: ObjectType): Promise<Sized[]> {
+    return this.#sized(`${LOOK_UP} WHERE oid IN (${marks(oids.length)}) AND type = ?`, this.#fits(), ...oids, type);
+  }
+
+  /** The commits and tags among `oids` (at most READ_BATCH), with their sizes and no body: negotiation charges `reach` first. */
+  lookUpCommitsAndTags(oids: string[]): Promise<Sized[]> {
+    return this.#sized(`SELECT oid, type, size, length(z) AS stored, 0 AS q, NULL AS zh FROM objects
+      WHERE oid IN (${marks(oids.length)}) AND type IN ('commit', 'tag')`, ...oids);
+  }
+
+  /** As `lookUp`, saying which are in quarantine; only those bring their bodies (the graph check reads no other). */
+  lookUpForCheck(oids: string[]): Promise<Sized[]> {
+    return this.#sized(`${LOOK_UP_FOR_CHECK} WHERE o.oid IN (${marks(oids.length)})`, this.#fits(), ...oids);
+  }
+
+  // The most one body a lookUp brings may cost: READ_BATCH of them fit the meter.
+  #fits(): number {
+    return Math.floor(this.meter.left("bytes") / READ_BATCH);
+  }
+
+  async #sized(query: string, ...params: SqlValue[]): Promise<Sized[]> {
+    const rows = await this.#sql.execute<SizedRow>(query, ...params);
 
     return rows.map((r) => {
       const s: Sized = { oid: r.oid, type: r.type, size: r.size, stored: r.stored, quarantined: Boolean(r.q) };
 
       if (r.zh !== null) {
-        this.meter.charge("bytes", cost(s));
+        this.meter.charge("bytes", inflatedCost(s));
         s.z = Buffer.from(r.zh, "hex");
       }
 
@@ -141,15 +162,23 @@ export class Db {
   }
 
   /**
-   * The objects `items` name: the ones read already as they are, the rest a run of RUN_BYTES a
-   * query, each run charged before it is read (as stored if it isn't `inflates`: a pack sends
-   * them so); one gone meanwhile is left out.
+   * The objects `items` name, to inflate: those whose body came with their sizes as they are, the
+   * rest RUN_BYTES a query, each run charged before it is read. One gone meanwhile is left out.
    */
-  async* objects(items: (Sized | { oid: string; stored: number; size: number })[], inflates = true): AsyncGenerator<StoredObject> {
+  objects(items: Sized[]): AsyncGenerator<StoredObject> {
+    return this.#objects(items, inflatedCost);
+  }
+
+  /** The objects `items` name, charged as stored: a pack sends them without inflating them. */
+  objectsToSend(items: { oid: string; stored: number; size: number }[]): AsyncGenerator<StoredObject> {
+    return this.#objects(items, (i) => i.stored);
+  }
+
+  async* #objects(items: (Sized | { oid: string; stored: number; size: number })[], cost: (i: { stored: number; size: number }) => number): AsyncGenerator<StoredObject> {
     for (const i of items) if ("z" in i && i.z) yield { oid: i.oid, type: i.type, size: i.size, z: i.z };
 
     for (const run of runs(items.filter((i) => !("z" in i && i.z)), (i) => i.stored)) {
-      for (const i of run) this.meter.charge("bytes", cost(i, inflates));
+      for (const i of run) this.meter.charge("bytes", cost(i));
 
       const rows = await this.#sql.execute<ObjectRow>(`SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid IN (${marks(run.length)})`, ...run.map((i) => i.oid));
       const byOid = new Map(rows.map((r) => [r.oid, r]));
@@ -162,35 +191,42 @@ export class Db {
     }
   }
 
-  /** The commits, trees and tags of `oids` that are stored (of `types`, if given), READ_BATCH ids a query. */
-  async* eachObject(oids: string[], types?: ObjectType[]): AsyncGenerator<StoredObject> {
-    for (const part of chunks(oids, READ_BATCH)) {
-      const sized = (await this.sizes(part, types ? { types, bodies: "nonblob" } : { bodies: "nonblob" })).filter((s) => s.type !== "blob");
-
-      yield* this.objects(sized);
-    }
+  /** The stored commits, trees and tags of `oids`, read a batch at a time. */
+  async* eachObject(oids: string[]): AsyncGenerator<StoredObject> {
+    for (const part of chunks(oids, READ_BATCH)) yield* this.objects((await this.lookUp(part)).filter((s) => s.type !== "blob"));
   }
 
-  /** The stored deltas of `items`: a run its caller sized by their stored sizes, charged before it is read. */
+  /** As `eachObject`, only those of `type` (a commit or a tag). */
+  async* eachOfType(oids: string[], type: "commit" | "tag"): AsyncGenerator<StoredObject> {
+    for (const part of chunks(oids, READ_BATCH)) yield* this.objects(await this.lookUpOfType(part, type));
+  }
+
+  /** The stored deltas of `items`, a run its caller sized by their stored sizes, charged before it is read. */
   async deltas(items: { oid: string; stored: number }[]): Promise<Map<string, StoredDelta>> {
     const out = new Map<string, StoredDelta>();
 
     for (const i of items) this.meter.charge("bytes", i.stored);
 
-    await inBatches(items.map((i) => i.oid), async (part) => {
+    for (const part of chunks(items.map((i) => i.oid), READ_BATCH)) {
       const rows = await this.#sql.execute<DeltaRow>(`SELECT oid, base, size, hex(z) AS zh FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
 
       for (const r of rows) out.set(r.oid, storedDelta(r));
-    });
+    }
 
     return out;
   }
 
-  /** The refs under `prefix`, a page at a time in name order, each charged as it is read: a page asks for at most one past what is left. */
+  /**
+   * The refs under `prefix`, a page at a time in name order, each charged as an item as it is
+   * read. A page asks for at most one more than the meter has left, so a request past its
+   * allowance fails after reading one ref too many, not a page.
+   */
   async* refPages(prefix = "refs/"): AsyncGenerator<{ name: string; oid: string }[]> {
+    // The first name after every name under `prefix`: its last character, plus one.
     const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    let after = prefix;
 
-    for (let after = prefix, n = REF_PAGE; n === REF_PAGE;) {
+    for (;;) {
       const rows = await this.#sql.execute<{ name: string; oid: string }>(
         "SELECT name, oid FROM refs WHERE name > ? AND name < ? ORDER BY name LIMIT ?", after, end, Math.min(REF_PAGE, this.meter.left("items") + 1));
 
@@ -198,7 +234,8 @@ export class Db {
 
       if (rows.length) yield rows;
 
-      n = rows.length;
+      if (rows.length < REF_PAGE) return;
+
       after = rows.at(-1)?.name ?? after;
     }
   }
@@ -211,7 +248,7 @@ export class Db {
     return refs;
   }
 
-  // Lookups by key: one short row, or the ids and sizes of ids the caller holds. No body.
+  // Lookups by key: a short row, or the ids and sizes of ids the caller holds. No body.
 
   async ref(name: string): Promise<string | null> {
     const [r] = await this.#sql.execute<{ oid: string }>("SELECT oid FROM refs WHERE name = ?", name);
@@ -219,17 +256,21 @@ export class Db {
     return r?.oid ?? null;
   }
 
-  /** A ref named one of `names`, or one under `dir` (names under `x/` sort between `x/` and `x0`). */
-  async refAt(names: string[], dir: string): Promise<string | null> {
+  /**
+   * A ref that a new ref `name` would clash with, since git keeps refs as files: one at a directory
+   * of `name` (`dirs`), or one under `name` itself. Names under `x/` sort between `x/` and `x0`,
+   * as '0' is the byte after '/', so both are lookups in the primary key.
+   */
+  async clashingRef(dirs: string[], name: string): Promise<string | null> {
     const [r] = await this.#sql.execute<{ name: string }>(
-      `SELECT name FROM refs WHERE name IN (${marks(names.length)}) OR (name > ? AND name < ?) LIMIT 1`, ...names, `${dir}/`, `${dir}0`);
+      `SELECT name FROM refs WHERE name IN (${marks(dirs.length)}) OR (name > ? AND name < ?) LIMIT 1`, ...dirs, `${name}/`, `${name}0`);
 
     return r?.name ?? null;
   }
 
-  /** A stored object's type; only one out of quarantine if `published`. */
-  async typeOf(oid: string, published: boolean): Promise<ObjectType | null> {
-    const [r] = await this.#sql.execute<{ type: ObjectType }>(`SELECT type FROM objects WHERE oid = ?${published ? PUBLISHED : ""}`, oid);
+  /** The type of an object out of quarantine. */
+  async publishedType(oid: string): Promise<ObjectType | null> {
+    const [r] = await this.#sql.execute<{ type: ObjectType }>("SELECT type FROM objects WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine)", oid);
 
     return r?.type ?? null;
   }
@@ -240,50 +281,66 @@ export class Db {
     return r?.size ?? null;
   }
 
-  /** Which of `oids` are stored out of quarantine (of `type`, if given). */
-  async published(oids: string[], type?: ObjectType): Promise<Set<string>> {
+  /** Which of `oids` are stored out of quarantine. */
+  published(oids: string[]): Promise<Set<string>> {
+    return this.#ids("SELECT oid FROM objects WHERE oid IN (%) AND oid NOT IN (SELECT oid FROM quarantine)", oids);
+  }
+
+  /** Which of `oids` are commits stored out of quarantine. */
+  publishedCommits(oids: string[]): Promise<Set<string>> {
+    return this.#ids("SELECT oid FROM objects WHERE oid IN (%) AND type = 'commit' AND oid NOT IN (SELECT oid FROM quarantine)", oids);
+  }
+
+  // `query` with its `%` as an IN list, READ_BATCH ids at a time.
+  async #ids(query: string, oids: string[]): Promise<Set<string>> {
     const out = new Set<string>();
 
-    await inBatches(oids, async (part) => {
-      const rows = await this.#sql.execute<{ oid: string }>(
-        `SELECT oid FROM objects WHERE oid IN (${marks(part.length)})${type ? ` AND type = '${type}'` : ""}${PUBLISHED}`, ...part);
-
-      for (const r of rows) out.add(r.oid);
-    });
+    for (const part of chunks(oids, READ_BATCH)) {
+      for (const r of await this.#sql.execute<{ oid: string }>(query.replace("%", marks(part.length)), ...part)) out.add(r.oid);
+    }
 
     return out;
   }
 
-  /** What each of `oids` takes stored (compressed) in `table`, and inflated. */
-  async storedSizes(table: "objects" | "deltas", oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
+  /** What each stored object of `oids` takes compressed, and inflated. */
+  objectSizes(oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
+    return this.#sizes("SELECT oid, length(z) AS stored, size FROM objects WHERE oid IN (%)", oids);
+  }
+
+  /** What each stored delta of `oids` takes compressed, and inflated. */
+  deltaSizes(oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
+    return this.#sizes("SELECT oid, length(z) AS stored, size FROM deltas WHERE oid IN (%)", oids);
+  }
+
+  async #sizes(query: string, oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
     const out = new Map<string, { stored: number; size: number }>();
 
-    await inBatches(oids, async (part) => {
-      const rows = await this.#sql.execute<{ oid: string; n: number; size: number }>(`SELECT oid, length(z) AS n, size FROM ${table} WHERE oid IN (${marks(part.length)})`, ...part);
+    for (const part of chunks(oids, READ_BATCH)) {
+      const rows = await this.#sql.execute<{ oid: string; stored: number; size: number }>(query.replace("%", marks(part.length)), ...part);
 
-      for (const r of rows) out.set(r.oid, { stored: r.n, size: r.size });
-    });
+      for (const r of rows) out.set(r.oid, { stored: r.stored, size: r.size });
+    }
 
     return out;
   }
 
-  /** The bases of the stored deltas of `oids`. */
+  /** The base of each stored delta of `oids`. */
   async deltaBases(oids: string[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
 
-    await inBatches(oids, async (part) => {
+    for (const part of chunks(oids, READ_BATCH)) {
       const rows = await this.#sql.execute<{ oid: string; base: string }>(`SELECT oid, base FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
 
       for (const r of rows) out.set(r.oid, r.base);
-    });
+    }
 
     return out;
   }
 
   /**
    * The commits `oids` reach, them included, through the parents index: one query for a whole
-   * history. Each id is charged as ID_BYTES before the next one past what is left is read.
-   * Non-commits among `oids` come back as they are.
+   * history. It stops one id past what the meter has left, and each id is charged ID_BYTES.
+   * Ids among `oids` that aren't commits come back as they are.
    */
   async ancestors(oids: string[]): Promise<string[]> {
     const most = Math.floor(this.meter.left("bytes") / ID_BYTES) + 1;
@@ -301,7 +358,7 @@ export class Db {
     return (await this.#sql.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)).length > 0;
   }
 
-  /** The commits after `after` by id, READ_BATCH of them, charged as they come. */
+  /** The commits after `after` in id order, READ_BATCH of them, charged as they come. */
   async commitsAfter(after: string): Promise<StoredObject[]> {
     const rows = await this.#sql.execute<ObjectRow>(
       `SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid > ? AND type = 'commit' ORDER BY oid LIMIT ${READ_BATCH}`, after);
@@ -309,7 +366,7 @@ export class Db {
     return rows.map((r) => {
       const o = storedObject(r);
 
-      this.meter.charge("bytes", cost({ stored: o.z.length, size: o.size }));
+      this.meter.charge("bytes", inflatedCost({ stored: o.z.length, size: o.size }));
 
       return o;
     });
@@ -319,12 +376,12 @@ export class Db {
   async verdicts(oids: string[]): Promise<Map<string, string | null>> {
     const out = new Map<string, string | null>();
 
-    await inBatches(oids, async (part) => {
+    for (const part of chunks(oids, READ_BATCH)) {
       const rows = await this.#sql.execute<{ oid: string; kind: string; problem: string | null }>(
         `SELECT oid, kind, problem FROM special WHERE oid IN (${marks(part.length)})`, ...part);
 
       for (const r of rows) out.set(`${r.oid} ${r.kind}`, r.problem);
-    });
+    }
 
     return out;
   }
@@ -337,9 +394,9 @@ export class Db {
 }
 
 /**
- * Indexes each commit's parents, for walks of history in one query (`ancestors`). A root commit's
- * one row names '', so every commit has a row. Only ever a hint: a walk reads each commit it
- * sends, and follows the parents the commit names.
+ * Indexes each commit's parents, so a history is walked in one query (`ancestors`). A root
+ * commit's one row names '', so every commit has a row. The index only says which commits to
+ * read: a walk still reads each commit it sends and follows the parents the commit names.
  */
 export async function putParents(d: Db, commits: StoredObject[]): Promise<void> {
   const links = commits.flatMap((o) => {
@@ -362,15 +419,11 @@ export interface NewObject {
 // Rows one INSERT names: 4 bound values each, under SQLite's oldest limit of 999.
 const INSERT_ROWS = 200;
 
-/**
- * A Db inside a transaction: the only one that can store objects, so an object and its
- * quarantine row always land together or not at all.
- */
+/** A Db inside a transaction: the only one that can store objects, so an object and its quarantine row land together. */
 export class Tx extends Db {
   /**
-   * Stores `rows`, each new object in quarantine (connected.ts) first, a few statements per
-   * INSERT_ROWS rather than one per row. An object stored already keeps its place in or out of
-   * quarantine, as does its delta.
+   * Stores `rows` INSERT_ROWS a statement, each new object in quarantine (connected.ts) first. An
+   * object stored already keeps its place in or out of quarantine, and so does its delta.
    */
   async putObjects(rows: NewObject[]): Promise<void> {
     for (const part of chunks(rows, INSERT_ROWS)) {

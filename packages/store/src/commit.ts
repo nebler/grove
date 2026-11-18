@@ -6,7 +6,7 @@ import { MAX_PATH, type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit } from "./format/objects.js";
 import { type RefChange, isOid, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
-import { needGc, putObject } from "./storage.js";
+import { markGcNeeded, putObject } from "./storage.js";
 import { type Content, editTree } from "./trees.js";
 
 export interface Person {
@@ -135,7 +135,7 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   // is git's check of what the commit holds, such as a .gitmodules git would refuse.
   if (result?.ok) return { commit: oid, moved: result.change };
 
-  await needGc(tx);
+  await markGcNeeded(tx);
 
   return { refused: `commit refused: ${result?.reason ?? "no result"}` };
 }

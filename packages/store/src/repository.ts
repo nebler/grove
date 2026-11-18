@@ -42,16 +42,18 @@ export interface RepositoryOptions {
   limits?: Limits;
 }
 
-/**
- * Where every write begins: ReadOnlyError once the repository was emptied (`clear`, a host's
- * delete), whoever writes, and while it is read-only, except a new repository's own last write.
- */
-async function writable(d: Db, sealing = false): Promise<Settings> {
+/** ReadOnlyError once the repository was emptied (`clear`, a host's delete): every write checks it. */
+async function checkNotDeleted(d: Db) {
   if ((await d.meta("emptied")) !== null) throw new ReadOnlyError("repository was deleted");
+}
+
+/** Where every write but a new repository's own (`init`, `seal`) begins: ReadOnlyError if it was emptied or is read-only. */
+async function checkWritable(d: Db): Promise<Settings> {
+  await checkNotDeleted(d);
 
   const s = await readSettings(d);
 
-  if (s.readOnly && !sealing) throw new ReadOnlyError();
+  if (s.readOnly) throw new ReadOnlyError();
 
   return s;
 }
@@ -77,7 +79,7 @@ function checkOids(oids: string[], meter: Meter) {
 }
 
 /** `n` if it is a whole number from `min` to `max`; InputError otherwise (NaN, Infinity and 1e300 included). */
-function count(n: number, what: string, min: number, max: number): number {
+function wholeNumber(n: number, what: string, min: number, max: number): number {
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new InputError(`${what} must be a whole number from ${min} to ${max}`);
 
   return n;
@@ -114,7 +116,7 @@ export class Repository {
   }
 
   /** The store's own work, or a host's diagnostics: lookups and writes, no reads a request sizes. */
-  #job(): Db {
+  #unmetered(): Db {
     return new Db(this.#sql, unmetered());
   }
 
@@ -131,22 +133,22 @@ export class Repository {
 
   /** Creates the tables. Safe to repeat; a host runs it on every start. */
   migrate(): Promise<void> {
-    return this.#shared(() => migrate(this.#job()));
+    return this.#shared(() => migrate(this.#unmetered()));
   }
 
   /** Creates the tables and sets a new repository's settings. Safe to repeat: settings already there stay. */
   init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
     return this.#shared(async () => {
-      const d = this.#job();
+      const d = this.#unmetered();
 
       await migrate(d);
-      await writable(d, true);
+      await checkNotDeleted(d);
       await initSettings(d, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
     });
   }
 
   settings(): Promise<Settings> {
-    return this.#shared(() => readSettings(this.#job()));
+    return this.#shared(() => readSettings(this.#unmetered()));
   }
 
   /** Every ref, read a page at a time. `meter`: gitHttp's request's; a host leaves it out. */
@@ -171,7 +173,7 @@ export class Repository {
 
     return this.#request(callMeter(), async (d) => {
       const results = await d.transaction(async (tx) => {
-        await writable(tx);
+        await checkWritable(tx);
 
         return moveRefs(tx, moves);
       });
@@ -183,7 +185,7 @@ export class Repository {
   /** A new repository's last write (seal.ts). Holds the lock alone, for the gc it may run. */
   seal(opts: SealOptions): Promise<void> {
     return this.#alone(async () => {
-      await writable(this.#job(), true);
+      await checkNotDeleted(this.#unmetered());
       await seal(this.#sql, opts, this.#log);
     });
   }
@@ -218,7 +220,7 @@ export class Repository {
     checkCommit(c, this.limits);
 
     return this.#request(callMeter(), async (d) => {
-      const { defaultBranch } = await writable(d);
+      const { defaultBranch } = await checkWritable(d);
       const branch = fullRef(c.branch ?? defaultBranch);
 
       if (!validRefName(branch)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
@@ -235,8 +237,8 @@ export class Repository {
   async log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
     checkRef(ref);
 
-    const limit = count(opts.limit ?? 20, "limit", 1, MAX_LOG);
-    const skip = count(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
+    const limit = wholeNumber(opts.limit ?? 20, "limit", 1, MAX_LOG);
+    const skip = wholeNumber(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
 
     return this.#request(callMeter(), (d) => log(d, ref, limit, skip));
   }
@@ -332,7 +334,7 @@ export class Repository {
   /** Fills this new, empty repository with a `bundle` of another, as a push does (receive.ts). */
   unbundle(bundle: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
     return this.#request(pushMeter(), async (d) => {
-      await writable(d);
+      await checkWritable(d);
 
       return receiveBundle(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle);
     });
@@ -343,7 +345,7 @@ export class Repository {
     checkMoves(moves, this.limits.maxRefBytes);
 
     return this.#request(meter, async (d) => {
-      await writable(d);
+      await checkWritable(d);
 
       return receive(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
     });
@@ -357,7 +359,7 @@ export class Repository {
    */
   needsGc(): Promise<boolean> {
     return this.#shared(async () =>
-      (await this.#job().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0);
+      (await this.#unmetered().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0);
   }
 
   /**
@@ -381,7 +383,7 @@ export class Repository {
    * is refused (`writable`). Holds the lock alone, so a request under way finishes first.
    */
   clear(): Promise<void> {
-    return this.#alone(() => clearAll(this.#job(), (tx) => setMeta(tx, "emptied", "1")));
+    return this.#alone(() => clearAll(this.#unmetered(), (tx) => setMeta(tx, "emptied", "1")));
   }
 
   metrics(): Promise<Metrics> {

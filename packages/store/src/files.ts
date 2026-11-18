@@ -17,7 +17,7 @@ export const keyOf = (path: string): PathKey => Buffer.from(path, "utf8").toStri
 export const pathOf = (key: PathKey): string => Buffer.from(key, "latin1").toString("utf8");
 
 /** Object `oid`, which the graph names: MissingObject if it isn't stored. */
-async function named(d: Db, oid: string) {
+async function mustRead(d: Db, oid: string) {
   return (await d.object(oid)) ?? missing(oid);
 }
 
@@ -27,7 +27,7 @@ const missing = (oid: string): never => {
 
 /** The commit `oid`; null if it is another object; MissingObject if none is stored. */
 export async function readCommitObject(d: Db, oid: string): Promise<Commit | null> {
-  const c = await named(d, oid);
+  const c = await mustRead(d, oid);
 
   return c.type === "commit" ? parseCommit(c.data) : null;
 }
@@ -37,7 +37,7 @@ export async function readCommitObject(d: Db, oid: string): Promise<Commit | nul
  * before it is held whole. MissingObject if it isn't stored.
  */
 export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry> {
-  const t = await named(d, oid);
+  const t = await mustRead(d, oid);
 
   if (t.type !== "tree") throw new Error(`${oid} is a ${t.type}, not a tree`);
 
@@ -56,9 +56,9 @@ export async function peel(d: Db, oid: string): Promise<string | null> {
 
   for (let depth = 0; target !== null && depth <= MAX_PEEL; depth++) {
     // Only a tag is read: a commit's type is enough.
-    if ((await d.typeOf(target, true)) !== "tag") return depth === 0 ? null : target;
+    if ((await d.publishedType(target)) !== "tag") return depth === 0 ? null : target;
 
-    const t = await d.object(target, true);
+    const t = await d.publishedObject(target);
 
     target = t ? tagTarget(t.data) : null;
   }
@@ -72,7 +72,7 @@ export async function peel(d: Db, oid: string): Promise<string | null> {
  * reached.
  */
 export async function resolve(d: Db, ref: string): Promise<string | null> {
-  if (isOid(ref)) return (await d.typeOf(ref, true)) === "commit" ? ref : null;
+  if (isOid(ref)) return (await d.publishedType(ref)) === "commit" ? ref : null;
 
   const name = ref === "HEAD" ? fullRef((await d.meta("defaultBranch")) ?? "main") : ref;
   const oid = (await d.ref(fullRef(name))) ?? (await d.ref(name)) ?? (await d.ref(`refs/tags/${name}`));
@@ -134,7 +134,7 @@ const isFile = (e: RawEntry) => e.mode !== TREE_MODE && e.mode !== SUBMODULE_MOD
 export async function readFile(d: Db, ref: string, path: string): Promise<Uint8Array | null> {
   const e = await entryAt(d, ref, path);
 
-  return e && isFile(e) ? (await named(d, e.oid)).data : null;
+  return e && isFile(e) ? (await mustRead(d, e.oid)).data : null;
 }
 
 export async function statPath(d: Db, ref: string, path: string): Promise<PathStat | null> {

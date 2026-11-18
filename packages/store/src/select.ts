@@ -20,7 +20,7 @@ export const MAX_HAVES = 256;
  * ref reaches is acknowledged, so a client learns nothing of a refused push or a dropped branch.
  */
 export async function commonCommits(d: Db, haves: string[]): Promise<string[]> {
-  const stored = await d.published(haves, "commit");
+  const stored = await d.publishedCommits(haves);
   const commits = haves.filter((h) => stored.has(h));
   const found = await reached(d, commits);
 
@@ -61,15 +61,15 @@ async function reached(d: Db, targets: string[]): Promise<Set<string>> {
     for (const part of chunks(frontier, READ_BATCH)) {
       // A ref may name a blob: only commits and tags are read. Past `reach`, what is left counts
       // as unreachable.
-      const sized = await d.sizes(part, { types: ["commit", "tag"] });
+      const sized = await d.lookUpCommitsAndTags(part);
       const i = sized.findIndex((s) => !d.meter.take("reach", s.size));
 
       spent = i >= 0;
 
       for await (const o of d.objects(spent ? sized.slice(0, i) : sized)) {
-        const named = o.type === "commit" ? parseCommit(inflate(o)).parents : [tagTarget(inflate(o)) ?? ""];
+        const pointsAt = o.type === "commit" ? parseCommit(inflate(o)).parents : [tagTarget(inflate(o)) ?? ""];
 
-        for (const n of named) {
+        for (const n of pointsAt) {
           if (!n || seen.has(n)) continue;
 
           seen.add(n);
@@ -202,7 +202,7 @@ async function walkCommits(d: Db, wants: string[], common: string[]) {
     haveNext = [];
 
     for (const part of chunks(unread, READ_BATCH)) {
-      const sized = await d.sizes(part, { bodies: "nonblob" });
+      const sized = await d.lookUp(part);
 
       for (const s of sized) types.set(s.oid, s.type);
 
@@ -284,7 +284,7 @@ export async function selectObjects(d: Db, wants: string[], common: string[]): P
   const borderTrees = [...border].flatMap((c) => commits.get(c)?.tree ?? []);
   const unreadBorder = [...border].filter((c) => !commits.has(c));
 
-  for await (const o of d.eachObject(unreadBorder, ["commit"])) borderTrees.push(parseCommit(inflate(o)).tree);
+  for await (const o of d.eachOfType(unreadBorder, "commit")) borderTrees.push(parseCommit(inflate(o)).tree);
 
   await walkTrees(d, borderTrees, (oid) => {
     if (known.has(oid)) return false;
@@ -315,7 +315,7 @@ export async function followTags(d: Db, oids: string[]): Promise<string[]> {
   for (let depth = 0; frontier.length && depth < MAX_PEEL; depth++) {
     const next: string[] = [];
 
-    for await (const o of d.eachObject(frontier, ["tag"])) {
+    for await (const o of d.eachOfType(frontier, "tag")) {
       const t = tagTarget(inflate(o));
 
       if (t === null || target.has(o.oid)) continue;

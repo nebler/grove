@@ -154,7 +154,7 @@ describe("what a request reads", () => {
     assert.equal((await gitHttp(repo, zipped, { read: true, write: false })).response.status, 413, "64 MiB from 64 KiB of gzip");
   });
   it("a fetch's walk for a want no ref reaches holds no transaction: a commit lands while the walk is held", async () => {
-    const g = gated(memorySql(), (q) => q.includes("o.type IN ('commit','tag')"));
+    const g = gated(memorySql(), (q) => q.includes("type IN ('commit', 'tag')"));
     const repo = await newRepo(g.sql);
 
     for (let i = 0; i < 3; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
@@ -182,7 +182,7 @@ describe("what a request reads", () => {
 
   it("a want that isn't a stored object is refused by one lookup: no ref or commit is read", async () => {
     let walked = 0;
-    const sql = spied(memorySql(), (q) => void (walked += /FROM refs|o\.type IN/.test(q) ? 1 : 0));
+    const sql = spied(memorySql(), (q) => void (walked += /FROM refs|type IN \('commit'/.test(q) ? 1 : 0));
     const repo = await newRepo(sql);
 
     await repo.commit({ changes: { a: "a" }, message: "a" });

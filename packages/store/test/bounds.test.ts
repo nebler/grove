@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
-import { Held, checkConnected } from "../src/connected.js";
+import { PushedObjects, checkConnected } from "../src/connected.js";
 import { RUN_BYTES } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -211,12 +211,12 @@ describe("CPU bounds", () => {
       const verdicts = [];
 
       for (const most of [0, 300, Infinity]) {
-        const held = new Held(most);
+        const pushed = new PushedObjects(most);
 
-        for (const [oid, o] of objects) held.add(oid, o.type, o.data);
+        for (const [oid, o] of objects) pushed.add(oid, o.type, o.data);
 
         let read = 0;
-        const c = await checkConnected(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), [{ oid: tip, type: "commit" }], held);
+        const c = await checkConnected(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), [{ oid: tip, type: "commit" }], pushed);
 
         assert.ok(c.ok);
         assert.equal(read > 0, most !== Infinity, `${read} bodies read back, holding ${most} bytes`);
