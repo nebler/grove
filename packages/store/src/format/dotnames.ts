@@ -155,10 +155,15 @@ function isNtfsDot(b: Buffer, s: number, name: string, hash: string): boolean {
 const afterBackslashes = (b: Buffer) => [...b.entries()].flatMap(([i, c]) => (c === 0x5c ? [i + 1] : []));
 
 /**
- * Every spelling above holds a `.` (HFS+'s and NTFS's `.git…`) or a `~` (the short names), so a
- * name with neither, which is most names, is none of them: found without walking it.
+ * Whether no spelling above can match, found without walking the name. HFS+'s begin with `.`
+ * or a code point it ignores (a byte from 0x80 up); NTFS's begin with `.`, `g` or `~` (the short
+ * names `git~1`, `gi7eba~1`, `~1`), or follow a backslash. Most names are none of these.
  */
-const plain = (name: Buffer) => !name.includes(0x2e) && !name.includes(0x7e);
+function plain(name: Buffer): boolean {
+  const c = name[0] ?? 0x2e;
+
+  return c !== 0x2e && c !== 0x7e && (c | 0x20) !== 0x67 && c < 0x80 && !name.includes(0x5c);
+}
 
 /** A name git reads as .git (fsck's hasDotgit). */
 export const isDotGit = (name: Buffer) =>
