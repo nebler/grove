@@ -599,12 +599,12 @@ check "gc after several publishes and a rollback deletes nothing history names: 
 OUT=$(rel publish $A "11 MiB"); OUT2=$(rel publish Bad_App "x"); OUT3=$(rel load Bad_App)
 check "an artifact over 10 MiB and a bad app id: refused, nothing stored" 'echo "$OUT" | grep -q "LimitError.*over the limit of 10485760" && echo "$OUT2" | grep -q "InputError.*not an app id" && echo "$OUT3" | grep -q InputError && [ "$(count $A)" = 6 ]'
 for n in 1 8; do
-  P=; L=; OKS=0
+  PUBMS=; LOADMS=; OKS=0
   for i in 1 2 3; do
-    OUT=$(rel publish $A-mib$n "$n MiB"); P="$P $(echo "$OUT" | jf ms)"; H=$(echo "$OUT" | jf sha256)
-    OUT=$(rel load $A-mib$n); L="$L $(echo "$OUT" | jf ms)"; [ "$(echo "$OUT" | jf sha256)" = "$H" ] && echo "$OUT" | grep -q '"hashOk":true' && OKS=$((OKS+1))
+    OUT=$(rel publish $A-mib$n "$n MiB"); PUBMS="$PUBMS $(echo "$OUT" | jf ms)"; H=$(echo "$OUT" | jf sha256)
+    OUT=$(rel load $A-mib$n); LOADMS="$LOADMS $(echo "$OUT" | jf ms)"; [ "$(echo "$OUT" | jf sha256)" = "$H" ] && echo "$OUT" | grep -q '"hashOk":true' && OKS=$((OKS+1))
   done
-  echo "   $n MiB: publish$P ms, load$L ms"
+  echo "   $n MiB: publish$PUBMS ms, load$LOADMS ms"
   check "an artifact of $n MiB: published and loaded whole, three times" '[ $OKS = 3 ]'
 done
 OUT=$(rel publish $A-mib30 "30 MiB")
@@ -623,7 +623,7 @@ if [ "${SELFHOST:-0}" = 1 ]; then
   podman restart -t 10 rivet-cp >/dev/null
   for i in $(seq 1 120); do git ls-remote "$(url $FT $R-fork)" refs/heads/main >/dev/null 2>&1 && break; sleep 1; done
   echo "   git answered again ${i} s after the control plane restarted"
-  check "after a control plane restart the fork's branch is unchanged" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$BEFORE" ]'
+  check "after a control plane restart the fork's branch is unchanged" '[ -n "$BEFORE" ] && [ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$BEFORE" ]'
   git clone -q "$(url $FT $R-fork)" after-cp 2>&1 | tail -1
   check "after a control plane restart a clone passes git fsck --strict" 'git -C after-cp fsck --full --strict >/dev/null 2>&1 && [ "$(git -C after-cp rev-parse HEAD)" = "$BEFORE" ]'
 fi
