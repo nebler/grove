@@ -11,7 +11,7 @@ import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
 import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
-import type { TreeEntry } from "./format/objects.js";
+import type { ObjectType, TreeEntry } from "./format/objects.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
@@ -272,6 +272,13 @@ export class Repository {
     checkOid(oid);
 
     return this.#request(readMeter(), (d) => blobById(d, oid));
+  }
+
+  /** The type of the object `oid`; null unless a ref has reached it, as the reads by id. */
+  async typeOf(oid: string): Promise<ObjectType | null> {
+    checkOid(oid);
+
+    return this.#request(callMeter(), (d) => d.publishedType(oid));
   }
 
   /** What an annotated tag points at through any tags of tags, as git peels it; null if `oid` isn't a tag. */

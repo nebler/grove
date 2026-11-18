@@ -236,7 +236,9 @@ the conservative answer.
 - `CREATE_IN_PROGRESS` has no number on Cloudflare's errors page: its `numericCode` is 0.
 - `log`: a `limit` of 0, a negative or fractional `limit` or `offset`, an empty `ref` or an unknown
   option is INVALID_INPUT; a `limit` over 1,000 is cut to 1,000.
-- `readCommit` and `readTree` of an object of another type answer null, as `readBlob` does.
+- `readCommit` and `readTree` of an object of another type are INTERNAL_ERROR, and `readBlob` of
+  one answers null: the declarations say null "if the object is missing" for the first two and "if
+  the object is missing or is not a Git blob" for the third.
 - A read whose stored data is too large is MEMORY_LIMIT: a blob or a tree over 64 MiB; the commits
   a `log` returns over 64 MiB together (the ones its offset skips don't count); a `readFile` that
   scans over 262,144 tree entries along its path; a `log` walking past 262,144 commits or 1 GiB

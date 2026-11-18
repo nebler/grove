@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LimitError } from "grove-store";
 import { checkHash, fileArgs, logOpts } from "../src/input.js";
-import { BINARY, TEXT, commitMetadata, contentType, readBlob, treeEntry } from "../src/reads.js";
+import { BINARY, TEXT, commitMetadata, contentType, readBlob, readCommit, readTree, treeEntry } from "../src/reads.js";
 import { code } from "./fake-host.js";
 
 const commit = (author: string, message = "m\n") => ({ oid: "a".repeat(40), tree: "b".repeat(40), parents: [], author, committer: author, message });
@@ -50,13 +50,34 @@ describe("reads", () => {
     for (const b of [Buffer.from("a\0b"), Buffer.from([0xff, 0xfe]), Buffer.from([0xc3])]) assert.equal(contentType(b), BINARY);
   });
 
-  it("a read the store refuses for its size is MEMORY_LIMIT (10402)", async () => {
-    const tooLarge = { readBlob: () => Promise.reject(new LimitError("the request inflates to over 64 MiB")) };
+  it("a read the store refuses for its size is MEMORY_LIMIT (10402); an unexpected error reaches the host as it is", async () => {
+    const tooLarge = { ...none, readBlob: () => Promise.reject(new LimitError("the request inflates to over 64 MiB")) };
+    const broken = new Error("disk I/O error at page 7");
 
-    await assert.rejects(readBlob({ ...tooLarge, log: never, readCommit: never, readTree: never, read: never }, "a".repeat(40)), { ...code("MEMORY_LIMIT"), numericCode: 10402 });
+    await assert.rejects(readBlob(tooLarge, "a".repeat(40)), { ...code("MEMORY_LIMIT"), numericCode: 10402 });
+    await assert.rejects(readBlob({ ...none, readBlob: () => Promise.reject(broken) }, "a".repeat(40)), (e) => e === broken);
+  });
+
+  it("readCommit and readTree: null for a missing object, INTERNAL_ERROR for one of another type, and the object itself is not read then", async () => {
+    const typed = (type: "commit" | "tree" | "blob" | "tag" | null) => ({ ...none, typeOf: () => Promise.resolve(type) });
+
+    assert.equal(await readCommit(typed(null), "a".repeat(40)), null);
+    assert.equal(await readTree(typed(null), "a".repeat(40)), null);
+    await assert.rejects(readCommit(typed("tree"), "a".repeat(40)), code("INTERNAL_ERROR"));
+    await assert.rejects(readCommit(typed("tag"), "a".repeat(40)), code("INTERNAL_ERROR"));
+    await assert.rejects(readTree(typed("commit"), "a".repeat(40)), code("INTERNAL_ERROR"));
+    assert.deepEqual(await readTree({ ...typed("tree"), readTree: () => Promise.resolve([]) }, "a".repeat(40)), []);
+  });
+
+  it("readFile's ref and path are refused past 4,096 characters, before anything is sent", () => {
+    assert.deepEqual(fileArgs({ ref: "r".repeat(4096), path: "p".repeat(4096) }), { ref: "r".repeat(4096), path: "p".repeat(4096) });
+    assert.throws(() => fileArgs({ ref: "main", path: "p".repeat(4097) }), code("INVALID_INPUT"));
+    assert.throws(() => fileArgs({ ref: "r".repeat(4097), path: "a" }), code("INVALID_INPUT"));
   });
 });
 
 function never(): never {
   throw new Error("not called");
 }
+
+const none = { log: never, readCommit: never, readTree: never, readBlob: never, read: never, typeOf: never };

@@ -165,10 +165,19 @@ export interface FileArgs {
   path: string;
 }
 
-/** `readFile`'s arguments: a ref and a path, both non-empty. */
+// The store refuses a ref or a path over 4,096 bytes; one of more characters than that is refused
+// here, before a host sends it anywhere.
+const MAX_NAME = 4096;
+
+/** `readFile`'s arguments: a ref and a path, both non-empty and neither longer than the store reads. */
 export function fileArgs(args: unknown): FileArgs {
   const a = record(args, "readFile's argument");
-  const nonEmpty = (v: unknown, what: string) => (isText(v) && v !== "" ? v : fail("INVALID_INPUT", `${what} must be a non-empty string`));
+
+  const nonEmpty = (v: unknown, what: string) => {
+    if (!isText(v) || v === "") return fail("INVALID_INPUT", `${what} must be a non-empty string`);
+
+    return v.length > MAX_NAME ? fail("INVALID_INPUT", `${what} is over 4,096 bytes`) : v;
+  };
 
   for (const k of Object.keys(a)) if (k !== "ref" && k !== "path") fail("INVALID_INPUT", `unknown option: ${k}`);
 

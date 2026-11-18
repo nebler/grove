@@ -5,10 +5,10 @@
 // these do too.
 import { isUtf8 } from "node:buffer";
 import { type CommitInfo, LimitError, type Repository, type TreeEntry } from "grove-store";
-import { fail, toArtifactsError } from "./errors.js";
+import { fail } from "./errors.js";
 import type { CheckedLog, FileArgs } from "./input.js";
 
-type Reader = Pick<Repository, "log" | "readCommit" | "readTree" | "readBlob" | "read">;
+type Reader = Pick<Repository, "log" | "readCommit" | "readTree" | "readBlob" | "read" | "typeOf">;
 
 export interface Identity {
   name: string;
@@ -119,19 +119,32 @@ export function contentType(bytes: Uint8Array): string {
 }
 
 /**
- * Runs a read, its errors as Artifacts codes. The arguments were checked first, so a LimitError
- * is the stored data's size: a blob over the store's READ_BYTES, a tree or history too large to walk.
+ * Runs a read. The arguments were checked first, so a LimitError is the stored data's size (a
+ * blob over the store's READ_BYTES, a tree or history too large to walk): MEMORY_LIMIT. Any
+ * other error goes to the host as it is, which logs an unexpected one and keeps its text.
  */
 async function reading<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (e) {
-    const err = e instanceof Error ? e : new Error(String(e));
+    if (e instanceof LimitError) fail("MEMORY_LIMIT", `cannot be buffered safely: ${e.message.slice(0, 200)}`);
 
-    if (err instanceof LimitError) fail("MEMORY_LIMIT", `cannot be buffered safely: ${err.message.slice(0, 200)}`);
-
-    throw toArtifactsError(err);
+    throw e;
   }
+}
+
+/**
+ * Whether `hash` is a `type` to read: false if no ref has reached an object of that id, and
+ * INTERNAL_ERROR if one has and it is of another type. Cloudflare's declarations say null "if
+ * the object is missing" and INTERNAL_ERROR "if the object is not a valid" commit or tree, where
+ * readBlob's say null for both.
+ */
+async function isA(repo: Reader, hash: string, type: "commit" | "tree"): Promise<boolean> {
+  const stored = await repo.typeOf(hash);
+
+  if (stored !== null && stored !== type) fail("INTERNAL_ERROR", `the object is a ${stored}, not a ${type}`);
+
+  return stored !== null;
 }
 
 /** First parents from `ref`, newest first; [] if the ref doesn't resolve. */
@@ -139,20 +152,25 @@ export function readLog(repo: Reader, o: CheckedLog): Promise<CommitMetadata[]> 
   return reading(async () => (await repo.log(o.ref, { limit: o.limit, offset: o.offset })).map(commitMetadata));
 }
 
-/** null if no ref has reached a commit of that id (another object's id included). */
+/** null if no ref has reached an object of that id; INTERNAL_ERROR if one has and it isn't a commit. */
 export function readCommit(repo: Reader, hash: string): Promise<CommitMetadata | null> {
   return reading(async () => {
-    const c = await repo.readCommit(hash);
+    const c = (await isA(repo, hash, "commit")) ? await repo.readCommit(hash) : null;
 
     return c && commitMetadata(c);
   });
 }
 
-/** null if no ref has reached a tree of that id (another object's id included). */
+/** null if no ref has reached an object of that id; INTERNAL_ERROR if one has and it isn't a tree. */
 export function readTree(repo: Reader, hash: string): Promise<ArtifactsTreeEntry[] | null> {
-  return reading(async () => (await repo.readTree(hash))?.map(treeEntry) ?? null);
+  return reading(async () => {
+    const entries = (await isA(repo, hash, "tree")) ? await repo.readTree(hash) : null;
+
+    return entries && entries.map(treeEntry);
+  });
 }
 
+/** null if no ref has reached a blob of that id (another object's id included). */
 export function readBlob(repo: Reader, hash: string): Promise<Uint8Array | null> {
   return reading(() => repo.readBlob(hash));
 }
