@@ -1,0 +1,203 @@
+# grove: design
+
+grove is a git server whose repositories live in actors. One repository is one actor with its
+own SQLite database, so forking a repository is the host's copy-on-write fork of that actor: no
+object is copied. `grove-store` is the primitive (git's formats, a `Repository` on a SQL seam,
+git's smart HTTP). `grove-artifacts` adds Cloudflare Artifacts' rules (namespaces, the lifecycle
+of a repository, tokens, names, limits, error codes). Two hosts run them: `grove-rivet` (Rivet
+actors, this repository) and OpenOrange's `env.ARTIFACTS` binding (Durable Objects).
+
+```
+grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespace actor, front door)
+     ▲                   ▲
+     └────────────── OpenOrange's binding (Durable Objects)
+```
+
+## Threat model
+
+- **Untrusted:** the bytes of a git HTTP request, and every value a user can put into a public
+  call (ref names, paths, ids, file contents, lists of moves). They must not corrupt a repository,
+  reach another repository, or make the process hold or do work without a bound.
+- **Trusted:** the host's code, which calls the store as documented. The store does not defend its
+  API against a host that calls it wrongly.
+- **Assumed from the host:** one `Repository` per database at a time (an actor, a Durable Object),
+  and transactions that apply all or nothing and run one at a time (`Sql`, `sql.ts`).
+
+## The five invariants
+
+**1. A ref only ever points at a complete, well-formed graph.** Every new object is stored in
+quarantine, in the transaction that stores it (`Tx.putObjects`, `db.ts`). Before a ref moves, in the
+same transaction, `checkConnected` (`connected.ts`) walks what the target reaches through quarantined
+objects: each must exist, have the type that names it, and pass `git fsck --strict`'s checks
+(`format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`). Only then do the checked objects
+leave quarantine (`publish`). An object out of quarantine was found whole before, so the walk stops
+there. Every ref move goes through `moveRefs` (`refs.ts`): pushes, `updateRefs`, the file API's
+`commit`, a clone's refs and a seal. Fetches and reads by id see only objects out of quarantine.
+*Tests:* "agrees with git on 50 commits, tags and trees" (`fsck.test.ts`) and "agrees with git on
+every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`), git the judge; "no object
+is ever stored outside quarantine" (`writes.test.ts`); e2e "a branch at a commit whose tree is
+missing: refused" and "a whole commit whose parent is that refused one: refused too".
+
+**2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
+none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). Each
+move of a call lands or is refused on its own; deletions go first. *Tests:* "creates, moves and
+deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes race on one branch".
+
+**3. A crash leaves a repository that is correct as it is, or that the next start cleans up.**
+Recovery restarts work; it never resumes it. A push stores its objects, then moves its refs: a crash
+between leaves objects in quarantine, which nothing reads and `needsGc` reports on the next start. gc
+puts the dead back into quarantine before deleting them. A make (create, fork, clone) that fails or
+whose runner dies is abandoned: its incarnation becomes a tombstone and is destroyed, and a retry
+starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). *Tests:* "a push killed between
+its objects and its refs" (`gc.test.ts`); "whichever of its transactions fails" for gc and a push
+(`batches.test.ts`); "a failed make is destroyed at once, and a retry starts over on a new
+incarnation" (`lifecycle.test.ts`); e2e "crash: the server is SIGKILLed in the middle of a push".
+
+**4. gc never deletes an object a ref reaches, or that a request under way needs.** `Repository`
+holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
+method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
+goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
+nothing moves a ref, stores or reads. Waiters are served in order, so requests can't starve gc; a gc
+that waits over 15 s answers "deferred" and the host tries again. *Tests:* "a fetch planned before
+its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
+and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); e2e "a gc among 40 clones collects
+the deleted branch" and "every clone made around the gc is whole".
+
+**5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
+request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
+passes it to every method it calls; a host's call to a public `Repository` method gets its own. The request's `Db` (`db.ts`) carries it, and its methods are
+the only way below the door to read rows: each charges the meter before the query that returns the
+bytes. The pkt-line reader and the pack reader charge the same meter. Public methods check their
+arguments (lengths, counts, safe integers) before any work. *Tests:* "every stored byte a query
+returns was charged first" (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked
+at the door" (`limits.test.ts`); e2e "hostile input: bounded in memory, refused before it is trusted".
+
+## Storage: one SQLite database per repository
+
+| Table | Holds | Why it exists |
+|---|---|---|
+| `objects` | oid, type, size, zlib-compressed body | the object; its body is what a pack sends, so a fetch never compresses |
+| `deltas` | oid, base, delta, compressed | the delta an object was pushed as, so a fetch can send it as one; apart from `objects` so walks don't page through deltas |
+| `refs` | name, oid | the refs |
+| `quarantine` | oid | objects no ref move has checked (invariant 1) |
+| `parents` | commit, parent | a clone names its whole history in one recursive query instead of a query per level |
+| `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once |
+| `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied` |
+
+Bodies are read back as `hex(z)`: RivetKit 3.1.1 returns a BLOB as a JS array of numbers.
+
+A namespace (grove-artifacts) is another database: `repos` (name, incarnation id, state, lease),
+`tokens` (hashes only, per incarnation) and `doomed` (tombstones to destroy).
+
+## The paths
+
+**Push** (`git push`)
+1. `gitHttp` (`git-http.ts`) reads the body within 64 MiB and the ref commands within 1 MiB, then
+   calls `repo.receive` (`repository.ts`): a share of the lock, a push's meter.
+2. `receive` (`receive.ts`) reads the pack in two passes (`format/pack-read.ts`): index every entry,
+   then resolve each object as soon as its base is. Objects are stored in transactions of about
+   8 MiB, 200 rows a statement, each new one in quarantine.
+3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then `checkConnected`
+   walks the push's own commits and trees in memory and reads the rest back; checked objects leave
+   quarantine. The answer is git's report-status; the host broadcasts what moved.
+
+**Fetch** (`git clone`, `git fetch`)
+1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
+2. `fetch`: `repo.have` (`select.ts`, `commonCommits`) finds which haves a ref reaches.
+3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`), choose the objects
+   (`selectObjects`: the commits the client lacks, walked down to where they meet its history, then
+   the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
+   each object's stored bytes, 8 MiB a query (`format/pack-write.ts`).
+
+**Fork**
+1. `forkRepo` (grove-artifacts `flows.ts`) records the make in the namespace: a new incarnation id
+   and a 60 s lease the runner renews.
+2. The host forks the source's actor (`namespace.ts` in grove-rivet: Rivet's actor fork, retried
+   while Rivet answers "overloaded").
+3. The new repository's `seal` (`seal.ts`), holding its lock alone: with `defaultBranchOnly`, drop
+   the other refs and gc what only they reached; then the settings.
+4. `finish` marks the row ready and issues a first token.
+
+Past Rivet's fork depth (16), the host refuses with `fork_too_deep`, and the fork is a **clone**:
+the new repository is made empty, then its actor fetches the source's `bundle` (the refs, then one
+pack of everything they reach, made by `send`) and `unbundle`s it as a push (`receiveBundle`), then
+seals. A source over the clone cap fails with INVALID_INPUT and nothing is left under the name. A
+clone whose request fails starts over once, on a new incarnation.
+
+**gc** (`gc.ts`), holding the lock alone
+1. Mark: walk from every ref; every other object and delta is dead.
+2. Put the dead back into quarantine.
+3. Take the live objects in quarantine out of it.
+4. Delete the dead, 500 or 32 MiB a transaction, from every table.
+5. Clear the `gcNeeded` mark.
+
+The host asks `needsGc` on start and after every write: a ref moved off its history, or anything in
+quarantine. grove-rivet schedules a gc 10 minutes after a write, 1 s after a wake or a seal.
+
+**Delete**: the namespace turns the row into a tombstone (the name is free at once, its tokens gone),
+then the host destroys the actor; a crash between leaves the tombstone, finished on the namespace's
+next wake. OpenOrange can't destroy an object, so it empties the database (`Repository.clear`), which
+then refuses every write.
+
+## After a crash
+
+| Stopped during | Left behind | What happens next |
+|---|---|---|
+| a push's object batches | objects in quarantine, no ref moved | `needsGc` on start; gc 1 s after the wake. git's retry pushes again |
+| a push's ref transaction | nothing of it (all or nothing) | the objects wait in quarantine, as above |
+| a file-API commit, `updateRefs` | nothing (one transaction) | none |
+| a gc step | some dead back in quarantine, some deleted; the mark | the next gc marks again from what is stored and finishes |
+| a seal | some refs dropped | the make fails (or, if the namespace died too, its next wake abandons it); the repository is destroyed |
+| a make (create, fork, clone) | a row with a lapsed lease, maybe a half-filled repository | the namespace's next wake (Rivet), or the lease lapsing (OpenOrange), makes it a tombstone; the repository is destroyed; a retry starts on a new id |
+| a delete | a tombstone | the namespace's next wake destroys it |
+
+## Limits
+
+Cloudflare Artifacts' (grove-artifacts `LIMITS`): a push of 64 MiB, 50,000 objects, 1 MiB of ref
+commands; a file of 32 MiB (also every tree and commit the file API makes). A repository name: a
+letter or digit, then letters, digits, `.`, `_`, `-`, at most 63. Token lifetimes: 60 s to a year.
+
+The store's own (`meter.ts` and beside the code that uses them):
+
+| | push | fetch | host call |
+|---|---|---|---|
+| bytes read or inflated | 1 GiB | 4 GiB | 1 GiB |
+| items (pkt-lines, refs, tree entries, a log's commits) | 262,144 | 1,048,576 | 262,144 |
+| commits and tags searched below the refs for a want or have | | 256 MiB | |
+| body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
+
+Also: delta bases held at once 256 MiB; a push's own bodies kept for its check 64 MiB; haves looked
+at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a
+`.gitmodules` 1 MiB; sent delta chains 50 deep; a gc waits 15 s for requests; an unread pack is
+aborted after 30 s.
+
+## Known limits
+
+- **The clone cap.** A fork past Rivet's depth is a clone, so a source over one push's limits
+  (64 MiB of bundle, 50,000 objects) can't be forked that deep.
+- **A 10 minute action timeout.** RivetKit's action timeout also bounds `onRequest`. A clone's first
+  read of a source 16 forks deep goes through the fork chain (planning express's pack took 59 s), and
+  the namespace's fork action waits for the clone, so both are 10 minutes.
+- **Reads through a deep fork chain are slow in Rivet**: a fork's pages are its ancestors' until
+  written.
+- **A branch restored right after a crash in a gc.** gc puts the dead back into quarantine before
+  deleting them; if it stopped half-way, a ref moved to one of them before the next gc (about a second
+  after the wake) is checked only down to the first object still out of quarantine, so some objects
+  below can stay in quarantine: whole and fetchable, but unreadable by id until that gc.
+- **Repositories made before the parents index and its migrate fill** (they have no quarantine
+  trigger to mark them) walk their history a level a query on a clone, as before the index.
+- **Namespaces made before incarnation ids (2026-11-16)** are not migrated: their repositories answer
+  502, and a namespace with an unfinished make fails on wake.
+- **Memory.** An awake repository holds RivetKit's SQLite page cache (`dev.sh` sets 1,024 pages);
+  RivetKit's response stream holds what the client hasn't read yet, so a 100 MiB pack to a fast client
+  grew grove's process by 73 to 109 MiB.
+- **An early refusal can race the upload.** grove answers 413 to an oversized gzipped fetch without
+  reading the rest of its body; through the front door that answer once failed to arrive (one check
+  in two e2e runs).
+- **Deltas** are only the ones pushes brought: grove computes none, so objects that arrived whole (or
+  through the file API) are sent whole.
+- **Stricter than git** in a few corners (an uppercase oid, a zero-padded date, file modes other than
+  git's and `100664`, a `.gitattributes` that is a symlink, a `.gitmodules` over 1 MiB): refused here.
+- **Not built:** `import()` from another git server, the REST API, durable events (`branchMoved` is a
+  broadcast, not a delivery), shallow clones, protocol v2 for push (git doesn't use it), Cloudflare's
+  100,000 entries per folder and per-repo quotas.

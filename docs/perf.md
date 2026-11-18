@@ -1,11 +1,43 @@
-# grove against plain git (2026-11-17; after the fixes, 2026-11-18)
+# grove against plain git
 
-What grove costs next to plain git on the same machine, and where grove's time goes. Change 6 of
-[simplify-plan.md](simplify-plan.md). These numbers are **provisional**: another agent ran an
-end-to-end suite on the same VPS during the run (below). The official run comes later on a quiet
-machine, and again after the store is simplified: `scripts/perf.sh` reruns everything.
+What grove costs next to plain git on the same machine, and where grove's time goes.
+`scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
 
-## After the fixes (2026-11-18)
+## Now (2026-11-18, commit 5c78735)
+
+An isolated instance (`grove-doc`, its own engine, 1,500 MiB, test hooks off) on the VPS, plain git
+beside it. 1-minute load during the run: min 0.59, median 1.85, max 3.90 (the main instance idle
+beside it). Medians of 5 runs (3 for the asleep and the concurrent clones).
+
+| metric | grove | plain git | grove / git |
+|---|---|---|---|
+| push, whole repository | 9.9 s | 0.96 s | 10x |
+| push, whole repository: server CPU | 15.1 s | 1.34 s | 11x |
+| push: storing objects (grove's log) | 6.7 s | | |
+| push, one small commit | 118 ms | 67 ms | 1.8x |
+| clone, awake | 3.7 s | 0.65 s (0.74 s before `git gc`) | 5.8x |
+| clone, awake: server CPU | 4.1 s | 0.11 s | 37x |
+| clone: planning the pack (grove's log) | 1.7 s | | |
+| clone, asleep (after 45 s idle) | 9.7 s | no such state: 0.65 s | 15x |
+| clone, asleep: server CPU | 12.4 s | | |
+| fetch, one new commit | 139 ms | 61 ms | 2.3x |
+| fetch, one new commit: server CPU | 132 ms | 22 ms | 6.0x |
+| ls-remote | 89 ms | 39 ms | 2.3x |
+| 10 clones at once: total | 25.4 s | 2.9 s | 8.6x |
+| 10 clones at once: server CPU | 41.9 s | 0.81 s | 52x |
+| 10 clones at once: peak memory | 1,375 MiB | 21 MiB | 66x |
+| fork (server's `forkMs`) | 148 ms (1.7 s through `api.ts`, mostly npx) | none | |
+| memory after a push | container 845 MiB, process 424 MiB | under 1 MiB | |
+| disk a repository takes | 56 MiB logical; the data dir grew 113 MiB | 10 MiB | 5.6x (logical) |
+
+The asleep clone depends on the engine's state more than on the code: a fresh engine (this run)
+gave 9.7 s, one that had served hours of runs 16 to 18 s on the same code (below).
+
+## Earlier runs
+
+The runs that decided the fixes, kept with their numbers.
+
+### After the fixes (2026-11-18, `c718465`)
 
 Five commits (`bbd5f13` to `c718465`) on the simplified store (`688ee83`): a push stores 200 rows
 a statement and fills quarantine per batch; a fetch's commit walk stops where it meets the
@@ -50,7 +82,7 @@ What each fix gained on its own (`scripts/perf.sh`-like runs, medians of 3, load
 | the check walks the push's own objects (`45125b8`) | push; its check | 13.5 s; ~6.5 s | 10.0 s; 2.7 s |
 | migrate reads no row on start (`c718465`) | `forkMs` | 430 ms (3.9 s in a perf run) | 310 ms |
 
-### What is now the top cost
+### What cost most at `c718465`
 
 From `scripts/perf.sh profile` at `c718465` (the profiler slows grove; shares, not seconds).
 
@@ -82,7 +114,7 @@ clone under ~2x. The numbers justify stored packs for clones only if a clone nea
 an asleep clone under a few seconds, is a goal; items 5 and 6 below get part of the way without
 a storage redesign.
 
-## How it was measured
+## How it was measured (the first run, `81210b1`; every run since the same way)
 
 - **Code:** commit `81210b1` (exported with `git archive`, not the working tree), as an isolated
   instance `grove-perf` with its own engine, 1500 MiB memory limit, test hooks off
@@ -100,7 +132,7 @@ a storage redesign.
   the logical disk size (1). "server cpu" is the CPU time of the server's whole container (its
   cgroup): grove's process and its engine; lighttpd and every git process.
 
-## The table
+### The first table (`81210b1`, 2026-11-17)
 
 | metric | runs | grove | plain git | grove / git |
 |---|---|---|---|---|
@@ -127,7 +159,7 @@ clone's pack ("fetch planned") 2.8 s; planning the one-commit fetch 1.5 s.
 Plain git serves a clone from a repository that `git gc` packed and gave a bitmap, as a git host
 does; before gc it is 0.75 s. Plain git has no asleep state, so its awake time stands in.
 
-## Where grove's time goes
+### Where grove's time went at `81210b1`
 
 From `scripts/perf.sh profile`: V8's CPU profile of grove's process (sampled every 0.5 ms), the CPU
 time of each thread of grove's process and its engine, and `perf` by library. Two profile runs
@@ -195,7 +227,7 @@ pages from the engine as it reads them.
 under the common commit: 6,186 commits, read and inflated one level (one query) at a time. That is
 1.5 s of the 1.66 s. Plain git answers from the commit graph in 64 ms.
 
-## What would most likely close the gap (2026-11-17; items 1 to 3 are done, see above)
+### What would most likely close the gap (2026-11-17; items 1 to 3 are done)
 
 Ranked by the time they would likely save on the metrics above. Gains are rough guesses.
 
@@ -239,7 +271,7 @@ Ranked low on this evidence:
 - **The quarantine trigger on its own.** The README's A/B put it at ~5 s of storing; here it is
   inside the SQL time and can't be separated without changing the code. Item 1 replaces it.
 
-## What this run could not measure
+## What these runs could not measure
 
 - **Absolute numbers on a quiet machine.** Load reached 5.9 during the grove half. Pushes matched
   the README's 23-26 s and an earlier smoke run at load ~1 (23.6 s), so the medians look stable,
@@ -273,6 +305,4 @@ GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/de
 `load.txt` to `PERF_OUT` (default `/tmp/grove-perf-<time>`); `profile` writes per operation a
 `.cpuprofile`, its summary (`scripts/perf/cpuprofile.mjs`), CPU per thread and `perf` reports.
 Run counts: `RUNS`, `BIG_RUNS`, `SLEEP_RUNS`, `CONC_RUNS`; it refuses the main instance (`grove`)
-unless `PERF_ON_MAIN=1`. On a fresh `GROVE_DIR`, dev.sh's `pnpm install --prod` leaves
-`packages/artifacts` without its `grove-store` link (a devDependency there); this run linked it by
-hand (`ln -s ../../store packages/artifacts/node_modules/grove-store`).
+unless `PERF_ON_MAIN=1`.
