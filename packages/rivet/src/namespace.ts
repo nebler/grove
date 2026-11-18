@@ -56,6 +56,13 @@ async function retryingOverload<T>(step: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * A clone whose request failed in the new repo's actor. Under load the engine once answered
+ * "overloaded" to one of the clone's writes and closed the actor. The make then failed whole: its
+ * repo was destroyed and its name freed, so it is safe to start over on a new incarnation.
+ */
+class CloneFailed extends Error {}
+
 /** Rivet as the host: repo actors keyed [namespace, incarnation id]. */
 function rivetHost(repos: RepoActors, ns: string): RepoHost {
   return {
@@ -85,13 +92,16 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
     // Over the repo actor's HTTP, as a push is: the new repo pulls the source's bundle (repo.ts).
     clone: async (from, to, policy) => {
       const child = repos.get([ns, to]);
-      const res = await child.fetch(`/clone?from=${encodeURIComponent(from)}`, { method: "POST" });
+
+      const res = await child.fetch(`/clone?from=${encodeURIComponent(from)}`, { method: "POST" }).catch((e: Error) => {
+        throw new CloneFailed(`clone of ${from}: ${e.message.slice(0, 300)}`);
+      });
 
       if (res.status === 413) throw new LimitError(await res.text());
 
-      if (!res.ok) throw new Error(`clone of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+      if (!res.ok) throw new CloneFailed(`clone of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
 
-      await child.seal(policy);
+      await retryingOverload(() => child.seal(policy));
     },
     destroy: async (id) => {
       try {
@@ -137,7 +147,17 @@ export const namespace = actor({
     repoId: (c, name: string) => action(async () => (await nsOf(c).get(checkName(name))).id),
     delete: (c, name: string) => action(() => deleteRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), checkName(name))),
     fork: (c, source: string, name: string, opts?: ForkOpts) => action(async () => {
-      const f = await forkRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), c.key[0] ?? "", checkName(source), checkName(name), forkOpts(opts));
+      const fork = () => forkRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), c.key[0] ?? "", checkName(source), checkName(name), forkOpts(opts));
+      let f;
+
+      try {
+        f = await fork();
+      } catch (e) {
+        if (!(e instanceof CloneFailed)) throw e;
+
+        // Started over once, on a new incarnation.
+        f = await fork();
+      }
 
       return { ...createResult(f.repo, f.token, remote(c, f.repo.name)), forkedFrom: source, mode: f.mode, forkMs: f.forkMs };
     }),
