@@ -107,5 +107,8 @@ fuzz_target!(|input: &[u8]| {
         }
     }
 
-    panic!("the reader took more steps than a pack of {} entries has", LIMITS.max_objects);
+    panic!(
+        "the reader took more steps than a pack of {} entries has",
+        LIMITS.max_objects
+    );
 });
