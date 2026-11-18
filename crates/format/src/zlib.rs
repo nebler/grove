@@ -30,6 +30,8 @@ pub enum ZlibError {
     WrongSize { made: usize, size: usize },
     /// zlib's encoder failed. It does not for input in memory, but its API can say so.
     Deflate,
+    /// No memory could be had for `size` bytes of output.
+    OutOfMemory { size: usize },
 }
 
 impl fmt::Display for ZlibError {
@@ -44,6 +46,7 @@ impl fmt::Display for ZlibError {
                 write!(f, "zlib stream makes {made} bytes, expected {size}")
             }
             Self::Deflate => write!(f, "zlib could not compress"),
+            Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes of zlib output"),
         }
     }
 }
@@ -53,7 +56,8 @@ impl std::error::Error for ZlibError {}
 /// One stream inflated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inflated {
-    /// What the stream makes: exactly the size asked for.
+    /// What the stream makes: exactly the size asked for, in an allocation of at most one byte
+    /// more.
     pub data: Vec<u8>,
     /// How many bytes of the input the stream took. In a pack, the next entry starts there.
     pub used: usize,
@@ -64,14 +68,18 @@ pub struct Inflated {
 ///
 /// # Errors
 ///
-/// [`ZlibError::TooLarge`] as soon as the stream makes byte `size + 1`, so no more than that is
-/// ever held. [`ZlibError::WrongSize`] for a stream that ends short of `size`, and
+/// [`ZlibError::TooLarge`] as soon as the stream makes byte `size + 1`, so the output is never
+/// allocated past `size + 1` bytes. [`ZlibError::OutOfMemory`] if even that cannot be had.
+/// [`ZlibError::WrongSize`] for a stream that ends short of `size`, and
 /// [`ZlibError::Corrupt`] or [`ZlibError::Truncated`] for one that cannot be read to its end.
 pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
     // One byte more than `size`, so that a stream that makes too much is caught by having made
     // that byte, not by guessing from what is left of the input.
     let room = size.saturating_add(1);
-    let mut out = vec![0u8; room.min(FIRST_CHUNK)];
+    let mut out = Vec::new();
+
+    grow(&mut out, room.min(FIRST_CHUNK))?;
+
     let mut z = Decompress::new(true);
 
     loop {
@@ -106,12 +114,25 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
 
         if made == out.len() {
             // The output is full and the stream goes on: give it twice the room, up to `room`.
-            out.resize(room.min(out.len().saturating_mul(2)), 0);
+            let len = room.min(out.len().saturating_mul(2));
+
+            grow(&mut out, len)?;
         } else if (z.total_in(), z.total_out()) == (before_in, before_out) {
             // There is room for output and none was made: the input has run out.
             return Err(ZlibError::Truncated);
         }
     }
+}
+
+/// Makes `out` `len` bytes long, zeros after what it holds. The room is reserved exactly, not
+/// doubled as a `Vec` grows by itself, so an object of 1.5 MiB is not handed on in 2 MiB; and
+/// an allocation that fails is an error, not an abort.
+fn grow(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
+    out.try_reserve_exact(len.saturating_sub(out.len()))
+        .map_err(|_| ZlibError::OutOfMemory { size: len })?;
+    out.resize(len, 0);
+
+    Ok(())
 }
 
 /// Compresses `data` at level 1: fast, since storage is cheap and pushes are not.
@@ -157,6 +178,19 @@ mod tests {
         let data: Vec<u8> = (0..3 * FIRST_CHUNK as u32).map(|i| (i % 7) as u8).collect();
 
         assert_eq!(inflate(&deflated(&data), data.len()).unwrap().data, data);
+    }
+
+    #[test]
+    fn hands_on_an_object_in_an_allocation_of_its_own_size_and_one_byte() {
+        let data = vec![3u8; 3 << 19];
+        let inflated = inflate(&deflated(&data), data.len()).unwrap().data;
+
+        assert_eq!(inflated, data);
+        assert!(
+            inflated.capacity() <= data.len() + 1,
+            "{}",
+            inflated.capacity()
+        );
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub enum DeltaError {
     ReservedOp,
     /// The instructions make more or fewer bytes than the delta declared.
     WrongSize,
+    /// No memory could be had for a result of `size` bytes.
+    OutOfMemory { size: usize },
 }
 
 impl fmt::Display for DeltaError {
@@ -64,6 +66,7 @@ impl fmt::Display for DeltaError {
             Self::CopyOutOfRange => write!(f, "delta copy out of range"),
             Self::ReservedOp => write!(f, "bad delta instruction 0"),
             Self::WrongSize => write!(f, "delta result size mismatch"),
+            Self::OutOfMemory { size } => write!(f, "no memory for a delta result of {size} bytes"),
         }
     }
 }
@@ -171,7 +174,12 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
 
     // At most `max_result`, which is a `usize`.
     let size = declared as usize;
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::new();
+
+    // The limit may be as large as the address space: an allocation that fails is an error,
+    // not an abort.
+    out.try_reserve_exact(size)
+        .map_err(|_| DeltaError::OutOfMemory { size })?;
 
     while !delta.rest.is_empty() {
         let op = delta.byte()?;
@@ -349,5 +357,16 @@ mod tests {
             })
         );
         assert_eq!(apply(BASE, &[12, 12, 0x90, 12], 12).unwrap(), BASE);
+    }
+
+    #[test]
+    fn refuses_a_result_no_allocator_can_hold_with_an_error_not_an_abort() {
+        // A result of 2^55 bytes under no limit: more than any address space holds.
+        let delta = [12, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
+
+        assert_eq!(
+            on_base(&delta),
+            Err(DeltaError::OutOfMemory { size: 1 << 55 })
+        );
     }
 }
