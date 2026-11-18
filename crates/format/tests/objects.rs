@@ -18,8 +18,8 @@ mod common;
 
 use common::Git;
 use grove_format::object::{
-    ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit, parse_tree,
-    tag_target,
+    Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit,
+    parse_tree, tag_target,
 };
 
 /// Two branches merged, a nested tree, an executable, a symlink and an annotated tag.
@@ -185,5 +185,60 @@ fn refuses_the_trees_gits_own_walker_refuses_and_reads_the_rest() {
 
         assert_eq!(listed.is_ok(), want.is_ok(), "{entry:?}: {listed:?}");
         assert_eq!(parse_tree(&tree).map(|_| ()), want, "{entry:?}");
+    }
+}
+
+/// What `git fsck` says of `tree`, written as it is.
+fn fsck_says(git: &Git, tree: &[u8]) -> String {
+    let id = git.run_with(
+        tree,
+        &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+    );
+    let said = match git.try_bytes(b"", &["fsck", "--no-dangling"]) {
+        Ok(out) => out,
+        Err(stderr) => stderr.into_bytes(),
+    };
+
+    String::from_utf8_lossy(&said)
+        .lines()
+        .filter(|l| l.contains(&id))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Found by the fuzzer (the parsers target): a directory's mode written other than "40000" was
+// sorted as a file's.
+#[test]
+fn sorts_a_directory_by_its_modes_type_bits_as_git_does_however_the_mode_is_written() {
+    let git = Git::new();
+    let blob = git.run_with(b"hi", &["hash-object", "-w", "--stdin"]);
+    let empty = git.run_with(b"", &["hash-object", "-t", "tree", "-w", "--stdin"]);
+    let [blob, empty] = [blob, empty].map(|hex| ObjectId::from_hex(hex.as_bytes()).unwrap());
+    // git counts a mode a directory by its type bits, 040000, so "a" sorts as "a/", after
+    // "a.txt". The second tree is the one the fuzzer found, its modes 40644 and 10064440644.
+    let entry = |mode: &'static [u8], name: &'static [u8], id| Entry { mode, name, id };
+    let cases = [
+        [
+            entry(b"100644", b"a.txt", blob),
+            entry(b"040000", b"a", empty),
+        ],
+        [
+            entry(b"10064440644", b"a$", blob),
+            entry(b"40644", b"a", empty),
+        ],
+    ];
+
+    for entries in cases {
+        let in_gits_order: Vec<u8> = entries
+            .iter()
+            .flat_map(|e| [e.mode, b" ", e.name, b"\0", &e.id.0].concat())
+            .collect();
+
+        assert!(
+            !fsck_says(&git, &in_gits_order).contains("treeNotSorted"),
+            "{entries:?}"
+        );
+        assert_eq!(encode_tree(&[entries[1], entries[0]]), in_gits_order);
+        assert_eq!(parse_tree(&in_gits_order).unwrap(), entries);
     }
 }

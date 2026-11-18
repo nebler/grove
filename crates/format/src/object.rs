@@ -303,12 +303,26 @@ pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry<'_>>, ObjectError> {
 /// git's order of tree entries: by name, a directory's compared as if it ended in "/". So the
 /// directory `a` sorts after the file `a.txt` ("a/" > "a."), as git requires.
 fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
-    let slash = |e: &Entry<'_>| if e.mode == TREE_MODE { &b"/"[..] } else { b"" };
+    let slash = |e: &Entry<'_>| if is_directory(e.mode) { &b"/"[..] } else { b"" };
 
     a.name
         .iter()
         .chain(slash(a))
         .cmp(b.name.iter().chain(slash(b)))
+}
+
+/// Whether git counts `mode` a directory. git's tree walker reads a mode's octal digits into a
+/// 32-bit unsigned number, bits past the 32nd falling off, and a directory is one whose type
+/// bits are 040000: so "40000" as git writes it, but also "040000" or "40644", which fsck
+/// warns of and git still sorts as directories.
+fn is_directory(mode: &[u8]) -> bool {
+    // An octal digit's value is its low 3 bits ('0' is 0x30); a mode the caller made with
+    // other bytes is no directory git would see, and reads as some file's mode here.
+    let value = mode
+        .iter()
+        .fold(0u32, |value, &digit| (value << 3) | u32::from(digit & 7));
+
+    value & 0o170000 == 0o040000
 }
 
 /// Encodes a tree with `entries` in git's order, whatever order they are given in.
