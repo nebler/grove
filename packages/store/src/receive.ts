@@ -94,8 +94,9 @@ export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[
   } catch (e) {
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
-    // A pack git wouldn't send, or a failure of the storage or of this code: its text may be
-    // the host's (an SQL or storage error), so it goes to the log and not to the pusher.
+    // A pack git wouldn't send, a thin one whose base a gc removed since git chose it, or a
+    // failure of the storage or of this code: its text may be the host's (an SQL or storage
+    // error), so it goes to the log and not to the pusher.
     ctx.log.warn("push refused", { reason: (e instanceof Error ? e.message : String(e)).slice(0, 300) });
 
     return refused(moves, UNSTORED, "unpack failed");
