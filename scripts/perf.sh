@@ -6,6 +6,9 @@
 # Usage: scripts/perf.sh [measure]   every metric, each the median of several runs: runs.tsv and table.md
 #        scripts/perf.sh profile     a push, a clone, a small fetch and a clone after sleep under the CPU profiler; needs grove started
 #                                    with GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/profiler.cjs"
+#        scripts/perf.sh memory      where memory goes: grove's V8 heap, external and RSS, the engine's RSS and the container's,
+#                                    at the peak of a push, a clone and CONC clones and after each (after a forced GC too); needs
+#                                    grove started with GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs"
 #        scripts/perf.sh table DIR   table.md again from DIR/runs.tsv
 #        scripts/perf.sh clean       removes the baseline's container and image
 # The baseline: `git http-backend` behind lighttpd in a container (GIT_CONTAINER, grove-perf-git) on
@@ -252,11 +255,64 @@ profile() {
   rmrepo grove prof
 }
 
+# memory.cjs's numbers for grove's process: `cmd <word>` sends it a command and prints each thread's answer, "thread: heapUsed/heapTotal, external/arrayBuffers", and the process's RSS.
+cmd() {
+  local CMDN; CMDN=$(date +%s%N)
+  podman exec "$C" sh -c "echo '$CMDN $1' > /tmp/grove-mem-$GPID.cmd"
+  sleep 1
+  podman exec "$C" sh -c "grep '\"n\":\"$CMDN\"' /tmp/grove-mem-$GPID.out" |
+    sed 's/.*"thread":\([0-9]*\).*"rss":\([0-9.]*\),"heapTotal":\([0-9.]*\),"heapUsed":\([0-9.]*\),"external":\([0-9.]*\),"arrayBuffers":\([0-9.]*\).*/\1 \2 \3 \4 \5 \6/' |
+    awk '{ printf "t%s heap %s/%s ext %s/%s; ", $1, $4, $3, $5, $6; r = $2 } END { printf "rss %s MiB (MiB: heap used/total, external/arrayBuffers)\n", r }'
+}
+# A process's resident memory (MiB): all of it, and its anonymous part (what it allocated, not its mapped files).
+rss_of() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { print r " " a }' "/proc/$1/status" 2>/dev/null; }
+# Samples grove's and the engine's RSS and anonymous RSS, and the container's anonymous memory (MiB), every 50 ms into $1 until killed.
+sample_engine() { local cg; cg=$(cgroup "$C"); while :; do echo "$(rss_of "$HP") $(rss_of "$EPID") $(awk '/^anon / { print int($2 / 1048576) }' "$cg/memory.stat")" >> "$1"; sleep 0.05; done; }
+col_max() { cut -d' ' -f"$2" "$1" | sort -n | tail -1; }
+procs() { echo "grove RSS/anon $(rss_of "$HP" | tr ' ' /) MiB; engine RSS/anon $(rss_of "$EPID" | tr ' ' /) MiB; container anon $(anon_mib "$C") MiB"; }
+# mem_step <label> <bash command>: grove's peaks while the command runs, the engine's and the container's, then the numbers 5 s after and after a GC.
+mem_step() {
+  local label=$1 f=$W/eng sp t; shift
+  cmd peak >/dev/null
+  : > "$f"; sample_engine "$f" & sp=$!
+  t=$(now)
+  timeout "${OP_TIMEOUT:-900}" bash -c "$1" >> "$OUT/client.log" 2>&1 || echo "$label: failed" | tee -a "$OUT/memory.txt"
+  t=$(ms_since "$t")
+  kill "$sp"; wait "$sp" 2>/dev/null
+  { echo "== $label: $t ms (load $(load))"
+    echo "grove peak:     $(cmd peak)"
+    echo "peaks: grove RSS/anon $(col_max "$f" 1)/$(col_max "$f" 2) MiB; engine RSS/anon $(col_max "$f" 3)/$(col_max "$f" 4) MiB; container anon $(col_max "$f" 5) MiB"
+    sleep 5
+    echo "grove after 5s: $(cmd now)"
+    echo "grove after GC: $(cmd gc)"
+    echo "$(procs)"; } | tee -a "$OUT/memory.txt"
+}
+memory() {
+  local url
+  HP=$(grove_pid); EPID=$(hpid "$C" rivet-engine)
+  tr '\0' '\n' < "/proc/$HP/environ" | grep -q memory.cjs || {
+    echo "grove was not started with memory.cjs: restart it with GROVE_ENV=\"-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs\"" >&2; exit 2; }
+  GPID=$(podman top "$C" pid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }')
+  { echo "== idle"; echo "grove: $(cmd now)"; echo "grove after GC: $(cmd gc)"; procs; } | tee -a "$OUT/memory.txt"
+  for i in $(seq 1 "${MEM_PUSHES:-2}"); do
+    url=$(mk grove "m$i") || exit 1
+    mem_step "push $i" "git -C '$SRC' push -q '$url' '$BRANCH:refs/heads/main'"
+    [ "$i" = 1 ] && main=$url || rmrepo grove "m$i"
+  done
+  git ls-remote "$main" >/dev/null
+  mem_step "clone, awake" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
+  mem_step "$CONC clones at once" "for k in \$(seq 1 $CONC); do git clone -q '$main' '$W/cc'\$k & done; wait; ls -d '$W'/cc* | wc -l | grep -qx $CONC; s=\$?; rm -rf '$W'/cc*; exit \$s"
+  sleep "$IDLE"
+  { echo "== after $IDLE s idle (the actor asleep)"; echo "grove: $(cmd now)"; echo "grove after GC: $(cmd gc)"; procs; } | tee -a "$OUT/memory.txt"
+  mem_step "clone, asleep" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
+  rmrepo grove m1
+}
+
 MODE=${1:-measure}
 case $MODE in
   table) table "$2" ;;
   clean) podman rm -f "$GC" >/dev/null 2>&1; podman rmi -f "$IMAGE" >/dev/null 2>&1; echo removed "$GC" and "$IMAGE" ;;
-  measure|profile)
+  measure|profile|memory)
     mkdir -p "$OUT"
     W=$(mktemp -d /tmp/grove-perf-work.XXXX)
     trap 'cd / && rm -rf "$W"; [ -n "${LP:-}" ] && kill "$LP" 2>/dev/null' EXIT
@@ -268,6 +324,7 @@ case $MODE in
     # The node's load every 10 s, to judge how quiet the run was.
     ( while :; do echo "$(date +%s) $(load)" >> "$OUT/load.txt"; sleep 10; done ) & LP=$!
     if [ "$MODE" = profile ]; then profile; exit; fi
+    if [ "$MODE" = memory ]; then memory; exit; fi
     git_up
     note "baseline: $(podman exec "$GC" git --version), $(podman exec "$GC" lighttpd -v 2>&1 | head -1)"
     for s in ${SERVERS:-git grove}; do measure_server "$s"; done
@@ -275,5 +332,5 @@ case $MODE in
     note "load at end: $(load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"
     table "$OUT" | tee "$OUT/table.md"
     echo "results: $OUT" ;;
-  *) echo "usage: scripts/perf.sh [measure|profile|table DIR|clean]" >&2; exit 2 ;;
+  *) echo "usage: scripts/perf.sh [measure|profile|memory|table DIR|clean]" >&2; exit 2 ;;
 esac
