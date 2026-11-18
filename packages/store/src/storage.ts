@@ -16,8 +16,6 @@ const SCHEMA = [
   // Objects no ref move has checked yet (connected.ts): until then nothing says the objects they
   // name exist. Every new object starts here, in the transaction that stores it (Tx.putObjects).
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
-  // Older repositories filled quarantine by a trigger, a statement per row.
-  "DROP TRIGGER IF EXISTS quarantine_new",
   // Each commit's parents (Tx.putObjects writes them with the commit, gc deletes them with it).
   "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing), so each is
@@ -39,11 +37,17 @@ export async function migrate(d: Db) {
     OR k LIKE 'copy:%'`);
 }
 
-/** Fills the parents index of a repository stored before it, in id order (`unindexed`); safe to repeat. */
+/**
+ * Fills the parents index of a repository stored before it. Those filled quarantine by a trigger,
+ * a statement per row: the trigger goes once the index is whole, so a fill a crash stopped is done
+ * again, and a start reads no row to know (it would page the tables in, through a fork's chain).
+ */
 async function indexParents(d: Db) {
-  if (!(await d.unindexed())) return;
+  if (!(await d.hasTrigger("quarantine_new"))) return;
 
   for (let page = await d.commitsAfter(""); page.length; page = await d.commitsAfter(page.at(-1)?.oid ?? "")) await putParents(d, page);
+
+  await d.run("DROP TRIGGER quarantine_new");
 }
 
 // RivetKit 3.1.1 returns a BLOB column as a JS array of numbers, which is slow and large;

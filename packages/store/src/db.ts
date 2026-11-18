@@ -297,15 +297,8 @@ export class Db {
     return rows.map((r) => r.oid);
   }
 
-  /**
-   * Whether the parents index lacks the last commit (by id): a repository stored before the
-   * index, or one whose filling (migrate, in id order) stopped.
-   */
-  async unindexed(): Promise<boolean> {
-    const rows = await this.#sql.execute(`SELECT 1 FROM (SELECT oid FROM objects WHERE type = 'commit' ORDER BY oid DESC LIMIT 1) c
-      WHERE NOT EXISTS (SELECT 1 FROM parents p WHERE p.oid = c.oid)`);
-
-    return rows.length > 0;
+  async hasTrigger(name: string): Promise<boolean> {
+    return (await this.#sql.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)).length > 0;
   }
 
   /** The commits after `after` by id, READ_BATCH of them, charged as they come. */

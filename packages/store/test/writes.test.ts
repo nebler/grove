@@ -171,23 +171,30 @@ describe("writes", () => {
       await repo.gc();
       await agrees(sql);
 
-      // A repository stored before the index: migrate fills it, and the walk sends the same.
-      await sql.execute("DELETE FROM parents");
-      await new Repository(sql).migrate();
-      await agrees(sql);
+      // A repository stored before the index (it has the old trigger), and one whose filling a crash stopped: migrate fills them.
+      const TRIGGER = "CREATE TRIGGER quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END";
+
+      for (const kept of ["", "WHERE oid > (SELECT oid FROM parents ORDER BY oid LIMIT 1 OFFSET 2)"]) {
+        await sql.execute(`DELETE FROM parents ${kept}`);
+        await sql.execute(TRIGGER);
+        await new Repository(sql).migrate();
+        await agrees(sql);
+        assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+      }
+
+      // A migrate, as on every start, scans none of the repository's tables.
+      const asked: string[] = [];
+
+      await new Repository(spied(sql, (q) => void (q.startsWith("SELECT") && asked.push(q)))).migrate();
+
+      for (const q of asked) {
+        const plan = await sql.execute<{ detail: string }>(`EXPLAIN QUERY PLAN ${q}`, ...q.split("?").slice(1).map(() => ""));
+
+        assert.ok(!plan.some((r) => r.detail.startsWith("SCAN") && !r.detail.includes("sqlite_master")), `${q}: ${plan.map((r) => r.detail).join(", ")}`);
+      }
     } finally {
       git.remove();
     }
-  });
-
-  it("a repository made when a trigger filled quarantine loses it on migrate", async () => {
-    const sql = memorySql();
-
-    await sql.execute("CREATE TABLE objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)");
-    await sql.execute("CREATE TABLE quarantine (oid TEXT PRIMARY KEY)");
-    await sql.execute("CREATE TRIGGER quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END");
-    await newRepo(sql);
-    assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
   });
 
   it("a commit that deletes a path and writes under it is refused in either key order", async () => {
