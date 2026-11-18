@@ -25,7 +25,7 @@ Before handing back a change to a parser, also run the tests on 32 bits (`cargo 
 Follow, in this order: this file; the [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines) (its file for agents is [all.txt](https://microsoft.github.io/rust-guidelines/agents/all.txt)); the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/). Where they disagree with this file, this file wins.
 
 - **No async, no I/O, no threads** in `crates/format`. A function takes bytes and returns values or an error. Where the TypeScript calls back (to look something up, to store something), the Rust is a state machine the caller drives one step at a time.
-- **No `unsafe`.** The crate forbids it.
+- **No `unsafe`.** The crate forbids it. `crates/format-alloc-tests`, a crate of tests that is never published, holds the one exception: an allocator that refuses on request, so a test can check that memory the host cannot give is an out-of-memory error and not an abort. No allocator can be written without `unsafe`; its `GlobalAlloc` impl is the only place `unsafe` is allowed.
 - **No panics.** No `unwrap`, `expect`, `panic!`, `unreachable!`, `assert!`, unchecked indexing or unchecked arithmetic outside tests. The lints in `Cargo.toml` enforce this. An exception is `#[expect(clippy::..., reason = "...")]` on the one expression, never `#[allow]`: the reason says why it cannot fail, and the build says when the exception is no longer needed.
 - **No result dropped.** A `Result` is handled or returned. No `let _ =` on one.
 - **No lossy casts.** A number read from the input is a `u64` until it has been compared with a limit; then `usize::try_from`. Remember that `usize` is 32 bits on wasm32.

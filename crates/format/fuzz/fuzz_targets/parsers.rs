@@ -52,7 +52,7 @@ fuzz_target!(|input: &[u8]| {
     if let Ok(tree) = parse_tree(data)
         && tree.is_sorted_by(|x, y| git_order(x, y) != Ordering::Greater)
     {
-        assert_eq!(encode_tree(&tree), data);
+        assert_eq!(encode_tree(&tree).unwrap(), data);
     }
 
     let size = usize::from(u16::from_le_bytes([*a, *b]));

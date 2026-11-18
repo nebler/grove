@@ -1,0 +1,278 @@
+//! Each allocation `grove-format` says is fallible, refused: the call returns its module's
+//! out-of-memory error, and does not abort.
+//!
+//! Each test refuses allocations of at least some size while the call under test runs, on its
+//! own thread only (see `refusing`), letting through those before the one it means to refuse.
+//! The sizes are chosen to refuse that one and nothing else: flate2 allocates its own state
+//! (32 to 64 KiB to inflate, 64 to 128 KiB to deflate, as measured with this allocator), and
+//! does so infallibly, so a test that inflates or deflates refuses only from 128 KiB up. That
+//! state is fixed in size, not chosen by the input, and is the one allocation here that would
+//! still abort.
+//!
+//! Not reached here: the reader's map of the bases it holds is a `BTreeMap`, which the standard
+//! library cannot grow fallibly; [`Limits::max_objects`] bounds it, as its doc says.
+
+// Tests may unwrap, panic, index, add and cast: a failure is the test failing.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use grove_format::delta::{self, DeltaError};
+use grove_format::object::{
+    Commit, Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash,
+    parse_commit, parse_tree,
+};
+use grove_format::pack::{self, Limits, ReadError, Reader, Step, Writer};
+use grove_format::pktline::{self, Bound, PktError};
+use grove_format::zlib::{self, ZlibError, deflate};
+use grove_format_alloc_tests::refusing;
+
+/// No limit worth the name.
+const NO_LIMITS: Limits = Limits {
+    max_object_bytes: usize::MAX,
+    max_objects: u32::MAX,
+    max_total_bytes: u64::MAX,
+    max_base_bytes: usize::MAX,
+};
+
+/// Bytes no compressor shrinks, from a fixed sequence.
+fn incompressible(len: usize) -> Vec<u8> {
+    let mut seed = 1u64;
+
+    (0..len)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        })
+        .collect()
+}
+
+/// A pack of `entries`, written with the crate's writer.
+fn write_pack(entries: &[pack::Entry<'_>], ofs: bool) -> Vec<u8> {
+    let (mut writer, header) = Writer::new(entries.len() as u32, ofs);
+    let mut out = header.to_vec();
+
+    for e in entries {
+        for part in writer.entry(e).unwrap().parts() {
+            out.extend_from_slice(part);
+        }
+    }
+
+    out.extend(writer.finish().unwrap());
+    out
+}
+
+/// A pack of a blob of `size` zeros and an ofs-delta on it that makes "x", if `with_blob`;
+/// otherwise a thin pack of that delta alone, naming the blob by its id.
+fn delta_on_zeros(size: usize, with_blob: bool) -> (ObjectId, Vec<u8>) {
+    let zeros = vec![0; size];
+    let id = hash(ObjectType::Blob, &zeros);
+    let delta = [&varint(size)[..], &[1, 1, b'x']].concat();
+    let (blob_z, delta_z) = (deflate(&zeros).unwrap(), deflate(&delta).unwrap());
+    let blob = pack::Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size,
+        z: &blob_z,
+    };
+    let on_it = pack::Entry::Delta {
+        id: hash(ObjectType::Blob, b"x"),
+        base: id,
+        size: delta.len(),
+        z: &delta_z,
+    };
+    let pack = if with_blob {
+        write_pack(&[blob, on_it], true)
+    } else {
+        write_pack(&[on_it], false)
+    };
+
+    (id, pack)
+}
+
+/// A git varint, 7 bits a byte, lowest first.
+fn varint(mut n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    while n >= 0x80 {
+        out.push((n & 0x7f) as u8 | 0x80);
+        n >>= 7;
+    }
+
+    out.push(n as u8);
+    out
+}
+
+#[test]
+fn a_deltas_result_it_cannot_hold_is_out_of_memory() {
+    // From an empty base, a result of 4,096 bytes.
+    let delta = [0, 0x80, 0x20, 1, b'x'];
+    let made = refusing(1024, 0, || delta::apply(b"", &delta, usize::MAX));
+
+    assert_eq!(made, Err(DeltaError::OutOfMemory { size: 4096 }));
+}
+
+#[test]
+fn an_inflated_stream_it_cannot_hold_is_out_of_memory() {
+    let z = deflate(&vec![0; 2 << 20]).unwrap();
+    let inflated = refusing(1 << 20, 0, || zlib::inflate(&z, 2 << 20));
+
+    // The first room it asks for: 1 MiB, before the stream has shown it makes more.
+    assert_eq!(inflated, Err(ZlibError::OutOfMemory { size: 1 << 20 }));
+}
+
+#[test]
+fn a_deflated_stream_it_cannot_hold_is_out_of_memory() {
+    let data = vec![0; 4 << 20];
+    let deflated = refusing(1 << 20, 0, || deflate(&data));
+
+    // The first room it asks for: half the input.
+    assert_eq!(deflated, Err(ZlibError::OutOfMemory { size: 2 << 20 }));
+}
+
+#[test]
+fn an_index_of_entries_it_cannot_hold_is_out_of_memory() {
+    // 4,000 empty blobs: a pack of about 36 KB, an index of 56 bytes an entry.
+    let z = deflate(b"").unwrap();
+    let blob = pack::Entry::Whole {
+        id: hash(ObjectType::Blob, b""),
+        kind: ObjectType::Blob,
+        size: 0,
+        z: &z,
+    };
+    let pack = write_pack(&vec![blob; 4000], true);
+    let read = refusing(128 << 10, 0, || Reader::new(&pack, NO_LIMITS).err());
+
+    // It grows as entries are found: room for 4,096 entries of 56 bytes is refused, and the
+    // error names the 2,049 it needed.
+    assert_eq!(read, Some(ReadError::OutOfMemory { size: 2049 * 56 }));
+}
+
+#[test]
+fn a_copy_of_the_pack_it_cannot_hold_is_out_of_memory() {
+    let data = incompressible(256 << 10);
+    let z = deflate(&data).unwrap();
+    let pack = write_pack(
+        &[pack::Entry::Whole {
+            id: hash(ObjectType::Blob, &data),
+            kind: ObjectType::Blob,
+            size: data.len(),
+            z: &z,
+        }],
+        true,
+    );
+    // The blob's inflated bytes are let through; the copy of the pack, larger, is not.
+    let read = refusing(data.len(), 1, || Reader::new(&pack, NO_LIMITS).err());
+
+    assert_eq!(read, Some(ReadError::OutOfMemory { size: pack.len() }));
+}
+
+#[test]
+fn a_copy_of_a_base_the_pack_makes_it_cannot_hold_is_out_of_memory() {
+    let size = 256 << 10;
+    let (_, pack) = delta_on_zeros(size, true);
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    // The blob is inflated, then copied to be held for the delta: the copy is refused.
+    let step = refusing(size, 1, || reader.next());
+
+    assert_eq!(step, Err(ReadError::OutOfMemory { size }));
+}
+
+#[test]
+fn a_copy_of_a_base_given_it_cannot_hold_is_out_of_memory() {
+    let size = 256 << 10;
+    let (id, pack) = delta_on_zeros(size, false);
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let base = vec![0; size];
+
+    assert_eq!(reader.next(), Ok(Step::NeedBase(id)));
+
+    let given = refusing(size, 0, || reader.give_base(ObjectType::Blob, &base));
+
+    assert_eq!(given, Err(ReadError::OutOfMemory { size }));
+}
+
+#[test]
+fn a_commits_parents_it_cannot_hold_are_out_of_memory() {
+    let parent = format!("parent {}\n", ObjectId([1; 20]));
+    let commit = format!("tree {}\n{}\n", ObjectId([2; 20]), parent.repeat(200));
+    let parsed = refusing(1024, 0, || parse_commit(commit.as_bytes()).err());
+
+    assert_eq!(parsed, Some(ObjectError::OutOfMemory));
+}
+
+#[test]
+fn a_trees_entries_it_cannot_hold_are_out_of_memory() {
+    let entry = [&b"100644 a\0"[..], &[1; 20]].concat();
+    let tree = entry.repeat(200);
+    let parsed = refusing(1024, 0, || parse_tree(&tree).err());
+
+    assert_eq!(parsed, Some(ObjectError::OutOfMemory));
+}
+
+#[test]
+fn pkt_lines_it_cannot_hold_are_out_of_memory() {
+    let lines = b"0005a".repeat(200);
+    let any = Bound {
+        lines: usize::MAX,
+        bytes: usize::MAX,
+    };
+    let read = refusing(1024, 0, || pktline::read(&lines, 0, any).err());
+
+    assert_eq!(read, Some(PktError::OutOfMemory));
+}
+
+#[test]
+fn a_pkt_line_to_write_it_cannot_hold_is_out_of_memory() {
+    let data = vec![b'a'; 2000];
+    let encoded = refusing(1024, 0, || pktline::encode(&data));
+
+    assert_eq!(encoded, Err(PktError::OutOfMemory));
+}
+
+#[test]
+fn a_tree_to_write_it_cannot_hold_is_out_of_memory() {
+    // A name of 2,048 bytes, whose tree is past the refusal; then entries too many to sort by
+    // reference within it.
+    let name = vec![b'a'; 2048];
+    let long = [Entry {
+        mode: b"100644",
+        name: &name,
+        id: ObjectId([1; 20]),
+    }];
+    let many = vec![
+        Entry {
+            mode: b"100644",
+            name: b"a",
+            id: ObjectId([1; 20]),
+        };
+        200
+    ];
+
+    for entries in [&long[..], &many] {
+        let encoded = refusing(1024, 0, || encode_tree(entries));
+
+        assert_eq!(encoded, Err(ObjectError::OutOfMemory), "{}", entries.len());
+    }
+}
+
+#[test]
+fn a_commit_to_write_it_cannot_hold_is_out_of_memory() {
+    let message = vec![b'm'; 2048];
+    let commit = Commit {
+        tree: ObjectId([1; 20]),
+        parents: vec![ObjectId([2; 20])],
+        author: b"a <a> 1 +0000",
+        committer: b"c <c> 1 +0000",
+        message: &message,
+    };
+    let encoded = refusing(1024, 0, || encode_commit(&commit));
+
+    assert_eq!(encoded, Err(ObjectError::OutOfMemory));
+}

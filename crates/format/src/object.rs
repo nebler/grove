@@ -118,6 +118,32 @@ impl ObjectId {
     pub fn to_hex(self) -> String {
         self.to_string()
     }
+
+    /// The id as 40 lowercase hex digits, in an array: nothing is allocated.
+    fn hex(self) -> [u8; 40] {
+        let mut hex = [0u8; 40];
+        let (pairs, _) = hex.as_chunks_mut::<2>();
+
+        for (pair, byte) in pairs.iter_mut().zip(self.0) {
+            *pair = [hex_digit(byte >> 4), hex_digit(byte & 15)];
+        }
+
+        hex
+    }
+}
+
+/// The lowercase hex digit of `value`, which is under 16.
+fn hex_digit(value: u8) -> u8 {
+    match value {
+        // '0' is 0x30, so its low 4 bits are the digit's value.
+        0..=9 => b'0' | value,
+        10 => b'a',
+        11 => b'b',
+        12 => b'c',
+        13 => b'd',
+        14 => b'e',
+        _ => b'f',
+    }
 }
 
 /// The value of a hex digit of either case.
@@ -327,14 +353,36 @@ fn is_directory(mode: &[u8]) -> bool {
 
 /// Encodes a tree with `entries` in git's order, whatever order they are given in.
 ///
-/// Its allocations are not fallible: the entries are the caller's own, already held, and the
-/// tree is about their size, so a host that held them can hold it.
-pub fn encode_tree(entries: &[Entry<'_>]) -> Vec<u8> {
+/// # Errors
+///
+/// [`ObjectError::OutOfMemory`] if the tree, or the list of its entries in order, cannot be
+/// held.
+pub fn encode_tree(entries: &[Entry<'_>]) -> Result<Vec<u8>, ObjectError> {
     // The entries are the caller's: they are sorted by reference, not copied.
-    let mut sorted: Vec<&Entry<'_>> = entries.iter().collect();
+    let mut sorted: Vec<&Entry<'_>> = Vec::new();
     let mut out = Vec::new();
+    // Each entry is its mode, a space, its name, a NUL and 20 bytes of id. A sum past the
+    // address space is memory no host has.
+    let size = entries.iter().try_fold(0usize, |size, e| {
+        size.checked_add(e.mode.len())?
+            .checked_add(e.name.len())?
+            .checked_add(22)
+    });
 
-    sorted.sort_by(|a, b| tree_order(a, b));
+    sorted
+        .try_reserve_exact(entries.len())
+        .map_err(|_| ObjectError::OutOfMemory)?;
+    sorted.extend(entries);
+    out.try_reserve_exact(size.ok_or(ObjectError::OutOfMemory)?)
+        .map_err(|_| ObjectError::OutOfMemory)?;
+
+    // Unstable, because a stable sort allocates its scratch space, infallibly. git's order is
+    // total on entries with distinct names, so their order is the same either way. Two entries
+    // of one name compare equal only if both are directories or both are not (a file "a" sorts
+    // as "a", a directory as "a/"), and such a tree has two entries of one name, which fsck
+    // refuses ("duplicateEntries"): those two come out in an order the sort picks, the same
+    // for the same input.
+    sorted.sort_unstable_by(|a, b| tree_order(a, b));
 
     for e in sorted {
         out.extend_from_slice(e.mode);
@@ -344,7 +392,7 @@ pub fn encode_tree(entries: &[Entry<'_>]) -> Vec<u8> {
         out.extend_from_slice(&e.id.0);
     }
 
-    out
+    Ok(out)
 }
 
 /// A commit as git reads it. The author, committer and message borrow from the commit's bytes
@@ -456,15 +504,39 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
 
 /// Encodes a commit: tree, parents, author, committer, a blank line and the message.
 ///
-/// Its allocations are not fallible, as [`encode_tree`]'s are not: the commit is the caller's,
-/// already held.
-pub fn encode_commit(c: &Commit<'_>) -> Vec<u8> {
+/// # Errors
+///
+/// [`ObjectError::OutOfMemory`] if the commit cannot be held.
+pub fn encode_commit(c: &Commit<'_>) -> Result<Vec<u8>, ObjectError> {
+    // A "tree " or "parent " line is its key, 40 hex digits and a newline; the author and the
+    // committer are their key, their value and a newline; then the blank line and the message.
+    const TREE: usize = b"tree \n".len() + 40;
+    const PARENT: usize = b"parent \n".len() + 40;
+    const KEYS_AND_BLANK: usize = b"author \n".len() + b"committer \n".len() + 1;
+
+    // A sum past the address space is memory no host has.
+    let size = c
+        .parents
+        .len()
+        .checked_mul(PARENT)
+        .and_then(|parents| parents.checked_add(TREE))
+        .and_then(|size| size.checked_add(KEYS_AND_BLANK))
+        .and_then(|size| size.checked_add(c.author.len()))
+        .and_then(|size| size.checked_add(c.committer.len()))
+        .and_then(|size| size.checked_add(c.message.len()))
+        .ok_or(ObjectError::OutOfMemory)?;
     let mut out = Vec::new();
 
-    out.extend_from_slice(format!("tree {}\n", c.tree).as_bytes());
+    out.try_reserve_exact(size)
+        .map_err(|_| ObjectError::OutOfMemory)?;
 
-    for parent in &c.parents {
-        out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+    for (key, id) in [(&b"tree "[..], &c.tree)]
+        .into_iter()
+        .chain(c.parents.iter().map(|parent| (&b"parent "[..], parent)))
+    {
+        out.extend_from_slice(key);
+        out.extend_from_slice(&id.hex());
+        out.push(b'\n');
     }
 
     for (key, value) in [(&b"author "[..], c.author), (b"committer ", c.committer)] {
@@ -476,7 +548,7 @@ pub fn encode_commit(c: &Commit<'_>) -> Vec<u8> {
     out.push(b'\n');
     out.extend_from_slice(c.message);
 
-    out
+    Ok(out)
 }
 
 /// What an annotated tag points at, and the type it says that is.
@@ -555,7 +627,8 @@ mod tests {
             entry("40000", "a"),
             entry("100644", "a.txt"),
             entry("100644", "a-"),
-        ]);
+        ])
+        .unwrap();
         let names: Vec<&[u8]> = entries(&tree).map(|e| e.unwrap().name).collect();
 
         assert_eq!(names, [&b"a-"[..], b"a.txt", b"a"]);
@@ -563,7 +636,7 @@ mod tests {
 
     #[test]
     fn refuses_a_tree_cut_inside_an_entry_once() {
-        let tree = encode_tree(&[entry("100644", "a"), entry("100644", "b")]);
+        let tree = encode_tree(&[entry("100644", "a"), entry("100644", "b")]).unwrap();
         let cut = &tree[..tree.len() - 1];
         let read: Vec<_> = entries(cut).collect();
 
@@ -590,7 +663,7 @@ mod tests {
         assert_eq!(commit.author, b"a <a> 1 +0000");
         assert_eq!(commit.committer, b"c <c> 2 +0000");
         assert_eq!(commit.message, b"subject\n\nbody\n");
-        assert_eq!(encode_commit(&commit), data.as_bytes());
+        assert_eq!(encode_commit(&commit).unwrap(), data.as_bytes());
     }
 
     #[test]

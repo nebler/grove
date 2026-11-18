@@ -80,7 +80,7 @@ fn parses_and_re_encodes_every_tree_byte_for_byte_in_gits_order() {
             modes.extend(entries.iter().map(|e| e.mode.to_vec()));
             // Whatever order they are given in, they are written in git's.
             entries.reverse();
-            assert_eq!(encode_tree(&entries), *data);
+            assert_eq!(encode_tree(&entries).unwrap(), *data);
         }
     }
 
@@ -98,7 +98,7 @@ fn parses_and_re_encodes_commits_merges_included_byte_for_byte() {
         if *kind == ObjectType::Commit {
             let commit = parse_commit(data).unwrap();
 
-            assert_eq!(encode_commit(&commit), *data);
+            assert_eq!(encode_commit(&commit).unwrap(), *data);
             assert_eq!(commit.tree, git.id(&format!("{id}^{{tree}}")));
 
             if *id == merge {
@@ -151,7 +151,7 @@ fn reads_uppercase_hex_in_a_commit_and_a_tag_as_git_does_and_writes_it_lowercase
     assert_eq!(tag_target(tag.as_bytes()), Some(commit_id));
     // The id is kept as 20 bytes, so its case is not: written back, it is lowercase.
     assert_eq!(
-        encode_commit(&parsed),
+        encode_commit(&parsed).unwrap(),
         commit
             .replace(&tree.to_hex().to_uppercase(), &tree.to_hex())
             .as_bytes()
@@ -238,7 +238,10 @@ fn sorts_a_directory_by_its_modes_type_bits_as_git_does_however_the_mode_is_writ
             !fsck_says(&git, &in_gits_order).contains("treeNotSorted"),
             "{entries:?}"
         );
-        assert_eq!(encode_tree(&[entries[1], entries[0]]), in_gits_order);
+        assert_eq!(
+            encode_tree(&[entries[1], entries[0]]).unwrap(),
+            in_gits_order
+        );
         assert_eq!(parse_tree(&in_gits_order).unwrap(), entries);
     }
 }
