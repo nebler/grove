@@ -101,6 +101,16 @@ pub struct Bound {
 
 /// Encodes `data` as one pkt-line.
 ///
+/// ```
+/// use grove_format::pktline::{FLUSH, encode};
+///
+/// let mut request = encode(b"command=ls-refs\n")?;
+///
+/// request.extend_from_slice(FLUSH);
+/// assert_eq!(request, b"0014command=ls-refs\n0000");
+/// # Ok::<(), grove_format::pktline::PktError>(())
+/// ```
+///
 /// # Errors
 ///
 /// [`PktError::TooLong`] for data over [`MAX_PAYLOAD`] bytes, which git would refuse to read.

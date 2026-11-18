@@ -169,6 +169,16 @@ pub(crate) fn result_size(delta: &[u8]) -> Result<u64, DeltaError> {
 /// allocated, because the size is the pusher's claim: without the bound, 9 bytes of delta could
 /// ask for 64 petabytes.
 ///
+/// ```
+/// use grove_format::delta::apply;
+///
+/// // From a base of 5 bytes, a result of 12: copy 5 bytes from offset 0, then insert 7.
+/// let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+///
+/// assert_eq!(apply(b"hello", &delta, 1 << 20)?, b"hello, world");
+/// # Ok::<(), grove_format::delta::DeltaError>(())
+/// ```
+///
 /// # Errors
 ///
 /// A [`DeltaError`] saying what is wrong with the delta, the base or the size. Nothing here
