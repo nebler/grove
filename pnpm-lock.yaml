@@ -30,6 +30,12 @@ importers:
         specifier: workspace:*
         version: link:../store
 
+  packages/releases:
+    devDependencies:
+      grove-store:
+        specifier: workspace:*
+        version: link:../store
+
   packages/rivet:
     dependencies:
       grove-artifacts:
