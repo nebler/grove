@@ -71,8 +71,8 @@ request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push'
 passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
 request's `Db` (`db.ts`) carries it, and its methods are the only way below the door to read rows:
 none returns bytes the meter has no room for. A method charges before the query that returns the
-bytes, or, where one query sizes and reads an object (`#one`), the query returns the body only if
-it fits what the meter has left and the method charges it then. The pkt-line reader, the pack reader
+bytes, or, where one query sizes and reads objects (`#one`, `lookUp`, `lookUpToSend`), the query
+returns a body only if it fits what the meter has left and the method charges it then. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Graph`, `connected.ts`), and a fetch reads each commit once and bounds its
@@ -119,7 +119,8 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`), choose the objects
    (`selectObjects`: the commits the client lacks, walked down to where they meet its history, then
    the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
-   each object's stored bytes, 8 MiB a query (`format/pack-write.ts`).
+   each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query for the
+   objects and one for the deltas bring the small ones' bytes, the larger are read 8 MiB a query.
 
 **Fork**
 1. `forkRepo` (grove-artifacts `flows.ts`) records the make in the namespace: a new incarnation id

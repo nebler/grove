@@ -6,10 +6,10 @@
 //
 // A walk reads objects a batch of ids at a time (READ_BATCH): one `lookUp` query gives each
 // object's sizes, and the body too when it is small (INLINE_BYTES), which most commits and trees
-// are. Larger bodies are read RUN_BYTES a query (`objects`). No query returns more than about
-// RUN_BYTES of bodies.
+// are; a fetch reads what it sends the same way (`lookUpToSend`). Larger bodies are read RUN_BYTES
+// a query (`objects`, `objectsToSend`, `deltas`). No query returns more than about RUN_BYTES of bodies.
 import type { ObjectType } from "./format/objects.js";
-import type { StoredDelta, StoredObject } from "./format/pack.js";
+import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
 import { parseCommit } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
@@ -169,6 +169,40 @@ export class Db {
     return this.#objects(items, inflatedCost);
   }
 
+  /**
+   * What a fetch sends of `oids` (at most READ_BATCH), from `objects` or from `deltas`, in one
+   * query: the entries whose stored bytes are small (and fit the meter, as `lookUp`'s) come with
+   * them, charged as stored; the rest come as their sizes, for `objectsToSend` and `deltas` to read
+   * a run at a time.
+   */
+  async lookUpToSend(table: "objects" | "deltas", oids: string[]): Promise<{ ready: PackEntry[]; later: { oid: string; stored: number; size: number }[] }> {
+    const ready: PackEntry[] = [];
+    const later: { oid: string; stored: number; size: number }[] = [];
+
+    if (!oids.length) return { ready, later };
+
+    const kind = table === "objects" ? "type, NULL AS base" : "NULL AS type, base";
+
+    const rows = await this.#sql.execute<{ oid: string; type: ObjectType | null; base: string | null; size: number; stored: number; zh: string | null }>(
+      `SELECT oid, ${kind}, size, length(z) AS stored, CASE WHEN length(z) <= ? THEN hex(z) END AS zh FROM ${table} WHERE oid IN (${marks(oids.length)})`,
+      Math.min(INLINE_BYTES, this.#fits()), ...oids);
+
+    for (const { oid, type, base, size, stored, zh } of rows) {
+      if (zh === null) {
+        later.push({ oid, stored, size });
+        continue;
+      }
+
+      this.meter.charge("bytes", stored);
+
+      const z = Buffer.from(zh, "hex");
+
+      ready.push(type === null ? { oid, base: base ?? "", size, z } : { oid, type, size, z });
+    }
+
+    return { ready, later };
+  }
+
   /** The objects `items` name, charged as stored: a pack sends them without inflating them. */
   objectsToSend(items: { oid: string; stored: number; size: number }[]): AsyncGenerator<StoredObject> {
     return this.#objects(items, (i) => i.stored);
@@ -297,28 +331,6 @@ export class Db {
 
     for (const part of chunks(oids, READ_BATCH)) {
       for (const r of await this.#sql.execute<{ oid: string }>(query.replace("%", marks(part.length)), ...part)) out.add(r.oid);
-    }
-
-    return out;
-  }
-
-  /** What each stored object of `oids` takes compressed, and inflated. */
-  objectSizes(oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
-    return this.#sizes("SELECT oid, length(z) AS stored, size FROM objects WHERE oid IN (%)", oids);
-  }
-
-  /** What each stored delta of `oids` takes compressed, and inflated. */
-  deltaSizes(oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
-    return this.#sizes("SELECT oid, length(z) AS stored, size FROM deltas WHERE oid IN (%)", oids);
-  }
-
-  async #sizes(query: string, oids: string[]): Promise<Map<string, { stored: number; size: number }>> {
-    const out = new Map<string, { stored: number; size: number }>();
-
-    for (const part of chunks(oids, READ_BATCH)) {
-      const rows = await this.#sql.execute<{ oid: string; stored: number; size: number }>(query.replace("%", marks(part.length)), ...part);
-
-      for (const r of rows) out.set(r.oid, { stored: r.stored, size: r.size });
     }
 
     return out;

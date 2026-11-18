@@ -143,20 +143,28 @@ async function planPack(d: Db, { oids, known }: Selection, thin: boolean): Promi
   return { order, base };
 }
 
-/** The pack's entries in plan order, a run at a time, each run charged as stored before it is read. */
+/**
+ * The pack's entries in plan order, READ_BATCH at a time: one query each for the objects and the
+ * deltas brings their sizes and the small ones' bytes; the larger ones are read a run at a time.
+ */
 async function* entriesOf(d: Db, { order, base }: Plan): AsyncGenerator<PackEntry> {
   for (const part of chunks(order, READ_BATCH)) {
-    const size = new Map([...(await d.objectSizes(part.filter((o) => !base.has(o)))), ...(await d.deltaSizes(part.filter((o) => base.has(o))))]);
-    const sized = (oid: string) => ({ oid, stored: size.get(oid)?.stored ?? 0, size: size.get(oid)?.size ?? 0 });
+    const objects = await d.lookUpToSend("objects", part.filter((o) => !base.has(o)));
+    const deltas = await d.lookUpToSend("deltas", part.filter((o) => base.has(o)));
+    const ready = new Map([...objects.ready, ...deltas.ready].map((e) => [e.oid, e]));
+    const later = new Map([...objects.later, ...deltas.later].map((s) => [s.oid, s]));
 
-    for (const run of runs(part, (o) => size.get(o)?.stored ?? 0)) {
-      const objs = new Map<string, PackEntry>();
+    for (const run of runs(part, (o) => later.get(o)?.stored ?? 0)) {
+      const large = run.flatMap((o) => later.get(o) ?? []);
 
-      for await (const o of d.objectsToSend(run.filter((o) => !base.has(o)).map(sized))) objs.set(o.oid, o);
+      for await (const o of d.objectsToSend(large.filter((s) => !base.has(s.oid)))) ready.set(o.oid, o);
 
-      for (const [oid, delta] of await d.deltas(run.filter((o) => base.has(o)).map(sized))) objs.set(oid, { oid, ...delta });
+      for (const [oid, delta] of await d.deltas(large.filter((s) => base.has(s.oid)))) ready.set(oid, { oid, ...delta });
 
-      for (const oid of run) yield objs.get(oid) ?? missing(oid);
+      for (const oid of run) {
+        yield ready.get(oid) ?? missing(oid);
+        ready.delete(oid);
+      }
     }
   }
 }
