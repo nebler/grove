@@ -90,7 +90,7 @@ function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<str
       return c;
     },
     resolveRef: async (ref) => readable(id)[["refs/heads/source", "refs/heads/releases", "refs/heads/active"].indexOf(ref)] ?? null,
-    appRefs: async () => readable(id),
+    appRefs: async () => [...readable(id)],
     commit: unused,
     updateRefs: unused,
     read: unused,
