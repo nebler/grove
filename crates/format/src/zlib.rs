@@ -77,23 +77,24 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
     // that byte, not by guessing from what is left of the input.
     let room = size.saturating_add(1);
     let mut out = Vec::new();
-
-    grow(&mut out, room.min(FIRST_CHUNK))?;
-
     let mut z = Decompress::new(true);
 
+    reserve(&mut out, room.min(FIRST_CHUNK))?;
+
     loop {
-        let (before_in, before_out) = (z.total_in(), z.total_out());
-        // Both totals are at most the lengths of `input` and `out`, which are `usize`s.
-        let (used, made) = (before_in as usize, before_out as usize);
+        let before = (z.total_in(), z.total_out());
+        // At most the length of `input`, which is a `usize`.
+        let used = before.0 as usize;
+        // It writes into `out`'s spare room and lengthens it by what it made: nothing is
+        // zeroed first.
         let status = z
-            .decompress(
+            .decompress_vec(
                 input.get(used..).unwrap_or_default(),
-                out.get_mut(made..).unwrap_or_default(),
+                &mut out,
                 FlushDecompress::None,
             )
             .map_err(|_| ZlibError::Corrupt)?;
-        let made = z.total_out() as usize;
+        let made = out.len();
 
         if made > size {
             return Err(ZlibError::TooLarge { size });
@@ -104,35 +105,28 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
                 return Err(ZlibError::WrongSize { made, size });
             }
 
-            out.truncate(made);
-
             return Ok(Inflated {
                 data: out,
                 used: z.total_in() as usize,
             });
         }
 
-        if made == out.len() {
+        if made == out.capacity() {
             // The output is full and the stream goes on: give it twice the room, up to `room`.
-            let len = room.min(out.len().saturating_mul(2));
-
-            grow(&mut out, len)?;
-        } else if (z.total_in(), z.total_out()) == (before_in, before_out) {
+            reserve(&mut out, room.min(made.saturating_mul(2)))?;
+        } else if (z.total_in(), z.total_out()) == before {
             // There is room for output and none was made: the input has run out.
             return Err(ZlibError::Truncated);
         }
     }
 }
 
-/// Makes `out` `len` bytes long, zeros after what it holds. The room is reserved exactly, not
-/// doubled as a `Vec` grows by itself, so an object of 1.5 MiB is not handed on in 2 MiB; and
-/// an allocation that fails is an error, not an abort.
-fn grow(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
+/// Gives `out` room for `len` bytes in all. The room is reserved exactly, not doubled as a
+/// `Vec` grows by itself, so an object of 1.5 MiB is not handed on in 2 MiB; and an allocation
+/// that fails is an error, not an abort.
+fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
     out.try_reserve_exact(len.saturating_sub(out.len()))
-        .map_err(|_| ZlibError::OutOfMemory { size: len })?;
-    out.resize(len, 0);
-
-    Ok(())
+        .map_err(|_| ZlibError::OutOfMemory { size: len })
 }
 
 /// Compresses `data` at level 1: fast, since storage is cheap and pushes are not.
