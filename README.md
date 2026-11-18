@@ -2,8 +2,10 @@
 
 A git server whose repositories live in actors. Each repository is one Rivet actor with its own
 SQLite database, holding git's objects and refs; forking a repository is Rivet's copy-on-write
-fork of that actor, so a fork of any size takes a fraction of a second and copies nothing. Real git
-clones, fetches and pushes over smart HTTP; agents can also read and commit files through actions,
+fork of that actor, so a fork takes a fraction of a second and copies nothing, whatever the
+repository's size. (Rivet forks 16 deep; a fork deeper than that is a clone, which a repository over
+one push's size, 64 MiB or 50,000 objects, is refused.) Real git clones, fetches and pushes over
+smart HTTP; agents can also read and commit files through actions,
 without git. The API is shaped like Cloudflare Artifacts (namespaces, repos, forks, tokens, its
 limits and error codes). How it works, what it guarantees and where it stops:
 [docs/design.md](docs/design.md). Not published.

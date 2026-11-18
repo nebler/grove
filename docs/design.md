@@ -70,7 +70,9 @@ among 40 clones collects the deleted branch".
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
 passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
 request's `Db` (`db.ts`) carries it, and its methods are the only way below the door to read rows:
-each charges the meter before the query that returns the bytes. The pkt-line reader, the pack reader
+none returns bytes the meter has no room for. A method charges before the query that returns the
+bytes, or, where one query sizes and reads an object (`#one`), the query returns the body only if
+it fits what the meter has left and the method charges it then. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Graph`, `connected.ts`), and a fetch reads each commit once and bounds its
