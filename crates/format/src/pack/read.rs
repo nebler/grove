@@ -348,7 +348,9 @@ pub enum Step {
     /// The next object, resolved.
     Object(Object),
     /// A delta's base is not in the pack: the caller answers with [`Reader::give_base`] or
-    /// [`Reader::no_base`] before the next step. Asked once for each id.
+    /// [`Reader::no_base`] before the next step. Asked once for each id. As git does, it may
+    /// ask for a base the pack itself makes later, when the first delta on it comes before the
+    /// delta that makes it: that costs the caller one lookup, and no answer is wrong.
     NeedBase(ObjectId),
     /// Every entry is resolved. The number is the pack's count of entries.
     Done(u32),
@@ -704,32 +706,35 @@ impl Reader {
             });
         }
 
-        let mut reader = Self {
-            pack: Vec::new(),
+        let mut budget = Budget {
+            charged: 0,
+            max: limits.max_total_bytes,
+        };
+        // An empty pack is a push with nothing to send: no entries, and nothing to copy.
+        let (count, entries) = if pack.is_empty() {
+            (0, Vec::new())
+        } else {
+            let count = check_header(pack, &limits)?;
+
+            (count, index(pack, count, &limits, &mut budget)?)
+        };
+        let bases = Bases::new(&entries, limits.max_base_bytes)?;
+
+        Ok(Self {
+            // Copied last, once the first pass has found nothing wrong.
+            pack: copy(pack, None)?,
             max_object_bytes: limits.max_object_bytes,
-            count: 0,
-            entries: Vec::new(),
+            count,
+            entries,
             next_entry: 0,
             next_outside: 0,
             ready: Vec::new(),
-            bases: Bases::new(&[], limits.max_base_bytes)?,
-            budget: Budget {
-                charged: 0,
-                max: limits.max_total_bytes,
-            },
+            bases,
+            budget,
             asked: None,
             lacked: Vec::new(),
             failed: None,
-        };
-
-        if !pack.is_empty() {
-            reader.count = check_header(pack, &limits)?;
-            reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
-            reader.bases = Bases::new(&reader.entries, limits.max_base_bytes)?;
-            reader.pack = copy(pack, None)?;
-        }
-
-        Ok(reader)
+        })
     }
 
     /// The next step: an object, a base to ask the caller for, or the end.
