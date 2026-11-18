@@ -1,0 +1,738 @@
+//! Reading a pushed pack, in two passes as git's index-pack does.
+//!
+//! The first pass, in [`Reader::new`], checks the header and the checksum and finds where each
+//! entry is and what it makes, inflating each within the size its header claims. Nothing is
+//! kept of what it inflates: it learns each stream's length and checks the sizes against the
+//! limits, so a pack over them is refused before any object is handed on.
+//!
+//! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
+//! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
+//! base, and is resolved right after it, with everything waiting on it in turn. So each entry is
+//! resolved once, in linear time, whatever the pack's order. A base is held in memory only until
+//! its last delta is done, and what is held at once is bounded by [`BASE_BYTES`].
+//!
+//! The reader does no I/O and calls nothing back. The caller drives it one step at a time, and a
+//! step is an object to store, a question (the base of a thin pack's delta, which only the
+//! caller can find), or the end.
+
+use super::{number_type, OFS_DELTA, REF_DELTA};
+use crate::delta::{self, DeltaError};
+use crate::object::{hash, ObjectId, ObjectType};
+use crate::zlib::{self, ZlibError};
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::fmt;
+
+/// The most bytes of delta bases held at once. A pack can make many large ones from few bytes
+/// (32 MiB of zeros compresses to 32 KiB), so what waits for its deltas has its own bound.
+pub const BASE_BYTES: usize = 256 << 20;
+
+/// The most bytes an entry's size or an ofs-delta's distance may take. 8 bytes hold at most 57
+/// bits, so neither can overflow a `u64`; the TypeScript reader has the same bound.
+const NUMBER_BYTES: u32 = 8;
+
+/// The bytes of the header before the first entry: "PACK", the version and the count.
+const HEADER: usize = 12;
+
+/// The bytes of the trailing SHA-1.
+const TRAILER: usize = 20;
+
+/// What a pack may make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most one object, or one delta, may be: the per-file limit.
+    pub max_object_bytes: usize,
+    /// The most entries a pack may hold.
+    pub max_objects: u32,
+    /// The most bytes the first pass may inflate in all: each entry's stream, and for a delta
+    /// also the object it makes, which the second pass builds. It bounds a push's CPU however
+    /// small the pack.
+    pub max_inflated_bytes: u64,
+}
+
+/// Why a pack was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// It does not start with "PACK", or is too short to hold a header and a checksum.
+    NotAPack,
+    /// A version other than 2 or 3.
+    UnsupportedVersion(u32),
+    /// It holds more entries than [`Limits::max_objects`].
+    TooManyObjects { count: u32, max: u32 },
+    /// The trailing SHA-1 is not the SHA-1 of what comes before it.
+    BadChecksum,
+    /// The entry at `offset` is cut short.
+    Truncated { offset: usize },
+    /// A size or a distance in the entry at `offset` takes more than 8 bytes.
+    NumberTooLong { offset: usize },
+    /// An entry type that is not 1-4, 6 or 7.
+    BadType { number: u8, offset: usize },
+    /// An ofs-delta whose base would start before the first entry.
+    BaseBeforePack { offset: usize },
+    /// An entry, or what a delta makes, over [`Limits::max_object_bytes`].
+    ObjectTooLarge { size: u64, max: usize },
+    /// The entries make more than [`Limits::max_inflated_bytes`].
+    InflatedTooLarge { max: u64 },
+    /// The zlib stream of the entry at `offset` cannot be read, or makes another size than its
+    /// header says.
+    Zlib { offset: usize, error: ZlibError },
+    /// The delta at `offset` cannot be applied to its base.
+    Delta { offset: usize, error: DeltaError },
+    /// Bytes between the last entry and the checksum.
+    Junk,
+    /// The bases deltas still need are over [`BASE_BYTES`].
+    BasesTooLarge,
+    /// The delta at `offset` came to be resolved without its base. It does not happen; it is
+    /// an error rather than a panic all the same.
+    LostBase { offset: usize },
+    /// The caller has no object with this id, which a delta needs as its base.
+    MissingBase(ObjectId),
+    /// Deltas whose bases never appeared: an ofs-delta pointing at no entry, or deltas in a cycle.
+    Unresolved { deltas: usize },
+    /// [`Reader::give_base`] or [`Reader::no_base`] was called when no base was asked for.
+    UnaskedBase,
+}
+
+impl ReadError {
+    /// Whether the pack was refused for being over a limit rather than for being malformed.
+    pub fn is_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::TooManyObjects { .. }
+                | Self::ObjectTooLarge { .. }
+                | Self::InflatedTooLarge { .. }
+                | Self::BasesTooLarge
+        )
+    }
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MIB: f64 = 1048576.0;
+
+        match self {
+            Self::NotAPack => write!(f, "not a packfile"),
+            Self::UnsupportedVersion(v) => write!(f, "pack version {v} is not supported"),
+            Self::TooManyObjects { count, max } => {
+                write!(f, "{count} objects, over the limit of {max} in one push")
+            }
+            Self::BadChecksum => write!(f, "pack checksum mismatch"),
+            Self::Truncated { offset } => write!(f, "pack entry at {offset} is cut short"),
+            Self::NumberTooLong { offset } => {
+                write!(
+                    f,
+                    "pack entry at {offset}: a number over {NUMBER_BYTES} bytes"
+                )
+            }
+            Self::BadType { number, offset } => {
+                write!(f, "bad pack entry type {number} at {offset}")
+            }
+            Self::BaseBeforePack { offset } => {
+                write!(f, "ofs-delta at {offset} points before the pack")
+            }
+            // As f64 only to print: a size off by a byte in the 16th digit is still the size.
+            Self::ObjectTooLarge { size, max } => write!(
+                f,
+                "an object of {:.1} MiB, over the limit of {} MiB per file",
+                *size as f64 / MIB,
+                *max as f64 / MIB
+            ),
+            Self::InflatedTooLarge { max } => {
+                write!(f, "the pack inflates to over {} MiB", *max as f64 / MIB)
+            }
+            Self::Zlib { offset, error } => write!(f, "pack entry at {offset}: {error}"),
+            Self::Delta { offset, error } => write!(f, "delta at {offset}: {error}"),
+            Self::Junk => write!(f, "pack has junk at the end"),
+            Self::BasesTooLarge => write!(
+                f,
+                "the pack's delta bases need over {} MiB held at once",
+                BASE_BYTES >> 20
+            ),
+            Self::LostBase { offset } => write!(f, "delta at {offset} lost its base"),
+            Self::MissingBase(id) => write!(f, "unresolvable delta: no base {id}"),
+            Self::Unresolved { deltas } => {
+                write!(f, "unresolvable deltas: bases of {deltas} never resolved")
+            }
+            Self::UnaskedBase => write!(f, "a base was given when none was asked for"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// One step of reading a pack. It borrows from the pack (`'p`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step<'p> {
+    /// The next object, resolved.
+    Object(Object<'p>),
+    /// A delta's base is not in the pack: the caller answers with [`Reader::give_base`] or
+    /// [`Reader::no_base`] before the next step. Asked once for each id.
+    NeedBase(ObjectId),
+    /// Every entry is resolved. The number is the pack's count of entries.
+    Done(u32),
+}
+
+/// An object of the pack. Its content is the caller's to keep; the compressed bytes borrow from
+/// the pack (`'p`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object<'p> {
+    pub id: ObjectId,
+    pub kind: ObjectType,
+    pub data: Vec<u8>,
+    /// For a whole object, its zlib stream as the pack holds it, which a store can keep without
+    /// compressing it again. `None` for a delta's result: that was never compressed.
+    pub z: Option<&'p [u8]>,
+    /// The delta it arrived as, if it was one.
+    pub delta: Option<Delta<'p>>,
+}
+
+/// A delta an object arrived as: its base, the delta's own size and its zlib stream, which
+/// borrows from the pack (`'p`). Kept so packs sent later can reuse it, as git does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delta<'p> {
+    pub base: ObjectId,
+    pub size: usize,
+    pub z: &'p [u8],
+}
+
+/// What an entry is: a whole object, or a delta and where its base is.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Whole(ObjectType),
+    /// The offset in the pack of the base's entry.
+    OfsDelta(usize),
+    RefDelta(ObjectId),
+}
+
+/// One entry, as the first pass found it.
+#[derive(Debug, Clone, Copy)]
+struct Indexed {
+    offset: usize,
+    kind: Kind,
+    /// What the entry's zlib stream makes: the object, or for a delta the delta itself.
+    size: usize,
+    /// Where the zlib stream starts and ends.
+    start: usize,
+    end: usize,
+}
+
+/// What a base is known by: an ofs-delta names its base's offset, a ref-delta its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Offset(usize),
+    Id(ObjectId),
+}
+
+impl Indexed {
+    /// What this entry's base is known by, for a delta.
+    fn base(&self) -> Option<Key> {
+        match self.kind {
+            Kind::Whole(_) => None,
+            Kind::OfsDelta(offset) => Some(Key::Offset(offset)),
+            Kind::RefDelta(id) => Some(Key::Id(id)),
+        }
+    }
+}
+
+/// A base held for the deltas that still need it.
+struct Base {
+    kind: ObjectType,
+    id: ObjectId,
+    data: Vec<u8>,
+}
+
+/// The bases deltas still need, each until its last delta is done, within [`BASE_BYTES`].
+struct HeldBases {
+    /// How many deltas not yet resolved name each base.
+    uses: HashMap<Key, u32>,
+    held: HashMap<Key, Base>,
+    bytes: usize,
+}
+
+impl HeldBases {
+    /// Whether a delta needs `key` and it is not held yet. An entry the pack holds twice is held
+    /// once, and released once.
+    fn wants(&self, key: Key) -> bool {
+        self.uses.contains_key(&key) && !self.held.contains_key(&key)
+    }
+
+    fn hold(&mut self, key: Key, base: Base) -> Result<(), ReadError> {
+        self.bytes += base.data.len();
+
+        if self.bytes > BASE_BYTES {
+            return Err(ReadError::BasesTooLarge);
+        }
+
+        self.held.insert(key, base);
+
+        Ok(())
+    }
+
+    /// One delta of `key` is done; the base goes once its last one is.
+    fn release(&mut self, key: Key) {
+        match self.uses.get_mut(&key) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                self.uses.remove(&key);
+
+                if let Some(base) = self.held.remove(&key) {
+                    self.bytes -= base.data.len();
+                }
+            }
+        }
+    }
+}
+
+/// Reads one pack, one [`Step`] at a time. It borrows the pack (`'p`) for as long as it lives,
+/// so the steps can borrow from it too.
+///
+/// After an error, every call to [`Reader::next`] returns that error again.
+pub struct Reader<'p> {
+    pack: &'p [u8],
+    max_object_bytes: usize,
+    count: u32,
+    entries: Vec<Indexed>,
+    /// The next entry the second pass looks at.
+    next_entry: usize,
+    /// Once every entry has been looked at: the next one to look at for a base outside the pack.
+    next_outside: usize,
+    /// Entries whose base is held (or that have none), to resolve next.
+    ready: Vec<Indexed>,
+    /// Deltas waiting for a base not resolved yet, by that base.
+    waiting: HashMap<Key, Vec<Indexed>>,
+    held: HeldBases,
+    /// The base the caller has been asked for and has not answered.
+    asked: Option<ObjectId>,
+    failed: Option<ReadError>,
+}
+
+impl<'p> Reader<'p> {
+    /// Checks `pack`'s header, checksum and limits, and finds every entry (the first pass). An
+    /// empty pack is a push with nothing to send: it reads as no objects.
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] for a pack that is malformed or over `limits`, found before any object is
+    /// handed on.
+    pub fn new(pack: &'p [u8], limits: Limits) -> Result<Self, ReadError> {
+        let mut reader = Self {
+            pack,
+            max_object_bytes: limits.max_object_bytes,
+            count: 0,
+            entries: Vec::new(),
+            next_entry: 0,
+            next_outside: 0,
+            ready: Vec::new(),
+            waiting: HashMap::new(),
+            held: HeldBases {
+                uses: HashMap::new(),
+                held: HashMap::new(),
+                bytes: 0,
+            },
+            asked: None,
+            failed: None,
+        };
+
+        if !pack.is_empty() {
+            reader.count = check_header(pack, &limits)?;
+            reader.entries = index(pack, reader.count, &limits)?;
+
+            for base in reader.entries.iter().filter_map(Indexed::base) {
+                *reader.held.uses.entry(base).or_insert(0) += 1;
+            }
+        }
+
+        Ok(reader)
+    }
+
+    /// The next step: an object, a base to ask the caller for, or the end.
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] for an entry that cannot be resolved, or bases over [`BASE_BYTES`].
+    #[allow(clippy::should_implement_trait)] // Not an iterator: it also asks questions.
+    pub fn next(&mut self) -> Result<Step<'p>, ReadError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+
+        let step = self.step();
+
+        if let Err(error) = &step {
+            self.failed = Some(error.clone());
+        }
+
+        step
+    }
+
+    /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`.
+    /// The deltas waiting for it are resolved in the steps that follow. The reader trusts that
+    /// `data` is the object asked for; it does not hash it again.
+    pub fn give_base(&mut self, kind: ObjectType, data: Vec<u8>) {
+        let Some(id) = self.asked.take() else {
+            self.failed.get_or_insert(ReadError::UnaskedBase);
+            return;
+        };
+        let key = Key::Id(id);
+
+        if let Err(error) = self.held.hold(key, Base { kind, id, data }) {
+            self.failed.get_or_insert(error);
+            return;
+        }
+
+        self.ready
+            .extend(self.waiting.remove(&key).unwrap_or_default());
+    }
+
+    /// Answers [`Step::NeedBase`]: there is no such object, so the pack cannot be read, and the
+    /// next step says so.
+    pub fn no_base(&mut self) {
+        let error = match self.asked.take() {
+            Some(id) => ReadError::MissingBase(id),
+            None => ReadError::UnaskedBase,
+        };
+
+        self.failed.get_or_insert(error);
+    }
+
+    fn step(&mut self) -> Result<Step<'p>, ReadError> {
+        loop {
+            if let Some(id) = self.asked {
+                return Ok(Step::NeedBase(id));
+            }
+
+            if let Some(e) = self.ready.pop() {
+                return self.resolve(e).map(Step::Object);
+            }
+
+            // The second pass, in the pack's order: an entry is resolved now if its base is
+            // (or it has none), and otherwise waits for it.
+            if let Some(&e) = self.entries.get(self.next_entry) {
+                self.next_entry += 1;
+
+                match e.base() {
+                    Some(key) if !self.held.held.contains_key(&key) => {
+                        self.waiting.entry(key).or_default().push(e);
+                    }
+                    _ => self.ready.push(e),
+                }
+
+                continue;
+            }
+
+            // What still waits on an id the pack never made waits on a base outside it.
+            // Resolving one may resolve another's base inside the pack, so each is asked
+            // for only if it still waits.
+            if let Some(&e) = self.entries.get(self.next_outside) {
+                self.next_outside += 1;
+
+                if let Kind::RefDelta(id) = e.kind {
+                    if self.waiting.contains_key(&Key::Id(id)) {
+                        self.asked = Some(id);
+                    }
+                }
+
+                continue;
+            }
+
+            let deltas = self.waiting.values().map(Vec::len).sum();
+
+            if deltas > 0 {
+                return Err(ReadError::Unresolved { deltas });
+            }
+
+            return Ok(Step::Done(self.count));
+        }
+    }
+
+    /// Resolves `e`, whose base is held if it is a delta; holds what it makes if deltas will
+    /// need it, and readies the deltas that were waiting for it.
+    fn resolve(&mut self, e: Indexed) -> Result<Object<'p>, ReadError> {
+        // The first pass found the stream within the pack, so the range is there.
+        let z = self.pack.get(e.start..e.end).unwrap_or_default();
+        let inflated = zlib::inflate(z, e.size)
+            .map_err(|error| ReadError::Zlib {
+                offset: e.offset,
+                error,
+            })?
+            .data;
+        let object = match e.kind {
+            Kind::Whole(kind) => Object {
+                id: hash(kind, &inflated),
+                kind,
+                data: inflated,
+                z: Some(z),
+                delta: None,
+            },
+            Kind::OfsDelta(offset) => self.apply(e, Key::Offset(offset), z, &inflated)?,
+            Kind::RefDelta(id) => self.apply(e, Key::Id(id), z, &inflated)?,
+        };
+
+        for key in [Key::Offset(e.offset), Key::Id(object.id)] {
+            if self.held.wants(key) {
+                let base = Base {
+                    kind: object.kind,
+                    id: object.id,
+                    data: object.data.clone(),
+                };
+
+                self.held.hold(key, base)?;
+            }
+        }
+
+        if let Some(key) = e.base() {
+            self.held.release(key);
+        }
+
+        for key in [Key::Offset(e.offset), Key::Id(object.id)] {
+            self.ready
+                .extend(self.waiting.remove(&key).unwrap_or_default());
+        }
+
+        Ok(object)
+    }
+
+    /// The object the delta `e` makes from the base held under `key`.
+    fn apply(
+        &self,
+        e: Indexed,
+        key: Key,
+        z: &'p [u8],
+        delta: &[u8],
+    ) -> Result<Object<'p>, ReadError> {
+        let base = self
+            .held
+            .held
+            .get(&key)
+            .ok_or(ReadError::LostBase { offset: e.offset })?;
+        let data = delta::apply(&base.data, delta, self.max_object_bytes).map_err(|error| {
+            ReadError::Delta {
+                offset: e.offset,
+                error,
+            }
+        })?;
+        let id = hash(base.kind, &data);
+        // A delta that makes its own base is the same object twice: there is nothing to reuse.
+        let delta = (base.id != id).then_some(Delta {
+            base: base.id,
+            size: e.size,
+            z,
+        });
+
+        Ok(Object {
+            id,
+            kind: base.kind,
+            data,
+            z: None,
+            delta,
+        })
+    }
+}
+
+/// Checks the signature, version, count and checksum; returns the count.
+fn check_header(pack: &[u8], limits: &Limits) -> Result<u32, ReadError> {
+    let [b'P', b'A', b'C', b'K', v0, v1, v2, v3, c0, c1, c2, c3, ..] = *pack else {
+        return Err(ReadError::NotAPack);
+    };
+
+    if pack.len() < HEADER + TRAILER {
+        return Err(ReadError::NotAPack);
+    }
+
+    // As git's index-pack: 2 is what git writes, 3 differs only in ways no entry here uses.
+    let version = u32::from_be_bytes([v0, v1, v2, v3]);
+
+    if version != 2 && version != 3 {
+        return Err(ReadError::UnsupportedVersion(version));
+    }
+
+    let count = u32::from_be_bytes([c0, c1, c2, c3]);
+
+    if count > limits.max_objects {
+        return Err(ReadError::TooManyObjects {
+            count,
+            max: limits.max_objects,
+        });
+    }
+
+    let (body, trailer) = pack.split_at(pack.len() - TRAILER);
+
+    if Sha1::digest(body).as_slice() != trailer {
+        return Err(ReadError::BadChecksum);
+    }
+
+    Ok(count)
+}
+
+/// The first pass: every entry's place, each inflated within the size its header claims, and
+/// every size checked against the limits.
+fn index(pack: &[u8], count: u32, limits: &Limits) -> Result<Vec<Indexed>, ReadError> {
+    // Entries end before the trailer: nothing of an entry is read from the checksum.
+    let body = pack.get(..pack.len() - TRAILER).unwrap_or_default();
+    let mut entries = Vec::new();
+    let mut at = HEADER;
+    let mut inflated = 0u64;
+    let mut charge = |size: u64| {
+        inflated += size;
+
+        if inflated > limits.max_inflated_bytes {
+            return Err(ReadError::InflatedTooLarge {
+                max: limits.max_inflated_bytes,
+            });
+        }
+
+        Ok(())
+    };
+    let check_size = |size: u64| {
+        if size > limits.max_object_bytes as u64 {
+            return Err(ReadError::ObjectTooLarge {
+                size,
+                max: limits.max_object_bytes,
+            });
+        }
+
+        // At most `max_object_bytes`, which is a `usize`.
+        Ok(size as usize)
+    };
+
+    for _ in 0..count {
+        let header = read_entry_header(body, at)?;
+        let size = check_size(header.size)?;
+
+        charge(header.size)?;
+
+        let stream = body.get(header.start..).unwrap_or_default();
+        let made =
+            zlib::inflate(stream, size).map_err(|error| ReadError::Zlib { offset: at, error })?;
+
+        if !matches!(header.kind, Kind::Whole(_)) {
+            let result = delta::result_size(&made.data)
+                .map_err(|error| ReadError::Delta { offset: at, error })?;
+
+            check_size(result)?;
+            charge(result)?;
+        }
+
+        entries.push(Indexed {
+            offset: at,
+            kind: header.kind,
+            size,
+            start: header.start,
+            end: header.start + made.used,
+        });
+        at = header.start + made.used;
+    }
+
+    // As git's index-pack: nothing between the last entry and the trailer.
+    if at != body.len() {
+        return Err(ReadError::Junk);
+    }
+
+    Ok(entries)
+}
+
+/// An entry's header as read: what it is, the size its stream makes, and where that starts.
+struct EntryHeader {
+    kind: Kind,
+    size: u64,
+    start: usize,
+}
+
+/// Reads the header of the entry at `offset` of `body`.
+fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadError> {
+    let mut bytes = Bytes {
+        rest: body.get(offset..).unwrap_or_default(),
+        offset,
+    };
+    let mut c = bytes.byte()?;
+    let number = (c >> 4) & 7;
+    let mut size = u64::from(c & 15);
+
+    let mut read = 1;
+
+    while c & 0x80 != 0 {
+        if read == NUMBER_BYTES {
+            return Err(ReadError::NumberTooLong { offset });
+        }
+
+        c = bytes.byte()?;
+        // 4 bits from the first byte, then 7 from each.
+        size |= u64::from(c & 0x7f) << (7 * read - 3);
+        read += 1;
+    }
+
+    let kind = match number {
+        OFS_DELTA => {
+            let mut c = bytes.byte()?;
+            let mut distance = u64::from(c & 0x7f);
+
+            let mut read = 1;
+
+            // Each byte after the first adds 1 first, so that no two encodings mean one
+            // distance.
+            while c & 0x80 != 0 {
+                if read == NUMBER_BYTES {
+                    return Err(ReadError::NumberTooLong { offset });
+                }
+
+                c = bytes.byte()?;
+                distance = ((distance + 1) << 7) | u64::from(c & 0x7f);
+                read += 1;
+            }
+
+            // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+            let base = (offset as u64)
+                .checked_sub(distance)
+                .filter(|&base| base >= HEADER as u64)
+                .ok_or(ReadError::BaseBeforePack { offset })?;
+
+            // At most `offset`, which is a `usize`.
+            Kind::OfsDelta(base as usize)
+        }
+        REF_DELTA => {
+            let id =
+                ObjectId::from_bytes(bytes.take(20)?).ok_or(ReadError::Truncated { offset })?;
+
+            Kind::RefDelta(id)
+        }
+        _ => Kind::Whole(number_type(number).ok_or(ReadError::BadType { number, offset })?),
+    };
+
+    Ok(EntryHeader {
+        kind,
+        size,
+        start: body.len() - bytes.rest.len(),
+    })
+}
+
+/// The bytes of an entry's header not read yet; `offset` is the entry's, for errors.
+struct Bytes<'a> {
+    rest: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Bytes<'a> {
+    fn byte(&mut self) -> Result<u8, ReadError> {
+        let (&first, rest) = self.rest.split_first().ok_or(ReadError::Truncated {
+            offset: self.offset,
+        })?;
+
+        self.rest = rest;
+
+        Ok(first)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ReadError> {
+        if n > self.rest.len() {
+            return Err(ReadError::Truncated {
+                offset: self.offset,
+            });
+        }
+
+        let (head, rest) = self.rest.split_at(n);
+
+        self.rest = rest;
+
+        Ok(head)
+    }
+}

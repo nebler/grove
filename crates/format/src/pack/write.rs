@@ -1,0 +1,219 @@
+//! Writing the packs grove sends. Objects and deltas are stored compressed, so a pack is their
+//! zlib streams with a header each, between the pack's header and its checksum. Nothing is
+//! inflated or compressed here.
+
+use super::{type_number, OFS_DELTA, REF_DELTA};
+use crate::object::{ObjectId, ObjectType};
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::fmt;
+
+/// One entry of a pack to write. The zlib stream borrows from wherever the caller keeps it
+/// (`'a`): a store's rows, or a pack it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// A whole object: `size` is its content's, `z` its content compressed.
+    Whole {
+        id: ObjectId,
+        kind: ObjectType,
+        size: usize,
+        z: &'a [u8],
+    },
+    /// The object `id` as a delta against `base`: `size` is the delta's, `z` the delta
+    /// compressed.
+    Delta {
+        id: ObjectId,
+        base: ObjectId,
+        size: usize,
+        z: &'a [u8],
+    },
+}
+
+/// Why a pack could not be finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteError {
+    /// The header promised `promised` entries and `written` were written.
+    WrongCount { promised: u32, written: u64 },
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::WrongCount { promised, written } => {
+                write!(f, "pack: promised {promised} objects, wrote {written}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// Writes a pack a piece at a time: [`Writer::new`] gives the header, [`Writer::entry`] each
+/// entry's bytes and [`Writer::finish`] the checksum. The caller sends each piece on as it
+/// comes, so the pack is never held whole.
+pub struct Writer {
+    sha: Sha1,
+    /// Where each entry written so far starts, when ofs-deltas are allowed.
+    offsets: HashMap<ObjectId, u64>,
+    ofs: bool,
+    at: u64,
+    promised: u32,
+    written: u64,
+}
+
+impl Writer {
+    /// A writer of a pack of `count` entries, and the pack's header. A delta whose base was
+    /// written earlier in this pack is an ofs-delta when `ofs` is set (the client said it takes
+    /// them); otherwise it names its base (a ref-delta), which the caller guarantees is in the
+    /// pack or, for a thin pack, on the client.
+    pub fn new(count: u32, ofs: bool) -> (Self, [u8; 12]) {
+        let mut header = [0u8; 12];
+        let mut sha = Sha1::new();
+
+        header[..4].copy_from_slice(b"PACK");
+        header[4..8].copy_from_slice(&2u32.to_be_bytes());
+        header[8..].copy_from_slice(&count.to_be_bytes());
+        sha.update(header);
+
+        let writer = Self {
+            sha,
+            offsets: HashMap::new(),
+            ofs,
+            at: 12,
+            promised: count,
+            written: 0,
+        };
+
+        (writer, header)
+    }
+
+    /// The bytes of the next entry: its header, then its zlib stream.
+    pub fn entry(&mut self, e: &Entry<'_>) -> Vec<u8> {
+        let (id, z, mut out) = match *e {
+            Entry::Whole { id, kind, size, z } => (id, z, size_header(type_number(kind), size)),
+            Entry::Delta { id, base, size, z } => match self.offsets.get(&base) {
+                Some(&base_at) => {
+                    let mut out = size_header(OFS_DELTA, size);
+
+                    out.extend(distance(self.at - base_at));
+                    (id, z, out)
+                }
+                None => {
+                    let mut out = size_header(REF_DELTA, size);
+
+                    out.extend_from_slice(&base.0);
+                    (id, z, out)
+                }
+            },
+        };
+
+        out.extend_from_slice(z);
+        self.sha.update(&out);
+
+        if self.ofs {
+            self.offsets.insert(id, self.at);
+        }
+
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+        self.at += out.len() as u64;
+        self.written += 1;
+
+        out
+    }
+
+    /// The pack's trailing checksum.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::WrongCount`] if the entries written are not the count the header promised:
+    /// the pack is not one git would read.
+    pub fn finish(self) -> Result<[u8; 20], WriteError> {
+        if self.written != u64::from(self.promised) {
+            return Err(WriteError::WrongCount {
+                promised: self.promised,
+                written: self.written,
+            });
+        }
+
+        Ok(self.sha.finalize().into())
+    }
+}
+
+/// An entry's type and size: 3 bits of type, then the size 4 bits then 7 a byte, lowest first.
+fn size_header(number: u8, size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    // Lossless: see `entry`. Truncating to the low 4 bits is the point.
+    let mut c = (number << 4) | (size & 15) as u8;
+    let mut rest = size as u64 >> 4;
+
+    while rest != 0 {
+        out.push(c | 0x80);
+        c = (rest & 0x7f) as u8;
+        rest >>= 7;
+    }
+
+    out.push(c);
+
+    out
+}
+
+/// An ofs-delta's distance back to its base: 7 bits a byte, highest first, each byte but the
+/// last with its high bit set, and every byte but the last one less than its bits say, so no two
+/// encodings mean one distance.
+fn distance(distance: u64) -> Vec<u8> {
+    let mut out = vec![(distance & 0x7f) as u8];
+    let mut rest = distance >> 7;
+
+    while rest != 0 {
+        rest -= 1;
+        out.push(0x80 | (rest & 0x7f) as u8);
+        rest >>= 7;
+    }
+
+    out.reverse();
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_a_size_4_bits_then_7_a_byte() {
+        assert_eq!(size_header(3, 15), [0x3f]);
+        assert_eq!(size_header(3, 16), [0xb0, 0x01]);
+        assert_eq!(size_header(6, 2064), [0xe0, 0x81, 0x01]);
+    }
+
+    #[test]
+    fn writes_a_distance_with_the_1_each_byte_adds() {
+        assert_eq!(distance(127), [0x7f]);
+        // 128 = (0 + 1) * 128 + 0.
+        assert_eq!(distance(128), [0x80, 0x00]);
+        // 16,511 = (127 + 1) * 128 + 127: the most two bytes hold.
+        assert_eq!(distance(16_511), [0xff, 0x7f]);
+        // 16,512 = ((0 + 1) * 128 + 0 + 1) * 128 + 0.
+        assert_eq!(distance(16_512), [0x80, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn refuses_to_finish_with_another_count_than_promised() {
+        let (mut writer, _) = Writer::new(2, true);
+        let blob = Entry::Whole {
+            id: ObjectId::ZERO,
+            kind: ObjectType::Blob,
+            size: 0,
+            z: b"",
+        };
+
+        writer.entry(&blob);
+        assert_eq!(
+            writer.finish(),
+            Err(WriteError::WrongCount {
+                promised: 2,
+                written: 1
+            })
+        );
+    }
+}

@@ -129,6 +129,15 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The size of the object `delta` makes, read from its header alone. A pack's first pass uses
+/// it to check a delta's result against the limits before any base is at hand.
+pub(crate) fn result_size(delta: &[u8]) -> Result<u64, DeltaError> {
+    let mut delta = Reader { rest: delta };
+
+    delta.varint()?;
+    delta.varint()
+}
+
 /// Builds the object `delta` describes from `base`.
 ///
 /// `max_result` is the largest result the caller accepts. It is checked before anything is

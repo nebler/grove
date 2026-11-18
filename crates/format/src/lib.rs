@@ -6,5 +6,6 @@
 
 pub mod delta;
 pub mod object;
+pub mod pack;
 pub mod pktline;
 pub mod zlib;
