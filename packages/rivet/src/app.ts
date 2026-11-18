@@ -75,6 +75,9 @@ function repoOf(c: { db: Sql; vars: Vars; key: string[] }): Repository {
   return c.vars.repo;
 }
 
+/** An app's branches, as grove-releases names them: its source, its releases, the active one. */
+const APP_REFS = ["refs/heads/source", "refs/heads/releases", "refs/heads/active"];
+
 export const app = actor({
   state: { gcAt: 0 },
   createVars: (): Vars => ({ repo: null }),
@@ -85,6 +88,12 @@ export const app = actor({
   actions: {
     // Not `resolve`: a handle's own resolve() gives the actor's id.
     resolveRef: (c, ref: string) => call(() => repoOf(c).resolve(ref)),
+    /** The app's three branches (APP_REFS, in order) from one read: what they were together, for a remix's comparison. */
+    appRefs: (c) => call(async () => {
+      const all = await repoOf(c).refs();
+
+      return APP_REFS.map((ref) => all.get(ref) ?? null);
+    }),
     commit: (c, input: WireCommit) => call(async () => {
       const result = await repoOf(c).commit(commitInput(input));
 

@@ -66,6 +66,14 @@ function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<str
   const unreadable = new Set<string>();
   const conns: FakeConn[] = [];
 
+  const readable = (id: string) => {
+    const r = refs.get(id);
+
+    if (r === undefined || unreadable.has(id)) throw new RivetError("actor", "internal_error", "unreadable");
+
+    return r;
+  };
+
   const handle = (id: string): ReturnType<AppActors["get"]> => ({
     resolve: async () => {
       if (!refs.has(id)) throw new RivetError("actor", "not_found", `no actor ${id}`);
@@ -81,13 +89,8 @@ function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<str
 
       return c;
     },
-    resolveRef: async (ref) => {
-      const r = refs.get(id);
-
-      if (r === undefined || unreadable.has(id)) throw new RivetError("actor", "internal_error", "unreadable");
-
-      return r[["refs/heads/source", "refs/heads/releases", "refs/heads/active"].indexOf(ref)] ?? null;
-    },
+    resolveRef: async (ref) => readable(id)[["refs/heads/source", "refs/heads/releases", "refs/heads/active"].indexOf(ref)] ?? null,
+    appRefs: async () => readable(id),
     commit: unused,
     updateRefs: unused,
     read: unused,

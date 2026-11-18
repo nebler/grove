@@ -12,9 +12,6 @@ import type { BranchMoved } from "./upkeep.js";
 
 const ACTIVE = "refs/heads/active";
 
-// What a remix copies: an app is these three branches (grove-releases).
-const APP_REFS = ["refs/heads/source", "refs/heads/releases", ACTIVE];
-
 // Rivet forks an actor 16 deep (a fork of a fork ...); past that it answers fork_too_deep.
 const FORK_DEPTH = 16;
 
@@ -33,6 +30,7 @@ interface AppHandle {
   resolve(): Promise<string>;
   connect(): AppConn;
   resolveRef(ref: string): Promise<string | null>;
+  appRefs(): Promise<(string | null)[]>;
   commit(input: WireCommit): Promise<{ commit: string; moved: RefChange }>;
   updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }>;
   read(ref: string, path: string): Promise<string | null>;
@@ -128,9 +126,9 @@ async function exists(h: AppHandle): Promise<boolean> {
   }
 }
 
-/** The app's APP_REFS, in order. */
+/** The app's source, releases and active refs as they were together: one read in its actor. */
 function refsOf(h: AppHandle): Promise<(string | null)[]> {
-  return Promise.all(APP_REFS.map((ref) => call(h.resolveRef(ref))));
+  return call(h.appRefs());
 }
 
 /** Whether the app's refs are `refs`; false if they can't be read. */
