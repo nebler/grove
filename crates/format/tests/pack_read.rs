@@ -1,6 +1,6 @@
 //! Reading packs: the ones git makes, and the hostile ones a pusher could send instead.
 
-// Tests may unwrap, panic, index, add, cast, assert and print: a failure is the test failing. clippy.toml
+// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
@@ -9,7 +9,8 @@
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
-    clippy::disallowed_macros
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
 )]
 
 mod common;

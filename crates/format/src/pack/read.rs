@@ -64,7 +64,7 @@ pub struct Limits {
 }
 
 /// Why a pack was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
     /// It does not start with "PACK", or is too short to hold a header and a checksum.
     NotAPack,
@@ -574,14 +574,15 @@ impl Reader {
         reason = "not an iterator: a step may be a question the caller answers before the next"
     )]
     pub fn next(&mut self) -> Result<Step, ReadError> {
-        if let Some(error) = &self.failed {
-            return Err(error.clone());
+        // The error is `Copy`: the reader keeps one and hands the caller another.
+        if let Some(error) = self.failed {
+            return Err(error);
         }
 
         let step = self.step();
 
-        if let Err(error) = &step {
-            self.failed = Some(error.clone());
+        if let Err(error) = step {
+            self.failed = Some(error);
         }
 
         step
@@ -1084,11 +1085,12 @@ impl Bytes<'_> {
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert and print; clippy.toml allows them the rest.
+    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,
-        clippy::disallowed_macros
+        clippy::disallowed_macros,
+        clippy::disallowed_methods
     )]
 
     use super::*;

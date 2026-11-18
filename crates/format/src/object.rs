@@ -316,10 +316,11 @@ fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
 /// Its allocations are not fallible: the entries are the caller's own, already held, and the
 /// tree is about their size, so a host that held them can hold it.
 pub fn encode_tree(entries: &[Entry<'_>]) -> Vec<u8> {
-    let mut sorted = entries.to_vec();
+    // The entries are the caller's: they are sorted by reference, not copied.
+    let mut sorted: Vec<&Entry<'_>> = entries.iter().collect();
     let mut out = Vec::new();
 
-    sorted.sort_by(tree_order);
+    sorted.sort_by(|a, b| tree_order(a, b));
 
     for e in sorted {
         out.extend_from_slice(e.mode);
@@ -491,11 +492,12 @@ pub fn tag_target(data: &[u8]) -> Option<ObjectId> {
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert and print; clippy.toml allows them the rest.
+    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,
-        clippy::disallowed_macros
+        clippy::disallowed_macros,
+        clippy::disallowed_methods
     )]
 
     use super::*;

@@ -252,11 +252,12 @@ fn distance(distance: u64) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert and print; clippy.toml allows them the rest.
+    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,
-        clippy::disallowed_macros
+        clippy::disallowed_macros,
+        clippy::disallowed_methods
     )]
 
     use super::*;
