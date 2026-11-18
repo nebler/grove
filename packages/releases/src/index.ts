@@ -12,15 +12,20 @@
 // A remix is the host's fork of the repository: the fork's `active` already names a stored artifact.
 //
 // This package uses only the store's direct calls (commit, read, log, diff, ref moves), not git.
+import { createHash } from "node:crypto";
 import { type Change, type CommitInput, ConflictError, InputError, LimitError, NotFoundError, type Repository } from "grove-store";
 
 // The shapes below mirror @rivet-dev/dynamic-apps-core@0.3.2's createDynamicApps hooks, declared
-// here structurally so this package doesn't depend on it.
+// here structurally so this package doesn't depend on it. demo/dynamic-apps typechecks them
+// against the package's own types.
 
-/** A built app, as Dynamic Apps' builder makes it. The loader checks that SHA-256(bytes) is `hash`. */
+/**
+ * A built app, as Dynamic Apps' builder makes it. Its loader refuses one whose `hash` isn't the
+ * lowercase hex SHA-256 of `bytes`, that is empty, or that uses RivetKit without a server environment.
+ */
 export interface Artifact {
-  format: string;
-  entrypoint: string;
+  format: "dynamic-apps-direct-v2";
+  entrypoint: "direct-v2/main.mjs";
   hash: string;
   bytes: Uint8Array;
   byteLength: number;
@@ -33,6 +38,15 @@ export interface PublishInput {
   buildId: string;
   artifact: Artifact;
   createdAt: number;
+}
+
+/**
+ * What a publish may be told: the `source` commit (saveSource's) the artifact was built from.
+ * Dynamic Apps passes deployApp's second argument here. Without it, the release records whatever
+ * `source` points at when it is stored, which another deploy at once may have moved.
+ */
+export interface PublishOptions {
+  source?: string;
 }
 
 /** What loadActiveRelease returns. `release` is at most 256 bytes; a commit id is 40. */
@@ -49,8 +63,8 @@ export interface Release {
   release: string;
   buildId: string;
   hash: string;
-  format: string;
-  entrypoint: string;
+  format: Artifact["format"];
+  entrypoint: Artifact["entrypoint"];
   usesRivetKit: boolean;
   byteLength: number;
   createdAt: number;
@@ -123,12 +137,24 @@ const META_FILE = "release.json";
 // The store returns a file whole only up to 64 MiB (its READ_BYTES), whatever the host's limits.
 const MAX_READ = 64 << 20;
 
-// An app id names a repository, and may come from a user: a letter or digit, then letters,
-// digits, ".", "_" and "-", as Artifacts' repository names, but up to 128.
-const APP_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// An app id names a repository, and may come from a user. Dynamic Apps' own rule
+// (validateAppId), so no app stored here is one its router or loader refuses.
+const APP_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 function checkAppId(appId: string) {
-  if (!APP_ID.test(appId)) throw new InputError(`not an app id: ${appId.slice(0, 100)} (a letter or digit, then letters, digits, . _ -, at most 128)`);
+  if (!APP_ID.test(appId)) throw new InputError(`not an app id: ${appId.slice(0, 100)} (a lowercase letter or digit, then lowercase letters, digits and -, at most 63)`);
+}
+
+/** Refuses an artifact Dynamic Apps' loader would refuse (verifyActiveRelease): stored, it could never be served. */
+function checkArtifact(artifact: Artifact) {
+  if (artifact.byteLength !== artifact.bytes.length) throw new InputError(`artifact.byteLength is ${artifact.byteLength}, its bytes ${artifact.bytes.length}`);
+
+  if (artifact.bytes.length === 0) throw new InputError("the artifact is empty");
+
+  if (createHash("sha256").update(artifact.bytes).digest("hex") !== artifact.hash) throw new InputError("artifact.hash is not the SHA-256 of its bytes (lowercase hex)");
+
+  // Such an app is served only with a server environment for its actors, which this store doesn't keep.
+  if (artifact.usesRivetKit) throw new InputError("apps that define their own actors (usesRivetKit) are not supported");
 }
 
 /** The fields release.json keeps: a Release without its id and whether it is active. */
@@ -163,7 +189,7 @@ export class Releases {
 
   /**
    * Commits `files` as the app's whole source: paths not in `files` are deleted. Returns the
-   * commit. The release published next for this app records it as its source.
+   * commit, for the publish of what was built from it (`PublishOptions.source`).
    */
   async saveSource(appId: string, files: Record<string, Uint8Array | string>, message = "deploy"): Promise<string> {
     checkAppId(appId);
@@ -186,14 +212,14 @@ export class Releases {
    * Dynamic Apps' publishRelease: stores the release on `releases`, then makes it active. A
    * publish whose buildId and hash are the newest release's reuses it, so a retry after a failed
    * activation stores nothing twice. ConflictError if `active` moved meanwhile (another publish
-   * or a rollback): the release is stored, in history, and not active.
+   * or a rollback): the release is stored, in history, and not active. `options.source` names the
+   * source it was built from; NotFoundError if that isn't a commit of the app's `source`.
    */
-  async publishRelease(input: PublishInput): Promise<{ appId: string; release: string }> {
+  async publishRelease(input: PublishInput, options?: PublishOptions): Promise<{ appId: string; release: string }> {
     const { appId, buildId, artifact, createdAt } = input;
 
     checkAppId(appId);
-
-    if (artifact.byteLength !== artifact.bytes.length) throw new InputError(`artifact.byteLength is ${artifact.byteLength}, its bytes ${artifact.bytes.length}`);
+    checkArtifact(artifact);
 
     const repo = await this.#host.open(appId, true);
 
@@ -202,6 +228,10 @@ export class Releases {
     const max = Math.min(repo.limits.maxFileBytes, MAX_READ);
 
     if (artifact.bytes.length > max) throw new LimitError(`the artifact is ${artifact.bytes.length} bytes, over the limit of ${max} bytes per release`);
+
+    const source = options?.source ?? (await repo.resolve(SOURCE));
+
+    if (options?.source !== undefined && !(await inHistory(repo, SOURCE, options.source))) throw new NotFoundError(`${appId}: no source commit ${options.source.slice(0, 100)}`);
 
     const newest = await repo.resolve(RELEASES);
     const same = newest === null ? null : await readMeta(repo, newest);
@@ -218,7 +248,7 @@ export class Releases {
         usesRivetKit: artifact.usesRivetKit,
         byteLength: artifact.byteLength,
         createdAt,
-        source: await repo.resolve(SOURCE),
+        source,
       };
 
       // No expect: two publishes at once both append, each on top of the other.
@@ -270,7 +300,7 @@ export class Releases {
     const repo = await this.#repo(appId);
     const active = expect ?? (await repo.resolve(ACTIVE));
 
-    if (!(await inHistory(repo, release))) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
+    if (!(await inHistory(repo, RELEASES, release))) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
 
     if (active === release && expect === undefined) return;
 
@@ -307,8 +337,11 @@ export class Releases {
 
   /** A new app `to` with `from`'s source, releases and active release; it diverges from here. */
   async remix(from: string, to: string): Promise<void> {
-    checkAppId(from);
+    await this.#repo(from);
     checkAppId(to);
+
+    if ((await this.#host.open(to, false)) !== null) throw new InputError(`app ${to} exists`);
+
     await this.#host.fork(from, to);
   }
 
@@ -334,12 +367,14 @@ async function readMeta(repo: ReleaseRepository, release: string): Promise<Meta 
   return data === null ? null : parseMeta(data);
 }
 
-/** Whether `oid` is a commit on `releases`: a page of the log at a time, newest first. */
-async function inHistory(repo: ReleaseRepository, oid: string): Promise<boolean> {
+/** Whether `oid` is a commit on `branch`: a page of the log at a time, newest first. */
+async function inHistory(repo: ReleaseRepository, branch: string, oid: string): Promise<boolean> {
   const page = 1000;
 
+  if ((await repo.resolve(branch)) === null) return false;
+
   for (let offset = 0; ; offset += page) {
-    const commits = await repo.log(RELEASES, { limit: page, offset });
+    const commits = await repo.log(branch, { limit: page, offset });
 
     if (commits.some((c) => c.oid === oid)) return true;
 
@@ -348,7 +383,7 @@ async function inHistory(repo: ReleaseRepository, oid: string): Promise<boolean>
 }
 
 async function sourceOf(repo: ReleaseRepository, appId: string, release: string): Promise<string> {
-  const meta = (await inHistory(repo, release)) ? await readMeta(repo, release) : null;
+  const meta = (await inHistory(repo, RELEASES, release)) ? await readMeta(repo, release) : null;
 
   if (meta === null) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
 
