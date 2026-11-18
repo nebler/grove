@@ -189,9 +189,9 @@ The store's own (`meter.ts` and beside the code that uses them):
 
 Also: delta bases held at once 256 MiB; a push's own bodies kept for its check 64 MiB; haves looked
 at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a read
-that returns bodies whole (`read`, `readBlob`, `readCommit`, `readTree`, and a `log`'s commits
-together) 64 MiB, refused from the stored size before it is inflated (MEMORY_LIMIT in
-grove-artifacts); a
+that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`) 64 MiB, refused from the
+stored size before it is inflated, and the commits one `log` returns 64 MiB together (both
+MEMORY_LIMIT in grove-artifacts); a
 `.gitmodules` 1 MiB; sent delta chains 50 deep; a gc waits 15 s for requests; an unread pack is
 aborted after 30 s.
 
@@ -235,9 +235,10 @@ the conservative answer.
 - `log`: a `limit` of 0, a negative or fractional `limit` or `offset`, an empty `ref` or an unknown
   option is INVALID_INPUT; a `limit` over 1,000 is cut to 1,000.
 - `readCommit` and `readTree` of an object of another type answer null, as `readBlob` does.
-- A read whose stored data is too large is MEMORY_LIMIT: a blob, a tree or a `log`'s commits
-  (the ones its offset skips included) over 64 MiB together; a `readFile` that scans over 262,144
-  tree entries along its path; a `log` walking past 262,144 commits.
+- A read whose stored data is too large is MEMORY_LIMIT: a blob or a tree over 64 MiB; the commits
+  a `log` returns over 64 MiB together (the ones its offset skips don't count); a `readFile` that
+  scans over 262,144 tree entries along its path; a `log` walking past 262,144 commits or 1 GiB
+  of them.
 - A commit's date past 2^53 (git's fsck lets one reach 2^63) reads as the nearest number.
 - `readFile`'s path is read as the store's file API reads one: empty segments are skipped, so
   `a//b`, `/a/b` and `a/b/` are `a/b`.

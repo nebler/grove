@@ -52,7 +52,7 @@ interface Signature {
 /**
  * "Name <email> 1700000000 +0100", as `git fsck --strict` lets it be stored, into its parts. fsck
  * lets a date reach 2^63, so one past 2^53 is the nearest number; the name loses the spaces git
- * strips (ASCII ones), not every character JavaScript calls a space.
+ * strips (space, tab, newline, return), not every character JavaScript calls a space.
  */
 function signature(line: string, what: string): Signature {
   const lt = line.indexOf("<");
@@ -61,7 +61,7 @@ function signature(line: string, what: string): Signature {
 
   if (lt < 0 || gt < 0 || !Number.isFinite(at)) fail("INTERNAL_ERROR", `the commit's ${what} line is malformed`);
 
-  return { who: { name: line.slice(0, lt).replace(/[ \t\n\v\f\r]+$/, ""), email: line.slice(lt + 1, gt) }, at };
+  return { who: { name: line.slice(0, lt).replace(/[ \t\n\r]+$/, ""), email: line.slice(lt + 1, gt) }, at };
 }
 
 export function commitMetadata(c: CommitInfo): CommitMetadata {

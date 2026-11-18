@@ -31,3 +31,18 @@ mishandling `CREATE_IN_PROGRESS`.
 | An e2e check for MEMORY_LIMIT with a blob over 64 MiB pushed by git. | Sol | Not done: a push refuses a file over 32 MiB, so no such blob can be stored; the store's unit test covers the refusal and the adapter's the code. |
 | A `log` ref is capped at 1,000 characters, `readFile`'s at 4,096 bytes. | Opus | Left; the doc records both. |
 | `action(async () => …)` needs no `async`; `Signature`, `Mode`, `LogOpts` could be inline; `TEXT` and `BINARY` are exported for tests; a README line over the wrap width; `bytesAsBase64`'s value type in `api.ts`. | Opus | Left: no behaviour, and the working tree was in use. |
+
+## The re-checks of the fix (964b88b)
+
+Sol: correctness 9, readability 9, performance 8, tests 8, overall 9; every fix confirmed, nothing
+new. Opus: 8, 8, 8, 7, overall 8; every fix confirmed, and two things the fix itself got wrong,
+fixed in the commit that adds this section:
+
+| Finding | Done |
+|---|---|
+| `log` on the 64 MiB read meter charged the commits its offset skips too, so a deep offset in a large repository (150,000 commits of 600 B, offset 120,000) became MEMORY_LIMIT where it had answered. Skipped commits are never held. | `log` is back on the host-call meter; the commits it returns are counted against 64 MiB as they are kept (`history.ts`). |
+| Nothing tested the new bound on `log`. | A store test: four commits, three with 30 MiB messages; all four refused, two answered, and an offset past 60 MiB of them answered. |
+| The name trim also stripped `\v` and `\f`, which git's `isspace` does not count. | Space, tab, newline and return only. |
+
+Both confirmed that no route stores a blob over 32 MiB, so the MEMORY_LIMIT of `readBlob` can't be
+reached end to end.

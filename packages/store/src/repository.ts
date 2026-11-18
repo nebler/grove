@@ -243,7 +243,7 @@ export class Repository {
     const limit = wholeNumber(opts.limit ?? 20, "limit", 1, MAX_LOG);
     const skip = wholeNumber(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
 
-    return this.#request(readMeter(), (d) => log(d, ref, limit, skip));
+    return this.#request(callMeter(), (d) => log(d, ref, limit, skip));
   }
 
   /** The paths that differ between two commits (or refs), sorted. */

@@ -327,6 +327,20 @@ describe("arguments checked at the door, before any work", () => {
     assert.equal(Buffer.from((await repo.read("main", "small")) ?? []).toString(), "s");
   });
 
+  it("the commits a log returns are held to 64 MiB together; the ones its offset skips are not", async () => {
+    const repo = new Repository(memorySql());
+
+    await repo.init({ defaultBranch: "main" });
+
+    for (const n of ["1", "2", "3"]) await repo.commit({ changes: { f: n }, message: "m".repeat(30 << 20) });
+
+    await repo.commit({ changes: { f: "4" }, message: "small" });
+
+    await assert.rejects(repo.log("main", { limit: 4 }), LimitError);
+    assert.equal((await repo.log("main", { limit: 2 })).length, 2);
+    assert.equal((await repo.log("main", { limit: 1, offset: 3 })).length, 1);
+  });
+
   it("a protocol-v2 advertisement reads no ref; v0's lists them", async () => {
     const { repo, sql } = await countedRepo();
     let refReads = 0;

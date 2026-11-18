@@ -74,9 +74,9 @@ export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITE
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: ITEMS, reach: 0 });
 
 /**
- * A host's read that returns bodies whole (`read`, `readBlob`, `readCommit`, `readTree`, and
- * `log`, whose commits count together): the caller buffers what it gets, so an object over this
- * is refused from its stored size, before it is inflated. Twice
+ * A host's read that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`): the
+ * caller buffers what it gets, so an object over this is refused from its stored size, before
+ * it is inflated. A `log`'s returned commits are held to the same size together (history.ts). Twice
  * Cloudflare's file limit, so the trees on a path's way fit beside the largest file a push stores.
  */
 export const READ_BYTES = 64 << 20;
