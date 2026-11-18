@@ -9,6 +9,7 @@
 import {
   type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
 } from "grove-store";
+import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { actorLog } from "./log.js";
@@ -107,7 +108,9 @@ export const app = actor({
 
       return data === null ? null : Buffer.from(data).toString("base64");
     }),
-    list: (c, ref: string, path: string) => call(() => repoOf(c).list(ref, path)),
+    /** grove-releases' walks, here so each is one call: whether `oid` is on `branch` (HISTORY_DEPTH back), and a commit's files. */
+    inHistory: (c, branch: string, oid: string) => call(() => inHistory(repoOf(c), branch, oid)),
+    files: (c, commit: string) => call(() => filesAt(repoOf(c), commit)),
     log: (c, ref: string, opts: { limit?: number; offset?: number }) => call(() => repoOf(c).log(ref, opts)),
     diff: (c, from: string, to: string) => call(() => repoOf(c).diff(from, to)),
     /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */

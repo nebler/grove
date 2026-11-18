@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { ConflictError, InputError, LimitError, type Limits, NotFoundError, Repository, type Sql } from "grove-store";
 import { forkSql, memorySql } from "grove-store/testing";
-import { type Artifact, type Host, LocalWatch, type PublishInput, type ReleaseRepository, Releases } from "../src/index.js";
+import { type Artifact, type Host, LocalWatch, type PublishInput, type ReleaseRepository, Releases, releaseRepository } from "../src/index.js";
 
 const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 const SERVE = { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 };
@@ -15,7 +15,13 @@ class FakeHost implements Host {
   readonly repos = new Map<string, { sql: Sql; repo: Repository }>();
   /** The next activation (ref move) fails, as a crash between storing and activating would. */
   failNextMove = false;
+  /** Set, the next commit on `releases` waits for it after storing: a publish paused between storing and activating. */
+  pauseAfterStore: Promise<void> | null = null;
   limits = LIMITS;
+
+  get maxArtifactBytes() {
+    return this.limits.maxFileBytes;
+  }
 
   async open(appId: string, create: boolean): Promise<ReleaseRepository | null> {
     let r = this.repos.get(appId);
@@ -34,7 +40,9 @@ class FakeHost implements Host {
   async fork(from: string, to: string): Promise<void> {
     const r = this.repos.get(from);
 
-    assert.ok(r && !this.repos.has(to));
+    assert.ok(r);
+
+    if (this.repos.has(to)) throw new ConflictError(`app ${to}`, null, to);
 
     const sql = await forkSql(r.sql);
 
@@ -51,12 +59,18 @@ class FakeHost implements Host {
 
   #handle(r: Repository): ReleaseRepository {
     return {
-      commit: (c) => r.commit(c),
-      read: (ref, path) => r.read(ref, path),
-      list: (ref, path) => r.list(ref, path),
-      log: (ref, opts) => r.log(ref, opts),
-      resolve: (ref) => r.resolve(ref),
-      diff: (a, b) => r.diff(a, b),
+      ...releaseRepository(r),
+      commit: async (c) => {
+        const result = await r.commit(c);
+        const pause = this.pauseAfterStore;
+
+        if (pause !== null && c.branch === "refs/heads/releases") {
+          this.pauseAfterStore = null;
+          await pause;
+        }
+
+        return result;
+      },
       updateRefs: async (moves) => {
         if (this.failNextMove) {
           this.failNextMove = false;
@@ -65,7 +79,6 @@ class FakeHost implements Host {
 
         return r.updateRefs(moves);
       },
-      limits: r.limits,
     };
   }
 }
@@ -168,12 +181,87 @@ describe("releases", () => {
     assert.ok(outcomes.some((o) => o.status === "fulfilled" && o.value.release === active[0]?.release));
   });
 
-  it("an artifact over the limit and a bad app id are refused with nothing stored", async () => {
+  it("a publish paused between storing and activating while another publish lands: one succeeds, the other is told", async () => {
+    const { host, releases } = setup();
+
+    await releases.publishRelease(input("app", "v0"));
+
+    let resume = () => {};
+
+    host.pauseAfterStore = new Promise((r) => (resume = r));
+
+    const slow = releases.publishRelease(input("app", "slow"));
+
+    while (host.pauseAfterStore !== null) await new Promise((r) => setImmediate(r));
+
+    const fast = await releases.publishRelease(input("app", "fast"));
+
+    resume();
+    await assert.rejects(slow, ConflictError);
+    assert.equal((await releases.loadActiveRelease("app"))?.release, fast.release);
+    assert.deepEqual((await releases.history("app")).map((r) => [r.buildId, r.active]), [["build-fast", true], ["build-slow", false], ["build-v0", false]]);
+  });
+
+  it("a publish paused between storing and activating while a rollback lands: the publish is told, the rollback stands", async () => {
+    const { host, releases } = setup();
+    const v1 = await releases.publishRelease(input("app", "v1"));
+    const v2 = await releases.publishRelease(input("app", "v2"));
+    let resume = () => {};
+
+    host.pauseAfterStore = new Promise((r) => (resume = r));
+
+    const slow = releases.publishRelease(input("app", "v3"));
+
+    while (host.pauseAfterStore !== null) await new Promise((r) => setImmediate(r));
+
+    await releases.rollback("app", v1.release, v2.release);
+    resume();
+    await assert.rejects(slow, ConflictError);
+    assert.equal((await releases.loadActiveRelease("app"))?.release, v1.release);
+  });
+
+  it("a rollback to a commit of `source`, though its files are named release.json and artifact: refused", async () => {
+    const { releases } = setup();
+    const v1 = await releases.publishRelease(input("app", "v1"));
+    const fake = input("app", "fake");
+    const meta = { buildId: "build-fake", hash: fake.artifact.hash, format: fake.artifact.format, entrypoint: fake.artifact.entrypoint, usesRivetKit: false, byteLength: fake.artifact.byteLength, createdAt: 1, source: null };
+    const source = await releases.saveSource("app", { "release.json": JSON.stringify(meta), artifact: "fake" });
+
+    await assert.rejects(releases.rollback("app", source), NotFoundError);
+    await assert.rejects(releases.changes("app", v1.release, source), NotFoundError);
+    assert.equal((await releases.loadActiveRelease("app"))?.release, v1.release);
+  });
+
+  it("a save where a file becomes a directory, and one where a directory becomes a file", async () => {
+    const { host, releases } = setup();
+
+    await releases.saveSource("app", { a: "old", "b/c.ts": "1", "b/d/e.ts": "2" });
+
+    const s2 = await releases.saveSource("app", { "a/b.ts": "new", b: "file" });
+
+    assert.equal(text((await host.repo("app").read(s2, "a/b.ts")) ?? undefined), "new");
+    assert.equal(text((await host.repo("app").read(s2, "b")) ?? undefined), "file");
+
+    const s3 = await releases.saveSource("app", { a: "file again", "b/c.ts": "dir again" });
+
+    assert.equal(text((await host.repo("app").read(s3, "a")) ?? undefined), "file again");
+    assert.equal(text((await host.repo("app").read(s3, "b/c.ts")) ?? undefined), "dir again");
+    assert.deepEqual((await host.repo("app").list(s3, "")).map((e) => e.name), ["a", "b"]);
+    assert.deepEqual((await host.repo("app").list(s3, "b")).map((e) => e.name), ["c.ts"]);
+  });
+
+  it("an artifact over the limit and a bad app id are refused with nothing stored, a first publish's app not even created", async () => {
     const { host, releases } = setup();
 
     host.limits = { ...LIMITS, maxFileBytes: 1024 };
     await assert.rejects(releases.publishRelease(input("app", "x".repeat(1025))), LimitError);
-    assert.equal((await host.repo("app").metrics()).objects, 0);
+    assert.equal(host.repos.has("app"), false);
+    await releases.saveSource("app", { "a.ts": "1" });
+
+    const stored = await host.repo("app").metrics();
+
+    await assert.rejects(releases.publishRelease(input("app", "x".repeat(1025))), LimitError);
+    assert.deepEqual(await host.repo("app").metrics(), stored);
     assert.equal(await releases.loadActiveRelease("app"), undefined);
 
     // Each an artifact Dynamic Apps' loader would refuse.
@@ -188,7 +276,7 @@ describe("releases", () => {
 
     for (const artifact of refused) await assert.rejects(releases.publishRelease({ ...good, artifact }), InputError);
 
-    assert.equal((await host.repo("app").metrics()).objects, 0);
+    assert.deepEqual(await host.repo("app").metrics(), stored);
 
     // Dynamic Apps' rule: lowercase letters, digits and -, a letter or digit first, at most 63.
     for (const id of ["", "../x", "-x", "App", "a.b", "a_b", "a/b", "a b", "a".repeat(64), "ü"]) {

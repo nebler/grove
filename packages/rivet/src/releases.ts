@@ -1,7 +1,7 @@
 // grove-releases on Rivet: each app's repository is an `app` actor (app.ts) keyed [appId], a remix
 // is Rivet's fork of that actor, and the watch follows its `branchMoved` events. Nothing here or in
 // app.ts touches grove-artifacts.
-import { type Change, type CommitInfo, type CommitInput, ConflictError, LimitError, type RefChange, type RefMove, type RefResult, type TreeEntry } from "grove-store";
+import { type Change, type CommitInfo, type CommitInput, ConflictError, LimitError, type RefChange, type RefMove, type RefResult } from "grove-store";
 import type { Host, ReleaseRepository, Watch } from "grove-releases";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
@@ -31,7 +31,8 @@ interface AppHandle {
   commit(input: WireCommit): Promise<{ commit: string; moved: RefChange }>;
   updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }>;
   read(ref: string, path: string): Promise<string | null>;
-  list(ref: string, path: string): Promise<TreeEntry[]>;
+  inHistory(branch: string, oid: string): Promise<boolean>;
+  files(commit: string): Promise<string[]>;
   log(ref: string, opts: { limit?: number; offset?: number }): Promise<CommitInfo[]>;
   diff(from: string, to: string): Promise<Change[]>;
 }
@@ -102,10 +103,10 @@ function repository(h: AppHandle): ReleaseRepository {
 
       return data === null ? null : Buffer.from(data, "base64");
     },
-    list: (ref, path) => call(h.list(ref, path)),
     log: (ref, opts) => call(h.log(ref, opts ?? {})),
     diff: (from, to) => call(h.diff(from, to)),
-    limits: LIMITS,
+    inHistory: (branch, oid) => call(h.inHistory(branch, oid)),
+    files: (commit) => call(h.files(commit)),
   };
 }
 
@@ -124,6 +125,7 @@ async function exists(h: AppHandle): Promise<boolean> {
 
 /** Rivet as grove-releases' host: an app actor per app. */
 export class RivetHost implements Host {
+  readonly maxArtifactBytes = LIMITS.maxFileBytes;
   readonly #apps: AppActors;
   // Apps seen to exist: an app is never deleted, so open() asks Rivet once per app.
   readonly #known = new Set<string>();

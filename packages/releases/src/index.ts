@@ -73,15 +73,71 @@ export interface Release {
   active: boolean;
 }
 
-/** The Repository calls this package makes. grove-store's Repository has them; so can an actor's handle. */
-export type ReleaseRepository = Pick<Repository, "commit" | "read" | "list" | "log" | "resolve" | "updateRefs" | "diff" | "limits">;
+/**
+ * The calls this package makes of an app's repository: grove-store's direct calls, and two that walk
+ * the repository, which a host runs where the repository is (on Rivet, inside the app's actor), so
+ * each is one call. `releaseRepository` makes one of a Repository in this process.
+ */
+export interface ReleaseRepository extends Pick<Repository, "commit" | "read" | "log" | "resolve" | "updateRefs" | "diff"> {
+  /** `inHistory` below. */
+  inHistory(branch: string, oid: string): Promise<boolean>;
+  /** `filesAt` below. */
+  files(commit: string): Promise<string[]>;
+}
 
 /** Where the apps' repositories live: in memory, or one Rivet actor each. */
 export interface Host {
+  /** The largest artifact a release may hold: the largest file the host's repositories store. */
+  readonly maxArtifactBytes: number;
   /** The app's repository; a new, empty one if `create` and there is none, else null. */
   open(appId: string, create: boolean): Promise<ReleaseRepository | null>;
-  /** Makes `to`'s repository a copy of `from`'s as it is now. */
+  /** Makes `to`'s repository a copy of `from`'s as it is now. ConflictError if `to` exists by then. */
   fork(from: string, to: string): Promise<void>;
+}
+
+/** How far back from a branch's tip `inHistory` looks: a release or source older than this many commits isn't found. */
+export const HISTORY_DEPTH = 10_000;
+
+/** Whether `oid` is one of the newest HISTORY_DEPTH commits on `branch`, back along first parents. One walk from the tip. */
+export async function inHistory(repo: Pick<Repository, "resolve" | "readCommit">, branch: string, oid: string): Promise<boolean> {
+  let at = await repo.resolve(branch);
+
+  for (let i = 0; at !== null && i < HISTORY_DEPTH; i++) {
+    if (at === oid) return true;
+
+    at = (await repo.readCommit(at))?.parents[0] ?? null;
+  }
+
+  return false;
+}
+
+/** Every file's path at `commit`. */
+export async function filesAt(repo: Pick<Repository, "list">, commit: string, dir = ""): Promise<string[]> {
+  const out: string[] = [];
+
+  for (const e of await repo.list(commit, dir)) {
+    const path = dir === "" ? e.name : `${dir}/${e.name}`;
+
+    // A directory's mode, as git writes it in a tree.
+    if (e.mode === "40000") out.push(...(await filesAt(repo, commit, path)));
+    else out.push(path);
+  }
+
+  return out;
+}
+
+/** A ReleaseRepository over a Repository in this process. */
+export function releaseRepository(r: Repository): ReleaseRepository {
+  return {
+    commit: (c) => r.commit(c),
+    read: (ref, path) => r.read(ref, path),
+    log: (ref, opts) => r.log(ref, opts),
+    resolve: (ref) => r.resolve(ref),
+    updateRefs: (moves) => r.updateRefs(moves),
+    diff: (from, to) => r.diff(from, to),
+    inHistory: (branch, oid) => inHistory(r, branch, oid),
+    files: (commit) => filesAt(r, commit),
+  };
 }
 
 /**
@@ -133,9 +189,6 @@ const RELEASES = "refs/heads/releases";
 const ACTIVE = "refs/heads/active";
 const ARTIFACT_FILE = "artifact";
 const META_FILE = "release.json";
-
-// The store returns a file whole only up to 64 MiB (its READ_BYTES), whatever the host's limits.
-const MAX_READ = 64 << 20;
 
 // An app id names a repository, and may come from a user. Dynamic Apps' own rule
 // (validateAppId), so no app stored here is one its router or loader refuses.
@@ -200,8 +253,11 @@ export class Releases {
 
     const tip = await repo.resolve(SOURCE);
     const entries: [string, Uint8Array | string | null][] = Object.entries(files);
+    // A file where a written path's directory is ("a" for "a/b.ts") is replaced by that write; deleting it too is refused.
+    // (A directory where a file is written, "a/b.ts" for "a", the store takes with its files' deletions.)
+    const dirs = new Set(Object.keys(files).flatMap(parents));
 
-    if (tip !== null) for (const path of await filesAt(repo, tip, "")) if (!Object.hasOwn(files, path)) entries.push([path, null]);
+    if (tip !== null) for (const path of await repo.files(tip)) if (!Object.hasOwn(files, path) && !dirs.has(path)) entries.push([path, null]);
 
     // fromEntries defines each path as a key, `__proto__` too, where assigning it would set the prototype.
     const changes: CommitInput["changes"] = Object.fromEntries(entries);
@@ -211,29 +267,34 @@ export class Releases {
   }
 
   /**
-   * Dynamic Apps' publishRelease: stores the release on `releases`, then makes it active. A
-   * publish whose buildId and hash are the newest release's reuses it, so a retry after a failed
-   * activation stores nothing twice. ConflictError if `active` moved meanwhile (another publish
-   * or a rollback): the release is stored, in history, and not active. `options.source` names the
-   * source it was built from; NotFoundError if that isn't a commit of the app's `source`.
+   * Dynamic Apps' publishRelease: stores the release on `releases`, then moves `active` from where
+   * it was when the publish began. A publish whose buildId and hash are the newest release's
+   * reuses it, so a retry after a failed activation stores nothing twice. ConflictError if
+   * `active` moved while this one stored (another publish or a rollback, which then stands): the
+   * release is stored, in history, and not active. `options.source` names the source it was built
+   * from; NotFoundError if that isn't one of the newest HISTORY_DEPTH commits of the app's `source`.
    */
   async publishRelease(input: PublishInput, options?: PublishOptions): Promise<{ appId: string; release: string }> {
     const { appId, buildId, artifact, createdAt } = input;
+    const max = this.#host.maxArtifactBytes;
 
     checkAppId(appId);
+
+    // Before the hash, and before the app's repository is created.
+    if (artifact.bytes.length > max) throw new LimitError(`the artifact is ${artifact.bytes.length} bytes, over the limit of ${max} bytes per release`);
+
     checkArtifact(artifact);
 
     const repo = await this.#host.open(appId, true);
 
     if (repo === null) throw new NotFoundError(`no app ${appId}`);
 
-    const max = Math.min(repo.limits.maxFileBytes, MAX_READ);
+    // Read first: storing is the slow step, and what moves `active` meanwhile must not be overwritten.
+    const active = await repo.resolve(ACTIVE);
+    const tip = await repo.resolve(SOURCE);
+    const source = options?.source ?? tip;
 
-    if (artifact.bytes.length > max) throw new LimitError(`the artifact is ${artifact.bytes.length} bytes, over the limit of ${max} bytes per release`);
-
-    const source = options?.source ?? (await repo.resolve(SOURCE));
-
-    if (options?.source !== undefined && !(await inHistory(repo, SOURCE, options.source))) throw new NotFoundError(`${appId}: no source commit ${options.source.slice(0, 100)}`);
+    if (options?.source !== undefined && options.source !== tip && !(await repo.inHistory(SOURCE, options.source))) throw new NotFoundError(`${appId}: no source commit ${options.source.slice(0, 100)}`);
 
     const newest = await repo.resolve(RELEASES);
     const same = newest === null ? null : await readMeta(repo, newest);
@@ -260,8 +321,6 @@ export class Releases {
         message: `release ${buildId}`,
       }));
     }
-
-    const active = await repo.resolve(ACTIVE);
 
     if (active !== release) await this.#activate(appId, repo, release, active);
 
@@ -302,7 +361,7 @@ export class Releases {
     const repo = await this.#repo(appId);
     const active = expect ?? (await repo.resolve(ACTIVE));
 
-    if (!(await inHistory(repo, RELEASES, release))) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
+    if (!(await repo.inHistory(RELEASES, release))) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
 
     if (active === release && expect === undefined) return;
 
@@ -369,23 +428,8 @@ async function readMeta(repo: ReleaseRepository, release: string): Promise<Meta 
   return data === null ? null : parseMeta(data);
 }
 
-/** Whether `oid` is a commit on `branch`: a page of the log at a time, newest first. */
-async function inHistory(repo: ReleaseRepository, branch: string, oid: string): Promise<boolean> {
-  const page = 1000;
-
-  if ((await repo.resolve(branch)) === null) return false;
-
-  for (let offset = 0; ; offset += page) {
-    const commits = await repo.log(branch, { limit: page, offset });
-
-    if (commits.some((c) => c.oid === oid)) return true;
-
-    if (commits.length < page) return false;
-  }
-}
-
 async function sourceOf(repo: ReleaseRepository, appId: string, release: string): Promise<string> {
-  const meta = (await inHistory(repo, RELEASES, release)) ? await readMeta(repo, release) : null;
+  const meta = (await repo.inHistory(RELEASES, release)) ? await readMeta(repo, release) : null;
 
   if (meta === null) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
 
@@ -394,17 +438,9 @@ async function sourceOf(repo: ReleaseRepository, appId: string, release: string)
   return meta.source;
 }
 
-/** Every file's path under `dir` at `commit`. */
-async function filesAt(repo: ReleaseRepository, commit: string, dir: string): Promise<string[]> {
-  const out: string[] = [];
+/** The directories `path` is in: "a/b/c" is in "a" and "a/b". */
+function parents(path: string): string[] {
+  const parts = path.split("/");
 
-  for (const e of await repo.list(commit, dir)) {
-    const path = dir === "" ? e.name : `${dir}/${e.name}`;
-
-    // A directory's mode, as git writes it in a tree.
-    if (e.mode === "40000") out.push(...(await filesAt(repo, commit, path)));
-    else out.push(path);
-  }
-
-  return out;
+  return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
 }
