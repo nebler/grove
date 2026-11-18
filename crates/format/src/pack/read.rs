@@ -20,7 +20,7 @@ use crate::delta::{self, DeltaError};
 use crate::object::{hash, ObjectId, ObjectType};
 use crate::zlib::{self, ZlibError};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 /// The most bytes of delta bases held at once. A pack can make many large ones from few bytes
@@ -303,6 +303,11 @@ pub struct Reader<'p> {
     held: HeldBases,
     /// The base the caller has been asked for and has not answered.
     asked: Option<ObjectId>,
+    /// Every id asked for so far, so that none is asked twice.
+    asked_before: BTreeSet<ObjectId>,
+    /// The ids the caller said it does not have, in the order asked. A delta on one of them may
+    /// still be resolved: a later entry of the pack can make it.
+    lacked: Vec<ObjectId>,
     failed: Option<ReadError>,
 }
 
@@ -330,6 +335,8 @@ impl<'p> Reader<'p> {
                 bytes: 0,
             },
             asked: None,
+            asked_before: BTreeSet::new(),
+            lacked: Vec::new(),
             failed: None,
         };
 
@@ -384,15 +391,16 @@ impl<'p> Reader<'p> {
             .extend(self.waiting.remove(&key).unwrap_or_default());
     }
 
-    /// Answers [`Step::NeedBase`]: there is no such object, so the pack cannot be read, and the
-    /// next step says so.
+    /// Answers [`Step::NeedBase`]: there is no such object. The read goes on, because another
+    /// entry of the pack may make it, as git's `index-pack --fix-thin` allows; if deltas still
+    /// wait for it at the end, the read fails with [`ReadError::MissingBase`].
     pub fn no_base(&mut self) {
-        let error = match self.asked.take() {
-            Some(id) => ReadError::MissingBase(id),
-            None => ReadError::UnaskedBase,
-        };
-
-        self.failed.get_or_insert(error);
+        match self.asked.take() {
+            Some(id) => self.lacked.push(id),
+            None => {
+                self.failed.get_or_insert(ReadError::UnaskedBase);
+            }
+        }
     }
 
     fn step(&mut self) -> Result<Step<'p>, ReadError> {
@@ -427,7 +435,7 @@ impl<'p> Reader<'p> {
                 self.next_outside += 1;
 
                 if let Kind::RefDelta(id) = e.kind {
-                    if self.waiting.contains_key(&Key::Id(id)) {
+                    if self.waiting.contains_key(&Key::Id(id)) && self.asked_before.insert(id) {
                         self.asked = Some(id);
                     }
                 }
@@ -438,7 +446,17 @@ impl<'p> Reader<'p> {
             let deltas = self.waiting.values().map(Vec::len).sum();
 
             if deltas > 0 {
-                return Err(ReadError::Unresolved { deltas });
+                // The first base the caller lacked that deltas still wait for, if one does:
+                // that is what the pusher left out.
+                let lacked = self
+                    .lacked
+                    .iter()
+                    .find(|&&id| self.waiting.contains_key(&Key::Id(id)));
+
+                return Err(match lacked {
+                    Some(&id) => ReadError::MissingBase(id),
+                    None => ReadError::Unresolved { deltas },
+                });
             }
 
             return Ok(Step::Done(self.count));

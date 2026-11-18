@@ -466,3 +466,86 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
     assert!(9 * size > BASE_BYTES);
     assert_eq!(read(&pack).err(), Some(ReadError::BasesTooLarge));
 }
+
+/// Blobs "x", "xy", "xyy" and so on: each the one before it and a "y".
+fn blob_chain(n: usize) -> Vec<(ObjectId, Vec<u8>)> {
+    (1..=n)
+        .map(|len| {
+            let data = [&b"x"[..], &b"y".repeat(len - 1)].concat();
+
+            (hash(ObjectType::Blob, &data), data)
+        })
+        .collect()
+}
+
+/// A thin pack of ref-deltas, entry `i` making `blobs[made[i]]` from the blob before it.
+fn thin_pack(blobs: &[(ObjectId, Vec<u8>)], made: &[usize]) -> Vec<u8> {
+    let deltas: Vec<Vec<u8>> = made
+        .iter()
+        .map(|&i| append_delta(blobs[i - 1].1.len(), b"y"))
+        .collect();
+    let zs: Vec<Vec<u8>> = deltas.iter().map(|d| deflate(d).unwrap()).collect();
+    let entries: Vec<Entry<'_>> = made
+        .iter()
+        .zip(deltas.iter().zip(&zs))
+        .map(|(&i, (delta, z))| Entry::Delta {
+            id: blobs[i].0,
+            base: blobs[i - 1].0,
+            size: delta.len(),
+            z,
+        })
+        .collect();
+
+    write_pack(&entries, false)
+}
+
+/// What `git index-pack --stdin --fix-thin` says of `pack` in a repository that has `has`.
+fn git_fixes_thin(pack: &[u8], has: &[u8]) -> Result<(), String> {
+    let git = Git::new();
+
+    git.bytes(has, &["hash-object", "-w", "--stdin"]);
+    git.try_bytes(pack, &["index-pack", "--stdin", "--fix-thin"])
+        .map(|_| ())
+}
+
+#[test]
+fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_does() {
+    let blobs = blob_chain(4);
+    let outside = HashMap::from([(blobs[0].0, (ObjectType::Blob, blobs[0].1.clone()))]);
+    let ids = |is: &[usize]| is.iter().map(|&i| blobs[i].0).collect::<Vec<_>>();
+
+    // [made, order asked, order handed on]
+    let cases: [(&[usize], &[usize], &[usize]); 3] = [
+        (&[2, 1], &[1, 0], &[1, 2]),
+        (&[1, 2], &[0], &[1, 2]),
+        (&[3, 2, 1], &[2, 1, 0], &[1, 2, 3]),
+    ];
+
+    for (made, asked, order) in cases {
+        let pack = thin_pack(&blobs, made);
+        let read = read_all(&pack, &outside, NO_LIMITS).unwrap();
+
+        assert_eq!(read.asked, ids(asked), "{made:?}");
+        assert_eq!(read.order, ids(order), "{made:?}");
+        assert_eq!(git_fixes_thin(&pack, &blobs[0].1), Ok(()), "{made:?}");
+
+        // Without a: refused, by git and here, for the first base the caller lacked.
+        assert!(git_fixes_thin(&pack, b"other").is_err(), "{made:?}");
+        assert_eq!(
+            read_all(&pack, &HashMap::new(), NO_LIMITS).err(),
+            Some(ReadError::MissingBase(ids(&asked[..1])[0])),
+            "{made:?}"
+        );
+    }
+}
+
+#[test]
+fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
+    let blobs = blob_chain(2);
+    let pack = thin_pack(&blobs, &[1, 1]);
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+
+    assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
+    reader.no_base();
+    assert_eq!(reader.next(), Err(ReadError::MissingBase(blobs[0].0)));
+}
