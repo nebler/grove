@@ -176,7 +176,7 @@ export function fileArgs(args: unknown): FileArgs {
   const nonEmpty = (v: unknown, what: string) => {
     if (!isText(v) || v === "") return fail("INVALID_INPUT", `${what} must be a non-empty string`);
 
-    return v.length > MAX_NAME ? fail("INVALID_INPUT", `${what} is over 4,096 bytes`) : v;
+    return v.length > MAX_NAME ? fail("INVALID_INPUT", `${what} is over 4,096 characters`) : v;
   };
 
   for (const k of Object.keys(a)) if (k !== "ref" && k !== "path") fail("INVALID_INPUT", `unknown option: ${k}`);
