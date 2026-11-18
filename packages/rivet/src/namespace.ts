@@ -63,7 +63,10 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
 
         if (e.code === "fork_too_deep") return "too-deep";
 
-        // An overloaded try made it before it answered: Rivet makes one child per key.
+        // The key is a new incarnation's, which nothing else forks into, so a duplicate can only
+        // be an earlier try of this call that made the child though its answer was an error.
+        // Not seen after an overload (repros/02-fork-ambiguity.mjs: 46 refusals in 4,080 forks,
+        // none left a child); RivetKit's client says a timed-out fork can leave one.
         if (e.code !== "duplicate_key") throw e;
       }
 

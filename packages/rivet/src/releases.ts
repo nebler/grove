@@ -186,9 +186,10 @@ export class RivetHost implements Host {
 
       if (e.code !== "duplicate_key") throw e;
 
-      // Without an overloaded try, someone else made `to` since remix looked. After one, which may
-      // or may not have made it, `to` is this remix's if it is a copy of `from` as it was read
-      // above; else (a publish, a save or another remix made it), or unread, the caller is told.
+      // Without a failed try, someone else made `to` since remix looked. After one, `to` is this
+      // remix's if it is a copy of `from` as it was read above; else (a publish, a save or another
+      // remix made it), or unread, the caller is told. An overload was never seen to leave a child
+      // (repros/02-fork-ambiguity.mjs), so this guards the case RivetKit's client warns of.
       const target = this.#apps.get([to]);
 
       if (!overloaded || !(await hasRefs(target, copied))) throw new ConflictError(`app ${to}`, null, await target.resolve().catch(() => null));
