@@ -7,3 +7,4 @@
 pub mod delta;
 pub mod object;
 pub mod pktline;
+pub mod zlib;
