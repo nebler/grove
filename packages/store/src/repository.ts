@@ -1,7 +1,8 @@
 // A repository in one SQL database: git's objects and refs, files and history over them, packs in
 // and out. A host keeps one Repository per database for the database's life (an actor's, a Durable
 // Object's), because its lock (lock.ts) is what keeps gc apart from every request: every public
-// method takes the lock, and none calls another.
+// method takes the lock, and none calls another. A git request calls several in turn, each with
+// its own share (git-http.ts says why a gc between them is safe).
 //
 // Each public method is a door. It checks its arguments before any work, then makes the request's
 // Db (db.ts) with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp

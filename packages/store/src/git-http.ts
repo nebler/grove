@@ -1,6 +1,10 @@
 // Git's smart HTTP protocol, for any host: fetch over protocol v2 (and v0/v1 for old clients),
 // push over v1, which is all git uses for push. Every step calls a public Repository method,
 // passing the request's one meter, so a request is metered as one however many methods it calls.
+// Each method holds its own share of the lock, so a gc can run between two of them (`have` and
+// `send`, `refs` and a tag's `peel`). That is safe: `send` refuses a want no ref reaches under its
+// own share, a common commit gc deleted meanwhile only makes the pack larger, and a tag deleted
+// meanwhile only drops its peeled line.
 //
 // A fetch (`git clone`, `git fetch`):
 //   1. GET info/refs?service=git-upload-pack: the advertisement. Under v2 it lists capabilities
