@@ -13,7 +13,7 @@
 //
 // This package uses only the store's direct calls (commit, read, log, diff, ref moves), not git.
 import { createHash } from "node:crypto";
-import { type Change, type CommitInput, ConflictError, InputError, LimitError, NotFoundError, type Repository } from "grove-store";
+import { type Change, type CommitInput, ConflictError, InputError, LimitError, MAX_PATH, NotFoundError, type Repository } from "grove-store";
 
 // The shapes below mirror @rivet-dev/dynamic-apps-core@0.3.2's createDynamicApps hooks, declared
 // here structurally so this package doesn't depend on it. demo/dynamic-apps typechecks them
@@ -95,6 +95,9 @@ export interface Host {
   fork(from: string, to: string): Promise<void>;
 }
 
+/** The most files a source may hold: Dynamic Apps' own (`maxFiles`, fixed at 2,000 in 0.3.2). */
+export const MAX_SOURCE_FILES = 2_000;
+
 /** How far back from a branch's tip `inHistory` looks: a release or source older than this many commits isn't found. */
 export const HISTORY_DEPTH = 10_000;
 
@@ -146,7 +149,8 @@ export function releaseRepository(r: Repository): ReleaseRepository {
  * included, since moves made while none was open are not sent: a move is never missed, at the cost
  * of a reload. It never stays dead: a connection that fails or drops is tried again until
  * unsubscribed. `watch` returns the unsubscribe once the subscription is live, or once its first
- * try has failed (on Rivet: the app has no actor yet); then the first open calls `changed`.
+ * try has failed in any way (on Rivet: no actor yet, a refused connection, no answer in 20 s);
+ * then the first open calls `changed`.
  * `moved` is how this process reports the moves it made; a watch fed by the repository's own
  * events (an actor's ref moves) leaves it out.
  */
@@ -250,17 +254,24 @@ export class Releases {
   async saveSource(appId: string, files: Record<string, Uint8Array | string>, message = "deploy"): Promise<string> {
     checkAppId(appId);
 
+    const written = Object.keys(files);
+
+    // Before anything is created or a path is looked at past its length: names are a user's.
+    if (written.length > MAX_SOURCE_FILES) throw new LimitError(`${written.length} files, over the limit of ${MAX_SOURCE_FILES} per source`);
+
+    for (const path of written) if (path.length > MAX_PATH || Buffer.byteLength(path) > MAX_PATH) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+
     const repo = await this.#host.open(appId, true);
 
     if (repo === null) throw new NotFoundError(`no app ${appId}`);
 
     const tip = await repo.resolve(SOURCE);
     const entries: [string, Uint8Array | string | null][] = Object.entries(files);
+    const sorted = written.toSorted();
+
     // A file where a written path's directory is ("a" for "a/b.ts") is replaced by that write; deleting it too is refused.
     // (A directory where a file is written, "a/b.ts" for "a", the store takes with its files' deletions.)
-    const dirs = new Set(Object.keys(files).flatMap(parents));
-
-    if (tip !== null) for (const path of await repo.files(tip)) if (!Object.hasOwn(files, path) && !dirs.has(path)) entries.push([path, null]);
+    if (tip !== null) for (const path of await repo.files(tip)) if (!Object.hasOwn(files, path) && !hasUnder(sorted, path)) entries.push([path, null]);
 
     // fromEntries defines each path as a key, `__proto__` too, where assigning it would set the prototype.
     const changes: CommitInput["changes"] = Object.fromEntries(entries);
@@ -288,16 +299,17 @@ export class Releases {
 
     checkArtifact(artifact);
 
-    const repo = await this.#host.open(appId, true);
+    // A source names a commit of an app that exists: a first publish told one creates nothing.
+    const repo = await this.#host.open(appId, options?.source === undefined);
 
-    if (repo === null) throw new NotFoundError(`no app ${appId}`);
+    if (repo === null) throw new NotFoundError(`${appId}: no source commit ${options?.source?.slice(0, 100)} (no app ${appId})`);
 
     // Read first: storing is the slow step, and what moves `active` meanwhile must not be overwritten.
     const active = await repo.resolve(ACTIVE);
     const tip = await repo.resolve(SOURCE);
     const source = options?.source ?? tip;
 
-    if (options?.source !== undefined && options.source !== tip && !(await repo.inHistory(SOURCE, options.source))) throw new NotFoundError(`${appId}: no source commit ${options.source.slice(0, 100)}`);
+    if (options?.source !== undefined && options.source !== tip && !(await repo.inHistory(SOURCE, options.source))) throw new NotFoundError(`${appId}: no source commit ${options.source.slice(0, 100)} in the newest ${HISTORY_DEPTH} (older ones aren't searched)`);
 
     const newest = await repo.resolve(RELEASES);
     const same = newest === null ? null : await readMeta(repo, newest);
@@ -364,7 +376,7 @@ export class Releases {
     const repo = await this.#repo(appId);
     const active = expect ?? (await repo.resolve(ACTIVE));
 
-    if (!(await repo.inHistory(RELEASES, release))) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
+    if (!(await repo.inHistory(RELEASES, release))) throw new NotFoundError(notARelease(appId, release));
 
     if (active === release && expect === undefined) return;
 
@@ -431,19 +443,35 @@ async function readMeta(repo: ReleaseRepository, release: string): Promise<Meta 
   return data === null ? null : parseMeta(data);
 }
 
+/** Not found by `inHistory`: no such release, or one older than it searches, which it can't tell apart. */
+const notARelease = (appId: string, release: string) => `${appId}: no release ${release.slice(0, 100)} in the newest ${HISTORY_DEPTH} (older ones aren't searched)`;
+
 async function sourceOf(repo: ReleaseRepository, appId: string, release: string): Promise<string> {
   const meta = (await repo.inHistory(RELEASES, release)) ? await readMeta(repo, release) : null;
 
-  if (meta === null) throw new NotFoundError(`${appId}: no release ${release.slice(0, 100)}`);
+  if (meta === null) throw new NotFoundError(notARelease(appId, release));
 
   if (meta.source === null) throw new NotFoundError(`${appId}: release ${release} has no saved source`);
 
   return meta.source;
 }
 
-/** The directories `path` is in: "a/b/c" is in "a" and "a/b". */
-function parents(path: string): string[] {
-  const parts = path.split("/");
+/**
+ * Whether one of `sorted` is under the directory `dir`. The paths that start with `dir/` are
+ * together in sorted order, so a binary search finds the first: work in `dir`'s length times log n,
+ * where listing every path's directories would be its length squared.
+ */
+function hasUnder(sorted: string[], dir: string): boolean {
+  const prefix = `${dir}/`;
+  let lo = 0;
+  let hi = sorted.length;
 
-  return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+
+    if ((sorted[mid] ?? "") < prefix) lo = mid + 1;
+    else hi = mid;
+  }
+
+  return sorted[lo]?.startsWith(prefix) ?? false;
 }

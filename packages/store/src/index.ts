@@ -10,7 +10,7 @@ export type { CommitInput, Person } from "./commit.js";
 
 export type { Change, CommitInfo } from "./history.js";
 
-export type { PathStat } from "./files.js";
+export { MAX_PATH, type PathStat } from "./files.js";
 
 export { type Access, type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "./git-http.js";
 

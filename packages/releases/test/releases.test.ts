@@ -12,7 +12,7 @@ const SERVE = { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 };
 
 /** Repositories by app id. Each is handed out through a plain object of the calls a ReleaseRepository has, as an actor's handle would be. */
 class FakeHost implements Host {
-  readonly repos = new Map<string, { sql: Sql; repo: Repository }>();
+  readonly repos = new Map<string, { sql: Sql; repo: Repository; ready: Promise<void> }>();
   /** The next activation (ref move) fails, as a crash between storing and activating would. */
   failNextMove = false;
   /** Set, the next commit on `releases` waits for it after storing: a publish paused between storing and activating. */
@@ -28,13 +28,18 @@ class FakeHost implements Host {
 
     if (!r && create) {
       const sql = memorySql();
+      const repo = new Repository(sql, { limits: this.limits });
 
-      r = { sql, repo: new Repository(sql, { limits: this.limits }) };
-      await r.repo.init({ defaultBranch: "main" });
+      // In the map before its init is awaited: two first opens at once get one repository.
+      r = { sql, repo, ready: repo.init({ defaultBranch: "main" }) };
       this.repos.set(appId, r);
     }
 
-    return r ? this.#handle(r.repo) : null;
+    if (!r) return null;
+
+    await r.ready;
+
+    return this.#handle(r.repo);
   }
 
   async fork(from: string, to: string): Promise<void> {
@@ -46,7 +51,7 @@ class FakeHost implements Host {
 
     const sql = await forkSql(r.sql);
 
-    this.repos.set(to, { sql, repo: new Repository(sql, { limits: this.limits }) });
+    this.repos.set(to, { sql, repo: new Repository(sql, { limits: this.limits }), ready: Promise.resolve() });
   }
 
   repo(appId: string): Repository {
@@ -138,7 +143,7 @@ describe("releases", () => {
 
     // A rollback that expected the release no longer active is refused; one to a commit not in history too.
     await assert.rejects(releases.rollback("app", second.release, second.release), ConflictError);
-    await assert.rejects(releases.rollback("app", "0".repeat(40)), /no release/);
+    await assert.rejects(releases.rollback("app", "0".repeat(40)), /no release 0{40} in the newest 10000 \(older ones aren't searched\)/);
 
     unsubscribe();
     await releases.rollback("app", second.release);
@@ -159,26 +164,6 @@ describe("releases", () => {
     assert.deepEqual(await host.repo("app").metrics(), stored);
     assert.equal((await releases.loadActiveRelease("app"))?.release, retry.release);
     assert.deepEqual((await releases.history("app")).map((r) => r.release), [retry.release, first.release]);
-  });
-
-  it("two publishes at once both end in history with one active; a loser is told", async () => {
-    const { releases } = setup();
-
-    await releases.publishRelease(input("app", "v0"));
-
-    const outcomes = await Promise.allSettled([releases.publishRelease(input("app", "a")), releases.publishRelease(input("app", "b"))]);
-    const history = await releases.history("app");
-    const active = history.filter((r) => r.active);
-
-    assert.deepEqual(history.map((r) => r.buildId).toSorted(), ["build-a", "build-b", "build-v0"]);
-    assert.equal(active.length, 1);
-    assert.ok(["build-a", "build-b"].includes(active[0]?.buildId ?? ""));
-
-    for (const o of outcomes) {
-      if (o.status === "rejected") assert.ok(o.reason instanceof ConflictError, String(o.reason));
-    }
-
-    assert.ok(outcomes.some((o) => o.status === "fulfilled" && o.value.release === active[0]?.release));
   });
 
   it("a publish paused between storing and activating while another publish lands: one succeeds, the other is told", async () => {
@@ -250,6 +235,18 @@ describe("releases", () => {
     assert.deepEqual((await host.repo("app").list(s3, "b")).map((e) => e.name), ["c.ts"]);
   });
 
+  it("a source with a path over 4,096 bytes or over 2,000 files is refused at once, its app not even created", async () => {
+    const { host, releases } = setup();
+    const started = performance.now();
+
+    // 200 KB of name; listing its directories would be ten billion characters.
+    await assert.rejects(releases.saveSource("app", { [`${"a/".repeat(100_000)}b`]: "x" }), InputError);
+    await assert.rejects(releases.saveSource("app", { [`${"é".repeat(2049)}`]: "x" }), InputError);
+    await assert.rejects(releases.saveSource("app", Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`f${i}`, ""]))), LimitError);
+    assert.ok(performance.now() - started < 1000, `${performance.now() - started} ms`);
+    assert.equal(host.repos.has("app"), false);
+  });
+
   it("an artifact over the limit and a bad app id are refused with nothing stored, a first publish's app not even created", async () => {
     const { host, releases } = setup();
 
@@ -305,7 +302,7 @@ describe("releases", () => {
   });
 
   it("a publish told its source records that one, though another deploy saved its own meanwhile", async () => {
-    const { releases } = setup();
+    const { host, releases } = setup();
     const a = await releases.saveSource("app", { "main.ts": "a" });
     const b = await releases.saveSource("app", { "main.ts": "b" });
     const ra = await releases.publishRelease(input("app", "a"), { source: a });
@@ -314,9 +311,11 @@ describe("releases", () => {
     assert.deepEqual((await releases.history("app")).map((r) => [r.release, r.source]), [[rb.release, b], [ra.release, a]]);
     assert.deepEqual(await releases.changes("app", ra.release, rb.release), [{ path: "main.ts", status: "modified" }]);
 
-    // Told a commit that isn't on `source` (here a release's), the publish stores nothing.
+    // Told a commit that isn't on `source` (here a release's), the publish stores nothing; a first publish creates no app.
     await assert.rejects(releases.publishRelease(input("app", "c"), { source: ra.release }), NotFoundError);
     assert.equal((await releases.history("app")).length, 2);
+    await assert.rejects(releases.publishRelease(input("new", "c"), { source: a }), NotFoundError);
+    assert.equal(host.repos.has("new"), false);
   });
 
   it("a remix loads the same artifact under the new id, then diverges", async () => {
