@@ -25,6 +25,7 @@ git -C ~/some-repo push http://x:<token>@127.0.0.1:8787/demo/hello.git main
 npx tsx scripts/api.ts demo fork hello hello-fork     # prints the fork's remote and token
 git clone http://x:<fork token>@127.0.0.1:8787/demo/hello-fork.git
 npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list, commit, log, diff
+npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's reads, in its shapes
 ```
 
 ## Packages
@@ -35,9 +36,10 @@ npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list
   any host. Knows nothing of Rivet.
 - `packages/artifacts` (`grove-artifacts`): Cloudflare Artifacts' rules: a `Namespace` on SQL
   (repos by incarnation id, the operations that make and delete them, tokens), the create, fork and
-  delete flows over a `RepoHost`, names, limits and error codes.
-- `packages/rivet` (`grove-rivet`): the host. A repo actor per repository and a namespace actor per
-  namespace, `branchMoved` events for every ref change, gc on a schedule, and a front door that maps
+  delete flows over a `RepoHost`, Cloudflare's reads of a repo (`log`, `readCommit`, `readTree`,
+  `readBlob`, `readFile`) over the store's, names, limits and error codes.
+- `packages/rivet` (`grove-rivet`): the host. A repo actor per repository (Cloudflare's reads are
+  its `artifacts*` actions) and a namespace actor per namespace (`info(name, id)`), `branchMoved` events for every ref change, gc on a schedule, and a front door that maps
   `/<namespace>/<repo>.git` to the repo's actor.
 - OpenOrange's `env.ARTIFACTS` binding is the other host, on Durable Objects (branch
   `feat/artifacts-binding` of OpenOrange).

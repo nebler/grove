@@ -150,6 +150,14 @@ then the host destroys the actor; a crash between leaves the tombstone, which th
 binding call. OpenOrange can't destroy an object, so it empties the database (`Repository.clear`),
 which then refuses every write.
 
+**Reads** (Cloudflare's `log`, `readCommit`, `readTree`, `readBlob`, `readFile`): the host checks
+the arguments (`logOpts`, `checkHash`, `fileArgs` in grove-artifacts `input.ts`), then `reads.ts`
+calls the store's `log`, `readCommit`, `readTree`, `readBlob` or `read` and turns the result into
+Cloudflare's shape. The store reads only what a ref has reached, so a refused push's objects and a
+fork's dropped branches stay hidden. In grove-rivet they are the repo actor's `artifacts*` actions;
+the actor is keyed by its incarnation, so a handle read before a delete never reaches a repo made
+later under the name. `info()` is the namespace's `info(name, id)`, a lookup of that incarnation.
+
 ## After a crash
 
 | Stopped during | Left behind | What happens next |
@@ -178,7 +186,9 @@ The store's own (`meter.ts` and beside the code that uses them):
 | body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
 
 Also: delta bases held at once 256 MiB; a push's own bodies kept for its check 64 MiB; haves looked
-at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a
+at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a read
+that returns one body whole (`read`, `readBlob`) 64 MiB, refused from the stored size before it
+is inflated (MEMORY_LIMIT in grove-artifacts); a
 `.gitmodules` 1 MiB; sent delta chains 50 deep; a gc waits 15 s for requests; an unread pack is
 aborted after 30 s.
 
@@ -212,3 +222,21 @@ aborted after 30 s.
 - **Not built:** `import()` from another git server, the REST API, durable events (`branchMoved` is a
   broadcast, not a delivery), shallow clones, protocol v2 for push (git doesn't use it), Cloudflare's
   100,000 entries per folder and per-repo quotas.
+
+## Not confirmed against Cloudflare
+
+Cloudflare's declarations don't settle these, and no account was used to probe them; grove chose
+the conservative answer.
+
+- `CREATE_IN_PROGRESS` has no number on Cloudflare's errors page: its `numericCode` is 0.
+- `log`: a `limit` of 0, a negative or fractional `limit` or `offset`, an empty `ref` or an unknown
+  option is INVALID_INPUT; a `limit` over 1,000 is cut to 1,000.
+- `readCommit` and `readTree` of an object of another type answer null, as `readBlob` does.
+- A read whose stored data is too large (a blob over 64 MiB, a tree over 262,144 entries, a `log`
+  walking past 262,144 commits with its offset) is MEMORY_LIMIT.
+- A ref or path over 4,096 bytes, or a ref over 1,000 characters in `log`, is INVALID_INPUT.
+- `readFile`'s type is `text/plain;charset=utf-8` for UTF-8 without a NUL (HTML, SVG and
+  JavaScript included), else `application/octet-stream`; the name's extension is never read. A
+  symlink reads as its target's path, not followed.
+- A grove-rivet handle to a deleted repo reads its old data until the actor is destroyed, which
+  the delete does next (or the namespace's next wake, if that failed).
