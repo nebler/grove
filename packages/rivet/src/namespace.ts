@@ -9,6 +9,7 @@ import { RivetError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
 import { actorLog } from "./log.js";
+import { retryingOverload } from "./overload.js";
 import type { registry } from "./registry.js";
 import type { RepoInput } from "./repo.js";
 
@@ -37,23 +38,6 @@ interface RepoHandle {
   fetch(path: string, init?: RequestInit): Promise<Response>;
   info(): Promise<object>;
   destroy(): Promise<boolean>;
-}
-
-/**
- * Runs `step` again while Rivet's storage answers "overloaded" (a volume in transition, as a
- * source's is for a moment after it was forked; it asks for 100 ms), at most 50 times. Only for
- * steps safe to repeat.
- */
-async function retryingOverload<T>(step: () => Promise<T>): Promise<T> {
-  for (let tries = 1; ; tries++) {
-    try {
-      return await step();
-    } catch (e) {
-      if (!(RivetError.isRivetError(e) && e.code === "overloaded") || tries === 50) throw e;
-
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  }
 }
 
 /**

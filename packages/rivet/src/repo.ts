@@ -6,7 +6,7 @@ import {
   readFile, readLog, readTree, refMoves,
 } from "grove-artifacts";
 import {
-  type Access, type CommitInput, LimitError, type RefChange, type RefMove, Repository, type Sql, gitHttp,
+  type Access, type CommitInput, LimitError, type RefMove, Repository, type Sql, gitHttp,
 } from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
@@ -15,17 +15,7 @@ import { actorLog } from "./log.js";
 import type { registry } from "./registry.js";
 import { checkPageCache } from "./sqlite-settings.js";
 import { pauseHooks, testHooksOn } from "./test-hooks.js";
-
-// How long after a write that may have left objects no ref reaches (a refused or killed push, a
-// deleted or rewound branch) a gc collects them. Many writes share one gc.
-const GC_DELAY_MS = Number(process.env.GROVE_GC_DELAY_MS ?? 10 * 60_000);
-
-// A fork may hold its source's dead objects, a crash may leave objects in quarantine: collected
-// soon after.
-const GC_SOON_MS = 1000;
-
-// A gc that waited too long for the requests under way (Repository.gc) tries again this soon.
-const GC_RETRY_MS = 60_000;
+import { GC_SOON_MS, type UpkeepCtx, announce, gcIfNeeded, runGc } from "./upkeep.js";
 
 export interface RepoInput {
   defaultBranch: string;
@@ -37,20 +27,11 @@ interface Vars {
   pauseArmed: boolean;
 }
 
-interface BranchMoved {
-  branch: string;
-  from: string | null;
-  to: string | null;
-}
-
 /** The part of the actor's context the helpers below use (inferring it from `repo` is circular). */
-interface Ctx {
+interface Ctx extends UpkeepCtx {
   db: Sql;
   vars: Vars;
-  state: { gcAt: number };
   key: string[];
-  schedule: { after(ms: number, action: string): Promise<string> };
-  broadcast(name: "branchMoved", event: BranchMoved): void;
 }
 
 /** This actor's Repository: one for the actor's life, since its lock keeps gc apart from every request. */
@@ -62,23 +43,6 @@ function repoOf(c: Ctx): Repository {
   }
 
   return c.vars.repo;
-}
-
-function announce(c: Ctx, moved: RefChange[]) {
-  for (const m of moved) c.broadcast("branchMoved", { branch: m.name, from: m.from, to: m.to });
-}
-
-/** Schedules a gc unless one is due by then; `gcAt` is actor state, which survives restarts as the schedule does. */
-async function scheduleGc(c: Ctx, ms: number) {
-  if (c.state.gcAt > Date.now() && c.state.gcAt <= Date.now() + ms) return;
-
-  await c.schedule.after(ms, "gc");
-  c.state.gcAt = Date.now() + ms;
-}
-
-/** After a write, and on wake: a gc if the repository says one is needed (Repository.needsGc). Safe to repeat. */
-async function gcIfNeeded(c: Ctx, ms = GC_DELAY_MS) {
-  if (await repoOf(c).needsGc()) await scheduleGc(c, ms);
 }
 
 function credentials(req: Request): string | null {
@@ -108,7 +72,7 @@ export const repo = actor({
   // a ref move meanwhile may reach some of them, which reads by id miss until gc takes them out of quarantine.
   onWake: async (c) => {
     checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
-    await gcIfNeeded(c, GC_SOON_MS);
+    await gcIfNeeded(c, repoOf(c), GC_SOON_MS);
   },
   onRequest: async (c, req) => {
     const url = new URL(req.url);
@@ -155,7 +119,7 @@ export const repo = actor({
       return response;
     } finally {
       // A push that threw, too: what it stored waits in quarantine.
-      if (url.pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c);
+      if (url.pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c, repoOf(c));
     }
   },
   actions: {
@@ -177,7 +141,7 @@ export const repo = actor({
 
       // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
       announce(c, [result.moved]);
-      await gcIfNeeded(c);
+      await gcIfNeeded(c, repoOf(c));
 
       return result;
     }),
@@ -185,7 +149,7 @@ export const repo = actor({
       const result = await repoOf(c).updateRefs(refMoves(moves));
 
       announce(c, result.moved);
-      await gcIfNeeded(c);
+      await gcIfNeeded(c, repoOf(c));
 
       return result;
     }),
@@ -206,19 +170,11 @@ export const repo = actor({
     artifactsReadBlob: (c, hash: string) => action(async () => readBlob(repoOf(c), checkHash(hash))),
     artifactsReadFile: (c, args: FileArgs) => action(async () => readFile(repoOf(c), fileArgs(args))),
     /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
-    gc: (c) => action(async () => {
-      c.state.gcAt = 0;
-
-      const result = await repoOf(c).gc();
-
-      if ("deferred" in result) await scheduleGc(c, GC_RETRY_MS);
-
-      return result;
-    }),
+    gc: (c) => action(() => runGc(c, repoOf(c))),
     /** A new fork's or clone's last write: its policy (Repository.seal); a gc soon for what a fork holds of its source's dead objects. */
     seal: (c, policy: ForkPolicy) => action(async () => {
       await applyForkPolicy(repoOf(c), forkPolicy(policy));
-      await gcIfNeeded(c, GC_SOON_MS);
+      await gcIfNeeded(c, repoOf(c), GC_SOON_MS);
     }),
     /** Test runs only (GROVE_TEST_HOOKS=1): this repo's next push pauses after its first object batch. */
     armPause: (c) => action(async () => {
