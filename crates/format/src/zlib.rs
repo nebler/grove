@@ -32,6 +32,9 @@ pub enum ZlibError {
     Deflate,
     /// No memory could be had for `size` bytes of output.
     OutOfMemory { size: usize },
+    /// zlib said it read more input than it was given. It does not; it is an error rather than
+    /// a panic, or a fallback that would read as valid input, all the same.
+    Invariant,
 }
 
 impl fmt::Display for ZlibError {
@@ -46,6 +49,7 @@ impl fmt::Display for ZlibError {
                 write!(f, "zlib stream makes {made} bytes, expected {size}")
             }
             Self::Deflate => write!(f, "zlib could not compress"),
+            Self::Invariant => write!(f, "zlib read past its input"),
             Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes of zlib output"),
         }
     }
@@ -83,16 +87,14 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
 
     loop {
         let before = (z.total_in(), z.total_out());
-        // At most the length of `input`, which is a `usize`.
-        let used = before.0 as usize;
+        let rest = usize::try_from(before.0)
+            .ok()
+            .and_then(|used| input.get(used..))
+            .ok_or(ZlibError::Invariant)?;
         // It writes into `out`'s spare room and lengthens it by what it made: nothing is
         // zeroed first.
         let status = z
-            .decompress_vec(
-                input.get(used..).unwrap_or_default(),
-                &mut out,
-                FlushDecompress::None,
-            )
+            .decompress_vec(rest, &mut out, FlushDecompress::None)
             .map_err(|_| ZlibError::Corrupt)?;
         let made = out.len();
 
@@ -105,10 +107,9 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
                 return Err(ZlibError::WrongSize { made, size });
             }
 
-            return Ok(Inflated {
-                data: out,
-                used: z.total_in() as usize,
-            });
+            let used = usize::try_from(z.total_in()).map_err(|_| ZlibError::Invariant)?;
+
+            return Ok(Inflated { data: out, used });
         }
 
         if made == out.capacity() {

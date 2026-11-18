@@ -216,23 +216,31 @@ impl<'a> Iterator for Entries<'a> {
 
 /// The first entry of `tree`, and the bytes after it.
 fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
-    let space = position(tree, b' ')?;
-    let (mode, after) = tree.split_at(space);
-    let after = after.get(1..).unwrap_or_default();
-    let nul = position(after, 0)?;
-    let (name, after) = after.split_at(nul);
-    let id = after.get(1..21).ok_or(ObjectError::TruncatedTree)?;
-    let rest = after.get(21..).unwrap_or_default();
-    let id = ObjectId::from_bytes(id).ok_or(ObjectError::TruncatedTree)?;
+    let (mode, after) = split_at_byte(tree, b' ')?;
+    let (name, after) = split_at_byte(after, 0)?;
+    let (&id, rest) = after
+        .split_first_chunk()
+        .ok_or(ObjectError::TruncatedTree)?;
 
-    Ok((Entry { mode, name, id }, rest))
+    Ok((
+        Entry {
+            mode,
+            name,
+            id: ObjectId(id),
+        },
+        rest,
+    ))
 }
 
-fn position(bytes: &[u8], byte: u8) -> Result<usize, ObjectError> {
-    bytes
-        .iter()
-        .position(|&b| b == byte)
-        .ok_or(ObjectError::TruncatedTree)
+/// The bytes before the first `byte` and those after it, or [`ObjectError::TruncatedTree`] if
+/// there is no `byte`.
+fn split_at_byte(bytes: &[u8], byte: u8) -> Result<(&[u8], &[u8]), ObjectError> {
+    let mut parts = bytes.splitn(2, |&b| b == byte);
+
+    match (parts.next(), parts.next()) {
+        (Some(before), Some(after)) => Ok((before, after)),
+        _ => Err(ObjectError::TruncatedTree),
+    }
 }
 
 /// Every entry of the tree `data`.

@@ -89,9 +89,9 @@ pub enum ReadError {
     BasesTooLarge { max: usize },
     /// No memory could be had to hold a base of `size` bytes.
     OutOfMemory { size: usize },
-    /// The delta at `offset` came to be resolved without its base. It does not happen; it is
-    /// an error rather than a panic all the same.
-    LostBase { offset: usize },
+    /// The reader's own invariant broke: `what` says which. No input reaches it; it is an
+    /// error rather than a panic, or a fallback that would read as valid input, all the same.
+    Invariant(&'static str),
     /// The caller has no object with this id, which a delta needs as its base.
     MissingBase(ObjectId),
     /// Deltas whose bases never appeared: an ofs-delta pointing at no entry, or deltas in a cycle.
@@ -158,7 +158,7 @@ impl fmt::Display for ReadError {
                 *max as f64 / MIB
             ),
             Self::OutOfMemory { size } => write!(f, "no memory to hold a base of {size} bytes"),
-            Self::LostBase { offset } => write!(f, "delta at {offset} lost its base"),
+            Self::Invariant(what) => write!(f, "the pack reader is broken: {what}"),
             Self::MissingBase(id) => write!(f, "unresolvable delta: no base {id}"),
             Self::Unresolved { deltas } => {
                 write!(f, "unresolvable deltas: bases of {deltas} never resolved")
@@ -523,7 +523,10 @@ impl<'p> Reader<'p> {
     /// need it, and readies the deltas that were waiting for it.
     fn resolve(&mut self, e: Indexed) -> Result<Object<'p>, ReadError> {
         // The first pass found the stream within the pack, so the range is there.
-        let z = self.pack.get(e.start..e.end).unwrap_or_default();
+        let z = self
+            .pack
+            .get(e.start..e.end)
+            .ok_or(ReadError::Invariant("an entry's stream outside the pack"))?;
         let inflated = zlib::inflate(z, e.size)
             .map_err(|error| ReadError::Zlib {
                 offset: e.offset,
@@ -582,7 +585,7 @@ impl<'p> Reader<'p> {
             .held
             .bases
             .get(&key)
-            .ok_or(ReadError::LostBase { offset: e.offset })?;
+            .ok_or(ReadError::Invariant("a delta resolved without its base"))?;
         let data = delta::apply(&base.data, delta, self.max_object_bytes).map_err(|error| {
             ReadError::Delta {
                 offset: e.offset,
@@ -662,7 +665,11 @@ fn index(
     budget: &mut Budget,
 ) -> Result<Vec<Indexed>, ReadError> {
     // Entries end before the trailer: nothing of an entry is read from the checksum.
-    let body = pack.get(..pack.len() - TRAILER).unwrap_or_default();
+    let body = pack
+        .len()
+        .checked_sub(TRAILER)
+        .and_then(|end| pack.get(..end))
+        .ok_or(ReadError::Invariant("a pack shorter than its checksum"))?;
     let mut entries = Vec::new();
     let mut at = HEADER;
     let check_size = |size: u64| {
@@ -683,7 +690,9 @@ fn index(
 
         budget.charge(header.size)?;
 
-        let stream = body.get(header.start..).unwrap_or_default();
+        let stream = body.get(header.start..).ok_or(ReadError::Invariant(
+            "an entry's stream starting past the pack",
+        ))?;
         let made =
             zlib::inflate(stream, size).map_err(|error| ReadError::Zlib { offset: at, error })?;
 
@@ -744,7 +753,9 @@ struct EntryHeader {
 /// Reads the header of the entry at `offset` of `body`.
 fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadError> {
     let mut bytes = Bytes {
-        rest: body.get(offset..).unwrap_or_default(),
+        rest: body
+            .get(offset..)
+            .ok_or(ReadError::Invariant("an entry starting past the pack"))?,
         offset,
     };
     let mut c = bytes.byte()?;
@@ -792,12 +803,7 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
             // At most `offset`, which is a `usize`.
             Kind::OfsDelta(base as usize)
         }
-        REF_DELTA => {
-            let id =
-                ObjectId::from_bytes(bytes.take(20)?).ok_or(ReadError::Truncated { offset })?;
-
-            Kind::RefDelta(id)
-        }
+        REF_DELTA => Kind::RefDelta(ObjectId(bytes.take_id()?)),
         _ => Kind::Whole(number_type(number).ok_or(ReadError::BadType { number, offset })?),
     };
 
@@ -825,17 +831,14 @@ impl<'a> Bytes<'a> {
         Ok(first)
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ReadError> {
-        if n > self.rest.len() {
-            return Err(ReadError::Truncated {
-                offset: self.offset,
-            });
-        }
-
-        let (head, rest) = self.rest.split_at(n);
+    /// The next 20 bytes: a ref-delta's base.
+    fn take_id(&mut self) -> Result<[u8; 20], ReadError> {
+        let (&id, rest) = self.rest.split_first_chunk().ok_or(ReadError::Truncated {
+            offset: self.offset,
+        })?;
 
         self.rest = rest;
 
-        Ok(head)
+        Ok(id)
     }
 }
