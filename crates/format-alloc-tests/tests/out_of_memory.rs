@@ -149,9 +149,82 @@ fn an_index_of_entries_it_cannot_hold_is_out_of_memory() {
     let pack = write_pack(&vec![blob; 4000], true);
     let read = refusing(128 << 10, 0, || Reader::new(&pack, NO_LIMITS).err());
 
-    // It grows as entries are found: room for 4,096 entries of 56 bytes is refused, and the
-    // error names the 2,049 it needed.
-    assert_eq!(read, Some(ReadError::OutOfMemory { size: 2049 * 56 }));
+    // Room for the 4,000 entries the header counts, reserved at once.
+    assert_eq!(read, Some(ReadError::OutOfMemory { size: 4000 * 56 }));
+}
+
+/// A thin pack of `count` ref-deltas that make "x" from a base of 5 bytes outside the pack:
+/// each its own, made-up, if `distinct`, otherwise all the blob "hello". And the first base.
+fn ref_deltas(count: u32, distinct: bool) -> (ObjectId, Vec<u8>) {
+    let delta = [5, 1, 1, b'x'];
+    let z = deflate(&delta).unwrap();
+    let base = |i: u32| {
+        let mut id = [1; 20];
+
+        id[..4].copy_from_slice(&i.to_be_bytes());
+
+        if distinct {
+            ObjectId(id)
+        } else {
+            hash(ObjectType::Blob, b"hello")
+        }
+    };
+    let entries: Vec<pack::Entry<'_>> = (0..count)
+        .map(|i| pack::Entry::Delta {
+            id: hash(ObjectType::Blob, b"x"),
+            base: base(i),
+            size: delta.len(),
+            z: &z,
+        })
+        .collect();
+
+    (base(0), write_pack(&entries, false))
+}
+
+#[test]
+fn deltas_filed_by_base_it_cannot_hold_are_out_of_memory() {
+    let (_, pack) = ref_deltas(5000, true);
+    // The index of 56 bytes an entry is let through; the deltas filed by base, 32 bytes each,
+    // are not.
+    let read = refusing(128 << 10, 1, || Reader::new(&pack, NO_LIMITS).err());
+
+    assert_eq!(read, Some(ReadError::OutOfMemory { size: 5000 * 32 }));
+}
+
+#[test]
+fn deltas_ready_it_cannot_hold_are_out_of_memory() {
+    // 40,000 deltas wait for one base; once it is given, all are ready at once.
+    let (id, pack) = ref_deltas(40_000, false);
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+
+    assert_eq!(reader.next(), Ok(Step::NeedBase(id)));
+
+    let given = refusing(128 << 10, 0, || {
+        reader.give_base(ObjectType::Blob, b"hello")
+    });
+
+    assert_eq!(given, Err(ReadError::OutOfMemory { size: 40_000 * 4 }));
+}
+
+#[test]
+fn ids_lacked_it_cannot_hold_are_out_of_memory() {
+    // 5,000 deltas, each on a base the caller lacks: the list of them grows past 4,096 ids.
+    let (_, pack) = ref_deltas(5000, true);
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let answered = refusing(128 << 10, 0, || {
+        loop {
+            match reader.next() {
+                Ok(Step::NeedBase(_)) => {
+                    if let Err(error) = reader.no_base() {
+                        return Some(error);
+                    }
+                }
+                Ok(Step::Object(_) | Step::Done(_)) | Err(_) => return None,
+            }
+        }
+    });
+
+    assert_eq!(answered, Some(ReadError::OutOfMemory { size: 4097 * 20 }));
 }
 
 #[test]

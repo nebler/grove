@@ -8,8 +8,8 @@
 //! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
 //! base, and is resolved right after it, with everything waiting on it in turn. So each entry is
-//! resolved once, whatever the pack's order, and each lookup in the maps that file the bases
-//! and the waiting deltas is logarithmic in the number of entries. A base is held in memory
+//! resolved once, whatever the pack's order, and each lookup of a base, or of the deltas filed
+//! under it, is logarithmic in the number of entries. A base is held in memory
 //! only until its last delta is done, and what is held at once is bounded by
 //! [`Limits::max_base_bytes`].
 //!
@@ -31,7 +31,7 @@ use crate::delta::{self, DeltaError};
 use crate::object::{ObjectId, ObjectType, hash};
 use crate::zlib::{self, ZlibError};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -59,12 +59,26 @@ const HEADER: usize = 12;
 /// The bytes of the trailing SHA-1.
 const TRAILER: usize = 20;
 
+/// The fewest bytes an entry takes: a 1-byte header and the shortest zlib stream, a 2-byte
+/// header, 2 bytes of an empty block and a 4-byte checksum. It only sizes the room the index
+/// reserves first: an entry shorter than this would make the index grow, not fail.
+const MIN_ENTRY: usize = 9;
+
 /// What a pack may make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// The most one object, or one delta, may be: the per-file limit.
     pub max_object_bytes: usize,
     /// The most entries a pack may hold.
+    ///
+    /// It also bounds the reader's bookkeeping, beside its copy of the pack and the bases it
+    /// holds (whose bytes [`Limits::max_base_bytes`] bounds). On a 64-bit host an entry costs
+    /// at most about 320 bytes of it: 56 for its place in the index, and for a delta 32 to file
+    /// it under its base, up to 8 while it is ready to resolve, up to 40 to note a base the
+    /// caller lacked, and up to 181 for the node of the map of bases held (a B-tree node of 11
+    /// bases, 5 at the least, is 904 bytes). All but the map are reserved fallibly. A pack of a
+    /// million ref-deltas, each on a base it lacks, costs 88 bytes an entry by its first
+    /// [`Step::NeedBase`], 121 MB with the pack.
     pub max_objects: u32,
     /// The most bytes a read may cost in all: each entry's stream as the first pass inflates
     /// it, for a delta also the object it makes, which the second pass builds, and every base
@@ -366,25 +380,117 @@ struct Base {
     data: Vec<u8>,
 }
 
-/// The bases deltas still need, each until its last delta is done, within
-/// [`Limits::max_base_bytes`].
+/// A delta, filed under the key its base is known by.
+#[derive(Debug, Clone, Copy)]
+struct OnBase {
+    key: Key,
+    /// The delta's index in the reader's `entries`.
+    entry: u32,
+    /// On the first of a key's deltas, how many of them are not resolved yet; 0 on the others.
+    /// The key's one count is kept where a search for the key lands.
+    left: u32,
+}
+
+/// Every delta by the base it needs, and the bases held for them, each until its last delta is
+/// done, within [`Limits::max_base_bytes`].
+///
+/// The deltas are one vector, sorted by key and then by where each delta is in the pack: a
+/// key's deltas are side by side in the pack's order, found by a binary search, logarithmic in
+/// the number of deltas whatever the keys. A delta waits for its base by being filed here: a
+/// delta the second pass has looked at whose base is not held is waiting for it, and is readied
+/// when its base comes to be held.
 ///
 /// A base is held once for each key a delta names it by: an object that is the base of an
 /// ofs-delta and of a ref-delta is held twice, and counted twice. A pack that names one base
 /// both ways is rare, and sharing one copy would cost a reference count on every base.
-struct HeldBases {
-    /// How many deltas not yet resolved name each base.
-    uses: BTreeMap<Key, u32>,
-    bases: BTreeMap<Key, Base>,
+struct Bases {
+    /// One for each delta of the pack: it grows with the pack, so it is reserved fallibly, once,
+    /// in [`Reader::new`].
+    deltas: Vec<OnBase>,
+    /// The bases held. A `BTreeMap`, which the standard library cannot grow fallibly: this is
+    /// the one piece of the reader's bookkeeping AGENTS.md's exception covers. It holds at most
+    /// one base for each key the deltas name, so at most one for each delta, and the caller's
+    /// [`Limits::max_objects`] bounds it.
+    held: BTreeMap<Key, Base>,
     bytes: usize,
     max: usize,
 }
 
-impl HeldBases {
+impl Bases {
+    /// The deltas among `entries`, filed by their bases, and no base held.
+    fn new(entries: &[Indexed], max: usize) -> Result<Self, ReadError> {
+        let count = entries.iter().filter(|e| e.base().is_some()).count();
+        let mut deltas = Vec::new();
+
+        deltas
+            .try_reserve_exact(count)
+            .map_err(|_| ReadError::OutOfMemory {
+                size: bytes_of::<OnBase>(count),
+            })?;
+
+        for (entry, e) in (0u32..).zip(entries) {
+            if let Some(key) = e.base() {
+                deltas.push(OnBase {
+                    key,
+                    entry,
+                    left: 0,
+                });
+            }
+        }
+
+        // An unstable sort allocates nothing; the entry makes each item distinct, so the order
+        // is the same as a stable sort's.
+        deltas.sort_unstable_by_key(|d| (d.key, d.entry));
+
+        for on_one in deltas.chunk_by_mut(|a, b| a.key == b.key) {
+            // At most the count of entries, a `u32`.
+            let len = u32::try_from(on_one.len())
+                .map_err(|_| ReadError::Invariant("more deltas on a base than entries"))?;
+
+            if let Some(first) = on_one.first_mut() {
+                first.left = len;
+            }
+        }
+
+        Ok(Self {
+            deltas,
+            held: BTreeMap::new(),
+            bytes: 0,
+            max,
+        })
+    }
+
+    /// Where the deltas on `key` start in `deltas`, and how many of them there are.
+    fn find(&self, key: Key) -> (usize, usize) {
+        let start = self.deltas.partition_point(|d| d.key < key);
+        let len = self
+            .deltas
+            .get(start..)
+            .unwrap_or_default()
+            .partition_point(|d| d.key == key);
+
+        (start, len)
+    }
+
+    /// The deltas on `key`, in the pack's order.
+    fn on(&self, key: Key) -> &[OnBase] {
+        let (start, len) = self.find(key);
+
+        self.deltas
+            .get(start..)
+            .and_then(|rest| rest.get(..len))
+            .unwrap_or_default()
+    }
+
+    /// How many deltas on `key` are not resolved yet.
+    fn left(&self, key: Key) -> u32 {
+        self.on(key).first().map_or(0, |d| d.left)
+    }
+
     /// Whether a delta needs `key` and it is not held yet. An entry the pack holds twice is held
     /// once, and released once.
     fn wants(&self, key: Key) -> bool {
-        self.uses.contains_key(&key) && !self.bases.contains_key(&key)
+        self.left(key) > 0 && !self.held.contains_key(&key)
     }
 
     /// The bytes held once `len` more are, or [`ReadError::BasesTooLarge`] if that is over the
@@ -398,41 +504,43 @@ impl HeldBases {
 
     fn hold(&mut self, key: Key, base: Base) -> Result<(), ReadError> {
         self.bytes = self.room_for(base.data.len())?;
-        self.bases.insert(key, base);
+        self.held.insert(key, base);
 
         Ok(())
     }
 
     /// One delta of `key` is done; the base goes once its last one is.
     fn release(&mut self, key: Key) -> Result<(), ReadError> {
-        match self.uses.get(&key).copied() {
-            // Every delta's base was counted once, and each delta is resolved once.
-            None | Some(0) => Err(ReadError::Invariant(
-                "a base released more often than deltas name it",
-            )),
-            // Its last delta is done.
-            Some(1) => {
-                self.uses.remove(&key);
+        let (start, _) = self.find(key);
+        // Every delta was filed under its base's key, and each delta is resolved once.
+        let first = self
+            .deltas
+            .get_mut(start)
+            .filter(|d| d.key == key)
+            .ok_or(ReadError::Invariant("a delta resolved that was not filed"))?;
 
-                if let Some(base) = self.bases.remove(&key) {
-                    self.bytes = self
-                        .bytes
-                        .checked_sub(base.data.len())
-                        .ok_or(ReadError::Invariant("a base released that was not counted"))?;
-                }
+        first.left = first.left.checked_sub(1).ok_or(ReadError::Invariant(
+            "a base released more often than deltas name it",
+        ))?;
 
-                Ok(())
-            }
-            // Other deltas still need it.
-            Some(n) => {
-                #[expect(clippy::arithmetic_side_effects, reason = "2 or more in this arm")]
-                let left = n - 1;
-
-                self.uses.insert(key, left);
-
-                Ok(())
-            }
+        if first.left == 0
+            && let Some(base) = self.held.remove(&key)
+        {
+            self.bytes = self
+                .bytes
+                .checked_sub(base.data.len())
+                .ok_or(ReadError::Invariant("a base released that was not counted"))?;
         }
+
+        Ok(())
+    }
+
+    /// The first of each key's deltas that are not all resolved.
+    fn unresolved(&self) -> impl Iterator<Item = &OnBase> {
+        self.deltas
+            .chunk_by(|a, b| a.key == b.key)
+            .filter_map(<[OnBase]>::first)
+            .filter(|d| d.left > 0)
     }
 }
 
@@ -500,26 +608,20 @@ pub struct Reader {
     /// Every entry, as the first pass found it: it grows with the pack, so it is reserved
     /// fallibly.
     entries: Vec<Indexed>,
-    /// The next entry the second pass looks at.
-    next_entry: usize,
+    /// The next entry the second pass looks at: every entry before it has been looked at.
+    next_entry: u32,
     /// Once every entry has been looked at: the next one to look at for a base outside the pack.
-    next_outside: usize,
-    // The bookkeeping below (`ready`, `waiting`, `held`'s maps, `asked_before`, `lacked`) grows
-    // with the pack too, but each holds at most one item for each entry, so the caller's
-    // `max_objects` bounds it, and the standard library has no fallible insert for a B-tree: it
-    // uses the standard collections, and a host with little memory lowers `max_objects`.
-    /// Entries whose base is held (or that have none), to resolve next. `ready` and `waiting`
-    /// hold copies of entries (`Indexed` is `Copy`, a few words), not borrows of `entries`, so
-    /// they can change while `entries` is read.
-    ready: Vec<Indexed>,
-    /// Deltas waiting for a base not resolved yet, by that base.
-    waiting: BTreeMap<Key, Vec<Indexed>>,
-    held: HeldBases,
+    next_outside: u32,
+    // The bookkeeping below grows with the pack too, at most one item for each entry. Every
+    // vector of it is grown fallibly; the map of the bases held is the exception (see `Bases`).
+    /// The entries, by their index in `entries`, whose base is held (or that have none), to
+    /// resolve next.
+    ready: Vec<u32>,
+    /// Every delta, by its base, and the bases held.
+    bases: Bases,
     budget: Budget,
     /// The base the caller has been asked for and has not answered.
     asked: Option<ObjectId>,
-    /// Every id asked for so far, so that none is asked twice.
-    asked_before: BTreeSet<ObjectId>,
     /// The ids the caller said it does not have, in the order asked. A delta on one of them may
     /// still be resolved: a later entry of the pack can make it.
     lacked: Vec<ObjectId>,
@@ -545,19 +647,12 @@ impl Reader {
             next_entry: 0,
             next_outside: 0,
             ready: Vec::new(),
-            waiting: BTreeMap::new(),
-            held: HeldBases {
-                uses: BTreeMap::new(),
-                bases: BTreeMap::new(),
-                bytes: 0,
-                max: limits.max_base_bytes,
-            },
+            bases: Bases::new(&[], limits.max_base_bytes)?,
             budget: Budget {
                 charged: 0,
                 max: limits.max_total_bytes,
             },
             asked: None,
-            asked_before: BTreeSet::new(),
             lacked: Vec::new(),
             failed: None,
         };
@@ -565,16 +660,8 @@ impl Reader {
         if !pack.is_empty() {
             reader.count = check_header(pack, &limits)?;
             reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
+            reader.bases = Bases::new(&reader.entries, limits.max_base_bytes)?;
             reader.pack = copy(pack)?;
-
-            for base in reader.entries.iter().filter_map(Indexed::base) {
-                let uses = reader.held.uses.entry(base).or_insert(0);
-
-                // At most the count of entries, a `u32`.
-                *uses = uses
-                    .checked_add(1)
-                    .ok_or(ReadError::Invariant("more deltas on a base than entries"))?;
-            }
         }
 
         Ok(reader)
@@ -654,7 +741,7 @@ impl Reader {
         }
 
         // The room is checked before the copy is made, as for a base the pack makes.
-        self.held.room_for(data.len())?;
+        self.bases.room_for(data.len())?;
 
         let base = Base {
             kind,
@@ -662,11 +749,8 @@ impl Reader {
             data: copy(data)?,
         };
 
-        self.held.hold(key, base)?;
-        self.ready
-            .extend(self.waiting.remove(&key).unwrap_or_default());
-
-        Ok(())
+        self.bases.hold(key, base)?;
+        self.wake(key)
     }
 
     /// Answers [`Step::NeedBase`]: there is no such object. The read goes on, because another
@@ -687,7 +771,11 @@ impl Reader {
                 .lacked
                 .try_reserve(1)
                 .map_err(|_| ReadError::OutOfMemory {
-                    size: size_of::<ObjectId>(),
+                    size: reader
+                        .lacked
+                        .len()
+                        .checked_add(1)
+                        .map_or(usize::MAX, bytes_of::<ObjectId>),
                 })?;
             reader.lacked.push(id);
 
@@ -703,24 +791,24 @@ impl Reader {
             }
 
             // Phase 1, first whenever it has anything: resolve an entry whose base is held.
-            if let Some(e) = self.ready.pop() {
-                return self.resolve(e).map(Step::Object);
+            if let Some(index) = self.ready.pop() {
+                return self.resolve(index).map(Step::Object);
             }
 
             // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
-            // is held (or it has none), and otherwise waits for it.
-            if let Some(&e) = self.entries.get(self.next_entry) {
-                // At most `entries.len()`.
-                self.next_entry = self
-                    .next_entry
+            // is held (or it has none). Otherwise it waits for its base, filed under it since
+            // `new`, and is readied when its base comes to be held.
+            if let Some(e) = self.entry(self.next_entry) {
+                let index = self.next_entry;
+
+                // At most the count of entries, a `u32`.
+                self.next_entry = index
                     .checked_add(1)
-                    .ok_or(ReadError::Invariant("an entry past the address space"))?;
+                    .ok_or(ReadError::Invariant("an entry past the count"))?;
 
                 match e.base() {
-                    Some(key) if !self.held.bases.contains_key(&key) => {
-                        self.waiting.entry(key).or_default().push(e);
-                    }
-                    Some(_) | None => self.ready.push(e),
+                    Some(key) if !self.bases.held.contains_key(&key) => {}
+                    Some(_) | None => self.ready(&[index])?,
                 }
 
                 continue;
@@ -729,13 +817,13 @@ impl Reader {
             // Phase 3 starts only once `next_entry` is past the end, so every entry of the pack
             // has been looked at: what still waits on an id the pack never made waits on a base
             // outside it. Resolving one may make another's base inside the pack, so each is
-            // asked for only if it still waits.
-            if let Some(&e) = self.entries.get(self.next_outside) {
-                // At most `entries.len()`.
-                self.next_outside = self
-                    .next_outside
+            // asked for only if it still waits, and once: at the first delta on it.
+            if let Some(e) = self.entry(self.next_outside) {
+                let index = self.next_outside;
+
+                self.next_outside = index
                     .checked_add(1)
-                    .ok_or(ReadError::Invariant("an entry past the address space"))?;
+                    .ok_or(ReadError::Invariant("an entry past the count"))?;
 
                 let named = match e.kind {
                     Kind::RefDelta(id) => Some(id),
@@ -743,8 +831,9 @@ impl Reader {
                 };
 
                 if let Some(id) = named
-                    && self.waiting.contains_key(&Key::Id(id))
-                    && self.asked_before.insert(id)
+                    && let Some(first) = self.bases.on(Key::Id(id)).first()
+                    && first.entry == index
+                    && self.bases.wants(Key::Id(id))
                 {
                     self.asked = Some(id);
                 }
@@ -752,9 +841,25 @@ impl Reader {
                 continue;
             }
 
-            // The end: every entry looked at and every outside base asked for.
-            let deltas = self.waiting.values().map(Vec::len).sum();
-            let first = self.waiting.values().flatten().map(|e| e.offset).min();
+            // The end: every entry looked at and every outside base asked for. A delta not
+            // resolved now waits for a base that never came.
+            let mut deltas = 0usize;
+            let mut first = None;
+
+            for d in self.bases.unresolved() {
+                let offset = self
+                    .entry(d.entry)
+                    .ok_or(ReadError::Invariant("a delta filed past the entries"))?
+                    .offset;
+
+                // At most the count of entries, a `u32`.
+                deltas = usize::try_from(d.left)
+                    .ok()
+                    .and_then(|left| deltas.checked_add(left))
+                    .ok_or(ReadError::Invariant("more deltas than the address space"))?;
+                // A key's first delta is its first in the pack.
+                first = Some(first.map_or(offset, |first: usize| first.min(offset)));
+            }
 
             if let Some(offset) = first {
                 // The first base the caller lacked that deltas still wait for, if one does:
@@ -762,7 +867,7 @@ impl Reader {
                 let lacked = self
                     .lacked
                     .iter()
-                    .find(|&&id| self.waiting.contains_key(&Key::Id(id)));
+                    .find(|&&id| self.bases.left(Key::Id(id)) > 0);
 
                 return Err(match lacked {
                     Some(&id) => ReadError::MissingBase(id),
@@ -774,9 +879,43 @@ impl Reader {
         }
     }
 
-    /// Resolves `e`, whose base is held if it is a delta; holds what it makes if deltas will
-    /// need it, and readies the deltas that were waiting for it.
-    fn resolve(&mut self, e: Indexed) -> Result<Object, ReadError> {
+    /// The entry at `index` of `entries`, as `ready` and the deltas name it.
+    fn entry(&self, index: u32) -> Option<Indexed> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.entries.get(index))
+            .copied()
+    }
+
+    /// Adds `indices` to the entries ready to resolve, which are resolved last first.
+    fn ready(&mut self, indices: &[u32]) -> Result<(), ReadError> {
+        reserve_ready(&mut self.ready, indices.len())?;
+        self.ready.extend_from_slice(indices);
+
+        Ok(())
+    }
+
+    /// `key` has come to be held: the deltas on it that the second pass has looked at were
+    /// waiting for it, and are ready now. Those it has not looked at yet will be when it does.
+    fn wake(&mut self, key: Key) -> Result<(), ReadError> {
+        let on = self.bases.on(key);
+        // The deltas on a key are in the pack's order, so those looked at come first.
+        let waiting = on
+            .get(..on.partition_point(|d| d.entry < self.next_entry))
+            .unwrap_or_default();
+
+        reserve_ready(&mut self.ready, waiting.len())?;
+        self.ready.extend(waiting.iter().map(|d| d.entry));
+
+        Ok(())
+    }
+
+    /// Resolves the entry at `index`, whose base is held if it is a delta; holds what it makes
+    /// if deltas will need it, and readies the deltas that were waiting for it.
+    fn resolve(&mut self, index: u32) -> Result<Object, ReadError> {
+        let e = self
+            .entry(index)
+            .ok_or(ReadError::Invariant("an entry readied past the entries"))?;
         // The first pass found the stream within the pack, so the range is there.
         let z = self
             .pack
@@ -797,10 +936,10 @@ impl Reader {
         };
 
         for key in [Key::Offset(e.offset), Key::Id(object.id)] {
-            if self.held.wants(key) {
+            if self.bases.wants(key) {
                 // The room is checked before the copy is made, so memory never goes over the
                 // bound, not even by the one object.
-                self.held.room_for(object.data.len())?;
+                self.bases.room_for(object.data.len())?;
 
                 let base = Base {
                     kind: object.kind,
@@ -808,17 +947,13 @@ impl Reader {
                     data: copy(&object.data)?,
                 };
 
-                self.held.hold(key, base)?;
+                self.bases.hold(key, base)?;
+                self.wake(key)?;
             }
         }
 
         if let Some(key) = e.base() {
-            self.held.release(key)?;
-        }
-
-        for key in [Key::Offset(e.offset), Key::Id(object.id)] {
-            self.ready
-                .extend(self.waiting.remove(&key).unwrap_or_default());
+            self.bases.release(key)?;
         }
 
         Ok(object)
@@ -827,8 +962,8 @@ impl Reader {
     /// The object the delta `e` makes from the base held under `key`.
     fn apply(&self, e: Indexed, key: Key, delta: &[u8]) -> Result<Object, ReadError> {
         let base = self
-            .held
             .bases
+            .held
             .get(&key)
             .ok_or(ReadError::Invariant("a delta resolved without its base"))?;
         let data = delta::apply(&base.data, delta, self.max_object_bytes)
@@ -878,6 +1013,22 @@ fn delta_error(offset: usize, error: DeltaError) -> ReadError {
         | DeltaError::ReservedOp
         | DeltaError::WrongSize => ReadError::Delta { offset, error },
     }
+}
+
+/// Makes room in `ready` for `more` entries, growing it as a vector does, fallibly.
+fn reserve_ready(ready: &mut Vec<u32>, more: usize) -> Result<(), ReadError> {
+    ready.try_reserve(more).map_err(|_| ReadError::OutOfMemory {
+        size: ready
+            .len()
+            .checked_add(more)
+            .map_or(usize::MAX, bytes_of::<u32>),
+    })
+}
+
+/// The bytes `len` items of `T` take, as [`ReadError::OutOfMemory`] reports them; a size past
+/// the address space is reported as the largest there is.
+fn bytes_of<T>(len: usize) -> usize {
+    len.saturating_mul(size_of::<T>())
 }
 
 /// A copy of `data`, in an allocation of its size that may fail without aborting.
@@ -941,7 +1092,20 @@ fn index(
         .split_last_chunk::<TRAILER>()
         .ok_or(ReadError::Invariant("a pack shorter than its checksum"))?;
     let mut entries = Vec::new();
+    // Room for the count the header claims, but no more than the pack's bytes can hold, so a
+    // pack of a few bytes that claims `max_objects` reserves little. A count that is the truth
+    // is reserved exactly, never doubled as a vector grows by itself.
+    let room = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .min(body.len() / MIN_ENTRY);
     let mut at = HEADER;
+
+    entries
+        .try_reserve_exact(room)
+        .map_err(|_| ReadError::OutOfMemory {
+            size: bytes_of::<Indexed>(room),
+        })?;
+
     let check_size = |offset: usize, size: u64| {
         usize::try_from(size)
             .ok()
@@ -979,10 +1143,12 @@ fn index(
             }
         }
 
-        // Grown as the entries are found, not reserved for the count the header claims: a pack
-        // of a few bytes may claim `max_objects`.
+        // Past the room reserved, it grows as the entries are found.
         entries.try_reserve(1).map_err(|_| ReadError::OutOfMemory {
-            size: bytes_of_entries(entries.len()),
+            size: entries
+                .len()
+                .checked_add(1)
+                .map_or(usize::MAX, bytes_of::<Indexed>),
         })?;
         entries.push(Indexed {
             offset: at,
@@ -1000,14 +1166,6 @@ fn index(
     }
 
     Ok(entries)
-}
-
-/// The bytes an index of `len` entries and one more takes, as [`ReadError::OutOfMemory`]
-/// reports it; a size past the address space is reported as the largest there is.
-fn bytes_of_entries(len: usize) -> usize {
-    len.checked_add(1)
-        .and_then(|n| n.checked_mul(size_of::<Indexed>()))
-        .unwrap_or(usize::MAX)
 }
 
 /// The running count of what a read has cost, against [`Limits::max_total_bytes`]: what the
