@@ -1,0 +1,4 @@
+# `cargo test --target wasm32-wasip1` runs the tests that need no git under wasmtime, where a
+# usize is 32 bits (docs/development.md).
+[target.wasm32-wasip1]
+runner = "wasmtime"

@@ -1,0 +1,4 @@
+# `cargo deny check advisories`: the crates in Cargo.lock against the RustSec advisory database.
+# Run it when Cargo.lock changes and before a release.
+[advisories]
+yanked = "deny"

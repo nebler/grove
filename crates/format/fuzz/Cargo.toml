@@ -1,0 +1,29 @@
+[package]
+name = "grove-format-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+grove-format = { path = ".." }
+sha1 = "0.10"
+
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: it builds with a nightly toolchain and the address sanitizer, and is not
+# part of `cargo test`. Run it with ./fuzz.sh.
+[workspace]
+
+# A wrapped sum in the reader is a bug the fuzzer should see as a panic.
+[profile.release]
+overflow-checks = true
+debug = true
