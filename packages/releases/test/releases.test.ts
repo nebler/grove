@@ -1,0 +1,250 @@
+// The releases of apps on a host whose repositories are real Repositories on in-memory SQLite. A
+// fork copies the database, as Rivet's actor fork does.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { describe, it } from "node:test";
+import { ConflictError, InputError, LimitError, type Limits, Repository, type Sql } from "grove-store";
+import { forkSql, memorySql } from "grove-store/testing";
+import { type Artifact, type Host, LocalWatch, type PublishInput, type ReleaseRepository, Releases } from "../src/index.js";
+
+const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+const SERVE = { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 };
+
+/** Repositories by app id. Each is handed out through a plain object of the calls a ReleaseRepository has, as an actor's handle would be. */
+class FakeHost implements Host {
+  readonly repos = new Map<string, { sql: Sql; repo: Repository }>();
+  /** The next activation (ref move) fails, as a crash between storing and activating would. */
+  failNextMove = false;
+  limits = LIMITS;
+
+  async open(appId: string, create: boolean): Promise<ReleaseRepository | null> {
+    let r = this.repos.get(appId);
+
+    if (!r && create) {
+      const sql = memorySql();
+
+      r = { sql, repo: new Repository(sql, { limits: this.limits }) };
+      await r.repo.init({ defaultBranch: "main" });
+      this.repos.set(appId, r);
+    }
+
+    return r ? this.#handle(r.repo) : null;
+  }
+
+  async fork(from: string, to: string): Promise<void> {
+    const r = this.repos.get(from);
+
+    assert.ok(r && !this.repos.has(to));
+
+    const sql = await forkSql(r.sql);
+
+    this.repos.set(to, { sql, repo: new Repository(sql, { limits: this.limits }) });
+  }
+
+  repo(appId: string): Repository {
+    const r = this.repos.get(appId);
+
+    assert.ok(r, `no repo ${appId}`);
+
+    return r.repo;
+  }
+
+  #handle(r: Repository): ReleaseRepository {
+    return {
+      commit: (c) => r.commit(c),
+      read: (ref, path) => r.read(ref, path),
+      list: (ref, path) => r.list(ref, path),
+      log: (ref, opts) => r.log(ref, opts),
+      resolve: (ref) => r.resolve(ref),
+      diff: (a, b) => r.diff(a, b),
+      updateRefs: async (moves) => {
+        if (this.failNextMove) {
+          this.failNextMove = false;
+          throw new Error("crashed before activating");
+        }
+
+        return r.updateRefs(moves);
+      },
+      limits: r.limits,
+    };
+  }
+}
+
+function artifact(code: string): Artifact {
+  const bytes = new TextEncoder().encode(code);
+
+  return { format: "dynamic-apps-direct-v2", entrypoint: "direct-v2/main.mjs", hash: createHash("sha256").update(bytes).digest("hex"), bytes, byteLength: bytes.length, usesRivetKit: false };
+}
+
+const input = (appId: string, code: string, createdAt = 1): PublishInput => ({ appId, buildId: `build-${code}`, artifact: artifact(code), createdAt });
+
+function setup() {
+  const host = new FakeHost();
+  const watch = new LocalWatch();
+
+  return { host, watch, releases: new Releases(host, watch, SERVE) };
+}
+
+const text = (b: Uint8Array | undefined) => (b === undefined ? undefined : Buffer.from(b).toString("utf8"));
+
+describe("releases", () => {
+  it("publish then load gives back the same bytes and fields, with the host's serve limits", async () => {
+    const { releases } = setup();
+    const a = input("app", "export default 1;", 1700);
+    const { release } = await releases.publishRelease(a);
+    const loaded = await releases.loadActiveRelease("app");
+
+    assert.ok(loaded);
+
+    // The store hands back a Buffer, a Uint8Array whose deepEqual differs from the one sent.
+    assert.deepEqual({ ...loaded, artifact: { ...loaded.artifact, bytes: new Uint8Array(loaded.artifact.bytes) } }, { appId: "app", release, artifact: a.artifact, ...SERVE });
+    assert.equal(await releases.loadActiveRelease("other"), undefined);
+  });
+
+  it("a second publish becomes active and the first stays in history; a rollback serves the first again; the watcher hears each move in order", async () => {
+    const { releases } = setup();
+    const seen: string[] = [];
+    const unsubscribe = await releases.watchActiveRelease("app", () => seen.push("moved"));
+    const first = await releases.publishRelease(input("app", "v1"));
+
+    seen.push(`after ${first.release}`);
+
+    const second = await releases.publishRelease(input("app", "v2"));
+
+    seen.push(`after ${second.release}`);
+    assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v2");
+
+    const history = await releases.history("app");
+
+    assert.deepEqual(history.map((r) => [r.release, r.buildId, r.active]), [[second.release, "build-v2", true], [first.release, "build-v1", false]]);
+
+    await releases.rollback("app", first.release, second.release);
+    seen.push("after rollback");
+    assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v1");
+    assert.deepEqual(seen, ["moved", `after ${first.release}`, "moved", `after ${second.release}`, "moved", "after rollback"]);
+
+    // A rollback that expected the release no longer active is refused; one to a commit not in history too.
+    await assert.rejects(releases.rollback("app", second.release, second.release), ConflictError);
+    await assert.rejects(releases.rollback("app", "0".repeat(40)), /no release/);
+
+    unsubscribe();
+    await releases.rollback("app", second.release);
+    assert.equal(seen.length, 6);
+  });
+
+  it("a publish that fails between storing and activating leaves the old release active; its retry activates it without storing twice", async () => {
+    const { host, releases } = setup();
+    const first = await releases.publishRelease(input("app", "v1"));
+
+    host.failNextMove = true;
+    await assert.rejects(releases.publishRelease(input("app", "v2")), /crashed/);
+    assert.equal((await releases.loadActiveRelease("app"))?.release, first.release);
+
+    const stored = await host.repo("app").metrics();
+    const retry = await releases.publishRelease(input("app", "v2"));
+
+    assert.deepEqual(await host.repo("app").metrics(), stored);
+    assert.equal((await releases.loadActiveRelease("app"))?.release, retry.release);
+    assert.deepEqual((await releases.history("app")).map((r) => r.release), [retry.release, first.release]);
+  });
+
+  it("two publishes at once both end in history with one active; a loser is told", async () => {
+    const { releases } = setup();
+
+    await releases.publishRelease(input("app", "v0"));
+
+    const outcomes = await Promise.allSettled([releases.publishRelease(input("app", "a")), releases.publishRelease(input("app", "b"))]);
+    const history = await releases.history("app");
+    const active = history.filter((r) => r.active);
+
+    assert.deepEqual(history.map((r) => r.buildId).toSorted(), ["build-a", "build-b", "build-v0"]);
+    assert.equal(active.length, 1);
+    assert.ok(["build-a", "build-b"].includes(active[0]?.buildId ?? ""));
+
+    for (const o of outcomes) {
+      if (o.status === "rejected") assert.ok(o.reason instanceof ConflictError, String(o.reason));
+    }
+
+    assert.ok(outcomes.some((o) => o.status === "fulfilled" && o.value.release === active[0]?.release));
+  });
+
+  it("an artifact over the limit and a bad app id are refused with nothing stored", async () => {
+    const { host, releases } = setup();
+
+    host.limits = { ...LIMITS, maxFileBytes: 1024 };
+    await assert.rejects(releases.publishRelease(input("app", "x".repeat(1025))), LimitError);
+    assert.equal((await host.repo("app").metrics()).objects, 0);
+    assert.equal(await releases.loadActiveRelease("app"), undefined);
+
+    const wrongLength = input("app", "v1");
+
+    await assert.rejects(releases.publishRelease({ ...wrongLength, artifact: { ...wrongLength.artifact, byteLength: 1 } }), InputError);
+    assert.equal((await host.repo("app").metrics()).objects, 0);
+
+    for (const id of ["", "../x", ".hidden", "a/b", "a b", "a".repeat(129), "ü"]) {
+      await assert.rejects(releases.publishRelease(input(id, "v1")), InputError, id);
+      await assert.rejects(releases.saveSource(id, { "a.ts": "1" }), InputError, id);
+      assert.equal(host.repos.has(id), false);
+    }
+  });
+
+  it("history names each release's source, and what changed between two releases is the diff of their sources", async () => {
+    const { releases } = setup();
+    const s1 = await releases.saveSource("app", { "src/main.ts": "1", "src/old.ts": "x", "README.md": "hi" });
+    const r1 = await releases.publishRelease(input("app", "v1"));
+    const s2 = await releases.saveSource("app", { "src/main.ts": "2", "src/new.ts": "y", "README.md": "hi" });
+    const r2 = await releases.publishRelease(input("app", "v2"));
+
+    assert.deepEqual((await releases.history("app")).map((r) => r.source), [s2, s1]);
+    assert.deepEqual(await releases.changes("app", r1.release, r2.release), [
+      { path: "src/main.ts", status: "modified" },
+      { path: "src/new.ts", status: "added" },
+      { path: "src/old.ts", status: "deleted" },
+    ]);
+    assert.deepEqual(await releases.history("app", { limit: 1, offset: 1 }).then((h) => h.map((r) => r.release)), [r1.release]);
+  });
+
+  it("a remix loads the same artifact under the new id, then diverges", async () => {
+    const { releases } = setup();
+    const { release } = await releases.publishRelease(input("app", "v1"));
+
+    await releases.remix("app", "fork");
+
+    const loaded = await releases.loadActiveRelease("fork");
+
+    assert.equal(loaded?.appId, "fork");
+    assert.equal(loaded?.release, release);
+    assert.equal(text(loaded?.artifact.bytes), "v1");
+
+    await releases.publishRelease(input("fork", "v2"));
+    assert.equal(text((await releases.loadActiveRelease("fork"))?.artifact.bytes), "v2");
+    assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v1");
+    assert.equal((await releases.history("app")).length, 1);
+    assert.equal((await releases.history("fork")).length, 2);
+  });
+
+  it("gc after several publishes and a rollback collects nothing history names", async () => {
+    const { host, releases } = setup();
+
+    for (const v of ["v1", "v2", "v3"]) {
+      await releases.saveSource("app", { "main.ts": v });
+      await releases.publishRelease(input("app", v));
+    }
+
+    const history = await releases.history("app");
+    const oldest = history.at(-1)?.release ?? "";
+
+    await releases.rollback("app", oldest);
+
+    const gc = await host.repo("app").gc();
+
+    assert.ok("deleted" in gc && gc.deleted === 0, JSON.stringify(gc));
+
+    for (const r of await releases.history("app")) {
+      assert.equal(text((await host.repo("app").read(r.release, "artifact")) ?? undefined), r.buildId.replace("build-", ""));
+      assert.ok(r.source && (await host.repo("app").readCommit(r.source)));
+    }
+
+    assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v1");
+  });
+});
