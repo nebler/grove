@@ -19,7 +19,7 @@ export interface Change {
   status: "added" | "deleted" | "modified";
 }
 
-export function commitInfo(oid: string, c: Commit): CommitInfo {
+function commitInfo(oid: string, c: Commit): CommitInfo {
   return { oid, tree: c.tree, parents: c.parents, author: c.author, committer: c.committer, message: c.message };
 }
 

@@ -274,7 +274,7 @@ describe("limits charged where bytes are read", () => {
 });
 
 describe("arguments checked at the door, before any work", () => {
-  it("receive refuses more ref moves than a push may carry before a statement runs (they ran in one transaction)", async () => {
+  it("receive refuses more ref moves than a push may carry before a statement runs", async () => {
     const { repo, n } = await countedRepo({ ...LIMITS, maxRefBytes: 1024 });
     const moves = Array.from({ length: 13 }, (_, i) => ({ name: `refs/heads/no${i}`, expect: null, to: null }));
 

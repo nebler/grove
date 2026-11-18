@@ -45,7 +45,12 @@ export interface Judged {
   blobs?: Buffer[];
 }
 
-/** Git's verdict: does `git fsck --strict` pass with a ref at the object, in a copy of `template`? */
+/**
+ * Git's verdict: does `git fsck --strict` pass with a ref at the object, in a copy of `template`?
+ * The verdict is the exit status of update-ref and fsck. Writing the object must succeed, and a git
+ * that didn't run (on a loaded machine a spawn can fail) fails the test instead of counting as a
+ * refusal.
+ */
 export async function gitAccepts(template: Git, o: Judged): Promise<boolean> {
   const git = new Git();
 
@@ -56,15 +61,25 @@ export async function gitAccepts(template: Git, o: Judged): Promise<boolean> {
 
     const oid = (await git.bytesAsync(o.data, "hash-object", "--literally", "-w", "-t", o.type, "--stdin")).toString().trim();
 
-    await git.bytesAsync(Buffer.alloc(0), "update-ref", "refs/tags/x", oid);
-    await git.bytesAsync(Buffer.alloc(0), "fsck", "--strict", "--no-dangling");
+    // update-ref refuses some objects already (it reads what it points at): that is git's verdict too.
+    if ((await git.exitAsync(Buffer.alloc(0), "update-ref", "refs/tags/x", oid)).status !== 0) return false;
 
-    return true;
-  } catch {
-    return false;
+    return (await git.exitAsync(Buffer.alloc(0), "fsck", "--strict", "--no-dangling")).status === 0;
   } finally {
     git.remove();
   }
+}
+
+// Cases git judges at once: a few, so a loaded machine isn't asked for hundreds of processes.
+const AT_ONCE = 4;
+
+/** `f` of each item, at most AT_ONCE at a time, in order. */
+async function pooled<T, R>(items: T[], f: (t: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+
+  for (let i = 0; i < items.length; i += AT_ONCE) out.push(...(await Promise.all(items.slice(i, i + AT_ONCE).map(f))));
+
+  return out;
 }
 
 /**
@@ -93,7 +108,7 @@ export async function groveAccepts(b: Base, o: Judged): Promise<boolean> {
 
 /** The cases where grove's verdict isn't git's, given each case's name and the verdicts it should have. */
 export async function disagreements(template: Git, b: Base, cases: [string, Judged][], stricter: Set<string>): Promise<string[]> {
-  const verdicts = await Promise.all(cases.map(([, o]) => gitAccepts(template, o)));
+  const verdicts = await pooled(cases, ([, o]) => gitAccepts(template, o));
   const out: string[] = [];
 
   for (const [i, [what, o]] of cases.entries()) {

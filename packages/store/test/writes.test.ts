@@ -207,7 +207,7 @@ describe("writes", () => {
     }
   });
 
-  it("a repository made when fetches pinned loses the pins' tables on migrate, and still fetches", async () => {
+  it("migrate drops the tables older code kept (read pins), and the repository still fetches", async () => {
     const sql = memorySql();
 
     await sql.execute("CREATE TABLE exports (id TEXT PRIMARY KEY, roots TEXT NOT NULL, expires INTEGER NOT NULL)");

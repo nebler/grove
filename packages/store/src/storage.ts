@@ -40,7 +40,7 @@ export async function migrate(d: Db) {
   for (const table of ["exports", "pinned", "captured"]) await d.run(`DROP TABLE IF EXISTS ${table}`);
 
   await indexParents(d);
-  await d.run(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom')
+  await d.run(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom', 'lastPushAt')
     OR k LIKE 'copy:%'`);
 }
 

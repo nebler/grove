@@ -190,7 +190,7 @@ const goodName = (name: string) => name !== "" && !name.split(/[/\\]/).includes(
  * The largest .gitmodules grove reads. git refuses only one too large to load; real ones are a few
  * KiB, and this bounds what one costs to parse.
  */
-export const GITMODULES_BYTES = 1 << 20;
+const GITMODULES_BYTES = 1 << 20;
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 

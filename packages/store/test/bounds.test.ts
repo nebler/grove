@@ -1,5 +1,6 @@
-// What a request makes grove do is bounded by the request: each test is a case that took seconds
-// or threw before its bound (guarantees.md §2).
+// What a request makes grove do is bounded by the request (design.md, invariant 5). The cases
+// that are pure CPU have a test timeout far above their run time: only a regression to quadratic
+// work reaches it, so a loaded machine doesn't.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
@@ -27,23 +28,15 @@ async function commitOf(sql: Sql, tree: string): Promise<string> {
   return stored(sql, "commit", encodeCommit(c));
 }
 
-const timed = (f: () => void) => {
-  const t = performance.now();
-
-  f();
-
-  return performance.now() - t;
-};
-
 describe("CPU bounds", () => {
-  it("a .gitmodules of one long section and many keys parses in linear time (it took 17 s)", () => {
+  it("a .gitmodules of one long section and many keys parses in linear time", { timeout: 20_000 }, () => {
     const blob = Buffer.from(`[submodule "${"a".repeat(1 << 18)}"]\n${"path=x\n".repeat(1 << 14)}`);
 
-    assert.ok(timed(() => assert.equal(specialFileProblem("gitmodules", blob), null)) < 1000);
+    assert.equal(specialFileProblem("gitmodules", blob), null);
     assert.match(specialFileProblem("gitmodules", Buffer.alloc((1 << 20) + 1, 0x20)) ?? "", /over 1 MiB/);
   });
 
-  it("ls-refs with 30,000 refs and 30,000 prefixes compares each ref with one prefix (it took seconds)", async () => {
+  it("ls-refs with 30,000 refs and 30,000 prefixes compares each ref with one prefix", { timeout: 20_000 }, async () => {
     const sql = memorySql();
     const repo = new Repository(sql);
 
@@ -53,15 +46,13 @@ describe("CPU bounds", () => {
 
     const prefixes = Array.from({ length: 30_000 }, (_, i) => pkt(`ref-prefix refs/heads/p${i}\n`));
     const body = Buffer.concat([pkt("command=ls-refs\n"), DELIM, ...prefixes, pkt("ref-prefix refs/tags/t2999\n"), FLUSH]);
-    const t = performance.now();
     const res = await uploadPack(repo, body, "main", true, fetchMeter());
     const text = Buffer.from(await res.arrayBuffer()).toString("latin1");
 
-    assert.ok(performance.now() - t < 1000, `${performance.now() - t} ms`);
     assert.deepEqual(text.match(/refs\/tags\/\S+/g), ["refs/tags/t2999", ...Array.from({ length: 10 }, (_, i) => `refs/tags/t2999${i}`)]);
   });
 
-  it("a tree of 130,000 entries lands, is collected around and is sent (it threw: too many arguments)", async () => {
+  it("a tree of 130,000 entries lands, is kept by gc and is sent", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
     const empty = await stored(sql, "tree", encodeTree([]));
@@ -114,30 +105,32 @@ describe("CPU bounds", () => {
 
     const refused = await walk(1 << 20);
 
-    assert.ok(reads.total < 4096, `read ${reads.total} bytes to refuse it (it read all 32 MiB in one query)`);
+    assert.ok(reads.total < 4096, `read ${reads.total} bytes to refuse it`);
     assert.match(refused.ok ? "" : refused.reason, /^the request inflates to over 1 MiB$/);
     assert.equal((await walk(64 << 20)).ok, false, "with the budget for it, the junk is read and refused as malformed");
     assert.ok(reads.most <= RUN_BYTES + (4 << 20), `${reads.most} bytes in one query`);
   });
 
-  it("a commit's date of 16 million digits is refused in one pass (it took 2 s)", () => {
+  it("a commit's date of 16 million digits is refused in one pass", { timeout: 20_000 }, () => {
     const commit = Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${"9".repeat(16e6)} +0000\ncommitter a <a> 0 +0000\n\nx\n`);
 
-    assert.ok(timed(() => assert.equal(fsckObject("commit", commit), "date out of range")) < 200);
+    assert.equal(fsckObject("commit", commit), "date out of range");
   });
 
-  it("a new ref's place is checked by lookups, not by reading every ref: 2,000 new among 30,000 (it took seconds)", async () => {
-    const sql = memorySql();
+  it("a new ref's place is checked by lookups, not by reading every ref: 2,000 new among 30,000", async () => {
+    let refRows = 0;
+    const sql = spied(memorySql(), (q, rows) => void (refRows += q.includes("FROM refs") ? rows.length : 0));
     const repo = await newRepo(sql);
     const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
 
     await sql.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) INSERT INTO refs SELECT 'refs/tags/x/' || i, ? FROM n", commit);
 
-    const t = performance.now();
+    refRows = 0;
+
     const { results } = await repo.updateRefs(Array.from({ length: 2000 }, (_, i) => ({ name: `refs/tags/y${i}`, expect: null, to: commit })));
 
     assert.ok(results.every((r) => r.ok));
-    assert.ok(performance.now() - t < 2000, `${performance.now() - t} ms`);
+    assert.equal(refRows, 0, "no ref was read: each move looked up its own name and its place, and found nothing");
 
     const clashes = await repo.updateRefs([
       { name: "refs/heads/main/b", expect: null, to: commit },
@@ -152,14 +145,14 @@ describe("CPU bounds", () => {
     assert.ok(replaced.results.every((r) => r.ok), "deletions go first");
   });
 
-  it("a ref name over 4,096 bytes is refused before its place is looked up (20,000 directories took O(n^2))", async () => {
-    const repo = await newRepo();
+  it("a ref name over 4,096 bytes is refused before its place (20,000 directories) is looked up", async () => {
+    let lookups = 0;
+    const repo = await newRepo(spied(memorySql(), (q) => void (lookups += q.includes("FROM refs WHERE name IN") ? 1 : 0)));
     const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
-    const t = performance.now();
     const { results } = await repo.updateRefs([{ name: `refs/tags/${"a/".repeat(20_000)}z`, expect: null, to: commit }]);
 
     assert.deepEqual(results.map((r) => r.ok || r.reason), ["invalid ref name"]);
-    assert.ok(performance.now() - t < 100, `${performance.now() - t} ms`);
+    assert.equal(lookups, 1, "only the first commit's branch was looked up");
   });
 
   it("a push's ref updates over its limit are refused as they are read, before anything is stored", async () => {

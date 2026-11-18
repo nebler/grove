@@ -37,13 +37,13 @@ export interface Sized {
 /** What one query returns of objects' stored bytes: a run, or one object larger than this. */
 export const RUN_BYTES = 8 << 20;
 
-/** `items` in order, in runs of at most `max` bytes by `bytes`, or one alone when it is larger. */
-export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number, max = RUN_BYTES): Generator<T[]> {
+/** `items` in order, in runs of at most RUN_BYTES by `bytes`, or one alone when it is larger. */
+export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number): Generator<T[]> {
   let run: T[] = [];
   let n = 0;
 
   for (const t of items) {
-    if (run.length && n + bytes(t) > max) {
+    if (run.length && n + bytes(t) > RUN_BYTES) {
       yield run;
       run = [];
       n = 0;

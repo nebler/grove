@@ -1,5 +1,5 @@
-// What a request reads is bounded by the request, whatever the repository holds (guarantees.md
-// §2): its body, its negotiation, a fetch's planning and pack, and a diff.
+// What a request reads is bounded by the request, whatever the repository holds (design.md,
+// invariant 5): its body, its negotiation, a fetch's planning and pack, and a diff.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
@@ -61,7 +61,7 @@ describe("what a request reads", () => {
     assert.ok(total > 2 * RUN_BYTES && reads.most <= RUN_BYTES, `${reads.most} bytes in one query, of ${total} stored`);
   });
 
-  it("a want or have is looked for in at most REACH_BYTES of commits below the refs (one no ref reaches cost a walk of the whole history)", async () => {
+  it("a want or have is looked for in at most REACH_BYTES of commits below the refs, not the whole history", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
     let tip = (await repo.commit({ changes: { a: "0" }, message: "0" })).commit;
@@ -88,13 +88,11 @@ describe("what a request reads", () => {
 
     await repo.updateRefs([{ name: "refs/heads/dag", expect: null, to: dag }]);
 
-    const t = performance.now();
     const { commit } = await repo.commit({ branch: "dag", changes: { "note.txt": "x" }, message: "beside it" });
     const plain = (await repo.commit({ branch: "plain", changes: { f: "x" }, message: "plain" })).commit;
 
     assert.deepEqual(await repo.diff(dag, commit), [{ path: "note.txt", status: "added" }]);
     await assert.rejects(repo.diff(plain, commit), /over 262144 pkt-lines, refs, tree entries or commits/);
-    assert.ok(performance.now() - t < 5000, `${performance.now() - t} ms`);
   });
 
   it("a fetch's negotiation looks at its first 256 distinct haves: a real commit after them is ignored", async () => {
@@ -167,16 +165,9 @@ describe("what a request reads", () => {
 
     await g.reached;
 
-    let timer: NodeJS.Timeout | undefined;
-
-    const landed = await Promise.race([
-      repo.commit({ changes: { b: "while the fetch walks" }, message: "w" }).then(() => true),
-      new Promise<boolean>((resolve) => void (timer = setTimeout(() => resolve(false), 2000))),
-    ]);
-
-    clearTimeout(timer);
+    // Were the walk in a transaction, this would wait for the gate, which opens only after it.
+    await repo.commit({ changes: { b: "while the fetch walks" }, message: "w" });
     g.release();
-    assert.ok(landed, "the commit waited for the fetch's walk");
     await assert.rejects(fetching, /not our ref/);
   });
 

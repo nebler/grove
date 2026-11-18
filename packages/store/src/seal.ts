@@ -8,7 +8,7 @@ import { unmetered } from "./meter.js";
 import { moveRefs } from "./refs.js";
 import type { Log } from "./seams.js";
 import type { Sql } from "./sql.js";
-import { deleteMeta, fullRef, readSettings, writeSettings } from "./storage.js";
+import { fullRef, readSettings, writeSettings } from "./storage.js";
 
 export interface SealOptions {
   readOnly: boolean;
@@ -36,8 +36,5 @@ export async function seal(sql: Sql, opts: SealOptions, log: Log): Promise<void>
 
   if (dropped) await collectGarbage(sql, log);
 
-  await d.transaction(async (tx) => {
-    await writeSettings(tx, { readOnly: opts.readOnly });
-    await deleteMeta(tx, "lastPushAt");
-  });
+  await d.transaction((tx) => writeSettings(tx, { readOnly: opts.readOnly }));
 }

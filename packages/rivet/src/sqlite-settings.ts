@@ -7,7 +7,7 @@
 import type { Log } from "grove-store";
 
 /** Pages in each actor's VFS page cache (RivetKit's default: 131,072). */
-export const PAGE_CACHE_PAGES = "RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES";
+const PAGE_CACHE_PAGES = "RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES";
 
 let checked = false;
 

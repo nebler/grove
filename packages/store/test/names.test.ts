@@ -123,7 +123,7 @@ const ALIASES: [string, Record<string, string>][] = [
 ];
 
 /** Git's verdict on everything `git` holds. */
-const gitAccepts = (git: Git) => git.runAsync("fsck", "--strict", "--no-dangling").then(() => true, () => false);
+const gitAccepts = async (git: Git) => (await git.exitAsync(Buffer.alloc(0), "fsck", "--strict", "--no-dangling")).status === 0;
 
 describe("a blob named .gitmodules in a new tree is checked as one, whatever else names it, judged by git fsck --strict", () => {
   for (const [what, files] of ALIASES) {

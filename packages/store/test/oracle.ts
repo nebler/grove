@@ -40,16 +40,30 @@ export class Git {
     });
   }
 
-  /** Runs git without blocking, with `input` on stdin; resolves with stdout as bytes, rejects on failure. */
-  async bytesAsync(input: Buffer, ...args: string[]): Promise<Buffer> {
+  /**
+   * Runs git without blocking, with `input` on stdin. Resolves with git's exit status and stdout;
+   * rejects only when git didn't run to an exit (it couldn't be spawned, or a signal killed it).
+   */
+  async exitAsync(input: Buffer, ...args: string[]): Promise<{ status: number; stdout: Buffer }> {
     return new Promise((resolve, reject) => {
       const child = execFile("git", args, { cwd: this.dir, env: ENV, encoding: "buffer", maxBuffer: 256 << 20 }, (error, stdout) => {
-        if (error) reject(error);
-        else resolve(stdout);
+        if (error === null) resolve({ status: 0, stdout });
+        // An exit status is a number; a spawn that failed has a string code (EAGAIN, ENOMEM).
+        else if (Number.isInteger(error.code) && !error.signal) resolve({ status: Number(error.code), stdout });
+        else reject(new Error(`git ${args[0] ?? ""} didn't run: ${error.message}`));
       });
 
       child.stdin?.end(input);
     });
+  }
+
+  /** As `exitAsync`, rejecting unless git exits 0; resolves with stdout. */
+  async bytesAsync(input: Buffer, ...args: string[]): Promise<Buffer> {
+    const { status, stdout } = await this.exitAsync(input, ...args);
+
+    if (status !== 0) throw new Error(`git ${args.join(" ")} exited ${status}`);
+
+    return stdout;
   }
 
   /** Runs git with `input` on stdin and returns stdout as bytes. */
