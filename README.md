@@ -81,6 +81,6 @@ A crash during garbage collection can hide reachable objects from reads by id un
 - [Notes from building on Rivet](docs/rivet-notes.md): evidence, file pointers and workarounds.
 - [Design and contract](docs/design.md): reads, releases, crash recovery and limits.
 - [Performance and method](docs/perf.md): measurements and experiments not kept.
-- [Development and checks](docs/development.md), and the [end-to-end result](e2e-result.txt) at `1e75a68`.
+- [Development and checks](docs/development.md), and the [end-to-end result](e2e-result.txt) at `a9f8032`.
 
 Written with coding agents under the author's direction.
