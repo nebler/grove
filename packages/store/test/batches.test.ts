@@ -115,7 +115,8 @@ describe("multi-batch steps resume after a failure between any two batches", () 
 
             const r = await push(git, repo, ["main"]);
 
-            if (r.unpack !== "ok") throw new Error(r.unpack);
+            // A killed transaction while storing the pack is an unpack failure; its reason is in the log, not the line.
+            if (r.unpack !== "ok") throw new Error(`killed: ${r.unpack}`);
           },
           check: async () => {
             const gc = await repo.gc();

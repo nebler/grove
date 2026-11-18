@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { InputError } from "../src/errors.js";
+import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { gated, memorySql } from "./sqlite.js";
@@ -110,7 +111,8 @@ describe("reads", () => {
 
       const thin = await repo.receive(git.pack([edit, `^${base}`], "--thin"), [{ name: "refs/heads/main", expect: null, to: edit }]);
 
-      assert.match(thin.unpack, /base/, JSON.stringify(thin));
+      // The reason (the delta's base is not here) is the log's; the pusher gets the fixed line.
+      assert.equal(thin.unpack, UNSTORED, JSON.stringify(thin));
       assert.deepEqual(await repo.refs(), new Map());
     } finally {
       git.remove();

@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { parseCommit } from "../src/format/objects.js";
 import { decompress } from "../src/format/zlib.js";
+import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -129,6 +130,12 @@ describe("writes", () => {
         await write(broken).catch(() => undefined);
         assert.deepEqual(await inner.execute("SELECT oid FROM objects"), []);
       }
+
+      // The pusher is told the pack wasn't stored, in the store's words: the storage's own stay in the log.
+      const told = await push(git, await newRepo(failing(memorySql(), "INSERT OR IGNORE INTO quarantine")), ["main"]);
+
+      assert.equal(told.unpack, UNSTORED);
+      assert.ok(!JSON.stringify(told).includes("disk I/O"), JSON.stringify(told));
     } finally {
       git.remove();
     }

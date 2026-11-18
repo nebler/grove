@@ -73,6 +73,9 @@ export const refused = (moves: RefMove[], unpack: string, reason: string): Recei
   moved: [],
 });
 
+/** What a pusher is told when its pack could not be stored for any reason but a limit; the log has the reason. */
+export const UNSTORED = "the pack could not be stored";
+
 /** The answer to a push of more than `max` bytes: nothing is stored. */
 export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
   const why = `push is over the limit of ${max >> 20} MiB`;
@@ -91,11 +94,11 @@ export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[
   } catch (e) {
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
-    const why = (e instanceof Error ? e.message : String(e)).slice(0, 100);
+    // A pack git wouldn't send, or a failure of the storage or of this code: its text may be
+    // the host's (an SQL or storage error), so it goes to the log and not to the pusher.
+    ctx.log.warn("push refused", { reason: (e instanceof Error ? e.message : String(e)).slice(0, 300) });
 
-    ctx.log.warn("push refused", { reason: why });
-
-    return refused(moves, why, "unpack failed");
+    return refused(moves, UNSTORED, "unpack failed");
   }
 
   await ctx.hooks.beforeRefUpdate?.();
