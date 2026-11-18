@@ -33,6 +33,8 @@ wait_up() {
   done
   sleep 2
 }
+# What ran where: dev.sh writes the synced commit to .revision.
+echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)") on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
 cd "$W"
 
 echo "== create"
@@ -255,6 +257,8 @@ check "after gc the repo clones and passes git fsck --strict" 'git -C crash-gc f
 (cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
 check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
 
+# Liveness: clones keep the lock shared, yet gc gets its turn. The clones fetch main, which gc keeps,
+# so whether gc waits for a fetch is not shown here: gc.test.ts and reads.test.ts show that.
 echo "== gc while clones keep coming: it waits its turn, then runs whole"
 GR=$R-busy; OUT=$(api $NS create $GR); GT=$(echo "$OUT" | field token)
 git init -q -b main busy && (cd busy && echo a > a && git add -A && git commit -qm a && git checkout -qb gone && echo g > g && git add -A && git commit -qm gone \
@@ -263,7 +267,7 @@ git init -q -b main busy && (cd busy && echo a > a && git add -A && git commit -
 sleep 1
 OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
-check "every clone made around the gc is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
+check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
 echo "== Cloudflare's limits and error codes"
 LR=$R-lim; OUT=$(api $NS create $LR); LT=$(echo "$OUT" | field token)

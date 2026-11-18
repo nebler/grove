@@ -36,6 +36,8 @@ IMAGE=docker.io/library/node:22-bookworm-slim
 TEST_HOOKS=${GROVE_TEST_HOOKS:-1}
 cd "$(dirname "$0")/.."
 rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools ./ "$HOST:$DIR/"
+# The commit synced, for e2e.sh's first line ("+" if the working tree differs from it).
+ssh "$HOST" "echo $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . 2>/dev/null || echo +) > $DIR/.revision"
 case "${1:-restart}" in
   restart)
     ssh "$HOST" "cd $DIR && mkdir -p data && \

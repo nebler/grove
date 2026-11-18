@@ -63,8 +63,8 @@ goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc m
 nothing moves a ref, stores or reads. Waiters are served in order, so requests can't starve gc; a gc
 that waits over 15 s answers "deferred" and the host tries again. *Tests:* "a fetch planned before
 its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
-and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); e2e "a gc among 40 clones collects
-the deleted branch" and "every clone made around the gc is whole".
+and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); that gc isn't starved, e2e "a gc
+among 40 clones collects the deleted branch".
 
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
