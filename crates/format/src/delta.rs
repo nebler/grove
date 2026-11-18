@@ -251,8 +251,12 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
 
 #[cfg(test)]
 mod tests {
-    // Tests may add and cast; clippy.toml allows them the rest.
-    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+    // Tests may add, cast, assert and print; clippy.toml allows them the rest.
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::disallowed_macros
+    )]
 
     use super::*;
 

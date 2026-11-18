@@ -1,7 +1,7 @@
 //! Writing packs git accepts: whole objects, ofs-deltas, ref-deltas and thin packs, each checked
 //! by `git index-pack --strict` and `git fsck --strict`.
 
-// Tests may unwrap, panic, index, add and cast: a failure is the test failing. clippy.toml
+// Tests may unwrap, panic, index, add, cast, assert and print: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
@@ -9,7 +9,8 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros
 )]
 
 mod common;
@@ -18,11 +19,11 @@ use common::{Arrived, Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, wr
 use grove_format::object::ObjectId;
 use grove_format::pack::Entry;
 use grove_format::zlib::deflate;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Each object's zlib stream as a store keeps it: the pack's own for a whole object, compressed
 /// again for a delta's result.
-fn streams(read: &ReadAll) -> HashMap<ObjectId, Vec<u8>> {
+fn streams(read: &ReadAll) -> BTreeMap<ObjectId, Vec<u8>> {
     read.objects
         .iter()
         .map(|(id, o)| {
@@ -41,7 +42,7 @@ fn streams(read: &ReadAll) -> HashMap<ObjectId, Vec<u8>> {
 /// and `streams`.
 fn bases_first<'a>(
     read: &'a ReadAll,
-    streams: &'a HashMap<ObjectId, Vec<u8>>,
+    streams: &'a BTreeMap<ObjectId, Vec<u8>>,
     deltas: bool,
 ) -> Vec<Entry<'a>> {
     // How many deltas deep in the pack an object is. A thin pack's base is on the other side,
@@ -86,7 +87,7 @@ fn history() -> (Git, ObjectId, ReadAll) {
     let tip = git.id("main");
     let read = read_all(
         &git.pack(&["main"], &["--delta-base-offset"]),
-        &HashMap::new(),
+        &BTreeMap::new(),
         NO_LIMITS,
     );
 
@@ -102,7 +103,7 @@ fn writes_whole_objects_git_accepts_and_reads_them_back() {
     Git::verify_pack(&pack, tip);
     assert_eq!(Git::deltas_in(&pack), 0);
 
-    let back = read_all(&pack, &HashMap::new(), NO_LIMITS).unwrap();
+    let back = read_all(&pack, &BTreeMap::new(), NO_LIMITS).unwrap();
 
     for (id, o) in &read.objects {
         assert_eq!(back.objects[id].data, o.data);
@@ -142,7 +143,7 @@ fn writes_them_as_ref_deltas_when_the_client_takes_no_ofs_delta() {
 #[test]
 fn writes_a_thin_pack_git_completes_from_what_it_has() {
     let (git, tip, _) = history();
-    let base = read_all(&git.pack(&["main~1"], &[]), &HashMap::new(), NO_LIMITS).unwrap();
+    let base = read_all(&git.pack(&["main~1"], &[]), &BTreeMap::new(), NO_LIMITS).unwrap();
     let thin = read_all(
         &git.pack(&["main", "^main~1"], &["--thin"]),
         &git.objects(),

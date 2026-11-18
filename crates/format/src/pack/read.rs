@@ -527,7 +527,10 @@ impl<'p> Reader<'p> {
     ///
     /// A [`ReadError`] for an entry that cannot be resolved, or bases over
     /// [`Limits::max_base_bytes`].
-    #[allow(clippy::should_implement_trait)] // Not an iterator: it also asks questions.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "not an iterator: a step may be a question the caller answers before the next"
+    )]
     pub fn next(&mut self) -> Result<Step<'p>, ReadError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());

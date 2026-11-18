@@ -11,12 +11,13 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros
 )]
 
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pack::{Encoding, Entry, Limits, ReadError, Reader, Step, Writer};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -77,11 +78,20 @@ impl Git {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let input = input.to_vec();
-        // git may stop reading stdin before the end (refusing what it read): the write then
-        // fails, and the exit status is the answer.
+        // A thread writes stdin while this one reads stdout, so that neither pipe fills and
+        // stops git.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test running git, not the crate"
+        )]
         let writer = std::thread::spawn(move || stdin.write_all(&input));
         let out = child.wait_with_output().unwrap();
-        let _ = writer.join();
+
+        // git may stop reading stdin before the end (refusing what it read): the write then
+        // fails with a broken pipe, and the exit status is the answer.
+        if let Err(e) = writer.join().unwrap() {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
 
         if out.status.success() {
             Ok(out.stdout)
@@ -125,10 +135,10 @@ impl Git {
     }
 
     /// Every object in the repository, as `git cat-file --batch-all-objects --batch` prints it.
-    pub(crate) fn objects(&self) -> HashMap<ObjectId, (ObjectType, Vec<u8>)> {
+    pub(crate) fn objects(&self) -> BTreeMap<ObjectId, (ObjectType, Vec<u8>)> {
         let out = self.bytes(b"", &["cat-file", "--batch-all-objects", "--batch"]);
         let mut rest = &out[..];
-        let mut objects = HashMap::new();
+        let mut objects = BTreeMap::new();
 
         while !rest.is_empty() {
             let nl = rest.iter().position(|&b| b == b'\n').unwrap();
@@ -189,7 +199,9 @@ fn path(p: &Path) -> &str {
 
 impl Drop for Git {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            eprintln!("could not remove {}: {e}", self.dir.display());
+        }
     }
 }
 
@@ -238,7 +250,7 @@ impl Read {
 
 /// What reading a pack handed on.
 pub(crate) struct ReadAll {
-    pub(crate) objects: HashMap<ObjectId, Read>,
+    pub(crate) objects: BTreeMap<ObjectId, Read>,
     /// Ids in the order they were handed on.
     pub(crate) order: Vec<ObjectId>,
     /// The bases asked for, in order.
@@ -248,12 +260,12 @@ pub(crate) struct ReadAll {
 /// Reads `pack` to the end, answering each base asked for from `outside`.
 pub(crate) fn read_all(
     pack: &[u8],
-    outside: &HashMap<ObjectId, (ObjectType, Vec<u8>)>,
+    outside: &BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
     limits: Limits,
 ) -> Result<ReadAll, ReadError> {
     let mut reader = Reader::new(pack, limits)?;
     let mut all = ReadAll {
-        objects: HashMap::new(),
+        objects: BTreeMap::new(),
         order: Vec::new(),
         asked: Vec::new(),
     };

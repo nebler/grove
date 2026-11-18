@@ -8,7 +8,11 @@ description = "Git's formats as grove reads them: pkt-lines, objects, zlib, delt
 
 [lints.rust]
 unsafe_code = "forbid"
+# A misspelled lint, or an #[expect] whose lint no longer fires, is an error rather than silence.
+unknown_lints = "deny"
+unfulfilled_lint_expectations = "deny"
 unreachable_pub = "warn"
+unused_must_use = "deny"
 
 [dependencies]
 flate2 = "1"
@@ -31,3 +35,8 @@ cast_possible_wrap = "deny"
 cast_sign_loss = "deny"
 string_slice = "deny"
 wildcard_enum_match_arm = "deny"
+let_underscore_must_use = "deny"
+# What each bans, and why, is in clippy.toml.
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+disallowed_types = "deny"

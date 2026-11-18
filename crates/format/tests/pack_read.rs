@@ -1,6 +1,6 @@
 //! Reading packs: the ones git makes, and the hostile ones a pusher could send instead.
 
-// Tests may unwrap, panic, index, add and cast: a failure is the test failing. clippy.toml
+// Tests may unwrap, panic, index, add, cast, assert and print: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
@@ -8,7 +8,8 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros
 )]
 
 mod common;
@@ -21,13 +22,13 @@ use grove_format::pack::{
 };
 use grove_format::zlib::{ZlibError, deflate};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-type Objects = HashMap<ObjectId, (ObjectType, Vec<u8>)>;
+type Objects = BTreeMap<ObjectId, (ObjectType, Vec<u8>)>;
 
 /// A pack read with no base outside it and no limits.
 fn read(pack: &[u8]) -> Result<ReadAll, ReadError> {
-    read_all(pack, &HashMap::new(), NO_LIMITS)
+    read_all(pack, &BTreeMap::new(), NO_LIMITS)
 }
 
 /// Every object read is git's, type and content, and every one of git's was read.
@@ -342,7 +343,7 @@ fn asks_for_the_base_a_chain_of_deltas_starts_from_and_refuses_it_if_missing() {
         ],
         false,
     );
-    let outside = HashMap::from([(a_id, (ObjectType::Blob, a))]);
+    let outside = BTreeMap::from([(a_id, (ObjectType::Blob, a))]);
     let read_with_a = read_all(&pack, &outside, NO_LIMITS).unwrap();
 
     assert_eq!(read_with_a.asked, [a_id]);
@@ -462,7 +463,10 @@ fn reads_or_refuses_300_mutated_packs_never_panicking() {
             pack[at] = random(256) as u8;
         }
 
-        let _ = read_all(&signed(&pack[..pack.len() - 20]), &objects, limits);
+        // Read or refused, either may be right; a panic fails the test.
+        if let Err(e) = read_all(&signed(&pack[..pack.len() - 20]), &objects, limits) {
+            assert!(e.code().starts_with("pack."), "{e}");
+        }
     }
 }
 
@@ -499,7 +503,7 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
 
     assert!(9 * size > BASE_BYTES);
     assert_eq!(
-        read_all(&pack, &HashMap::new(), base_bound(BASE_BYTES)).err(),
+        read_all(&pack, &BTreeMap::new(), base_bound(BASE_BYTES)).err(),
         Some(ReadError::BasesTooLarge { max: BASE_BYTES })
     );
 }
@@ -548,7 +552,7 @@ fn git_fixes_thin(pack: &[u8], has: &[u8]) -> Result<(), String> {
 #[test]
 fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_does() {
     let blobs = blob_chain(4);
-    let outside = HashMap::from([(blobs[0].0, (ObjectType::Blob, blobs[0].1.clone()))]);
+    let outside = BTreeMap::from([(blobs[0].0, (ObjectType::Blob, blobs[0].1.clone()))]);
     let ids = |is: &[usize]| is.iter().map(|&i| blobs[i].0).collect::<Vec<_>>();
 
     // [made, order asked, order handed on]
@@ -569,7 +573,7 @@ fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_doe
         // Without a: refused, by git and here, for the first base the caller lacked.
         assert!(git_fixes_thin(&pack, b"other").is_err(), "{made:?}");
         assert_eq!(
-            read_all(&pack, &HashMap::new(), NO_LIMITS).err(),
+            read_all(&pack, &BTreeMap::new(), NO_LIMITS).err(),
             Some(ReadError::MissingBase(ids(&asked[..1])[0])),
             "{made:?}"
         );
@@ -669,9 +673,9 @@ fn holds_a_base_exactly_at_the_bound_and_refuses_one_byte_more() {
         true,
     );
 
-    assert!(read_all(&pack, &HashMap::new(), base_bound(1000)).is_ok());
+    assert!(read_all(&pack, &BTreeMap::new(), base_bound(1000)).is_ok());
     assert_eq!(
-        read_all(&pack, &HashMap::new(), base_bound(999)).err(),
+        read_all(&pack, &BTreeMap::new(), base_bound(999)).err(),
         Some(ReadError::BasesTooLarge { max: 999 })
     );
 }
@@ -697,9 +701,9 @@ fn holds_and_counts_a_base_once_for_each_way_it_is_named() {
     };
     let pack = write_pack(&[blob, delta_on(made_up), delta_on(id)], true);
 
-    assert!(read_all(&pack, &HashMap::new(), base_bound(2000)).is_ok());
+    assert!(read_all(&pack, &BTreeMap::new(), base_bound(2000)).is_ok());
     assert_eq!(
-        read_all(&pack, &HashMap::new(), base_bound(1999)).err(),
+        read_all(&pack, &BTreeMap::new(), base_bound(1999)).err(),
         Some(ReadError::BasesTooLarge { max: 1999 })
     );
 }
@@ -735,7 +739,7 @@ fn holds_an_entry_the_pack_holds_twice_once_and_releases_it_once() {
         false,
     );
 
-    assert!(read_all(&pack, &HashMap::new(), base_bound(1000)).is_ok());
+    assert!(read_all(&pack, &BTreeMap::new(), base_bound(1000)).is_ok());
 }
 
 #[test]
@@ -765,7 +769,7 @@ fn releases_each_base_after_its_last_delta() {
     assert!(
         read_all(
             &write_pack(&entries, true),
-            &HashMap::new(),
+            &BTreeMap::new(),
             base_bound(BASE_BYTES)
         )
         .is_ok()
@@ -971,10 +975,10 @@ fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
         },
     ];
 
-    assert!(read_all(&pack, &HashMap::new(), at).is_ok());
+    assert!(read_all(&pack, &BTreeMap::new(), at).is_ok());
 
     for limits in over {
-        let error = read_all(&pack, &HashMap::new(), limits).err();
+        let error = read_all(&pack, &BTreeMap::new(), limits).err();
 
         assert!(
             error.as_ref().is_some_and(ReadError::is_limit),

@@ -1,7 +1,7 @@
 //! Objects of a small history git made: their ids, trees, commits and tags, read and written
 //! back as git does.
 
-// Tests may unwrap, panic, index, add and cast: a failure is the test failing. clippy.toml
+// Tests may unwrap, panic, index, add, cast, assert and print: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
@@ -9,7 +9,8 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros
 )]
 
 mod common;

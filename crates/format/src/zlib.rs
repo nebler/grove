@@ -163,8 +163,12 @@ pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
 
 #[cfg(test)]
 mod tests {
-    // Tests may add and cast; clippy.toml allows them the rest.
-    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+    // Tests may add, cast, assert and print; clippy.toml allows them the rest.
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::disallowed_macros
+    )]
 
     use super::*;
 

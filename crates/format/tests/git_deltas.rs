@@ -4,7 +4,7 @@
 //! versions of one file and takes the pack apart. Each case is three byte strings, base, delta
 //! and result, each after its length as 4 bytes, lowest first.
 
-// Tests may unwrap, panic, index, add and cast: a failure is the test failing. clippy.toml
+// Tests may unwrap, panic, index, add, cast, assert and print: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
@@ -12,7 +12,8 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros
 )]
 
 use grove_format::delta::apply;
