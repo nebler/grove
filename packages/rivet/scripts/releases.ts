@@ -3,11 +3,14 @@
 //   publish <app> <text|N MiB> [source]   publishes an artifact of that text, or of N MiB of random bytes
 //   load <app>                       the active release: its id, size and SHA-256
 //   history <app> | rollback <app> <release> | changes <app> <from> <to> | remix <from> <to>
-//   watch <app> <n>                  prints "ready" once subscribed, then "changed" n times, and exits
+//   watch <app> <n>                  prints "ready" once subscribed, then "changed" n times after it, and exits
+//   drop <app>                       a watcher whose connection (through a proxy here) is cut while a publish
+//                                    moves `active`: how often it was told while away, and after it reconnected
 //   gc <app>                         the app actor's gc
 //   verify <app>                     reads every release's artifact: how many there are, and whether each is whole
 // Each prints one JSON line with the step's time in ms; an error prints {"error"} and exits 1.
 import { createHash, randomBytes } from "node:crypto";
+import { type AddressInfo, type Socket, connect, createServer } from "node:net";
 import { type Artifact, Releases } from "grove-releases";
 import { createClient } from "rivetkit/client";
 import type { registry } from "../src/registry.js";
@@ -71,17 +74,25 @@ async function run(): Promise<object> {
 
     case "watch": {
       let left = Number(rest[0] ?? 1);
+      let ready = false;
 
       await new Promise<void>((done) => {
         void releases.watchActiveRelease(app, () => {
-          console.log(JSON.stringify({ changed: true, at: Date.now() }));
+          // A watch calls `changed` when it connects; only the moves after "ready" are counted.
+          console.log(JSON.stringify({ changed: true, ready, at: Date.now() }));
 
-          if (--left === 0) done();
-        }).then(() => console.log(JSON.stringify({ ready: true })));
+          if (ready && --left === 0) done();
+        }).then(() => {
+          ready = true;
+          console.log(JSON.stringify({ ready: true }));
+        });
       });
 
       return { done: true };
     }
+
+    case "drop":
+      return drop();
 
     case "verify": {
       const repo = await host.open(app, false);
@@ -104,6 +115,65 @@ async function run(): Promise<object> {
     default:
       throw new Error(`unknown command ${command}`);
   }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** A watcher connected through a proxy of the engine's port; the proxy closes, a publish lands, the proxy opens again. */
+async function drop() {
+  const engine = new URL(ENDPOINT);
+  const sockets = new Set<Socket>();
+
+  const proxy = createServer((client) => {
+    const upstream = connect(Number(engine.port), engine.hostname);
+
+    for (const [a, b] of [[client, upstream], [upstream, client]] as const) {
+      sockets.add(a);
+      a.pipe(b);
+      a.on("error", () => b.destroy());
+      a.on("close", () => {
+        sockets.delete(a);
+        b.destroy();
+      });
+    }
+  });
+
+  const listen = (port: number) => new Promise<void>((r) => proxy.listen(port, "127.0.0.1", r));
+
+  await listen(0);
+
+  // SAFETY: a server listening on a TCP port has an AddressInfo for its address.
+  const { port } = proxy.address() as AddressInfo;
+  const via = new URL(ENDPOINT);
+
+  via.hostname = "127.0.0.1";
+  via.port = String(port);
+
+  let changes = 0;
+  const unsubscribe = await new RivetWatch(rivetApps(via.href)).watch(app, () => changes++);
+  const atOpen = changes;
+
+  proxy.close();
+
+  for (const s of sockets) s.destroy();
+
+  await sleep(1000);
+  await releases.publishRelease({ appId: app, buildId: "while-away", artifact: artifact(`while away ${Date.now()}`), createdAt: Date.now() });
+  await sleep(3000);
+
+  const away = changes - atOpen;
+  const t = performance.now();
+
+  await listen(port);
+
+  while (changes === atOpen + away && performance.now() - t < 60_000) await sleep(100);
+
+  const result = { atOpen, away, afterReconnect: changes - atOpen - away, reconnectMs: Math.round(performance.now() - t) };
+
+  unsubscribe();
+  proxy.close();
+
+  return result;
 }
 
 let out: string;

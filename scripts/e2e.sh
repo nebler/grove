@@ -584,13 +584,16 @@ check "the remix diverges: its publish moves it alone" '[ "$(rel load $A-remix |
 OUT=$(rel remix $A $A-remix)
 check "a remix onto an app that exists: refused" 'echo "$OUT" | grep -q "InputError.*exists"'
 timeout 90 podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts watch $A 2 > rel-watch.log 2>/dev/null & WP=$!
-for _ in $(seq 1 30); do grep -q ready rel-watch.log && break; sleep 1; done
+for _ in $(seq 1 30); do grep -q "{\"ready\":true}" rel-watch.log && break; sleep 1; done
 R4=$(rel publish $A "artifact v4" | jf release); rel rollback $A $R1 >/dev/null; wait $WP
-check "a watcher in another process hears a publish and a rollback" '[ "$(grep -c "\"changed\":true" rel-watch.log)" = 2 ] && [ ${#R4} = 40 ]'
+check "a watcher in another process hears a publish and a rollback" '[ "$(grep -c "\"changed\":true,\"ready\":true" rel-watch.log)" = 2 ] && [ ${#R4} = 40 ]'
 timeout 90 podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts watch $A-later 1 > rel-watch2.log 2>/dev/null & WP=$!
-for _ in $(seq 1 30); do grep -q ready rel-watch2.log && break; sleep 1; done
+for _ in $(seq 1 30); do grep -q "{\"ready\":true}" rel-watch2.log && break; sleep 1; done
 rel publish $A-later "first" >/dev/null; wait $WP
-check "a watcher on an app nobody published yet hears its first publish" 'grep -q "\"changed\":true" rel-watch2.log'
+check "a watcher on an app nobody published yet hears its first publish" 'grep -q "\"changed\":true,\"ready\":true" rel-watch2.log'
+OUT=$(timeout 120 podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts drop $A-later 2>/dev/null | grep -v '^level=')
+echo "   a watcher's connection cut while a publish landed: $OUT"
+check "a watcher whose connection drops while active moves hears it once it reconnects, without another move" '[ "$(echo "$OUT" | jf away)" = 0 ] && [ "$(echo "$OUT" | jf afterReconnect)" -ge 1 ] 2>/dev/null'
 for v in 5 6 7; do S=$(rel source $A "index.ts=export default \"v$v\"" | jf commit); rel publish $A "artifact v$v" $S >/dev/null; done
 rel rollback $A $R2 >/dev/null
 OUT=$(rel gc $A); V=$(rel verify $A)

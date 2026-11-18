@@ -141,11 +141,14 @@ export function releaseRepository(r: Repository): ReleaseRepository {
 }
 
 /**
- * Tells a subscriber that an app's `active` moved. `watch` resolves once the subscription is live
- * and returns its unsubscribe. An implementation calls `changed` after every move, and also after
- * any reconnect that might have missed one: a spurious call costs a reload, a missed one serves a
- * stale release. `moved` is how this process reports the moves it made; a watch fed by the
- * repository's own events (an actor's ref moves) leaves it out.
+ * Tells a subscriber that an app's `active` moved: `changed` after every move. A watch whose
+ * subscription is a connection calls `changed` each time the connection opens, the first time
+ * included, since moves made while none was open are not sent: a move is never missed, at the cost
+ * of a reload. It never stays dead: a connection that fails or drops is tried again until
+ * unsubscribed. `watch` returns the unsubscribe once the subscription is live, or once its first
+ * try has failed (on Rivet: the app has no actor yet); then the first open calls `changed`.
+ * `moved` is how this process reports the moves it made; a watch fed by the repository's own
+ * events (an actor's ref moves) leaves it out.
  */
 export interface Watch {
   watch(appId: string, changed: () => void): Promise<() => void>;

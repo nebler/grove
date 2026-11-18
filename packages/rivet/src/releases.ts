@@ -15,13 +15,9 @@ const ACTIVE = "refs/heads/active";
 // Rivet forks an actor 16 deep (a fork of a fork ...); past that it answers fork_too_deep.
 const FORK_DEPTH = 16;
 
-// How long a watch waits for its first connection before it resolves anyway; a later first
-// connection then counts as a reconnect.
-const CONNECT_WAIT_MS = 10_000;
-
-// RivetKit gives up a connection to an actor that doesn't exist: a watch on an app nobody
-// published yet looks for its actor this often.
-const LOOK_AGAIN_MS = 2000;
+// RivetKit gives up a connection to an actor that doesn't exist (and on a few errors it doesn't
+// retry): a watch then connects again this much later.
+const RETRY_MS = 2000;
 
 /** What the host uses of the app actor's handle; rivetApps' typed client has it (tsc checks that there). */
 interface AppHandle {
@@ -40,7 +36,7 @@ interface AppHandle {
 interface AppConn {
   on(event: "branchMoved", callback: (event: BranchMoved) => void): () => void;
   onOpen(callback: () => void): () => void;
-  readonly ready: Promise<void>;
+  onStatusChange(callback: (status: "idle" | "connecting" | "connected" | "disconnected") => void): () => void;
   dispose(): Promise<void>;
 }
 
@@ -178,10 +174,13 @@ export class RivetHost implements Host {
 }
 
 /**
- * A watch on the app actor's `branchMoved` events for `active`. RivetKit reconnects a lost
- * connection by itself; events sent meanwhile are lost (a broadcast, not a delivery), so every
- * connection made after `watch` resolved calls `changed`: a reconnect, or the first connection to
- * an app that had no actor yet.
+ * A watch on the app actor's `branchMoved` events for `active`. Events sent while no connection is
+ * open are lost (a broadcast, not a delivery), so every connection that opens calls `changed`, the
+ * first included. RivetKit reconnects a dropped connection by itself; where it gives up (no actor
+ * for the app yet, an actor destroyed, a refused token) the watch connects again RETRY_MS later,
+ * until unsubscribed. `watch` resolves when the first connection opens, or when it gives up: for an
+ * app that has no actor yet the subscription is not live then, and its first open calls `changed`.
+ * An open connection keeps the app's actor awake (docs/design.md, "Releases", says what that costs).
  */
 export class RivetWatch implements Watch {
   readonly #apps: AppActors;
@@ -190,47 +189,42 @@ export class RivetWatch implements Watch {
     this.#apps = apps;
   }
 
-  async watch(appId: string, changed: () => void): Promise<() => void> {
+  watch(appId: string, changed: () => void): Promise<() => void> {
     const handle = this.#apps.get([appId]);
     let conn: AppConn | null = null;
     let timer: NodeJS.Timeout | undefined;
-    let live = false;
     let stopped = false;
 
-    const connect = () => {
-      conn = handle.connect();
-
-      conn.on("branchMoved", (e) => {
-        if (e.branch === ACTIVE) changed();
-      });
-
-      conn.onOpen(() => {
-        if (live) changed();
-      });
-
-      return conn.ready.catch(() => undefined);
-    };
-
-    const lookAgain = () => {
-      timer = setTimeout(() => {
-        void exists(handle).catch(() => false).then((found) => {
-          if (stopped) return;
-
-          if (found) void connect();
-          else lookAgain();
-        });
-      }, LOOK_AGAIN_MS);
-    };
-
-    if (await exists(handle)) await Promise.race([connect(), new Promise((r) => setTimeout(r, CONNECT_WAIT_MS).unref())]);
-    else lookAgain();
-
-    live = true;
-
-    return () => {
+    const unsubscribe = () => {
       stopped = true;
       clearTimeout(timer);
       void conn?.dispose();
+      conn = null;
     };
+
+    return new Promise((settled) => {
+      const connect = () => {
+        const c = handle.connect();
+
+        conn = c;
+        c.on("branchMoved", (e) => {
+          if (e.branch === ACTIVE) changed();
+        });
+        c.onOpen(() => {
+          changed();
+          settled(unsubscribe);
+        });
+        c.onStatusChange((status) => {
+          if (status !== "idle" || stopped || conn !== c) return;
+
+          settled(unsubscribe);
+          void c.dispose();
+          conn = null;
+          timer = setTimeout(connect, RETRY_MS);
+        });
+      };
+
+      connect();
+    });
   }
 }
