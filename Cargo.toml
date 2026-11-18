@@ -6,3 +6,8 @@ members = ["crates/*"]
 # minute of it. Dependencies only: grove's own code stays as built, for the debugger.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Release builds check arithmetic too. The parsers read hostile input, and a sum that wrapped
+# would be a wrong answer handed on, not a crash; the bindings will ship release builds.
+[profile.release]
+overflow-checks = true
