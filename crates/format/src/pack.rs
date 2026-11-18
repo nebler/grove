@@ -26,7 +26,7 @@ pub mod read;
 pub mod write;
 
 pub use read::{BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step};
-pub use write::{Entry, WriteError, Writer};
+pub use write::{Entry, EntryBytes, WriteError, Writer};
 
 use crate::object::ObjectType;
 

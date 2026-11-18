@@ -1,11 +1,12 @@
 //! Writing the packs grove sends. Objects and deltas are stored compressed, so a pack is their
 //! zlib streams with a header each, between the pack's header and its checksum. Nothing is
-//! inflated or compressed here.
+//! inflated or compressed here, and the streams are not copied: the writer makes the headers and
+//! the caller sends each stream it already holds right after its header.
 
 use super::{OFS_DELTA, REF_DELTA, type_number};
 use crate::object::{ObjectId, ObjectType};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// One entry of a pack to write. The zlib stream borrows from wherever the caller keeps it
@@ -63,8 +64,9 @@ impl std::error::Error for WriteError {}
 /// comes, so the pack is never held whole.
 pub struct Writer {
     sha: Sha1,
-    /// Where each entry written so far starts, when ofs-deltas are allowed.
-    offsets: HashMap<ObjectId, u64>,
+    /// Where each entry written so far starts, when ofs-deltas are allowed. A `BTreeMap`, as the
+    /// reader's maps are: the ids are the caller's, and no order of them is behaviour.
+    offsets: BTreeMap<ObjectId, u64>,
     ofs: bool,
     at: u64,
     promised: u32,
@@ -87,7 +89,7 @@ impl Writer {
 
         let writer = Self {
             sha,
-            offsets: HashMap::new(),
+            offsets: BTreeMap::new(),
             ofs,
             at: 12,
             promised: count,
@@ -97,9 +99,12 @@ impl Writer {
         (writer, header)
     }
 
-    /// The bytes of the next entry: its header, then its zlib stream.
-    pub fn entry(&mut self, e: &Entry<'_>) -> Vec<u8> {
-        let (id, z, mut out) = match *e {
+    /// The next entry: the header this writer makes for it, and its zlib stream, which is the
+    /// caller's and is not copied. The caller sends both, in the order [`EntryBytes::parts`]
+    /// gives them, with nothing between them and before the next entry: the writer has already
+    /// hashed both and counted them in the offsets of the entries after it.
+    pub fn entry<'a>(&mut self, e: &Entry<'a>) -> EntryBytes<'a> {
+        let (id, stream, header) = match *e {
             Entry::Whole { id, kind, size, z } => (id, z, size_header(type_number(kind), size)),
             // The base was written at an earlier offset, so the distance back to it is never
             // `None`; if it were, a ref-delta would still be right.
@@ -109,33 +114,36 @@ impl Writer {
                 .and_then(|&base_at| self.at.checked_sub(base_at))
             {
                 Some(back) => {
-                    let mut out = size_header(OFS_DELTA, size);
+                    let mut header = size_header(OFS_DELTA, size);
 
-                    out.extend(distance(back));
-                    (id, z, out)
+                    header.extend(distance(back));
+                    (id, z, header)
                 }
                 None => {
-                    let mut out = size_header(REF_DELTA, size);
+                    let mut header = size_header(REF_DELTA, size);
 
-                    out.extend_from_slice(&base.0);
-                    (id, z, out)
+                    header.extend_from_slice(&base.0);
+                    (id, z, header)
                 }
             },
         };
 
-        out.extend_from_slice(z);
-        self.sha.update(&out);
+        self.sha.update(&header);
+        self.sha.update(stream);
 
         if self.ofs {
             self.offsets.insert(id, self.at);
         }
 
-        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing. No
-        // pack reaches 2^64 bytes or entries, so neither sum saturates.
-        self.at = self.at.saturating_add(out.len() as u64);
+        // `usize` is at most 64 bits on every target Rust has, so these casts lose nothing. No
+        // pack reaches 2^64 bytes or entries, so none of the sums saturates.
+        self.at = self
+            .at
+            .saturating_add(header.len() as u64)
+            .saturating_add(stream.len() as u64);
         self.written = self.written.saturating_add(1);
 
-        out
+        EntryBytes { header, stream }
     }
 
     /// The pack's trailing checksum.
@@ -153,6 +161,25 @@ impl Writer {
         }
 
         Ok(self.sha.finalize().into())
+    }
+}
+
+/// One entry of a pack as it is sent: the header a [`Writer`] made, then the zlib stream the
+/// caller gave it, which borrows from wherever the caller keeps it (`'a`).
+///
+/// The two are only handed out together, in order, so that a caller cannot send one without the
+/// other: the writer has hashed and counted both, and a pack missing either fails its checksum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the writer has counted this entry: the pack is broken unless both parts are sent"]
+pub struct EntryBytes<'a> {
+    header: Vec<u8>,
+    stream: &'a [u8],
+}
+
+impl EntryBytes<'_> {
+    /// The bytes to send, in order: the header, then the stream.
+    pub fn parts(&self) -> [&[u8]; 2] {
+        [&self.header, self.stream]
     }
 }
 
@@ -219,6 +246,24 @@ mod tests {
     }
 
     #[test]
+    fn hands_back_the_header_it_made_and_the_callers_own_stream_uncopied() {
+        let (mut writer, _) = Writer::new(1, true);
+        let z = [0x78, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let blob = Entry::Whole {
+            id: ObjectId::ZERO,
+            kind: ObjectType::Blob,
+            size: 2,
+            z: &z,
+        };
+        let entry = writer.entry(&blob);
+        let [header, stream] = entry.parts();
+
+        // Type 3 and size 2 in one byte, then the stream as it was given.
+        assert_eq!([header, stream], [&[0x32][..], &z]);
+        assert!(std::ptr::eq(stream, &z[..]), "the stream was copied");
+    }
+
+    #[test]
     fn refuses_to_finish_with_another_count_than_promised() {
         let (mut writer, _) = Writer::new(2, true);
         let blob = Entry::Whole {
@@ -228,7 +273,8 @@ mod tests {
             z: b"",
         };
 
-        writer.entry(&blob);
+        let _entry = writer.entry(&blob);
+
         assert_eq!(
             writer.finish(),
             Err(WriteError::WrongCount {

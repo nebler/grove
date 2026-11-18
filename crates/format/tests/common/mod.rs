@@ -293,7 +293,9 @@ pub fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
     let mut pack = header.to_vec();
 
     for e in entries {
-        pack.extend(writer.entry(e));
+        for part in writer.entry(e).parts() {
+            pack.extend_from_slice(part);
+        }
     }
 
     pack.extend(writer.finish().unwrap());
