@@ -52,10 +52,13 @@ const bytesAsBase64 = (_: string, v: Uint8Array | string | number | boolean | nu
 
 const results = await Promise.allSettled(Array.from({ length: times }, () => handle.action({ name, args })));
 
-for (const r of results) {
+const lines = results.map((r) =>
   // A file's content (read, readBlob) prints as text.
-  if (r.status === "fulfilled") console.log(r.value instanceof Uint8Array ? Buffer.from(r.value).toString(b64 ? "base64" : "utf8") : JSON.stringify(r.value, bytesAsBase64, 2));
-  else console.log(JSON.stringify({ error: describe(r.reason instanceof Error ? r.reason : new Error(String(r.reason))) }));
-}
+  r.status === "fulfilled"
+    ? r.value instanceof Uint8Array ? Buffer.from(r.value).toString(b64 ? "base64" : "utf8") : JSON.stringify(r.value, bytesAsBase64, 2)
+    : JSON.stringify({ error: describe(r.reason instanceof Error ? r.reason : new Error(String(r.reason))) }));
+
+// Written whole before the exit: process.exit drops what a pipe hasn't taken yet (a long log).
+await new Promise((done) => process.stdout.write(`${lines.join("\n")}\n`, done));
 
 process.exit(results.every((r) => r.status === "fulfilled") ? 0 : 1);

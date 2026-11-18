@@ -13,7 +13,7 @@ R=r$RANDOM
 NS=e2e-$R
 PASS=0; FAIL=0
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-api() { podman exec -e TIMES=${TIMES:-1} -w /w/packages/rivet $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
+api() { podman exec -e TIMES=${TIMES:-1} -e B64=${B64:-0} -w /w/packages/rivet $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
 # grove's log lines (logfmt): the last one with msg="$1" in the last 30 s, and a field of it.
 logline() { podman logs --since 30s $C 2>&1 | grep "msg=\"$1\"" | tail -1; }
 logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
@@ -399,6 +399,85 @@ check "a blob committed as a plain file, then as .gitmodules: the second commit 
 # As [path, content] pairs: RivetKit's CBOR (cbor-x) loses an object key named __proto__ on the way.
 OUT=$(api $NS/$GM commit '{"branch":"proto","changes":[["__proto__","hello"]],"message":"a file named __proto__"}'); OUT2=$(api $NS/$GM read proto __proto__)
 check "a file named __proto__ through the file API, as a [path, content] pair, is written like any other" '[ -n "$(echo "$OUT" | field commit)" ] && [ "$OUT2" = hello ]'
+
+echo "== Cloudflare's reads (log, readCommit, readTree, readBlob, readFile, info), each against git"
+# cfread.py <what> <result.json> <git args>: a read's result against git's own answer, in the repo here.
+cat > "$W/cfread.py" <<'PY'
+import json, subprocess, sys
+what, path, *rest = sys.argv[1:]
+got = json.load(open(path))
+git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True).stdout
+TYPES = {"40000": "tree", "100644": "blob", "100755": "exec", "120000": "symlink", "160000": "gitlink"}
+def commit(oid):
+    f = git("log", "-1", "--format=%T%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct", oid).decode().rstrip("\n").split("\0")
+    body = git("cat-file", "commit", oid).split(b"\n\n", 1)[1].decode()
+    return {"hash": oid, "treeHash": f[0], "message": body[:-1] if body.endswith("\n") else body,
+            "author": {"name": f[2], "email": f[3]}, "committer": {"name": f[5], "email": f[6]},
+            "parents": f[1].split(), "authoredAt": int(f[4]), "committedAt": int(f[7])}
+if what == "commit":
+    want = commit(rest[0])
+elif what == "log":
+    want = [commit(h) for h in git("log", "--first-parent", "--format=%H", *rest).decode().split()]
+elif what == "tree":
+    want = []
+    for line in git("ls-tree", "-z", rest[0]).split(b"\0")[:-1]:
+        meta, name = line.split(b"\t", 1)
+        mode, _, oid = meta.decode().split()
+        mode = mode.lstrip("0")
+        want.append({"name": name.decode(), "mode": mode, "hash": oid, "type": TYPES[mode]})
+if got != want:
+    print("   got:  " + json.dumps(got)[:400] + "\n   want: " + json.dumps(want)[:400])
+    sys.exit(1)
+PY
+cfread() { (cd "$W/rd" && python3 "$W/cfread.py" "$@"); }
+# has <text> <pattern>...: every pattern is in the text.
+has() { local t=$1 p; shift; for p in "$@"; do echo "$t" | grep -q "$p" || return 1; done; }
+RR=$R-reads; OUT=$(api $NS create $RR); RRT=$(echo "$OUT" | field token)
+check "create's result is Cloudflare's: no tokenExpiresAt" '[ -n "$RRT" ] && ! echo "$OUT" | grep -q tokenExpiresAt'
+git init -q -b main rd && cd rd
+# 1,100 commits of history at once, then the rest by hand.
+awk 'BEGIN { for (i = 1; i <= 1100; i++) printf "commit refs/heads/main\ncommitter t <t@t> %d +0000\ndata 2\nc\nM 100644 inline n\ndata %d\n%d\n\n", 1700000000 + i, length(i "") + 1, i }' | git fast-import --quiet && git checkout -q -f main
+mkdir -p dir/sub && echo inner > dir/sub/f && head -c 5000 /dev/urandom > blob.bin && printf '#!/bin/sh\n' > run.sh && chmod +x run.sh && ln -s dir/sub/f link
+printf '<!doctype html><script>alert(1)</script>\n' > page.html && printf '' > empty
+git add -A && git update-index --add --cacheinfo 160000,"$(git rev-parse HEAD~5)",module
+printf 'every mode\n\nits message ends in two newlines\n\n' > msg
+GIT_AUTHOR_NAME="Zoë Ünïcode" GIT_AUTHOR_EMAIL="zoë@例え.jp" GIT_COMMITTER_NAME="Jürgen 测试" GIT_AUTHOR_DATE="1700005000 +0530" git commit -q --cleanup=verbatim -F msg
+git checkout -qb team/feature && echo f > dir/feature.txt && git add -A && git commit -qm feature
+git checkout -q main && echo m > main.txt && git add -A && git commit -qm "on main" && git merge -q --no-ff team/feature -m "merge team/feature"
+git tag -a v2 -m "annotated" && git checkout -qb side main~1 && echo s > side.txt && git add -A && git commit -qm side && git checkout -q main
+git push -q "$(url $RRT $RR)" main team/feature side --tags 2>&1 | tail -1
+MERGE=$(git rev-parse main); MODES=$(git rev-parse main~2); SIDE=$(git rev-parse side); cd "$W"
+api $NS/$RR artifactsLog > l1.json; api $NS/$RR artifactsLog '{"ref":"team/feature","offset":10,"limit":5}' > l2.json; api $NS/$RR artifactsLog '{"limit":5000}' > l3.json
+check "log: 50 first parents of HEAD by default, each as git reads it" '[ "$(grep -c "^    \"hash\"" l1.json)" = 50 ] && cfread log "$W/l1.json" -n 50 main'
+check "log of a branch named team/feature with offset 10 and limit 5; a limit of 5000 gives 1000" 'cfread log "$W/l2.json" --skip 10 -n 5 team/feature && [ "$(grep -c "^    \"hash\"" l3.json)" = 1000 ] && cfread log "$W/l3.json" -n 1000 main'
+OUT=$(api $NS/$RR artifactsLog '{"ref":"v2","limit":1}'); OUT2=$(api $NS/$RR artifactsLog '{"ref":"nothing"}'); OUT3=$(api $NS/$RR artifactsLog "{\"ref\":\"$(printf 'f%.0s' $(seq 40))\"}")
+check "log of an annotated tag starts at its commit; a ref or commit that doesn't resolve gives []" 'echo "$OUT" | grep -q "\"hash\": \"$MERGE\"" && [ "$OUT2" = "[]" ] && [ "$OUT3" = "[]" ]'
+api $NS/$RR artifactsReadCommit $MERGE > c1.json; api $NS/$RR artifactsReadCommit $MODES > c2.json
+check "readCommit of a merge: both parents in order, tree, identities, Unix seconds, message, as git reads them" 'cfread commit "$W/c1.json" $MERGE && grep -q "\"parents\": \[" c1.json'
+check "readCommit: Unicode names and emails, a +0530 date, and of a message ending in two newlines only one removed" 'cfread commit "$W/c2.json" $MODES && grep -q "two newlines\\\\n\"" c2.json && grep -q "Zoë Ünïcode" c2.json'
+api $NS/$RR artifactsReadTree "$(git -C rd rev-parse $MODES^{tree})" > t1.json
+check "readTree: the entries as git ls-tree lists them, each of the five types, a tree's mode 40000" 'cfread tree "$W/t1.json" $MODES^{tree} && has "$(cat t1.json)" "\"type\": \"tree\"" "\"type\": \"blob\"" "\"type\": \"symlink\"" "\"type\": \"gitlink\"" "\"type\": \"exec\"" "\"mode\": \"40000\""'
+BLOB=$(git -C rd rev-parse $MODES:blob.bin)
+check "readBlob: the bytes of a binary blob, as git cat-file gives them" 'B64=1 api $NS/$RR artifactsReadBlob $BLOB | base64 -d | cmp -s - <(git -C rd cat-file blob $BLOB)'
+file() { api $NS/$RR artifactsReadFile "{\"ref\":\"$1\",\"path\":\"$2\"}"; }
+check "readFile: a nested file on a branch with a / in its name, its bytes and text/plain" 'file team/feature dir/feature.txt | grep -q "\"type\": \"text/plain;charset=utf-8\"" && [ "$(file team/feature dir/feature.txt | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d)" = f ]'
+check "readFile: binary is application/octet-stream; HTML and an empty file are text/plain; by tag and by commit id" 'file v2 blob.bin | grep -q octet-stream && file $MERGE page.html | grep -q "text/plain" && file main empty | grep -q "text/plain" && [ "$(file v2 blob.bin | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d | cmp - rd/blob.bin && echo same)" = same ]'
+check "readFile: a directory, a submodule, a missing path, a missing ref: null" '[ "$(file main dir)" = null ] && [ "$(file main module)" = null ] && [ "$(file main nope.txt)" = null ] && [ "$(file nothing README)" = null ]'
+TREE=$(git -C rd rev-parse $MERGE^{tree}); NONE=$(printf '0%.0s' $(seq 39))1
+check "a missing object, or an object of another type: null for readCommit, readTree and readBlob" '[ "$(api $NS/$RR artifactsReadCommit $NONE)" = null ] && [ "$(api $NS/$RR artifactsReadTree $NONE)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $NONE)" = null ] && [ "$(api $NS/$RR artifactsReadCommit $TREE)" = null ] && [ "$(api $NS/$RR artifactsReadTree $MERGE)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $TREE)" = null ]'
+E1=$(api $NS/$RR artifactsReadCommit "$(echo $MERGE | tr a-f A-F)"); E2=$(api $NS/$RR artifactsReadTree abc); E3=$(api $NS/$RR artifactsReadFile '{"ref":"main","path":""}'); E4=$(api $NS/$RR artifactsLog '{"limit":-1}')
+check "a malformed hash, an empty path, a negative limit: INVALID_INPUT (10100)" '[ "$(echo "$E1$E2$E3$E4" | grep -o "INVALID_INPUT[^}]*10100" | wc -l)" = 4 ]'
+cd rd && echo refused > refused.txt && git add -A && git commit -qm refused && git push "$(url $RRT $RR)" HEAD:refs/heads/main/child > ../rf.log 2>&1; RF=$(git rev-parse HEAD); RFB=$(git rev-parse HEAD:refused.txt); git reset -q --hard $MERGE; cd "$W"
+check "a refused push's commit and blob (stored, in quarantine) stay hidden from readCommit, readBlob and readFile" 'grep -q "conflicts with refs/heads/main" rf.log && [ "$(api $NS/$RR artifactsReadCommit $RF)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $RFB)" = null ] && [ "$(file $RF refused.txt)" = null ]'
+FRT=$(api $NS fork $RR $RR-fork | field token)
+check "a fork that kept only main can't read the dropped branch's commit; its source can" '[ -n "$FRT" ] && [ "$(api $NS/$RR-fork artifactsReadCommit $SIDE)" = null ] && api $NS/$RR artifactsReadCommit $SIDE | grep -q "\"hash\": \"$SIDE\""'
+OLD=$(api $NS repoId $RR | tr -d '"'); OUT=$(api $NS info $RR $OLD)
+check "info: a fresh lookup with Cloudflare's fields, lastPushAt set by the push" 'has "$OUT" "\"id\":" "\"name\":" "\"description\":" "\"defaultBranch\":" "\"createdAt\":" "\"updatedAt\":" "\"lastPushAt\":" "\"source\":" "\"readOnly\":" "\"remote\":" && echo "$OUT" | grep -q "\"id\": \"$OLD\"" && ! echo "$OUT" | grep -q "\"lastPushAt\": null"'
+api $NS delete $RR >/dev/null; RRT=$(api $NS create $RR | field token); NEW=$(api $NS repoId $RR | tr -d '"')
+cd rd && git checkout -q --orphan fresh && git rm -rqf . && echo new > new.txt && git add -A && git commit -qm "the new repo" && git push -q "$(url $RRT $RR)" fresh:main 2>&1 | tail -1; FRESH=$(git rev-parse HEAD); git checkout -q main; cd "$W"
+OUT=$(api $NS/$RR@$OLD artifactsReadCommit $FRESH); OUT2=$(api $NS info $RR $OLD); OUT3=$(api $NS/$RR@$NEW artifactsReadCommit $FRESH)
+check "a handle read before a delete reaches no repo made later under its name: its reads and its info fail; the new one's work" '[ "$OLD" != "$NEW" ] && echo "$OUT" | grep -q "\"error\"" && ! echo "$OUT" | grep -q "$FRESH\"," && echo "$OUT2" | grep -q NOT_FOUND && echo "$OUT3" | grep -q "\"hash\": \"$FRESH\""'
+api $NS delete $RR-fork >/dev/null; rm -rf rd
 
 echo "== list and delete"
 OUT=$(api $NS list)
