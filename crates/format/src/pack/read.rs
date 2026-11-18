@@ -326,7 +326,9 @@ pub struct Reader<'p> {
     next_entry: usize,
     /// Once every entry has been looked at: the next one to look at for a base outside the pack.
     next_outside: usize,
-    /// Entries whose base is held (or that have none), to resolve next.
+    /// Entries whose base is held (or that have none), to resolve next. `ready` and `waiting`
+    /// hold copies of entries (`Indexed` is `Copy`, a few words), not borrows of `entries`, so
+    /// they can change while `entries` is read.
     ready: Vec<Indexed>,
     /// Deltas waiting for a base not resolved yet, by that base.
     waiting: BTreeMap<Key, Vec<Indexed>>,
@@ -585,7 +587,9 @@ impl<'p> Reader<'p> {
         Ok(object)
     }
 
-    /// The object the delta `e` makes from the base held under `key`.
+    /// The object the delta `e` makes from the base held under `key`. The object borrows from
+    /// the pack (`'p`, through `z`), not from `&self`: that is why the caller can hand it on
+    /// and go on changing the reader.
     fn apply(
         &self,
         e: Indexed,
