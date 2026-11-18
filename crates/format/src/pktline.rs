@@ -14,6 +14,7 @@
 //! What is read comes from whoever pushed, so the reader is bounded: it stops with an error at a
 //! number of lines or bytes the caller sets, before it keeps any more of them.
 
+use crate::object::hex_digit;
 use std::fmt;
 
 /// git's LARGE_PACKET_DATA_MAX less the length: a packet is at most 65,520 bytes, its length
@@ -152,23 +153,40 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
 
     out.try_reserve_exact(len)
         .map_err(|_| PktError::OutOfMemory)?;
-    frame(&mut out, &[], data);
+    frame(&mut out, &[], data)?;
 
     Ok(out)
 }
 
 /// Writes into `out` a pkt-line of `head` then `data`, which together are at most
-/// [`MAX_PAYLOAD`] bytes.
-fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) {
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the callers keep head and data within MAX_PAYLOAD, so this is at most MAX_PACKET"
-    )]
-    let len = head.len() + data.len() + 4;
+/// [`MAX_PAYLOAD`] bytes. `out` has room for it: nothing is allocated here.
+fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) -> Result<(), PktError> {
+    let len = head
+        .len()
+        .checked_add(data.len())
+        .and_then(|len| len.checked_add(4))
+        .ok_or(PktError::Invariant("a line within the most past usize"))?;
 
-    out.extend_from_slice(format!("{len:04x}").as_bytes());
+    out.extend_from_slice(&length(len)?);
     out.extend_from_slice(head);
     out.extend_from_slice(data);
+
+    Ok(())
+}
+
+/// `len` as the four lowercase hex digits of a pkt-line's length, in an array.
+fn length(len: usize) -> Result<[u8; 4], PktError> {
+    // The callers keep a line within MAX_PACKET, which four hex digits hold.
+    let [high, low] = u16::try_from(len)
+        .map_err(|_| PktError::Invariant("a line past four hex digits"))?
+        .to_be_bytes();
+
+    Ok([
+        hex_digit(high >> 4),
+        hex_digit(high & 15),
+        hex_digit(low >> 4),
+        hex_digit(low & 15),
+    ])
 }
 
 /// The value of four hex digits, as git's `packet_length` reads them: all four must be digits.
@@ -260,7 +278,8 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
 /// 3 error). Each packet is made as the iterator is read, so the packets of a large pack are
 /// never all held at once.
 ///
-/// The iterator borrows `data` (`'a`): it slices it as it goes.
+/// The iterator borrows `data` (`'a`): it slices it as it goes. Each packet is an allocation of
+/// its own size that may fail: then the iterator gives [`PktError::OutOfMemory`] for it.
 ///
 /// # Errors
 ///
@@ -270,20 +289,25 @@ pub fn sideband(
     band: u8,
     data: &[u8],
     packet: usize,
-) -> Result<impl Iterator<Item = Vec<u8>> + '_, PktError> {
+) -> Result<impl Iterator<Item = Result<Vec<u8>, PktError>> + '_, PktError> {
     // 4 bytes of length and 1 of band, then data.
     let room = packet
         .checked_sub(5)
         .filter(|&room| room > 0 && packet <= MAX_PACKET)
         .ok_or(PktError::BadPacketSize { packet })?;
 
-    // Each packet's allocation is not fallible: it is at most MAX_PACKET bytes, a size the
-    // protocol fixes, not `data`'s, and the packets are made one at a time.
     Ok(data.chunks(room).map(move |chunk| {
-        let mut out = Vec::with_capacity(packet);
+        let mut out = Vec::new();
+        let len = chunk
+            .len()
+            .checked_add(5)
+            .ok_or(PktError::Invariant("a packet within the most past usize"))?;
 
-        frame(&mut out, &[band], chunk);
-        out
+        out.try_reserve_exact(len)
+            .map_err(|_| PktError::OutOfMemory)?;
+        frame(&mut out, &[band], chunk)?;
+
+        Ok(out)
     }))
 }
 
@@ -403,7 +427,10 @@ mod tests {
     #[test]
     fn splits_side_band_data_into_packets_of_at_most_65520_bytes() {
         let data = vec![7u8; 150_000];
-        let packets: Vec<Vec<u8>> = sideband(1, &data, MAX_PACKET).unwrap().collect();
+        let packets: Vec<Vec<u8>> = sideband(1, &data, MAX_PACKET)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
         let all = [packets.concat(), FLUSH.to_vec()].concat();
         let read = read(&all, 0, ANY).unwrap();
         let mut back = Vec::new();
@@ -427,7 +454,7 @@ mod tests {
         assert!(sideband(2, b"x", MAX_PACKET + 1).is_err());
         assert_eq!(
             sideband(2, b"x", 6).unwrap().collect::<Vec<_>>(),
-            [b"0006\x02x"]
+            [Ok(b"0006\x02x".to_vec())]
         );
     }
 }

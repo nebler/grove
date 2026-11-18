@@ -74,10 +74,10 @@ impl std::error::Error for WriteError {}
 /// entry's bytes and [`Writer::finish`] the checksum. The caller sends each piece on as it
 /// comes, so the pack is never held whole.
 ///
-/// Its allocations are not fallible. An entry's header is at most a few dozen bytes, a size
-/// the format fixes. The offsets are a map, which the standard library cannot grow fallibly, of
-/// one item for each entry, at most the count the caller promised: AGENTS.md's exception for
-/// bookkeeping that the caller's count bounds.
+/// An entry's header is written into an array on the stack, at most 30 bytes, a size the
+/// format fixes. The writer's one allocation is its map of offsets, which the standard
+/// library cannot grow fallibly, of one item for each entry, at most the count the caller
+/// promised: AGENTS.md's exception for bookkeeping that the caller's count bounds.
 pub struct Writer {
     sha: Sha1,
     /// Where each entry written so far starts, when ofs-deltas are allowed. A `BTreeMap`, as the
@@ -131,31 +131,38 @@ impl Writer {
             });
         }
 
-        let (id, stream, header) = match *e {
-            Entry::Whole { id, kind, size, z } => (id, z, size_header(type_number(kind), size)),
+        let mut header = Header {
+            bytes: [0; MAX_HEADER],
+            len: 0,
+        };
+        let (id, stream) = match *e {
+            Entry::Whole { id, kind, size, z } => {
+                size_header(&mut header, type_number(kind), size)?;
+                (id, z)
+            }
             // The base was written at an earlier offset, so the distance back to it is never
             // `None`; if it were, a ref-delta would still be right.
-            Entry::Delta { id, base, size, z } => match self
-                .offsets
-                .get(&base)
-                .and_then(|&base_at| self.at.checked_sub(base_at))
-            {
-                Some(back) => {
-                    let mut header = size_header(OFS_DELTA, size);
-
-                    header.extend(distance(back));
-                    (id, z, header)
+            Entry::Delta { id, base, size, z } => {
+                match self
+                    .offsets
+                    .get(&base)
+                    .and_then(|&base_at| self.at.checked_sub(base_at))
+                {
+                    Some(back) => {
+                        size_header(&mut header, OFS_DELTA, size)?;
+                        distance(&mut header, back)?;
+                    }
+                    None => {
+                        size_header(&mut header, REF_DELTA, size)?;
+                        header.extend(&base.0)?;
+                    }
                 }
-                None => {
-                    let mut header = size_header(REF_DELTA, size);
 
-                    header.extend_from_slice(&base.0);
-                    (id, z, header)
-                }
-            },
+                (id, z)
+            }
         };
 
-        self.sha.update(&header);
+        self.sha.update(header.bytes());
         self.sha.update(stream);
 
         if self.ofs {
@@ -166,7 +173,7 @@ impl Writer {
         // pack reaches 2^64 bytes, and `written` is under `promised`, a `u32`.
         self.at = self
             .at
-            .checked_add(header.len() as u64)
+            .checked_add(header.len as u64)
             .and_then(|at| at.checked_add(stream.len() as u64))
             .ok_or(WriteError::Invariant("a pack past 2^64 bytes"))?;
         self.written = self
@@ -203,52 +210,108 @@ impl Writer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "the writer has counted this entry: the pack is broken unless both parts are sent"]
 pub struct EntryBytes<'a> {
-    header: Vec<u8>,
+    header: Header,
     stream: &'a [u8],
 }
 
 impl EntryBytes<'_> {
     /// The bytes to send, in order: the header, then the stream.
     pub fn parts(&self) -> [&[u8]; 2] {
-        [&self.header, self.stream]
+        [self.header.bytes(), self.stream]
     }
 }
 
-/// An entry's type and size: 3 bits of type, then the size 4 bits then 7 a byte, lowest first.
-fn size_header(number: u8, size: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10);
+/// The most bytes an entry's header takes: a type and a size of 64 bits, 4 bits then 7 a byte,
+/// in 10 bytes, then a ref-delta's base id of 20 (an ofs-delta's distance takes at most 10).
+const MAX_HEADER: usize = 30;
+
+/// An entry's header, in an array of the most it can take, and how many bytes of it are used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Header {
+    bytes: [u8; MAX_HEADER],
+    /// At most `MAX_HEADER`: [`Header::extend`] refuses to pass it.
+    len: usize,
+}
+
+impl Header {
+    /// Appends `more`, or fails if the header would pass [`MAX_HEADER`], which no entry's does.
+    fn extend(&mut self, more: &[u8]) -> Result<(), WriteError> {
+        let end = self
+            .len
+            .checked_add(more.len())
+            .ok_or(WriteError::Invariant("an entry header past MAX_HEADER"))?;
+
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(WriteError::Invariant("an entry header past MAX_HEADER"))?
+            .copy_from_slice(more);
+        self.len = end;
+
+        Ok(())
+    }
+
+    /// The bytes used.
+    fn bytes(&self) -> &[u8] {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "len is at most MAX_HEADER, the array's length: extend never passes it"
+        )]
+        let used = &self.bytes[..self.len];
+
+        used
+    }
+}
+
+/// Appends an entry's type and size to `header`: 3 bits of type, then the size 4 bits then 7 a
+/// byte, lowest first.
+fn size_header(header: &mut Header, number: u8, size: usize) -> Result<(), WriteError> {
     let [lowest, ..] = size.to_le_bytes();
     let mut c = (number << 4) | (lowest & 15);
     // Lossless: see `entry`.
     let mut rest = size as u64 >> 4;
 
     while rest != 0 {
-        out.push(c | 0x80);
+        header.extend(&[c | 0x80])?;
         c = (rest & 0x7f) as u8;
         rest >>= 7;
     }
 
-    out.push(c);
-
-    out
+    header.extend(&[c])
 }
 
-/// An ofs-delta's distance back to its base: 7 bits a byte, highest first, each byte but the
-/// last with its high bit set, and every byte but the last one less than its bits say, so no two
-/// encodings mean one distance.
-fn distance(distance: u64) -> Vec<u8> {
-    let mut out = vec![(distance & 0x7f) as u8];
+/// Appends an ofs-delta's distance back to its base to `header`: 7 bits a byte, highest first,
+/// each byte but the last with its high bit set, and every byte but the last one less than its
+/// bits say, so no two encodings mean one distance.
+fn distance(header: &mut Header, distance: u64) -> Result<(), WriteError> {
+    // The bytes are found lowest first, so they are written from the end of an array of the
+    // most a `u64` takes, 10, and `start` is where the first written is.
+    let mut bytes = [0u8; 10];
+    let mut start = bytes.len();
+    let mut c = (distance & 0x7f) as u8;
     let mut rest = distance >> 7;
 
-    // Until nothing is left, each byte is one less than what is left.
-    while let Some(less) = rest.checked_sub(1) {
-        out.push(0x80 | (less & 0x7f) as u8);
+    loop {
+        start = start
+            .checked_sub(1)
+            .ok_or(WriteError::Invariant("a distance past 10 bytes"))?;
+        *bytes
+            .get_mut(start)
+            .ok_or(WriteError::Invariant("a distance past 10 bytes"))? = c;
+
+        // Until nothing is left, each byte is one less than what is left.
+        let Some(less) = rest.checked_sub(1) else {
+            break;
+        };
+
+        c = 0x80 | (less & 0x7f) as u8;
         rest = less >> 7;
     }
 
-    out.reverse();
-
-    out
+    header.extend(
+        bytes
+            .get(start..)
+            .ok_or(WriteError::Invariant("a distance past 10 bytes"))?,
+    )
 }
 
 #[cfg(test)]
@@ -263,22 +326,53 @@ mod tests {
 
     use super::*;
 
+    const EMPTY: Header = Header {
+        bytes: [0; MAX_HEADER],
+        len: 0,
+    };
+
+    fn sized(number: u8, size: usize) -> Vec<u8> {
+        let mut header = EMPTY;
+
+        size_header(&mut header, number, size).unwrap();
+        header.bytes().to_vec()
+    }
+
+    fn distanced(back: u64) -> Vec<u8> {
+        let mut header = EMPTY;
+
+        distance(&mut header, back).unwrap();
+        header.bytes().to_vec()
+    }
+
     #[test]
     fn writes_a_size_4_bits_then_7_a_byte() {
-        assert_eq!(size_header(3, 15), [0x3f]);
-        assert_eq!(size_header(3, 16), [0xb0, 0x01]);
-        assert_eq!(size_header(6, 2064), [0xe0, 0x81, 0x01]);
+        assert_eq!(sized(3, 15), [0x3f]);
+        assert_eq!(sized(3, 16), [0xb0, 0x01]);
+        assert_eq!(sized(6, 2064), [0xe0, 0x81, 0x01]);
     }
 
     #[test]
     fn writes_a_distance_with_the_1_each_byte_adds() {
-        assert_eq!(distance(127), [0x7f]);
+        assert_eq!(distanced(127), [0x7f]);
         // 128 = (0 + 1) * 128 + 0.
-        assert_eq!(distance(128), [0x80, 0x00]);
+        assert_eq!(distanced(128), [0x80, 0x00]);
         // 16,511 = (127 + 1) * 128 + 127: the most two bytes hold.
-        assert_eq!(distance(16_511), [0xff, 0x7f]);
+        assert_eq!(distanced(16_511), [0xff, 0x7f]);
         // 16,512 = ((0 + 1) * 128 + 0 + 1) * 128 + 0.
-        assert_eq!(distance(16_512), [0x80, 0x80, 0x00]);
+        assert_eq!(distanced(16_512), [0x80, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn writes_the_longest_header_there_is_within_max_header() {
+        // A size and a distance of 64 bits take 10 bytes each; a ref-delta's id 20.
+        let mut header = EMPTY;
+
+        size_header(&mut header, REF_DELTA, usize::MAX).unwrap();
+        header.extend(&[1; 20]).unwrap();
+        // On 32 bits a size takes 5 bytes.
+        assert_eq!(header.len, if usize::BITS == 64 { 30 } else { 25 });
+        assert_eq!(distanced(u64::MAX).len(), 10);
     }
 
     #[test]

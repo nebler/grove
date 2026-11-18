@@ -1,16 +1,24 @@
 //! Each allocation `grove-format` says is fallible, refused: the call returns its module's
-//! out-of-memory error, and does not abort.
+//! out-of-memory error, and does not abort. And each thing of a fixed size it writes on the
+//! stack (an object's header to hash, a pkt-line's length, a pack entry's header), written with
+//! every allocation refused.
 //!
 //! Each test refuses allocations of at least some size while the call under test runs, on its
 //! own thread only (see `refusing`), letting through those before the one it means to refuse.
-//! The sizes are chosen to refuse that one and nothing else: flate2 allocates its own state
-//! (32 to 64 KiB to inflate, 64 to 128 KiB to deflate, as measured with this allocator), and
-//! does so infallibly, so a test that inflates or deflates refuses only from 128 KiB up. That
-//! state is fixed in size, not chosen by the input, and is the one allocation here that would
-//! still abort.
+//! The sizes are chosen to refuse that one and nothing else.
 //!
-//! Not reached here: the reader's map of the bases it holds is a `BTreeMap`, which the standard
-//! library cannot grow fallibly; [`Limits::max_objects`] bounds it, as its doc says.
+//! AGENTS.md states three allocations that still abort, and these tests leave them be:
+//!
+//! - the fixed working memory flate2 allocates for itself, infallibly (32 to 64 KiB to inflate,
+//!   64 to 128 KiB to deflate, as measured with this allocator), so a test that inflates or
+//!   deflates refuses only from 128 KiB up;
+//! - the reader's map of the bases it holds, and
+//! - the writer's map of the offsets of the entries it wrote: both `BTreeMap`s, which the
+//!   standard library cannot grow fallibly, and both bounded by the caller's count of objects
+//!   ([`Limits::max_objects`] for the reader, the count promised for the writer).
+//!
+//! A function that returns a `String` for a person to read (`ObjectId::to_hex`, `Display`)
+//! allocates plainly, as AGENTS.md allows, and is not tested here.
 
 // Tests may unwrap, panic, index, add and cast: a failure is the test failing.
 #![allow(
@@ -395,4 +403,59 @@ fn a_commit_to_write_it_cannot_hold_is_out_of_memory() {
     let encoded = refusing(1024, 0, || encode_commit(&commit));
 
     assert_eq!(encoded, Err(ObjectError::OutOfMemory));
+}
+
+#[test]
+fn an_objects_id_is_hashed_without_an_allocation() {
+    let id = refusing(1, 0, || hash(ObjectType::Blob, b""));
+
+    // `git hash-object -t blob /dev/null`
+    assert_eq!(id.to_hex(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+}
+
+#[test]
+fn a_pkt_lines_length_is_written_without_an_allocation() {
+    // The line itself is let through; nothing after it may allocate.
+    let encoded = refusing(1, 1, || pktline::encode(b"x"));
+
+    assert_eq!(encoded, Ok(b"0005x".to_vec()));
+}
+
+#[test]
+fn an_entrys_header_is_written_without_an_allocation() {
+    let z = deflate(b"").unwrap();
+    let base = hash(ObjectType::Blob, b"");
+    let blob = pack::Entry::Whole {
+        id: base,
+        kind: ObjectType::Blob,
+        size: 0,
+        z: &z,
+    };
+    let delta = pack::Entry::Delta {
+        id: hash(ObjectType::Blob, b"x"),
+        base,
+        size: 4,
+        z: &z,
+    };
+    // Without ofs-deltas the writer keeps no map of offsets: a whole object and a ref-delta.
+    let (mut writer, _) = Writer::new(2, false);
+    let [whole, by_id] = refusing(1, 0, || [writer.entry(&blob), writer.entry(&delta)]);
+    // With them, the map's first node is made for the blob; the ofs-delta after it fits in it.
+    let (mut writer, _) = Writer::new(2, true);
+    let _blob = writer.entry(&blob).unwrap();
+    let by_offset = refusing(1, 0, || writer.entry(&delta));
+
+    // Type 3 and size 0; type 7 and size 4, then the base's id; type 6 and size 4, then the
+    // distance back to the blob: its 1-byte header and its 8-byte stream.
+    assert_eq!(whole.unwrap().parts()[0], [0x30]);
+    assert_eq!(by_id.unwrap().parts()[0], [&[0x74][..], &base.0].concat());
+    assert_eq!(by_offset.unwrap().parts()[0], [0x64, 9]);
+}
+
+#[test]
+fn a_side_band_packet_it_cannot_hold_is_out_of_memory() {
+    let mut packets = pktline::sideband(1, b"x", pktline::MAX_PACKET).unwrap();
+    let packet = refusing(1, 0, || packets.next());
+
+    assert_eq!(packet, Some(Err(PktError::OutOfMemory)));
 }

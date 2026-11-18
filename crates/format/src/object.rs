@@ -133,7 +133,7 @@ impl ObjectId {
 }
 
 /// The lowercase hex digit of `value`, which is under 16.
-fn hex_digit(value: u8) -> u8 {
+pub(crate) fn hex_digit(value: u8) -> u8 {
     match value {
         // '0' is 0x30, so its low 4 bits are the digit's value.
         0..=9 => b'0' | value,
@@ -223,11 +223,40 @@ impl std::error::Error for ObjectError {}
 /// ```
 pub fn hash(kind: ObjectType, data: &[u8]) -> ObjectId {
     let mut sha = Sha1::new();
+    // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+    let size = decimal(data.len() as u64);
+    // The size without its leading zeros, but for a size of 0 itself.
+    let mut digits = &size[..];
 
-    sha.update(format!("{} {}\0", kind.name(), data.len()));
+    while let [b'0', rest @ ..] = digits
+        && !rest.is_empty()
+    {
+        digits = rest;
+    }
+
+    // The header is written in pieces from the stack: its size is fixed, not the input's.
+    sha.update(kind.name());
+    sha.update(b" ");
+    sha.update(digits);
+    sha.update(b"\0");
     sha.update(data);
 
     ObjectId(sha.finalize().into())
+}
+
+/// `n` in decimal, as all the 20 digits a `u64` can take, with leading zeros, in an array:
+/// nothing is allocated.
+fn decimal(mut n: u64) -> [u8; 20] {
+    let mut digits = [b'0'; 20];
+
+    for digit in digits.iter_mut().rev() {
+        // `n % 10` is under 10, so the cast loses nothing, and '0' is 0x30, so its low 4 bits
+        // are the digit's value.
+        *digit = b'0' | (n % 10) as u8;
+        n /= 10;
+    }
+
+    digits
 }
 
 /// A tree entry as git stores it. The mode and the name borrow from the tree's bytes (`'a`);
