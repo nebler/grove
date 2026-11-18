@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 #[test]
 fn reads_an_empty_pack_as_no_objects() {
-    let mut reader = Reader::new(Vec::new(), NO_LIMITS).unwrap();
+    let mut reader = Reader::new(&[], NO_LIMITS).unwrap();
 
     assert_eq!(reader.next(), Ok(Step::Done(0)));
 }
@@ -45,7 +45,7 @@ fn refuses_a_header_over_the_per_file_limit_before_inflating_anything() {
     let pack = lying_pack(4_000_000_000, b"hi");
 
     assert_eq!(
-        Reader::new(pack.clone(), limits).err(),
+        Reader::new(&pack, limits).err(),
         Some(ReadError::ObjectTooLarge {
             offset: 12,
             size: 4_000_000_000,
@@ -228,10 +228,10 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
 fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
     let blobs = blob_chain(2);
     let pack = thin_pack(&blobs, &[1, 1]);
-    let mut reader = Reader::new(pack.clone(), NO_LIMITS).unwrap();
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
 
     assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
-    reader.no_base();
+    assert_eq!(reader.no_base(), Ok(()));
     assert_eq!(reader.next(), Err(ReadError::MissingBase(blobs[0].0)));
 }
 
@@ -274,7 +274,7 @@ fn counts_the_bases_the_caller_gives_against_the_same_budget() {
         Some(ReadError::TotalTooLarge { max: 21 })
     );
     assert!(read_all(&pack, &bases, limits(21 + 3 * (1 << 20))).is_ok());
-    assert_eq!(Reader::new(pack.clone(), NO_LIMITS).unwrap().charged(), 21);
+    assert_eq!(Reader::new(&pack, NO_LIMITS).unwrap().charged(), 21);
 }
 
 /// A blob of `size` copies of `byte`, its zlib stream, and a delta on it that makes "x": the
@@ -424,35 +424,37 @@ fn releases_each_base_after_its_last_delta() {
 fn refuses_a_base_that_is_not_the_object_asked_for() {
     let blobs = blob_chain(2);
     let pack = thin_pack(&blobs, &[1]);
-    let mut reader = Reader::new(pack.clone(), NO_LIMITS).unwrap();
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
     let wrong = (ObjectType::Blob, b"z".to_vec());
 
+    let error = Some(ReadError::WrongBase {
+        asked: blobs[0].0,
+        given: hash(wrong.0, &wrong.1),
+    });
+
     assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
-    reader.give_base(wrong.0, wrong.1.clone());
-    assert_eq!(
-        reader.next(),
-        Err(ReadError::WrongBase {
-            asked: blobs[0].0,
-            given: hash(wrong.0, &wrong.1),
-        })
-    );
+    // The answer says so at once, and the read stays failed.
+    assert_eq!(reader.give_base(wrong.0, &wrong.1).err(), error);
+    assert_eq!(reader.next().err(), error);
 }
 
 #[test]
 fn returns_the_same_error_after_an_error_and_done_after_done() {
     let blobs = blob_chain(2);
     let pack = thin_pack(&blobs, &[1]);
-    let mut failed = Reader::new(pack.clone(), NO_LIMITS).unwrap();
+    let mut failed = Reader::new(&pack, NO_LIMITS).unwrap();
 
     failed.next().unwrap();
-    failed.no_base();
+    failed.no_base().unwrap();
 
-    let error = Err(ReadError::MissingBase(blobs[0].0));
+    let error = Some(ReadError::MissingBase(blobs[0].0));
 
-    assert_eq!(failed.next(), error);
-    assert_eq!(failed.next(), error);
+    assert_eq!(failed.next().err(), error);
+    assert_eq!(failed.next().err(), error);
+    // An answer after the error gives the error too.
+    assert_eq!(failed.no_base().err(), error);
 
-    let mut done = Reader::new(Vec::new(), NO_LIMITS).unwrap();
+    let mut done = Reader::new(&[], NO_LIMITS).unwrap();
 
     assert_eq!(done.next(), Ok(Step::Done(0)));
     assert_eq!(done.next(), Ok(Step::Done(0)));
@@ -461,12 +463,12 @@ fn returns_the_same_error_after_an_error_and_done_after_done() {
 #[test]
 fn refuses_an_answer_when_no_base_was_asked_for() {
     for answer in [
-        |r: &mut Reader| r.give_base(ObjectType::Blob, b"x".to_vec()),
+        |r: &mut Reader| r.give_base(ObjectType::Blob, b"x"),
         |r: &mut Reader| r.no_base(),
     ] {
-        let mut reader = Reader::new(Vec::new(), NO_LIMITS).unwrap();
+        let mut reader = Reader::new(&[], NO_LIMITS).unwrap();
 
-        answer(&mut reader);
+        assert_eq!(answer(&mut reader), Err(ReadError::UnaskedBase));
         assert_eq!(reader.next(), Err(ReadError::UnaskedBase));
     }
 }
@@ -497,7 +499,7 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
         &[blob, delta(xy, &to_xy, &to_xy_z), delta(x, &to_x, &to_x_z)],
         true,
     );
-    let mut reader = Reader::new(pack, NO_LIMITS).unwrap();
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
     let steps: Vec<_> = (0..4).map(|_| reader.next().unwrap()).collect();
     // Where each stream is: after the 12-byte header, the blob's 1-byte entry header; after
     // the blob's stream, each delta's 1-byte header and its 1-byte distance back.
@@ -566,7 +568,7 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
 fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
     // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped.
     assert_eq!(
-        Reader::new(deltas_claiming_2_to_the_55(600), NO_LIMITS).err(),
+        Reader::new(&deltas_claiming_2_to_the_55(600), NO_LIMITS).err(),
         Some(ReadError::TotalTooLarge { max: u64::MAX })
     );
 

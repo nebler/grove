@@ -17,12 +17,14 @@
 //! step is an object to store, a question (the base of a thin pack's delta, which only the
 //! caller can find), or the end.
 //!
-//! The reader owns the pack, and the steps hold nothing borrowed: where an object's compressed
-//! bytes are is a range of the pack, not a slice of it. A binding (a Node addon, a WebAssembly
-//! class) keeps the reader between calls, and a value kept between calls can neither borrow from
-//! a buffer JavaScript handed in nor from bytes it owns itself. So the binding hands the reader
-//! the pack and JavaScript a range, which it reads from its own copy; a Rust caller indexes
-//! [`Reader::pack`].
+//! The reader keeps a copy of the pack, which it makes itself, and the steps hold nothing
+//! borrowed: where an object's compressed bytes are is a range of [`Reader::pack`], not a slice
+//! of it. A binding (a Node addon, a WebAssembly class) keeps the reader between calls, and a
+//! value kept between calls can neither borrow from a buffer JavaScript handed in nor from bytes
+//! it owns itself. So the binding hands JavaScript the range, and copies that range out of
+//! [`Reader::pack`] when JavaScript asks for the bytes; a Rust caller indexes it. The reader
+//! copies the pack, and each base it is given, inside: memory the host cannot give for them is
+//! [`ReadError::OutOfMemory`], as for every other allocation here, not an abort in a binding.
 
 use super::{OFS_DELTA, REF_DELTA, number_type};
 use crate::delta::{self, DeltaError};
@@ -434,10 +436,11 @@ impl HeldBases {
     }
 }
 
-/// Reads one pack, one [`Step`] at a time. It owns the pack, so that a binding can keep it
-/// between calls (see the module's doc); [`Reader::pack`] lends it back.
+/// Reads one pack, one [`Step`] at a time. It owns a copy of the pack, so that a binding can
+/// keep it between calls (see the module's doc); [`Reader::pack`] lends it back.
 ///
-/// After an error, every call to [`Reader::next`] returns that error again.
+/// After an error, every call to [`Reader::next`], [`Reader::give_base`] and
+/// [`Reader::no_base`] returns that error again.
 ///
 /// # Examples
 ///
@@ -467,18 +470,18 @@ impl HeldBases {
 /// // The caller's store: what earlier pushes left, and where this pack's objects go.
 /// let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
 /// // The reader takes the pack; the objects it hands on are the caller's.
-/// let mut reader = Reader::new(pack, limits)?;
+/// let mut reader = Reader::new(&pack, limits)?;
 ///
 /// loop {
 ///     match reader.next()? {
 ///         Step::Object(object) => {
 ///             store.insert(object.id, (object.kind, object.data));
 ///         }
-///         // The store keeps its copy; the reader owns the one it is given until the deltas on
-///         // it are done.
+///         // The store keeps its object; the reader copies what it is given, and holds the copy
+///         // until the deltas on it are done.
 ///         Step::NeedBase(id) => match store.get(&id) {
-///             Some((kind, data)) => reader.give_base(*kind, data.clone()),
-///             None => reader.no_base(),
+///             Some((kind, data)) => reader.give_base(*kind, data)?,
+///             None => reader.no_base()?,
 ///         },
 ///         Step::Done(_) => break,
 ///     }
@@ -525,16 +528,17 @@ pub struct Reader {
 
 impl Reader {
     /// Checks `pack`'s header, checksum and limits, and finds every entry (the first pass). An
-    /// empty pack is a push with nothing to send: it reads as no objects. The reader keeps the
-    /// pack for as long as it lives.
+    /// empty pack is a push with nothing to send: it reads as no objects. The reader keeps a copy
+    /// of the pack, made once the first pass has found nothing wrong, for as long as it lives.
     ///
     /// # Errors
     ///
     /// A [`ReadError`] for a pack that is malformed or over `limits`, found before any object is
-    /// handed on.
-    pub fn new(pack: Vec<u8>, limits: Limits) -> Result<Self, ReadError> {
+    /// handed on, and [`ReadError::OutOfMemory`] if the copy of the pack, or the reader's index
+    /// of it, cannot be had.
+    pub fn new(pack: &[u8], limits: Limits) -> Result<Self, ReadError> {
         let mut reader = Self {
-            pack,
+            pack: Vec::new(),
             max_object_bytes: limits.max_object_bytes,
             count: 0,
             entries: Vec::new(),
@@ -558,9 +562,10 @@ impl Reader {
             failed: None,
         };
 
-        if !reader.pack.is_empty() {
-            reader.count = check_header(&reader.pack, &limits)?;
-            reader.entries = index(&reader.pack, reader.count, &limits, &mut reader.budget)?;
+        if !pack.is_empty() {
+            reader.count = check_header(pack, &limits)?;
+            reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
+            reader.pack = copy(pack)?;
 
             for base in reader.entries.iter().filter_map(Indexed::base) {
                 let uses = reader.held.uses.entry(base).or_insert(0);
@@ -586,18 +591,27 @@ impl Reader {
         reason = "not an iterator: a step may be a question the caller answers before the next"
     )]
     pub fn next(&mut self) -> Result<Step, ReadError> {
-        // The error is `Copy`: the reader keeps one and hands the caller another.
+        self.sticky(Self::step)
+    }
+
+    /// Runs `call` unless the read has failed, and keeps the error it fails with, so that each
+    /// call after it returns that error again. The error is `Copy`: the reader keeps one and
+    /// hands the caller another.
+    fn sticky<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
         if let Some(error) = self.failed {
             return Err(error);
         }
 
-        let step = self.step();
+        let result = call(self);
 
-        if let Err(error) = step {
+        if let Err(error) = result {
             self.failed = Some(error);
         }
 
-        step
+        result
     }
 
     /// The pack being read, which the ranges in an [`Encoding`] index.
@@ -611,51 +625,74 @@ impl Reader {
         self.budget.charged
     }
 
-    /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`.
-    /// The deltas waiting for it are resolved in the steps that follow. Its length counts
-    /// against [`Limits::max_total_bytes`], and it is hashed: a base that is another object
-    /// than the one asked for fails the read ([`ReadError::WrongBase`]), since it would
-    /// otherwise be recorded as a stored delta's base and corrupt the packs sent later.
-    pub fn give_base(&mut self, kind: ObjectType, data: Vec<u8>) {
-        let Some(id) = self.asked.take() else {
-            self.failed.get_or_insert(ReadError::UnaskedBase);
-            return;
-        };
+    /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`,
+    /// which the reader copies. The deltas waiting for it are resolved in the steps that follow.
+    /// Its length counts against [`Limits::max_total_bytes`], and it is hashed: a base that is
+    /// another object than the one asked for fails the read ([`ReadError::WrongBase`]), since
+    /// it would otherwise be recorded as a stored delta's base and corrupt the packs sent later.
+    ///
+    /// # Errors
+    ///
+    /// The [`ReadError`] the read fails with, which [`Reader::next`] returns again: a base not
+    /// asked for or not the one asked for, a base over a limit, memory for its copy that cannot
+    /// be had, or the error the read had already failed with.
+    pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
+        self.sticky(|reader| reader.take_base(kind, data))
+    }
+
+    fn take_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
+        let id = self.asked.take().ok_or(ReadError::UnaskedBase)?;
         let key = Key::Id(id);
 
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-        if let Err(error) = self.budget.charge(data.len() as u64) {
-            self.failed.get_or_insert(error);
-            return;
-        }
+        self.budget.charge(data.len() as u64)?;
 
-        let given = hash(kind, &data);
+        let given = hash(kind, data);
 
         if given != id {
-            self.failed
-                .get_or_insert(ReadError::WrongBase { asked: id, given });
-            return;
+            return Err(ReadError::WrongBase { asked: id, given });
         }
 
-        if let Err(error) = self.held.hold(key, Base { kind, id, data }) {
-            self.failed.get_or_insert(error);
-            return;
-        }
+        // The room is checked before the copy is made, as for a base the pack makes.
+        self.held.room_for(data.len())?;
 
+        let base = Base {
+            kind,
+            id,
+            data: copy(data)?,
+        };
+
+        self.held.hold(key, base)?;
         self.ready
             .extend(self.waiting.remove(&key).unwrap_or_default());
+
+        Ok(())
     }
 
     /// Answers [`Step::NeedBase`]: there is no such object. The read goes on, because another
     /// entry of the pack may make it, as git's `index-pack --fix-thin` allows; if deltas still
     /// wait for it at the end, the read fails with [`ReadError::MissingBase`].
-    pub fn no_base(&mut self) {
-        match self.asked.take() {
-            Some(id) => self.lacked.push(id),
-            None => {
-                self.failed.get_or_insert(ReadError::UnaskedBase);
-            }
-        }
+    ///
+    /// # Errors
+    ///
+    /// The [`ReadError`] the read fails with, which [`Reader::next`] returns again: an answer
+    /// when no base was asked for, memory to note the answer that cannot be had, or the error
+    /// the read had already failed with.
+    pub fn no_base(&mut self) -> Result<(), ReadError> {
+        self.sticky(|reader| {
+            let id = reader.asked.take().ok_or(ReadError::UnaskedBase)?;
+
+            // One for each id asked for, at most one for each entry.
+            reader
+                .lacked
+                .try_reserve(1)
+                .map_err(|_| ReadError::OutOfMemory {
+                    size: size_of::<ObjectId>(),
+                })?;
+            reader.lacked.push(id);
+
+            Ok(())
+        })
     }
 
     fn step(&mut self) -> Result<Step, ReadError> {

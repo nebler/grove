@@ -282,8 +282,7 @@ pub(crate) fn read_all(
     outside: &BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
     limits: Limits,
 ) -> Result<ReadAll, ReadError> {
-    // The reader owns its pack; the tests keep theirs to read again.
-    let mut reader = Reader::new(pack.to_vec(), limits)?;
+    let mut reader = Reader::new(pack, limits)?;
     let mut all = ReadAll {
         objects: BTreeMap::new(),
         order: Vec::new(),
@@ -312,8 +311,8 @@ pub(crate) fn read_all(
                 all.asked.push(id);
 
                 match outside.get(&id) {
-                    Some((kind, data)) => reader.give_base(*kind, data.clone()),
-                    None => reader.no_base(),
+                    Some((kind, data)) => reader.give_base(*kind, data)?,
+                    None => reader.no_base()?,
                 }
             }
             Step::Done(_) => return Ok(all),

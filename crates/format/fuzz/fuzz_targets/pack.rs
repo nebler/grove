@@ -71,7 +71,7 @@ fuzz_target!(|input: &[u8]| {
         pack[end..].copy_from_slice(&sum);
     }
 
-    let Ok(mut reader) = Reader::new(pack, LIMITS) else {
+    let Ok(mut reader) = Reader::new(&pack, LIMITS) else {
         return;
     };
     let given_as = [
@@ -101,16 +101,14 @@ fuzz_target!(|input: &[u8]| {
                 objects += 1;
 
                 if unasked && objects == 1 {
-                    if flags & 16 != 0 {
-                        reader.give_base(given_as, b"x".to_vec());
+                    let answered = if flags & 16 != 0 {
+                        reader.give_base(given_as, b"x")
                     } else {
-                        reader.no_base();
-                    }
+                        reader.no_base()
+                    };
 
-                    assert!(
-                        reader.next().is_err(),
-                        "an answer nobody asked for was taken"
-                    );
+                    assert!(answered.is_err(), "an answer nobody asked for was taken");
+                    assert_eq!(reader.next().err(), answered.err());
 
                     return;
                 }
@@ -128,16 +126,23 @@ fuzz_target!(|input: &[u8]| {
                     _ => None,
                 };
 
-                match given {
+                let answered = match given {
                     Some((base_id, data)) => {
                         // Kept under its id only if the type makes that id.
                         if hash(given_as, data) == *base_id {
                             known.insert(*base_id, data.clone());
                         }
 
-                        reader.give_base(given_as, data.clone());
+                        reader.give_base(given_as, data)
                     }
                     None => reader.no_base(),
+                };
+
+                // A failed answer fails the read: the next step says so again.
+                if let Err(error) = answered {
+                    assert_eq!(reader.next(), Err(error));
+
+                    return;
                 }
             }
             Ok(Step::Done(count)) => {

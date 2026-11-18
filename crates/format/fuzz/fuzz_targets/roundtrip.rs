@@ -72,7 +72,7 @@ fuzz_target!(|input: &[u8]| {
 
     pack.extend(writer.finish().unwrap());
 
-    let mut reader = Reader::new(pack, LIMITS).unwrap();
+    let mut reader = Reader::new(&pack, LIMITS).unwrap();
     let mut read = Vec::new();
 
     loop {

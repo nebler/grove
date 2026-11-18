@@ -154,7 +154,7 @@ fn checks_every_limit_before_handing_on_any_object() {
         max_base_bytes: usize::MAX,
     };
     // `new` does the first pass: an error there comes before the first step.
-    let refused = |limits| Reader::new(pack.clone(), limits).err().unwrap();
+    let refused = |limits| Reader::new(&pack, limits).err().unwrap();
 
     // The pack's count, as git wrote it in the header.
     let count = u32::from_be_bytes(pack[8..12].try_into().unwrap());
@@ -184,7 +184,7 @@ fn checks_every_limit_before_handing_on_any_object() {
 
 #[test]
 fn refuses_an_entry_that_is_not_the_size_its_header_says_as_git_does() {
-    let zlib = |pack: &[u8]| match Reader::new(pack.to_vec(), NO_LIMITS).err() {
+    let zlib = |pack: &[u8]| match Reader::new(pack, NO_LIMITS).err() {
         Some(ReadError::Zlib { error, .. }) => error,
         other => panic!("{other:?}"),
     };
@@ -241,7 +241,7 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
     // after git's 0x78, any of 0x01, 0x5e, 0x9c and 0xda leaves the stream as valid. The
     // reader finds the streams; what it reads of the mutated packs is checked below.
     let levels: Vec<usize> = {
-        let mut reader = Reader::new(original.clone(), limits).unwrap();
+        let mut reader = Reader::new(&original, limits).unwrap();
         let mut levels = Vec::new();
 
         while let Step::Object(o) = reader.next().unwrap() {
@@ -281,7 +281,7 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
         // Read or refused, either may be right; a panic fails the test. What is read is what
         // a pack must make: each object's id is the hash of its type and data, and as many
         // objects as the header counts.
-        let Ok(mut reader) = Reader::new(signed(&pack[..pack.len() - 20]), limits) else {
+        let Ok(mut reader) = Reader::new(&signed(&pack[..pack.len() - 20]), limits) else {
             refused += 1;
             continue;
         };
@@ -293,10 +293,20 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
                     assert_eq!(o.id, hash(o.kind, &o.data));
                     handed_on += 1;
                 }
-                Ok(Step::NeedBase(id)) => match objects.get(&id) {
-                    Some((kind, data)) => reader.give_base(*kind, data.clone()),
-                    None => reader.no_base(),
-                },
+                Ok(Step::NeedBase(id)) => {
+                    let answered = match objects.get(&id) {
+                        Some((kind, data)) => reader.give_base(*kind, data),
+                        None => reader.no_base(),
+                    };
+
+                    // The answer may fail the read (a base over a limit); the next step says
+                    // so again.
+                    if answered.is_err() {
+                        assert_eq!(reader.next().err(), answered.err());
+                        refused += 1;
+                        break;
+                    }
+                }
                 Ok(Step::Done(count)) => {
                     assert_eq!(handed_on, count);
                     read += 1;
