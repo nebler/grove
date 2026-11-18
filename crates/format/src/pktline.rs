@@ -1,0 +1,311 @@
+//! pkt-lines: git's framing for its protocol, and side-band packets inside them.
+//!
+//! A pkt-line is its length as four hex digits, the four counted, then that many bytes less four:
+//!
+//! ```text
+//! 0006a\n     the line "a\n"
+//! 0000        flush: the end of a section
+//! 0001        delim: between the parts of a section (protocol v2)
+//! ```
+//!
+//! A side-band packet is a pkt-line whose first byte says which band it is on: 1 for pack data,
+//! 2 for progress and 3 for an error.
+//!
+//! What is read comes from whoever pushed, so the reader is bounded: it stops with an error at a
+//! number of lines or bytes the caller sets, before it keeps any more of them.
+
+use std::fmt;
+
+/// git's LARGE_PACKET_DATA_MAX less the length: a packet is at most 65,520 bytes, its length
+/// included.
+pub const MAX_PAYLOAD: usize = 65516;
+
+/// The largest side-band packet: one pkt-line of the most bytes there can be.
+pub const MAX_PACKET: usize = MAX_PAYLOAD + 4;
+
+/// The flush-pkt, which ends a section.
+pub const FLUSH: &[u8] = b"0000";
+
+/// The delim-pkt, which separates the parts of a protocol v2 section.
+pub const DELIM: &[u8] = b"0001";
+
+/// Why pkt-lines could not be written or read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PktError {
+    /// A line to write is over [`MAX_PAYLOAD`] bytes.
+    TooLong { len: usize },
+    /// A side-band packet size that leaves no room for data, or is over [`MAX_PACKET`].
+    BadPacketSize { packet: usize },
+    /// The four bytes at `at` are not four hex digits.
+    BadLength { at: usize },
+    /// The line at `at` claims more bytes than there are, or a length of 3 or less that is
+    /// neither a flush nor a delim.
+    Truncated { at: usize },
+    /// The lines take more than the caller's bound: of lines (the flush and delims count) or of
+    /// bytes.
+    TooMuch,
+}
+
+impl fmt::Display for PktError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::TooLong { len } => write!(f, "a pkt-line of {len} bytes is over {MAX_PAYLOAD}"),
+            Self::BadPacketSize { packet } => write!(f, "side-band packets of {packet} bytes"),
+            Self::BadLength { at } => write!(f, "bad pkt-line length at {at}"),
+            Self::Truncated { at } => write!(f, "truncated pkt-line at {at}"),
+            Self::TooMuch => write!(f, "pkt-lines over the bound"),
+        }
+    }
+}
+
+impl std::error::Error for PktError {}
+
+/// One pkt-line as read: its payload, or a delim. The payload borrows from the buffer read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line<'a> {
+    Data(&'a [u8]),
+    Delim,
+}
+
+/// What [`read`] found. The lines borrow from the buffer it read (`'a`): nothing is copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lines<'a> {
+    pub lines: Vec<Line<'a>>,
+    /// Where the next byte after the lines (and their flush) is.
+    pub end: usize,
+    /// Whether a flush ended the lines, rather than the end of the buffer.
+    pub flushed: bool,
+}
+
+/// The bound on what [`read`] takes: each line counts as one, and as its bytes (a flush and a
+/// delim as 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    pub lines: usize,
+    pub bytes: usize,
+}
+
+/// Encodes `data` as one pkt-line.
+///
+/// # Errors
+///
+/// [`PktError::TooLong`] for data over [`MAX_PAYLOAD`] bytes, which git would refuse to read.
+pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
+    if data.len() > MAX_PAYLOAD {
+        return Err(PktError::TooLong { len: data.len() });
+    }
+
+    Ok(framed(&[], data))
+}
+
+/// A pkt-line of `head` then `data`, which together are at most [`MAX_PAYLOAD`] bytes.
+fn framed(head: &[u8], data: &[u8]) -> Vec<u8> {
+    let len = 4 + head.len() + data.len();
+    let mut out = Vec::with_capacity(len);
+
+    out.extend_from_slice(format!("{len:04x}").as_bytes());
+    out.extend_from_slice(head);
+    out.extend_from_slice(data);
+
+    out
+}
+
+/// The value of four hex digits, as git's `packet_length` reads them: all four must be digits.
+fn hex4(digits: &[u8]) -> Option<usize> {
+    if digits.len() != 4 {
+        return None;
+    }
+
+    digits.iter().try_fold(0usize, |value, &d| {
+        let nibble = char::from(d).to_digit(16)?;
+
+        // `to_digit(16)` is at most 15, so this is lossless.
+        Some(value * 16 + nibble as usize)
+    })
+}
+
+/// Reads pkt-lines from `buf`, from `start` up to the first flush or the end of `buf`.
+///
+/// Each line is counted against `bound` before it is kept, so a buffer of a million empty lines
+/// is refused after `bound.lines` of them rather than held.
+///
+/// # Errors
+///
+/// A [`PktError`]: a length that is not four hex digits, a line cut short, or more than the
+/// bound.
+pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktError> {
+    let mut lines = Vec::new();
+    let mut at = start;
+    let mut bytes = 0usize;
+
+    while let Some(head) = buf.get(at..at.saturating_add(4)) {
+        let len = hex4(head).ok_or(PktError::BadLength { at })?;
+
+        // A flush or a delim takes its 4 bytes, whatever its length says.
+        bytes += len.max(4);
+
+        if lines.len() >= bound.lines || bytes > bound.bytes {
+            return Err(PktError::TooMuch);
+        }
+
+        match len {
+            0 => {
+                return Ok(Lines {
+                    lines,
+                    end: at + 4,
+                    flushed: true,
+                })
+            }
+            // git reads 0002 (response-end) as a delim too, and so does the TypeScript.
+            1 | 2 => {
+                lines.push(Line::Delim);
+                at += 4;
+            }
+            _ => {
+                let line = buf
+                    .get(at + 4..at + len)
+                    .filter(|_| len >= 4)
+                    .ok_or(PktError::Truncated { at })?;
+
+                lines.push(Line::Data(line));
+                at += len;
+            }
+        }
+    }
+
+    Ok(Lines {
+        lines,
+        end: at,
+        flushed: false,
+    })
+}
+
+/// Wraps `data` in side-band packets of at most `packet` bytes on `band` (1 data, 2 progress,
+/// 3 error). Each packet is made as the iterator is read, so the packets of a large pack are
+/// never all held at once.
+///
+/// The iterator borrows `data` (`'a`): it slices it as it goes.
+///
+/// # Errors
+///
+/// [`PktError::BadPacketSize`] for a `packet` of 5 bytes or less (no room for data) or over
+/// [`MAX_PACKET`].
+pub fn sideband(
+    band: u8,
+    data: &[u8],
+    packet: usize,
+) -> Result<impl Iterator<Item = Vec<u8>> + '_, PktError> {
+    // 4 bytes of length and 1 of band, then data.
+    if packet <= 5 || packet > MAX_PACKET {
+        return Err(PktError::BadPacketSize { packet });
+    }
+
+    Ok(data
+        .chunks(packet - 5)
+        .map(move |chunk| framed(&[band], chunk)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANY: Bound = Bound {
+        lines: usize::MAX,
+        bytes: usize::MAX,
+    };
+
+    fn data(line: &str) -> Line<'_> {
+        Line::Data(line.as_bytes())
+    }
+
+    #[test]
+    fn encodes_a_line_with_its_4_hex_digit_length() {
+        assert_eq!(encode(b"a\n").unwrap(), b"0006a\n");
+        assert_eq!(encode(b"").unwrap(), b"0004");
+        assert_eq!(encode(&[0, 1]).unwrap(), b"0006\x00\x01");
+        assert_eq!(encode(&[0; MAX_PAYLOAD]).unwrap().len(), MAX_PACKET);
+        assert_eq!(
+            encode(&[0; MAX_PAYLOAD + 1]),
+            Err(PktError::TooLong {
+                len: MAX_PAYLOAD + 1
+            })
+        );
+    }
+
+    #[test]
+    fn reads_lines_up_to_the_flush_and_a_delim_as_delim() {
+        let buf = b"0006a\n0005b00010000rest";
+        let read = read(buf, 0, ANY).unwrap();
+
+        assert_eq!(read.lines, [data("a\n"), data("b"), Line::Delim]);
+        assert!(read.flushed);
+        assert_eq!(&buf[read.end..], b"rest");
+    }
+
+    #[test]
+    fn stops_at_the_end_without_a_flush() {
+        let read = read(b"0006a\n", 0, ANY).unwrap();
+
+        assert_eq!(read.lines, [data("a\n")]);
+        assert!(!read.flushed);
+        assert_eq!(read.end, 6);
+    }
+
+    #[test]
+    fn refuses_a_bad_length_and_a_truncated_line() {
+        assert_eq!(read(b"zzzz", 0, ANY), Err(PktError::BadLength { at: 0 }));
+        assert_eq!(read(b"00+5a", 0, ANY), Err(PktError::BadLength { at: 0 }));
+        assert_eq!(read(b"0009ab", 0, ANY), Err(PktError::Truncated { at: 0 }));
+        assert_eq!(read(b"0003", 0, ANY), Err(PktError::Truncated { at: 0 }));
+    }
+
+    #[test]
+    fn refuses_lines_past_the_bound_counting_the_flush() {
+        let buf = b"0005a0005b0000";
+        let lines = |lines| Bound {
+            lines,
+            bytes: usize::MAX,
+        };
+        let bytes = |bytes| Bound {
+            lines: usize::MAX,
+            bytes,
+        };
+
+        assert!(read(buf, 0, lines(3)).is_ok());
+        assert_eq!(read(buf, 0, lines(2)), Err(PktError::TooMuch));
+        assert!(read(buf, 0, bytes(14)).is_ok());
+        assert_eq!(read(buf, 0, bytes(13)), Err(PktError::TooMuch));
+    }
+
+    #[test]
+    fn splits_side_band_data_into_packets_of_at_most_65520_bytes() {
+        let data = vec![7u8; 150_000];
+        let packets: Vec<Vec<u8>> = sideband(1, &data, MAX_PACKET).unwrap().collect();
+        let all = [packets.concat(), FLUSH.to_vec()].concat();
+        let read = read(&all, 0, ANY).unwrap();
+        let mut back = Vec::new();
+
+        assert_eq!(packets.len(), 3);
+        assert!(packets.iter().all(|p| p.len() <= MAX_PACKET));
+
+        for line in read.lines {
+            let Line::Data([1, rest @ ..]) = line else {
+                panic!("not a band 1 packet: {line:?}");
+            };
+
+            back.extend_from_slice(rest);
+        }
+
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn refuses_a_side_band_packet_size_with_no_room_or_over_the_most() {
+        assert!(sideband(2, b"x", 5).is_err());
+        assert!(sideband(2, b"x", MAX_PACKET + 1).is_err());
+        assert_eq!(
+            sideband(2, b"x", 6).unwrap().collect::<Vec<_>>(),
+            [b"0006\x02x"]
+        );
+    }
+}

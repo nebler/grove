@@ -1,6 +1,8 @@
-//! Git's formats as grove reads them, in Rust. So far: deltas.
+//! Git's formats as grove reads them, in Rust: pkt-lines, objects, zlib, deltas and packs.
 //!
-//! Nothing here is async and nothing here does I/O: every function takes bytes and returns bytes
-//! or an error. The TypeScript store in `packages/store/src/format` is what grove runs today.
+//! Nothing here is async and nothing here does I/O: every function takes bytes and returns
+//! values or an error. The TypeScript store in `packages/store/src/format` is what grove runs
+//! today.
 
 pub mod delta;
+pub mod pktline;
