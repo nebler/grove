@@ -138,10 +138,10 @@ fn reads_an_empty_pack_as_no_objects() {
 fn checks_every_limit_before_handing_on_any_object() {
     let git = history_with_deltas();
     let pack = git.pack(&["main"], &["--delta-base-offset"]);
-    let limits = |max_objects, max_object_bytes, max_inflated_bytes| Limits {
+    let limits = |max_objects, max_object_bytes, max_total_bytes| Limits {
         max_objects,
         max_object_bytes,
-        max_inflated_bytes,
+        max_total_bytes,
     };
     // `new` does the first pass: an error there comes before the first step.
     let refused = |limits| Reader::new(&pack, limits).err().unwrap();
@@ -156,7 +156,7 @@ fn checks_every_limit_before_handing_on_any_object() {
     ));
     assert!(matches!(
         refused(limits(1000, usize::MAX, 100_000)),
-        ReadError::InflatedTooLarge { max: 100_000 }
+        ReadError::TotalTooLarge { max: 100_000 }
     ));
     assert!(refused(limits(3, usize::MAX, u64::MAX)).is_limit());
 }
@@ -403,7 +403,7 @@ fn reads_or_refuses_300_mutated_packs_never_panicking() {
     let limits = Limits {
         max_object_bytes: 32 << 20,
         max_objects: 50_000,
-        max_inflated_bytes: 1 << 30,
+        max_total_bytes: 1 << 30,
     };
     // A fixed sequence, so a failure happens again on the next run.
     let mut seed = 1u64;
@@ -548,4 +548,46 @@ fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
     assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
     reader.no_base();
     assert_eq!(reader.next(), Err(ReadError::MissingBase(blobs[0].0)));
+}
+
+/// A thin pack of three ref-deltas, each making "x" from its own 1 MiB base outside the pack,
+/// and those bases. The first pass charges each delta 6 bytes and its result 1: 21 in all.
+fn three_deltas_on_1_mib_bases() -> (Vec<u8>, Objects) {
+    let size = 1 << 20;
+    let delta = [&varint(size)[..], &varint(1), &[1, b'x']].concat();
+    let z = deflate(&delta).unwrap();
+    let bases: Objects = (0..3u8)
+        .map(|i| {
+            let data = vec![i; size];
+
+            (hash(ObjectType::Blob, &data), (ObjectType::Blob, data))
+        })
+        .collect();
+    let entries: Vec<Entry<'_>> = bases
+        .keys()
+        .map(|&base| Entry::Delta {
+            id: hash(ObjectType::Blob, b"x"),
+            base,
+            size: delta.len(),
+            z: &z,
+        })
+        .collect();
+
+    (write_pack(&entries, false), bases)
+}
+
+#[test]
+fn counts_the_bases_the_caller_gives_against_the_same_budget() {
+    let (pack, bases) = three_deltas_on_1_mib_bases();
+    let limits = |max| Limits {
+        max_total_bytes: max,
+        ..NO_LIMITS
+    };
+
+    assert_eq!(
+        read_all(&pack, &bases, limits(21)).err(),
+        Some(ReadError::TotalTooLarge { max: 21 })
+    );
+    assert!(read_all(&pack, &bases, limits(21 + 3 * (1 << 20))).is_ok());
+    assert_eq!(Reader::new(&pack, NO_LIMITS).unwrap().charged(), 21);
 }

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const NO_LIMITS: Limits = Limits {
     max_object_bytes: usize::MAX,
     max_objects: u32::MAX,
-    max_inflated_bytes: u64::MAX,
+    max_total_bytes: u64::MAX,
 };
 
 /// A repository in a directory of its own, removed when it is dropped.

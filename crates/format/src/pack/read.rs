@@ -44,10 +44,10 @@ pub struct Limits {
     pub max_object_bytes: usize,
     /// The most entries a pack may hold.
     pub max_objects: u32,
-    /// The most bytes the first pass may inflate in all: each entry's stream, and for a delta
-    /// also the object it makes, which the second pass builds. It bounds a push's CPU however
-    /// small the pack.
-    pub max_inflated_bytes: u64,
+    /// The most bytes a read may cost in all: each entry's stream as the first pass inflates
+    /// it, for a delta also the object it makes, which the second pass builds, and every base
+    /// the caller gives. It bounds a push's CPU and memory however small the pack.
+    pub max_total_bytes: u64,
 }
 
 /// Why a pack was refused.
@@ -71,8 +71,9 @@ pub enum ReadError {
     BaseBeforePack { offset: usize },
     /// An entry, or what a delta makes, over [`Limits::max_object_bytes`].
     ObjectTooLarge { size: u64, max: usize },
-    /// The entries make more than [`Limits::max_inflated_bytes`].
-    InflatedTooLarge { max: u64 },
+    /// The entries, what the deltas make and the bases given come to more than
+    /// [`Limits::max_total_bytes`].
+    TotalTooLarge { max: u64 },
     /// The zlib stream of the entry at `offset` cannot be read, or makes another size than its
     /// header says.
     Zlib { offset: usize, error: ZlibError },
@@ -100,7 +101,7 @@ impl ReadError {
             self,
             Self::TooManyObjects { .. }
                 | Self::ObjectTooLarge { .. }
-                | Self::InflatedTooLarge { .. }
+                | Self::TotalTooLarge { .. }
                 | Self::BasesTooLarge
         )
     }
@@ -137,8 +138,8 @@ impl fmt::Display for ReadError {
                 *size as f64 / MIB,
                 *max as f64 / MIB
             ),
-            Self::InflatedTooLarge { max } => {
-                write!(f, "the pack inflates to over {} MiB", *max as f64 / MIB)
+            Self::TotalTooLarge { max } => {
+                write!(f, "the pack costs over {} MiB to read", *max as f64 / MIB)
             }
             Self::Zlib { offset, error } => write!(f, "pack entry at {offset}: {error}"),
             Self::Delta { offset, error } => write!(f, "delta at {offset}: {error}"),
@@ -301,6 +302,7 @@ pub struct Reader<'p> {
     /// Deltas waiting for a base not resolved yet, by that base.
     waiting: HashMap<Key, Vec<Indexed>>,
     held: HeldBases,
+    budget: Budget,
     /// The base the caller has been asked for and has not answered.
     asked: Option<ObjectId>,
     /// Every id asked for so far, so that none is asked twice.
@@ -334,6 +336,10 @@ impl<'p> Reader<'p> {
                 held: HashMap::new(),
                 bytes: 0,
             },
+            budget: Budget {
+                charged: 0,
+                max: limits.max_total_bytes,
+            },
             asked: None,
             asked_before: BTreeSet::new(),
             lacked: Vec::new(),
@@ -342,7 +348,7 @@ impl<'p> Reader<'p> {
 
         if !pack.is_empty() {
             reader.count = check_header(pack, &limits)?;
-            reader.entries = index(pack, reader.count, &limits)?;
+            reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
 
             for base in reader.entries.iter().filter_map(Indexed::base) {
                 *reader.held.uses.entry(base).or_insert(0) += 1;
@@ -372,15 +378,28 @@ impl<'p> Reader<'p> {
         step
     }
 
+    /// The bytes this read has cost so far, as [`Limits::max_total_bytes`] counts them. A caller
+    /// with a wider budget (the store's request meter) debits it.
+    pub fn charged(&self) -> u64 {
+        self.budget.charged
+    }
+
     /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`.
     /// The deltas waiting for it are resolved in the steps that follow. The reader trusts that
-    /// `data` is the object asked for; it does not hash it again.
+    /// `data` is the object asked for; it does not hash it again. Its length counts against
+    /// [`Limits::max_total_bytes`].
     pub fn give_base(&mut self, kind: ObjectType, data: Vec<u8>) {
         let Some(id) = self.asked.take() else {
             self.failed.get_or_insert(ReadError::UnaskedBase);
             return;
         };
         let key = Key::Id(id);
+
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+        if let Err(error) = self.budget.charge(data.len() as u64) {
+            self.failed.get_or_insert(error);
+            return;
+        }
 
         if let Err(error) = self.held.hold(key, Base { kind, id, data }) {
             self.failed.get_or_insert(error);
@@ -584,23 +603,16 @@ fn check_header(pack: &[u8], limits: &Limits) -> Result<u32, ReadError> {
 
 /// The first pass: every entry's place, each inflated within the size its header claims, and
 /// every size checked against the limits.
-fn index(pack: &[u8], count: u32, limits: &Limits) -> Result<Vec<Indexed>, ReadError> {
+fn index(
+    pack: &[u8],
+    count: u32,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Vec<Indexed>, ReadError> {
     // Entries end before the trailer: nothing of an entry is read from the checksum.
     let body = pack.get(..pack.len() - TRAILER).unwrap_or_default();
     let mut entries = Vec::new();
     let mut at = HEADER;
-    let mut inflated = 0u64;
-    let mut charge = |size: u64| {
-        inflated += size;
-
-        if inflated > limits.max_inflated_bytes {
-            return Err(ReadError::InflatedTooLarge {
-                max: limits.max_inflated_bytes,
-            });
-        }
-
-        Ok(())
-    };
     let check_size = |size: u64| {
         if size > limits.max_object_bytes as u64 {
             return Err(ReadError::ObjectTooLarge {
@@ -617,7 +629,7 @@ fn index(pack: &[u8], count: u32, limits: &Limits) -> Result<Vec<Indexed>, ReadE
         let header = read_entry_header(body, at)?;
         let size = check_size(header.size)?;
 
-        charge(header.size)?;
+        budget.charge(header.size)?;
 
         let stream = body.get(header.start..).unwrap_or_default();
         let made =
@@ -628,7 +640,7 @@ fn index(pack: &[u8], count: u32, limits: &Limits) -> Result<Vec<Indexed>, ReadE
                 .map_err(|error| ReadError::Delta { offset: at, error })?;
 
             check_size(result)?;
-            charge(result)?;
+            budget.charge(result)?;
         }
 
         entries.push(Indexed {
@@ -647,6 +659,27 @@ fn index(pack: &[u8], count: u32, limits: &Limits) -> Result<Vec<Indexed>, ReadE
     }
 
     Ok(entries)
+}
+
+/// The running count of what a read has cost, against [`Limits::max_total_bytes`]: what the
+/// first pass inflates, what deltas make and the bases the caller gives.
+struct Budget {
+    charged: u64,
+    max: u64,
+}
+
+impl Budget {
+    /// Adds `bytes` to the count, or fails if that goes over the most. The sum is checked, so
+    /// sizes a pack claims cannot wrap it round.
+    fn charge(&mut self, bytes: u64) -> Result<(), ReadError> {
+        self.charged = self
+            .charged
+            .checked_add(bytes)
+            .filter(|&charged| charged <= self.max)
+            .ok_or(ReadError::TotalTooLarge { max: self.max })?;
+
+        Ok(())
+    }
 }
 
 /// An entry's header as read: what it is, the size its stream makes, and where that starts.
