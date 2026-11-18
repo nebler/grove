@@ -318,12 +318,13 @@ without a build, and diverges from there. The source needs an active release: an
 has nothing for its copy to load, and its remix is refused. On success the target exists and is a
 copy of a state the source held during the remix (a fork copies the source as it is when the fork
 runs): a publish that lands on the source while a remix is under way may or may not be in the copy. Rivet answers `duplicate_key` when the target
-exists. Without an earlier overloaded answer, someone else made it: a conflict. After one, whether
-that try made the child is not something Rivet says, so the remix compares the target's `source`,
-`releases` and `active` with the source's as it read them just before the fork, each app's three
-in one read, so they are what the app held together: equal, the target is the copy this remix
-asked for, whoever made it, and that is success; different, or unreadable, a conflict. So two remixes of one source onto one id at once may both succeed, and a publish on the
+exists. Without an earlier overloaded answer, someone else made it: a conflict. After overload, grove defensively reads the target's `source`, `releases` and `active` together
+and compares them with the source snapshot read before the fork. Matching refs mean success,
+whoever made the target. Different or unreadable refs mean conflict. So two remixes of one source onto one id at once may both succeed, and a publish on the
 source between the read and the fork can make a remix that did copy report a conflict.
+The standalone `repros/02-fork-ambiguity.mjs` runs did not reproduce an ambiguous overload: all 46
+refusals among 4,080 forks left no actor and succeeded on retry. `get(key).resolve()` checks existence.
+RivetKit comments warn that a timeout can leave a copy; these runs provoked no timeout.
 
 **gc**: every release stays reachable from `releases`, so gc never deletes one history names.
 

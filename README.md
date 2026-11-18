@@ -6,15 +6,17 @@ An agent's repository can be forked in about 150 ms, and an app's source and dep
 
 Independent project, with no affiliation with Rivet or Cloudflare.
 
-## What it ran into on Rivet
+## Notes from building on Rivet
 
-Built on RivetKit 3.1.1, grove ran into a number of things on the way:
+1. [With 32 MiB limits, a 16 MiB argument costs +674 MiB client RSS; results pass at 11.9 MiB and fail at 12 MiB in the gateway.](docs/rivet-notes.md#action-bytes-cost-memory-and-hit-several-limits)
+2. [Raw requests share the action timeout; the handler keeps running unless it acts on its request signal.](docs/rivet-notes.md#raw-requests-share-the-action-timeout)
+3. [Unreachable engine metadata retries forever without cancellation; an absent actor connection stops.](docs/rivet-notes.md#unreachable-engine-metadata-retries-without-end)
+4. [Open connections keep actors awake; the hibernation option makes no difference in the probe.](docs/rivet-notes.md#open-connections-keep-actors-awake)
+5. [Request external memory remains until sleep; storing the body also raises engine memory.](docs/rivet-notes.md#request-memory-remains-until-sleep)
+6. [Forks can need a 100 ms transition retry, stop at depth 16, and show slower first reads with depth.](docs/rivet-notes.md#forks-need-transition-retries-and-stop-at-depth-16)
+7. [The client fetch wrapper buffers stream bodies; the gateway streams into the actor.](docs/rivet-notes.md#the-client-fetch-wrapper-buffers-stream-bodies)
 
-- [Fork completion can have an ambiguous result](docs/rivet-notes.md#fork-completion-can-have-an-ambiguous-result): `overloaded`, then `duplicate_key` on retry, left the caller unable to tell whether the fork happened.
-- [Byte encoding can dwarf the bytes being sent](docs/rivet-notes.md#byte-encoding-can-dwarf-the-bytes-being-sent): sending 30 MiB used 740 MB of client heap; [a 12 MiB artifact failed as a 16 MiB result](docs/rivet-notes.md#action-transport-sets-the-release-artifact-limit), while 11 MiB loaded.
-- [Fork ancestry changes the cost of a fork](docs/rivet-notes.md#fork-ancestry-changes-the-cost-of-a-fork): the first pack planning through 16 forks took 59 s, with no API to flatten the chain.
-- [Raw request bodies are read whole](docs/rivet-notes.md#raw-request-bodies-are-read-whole), and [raw requests share the action timeout](docs/rivet-notes.md#raw-requests-share-the-action-timeout).
-- [Discovery and an absent actor fail in different ways](docs/rivet-notes.md#discovery-and-an-absent-actor-fail-in-different-ways): the client retried engine discovery without end when the engine was down.
+Each finding has a script in [repros/](repros/README.md).
 
 ## Measurements
 
