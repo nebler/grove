@@ -53,6 +53,9 @@ export class Git {
         else reject(new Error(`git ${args[0] ?? ""} didn't run: ${error.message}`));
       });
 
+      // git may exit (refusing what it read) before it reads all of stdin: the write then fails
+      // with EPIPE, and the exit status above is the answer.
+      child.stdin?.on("error", () => {});
       child.stdin?.end(input);
     });
   }
