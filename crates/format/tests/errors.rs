@@ -157,6 +157,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             offset: 12,
         },
         ReadError::BaseBeforePack { offset: 12 },
+        ReadError::DeltaOnItself { offset: 12 },
         ReadError::ObjectTooLarge {
             offset: 12,
             size: 2,
@@ -204,6 +205,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             ReadError::NumberTooLong { .. } => "pack.number_too_long",
             ReadError::BadType { .. } => "pack.bad_type",
             ReadError::BaseBeforePack { .. } => "pack.base_before_pack",
+            ReadError::DeltaOnItself { .. } => "pack.delta_on_itself",
             ReadError::ObjectTooLarge { .. } => "pack.object_too_large",
             ReadError::TotalTooLarge { .. } => "pack.total_too_large",
             ReadError::Zlib { .. } => "pack.zlib",

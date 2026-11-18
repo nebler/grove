@@ -121,6 +121,8 @@ pub enum ReadError {
     BadType { number: u8, offset: usize },
     /// An ofs-delta whose base would start before the first entry.
     BaseBeforePack { offset: usize },
+    /// An ofs-delta whose distance is 0: its base would be itself.
+    DeltaOnItself { offset: usize },
     /// The entry at `offset`, or what it makes as a delta, is over
     /// [`Limits::max_object_bytes`].
     ObjectTooLarge {
@@ -176,6 +178,7 @@ impl ReadError {
             | Self::NumberTooLong { .. }
             | Self::BadType { .. }
             | Self::BaseBeforePack { .. }
+            | Self::DeltaOnItself { .. }
             | Self::Zlib { .. }
             | Self::Delta { .. }
             | Self::Junk { .. }
@@ -201,6 +204,7 @@ impl ReadError {
             Self::NumberTooLong { .. } => "pack.number_too_long",
             Self::BadType { .. } => "pack.bad_type",
             Self::BaseBeforePack { .. } => "pack.base_before_pack",
+            Self::DeltaOnItself { .. } => "pack.delta_on_itself",
             Self::ObjectTooLarge { .. } => "pack.object_too_large",
             Self::TotalTooLarge { .. } => "pack.total_too_large",
             Self::Zlib { .. } => "pack.zlib",
@@ -246,6 +250,9 @@ impl fmt::Display for ReadError {
             }
             Self::BaseBeforePack { offset } => {
                 write!(f, "ofs-delta at {offset} points before the pack")
+            }
+            Self::DeltaOnItself { offset } => {
+                write!(f, "ofs-delta at {offset} is its own base")
             }
             // As f64 only to print: a size off by a byte in the 16th digit is still the size.
             Self::ObjectTooLarge { offset, size, max } => write!(
@@ -301,6 +308,7 @@ impl std::error::Error for ReadError {
             | Self::NumberTooLong { .. }
             | Self::BadType { .. }
             | Self::BaseBeforePack { .. }
+            | Self::DeltaOnItself { .. }
             | Self::ObjectTooLarge { .. }
             | Self::TotalTooLarge { .. }
             | Self::Junk { .. }
@@ -1309,6 +1317,13 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
                     .ok_or(ReadError::Invariant("a distance of 8 bytes past 64 bits"))?;
 
                 distance = (plus_one << 7) | u64::from(c & 0x7f);
+            }
+
+            // The base must come before the delta. git refuses a distance of 0 here too, as
+            // "delta base offset is out of bound"; let through, it would fail only at the end,
+            // as a delta never resolved.
+            if distance == 0 {
+                return Err(ReadError::DeltaOnItself { offset });
             }
 
             // A distance past the address space (on wasm32) is before the pack too.

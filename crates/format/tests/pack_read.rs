@@ -570,6 +570,35 @@ fn refuses_an_ofs_delta_distance_of_8_or_9_bytes_as_git_does() {
 }
 
 #[test]
+fn refuses_an_ofs_delta_distance_of_0_while_reading_its_header_as_git_does() {
+    let blob = deflate(b"hello").unwrap();
+    let delta = [&[5, 12, 0x90, 5, 7][..], b", world"].concat();
+    // The delta's base would be the delta itself.
+    let body = [
+        &b"PACK\0\0\0\x02\0\0\0\x02\x35"[..],
+        &blob,
+        &[0x60 | delta.len() as u8, 0],
+        &deflate(&delta).unwrap(),
+    ]
+    .concat();
+    let pack = signed(&body);
+    let git = Git::new().try_bytes(&pack, &["index-pack", "--stdin"]);
+
+    assert!(
+        git.as_ref()
+            .is_err_and(|e| e.contains("delta base offset is out of bound")),
+        "{git:?}"
+    );
+    // Refused by the first pass, before any object is handed on.
+    assert_eq!(
+        Reader::new(&pack, NO_LIMITS).err(),
+        Some(ReadError::DeltaOnItself {
+            offset: 13 + blob.len()
+        })
+    );
+}
+
+#[test]
 fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_saying_where() {
     let git = history_with_deltas();
     let pack = git.pack(&["main~4"], &[]);
