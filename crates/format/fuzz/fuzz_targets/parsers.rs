@@ -66,6 +66,10 @@ fuzz_target!(|input: &[u8]| {
 /// git's order of tree entries, as `base_name_compare` has it: by name, a directory's as if it
 /// ended in "/". A directory is a mode whose octal value is 040000 in its type bits, however
 /// many zeros the mode was written with.
+///
+/// This is a copy of the library's logic (`is_directory` and `tree_order` in `object.rs`), not
+/// an independent oracle: it only picks which trees the check above applies to. The independent
+/// judge of git's order is the test against `git fsck` in `tests/objects.rs`.
 fn git_order(x: &Entry<'_>, y: &Entry<'_>) -> Ordering {
     let slash = |e: &Entry<'_>| {
         let mode = e
