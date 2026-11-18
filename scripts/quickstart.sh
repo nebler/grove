@@ -24,7 +24,7 @@ case "${1:-}" in
       -w /w "$IMAGE" sh -c 'corepack enable && pnpm install --frozen-lockfile --reporter=silent && cd packages/rivet && exec npx tsx src/server.ts' >/dev/null
     git archive --prefix=w/ HEAD | "$CLI" cp - "$NAME:/"
     "$CLI" start "$NAME" >/dev/null
-    echo "installing and starting (about a minute)..."
+    echo "installing and starting..."
     # Up when the front door answers and the engine is healthy.
     for _ in $(seq 1 300); do
       if "$CLI" exec "$NAME" node -e 'Promise.all([fetch("http://127.0.0.1:8787/"), fetch("http://127.0.0.1:6420/health")]).then(([, e]) => process.exit(e.ok ? 0 : 1), () => process.exit(1))' 2>/dev/null; then
