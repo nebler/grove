@@ -108,6 +108,9 @@ export class PushedObjects {
   }
 }
 
+// Most objects name nothing (blobs, and what the walk stops at): they share one empty list, never written.
+const NONE: never[] = [];
+
 /** An object a walk named. */
 interface Node {
   oid: string;
@@ -115,7 +118,7 @@ interface Node {
   type?: ObjectType;
   /** In quarantine, and not yet taken out by a move of this call. */
   quarantined: boolean;
-  /** Each object it names (an index in the graph), with the type the name says. */
+  /** Each object it names (an index in the graph), with the type the name says; one shared empty list until it is visited. */
   names: number[];
   named: (ObjectType | null)[];
   /** Its special files (a tree's), as `oid kind`. */
@@ -141,7 +144,7 @@ export class Graph {
     let i = this.index.get(oid);
 
     if (i === undefined) {
-      i = this.nodes.push({ oid, quarantined: false, names: [], named: [], met: false, open: false, next: 0 }) - 1;
+      i = this.nodes.push({ oid, quarantined: false, names: NONE, named: NONE, met: false, open: false, next: 0 }) - 1;
       this.index.set(oid, i);
     }
 
@@ -239,6 +242,9 @@ async function walkGraph(d: Db, graph: Graph, roots: string[], pushed: PushedObj
         (n.special ??= []).push(`${f.oid} ${f.kind}`);
       }
     }
+
+    n.names = [];
+    n.named = [];
 
     for (const w of namesIn(type, data)) {
       const c = graph.nodeOf(w.oid);
