@@ -46,12 +46,15 @@ deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes rac
 **3. A crash leaves a repository that is correct as it is, or that the next start cleans up.**
 Recovery restarts work; it never resumes it. A push stores its objects, then moves its refs: a crash
 between leaves objects in quarantine, which nothing reads and `needsGc` reports on the next start. gc
-puts the dead back into quarantine before deleting them. A make (create, fork, clone) that fails or
-whose runner dies is abandoned: its incarnation becomes a tombstone and is destroyed, and a retry
-starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). *Tests:* "a push killed between
-its objects and its refs" (`gc.test.ts`); "whichever of its transactions fails" for gc and a push
-(`batches.test.ts`); "a failed make is destroyed at once, and a retry starts over on a new
-incarnation" (`lifecycle.test.ts`); e2e "crash: the server is SIGKILLed in the middle of a push".
+puts the dead back into quarantine before deleting them. A make (create, fork, clone) that fails, or
+whose runner dies, is abandoned: its incarnation becomes a tombstone and is destroyed, and a retry
+starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). Both hosts run one recovery,
+`finishDeletes`: it destroys every tombstone `doomed` names, and `doomed` first makes a tombstone of
+every make whose lease lapsed. *Tests:* "a push killed between its objects and its refs"
+(`gc.test.ts`); "whichever of its transactions fails" for gc and a push (`batches.test.ts`); "a
+failed make is destroyed at once, and a retry starts over on a new incarnation" and "a make whose
+runner died is destroyed by the host's next recovery once its lease lapses, though nobody asks for
+its name" (`lifecycle.test.ts`); e2e "crash: the server is SIGKILLed in the middle of a push".
 
 **4. gc never deletes an object a ref reaches, or that a request under way needs.** `Repository`
 holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
@@ -135,9 +138,10 @@ The host asks `needsGc` on start and after every write: a ref moved off its hist
 quarantine. grove-rivet schedules a gc 10 minutes after a write, 1 s after a wake or a seal.
 
 **Delete**: the namespace turns the row into a tombstone (the name is free at once, its tokens gone),
-then the host destroys the actor; a crash between leaves the tombstone, finished on the namespace's
-next wake. OpenOrange can't destroy an object, so it empties the database (`Repository.clear`), which
-then refuses every write.
+then the host destroys the actor; a crash between leaves the tombstone, which the host's recovery
+(`finishDeletes`) destroys: grove-rivet's on the namespace's next wake, OpenOrange's beside its next
+binding call. OpenOrange can't destroy an object, so it empties the database (`Repository.clear`),
+which then refuses every write.
 
 ## After a crash
 
@@ -147,9 +151,9 @@ then refuses every write.
 | a push's ref transaction | nothing of it (all or nothing) | the objects wait in quarantine, as above |
 | a file-API commit, `updateRefs` | nothing (one transaction) | none |
 | a gc step | some dead back in quarantine, some deleted; the mark | the next gc marks again from what is stored and finishes |
-| a seal | some refs dropped | the make fails (or, if the namespace died too, its next wake abandons it); the repository is destroyed |
-| a make (create, fork, clone) | a row with a lapsed lease, maybe a half-filled repository | the namespace's next wake (Rivet), or the lease lapsing (OpenOrange), makes it a tombstone; the repository is destroyed; a retry starts on a new id |
-| a delete | a tombstone | the namespace's next wake destroys it |
+| a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
+| a make (create, fork, clone) whose runner died | a row whose lease lapses within 60 s, maybe a half-filled repository | grove-rivet: the namespace's next wake makes it a tombstone at once (its runners died with it) and destroys it. OpenOrange: the first binding call after the lease lapsed makes it a tombstone (`doomed`), and the recovery beside that call destroys it. On either host a request for the name after the lease lapsed does the same, and starts over on a new id |
+| a delete, or the destroy of a failed make | a tombstone | the host's next recovery destroys it: grove-rivet's on the namespace's next wake, OpenOrange's beside its next binding call |
 
 ## Limits
 

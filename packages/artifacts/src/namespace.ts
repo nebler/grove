@@ -4,9 +4,9 @@
 // A repo's incarnation is its id: random, never reused, and what a host addresses its database
 // by. Making a repo is an operation, recorded before the host does anything: a new incarnation,
 // all the caller asked for, and a lease its runner renews while it works. While the lease holds,
-// other requests for the name are refused. A make is never resumed: once its lease lapsed (its
-// runner died or hung) or it failed, its incarnation becomes a tombstone and any request for the
-// name starts over on a new one. A runner that wakes up late can then only write to an orphan
+// other requests for the name are refused. A make is never resumed: once it failed, or its lease
+// lapsed (its runner died or hung), its incarnation becomes a tombstone, at the host's next
+// recovery (`doomed`) or the next request for the name, which starts over on a new one. A runner that wakes up late can then only write to an orphan
 // nobody addresses, and its `finish` matches no row. Deleting turns the row into a tombstone
 // (`doomed`, by id) before the host destroys anything.
 import { randomBytes } from "node:crypto";
@@ -138,9 +138,12 @@ export class Namespace {
 
   /** For a host whose runners all died with it (Rivet's namespace actor restarting): every unfinished make becomes a tombstone. */
   async abandonMakes(): Promise<void> {
-    await this.#sql.transaction(async (tx) => {
-      for (const row of await tx.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready'")) await tombstone(tx, row);
-    });
+    await this.#sql.transaction((tx) => this.#abandonLapsed(tx, Number.MAX_SAFE_INTEGER));
+  }
+
+  /** Every make whose lease ends by `until` becomes a tombstone. */
+  async #abandonLapsed(tx: Sql, until: number): Promise<void> {
+    for (const row of await tx.execute<RepoRow>("SELECT * FROM repos WHERE state <> 'ready' AND lease_until <= ?", until)) await tombstone(tx, row);
   }
 
   /**
@@ -202,9 +205,16 @@ export class Namespace {
     await this.#sql.execute("DELETE FROM doomed WHERE id = ?", id);
   }
 
-  /** Incarnations a delete began destroying and a crash may have stopped. */
+  /**
+   * The incarnations to destroy: the tombstones a delete or a failed make left (a crash or a
+   * failed destroy stopped it), and the makes whose lease lapsed, which become tombstones here.
+   */
   async doomed(): Promise<string[]> {
-    return (await this.#sql.execute<{ id: string }>("SELECT id FROM doomed ORDER BY id")).map((r) => r.id);
+    return this.#sql.transaction(async (tx) => {
+      await this.#abandonLapsed(tx, Date.now());
+
+      return (await tx.execute<{ id: string }>("SELECT id FROM doomed ORDER BY id")).map((r) => r.id);
+    });
   }
 
   /** A new token for `name` (only the incarnation `id`, if given, as for `get`). */

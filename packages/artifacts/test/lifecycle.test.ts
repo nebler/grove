@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
-import { createRepo, deleteRepo, forkRepo } from "../src/flows.js";
+import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
 import { createOpts, forkOpts } from "../src/input.js";
 import { LEASE_MS } from "../src/namespace.js";
 import { code, repoOf, setup, withSource, withTwoSources } from "./fake-host.js";
@@ -179,6 +179,23 @@ describe("lifecycle: a lapsed make is replaced, never resumed", () => {
     assert.equal(s.host.repos.has(dead.id), false, "the lapsed incarnation is destroyed");
     assert.deepEqual(await s.ns.doomed(), []);
     await assert.rejects(s.ns.renew(dead), code("INTERNAL_ERROR"));
+  });
+
+  it("a make whose runner died is destroyed by the host's next recovery once its lease lapses, though nobody asks for its name", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
+    const { ns, host } = await setup();
+    const dead = await ns.begin("x", "create", { description: null, defaultBranch: "main", readOnly: false, fork: null });
+
+    await host.init(dead.id, { defaultBranch: "main", readOnly: false });
+    assert.deepEqual(await finishDeletes(ns, host), []);
+    assert.equal(host.repos.has(dead.id), true, "its lease holds: its runner may be alive");
+    t.mock.timers.tick(LEASE_MS + 1);
+    assert.deepEqual(await finishDeletes(ns, host), []);
+    assert.equal(host.repos.has(dead.id), false, "the lapsed incarnation is destroyed");
+    assert.deepEqual(await ns.doomed(), []);
+    await assert.rejects(ns.renew(dead), code("INTERNAL_ERROR"));
+    await assert.rejects(ns.finish(dead), code("INTERNAL_ERROR"));
   });
 
   it("a stale runner's finish fails, and what it writes after the retry reaches nothing anyone addresses", async (t) => {

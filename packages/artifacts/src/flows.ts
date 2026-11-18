@@ -139,10 +139,10 @@ export async function deleteRepo(ns: NamespaceState, host: RepoHost, name: strin
 }
 
 /**
- * Finishes the deletes a crash interrupted, each on its own: one whose destroy fails stays a
- * tombstone for the next try and doesn't stop the others. Returns the failures. A make whose
- * runner died stays until its lease lapses and a request for its name replaces it (or, on
- * Rivet, the namespace's restart abandons it).
+ * A host's recovery: destroys every incarnation `doomed` names, each on its own. Those are the
+ * deletes and failed makes a crash or a failed destroy stopped, and the makes whose lease lapsed
+ * (their runner died). One whose destroy fails stays a tombstone for the next try and doesn't
+ * stop the others. Returns the failures.
  */
 export async function finishDeletes(ns: NamespaceState, host: RepoHost): Promise<Error[]> {
   const failed: Error[] = [];
