@@ -65,6 +65,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
         PktError::BadPacketSize { packet: 1 },
         PktError::BadLength { at: 1 },
         PktError::Truncated { at: 1 },
+        PktError::LineTooLong { at: 1, len: 65524 },
         PktError::TooMuch,
     ]
     .into_iter()
@@ -74,6 +75,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
             PktError::BadPacketSize { .. } => "pktline.bad_packet_size",
             PktError::BadLength { .. } => "pktline.bad_length",
             PktError::Truncated { .. } => "pktline.truncated",
+            PktError::LineTooLong { .. } => "pktline.line_too_long",
             PktError::TooMuch => "pktline.too_much",
         };
 

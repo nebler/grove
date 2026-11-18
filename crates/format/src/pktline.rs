@@ -23,6 +23,12 @@ const MAX_PAYLOAD: usize = 65516;
 /// The largest side-band packet: one pkt-line of the most bytes there can be.
 pub const MAX_PACKET: usize = MAX_PAYLOAD + 4;
 
+/// The longest line git reads, its length included. git writes at most 65,520 bytes, but reads
+/// a payload into a buffer of 65,520 that also holds a NUL after it: 65,519 bytes of payload.
+/// `git upload-pack` and `git receive-pack` take a line of 65,523 and refuse one of 65,524 with
+/// "protocol error: bad line length 65520" (git 2.50; `tests/pktline.rs` asks the git at hand).
+const MAX_LINE: usize = 65523;
+
 /// The flush-pkt, which ends a section.
 pub const FLUSH: &[u8] = b"0000";
 
@@ -41,6 +47,8 @@ pub enum PktError {
     /// The line at `at` claims more bytes than there are, or a length of 3 or less that is
     /// neither a flush nor a delim.
     Truncated { at: usize },
+    /// The line at `at` claims a length of `len`, over the 65,523 bytes git reads.
+    LineTooLong { at: usize, len: usize },
     /// The lines take more than the caller's bound: of lines (the flush and delims count) or of
     /// bytes.
     TooMuch,
@@ -55,6 +63,7 @@ impl PktError {
             Self::BadPacketSize { .. } => "pktline.bad_packet_size",
             Self::BadLength { .. } => "pktline.bad_length",
             Self::Truncated { .. } => "pktline.truncated",
+            Self::LineTooLong { .. } => "pktline.line_too_long",
             Self::TooMuch => "pktline.too_much",
         }
     }
@@ -67,6 +76,12 @@ impl fmt::Display for PktError {
             Self::BadPacketSize { packet } => write!(f, "side-band packets of {packet} bytes"),
             Self::BadLength { at } => write!(f, "bad pkt-line length at {at}"),
             Self::Truncated { at } => write!(f, "truncated pkt-line at {at}"),
+            Self::LineTooLong { at, len } => {
+                write!(
+                    f,
+                    "pkt-line at {at} of {len} bytes, over the {MAX_LINE} git reads"
+                )
+            }
             Self::TooMuch => write!(f, "pkt-lines over the bound"),
         }
     }
@@ -152,8 +167,8 @@ fn hex4(digits: &[u8]) -> Option<usize> {
 ///
 /// # Errors
 ///
-/// A [`PktError`]: a length that is not four hex digits, a line cut short, or more than the
-/// bound.
+/// A [`PktError`]: a length that is not four hex digits, a line longer than git reads, a line
+/// cut short, or more than the bound.
 pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktError> {
     let mut lines = Vec::new();
     let mut at = start;
@@ -161,6 +176,10 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
 
     while let Some(head) = buf.get(at..at.saturating_add(4)) {
         let len = hex4(head).ok_or(PktError::BadLength { at })?;
+
+        if len > MAX_LINE {
+            return Err(PktError::LineTooLong { at, len });
+        }
         // The 4 bytes of `head` are in `buf`, so neither of these saturates.
         let after_head = at.saturating_add(4);
 
@@ -289,6 +308,23 @@ mod tests {
         assert_eq!(read(b"00+5a", 0, ANY), Err(PktError::BadLength { at: 0 }));
         assert_eq!(read(b"0009ab", 0, ANY), Err(PktError::Truncated { at: 0 }));
         assert_eq!(read(b"0003", 0, ANY), Err(PktError::Truncated { at: 0 }));
+    }
+
+    #[test]
+    fn reads_a_line_of_65523_bytes_and_refuses_one_of_65524_as_git_does() {
+        let line =
+            |total: usize| [format!("{total:04x}").as_bytes(), &vec![b'a'; total - 4]].concat();
+
+        assert_eq!(read(&line(65523), 0, ANY).unwrap().lines.len(), 1);
+        assert_eq!(
+            read(&line(65524), 0, ANY),
+            Err(PktError::LineTooLong { at: 0, len: 65524 })
+        );
+        // Refused for its length before its bytes are looked for: there are none here.
+        assert_eq!(
+            read(b"ffff", 0, ANY),
+            Err(PktError::LineTooLong { at: 0, len: 0xffff })
+        );
     }
 
     #[test]
