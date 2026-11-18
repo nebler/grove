@@ -16,8 +16,10 @@
     clippy::disallowed_methods
 )]
 
-use grove_format::object::{ObjectId, ObjectType};
+use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{Encoding, Entry, Limits, ReadError, Reader, Step, Writer};
+use grove_format::zlib::deflate;
+use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -333,4 +335,91 @@ pub(crate) fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
     pack.extend(writer.finish().unwrap());
 
     pack
+}
+
+/// Objects by id, as git has them or a caller holds them.
+pub(crate) type Objects = BTreeMap<ObjectId, (ObjectType, Vec<u8>)>;
+
+/// A pack read with no base outside it and no limits.
+pub(crate) fn read(pack: &[u8]) -> Result<ReadAll, ReadError> {
+    read_all(pack, &BTreeMap::new(), NO_LIMITS)
+}
+
+/// A pack whose one blob entry says `size` and holds `content`.
+pub(crate) fn lying_pack(size: usize, content: &[u8]) -> Vec<u8> {
+    let z = deflate(content).unwrap();
+    let blob = Entry::Whole {
+        id: ObjectId::ZERO,
+        kind: ObjectType::Blob,
+        size,
+        z: &z,
+    };
+
+    write_pack(&[blob], true)
+}
+
+/// A git varint, 7 bits a byte, lowest first. A `u64`, as a pack's sizes are: what one claims
+/// need not fit a 32-bit `usize`.
+pub(crate) fn varint(mut n: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    while n >= 0x80 {
+        out.push((n & 0x7f) as u8 | 0x80);
+        n >>= 7;
+    }
+
+    out.push(n as u8);
+    out
+}
+
+/// A delta that copies all of a base of `base` bytes (at most 64 KiB) and adds `extra`.
+pub(crate) fn append_delta(base: usize, extra: &[u8]) -> Vec<u8> {
+    let copy: &[u8] = &[0x80 | 0x10 | 0x20, base as u8, (base >> 8) as u8];
+    let copy = if base > 0 { copy } else { &[] };
+
+    [
+        &varint(base as u64)[..],
+        &varint((base + extra.len()) as u64),
+        copy,
+        &[extra.len() as u8],
+        extra,
+    ]
+    .concat()
+}
+
+/// `body` with the SHA-1 of it after it, as a pack ends.
+pub(crate) fn signed(body: &[u8]) -> Vec<u8> {
+    [body, &Sha1::digest(body)].concat()
+}
+
+/// Blobs "x", "xy", "xyy" and so on: each the one before it and a "y".
+pub(crate) fn blob_chain(n: usize) -> Vec<(ObjectId, Vec<u8>)> {
+    (1..=n)
+        .map(|len| {
+            let data = [&b"x"[..], &b"y".repeat(len - 1)].concat();
+
+            (hash(ObjectType::Blob, &data), data)
+        })
+        .collect()
+}
+
+/// A thin pack of ref-deltas, entry `i` making `blobs[made[i]]` from the blob before it.
+pub(crate) fn thin_pack(blobs: &[(ObjectId, Vec<u8>)], made: &[usize]) -> Vec<u8> {
+    let deltas: Vec<Vec<u8>> = made
+        .iter()
+        .map(|&i| append_delta(blobs[i - 1].1.len(), b"y"))
+        .collect();
+    let zs: Vec<Vec<u8>> = deltas.iter().map(|d| deflate(d).unwrap()).collect();
+    let entries: Vec<Entry<'_>> = made
+        .iter()
+        .zip(deltas.iter().zip(&zs))
+        .map(|(&i, (delta, z))| Entry::Delta {
+            id: blobs[i].0,
+            base: blobs[i - 1].0,
+            size: delta.len(),
+            z,
+        })
+        .collect();
+
+    write_pack(&entries, false)
 }
