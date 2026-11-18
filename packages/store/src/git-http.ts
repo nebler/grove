@@ -90,16 +90,29 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
 // The advertisement.
 
-/** The refs, read with a fetch's allowance for either service. Protocol v2's lists none: ls-refs does. */
+/**
+ * The refs, read with a fetch's allowance for either service. Protocol v2's lists none: ls-refs
+ * does. A fetch's lists each annotated tag's peeled object too, as git's upload-pack does.
+ */
 async function advertisementOf(repo: Repository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
-  const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(fetchMeter());
+  const meter = fetchMeter();
+  const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
+  const peeled = new Map<string, string>();
 
-  return new Response(new Uint8Array(advertise(service, refs, defaultBranch, v2)), {
+  if (service === "git-upload-pack") {
+    for (const [n, o] of refs) {
+      const p = n.startsWith("refs/tags/") ? await repo.peel(o, meter) : null;
+
+      if (p !== null) peeled.set(n, p);
+    }
+  }
+
+  return new Response(new Uint8Array(advertise(service, refs, peeled, defaultBranch, v2)), {
     headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
   });
 }
 
-function advertise(service: Service, refs: Map<string, string>, defaultBranch: string, v2: boolean): Buffer {
+function advertise(service: Service, refs: Map<string, string>, peeled: Map<string, string>, defaultBranch: string, v2: boolean): Buffer {
   const head = [pkt(`# service=${service}\n`), FLUSH];
 
   if (v2 && service === "git-upload-pack") {
@@ -117,7 +130,13 @@ function advertise(service: Service, refs: Map<string, string>, defaultBranch: s
 
   if (service === "git-upload-pack" && h) all.push(["HEAD", h]);
 
-  for (const [n, o] of refs) all.push([n, o]);
+  for (const [n, o] of refs) {
+    all.push([n, o]);
+
+    const p = peeled.get(n);
+
+    if (p !== undefined) all.push([`${n}^{}`, p]);
+  }
 
   // The capabilities ride on the first line; with no ref, on git's placeholder line.
   const lines = all.length === 0 ? [`${ZERO} capabilities^{}\0${caps}\n`] : all.map(([n, o], i) => (i === 0 ? `${o} ${n}\0${caps}\n` : `${o} ${n}\n`));

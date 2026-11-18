@@ -88,13 +88,16 @@ describe("gitHttp, with git as the client", () => {
     assert.equal(Buffer.from((await repo.read("main", "README.md")) ?? []).toString(), "hello\n");
   });
 
-  it("ls-remote peels a tag of a tag to its commit, as git's own server does", async () => {
+  it("ls-remote peels a tag and a tag of a tag to their commit, as git's own server does, over protocol v2 and v0", async () => {
     work.run("tag", "-a", "v1-of-v1", "-m", "a tag of a tag", "v1");
     await work.runAsync("push", "-q", url("w"), "--tags");
 
     const peeled = (out: string) => out.split("\n").filter((l) => l.endsWith("^{}")).sort();
 
-    assert.deepEqual(peeled(await work.runAsync("-c", "protocol.version=2", "ls-remote", url("r"))), peeled(work.run("ls-remote", work.dir)));
+    for (const version of [2, 0]) {
+      assert.deepEqual(peeled(await work.runAsync("-c", `protocol.version=${version}`, "ls-remote", url("r"))), peeled(work.run("ls-remote", work.dir)), `protocol v${version}`);
+    }
+
     assert.equal(peeled(work.run("ls-remote", work.dir)).length, 2);
   });
 

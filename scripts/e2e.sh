@@ -56,6 +56,7 @@ git push -q "$(url $T $R)" main feature --tags 2>&1 | tail -2
 check "push main, feature and tags" '[ "$(git ls-remote "$(url $T $R)" | wc -l)" -ge 5 ]'
 check "ls-remote equals local refs (incl. HEAD)" 'diff <(git ls-remote "$(url $T $R)" | grep -v "\^{}" | sort) <( (echo "$(git rev-parse main)	HEAD"; git show-ref | awk "{print \$1\"\t\"\$2}") | sort) >/dev/null'
 check "ls-remote peels a tag of a tag to its commit, as git's own server does" '[ "$(git ls-remote . | grep -c "\^{}")" = 2 ] && diff <(git ls-remote "$(url $T $R)" | grep "\^{}" | sort) <(git ls-remote . | grep "\^{}" | sort) >/dev/null'
+check "an old client (protocol v0) sees the peeled tag and tag of a tag too" 'diff <(git -c protocol.version=0 ls-remote --tags "$(url $T $R)" | sort) <(git ls-remote --tags . | sort) >/dev/null && [ "$(git -c protocol.version=0 ls-remote --tags "$(url $T $R)" | grep -c "\^{}")" = 2 ]'
 cd "$W"
 
 echo "== clone"
