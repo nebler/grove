@@ -1,8 +1,9 @@
 // A request's view of its repository's database: the SQL handle and the request's meter, made at
 // the door (repository.ts) and passed down in their place. Below the door these methods are the
-// only way to read rows, and each read of an object's, a delta's or a ref's bytes is charged to
-// the meter before the query that returns them runs. Lookups by key return ids and sizes, never a
-// body. So no caller can read without charging: there is nothing else to call.
+// only way to read rows, and no read returns bytes the meter has no room for: a method charges
+// before the query that returns the bytes, or, where one query sizes and reads (`#one`, a small
+// body inline), the query returns a body only if it fits what the meter has left and the method
+// charges it then. So no caller can read without charging: there is nothing else to call.
 //
 // A walk reads objects a batch of ids at a time (READ_BATCH): one `lookUp` query gives each
 // object's sizes, and the body too when it is small (INLINE_BYTES), which most commits and trees

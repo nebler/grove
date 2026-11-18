@@ -230,6 +230,11 @@ class HeldBases<K> {
 function checkHeader(pack: Buffer, limits: PackLimits): number {
   if (pack.length < 32 || pack.subarray(0, 4).toString("ascii") !== "PACK") throw new Error("not a packfile");
 
+  // As git's index-pack: 2 is what git writes, 3 differs only in ways no entry here uses.
+  const version = pack.readUInt32BE(4);
+
+  if (version !== 2 && version !== 3) throw new Error(`pack version ${version} is not supported`);
+
   const count = pack.readUInt32BE(8);
 
   if (count > limits.maxObjects) throw new LimitError(`over the limit of ${limits.maxObjects} objects in one push`);

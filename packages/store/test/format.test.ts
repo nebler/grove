@@ -260,12 +260,17 @@ describe("reading packs git made", () => {
     await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable deltas/);
   });
 
-  it("refuses a bad checksum, and something that isn't a pack", async () => {
+  it("refuses a bad checksum, something that isn't a pack, and a pack version git doesn't write", async () => {
     const pack = git.pack(["main"]);
 
     pack.writeUInt8(pack.readUInt8(40) ^ 1, 40);
     await assert.rejects(ingest(pack), /checksum/);
     await assert.rejects(ingest(Buffer.from("not a pack at all, not at all, no")), /not a packfile/);
+
+    const future = git.pack(["main"]);
+
+    future.writeUInt32BE(4, 4);
+    await assert.rejects(ingest(future), /pack version 4 is not supported/);
   });
 
   it("checks the limits before handing over any object", async () => {

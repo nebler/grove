@@ -1,6 +1,6 @@
 // Errors a caller acts on. Anything else thrown by the store is a bug or a broken database.
 
-/** Over one of the store's limits (`Limits`); nothing was stored. */
+/** Over one of the store's limits (`Limits`). No ref moved; what a push stored before the limit stays in quarantine until a gc deletes it. */
 export class LimitError extends Error {}
 
 /** A ref wasn't where the caller expected it: someone else moved it first. */
