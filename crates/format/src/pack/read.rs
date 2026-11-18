@@ -16,9 +16,9 @@
 //! step is an object to store, a question (the base of a thin pack's delta, which only the
 //! caller can find), or the end.
 
-use super::{number_type, OFS_DELTA, REF_DELTA};
+use super::{OFS_DELTA, REF_DELTA, number_type};
 use crate::delta::{self, DeltaError};
-use crate::object::{hash, ObjectId, ObjectType};
+use crate::object::{ObjectId, ObjectType, hash};
 use crate::zlib::{self, ZlibError};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet};
@@ -297,11 +297,11 @@ impl HeldBases {
 
     /// One delta of `key` is done; the base goes once its last one is.
     fn release(&mut self, key: Key) {
-        if let Some(n) = self.uses.get_mut(&key) {
-            if let Some(left) = n.checked_sub(1).filter(|&left| left > 0) {
-                *n = left;
-                return;
-            }
+        if let Some(n) = self.uses.get_mut(&key)
+            && let Some(left) = n.checked_sub(1).filter(|&left| left > 0)
+        {
+            *n = left;
+            return;
         }
 
         self.uses.remove(&key);
@@ -503,10 +503,11 @@ impl<'p> Reader<'p> {
                 // At most `entries.len()`, so this does not saturate.
                 self.next_outside = self.next_outside.saturating_add(1);
 
-                if let Kind::RefDelta(id) = e.kind {
-                    if self.waiting.contains_key(&Key::Id(id)) && self.asked_before.insert(id) {
-                        self.asked = Some(id);
-                    }
+                if let Kind::RefDelta(id) = e.kind
+                    && self.waiting.contains_key(&Key::Id(id))
+                    && self.asked_before.insert(id)
+                {
+                    self.asked = Some(id);
                 }
 
                 continue;

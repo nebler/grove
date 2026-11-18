@@ -1,7 +1,8 @@
 [package]
 name = "grove-format"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.95"
 publish = false
 description = "Git's formats as grove reads them: pkt-lines, objects, zlib, deltas and packs."
 

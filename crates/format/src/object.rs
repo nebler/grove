@@ -96,13 +96,16 @@ impl ObjectId {
     /// commit or a tag; `None` for anything else.
     fn from_any_hex(hex: &[u8]) -> Option<Self> {
         let mut id = [0u8; 20];
+        let (pairs, []) = hex.as_chunks::<2>() else {
+            return None;
+        };
 
-        if hex.len() != 40 {
+        if pairs.len() != 20 {
             return None;
         }
 
-        for (byte, pair) in id.iter_mut().zip(hex.chunks_exact(2)) {
-            *byte = (nibble(pair.first().copied())? << 4) | nibble(pair.get(1).copied())?;
+        for (byte, &[high, low]) in id.iter_mut().zip(pairs) {
+            *byte = (nibble(high)? << 4) | nibble(low)?;
         }
 
         Some(Self(id))
@@ -120,8 +123,8 @@ impl ObjectId {
 }
 
 /// The value of a hex digit of either case.
-fn nibble(digit: Option<u8>) -> Option<u8> {
-    let value = char::from(digit?).to_digit(16)?;
+fn nibble(digit: u8) -> Option<u8> {
+    let value = char::from(digit).to_digit(16)?;
 
     u8::try_from(value).ok()
 }
@@ -359,16 +362,16 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
     }
 
     while let Some(l) = line {
-        if commit.author.is_empty() {
-            if let Some(author) = l.strip_prefix(b"author ") {
-                commit.author = author;
-            }
+        if commit.author.is_empty()
+            && let Some(author) = l.strip_prefix(b"author ")
+        {
+            commit.author = author;
         }
 
-        if commit.committer.is_empty() {
-            if let Some(committer) = l.strip_prefix(b"committer ") {
-                commit.committer = committer;
-            }
+        if commit.committer.is_empty()
+            && let Some(committer) = l.strip_prefix(b"committer ")
+        {
+            commit.committer = committer;
         }
 
         line = lines.next();
@@ -497,7 +500,9 @@ mod tests {
 
     #[test]
     fn reads_a_commit_and_writes_it_back() {
-        let data = format!("tree {A}\nparent {B}\nparent {A}\nauthor a <a> 1 +0000\ncommitter c <c> 2 +0000\n\nsubject\n\nbody\n");
+        let data = format!(
+            "tree {A}\nparent {B}\nparent {A}\nauthor a <a> 1 +0000\ncommitter c <c> 2 +0000\n\nsubject\n\nbody\n"
+        );
         let commit = parse_commit(data.as_bytes()).unwrap();
 
         assert_eq!(commit.tree, A);

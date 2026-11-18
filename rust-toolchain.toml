@@ -1,0 +1,5 @@
+# The toolchain every check runs on, so a lint or a format means the same on every machine.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

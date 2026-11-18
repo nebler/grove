@@ -2,7 +2,7 @@
 //! zlib streams with a header each, between the pack's header and its checksum. Nothing is
 //! inflated or compressed here.
 
-use super::{type_number, OFS_DELTA, REF_DELTA};
+use super::{OFS_DELTA, REF_DELTA, type_number};
 use crate::object::{ObjectId, ObjectType};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;

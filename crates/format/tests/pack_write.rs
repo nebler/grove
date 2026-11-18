@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::{history_with_deltas, read_all, write_pack, Git, ReadAll, NO_LIMITS};
+use common::{Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, write_pack};
 use grove_format::object::ObjectId;
 use grove_format::pack::Entry;
 use grove_format::zlib::deflate;

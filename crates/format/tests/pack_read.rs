@@ -13,11 +13,11 @@
 
 mod common;
 
-use common::{history_with_deltas, read_all, write_pack, Git, ReadAll, NO_LIMITS};
+use common::{Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, write_pack};
 use grove_format::delta::DeltaError;
-use grove_format::object::{hash, ObjectId, ObjectType};
-use grove_format::pack::{Entry, Limits, ReadError, Reader, Step, BASE_BYTES};
-use grove_format::zlib::{deflate, ZlibError};
+use grove_format::object::{ObjectId, ObjectType, hash};
+use grove_format::pack::{BASE_BYTES, Entry, Limits, ReadError, Reader, Step};
+use grove_format::zlib::{ZlibError, deflate};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 
@@ -204,9 +204,11 @@ fn refuses_an_entry_that_is_not_the_size_its_header_says_as_git_does() {
     assert_eq!(zlib(&lying_pack(1, b"hi")), ZlibError::TooLarge { size: 1 });
 
     for pack in [lying_pack(1000, b"hi"), lying_pack(1, b"hi")] {
-        assert!(Git::new()
-            .try_bytes(&pack, &["index-pack", "--stdin"])
-            .is_err());
+        assert!(
+            Git::new()
+                .try_bytes(&pack, &["index-pack", "--stdin"])
+                .is_err()
+        );
     }
 }
 
@@ -742,12 +744,14 @@ fn releases_each_base_after_its_last_delta() {
     }
 
     assert!(12 * size > BASE_BYTES);
-    assert!(read_all(
-        &write_pack(&entries, true),
-        &HashMap::new(),
-        base_bound(BASE_BYTES)
-    )
-    .is_ok());
+    assert!(
+        read_all(
+            &write_pack(&entries, true),
+            &HashMap::new(),
+            base_bound(BASE_BYTES)
+        )
+        .is_ok()
+    );
 }
 
 #[test]

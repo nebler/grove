@@ -16,7 +16,7 @@ mod common;
 
 use common::Git;
 use grove_format::object::{
-    encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target, ObjectId, ObjectType,
+    ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target,
 };
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;

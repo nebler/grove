@@ -154,7 +154,7 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
                     lines,
                     end: after_head,
                     flushed: true,
-                })
+                });
             }
             // git reads 0002 (response-end) as a delim too, and so does the TypeScript.
             1 | 2 => {
