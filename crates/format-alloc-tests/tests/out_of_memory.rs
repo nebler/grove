@@ -541,3 +541,19 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
         entries.len()
     );
 }
+
+// A vector's first entry reserves room for four: one base lacked costs 80 bytes, not 20.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_reader_of_one_delta_keeps_88_bytes_and_80_more_to_note_the_base_it_lacks() {
+    let (base, pack) = ref_deltas(1, true);
+    let (mut reader, new) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+
+    assert_eq!(new.allocated - new.freed - reader.pack().len(), 88);
+    assert_eq!(reader.next(), Ok(Step::NeedBase(base)));
+
+    let (answer, noted) = counting(|| reader.no_base());
+
+    assert_eq!(answer, Ok(()));
+    assert_eq!((noted.allocated, noted.freed), (80, 0));
+}

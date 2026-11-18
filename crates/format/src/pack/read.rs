@@ -85,9 +85,10 @@ pub struct Limits {
     /// the map of bases held. On a 64-bit host, when [`Reader::new`] returns an entry has
     /// cost at most 88 bytes of it: 56 for its place in the index and, for a delta, 32 to file
     /// it under its base. The steps after add, for a delta, 4 bytes while it is ready to
-    /// resolve and 20 to note a base the caller lacked, each in a vector that keeps its room
-    /// once it has grown and may have room for twice what it held, so at most 8 and 40; and
-    /// the map of bases held, a node or two for each base held at once.
+    /// resolve and 20 to note a base the caller lacked. Each is in a vector that keeps its room
+    /// once it has grown: room for four from its first entry (16 and 80 bytes), and after that
+    /// for at most twice what it has held, so 8 and 40 bytes a delta. And the map of bases
+    /// held, a node or two for each base held at once.
     pub max_objects: u32,
     /// The most bytes a read may cost in all: each entry's stream as the first pass inflates
     /// it, for a delta also the object it makes, which the second pass builds, and every base
