@@ -293,8 +293,8 @@ echo "== hostile input: bounded in memory, refused before it is trusted"
 # The grove process's peak memory (VmHWM) in MiB: a high-water mark, so it shows what a request cost at its worst.
 hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
 STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
-hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out
-check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread" 'grep -aq "unpack zlib stream makes more than the 1 bytes" bomb.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/bomb'
+hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out; WHY=$(logline "push refused")
+check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread, the pusher told only that, the reason in the log" 'grep -aq "unpack the pack could not be stored" bomb.out && echo "$WHY" | grep -q "zlib stream makes more than the 1 bytes" && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/bomb'
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
@@ -332,8 +332,8 @@ check "8,000 ref-deltas sent last first: resolved in linear time (as fast as in 
 for ref in refs/heads/a.lock/b refs/heads/x..y; do hostile refname $ref $LMAIN > rn.req; post $LT $LR receive-pack rn.req >> rn.out; done
 (cd lim && git push "$(url $LT $LR)" main:refs/heads/main/child > ../rn-git.log 2>&1)
 check "ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused" '[ "$(grep -ac "invalid ref name" rn.out)" = 2 ] && grep -q "conflicts with refs/heads/main" rn-git.log && ! git ls-remote "$(url $LT $LR)" | grep -q "a.lock\|main/child"'
-hostile junk $LMAIN > jk.req; post $LT $LR receive-pack jk.req > jk.out
-check "a pack with bytes after its last entry: refused, as git's index-pack does, no branch" 'grep -aq "unpack pack has junk at the end" jk.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/junk'
+hostile junk $LMAIN > jk.req; post $LT $LR receive-pack jk.req > jk.out; WHY=$(logline "push refused")
+check "a pack with bytes after its last entry: refused, as git's index-pack does, no branch; the reason in the log" 'grep -aq "unpack the pack could not be stored" jk.out && echo "$WHY" | grep -q "pack has junk at the end" && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/junk'
 hostile bad-pkt > bp.req; post $RQ $LR upload-pack bp.req -H "git-protocol: version=2" > bp.out
 check "a pkt-line length of 00zz: git's ERR, not read as a flush" 'grep -aq "ERR upload-pack: bad pkt-line length" bp.out'
 hostile extra-blob $LMAIN > xb.req; post $LT $LR receive-pack xb.req > xb.out; OUT=$(api $NS/$LR info)
