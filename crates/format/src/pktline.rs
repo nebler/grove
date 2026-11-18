@@ -52,6 +52,8 @@ pub enum PktError {
     /// The lines take more than the caller's bound: of lines (the flush and delims count) or of
     /// bytes.
     TooMuch,
+    /// No memory could be had for a line to write, or for the lines read.
+    OutOfMemory,
 }
 
 impl PktError {
@@ -65,6 +67,7 @@ impl PktError {
             Self::Truncated { .. } => "pktline.truncated",
             Self::LineTooLong { .. } => "pktline.line_too_long",
             Self::TooMuch => "pktline.too_much",
+            Self::OutOfMemory => "pktline.out_of_memory",
         }
     }
 }
@@ -83,6 +86,7 @@ impl fmt::Display for PktError {
                 )
             }
             Self::TooMuch => write!(f, "pkt-lines over the bound"),
+            Self::OutOfMemory => write!(f, "no memory for pkt-lines"),
         }
     }
 }
@@ -128,26 +132,31 @@ pub struct Bound {
 ///
 /// # Errors
 ///
-/// [`PktError::TooLong`] for data over 65,516 bytes, which git would refuse to read.
+/// [`PktError::TooLong`] for data over 65,516 bytes, which git would refuse to read, and
+/// [`PktError::OutOfMemory`] if the line cannot be held.
 pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     if data.len() > MAX_PAYLOAD {
         return Err(PktError::TooLong { len: data.len() });
     }
 
-    Ok(framed(&[], data))
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(MAX_PACKET.min(data.len().saturating_add(4)))
+        .map_err(|_| PktError::OutOfMemory)?;
+    frame(&mut out, &[], data);
+
+    Ok(out)
 }
 
-/// A pkt-line of `head` then `data`, which together are at most [`MAX_PAYLOAD`] bytes.
-fn framed(head: &[u8], data: &[u8]) -> Vec<u8> {
+/// Writes into `out` a pkt-line of `head` then `data`, which together are at most
+/// [`MAX_PAYLOAD`] bytes.
+fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) {
     // At most MAX_PACKET: the callers see to it.
     let len = head.len().saturating_add(data.len()).saturating_add(4);
-    let mut out = Vec::with_capacity(len);
 
     out.extend_from_slice(format!("{len:04x}").as_bytes());
     out.extend_from_slice(head);
     out.extend_from_slice(data);
-
-    out
 }
 
 /// The value of four hex digits, as git's `packet_length` reads them: all four must be digits.
@@ -170,6 +179,7 @@ fn hex4(digits: &[u8]) -> Option<usize> {
 /// A [`PktError`]: a length that is not four hex digits, a line longer than git reads, a line
 /// cut short, or more than the bound.
 pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktError> {
+    // One for each line read: it grows with the input, so it is reserved fallibly.
     let mut lines = Vec::new();
     let mut at = start;
     let mut bytes = 0usize;
@@ -201,6 +211,7 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
             }
             // git reads 0002 (response-end) as a delim too, and so does the TypeScript.
             1 | 2 => {
+                lines.try_reserve(1).map_err(|_| PktError::OutOfMemory)?;
                 lines.push(Line::Delim);
                 at = after_head;
             }
@@ -212,6 +223,7 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
                     .filter(|_| len >= 4)
                     .ok_or(PktError::Truncated { at })?;
 
+                lines.try_reserve(1).map_err(|_| PktError::OutOfMemory)?;
                 lines.push(Line::Data(line));
                 at = end;
             }
@@ -246,7 +258,14 @@ pub fn sideband(
         .filter(|&room| room > 0 && packet <= MAX_PACKET)
         .ok_or(PktError::BadPacketSize { packet })?;
 
-    Ok(data.chunks(room).map(move |chunk| framed(&[band], chunk)))
+    // Each packet's allocation is not fallible: it is at most MAX_PACKET bytes, a size the
+    // protocol fixes, not `data`'s, and the packets are made one at a time.
+    Ok(data.chunks(room).map(move |chunk| {
+        let mut out = Vec::with_capacity(packet);
+
+        frame(&mut out, &[band], chunk);
+        out
+    }))
 }
 
 #[cfg(test)]

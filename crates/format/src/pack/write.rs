@@ -68,6 +68,10 @@ impl std::error::Error for WriteError {}
 /// Writes a pack a piece at a time: [`Writer::new`] gives the header, [`Writer::entry`] each
 /// entry's bytes and [`Writer::finish`] the checksum. The caller sends each piece on as it
 /// comes, so the pack is never held whole.
+///
+/// Its allocations are not fallible: an entry's header is at most a few dozen bytes, and the
+/// offsets hold one item for each entry, at most the count the caller promised for objects it
+/// already holds.
 pub struct Writer {
     sha: Sha1,
     /// Where each entry written so far starts, when ofs-deltas are allowed. A `BTreeMap`, as the

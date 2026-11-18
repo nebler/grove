@@ -8,9 +8,8 @@
 //! header's or a pack entry's), and making one byte more than that is an error, so 30 bytes that
 //! inflate to a gigabyte never get to hold more than the size they claimed.
 
-use flate2::{Compression, Decompress, FlushDecompress, Status};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::fmt;
-use std::io::Write;
 
 /// The most output allocated before the stream has shown it makes that much. An object's size
 /// is known, so the output is allocated to fit at once, up to this; past it, it grows as the
@@ -150,15 +149,44 @@ fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
 ///
 /// # Errors
 ///
-/// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory.
+/// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory, and
+/// [`ZlibError::OutOfMemory`] if the output cannot be held.
 pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
-    let mut z = flate2::write::ZlibEncoder::new(
-        Vec::with_capacity((data.len() / 2).saturating_add(64)),
-        Compression::fast(),
-    );
+    let mut z = Compress::new(Compression::fast(), true);
+    let mut out = Vec::new();
 
-    z.write_all(data).map_err(|_| ZlibError::Deflate)?;
-    z.finish().map_err(|_| ZlibError::Deflate)
+    // Half the input to start with, which most of what git stores fits in; past it, the output
+    // doubles as the stream fills it, each time an allocation that may fail.
+    reserve(&mut out, (data.len() / 2).max(64))?;
+
+    loop {
+        let before = (z.total_in(), z.total_out());
+        let rest = usize::try_from(before.0)
+            .ok()
+            .and_then(|used| data.get(used..))
+            .ok_or(ZlibError::Invariant)?;
+        // It writes into `out`'s spare room and lengthens it by what it made.
+        let status = z
+            .compress_vec(rest, &mut out, FlushCompress::Finish)
+            .map_err(|_| ZlibError::Deflate)?;
+
+        match status {
+            Status::StreamEnd => return Ok(out),
+            Status::Ok | Status::BufError => {}
+        }
+
+        if out.len() == out.capacity() {
+            let twice = out
+                .len()
+                .checked_mul(2)
+                .ok_or(ZlibError::OutOfMemory { size: usize::MAX })?;
+
+            reserve(&mut out, twice)?;
+        } else if (z.total_in(), z.total_out()) == before {
+            // There is room for output and the encoder made none: it is stuck.
+            return Err(ZlibError::Deflate);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +212,25 @@ mod tests {
 
         assert_eq!(inflated.data, data);
         assert_eq!(&stream[inflated.used..], b"next");
+    }
+
+    #[test]
+    fn deflates_data_that_outgrows_the_room_reserved_first() {
+        // Bytes no compressor shrinks, from a fixed sequence: the output is larger than the
+        // half of the input reserved first, so it has to grow.
+        let mut seed = 1u64;
+        let data: Vec<u8> = (0..100_000)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 56) as u8
+            })
+            .collect();
+        let z = deflated(&data);
+
+        assert!(z.len() > data.len(), "{}", z.len());
+        assert_eq!(inflate(&z, data.len()).unwrap().data, data);
     }
 
     #[test]

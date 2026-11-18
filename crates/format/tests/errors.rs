@@ -67,6 +67,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
         PktError::Truncated { at: 1 },
         PktError::LineTooLong { at: 1, len: 65524 },
         PktError::TooMuch,
+        PktError::OutOfMemory,
     ]
     .into_iter()
     .map(|e| {
@@ -77,6 +78,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
             PktError::Truncated { .. } => "pktline.truncated",
             PktError::LineTooLong { .. } => "pktline.line_too_long",
             PktError::TooMuch => "pktline.too_much",
+            PktError::OutOfMemory => "pktline.out_of_memory",
         };
 
         (e, code)
@@ -90,6 +92,7 @@ fn object_errors() -> Vec<(ObjectError, &'static str)> {
         ObjectError::BadMode,
         ObjectError::EmptyName,
         ObjectError::BadCommit,
+        ObjectError::OutOfMemory,
     ]
     .into_iter()
     .map(|e| {
@@ -98,6 +101,7 @@ fn object_errors() -> Vec<(ObjectError, &'static str)> {
             ObjectError::BadMode => "object.bad_mode",
             ObjectError::EmptyName => "object.empty_name",
             ObjectError::BadCommit => "object.bad_commit",
+            ObjectError::OutOfMemory => "object.out_of_memory",
         };
 
         (e, code)

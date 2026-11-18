@@ -466,11 +466,17 @@ pub struct Reader {
     pack: Vec<u8>,
     max_object_bytes: usize,
     count: u32,
+    /// Every entry, as the first pass found it: it grows with the pack, so it is reserved
+    /// fallibly.
     entries: Vec<Indexed>,
     /// The next entry the second pass looks at.
     next_entry: usize,
     /// Once every entry has been looked at: the next one to look at for a base outside the pack.
     next_outside: usize,
+    // The bookkeeping below (`ready`, `waiting`, `held`'s maps, `asked_before`, `lacked`) grows
+    // with the pack too, but each holds at most one item for each entry, so the caller's
+    // `max_objects` bounds it, and the standard library has no fallible insert for a B-tree: it
+    // uses the standard collections, and a host with little memory lowers `max_objects`.
     /// Entries whose base is held (or that have none), to resolve next. `ready` and `waiting`
     /// hold copies of entries (`Indexed` is `Copy`, a few words), not borrows of `entries`, so
     /// they can change while `entries` is read.
@@ -898,6 +904,11 @@ fn index(
             }
         }
 
+        // Grown as the entries are found, not reserved for the count the header claims: a pack
+        // of a few bytes may claim `max_objects`.
+        entries.try_reserve(1).map_err(|_| ReadError::OutOfMemory {
+            size: bytes_of_entries(entries.len()),
+        })?;
         entries.push(Indexed {
             offset: at,
             kind: header.kind,
@@ -914,6 +925,14 @@ fn index(
     }
 
     Ok(entries)
+}
+
+/// The bytes an index of `len` entries and one more takes, as [`ReadError::OutOfMemory`]
+/// reports it; a size past the address space is reported as the largest there is.
+fn bytes_of_entries(len: usize) -> usize {
+    len.checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<Indexed>()))
+        .unwrap_or(usize::MAX)
 }
 
 /// The running count of what a read has cost, against [`Limits::max_total_bytes`]: what the

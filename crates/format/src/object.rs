@@ -151,6 +151,8 @@ pub enum ObjectError {
     EmptyName,
     /// A commit's `tree` or `parent` line does not hold an id.
     BadCommit,
+    /// No memory could be had for a tree's entries or a commit's parents.
+    OutOfMemory,
 }
 
 impl ObjectError {
@@ -162,6 +164,7 @@ impl ObjectError {
             Self::BadMode => "object.bad_mode",
             Self::EmptyName => "object.empty_name",
             Self::BadCommit => "object.bad_commit",
+            Self::OutOfMemory => "object.out_of_memory",
         }
     }
 }
@@ -173,6 +176,7 @@ impl fmt::Display for ObjectError {
             Self::BadMode => write!(f, "malformed mode in tree entry"),
             Self::EmptyName => write!(f, "empty filename in tree entry"),
             Self::BadCommit => write!(f, "commit with a bad tree or parent line"),
+            Self::OutOfMemory => write!(f, "no memory for a tree's entries or a commit's parents"),
         }
     }
 }
@@ -283,9 +287,17 @@ fn split_at_byte(bytes: &[u8], byte: u8) -> Result<(&[u8], &[u8]), ObjectError> 
 /// # Errors
 ///
 /// [`ObjectError::TruncatedTree`] if the tree ends inside an entry, [`ObjectError::BadMode`]
-/// or [`ObjectError::EmptyName`] for an entry git's tree walker refuses.
+/// or [`ObjectError::EmptyName`] for an entry git's tree walker refuses, and
+/// [`ObjectError::OutOfMemory`] if the entries cannot all be held.
 pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry<'_>>, ObjectError> {
-    entries(data).collect()
+    let mut all = Vec::new();
+
+    for entry in entries(data) {
+        all.try_reserve(1).map_err(|_| ObjectError::OutOfMemory)?;
+        all.push(entry?);
+    }
+
+    Ok(all)
 }
 
 /// git's order of tree entries: by name, a directory's compared as if it ended in "/". So the
@@ -300,6 +312,9 @@ fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
 }
 
 /// Encodes a tree with `entries` in git's order, whatever order they are given in.
+///
+/// Its allocations are not fallible: the entries are the caller's own, already held, and the
+/// tree is about their size, so a host that held them can hold it.
 pub fn encode_tree(entries: &[Entry<'_>]) -> Vec<u8> {
     let mut sorted = entries.to_vec();
     let mut out = Vec::new();
@@ -374,7 +389,7 @@ fn header_lines(data: &[u8]) -> HeaderLines<'_> {
 /// # Errors
 ///
 /// [`ObjectError::BadCommit`] if the tree or a parent line does not hold 40 hex digits, which
-/// git refuses to read too.
+/// git refuses to read too, and [`ObjectError::OutOfMemory`] if the parents cannot all be held.
 pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
     let mut lines = header_lines(data);
     let id = |hex: &[u8]| ObjectId::from_any_hex(hex).ok_or(ObjectError::BadCommit);
@@ -393,7 +408,13 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
     }
 
     while let Some(hex) = line.and_then(|l| l.strip_prefix(b"parent ")) {
-        commit.parents.push(id(hex)?);
+        let parent = id(hex)?;
+
+        commit
+            .parents
+            .try_reserve(1)
+            .map_err(|_| ObjectError::OutOfMemory)?;
+        commit.parents.push(parent);
         line = lines.next();
     }
 
@@ -419,6 +440,9 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
 }
 
 /// Encodes a commit: tree, parents, author, committer, a blank line and the message.
+///
+/// Its allocations are not fallible, as [`encode_tree`]'s are not: the commit is the caller's,
+/// already held.
 pub fn encode_commit(c: &Commit<'_>) -> Vec<u8> {
     let mut out = Vec::new();
 
