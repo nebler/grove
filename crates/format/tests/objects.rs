@@ -19,8 +19,6 @@ use common::Git;
 use grove_format::object::{
     ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target,
 };
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
 
 /// Two branches merged, a nested tree, an executable, a symlink and an annotated tag.
 fn small_history() -> Git {
@@ -35,9 +33,21 @@ fn small_history() -> Git {
     git.commit("side");
     git.run(&["checkout", "-q", "main"]);
     git.write("run.sh", b"#!/bin/sh\n");
-    std::fs::set_permissions(git.dir.join("run.sh"), Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink("README", git.dir.join("link")).unwrap();
-    git.commit("main");
+    // The executable and the symlink are made in git's index, not on disk, so that the tests
+    // build for targets with no Unix file modes.
+    git.run(&["add", "-A"]);
+    git.run(&["update-index", "--chmod=+x", "run.sh"]);
+
+    let readme = git.run_with(b"README", &["hash-object", "-w", "--stdin"]);
+
+    git.run(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("120000,{readme},link"),
+    ]);
+    git.run(&["commit", "-q", "-m", "main"]);
+    git.run(&["reset", "-q", "--hard"]);
     git.run(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
     git.run(&["tag", "-a", "v1", "-m", "a tag"]);
 

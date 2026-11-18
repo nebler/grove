@@ -397,6 +397,9 @@ mod tests {
         assert_eq!(apply(BASE, &[12, 12, 0x90, 12], 12).unwrap(), BASE);
     }
 
+    // On 32 bits no `usize` holds 2^55: the size is refused as too large before any allocation,
+    // as the test above shows of a size over the limit.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn refuses_a_result_no_allocator_can_hold_with_an_error_not_an_abort() {
         // A result of 2^55 bytes under no limit: more than any address space holds.

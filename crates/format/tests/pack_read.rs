@@ -15,7 +15,6 @@
 mod common;
 
 use common::{Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, write_pack};
-use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
     BASE_BYTES, Delta, Encoding, Entry, Limits, Object, ReadError, Reader, Step,
@@ -249,8 +248,9 @@ fn refuses_a_header_over_the_per_file_limit_before_inflating_anything() {
     );
 }
 
-/// A git varint, 7 bits a byte, lowest first.
-fn varint(mut n: usize) -> Vec<u8> {
+/// A git varint, 7 bits a byte, lowest first. A `u64`, as a pack's sizes are: what one claims
+/// need not fit a 32-bit `usize`.
+fn varint(mut n: u64) -> Vec<u8> {
     let mut out = Vec::new();
 
     while n >= 0x80 {
@@ -268,8 +268,8 @@ fn append_delta(base: usize, extra: &[u8]) -> Vec<u8> {
     let copy = if base > 0 { copy } else { &[] };
 
     [
-        &varint(base)[..],
-        &varint(base + extra.len()),
+        &varint(base as u64)[..],
+        &varint((base + extra.len()) as u64),
         copy,
         &[extra.len() as u8],
         extra,
@@ -475,7 +475,7 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
     // 9 blobs of 30 MiB, then a delta of each: all 9 wait to be held at once.
     let size = 30 << 20;
     let blob = deflate(&vec![0; size]).unwrap();
-    let delta = [&varint(size)[..], &varint(1), &[1, b'x']].concat();
+    let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let z = deflate(&delta).unwrap();
     let ids: Vec<ObjectId> = (0..9u8).map(|i| ObjectId([i; 20])).collect();
     let mut entries = Vec::new();
@@ -595,7 +595,7 @@ fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
 /// and those bases. The first pass charges each delta 6 bytes and its result 1: 21 in all.
 fn three_deltas_on_1_mib_bases() -> (Vec<u8>, Objects) {
     let size = 1 << 20;
-    let delta = [&varint(size)[..], &varint(1), &[1, b'x']].concat();
+    let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let z = deflate(&delta).unwrap();
     let bases: Objects = (0..3u8)
         .map(|i| {
@@ -637,7 +637,7 @@ fn counts_the_bases_the_caller_gives_against_the_same_budget() {
 /// delta's size and its zlib stream.
 fn blob_and_delta(size: usize, byte: u8) -> (Vec<u8>, Vec<u8>, (usize, Vec<u8>)) {
     let data = vec![byte; size];
-    let delta = [&varint(size)[..], &varint(1), &[1, b'x']].concat();
+    let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let (z, delta_z) = (deflate(&data).unwrap(), deflate(&delta).unwrap());
 
     (data, z, (delta.len(), delta_z))
@@ -885,6 +885,7 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
 
 /// A pack of the blob "x" and `deltas` ofs-deltas on it, each claiming a result of 2^55
 /// bytes.
+#[cfg(target_pointer_width = "64")]
 fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
     let blob = deflate(b"x").unwrap();
     let delta = [&[1][..], &varint(1 << 55), &[1, b'y']].concat();
@@ -907,8 +908,13 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
     write_pack(&entries, true)
 }
 
+// On 32 bits no `usize` holds 2^55, so each claim is refused as over the per-file limit
+// before the count or an allocation is reached.
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
+    use grove_format::delta::DeltaError;
+
     // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped.
     assert_eq!(
         Reader::new(&deltas_claiming_2_to_the_55(600), NO_LIMITS).err(),
@@ -921,9 +927,7 @@ fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() 
         read(&deltas_claiming_2_to_the_55(3)).err(),
         Some(ReadError::Delta {
             offset: 12 + 1 + deflate(b"x").unwrap().len(),
-            error: DeltaError::OutOfMemory {
-                size: usize::try_from(1u64 << 55).unwrap()
-            },
+            error: DeltaError::OutOfMemory { size: 1 << 55 },
         })
     );
 }

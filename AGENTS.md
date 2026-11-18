@@ -18,7 +18,7 @@ A pack, an object, a delta, a ref name and a pkt-line come from whoever pushes. 
 
 ## Rust
 
-`crates/` holds grove's Rust. From the repository root these must be clean: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, and `cargo check --target wasm32-unknown-unknown`.
+`crates/` holds grove's Rust. From the repository root these must be clean: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, `cargo check --target wasm32-unknown-unknown`, and `cargo build --tests --target wasm32-unknown-unknown -p grove-format` (the tests must build for 32 bits too; `cargo check` misses a constant that overflows a 32-bit `usize`, which only a build reports).
 
 Follow, in this order: this file; the [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines) (its file for agents is [all.txt](https://microsoft.github.io/rust-guidelines/agents/all.txt)); the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/). Where they disagree with this file, this file wins.
 
