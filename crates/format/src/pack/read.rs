@@ -429,7 +429,7 @@ impl HeldBases {
 /// # let z = grove_format::zlib::deflate(&delta)?;
 /// # let (mut writer, header) = Writer::new(1, false);
 /// # let entry = Entry::Delta { id: hash(ObjectType::Blob, b"hello, world"), base: hello, size: delta.len(), z: &z };
-/// # let pack = [&header[..], &writer.entry(&entry).parts().concat(), &writer.finish()?].concat();
+/// # let pack = [&header[..], &writer.entry(&entry)?.parts().concat(), &writer.finish()?].concat();
 /// let limits = Limits {
 ///     max_object_bytes: 32 << 20,
 ///     max_objects: 100_000,

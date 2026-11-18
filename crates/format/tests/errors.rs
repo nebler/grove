@@ -198,14 +198,18 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
 }
 
 fn write_errors() -> Vec<(WriteError, &'static str)> {
-    [WriteError::WrongCount {
-        promised: 2,
-        written: 1,
-    }]
+    [
+        WriteError::WrongCount {
+            promised: 2,
+            written: 1,
+        },
+        WriteError::TooManyEntries { promised: 0 },
+    ]
     .into_iter()
     .map(|e| {
         let code = match e {
             WriteError::WrongCount { .. } => "pack.wrong_count",
+            WriteError::TooManyEntries { .. } => "pack.too_many_entries",
         };
 
         (e, code)

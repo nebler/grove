@@ -30,11 +30,13 @@ pub enum Entry<'a> {
     },
 }
 
-/// Why a pack could not be finished.
+/// Why an entry could not be written, or a pack finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteError {
     /// The header promised `promised` entries and `written` were written.
     WrongCount { promised: u32, written: u64 },
+    /// An entry past the `promised` the header gave.
+    TooManyEntries { promised: u32 },
 }
 
 impl WriteError {
@@ -43,6 +45,7 @@ impl WriteError {
     pub fn code(&self) -> &'static str {
         match *self {
             Self::WrongCount { .. } => "pack.wrong_count",
+            Self::TooManyEntries { .. } => "pack.too_many_entries",
         }
     }
 }
@@ -52,6 +55,9 @@ impl fmt::Display for WriteError {
         match *self {
             Self::WrongCount { promised, written } => {
                 write!(f, "pack: promised {promised} objects, wrote {written}")
+            }
+            Self::TooManyEntries { promised } => {
+                write!(f, "pack: promised {promised} objects, given more")
             }
         }
     }
@@ -103,7 +109,18 @@ impl Writer {
     /// caller's and is not copied. The caller sends both, in the order [`EntryBytes::parts`]
     /// gives them, with nothing between them and before the next entry: the writer has already
     /// hashed both and counted them in the offsets of the entries after it.
-    pub fn entry<'a>(&mut self, e: &Entry<'a>) -> EntryBytes<'a> {
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::TooManyEntries`] for an entry past the count the header promised. It is
+    /// refused before anything is hashed or kept, so the pack can still be finished.
+    pub fn entry<'a>(&mut self, e: &Entry<'a>) -> Result<EntryBytes<'a>, WriteError> {
+        if self.written >= u64::from(self.promised) {
+            return Err(WriteError::TooManyEntries {
+                promised: self.promised,
+            });
+        }
+
         let (id, stream, header) = match *e {
             Entry::Whole { id, kind, size, z } => (id, z, size_header(type_number(kind), size)),
             // The base was written at an earlier offset, so the distance back to it is never
@@ -143,7 +160,7 @@ impl Writer {
             .saturating_add(stream.len() as u64);
         self.written = self.written.saturating_add(1);
 
-        EntryBytes { header, stream }
+        Ok(EntryBytes { header, stream })
     }
 
     /// The pack's trailing checksum.
@@ -259,12 +276,35 @@ mod tests {
             size: 2,
             z: &z,
         };
-        let entry = writer.entry(&blob);
+        let entry = writer.entry(&blob).unwrap();
         let [header, stream] = entry.parts();
 
         // Type 3 and size 2 in one byte, then the stream as it was given.
         assert_eq!([header, stream], [&[0x32][..], &z]);
         assert!(std::ptr::eq(stream, &z[..]), "the stream was copied");
+    }
+
+    #[test]
+    fn refuses_an_entry_past_the_count_promised_and_changes_nothing() {
+        let blob = Entry::Whole {
+            id: ObjectId::ZERO,
+            kind: ObjectType::Blob,
+            size: 0,
+            z: b"",
+        };
+        let (mut writer, _) = Writer::new(0, true);
+        let (untouched, _) = Writer::new(0, true);
+
+        for _ in 0..10_000 {
+            assert_eq!(
+                writer.entry(&blob),
+                Err(WriteError::TooManyEntries { promised: 0 })
+            );
+        }
+
+        // Nothing was hashed, counted or kept: the pack is still the empty one promised.
+        assert!(writer.offsets.is_empty());
+        assert_eq!(writer.finish(), untouched.finish());
     }
 
     #[test]
@@ -277,7 +317,7 @@ mod tests {
             z: b"",
         };
 
-        let _entry = writer.entry(&blob);
+        let _entry = writer.entry(&blob).unwrap();
 
         assert_eq!(
             writer.finish(),
