@@ -429,12 +429,12 @@ if got != want:
     print("   got:  " + json.dumps(got)[:400] + "\n   want: " + json.dumps(want)[:400])
     sys.exit(1)
 PY
-cfread() { (cd "$W/rd" && python3 "$W/cfread.py" "$@"); }
+cfread() { (cd "$W/cfr" && python3 "$W/cfread.py" "$@"); }
 # has <text> <pattern>...: every pattern is in the text.
 has() { local t=$1 p; shift; for p in "$@"; do echo "$t" | grep -q "$p" || return 1; done; }
 RR=$R-reads; OUT=$(api $NS create $RR); RRT=$(echo "$OUT" | field token)
 check "create's result is Cloudflare's: no tokenExpiresAt" '[ -n "$RRT" ] && ! echo "$OUT" | grep -q tokenExpiresAt'
-git init -q -b main rd && cd rd
+git init -q -b main cfr && cd cfr
 # 1,100 commits of history at once, then the rest by hand.
 awk 'BEGIN { for (i = 1; i <= 1100; i++) printf "commit refs/heads/main\ncommitter t <t@t> %d +0000\ndata 2\nc\nM 100644 inline n\ndata %d\n%d\n\n", 1700000000 + i, length(i "") + 1, i }' | git fast-import --quiet && git checkout -q -f main
 mkdir -p dir/sub && echo inner > dir/sub/f && head -c 5000 /dev/urandom > blob.bin && printf '#!/bin/sh\n' > run.sh && chmod +x run.sh && ln -s dir/sub/f link
@@ -455,29 +455,29 @@ check "log of an annotated tag starts at its commit; a ref or commit that doesn'
 api $NS/$RR artifactsReadCommit $MERGE > c1.json; api $NS/$RR artifactsReadCommit $MODES > c2.json
 check "readCommit of a merge: both parents in order, tree, identities, Unix seconds, message, as git reads them" 'cfread commit "$W/c1.json" $MERGE && grep -q "\"parents\": \[" c1.json'
 check "readCommit: Unicode names and emails, a +0530 date, and of a message ending in two newlines only one removed" 'cfread commit "$W/c2.json" $MODES && grep -q "two newlines\\\\n\"" c2.json && grep -q "Zoë Ünïcode" c2.json'
-api $NS/$RR artifactsReadTree "$(git -C rd rev-parse $MODES^{tree})" > t1.json
+api $NS/$RR artifactsReadTree "$(git -C cfr rev-parse $MODES^{tree})" > t1.json
 check "readTree: the entries as git ls-tree lists them, each of the five types, a tree's mode 40000" 'cfread tree "$W/t1.json" $MODES^{tree} && has "$(cat t1.json)" "\"type\": \"tree\"" "\"type\": \"blob\"" "\"type\": \"symlink\"" "\"type\": \"gitlink\"" "\"type\": \"exec\"" "\"mode\": \"40000\""'
-BLOB=$(git -C rd rev-parse $MODES:blob.bin)
-check "readBlob: the bytes of a binary blob, as git cat-file gives them" 'B64=1 api $NS/$RR artifactsReadBlob $BLOB | base64 -d | cmp -s - <(git -C rd cat-file blob $BLOB)'
-file() { api $NS/$RR artifactsReadFile "{\"ref\":\"$1\",\"path\":\"$2\"}"; }
-check "readFile: a nested file on a branch with a / in its name, its bytes and text/plain" 'file team/feature dir/feature.txt | grep -q "\"type\": \"text/plain;charset=utf-8\"" && [ "$(file team/feature dir/feature.txt | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d)" = f ]'
-check "readFile: binary is application/octet-stream; HTML and an empty file are text/plain; by tag and by commit id" 'file v2 blob.bin | grep -q octet-stream && file $MERGE page.html | grep -q "text/plain" && file main empty | grep -q "text/plain" && [ "$(file v2 blob.bin | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d | cmp - rd/blob.bin && echo same)" = same ]'
-check "readFile: a directory, a submodule, a missing path, a missing ref: null" '[ "$(file main dir)" = null ] && [ "$(file main module)" = null ] && [ "$(file main nope.txt)" = null ] && [ "$(file nothing README)" = null ]'
-TREE=$(git -C rd rev-parse $MERGE^{tree}); NONE=$(printf '0%.0s' $(seq 39))1
+BLOB=$(git -C cfr rev-parse $MODES:blob.bin)
+check "readBlob: the bytes of a binary blob, as git cat-file gives them" 'B64=1 api $NS/$RR artifactsReadBlob $BLOB | base64 -d | cmp -s - <(git -C cfr cat-file blob $BLOB)'
+readfile() { api $NS/$RR artifactsReadFile "{\"ref\":\"$1\",\"path\":\"$2\"}"; }
+check "readFile: a nested file on a branch with a / in its name, its bytes and text/plain" 'readfile team/feature dir/feature.txt | grep -q "\"type\": \"text/plain;charset=utf-8\"" && [ "$(readfile team/feature dir/feature.txt | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d)" = f ]'
+check "readFile: binary is application/octet-stream; HTML and an empty file are text/plain; by tag and by commit id" 'readfile v2 blob.bin | grep -q octet-stream && readfile $MERGE page.html | grep -q "text/plain" && readfile main empty | grep -q "text/plain" && [ "$(readfile v2 blob.bin | sed -n "s/.*\"bytes\": \"\(.*\)\".*/\1/p" | base64 -d | cmp - cfr/blob.bin && echo same)" = same ]'
+check "readFile: a directory, a submodule, a missing path, a missing ref: null" '[ "$(readfile main dir)" = null ] && [ "$(readfile main module)" = null ] && [ "$(readfile main nope.txt)" = null ] && [ "$(readfile nothing README)" = null ]'
+TREE=$(git -C cfr rev-parse $MERGE^{tree}); NONE=$(printf '0%.0s' $(seq 39))1
 check "a missing object, or an object of another type: null for readCommit, readTree and readBlob" '[ "$(api $NS/$RR artifactsReadCommit $NONE)" = null ] && [ "$(api $NS/$RR artifactsReadTree $NONE)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $NONE)" = null ] && [ "$(api $NS/$RR artifactsReadCommit $TREE)" = null ] && [ "$(api $NS/$RR artifactsReadTree $MERGE)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $TREE)" = null ]'
 E1=$(api $NS/$RR artifactsReadCommit "$(echo $MERGE | tr a-f A-F)"); E2=$(api $NS/$RR artifactsReadTree abc); E3=$(api $NS/$RR artifactsReadFile '{"ref":"main","path":""}'); E4=$(api $NS/$RR artifactsLog '{"limit":-1}')
 check "a malformed hash, an empty path, a negative limit: INVALID_INPUT (10100)" '[ "$(echo "$E1$E2$E3$E4" | grep -o "INVALID_INPUT[^}]*10100" | wc -l)" = 4 ]'
-cd rd && echo refused > refused.txt && git add -A && git commit -qm refused && git push "$(url $RRT $RR)" HEAD:refs/heads/main/child > ../rf.log 2>&1; RF=$(git rev-parse HEAD); RFB=$(git rev-parse HEAD:refused.txt); git reset -q --hard $MERGE; cd "$W"
-check "a refused push's commit and blob (stored, in quarantine) stay hidden from readCommit, readBlob and readFile" 'grep -q "conflicts with refs/heads/main" rf.log && [ "$(api $NS/$RR artifactsReadCommit $RF)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $RFB)" = null ] && [ "$(file $RF refused.txt)" = null ]'
+cd cfr && echo refused > refused.txt && git add -A && git commit -qm refused && git push "$(url $RRT $RR)" HEAD:refs/heads/main/child > ../rf.log 2>&1; RF=$(git rev-parse HEAD); RFB=$(git rev-parse HEAD:refused.txt); git reset -q --hard $MERGE; cd "$W"
+check "a refused push's commit and blob (stored, in quarantine) stay hidden from readCommit, readBlob and readFile" 'grep -q "conflicts with refs/heads/main" rf.log && [ "$(api $NS/$RR artifactsReadCommit $RF)" = null ] && [ "$(api $NS/$RR artifactsReadBlob $RFB)" = null ] && [ "$(readfile $RF refused.txt)" = null ]'
 FRT=$(api $NS fork $RR $RR-fork | field token)
 check "a fork that kept only main can't read the dropped branch's commit; its source can" '[ -n "$FRT" ] && [ "$(api $NS/$RR-fork artifactsReadCommit $SIDE)" = null ] && api $NS/$RR artifactsReadCommit $SIDE | grep -q "\"hash\": \"$SIDE\""'
 OLD=$(api $NS repoId $RR | tr -d '"'); OUT=$(api $NS info $RR $OLD)
 check "info: a fresh lookup with Cloudflare's fields, lastPushAt set by the push" 'has "$OUT" "\"id\":" "\"name\":" "\"description\":" "\"defaultBranch\":" "\"createdAt\":" "\"updatedAt\":" "\"lastPushAt\":" "\"source\":" "\"readOnly\":" "\"remote\":" && echo "$OUT" | grep -q "\"id\": \"$OLD\"" && ! echo "$OUT" | grep -q "\"lastPushAt\": null"'
 api $NS delete $RR >/dev/null; RRT=$(api $NS create $RR | field token); NEW=$(api $NS repoId $RR | tr -d '"')
-cd rd && git checkout -q --orphan fresh && git rm -rqf . && echo new > new.txt && git add -A && git commit -qm "the new repo" && git push -q "$(url $RRT $RR)" fresh:main 2>&1 | tail -1; FRESH=$(git rev-parse HEAD); git checkout -q main; cd "$W"
+cd cfr && git checkout -q --orphan fresh && git rm -rqf . && echo new > new.txt && git add -A && git commit -qm "the new repo" && git push -q "$(url $RRT $RR)" fresh:main 2>&1 | tail -1; FRESH=$(git rev-parse HEAD); git checkout -q main; cd "$W"
 OUT=$(api $NS/$RR@$OLD artifactsReadCommit $FRESH); OUT2=$(api $NS info $RR $OLD); OUT3=$(api $NS/$RR@$NEW artifactsReadCommit $FRESH)
 check "a handle read before a delete reaches no repo made later under its name: its reads and its info fail; the new one's work" '[ "$OLD" != "$NEW" ] && echo "$OUT" | grep -q "\"error\"" && ! echo "$OUT" | grep -q "$FRESH\"," && echo "$OUT2" | grep -q NOT_FOUND && echo "$OUT3" | grep -q "\"hash\": \"$FRESH\""'
-api $NS delete $RR-fork >/dev/null; rm -rf rd
+api $NS delete $RR-fork >/dev/null; rm -rf cfr
 
 echo "== list and delete"
 OUT=$(api $NS list)
