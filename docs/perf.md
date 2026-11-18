@@ -3,7 +3,47 @@
 What grove costs next to plain git on the same machine, and where grove's time goes.
 `scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
 
-## Now (2026-11-18, commit 5c78735)
+## Now (2026-11-18, commit 15223ed)
+
+An isolated instance (`grove-fix`, its own engine, 1,500 MiB, test hooks off) on the VPS, plain git
+beside it. 1-minute load during the run: min 0.55, median 1.87, max 4.81 (the main instance idle
+beside it). Medians of 5 runs (3 for the asleep and the concurrent clones), the range of the runs
+in brackets.
+
+| metric | grove | plain git | grove / git |
+|---|---|---|---|
+| push, whole repository | 11.4 s (10.8–11.9) | 1.01 s (1.00–1.06) | 11x |
+| push, whole repository: server CPU | 18.1 s (15.8–21.3) | 1.39 s (1.38–1.45) | 13x |
+| push: storing objects (grove's log) | 7.4 s (7.2–7.9) | | |
+| push, one small commit | 143 ms (137–163) | 78 ms (78–89) | 1.8x |
+| clone, awake | 4.2 s (4.0–5.2) | 0.67 s (0.66–0.67; 0.80 s before `git gc`) | 6.3x |
+| clone, awake: server CPU | 5.5 s (4.6–6.2) | 0.12 s (0.11–0.13) | 47x |
+| clone: planning the pack (grove's log) | 1.8 s (1.7–2.3) | | |
+| clone, asleep (after 45 s idle) | 11.6 s (11.1–11.8) | no such state: 0.67 s | 17x |
+| clone, asleep: server CPU | 14.9 s (14.3–15.2) | | |
+| fetch, one new commit | 163 ms (151–180) | 72 ms (70–76) | 2.3x |
+| fetch, one new commit: server CPU | 157 ms (143–172) | 30 ms (30–34) | 5.2x |
+| ls-remote | 99 ms (95–106) | 48 ms (47–54) | 2.1x |
+| 10 clones at once: total | 28.7 s (28.3–29.1) | 3.1 s (3.0–3.1) | 9.4x |
+| 10 clones at once: server CPU | 47.6 s (46.9–48.0) | 0.90 s (0.88–0.91) | 53x |
+| 10 clones at once: peak memory | 1,378 MiB (1,364–1,380) | 21 MiB | 66x |
+| fork (server's `forkMs`) | 156 ms (153–163; 1.9 s through `api.ts`, mostly npx) | none | |
+| memory after a push | container 913 MiB (583–1,162), process 422 MiB (381–470) | under 1 MiB | |
+| disk a repository takes | 56 MiB logical; the data dir grew 137 MiB | 10 MiB | 5.6x (logical) |
+
+Next to the run before the review's fixes (below, `5c78735`), everything is 5 to 20% slower,
+plain git included (its push 0.96 to 1.01 s, its one-commit fetch 61 to 72 ms): the machine was
+slower. The one change in a measured path is the push's check (`6ee27d5`: one graph for all of a
+push's moves, walked to the end). Same machine, one after the other, express's pack into
+in-memory SQLite 4 times each: the check took 2.67 s at `32f0cde` and 2.88 s with the commit after
+this table's (`63d5f09`: objects that name nothing share one empty list), medians: about 0.2 s of
+a 10 s push, at the same memory.
+
+## Earlier runs
+
+The runs that decided the fixes, kept with their numbers.
+
+### Before the review's fixes (2026-11-18, `5c78735`)
 
 An isolated instance (`grove-doc`, its own engine, 1,500 MiB, test hooks off) on the VPS, plain git
 beside it. 1-minute load during the run: min 0.59, median 1.85, max 3.90 (the main instance idle
@@ -33,9 +73,6 @@ beside it). Medians of 5 runs (3 for the asleep and the concurrent clones).
 The asleep clone depends on the engine's state more than on the code: a fresh engine (this run)
 gave 9.7 s, one that had served hours of runs 16 to 18 s on the same code (below).
 
-## Earlier runs
-
-The runs that decided the fixes, kept with their numbers.
 
 ### After the fixes (2026-11-18, `c718465`)
 

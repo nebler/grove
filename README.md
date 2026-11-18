@@ -50,19 +50,20 @@ concurrent clones), by `scripts/perf.sh`; details and where grove's time goes: [
 
 | | grove | plain git | grove / git |
 |---|---|---|---|
-| push, whole repository | 9.9 s | 0.96 s | 10x |
-| push, one small commit | 118 ms | 67 ms | 1.8x |
-| clone, actor awake | 3.7 s | 0.65 s | 5.8x |
-| clone, actor asleep (after 45 s idle) | 9.7 s | 0.65 s (no such state) | 15x |
-| fetch of one new commit | 139 ms | 61 ms | 2.3x |
-| ls-remote | 89 ms | 39 ms | 2.3x |
-| 10 clones at once | 25.4 s | 2.9 s | 8.6x |
-| 10 clones at once: peak memory | 1,375 MiB | 21 MiB | 66x |
-| fork (the server's time) | 148 ms | none | |
+| push, whole repository | 11.4 s | 1.01 s | 11x |
+| push, one small commit | 143 ms | 78 ms | 1.8x |
+| clone, actor awake | 4.2 s | 0.67 s | 6.3x |
+| clone, actor asleep (after 45 s idle) | 11.6 s | 0.67 s (no such state) | 17x |
+| fetch of one new commit | 163 ms | 72 ms | 2.3x |
+| ls-remote | 99 ms | 48 ms | 2.1x |
+| 10 clones at once | 28.7 s | 3.1 s | 9.4x |
+| 10 clones at once: peak memory | 1,378 MiB | 21 MiB | 66x |
+| fork (the server's time) | 156 ms | none | |
 | disk a repository takes (logical) | 56 MiB | 10 MiB | 5.6x |
 
-Measured at the code of this README (2026-11-18), on an instance of its own with its own engine
-(1,500 MiB); 1-minute load during the run 0.6 to 3.9, median 1.9.
+Measured at `15223ed` (2026-11-18), on an instance of its own with its own engine (1,500 MiB);
+1-minute load during the run 0.55 to 4.8, median 1.9. That run's machine was slower than the one
+before (plain git 5 to 18% slower too); docs/perf.md has both, with each run's range.
 
 ## Checks
 
