@@ -8,8 +8,9 @@
 //! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
 //! base, and is resolved right after it, with everything waiting on it in turn. So each entry is
-//! resolved once, in linear time, whatever the pack's order. A base is held in memory only until
-//! its last delta is done, and what is held at once is bounded by
+//! resolved once, whatever the pack's order, and each lookup in the maps that file the bases
+//! and the waiting deltas is logarithmic in the number of entries. A base is held in memory
+//! only until its last delta is done, and what is held at once is bounded by
 //! [`Limits::max_base_bytes`].
 //!
 //! The reader does no I/O and calls nothing back. The caller drives it one step at a time, and a
@@ -390,23 +391,34 @@ impl HeldBases {
 
     /// One delta of `key` is done; the base goes once its last one is.
     fn release(&mut self, key: Key) -> Result<(), ReadError> {
-        if let Some(n) = self.uses.get_mut(&key)
-            && let Some(left) = n.checked_sub(1).filter(|&left| left > 0)
-        {
-            *n = left;
-            return Ok(());
+        match self.uses.get(&key).copied() {
+            // Every delta's base was counted once, and each delta is resolved once.
+            None | Some(0) => Err(ReadError::Invariant(
+                "a base released more often than deltas name it",
+            )),
+            // Its last delta is done.
+            Some(1) => {
+                self.uses.remove(&key);
+
+                if let Some(base) = self.bases.remove(&key) {
+                    self.bytes = self
+                        .bytes
+                        .checked_sub(base.data.len())
+                        .ok_or(ReadError::Invariant("a base released that was not counted"))?;
+                }
+
+                Ok(())
+            }
+            // Other deltas still need it.
+            Some(n) => {
+                #[expect(clippy::arithmetic_side_effects, reason = "2 or more in this arm")]
+                let left = n - 1;
+
+                self.uses.insert(key, left);
+
+                Ok(())
+            }
         }
-
-        self.uses.remove(&key);
-
-        if let Some(base) = self.bases.remove(&key) {
-            self.bytes = self
-                .bytes
-                .checked_sub(base.data.len())
-                .ok_or(ReadError::Invariant("a base released that was not counted"))?;
-        }
-
-        Ok(())
     }
 }
 
@@ -1040,7 +1052,8 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
     })
 }
 
-/// The bytes of an entry's header not read yet; `offset` is the entry's, for errors.
+/// The bytes of an entry's header not read yet; `offset` is the entry's, for errors. `rest`
+/// borrows from the pack's body (`'a`).
 struct Bytes<'a> {
     rest: &'a [u8],
     offset: usize,

@@ -90,7 +90,8 @@ impl fmt::Display for DeltaError {
 
 impl std::error::Error for DeltaError {}
 
-/// The part of a delta not read yet. Reading moves its start forward; nothing is copied.
+/// The part of a delta not read yet. Reading moves its start forward; nothing is copied. It
+/// borrows from the delta (`'a`).
 struct Reader<'a> {
     rest: &'a [u8],
 }

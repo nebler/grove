@@ -245,7 +245,7 @@ impl<'a> Iterator for Entries<'a> {
 }
 
 /// The first entry of `tree`, and the bytes after it, checked as git's `decode_tree_entry`
-/// checks them.
+/// checks them. Both borrow from `tree`.
 fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
     let (mode, after) = split_at_byte(tree, b' ')?;
     let (name, after) = split_at_byte(after, 0)?;
@@ -271,8 +271,8 @@ fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
     ))
 }
 
-/// The bytes before the first `byte` and those after it, or [`ObjectError::TruncatedTree`] if
-/// there is no `byte`.
+/// The bytes before the first `byte` and those after it, both borrowing from `bytes`, or
+/// [`ObjectError::TruncatedTree`] if there is no `byte`.
 fn split_at_byte(bytes: &[u8], byte: u8) -> Result<(&[u8], &[u8]), ObjectError> {
     let mut parts = bytes.splitn(2, |&b| b == byte);
 
