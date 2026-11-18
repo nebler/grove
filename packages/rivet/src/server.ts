@@ -41,7 +41,7 @@ function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
 }
 
 // The namespace's ArtifactsError codes, as HTTP statuses; anything else is a 502 with a fixed body.
-const STATUS = new Map([["INVALID_REPO_NAME", 400], ["INVALID_INPUT", 400], ["FORK_IN_PROGRESS", 409], ["IMPORT_IN_PROGRESS", 409]]);
+const STATUS = new Map([["INVALID_REPO_NAME", 400], ["INVALID_INPUT", 400], ["CREATE_IN_PROGRESS", 409], ["FORK_IN_PROGRESS", 409], ["IMPORT_IN_PROGRESS", 409]]);
 
 function statusOf(e: Error): number {
   // RivetKit's own "not found" (an actor or namespace nobody made) has codes of its own.

@@ -29,6 +29,9 @@ export interface ListResult {
   cursor?: string;
 }
 
+const inProgress = (row: RepoRow): never =>
+  isFork(row) ? fail("FORK_IN_PROGRESS", `repo ${row.name} is still being forked`) : fail("CREATE_IN_PROGRESS", `repo ${row.name} is still being created`);
+
 /** How long a runner holds a make without renewing it before another request may replace it. */
 export const LEASE_MS = 60_000;
 
@@ -147,15 +150,16 @@ export class Namespace {
   }
 
   /**
-   * A ready repo; FORK_IN_PROGRESS for a fork whose runner holds it; else NOT_FOUND. With `id`,
-   * only that incarnation: a handle read before a delete never reaches a later repo of the name.
+   * A ready repo; CREATE_IN_PROGRESS or FORK_IN_PROGRESS for a make whose runner holds it; else
+   * NOT_FOUND. With `id`, only that incarnation: a handle read before a delete never reaches a
+   * later repo of the name.
    */
   async get(name: string, id?: string): Promise<RepoRow> {
     const row = await this.#row(this.#sql, name);
 
     if (row && id !== undefined && row.id !== id) fail("NOT_FOUND", `repo ${name} not found`);
 
-    if (row && isFork(row) && row.lease_until > Date.now()) fail("FORK_IN_PROGRESS", `repo ${name} is still being forked`);
+    if (row && isMaking(row) && row.lease_until > Date.now()) inProgress(row);
 
     if (row?.state !== "ready") fail("NOT_FOUND", `repo ${name} not found`);
 
@@ -179,7 +183,7 @@ export class Namespace {
   /**
    * Turns a repo into a tombstone, with its tokens gone, before the host destroys it; the
    * incarnation's id to destroy, or null if there is no such repo. A make whose runner still
-   * holds it is FORK_IN_PROGRESS: a delete never overtakes one.
+   * holds it is CREATE_IN_PROGRESS or FORK_IN_PROGRESS: a delete never overtakes one.
    */
   async beginDelete(name: string): Promise<string | null> {
     return this.#sql.transaction(async (tx) => {
@@ -187,7 +191,7 @@ export class Namespace {
 
       if (!row) return null;
 
-      if (isMaking(row) && row.lease_until > Date.now()) fail("FORK_IN_PROGRESS", `repo ${name} is being made`);
+      if (isMaking(row) && row.lease_until > Date.now()) inProgress(row);
 
       await tombstone(tx, row);
 

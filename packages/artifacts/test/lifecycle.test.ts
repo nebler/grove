@@ -37,7 +37,8 @@ describe("lifecycle races", () => {
     const making = createRepo(ns, host, "r", createOpts({}));
 
     await paused.reached;
-    await assert.rejects(deleteRepo(ns, host, "r"), code("FORK_IN_PROGRESS"));
+    await assert.rejects(deleteRepo(ns, host, "r"), code("CREATE_IN_PROGRESS"));
+    await assert.rejects(ns.get("r"), code("CREATE_IN_PROGRESS"));
     paused.release();
 
     const made = await making;

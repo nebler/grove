@@ -10,6 +10,9 @@ const NUMERIC = {
   REMOTE_AUTH_REQUIRED: 10106,
   NOT_FOUND: 10200,
   ALREADY_EXISTS: 10201,
+  // In Cloudflare's declarations (get() of a repo still being made), but its errors page gives it
+  // no number: 0 until Cloudflare publishes one.
+  CREATE_IN_PROGRESS: 0,
   IMPORT_IN_PROGRESS: 10302,
   FORK_IN_PROGRESS: 10303,
   INTERNAL_ERROR: 10400,

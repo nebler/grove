@@ -2,7 +2,7 @@
 import type { ListResult, RepoRow } from "./namespace.js";
 import type { TokenResult } from "./tokens.js";
 
-/** `create()` and `fork()`: the repo, its remote and a first token. */
+/** `create()` and `fork()`: the repo, its remote and a first token (a day's: listTokens gives its expiry). */
 export function createResult(row: RepoRow, token: TokenResult, remote: string) {
   return {
     id: row.id,
@@ -11,7 +11,6 @@ export function createResult(row: RepoRow, token: TokenResult, remote: string) {
     defaultBranch: row.default_branch,
     remote,
     token: token.plaintext,
-    tokenExpiresAt: token.expiresAt,
   };
 }
 
