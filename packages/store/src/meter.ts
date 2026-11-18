@@ -1,8 +1,9 @@
 // What one request may make grove do: the one place untrusted work is bounded. A meter is made
 // at the door (gitHttp, or a Repository method) and carried by the request's Db (db.ts), whose
 // reads charge it before they read. Three counters:
-// - bytes: what a request reads or inflates;
-// - items: what it walks one by one (pkt-lines, refs, tree entries, commits of a log);
+// - bytes: what a request reads or inflates, and each body a push's check walks in memory;
+// - items: what it takes one by one (pkt-lines, refs, ids, the file API's tree entries, a diff's
+//   entries, commits of a log);
 // - reach: how far below the refs a fetch looks for a want or a have. Running out of reach is
 //   not an error: what wasn't found counts as not reached.
 import { LimitError } from "./errors.js";
@@ -47,7 +48,7 @@ export class Meter {
   }
 }
 
-/** A push: its pack inflated (each entry twice, and each delta's result), its thin-pack bases and its graph check's reads. */
+/** A push: its pack inflated (each entry twice, and each delta's result), its thin-pack bases and the bodies its graph check walks. */
 const PUSH_BYTES = 1 << 30;
 
 /** A fetch: its planning and its pack, a clone of a repository up to this. */

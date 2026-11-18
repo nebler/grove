@@ -68,12 +68,18 @@ the deleted branch" and "every clone made around the gc is whole".
 
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
-passes it to every method it calls; a host's call to a public `Repository` method gets its own. The request's `Db` (`db.ts`) carries it, and its methods are
-the only way below the door to read rows: each charges the meter before the query that returns the
-bytes. The pkt-line reader and the pack reader charge the same meter. Public methods check their
-arguments (lengths, counts, safe integers) before any work. *Tests:* "every stored byte a query
-returns was charged first" (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked
-at the door" (`limits.test.ts`); e2e "hostile input: bounded in memory, refused before it is trusted".
+passes it to every method it calls; a host's call to a public `Repository` method gets its own. The
+request's `Db` (`db.ts`) carries it, and its methods are the only way below the door to read rows:
+each charges the meter before the query that returns the bytes. The pkt-line reader, the pack reader
+and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
+work goes with what it was charged for, because each walk meets an object once: the moves of one
+push share one walk (`Graph`, `connected.ts`), and a fetch reads each commit once and bounds its
+negotiation once (`walkCommits`, `select.ts`). Public methods check their arguments (lengths, counts,
+safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
+(`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
+(`limits.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"
+(`work.test.ts`, which counts the blocks of code a request runs); e2e "hostile input: bounded in
+memory, refused before it is trusted".
 
 ## Storage: one SQLite database per repository
 
@@ -101,7 +107,8 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    then resolve each object as soon as its base is. Objects are stored in transactions of about
    8 MiB, 200 rows a statement, each new one in quarantine.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then `checkConnected`
-   walks the push's own commits and trees in memory and reads the rest back; checked objects leave
+   walks the push's own commits and trees in memory and reads the rest back, on one graph that all
+   the moves share, so each object is walked once; the objects a landing move found whole leave
    quarantine. The answer is git's report-status; the host broadcasts what moved.
 
 **Fetch** (`git clone`, `git fetch`)
@@ -165,8 +172,8 @@ The store's own (`meter.ts` and beside the code that uses them):
 
 | | push | fetch | host call |
 |---|---|---|---|
-| bytes read or inflated | 1 GiB | 4 GiB | 1 GiB |
-| items (pkt-lines, refs, tree entries, a log's commits) | 262,144 | 1,048,576 | 262,144 |
+| bytes read or inflated (a push's: its pack, its thin-pack bases and each body its check walks) | 1 GiB | 4 GiB | 1 GiB |
+| items | 262,144 pkt-lines | 1,048,576 pkt-lines and refs | 262,144 ids, refs, tree entries the file API reads, a diff's entries and a log's commits |
 | commits and tags searched below the refs for a want or have | | 256 MiB | |
 | body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
 
