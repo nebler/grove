@@ -6,13 +6,15 @@
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/registry.ts"
+    ".": "./src/registry.ts",
+    "./releases": "./src/releases.ts"
   },
   "scripts": {
     "start": "tsx src/server.ts"
   },
   "dependencies": {
     "grove-artifacts": "workspace:*",
+    "grove-releases": "workspace:*",
     "grove-store": "workspace:*",
     "rivetkit": "3.1.1",
     "tsx": "4.19.2"
