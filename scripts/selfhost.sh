@@ -3,9 +3,9 @@
 # https://rivet.dev/docs/deploy/self-host/control-plane/docker-compose/ with Podman.
 # One instance, file-system object storage, port 6420 on localhost only, telemetry off.
 # The admin token is generated on the server and never leaves it (/root/rivet-cp/token, mode 600).
-# Then: SELFHOST=1 scripts/dev.sh   (grove joins as a node)
+# Usage: GROVE_HOST=root@<server> scripts/selfhost.sh. Then: SELFHOST=1 scripts/dev.sh   (grove joins as a node)
 set -euo pipefail
-HOST=${GROVE_HOST:-root@178.105.167.141}
+HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 VERSION=${RIVET_ENGINE_VERSION:-3.1.1}
 ssh "$HOST" VERSION="$VERSION" 'bash -s' <<'REMOTE'
 set -euo pipefail

@@ -8,7 +8,7 @@
 # Usage: examples/agent-demo/run.sh [N]
 set -uo pipefail
 N=${1:-3}
-HOST=${GROVE_HOST:-root@178.105.167.141}
+HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 LOCAL=${GROVE_LOCAL:-http://127.0.0.1:18787}
 MODEL=${AGENT_MODEL:-haiku}
 LIMIT=${AGENT_SECONDS:-300}

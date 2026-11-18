@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Syncs the code to the VPS and (re)starts grove there in a Podman container.
-# Usage: scripts/dev.sh [restart|logs|sh <cmd>]
+# Usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]
 # A second, isolated instance: GROVE_CONTAINER=grove-hard GROVE_DIR=/root/grove-hard GROVE_PORT=8788.
 # Any container other than `grove` gets its own network namespace (its engine's ports stay inside)
 # and publishes only the front door, on 127.0.0.1:$GROVE_PORT.
 set -euo pipefail
-HOST=${GROVE_HOST:-root@178.105.167.141}
+HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 NAME=${GROVE_CONTAINER:-grove}
 DIR=${GROVE_DIR:-/root/grove}
 PORT=${GROVE_PORT:-8787}
