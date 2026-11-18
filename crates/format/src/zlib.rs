@@ -192,6 +192,15 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_stream_whose_adler_32_is_wrong() {
+        let mut stream = deflated(b"hello, hello");
+        let last = stream.len() - 1;
+
+        stream[last] ^= 1;
+        assert_eq!(inflate(&stream, 12), Err(ZlibError::Corrupt));
+    }
+
+    #[test]
     fn refuses_a_stream_that_makes_more_than_its_size() {
         let zeros = deflated(&vec![0; 1 << 20]);
 

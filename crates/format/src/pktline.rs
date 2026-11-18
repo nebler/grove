@@ -264,6 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_0002_as_a_delim_and_a_payload_of_0001_as_data() {
+        assert_eq!(read(b"0002", 0, ANY).unwrap().lines, [Line::Delim]);
+        assert_eq!(read(b"00080001", 0, ANY).unwrap().lines, [data("0001")]);
+    }
+
+    #[test]
+    fn reads_nothing_from_a_start_past_the_end() {
+        let read = read(b"0006a\n", 100, ANY).unwrap();
+
+        assert_eq!(read.lines, []);
+        assert!(!read.flushed);
+        assert_eq!(read.end, 100);
+    }
+
+    #[test]
     fn refuses_lines_past_the_bound_counting_the_flush() {
         let buf = b"0005a0005b0000";
         let lines = |lines| Bound {

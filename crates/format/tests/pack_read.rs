@@ -14,6 +14,7 @@
 mod common;
 
 use common::{history_with_deltas, read_all, write_pack, Git, ReadAll, NO_LIMITS};
+use grove_format::delta::DeltaError;
 use grove_format::object::{hash, ObjectId, ObjectType};
 use grove_format::pack::{Entry, Limits, ReadError, Reader, Step, BASE_BYTES};
 use grove_format::zlib::{deflate, ZlibError};
@@ -765,4 +766,180 @@ fn refuses_a_base_that_is_not_the_object_asked_for() {
             given: hash(wrong.0, &wrong.1),
         })
     );
+}
+
+/// The objects a reader hands on, to the end or the first question or error.
+fn objects_of(reader: &mut Reader<'_>) -> Vec<(ObjectId, bool)> {
+    let mut objects = Vec::new();
+
+    while let Ok(Step::Object(o)) = reader.next() {
+        objects.push((o.id, o.delta.is_some()));
+    }
+
+    objects
+}
+
+#[test]
+fn returns_the_same_error_after_an_error_and_done_after_done() {
+    let blobs = blob_chain(2);
+    let pack = thin_pack(&blobs, &[1]);
+    let mut failed = Reader::new(&pack, NO_LIMITS).unwrap();
+
+    failed.next().unwrap();
+    failed.no_base();
+
+    let error = Err(ReadError::MissingBase(blobs[0].0));
+
+    assert_eq!(failed.next(), error);
+    assert_eq!(failed.next(), error);
+
+    let mut done = Reader::new(b"", NO_LIMITS).unwrap();
+
+    assert_eq!(done.next(), Ok(Step::Done(0)));
+    assert_eq!(done.next(), Ok(Step::Done(0)));
+}
+
+#[test]
+fn refuses_an_answer_when_no_base_was_asked_for() {
+    for answer in [
+        |r: &mut Reader<'_>| r.give_base(ObjectType::Blob, b"x".to_vec()),
+        |r: &mut Reader<'_>| r.no_base(),
+    ] {
+        let mut reader = Reader::new(b"", NO_LIMITS).unwrap();
+
+        answer(&mut reader);
+        assert_eq!(reader.next(), Err(ReadError::UnaskedBase));
+    }
+}
+
+#[test]
+fn hands_on_a_delta_that_makes_its_own_base_without_its_delta() {
+    let blob = deflate(b"x").unwrap();
+    // A copy of the base's one byte: the result is the base again.
+    let delta = [1, 1, 0x90, 1];
+    let delta_z = deflate(&delta).unwrap();
+    let id = hash(ObjectType::Blob, b"x");
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id,
+                kind: ObjectType::Blob,
+                size: 1,
+                z: &blob,
+            },
+            Entry::Delta {
+                id,
+                base: id,
+                size: delta.len(),
+                z: &delta_z,
+            },
+        ],
+        true,
+    );
+
+    assert_eq!(
+        objects_of(&mut Reader::new(&pack, NO_LIMITS).unwrap()),
+        [(id, false), (id, false)]
+    );
+}
+
+/// A pack of the blob "x" and `deltas` ofs-deltas on it, each claiming a result of 2^55
+/// bytes.
+fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
+    let blob = deflate(b"x").unwrap();
+    let delta = [&[1][..], &varint(1 << 55), &[1, b'y']].concat();
+    let delta_z = deflate(&delta).unwrap();
+    let id = hash(ObjectType::Blob, b"x");
+    let mut entries = vec![Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size: 1,
+        z: &blob,
+    }];
+
+    entries.extend((0..deltas).map(|_| Entry::Delta {
+        id: ObjectId::ZERO,
+        base: id,
+        size: delta.len(),
+        z: &delta_z,
+    }));
+
+    write_pack(&entries, true)
+}
+
+#[test]
+fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
+    // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped.
+    assert_eq!(
+        Reader::new(&deltas_claiming_2_to_the_55(600), NO_LIMITS).err(),
+        Some(ReadError::TotalTooLarge { max: u64::MAX })
+    );
+
+    // Three pass the first pass; then no allocator holds what the first one makes.
+    assert!(matches!(
+        read(&deltas_claiming_2_to_the_55(3)),
+        Err(ReadError::Delta {
+            error: DeltaError::OutOfMemory { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
+    let blobs = blob_chain(2);
+    let (blob, delta) = (deflate(b"x").unwrap(), append_delta(1, b"y"));
+    let delta_z = deflate(&delta).unwrap();
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id: blobs[0].0,
+                kind: ObjectType::Blob,
+                size: 1,
+                z: &blob,
+            },
+            Entry::Delta {
+                id: blobs[1].0,
+                base: blobs[0].0,
+                size: delta.len(),
+                z: &delta_z,
+            },
+        ],
+        true,
+    );
+    let at = Limits {
+        max_objects: 2,
+        max_object_bytes: delta.len(),
+        max_total_bytes: Reader::new(&pack, NO_LIMITS).unwrap().charged(),
+        max_base_bytes: 1,
+    };
+    let over = [
+        Limits {
+            max_objects: 1,
+            ..at
+        },
+        Limits {
+            max_object_bytes: delta.len() - 1,
+            ..at
+        },
+        Limits {
+            max_total_bytes: at.max_total_bytes - 1,
+            ..at
+        },
+        Limits {
+            max_base_bytes: 0,
+            ..at
+        },
+    ];
+
+    assert!(read_all(&pack, &HashMap::new(), at).is_ok());
+
+    for limits in over {
+        let error = read_all(&pack, &HashMap::new(), limits).err();
+
+        assert!(
+            error.as_ref().is_some_and(ReadError::is_limit),
+            "{limits:?}: {error:?}"
+        );
+    }
 }
