@@ -21,7 +21,7 @@ use crate::delta::{self, DeltaError};
 use crate::object::{hash, ObjectId, ObjectType};
 use crate::zlib::{self, ZlibError};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
@@ -230,7 +230,11 @@ struct Indexed {
 }
 
 /// What a base is known by: an ofs-delta names its base's offset, a ref-delta its id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// The maps keyed by it are `BTreeMap`s, not `HashMap`s: a ref-delta's id is 20 bytes the pusher
+/// picks, and on wasm32-unknown-unknown the standard library's hash seed is predictable, so a
+/// pusher could precompute ids that collide. A B-tree costs O(log n) whatever the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Offset(usize),
     Id(ObjectId),
@@ -262,8 +266,8 @@ struct Base {
 /// both ways is rare, and sharing one copy would cost a reference count on every base.
 struct HeldBases {
     /// How many deltas not yet resolved name each base.
-    uses: HashMap<Key, u32>,
-    bases: HashMap<Key, Base>,
+    uses: BTreeMap<Key, u32>,
+    bases: BTreeMap<Key, Base>,
     bytes: usize,
     max: usize,
 }
@@ -322,7 +326,7 @@ pub struct Reader<'p> {
     /// Entries whose base is held (or that have none), to resolve next.
     ready: Vec<Indexed>,
     /// Deltas waiting for a base not resolved yet, by that base.
-    waiting: HashMap<Key, Vec<Indexed>>,
+    waiting: BTreeMap<Key, Vec<Indexed>>,
     held: HeldBases,
     budget: Budget,
     /// The base the caller has been asked for and has not answered.
@@ -352,10 +356,10 @@ impl<'p> Reader<'p> {
             next_entry: 0,
             next_outside: 0,
             ready: Vec::new(),
-            waiting: HashMap::new(),
+            waiting: BTreeMap::new(),
             held: HeldBases {
-                uses: HashMap::new(),
-                bases: HashMap::new(),
+                uses: BTreeMap::new(),
+                bases: BTreeMap::new(),
                 bytes: 0,
                 max: limits.max_base_bytes,
             },
