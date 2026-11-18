@@ -1,7 +1,10 @@
 // One repository = one Rivet actor: a grove-store Repository on the actor's SQLite. Git's smart
-// HTTP is served from onRequest; the file API, refs and upkeep are actions; every ref change is
-// broadcast as `branchMoved`.
-import { LIMITS, type ForkPolicy, applyForkPolicy, commitInput, forkPolicy, refMoves } from "grove-artifacts";
+// HTTP is served from onRequest; the file API, Cloudflare's reads, refs and upkeep are actions;
+// every ref change is broadcast as `branchMoved`.
+import {
+  type FileArgs, LIMITS, type ForkPolicy, type LogOpts, applyForkPolicy, checkHash, commitInput, fileArgs, forkPolicy, logOpts, readBlob, readCommit,
+  readFile, readLog, readTree, refMoves,
+} from "grove-artifacts";
 import {
   type Access, type CommitInput, LimitError, type RefChange, type RefMove, Repository, type Sql, gitHttp,
 } from "grove-store";
@@ -194,6 +197,14 @@ export const repo = actor({
     readCommit: (c, oid: string) => action(() => repoOf(c).readCommit(oid)),
     readTree: (c, oid: string) => action(() => repoOf(c).readTree(oid)),
     readBlob: (c, oid: string) => action(() => repoOf(c).readBlob(oid)),
+    // Cloudflare's reads, in its shapes (grove-artifacts reads.ts). This actor is keyed by its
+    // incarnation, so a handle to it never reaches a repo made later under the same name. A
+    // Blob doesn't travel: a blob is its bytes, a file its bytes and their content type.
+    artifactsLog: (c, opts?: LogOpts) => action(async () => readLog(repoOf(c), logOpts(opts))),
+    artifactsReadCommit: (c, hash: string) => action(async () => readCommit(repoOf(c), checkHash(hash))),
+    artifactsReadTree: (c, hash: string) => action(async () => readTree(repoOf(c), checkHash(hash))),
+    artifactsReadBlob: (c, hash: string) => action(async () => readBlob(repoOf(c), checkHash(hash))),
+    artifactsReadFile: (c, args: FileArgs) => action(async () => readFile(repoOf(c), fileArgs(args))),
     /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
     gc: (c) => action(async () => {
       c.state.gcAt = 0;

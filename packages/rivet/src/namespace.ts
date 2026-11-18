@@ -141,6 +141,12 @@ export const namespace = actor({
 
       return repoInfo(row, remote(c, row.name));
     }),
+    /** Cloudflare's `info()` on a handle: a fresh lookup, of the incarnation `id` the handle was read as only. */
+    info: (c, name: string, id: string) => action(async () => {
+      const row = await nsOf(c).get(checkName(name), checkText(id, "id"));
+
+      return repoInfo(row, remote(c, row.name));
+    }),
     // From the rows alone: listing wakes no repo.
     list: (c, opts?: ListOpts) => action(async () => listResult(await nsOf(c).list(listOpts(opts)))),
     /** The incarnation id a repo's actor is keyed by: the front door's lookup. */

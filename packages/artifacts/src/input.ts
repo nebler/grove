@@ -125,6 +125,56 @@ export function listOpts(opts: unknown): { limit: number; cursor: string | null 
   return { limit, cursor: str(o, "cursor") ?? null };
 }
 
+export interface LogOpts {
+  ref?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CheckedLog {
+  ref: string;
+  limit: number;
+  offset: number;
+}
+
+/** `log`'s options, as Cloudflare's declaration has them: ref HEAD, limit 50 (a larger one is cut to 1000), offset 0. */
+export function logOpts(opts: unknown): CheckedLog {
+  const o = checkOpts(opts, { ref: "string", limit: "integer", offset: "integer" });
+  const ref = o.get("ref") ?? "HEAD";
+  const limit = o.get("limit") ?? 50;
+  const offset = o.get("offset") ?? 0;
+
+  if (typeof ref !== "string" || ref === "") fail("INVALID_INPUT", "ref must be a non-empty string");
+
+  if (typeof limit !== "number" || limit < 1) fail("INVALID_INPUT", "limit must be a whole number of at least 1");
+
+  if (typeof offset !== "number" || offset < 0) fail("INVALID_INPUT", "offset must be a whole number of at least 0");
+
+  return { ref, limit: Math.min(limit, 1000), offset };
+}
+
+/** A hash a read names: a lowercase, 40-character SHA-1. */
+export function checkHash(hash: unknown): string {
+  if (!isOid(hash)) fail("INVALID_INPUT", "hash must be a lowercase, 40-character SHA-1");
+
+  return hash;
+}
+
+export interface FileArgs {
+  ref: string;
+  path: string;
+}
+
+/** `readFile`'s arguments: a ref and a path, both non-empty. */
+export function fileArgs(args: unknown): FileArgs {
+  const a = record(args, "readFile's argument");
+  const nonEmpty = (v: unknown, what: string) => (isText(v) && v !== "" ? v : fail("INVALID_INPUT", `${what} must be a non-empty string`));
+
+  for (const k of Object.keys(a)) if (k !== "ref" && k !== "path") fail("INVALID_INPUT", `unknown option: ${k}`);
+
+  return { ref: nonEmpty(a.ref, "ref"), path: nonEmpty(a.path, "path") };
+}
+
 export type Scope = "read" | "write";
 
 export function checkScope(scope: unknown): Scope {
