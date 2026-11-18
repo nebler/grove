@@ -1,4 +1,4 @@
-grove 3fab7f4 on Linux 7.0.0-43-generic aarch64, 2026-11-18T11:23Z
+grove 91b3d8a on Linux 7.0.0-43-generic aarch64, 2026-11-18T12:30Z
 == create
 PASS  create returns a remote and a token
 PASS  create again: ALREADY_EXISTS
@@ -21,7 +21,7 @@ PASS  clone: annotated tag intact
 PASS  an old client (protocol v0/v1) can clone too
 PASS  a v0 client that asks for no side-band gets the raw pack after NAK, and it indexes
 == deltas: a pushed delta is sent back as a delta
-   server: level=info repo=e2e-r4599/deff0287d946e6cee21cbfac4a680b91 msg="fetch planned" objects=15 deltas=4 common=0 ms=4
+   server: level=info repo=e2e-r26484/e29cf359abca6a7d17eb0f8a114ae624 msg="fetch planned" objects=15 deltas=4 common=0 ms=3
 PASS  a file edited 4 times is cloned as deltas, and passes fsck
 == file API
 PASS  read a nested file
@@ -29,7 +29,7 @@ PASS  log matches git log
 PASS  commit through the API
 PASS  git pull gets the API commit (fast-forward)
 PASS  pull negotiated: no "no common commits" warning
-   server: level=info repo=e2e-r4599/4f6928c5a597a275d03335e1518faf7e msg="fetch planned" objects=4 deltas=0 common=1 ms=18
+   server: level=info repo=e2e-r26484/69e2f03e0ff7928900e45bf446409a31 msg="fetch planned" objects=4 deltas=0 common=1 ms=9
 PASS  pull sent only the new commit's objects (<= 6)
 PASS  API commit: new file there, deleted file gone, others kept
 PASS  API commit passes git fsck --strict
@@ -49,7 +49,7 @@ PASS  the loser was refused by the server's compare-and-set
 PASS  exactly one push wins
 PASS  the branch is the winner's commit
 == fork
-   Rivet fork: 196 ms
+   Rivet fork: 296 ms
 PASS  fork returns a token
 PASS  fork has the source's main
 PASS  defaultBranchOnly: fork has no feature branch
@@ -65,7 +65,7 @@ PASS  readOnly fork: clone works, push refused with 403
 PASS  a fork keeps only the default branch unless told otherwise (Cloudflare's default)
 PASS  a repo created read-only refuses the file API's commit and a push (403)
 == fork past Rivet's depth of 16: a clone
-   modes: fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork clone fork; the clone: 95 ms
+   modes: fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork fork clone fork; the clone: 78 ms
 PASS  a fork chain 18 deep: 1-16 Rivet forks, 17 a clone, 18 a fork of the clone
 PASS  all 18 clone the source's HEAD (a file-API commit) and pass git fsck --strict
 PASS  the clone has the source's refs (a branch, an annotated tag) and history, commit for commit
@@ -92,12 +92,12 @@ PASS  the killed push failed for the client
 PASS  after restart the branch is where it was before the push
 PASS  after restart a clone passes git fsck --strict
 PASS  the repo woke with an unfinished push and scheduled a gc
-   gc: {"reachable":3,"deleted":0,"ms":10}
+   gc: {"reachable":3,"deleted":0,"ms":8}
 PASS  gc removed the killed push's objects (3 left: base's commit, tree, blob)
 PASS  after gc the repo clones and passes git fsck --strict
 PASS  the same push, retried, succeeds
 == gc while clones keep coming: it waits its turn, then runs whole
-   gc: {"reachable":3,"deleted":3,"ms":16}
+   gc: {"reachable":3,"deleted":3,"ms":20}
 PASS  a gc among 40 clones collects the deleted branch (its commit, tree and blob)
 PASS  every one of the 40 clones is whole
 == Cloudflare's limits and error codes
@@ -118,14 +118,14 @@ PASS  64 MiB of empty pkt-lines gzipped to 63 KiB: refused at 1 MiB of ref updat
 PASS  a fetch of 8 MiB of empty pkt-lines: refused at 1,048,576 lines, as they are read
 PASS  a fetch body that gunzips to 3 GiB, sent with a read token: 413
 PASS  a body that isn't gzip: 400, for a fetch and a push
-   grove's peak memory: 381 MiB before, 581 MiB after
+   grove's peak memory: 388 MiB before, 558 MiB after
 PASS  the server stayed up, and its peak memory grew by under 700 MiB
 PASS  a branch at a commit whose tree is missing: refused, no branch
 PASS  a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)
 PASS  a branch at a blob: refused
 PASS  a commit with two tree lines (git reads the first, a missing one): refused as malformed, no branch
 PASS  the refused commit can't be fetched by id, or read through the file API
-   8,000 ref-deltas stored: 1207 ms in pack order, 1126 ms last first (storing 8,001 rows is most of either)
+   8,000 ref-deltas stored: 1150 ms in pack order, 1074 ms last first (storing 8,001 rows is most of either)
 PASS  8,000 ref-deltas sent last first: resolved in linear time (as fast as in order, within 1.5x)
 PASS  ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused
 PASS  a pack with bytes after its last entry: refused, as git's index-pack does, no branch
@@ -133,14 +133,14 @@ PASS  a pkt-line length of 00zz: git's ERR, not read as a flush
 PASS  a push that lands but brings an object no ref reaches schedules a gc
 PASS  after the hostile pushes the repo still clones and fscks
 == fetch negotiation: bounded, and acknowledging only what refs reach
-   150,000 haves naming 100 blobs of 1 MiB and 300 ids of nothing (7324 KiB): grove 421 MiB before, peak 421 MiB during
+   150,000 haves naming 100 blobs of 1 MiB and 300 ids of nothing (7324 KiB): grove 444 MiB before, peak 444 MiB during
 PASS  a read token's fetch whose haves name 100 MiB of blobs: nothing acknowledged, and grove's peak grew by under 64 MiB
 PASS  a have past the first 256 is ignored (a real commit of main, sent last: NAK)
-   a fetch sending 100 MiB of blobs: grove 383 MiB before, peak 501 MiB during (RivetKit holds what it hasn't sent yet)
+   a fetch sending 100 MiB of blobs: grove 399 MiB before, peak 484 MiB during (RivetKit holds what it hasn't sent yet)
 PASS  the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB
 PASS  a have of a deleted branch's commit, or of a refused push's: not acknowledged
 == a tree naming one subtree twice at every level: 31 trees, 2^30 paths
-   a commit and two diffs over it: 6904 ms
+   a commit and two diffs over it: 6400 ms
 PASS  the push lands: git accepts such trees
 PASS  a file-API commit beside it rewrites only the root, and its diff is the one file
 PASS  a diff that would list 2^30 paths: INVALID_INPUT at 262,144 entries, at once (all three under 10 s)
@@ -179,6 +179,30 @@ PASS  list shows the repo and its forks
 PASS  deleted repo: NOT_FOUND
 PASS  deleted repo: git refused
 PASS  a fork into a deleted repo's name has the source's history; the old token stays refused
+== releases (grove-releases): an app actor per app, its fork for a remix
+   publish: 116 ms
+   load: 92 ms
+PASS  publish then load: the same release, bytes whose SHA-256 is the artifact's hash
+PASS  a second publish is active and loads; the first stays in history
+PASS  rollback: the first release loads again, and history shows it active
+PASS  what changed between the two releases: the diff of their sources
+   remix (Rivet's fork of the app's actor): 107 ms
+PASS  the remix loads at once: its source's active release, its bytes
+PASS  the remix diverges: its publish moves it alone
+PASS  a remix onto an app that exists: refused
+PASS  a watcher in another process hears a publish and a rollback
+PASS  a watcher on an app nobody published yet hears its first publish
+   a watcher's connection cut while a publish landed: {"atOpen":1,"away":0,"afterReconnect":1,"reconnectMs":16261}
+PASS  a watcher whose connection drops while active moves hears it once it reconnects, without another move
+   gc: {"gc":{"reachable":40,"deleted":0,"ms":17}}; {"releases":6,"whole":6}
+PASS  gc after several publishes and a rollback deletes nothing history names: every release's artifact is whole
+PASS  an artifact over 10 MiB and a bad app id: refused, nothing stored
+   1 MiB: publish 253 276 207 ms, load 160 129 164 ms
+PASS  an artifact of 1 MiB: published and loaded whole, three times
+   8 MiB: publish 732 527 534 ms, load 326 292 270 ms
+PASS  an artifact of 8 MiB: published and loaded whole, three times
+PASS  an artifact of 30 MiB: refused (RivetKit's message caps; 10 MiB here)
+PASS  a remix 17 deep, past Rivet's fork depth: refused, no clone
 == self-hosted: grove is a node of the rivet-cp control plane
 PASS  grove runs no engine of its own
 PASS  the control plane lists grove's node as connected
@@ -189,4 +213,4 @@ PASS  after a control plane restart a clone passes git fsck --strict
 == cleanup: every repo this run made is deleted
 PASS  the run's namespace lists no repo after deleting them all
 
-passed 142, failed 0
+passed 158, failed 0
