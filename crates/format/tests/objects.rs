@@ -5,7 +5,7 @@ mod common;
 
 use common::Git;
 use grove_format::object::{
-    encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target, ObjectType,
+    encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target, ObjectId, ObjectType,
 };
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
@@ -91,4 +91,45 @@ fn finds_an_annotated_tags_target() {
     let (_, data) = &git.objects()[&tag];
 
     assert_eq!(tag_target(data), Some(git.id("main")));
+}
+
+#[test]
+fn reads_uppercase_hex_in_a_commit_and_a_tag_as_git_does_and_writes_it_lowercase() {
+    let git = small_history();
+    let tree = git.id("main^{tree}");
+    let commit = format!(
+        "tree {}\nauthor a <a> 1 +0000\ncommitter c <c> 1 +0000\n\nupper\n",
+        tree.to_hex().to_uppercase()
+    );
+    let write = |kind: &str, data: &str| {
+        let out = git.run_with(
+            data.as_bytes(),
+            &["hash-object", "-t", kind, "-w", "--literally", "--stdin"],
+        );
+
+        ObjectId::from_hex(out.as_bytes()).unwrap()
+    };
+    let commit_id = write("commit", &commit);
+    let tag = format!(
+        "object {}\ntype commit\ntag up\ntagger t <t> 1 +0000\n\nupper\n",
+        commit_id.to_hex().to_uppercase()
+    );
+    let tag_id = write("tag", &tag);
+
+    // git reads both: it walks from the tag through the commit to the tree.
+    let walked = git.run(&["rev-list", "--objects", &tag_id.to_hex()]);
+
+    assert!(walked.contains(&tree.to_hex()), "{walked}");
+
+    let parsed = parse_commit(commit.as_bytes()).unwrap();
+
+    assert_eq!(parsed.tree, tree);
+    assert_eq!(tag_target(tag.as_bytes()), Some(commit_id));
+    // The id is kept as 20 bytes, so its case is not: written back, it is lowercase.
+    assert_eq!(
+        encode_commit(&parsed),
+        commit
+            .replace(&tree.to_hex().to_uppercase(), &tree.to_hex())
+            .as_bytes()
+    );
 }

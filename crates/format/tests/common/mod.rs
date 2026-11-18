@@ -87,7 +87,12 @@ impl Git {
     }
 
     pub fn run(&self, args: &[&str]) -> String {
-        String::from_utf8(self.bytes(b"", args))
+        self.run_with(b"", args)
+    }
+
+    /// Runs git with `input` on stdin; its stdout, trimmed.
+    pub fn run_with(&self, input: &[u8], args: &[&str]) -> String {
+        String::from_utf8(self.bytes(input, args))
             .unwrap()
             .trim()
             .to_owned()

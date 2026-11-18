@@ -85,6 +85,16 @@ impl ObjectId {
     /// The id from 40 lowercase hex digits, as git writes ids in commits and tags; `None` for
     /// anything else.
     pub fn from_hex(hex: &[u8]) -> Option<Self> {
+        if hex.iter().any(u8::is_ascii_uppercase) {
+            return None;
+        }
+
+        Self::from_any_hex(hex)
+    }
+
+    /// The id from 40 hex digits of either case, as git's `get_oid_hex` reads the ids in a
+    /// commit or a tag; `None` for anything else.
+    fn from_any_hex(hex: &[u8]) -> Option<Self> {
         let mut id = [0u8; 20];
 
         if hex.len() != 40 {
@@ -109,11 +119,12 @@ impl ObjectId {
     }
 }
 
-/// The value of a lowercase hex digit.
+/// The value of a hex digit of either case.
 fn nibble(digit: Option<u8>) -> Option<u8> {
     match digit? {
         d @ b'0'..=b'9' => Some(d - b'0'),
         d @ b'a'..=b'f' => Some(d - b'a' + 10),
+        d @ b'A'..=b'F' => Some(d - b'A' + 10),
         _ => None,
     }
 }
@@ -273,27 +284,36 @@ pub struct Commit<'a> {
     pub message: &'a [u8],
 }
 
-/// A commit's or tag's header lines (before the first blank line) and what follows. Both borrow
-/// from the object (`'a`).
-struct Header<'a> {
-    lines: Vec<&'a [u8]>,
-    body: &'a [u8],
+/// A commit's or tag's header lines, one at a time, up to the first blank line. Once they are
+/// read, `rest` is what follows the blank line: the message. Both borrow from the object (`'a`).
+///
+/// One at a time rather than collected, so an object of millions of short lines costs nothing
+/// to read the first two of.
+struct HeaderLines<'a> {
+    rest: &'a [u8],
 }
 
-fn header(data: &[u8]) -> Header<'_> {
-    let blank = data.windows(2).position(|w| w == b"\n\n");
-    let (head, body) = match blank {
-        Some(at) => (
-            data.get(..at).unwrap_or_default(),
-            data.get(at + 2..).unwrap_or_default(),
-        ),
-        None => (data.strip_suffix(b"\n").unwrap_or(data), &b""[..]),
-    };
+impl<'a> Iterator for HeaderLines<'a> {
+    type Item = &'a [u8];
 
-    Header {
-        lines: head.split(|&b| b == b'\n').collect(),
-        body,
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.rest.is_empty() {
+            return None;
+        }
+
+        let mut parts = self.rest.splitn(2, |&b| b == b'\n');
+        let line = parts.next()?;
+
+        // No newline: the last line, with nothing after it.
+        self.rest = parts.next().unwrap_or_default();
+
+        // A blank line ends the header; `rest` is now the message.
+        (!line.is_empty()).then_some(line)
     }
+}
+
+fn header_lines(data: &[u8]) -> HeaderLines<'_> {
+    HeaderLines { rest: data }
 }
 
 /// Reads a commit as git's `parse_commit_buffer` does: the tree on the first line, the parents on
@@ -303,40 +323,53 @@ fn header(data: &[u8]) -> Header<'_> {
 /// A commit with no tree line has [`ObjectId::ZERO`] as its tree, and one with no author or
 /// committer has them empty: fsck refuses those, this only reads.
 ///
+/// git reads an id's hex digits in either case, and so does this. The id is kept as 20 bytes, so
+/// its case is not: a commit with uppercase digits does not re-encode to its own bytes. grove's
+/// fsck (TypeScript, `fsck.ts`) refuses such a commit before it is stored.
+///
 /// # Errors
 ///
-/// [`ObjectError::BadCommit`] if the tree or a parent line does not hold 40 lowercase hex
-/// digits, which git refuses to read too.
+/// [`ObjectError::BadCommit`] if the tree or a parent line does not hold 40 hex digits, which
+/// git refuses to read too.
 pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
-    let Header { lines, body } = header(data);
-    let mut lines = lines.into_iter().peekable();
-    let id = |hex: &[u8]| ObjectId::from_hex(hex).ok_or(ObjectError::BadCommit);
+    let mut lines = header_lines(data);
+    let id = |hex: &[u8]| ObjectId::from_any_hex(hex).ok_or(ObjectError::BadCommit);
     let mut commit = Commit {
         tree: ObjectId::ZERO,
         parents: Vec::new(),
         author: b"",
         committer: b"",
-        message: body,
+        message: b"",
     };
+    let mut line = lines.next();
 
-    if let Some(hex) = lines.peek().and_then(|l| l.strip_prefix(b"tree ")) {
+    if let Some(hex) = line.and_then(|l| l.strip_prefix(b"tree ")) {
         commit.tree = id(hex)?;
-        lines.next();
+        line = lines.next();
     }
 
-    while let Some(hex) = lines.peek().and_then(|l| l.strip_prefix(b"parent ")) {
+    while let Some(hex) = line.and_then(|l| l.strip_prefix(b"parent ")) {
         commit.parents.push(id(hex)?);
-        lines.next();
+        line = lines.next();
     }
 
-    for line in lines {
-        if let (b"", Some(author)) = (commit.author, line.strip_prefix(b"author ")) {
-            commit.author = author;
-        } else if let (b"", Some(committer)) = (commit.committer, line.strip_prefix(b"committer "))
-        {
-            commit.committer = committer;
+    while let Some(l) = line {
+        if commit.author.is_empty() {
+            if let Some(author) = l.strip_prefix(b"author ") {
+                commit.author = author;
+            }
         }
+
+        if commit.committer.is_empty() {
+            if let Some(committer) = l.strip_prefix(b"committer ") {
+                commit.committer = committer;
+            }
+        }
+
+        line = lines.next();
     }
+
+    commit.message = lines.rest;
 
     Ok(commit)
 }
@@ -371,14 +404,14 @@ pub struct Tag {
 }
 
 /// An annotated tag's object and type, from its first two lines as git reads them; `None` if
-/// they are not there.
+/// they are not there. The object's hex digits may be of either case, as for a commit.
 pub fn parse_tag(data: &[u8]) -> Option<Tag> {
-    let lines = header(data).lines;
-    let object = lines.first()?.strip_prefix(b"object ")?;
-    let kind = lines.get(1)?.strip_prefix(b"type ")?;
+    let mut lines = header_lines(data);
+    let object = lines.next()?.strip_prefix(b"object ")?;
+    let kind = lines.next()?.strip_prefix(b"type ")?;
 
     Some(Tag {
-        object: ObjectId::from_hex(object)?,
+        object: ObjectId::from_any_hex(object)?,
         kind: ObjectType::from_name(kind)?,
     })
 }
@@ -484,6 +517,16 @@ mod tests {
             parse_commit(format!("tree {A}\nparent x\n\n").as_bytes()),
             Err(ObjectError::BadCommit)
         );
+    }
+
+    #[test]
+    fn reads_a_commit_and_a_tag_of_16_million_header_lines() {
+        let lines = b"x\n".repeat(16 << 20);
+        let tag = [format!("object {A}\ntype tag\n").as_bytes(), &lines].concat();
+        let commit = [format!("tree {A}\n").as_bytes(), &lines, b"author a\n"].concat();
+
+        assert_eq!(tag_target(&tag), Some(A));
+        assert_eq!(parse_commit(&commit).unwrap().author, b"a");
     }
 
     #[test]
