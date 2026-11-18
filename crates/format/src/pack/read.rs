@@ -192,11 +192,19 @@ pub struct Object<'p> {
     pub id: ObjectId,
     pub kind: ObjectType,
     pub data: Vec<u8>,
-    /// For a whole object, its zlib stream as the pack holds it, which a store can keep without
-    /// compressing it again. `None` for a delta's result: that was never compressed.
-    pub z: Option<&'p [u8]>,
-    /// The delta it arrived as, if it was one.
-    pub delta: Option<Delta<'p>>,
+    /// How it arrived, for a store to keep as it is. `None` for a delta that makes its own base:
+    /// its result was never compressed, and a delta of an object on itself is nothing to reuse.
+    pub encoding: Option<Encoding<'p>>,
+}
+
+/// How an object arrived in the pack. It borrows from the pack (`'p`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding<'p> {
+    /// A whole object: its zlib stream as the pack holds it, which a store can keep without
+    /// compressing it again.
+    Whole(&'p [u8]),
+    /// A delta on another object.
+    Delta(Delta<'p>),
 }
 
 /// A delta an object arrived as: its base, the delta's own size and its zlib stream, which
@@ -553,8 +561,7 @@ impl<'p> Reader<'p> {
                 id: hash(kind, &inflated),
                 kind,
                 data: inflated,
-                z: Some(z),
-                delta: None,
+                encoding: Some(Encoding::Whole(z)),
             },
             Kind::OfsDelta(offset) => self.apply(e, Key::Offset(offset), z, &inflated)?,
             Kind::RefDelta(id) => self.apply(e, Key::Id(id), z, &inflated)?,
@@ -611,18 +618,17 @@ impl<'p> Reader<'p> {
         })?;
         let id = hash(base.kind, &data);
         // A delta that makes its own base is the same object twice: there is nothing to reuse.
-        let delta = (base.id != id).then_some(Delta {
+        let encoding = (base.id != id).then_some(Encoding::Delta(Delta {
             base: base.id,
             size: e.size,
             z,
-        });
+        }));
 
         Ok(Object {
             id,
             kind: base.kind,
             data,
-            z: None,
-            delta,
+            encoding,
         })
     }
 }

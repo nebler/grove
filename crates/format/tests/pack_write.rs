@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::{Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, write_pack};
+use common::{Arrived, Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, write_pack};
 use grove_format::object::ObjectId;
 use grove_format::pack::Entry;
 use grove_format::zlib::deflate;
@@ -26,10 +26,12 @@ fn streams(read: &ReadAll) -> HashMap<ObjectId, Vec<u8>> {
     read.objects
         .iter()
         .map(|(id, o)| {
-            (
-                *id,
-                o.z.clone().unwrap_or_else(|| deflate(&o.data).unwrap()),
-            )
+            let z = match &o.arrived {
+                Some(Arrived::Whole(z)) => z.clone(),
+                Some(Arrived::Delta(..)) | None => deflate(&o.data).unwrap(),
+            };
+
+            (*id, z)
         })
         .collect()
 }
@@ -47,13 +49,13 @@ fn bases_first<'a>(
     let depth = |mut id: ObjectId| {
         let mut depth = 0;
 
-        while let Some((base, _, _)) = read.objects[&id].delta.as_ref().filter(|_| deltas) {
-            if !read.objects.contains_key(base) {
+        while let Some((base, _, _)) = read.objects[&id].delta().filter(|_| deltas) {
+            if !read.objects.contains_key(&base) {
                 break;
             }
 
             depth += 1;
-            id = *base;
+            id = base;
         }
 
         depth
@@ -65,13 +67,8 @@ fn bases_first<'a>(
         .map(|id| {
             let o = &read.objects[&id];
 
-            match &o.delta {
-                Some((base, size, z)) if deltas => Entry::Delta {
-                    id,
-                    base: *base,
-                    size: *size,
-                    z,
-                },
+            match o.delta() {
+                Some((base, size, z)) if deltas => Entry::Delta { id, base, size, z },
                 _ => Entry::Whole {
                     id,
                     kind: o.kind,
@@ -116,7 +113,11 @@ fn writes_whole_objects_git_accepts_and_reads_them_back() {
 fn writes_the_deltas_a_push_brought_as_ofs_deltas() {
     let (_git, tip, read) = history();
     let streams = streams(&read);
-    let deltas = read.objects.values().filter(|o| o.delta.is_some()).count();
+    let deltas = read
+        .objects
+        .values()
+        .filter(|o| o.delta().is_some())
+        .count();
     let pack = write_pack(&bases_first(&read, &streams, true), true);
 
     Git::verify_pack(&pack, tip);
@@ -128,7 +129,11 @@ fn writes_them_as_ref_deltas_when_the_client_takes_no_ofs_delta() {
     let (_git, tip, read) = history();
     let streams = streams(&read);
     let pack = write_pack(&bases_first(&read, &streams, true), false);
-    let deltas = read.objects.values().filter(|o| o.delta.is_some()).count();
+    let deltas = read
+        .objects
+        .values()
+        .filter(|o| o.delta().is_some())
+        .count();
 
     Git::verify_pack(&pack, tip);
     assert_eq!(Git::deltas_in(&pack), deltas);

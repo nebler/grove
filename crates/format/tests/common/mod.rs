@@ -15,7 +15,7 @@
 )]
 
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::pack::{Entry, Limits, ReadError, Reader, Step, Writer};
+use grove_format::pack::{Encoding, Entry, Limits, ReadError, Reader, Step, Writer};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -211,14 +211,29 @@ pub fn history_with_deltas() -> Git {
     git
 }
 
-/// An object read from a pack, owned, with the delta it came as.
+/// An object read from a pack, owned, with how it arrived.
 pub struct Read {
     pub kind: ObjectType,
     pub data: Vec<u8>,
+    pub arrived: Option<Arrived>,
+}
+
+/// An [`Encoding`], owned.
+pub enum Arrived {
     /// The pack's zlib stream of a whole object.
-    pub z: Option<Vec<u8>>,
+    Whole(Vec<u8>),
     /// The base, size and zlib stream of the delta it came as.
-    pub delta: Option<(ObjectId, usize, Vec<u8>)>,
+    Delta(ObjectId, usize, Vec<u8>),
+}
+
+impl Read {
+    /// The base, size and zlib stream of the delta it came as, if it came as one.
+    pub fn delta(&self) -> Option<(ObjectId, usize, &[u8])> {
+        match &self.arrived {
+            Some(Arrived::Delta(base, size, z)) => Some((*base, *size, z)),
+            Some(Arrived::Whole(_)) | None => None,
+        }
+    }
 }
 
 /// What reading a pack handed on.
@@ -252,8 +267,10 @@ pub fn read_all(
                     Read {
                         kind: o.kind,
                         data: o.data,
-                        z: o.z.map(<[u8]>::to_vec),
-                        delta: o.delta.map(|d| (d.base, d.size, d.z.to_vec())),
+                        arrived: o.encoding.map(|e| match e {
+                            Encoding::Whole(z) => Arrived::Whole(z.to_vec()),
+                            Encoding::Delta(d) => Arrived::Delta(d.base, d.size, d.z.to_vec()),
+                        }),
                     },
                 );
             }

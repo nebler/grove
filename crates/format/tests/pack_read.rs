@@ -16,7 +16,9 @@ mod common;
 use common::{Git, NO_LIMITS, ReadAll, history_with_deltas, read_all, write_pack};
 use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{BASE_BYTES, Entry, Limits, ReadError, Reader, Step};
+use grove_format::pack::{
+    BASE_BYTES, Delta, Encoding, Entry, Limits, Object, ReadError, Reader, Step,
+};
 use grove_format::zlib::{ZlibError, deflate};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -43,7 +45,10 @@ fn assert_same_objects(read: &ReadAll, git: &Objects) {
 }
 
 fn deltas(read: &ReadAll) -> usize {
-    read.objects.values().filter(|o| o.delta.is_some()).count()
+    read.objects
+        .values()
+        .filter(|o| o.delta().is_some())
+        .count()
 }
 
 #[test]
@@ -67,8 +72,8 @@ fn reads_ofs_deltas_and_keeps_each_delta_with_its_base() {
     assert!(deltas(&read) >= 4);
 
     for o in read.objects.values() {
-        if let Some((base, _, _)) = &o.delta {
-            assert!(objects.contains_key(base));
+        if let Some((base, _, _)) = o.delta() {
+            assert!(objects.contains_key(&base));
         }
     }
 }
@@ -772,17 +777,6 @@ fn refuses_a_base_that_is_not_the_object_asked_for() {
     );
 }
 
-/// The objects a reader hands on, to the end or the first question or error.
-fn objects_of(reader: &mut Reader<'_>) -> Vec<(ObjectId, bool)> {
-    let mut objects = Vec::new();
-
-    while let Ok(Step::Object(o)) = reader.next() {
-        objects.push((o.id, o.delta.is_some()));
-    }
-
-    objects
-}
-
 #[test]
 fn returns_the_same_error_after_an_error_and_done_after_done() {
     let blobs = blob_chain(2);
@@ -817,33 +811,58 @@ fn refuses_an_answer_when_no_base_was_asked_for() {
 }
 
 #[test]
-fn hands_on_a_delta_that_makes_its_own_base_without_its_delta() {
-    let blob = deflate(b"x").unwrap();
+fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with_nothing() {
+    // `printf x | git hash-object --stdin`, and the same of "xy".
+    let x = ObjectId::from_hex(b"c1b0730e0133447badcfd47fd144e254807b06e1").unwrap();
+    let xy = ObjectId::from_hex(b"a08fd8b55a60a839ea1f498332a5db899a07dc99").unwrap();
+    let blob_z = deflate(b"x").unwrap();
+    let to_xy = append_delta(1, b"y");
     // A copy of the base's one byte: the result is the base again.
-    let delta = [1, 1, 0x90, 1];
-    let delta_z = deflate(&delta).unwrap();
-    let id = hash(ObjectType::Blob, b"x");
+    let to_x = [1, 1, 0x90, 1];
+    let (to_xy_z, to_x_z) = (deflate(&to_xy).unwrap(), deflate(&to_x).unwrap());
+    let delta = |id, delta: &[u8], z| Entry::Delta {
+        id,
+        base: x,
+        size: delta.len(),
+        z,
+    };
+    let blob = Entry::Whole {
+        id: x,
+        kind: ObjectType::Blob,
+        size: 1,
+        z: &blob_z,
+    };
     let pack = write_pack(
-        &[
-            Entry::Whole {
-                id,
-                kind: ObjectType::Blob,
-                size: 1,
-                z: &blob,
-            },
-            Entry::Delta {
-                id,
-                base: id,
-                size: delta.len(),
-                z: &delta_z,
-            },
-        ],
+        &[blob, delta(xy, &to_xy, &to_xy_z), delta(x, &to_x, &to_x_z)],
         true,
     );
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let steps: Vec<_> = (0..4).map(|_| reader.next().unwrap()).collect();
+    let object = |id, data: &[u8], encoding| {
+        Step::Object(Object {
+            id,
+            kind: ObjectType::Blob,
+            data: data.to_vec(),
+            encoding,
+        })
+    };
 
     assert_eq!(
-        objects_of(&mut Reader::new(&pack, NO_LIMITS).unwrap()),
-        [(id, false), (id, false)]
+        steps,
+        [
+            object(x, b"x", Some(Encoding::Whole(&blob_z))),
+            object(
+                xy,
+                b"xy",
+                Some(Encoding::Delta(Delta {
+                    base: x,
+                    size: to_xy.len(),
+                    z: &to_xy_z,
+                })),
+            ),
+            object(x, b"x", None),
+            Step::Done(3),
+        ]
     );
 }
 
