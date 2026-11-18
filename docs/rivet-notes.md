@@ -64,7 +64,7 @@ $ node --expose-gc repros/07-memory-after-request.mjs
  after the actor slept, GC      RSS  133 MiB, anonymous   70 MiB, heap  13 MiB, external   4 MiB; engine RSS  141 MiB
 ```
 `discard` omits storage. Retaining allocations remain unidentified.
-grove lets actors sleep; [dev.sh](../scripts/dev.sh) keeps default caches ([measurement](perf.md#where-the-memory-is-2026-11-18)).
+grove lets actors sleep; [dev.sh](../scripts/dev.sh) caps the VFS page cache at 1,024 pages and leaves the pager's caches at their defaults ([measurement](perf.md#where-the-memory-is-2026-11-18)).
 What holds the request's ArrayBuffers until sleep, and the engine's memory afterwards?
 
 ## Forks need transition retries and stop at depth 16

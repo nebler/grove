@@ -38,7 +38,9 @@ objects: each must exist, have the type that names it, and pass `git fsck --stri
 (`format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`). Only then do the checked objects
 leave quarantine (`publish`). An object out of quarantine was found whole before, so the walk stops
 there. Every ref move goes through `moveRefs` (`refs.ts`): pushes, `updateRefs`, the file API's
-`commit`, a clone's refs and a seal. Fetches and reads by id see only objects out of quarantine.
+`commit`, a clone's refs and a seal. Reads by id see only objects out of quarantine. A fetch refuses
+a want that is in quarantine and sends what the want reaches; after a gc that crashed, that can
+include an object still in quarantine (Known limits).
 *Tests:* "agrees with git on 50 commits, tags and trees" (`fsck.test.ts`) and "agrees with git on
 every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`), git the judge; "no object
 is ever stored outside quarantine" (`writes.test.ts`); e2e "a branch at a commit whose tree is
