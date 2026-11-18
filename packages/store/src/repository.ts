@@ -15,7 +15,7 @@ import type { TreeEntry } from "./format/objects.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
-import { type Meter, callMeter, fetchMeter, pushMeter, unmetered } from "./meter.js";
+import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, log, treeById } from "./history.js";
 import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes, validRefName } from "./refs.js";
@@ -190,12 +190,15 @@ export class Repository {
     });
   }
 
-  /** The file at `path` on `ref`; null if there is none (or it is a directory or submodule). */
+  /**
+   * The file at `path` on `ref`; null if there is none (or it is a directory or submodule).
+   * LimitError for one over READ_BYTES, as readBlob: refused from its stored size.
+   */
   async read(ref: string, path: string): Promise<Uint8Array | null> {
     checkRef(ref);
     checkPath(path);
 
-    return this.#request(callMeter(), (d) => readFile(d, ref, path));
+    return this.#request(readMeter(), (d) => readFile(d, ref, path));
   }
 
   async stat(ref: string, path: string): Promise<PathStat | null> {
@@ -264,10 +267,11 @@ export class Repository {
     return this.#request(callMeter(), (d) => treeById(d, oid));
   }
 
+  /** LimitError for a blob over READ_BYTES, refused from its stored size before it is inflated. */
   async readBlob(oid: string): Promise<Uint8Array | null> {
     checkOid(oid);
 
-    return this.#request(callMeter(), (d) => blobById(d, oid));
+    return this.#request(readMeter(), (d) => blobById(d, oid));
   }
 
   /** What an annotated tag points at through any tags of tags, as git peels it; null if `oid` isn't a tag. */

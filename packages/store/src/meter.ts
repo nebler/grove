@@ -73,5 +73,14 @@ export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITE
 /** A host's call (the file API, ref moves): its input may be a user's. */
 export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: ITEMS, reach: 0 });
 
+/**
+ * A host's read that returns one body whole (`read`, `readBlob`): the caller buffers what it
+ * gets, so an object over this is refused from its stored size, before it is inflated. Twice
+ * Cloudflare's file limit, so the trees on a path's way fit beside the largest file a push stores.
+ */
+export const READ_BYTES = 64 << 20;
+
+export const readMeter = () => new Meter({ bytes: READ_BYTES, items: ITEMS, reach: 0 });
+
 /** The store's own jobs over the whole repository (gc, a fork's seal), never a request's. */
 export const unmetered = () => new Meter({ bytes: Infinity, items: Infinity, reach: Infinity });

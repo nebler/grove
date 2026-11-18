@@ -310,6 +310,23 @@ describe("arguments checked at the door, before any work", () => {
     assert.equal(n.statements, 0);
   });
 
+  it("a file over 64 MiB is refused by readBlob and read from its stored size, never inflated; the rest of the repo reads", async () => {
+    const repo = new Repository(memorySql());
+    const big = Buffer.alloc((64 << 20) + 1);
+    const blob = hashObject("blob", big);
+    const tree = encodeTree([{ mode: "100644", name: Buffer.from("big"), oid: blob }, { mode: "100644", name: Buffer.from("small"), oid: hashObject("blob", Buffer.from("s")) }]);
+    const person = "a <a@a> 0 +0000";
+    const commit = encodeCommit({ tree: hashObject("tree", tree), parents: [], author: person, committer: person, message: "m\n" });
+    const entries = [blobEntry(big), blobEntry(Buffer.from("s")), [entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, commit.length), deflateSync(commit)]];
+
+    await repo.init({ defaultBranch: "main" });
+    await repo.receive(pack(entries), [{ name: "refs/heads/main", expect: null, to: hashObject("commit", commit) }]);
+
+    await assert.rejects(repo.readBlob(blob), LimitError);
+    await assert.rejects(repo.read("main", "big"), LimitError);
+    assert.equal(Buffer.from((await repo.read("main", "small")) ?? []).toString(), "s");
+  });
+
   it("a protocol-v2 advertisement reads no ref; v0's lists them", async () => {
     const { repo, sql } = await countedRepo();
     let refReads = 0;
