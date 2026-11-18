@@ -4,8 +4,10 @@
 import { type Change, type CommitInfo, type CommitInput, ConflictError, LimitError, type RefChange, type RefMove, type RefResult, type TreeEntry } from "grove-store";
 import type { Host, ReleaseRepository, Watch } from "grove-releases";
 import { RivetError } from "rivetkit";
+import { createClient } from "rivetkit/client";
 import { LIMITS, STORE_CODES, STORE_ERRORS, type WireCommit } from "./app.js";
 import { retryingOverload } from "./overload.js";
+import type { registry } from "./registry.js";
 import type { BranchMoved } from "./upkeep.js";
 
 const ACTIVE = "refs/heads/active";
@@ -41,11 +43,16 @@ interface AppConn {
   dispose(): Promise<void>;
 }
 
-/** A client's `app` actors: `createClient<typeof registry>(endpoint).app`. */
+/** A client's `app` actors. */
 export interface AppActors {
   get(key: string[]): AppHandle;
   getOrCreate(key: string[]): AppHandle;
   fork(actorId: string, opts: { key: string[] }): Promise<object>;
+}
+
+/** The app actors of the grove instance whose engine is at `endpoint` (http://[namespace:token@]host:6420). */
+export function rivetApps(endpoint: string): AppActors {
+  return createClient<typeof registry>(endpoint).app;
 }
 
 /** An action's call, the store's errors made again from the code they traveled under (app.ts). */

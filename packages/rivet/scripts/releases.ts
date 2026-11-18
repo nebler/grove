@@ -5,15 +5,18 @@
 //   history <app> | rollback <app> <release> | changes <app> <from> <to> | remix <from> <to>
 //   watch <app> <n>                  prints "ready" once subscribed, then "changed" n times, and exits
 //   gc <app>                         the app actor's gc
+//   verify <app>                     reads every release's artifact: how many there are, and whether each is whole
 // Each prints one JSON line with the step's time in ms; an error prints {"error"} and exits 1.
 import { createHash, randomBytes } from "node:crypto";
 import { type Artifact, Releases } from "grove-releases";
 import { createClient } from "rivetkit/client";
 import type { registry } from "../src/registry.js";
-import { RivetHost, RivetWatch } from "../src/releases.js";
+import { RivetHost, RivetWatch, rivetApps } from "../src/releases.js";
 
-const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
-const releases = new Releases(new RivetHost(client.app), new RivetWatch(client.app), { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 });
+const ENDPOINT = process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420";
+const apps = rivetApps(ENDPOINT);
+const host = new RivetHost(apps);
+const releases = new Releases(host, new RivetWatch(apps), { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 });
 const [command = "", app = "", ...rest] = process.argv.slice(2);
 
 function artifact(spec: string): Artifact {
@@ -80,8 +83,23 @@ async function run(): Promise<object> {
       return { done: true };
     }
 
+    case "verify": {
+      const repo = await host.open(app, false);
+      let whole = 0;
+      const history = await releases.history(app);
+
+      for (const r of history) {
+        const bytes = await repo?.read(r.release, "artifact");
+
+        if (bytes && sha256(bytes) === r.hash) whole++;
+      }
+
+      return { releases: history.length, whole };
+    }
+
     case "gc":
-      return { gc: await client.app.get([app]).gc() };
+      // The gc action isn't one the host uses, so it isn't on AppActors' handle.
+      return { gc: await createClient<typeof registry>(ENDPOINT).app.get([app]).gc() };
 
     default:
       throw new Error(`unknown command ${command}`);

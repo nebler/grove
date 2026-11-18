@@ -556,6 +556,62 @@ if [ "${MANY:-0}" = 1 ]; then
   check "memory: more clones of the same $N repos don't grow grove (+<10%), and when they sleep it gives back over a third" '[ $(( G3 * 10 )) -lt $(( G1 * 11 )) ] && [ $(( G4 * 3 )) -lt $(( G3 * 2 )) ]'
 fi
 
+echo "== releases (grove-releases): an app actor per app, its fork for a remix"
+# rel <command> <app> [args]: scripts/releases.ts, one JSON line; jf <field> reads a field of it.
+rel() { podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts "$@" 2>/dev/null | grep -v '^level='; }
+jf() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -1; }
+# The release history marks active, and how many releases it has.
+active() { rel history $1 | grep -o '"release":"[0-9a-f]*"[^}]*"active":true' | jf release; }
+count() { rel history $1 | grep -o '"release":' | wc -l; }
+A=rel-$R
+S1=$(rel source $A 'index.ts=export default "v1"' | jf commit)
+OUT=$(rel publish $A "artifact v1" $S1); R1=$(echo "$OUT" | jf release); echo "   publish: $(echo "$OUT" | jf ms) ms"
+OUT=$(rel load $A); echo "   load: $(echo "$OUT" | jf ms) ms"
+check "publish then load: the same release, bytes whose SHA-256 is the artifact's hash" '[ ${#R1} = 40 ] && [ "$(echo "$OUT" | jf release)" = "$R1" ] && echo "$OUT" | grep -q "\"hashOk\":true" && [ "$(echo "$OUT" | jf text)" = "artifact v1" ]'
+S2=$(rel source $A 'index.ts=export default "v2"' README.md=hi | jf commit)
+R2=$(rel publish $A "artifact v2" $S2 | jf release)
+check "a second publish is active and loads; the first stays in history" '[ "$(rel load $A | jf text)" = "artifact v2" ] && [ "$(active $A)" = "$R2" ] && [ "$(count $A)" = 2 ]'
+OUT=$(rel rollback $A $R1)
+check "rollback: the first release loads again, and history shows it active" 'echo "$OUT" | grep -q "\"ok\":true" && [ "$(rel load $A | jf text)" = "artifact v1" ] && [ "$(active $A)" = "$R1" ] && [ "$(count $A)" = 2 ]'
+OUT=$(rel changes $A $R1 $R2)
+check "what changed between the two releases: the diff of their sources" '[ "$OUT" = "{\"changes\":[{\"path\":\"README.md\",\"status\":\"added\"},{\"path\":\"index.ts\",\"status\":\"modified\"}]}" ]'
+OUT=$(rel remix $A $A-remix); echo "   remix (Rivet's fork of the app's actor): $(echo "$OUT" | jf ms) ms"
+OUT=$(rel load $A-remix)
+check "the remix loads at once: its source's active release, its bytes" '[ "$(echo "$OUT" | jf release)" = "$R1" ] && [ "$(echo "$OUT" | jf text)" = "artifact v1" ]'
+rel publish $A-remix "remix v3" >/dev/null
+check "the remix diverges: its publish moves it alone" '[ "$(rel load $A-remix | jf text)" = "remix v3" ] && [ "$(rel load $A | jf text)" = "artifact v1" ] && [ "$(count $A-remix)" = 3 ] && [ "$(count $A)" = 2 ]'
+OUT=$(rel remix $A $A-remix)
+check "a remix onto an app that exists: refused" 'echo "$OUT" | grep -q "InputError.*exists"'
+timeout 90 podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts watch $A 2 > rel-watch.log 2>/dev/null & WP=$!
+for _ in $(seq 1 30); do grep -q ready rel-watch.log && break; sleep 1; done
+R4=$(rel publish $A "artifact v4" | jf release); rel rollback $A $R1 >/dev/null; wait $WP
+check "a watcher in another process hears a publish and a rollback" '[ "$(grep -c "\"changed\":true" rel-watch.log)" = 2 ] && [ ${#R4} = 40 ]'
+timeout 90 podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts watch $A-later 1 > rel-watch2.log 2>/dev/null & WP=$!
+for _ in $(seq 1 30); do grep -q ready rel-watch2.log && break; sleep 1; done
+rel publish $A-later "first" >/dev/null; wait $WP
+check "a watcher on an app nobody published yet hears its first publish" 'grep -q "\"changed\":true" rel-watch2.log'
+for v in 5 6 7; do S=$(rel source $A "index.ts=export default \"v$v\"" | jf commit); rel publish $A "artifact v$v" $S >/dev/null; done
+rel rollback $A $R2 >/dev/null
+OUT=$(rel gc $A); V=$(rel verify $A)
+echo "   gc: $OUT; $V"
+check "gc after several publishes and a rollback deletes nothing history names: every release's artifact is whole" 'echo "$OUT" | grep -q "\"deleted\":0" && [ "$V" = "{\"releases\":6,\"whole\":6}" ] && [ "$(rel load $A | jf text)" = "artifact v2" ]'
+OUT=$(rel publish $A "11 MiB"); OUT2=$(rel publish Bad_App "x"); OUT3=$(rel load Bad_App)
+check "an artifact over 10 MiB and a bad app id: refused, nothing stored" 'echo "$OUT" | grep -q "LimitError.*over the limit of 10485760" && echo "$OUT2" | grep -q "InputError.*not an app id" && echo "$OUT3" | grep -q InputError && [ "$(count $A)" = 6 ]'
+for n in 1 8; do
+  P=; L=; OKS=0
+  for i in 1 2 3; do
+    OUT=$(rel publish $A-mib$n "$n MiB"); P="$P $(echo "$OUT" | jf ms)"; H=$(echo "$OUT" | jf sha256)
+    OUT=$(rel load $A-mib$n); L="$L $(echo "$OUT" | jf ms)"; [ "$(echo "$OUT" | jf sha256)" = "$H" ] && echo "$OUT" | grep -q '"hashOk":true' && OKS=$((OKS+1))
+  done
+  echo "   $n MiB: publish$P ms, load$L ms"
+  check "an artifact of $n MiB: published and loaded whole, three times" '[ $OKS = 3 ]'
+done
+OUT=$(rel publish $A-mib30 "30 MiB")
+check "an artifact of 30 MiB: refused (RivetKit's message caps; 10 MiB here)" 'echo "$OUT" | grep -q LimitError'
+rel remix $A $A-d1 >/dev/null; for i in $(seq 2 16); do rel remix $A-d$((i-1)) $A-d$i >/dev/null; done
+OUT=$(rel remix $A-d16 $A-d17)
+check "a remix 17 deep, past Rivet's fork depth: refused, no clone" 'echo "$OUT" | grep -q "LimitError.*fork depth" && [ "$(rel load $A-d16 | jf release)" = "$R2" ] && rel load $A-d17 | grep -q "\"release\":null"'
+
 if [ "${SELFHOST:-0}" = 1 ]; then
   echo "== self-hosted: grove is a node of the rivet-cp control plane"
   RT=$(cat /root/rivet-cp/token)
