@@ -17,7 +17,8 @@ mod common;
 
 use common::Git;
 use grove_format::object::{
-    ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit, parse_tree, tag_target,
+    ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit, parse_tree,
+    tag_target,
 };
 
 /// Two branches merged, a nested tree, an executable, a symlink and an annotated tag.
@@ -154,4 +155,34 @@ fn reads_uppercase_hex_in_a_commit_and_a_tag_as_git_does_and_writes_it_lowercase
             .replace(&tree.to_hex().to_uppercase(), &tree.to_hex())
             .as_bytes()
     );
+}
+
+#[test]
+fn refuses_the_trees_gits_own_walker_refuses_and_reads_the_rest() {
+    let git = Git::new();
+    let blob = git.run_with(b"hi", &["hash-object", "-w", "--stdin"]);
+    let id = ObjectId::from_hex(blob.as_bytes()).unwrap();
+    // One entry each: its mode and name, and what git's walker and this module make of it.
+    let cases: [(&str, Result<(), ObjectError>); 7] = [
+        ("abc a", Err(ObjectError::BadMode)),
+        (" a", Err(ObjectError::BadMode)),
+        ("100648 a", Err(ObjectError::BadMode)),
+        ("100644 ", Err(ObjectError::EmptyName)),
+        // fsck warns of these; the walker reads them.
+        ("0100644 a", Ok(())),
+        ("040000 d", Ok(())),
+        ("100644 a/b", Ok(())),
+    ];
+
+    for (entry, want) in cases {
+        let tree = [entry.as_bytes(), b"\0", &id.0].concat();
+        let written = git.run_with(
+            &tree,
+            &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        );
+        let listed = git.try_bytes(b"", &["ls-tree", &written]);
+
+        assert_eq!(listed.is_ok(), want.is_ok(), "{entry:?}: {listed:?}");
+        assert_eq!(parse_tree(&tree).map(|_| ()), want, "{entry:?}");
+    }
 }

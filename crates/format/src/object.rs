@@ -25,8 +25,11 @@
 //! <message>                  <message>
 //! ```
 //!
-//! What makes an object well formed is fsck's job, not this module's: these read what is there
-//! and refuse only what they cannot read.
+//! These refuse what git's own readers refuse: a tree entry whose mode is not octal digits, or
+//! whose name is empty, as git's tree walker does (`git ls-tree` says "malformed mode in tree
+//! entry" and "empty filename in tree entry"). What else makes an object well formed (entries
+//! in order, a name without a slash, a mode without a leading zero) is fsck's job, not this
+//! module's: the walker reads such objects, and so does this.
 
 use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
@@ -142,6 +145,10 @@ impl fmt::Debug for ObjectId {
 pub enum ObjectError {
     /// A tree ends inside an entry.
     TruncatedTree,
+    /// A tree entry's mode is not one or more octal digits.
+    BadMode,
+    /// A tree entry's name is empty.
+    EmptyName,
     /// A commit's `tree` or `parent` line does not hold an id.
     BadCommit,
 }
@@ -152,6 +159,8 @@ impl ObjectError {
     pub fn code(&self) -> &'static str {
         match *self {
             Self::TruncatedTree => "object.truncated_tree",
+            Self::BadMode => "object.bad_mode",
+            Self::EmptyName => "object.empty_name",
             Self::BadCommit => "object.bad_commit",
         }
     }
@@ -161,6 +170,8 @@ impl fmt::Display for ObjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TruncatedTree => write!(f, "truncated tree entry"),
+            Self::BadMode => write!(f, "malformed mode in tree entry"),
+            Self::EmptyName => write!(f, "empty filename in tree entry"),
             Self::BadCommit => write!(f, "commit with a bad tree or parent line"),
         }
     }
@@ -229,13 +240,22 @@ impl<'a> Iterator for Entries<'a> {
     }
 }
 
-/// The first entry of `tree`, and the bytes after it.
+/// The first entry of `tree`, and the bytes after it, checked as git's `decode_tree_entry`
+/// checks them.
 fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
     let (mode, after) = split_at_byte(tree, b' ')?;
     let (name, after) = split_at_byte(after, 0)?;
     let (&id, rest) = after
         .split_first_chunk()
         .ok_or(ObjectError::TruncatedTree)?;
+
+    if mode.is_empty() || !mode.iter().all(|b| (b'0'..=b'7').contains(b)) {
+        return Err(ObjectError::BadMode);
+    }
+
+    if name.is_empty() {
+        return Err(ObjectError::EmptyName);
+    }
 
     Ok((
         Entry {
@@ -262,7 +282,8 @@ fn split_at_byte(bytes: &[u8], byte: u8) -> Result<(&[u8], &[u8]), ObjectError> 
 ///
 /// # Errors
 ///
-/// [`ObjectError::TruncatedTree`] if the tree ends inside an entry.
+/// [`ObjectError::TruncatedTree`] if the tree ends inside an entry, [`ObjectError::BadMode`]
+/// or [`ObjectError::EmptyName`] for an entry git's tree walker refuses.
 pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry<'_>>, ObjectError> {
     entries(data).collect()
 }

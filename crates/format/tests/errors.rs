@@ -85,17 +85,24 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
 }
 
 fn object_errors() -> Vec<(ObjectError, &'static str)> {
-    [ObjectError::TruncatedTree, ObjectError::BadCommit]
-        .into_iter()
-        .map(|e| {
-            let code = match e {
-                ObjectError::TruncatedTree => "object.truncated_tree",
-                ObjectError::BadCommit => "object.bad_commit",
-            };
+    [
+        ObjectError::TruncatedTree,
+        ObjectError::BadMode,
+        ObjectError::EmptyName,
+        ObjectError::BadCommit,
+    ]
+    .into_iter()
+    .map(|e| {
+        let code = match e {
+            ObjectError::TruncatedTree => "object.truncated_tree",
+            ObjectError::BadMode => "object.bad_mode",
+            ObjectError::EmptyName => "object.empty_name",
+            ObjectError::BadCommit => "object.bad_commit",
+        };
 
-            (e, code)
-        })
-        .collect()
+        (e, code)
+    })
+    .collect()
 }
 
 fn zlib_errors() -> Vec<(ZlibError, &'static str)> {
