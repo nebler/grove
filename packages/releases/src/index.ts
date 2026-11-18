@@ -411,10 +411,16 @@ export class Releases {
     return repo.diff(a, b);
   }
 
-  /** A new app `to` with `from`'s source, releases and active release; it diverges from here. */
+  /**
+   * A new app `to` with `from`'s source, releases and active release; it diverges from here.
+   * `from` needs an active release: an app without one has nothing for its copy to load.
+   */
   async remix(from: string, to: string): Promise<void> {
-    await this.#repo(from);
+    const repo = await this.#repo(from);
+
     checkAppId(to);
+
+    if ((await repo.resolve(ACTIVE)) === null) throw new NotFoundError(`app ${from} has no release to remix`);
 
     if ((await this.#host.open(to, false)) !== null) throw new InputError(`app ${to} exists`);
 

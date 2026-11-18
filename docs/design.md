@@ -314,15 +314,16 @@ attempt, or of a reconnect, and it is what keeps a move from being missed.
 
 **Remix**: Rivet's fork of the app's actor, retried while Rivet answers "overloaded", as a fork in
 the namespace is (121 ms on the VPS). The remix's `active` is its source's, so it loads at once,
-without a build, and diverges from there. A remix reads the source's `source`, `releases` and
-`active` as it begins. It guarantees: on success, the target exists and is a copy of the source
-(its three refs were the source's as read then); a target someone else made is never reported as
-this remix's, but a conflict. Rivet answers `duplicate_key` when the target exists. Without an
-earlier overloaded answer, someone else made it: a conflict. After one, whether that try made the
-child is not something Rivet says, so the remix reads the target's refs: equal to the source's as
-read when the remix began, success; different, or unreadable, a conflict. Two remixes of one
-source onto one id at once may then both succeed: the target is the copy each asked for. A publish
-on the source between the read and the fork can make a remix that did copy report a conflict.
+without a build, and diverges from there. The source needs an active release: an app without one
+has nothing for its copy to load, and its remix is refused. On success the target exists and is a
+copy of the source as it was when Rivet's fork ran: a publish that lands on the source while a
+remix is under way may or may not be in the copy. Rivet answers `duplicate_key` when the target
+exists. Without an earlier overloaded answer, someone else made it: a conflict. After one, whether
+that try made the child is not something Rivet says, so the remix compares the target's `source`,
+`releases` and `active` with the source's as it read them when it began: equal, the target is the
+copy this remix asked for, whoever made it, and that is success; different, or unreadable, a
+conflict. So two remixes of one source onto one id at once may both succeed, and a publish on the
+source between the read and the fork can make a remix that did copy report a conflict.
 
 **gc**: every release stays reachable from `releases`, so gc never deletes one history names.
 

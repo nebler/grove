@@ -233,6 +233,13 @@ describe("releases", () => {
     assert.equal(text((await host.repo("app").read(s3, "b/c.ts")) ?? undefined), "dir again");
     assert.deepEqual((await host.repo("app").list(s3, "")).map((e) => e.name), ["a", "b"]);
     assert.deepEqual((await host.repo("app").list(s3, "b")).map((e) => e.name), ["c.ts"]);
+
+    // Names that sort between a file and what is written under it don't hide that it became a directory.
+    const s4 = await releases.saveSource("app", { "a-b": "1", "a.b": "2", "a/c": "3" });
+
+    // In git's tree order, where a directory sorts as its name with a slash.
+    assert.deepEqual((await host.repo("app").list(s4, "")).map((e) => e.name), ["a-b", "a.b", "a"]);
+    assert.equal(text((await host.repo("app").read(s4, "a/c")) ?? undefined), "3");
   });
 
   it("a source with a path over 4,096 bytes or over 2,000 files is refused at once, its app not even created", async () => {
@@ -319,7 +326,7 @@ describe("releases", () => {
   });
 
   it("a remix loads the same artifact under the new id, then diverges", async () => {
-    const { releases } = setup();
+    const { host, releases } = setup();
     const { release } = await releases.publishRelease(input("app", "v1"));
 
     await releases.remix("app", "fork");
@@ -339,6 +346,11 @@ describe("releases", () => {
     // Onto an app that exists, or from one that doesn't: refused.
     await assert.rejects(releases.remix("app", "fork"), /exists/);
     await assert.rejects(releases.remix("none", "other"), NotFoundError);
+
+    // From an app with a source and no release: refused, nothing made.
+    await releases.saveSource("unpublished", { "a.ts": "1" });
+    await assert.rejects(releases.remix("unpublished", "copy"), /no release to remix/);
+    assert.equal(host.repos.has("copy"), false);
   });
 
   it("gc after several publishes and a rollback collects nothing history names", async () => {

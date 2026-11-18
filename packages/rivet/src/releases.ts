@@ -239,6 +239,8 @@ export class RivetWatch implements Watch {
       };
 
       const connect = () => {
+        if (stopped) return;
+
         const c = handle.connect();
         // A disposed connection's late events do nothing.
         const current = () => !stopped && conn === c;
