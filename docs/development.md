@@ -1,0 +1,30 @@
+# Development and checks
+
+The direct Node workflow and check instructions previously in the README.
+
+## Run directly with Node
+
+Needs Node 22 and pnpm. Without `RIVET_ENDPOINT`, RivetKit starts a local engine.
+
+```sh
+pnpm install
+cd packages/rivet && npx tsx src/server.ts            # git on http://localhost:8787/<namespace>/<repo>.git
+```
+
+In a second terminal, from `packages/rivet`:
+
+```sh
+npx tsx scripts/api.ts demo create hello              # prints the remote and a write token
+git -C ~/some-repo push http://x:<token>@localhost:8787/demo/hello.git main
+npx tsx scripts/api.ts demo fork hello hello-fork     # prints the fork's remote and token
+git clone http://x:<fork token>@localhost:8787/demo/hello-fork.git
+npx tsx scripts/api.ts demo/hello-fork log main       # the file API: read, list, commit, log, diff
+npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's reads, in its shapes
+```
+
+## Checks
+
+- `pnpm check`: strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests. `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions. Real git is the oracle for hostile objects, names and trees.
+- `scripts/e2e.sh`: real git and curl against a running instance, including a push stopped at a hook and a server killed during it. The recorded result is [e2e-result.txt](../e2e-result.txt).
+- With Podman on a server, set `GROVE_HOST` for SSH, run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh`. Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server. `BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once.
+- `scripts/perf.sh`: compares an isolated instance with plain git. See [the method and rerun instructions](perf.md).
