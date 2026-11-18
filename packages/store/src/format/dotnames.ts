@@ -154,12 +154,19 @@ function isNtfsDot(b: Buffer, s: number, name: string, hash: string): boolean {
 /** Where each part after a backslash starts: NTFS reads `a\b` as a path. */
 const afterBackslashes = (b: Buffer) => [...b.entries()].flatMap(([i, c]) => (c === 0x5c ? [i + 1] : []));
 
+/**
+ * Every spelling above holds a `.` (HFS+'s and NTFS's `.git…`) or a `~` (the short names), so a
+ * name with neither, which is most names, is none of them: found without walking it.
+ */
+const plain = (name: Buffer) => !name.includes(0x2e) && !name.includes(0x7e);
+
 /** A name git reads as .git (fsck's hasDotgit). */
-export const isDotGit = (name: Buffer) => isHfsDot(name, "git") || [0, ...afterBackslashes(name)].some((s) => isNtfsDotGit(name, s));
+export const isDotGit = (name: Buffer) =>
+  !plain(name) && (isHfsDot(name, "git") || [0, ...afterBackslashes(name)].some((s) => isNtfsDotGit(name, s)));
 
 /** A name git reads as .gitmodules: it must be a file, and git checks what it says. */
 export const isDotGitmodules = (name: Buffer) =>
-  isHfsDot(name, "gitmodules") || [0, ...afterBackslashes(name)].some((s) => isNtfsDot(name, s, "gitmodules", "gi7eba"));
+  !plain(name) && (isHfsDot(name, "gitmodules") || [0, ...afterBackslashes(name)].some((s) => isNtfsDot(name, s, "gitmodules", "gi7eba")));
 
 /** A name git reads as .gitattributes. */
-export const isDotGitattributes = (name: Buffer) => isHfsDot(name, "gitattributes") || isNtfsDot(name, 0, "gitattributes", "gi7d29");
+export const isDotGitattributes = (name: Buffer) => !plain(name) && (isHfsDot(name, "gitattributes") || isNtfsDot(name, 0, "gitattributes", "gi7d29"));
