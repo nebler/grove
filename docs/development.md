@@ -25,6 +25,7 @@ npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's re
 ## Checks
 
 - `pnpm check`: strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests. `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions. Real git is the oracle for hostile objects, names and trees.
+- `cargo test`: the Rust crate in `crates/format`, which so far holds git's deltas. Nothing runs it in the server yet. Its test of real git deltas reads a file that `pnpm tsx packages/store/scripts/delta-vectors.ts` writes.
 - `scripts/e2e.sh`: real git and curl against a running instance, including a push stopped at a hook and a server killed during it. The recorded result is [e2e-result.txt](../e2e-result.txt).
 - With Podman on a server, set `GROVE_HOST` for SSH, run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh`. Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server. `BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once.
 - `scripts/perf.sh`: compares an isolated instance with plain git. See [the method and rerun instructions](perf.md).

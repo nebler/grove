@@ -1,0 +1,344 @@
+//! Git's deltas: a result made of copies from a base object and inserted bytes.
+//!
+//! A delta is two sizes and then instructions:
+//!
+//! ```text
+//! <size of the base> <size of the result> <instruction>...
+//! ```
+//!
+//! Each size is a varint: 7 bits a byte, lowest bits first, the high bit set on every byte but
+//! the last. An instruction is one byte, and its high bit says which kind it is:
+//!
+//! ```text
+//! 1sssoooo  copy: each set `o` bit means one byte of the offset follows, each set `s` bit
+//!           one byte of the size, lowest byte first. A size of 0 means 65,536.
+//! 0nnnnnnn  insert: the next `n` bytes of the delta itself, 1 to 127 of them.
+//! 00000000  reserved: git refuses it, and so does this.
+//! ```
+//!
+//! The delta comes from whoever pushed, so every byte of it is checked: nothing here trusts a
+//! size, an offset or a length it has read.
+
+use std::fmt;
+
+/// The most bytes a size may take. 8 bytes hold 56 bits, which fit a `u64` with room to spare,
+/// so adding them up cannot overflow. The TypeScript reader has the same bound.
+const VARINT_BYTES: u32 = 8;
+
+/// What a copy's size of 0 stands for.
+const COPY_SIZE_OF_ZERO: u64 = 0x10000;
+
+/// Why a delta was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaError {
+    /// The delta ends inside a size or an instruction.
+    Truncated,
+    /// A size takes more than 8 bytes.
+    SizeTooLong,
+    /// The delta was made for a base of another size.
+    WrongBase { declared: u64, actual: usize },
+    /// The result would be larger than the caller allows.
+    TooLarge { declared: u64, max: usize },
+    /// A copy reaches past the end of the base.
+    CopyOutOfRange,
+    /// The reserved instruction 0.
+    ReservedOp,
+    /// The instructions make more or fewer bytes than the delta declared.
+    WrongSize,
+}
+
+impl fmt::Display for DeltaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Truncated => write!(f, "delta ends inside a size or an instruction"),
+            Self::SizeTooLong => write!(f, "delta size takes over {VARINT_BYTES} bytes"),
+            Self::WrongBase { declared, actual } => {
+                write!(
+                    f,
+                    "delta is for a base of {declared} bytes, this one has {actual}"
+                )
+            }
+            Self::TooLarge { declared, max } => {
+                write!(f, "delta makes {declared} bytes, over the {max} allowed")
+            }
+            Self::CopyOutOfRange => write!(f, "delta copy out of range"),
+            Self::ReservedOp => write!(f, "bad delta instruction 0"),
+            Self::WrongSize => write!(f, "delta result size mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for DeltaError {}
+
+/// The part of a delta not read yet. Reading moves its start forward; nothing is copied.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Result<u8, DeltaError> {
+        let (&first, rest) = self.rest.split_first().ok_or(DeltaError::Truncated)?;
+
+        self.rest = rest;
+
+        Ok(first)
+    }
+
+    /// The next `n` bytes. They borrow from the delta (`'a`), not from this reader, so the
+    /// caller can keep them while it reads on.
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DeltaError> {
+        if n > self.rest.len() {
+            return Err(DeltaError::Truncated);
+        }
+
+        let (head, rest) = self.rest.split_at(n);
+
+        self.rest = rest;
+
+        Ok(head)
+    }
+
+    fn varint(&mut self) -> Result<u64, DeltaError> {
+        let mut value = 0u64;
+
+        for i in 0..VARINT_BYTES {
+            let byte = self.byte()?;
+
+            value |= u64::from(byte & 0x7f) << (7 * i);
+
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+
+        Err(DeltaError::SizeTooLong)
+    }
+
+    /// A copy's offset or size: for each of the `count` bits of `mask` that is set, from the
+    /// lowest, one byte follows, and it is that byte of the number.
+    fn sparse(&mut self, mask: u8, count: u32) -> Result<u64, DeltaError> {
+        let mut value = 0u64;
+
+        for i in 0..count {
+            if mask & (1 << i) != 0 {
+                value |= u64::from(self.byte()?) << (8 * i);
+            }
+        }
+
+        Ok(value)
+    }
+}
+
+/// Builds the object `delta` describes from `base`.
+///
+/// `max_result` is the largest result the caller accepts. It is checked before anything is
+/// allocated, because the size is the pusher's claim: without the bound, 9 bytes of delta could
+/// ask for 64 petabytes.
+///
+/// # Errors
+///
+/// A [`DeltaError`] saying what is wrong with the delta, the base or the size. Nothing here
+/// panics on any input.
+pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, DeltaError> {
+    let mut delta = Reader { rest: delta };
+    let declared = delta.varint()?;
+
+    // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+    if declared != base.len() as u64 {
+        return Err(DeltaError::WrongBase {
+            declared,
+            actual: base.len(),
+        });
+    }
+
+    let declared = delta.varint()?;
+
+    if declared > max_result as u64 {
+        return Err(DeltaError::TooLarge {
+            declared,
+            max: max_result,
+        });
+    }
+
+    // At most `max_result`, which is a `usize`.
+    let size = declared as usize;
+    let mut out = Vec::with_capacity(size);
+
+    while !delta.rest.is_empty() {
+        let op = delta.byte()?;
+        let piece = if op & 0x80 != 0 {
+            let offset = delta.sparse(op, 4)?;
+            let length = match delta.sparse(op >> 4, 3)? {
+                0 => COPY_SIZE_OF_ZERO,
+                n => n,
+            };
+            // Under 2^32 plus at most 2^24: far from overflowing a `u64`.
+            let end = offset + length;
+
+            if end > base.len() as u64 {
+                return Err(DeltaError::CopyOutOfRange);
+            }
+
+            // Both are at most `base.len()`, which is a `usize`.
+            &base[offset as usize..end as usize]
+        } else if op != 0 {
+            delta.take(usize::from(op))?
+        } else {
+            return Err(DeltaError::ReservedOp);
+        };
+
+        if piece.len() > size - out.len() {
+            return Err(DeltaError::WrongSize);
+        }
+
+        out.extend_from_slice(piece);
+    }
+
+    if out.len() != size {
+        return Err(DeltaError::WrongSize);
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &[u8] = b"hello, world";
+    const NO_LIMIT: usize = usize::MAX;
+
+    /// `apply` on `BASE`.
+    fn on_base(delta: &[u8]) -> Result<Vec<u8>, DeltaError> {
+        apply(BASE, delta, NO_LIMIT)
+    }
+
+    #[test]
+    fn copies_from_the_base_and_inserts_new_bytes() {
+        // Base of 12 bytes, result of 12. 0x90: a copy with one size byte and no offset byte,
+        // so 7 bytes from offset 0. Then an insert of 5.
+        let delta = [&[12, 12, 0x90, 7, 5][..], b"there"].concat();
+
+        assert_eq!(on_base(&delta).unwrap(), b"hello, there");
+    }
+
+    #[test]
+    fn reads_an_offset_and_a_size_of_several_bytes() {
+        let base: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        // Base size 70,000 and result size 300 as varints. 0xb3: offset bytes 0 and 1, size
+        // bytes 0 and 1. Offset 0x0102 = 258, size 0x012c = 300.
+        let delta = [0xf0, 0xa2, 0x04, 0xac, 0x02, 0xb3, 0x02, 0x01, 0x2c, 0x01];
+
+        assert_eq!(apply(&base, &delta, NO_LIMIT).unwrap(), &base[258..558]);
+    }
+
+    #[test]
+    fn a_copy_size_of_zero_means_65536() {
+        let base = vec![7u8; 0x10000];
+        // Both sizes are 65,536. 0x80: a copy with no offset byte and no size byte.
+        let delta = [0x80, 0x80, 0x04, 0x80, 0x80, 0x04, 0x80];
+
+        assert_eq!(apply(&base, &delta, NO_LIMIT).unwrap(), base);
+    }
+
+    #[test]
+    fn makes_an_empty_result() {
+        assert_eq!(on_base(&[12, 0]).unwrap(), b"");
+    }
+
+    #[test]
+    fn refuses_a_delta_for_another_base() {
+        assert_eq!(
+            on_base(&[5, 1, 1, b'A']),
+            Err(DeltaError::WrongBase {
+                declared: 5,
+                actual: 12
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_a_copy_past_the_end_of_the_base() {
+        assert_eq!(
+            on_base(&[12, 20, 0x90, 20]),
+            Err(DeltaError::CopyOutOfRange)
+        );
+        // Offset 12 is the end of the base: a copy of 1 byte from there is out of range.
+        assert_eq!(
+            on_base(&[12, 1, 0x91, 12, 1]),
+            Err(DeltaError::CopyOutOfRange)
+        );
+    }
+
+    #[test]
+    fn refuses_the_reserved_instruction() {
+        assert_eq!(on_base(&[12, 1, 0]), Err(DeltaError::ReservedOp));
+    }
+
+    #[test]
+    fn refuses_a_result_of_another_size_than_declared() {
+        assert_eq!(
+            on_base(&[12, 5, 0x90, 2]),
+            Err(DeltaError::WrongSize),
+            "fewer bytes"
+        );
+        assert_eq!(
+            on_base(&[12, 1, 0x90, 2]),
+            Err(DeltaError::WrongSize),
+            "more bytes, by a copy"
+        );
+        assert_eq!(
+            on_base(&[12, 1, 2, b'a', b'b']),
+            Err(DeltaError::WrongSize),
+            "more bytes, by an insert"
+        );
+    }
+
+    #[test]
+    fn refuses_a_delta_that_ends_early() {
+        assert_eq!(on_base(&[]), Err(DeltaError::Truncated), "no base size");
+        assert_eq!(on_base(&[12]), Err(DeltaError::Truncated), "no result size");
+        assert_eq!(
+            on_base(&[12, 0x80]),
+            Err(DeltaError::Truncated),
+            "inside a size"
+        );
+        assert_eq!(
+            on_base(&[12, 7, 0x90]),
+            Err(DeltaError::Truncated),
+            "a copy without its size byte"
+        );
+        assert_eq!(
+            on_base(&[12, 3, 3, b'a']),
+            Err(DeltaError::Truncated),
+            "an insert of 3 with 1 left"
+        );
+    }
+
+    #[test]
+    fn refuses_a_size_of_more_than_8_bytes() {
+        assert_eq!(on_base(&[0x80; 9]), Err(DeltaError::SizeTooLong));
+    }
+
+    #[test]
+    fn refuses_a_result_over_the_limit_before_allocating() {
+        // A result of 2^49 bytes, claimed in 8 bytes: seven that hold no bits, then bit 49.
+        let delta = [12, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+
+        assert_eq!(
+            apply(BASE, &delta, 1 << 20),
+            Err(DeltaError::TooLarge {
+                declared: 1 << 49,
+                max: 1 << 20
+            })
+        );
+        assert_eq!(
+            apply(BASE, &[12, 12, 0x90, 12], 11),
+            Err(DeltaError::TooLarge {
+                declared: 12,
+                max: 11
+            })
+        );
+        assert_eq!(apply(BASE, &[12, 12, 0x90, 12], 12).unwrap(), BASE);
+    }
+}
