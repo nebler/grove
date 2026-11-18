@@ -3,7 +3,7 @@
 // these environment variables, read by its native module, are what work. They are undocumented,
 // so the one RivetKit reports back is checked on the first repo that wakes, and a warning says
 // when it is ignored (a RivetKit upgrade may rename it). scripts/dev.sh sets them; the pager
-// settings it adds (unless GROVE_LOW_MEMORY=0) aren't reported by RivetKit, so they can't be checked.
+// settings GROVE_LOW_MEMORY=1 adds aren't reported by RivetKit, so they can't be checked.
 import type { Log } from "grove-store";
 
 /** Pages in each actor's VFS page cache (RivetKit's default: 131,072). */
