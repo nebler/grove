@@ -29,8 +29,9 @@ export class ArtifactsError extends Error {
   constructor(
     readonly code: ArtifactsErrorCode,
     message: string,
+    cause?: Error,
   ) {
-    super(message);
+    super(message, { cause });
     this.numericCode = NUMERIC[code];
   }
 }
@@ -41,7 +42,8 @@ export function fail(code: ArtifactsErrorCode, message: string): never {
 
 /**
  * The Artifacts error for anything a call threw: ours as they are, the store's by what they
- * mean, and anything else as INTERNAL_ERROR, so callers always get a code.
+ * mean, and anything else as INTERNAL_ERROR, so callers always get a code. An unexpected error's
+ * text stays out of the message (it may name SQL or storage); it is the cause, for the host's log.
  */
 export function toArtifactsError(e: Error): ArtifactsError {
   if (e instanceof ArtifactsError) return e;
@@ -52,5 +54,5 @@ export function toArtifactsError(e: Error): ArtifactsError {
 
   if (e instanceof NotFoundError) return new ArtifactsError("NOT_FOUND", message);
 
-  return new ArtifactsError("INTERNAL_ERROR", message);
+  return new ArtifactsError("INTERNAL_ERROR", "internal error", e);
 }

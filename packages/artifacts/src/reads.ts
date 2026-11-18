@@ -3,6 +3,7 @@
 // Hosts check the arguments first (input.ts: logOpts, checkHash, fileArgs). The store hides what
 // no ref has reached (a refused push's objects in quarantine, a fork's dropped branches), so
 // these do too.
+import { isUtf8 } from "node:buffer";
 import { type CommitInfo, LimitError, type Repository, type TreeEntry } from "grove-store";
 import { fail, toArtifactsError } from "./errors.js";
 import type { CheckedLog, FileArgs } from "./input.js";
@@ -48,15 +49,19 @@ interface Signature {
   at: number;
 }
 
-/** "Name <email> 1700000000 +0100", as `git fsck --strict` lets it be stored, into its parts. */
+/**
+ * "Name <email> 1700000000 +0100", as `git fsck --strict` lets it be stored, into its parts. fsck
+ * lets a date reach 2^63, so one past 2^53 is the nearest number; the name loses the spaces git
+ * strips (ASCII ones), not every character JavaScript calls a space.
+ */
 function signature(line: string, what: string): Signature {
   const lt = line.indexOf("<");
   const gt = line.indexOf(">", lt);
   const at = Number(/^ (\d+) [+-]\d{4}$/.exec(line.slice(gt + 1))?.[1]);
 
-  if (lt < 0 || gt < 0 || !Number.isSafeInteger(at)) fail("INTERNAL_ERROR", `the commit's ${what} line is malformed`);
+  if (lt < 0 || gt < 0 || !Number.isFinite(at)) fail("INTERNAL_ERROR", `the commit's ${what} line is malformed`);
 
-  return { who: { name: line.slice(0, lt).trimEnd(), email: line.slice(lt + 1, gt) }, at };
+  return { who: { name: line.slice(0, lt).replace(/[ \t\n\v\f\r]+$/, ""), email: line.slice(lt + 1, gt) }, at };
 }
 
 export function commitMetadata(c: CommitInfo): CommitMetadata {
@@ -105,22 +110,12 @@ export function treeEntry(e: TreeEntry): ArtifactsTreeEntry {
   return { name: e.name, mode: m.mode, hash: e.oid, type: m.type };
 }
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
-
 /**
  * Text or bytes, never a type a browser would run (HTML, SVG, JavaScript): UTF-8 without a NUL
  * is text/plain, anything else application/octet-stream. The name's extension is never read.
  */
 export function contentType(bytes: Uint8Array): string {
-  if (bytes.includes(0)) return BINARY;
-
-  try {
-    utf8.decode(bytes);
-
-    return TEXT;
-  } catch {
-    return BINARY;
-  }
+  return !bytes.includes(0) && isUtf8(bytes) ? TEXT : BINARY;
 }
 
 /**

@@ -31,6 +31,10 @@ describe("reads", () => {
     assert.deepEqual(commitMetadata(commit(" <e@x> 1700000000 -0700")).author, { name: "", email: "e@x" });
     assert.equal(commitMetadata(commit("A B <e@x> 1700000000 -0700")).authoredAt, 1700000000);
     assert.equal(commitMetadata(commit("a <e> 0 +0000", "")).message, "");
+    assert.equal(commitMetadata(commit("a <e> 0 +0000", "no newline")).message, "no newline");
+    assert.equal(commitMetadata(commit("a <e> 0 +0000", "two\n\n")).message, "two\n");
+    assert.equal(commitMetadata(commit("a <e> 9007199254740993 +0000")).authoredAt, 2 ** 53);
+    assert.deepEqual(commitMetadata(commit("A\u00a0\u3000  <e> 0 +0000")).author, { name: "A\u00a0\u3000", email: "e" });
     assert.throws(() => commitMetadata(commit("no email 0 +0000")), code("INTERNAL_ERROR"));
     assert.throws(() => commitMetadata(commit("a <e> soon +0000")), code("INTERNAL_ERROR"));
   });

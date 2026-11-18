@@ -1,0 +1,33 @@
+# Two reviews of the reads (4eedd79..6309890), 2026-11-18
+
+Both read the six commits that added Cloudflare's reads, from git only, and ran nothing. The fixes
+are in the commit that adds this file.
+
+| | Sol (GPT-6.1) | Opus 5.5 |
+|---|---|---|
+| correctness | 7 | 8 |
+| readability | 9 | 8 |
+| performance | 8 | 7 |
+| tests | 8 | 8 |
+| overall | 8 | 8 |
+
+Neither found a way for a caller's arguments to read a quarantined object, an object a fork
+dropped, or another incarnation's data, nor a caller left expecting `tokenExpiresAt` or
+mishandling `CREATE_IN_PROGRESS`.
+
+## Findings, and what was done
+
+| Finding | Who | Done |
+|---|---|---|
+| A commit dated past 2^53 (fsck lets a date reach 2^63) made `readCommit` and every `log` page holding it INTERNAL_ERROR (`reads.ts`, `Number.isSafeInteger`). Sol: blocker. | both | Fixed: any finite number; listed under "Not confirmed". |
+| A name lost every character JavaScript calls a space (U+00A0, U+3000), where git strips ASCII ones (`trimEnd`). Sol: blocker; Opus: nit. | both | Fixed: ASCII spaces only. |
+| An unexpected error's text reached the caller as INTERNAL_ERROR's message (`errors.ts`, `toArtifactsError`). Older than these commits; no caller's argument triggers it. | both | Fixed: a fixed message, the error as its `cause` for the host's log. |
+| `log`, `readCommit` and `readTree` ran on the 1 GiB host-call meter, so a `log` of 1,000 commits with 1 MiB messages held about 1 GiB. | Opus | Fixed: the 64 MiB read meter, as `read` and `readBlob`. |
+| `contentType` decoded a whole file into a string to check it, doubling `readFile`'s peak. | Opus | Fixed: `isUtf8` from `node:buffer`. |
+| `readFile` counts tree entries along the whole path against one 262,144 limit; the doc said "a tree over 262,144 entries". | Opus | Doc corrected. |
+| The refused-push check did not cover `readTree`: a `treeById` that skipped the publication check would pass. | Opus | Check added to e2e. |
+| No test for a message without a trailing newline. | Opus | Unit assertion added. |
+| `readFile` reads `a//b`, `/a` and `a/` as the store's file API does. | Opus | Listed under "Not confirmed". |
+| An e2e check for MEMORY_LIMIT with a blob over 64 MiB pushed by git. | Sol | Not done: a push refuses a file over 32 MiB, so no such blob can be stored; the store's unit test covers the refusal and the adapter's the code. |
+| A `log` ref is capped at 1,000 characters, `readFile`'s at 4,096 bytes. | Opus | Left; the doc records both. |
+| `action(async () => …)` needs no `async`; `Signature`, `Mode`, `LogOpts` could be inline; `TEXT` and `BINARY` are exported for tests; a README line over the wrap width; `bytesAsBase64`'s value type in `api.ts`. | Opus | Left: no behaviour, and the working tree was in use. |
