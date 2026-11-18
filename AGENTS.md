@@ -20,20 +20,33 @@ A pack, an object, a delta, a ref name and a pkt-line come from whoever pushes. 
 
 `crates/` holds grove's Rust. From the repository root these must be clean: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, and `cargo check --target wasm32-unknown-unknown`.
 
+Follow, in this order: this file; the [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines) (its file for agents is [all.txt](https://microsoft.github.io/rust-guidelines/agents/all.txt)); the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/). Where they disagree with this file, this file wins.
+
 - **No async, no I/O, no threads** in `crates/format`. A function takes bytes and returns values or an error. Where the TypeScript calls back (to look something up, to store something), the Rust is a state machine the caller drives one step at a time.
 - **No `unsafe`.** The crate forbids it.
-- **No panics.** No `unwrap`, `expect`, `panic!`, `unreachable!`, unchecked indexing or unchecked arithmetic outside tests. The lints in `Cargo.toml` enforce this. An exception is an `#[allow]` on the one expression, with a comment saying why it cannot fail.
+- **No panics.** No `unwrap`, `expect`, `panic!`, `unreachable!`, `assert!`, unchecked indexing or unchecked arithmetic outside tests. The lints in `Cargo.toml` enforce this. An exception is `#[expect(clippy::..., reason = "...")]` on the one expression, never `#[allow]`: the reason says why it cannot fail, and the build says when the exception is no longer needed.
+- **No result dropped.** A `Result` is handled or returned. No `let _ =` on one.
 - **No lossy casts.** A number read from the input is a `u64` until it has been compared with a limit; then `usize::try_from`. Remember that `usize` is 32 bits on wasm32.
 - **Allocation can fail.** A buffer whose size comes from the input is reserved with `try_reserve_exact`, and a failure is an error.
-- **Errors are enums written by hand**, with `Display` and `std::error::Error`. No `anyhow`, no `thiserror`.
+- **Errors are enums written by hand**, with `Display` and `std::error::Error`. No `anyhow`, no `thiserror`. An error that wraps another returns it from `source()`. Every variant has a stable code (`code()`, such as `pack.not_a_pack`) that a binding hands to JavaScript unchanged, and keeps the offset or the id that locates the failure.
+- **One state, one shape.** Things that cannot both be true are variants of one enum, not two optional fields. Units that must not be mixed up (an offset in a pack, a distance back from one) are told apart by their types where a caller could swap them.
+- **Match every variant.** No `_ =>` arm on an enum of this crate: a new variant must be a compile error at every match.
 - **Borrow from the input** where it is natural, and say so: every struct or function with a lifetime has one line saying what borrows from what. Where a value is copied or owned instead, say who owns it.
-- **Plain code.** No macros beyond the standard derives. No generics or trait objects unless the code is clearly worse without them.
+- **Plain code.** No macros beyond the standard derives. No generics or trait objects unless the code is clearly worse without them. No clone that only quiets the borrow checker: say who owns the bytes instead.
+- **Deterministic.** No clocks, randomness, threads, printing or `HashMap`/`HashSet` (their order is not behaviour to rely on, and ids the pusher picks are their keys): `BTreeMap`. `clippy.toml` bans each with its reason.
+- **Small public surface.** A module exports what a caller needs and nothing else; the rest is private.
 - **Dependencies:** `sha1` and `flate2` with its pure-Rust backend. Anything else: ask first, and say why the standard library isn't enough.
+
+### Bindings
+
+A crate that exposes `crates/format` to JavaScript (a Node addon, a WebAssembly module) only translates types. Every check and every limit stays in the core crate, so both bindings behave the same, and one JavaScript test suite runs against both. An error crosses as its code and its message. Bytes are copied across the boundary and never borrowed past one call. A panic must not reach the host: the Node addon catches it at each exported function, and a reader that panicked, or a WebAssembly instance that trapped, is thrown away.
 
 ## Tests
 
 - A test's name is a sentence saying what holds. A test is short enough to read in one screen.
 - Every claim in a module's doc comment has a test that fails if the claim is false.
+- A test's expected value is written out or comes from git, never computed by the code under test or by a copy of its logic.
+- Compare whole values, not one field of them.
 - A bug found in review gets its test before its fix.
 
 ## Comments
