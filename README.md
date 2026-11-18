@@ -2,91 +2,83 @@
 
 grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database.
 It adds Cloudflare's Artifacts API and a release store for Rivet's Dynamic Apps.
+An agent's repository can be forked in about 150 ms, and an app's source and deployed release can be remixed or rolled back without a rebuild.
 
-Today it can:
+Independent project, with no affiliation with Rivet or Cloudflare.
 
-- Serve real `git clone`, fetch and push over HTTP.
-- Fork an actor in about 150 ms without copying repository contents, whatever their size; past 16 levels, a size-capped clone replaces the fork.
-- Provide Cloudflare's Artifacts Workers binding API except `import()`, with the gaps below.
-- Keep Dynamic Apps history, roll back a release and remix an app without rebuilding it.
+## What it ran into on Rivet
 
-Independent project, with no affiliation with Rivet or Cloudflare. Not published to npm.
+Built on RivetKit 3.1.1, grove ran into a number of things on the way:
 
-| Operation or cost | grove | Plain git | How measured |
-|---|---|---|---|
-| Whole-repository push | 8.8 s | 1.00 s | HTTP, median of 5 runs [P] |
-| Clone, awake / asleep | 3.3 s / 9.3 s | 0.66 s | 5 awake runs; 3 after 45 s idle [P] |
-| Push one small commit / fetch one | 126 ms / 141 ms | 71 ms / 66 ms | HTTP, median of 5 runs [P] |
-| Actor fork | 145 ms | n/a | Server's `forkMs`, 5 runs; 1.7 s through the CLI [P] |
-| Ten clones: time / peak memory | 22.2 s / 1,322 MiB | 3.0 s / 21 MiB | 3 runs; grove container includes its engine [P] |
-| After push: process / container memory | 428 / 859 MiB | under 1 MiB | Median of 5 runs [P]; native retention discussed below |
-| Deploy starter / changed version | 53.3 s / 52.0 s | n/a | One timed run; nearly all of it is Dynamic Apps' build [D] |
-| Rollback / remix / first remix response | 96 / 82 / 318 ms | n/a | One timed run; response fetched separately, no build [D] |
-| Demo server / container after run | 131 MiB RSS / 1.40 GB | n/a | Server heap 34 MiB; container includes build sandboxes and page cache [D] |
+- [Fork completion can have an ambiguous result](docs/rivet-notes.md#fork-completion-can-have-an-ambiguous-result): `overloaded`, then `duplicate_key` on retry, left the caller unable to tell whether the fork happened.
+- [Byte encoding can dwarf the bytes being sent](docs/rivet-notes.md#byte-encoding-can-dwarf-the-bytes-being-sent): sending 30 MiB used 740 MB of client heap; [a 12 MiB artifact failed as a 16 MiB result](docs/rivet-notes.md#action-transport-sets-the-release-artifact-limit), while 11 MiB loaded.
+- [Fork ancestry changes the cost of a fork](docs/rivet-notes.md#fork-ancestry-changes-the-cost-of-a-fork): the first pack planning through 16 forks took 59 s, with no API to flatten the chain.
+- [Raw request bodies are read whole](docs/rivet-notes.md#raw-request-bodies-are-read-whole), and [raw requests share the action timeout](docs/rivet-notes.md#raw-requests-share-the-action-timeout).
+- [Discovery and an absent actor fail in different ways](docs/rivet-notes.md#discovery-and-an-absent-actor-fail-in-different-ways): the client retried engine discovery without end when the engine was down.
 
-[P]: [perf.md, Now](docs/perf.md#now-2026-11-18-commit-a650156), `a650156`, 2026-11-18.
-VPS: 4 vCPU arm64, 8 GB. expressjs/express: 6,186 commits, 32,576 objects, 9.9 MiB pack.
-`scripts/perf.sh` compares grove with `git http-backend` on the same host; ranges and method are linked.
-[D]: [demo-result.txt](demo/dynamic-apps/demo-result.txt), same VPS specification and date,
-container limited to 2 GB and 2 CPUs. The result does not record a commit.
-The [memory profile](docs/perf.md#where-the-memory-is-2026-11-18) found about 150 MiB of native
-memory retained after push until actor sleep; it does not identify the exact allocation site.
+## Measurements
+
+| Operation | grove | Plain git |
+|---|---|---|
+| Actor fork | 145 ms | No equivalent |
+| Clone, awake / asleep | 3.3 s / 9.3 s | 0.66 s |
+| Whole-repository push | 8.8 s | 1.00 s |
+
+VPS, 4 vCPU arm64, 8 GB; expressjs/express, 32,576 objects, 9.9 MiB pack; `a650156`. [Method, ranges and other measurements](docs/perf.md#now-2026-11-18-commit-a650156).
+
+The fork took about 145 ms for those 32,576 objects using Rivet's copy-on-write actor fork, which copies nothing at fork time; the cost moves to the first read through a chain of forks.
+Past 16 levels, a size-capped copy replaces the repository fork.
+
+The process holds about 430 MiB after a whole-repository push; a heap profile puts grove's own live data at about 10 MiB.
+About 150 MiB is native memory released when the actor sleeps; its allocation site was not identified. [Memory measurements](docs/perf.md#where-the-memory-is-2026-11-18).
 
 ## Try it
 
-From a checkout, with git and Docker or Podman:
+From a checkout, with Docker or Podman and a configured git identity.
+Set `TOKEN` to the create result's token before cloning. The empty clone is expected.
 
 ```sh
 scripts/quickstart.sh up
 scripts/quickstart.sh api demo create hello
 git clone http://x:$TOKEN@localhost:8787/demo/hello.git
+cd hello && echo "hello from grove" > README.md
+git add README.md && git commit -m "first commit"
+git push origin HEAD:main && cd ..
 scripts/quickstart.sh api demo fork hello hello-fork
+scripts/quickstart.sh api demo/hello-fork read main README.md
 ```
 
-Set `TOKEN` to the create result's token before cloning. The empty clone is expected.
-[Quickstart](docs/quickstart.md) walks through a commit, push, fork and cleanup in one container.
-
-**Video: not recorded yet. The demo video will be linked here.**
+The last command prints `hello from grove`. [Quickstart and cleanup](docs/quickstart.md).
 
 ## How it is built
 
-- [`grove-store`](packages/store/src/index.ts): objects, refs, files, history, packs and garbage collection on SQL. Ref moves use compare-and-set, so a stale writer cannot overwrite a newer ref. This layer does not depend on Rivet.
-- [`grove-artifacts`](packages/artifacts/src/index.ts): namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
-- [`grove-rivet`](packages/rivet/src/registry.ts): namespace and repository actors on actor SQLite; actor fork for repository forks; sleep for idle repositories; scheduling for garbage collection; `branchMoved` events after ref moves. A front door routes git HTTP to repository actors.
-- [`grove-releases`](packages/releases/src/index.ts): source, release history and the active release as git branches. On Rivet each app has an actor; remix forks it, rollback moves its active ref, and events tell Dynamic Apps to reload. [The demo](demo/dynamic-apps/) uses the real package.
+- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQL. Ref moves use compare-and-set. It does not depend on Rivet.
+- [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
+- [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
+- [`grove-releases`](packages/releases/src/index.ts) keeps source, release history and the active release as git branches. Remix forks an app's actor; rollback moves its active ref. Events tell Dynamic Apps to reload. [The demo](demo/dynamic-apps/) uses this package.
 
-The same Artifacts layer also runs as `env.ARTIFACTS` in OpenOrange, a separate, unpublished Cloudflare-compatible runtime.
+The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own Cloudflare-compatible runtime, on a branch that has not been submitted.
 
 ## What it does not do
 
-A push is capped at 64 MiB and 50,000 objects; a file at 32 MiB. Past Rivet's 16-level fork depth,
-the clone fallback has the push cap. Release artifacts are capped at 10 MiB; remixes past that
-depth are refused. Release hooks trust their caller. The demo server has no authentication.
+A push is capped at 64 MiB and 50,000 objects; a file at 32 MiB. The copy past the fork-depth limit has the push cap.
+Release artifacts are capped at 10 MiB; remixes past the fork-depth limit are refused.
+Release hooks trust their caller. The demo server has no authentication.
 
-No `import()`, REST API, shallow clones, durable events, push protocol v2, Cloudflare folder-entry
-quotas or per-repository quotas. Events are broadcasts, so disconnected listeners miss them.
-No performance or behavior comparison has been made with Cloudflare's own service; API shapes
-and declarations are the reference. [Unconfirmed behavior](docs/design.md#not-confirmed-against-cloudflare)
-is listed explicitly, including read errors, path handling and size refusals.
+No `import()`, REST API, shallow clones, durable events, push protocol v2, Cloudflare folder-entry quotas or per-repository quotas.
+Disconnected listeners miss broadcasts. Fetches reuse pushed deltas; grove computes no new ones.
+There is no comparison with Cloudflare's service; its API shapes and declarations are the reference.
+[Unconfirmed behavior](docs/design.md#not-confirmed-against-cloudflare) includes read errors, path handling and size refusals.
 
-Grove computes no new deltas for fetches. Older database layouts have migration limits, and a
-crash during garbage collection can temporarily hide reachable objects from reads by id.
-[The contract and known limits](docs/design.md) spell these out.
-
-## What it ran into on Rivet
-
-Fork depth and slow inherited-page reads shaped the clone fallback and request timeouts.
-Storage overload around forks required retries and checks for ambiguous outcomes.
-Message limits, memory retained until sleep and watches keeping actors awake shaped the release host.
-[Notes from building on Rivet](docs/rivet-notes.md) give evidence, workarounds and questions.
+Older database layouts have migration limits.
+A crash during garbage collection can hide reachable objects from reads by id until the next garbage collection after wake.
+[The contract and known limits](docs/design.md#known-limits) give the details.
 
 ## Read more
 
-- [Design and contract](docs/design.md), including reads, releases, crash recovery and limits.
-- [Performance and method](docs/perf.md), including slower cases and experiments not kept.
-- [Development and checks](docs/development.md): the manual Node workflow and check instructions moved from this README. The latest [end-to-end result](e2e-result.txt) records 158 of 158 checks at `1e75a68`.
+- [Notes from building on Rivet](docs/rivet-notes.md): evidence, file pointers and workarounds.
+- [Design and contract](docs/design.md): reads, releases, crash recovery and limits.
+- [Performance and method](docs/perf.md): measurements and experiments not kept.
+- [Development and checks](docs/development.md), and the [end-to-end result](e2e-result.txt) at `1e75a68`.
 
-## How it was built
-
-Written with coding agents under the author's direction, and reviewed in rounds by two different
-models until neither found a blocker. What the reviews left open is in the design's known limits.
+Written with coding agents under the author's direction.

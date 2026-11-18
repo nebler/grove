@@ -34,6 +34,21 @@ Against the table before (below, `15223ed`, a load about as high): push 11.4 →
 4.2 → 3.3 s, asleep clone 11.6 → 9.3 s, ten clones 28.7 → 22.2 s. Memory did not move: the
 process after a push 422 → 428 MiB, ten clones 1,378 → 1,322 MiB. Why is the next section.
 
+## Dynamic Apps demo (2026-11-18)
+
+[demo-result.txt](../demo/dynamic-apps/demo-result.txt) records one timed run on the VPS,
+4 vCPU arm64, 8 GB, with the demo container limited to 2 GB and 2 CPUs. It does not record a commit.
+
+| Operation or cost | Measurement |
+|---|---|
+| Deploy starter / changed version | 53.3 s / 52.0 s |
+| Rollback / remix / first remix response | 96 / 82 / 318 ms |
+| Server / container after run | 131 MiB RSS / 1.40 GB |
+
+Deploy includes source storage, build and publish; nearly all of it is Dynamic Apps' build.
+Rollback and remix do not build; the first remix response was fetched separately.
+Server heap after the run was 34 MiB. Container memory includes build sandboxes and page cache.
+
 ## Where the memory is (2026-11-18)
 
 Measured with `scripts/perf.sh memory` (grove started with `scripts/perf/memory.cjs` preloaded)
