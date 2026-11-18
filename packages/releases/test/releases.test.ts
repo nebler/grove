@@ -200,13 +200,15 @@ describe("releases", () => {
 
   it("history names each release's source, and what changed between two releases is the diff of their sources", async () => {
     const { releases } = setup();
-    const s1 = await releases.saveSource("app", { "src/main.ts": "1", "src/old.ts": "x", "README.md": "hi" });
+    // JSON.parse makes `__proto__` an own key, as a file name from the network would be.
+    const s1 = await releases.saveSource("app", { "src/main.ts": "1", "src/old.ts": "x", "README.md": "hi", ...JSON.parse('{"__proto__":"p"}') });
     const r1 = await releases.publishRelease(input("app", "v1"));
     const s2 = await releases.saveSource("app", { "src/main.ts": "2", "src/new.ts": "y", "README.md": "hi" });
     const r2 = await releases.publishRelease(input("app", "v2"));
 
     assert.deepEqual((await releases.history("app")).map((r) => r.source), [s2, s1]);
     assert.deepEqual(await releases.changes("app", r1.release, r2.release), [
+      { path: "__proto__", status: "deleted" },
       { path: "src/main.ts", status: "modified" },
       { path: "src/new.ts", status: "added" },
       { path: "src/old.ts", status: "deleted" },

@@ -198,11 +198,13 @@ export class Releases {
 
     if (repo === null) throw new NotFoundError(`no app ${appId}`);
 
-    const changes: CommitInput["changes"] = { ...files };
     const tip = await repo.resolve(SOURCE);
+    const entries: [string, Uint8Array | string | null][] = Object.entries(files);
 
-    if (tip !== null) for (const path of await filesAt(repo, tip, "")) if (!Object.hasOwn(files, path)) changes[path] = null;
+    if (tip !== null) for (const path of await filesAt(repo, tip, "")) if (!Object.hasOwn(files, path)) entries.push([path, null]);
 
+    // fromEntries defines each path as a key, `__proto__` too, where assigning it would set the prototype.
+    const changes: CommitInput["changes"] = Object.fromEntries(entries);
     const { commit } = await repo.commit({ branch: SOURCE, expect: tip, changes, message });
 
     return commit;
