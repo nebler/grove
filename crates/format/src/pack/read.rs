@@ -118,20 +118,23 @@ pub enum ReadError {
         max: usize,
     },
     /// The entries, what the deltas make and the bases given come to more than
-    /// [`Limits::max_total_bytes`].
-    TotalTooLarge { max: u64 },
+    /// [`Limits::max_total_bytes`], `at` the entry or the base given that goes over.
+    TotalTooLarge { at: At, max: u64 },
     /// The zlib stream of the entry at `offset` cannot be read, or makes another size than its
     /// header says.
     Zlib { offset: usize, error: ZlibError },
     /// The delta at `offset` cannot be applied to its base.
     Delta { offset: usize, error: DeltaError },
-    /// Bytes between the last entry and the checksum.
-    Junk,
-    /// The bases deltas still need are over [`Limits::max_base_bytes`].
-    BasesTooLarge { max: usize },
+    /// Bytes between the last entry and the checksum, from `offset`.
+    Junk { offset: usize },
+    /// The bases deltas still need are over [`Limits::max_base_bytes`], `at` the entry whose
+    /// object, or the base given, would be held.
+    BasesTooLarge { at: At, max: usize },
     /// No memory could be had for `size` bytes: the host's limit, not the pusher's fault, so
-    /// never reported as a malformed pack.
-    OutOfMemory { size: usize },
+    /// never reported as a malformed pack. `at` is the entry or the base the memory was for;
+    /// `None` for what is the whole pack's: its copy, the index of its entries, its deltas
+    /// filed by base.
+    OutOfMemory { size: usize, at: Option<At> },
     /// The reader's own invariant broke: `what` says which. No input reaches it; it is an
     /// error rather than a panic, or a fallback that would read as valid input, all the same.
     Invariant(&'static str),
@@ -163,7 +166,7 @@ impl ReadError {
             | Self::BaseBeforePack { .. }
             | Self::Zlib { .. }
             | Self::Delta { .. }
-            | Self::Junk
+            | Self::Junk { .. }
             | Self::OutOfMemory { .. }
             | Self::Invariant(_)
             | Self::MissingBase(_)
@@ -189,7 +192,7 @@ impl ReadError {
             Self::TotalTooLarge { .. } => "pack.total_too_large",
             Self::Zlib { .. } => "pack.zlib",
             Self::Delta { .. } => "pack.delta",
-            Self::Junk => "pack.junk",
+            Self::Junk { .. } => "pack.junk",
             Self::BasesTooLarge { .. } => "pack.bases_too_large",
             Self::OutOfMemory { .. } => "pack.out_of_memory",
             Self::Invariant(_) => "pack.invariant",
@@ -232,18 +235,23 @@ impl fmt::Display for ReadError {
                 *size as f64 / MIB,
                 *max as f64 / MIB
             ),
-            Self::TotalTooLarge { max } => {
-                write!(f, "the pack costs over {} MiB to read", *max as f64 / MIB)
-            }
-            Self::Zlib { offset, error } => write!(f, "pack entry at {offset}: {error}"),
-            Self::Delta { offset, error } => write!(f, "delta at {offset}: {error}"),
-            Self::Junk => write!(f, "pack has junk at the end"),
-            Self::BasesTooLarge { max } => write!(
+            Self::TotalTooLarge { at, max } => write!(
                 f,
-                "the pack's delta bases need over {} MiB held at once",
+                "the pack costs over {} MiB to read, at {at}",
                 *max as f64 / MIB
             ),
-            Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes"),
+            Self::Zlib { offset, error } => write!(f, "pack entry at {offset}: {error}"),
+            Self::Delta { offset, error } => write!(f, "delta at {offset}: {error}"),
+            Self::Junk { offset } => write!(f, "pack has junk at the end, from {offset}"),
+            Self::BasesTooLarge { at, max } => write!(
+                f,
+                "the pack's delta bases need over {} MiB held at once, at {at}",
+                *max as f64 / MIB
+            ),
+            Self::OutOfMemory { size, at: Some(at) } => {
+                write!(f, "no memory for {size} bytes, at {at}")
+            }
+            Self::OutOfMemory { size, at: None } => write!(f, "no memory for {size} bytes"),
             Self::Invariant(what) => write!(f, "the pack reader is broken: {what}"),
             Self::MissingBase(id) => write!(f, "unresolvable delta: no base {id}"),
             Self::Unresolved { offset, deltas } => write!(
@@ -275,7 +283,7 @@ impl std::error::Error for ReadError {
             | Self::BaseBeforePack { .. }
             | Self::ObjectTooLarge { .. }
             | Self::TotalTooLarge { .. }
-            | Self::Junk
+            | Self::Junk { .. }
             | Self::BasesTooLarge { .. }
             | Self::OutOfMemory { .. }
             | Self::Invariant(_)
@@ -283,6 +291,26 @@ impl std::error::Error for ReadError {
             | Self::Unresolved { .. }
             | Self::UnaskedBase
             | Self::WrongBase { .. } => None,
+        }
+    }
+}
+
+/// Where in a read a limit was reached or memory ran out: an entry of the pack, or a base the
+/// caller was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    /// The entry at this offset of the pack.
+    Entry(usize),
+    /// The base with this id, given with [`Reader::give_base`] or answered with
+    /// [`Reader::no_base`].
+    Base(ObjectId),
+}
+
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Entry(offset) => write!(f, "the entry at {offset}"),
+            Self::Base(id) => write!(f, "the base {id}"),
         }
     }
 }
@@ -426,6 +454,7 @@ impl Bases {
             .try_reserve_exact(count)
             .map_err(|_| ReadError::OutOfMemory {
                 size: bytes_of::<OnBase>(count),
+                at: None,
             })?;
 
         for (entry, e) in (0u32..).zip(entries) {
@@ -493,17 +522,17 @@ impl Bases {
         self.left(key) > 0 && !self.held.contains_key(&key)
     }
 
-    /// The bytes held once `len` more are, or [`ReadError::BasesTooLarge`] if that is over the
-    /// bound.
-    fn room_for(&self, len: usize) -> Result<usize, ReadError> {
+    /// The bytes held once `len` more are, or [`ReadError::BasesTooLarge`] `at` the entry or
+    /// base they are for, if that is over the bound.
+    fn room_for(&self, len: usize, at: At) -> Result<usize, ReadError> {
         self.bytes
             .checked_add(len)
             .filter(|&bytes| bytes <= self.max)
-            .ok_or(ReadError::BasesTooLarge { max: self.max })
+            .ok_or(ReadError::BasesTooLarge { at, max: self.max })
     }
 
-    fn hold(&mut self, key: Key, base: Base) -> Result<(), ReadError> {
-        self.bytes = self.room_for(base.data.len())?;
+    fn hold(&mut self, key: Key, base: Base, at: At) -> Result<(), ReadError> {
+        self.bytes = self.room_for(base.data.len(), at)?;
         self.held.insert(key, base);
 
         Ok(())
@@ -661,7 +690,7 @@ impl Reader {
             reader.count = check_header(pack, &limits)?;
             reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
             reader.bases = Bases::new(&reader.entries, limits.max_base_bytes)?;
-            reader.pack = copy(pack)?;
+            reader.pack = copy(pack, None)?;
         }
 
         Ok(reader)
@@ -730,9 +759,10 @@ impl Reader {
     fn take_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
         let id = self.asked.take().ok_or(ReadError::UnaskedBase)?;
         let key = Key::Id(id);
+        let at = At::Base(id);
 
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-        self.budget.charge(data.len() as u64)?;
+        self.budget.charge(data.len() as u64, at)?;
 
         let given = hash(kind, data);
 
@@ -741,16 +771,16 @@ impl Reader {
         }
 
         // The room is checked before the copy is made, as for a base the pack makes.
-        self.bases.room_for(data.len())?;
+        self.bases.room_for(data.len(), at)?;
 
         let base = Base {
             kind,
             id,
-            data: copy(data)?,
+            data: copy(data, Some(at))?,
         };
 
-        self.bases.hold(key, base)?;
-        self.wake(key)
+        self.bases.hold(key, base, at)?;
+        self.wake(key, at)
     }
 
     /// Answers [`Step::NeedBase`]: there is no such object. The read goes on, because another
@@ -776,6 +806,7 @@ impl Reader {
                         .len()
                         .checked_add(1)
                         .map_or(usize::MAX, bytes_of::<ObjectId>),
+                    at: Some(At::Base(id)),
                 })?;
             reader.lacked.push(id);
 
@@ -808,7 +839,10 @@ impl Reader {
 
                 match e.base() {
                     Some(key) if !self.bases.held.contains_key(&key) => {}
-                    Some(_) | None => self.ready(&[index])?,
+                    Some(_) | None => {
+                        reserve_ready(&mut self.ready, 1, At::Entry(e.offset))?;
+                        self.ready.push(index);
+                    }
                 }
 
                 continue;
@@ -887,24 +921,18 @@ impl Reader {
             .copied()
     }
 
-    /// Adds `indices` to the entries ready to resolve, which are resolved last first.
-    fn ready(&mut self, indices: &[u32]) -> Result<(), ReadError> {
-        reserve_ready(&mut self.ready, indices.len())?;
-        self.ready.extend_from_slice(indices);
-
-        Ok(())
-    }
-
     /// `key` has come to be held: the deltas on it that the second pass has looked at were
     /// waiting for it, and are ready now. Those it has not looked at yet will be when it does.
-    fn wake(&mut self, key: Key) -> Result<(), ReadError> {
+    /// Memory for them that cannot be had is reported `at` the entry or base that came to be
+    /// held.
+    fn wake(&mut self, key: Key, at: At) -> Result<(), ReadError> {
         let on = self.bases.on(key);
         // The deltas on a key are in the pack's order, so those looked at come first.
         let waiting = on
             .get(..on.partition_point(|d| d.entry < self.next_entry))
             .unwrap_or_default();
 
-        reserve_ready(&mut self.ready, waiting.len())?;
+        reserve_ready(&mut self.ready, waiting.len(), at)?;
         self.ready.extend(waiting.iter().map(|d| d.entry));
 
         Ok(())
@@ -935,20 +963,22 @@ impl Reader {
             Kind::RefDelta(id) => self.apply(e, Key::Id(id), &inflated)?,
         };
 
+        let at = At::Entry(e.offset);
+
         for key in [Key::Offset(e.offset), Key::Id(object.id)] {
             if self.bases.wants(key) {
                 // The room is checked before the copy is made, so memory never goes over the
                 // bound, not even by the one object.
-                self.bases.room_for(object.data.len())?;
+                self.bases.room_for(object.data.len(), at)?;
 
                 let base = Base {
                     kind: object.kind,
                     id: object.id,
-                    data: copy(&object.data)?,
+                    data: copy(&object.data, Some(at))?,
                 };
 
-                self.bases.hold(key, base)?;
-                self.wake(key)?;
+                self.bases.hold(key, base, at)?;
+                self.wake(key, at)?;
             }
         }
 
@@ -989,7 +1019,10 @@ impl Reader {
 /// its own error: the pack is not to blame for it.
 fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
     match error {
-        ZlibError::OutOfMemory { size } => ReadError::OutOfMemory { size },
+        ZlibError::OutOfMemory { size } => ReadError::OutOfMemory {
+            size,
+            at: Some(At::Entry(offset)),
+        },
         ZlibError::Corrupt
         | ZlibError::Truncated
         | ZlibError::TooLarge { .. }
@@ -1003,7 +1036,10 @@ fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
 /// in [`zlib_error`].
 fn delta_error(offset: usize, error: DeltaError) -> ReadError {
     match error {
-        DeltaError::OutOfMemory { size } => ReadError::OutOfMemory { size },
+        DeltaError::OutOfMemory { size } => ReadError::OutOfMemory {
+            size,
+            at: Some(At::Entry(offset)),
+        },
         DeltaError::TooShort { .. }
         | DeltaError::Truncated
         | DeltaError::SizeTooLong
@@ -1015,13 +1051,15 @@ fn delta_error(offset: usize, error: DeltaError) -> ReadError {
     }
 }
 
-/// Makes room in `ready` for `more` entries, growing it as a vector does, fallibly.
-fn reserve_ready(ready: &mut Vec<u32>, more: usize) -> Result<(), ReadError> {
+/// Makes room in `ready` for `more` entries, growing it as a vector does, fallibly; memory that
+/// cannot be had is reported `at` what made them ready.
+fn reserve_ready(ready: &mut Vec<u32>, more: usize, at: At) -> Result<(), ReadError> {
     ready.try_reserve(more).map_err(|_| ReadError::OutOfMemory {
         size: ready
             .len()
             .checked_add(more)
             .map_or(usize::MAX, bytes_of::<u32>),
+        at: Some(at),
     })
 }
 
@@ -1031,12 +1069,16 @@ fn bytes_of<T>(len: usize) -> usize {
     len.saturating_mul(size_of::<T>())
 }
 
-/// A copy of `data`, in an allocation of its size that may fail without aborting.
-fn copy(data: &[u8]) -> Result<Vec<u8>, ReadError> {
+/// A copy of `data`, in an allocation of its size that may fail without aborting: then
+/// [`ReadError::OutOfMemory`] `at` what the copy is of.
+fn copy(data: &[u8], at: Option<At>) -> Result<Vec<u8>, ReadError> {
     let mut out = Vec::new();
 
     out.try_reserve_exact(data.len())
-        .map_err(|_| ReadError::OutOfMemory { size: data.len() })?;
+        .map_err(|_| ReadError::OutOfMemory {
+            size: data.len(),
+            at,
+        })?;
     out.extend_from_slice(data);
 
     Ok(out)
@@ -1104,6 +1146,7 @@ fn index(
         .try_reserve_exact(room)
         .map_err(|_| ReadError::OutOfMemory {
             size: bytes_of::<Indexed>(room),
+            at: None,
         })?;
 
     let check_size = |offset: usize, size: u64| {
@@ -1121,7 +1164,7 @@ fn index(
         let header = read_entry_header(body, at)?;
         let size = check_size(at, header.size)?;
 
-        budget.charge(header.size)?;
+        budget.charge(header.size, At::Entry(at))?;
 
         let stream = body.get(header.start..).ok_or(ReadError::Invariant(
             "an entry's stream starting past the pack",
@@ -1139,7 +1182,7 @@ fn index(
                     delta::result_size(&made.data).map_err(|error| delta_error(at, error))?;
 
                 check_size(at, result)?;
-                budget.charge(result)?;
+                budget.charge(result, At::Entry(at))?;
             }
         }
 
@@ -1149,6 +1192,7 @@ fn index(
                 .len()
                 .checked_add(1)
                 .map_or(usize::MAX, bytes_of::<Indexed>),
+            at: Some(At::Entry(at)),
         })?;
         entries.push(Indexed {
             offset: at,
@@ -1162,7 +1206,7 @@ fn index(
 
     // As git's index-pack: nothing between the last entry and the trailer.
     if at != body.len() {
-        return Err(ReadError::Junk);
+        return Err(ReadError::Junk { offset: at });
     }
 
     Ok(entries)
@@ -1176,14 +1220,14 @@ struct Budget {
 }
 
 impl Budget {
-    /// Adds `bytes` to the count, or fails if that goes over the most. The sum is checked, so
-    /// sizes a pack claims cannot wrap it round.
-    fn charge(&mut self, bytes: u64) -> Result<(), ReadError> {
+    /// Adds `bytes`, of the entry or base `at`, to the count, or fails if that goes over the
+    /// most. The sum is checked, so sizes a pack claims cannot wrap it round.
+    fn charge(&mut self, bytes: u64, at: At) -> Result<(), ReadError> {
         self.charged = self
             .charged
             .checked_add(bytes)
             .filter(|&charged| charged <= self.max)
-            .ok_or(ReadError::TotalTooLarge { max: self.max })?;
+            .ok_or(ReadError::TotalTooLarge { at, max: self.max })?;
 
         Ok(())
     }
@@ -1305,13 +1349,18 @@ mod tests {
 
     #[test]
     fn reports_memory_zlib_or_a_delta_could_not_have_as_out_of_memory_not_a_bad_pack() {
+        let out_of_memory = ReadError::OutOfMemory {
+            size: 5,
+            at: Some(At::Entry(12)),
+        };
+
         assert_eq!(
             zlib_error(12, ZlibError::OutOfMemory { size: 5 }),
-            ReadError::OutOfMemory { size: 5 }
+            out_of_memory
         );
         assert_eq!(
             delta_error(12, DeltaError::OutOfMemory { size: 5 }),
-            ReadError::OutOfMemory { size: 5 }
+            out_of_memory
         );
         assert_eq!(
             zlib_error(12, ZlibError::Corrupt),

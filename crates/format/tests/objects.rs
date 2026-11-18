@@ -165,10 +165,10 @@ fn refuses_the_trees_gits_own_walker_refuses_and_reads_the_rest() {
     let id = ObjectId::from_hex(blob.as_bytes()).unwrap();
     // One entry each: its mode and name, and what git's walker and this module make of it.
     let cases: [(&str, Result<(), ObjectError>); 7] = [
-        ("abc a", Err(ObjectError::BadMode)),
-        (" a", Err(ObjectError::BadMode)),
-        ("100648 a", Err(ObjectError::BadMode)),
-        ("100644 ", Err(ObjectError::EmptyName)),
+        ("abc a", Err(ObjectError::BadMode { offset: 0 })),
+        (" a", Err(ObjectError::BadMode { offset: 0 })),
+        ("100648 a", Err(ObjectError::BadMode { offset: 0 })),
+        ("100644 ", Err(ObjectError::EmptyName { offset: 0 })),
         // fsck warns of these; the walker reads them.
         ("0100644 a", Ok(())),
         ("040000 d", Ok(())),

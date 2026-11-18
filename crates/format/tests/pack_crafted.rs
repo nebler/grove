@@ -23,7 +23,7 @@ use common::{
 };
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    BASE_BYTES, Delta, Encoding, Entry, Limits, Object, ReadError, Reader, Step,
+    At, BASE_BYTES, Delta, Encoding, Entry, Limits, Object, ReadError, Reader, Step,
 };
 use grove_format::zlib::deflate;
 use std::collections::BTreeMap;
@@ -217,10 +217,16 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
     // Written as ofs-deltas: the 9 blobs are the same object, but at 9 offsets.
     let pack = write_pack(&entries, true);
 
+    // The ninth blob is the one too many: each entry is a 4-byte header and the stream.
+    let ninth = 12 + 8 * (4 + blob.len());
+
     assert!(9 * size > BASE_BYTES);
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), base_bound(BASE_BYTES)).err(),
-        Some(ReadError::BasesTooLarge { max: BASE_BYTES })
+        Some(ReadError::BasesTooLarge {
+            at: At::Entry(ninth),
+            max: BASE_BYTES
+        })
     );
 }
 
@@ -269,9 +275,15 @@ fn counts_the_bases_the_caller_gives_against_the_same_budget() {
         ..NO_LIMITS
     };
 
+    // The first base asked for, the first delta's, goes over.
+    let first = *bases.keys().next().unwrap();
+
     assert_eq!(
         read_all(&pack, &bases, limits(21)).err(),
-        Some(ReadError::TotalTooLarge { max: 21 })
+        Some(ReadError::TotalTooLarge {
+            at: At::Base(first),
+            max: 21
+        })
     );
     assert!(read_all(&pack, &bases, limits(21 + 3 * (1 << 20))).is_ok());
     assert_eq!(Reader::new(&pack, NO_LIMITS).unwrap().charged(), 21);
@@ -320,7 +332,10 @@ fn holds_a_base_exactly_at_the_bound_and_refuses_one_byte_more() {
     assert!(read_all(&pack, &BTreeMap::new(), base_bound(1000)).is_ok());
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), base_bound(999)).err(),
-        Some(ReadError::BasesTooLarge { max: 999 })
+        Some(ReadError::BasesTooLarge {
+            at: At::Entry(12),
+            max: 999
+        })
     );
 }
 
@@ -348,7 +363,10 @@ fn holds_and_counts_a_base_once_for_each_way_it_is_named() {
     assert!(read_all(&pack, &BTreeMap::new(), base_bound(2000)).is_ok());
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), base_bound(1999)).err(),
-        Some(ReadError::BasesTooLarge { max: 1999 })
+        Some(ReadError::BasesTooLarge {
+            at: At::Entry(12),
+            max: 1999
+        })
     );
 }
 
@@ -536,10 +554,10 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
     assert_eq!(reader.pack()[to_xy_at], to_xy_z);
 }
 
-/// A pack of the blob "x" and `deltas` ofs-deltas on it, each claiming a result of 2^55
-/// bytes.
+/// A pack of the blob "x" and `deltas` ref-deltas on it, each claiming a result of 2^55
+/// bytes; and where the first delta starts, and how long each is.
 #[cfg(target_pointer_width = "64")]
-fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
+fn deltas_claiming_2_to_the_55(deltas: usize) -> (Vec<u8>, usize, usize) {
     let blob = deflate(b"x").unwrap();
     let delta = [&[1][..], &varint(1 << 55), &[1, b'y']].concat();
     let delta_z = deflate(&delta).unwrap();
@@ -558,7 +576,13 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
         z: &delta_z,
     }));
 
-    write_pack(&entries, true)
+    // After the pack's header, the blob's 1-byte header and its stream; each delta a 1-byte
+    // header, its base's 20 bytes and its stream.
+    (
+        write_pack(&entries, false),
+        13 + blob.len(),
+        21 + delta_z.len(),
+    )
 }
 
 // On 32 bits no `usize` holds 2^55, so each claim is refused as over the per-file limit
@@ -566,17 +590,28 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
-    // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped.
+    // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped. The
+    // 512th makes 2^64.
+    let (pack, first, each) = deltas_claiming_2_to_the_55(600);
+
     assert_eq!(
-        Reader::new(&deltas_claiming_2_to_the_55(600), NO_LIMITS).err(),
-        Some(ReadError::TotalTooLarge { max: u64::MAX })
+        Reader::new(&pack, NO_LIMITS).err(),
+        Some(ReadError::TotalTooLarge {
+            at: At::Entry(first + 511 * each),
+            max: u64::MAX
+        })
     );
 
     // Three pass the first pass; then no allocator holds what the first one makes. That is the
     // host's memory, not a malformed pack: the error is the reader's own, not a delta's.
+    let (pack, first, _) = deltas_claiming_2_to_the_55(3);
+
     assert_eq!(
-        read(&deltas_claiming_2_to_the_55(3)).err(),
-        Some(ReadError::OutOfMemory { size: 1 << 55 })
+        read(&pack).err(),
+        Some(ReadError::OutOfMemory {
+            size: 1 << 55,
+            at: Some(At::Entry(first))
+        })
     );
 }
 

@@ -169,14 +169,14 @@ impl fmt::Debug for ObjectId {
 /// Why an object could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectError {
-    /// A tree ends inside an entry.
-    TruncatedTree,
-    /// A tree entry's mode is not one or more octal digits.
-    BadMode,
-    /// A tree entry's name is empty.
-    EmptyName,
-    /// A commit's `tree` or `parent` line does not hold an id.
-    BadCommit,
+    /// A tree ends inside the entry at `offset` of its bytes.
+    TruncatedTree { offset: usize },
+    /// The mode of the tree entry at `offset` is not one or more octal digits.
+    BadMode { offset: usize },
+    /// The name of the tree entry at `offset` is empty.
+    EmptyName { offset: usize },
+    /// The commit's `tree` or `parent` line at `offset` of its bytes does not hold an id.
+    BadCommit { offset: usize },
     /// No memory could be had for a tree's entries or a commit's parents.
     OutOfMemory,
 }
@@ -186,10 +186,10 @@ impl ObjectError {
     /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match *self {
-            Self::TruncatedTree => "object.truncated_tree",
-            Self::BadMode => "object.bad_mode",
-            Self::EmptyName => "object.empty_name",
-            Self::BadCommit => "object.bad_commit",
+            Self::TruncatedTree { .. } => "object.truncated_tree",
+            Self::BadMode { .. } => "object.bad_mode",
+            Self::EmptyName { .. } => "object.empty_name",
+            Self::BadCommit { .. } => "object.bad_commit",
             Self::OutOfMemory => "object.out_of_memory",
         }
     }
@@ -198,10 +198,12 @@ impl ObjectError {
 impl fmt::Display for ObjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TruncatedTree => write!(f, "truncated tree entry"),
-            Self::BadMode => write!(f, "malformed mode in tree entry"),
-            Self::EmptyName => write!(f, "empty filename in tree entry"),
-            Self::BadCommit => write!(f, "commit with a bad tree or parent line"),
+            Self::TruncatedTree { offset } => write!(f, "truncated tree entry at {offset}"),
+            Self::BadMode { offset } => write!(f, "malformed mode in tree entry at {offset}"),
+            Self::EmptyName { offset } => write!(f, "empty filename in tree entry at {offset}"),
+            Self::BadCommit { offset } => {
+                write!(f, "commit with a bad tree or parent line at {offset}")
+            }
             Self::OutOfMemory => write!(f, "no memory for a tree's entries or a commit's parents"),
         }
     }
@@ -242,12 +244,17 @@ pub struct Entry<'a> {
 ///
 /// After an error it gives nothing more.
 pub struct Entries<'a> {
+    tree: &'a [u8],
     rest: &'a [u8],
 }
 
-/// The entries of the tree `data`.
+/// The entries of the tree `data`, one at a time. The iterator and its entries borrow from
+/// `data`.
 pub fn entries(data: &[u8]) -> Entries<'_> {
-    Entries { rest: data }
+    Entries {
+        tree: data,
+        rest: data,
+    }
 }
 
 impl<'a> Iterator for Entries<'a> {
@@ -258,7 +265,7 @@ impl<'a> Iterator for Entries<'a> {
             return None;
         }
 
-        let entry = split_entry(self.rest);
+        let entry = split_entry(self.rest, offset_in(self.tree, self.rest));
 
         // A tree that is cut short gives its error once, then ends.
         self.rest = match entry {
@@ -270,21 +277,31 @@ impl<'a> Iterator for Entries<'a> {
     }
 }
 
-/// The first entry of `tree`, and the bytes after it, checked as git's `decode_tree_entry`
-/// checks them. Both borrow from `tree`.
-fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
-    let (mode, after) = split_at_byte(tree, b' ')?;
-    let (name, after) = split_at_byte(after, 0)?;
-    let (&id, rest) = after
-        .split_first_chunk()
-        .ok_or(ObjectError::TruncatedTree)?;
+/// Where `rest`, a suffix of `whole`, starts in it.
+fn offset_in(whole: &[u8], rest: &[u8]) -> usize {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "rest is a suffix of whole, so never longer"
+    )]
+    let offset = whole.len() - rest.len();
+
+    offset
+}
+
+/// The first entry of `tree`, which starts at `offset` of the whole tree, and the bytes after
+/// it, checked as git's `decode_tree_entry` checks them. Both borrow from `tree`.
+fn split_entry(tree: &[u8], offset: usize) -> Result<(Entry<'_>, &[u8]), ObjectError> {
+    let truncated = ObjectError::TruncatedTree { offset };
+    let (mode, after) = split_at_byte(tree, b' ').ok_or(truncated)?;
+    let (name, after) = split_at_byte(after, 0).ok_or(truncated)?;
+    let (&id, rest) = after.split_first_chunk().ok_or(truncated)?;
 
     if mode.is_empty() || !mode.iter().all(|b| (b'0'..=b'7').contains(b)) {
-        return Err(ObjectError::BadMode);
+        return Err(ObjectError::BadMode { offset });
     }
 
     if name.is_empty() {
-        return Err(ObjectError::EmptyName);
+        return Err(ObjectError::EmptyName { offset });
     }
 
     Ok((
@@ -297,23 +314,25 @@ fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
     ))
 }
 
-/// The bytes before the first `byte` and those after it, both borrowing from `bytes`, or
-/// [`ObjectError::TruncatedTree`] if there is no `byte`.
-fn split_at_byte(bytes: &[u8], byte: u8) -> Result<(&[u8], &[u8]), ObjectError> {
+/// The bytes before the first `byte` and those after it, both borrowing from `bytes`, or `None`
+/// if there is no `byte`.
+fn split_at_byte(bytes: &[u8], byte: u8) -> Option<(&[u8], &[u8])> {
     let mut parts = bytes.splitn(2, |&b| b == byte);
 
     match (parts.next(), parts.next()) {
-        (Some(before), Some(after)) => Ok((before, after)),
-        _ => Err(ObjectError::TruncatedTree),
+        (Some(before), Some(after)) => Some((before, after)),
+        _ => None,
     }
 }
 
-/// Every entry of the tree `data`.
+/// Every entry of the tree `data`. The entries borrow from `data`; the vector of them is the
+/// caller's.
 ///
 /// # Errors
 ///
 /// [`ObjectError::TruncatedTree`] if the tree ends inside an entry, [`ObjectError::BadMode`]
-/// or [`ObjectError::EmptyName`] for an entry git's tree walker refuses, and
+/// or [`ObjectError::EmptyName`] for an entry git's tree walker refuses, each with where the
+/// entry starts, and
 /// [`ObjectError::OutOfMemory`] if the entries cannot all be held.
 pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry<'_>>, ObjectError> {
     let mut all = Vec::new();
@@ -434,6 +453,8 @@ impl<'a> Iterator for HeaderLines<'a> {
     }
 }
 
+/// The header lines of the commit or tag `data`, one at a time. The iterator and its lines
+/// borrow from `data`.
 fn header_lines(data: &[u8]) -> HeaderLines<'_> {
     HeaderLines { rest: data }
 }
@@ -452,10 +473,13 @@ fn header_lines(data: &[u8]) -> HeaderLines<'_> {
 /// # Errors
 ///
 /// [`ObjectError::BadCommit`] if the tree or a parent line does not hold 40 hex digits, which
-/// git refuses to read too, and [`ObjectError::OutOfMemory`] if the parents cannot all be held.
+/// git refuses to read too, with where the line starts, and [`ObjectError::OutOfMemory`] if the parents cannot all be held.
 pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
     let mut lines = header_lines(data);
-    let id = |hex: &[u8]| ObjectId::from_any_hex(hex).ok_or(ObjectError::BadCommit);
+    // `at` is where the line is in `data`.
+    let id = |hex: &[u8], at: usize| {
+        ObjectId::from_any_hex(hex).ok_or(ObjectError::BadCommit { offset: at })
+    };
     let mut commit = Commit {
         tree: ObjectId::ZERO,
         parents: Vec::new(),
@@ -463,21 +487,24 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
         committer: b"",
         message: b"",
     };
+    let mut at = 0;
     let mut line = lines.next();
 
     if let Some(hex) = line.and_then(|l| l.strip_prefix(b"tree ")) {
-        commit.tree = id(hex)?;
+        commit.tree = id(hex, at)?;
+        at = offset_in(data, lines.rest);
         line = lines.next();
     }
 
     while let Some(hex) = line.and_then(|l| l.strip_prefix(b"parent ")) {
-        let parent = id(hex)?;
+        let parent = id(hex, at)?;
 
         commit
             .parents
             .try_reserve(1)
             .map_err(|_| ObjectError::OutOfMemory)?;
         commit.parents.push(parent);
+        at = offset_in(data, lines.rest);
         line = lines.next();
     }
 
@@ -640,8 +667,9 @@ mod tests {
         let cut = &tree[..tree.len() - 1];
         let read: Vec<_> = entries(cut).collect();
 
+        // Each entry is "100644 a", a NUL and 20 bytes: the second starts at 29.
         assert_eq!(read.len(), 2);
-        assert_eq!(read[1], Err(ObjectError::TruncatedTree));
+        assert_eq!(read[1], Err(ObjectError::TruncatedTree { offset: 29 }));
 
         // Every prefix but the one that ends between the two entries.
         let between = tree.len() / 2;
@@ -677,11 +705,29 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_commit_whose_tree_or_parent_is_not_an_id() {
-        assert_eq!(parse_commit(b"tree 123\n\n"), Err(ObjectError::BadCommit));
+    fn refuses_a_commit_whose_tree_or_parent_is_not_an_id_saying_which_line() {
         assert_eq!(
-            parse_commit(format!("tree {A}\nparent x\n\n").as_bytes()),
-            Err(ObjectError::BadCommit)
+            parse_commit(b"tree 123\n\n"),
+            Err(ObjectError::BadCommit { offset: 0 })
+        );
+        // The parent line starts after "tree ", 40 digits and a newline.
+        assert_eq!(
+            parse_commit(format!("tree {A}\nparent {B}\nparent x\n\n").as_bytes()),
+            Err(ObjectError::BadCommit { offset: 94 })
+        );
+    }
+
+    #[test]
+    fn refuses_a_tree_entry_saying_where_it_starts() {
+        let good = [&b"100644 a\0"[..], &[1; 20]].concat();
+
+        assert_eq!(
+            parse_tree(&[&good[..], b"1x0644 b\0", &[1; 20]].concat()),
+            Err(ObjectError::BadMode { offset: 29 })
+        );
+        assert_eq!(
+            parse_tree(&[&good[..], &good, b"100644 \0", &[1; 20]].concat()),
+            Err(ObjectError::EmptyName { offset: 58 })
         );
     }
 

@@ -22,7 +22,7 @@ use common::{
 };
 use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{BASE_BYTES, Encoding, Entry, Limits, ReadError, Reader, Step};
+use grove_format::pack::{At, BASE_BYTES, Encoding, Entry, Limits, ReadError, Reader, Step};
 use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
 
@@ -176,9 +176,18 @@ fn checks_every_limit_before_handing_on_any_object() {
             max: 1000
         }
     );
-    assert_eq!(
-        refused(limits(1000, usize::MAX, 100_000)),
-        ReadError::TotalTooLarge { max: 100_000 }
+    // Over the total at an entry git counts in the pack.
+    let ReadError::TotalTooLarge {
+        at: At::Entry(offset),
+        max: 100_000,
+    } = refused(limits(1000, usize::MAX, 100_000))
+    else {
+        panic!("not over the total at an entry");
+    };
+
+    assert!(
+        Git::offsets_in(&pack).values().any(|&o| o == offset),
+        "{offset}"
     );
 }
 
@@ -556,4 +565,24 @@ fn refuses_an_ofs_delta_distance_of_8_or_9_bytes_as_git_does() {
         );
         assert_eq!(read(&pack).err(), Some(want), "{len}");
     }
+}
+
+#[test]
+fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_saying_where() {
+    let git = history_with_deltas();
+    let pack = git.pack(&["main~4"], &[]);
+    let with_junk = signed(&[&pack[..pack.len() - 20], b"x"].concat());
+
+    // git reads the checksum where the entries end, so to it the pack's checksum is wrong.
+    assert!(
+        Git::new()
+            .try_bytes(&with_junk, &["index-pack", "--stdin"])
+            .is_err_and(|e| e.contains("SHA1 mismatch")),
+    );
+    assert_eq!(
+        read(&with_junk).err(),
+        Some(ReadError::Junk {
+            offset: pack.len() - 20
+        })
+    );
 }

@@ -26,7 +26,7 @@ use grove_format::object::{
     Commit, Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash,
     parse_commit, parse_tree,
 };
-use grove_format::pack::{self, Limits, ReadError, Reader, Step, Writer};
+use grove_format::pack::{self, At, Limits, ReadError, Reader, Step, Writer};
 use grove_format::pktline::{self, Bound, PktError};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::refusing;
@@ -150,7 +150,13 @@ fn an_index_of_entries_it_cannot_hold_is_out_of_memory() {
     let read = refusing(128 << 10, 0, || Reader::new(&pack, NO_LIMITS).err());
 
     // Room for the 4,000 entries the header counts, reserved at once.
-    assert_eq!(read, Some(ReadError::OutOfMemory { size: 4000 * 56 }));
+    assert_eq!(
+        read,
+        Some(ReadError::OutOfMemory {
+            size: 4000 * 56,
+            at: None
+        })
+    );
 }
 
 /// A thin pack of `count` ref-deltas that make "x" from a base of 5 bytes outside the pack:
@@ -188,7 +194,13 @@ fn deltas_filed_by_base_it_cannot_hold_are_out_of_memory() {
     // are not.
     let read = refusing(128 << 10, 1, || Reader::new(&pack, NO_LIMITS).err());
 
-    assert_eq!(read, Some(ReadError::OutOfMemory { size: 5000 * 32 }));
+    assert_eq!(
+        read,
+        Some(ReadError::OutOfMemory {
+            size: 5000 * 32,
+            at: None
+        })
+    );
 }
 
 #[test]
@@ -203,7 +215,13 @@ fn deltas_ready_it_cannot_hold_are_out_of_memory() {
         reader.give_base(ObjectType::Blob, b"hello")
     });
 
-    assert_eq!(given, Err(ReadError::OutOfMemory { size: 40_000 * 4 }));
+    assert_eq!(
+        given,
+        Err(ReadError::OutOfMemory {
+            size: 40_000 * 4,
+            at: Some(At::Base(id))
+        })
+    );
 }
 
 #[test]
@@ -224,7 +242,17 @@ fn ids_lacked_it_cannot_hold_are_out_of_memory() {
         }
     });
 
-    assert_eq!(answered, Some(ReadError::OutOfMemory { size: 4097 * 20 }));
+    // The 4,097th base asked for, the 4,097th delta's.
+    let mut id = [1; 20];
+
+    id[..4].copy_from_slice(&4096u32.to_be_bytes());
+    assert_eq!(
+        answered,
+        Some(ReadError::OutOfMemory {
+            size: 4097 * 20,
+            at: Some(At::Base(ObjectId(id)))
+        })
+    );
 }
 
 #[test]
@@ -243,7 +271,13 @@ fn a_copy_of_the_pack_it_cannot_hold_is_out_of_memory() {
     // The blob's inflated bytes are let through; the copy of the pack, larger, is not.
     let read = refusing(data.len(), 1, || Reader::new(&pack, NO_LIMITS).err());
 
-    assert_eq!(read, Some(ReadError::OutOfMemory { size: pack.len() }));
+    assert_eq!(
+        read,
+        Some(ReadError::OutOfMemory {
+            size: pack.len(),
+            at: None
+        })
+    );
 }
 
 #[test]
@@ -254,7 +288,14 @@ fn a_copy_of_a_base_the_pack_makes_it_cannot_hold_is_out_of_memory() {
     // The blob is inflated, then copied to be held for the delta: the copy is refused.
     let step = refusing(size, 1, || reader.next());
 
-    assert_eq!(step, Err(ReadError::OutOfMemory { size }));
+    // The blob is the pack's first entry.
+    assert_eq!(
+        step,
+        Err(ReadError::OutOfMemory {
+            size,
+            at: Some(At::Entry(12))
+        })
+    );
 }
 
 #[test]
@@ -268,7 +309,13 @@ fn a_copy_of_a_base_given_it_cannot_hold_is_out_of_memory() {
 
     let given = refusing(size, 0, || reader.give_base(ObjectType::Blob, &base));
 
-    assert_eq!(given, Err(ReadError::OutOfMemory { size }));
+    assert_eq!(
+        given,
+        Err(ReadError::OutOfMemory {
+            size,
+            at: Some(At::Base(id))
+        })
+    );
 }
 
 #[test]

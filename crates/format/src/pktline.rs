@@ -49,9 +49,9 @@ pub enum PktError {
     Truncated { at: usize },
     /// The line at `at` claims a length of `len`, over the 65,523 bytes git reads.
     LineTooLong { at: usize, len: usize },
-    /// The lines take more than the caller's bound: of lines (the flush and delims count) or of
-    /// bytes.
-    TooMuch,
+    /// The line at `at` takes the lines past the caller's bound: of lines (the flush and delims
+    /// count) or of bytes.
+    TooMuch { at: usize },
     /// No memory could be had for a line to write, or for the lines read.
     OutOfMemory,
     /// This module's own invariant broke: `what` says which. No input reaches it; it is an
@@ -69,7 +69,7 @@ impl PktError {
             Self::BadLength { .. } => "pktline.bad_length",
             Self::Truncated { .. } => "pktline.truncated",
             Self::LineTooLong { .. } => "pktline.line_too_long",
-            Self::TooMuch => "pktline.too_much",
+            Self::TooMuch { .. } => "pktline.too_much",
             Self::OutOfMemory => "pktline.out_of_memory",
             Self::Invariant(_) => "pktline.invariant",
         }
@@ -89,7 +89,7 @@ impl fmt::Display for PktError {
                     "pkt-line at {at} of {len} bytes, over the {MAX_LINE} git reads"
                 )
             }
-            Self::TooMuch => write!(f, "pkt-lines over the bound"),
+            Self::TooMuch { at } => write!(f, "pkt-lines over the bound at {at}"),
             Self::OutOfMemory => write!(f, "no memory for pkt-lines"),
             Self::Invariant(what) => write!(f, "the pkt-line reader is broken: {what}"),
         }
@@ -214,10 +214,10 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
         bytes = bytes
             .checked_add(len.max(4))
             .filter(|&bytes| bytes <= bound.bytes)
-            .ok_or(PktError::TooMuch)?;
+            .ok_or(PktError::TooMuch { at })?;
 
         if lines.len() >= bound.lines {
-            return Err(PktError::TooMuch);
+            return Err(PktError::TooMuch { at });
         }
 
         match len {
@@ -394,9 +394,10 @@ mod tests {
         };
 
         assert!(read(buf, 0, lines(3)).is_ok());
-        assert_eq!(read(buf, 0, lines(2)), Err(PktError::TooMuch));
+        // The flush, at 10, is the third line and the 14th byte.
+        assert_eq!(read(buf, 0, lines(2)), Err(PktError::TooMuch { at: 10 }));
         assert!(read(buf, 0, bytes(14)).is_ok());
-        assert_eq!(read(buf, 0, bytes(13)), Err(PktError::TooMuch));
+        assert_eq!(read(buf, 0, bytes(13)), Err(PktError::TooMuch { at: 10 }));
     }
 
     #[test]

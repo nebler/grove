@@ -16,7 +16,7 @@
 
 use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectError, ObjectId};
-use grove_format::pack::{ReadError, WriteError};
+use grove_format::pack::{At, ReadError, WriteError};
 use grove_format::pktline::PktError;
 use grove_format::zlib::ZlibError;
 use std::collections::BTreeSet;
@@ -69,7 +69,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
         PktError::BadLength { at: 1 },
         PktError::Truncated { at: 1 },
         PktError::LineTooLong { at: 1, len: 65524 },
-        PktError::TooMuch,
+        PktError::TooMuch { at: 1 },
         PktError::OutOfMemory,
         PktError::Invariant("what"),
     ]
@@ -81,7 +81,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
             PktError::BadLength { .. } => "pktline.bad_length",
             PktError::Truncated { .. } => "pktline.truncated",
             PktError::LineTooLong { .. } => "pktline.line_too_long",
-            PktError::TooMuch => "pktline.too_much",
+            PktError::TooMuch { .. } => "pktline.too_much",
             PktError::OutOfMemory => "pktline.out_of_memory",
             PktError::Invariant(_) => "pktline.invariant",
         };
@@ -93,19 +93,19 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
 
 fn object_errors() -> Vec<(ObjectError, &'static str)> {
     [
-        ObjectError::TruncatedTree,
-        ObjectError::BadMode,
-        ObjectError::EmptyName,
-        ObjectError::BadCommit,
+        ObjectError::TruncatedTree { offset: 1 },
+        ObjectError::BadMode { offset: 1 },
+        ObjectError::EmptyName { offset: 1 },
+        ObjectError::BadCommit { offset: 1 },
         ObjectError::OutOfMemory,
     ]
     .into_iter()
     .map(|e| {
         let code = match e {
-            ObjectError::TruncatedTree => "object.truncated_tree",
-            ObjectError::BadMode => "object.bad_mode",
-            ObjectError::EmptyName => "object.empty_name",
-            ObjectError::BadCommit => "object.bad_commit",
+            ObjectError::TruncatedTree { .. } => "object.truncated_tree",
+            ObjectError::BadMode { .. } => "object.bad_mode",
+            ObjectError::EmptyName { .. } => "object.empty_name",
+            ObjectError::BadCommit { .. } => "object.bad_commit",
             ObjectError::OutOfMemory => "object.out_of_memory",
         };
 
@@ -161,7 +161,10 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             size: 2,
             max: 1,
         },
-        ReadError::TotalTooLarge { max: 1 },
+        ReadError::TotalTooLarge {
+            at: At::Entry(12),
+            max: 1,
+        },
         ReadError::Zlib {
             offset: 12,
             error: ZlibError::Corrupt,
@@ -170,9 +173,12 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             offset: 12,
             error: DeltaError::ReservedOp,
         },
-        ReadError::Junk,
-        ReadError::BasesTooLarge { max: 1 },
-        ReadError::OutOfMemory { size: 1 },
+        ReadError::Junk { offset: 12 },
+        ReadError::BasesTooLarge {
+            at: At::Base(id),
+            max: 1,
+        },
+        ReadError::OutOfMemory { size: 1, at: None },
         ReadError::Invariant("what"),
         ReadError::MissingBase(id),
         ReadError::Unresolved {
@@ -200,7 +206,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             ReadError::TotalTooLarge { .. } => "pack.total_too_large",
             ReadError::Zlib { .. } => "pack.zlib",
             ReadError::Delta { .. } => "pack.delta",
-            ReadError::Junk => "pack.junk",
+            ReadError::Junk { .. } => "pack.junk",
             ReadError::BasesTooLarge { .. } => "pack.bases_too_large",
             ReadError::OutOfMemory { .. } => "pack.out_of_memory",
             ReadError::Invariant(_) => "pack.invariant",
