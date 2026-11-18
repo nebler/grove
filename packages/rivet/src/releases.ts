@@ -23,7 +23,7 @@ const CONNECT_WAIT_MS = 10_000;
 // published yet looks for its actor this often.
 const LOOK_AGAIN_MS = 2000;
 
-/** The app actor's handle, as a client of the registry types it (typing it from the registry would pull in every actor). */
+/** What the host uses of the app actor's handle; rivetApps' typed client has it (tsc checks that there). */
 interface AppHandle {
   resolve(): Promise<string>;
   connect(): AppConn;
