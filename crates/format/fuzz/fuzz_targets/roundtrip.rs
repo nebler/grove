@@ -24,8 +24,10 @@ const MOST: usize = 64;
 
 /// Limits the objects an input makes are always within: objects of at most 64 KiB, and deltas
 /// a little more (an insert takes a byte for each 127); every object held as a base at once,
-/// under two keys.
+/// under two keys. The pack of them, made from an input of at most the 16 KiB fuzz.sh lets one
+/// take, is far under 1 MiB.
 const LIMITS: Limits = Limits {
+    max_pack_bytes: 1 << 20,
     max_object_bytes: 1 << 17,
     max_objects: MOST as u32,
     max_total_bytes: 1 << 26,

@@ -148,6 +148,7 @@ fn checks_every_limit_before_handing_on_any_object() {
     let git = history_with_deltas();
     let pack = git.pack(&["main"], &["--delta-base-offset"]);
     let limits = |max_objects, max_object_bytes, max_total_bytes| Limits {
+        max_pack_bytes: usize::MAX,
         max_objects,
         max_object_bytes,
         max_total_bytes,
@@ -241,6 +242,7 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
     let original = git.pack(&["main~3"], &["--delta-base-offset"]);
     let objects = git.objects();
     let limits = Limits {
+        max_pack_bytes: 1 << 30,
         max_object_bytes: 32 << 20,
         max_objects: 50_000,
         max_total_bytes: 1 << 30,
@@ -585,4 +587,55 @@ fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_saying_wher
             offset: pack.len() - 20
         })
     );
+}
+
+/// A pack of one empty blob whose zlib stream is padded with `blocks` empty stored blocks, which
+/// inflate to nothing: 44 bytes, and 5 for each block.
+fn empty_blob_padded(blocks: usize) -> Vec<u8> {
+    let stream = [
+        &[0x78, 0x01][..],
+        &[0x00, 0x00, 0x00, 0xff, 0xff].repeat(blocks),
+        // The last block, empty too, then the Adler-32 of nothing.
+        &[0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01],
+    ]
+    .concat();
+
+    signed(&[&b"PACK\0\0\0\x02\0\0\0\x01\x30"[..], &stream].concat())
+}
+
+#[test]
+fn refuses_a_pack_over_its_own_length_before_its_checksum_however_little_it_makes() {
+    // 200,000 empty blocks: a pack of 1,000,044 bytes that makes one empty blob, which git
+    // indexes and reads.
+    let pack = empty_blob_padded(200_000);
+    let empty = hash(ObjectType::Blob, b"");
+    let at = Limits {
+        max_pack_bytes: 1_000_044,
+        max_objects: 1,
+        max_object_bytes: 0,
+        max_total_bytes: 0,
+        max_base_bytes: 0,
+    };
+    let over = Limits {
+        max_pack_bytes: 1_000_043,
+        ..at
+    };
+    let refused = Some(ReadError::PackTooLarge {
+        len: 1_000_044,
+        max: 1_000_043,
+    });
+    // The same pack with its checksum broken: refused for its length all the same, so the
+    // length was checked before the pack was hashed.
+    let mut broken = pack.clone();
+
+    *broken.last_mut().unwrap() ^= 1;
+
+    assert_eq!(pack.len(), 1_000_044);
+    assert_eq!(git_indexes_and_reads(&pack, empty), (true, true));
+    assert_eq!(
+        read_all(&pack, &BTreeMap::new(), at).unwrap().order,
+        [empty]
+    );
+    assert_eq!(Reader::new(&pack, over).err(), refused);
+    assert_eq!(Reader::new(&broken, over).err(), refused);
 }

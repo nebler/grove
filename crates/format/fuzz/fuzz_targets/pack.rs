@@ -24,8 +24,10 @@ use libfuzzer_sys::fuzz_target;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
-/// Small limits, so the fuzzer reaches them.
+/// Small limits, so the fuzzer reaches them: a pack of 12 KiB is under the 16 KiB fuzz.sh lets
+/// an input take, and over the largest of the seed corpus.
 const LIMITS: Limits = Limits {
+    max_pack_bytes: 12 << 10,
     max_object_bytes: 64 << 10,
     max_objects: 64,
     max_total_bytes: 1 << 20,

@@ -41,6 +41,7 @@ use grove_format_alloc_tests::refusing;
 
 /// No limit worth the name.
 const NO_LIMITS: Limits = Limits {
+    max_pack_bytes: usize::MAX,
     max_object_bytes: usize::MAX,
     max_objects: u32::MAX,
     max_total_bytes: u64::MAX,

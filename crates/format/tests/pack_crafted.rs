@@ -641,12 +641,17 @@ fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
     // of 3 bytes, an insert of 1 and its "y"); and the 2 bytes the delta makes.
     assert_eq!(delta.len(), 7);
     let at = Limits {
+        max_pack_bytes: pack.len(),
         max_objects: 2,
         max_object_bytes: delta.len(),
         max_total_bytes: 1 + 7 + 2,
         max_base_bytes: 1,
     };
     let over = [
+        Limits {
+            max_pack_bytes: pack.len() - 1,
+            ..at
+        },
         Limits {
             max_objects: 1,
             ..at

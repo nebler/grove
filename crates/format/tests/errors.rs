@@ -145,6 +145,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
     let id = ObjectId::ZERO;
 
     [
+        ReadError::PackTooLarge { len: 2, max: 1 },
         ReadError::NotAPack,
         ReadError::UnsupportedVersion(4),
         ReadError::TooManyObjects { count: 2, max: 1 },
@@ -194,6 +195,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
     .into_iter()
     .map(|e| {
         let code = match e {
+            ReadError::PackTooLarge { .. } => "pack.too_large",
             ReadError::NotAPack => "pack.not_a_pack",
             ReadError::UnsupportedVersion(_) => "pack.unsupported_version",
             ReadError::TooManyObjects { .. } => "pack.too_many_objects",
@@ -316,8 +318,9 @@ fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)
 }
 
 #[test]
-fn only_the_four_limits_are_limits() {
+fn only_the_five_limits_are_limits() {
     let limits = [
+        "pack.too_large",
         "pack.too_many_objects",
         "pack.object_too_large",
         "pack.total_too_large",

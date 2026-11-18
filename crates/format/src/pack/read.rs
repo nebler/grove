@@ -1,9 +1,10 @@
 //! Reading a pushed pack, in two passes as git's index-pack does.
 //!
-//! The first pass, in [`Reader::new`], checks the header and the checksum and finds where each
-//! entry is and what it makes, inflating each within the size its header claims. Nothing is
-//! kept of what it inflates: it learns each stream's length and checks the sizes against the
-//! limits, so a pack over them is refused before any object is handed on.
+//! The first pass, in [`Reader::new`], checks the pack's length against its limit before
+//! anything else, then the header and the checksum, and finds where each entry is and what it
+//! makes, inflating each within the size its header claims. Nothing is kept of what it
+//! inflates: it learns each stream's length and checks the sizes against the limits, so a pack
+//! over them is refused before any object is handed on.
 //!
 //! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
@@ -64,9 +65,17 @@ const TRAILER: usize = 20;
 /// reserves first: an entry shorter than this would make the index grow, not fail.
 const MIN_ENTRY: usize = 9;
 
-/// What a pack may make.
+/// What a pack may be and make.
+///
+/// Each bounds something the pack sizes, and none bounds another: what a pack makes does not
+/// bound how long it is (a stream can carry any number of empty deflate blocks, which make
+/// nothing), nor its length what it makes (32 MiB of zeros compresses to 32 KiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
+    /// The most bytes the pack itself may be, checked first, before anything of it is hashed,
+    /// inflated or copied: the work of the first pass, and the reader's copy of the pack, grow
+    /// with its length.
+    pub max_pack_bytes: usize,
     /// The most one object, or one delta, may be: the per-file limit.
     pub max_object_bytes: usize,
     /// The most entries a pack may hold.
@@ -93,6 +102,8 @@ pub struct Limits {
 /// Why a pack was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
+    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`].
+    PackTooLarge { len: usize, max: usize },
     /// It does not start with "PACK", or is too short to hold a header and a checksum.
     NotAPack,
     /// A version other than 2 or 3.
@@ -153,7 +164,8 @@ impl ReadError {
     /// Whether the pack was refused for being over a limit rather than for being malformed.
     pub fn is_limit(&self) -> bool {
         match self {
-            Self::TooManyObjects { .. }
+            Self::PackTooLarge { .. }
+            | Self::TooManyObjects { .. }
             | Self::ObjectTooLarge { .. }
             | Self::TotalTooLarge { .. }
             | Self::BasesTooLarge { .. } => true,
@@ -180,6 +192,7 @@ impl ReadError {
     /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::PackTooLarge { .. } => "pack.too_large",
             Self::NotAPack => "pack.not_a_pack",
             Self::UnsupportedVersion(_) => "pack.unsupported_version",
             Self::TooManyObjects { .. } => "pack.too_many_objects",
@@ -209,6 +222,12 @@ impl fmt::Display for ReadError {
         const MIB: f64 = 1048576.0;
 
         match self {
+            Self::PackTooLarge { len, max } => write!(
+                f,
+                "a pack of {:.1} MiB, over the limit of {} MiB",
+                *len as f64 / MIB,
+                *max as f64 / MIB
+            ),
             Self::NotAPack => write!(f, "not a packfile"),
             Self::UnsupportedVersion(v) => write!(f, "pack version {v} is not supported"),
             Self::TooManyObjects { count, max } => {
@@ -273,7 +292,8 @@ impl std::error::Error for ReadError {
         match self {
             Self::Zlib { error, .. } => Some(error),
             Self::Delta { error, .. } => Some(error),
-            Self::NotAPack
+            Self::PackTooLarge { .. }
+            | Self::NotAPack
             | Self::UnsupportedVersion(_)
             | Self::TooManyObjects { .. }
             | Self::BadChecksum
@@ -599,6 +619,7 @@ impl Bases {
 /// # let entry = Entry::Delta { id: hash(ObjectType::Blob, b"hello, world"), base: hello, size: delta.len(), z: &z };
 /// # let pack = [&header[..], &writer.entry(&entry)?.parts().concat(), &writer.finish()?].concat();
 /// let limits = Limits {
+///     max_pack_bytes: 1 << 30,
 ///     max_object_bytes: 32 << 20,
 ///     max_objects: 100_000,
 ///     max_total_bytes: 1 << 30,
@@ -666,8 +687,16 @@ impl Reader {
     ///
     /// A [`ReadError`] for a pack that is malformed or over `limits`, found before any object is
     /// handed on, and [`ReadError::OutOfMemory`] if the copy of the pack, or the reader's index
-    /// of it, cannot be had.
+    /// of it, cannot be had. A pack over [`Limits::max_pack_bytes`] is refused before anything
+    /// else is looked at.
     pub fn new(pack: &[u8], limits: Limits) -> Result<Self, ReadError> {
+        if pack.len() > limits.max_pack_bytes {
+            return Err(ReadError::PackTooLarge {
+                len: pack.len(),
+                max: limits.max_pack_bytes,
+            });
+        }
+
         let mut reader = Self {
             pack: Vec::new(),
             max_object_bytes: limits.max_object_bytes,
