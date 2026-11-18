@@ -36,9 +36,20 @@ use std::ops::Range;
 /// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
 pub const BASE_BYTES: usize = 256 << 20;
 
-/// The most bytes an entry's size or an ofs-delta's distance may take. 8 bytes hold at most 57
-/// bits, so neither can overflow a `u64`; the TypeScript reader has the same bound.
-const NUMBER_BYTES: u32 = 8;
+/// The most bytes an entry's type and size may take, as git reads them back: 4 bits, then 7 in
+/// each of 8 more bytes, 60 bits in all, so a size cannot overflow a `u64`. git 2.50's
+/// `index-pack` takes a header of any length, but its object reader (`unpack_object_header_buffer`)
+/// stops at 9 bytes: `git cat-file` cannot read an object whose header is 10 bytes or more
+/// ("bad object header"), even one padded with bytes that add no bits. So this refuses those,
+/// as an object git could not serve. (The TypeScript reader stops at 8.)
+const SIZE_BYTES: u32 = 9;
+
+/// The most bytes an ofs-delta's distance may take. Each byte after the first adds 1 before
+/// its 7 bits, so 8 bytes make at least 2^49, more than any pack's offsets, and neither the sum
+/// nor the shift can overflow a `u64`. git 2.50 reads up to 10 bytes, then refuses one more
+/// ("offset value overflow"), and refuses any distance past the pack's start ("delta base
+/// offset is out of bound"): so it takes no distance this refuses.
+const DISTANCE_BYTES: u32 = 8;
 
 /// The bytes of the header before the first entry: "PACK", the version and the count.
 const HEADER: usize = 12;
@@ -76,7 +87,8 @@ pub enum ReadError {
     BadChecksum,
     /// The entry at `offset` is cut short.
     Truncated { offset: usize },
-    /// A size or a distance in the entry at `offset` takes more than 8 bytes.
+    /// The entry at `offset` has a type and size of more than 9 bytes, or a distance of more
+    /// than 8.
     NumberTooLong { offset: usize },
     /// An entry type that is not 1-4, 6 or 7.
     BadType { number: u8, offset: usize },
@@ -188,7 +200,7 @@ impl fmt::Display for ReadError {
             Self::NumberTooLong { offset } => {
                 write!(
                     f,
-                    "pack entry at {offset}: a number over {NUMBER_BYTES} bytes"
+                    "pack entry at {offset}: a size over {SIZE_BYTES} bytes or a distance over {DISTANCE_BYTES}"
                 )
             }
             Self::BadType { number, offset } => {
@@ -1002,7 +1014,7 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
     let mut size = u64::from(c & 15);
     // 4 bits from the first byte, then 7 from each byte after it: where each byte's bits go,
     // for as many bytes as a size may take.
-    let mut shifts = (4..4 + 7 * (NUMBER_BYTES - 1)).step_by(7);
+    let mut shifts = (4..4 + 7 * (SIZE_BYTES - 1)).step_by(7);
 
     while c & 0x80 != 0 {
         let shift = shifts.next().ok_or(ReadError::NumberTooLong { offset })?;
@@ -1016,7 +1028,7 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
             let mut c = bytes.byte()?;
             let mut distance = u64::from(c & 0x7f);
             // The bytes after the first a distance may take.
-            let mut more = 1..NUMBER_BYTES;
+            let mut more = 1..DISTANCE_BYTES;
 
             // Each byte after the first adds 1 first, so that no two encodings mean one
             // distance. 8 bytes make under 2^57, so neither the sum nor the shift overflows.

@@ -23,9 +23,8 @@
 
 use std::fmt;
 
-/// The most bytes a size may take. 8 bytes hold 56 bits, which fit a `u64` with room to spare,
-/// so adding them up cannot overflow. The TypeScript reader has the same bound.
-const VARINT_BYTES: u32 = 8;
+/// The bits of a size: a `u64`, as git's `size_t` on 64 bits.
+const SIZE_BITS: u32 = u64::BITS;
 
 /// The fewest bytes a delta may be: git's `DELTA_SIZE_MIN`, below which its `patch_delta`
 /// refuses a delta whatever it says (`git index-pack` reports "failed to apply delta").
@@ -41,7 +40,7 @@ pub enum DeltaError {
     TooShort { len: usize },
     /// The delta ends inside a size or an instruction.
     Truncated,
-    /// A size takes more than 8 bytes.
+    /// A size has a bit set past the 64th, which git refuses or misreads.
     SizeTooLong,
     /// The delta was made for a base of another size.
     WrongBase { declared: u64, actual: usize },
@@ -82,7 +81,7 @@ impl fmt::Display for DeltaError {
                 write!(f, "delta of {len} bytes, under the {MIN_DELTA} git reads")
             }
             Self::Truncated => write!(f, "delta ends inside a size or an instruction"),
-            Self::SizeTooLong => write!(f, "delta size takes over {VARINT_BYTES} bytes"),
+            Self::SizeTooLong => write!(f, "delta size over {SIZE_BITS} bits"),
             Self::WrongBase { declared, actual } => {
                 write!(
                     f,
@@ -131,21 +130,44 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
+    /// A size, 7 bits a byte, lowest first, as git's `get_delta_hdr_size` reads it: as many
+    /// bytes as the delta has, so long as every set bit fits 64. git 2.50 reads a size padded
+    /// with any number of bytes that add no bits (`tests/pack_read.rs` gives it 100). Of a set
+    /// bit past the 64th, it refuses one in the tenth byte, the byte at bit 63 ("size_t
+    /// overflow"); one in a later byte it shifts by its distance modulo 64 (seen on arm64),
+    /// and so reads another size. This refuses every set bit past the 64th. (The TypeScript
+    /// reader refuses a size of more than 8 bytes.)
     fn varint(&mut self) -> Result<u64, DeltaError> {
         let mut value = 0u64;
+        // Where the next byte's bits land: byte i at bit 7i. It stops counting at 64, past
+        // which a byte may only add nothing, so a delta of any length cannot overflow it.
+        let mut shift = 0u32;
 
-        // 7 bits a byte: byte i lands at bit 7i.
-        for shift in (0..7 * VARINT_BYTES).step_by(7) {
+        loop {
             let byte = self.byte()?;
+            let bits = u64::from(byte & 0x7f);
 
-            value |= u64::from(byte & 0x7f) << shift;
+            if shift < SIZE_BITS {
+                let moved = bits << shift;
+
+                // Bits shifted past the 64th would be lost.
+                if moved >> shift != bits {
+                    return Err(DeltaError::SizeTooLong);
+                }
+
+                value |= moved;
+                #[expect(clippy::arithmetic_side_effects, reason = "under 64 + 7 here")]
+                let next = (shift + 7).min(SIZE_BITS);
+
+                shift = next;
+            } else if bits != 0 {
+                return Err(DeltaError::SizeTooLong);
+            }
 
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
         }
-
-        Err(DeltaError::SizeTooLong)
     }
 
     /// A copy's offset or size: for each of the `count` bits of `mask` that is set, from the
@@ -408,8 +430,26 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_size_of_more_than_8_bytes() {
-        assert_eq!(on_base(&[0x80; 9]), Err(DeltaError::SizeTooLong));
+    fn reads_a_size_padded_with_bytes_that_add_nothing_and_refuses_a_bit_past_the_64th() {
+        // The base's size, 12, in 20 bytes; then the result's, 0.
+        let padded = [&[0x8c][..], &[0x80; 18], &[0, 0]].concat();
+
+        assert_eq!(on_base(&padded).unwrap(), b"");
+        // Bit 63 is the last a size holds: this base size is 2^63 + 12.
+        assert_eq!(
+            on_base(&[&[0x8c][..], &[0x80; 8], &[0x01, 0]].concat()),
+            Err(DeltaError::WrongBase {
+                declared: (1 << 63) + 12,
+                actual: 12
+            })
+        );
+        // Bit 64, in the tenth byte; then bit 70, in the eleventh.
+        for past in [
+            [&[0x8c][..], &[0x80; 8], &[0x02, 0]],
+            [&[0x8c][..], &[0x80; 9], &[0x01]],
+        ] {
+            assert_eq!(on_base(&past.concat()), Err(DeltaError::SizeTooLong));
+        }
     }
 
     #[test]

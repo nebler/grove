@@ -21,7 +21,7 @@ use common::{
     signed, thin_pack, write_pack,
 };
 use grove_format::delta::DeltaError;
-use grove_format::object::{ObjectType, hash};
+use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{BASE_BYTES, Encoding, Entry, Limits, ReadError, Reader, Step};
 use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
@@ -390,4 +390,160 @@ fn refuses_a_delta_of_fewer_than_4_bytes_as_git_does() {
             error: DeltaError::TooShort { len: 2 }
         })
     );
+}
+
+/// A pack of one empty blob whose entry header is `header`.
+fn empty_blob_with_header(header: &[u8]) -> Vec<u8> {
+    let body = [b"PACK\0\0\0\x02\0\0\0\x01", header, &deflate(b"").unwrap()].concat();
+
+    signed(&body)
+}
+
+/// What git makes of `pack`: whether `git index-pack --stdin` takes it, and then whether
+/// `git cat-file -p` reads `id` back.
+fn git_indexes_and_reads(pack: &[u8], id: ObjectId) -> (bool, bool) {
+    let git = Git::new();
+    let indexed = git.try_bytes(pack, &["index-pack", "--stdin"]).is_ok();
+    let read = indexed
+        && git
+            .try_bytes(b"", &["cat-file", "-p", &id.to_hex()])
+            .is_ok();
+
+    (indexed, read)
+}
+
+#[test]
+fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back() {
+    let empty = hash(ObjectType::Blob, b"");
+    // Type 3, size 0: the first byte, then bytes that add no bits, then the last.
+    let padded = |len: usize| [&[0xb0][..], &vec![0x80; len - 2], &[0]].concat();
+
+    for len in [2, 8, 9] {
+        let pack = empty_blob_with_header(&padded(len));
+
+        assert_eq!(git_indexes_and_reads(&pack, empty), (true, true), "{len}");
+        assert_eq!(read(&pack).unwrap().order, [empty], "{len}");
+    }
+
+    // git's index-pack takes these, but git cannot read the object back ("bad object header"),
+    // so a store that took them would hold an object git cannot serve.
+    for len in [10, 12] {
+        let pack = empty_blob_with_header(&padded(len));
+
+        assert_eq!(git_indexes_and_reads(&pack, empty), (true, false), "{len}");
+        assert_eq!(
+            read(&pack).err(),
+            Some(ReadError::NumberTooLong { offset: 12 }),
+            "{len}"
+        );
+    }
+}
+
+/// A pack of the blob "hello" and a ref-delta on it that makes "hello, world" with its two
+/// sizes written as `base_size` and `result_size`.
+fn hello_world_with_sizes(base_size: &[u8], result_size: &[u8]) -> Vec<u8> {
+    let hello = hash(ObjectType::Blob, b"hello");
+    let delta = [base_size, result_size, &[0x90, 5, 7], b", world"].concat();
+    let (blob, z) = (deflate(b"hello").unwrap(), deflate(&delta).unwrap());
+
+    write_pack(
+        &[
+            Entry::Whole {
+                id: hello,
+                kind: ObjectType::Blob,
+                size: 5,
+                z: &blob,
+            },
+            Entry::Delta {
+                id: hash(ObjectType::Blob, b"hello, world"),
+                base: hello,
+                size: delta.len(),
+                z: &z,
+            },
+        ],
+        false,
+    )
+}
+
+#[test]
+fn reads_a_deltas_sizes_with_any_padding_and_refuses_a_bit_past_the_64th_as_git_does() {
+    let world = hash(ObjectType::Blob, b"hello, world");
+    // `value` (under 128) in `len` bytes: the bytes after the first add no bits.
+    let padded = |value: u8, len: usize| [&[value | 0x80][..], &vec![0x80; len - 2], &[0]].concat();
+
+    for len in [8, 9, 10, 11, 12, 100] {
+        for pack in [
+            hello_world_with_sizes(&padded(5, len), &[12]),
+            hello_world_with_sizes(&[5], &padded(12, len)),
+        ] {
+            assert_eq!(git_indexes_and_reads(&pack, world), (true, true), "{len}");
+            assert!(read(&pack).unwrap().objects.contains_key(&world), "{len}");
+        }
+    }
+
+    // The base's size 5 with a bit past the 64th: bit 64 in the tenth byte, which git
+    // refuses as an overflow, and bit 70 in the eleventh, which it reads as another size.
+    let bit_64 = [&[0x85][..], &[0x80; 8], &[0x02]].concat();
+    let bit_70 = [&[0x85][..], &[0x80; 9], &[0x01]].concat();
+
+    for size in [bit_64, bit_70] {
+        let pack = hello_world_with_sizes(&size, &[12]);
+
+        assert_eq!(
+            git_indexes_and_reads(&pack, world),
+            (false, false),
+            "{size:x?}"
+        );
+        assert!(
+            matches!(
+                read(&pack).err(),
+                Some(ReadError::Delta {
+                    error: DeltaError::SizeTooLong,
+                    ..
+                })
+            ),
+            "{size:x?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_an_ofs_delta_distance_of_8_or_9_bytes_as_git_does() {
+    let blob = deflate(b"hello").unwrap();
+    let delta = [&[5, 12, 0x90, 5, 7][..], b", world"].concat();
+
+    // 8 bytes make a distance past the pack's start; 9 are more than this reads.
+    for (len, want) in [
+        (
+            8,
+            ReadError::BaseBeforePack {
+                offset: 13 + blob.len(),
+            },
+        ),
+        (
+            9,
+            ReadError::NumberTooLong {
+                offset: 13 + blob.len(),
+            },
+        ),
+    ] {
+        let distance = [&vec![0x80; len - 1][..], &[0]].concat();
+        let body = [
+            &b"PACK\0\0\0\x02\0\0\0\x02\x35"[..],
+            &blob,
+            &[0x60 | delta.len() as u8],
+            &distance,
+            &deflate(&delta).unwrap(),
+        ]
+        .concat();
+        let pack = signed(&body);
+
+        assert!(
+            Git::new()
+                .try_bytes(&pack, &["index-pack", "--stdin"])
+                .is_err(),
+            "{len}"
+        );
+        assert_eq!(read(&pack).err(), Some(want), "{len}");
+    }
 }
