@@ -82,11 +82,12 @@ pub struct Limits {
     ///
     /// It also bounds the reader's bookkeeping, beside its copy of the pack and the bases it
     /// holds (whose bytes [`Limits::max_base_bytes`] bounds), all of it reserved fallibly but
-    /// the map of bases held. On a 64-bit host, by the reader's first [`Step::NeedBase`] an
-    /// entry costs at most 88 bytes of it: 56 for its place in the index and, for a delta, 32
-    /// to file it under its base. The steps after add, for a delta, 4 bytes while it is ready
-    /// to resolve and 20 to note a base the caller lacked, each in a vector that grows as
-    /// vectors do, and its share of the map of bases held.
+    /// the map of bases held. On a 64-bit host, when [`Reader::new`] returns an entry has
+    /// cost at most 88 bytes of it: 56 for its place in the index and, for a delta, 32 to file
+    /// it under its base. The steps after add, for a delta, 4 bytes while it is ready to
+    /// resolve and 20 to note a base the caller lacked, each in a vector that keeps its room
+    /// once it has grown and may have room for twice what it held, so at most 8 and 40; and
+    /// the map of bases held, a node or two for each base held at once.
     pub max_objects: u32,
     /// The most bytes a read may cost in all: each entry's stream as the first pass inflates
     /// it, for a delta also the object it makes, which the second pass builds, and every base
@@ -343,7 +344,7 @@ impl fmt::Display for At {
 }
 
 /// One step of reading a pack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     /// The next object, resolved.
     Object(Object),
@@ -357,8 +358,9 @@ pub enum Step {
 }
 
 /// An object of the pack. Its content is the caller's: the reader hands it over and keeps no
-/// copy of it, but for a base that deltas still need.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// copy of it, but for a base that deltas still need. It cannot be cloned: a copy of its bytes
+/// is the caller's to make, where the caller can say what happens when there is no room.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Object {
     pub id: ObjectId,
     pub kind: ObjectType,

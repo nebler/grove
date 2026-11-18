@@ -445,7 +445,7 @@ pub fn encode_tree(entries: &[Entry<'_>]) -> Result<Vec<u8>, ObjectError> {
 
 /// A commit as git reads it. The author, committer and message borrow from the commit's bytes
 /// (`'a`); the ids are parsed out, so they outlive them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Commit<'a> {
     pub tree: ObjectId,
     pub parents: Vec<ObjectId>,

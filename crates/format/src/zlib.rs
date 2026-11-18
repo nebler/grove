@@ -73,7 +73,7 @@ impl fmt::Display for ZlibError {
 impl std::error::Error for ZlibError {}
 
 /// One stream inflated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Inflated {
     /// What the stream makes: exactly the size asked for, in an allocation of at most one byte
     /// more.

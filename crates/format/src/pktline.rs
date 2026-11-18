@@ -107,7 +107,7 @@ pub enum Line<'a> {
 }
 
 /// What [`read`] found. The lines borrow from the buffer it read (`'a`): nothing is copied.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Lines<'a> {
     pub lines: Vec<Line<'a>>,
     /// Where the next byte after the lines (and their flush) is.
