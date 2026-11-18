@@ -34,7 +34,8 @@ export async function commonCommits(d: Db, haves: string[]): Promise<string[]> {
 
 /**
  * The first of `wants` no ref reaches, if any. A want that isn't stored out of quarantine costs
- * one lookup and no walk. Trees and blobs count only as their commits reach them.
+ * one lookup and no walk. A tree or a blob counts only as a ref's own object or a tag's target:
+ * the walk reads commits and tags, so one inside a reachable commit's tree is refused.
  */
 export async function unreachable(d: Db, wants: string[]): Promise<string | undefined> {
   const published = await d.published([...new Set(wants)]);
