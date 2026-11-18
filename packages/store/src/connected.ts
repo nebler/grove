@@ -168,7 +168,7 @@ export class Graph {
 
 /** Why naming `c` as `type` is wrong: missing, or of another type; null if it isn't. */
 function nameProblem(c: Node, type: ObjectType | null): string | null {
-  if (c.type === undefined) return c.verdict === undefined ? `missing ${type ?? "object"} ${c.oid}` : null;
+  if (c.type === undefined) return `missing ${type ?? "object"} ${c.oid}`;
 
   return type !== null && c.type !== type ? `${c.oid} is a ${c.type}, not a ${type}` : null;
 }
