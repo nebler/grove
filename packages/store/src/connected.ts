@@ -4,6 +4,8 @@
 //
 // New objects wait in quarantine until a ref move checks them. An object out of quarantine was
 // found whole by an earlier move, so the walk stops there, as git's stops at what the refs reach.
+// The moves of one call share one graph (`Graph`): each object is walked once, however many
+// moves name it, and every body walked is charged to the request's meter.
 // A blob a new tree names .gitmodules or .gitattributes is checked as that file, new or not, as
 // git's fsck_finish does (one blob can have both names), and its verdict is kept, so each blob is
 // parsed as each kind once in its life.
@@ -22,8 +24,8 @@ export interface Want {
 }
 
 export type Connectivity =
-  /** `checked`: the quarantined objects found whole; `reached`: every object the walk reached, with its type. */
-  | { ok: true; checked: string[]; reached: ReadonlyMap<string, ObjectType> }
+  /** `checked`: the quarantined objects found whole, which leave quarantine with the move; `reached`: every object the walk met. */
+  | { ok: true; checked: string[]; reached: ReadonlySet<string> }
   | { ok: false; reason: string };
 
 /** The objects a well-formed commit, tree or tag names: what a clone needs beside it. */
@@ -45,12 +47,13 @@ function* namesIn(type: ObjectType, data: Buffer): Generator<Want> {
 }
 
 /**
- * Checks each special file's blob as each name it has. A kept verdict is used as it is; a blob
- * not checked before is read (charged) and its verdict kept. One blob at a time: each is at most
- * a file's limit.
+ * Checks each special file's blob as each name it has: the problem of each `oid kind` that has
+ * one. A kept verdict is used as it is; a blob not checked before is read (charged) and its
+ * verdict kept. One blob at a time: each is at most a file's limit.
  */
-async function checkSpecial(d: Db, special: Map<string, Set<SpecialFile>>): Promise<string | null> {
+async function checkSpecial(d: Db, special: Map<string, Set<SpecialFile>>): Promise<Map<string, string>> {
   const kept = await d.verdicts([...special.keys()]);
+  const problems = new Map<string, string>();
 
   for (const [oid, kinds] of special) {
     let data: Buffer | null = null;
@@ -64,26 +67,11 @@ async function checkSpecial(d: Db, special: Map<string, Set<SpecialFile>>): Prom
         await d.run("INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
       }
 
-      if (problem !== null) return `blob ${oid}: ${problem}`;
+      if (problem !== null) problems.set(`${oid} ${kind}`, `blob ${oid}: ${problem}`);
     }
   }
 
-  return null;
-}
-
-/** The objects one level of the walk will look at, each once with the type its names say; a conflict if two names disagree. */
-class Level {
-  readonly wants = new Map<string, ObjectType | null>();
-
-  add(w: Want): string | null {
-    const had = this.wants.get(w.oid);
-
-    if (had && w.type && had !== w.type) return `${w.oid} is named a ${had} and a ${w.type}`;
-
-    if (!had) this.wants.set(w.oid, w.type);
-
-    return null;
-  }
+  return problems;
 }
 
 // The most a push keeps in memory of its own commits', trees' and tags' bodies for its check.
@@ -99,8 +87,6 @@ const PUSHED_BODY_BYTES = 64 << 20;
  */
 export class PushedObjects {
   readonly #objects = new Map<string, { type: ObjectType; data?: Buffer }>();
-  // Found whole by an earlier ref move of this push: a later move's walk stops there, as at an object out of quarantine.
-  readonly #checked = new Set<string>();
   readonly #most: number;
   #bytes = 0;
 
@@ -117,134 +103,260 @@ export class PushedObjects {
     this.#objects.set(oid, keep ? { type, data: Buffer.from(data) } : { type });
   }
 
-  get(oid: string): { type: ObjectType; data?: Buffer; checked: boolean } | undefined {
-    const o = this.#objects.get(oid);
+  get(oid: string): { type: ObjectType; data?: Buffer } | undefined {
+    return this.#objects.get(oid);
+  }
+}
 
-    return o && { ...o, checked: this.#checked.has(oid) };
+/** An object a walk named. */
+interface Node {
+  oid: string;
+  /** Undefined until it is found, and for good once the walk that met it found it isn't stored. */
+  type?: ObjectType;
+  /** In quarantine, and not yet taken out by a move of this call. */
+  quarantined: boolean;
+  /** Each object it names (an index in the graph), with the type the name says. */
+  names: number[];
+  named: (ObjectType | null)[];
+  /** Its special files (a tree's), as `oid kind`. */
+  special?: string[];
+  /** null once found whole, why once found broken. */
+  verdict?: string | null;
+  met: boolean;
+  /** While `settle` is below it, and how far it got through its names. */
+  open: boolean;
+  next: number;
+}
+
+/**
+ * What the checks of one `moveRefs` call learned: every object their walks met, what each names,
+ * and whether it is whole. A later move's walk stops at what an earlier one met, so the work of
+ * all of a call's checks is that of one walk over what they reach.
+ */
+export class Graph {
+  readonly index = new Map<string, number>();
+  readonly nodes: Node[] = [];
+
+  nodeOf(oid: string): number {
+    let i = this.index.get(oid);
+
+    if (i === undefined) {
+      i = this.nodes.push({ oid, quarantined: false, names: [], named: [], met: false, open: false, next: 0 }) - 1;
+      this.index.set(oid, i);
+    }
+
+    return i;
   }
 
-  markChecked(oids: string[]) {
-    for (const oid of oids) this.#checked.add(oid);
+  at(i: number): Node {
+    const n = this.nodes[i];
+
+    if (!n) throw new Error(`no node ${i}`);
+
+    return n;
   }
+
+  /** Forgets everything: after a walk stopped half-way (a spent meter), what it met is unsettled. */
+  clear() {
+    this.index.clear();
+    this.nodes.length = 0;
+  }
+}
+
+/** Why naming `c` as `type` is wrong: missing, or of another type; null if it isn't. */
+function nameProblem(c: Node, type: ObjectType | null): string | null {
+  if (c.type === undefined) return c.verdict === undefined ? `missing ${type ?? "object"} ${c.oid}` : null;
+
+  return type !== null && c.type !== type ? `${c.oid} is a ${c.type}, not a ${type}` : null;
 }
 
 /**
  * Walks what `roots` reach through quarantined objects, breadth first: through the push's own
- * objects (`pushed`) in memory as far as they go, the rest read a level at a time. Ok with the
- * objects it found whole (to `publish`), or the first missing, mistyped or malformed object, or a
- * spent meter.
+ * objects (`pushed`) in memory as far as they go, the rest read a level at a time. Ok, with the
+ * quarantined objects found whole, or the first missing, mistyped or malformed object, or a spent
+ * meter. `graph` holds what earlier moves of the same call met.
  */
-export async function checkConnected(d: Db, roots: Want[], pushed?: PushedObjects): Promise<Connectivity> {
+export async function checkConnected(d: Db, roots: Want[], pushed?: PushedObjects, graph = new Graph()): Promise<Connectivity> {
   try {
-    return await walkGraph(d, roots, pushed);
+    await walkGraph(d, graph, roots.map((r) => r.oid), pushed);
   } catch (e) {
-    if (e instanceof LimitError) return { ok: false, reason: e.message };
+    if (!(e instanceof LimitError)) throw e;
 
-    throw e;
+    graph.clear();
+
+    return { ok: false, reason: e.message };
   }
+
+  for (const r of roots) {
+    const n = graph.at(graph.nodeOf(r.oid));
+    const reason = nameProblem(n, r.type) ?? n.verdict ?? null;
+
+    if (reason !== null) return { ok: false, reason };
+  }
+
+  // Whole: what leaves quarantine with the move, and what the walk met on the way.
+  const checked: string[] = [];
+  const reached = new Set<string>();
+  const stack = roots.map((r) => graph.nodeOf(r.oid));
+
+  for (let i = stack.pop(); i !== undefined; i = stack.pop()) {
+    const n = graph.at(i);
+
+    if (reached.has(n.oid)) continue;
+
+    reached.add(n.oid);
+
+    if (!n.quarantined) continue;
+
+    n.quarantined = false;
+    checked.push(n.oid);
+
+    for (const c of n.names) stack.push(c);
+  }
+
+  return { ok: true, checked, reached };
 }
 
-async function walkGraph(d: Db, roots: Want[], pushed: PushedObjects | undefined): Promise<Connectivity> {
-  const typeOf = new Map<string, ObjectType>();
-  const checked: string[] = [];
+/** Meets what `roots` reach that `graph` hasn't met, then settles whether each is whole. */
+async function walkGraph(d: Db, graph: Graph, roots: string[], pushed: PushedObjects | undefined) {
+  const from = graph.nodes.length;
   // Each special file's blob, with every name it has.
   const special = new Map<string, Set<SpecialFile>>();
-  let level = new Level();
 
-  /** Checks a commit, tree or tag; each object it names that the walk hasn't met goes to `meet`. */
-  const visit = (oid: string, type: ObjectType, data: Buffer, meet: (w: Want) => string | null): string | null => {
+  /** Checks a commit, tree or tag on its own and notes what it names, each name going to `meet`. */
+  const visit = (n: Node, type: ObjectType, data: Buffer, meet: (i: number) => void) => {
     const problem = fsckObject(type, data);
 
-    if (problem !== null) return `${type} ${oid}: ${problem}`;
+    if (problem !== null) {
+      n.verdict = `${type} ${n.oid}: ${problem}`;
 
-    if (type === "tree") for (const f of specialFiles(data)) special.set(f.oid, (special.get(f.oid) ?? new Set()).add(f.kind));
-
-    for (const n of namesIn(type, data)) {
-      const t = typeOf.get(n.oid);
-      const why = t === undefined ? meet(n) : n.type !== null && t !== n.type ? `${n.oid} is a ${t}, not a ${n.type}` : null;
-
-      if (why !== null) return why;
+      return;
     }
 
-    return null;
+    if (type === "tree") {
+      for (const f of specialFiles(data)) {
+        special.set(f.oid, (special.get(f.oid) ?? new Set()).add(f.kind));
+        (n.special ??= []).push(`${f.oid} ${f.kind}`);
+      }
+    }
+
+    for (const w of namesIn(type, data)) {
+      const c = graph.nodeOf(w.oid);
+
+      n.names.push(c);
+      n.named.push(w.type);
+      meet(c);
+    }
   };
 
-  for (const w of roots) {
-    const problem = level.add(w);
+  let level = roots.map((oid) => graph.nodeOf(oid));
 
-    if (problem !== null) return { ok: false, reason: problem };
-  }
-
-  while (level.wants.size) {
-    const next = new Level();
+  while (level.length) {
     // The push's own objects first, as deep as they go in memory; what they name outside them
     // waits for this level's queries.
-    const stack: Want[] = [...level.wants].map(([oid, type]) => ({ oid, type }));
-    const toRead = new Level();
+    const stack = level;
+    const toRead: number[] = [];
+    const next: number[] = [];
 
-    for (let w = stack.pop(); w !== undefined; w = stack.pop()) {
-      const t = typeOf.get(w.oid);
-      const p = pushed?.get(w.oid);
+    for (let i = stack.pop(); i !== undefined; i = stack.pop()) {
+      const n = graph.at(i);
 
-      if (t !== undefined) {
-        if (w.type !== null && t !== w.type) return { ok: false, reason: `${w.oid} is a ${t}, not a ${w.type}` };
-      } else if (!p || (p.type !== "blob" && !p.data && !p.checked)) {
-        // Not pushed, or pushed but its body didn't fit in memory: read it back.
-        const why = toRead.add(w);
+      if (n.met) continue;
 
-        if (why !== null) return { ok: false, reason: why };
-      } else if (w.type !== null && p.type !== w.type) {
-        return { ok: false, reason: `${w.oid} is a ${p.type}, not a ${w.type}` };
-      } else {
-        typeOf.set(w.oid, p.type);
+      n.met = true;
 
-        if (p.checked) continue;
+      const p = pushed?.get(n.oid);
 
-        checked.push(w.oid);
+      // Not pushed, or pushed but its body didn't fit in memory: read it back.
+      if (!p || (p.type !== "blob" && !p.data)) {
+        toRead.push(i);
+        continue;
+      }
 
-        const why = p.data ? visit(w.oid, p.type, p.data, (n) => {
-          stack.push(n);
+      n.type = p.type;
+      n.quarantined = true;
 
-          return null;
-        }) : null;
-
-        if (why !== null) return { ok: false, reason: why };
+      if (!p.data) n.verdict = null; // a blob is whole by itself
+      else {
+        // Work as a body read back is: charged.
+        d.meter.charge("bytes", p.data.length);
+        visit(n, p.type, p.data, (c) => stack.push(c));
       }
     }
 
-    for (const part of chunks([...toRead.wants], READ_BATCH)) {
-      const found = new Map((await d.lookUpForCheck(part.map(([oid]) => oid))).map((s) => [s.oid, s]));
+    for (const part of chunks(toRead, READ_BATCH)) {
+      const found = new Map((await d.lookUpForCheck(part.map((i) => graph.at(i).oid))).map((s) => [s.oid, s]));
       const bodies: Sized[] = [];
 
-      for (const [oid, type] of part) {
-        const s = found.get(oid);
+      for (const i of part) {
+        const n = graph.at(i);
+        const s = found.get(n.oid);
 
-        if (!s) return { ok: false, reason: `missing ${type ?? "object"} ${oid}` };
+        // Not stored: whatever names it is broken.
+        if (!s) continue;
 
-        if (type !== null && s.type !== type) return { ok: false, reason: `${oid} is a ${s.type}, not a ${type}` };
-
-        if (typeOf.has(oid)) continue;
-
-        typeOf.set(oid, s.type);
-
-        if (s.quarantined) checked.push(oid);
+        n.type = s.type;
+        n.quarantined = s.quarantined;
 
         if (s.type !== "blob" && s.quarantined) bodies.push(s);
+        else n.verdict = null;
       }
 
-      for await (const o of d.objects(bodies)) {
-        const why = visit(o.oid, o.type, inflate(o), (n) => next.add(n));
-
-        if (why !== null) return { ok: false, reason: why };
-      }
+      for await (const o of d.objects(bodies)) visit(graph.at(graph.nodeOf(o.oid)), o.type, inflate(o), (c) => next.push(c));
     }
 
     level = next;
   }
 
-  const problem = await checkSpecial(d, special);
+  const fresh = graph.nodes.slice(from);
+  const problems = await checkSpecial(d, special);
 
-  return problem === null ? { ok: true, checked, reached: typeOf } : { ok: false, reason: problem };
+  for (const n of fresh) {
+    const why = n.special?.map((k) => problems.get(k)).find((p) => p !== undefined);
+
+    if (why !== undefined) n.verdict ??= why;
+  }
+
+  /** Settles whether `start` and what is below it are whole, children first, without recursion: a history can be deep. */
+  const settle = (start: number) => {
+    const stack = [start];
+
+    for (let i = stack.at(-1); i !== undefined; i = stack.at(-1)) {
+      const n = graph.at(i);
+
+      if (n.verdict !== undefined || n.type === undefined) {
+        n.open = false;
+        stack.pop();
+        continue;
+      }
+
+      n.open = true;
+
+      const c = n.names[n.next];
+
+      if (c === undefined) {
+        n.verdict = null;
+        continue;
+      }
+
+      const child = graph.at(c);
+      const why = nameProblem(child, n.named[n.next] ?? null);
+
+      // A child still open would be a cycle, which hashing rules out: it counts as whole here.
+      if (why === null && child.verdict === undefined && child.type !== undefined && !child.open) {
+        stack.push(c);
+        continue;
+      }
+
+      n.next++;
+
+      const verdict = why ?? child.verdict ?? null;
+
+      if (verdict !== null) n.verdict = verdict;
+    }
+  };
+
+  for (let i = from; i < graph.nodes.length; i++) settle(i);
 }
 
 /** Takes objects a ref move found whole out of quarantine: from now on fetches and reads by id may name them. */
