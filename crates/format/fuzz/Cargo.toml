@@ -19,6 +19,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parsers"
+path = "fuzz_targets/parsers.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace: it builds with a nightly toolchain and the address sanitizer, and is not
 # part of `cargo test`. Run it with ./fuzz.sh.
 [workspace]

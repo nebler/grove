@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Fuzzes the pack reader for a number of seconds (30 unless given), from packs real git made.
+# Fuzzes the crate's parsers, each target for a number of seconds (30 unless given).
 #
-#   crates/format/fuzz/fuzz.sh [seconds]
+#   crates/format/fuzz/fuzz.sh [pack|roundtrip|parsers|all] [seconds]
+#
+# pack feeds the pack reader packs real git made, changed, and the caller's answers; roundtrip
+# writes objects with the writer and reads them back; parsers feeds the other parsers (deltas,
+# pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made. With no target,
+# or `all`, each runs in turn.
 #
 # Needs cargo-fuzz and the nightly toolchain named below (`rustup toolchain install` it): the
 # address sanitizer the fuzzer builds with is nightly-only. A crash is saved under
-# artifacts/pack/; turn it into a test in crates/format/tests before fixing it.
+# artifacts/<target>/; turn it into a test in crates/format/tests before fixing it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SECONDS_TO_RUN=${1:-30}
+TARGET=${1:-all}
+SECONDS_TO_RUN=${2:-30}
 NIGHTLY=${FUZZ_TOOLCHAIN:-nightly-2026-10-20}
-CORPUS=corpus/pack
 
-if [ ! -d "$CORPUS" ]; then
-  mkdir -p "$CORPUS"
+# A repository of the same three versions of one file as fuzz_targets/pack.rs builds, so that
+# file can answer for the bases of the thin packs made here; its path in $REPO.
+make_repo() {
   REPO=$(mktemp -d)
   trap 'rm -rf "$REPO"' EXIT
 
@@ -23,22 +29,30 @@ if [ ! -d "$CORPUS" ]; then
   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 
   git -C "$REPO" init -q -b main
+  mkdir -p "$REPO/dir"
 
-  # The same three versions of one file as fuzz_targets/pack.rs builds, so that file can
-  # answer for the bases of the thin packs made here.
   for v in 0 1 2; do
     for i in $(seq 0 399); do
       if [ "$v" -gt 0 ] && [ "$i" -eq $((50 * v)) ]; then echo "edited $v"; else echo "line $i"; fi
     done > "$REPO/big.txt"
-    git -C "$REPO" add big.txt
+    echo "small $v" > "$REPO/dir/small.txt"
+    git -C "$REPO" add big.txt dir
     git -C "$REPO" commit -q -m "version $v"
   done
+
+  git -C "$REPO" tag -a v1 -m "a tag"
+}
+
+seed_pack() {
+  local corpus=corpus/pack
+  mkdir -p "$corpus"
+  make_repo
 
   # seed <name> <second byte, in octal> <git pack-objects arguments>, revisions on stdin.
   seed() {
     local name=$1 answers=$2
     shift 2
-    { printf '\000'; printf "\\$answers"; git -C "$REPO" pack-objects --stdout -q "$@"; } > "$CORPUS/$name"
+    { printf '\001'; printf "\\$answers"; git -C "$REPO" pack-objects --stdout -q "$@"; } > "$corpus/$name"
   }
 
   # Whole history: ofs-deltas, then ref-deltas.
@@ -50,7 +64,42 @@ if [ ! -d "$CORPUS" ]; then
   printf 'main\n^main~1\n' | seed thin-none 000 --revs --thin
   printf 'main\n^main~1\n' | seed thin-wrong 252 --revs --thin
   printf 'main~1\n^main~2\n' | seed thin-earlier 125 --revs --thin
-fi
+}
 
-exec cargo "+$NIGHTLY" fuzz run pack "$CORPUS" -- \
-  -max_total_time="$SECONDS_TO_RUN" -max_len=16384 -timeout=5 -rss_limit_mb=1024
+seed_parsers() {
+  local corpus=corpus/parsers
+  mkdir -p "$corpus"
+  make_repo
+
+  # Each object git made, after two bytes: a tree, a commit, a tag and a blob.
+  for rev in main^{tree} main^{tree}:dir main main~1 v1 main:big.txt; do
+    local kind
+    kind=$(git -C "$REPO" cat-file -t "$rev")
+    { printf '\000\000'; git -C "$REPO" cat-file "$kind" "$rev"; } > "$corpus/$kind-$(echo "$rev" | tr -c 'a-z0-9' -)"
+  done
+
+  # pkt-lines, starting after a 1-byte base: the first byte says where they start.
+  printf '\001\000x0014command=ls-refs\n00010009peel\n0000' > "$corpus/pktlines"
+}
+
+run() {
+  local target=$1
+  local corpus=corpus/$target
+
+  if [ ! -d "$corpus" ]; then
+    case $target in
+      pack) seed_pack ;;
+      parsers) seed_parsers ;;
+      roundtrip) mkdir -p "$corpus" ;;
+    esac
+  fi
+
+  cargo "+$NIGHTLY" fuzz run "$target" "$corpus" -- \
+    -max_total_time="$SECONDS_TO_RUN" -max_len=16384 -timeout=5 -rss_limit_mb=1024
+}
+
+case $TARGET in
+  all) for t in pack roundtrip parsers; do run "$t"; done ;;
+  pack | roundtrip | parsers) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (pack, roundtrip, parsers or all)" >&2; exit 2 ;;
+esac

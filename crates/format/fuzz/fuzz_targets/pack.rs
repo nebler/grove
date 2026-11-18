@@ -1,19 +1,28 @@
 //! Feeds the pack reader a pack and the caller's answers, both chosen by the fuzzer, and checks
 //! what must hold whatever they are.
 //!
-//! An input is two bytes and then the pack. Bit 0 of the first byte says "write the right
-//! checksum at the pack's end", so a pack the fuzzer has changed gets past the checksum and
-//! into the reader. The second byte holds four answers of two bits each, used in turn when the
-//! reader asks for a base: 0 says there is none, 1 and 3 give the base if this file knows it,
-//! 2 gives another object.
+//! An input is two bytes and then the pack. The first byte's bits:
+//!
+//! - bit 0: write the right checksum at the pack's end, so a pack the fuzzer has changed gets
+//!   past the checksum and into the reader;
+//! - bits 1-2: the type an answer gives its base as: blob, commit, tree or tag;
+//! - bit 3: after the first object, answer a question nobody asked (bit 4: with a base, or with
+//!   "there is none"); the read must then fail.
+//!
+//! The second byte holds four answers of two bits each, used in turn when the reader asks for a
+//! base: 0 says there is none, 1 and 3 give the base if this file knows it, 2 gives another
+//! object.
 //!
 //! This file may panic: a panic here is the fuzzer's finding. The reader may not.
 #![no_main]
 
+use grove_format::delta;
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{Limits, Reader, Step};
+use grove_format::pack::{Encoding, Limits, Reader, Step};
+use grove_format::zlib;
 use libfuzzer_sys::fuzz_target;
 use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
 
 /// Small limits, so the fuzzer reaches them.
 const LIMITS: Limits = Limits {
@@ -65,7 +74,16 @@ fuzz_target!(|input: &[u8]| {
     let Ok(mut reader) = Reader::new(pack, LIMITS) else {
         return;
     };
+    let given_as = [
+        ObjectType::Blob,
+        ObjectType::Commit,
+        ObjectType::Tree,
+        ObjectType::Tag,
+    ][usize::from((flags >> 1) & 3)];
+    let unasked = flags & 8 != 0;
     let bases = bases();
+    // Every object handed on, and every base given: what a delta's encoding may name.
+    let mut known: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let mut objects = 0u32;
     let mut asked = 0u32;
 
@@ -78,19 +96,48 @@ fuzz_target!(|input: &[u8]| {
             Ok(Step::Object(object)) => {
                 assert_eq!(object.id, hash(object.kind, &object.data));
                 assert!(object.data.len() <= LIMITS.max_object_bytes);
+                check_encoding(&reader, &object.data, object.encoding.as_ref(), &known);
+                known.insert(object.id, object.data);
                 objects += 1;
+
+                if unasked && objects == 1 {
+                    if flags & 16 != 0 {
+                        reader.give_base(given_as, b"x".to_vec());
+                    } else {
+                        reader.no_base();
+                    }
+
+                    assert!(
+                        reader.next().is_err(),
+                        "an answer nobody asked for was taken"
+                    );
+
+                    return;
+                }
             }
             Ok(Step::NeedBase(id)) => {
                 let answer = (answers >> (2 * (asked % 4))) & 3;
-                let known = bases.iter().find(|(base, _)| *base == id);
+                let known_base = bases.iter().find(|(base, _)| *base == id);
                 let other = bases.iter().find(|(base, _)| *base != id);
 
                 asked += 1;
 
-                match (answer, known, other) {
-                    (1 | 3, Some((_, data)), _) => reader.give_base(ObjectType::Blob, data.clone()),
-                    (2, _, Some((_, data))) => reader.give_base(ObjectType::Blob, data.clone()),
-                    _ => reader.no_base(),
+                let given = match (answer, known_base, other) {
+                    (1 | 3, Some(base), _) => Some(base),
+                    (2, _, Some(base)) => Some(base),
+                    _ => None,
+                };
+
+                match given {
+                    Some((base_id, data)) => {
+                        // Kept under its id only if the type makes that id.
+                        if hash(given_as, data) == *base_id {
+                            known.insert(*base_id, data.clone());
+                        }
+
+                        reader.give_base(given_as, data.clone());
+                    }
+                    None => reader.no_base(),
                 }
             }
             Ok(Step::Done(count)) => {
@@ -112,3 +159,38 @@ fuzz_target!(|input: &[u8]| {
         LIMITS.max_objects
     );
 });
+
+/// What a store keeps and sends again must make the object: a whole object's stream inflates to
+/// its data, and a delta's stream inflates to a delta that makes its data from the base it names.
+fn check_encoding(
+    reader: &Reader,
+    data: &[u8],
+    encoding: Option<&Encoding>,
+    known: &BTreeMap<ObjectId, Vec<u8>>,
+) {
+    match encoding {
+        None => {}
+        Some(Encoding::Whole(z)) => {
+            let inflated = zlib::inflate(&reader.pack()[z.clone()], data.len()).unwrap();
+
+            assert_eq!(inflated.data, data);
+            assert_eq!(inflated.used, z.len(), "the range is not the whole stream");
+        }
+        Some(Encoding::Delta(d)) => {
+            let inflated = zlib::inflate(&reader.pack()[d.z.clone()], d.size).unwrap();
+            let base = known
+                .get(&d.base)
+                .unwrap_or_else(|| panic!("a delta on {}, which was never seen", d.base));
+
+            assert_eq!(
+                inflated.used,
+                d.z.len(),
+                "the range is not the whole stream"
+            );
+            assert_eq!(
+                delta::apply(base, &inflated.data, LIMITS.max_object_bytes).unwrap(),
+                data
+            );
+        }
+    }
+}
