@@ -62,7 +62,7 @@ fuzz_target!(|input: &[u8]| {
         pack[end..].copy_from_slice(&sum);
     }
 
-    let Ok(mut reader) = Reader::new(&pack, LIMITS) else {
+    let Ok(mut reader) = Reader::new(pack, LIMITS) else {
         return;
     };
     let bases = bases();

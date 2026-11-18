@@ -15,6 +15,13 @@
 //! The reader does no I/O and calls nothing back. The caller drives it one step at a time, and a
 //! step is an object to store, a question (the base of a thin pack's delta, which only the
 //! caller can find), or the end.
+//!
+//! The reader owns the pack, and the steps hold nothing borrowed: where an object's compressed
+//! bytes are is a range of the pack, not a slice of it. A binding (a Node addon, a WebAssembly
+//! class) keeps the reader between calls, and a value kept between calls can neither borrow from
+//! a buffer JavaScript handed in nor from bytes it owns itself. So the binding hands the reader
+//! the pack and JavaScript a range, which it reads from its own copy; a Rust caller indexes
+//! [`Reader::pack`].
 
 use super::{OFS_DELTA, REF_DELTA, number_type};
 use crate::delta::{self, DeltaError};
@@ -23,6 +30,7 @@ use crate::zlib::{self, ZlibError};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 
 /// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
 pub const BASE_BYTES: usize = 256 << 20;
@@ -242,11 +250,11 @@ impl std::error::Error for ReadError {
     }
 }
 
-/// One step of reading a pack. It borrows from the pack (`'p`).
+/// One step of reading a pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Step<'p> {
+pub enum Step {
     /// The next object, resolved.
-    Object(Object<'p>),
+    Object(Object),
     /// A delta's base is not in the pack: the caller answers with [`Reader::give_base`] or
     /// [`Reader::no_base`] before the next step. Asked once for each id.
     NeedBase(ObjectId),
@@ -254,35 +262,35 @@ pub enum Step<'p> {
     Done(u32),
 }
 
-/// An object of the pack. Its content is the caller's to keep; the compressed bytes borrow from
-/// the pack (`'p`).
+/// An object of the pack. Its content is the caller's: the reader hands it over and keeps no
+/// copy of it, but for a base that deltas still need.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Object<'p> {
+pub struct Object {
     pub id: ObjectId,
     pub kind: ObjectType,
     pub data: Vec<u8>,
     /// How it arrived, for a store to keep as it is. `None` for a delta that makes its own base:
     /// its result was never compressed, and a delta of an object on itself is nothing to reuse.
-    pub encoding: Option<Encoding<'p>>,
+    pub encoding: Option<Encoding>,
 }
 
-/// How an object arrived in the pack. It borrows from the pack (`'p`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Encoding<'p> {
-    /// A whole object: its zlib stream as the pack holds it, which a store can keep without
+/// How an object arrived in the pack. The compressed bytes are a range of [`Reader::pack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Encoding {
+    /// A whole object: where its zlib stream is in the pack, which a store can keep without
     /// compressing it again.
-    Whole(&'p [u8]),
+    Whole(Range<usize>),
     /// A delta on another object.
-    Delta(Delta<'p>),
+    Delta(Delta),
 }
 
-/// A delta an object arrived as: its base, the delta's own size and its zlib stream, which
-/// borrows from the pack (`'p`). Kept so packs sent later can reuse it, as git does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Delta<'p> {
+/// A delta an object arrived as: its base, the delta's own size and where its zlib stream is in
+/// [`Reader::pack`]. Kept so packs sent later can reuse it, as git does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delta {
     pub base: ObjectId,
     pub size: usize,
-    pub z: &'p [u8],
+    pub z: Range<usize>,
 }
 
 /// What an entry is: a whole object, or a delta and where its base is.
@@ -390,8 +398,8 @@ impl HeldBases {
     }
 }
 
-/// Reads one pack, one [`Step`] at a time. It borrows the pack (`'p`) for as long as it lives,
-/// so the steps can borrow from it too.
+/// Reads one pack, one [`Step`] at a time. It owns the pack, so that a binding can keep it
+/// between calls (see the module's doc); [`Reader::pack`] lends it back.
 ///
 /// After an error, every call to [`Reader::next`] returns that error again.
 ///
@@ -422,7 +430,8 @@ impl HeldBases {
 /// };
 /// // The caller's store: what earlier pushes left, and where this pack's objects go.
 /// let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
-/// let mut reader = Reader::new(&pack, limits)?;
+/// // The reader takes the pack; the objects it hands on are the caller's.
+/// let mut reader = Reader::new(pack, limits)?;
 ///
 /// loop {
 ///     match reader.next()? {
@@ -445,8 +454,8 @@ impl HeldBases {
 /// # Ok(())
 /// # }
 /// ```
-pub struct Reader<'p> {
-    pack: &'p [u8],
+pub struct Reader {
+    pack: Vec<u8>,
     max_object_bytes: usize,
     count: u32,
     entries: Vec<Indexed>,
@@ -472,15 +481,16 @@ pub struct Reader<'p> {
     failed: Option<ReadError>,
 }
 
-impl<'p> Reader<'p> {
+impl Reader {
     /// Checks `pack`'s header, checksum and limits, and finds every entry (the first pass). An
-    /// empty pack is a push with nothing to send: it reads as no objects.
+    /// empty pack is a push with nothing to send: it reads as no objects. The reader keeps the
+    /// pack for as long as it lives.
     ///
     /// # Errors
     ///
     /// A [`ReadError`] for a pack that is malformed or over `limits`, found before any object is
     /// handed on.
-    pub fn new(pack: &'p [u8], limits: Limits) -> Result<Self, ReadError> {
+    pub fn new(pack: Vec<u8>, limits: Limits) -> Result<Self, ReadError> {
         let mut reader = Self {
             pack,
             max_object_bytes: limits.max_object_bytes,
@@ -506,9 +516,9 @@ impl<'p> Reader<'p> {
             failed: None,
         };
 
-        if !pack.is_empty() {
-            reader.count = check_header(pack, &limits)?;
-            reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
+        if !reader.pack.is_empty() {
+            reader.count = check_header(&reader.pack, &limits)?;
+            reader.entries = index(&reader.pack, reader.count, &limits, &mut reader.budget)?;
 
             for base in reader.entries.iter().filter_map(Indexed::base) {
                 let uses = reader.held.uses.entry(base).or_insert(0);
@@ -531,7 +541,7 @@ impl<'p> Reader<'p> {
         clippy::should_implement_trait,
         reason = "not an iterator: a step may be a question the caller answers before the next"
     )]
-    pub fn next(&mut self) -> Result<Step<'p>, ReadError> {
+    pub fn next(&mut self) -> Result<Step, ReadError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
@@ -543,6 +553,11 @@ impl<'p> Reader<'p> {
         }
 
         step
+    }
+
+    /// The pack being read, which the ranges in an [`Encoding`] index.
+    pub fn pack(&self) -> &[u8] {
+        &self.pack
     }
 
     /// The bytes this read has cost so far, as [`Limits::max_total_bytes`] counts them. A caller
@@ -598,7 +613,7 @@ impl<'p> Reader<'p> {
         }
     }
 
-    fn step(&mut self) -> Result<Step<'p>, ReadError> {
+    fn step(&mut self) -> Result<Step, ReadError> {
         loop {
             // A question not answered yet is asked again.
             if let Some(id) = self.asked {
@@ -672,7 +687,7 @@ impl<'p> Reader<'p> {
 
     /// Resolves `e`, whose base is held if it is a delta; holds what it makes if deltas will
     /// need it, and readies the deltas that were waiting for it.
-    fn resolve(&mut self, e: Indexed) -> Result<Object<'p>, ReadError> {
+    fn resolve(&mut self, e: Indexed) -> Result<Object, ReadError> {
         // The first pass found the stream within the pack, so the range is there.
         let z = self
             .pack
@@ -689,10 +704,10 @@ impl<'p> Reader<'p> {
                 id: hash(kind, &inflated),
                 kind,
                 data: inflated,
-                encoding: Some(Encoding::Whole(z)),
+                encoding: Some(Encoding::Whole(e.start..e.end)),
             },
-            Kind::OfsDelta(offset) => self.apply(e, Key::Offset(offset), z, &inflated)?,
-            Kind::RefDelta(id) => self.apply(e, Key::Id(id), z, &inflated)?,
+            Kind::OfsDelta(offset) => self.apply(e, Key::Offset(offset), &inflated)?,
+            Kind::RefDelta(id) => self.apply(e, Key::Id(id), &inflated)?,
         };
 
         for key in [Key::Offset(e.offset), Key::Id(object.id)] {
@@ -723,16 +738,8 @@ impl<'p> Reader<'p> {
         Ok(object)
     }
 
-    /// The object the delta `e` makes from the base held under `key`. The object borrows from
-    /// the pack (`'p`, through `z`), not from `&self`: that is why the caller can hand it on
-    /// and go on changing the reader.
-    fn apply(
-        &self,
-        e: Indexed,
-        key: Key,
-        z: &'p [u8],
-        delta: &[u8],
-    ) -> Result<Object<'p>, ReadError> {
+    /// The object the delta `e` makes from the base held under `key`.
+    fn apply(&self, e: Indexed, key: Key, delta: &[u8]) -> Result<Object, ReadError> {
         let base = self
             .held
             .bases
@@ -749,7 +756,7 @@ impl<'p> Reader<'p> {
         let encoding = (base.id != id).then_some(Encoding::Delta(Delta {
             base: base.id,
             size: e.size,
-            z,
+            z: e.start..e.end,
         }));
 
         Ok(Object {

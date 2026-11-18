@@ -263,7 +263,8 @@ pub(crate) fn read_all(
     outside: &BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
     limits: Limits,
 ) -> Result<ReadAll, ReadError> {
-    let mut reader = Reader::new(pack, limits)?;
+    // The reader owns its pack; the tests keep theirs to read again.
+    let mut reader = Reader::new(pack.to_vec(), limits)?;
     let mut all = ReadAll {
         objects: BTreeMap::new(),
         order: Vec::new(),
@@ -280,8 +281,10 @@ pub(crate) fn read_all(
                         kind: o.kind,
                         data: o.data,
                         arrived: o.encoding.map(|e| match e {
-                            Encoding::Whole(z) => Arrived::Whole(z.to_vec()),
-                            Encoding::Delta(d) => Arrived::Delta(d.base, d.size, d.z.to_vec()),
+                            Encoding::Whole(z) => Arrived::Whole(reader.pack()[z].to_vec()),
+                            Encoding::Delta(d) => {
+                                Arrived::Delta(d.base, d.size, reader.pack()[d.z].to_vec())
+                            }
                         }),
                     },
                 );
