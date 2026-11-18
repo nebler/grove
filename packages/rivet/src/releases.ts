@@ -149,16 +149,28 @@ export class RivetHost implements Host {
   /** Rivet's fork of the app's actor, as namespace.ts calls it. No clone past Rivet's depth: refused. */
   async fork(from: string, to: string): Promise<void> {
     const source = await this.#apps.get([from]).resolve();
+    let overloaded = false;
 
     try {
-      await retryingOverload(() => this.#apps.fork(source, { key: [to] }));
+      await retryingOverload(async () => {
+        try {
+          return await this.#apps.fork(source, { key: [to] });
+        } catch (e) {
+          if (RivetError.isRivetError(e) && e.code === "overloaded") overloaded = true;
+
+          throw e;
+        }
+      });
     } catch (e) {
       if (!RivetError.isRivetError(e)) throw e;
 
       if (e.code === "fork_too_deep") throw new LimitError(`${from} is a remix ${FORK_DEPTH} deep, Rivet's fork depth: it can't be remixed (a remix of an app nearer the start can)`);
 
-      // An overloaded try made it before it answered: Rivet makes one child per key.
       if (e.code !== "duplicate_key") throw e;
+
+      // Rivet makes one child per key: after an overloaded try that may have made it, the key is
+      // this call's own. Without one, someone else made `to` since remix looked.
+      if (!overloaded) throw new ConflictError(`app ${to}`, null, await this.#apps.get([to]).resolve());
     }
 
     this.#known.add(to);
