@@ -70,6 +70,9 @@ const LOOK_UP_FOR_CHECK = `SELECT o.oid, o.type, o.size, length(o.z) AS stored, 
 
 type SizedRow = { oid: string; type: ObjectType; size: number; stored: number; q: number; zh: string | null };
 
+// Ids one query of the deltas' bases names, as one JSON parameter.
+const BASES_BATCH = 4096;
+
 // What an id read from the parents index is charged: about its row.
 const ID_BYTES = 100;
 
@@ -336,12 +339,13 @@ export class Db {
     return out;
   }
 
-  /** The base of each stored delta of `oids`. */
+  /** The base of each stored delta of `oids`, BASES_BATCH ids a query: the rows are two ids each. */
   async deltaBases(oids: string[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
 
-    for (const part of chunks(oids, READ_BATCH)) {
-      const rows = await this.#sql.execute<{ oid: string; base: string }>(`SELECT oid, base FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
+    for (const part of chunks(oids, BASES_BATCH)) {
+      const rows = await this.#sql.execute<{ oid: string; base: string }>(
+        "SELECT oid, base FROM deltas WHERE oid IN (SELECT value FROM json_each(?))", JSON.stringify(part));
 
       for (const r of rows) out.set(r.oid, r.base);
     }
