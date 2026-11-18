@@ -77,18 +77,51 @@ server.onError((e, c) => {
 
 server.get("/", (c) => c.html(readFileSync(join(import.meta.dirname, "page.html"), "utf8")));
 
-server.get("/api/apps/:app", async (c) => c.json({ history: await releases.history(c.req.param("app")).catch((e: Error) => (e instanceof NotFoundError ? [] : Promise.reject(e))) }));
+/** A deploy under way, or the app's last one, finished. */
+interface Deploy {
+  version: number;
+  startedAt: number;
+  done?: { release: string; source: string; saveMs: number; deployMs: number } | { error: string };
+}
+
+// One deploy at a time per app: the next version is counted from history, so two at once would
+// both be the same version. The page reads this to show a deploy it didn't start (after a reload).
+const deploys = new Map<string, Deploy>();
+
+server.get("/api/apps/:app", async (c) => {
+  const app = c.req.param("app");
+  const history = await releases.history(app, ALL).catch((e: Error) => (e instanceof NotFoundError ? [] : Promise.reject(e)));
+  const d = deploys.get(app);
+
+  return c.json({ history, deploy: d === undefined ? null : { version: d.version, runningMs: d.done === undefined ? Math.round(performance.now() - d.startedAt) : null, done: d.done ?? null } });
+});
 
 // The next version: one more than the app's releases. The source is saved first, and its commit
 // passed through deployApp's options to publishRelease, so a deploy at once can't take its place.
 server.post("/api/apps/:app/deploy", async (c) => {
   const app = c.req.param("app");
-  const version = (await releases.history(app, ALL).catch(() => [])).length + 1;
-  const files = starter(version);
-  const save = await timed(`save source of ${app} v${version}`, () => releases.saveSource(app, files, `v${version}`));
-  const deploy = await timed(`deploy ${app} v${version} (build and publish)`, () => dynamicApps.deployApp({ appId: app, files }, { source: save.result }));
+  const running = deploys.get(app);
 
-  return c.json({ version, source: save.result, release: deploy.result.release, saveMs: save.ms, deployMs: deploy.ms });
+  if (running !== undefined && running.done === undefined) return c.json({ error: `version ${running.version} of ${app} is still deploying (for ${Math.round((performance.now() - running.startedAt) / 1000)} s)` }, 409);
+
+  const d: Deploy = { version: 0, startedAt: performance.now() };
+
+  deploys.set(app, d);
+
+  try {
+    d.version = (await releases.history(app, ALL).catch((e: Error) => (e instanceof NotFoundError ? [] : Promise.reject(e)))).length + 1;
+
+    const files = starter(d.version);
+    const save = await timed(`save source of ${app} v${d.version}`, () => releases.saveSource(app, files, `v${d.version}`));
+    const deploy = await timed(`deploy ${app} v${d.version} (build and publish)`, () => dynamicApps.deployApp({ appId: app, files }, { source: save.result }));
+
+    d.done = { release: deploy.result.release, source: save.result, saveMs: save.ms, deployMs: deploy.ms };
+
+    return c.json({ version: d.version, ...d.done });
+  } catch (e) {
+    d.done = { error: e instanceof Error ? e.message : String(e) };
+    throw e;
+  }
 });
 
 server.get("/api/apps/:app/changes", async (c) => {
@@ -103,12 +136,18 @@ server.post("/api/apps/:app/rollback", async (c) => {
   const history = await releases.history(app, ALL);
   const at = history.findIndex((r) => r.active);
   const to = c.req.query("release") ?? history[at + 1]?.release;
+  // Versions count from the oldest release, as the page shows them.
+  const version = (release: string) => history.length - history.findIndex((r) => r.release === release);
 
-  if (to === undefined) return c.json({ error: "no earlier release" }, 400);
+  if (history.length === 0) return c.json({ error: `${app} has no releases yet` }, 400);
+
+  if (to === undefined) return c.json({ error: `v${version(history[at]?.release ?? "")} is the oldest release of ${app}: there is none before it` }, 400);
+
+  if (to === history[at]?.release) return c.json({ error: `v${version(to)} is already the active release of ${app}` }, 409);
 
   const { ms } = await timed(`rollback ${app}`, () => releases.rollback(app, to));
 
-  return c.json({ release: to, ms });
+  return c.json({ release: to, version: history.some((r) => r.release === to) ? version(to) : null, ms });
 });
 
 server.post("/api/apps/:app/remix", async (c) => {

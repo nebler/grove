@@ -4,153 +4,418 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Releases demo</title>
+<link rel="icon" href="data:,">
 <style>
-  :root { --bg: #fafaf9; --fg: #1c1917; --muted: #78716c; --line: #e7e5e4; --accent: #0f766e; --card: #fff; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #1c1917; --fg: #f5f5f4; --muted: #a8a29e; --line: #44403c; --accent: #2dd4bf; --card: #292524; } }
+  :root { --bg: #fafaf9; --fg: #1c1917; --muted: #6b6560; --line: #e2dfdc; --accent: #0f766e; --accent-bg: #e6f2f0; --card: #fff; --run: #a16207; --run-bg: #fdf6e3; --bad: #b91c1c; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1c1917; --fg: #f5f5f4; --muted: #a8a29e; --line: #44403c; --accent: #2dd4bf; --accent-bg: #173a36; --card: #262220; --run: #facc15; --run-bg: #3a3214; --bad: #f87171; } }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
-  main { max-width: 860px; margin: 0 auto; padding: 32px 16px; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
-  p.sub { color: var(--muted); margin: 0 0 24px; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
-  input { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); min-width: 200px; }
-  button { font: inherit; padding: 6px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--bg); cursor: pointer; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1320px; margin: 0 auto; padding: 28px 24px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  p.sub { color: var(--muted); margin: 0 0 20px; }
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 20px; }
+  .controls label { display: flex; gap: 8px; align-items: center; color: var(--muted); }
+  input { font: 15px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); width: 240px; }
+  button { font: inherit; padding: 7px 16px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--bg); cursor: pointer; white-space: nowrap; }
   button.ghost { background: transparent; color: var(--accent); }
-  button:disabled { opacity: .5; cursor: progress; }
-  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
-  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 8px; }
+  button.small { padding: 2px 10px; font-size: 14px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .grid { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 1100px) {
+    .grid { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: start; }
+    /* The steps scroll in their own box, so the buttons and history stay on screen. */
+    #stepsBox { max-height: calc(100vh - 300px); overflow-y: auto; }
+  }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; margin-bottom: 20px; }
+  h2 { font-size: 14px; font-weight: 600; letter-spacing: .03em; color: var(--muted); margin: 0 0 10px; display: flex; justify-content: space-between; gap: 12px; }
+  h2 a { font-weight: 400; letter-spacing: 0; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  td, th { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); }
-  th { border-top: 0; color: var(--muted); font-weight: 500; font-size: 13px; }
-  tr.active td { font-weight: 600; }
-  .tag { color: var(--accent); }
-  code, pre { font: 13px/1.5 ui-monospace, monospace; }
-  pre { margin: 0; white-space: pre-wrap; word-break: break-all; }
-  ol { margin: 0; padding-left: 20px; }
-  li span.ms { color: var(--accent); font-variant-numeric: tabular-nums; }
+  td, th { text-align: left; padding: 7px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+  th { border-top: 0; color: var(--muted); font-weight: 500; font-size: 14px; }
+  code, .mono { font: 14px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .muted { color: var(--muted); }
+  #history tr.active td { background: var(--accent-bg); font-weight: 600; }
+  #history tr.active td:first-child { box-shadow: inset 4px 0 0 var(--accent); }
+  .pill { display: inline-block; padding: 0 10px; border-radius: 999px; background: var(--accent); color: var(--bg); font-size: 14px; font-weight: 600; }
+  td.act { text-align: right; white-space: nowrap; width: 1%; }
+  #answers td:first-child { width: 1%; white-space: nowrap; }
+  #answers td.status { width: 1%; }
+  #answers td { vertical-align: baseline; }
+  #answers .msg { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+  #steps td { padding: 6px 8px; }
+  #steps td.ms { width: 1%; white-space: nowrap; text-align: right; font-weight: 600; color: var(--accent); }
+  #steps td.what { overflow-wrap: anywhere; }
+  #steps tr.running td { background: var(--run-bg); }
+  #steps tr.running td.ms { color: var(--run); }
+  #steps tr.failed td.ms, #steps tr.failed td.what { color: var(--bad); }
+  #steps tr.group td { border-top: 0; padding: 14px 8px 2px; color: var(--muted); font-size: 14px; font-weight: 600; }
+  #steps tr.group:first-child td { padding-top: 0; }
+  .empty { color: var(--muted); padding: 10px 8px; }
   a { color: var(--accent); }
+  @media (max-width: 600px) {
+    main { padding: 20px 16px; }
+    input { width: 100%; }
+    .controls label { width: 100%; }
+    .controls label input { flex: 1; width: auto; min-width: 0; }
+    td, th { padding: 6px 4px; }
+    .hide-narrow { display: none; }
+  }
 </style>
 </head>
 <body>
 <main>
-  <h1>Dynamic Apps on grove-releases</h1>
-  <p class="sub">Every deploy kept, one active. Rollback moves a ref; a remix is a fork of the app's actor.</p>
+  <h1>Dynamic Apps on <span style="white-space:nowrap">grove-releases</span></h1>
+  <p class="sub">Every deploy is kept and one is active. A rollback moves a ref; a remix forks the app's actor. Neither builds anything.</p>
 
-  <div class="row">
-    <input id="app" aria-label="App id" placeholder="app id">
+  <div class="controls">
+    <label>App <input id="app" aria-label="App id" spellcheck="false" autocomplete="off"></label>
     <button id="deploy">Deploy next version</button>
     <button id="rollback" class="ghost">Roll back</button>
     <button id="remix" class="ghost">Remix</button>
+    <label>as <input id="remixTo" aria-label="Id for the remix" placeholder="new id, or leave empty" spellcheck="false" autocomplete="off"></label>
   </div>
 
-  <section>
-    <h2>The app answers <a id="open" target="_blank"></a></h2>
-    <pre id="answer">no answer yet</pre>
-  </section>
-
-  <section>
-    <h2>History</h2>
-    <table>
-      <thead><tr><th>Release</th><th>Source</th><th>Published</th><th></th></tr></thead>
-      <tbody id="history"></tbody>
-    </table>
-  </section>
-
-  <section>
-    <h2>Steps</h2>
-    <ol id="steps"></ol>
-  </section>
+  <div class="grid">
+    <div>
+      <section>
+        <h2><span>The app answers</span> <a id="open" target="_blank"></a></h2>
+        <table><tbody id="answers"></tbody></table>
+      </section>
+      <section>
+        <h2><span>History</span> <span id="count"></span></h2>
+        <table>
+          <thead><tr><th>Version</th><th>Release</th><th class="hide-narrow">Source</th><th>Published</th><th></th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </section>
+    </div>
+    <section>
+      <h2><span>Steps</span> <span class="muted" style="font-weight:400;letter-spacing:0">operations timed on the server; an app's answer, from this browser</span></h2>
+      <div id="stepsBox"><table><tbody id="steps"><tr><td class="empty">Nothing run yet.</td></tr></tbody></table></div>
+    </section>
+  </div>
 </main>
 <script>
   const $ = (id) => document.getElementById(id);
-  const params = new URLSearchParams(location.search);
-  $("app").value = params.get("app") ?? `demo-${Date.now().toString(36)}`;
-  const app = () => $("app").value.trim();
   const short = (id) => (id ? id.slice(0, 10) : "none");
+  const params = new URLSearchParams(location.search);
+  const state = { app: params.get("app") || `demo-${Date.now().toString(36)}`, from: params.get("from"), history: [], answer: new Map(), busy: false };
 
-  function step(text, ms) {
-    const li = document.createElement("li");
-    li.innerHTML = ms === undefined ? "" : `<span class="ms">${ms} ms</span> `;
-    li.append(text);
-    $("steps").append(li);
+  /** Keeps the app (and the app it was remixed from) in the address, so a reload comes back to it. */
+  function setApp(app, from) {
+    state.app = app;
+    state.from = from && from !== app ? from : null;
+    $("app").value = app;
+    const q = new URLSearchParams({ app });
+    if (state.from) q.set("from", state.from);
+    history.replaceState(null, "", `?${q}`);
+  }
+
+  function fmt(ms) {
+    return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+  }
+
+  /** The version a release is: its place in history, counted from the oldest. */
+  function version(release) {
+    const i = state.history.findIndex((r) => r.release === release);
+    return i < 0 ? "?" : `v${state.history.length - i}`;
+  }
+
+  /** Shows the newest step: scrolls the steps' own box, never the page. */
+  function toEnd() {
+    const box = $("stepsBox");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function group(text) {
+    if ($("steps").querySelector(".empty")) $("steps").replaceChildren();
+    const tr = document.createElement("tr");
+    tr.className = "group";
+    tr.innerHTML = "<td colspan=2></td>";
+    tr.firstChild.textContent = text;
+    $("steps").append(tr);
+  }
+
+  /** A step row, running until done() or fail(): its time ticks while it runs. */
+  function step(text, startedMsAgo = 0) {
+    const tr = document.createElement("tr");
+    tr.className = "running";
+    tr.innerHTML = `<td class="ms mono"></td><td class="what"></td>`;
+    const [ms, what] = tr.children;
+    what.textContent = `${text} …`;
+    const t0 = performance.now() - startedMsAgo;
+    const tick = () => { ms.textContent = fmt(performance.now() - t0); };
+    tick();
+    const timer = setInterval(tick, 100);
+    $("steps").append(tr);
+    toEnd();
+    const end = (cls, text, took) => {
+      clearInterval(timer);
+      tr.className = cls;
+      ms.textContent = fmt(took ?? performance.now() - t0);
+      what.textContent = text;
+      toEnd();
+    };
+    return {
+      /** Ends the step; `took` is the server's time for it, else the browser's. */
+      done: (text, took) => end("", text, took),
+      fail: (e) => end("failed", `${text} failed: ${e.message}`),
+    };
   }
 
   async function api(method, path) {
-    const res = await fetch(path, { method });
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error ?? res.status);
+    let res;
+    try { res = await fetch(path, { method }); } catch { throw new Error("the demo server did not answer (is the SSH tunnel up?)"); }
+    const text = await res.text();
+    let body;
+    try { body = JSON.parse(text); } catch { throw new Error(`${res.status} ${res.statusText}: ${text.slice(0, 200)}`); }
+    if (!res.ok) throw new Error(body.error ?? `${res.status} ${res.statusText}`);
     return body;
   }
 
-  async function answer() {
+  /** Requests an app's page; its message if it answers JSON with one. */
+  async function request(app) {
     const t = performance.now();
-    const res = await fetch(`/apps/${app()}/`);
+    const res = await fetch(`/apps/${app}/`);
     const text = await res.text();
-    $("answer").textContent = `${res.status} ${text}`;
-    return Math.round(performance.now() - t);
+    let msg = text.slice(0, 300);
+    try { msg = JSON.parse(text).message ?? msg; } catch {}
+    const a = { status: res.status, msg, ms: Math.round(performance.now() - t) };
+    state.answer.set(app, a);
+    return a;
   }
 
-  async function loadHistory() {
-    const { history } = await api("GET", `/api/apps/${app()}`);
-    $("open").textContent = `/apps/${app()}/`;
-    $("open").href = `/apps/${app()}/`;
-    $("history").replaceChildren(...history.map((r) => {
+  function renderAnswers() {
+    $("open").textContent = `open /apps/${state.app}/ ↗`;
+    $("open").href = `/apps/${state.app}/`;
+    const rows = [[state.app, "this app"], ...(state.from ? [[state.from, "remixed from"]] : [])];
+    $("answers").replaceChildren(...rows.map(([app, label]) => {
       const tr = document.createElement("tr");
-      tr.className = r.active ? "active" : "";
-      tr.innerHTML = `<td><code>${short(r.release)}</code></td><td><code>${short(r.source)}</code></td><td>${new Date(r.createdAt).toLocaleTimeString()}</td><td class="tag">${r.active ? "active" : ""}</td>`;
+      tr.innerHTML = `<td><code></code><div class="muted"></div></td><td class="status mono"></td><td class="msg"></td>`;
+      tr.querySelector("code").textContent = app;
+      tr.querySelector("div").textContent = label;
+      const a = state.answer.get(app);
+      if (a) {
+        tr.querySelector(".status").textContent = a.status;
+        tr.querySelector(".msg").textContent = a.msg;
+      } else {
+        tr.querySelector(".msg").textContent = app === state.app && state.history.length === 0 ? "No release yet: it answers once the first version is deployed." : "—";
+        tr.querySelector(".msg").className = "muted";
+      }
       return tr;
     }));
-    return history;
   }
 
-  /** Requests the app until its answer changes from `before`: how long the watch takes to reload it. Fails after 50 tries. */
-  async function until(before) {
-    const t = performance.now();
-    for (let i = 0; i < 50; i++) {
-      await answer();
-      if ($("answer").textContent !== before) return Math.round(performance.now() - t);
-      await new Promise((r) => setTimeout(r, 100));
+  function renderHistory() {
+    const h = state.history;
+    $("count").textContent = h.length ? `${h.length} release${h.length > 1 ? "s" : ""}` : "";
+    if (h.length === 0) {
+      $("history").innerHTML = `<tr><td colspan=5 class="empty">No releases yet. Deploy the first version.</td></tr>`;
+    } else {
+      $("history").replaceChildren(...h.map((r) => {
+        const tr = document.createElement("tr");
+        tr.className = r.active ? "active" : "";
+        tr.innerHTML = `<td></td><td><code></code></td><td class="hide-narrow"><code></code></td><td></td><td class="act"></td>`;
+        const td = tr.children;
+        td[0].textContent = version(r.release);
+        td[1].firstChild.textContent = short(r.release);
+        td[2].firstChild.textContent = short(r.source);
+        td[3].textContent = new Date(r.createdAt).toLocaleTimeString();
+        if (r.active) {
+          td[4].innerHTML = `<span class="pill">active</span>`;
+        } else {
+          const b = document.createElement("button");
+          b.className = "ghost small";
+          b.textContent = "Make active";
+          b.disabled = state.busy;
+          b.onclick = () => rollback(r.release);
+          td[4].append(b);
+        }
+        return tr;
+      }));
     }
-    throw new Error(`the app still answered as before after ${Math.round(performance.now() - t)} ms: its watch didn't reload it`);
+    const at = h.findIndex((r) => r.active);
+    $("rollback").textContent = at >= 0 && at + 1 < h.length ? `Roll back to ${version(h[at + 1].release)}` : "Roll back";
+    buttons();
   }
 
-  async function run(button, fn) {
-    for (const b of document.querySelectorAll("button")) b.disabled = true;
-    try { await fn(); } catch (e) { step(`failed: ${e.message}`); }
-    for (const b of document.querySelectorAll("button")) b.disabled = false;
+  /** Enables what can be done now: nothing while a step runs; a rollback with an earlier release; a remix with an active one. */
+  function buttons() {
+    const h = state.history, at = h.findIndex((r) => r.active);
+    $("deploy").disabled = state.busy;
+    $("rollback").disabled = state.busy || at < 0 || at + 1 >= h.length;
+    $("rollback").title = $("rollback").disabled && !state.busy ? (h.length ? "no release before the active one" : "no releases yet") : "";
+    $("remix").disabled = state.busy || at < 0;
+    $("remix").title = at < 0 && !state.busy ? "no active release to remix" : "";
+    $("app").disabled = $("remixTo").disabled = state.busy;
+    for (const b of document.querySelectorAll("#history button")) b.disabled = state.busy;
   }
 
-  $("deploy").onclick = () => run($("deploy"), async () => {
-    step(`deploying the next version of ${app()} (build and publish)...`);
-    const r = await api("POST", `/api/apps/${app()}/deploy`);
-    step(`deployed version ${r.version}: release ${short(r.release)}, source ${short(r.source)} (saved in ${r.saveMs} ms)`, r.deployMs);
-    const h = await loadHistory();
-    const ms = await answer();
-    step("the app answers", ms);
-    if (h.length > 1) {
-      const c = await api("GET", `/api/apps/${app()}/changes?from=${h[1].release}&to=${h[0].release}`);
-      step(`what changed since the release before: ${c.changes.map((x) => `${x.path} ${x.status}`).join(", ") || "nothing"}`, c.ms);
+  async function load() {
+    const r = await api("GET", `/api/apps/${state.app}`);
+    state.history = r.history;
+    renderHistory();
+    return r;
+  }
+
+  /** Runs an action with every button off, so a second click can't start another. */
+  async function run(fn) {
+    if (state.busy) return;
+    state.busy = true;
+    buttons();
+    try { await fn(); } finally { state.busy = false; buttons(); }
+  }
+
+  /** One step: `fn` gives [text, server ms] or text alone (timed in the browser). Throws on failure, after showing it. */
+  async function timed(text, fn) {
+    const s = step(text);
+    try {
+      const r = await fn();
+      const [done, ms] = Array.isArray(r) ? r : [r, undefined];
+      s.done(done, ms);
+    } catch (e) {
+      s.fail(e);
+      throw e;
     }
-  });
+  }
 
-  $("rollback").onclick = () => run($("rollback"), async () => {
-    const before = $("answer").textContent;
-    const r = await api("POST", `/api/apps/${app()}/rollback`);
-    step(`rolled back: release ${short(r.release)} is active`, r.ms);
-    await loadHistory();
-    step("the app answers with it (its watch reloaded it)", await until(before));
-  });
+  /** An answer as a step shows it: the message, and the status unless 200. */
+  const said = (a) => `${a.status === 200 ? "" : `${a.status} `}“${a.msg}”`;
 
-  $("remix").onclick = () => run($("remix"), async () => {
-    const r = await api("POST", `/api/apps/${app()}/remix`);
-    step(`remixed as ${r.app} (Rivet's fork of the actor, no build)`, r.ms);
-    $("app").value = r.app;
-    window.history.replaceState(null, "", `?app=${r.app}`);
-    await loadHistory();
-    step(`${r.app} answers`, await answer());
-  });
+  async function answers(app, text) {
+    await timed(`request ${app}`, async () => {
+      const a = await request(app);
+      renderAnswers();
+      return [`${text ?? `${app} answers`} ${said(a)}`, a.ms];
+    });
+  }
 
-  loadHistory().then(() => answer()).catch(() => {});
+  /** Requests the app until its answer is no longer `before`: how long the watch takes to serve the new active release. */
+  async function until(app, before, text) {
+    await timed(`request ${app} until it changes`, async () => {
+      const t = performance.now();
+      for (let i = 1; i <= 50; i++) {
+        const a = await request(app);
+        if (a.status !== before?.status || a.msg !== before?.msg) {
+          renderAnswers();
+          return [`${text} ${said(a)}${i > 1 ? ` (request ${i})` : ""}`, performance.now() - t];
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`it still answered “${before?.msg}” after ${fmt(performance.now() - t)}: its watch did not reload it`);
+    });
+  }
+
+  /** After a deploy: the app answers, what changed, and an app it was remixed from still answers as it did. */
+  async function afterDeploy(app, v) {
+    const before = state.answer.get(app);
+    await load();
+    await until(app, before, `${app} answers`);
+    if (state.history.length > 1) {
+      const [to, from] = state.history;
+      await timed(`what changed from ${version(from.release)} to ${version(to.release)}`, async () => {
+        const c = await api("GET", `/api/apps/${app}/changes?from=${from.release}&to=${to.release}`);
+        return [`changed from ${version(from.release)} to ${version(to.release)}: ${c.changes.map((x) => `${x.path} ${x.status}`).join(", ") || "nothing"}`, c.ms];
+      });
+    }
+    if (state.from) await answers(state.from, `${state.from} (remixed from) still answers`);
+  }
+
+  async function deploy() {
+    const app = state.app, v = state.history.length + 1;
+    group(`Deploy v${v} of ${app}`);
+    await timed(`v${v}: saving its source, building, publishing`, async () => {
+      const r = await api("POST", `/api/apps/${app}/deploy`);
+      return [`v${r.version} built and published (source saved in ${fmt(r.saveMs)})`, r.saveMs + r.deployMs];
+    });
+    await afterDeploy(app, v);
+  }
+
+  /** A deploy started before this page loaded (a reload during one): shows it running and waits for it. */
+  async function resume(d) {
+    const app = state.app;
+    group(`Deploy v${d.version} of ${app} (started before this page loaded)`);
+    const s = step(`v${d.version}: saving its source, building, publishing`, d.runningMs);
+    let done;
+    try {
+      for (;;) {
+        const r = await api("GET", `/api/apps/${app}`);
+        if (r.deploy?.done) { done = r.deploy.done; break; }
+        await new Promise((res) => setTimeout(res, 1000));
+      }
+      if (done.error) throw new Error(done.error);
+    } catch (e) {
+      s.fail(e);
+      return;
+    }
+    s.done(`v${d.version} built and published (source saved in ${fmt(done.saveMs)})`, done.saveMs + done.deployMs);
+    await afterDeploy(app, d.version);
+  }
+
+  async function rollback(release) {
+    await run(async () => {
+      const app = state.app, h = state.history, at = h.findIndex((r) => r.active);
+      const to = release ?? h[at + 1]?.release;
+      group(`Roll back ${app} to ${version(to)}`);
+      const before = state.answer.get(app);
+      await timed(`making ${version(to)} active`, async () => {
+        const r = await api("POST", `/api/apps/${app}/rollback?release=${to}`);
+        return [`${version(r.release)} is active: one ref moved, no build`, r.ms];
+      });
+      await load();
+      await until(app, before, `${app} answers`);
+    }).catch(() => {});
+  }
+
+  $("deploy").onclick = () => run(deploy).catch(() => {});
+  $("rollback").onclick = () => rollback();
+
+  $("remix").onclick = () => run(async () => {
+    const from = state.app, wanted = $("remixTo").value.trim();
+    group(`Remix ${from}${wanted ? ` as ${wanted}` : ""}`);
+    let to;
+    await timed(`remixing ${from}`, async () => {
+      const r = await api("POST", `/api/apps/${from}/remix${wanted ? `?to=${encodeURIComponent(wanted)}` : ""}`);
+      to = r.app;
+      return [`forked ${from}'s actor as ${to}, no build`, r.ms];
+    });
+    $("remixTo").value = "";
+    setApp(to, from);
+    state.answer.delete(to);
+    await load();
+    renderAnswers();
+    await answers(to, `${to} answers at once`);
+  }).catch(() => {});
+
+  $("app").onchange = () => {
+    const app = $("app").value.trim();
+    if (!app || app === state.app) return;
+    setApp(app, null);
+    show();
+  };
+
+  /** Shows the app: its history, its answer, and a deploy of it still under way. */
+  async function show() {
+    state.history = [];
+    renderHistory();
+    renderAnswers();
+    let r;
+    try {
+      r = await load();
+    } catch (e) {
+      group(`Open ${state.app}`);
+      step(`loading ${state.app}`).fail(e);
+      return;
+    }
+    // An app with no release answers 503; it isn't requested until it has one.
+    const fetches = [state.app, state.from].filter((a) => a && (a !== state.app || state.history.length > 0));
+    await Promise.all(fetches.map((a) => request(a).catch(() => {})));
+    renderAnswers();
+    if (r.deploy && r.deploy.runningMs !== null) run(() => resume(r.deploy)).catch(() => {});
+  }
+
+  setApp(state.app, state.from);
+  show();
 </script>
 </body>
 </html>
