@@ -737,3 +737,21 @@ fn releases_each_base_after_its_last_delta() {
     )
     .is_ok());
 }
+
+#[test]
+fn refuses_a_base_that_is_not_the_object_asked_for() {
+    let blobs = blob_chain(2);
+    let pack = thin_pack(&blobs, &[1]);
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let wrong = (ObjectType::Blob, b"z".to_vec());
+
+    assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
+    reader.give_base(wrong.0, wrong.1.clone());
+    assert_eq!(
+        reader.next(),
+        Err(ReadError::WrongBase {
+            asked: blobs[0].0,
+            given: hash(wrong.0, &wrong.1),
+        })
+    );
+}

@@ -98,6 +98,8 @@ pub enum ReadError {
     Unresolved { deltas: usize },
     /// [`Reader::give_base`] or [`Reader::no_base`] was called when no base was asked for.
     UnaskedBase,
+    /// [`Reader::give_base`] was given another object than the one asked for.
+    WrongBase { asked: ObjectId, given: ObjectId },
 }
 
 impl ReadError {
@@ -162,6 +164,9 @@ impl fmt::Display for ReadError {
                 write!(f, "unresolvable deltas: bases of {deltas} never resolved")
             }
             Self::UnaskedBase => write!(f, "a base was given when none was asked for"),
+            Self::WrongBase { asked, given } => {
+                write!(f, "base {asked} was asked for and {given} given")
+            }
         }
     }
 }
@@ -404,9 +409,10 @@ impl<'p> Reader<'p> {
     }
 
     /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`.
-    /// The deltas waiting for it are resolved in the steps that follow. The reader trusts that
-    /// `data` is the object asked for; it does not hash it again. Its length counts against
-    /// [`Limits::max_total_bytes`].
+    /// The deltas waiting for it are resolved in the steps that follow. Its length counts
+    /// against [`Limits::max_total_bytes`], and it is hashed: a base that is another object
+    /// than the one asked for fails the read ([`ReadError::WrongBase`]), since it would
+    /// otherwise be recorded as a stored delta's base and corrupt the packs sent later.
     pub fn give_base(&mut self, kind: ObjectType, data: Vec<u8>) {
         let Some(id) = self.asked.take() else {
             self.failed.get_or_insert(ReadError::UnaskedBase);
@@ -417,6 +423,14 @@ impl<'p> Reader<'p> {
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
         if let Err(error) = self.budget.charge(data.len() as u64) {
             self.failed.get_or_insert(error);
+            return;
+        }
+
+        let given = hash(kind, &data);
+
+        if given != id {
+            self.failed
+                .get_or_insert(ReadError::WrongBase { asked: id, given });
             return;
         }
 
