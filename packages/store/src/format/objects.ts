@@ -77,7 +77,7 @@ interface Header {
 }
 
 function headerOf(data: Uint8Array): Header {
-  const s = Buffer.from(data).toString("latin1");
+  const s = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1");
   const split = s.indexOf("\n\n");
   const head = split < 0 ? s.replace(/\n$/, "") : s.slice(0, split);
 
@@ -93,11 +93,24 @@ const text = (latin1: string) => dec.decode(Buffer.from(latin1, "latin1"));
 export function parseCommit(data: Uint8Array): Commit {
   const { lines, body } = headerOf(data);
   const c: Commit = { tree: "", parents: [], author: "", committer: "", message: text(body) };
+  const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   let i = 0;
+  let at = 0;
 
-  if (lines[0]?.startsWith("tree ")) c.tree = lines[i++]?.slice(5) ?? "";
+  // The ids are copied out of the bytes: a slice of the header would keep the whole commit's text
+  // alive as long as the id, and walks keep ids of every commit (a clone's, a push's check).
+  const id = (key: number) => {
+    const line = lines[i++] ?? "";
+    const v = b.toString("latin1", at + key, at + line.length);
 
-  for (; lines[i]?.startsWith("parent ") === true; i++) c.parents.push(lines[i]?.slice(7) ?? "");
+    at += line.length + 1;
+
+    return v;
+  };
+
+  if (lines[0]?.startsWith("tree ")) c.tree = id(5);
+
+  while (lines[i]?.startsWith("parent ") === true) c.parents.push(id(7));
 
   for (const line of lines.slice(i)) {
     if (!c.author && line.startsWith("author ")) c.author = text(line.slice(7));
