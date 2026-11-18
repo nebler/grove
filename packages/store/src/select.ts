@@ -231,12 +231,22 @@ async function walkCommits(d: Db, wants: string[], common: string[]) {
   let wantNext = wants;
   const tagOf = new Map<string, string | null>();
   const types = new Map<string, Sized["type"]>();
+  // When the wants' walk ends: the oldest commit to be sent, then. Taken once, not each round:
+  // later rounds only mark more commits had, so the oldest of the rest is never older, and this
+  // one is a safe bound (the client's walk may go a little further than it must).
+  let wantsEnded = false;
+  let oldest: number | undefined;
 
   for (;;) {
     // Each once: a commit two children name would otherwise double what is under it each level.
     const wantRound = [...new Set(wantNext)].filter((o) => !had.has(o) && !met.has(o));
-    const oldest = wantRound.length ? -Infinity : oldestSent();
-    const haveRound = oldest === undefined ? [] : haveNext;
+
+    if (!wantRound.length && !wantsEnded) {
+      wantsEnded = true;
+      oldest = oldestSent();
+    }
+
+    const haveRound = wantsEnded && oldest === undefined ? [] : haveNext;
 
     if (!wantRound.length && !haveRound.length) break;
 
@@ -262,7 +272,9 @@ async function walkCommits(d: Db, wants: string[], common: string[]) {
     }
 
     // Only the client's walk is left, and it is now older than anything to be sent.
-    if (oldest !== undefined && !wantRound.length && haveRound.every((c) => (commits.get(c)?.time ?? 0) < oldest)) break;
+    const bound = oldest;
+
+    if (wantsEnded && bound !== undefined && haveRound.every((c) => (commits.get(c)?.time ?? 0) < bound)) break;
 
     // The client's side first, so a commit both walks reached this round counts as had.
     for (const c of haveRound) for (const p of commits.get(c)?.parents ?? []) markHad(p);
