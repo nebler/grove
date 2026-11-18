@@ -1,0 +1,509 @@
+//! Git's objects: their ids, and the encodings of trees, commits and tags, read the way git
+//! reads them.
+//!
+//! An object's id is the SHA-1 of a header and its content:
+//!
+//! ```text
+//! <type> <size in decimal>\0<content>
+//! ```
+//!
+//! A tree is entries one after another, each a mode in octal, a space, a name, a NUL and the
+//! entry's id as 20 bytes:
+//!
+//! ```text
+//! 100644 README\0<20 bytes>40000 src\0<20 bytes>
+//! ```
+//!
+//! A commit and a tag are header lines, a blank line, then a message:
+//!
+//! ```text
+//! tree <40 hex>              object <40 hex>
+//! parent <40 hex>            type commit
+//! author <ident>             tag v1
+//! committer <ident>          tagger <ident>
+//!
+//! <message>                  <message>
+//! ```
+//!
+//! What makes an object well formed is fsck's job, not this module's: these read what is there
+//! and refuse only what they cannot read.
+
+use sha1::{Digest, Sha1};
+use std::cmp::Ordering;
+use std::fmt;
+
+/// The mode of a tree entry that is a directory, as git writes it (no leading zero).
+pub const TREE_MODE: &[u8] = b"40000";
+
+/// The mode of a tree entry that is a submodule's commit.
+pub const SUBMODULE_MODE: &[u8] = b"160000";
+
+/// The four kinds of object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectType {
+    Commit,
+    Tree,
+    Blob,
+    Tag,
+}
+
+impl ObjectType {
+    /// The name git writes in an object's header and prints in `git cat-file -t`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Tag => "tag",
+        }
+    }
+
+    /// The type a name stands for, or `None` for any other bytes.
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"commit" => Some(Self::Commit),
+            b"tree" => Some(Self::Tree),
+            b"blob" => Some(Self::Blob),
+            b"tag" => Some(Self::Tag),
+            _ => None,
+        }
+    }
+}
+
+/// An object's id: its SHA-1, as the 20 bytes themselves.
+///
+/// 20 bytes rather than 40 hex characters because that is what packs and trees hold, so reading
+/// one copies 20 bytes and allocates nothing, and because a fixed-size array is `Copy` and works
+/// as a map key as it is. Hex is only for people and for commit and tag headers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub [u8; 20]);
+
+impl ObjectId {
+    /// The id git uses for "no object": a ref being created or deleted.
+    pub const ZERO: Self = Self([0; 20]);
+
+    /// The id from 40 lowercase hex digits, as git writes ids in commits and tags; `None` for
+    /// anything else.
+    pub fn from_hex(hex: &[u8]) -> Option<Self> {
+        let mut id = [0u8; 20];
+
+        if hex.len() != 40 {
+            return None;
+        }
+
+        for (byte, pair) in id.iter_mut().zip(hex.chunks_exact(2)) {
+            *byte = (nibble(pair.first().copied())? << 4) | nibble(pair.get(1).copied())?;
+        }
+
+        Some(Self(id))
+    }
+
+    /// The id from its 20 bytes, or `None` if `bytes` is not 20 long.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+
+    /// The id as 40 lowercase hex digits.
+    pub fn to_hex(self) -> String {
+        self.to_string()
+    }
+}
+
+/// The value of a lowercase hex digit.
+fn nibble(digit: Option<u8>) -> Option<u8> {
+    match digit? {
+        d @ b'0'..=b'9' => Some(d - b'0'),
+        d @ b'a'..=b'f' => Some(d - b'a' + 10),
+        _ => None,
+    }
+}
+
+impl fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+// Debug prints the hex too: 20 numbers in a failed assertion are no help to anyone.
+impl fmt::Debug for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Why an object could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectError {
+    /// A tree ends inside an entry.
+    TruncatedTree,
+    /// A commit's `tree` or `parent` line does not hold an id.
+    BadCommit,
+}
+
+impl fmt::Display for ObjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedTree => write!(f, "truncated tree entry"),
+            Self::BadCommit => write!(f, "commit with a bad tree or parent line"),
+        }
+    }
+}
+
+impl std::error::Error for ObjectError {}
+
+/// The id of an object of type `kind` with content `data`.
+pub fn hash(kind: ObjectType, data: &[u8]) -> ObjectId {
+    let mut sha = Sha1::new();
+
+    sha.update(format!("{} {}\0", kind.name(), data.len()));
+    sha.update(data);
+
+    ObjectId(sha.finalize().into())
+}
+
+/// A tree entry as git stores it. The mode and the name borrow from the tree's bytes (`'a`);
+/// the name is bytes because git does not require it to be UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub mode: &'a [u8],
+    pub name: &'a [u8],
+    pub id: ObjectId,
+}
+
+/// A tree's entries one at a time, so a walk holds one entry of a large tree, not all of them.
+/// It borrows the tree's bytes (`'a`), and so does every entry it gives.
+///
+/// After an error it gives nothing more.
+pub struct Entries<'a> {
+    rest: &'a [u8],
+}
+
+/// The entries of the tree `data`.
+pub fn entries(data: &[u8]) -> Entries<'_> {
+    Entries { rest: data }
+}
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = Result<Entry<'a>, ObjectError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+
+        let entry = split_entry(self.rest);
+
+        // A tree that is cut short gives its error once, then ends.
+        self.rest = match entry {
+            Ok((_, rest)) => rest,
+            Err(_) => &[],
+        };
+
+        Some(entry.map(|(entry, _)| entry))
+    }
+}
+
+/// The first entry of `tree`, and the bytes after it.
+fn split_entry(tree: &[u8]) -> Result<(Entry<'_>, &[u8]), ObjectError> {
+    let space = position(tree, b' ')?;
+    let (mode, after) = tree.split_at(space);
+    let after = after.get(1..).unwrap_or_default();
+    let nul = position(after, 0)?;
+    let (name, after) = after.split_at(nul);
+    let id = after.get(1..21).ok_or(ObjectError::TruncatedTree)?;
+    let rest = after.get(21..).unwrap_or_default();
+    let id = ObjectId::from_bytes(id).ok_or(ObjectError::TruncatedTree)?;
+
+    Ok((Entry { mode, name, id }, rest))
+}
+
+fn position(bytes: &[u8], byte: u8) -> Result<usize, ObjectError> {
+    bytes
+        .iter()
+        .position(|&b| b == byte)
+        .ok_or(ObjectError::TruncatedTree)
+}
+
+/// Every entry of the tree `data`.
+///
+/// # Errors
+///
+/// [`ObjectError::TruncatedTree`] if the tree ends inside an entry.
+pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry<'_>>, ObjectError> {
+    entries(data).collect()
+}
+
+/// git's order of tree entries: by name, a directory's compared as if it ended in "/". So the
+/// directory `a` sorts after the file `a.txt` ("a/" > "a."), as git requires.
+pub fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
+    let slash = |e: &Entry<'_>| if e.mode == TREE_MODE { &b"/"[..] } else { b"" };
+
+    a.name
+        .iter()
+        .chain(slash(a))
+        .cmp(b.name.iter().chain(slash(b)))
+}
+
+/// Encodes a tree with `entries` in git's order, whatever order they are given in.
+pub fn encode_tree(entries: &[Entry<'_>]) -> Vec<u8> {
+    let mut sorted = entries.to_vec();
+    let mut out = Vec::new();
+
+    sorted.sort_by(tree_order);
+
+    for e in sorted {
+        out.extend_from_slice(e.mode);
+        out.push(b' ');
+        out.extend_from_slice(e.name);
+        out.push(0);
+        out.extend_from_slice(&e.id.0);
+    }
+
+    out
+}
+
+/// A commit as git reads it. The author, committer and message borrow from the commit's bytes
+/// (`'a`); the ids are parsed out, so they outlive them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit<'a> {
+    pub tree: ObjectId,
+    pub parents: Vec<ObjectId>,
+    pub author: &'a [u8],
+    pub committer: &'a [u8],
+    pub message: &'a [u8],
+}
+
+/// A commit's or tag's header lines (before the first blank line) and what follows. Both borrow
+/// from the object (`'a`).
+struct Header<'a> {
+    lines: Vec<&'a [u8]>,
+    body: &'a [u8],
+}
+
+fn header(data: &[u8]) -> Header<'_> {
+    let blank = data.windows(2).position(|w| w == b"\n\n");
+    let (head, body) = match blank {
+        Some(at) => (
+            data.get(..at).unwrap_or_default(),
+            data.get(at + 2..).unwrap_or_default(),
+        ),
+        None => (data.strip_suffix(b"\n").unwrap_or(data), &b""[..]),
+    };
+
+    Header {
+        lines: head.split(|&b| b == b'\n').collect(),
+        body,
+    }
+}
+
+/// Reads a commit as git's `parse_commit_buffer` does: the tree on the first line, the parents on
+/// the lines right after it, then the first author line and the first committer line wherever
+/// they are. Other header lines (`encoding`, `gpgsig`) are skipped.
+///
+/// A commit with no tree line has [`ObjectId::ZERO`] as its tree, and one with no author or
+/// committer has them empty: fsck refuses those, this only reads.
+///
+/// # Errors
+///
+/// [`ObjectError::BadCommit`] if the tree or a parent line does not hold 40 lowercase hex
+/// digits, which git refuses to read too.
+pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
+    let Header { lines, body } = header(data);
+    let mut lines = lines.into_iter().peekable();
+    let id = |hex: &[u8]| ObjectId::from_hex(hex).ok_or(ObjectError::BadCommit);
+    let mut commit = Commit {
+        tree: ObjectId::ZERO,
+        parents: Vec::new(),
+        author: b"",
+        committer: b"",
+        message: body,
+    };
+
+    if let Some(hex) = lines.peek().and_then(|l| l.strip_prefix(b"tree ")) {
+        commit.tree = id(hex)?;
+        lines.next();
+    }
+
+    while let Some(hex) = lines.peek().and_then(|l| l.strip_prefix(b"parent ")) {
+        commit.parents.push(id(hex)?);
+        lines.next();
+    }
+
+    for line in lines {
+        if let (b"", Some(author)) = (commit.author, line.strip_prefix(b"author ")) {
+            commit.author = author;
+        } else if let (b"", Some(committer)) = (commit.committer, line.strip_prefix(b"committer "))
+        {
+            commit.committer = committer;
+        }
+    }
+
+    Ok(commit)
+}
+
+/// Encodes a commit: tree, parents, author, committer, a blank line and the message.
+pub fn encode_commit(c: &Commit<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    out.extend_from_slice(format!("tree {}\n", c.tree).as_bytes());
+
+    for parent in &c.parents {
+        out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+    }
+
+    for (key, value) in [(&b"author "[..], c.author), (b"committer ", c.committer)] {
+        out.extend_from_slice(key);
+        out.extend_from_slice(value);
+        out.push(b'\n');
+    }
+
+    out.push(b'\n');
+    out.extend_from_slice(c.message);
+
+    out
+}
+
+/// What an annotated tag points at, and the type it says that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag {
+    pub object: ObjectId,
+    pub kind: ObjectType,
+}
+
+/// An annotated tag's object and type, from its first two lines as git reads them; `None` if
+/// they are not there.
+pub fn parse_tag(data: &[u8]) -> Option<Tag> {
+    let lines = header(data).lines;
+    let object = lines.first()?.strip_prefix(b"object ")?;
+    let kind = lines.get(1)?.strip_prefix(b"type ")?;
+
+    Some(Tag {
+        object: ObjectId::from_hex(object)?,
+        kind: ObjectType::from_name(kind)?,
+    })
+}
+
+/// The object an annotated tag points at.
+pub fn tag_target(data: &[u8]) -> Option<ObjectId> {
+    parse_tag(data).map(|t| t.object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: ObjectId = ObjectId([0xaa; 20]);
+    const B: ObjectId = ObjectId([0xbb; 20]);
+
+    fn entry<'a>(mode: &'a str, name: &'a str) -> Entry<'a> {
+        Entry {
+            mode: mode.as_bytes(),
+            name: name.as_bytes(),
+            id: A,
+        }
+    }
+
+    #[test]
+    fn hashes_an_empty_blob_as_git_does() {
+        // `git hash-object -t blob /dev/null`
+        assert_eq!(
+            hash(ObjectType::Blob, b"").to_hex(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+    }
+
+    #[test]
+    fn reads_and_writes_ids_as_lowercase_hex() {
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+
+        assert_eq!(ObjectId::from_hex(hex.as_bytes()).unwrap().to_hex(), hex);
+        assert_eq!(ObjectId::from_hex(hex.to_uppercase().as_bytes()), None);
+        assert_eq!(ObjectId::from_hex(&hex.as_bytes()[1..]), None);
+        assert_eq!(
+            ObjectId::from_hex(b"g123456789abcdef0123456789abcdef01234567"),
+            None
+        );
+    }
+
+    #[test]
+    fn sorts_a_directory_as_if_its_name_ended_in_a_slash() {
+        let tree = encode_tree(&[
+            entry("40000", "a"),
+            entry("100644", "a.txt"),
+            entry("100644", "a-"),
+        ]);
+        let names: Vec<&[u8]> = entries(&tree).map(|e| e.unwrap().name).collect();
+
+        assert_eq!(names, [&b"a-"[..], b"a.txt", b"a"]);
+    }
+
+    #[test]
+    fn refuses_a_tree_cut_inside_an_entry_once() {
+        let tree = encode_tree(&[entry("100644", "a"), entry("100644", "b")]);
+        let cut = &tree[..tree.len() - 1];
+        let read: Vec<_> = entries(cut).collect();
+
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[1], Err(ObjectError::TruncatedTree));
+
+        // Every prefix but the one that ends between the two entries.
+        let between = tree.len() / 2;
+
+        for end in (1..tree.len()).filter(|&end| end != between) {
+            assert!(parse_tree(&tree[..end]).is_err(), "prefix of {end} bytes");
+        }
+    }
+
+    #[test]
+    fn reads_a_commit_and_writes_it_back() {
+        let data = format!("tree {A}\nparent {B}\nparent {A}\nauthor a <a> 1 +0000\ncommitter c <c> 2 +0000\n\nsubject\n\nbody\n");
+        let commit = parse_commit(data.as_bytes()).unwrap();
+
+        assert_eq!(commit.tree, A);
+        assert_eq!(commit.parents, [B, A]);
+        assert_eq!(commit.author, b"a <a> 1 +0000");
+        assert_eq!(commit.committer, b"c <c> 2 +0000");
+        assert_eq!(commit.message, b"subject\n\nbody\n");
+        assert_eq!(encode_commit(&commit), data.as_bytes());
+    }
+
+    #[test]
+    fn takes_the_first_author_and_skips_other_headers() {
+        let data = format!("tree {A}\nencoding x\nauthor first\nauthor second\ncommitter c\n");
+        let commit = parse_commit(data.as_bytes()).unwrap();
+
+        assert_eq!(commit.author, b"first");
+        assert_eq!(commit.committer, b"c");
+        assert_eq!(commit.message, b"");
+    }
+
+    #[test]
+    fn refuses_a_commit_whose_tree_or_parent_is_not_an_id() {
+        assert_eq!(parse_commit(b"tree 123\n\n"), Err(ObjectError::BadCommit));
+        assert_eq!(
+            parse_commit(format!("tree {A}\nparent x\n\n").as_bytes()),
+            Err(ObjectError::BadCommit)
+        );
+    }
+
+    #[test]
+    fn reads_a_tags_object_and_type_from_its_first_two_lines() {
+        let tag = format!("object {A}\ntype commit\ntag v1\n\nmessage\n");
+
+        assert_eq!(
+            parse_tag(tag.as_bytes()),
+            Some(Tag {
+                object: A,
+                kind: ObjectType::Commit
+            })
+        );
+        assert_eq!(
+            tag_target(format!("type commit\nobject {A}\n").as_bytes()),
+            None
+        );
+        assert_eq!(
+            tag_target(format!("object {A}\ntype thing\n").as_bytes()),
+            None
+        );
+    }
+}

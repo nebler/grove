@@ -5,4 +5,5 @@
 //! today.
 
 pub mod delta;
+pub mod object;
 pub mod pktline;

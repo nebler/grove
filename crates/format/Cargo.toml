@@ -3,7 +3,11 @@ name = "grove-format"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Git's formats as grove reads them. So far: deltas."
+description = "Git's formats as grove reads them: pkt-lines, objects, zlib, deltas and packs."
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[dependencies]
+flate2 = "1"
+sha1 = "0.10"
