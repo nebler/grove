@@ -1,0 +1,20 @@
+demo.ts against server.ts on the VPS (4 vCPU arm64, 8 GB), 2026-11-18, container --memory 2g --cpus 2, grove instance grove-rel
+app demo-one on http://127.0.0.1:8797
+  53330 ms  deploy the starter app (save source, build, publish): release 7982c1d0ca, source saved in 217 ms
+    929 ms  request it: 200 {"ok":true,"message":"Hello from Dynamic Apps"}
+    114 ms  request it again: 200 {"ok":true,"message":"Hello from Dynamic Apps"}
+  51960 ms  deploy a changed version: release eb94bb7622
+    315 ms  request it: 200 {"ok":true,"message":"Hello from version 2"} (after 1 requests)
+     63 ms  history: eb94bb7622 (active) source 8e020cd5a4, 7982c1d0ca source e885e8b00f
+     91 ms  what changed from the first release to the second: src/index.ts modified
+     96 ms  roll back to the first release: active 7982c1d0ca
+    100 ms  request it until the first release answers (the watch reloads it): 200 {"ok":true,"message":"Hello from Dynamic Apps"} (after 1 requests)
+     50 ms  history: eb94bb7622 source 8e020cd5a4, 7982c1d0ca (active) source e885e8b00f
+     82 ms  remix it under a new id (Rivet's fork of its actor): demo-one-remix-z3xh0
+    318 ms  request the remix (no build): 200 {"ok":true,"message":"Hello from Dynamic Apps"}
+     76 ms  request the original: 200 {"ok":true,"message":"Hello from Dynamic Apps"}
+  52279 ms  deploy a version of the remix only: release fa04f56b41
+    254 ms  request the remix: 200 {"ok":true,"message":"Hello from version 3"} (after 1 requests)
+    285 ms  request the original: 200 {"ok":true,"message":"Hello from Dynamic Apps"}
+      3 ms  memory of the server: rss 131 MiB, heap 34 MiB
+server process after the run: rss 131 MiB, heap 34 MiB; the container (with build sandboxes and page cache) 1.40 GB

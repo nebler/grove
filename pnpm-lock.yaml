@@ -41,6 +41,9 @@ importers:
       grove-artifacts:
         specifier: workspace:*
         version: link:../artifacts
+      grove-releases:
+        specifier: workspace:*
+        version: link:../releases
       grove-store:
         specifier: workspace:*
         version: link:../store

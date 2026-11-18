@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
-import { ConflictError, InputError, LimitError, type Limits, Repository, type Sql } from "grove-store";
+import { ConflictError, InputError, LimitError, type Limits, NotFoundError, Repository, type Sql } from "grove-store";
 import { forkSql, memorySql } from "grove-store/testing";
 import { type Artifact, type Host, LocalWatch, type PublishInput, type ReleaseRepository, Releases } from "../src/index.js";
 
@@ -176,12 +176,22 @@ describe("releases", () => {
     assert.equal((await host.repo("app").metrics()).objects, 0);
     assert.equal(await releases.loadActiveRelease("app"), undefined);
 
-    const wrongLength = input("app", "v1");
+    // Each an artifact Dynamic Apps' loader would refuse.
+    const good = input("app", "v1");
 
-    await assert.rejects(releases.publishRelease({ ...wrongLength, artifact: { ...wrongLength.artifact, byteLength: 1 } }), InputError);
+    const refused = [
+      { ...good.artifact, byteLength: 1 },
+      { ...good.artifact, hash: good.artifact.hash.toUpperCase() },
+      { ...good.artifact, bytes: new Uint8Array(), byteLength: 0, hash: createHash("sha256").digest("hex") },
+      { ...good.artifact, usesRivetKit: true },
+    ];
+
+    for (const artifact of refused) await assert.rejects(releases.publishRelease({ ...good, artifact }), InputError);
+
     assert.equal((await host.repo("app").metrics()).objects, 0);
 
-    for (const id of ["", "../x", ".hidden", "a/b", "a b", "a".repeat(129), "ü"]) {
+    // Dynamic Apps' rule: lowercase letters, digits and -, a letter or digit first, at most 63.
+    for (const id of ["", "../x", "-x", "App", "a.b", "a_b", "a/b", "a b", "a".repeat(64), "ü"]) {
       await assert.rejects(releases.publishRelease(input(id, "v1")), InputError, id);
       await assert.rejects(releases.saveSource(id, { "a.ts": "1" }), InputError, id);
       assert.equal(host.repos.has(id), false);
@@ -190,18 +200,35 @@ describe("releases", () => {
 
   it("history names each release's source, and what changed between two releases is the diff of their sources", async () => {
     const { releases } = setup();
-    const s1 = await releases.saveSource("app", { "src/main.ts": "1", "src/old.ts": "x", "README.md": "hi" });
+    // JSON.parse makes `__proto__` an own key, as a file name from the network would be.
+    const s1 = await releases.saveSource("app", { "src/main.ts": "1", "src/old.ts": "x", "README.md": "hi", ...JSON.parse('{"__proto__":"p"}') });
     const r1 = await releases.publishRelease(input("app", "v1"));
     const s2 = await releases.saveSource("app", { "src/main.ts": "2", "src/new.ts": "y", "README.md": "hi" });
     const r2 = await releases.publishRelease(input("app", "v2"));
 
     assert.deepEqual((await releases.history("app")).map((r) => r.source), [s2, s1]);
     assert.deepEqual(await releases.changes("app", r1.release, r2.release), [
+      { path: "__proto__", status: "deleted" },
       { path: "src/main.ts", status: "modified" },
       { path: "src/new.ts", status: "added" },
       { path: "src/old.ts", status: "deleted" },
     ]);
     assert.deepEqual(await releases.history("app", { limit: 1, offset: 1 }).then((h) => h.map((r) => r.release)), [r1.release]);
+  });
+
+  it("a publish told its source records that one, though another deploy saved its own meanwhile", async () => {
+    const { releases } = setup();
+    const a = await releases.saveSource("app", { "main.ts": "a" });
+    const b = await releases.saveSource("app", { "main.ts": "b" });
+    const ra = await releases.publishRelease(input("app", "a"), { source: a });
+    const rb = await releases.publishRelease(input("app", "b"), { source: b });
+
+    assert.deepEqual((await releases.history("app")).map((r) => [r.release, r.source]), [[rb.release, b], [ra.release, a]]);
+    assert.deepEqual(await releases.changes("app", ra.release, rb.release), [{ path: "main.ts", status: "modified" }]);
+
+    // Told a commit that isn't on `source` (here a release's), the publish stores nothing.
+    await assert.rejects(releases.publishRelease(input("app", "c"), { source: ra.release }), NotFoundError);
+    assert.equal((await releases.history("app")).length, 2);
   });
 
   it("a remix loads the same artifact under the new id, then diverges", async () => {
@@ -221,6 +248,10 @@ describe("releases", () => {
     assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v1");
     assert.equal((await releases.history("app")).length, 1);
     assert.equal((await releases.history("fork")).length, 2);
+
+    // Onto an app that exists, or from one that doesn't: refused.
+    await assert.rejects(releases.remix("app", "fork"), /exists/);
+    await assert.rejects(releases.remix("none", "other"), NotFoundError);
   });
 
   it("gc after several publishes and a rollback collects nothing history names", async () => {
