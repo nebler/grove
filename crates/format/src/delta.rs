@@ -49,6 +49,23 @@ pub enum DeltaError {
     OutOfMemory { size: usize },
 }
 
+impl DeltaError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged. It never changes once given, whatever the message says.
+    pub fn code(&self) -> &'static str {
+        match *self {
+            Self::Truncated => "delta.truncated",
+            Self::SizeTooLong => "delta.size_too_long",
+            Self::WrongBase { .. } => "delta.wrong_base",
+            Self::TooLarge { .. } => "delta.too_large",
+            Self::CopyOutOfRange => "delta.copy_out_of_range",
+            Self::ReservedOp => "delta.reserved_op",
+            Self::WrongSize => "delta.wrong_size",
+            Self::OutOfMemory { .. } => "delta.out_of_memory",
+        }
+    }
+}
+
 impl fmt::Display for DeltaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {

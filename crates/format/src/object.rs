@@ -151,6 +151,17 @@ pub enum ObjectError {
     BadCommit,
 }
 
+impl ObjectError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged. It never changes once given, whatever the message says.
+    pub fn code(&self) -> &'static str {
+        match *self {
+            Self::TruncatedTree => "object.truncated_tree",
+            Self::BadCommit => "object.bad_commit",
+        }
+    }
+}
+
 impl fmt::Display for ObjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

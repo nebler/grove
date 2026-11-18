@@ -46,6 +46,20 @@ pub enum PktError {
     TooMuch,
 }
 
+impl PktError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged. It never changes once given, whatever the message says.
+    pub fn code(&self) -> &'static str {
+        match *self {
+            Self::TooLong { .. } => "pktline.too_long",
+            Self::BadPacketSize { .. } => "pktline.bad_packet_size",
+            Self::BadLength { .. } => "pktline.bad_length",
+            Self::Truncated { .. } => "pktline.truncated",
+            Self::TooMuch => "pktline.too_much",
+        }
+    }
+}
+
 impl fmt::Display for PktError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {

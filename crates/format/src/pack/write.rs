@@ -36,6 +36,16 @@ pub enum WriteError {
     WrongCount { promised: u32, written: u64 },
 }
 
+impl WriteError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged. It never changes once given, whatever the message says.
+    pub fn code(&self) -> &'static str {
+        match *self {
+            Self::WrongCount { .. } => "pack.wrong_count",
+        }
+    }
+}
+
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {

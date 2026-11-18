@@ -115,6 +115,35 @@ impl ReadError {
     }
 }
 
+impl ReadError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged. It never changes once given, whatever the message says.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotAPack => "pack.not_a_pack",
+            Self::UnsupportedVersion(_) => "pack.unsupported_version",
+            Self::TooManyObjects { .. } => "pack.too_many_objects",
+            Self::BadChecksum => "pack.bad_checksum",
+            Self::Truncated { .. } => "pack.truncated",
+            Self::NumberTooLong { .. } => "pack.number_too_long",
+            Self::BadType { .. } => "pack.bad_type",
+            Self::BaseBeforePack { .. } => "pack.base_before_pack",
+            Self::ObjectTooLarge { .. } => "pack.object_too_large",
+            Self::TotalTooLarge { .. } => "pack.total_too_large",
+            Self::Zlib { .. } => "pack.zlib",
+            Self::Delta { .. } => "pack.delta",
+            Self::Junk => "pack.junk",
+            Self::BasesTooLarge { .. } => "pack.bases_too_large",
+            Self::OutOfMemory { .. } => "pack.out_of_memory",
+            Self::Invariant(_) => "pack.invariant",
+            Self::MissingBase(_) => "pack.missing_base",
+            Self::Unresolved { .. } => "pack.unresolved",
+            Self::UnaskedBase => "pack.unasked_base",
+            Self::WrongBase { .. } => "pack.wrong_base",
+        }
+    }
+}
+
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MIB: f64 = 1048576.0;
@@ -171,7 +200,34 @@ impl fmt::Display for ReadError {
     }
 }
 
-impl std::error::Error for ReadError {}
+// The message of a wrapper says what it wraps too: a binding hands on the code and the message
+// alone, without the chain.
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Zlib { error, .. } => Some(error),
+            Self::Delta { error, .. } => Some(error),
+            Self::NotAPack
+            | Self::UnsupportedVersion(_)
+            | Self::TooManyObjects { .. }
+            | Self::BadChecksum
+            | Self::Truncated { .. }
+            | Self::NumberTooLong { .. }
+            | Self::BadType { .. }
+            | Self::BaseBeforePack { .. }
+            | Self::ObjectTooLarge { .. }
+            | Self::TotalTooLarge { .. }
+            | Self::Junk
+            | Self::BasesTooLarge { .. }
+            | Self::OutOfMemory { .. }
+            | Self::Invariant(_)
+            | Self::MissingBase(_)
+            | Self::Unresolved { .. }
+            | Self::UnaskedBase
+            | Self::WrongBase { .. } => None,
+        }
+    }
+}
 
 /// One step of reading a pack. It borrows from the pack (`'p`).
 #[derive(Debug, Clone, PartialEq, Eq)]

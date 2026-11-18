@@ -37,6 +37,22 @@ pub enum ZlibError {
     Invariant,
 }
 
+impl ZlibError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged. It never changes once given, whatever the message says.
+    pub fn code(&self) -> &'static str {
+        match *self {
+            Self::Corrupt => "zlib.corrupt",
+            Self::Truncated => "zlib.truncated",
+            Self::TooLarge { .. } => "zlib.too_large",
+            Self::WrongSize { .. } => "zlib.wrong_size",
+            Self::Deflate => "zlib.deflate",
+            Self::OutOfMemory { .. } => "zlib.out_of_memory",
+            Self::Invariant => "zlib.invariant",
+        }
+    }
+}
+
 impl fmt::Display for ZlibError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
