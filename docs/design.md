@@ -7,7 +7,10 @@ git's smart HTTP). `grove-artifacts` adds Cloudflare Artifacts' rules (namespace
 of a repository, tokens, names, limits, error codes). Two hosts run them: `grove-rivet` (Rivet
 actors, this repository) and OpenOrange's `env.ARTIFACTS` binding (Durable Objects).
 `grove-releases` keeps the releases of apps made with Rivet's Dynamic Apps on the store alone
-(see "Releases"); grove-rivet hosts it in an app actor, apart from grove-artifacts.
+(see "Releases"); grove-rivet hosts it in an app actor, apart from grove-artifacts. On Rivet,
+actors' actions are for trusted callers only (the host's own code), and `registry.ts` allows
+messages of up to 32 MiB to every actor, so the engine's port must not be reachable from outside:
+on the VPS it listens on 127.0.0.1 only.
 
 ```
 grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespace actor, front door)
@@ -239,42 +242,64 @@ aborted after 30 s.
 `grove-releases` (`packages/releases`) is a release store for Rivet's Dynamic Apps
 (`@rivet-dev/dynamic-apps-core` 0.3.2): its `publishRelease`, `loadActiveRelease` and
 `watchActiveRelease` are Dynamic Apps' three hooks, and it adds history, rollback, what changed
-and remix. It uses only the store's direct calls (`commit`, `read`, `list`, `log`, `resolve`,
-`updateRefs`, `diff`). On Rivet each app is one `app` actor keyed by its id (grove-rivet `app.ts`),
+and remix. It uses only the store's direct calls (`commit`, `read`, `log`, `resolve`,
+`updateRefs`, `diff`), and two walks a host runs where the repository is, so that each is one call
+(on Rivet, an app actor action): whether a commit is on a branch (`inHistory`, at most 10,000
+commits back from the tip, `HISTORY_DEPTH`) and a commit's files (`files`). On Rivet each app is one `app` actor keyed by its id (grove-rivet `app.ts`),
 with no git HTTP and nothing of grove-artifacts: no namespace, tokens, names or error codes.
 `releases.ts` is the host (`RivetHost`) and the watch (`RivetWatch`). An app id is Dynamic Apps'
 own rule: a lowercase letter or digit, then lowercase letters, digits and `-`, at most 63.
 
 An app is one repository with three branches:
 
-- `source`: the app's files, one commit per deploy (`saveSource`).
+- `source`: the app's files, one commit per deploy (`saveSource`): the files given, and a deletion
+  of every other file of the commit before, except a file where a written path's directory now is
+  (`a` when `a/b.ts` is written), which the write replaces.
 - `releases`: one commit per release, never rewritten: the artifact's bytes (`artifact`) and its
   fields (`release.json`, with the `source` commit it was built from). A release's id is its commit.
 - `active`: one commit of `releases`. Moving it activates a release; a rollback moves it back.
 
 **Publish** (`publishRelease`)
-1. Refuse what Dynamic Apps' loader would refuse, so no stored release can fail to load: a
-   `byteLength` that isn't the bytes', an empty artifact, a `hash` that isn't the lowercase hex
-   SHA-256 of the bytes, an app with its own actors (`usesRivetKit`). Then the size limit.
-2. The source: `options.source`, which `deployApp`'s second argument passes on (the commit
-   `saveSource` returned), checked to be on `source`; without it, `source`'s tip.
-3. If the newest release has the same buildId and hash, it is this one (a retry). Otherwise commit
+1. Refuse an artifact over the host's limit (`Host.maxArtifactBytes`), before it is hashed and
+   before the app's actor is created. Then refuse what Dynamic Apps' loader would refuse, so no
+   stored release can fail to load: a `byteLength` that isn't the bytes', an empty artifact, a
+   `hash` that isn't the lowercase hex SHA-256 of the bytes, an app with its own actors
+   (`usesRivetKit`).
+2. Read `active`. This publish moves it from there and from nowhere else.
+3. The source: `options.source`, which `deployApp`'s second argument passes on (the commit
+   `saveSource` returned), checked to be on `source` unless it is the tip; without it, the tip.
+4. If the newest release has the same buildId and hash, it is this one (a retry). Otherwise commit
    the artifact and `release.json` on `releases`, without `expect`, so two publishes both append.
-4. Move `active` from where it was, compare-and-set. The actor broadcasts the move.
+5. Move `active` from what step 2 read, compare-and-set. The actor broadcasts the move.
 
-A crash between 3 and 4 leaves the release in history and not active ("After a crash"). Two
-publishes at once both store theirs; one moves `active`, the other gets a conflict.
+A crash between 4 and 5 leaves the release in history and not active ("After a crash"); its retry
+reads `active` at the old release (or at its own, if the move landed) and activates it. Storing is
+the slow step, and whatever moves `active` while a publish stores stands: of two publishes at once,
+both store theirs and the first to activate is active; the other gets a conflict, though it may
+have stored first. A rollback made while a publish stores stands too, and that publish gets the
+conflict.
+
+**Rollback** checks that the release is on `releases` (`inHistory`, so a commit of `source` whose
+files are named `release.json` and `artifact` is refused) and moves `active` compare-and-set. A
+release more than 10,000 back is not found. `changes` checks both releases the same way.
 
 **Load**: `active`'s commit, its `release.json` and `artifact`. Dynamic Apps checks the hash.
 
-**Watch**: the app actor's `branchMoved` events for `refs/heads/active`. RivetKit reconnects a lost
-connection, and events sent meanwhile are lost, so every connection after the watch resolved calls
-`changed`, which reloads. RivetKit gives up a connection to an actor that doesn't exist, so a watch
-on an app nobody published yet looks for its actor every 2 s.
+**Watch** (`RivetWatch`): the app actor's `branchMoved` events for `refs/heads/active`, over one
+connection. Events sent while no connection is open are lost (a broadcast), so every open calls
+`changed`, the first included, and a move made before the watch was live is never missed; it costs
+a reload. RivetKit reconnects a dropped connection itself, with backoff up to 30 s (16 s after a
+4 s outage in the e2e check). Where it gives up (the app has no actor yet, an actor destroyed, a
+refused token) the watch connects again 2 s later, until unsubscribed. `watch` resolves at the
+first open; for an app with no actor yet, when that first try gives up, so the subscription is not
+live then, and its first open calls `changed`.
 
 **Remix**: Rivet's fork of the app's actor, retried while Rivet answers "overloaded", as a fork in
 the namespace is (121 ms on the VPS). The remix's `active` is its source's, so it loads at once,
-without a build, and diverges from there.
+without a build, and diverges from there. Rivet answers `duplicate_key` when an earlier
+overloaded try of the same fork made the child, which is success, and when someone else created
+the target after remix looked (a publish, a save, another remix), which is a conflict: the first
+only counts after an overloaded answer.
 
 **gc**: every release stays reachable from `releases`, so gc never deletes one history names.
 
@@ -288,13 +313,25 @@ Limits:
   262 ms and loaded in 120 to 229 ms; 8 MiB in 601 to 688 ms and 328 to 379 ms; 30 MiB is refused.
   Dynamic Apps' builder allows 64 MiB: a larger artifact is refused at publish, after its build.
 - A deploy's source travels in one action too, as text; Dynamic Apps caps a source at 4 MiB.
+- **A watch keeps its app's actor awake.** Measured on the VPS (RivetKit 3.1.1): without a watcher
+  an app actor sleeps 30 s after its last call; with one it stayed awake as long as the
+  connection was open (225 s), and slept 30 s after it closed. RivetKit's experimental
+  `canHibernateWebSocket` didn't change that (awake 75 s with a watcher). Dynamic Apps watches
+  every app it holds, so those apps' actors stay in memory: 20 small apps awake took grove's
+  process from 103 to 110 MB, about 0.35 MB each; an app whose artifact was read holds up to its
+  SQLite page cache besides (4 MiB with `scripts/dev.sh`'s 1,024 pages).
+- **Requests for apps that don't exist start watches.** Dynamic Apps calls `watchActiveRelease`
+  for every app id a request names, before it loads, so each id without a release starts a watch
+  that looks for its actor every 2 s. Dynamic Apps bounds them: it keeps 16 apps by default and
+  unsubscribes the rest, and an app it holds 15 minutes unused. Measured: 40 requests for random
+  ids, 40 watches, 16 left after the requests; those cost grove about 1 ms of CPU per second each.
 
 Not handled:
 
 - **A remix past Rivet's fork depth** (16 forks of forks): refused with LimitError. There is no
   clone fallback, as grove-artifacts' fork has; a remix of an app nearer the first works.
-- **Two publishes racing**: both are stored and one is active; the other's caller gets a conflict
-  and nothing retries it.
+- **Two publishes racing**: both are stored and the first to activate is active; the other's
+  caller gets a conflict and nothing retries it.
 - **Apps that define their own actors** (`usesRivetKit`): Dynamic Apps serves them only with a
   server environment, which this store doesn't keep, so they are refused at publish.
 - Deleting an app, and access control: the hooks trust their caller (the server running Dynamic
