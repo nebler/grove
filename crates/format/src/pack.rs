@@ -20,10 +20,10 @@
 //! A delta's base may be another delta. A ref-delta's base need not be in the pack at all: git
 //! sends "thin" packs, whose bases the receiver already has.
 //!
-//! Reading is in [`read`], writing in [`write`].
+//! Reading is [`Reader`]'s job, writing [`Writer`]'s.
 
-pub mod read;
-pub mod write;
+mod read;
+mod write;
 
 pub use read::{BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step};
 pub use write::{Entry, EntryBytes, WriteError, Writer};

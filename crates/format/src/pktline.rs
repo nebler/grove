@@ -18,7 +18,7 @@ use std::fmt;
 
 /// git's LARGE_PACKET_DATA_MAX less the length: a packet is at most 65,520 bytes, its length
 /// included.
-pub const MAX_PAYLOAD: usize = 65516;
+const MAX_PAYLOAD: usize = 65516;
 
 /// The largest side-band packet: one pkt-line of the most bytes there can be.
 pub const MAX_PACKET: usize = MAX_PAYLOAD + 4;
@@ -32,7 +32,7 @@ pub const DELIM: &[u8] = b"0001";
 /// Why pkt-lines could not be written or read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PktError {
-    /// A line to write is over [`MAX_PAYLOAD`] bytes.
+    /// A line to write is over 65,516 bytes, the most a pkt-line holds.
     TooLong { len: usize },
     /// A side-band packet size that leaves no room for data, or is over [`MAX_PACKET`].
     BadPacketSize { packet: usize },
@@ -113,7 +113,7 @@ pub struct Bound {
 ///
 /// # Errors
 ///
-/// [`PktError::TooLong`] for data over [`MAX_PAYLOAD`] bytes, which git would refuse to read.
+/// [`PktError::TooLong`] for data over 65,516 bytes, which git would refuse to read.
 pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     if data.len() > MAX_PAYLOAD {
         return Err(PktError::TooLong { len: data.len() });

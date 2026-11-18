@@ -8,6 +8,7 @@ description = "Git's formats as grove reads them: pkt-lines, objects, zlib, delt
 
 [lints.rust]
 unsafe_code = "forbid"
+unreachable_pub = "warn"
 
 [dependencies]
 flate2 = "1"

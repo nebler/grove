@@ -111,11 +111,6 @@ impl ObjectId {
         Some(Self(id))
     }
 
-    /// The id from its 20 bytes, or `None` if `bytes` is not 20 long.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        bytes.try_into().ok().map(Self)
-    }
-
     /// The id as 40 lowercase hex digits.
     pub fn to_hex(self) -> String {
         self.to_string()
@@ -274,7 +269,7 @@ pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry<'_>>, ObjectError> {
 
 /// git's order of tree entries: by name, a directory's compared as if it ended in "/". So the
 /// directory `a` sorts after the file `a.txt` ("a/" > "a."), as git requires.
-pub fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
+fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
     let slash = |e: &Entry<'_>| if e.mode == TREE_MODE { &b"/"[..] } else { b"" };
 
     a.name

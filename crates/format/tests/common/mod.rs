@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// No limit worth the name, for packs git made.
-pub const NO_LIMITS: Limits = Limits {
+pub(crate) const NO_LIMITS: Limits = Limits {
     max_object_bytes: usize::MAX,
     max_objects: u32::MAX,
     max_total_bytes: u64::MAX,
@@ -31,12 +31,12 @@ pub const NO_LIMITS: Limits = Limits {
 };
 
 /// A repository in a directory of its own, removed when it is dropped.
-pub struct Git {
-    pub dir: PathBuf,
+pub(crate) struct Git {
+    pub(crate) dir: PathBuf,
 }
 
 impl Git {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "grove-format-{}-{}",
@@ -54,7 +54,7 @@ impl Git {
     }
 
     /// Runs git with `input` on stdin; its stdout, or `Err` with its stderr if it fails.
-    pub fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
+    pub(crate) fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
         let mut child = Command::new("git")
             .args(args)
             .current_dir(&self.dir)
@@ -90,42 +90,42 @@ impl Git {
         }
     }
 
-    pub fn bytes(&self, input: &[u8], args: &[&str]) -> Vec<u8> {
+    pub(crate) fn bytes(&self, input: &[u8], args: &[&str]) -> Vec<u8> {
         self.try_bytes(input, args)
             .unwrap_or_else(|stderr| panic!("git {args:?}: {stderr}"))
     }
 
-    pub fn run(&self, args: &[&str]) -> String {
+    pub(crate) fn run(&self, args: &[&str]) -> String {
         self.run_with(b"", args)
     }
 
     /// Runs git with `input` on stdin; its stdout, trimmed.
-    pub fn run_with(&self, input: &[u8], args: &[&str]) -> String {
+    pub(crate) fn run_with(&self, input: &[u8], args: &[&str]) -> String {
         String::from_utf8(self.bytes(input, args))
             .unwrap()
             .trim()
             .to_owned()
     }
 
-    pub fn write(&self, path: &str, content: &[u8]) {
+    pub(crate) fn write(&self, path: &str, content: &[u8]) {
         let path = self.dir.join(path);
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
 
-    pub fn commit(&self, message: &str) -> ObjectId {
+    pub(crate) fn commit(&self, message: &str) -> ObjectId {
         self.run(&["add", "-A"]);
         self.run(&["commit", "-q", "--allow-empty", "-m", message]);
         self.id("HEAD")
     }
 
-    pub fn id(&self, rev: &str) -> ObjectId {
+    pub(crate) fn id(&self, rev: &str) -> ObjectId {
         ObjectId::from_hex(self.run(&["rev-parse", rev]).as_bytes()).unwrap()
     }
 
     /// Every object in the repository, as `git cat-file --batch-all-objects --batch` prints it.
-    pub fn objects(&self) -> HashMap<ObjectId, (ObjectType, Vec<u8>)> {
+    pub(crate) fn objects(&self) -> HashMap<ObjectId, (ObjectType, Vec<u8>)> {
         let out = self.bytes(b"", &["cat-file", "--batch-all-objects", "--batch"]);
         let mut rest = &out[..];
         let mut objects = HashMap::new();
@@ -148,7 +148,7 @@ impl Git {
     }
 
     /// A pack of what `revs` reach, made by `git pack-objects`.
-    pub fn pack(&self, revs: &[&str], flags: &[&str]) -> Vec<u8> {
+    pub(crate) fn pack(&self, revs: &[&str], flags: &[&str]) -> Vec<u8> {
         let input = revs.join("\n") + "\n";
         let args = [&["pack-objects", "--stdout", "--revs", "-q"][..], flags].concat();
 
@@ -157,7 +157,7 @@ impl Git {
 
     /// Checks a pack with `git index-pack --strict` in a fresh repository, then
     /// `git fsck --strict` of everything `tip` reaches.
-    pub fn verify_pack(pack: &[u8], tip: ObjectId) {
+    pub(crate) fn verify_pack(pack: &[u8], tip: ObjectId) {
         let other = Git::new();
 
         other.bytes(pack, &["index-pack", "--strict", "--stdin"]);
@@ -166,7 +166,7 @@ impl Git {
     }
 
     /// How many objects of `pack` are deltas, from `git verify-pack -v`'s chain lengths.
-    pub fn deltas_in(pack: &[u8]) -> usize {
+    pub(crate) fn deltas_in(pack: &[u8]) -> usize {
         let other = Git::new();
         let file = other.dir.join("test.pack");
 
@@ -195,7 +195,7 @@ impl Drop for Git {
 
 /// A repository whose packs have deltas: one large file edited in place, commit after commit,
 /// and an annotated tag.
-pub fn history_with_deltas() -> Git {
+pub(crate) fn history_with_deltas() -> Git {
     let git = Git::new();
     let mut lines: Vec<String> = (0..4000).map(|i| format!("line {i}")).collect();
 
@@ -212,14 +212,14 @@ pub fn history_with_deltas() -> Git {
 }
 
 /// An object read from a pack, owned, with how it arrived.
-pub struct Read {
-    pub kind: ObjectType,
-    pub data: Vec<u8>,
-    pub arrived: Option<Arrived>,
+pub(crate) struct Read {
+    pub(crate) kind: ObjectType,
+    pub(crate) data: Vec<u8>,
+    pub(crate) arrived: Option<Arrived>,
 }
 
 /// An [`Encoding`], owned.
-pub enum Arrived {
+pub(crate) enum Arrived {
     /// The pack's zlib stream of a whole object.
     Whole(Vec<u8>),
     /// The base, size and zlib stream of the delta it came as.
@@ -228,7 +228,7 @@ pub enum Arrived {
 
 impl Read {
     /// The base, size and zlib stream of the delta it came as, if it came as one.
-    pub fn delta(&self) -> Option<(ObjectId, usize, &[u8])> {
+    pub(crate) fn delta(&self) -> Option<(ObjectId, usize, &[u8])> {
         match &self.arrived {
             Some(Arrived::Delta(base, size, z)) => Some((*base, *size, z)),
             Some(Arrived::Whole(_)) | None => None,
@@ -237,16 +237,16 @@ impl Read {
 }
 
 /// What reading a pack handed on.
-pub struct ReadAll {
-    pub objects: HashMap<ObjectId, Read>,
+pub(crate) struct ReadAll {
+    pub(crate) objects: HashMap<ObjectId, Read>,
     /// Ids in the order they were handed on.
-    pub order: Vec<ObjectId>,
+    pub(crate) order: Vec<ObjectId>,
     /// The bases asked for, in order.
-    pub asked: Vec<ObjectId>,
+    pub(crate) asked: Vec<ObjectId>,
 }
 
 /// Reads `pack` to the end, answering each base asked for from `outside`.
-pub fn read_all(
+pub(crate) fn read_all(
     pack: &[u8],
     outside: &HashMap<ObjectId, (ObjectType, Vec<u8>)>,
     limits: Limits,
@@ -288,7 +288,7 @@ pub fn read_all(
 }
 
 /// A whole pack from `entries`, written with [`Writer`].
-pub fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
+pub(crate) fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
     let (mut writer, header) = Writer::new(entries.len() as u32, ofs);
     let mut pack = header.to_vec();
 
