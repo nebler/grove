@@ -81,8 +81,13 @@ pub enum ReadError {
     BadType { number: u8, offset: usize },
     /// An ofs-delta whose base would start before the first entry.
     BaseBeforePack { offset: usize },
-    /// An entry, or what a delta makes, over [`Limits::max_object_bytes`].
-    ObjectTooLarge { size: u64, max: usize },
+    /// The entry at `offset`, or what it makes as a delta, is over
+    /// [`Limits::max_object_bytes`].
+    ObjectTooLarge {
+        offset: usize,
+        size: u64,
+        max: usize,
+    },
     /// The entries, what the deltas make and the bases given come to more than
     /// [`Limits::max_total_bytes`].
     TotalTooLarge { max: u64 },
@@ -103,8 +108,9 @@ pub enum ReadError {
     Invariant(&'static str),
     /// The caller has no object with this id, which a delta needs as its base.
     MissingBase(ObjectId),
-    /// Deltas whose bases never appeared: an ofs-delta pointing at no entry, or deltas in a cycle.
-    Unresolved { deltas: usize },
+    /// `deltas` deltas whose bases never appeared, the first of them at `offset`: an ofs-delta
+    /// pointing at no entry, or deltas in a cycle.
+    Unresolved { offset: usize, deltas: usize },
     /// [`Reader::give_base`] or [`Reader::no_base`] was called when no base was asked for.
     UnaskedBase,
     /// [`Reader::give_base`] was given another object than the one asked for.
@@ -191,9 +197,9 @@ impl fmt::Display for ReadError {
                 write!(f, "ofs-delta at {offset} points before the pack")
             }
             // As f64 only to print: a size off by a byte in the 16th digit is still the size.
-            Self::ObjectTooLarge { size, max } => write!(
+            Self::ObjectTooLarge { offset, size, max } => write!(
                 f,
-                "an object of {:.1} MiB, over the limit of {} MiB per file",
+                "pack entry at {offset}: an object of {:.1} MiB, over the limit of {} MiB per file",
                 *size as f64 / MIB,
                 *max as f64 / MIB
             ),
@@ -211,9 +217,10 @@ impl fmt::Display for ReadError {
             Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes"),
             Self::Invariant(what) => write!(f, "the pack reader is broken: {what}"),
             Self::MissingBase(id) => write!(f, "unresolvable delta: no base {id}"),
-            Self::Unresolved { deltas } => {
-                write!(f, "unresolvable deltas: bases of {deltas} never resolved")
-            }
+            Self::Unresolved { offset, deltas } => write!(
+                f,
+                "unresolvable deltas: bases of {deltas} never resolved, the first at {offset}"
+            ),
             Self::UnaskedBase => write!(f, "a base was given when none was asked for"),
             Self::WrongBase { asked, given } => {
                 write!(f, "base {asked} was asked for and {given} given")
@@ -667,8 +674,9 @@ impl Reader {
 
             // The end: every entry looked at and every outside base asked for.
             let deltas = self.waiting.values().map(Vec::len).sum();
+            let first = self.waiting.values().flatten().map(|e| e.offset).min();
 
-            if deltas > 0 {
+            if let Some(offset) = first {
                 // The first base the caller lacked that deltas still wait for, if one does:
                 // that is what the pusher left out.
                 let lacked = self
@@ -678,7 +686,7 @@ impl Reader {
 
                 return Err(match lacked {
                     Some(&id) => ReadError::MissingBase(id),
-                    None => ReadError::Unresolved { deltas },
+                    None => ReadError::Unresolved { offset, deltas },
                 });
             }
 
@@ -853,11 +861,12 @@ fn index(
         .ok_or(ReadError::Invariant("a pack shorter than its checksum"))?;
     let mut entries = Vec::new();
     let mut at = HEADER;
-    let check_size = |size: u64| {
+    let check_size = |offset: usize, size: u64| {
         usize::try_from(size)
             .ok()
             .filter(|&size| size <= limits.max_object_bytes)
             .ok_or(ReadError::ObjectTooLarge {
+                offset,
                 size,
                 max: limits.max_object_bytes,
             })
@@ -865,7 +874,7 @@ fn index(
 
     for _ in 0..count {
         let header = read_entry_header(body, at)?;
-        let size = check_size(header.size)?;
+        let size = check_size(at, header.size)?;
 
         budget.charge(header.size)?;
 
@@ -884,7 +893,7 @@ fn index(
                 let result =
                     delta::result_size(&made.data).map_err(|error| delta_error(at, error))?;
 
-                check_size(result)?;
+                check_size(at, result)?;
                 budget.charge(result)?;
             }
         }

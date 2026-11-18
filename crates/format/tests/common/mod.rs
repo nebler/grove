@@ -175,17 +175,33 @@ impl Git {
         other.run(&["fsck", "--full", "--strict", "--no-dangling"]);
     }
 
-    /// How many objects of `pack` are deltas, from `git verify-pack -v`'s chain lengths.
-    pub(crate) fn deltas_in(pack: &[u8]) -> usize {
+    /// What `git verify-pack -v` prints of `pack`.
+    fn verify_pack_v(pack: &[u8]) -> String {
         let other = Git::new();
         let file = other.dir.join("test.pack");
 
         std::fs::write(&file, pack).unwrap();
         other.run(&["index-pack", path(&file)]);
+        other.run(&["verify-pack", "-v", path(&file.with_extension("idx"))])
+    }
 
-        let stats = other.run(&["verify-pack", "-v", path(&file.with_extension("idx"))]);
+    /// Where each object's entry starts in `pack`, from `git verify-pack -v`: its lines are
+    /// "id type size size-in-pack offset", and a delta's go on with its depth and base.
+    pub(crate) fn offsets_in(pack: &[u8]) -> BTreeMap<ObjectId, usize> {
+        Self::verify_pack_v(pack)
+            .lines()
+            .filter_map(|l| {
+                let fields: Vec<&str> = l.split_whitespace().collect();
+                let id = ObjectId::from_hex(fields.first()?.as_bytes())?;
 
-        stats
+                Some((id, fields.get(4)?.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// How many objects of `pack` are deltas, from `git verify-pack -v`'s chain lengths.
+    pub(crate) fn deltas_in(pack: &[u8]) -> usize {
+        Self::verify_pack_v(pack)
             .lines()
             .filter_map(|l| l.strip_prefix("chain length = "))
             .filter_map(|l| l.split(' ').nth(1)?.parse::<usize>().ok())

@@ -182,6 +182,7 @@ fn checks_every_limit_before_handing_on_any_object() {
     assert_eq!(
         refused(limits(1000, 1000, u64::MAX)),
         ReadError::ObjectTooLarge {
+            offset: Git::offsets_in(&pack)[&git.id("main:big.txt")],
             size: big,
             max: 1000
         }
@@ -242,6 +243,7 @@ fn refuses_a_header_over_the_per_file_limit_before_inflating_anything() {
     assert_eq!(
         Reader::new(pack.clone(), limits).err(),
         Some(ReadError::ObjectTooLarge {
+            offset: 12,
             size: 4_000_000_000,
             max: 32 << 20
         })
@@ -399,9 +401,13 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
     body.extend([0x60 | delta.len() as u8, (body.len() - 13) as u8]);
     body.extend(&z);
 
+    // The delta starts after the header, the blob's 1-byte entry header and its stream.
     assert_eq!(
         read(&signed(&body)).err(),
-        Some(ReadError::Unresolved { deltas: 1 })
+        Some(ReadError::Unresolved {
+            offset: 13 + blob.len(),
+            deltas: 1
+        })
     );
 }
 

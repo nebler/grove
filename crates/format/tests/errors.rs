@@ -138,7 +138,11 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             offset: 12,
         },
         ReadError::BaseBeforePack { offset: 12 },
-        ReadError::ObjectTooLarge { size: 2, max: 1 },
+        ReadError::ObjectTooLarge {
+            offset: 12,
+            size: 2,
+            max: 1,
+        },
         ReadError::TotalTooLarge { max: 1 },
         ReadError::Zlib {
             offset: 12,
@@ -153,7 +157,10 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
         ReadError::OutOfMemory { size: 1 },
         ReadError::Invariant("what"),
         ReadError::MissingBase(id),
-        ReadError::Unresolved { deltas: 1 },
+        ReadError::Unresolved {
+            offset: 12,
+            deltas: 1,
+        },
         ReadError::UnaskedBase,
         ReadError::WrongBase {
             asked: id,
