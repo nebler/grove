@@ -100,7 +100,8 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
 
 /// A pkt-line of `head` then `data`, which together are at most [`MAX_PAYLOAD`] bytes.
 fn framed(head: &[u8], data: &[u8]) -> Vec<u8> {
-    let len = 4 + head.len() + data.len();
+    // At most MAX_PACKET: the callers see to it.
+    let len = head.len().saturating_add(data.len()).saturating_add(4);
     let mut out = Vec::with_capacity(len);
 
     out.extend_from_slice(format!("{len:04x}").as_bytes());
@@ -112,16 +113,12 @@ fn framed(head: &[u8], data: &[u8]) -> Vec<u8> {
 
 /// The value of four hex digits, as git's `packet_length` reads them: all four must be digits.
 fn hex4(digits: &[u8]) -> Option<usize> {
-    if digits.len() != 4 {
+    let &[a, b, c, d] = digits else {
         return None;
-    }
+    };
+    let digit = |d: u8| usize::try_from(char::from(d).to_digit(16)?).ok();
 
-    digits.iter().try_fold(0usize, |value, &d| {
-        let nibble = char::from(d).to_digit(16)?;
-
-        // `to_digit(16)` is at most 15, so this is lossless.
-        Some(value * 16 + nibble as usize)
-    })
+    Some((digit(a)? << 12) | (digit(b)? << 8) | (digit(c)? << 4) | digit(d)?)
 }
 
 /// Reads pkt-lines from `buf`, from `start` up to the first flush or the end of `buf`.
@@ -140,9 +137,12 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
 
     while let Some(head) = buf.get(at..at.saturating_add(4)) {
         let len = hex4(head).ok_or(PktError::BadLength { at })?;
+        // The 4 bytes of `head` are in `buf`, so neither of these saturates.
+        let after_head = at.saturating_add(4);
 
-        // A flush or a delim takes its 4 bytes, whatever its length says.
-        bytes += len.max(4);
+        // A flush or a delim takes its 4 bytes, whatever its length says. The count is at most
+        // the bytes read, so it does not saturate either.
+        bytes = bytes.saturating_add(len.max(4));
 
         if lines.len() >= bound.lines || bytes > bound.bytes {
             return Err(PktError::TooMuch);
@@ -152,23 +152,25 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
             0 => {
                 return Ok(Lines {
                     lines,
-                    end: at + 4,
+                    end: after_head,
                     flushed: true,
                 })
             }
             // git reads 0002 (response-end) as a delim too, and so does the TypeScript.
             1 | 2 => {
                 lines.push(Line::Delim);
-                at += 4;
+                at = after_head;
             }
             _ => {
+                // `len` is at most 0xffff: a sum past the address space is not a line in `buf`.
+                let end = at.saturating_add(len);
                 let line = buf
-                    .get(at + 4..at + len)
+                    .get(after_head..end)
                     .filter(|_| len >= 4)
                     .ok_or(PktError::Truncated { at })?;
 
                 lines.push(Line::Data(line));
-                at += len;
+                at = end;
             }
         }
     }
@@ -196,17 +198,19 @@ pub fn sideband(
     packet: usize,
 ) -> Result<impl Iterator<Item = Vec<u8>> + '_, PktError> {
     // 4 bytes of length and 1 of band, then data.
-    if packet <= 5 || packet > MAX_PACKET {
-        return Err(PktError::BadPacketSize { packet });
-    }
+    let room = packet
+        .checked_sub(5)
+        .filter(|&room| room > 0 && packet <= MAX_PACKET)
+        .ok_or(PktError::BadPacketSize { packet })?;
 
-    Ok(data
-        .chunks(packet - 5)
-        .map(move |chunk| framed(&[band], chunk)))
+    Ok(data.chunks(room).map(move |chunk| framed(&[band], chunk)))
 }
 
 #[cfg(test)]
 mod tests {
+    // Tests may add and cast; clippy.toml allows them the rest.
+    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+
     use super::*;
 
     const ANY: Bound = Bound {

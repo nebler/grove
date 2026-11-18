@@ -1,0 +1,7 @@
+# Tests may unwrap, expect, panic and index: a failure there is the test failing. Lints with no
+# such option (arithmetic, casts) are allowed at the top of each test file and test module.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true

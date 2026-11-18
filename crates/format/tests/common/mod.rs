@@ -2,8 +2,17 @@
 //! checked against git's own formats rather than against our idea of them. As
 //! `packages/store/test/oracle.ts`.
 
-// Each test file uses its own share of these.
-#![allow(dead_code)]
+// Each test file uses its own share of these. The rest as at the top of every test file:
+// a failure here is a test failing.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pack::{Entry, Limits, ReadError, Reader, Step, Writer};

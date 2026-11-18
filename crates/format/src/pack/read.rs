@@ -297,15 +297,18 @@ impl HeldBases {
 
     /// One delta of `key` is done; the base goes once its last one is.
     fn release(&mut self, key: Key) {
-        match self.uses.get_mut(&key) {
-            Some(n) if *n > 1 => *n -= 1,
-            _ => {
-                self.uses.remove(&key);
-
-                if let Some(base) = self.bases.remove(&key) {
-                    self.bytes -= base.data.len();
-                }
+        if let Some(n) = self.uses.get_mut(&key) {
+            if let Some(left) = n.checked_sub(1).filter(|&left| left > 0) {
+                *n = left;
+                return;
             }
+        }
+
+        self.uses.remove(&key);
+
+        if let Some(base) = self.bases.remove(&key) {
+            // Every base held is counted in `bytes`, so this does not saturate.
+            self.bytes = self.bytes.saturating_sub(base.data.len());
         }
     }
 }
@@ -378,7 +381,10 @@ impl<'p> Reader<'p> {
             reader.entries = index(pack, reader.count, &limits, &mut reader.budget)?;
 
             for base in reader.entries.iter().filter_map(Indexed::base) {
-                *reader.held.uses.entry(base).or_insert(0) += 1;
+                let uses = reader.held.uses.entry(base).or_insert(0);
+
+                // At most the count of entries, a `u32`, so this does not saturate.
+                *uses = uses.saturating_add(1);
             }
         }
 
@@ -461,18 +467,21 @@ impl<'p> Reader<'p> {
 
     fn step(&mut self) -> Result<Step<'p>, ReadError> {
         loop {
+            // A question not answered yet is asked again.
             if let Some(id) = self.asked {
                 return Ok(Step::NeedBase(id));
             }
 
+            // Phase 1, first whenever it has anything: resolve an entry whose base is held.
             if let Some(e) = self.ready.pop() {
                 return self.resolve(e).map(Step::Object);
             }
 
-            // The second pass, in the pack's order: an entry is resolved now if its base is
-            // (or it has none), and otherwise waits for it.
+            // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
+            // is held (or it has none), and otherwise waits for it.
             if let Some(&e) = self.entries.get(self.next_entry) {
-                self.next_entry += 1;
+                // At most `entries.len()`, so this does not saturate.
+                self.next_entry = self.next_entry.saturating_add(1);
 
                 match e.base() {
                     Some(key) if !self.held.bases.contains_key(&key) => {
@@ -484,11 +493,13 @@ impl<'p> Reader<'p> {
                 continue;
             }
 
-            // What still waits on an id the pack never made waits on a base outside it.
-            // Resolving one may resolve another's base inside the pack, so each is asked
-            // for only if it still waits.
+            // Phase 3 starts only once `next_entry` is past the end, so every entry of the pack
+            // has been looked at: what still waits on an id the pack never made waits on a base
+            // outside it. Resolving one may make another's base inside the pack, so each is
+            // asked for only if it still waits.
             if let Some(&e) = self.entries.get(self.next_outside) {
-                self.next_outside += 1;
+                // At most `entries.len()`, so this does not saturate.
+                self.next_outside = self.next_outside.saturating_add(1);
 
                 if let Kind::RefDelta(id) = e.kind {
                     if self.waiting.contains_key(&Key::Id(id)) && self.asked_before.insert(id) {
@@ -499,6 +510,7 @@ impl<'p> Reader<'p> {
                 continue;
             }
 
+            // The end: every entry looked at and every outside base asked for.
             let deltas = self.waiting.values().map(Vec::len).sum();
 
             if deltas > 0 {
@@ -647,7 +659,9 @@ fn check_header(pack: &[u8], limits: &Limits) -> Result<u32, ReadError> {
         });
     }
 
-    let (body, trailer) = pack.split_at(pack.len() - TRAILER);
+    let (body, trailer) = pack
+        .split_last_chunk::<TRAILER>()
+        .ok_or(ReadError::NotAPack)?;
 
     if Sha1::digest(body).as_slice() != trailer {
         return Err(ReadError::BadChecksum);
@@ -665,23 +679,19 @@ fn index(
     budget: &mut Budget,
 ) -> Result<Vec<Indexed>, ReadError> {
     // Entries end before the trailer: nothing of an entry is read from the checksum.
-    let body = pack
-        .len()
-        .checked_sub(TRAILER)
-        .and_then(|end| pack.get(..end))
+    let (body, _) = pack
+        .split_last_chunk::<TRAILER>()
         .ok_or(ReadError::Invariant("a pack shorter than its checksum"))?;
     let mut entries = Vec::new();
     let mut at = HEADER;
     let check_size = |size: u64| {
-        if size > limits.max_object_bytes as u64 {
-            return Err(ReadError::ObjectTooLarge {
+        usize::try_from(size)
+            .ok()
+            .filter(|&size| size <= limits.max_object_bytes)
+            .ok_or(ReadError::ObjectTooLarge {
                 size,
                 max: limits.max_object_bytes,
-            });
-        }
-
-        // At most `max_object_bytes`, which is a `usize`.
-        Ok(size as usize)
+            })
     };
 
     for _ in 0..count {
@@ -695,6 +705,10 @@ fn index(
         ))?;
         let made =
             zlib::inflate(stream, size).map_err(|error| ReadError::Zlib { offset: at, error })?;
+        let end = header
+            .start
+            .checked_add(made.used)
+            .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
 
         if !matches!(header.kind, Kind::Whole(_)) {
             let result = delta::result_size(&made.data)
@@ -709,9 +723,9 @@ fn index(
             kind: header.kind,
             size,
             start: header.start,
-            end: header.start + made.used,
+            end,
         });
-        at = header.start + made.used;
+        at = end;
     }
 
     // As git's index-pack: nothing between the last entry and the trailer.
@@ -761,47 +775,40 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
     let mut c = bytes.byte()?;
     let number = (c >> 4) & 7;
     let mut size = u64::from(c & 15);
-
-    let mut read = 1;
+    // 4 bits from the first byte, then 7 from each byte after it: where each byte's bits go,
+    // for as many bytes as a size may take.
+    let mut shifts = (4..4 + 7 * (NUMBER_BYTES - 1)).step_by(7);
 
     while c & 0x80 != 0 {
-        if read == NUMBER_BYTES {
-            return Err(ReadError::NumberTooLong { offset });
-        }
+        let shift = shifts.next().ok_or(ReadError::NumberTooLong { offset })?;
 
         c = bytes.byte()?;
-        // 4 bits from the first byte, then 7 from each.
-        size |= u64::from(c & 0x7f) << (7 * read - 3);
-        read += 1;
+        size |= u64::from(c & 0x7f) << shift;
     }
 
     let kind = match number {
         OFS_DELTA => {
             let mut c = bytes.byte()?;
             let mut distance = u64::from(c & 0x7f);
-
-            let mut read = 1;
+            // The bytes after the first a distance may take.
+            let mut more = 1..NUMBER_BYTES;
 
             // Each byte after the first adds 1 first, so that no two encodings mean one
-            // distance.
+            // distance. 8 bytes make under 2^57, so neither the sum nor the shift overflows.
             while c & 0x80 != 0 {
-                if read == NUMBER_BYTES {
-                    return Err(ReadError::NumberTooLong { offset });
-                }
-
+                more.next().ok_or(ReadError::NumberTooLong { offset })?;
                 c = bytes.byte()?;
-                distance = ((distance + 1) << 7) | u64::from(c & 0x7f);
-                read += 1;
+                distance = (distance.saturating_add(1) << 7) | u64::from(c & 0x7f);
             }
 
-            // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-            let base = (offset as u64)
-                .checked_sub(distance)
-                .filter(|&base| base >= HEADER as u64)
+            // A distance past the address space (on wasm32) is before the pack too.
+            let base = usize::try_from(distance)
+                .ok()
+                .and_then(|distance| offset.checked_sub(distance))
+                .filter(|&base| base >= HEADER)
                 .ok_or(ReadError::BaseBeforePack { offset })?;
 
-            // At most `offset`, which is a `usize`.
-            Kind::OfsDelta(base as usize)
+            Kind::OfsDelta(base)
         }
         REF_DELTA => Kind::RefDelta(ObjectId(bytes.take_id()?)),
         _ => Kind::Whole(number_type(number).ok_or(ReadError::BadType { number, offset })?),
@@ -810,7 +817,10 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
     Ok(EntryHeader {
         kind,
         size,
-        start: body.len() - bytes.rest.len(),
+        start: body
+            .len()
+            .checked_sub(bytes.rest.len())
+            .ok_or(ReadError::Invariant("an entry header longer than the pack"))?,
     })
 }
 
@@ -820,7 +830,7 @@ struct Bytes<'a> {
     offset: usize,
 }
 
-impl<'a> Bytes<'a> {
+impl Bytes<'_> {
     fn byte(&mut self) -> Result<u8, ReadError> {
         let (&first, rest) = self.rest.split_first().ok_or(ReadError::Truncated {
             offset: self.offset,

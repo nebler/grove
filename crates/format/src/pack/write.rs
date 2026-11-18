@@ -91,11 +91,17 @@ impl Writer {
     pub fn entry(&mut self, e: &Entry<'_>) -> Vec<u8> {
         let (id, z, mut out) = match *e {
             Entry::Whole { id, kind, size, z } => (id, z, size_header(type_number(kind), size)),
-            Entry::Delta { id, base, size, z } => match self.offsets.get(&base) {
-                Some(&base_at) => {
+            // The base was written at an earlier offset, so the distance back to it is never
+            // `None`; if it were, a ref-delta would still be right.
+            Entry::Delta { id, base, size, z } => match self
+                .offsets
+                .get(&base)
+                .and_then(|&base_at| self.at.checked_sub(base_at))
+            {
+                Some(back) => {
                     let mut out = size_header(OFS_DELTA, size);
 
-                    out.extend(distance(self.at - base_at));
+                    out.extend(distance(back));
                     (id, z, out)
                 }
                 None => {
@@ -114,9 +120,10 @@ impl Writer {
             self.offsets.insert(id, self.at);
         }
 
-        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-        self.at += out.len() as u64;
-        self.written += 1;
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing. No
+        // pack reaches 2^64 bytes or entries, so neither sum saturates.
+        self.at = self.at.saturating_add(out.len() as u64);
+        self.written = self.written.saturating_add(1);
 
         out
     }
@@ -142,8 +149,9 @@ impl Writer {
 /// An entry's type and size: 3 bits of type, then the size 4 bits then 7 a byte, lowest first.
 fn size_header(number: u8, size: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(10);
-    // Lossless: see `entry`. Truncating to the low 4 bits is the point.
-    let mut c = (number << 4) | (size & 15) as u8;
+    let [lowest, ..] = size.to_le_bytes();
+    let mut c = (number << 4) | (lowest & 15);
+    // Lossless: see `entry`.
     let mut rest = size as u64 >> 4;
 
     while rest != 0 {
@@ -164,10 +172,10 @@ fn distance(distance: u64) -> Vec<u8> {
     let mut out = vec![(distance & 0x7f) as u8];
     let mut rest = distance >> 7;
 
-    while rest != 0 {
-        rest -= 1;
-        out.push(0x80 | (rest & 0x7f) as u8);
-        rest >>= 7;
+    // Until nothing is left, each byte is one less than what is left.
+    while let Some(less) = rest.checked_sub(1) {
+        out.push(0x80 | (less & 0x7f) as u8);
+        rest = less >> 7;
     }
 
     out.reverse();
@@ -177,6 +185,9 @@ fn distance(distance: u64) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    // Tests may add and cast; clippy.toml allows them the rest.
+    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+
     use super::*;
 
     #[test]

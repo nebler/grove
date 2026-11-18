@@ -11,3 +11,20 @@ unsafe_code = "forbid"
 [dependencies]
 flate2 = "1"
 sha1 = "0.10"
+
+# No panics, no unchecked arithmetic or indexing, no lossy casts: AGENTS.md's Rust rules. Tests
+# are allowed what they need in clippy.toml and at the top of each test file.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+string_slice = "deny"

@@ -121,12 +121,9 @@ impl ObjectId {
 
 /// The value of a hex digit of either case.
 fn nibble(digit: Option<u8>) -> Option<u8> {
-    match digit? {
-        d @ b'0'..=b'9' => Some(d - b'0'),
-        d @ b'a'..=b'f' => Some(d - b'a' + 10),
-        d @ b'A'..=b'F' => Some(d - b'A' + 10),
-        _ => None,
-    }
+    let value = char::from(digit?).to_digit(16)?;
+
+    u8::try_from(value).ok()
 }
 
 impl fmt::Display for ObjectId {
@@ -431,6 +428,9 @@ pub fn tag_target(data: &[u8]) -> Option<ObjectId> {
 
 #[cfg(test)]
 mod tests {
+    // Tests may add and cast; clippy.toml allows them the rest.
+    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+
     use super::*;
 
     const A: ObjectId = ObjectId([0xaa; 20]);

@@ -104,10 +104,11 @@ impl<'a> Reader<'a> {
     fn varint(&mut self) -> Result<u64, DeltaError> {
         let mut value = 0u64;
 
-        for i in 0..VARINT_BYTES {
+        // 7 bits a byte: byte i lands at bit 7i.
+        for shift in (0..7 * VARINT_BYTES).step_by(7) {
             let byte = self.byte()?;
 
-            value |= u64::from(byte & 0x7f) << (7 * i);
+            value |= u64::from(byte & 0x7f) << shift;
 
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -119,12 +120,16 @@ impl<'a> Reader<'a> {
 
     /// A copy's offset or size: for each of the `count` bits of `mask` that is set, from the
     /// lowest, one byte follows, and it is that byte of the number.
-    fn sparse(&mut self, mask: u8, count: u32) -> Result<u64, DeltaError> {
+    fn sparse(&mut self, mask: u8, count: usize) -> Result<u64, DeltaError> {
         let mut value = 0u64;
 
-        for i in 0..count {
-            if mask & (1 << i) != 0 {
-                value |= u64::from(self.byte()?) << (8 * i);
+        // Each bit of the mask, and where its byte goes in the number.
+        for (bit, shift) in [(1u8, 0u32), (2, 8), (4, 16), (8, 24)]
+            .into_iter()
+            .take(count)
+        {
+            if mask & bit != 0 {
+                value |= u64::from(self.byte()?) << shift;
             }
         }
 
@@ -164,16 +169,13 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
     }
 
     let declared = delta.varint()?;
-
-    if declared > max_result as u64 {
-        return Err(DeltaError::TooLarge {
+    let size = usize::try_from(declared)
+        .ok()
+        .filter(|&size| size <= max_result)
+        .ok_or(DeltaError::TooLarge {
             declared,
             max: max_result,
-        });
-    }
-
-    // At most `max_result`, which is a `usize`.
-    let size = declared as usize;
+        })?;
     let mut out = Vec::new();
 
     // The limit may be as large as the address space: an allocation that fails is an error,
@@ -189,22 +191,24 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
                 0 => COPY_SIZE_OF_ZERO,
                 n => n,
             };
-            // Under 2^32 plus at most 2^24: far from overflowing a `u64`.
-            let end = offset + length;
+            // `None` for a number past the address space or a range past the base's end.
+            let start = usize::try_from(offset).ok();
+            let end = offset
+                .checked_add(length)
+                .and_then(|end| usize::try_from(end).ok());
 
-            if end > base.len() as u64 {
-                return Err(DeltaError::CopyOutOfRange);
-            }
-
-            // Both are at most `base.len()`, which is a `usize`.
-            &base[offset as usize..end as usize]
+            start
+                .zip(end)
+                .and_then(|(start, end)| base.get(start..end))
+                .ok_or(DeltaError::CopyOutOfRange)?
         } else if op != 0 {
             delta.take(usize::from(op))?
         } else {
             return Err(DeltaError::ReservedOp);
         };
 
-        if piece.len() > size - out.len() {
+        // What is left to make: `out` never holds more than `size`, so it does not saturate.
+        if piece.len() > size.saturating_sub(out.len()) {
             return Err(DeltaError::WrongSize);
         }
 
@@ -220,6 +224,9 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
 
 #[cfg(test)]
 mod tests {
+    // Tests may add and cast; clippy.toml allows them the rest.
+    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+
     use super::*;
 
     const BASE: &[u8] = b"hello, world";

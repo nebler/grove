@@ -1,5 +1,16 @@
 //! Reading packs: the ones git makes, and the hostile ones a pusher could send instead.
 
+// Tests may unwrap, panic, index, add and cast: a failure is the test failing. clippy.toml
+// allows the first three in test functions only, not in the helpers beside them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 mod common;
 
 use common::{history_with_deltas, read_all, write_pack, Git, ReadAll, NO_LIMITS};

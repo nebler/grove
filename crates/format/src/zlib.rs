@@ -137,7 +137,7 @@ fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
 /// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory.
 pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
     let mut z = flate2::write::ZlibEncoder::new(
-        Vec::with_capacity(data.len() / 2 + 64),
+        Vec::with_capacity((data.len() / 2).saturating_add(64)),
         Compression::fast(),
     );
 
@@ -147,6 +147,9 @@ pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
 
 #[cfg(test)]
 mod tests {
+    // Tests may add and cast; clippy.toml allows them the rest.
+    #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+
     use super::*;
 
     fn deflated(data: &[u8]) -> Vec<u8> {
