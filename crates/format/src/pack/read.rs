@@ -105,17 +105,30 @@ pub enum ReadError {
 impl ReadError {
     /// Whether the pack was refused for being over a limit rather than for being malformed.
     pub fn is_limit(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::TooManyObjects { .. }
-                | Self::ObjectTooLarge { .. }
-                | Self::TotalTooLarge { .. }
-                | Self::BasesTooLarge { .. }
-        )
+            | Self::ObjectTooLarge { .. }
+            | Self::TotalTooLarge { .. }
+            | Self::BasesTooLarge { .. } => true,
+            Self::NotAPack
+            | Self::UnsupportedVersion(_)
+            | Self::BadChecksum
+            | Self::Truncated { .. }
+            | Self::NumberTooLong { .. }
+            | Self::BadType { .. }
+            | Self::BaseBeforePack { .. }
+            | Self::Zlib { .. }
+            | Self::Delta { .. }
+            | Self::Junk
+            | Self::OutOfMemory { .. }
+            | Self::Invariant(_)
+            | Self::MissingBase(_)
+            | Self::Unresolved { .. }
+            | Self::UnaskedBase
+            | Self::WrongBase { .. } => false,
+        }
     }
-}
 
-impl ReadError {
     /// A stable name for this error, the module first, which a binding hands to JavaScript
     /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
@@ -553,7 +566,7 @@ impl<'p> Reader<'p> {
                     Some(key) if !self.held.bases.contains_key(&key) => {
                         self.waiting.entry(key).or_default().push(e);
                     }
-                    _ => self.ready.push(e),
+                    Some(_) | None => self.ready.push(e),
                 }
 
                 continue;
@@ -567,7 +580,12 @@ impl<'p> Reader<'p> {
                 // At most `entries.len()`, so this does not saturate.
                 self.next_outside = self.next_outside.saturating_add(1);
 
-                if let Kind::RefDelta(id) = e.kind
+                let named = match e.kind {
+                    Kind::RefDelta(id) => Some(id),
+                    Kind::Whole(_) | Kind::OfsDelta(_) => None,
+                };
+
+                if let Some(id) = named
                     && self.waiting.contains_key(&Key::Id(id))
                     && self.asked_before.insert(id)
                 {
@@ -777,12 +795,15 @@ fn index(
             .checked_add(made.used)
             .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
 
-        if !matches!(header.kind, Kind::Whole(_)) {
-            let result = delta::result_size(&made.data)
-                .map_err(|error| ReadError::Delta { offset: at, error })?;
+        match header.kind {
+            Kind::Whole(_) => {}
+            Kind::OfsDelta(_) | Kind::RefDelta(_) => {
+                let result = delta::result_size(&made.data)
+                    .map_err(|error| ReadError::Delta { offset: at, error })?;
 
-            check_size(result)?;
-            budget.charge(result)?;
+                check_size(result)?;
+                budget.charge(result)?;
+            }
         }
 
         entries.push(Indexed {

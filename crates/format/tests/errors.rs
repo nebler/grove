@@ -276,3 +276,17 @@ fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)
         assert!(e.source().is_none(), "{code}");
     }
 }
+
+#[test]
+fn only_the_four_limits_are_limits() {
+    let limits = [
+        "pack.too_many_objects",
+        "pack.object_too_large",
+        "pack.total_too_large",
+        "pack.bases_too_large",
+    ];
+
+    for (e, code) in read_errors() {
+        assert_eq!(e.is_limit(), limits.contains(&code), "{code}");
+    }
+}

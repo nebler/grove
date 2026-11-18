@@ -69,7 +69,7 @@ fn bases_first<'a>(
 
             match o.delta() {
                 Some((base, size, z)) if deltas => Entry::Delta { id, base, size, z },
-                _ => Entry::Whole {
+                Some(_) | None => Entry::Whole {
                     id,
                     kind: o.kind,
                     size: o.data.len(),

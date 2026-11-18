@@ -112,7 +112,10 @@ fn refuses_a_thin_pack_whose_bases_the_caller_does_not_have() {
     let git = history_with_deltas();
     let thin = git.pack(&["main", "^main~1"], &["--thin"]);
 
-    assert!(matches!(read(&thin), Err(ReadError::MissingBase(_))));
+    // The first base the reader asks for, which is what it says is missing when nobody has it.
+    let first = read_all(&thin, &git.objects(), NO_LIMITS).unwrap().asked[0];
+
+    assert_eq!(read(&thin).err(), Some(ReadError::MissingBase(first)));
 }
 
 #[test]
@@ -164,19 +167,29 @@ fn checks_every_limit_before_handing_on_any_object() {
     // `new` does the first pass: an error there comes before the first step.
     let refused = |limits| Reader::new(&pack, limits).err().unwrap();
 
-    assert!(matches!(
+    // The pack's count, as git wrote it in the header.
+    let count = u32::from_be_bytes(pack[8..12].try_into().unwrap());
+    // The first entry over 1,000 bytes is the newest big.txt, which git sends whole.
+    let big: u64 = git
+        .run(&["cat-file", "-s", "main:big.txt"])
+        .parse()
+        .unwrap();
+
+    assert_eq!(
         refused(limits(3, usize::MAX, u64::MAX)),
-        ReadError::TooManyObjects { max: 3, .. }
-    ));
-    assert!(matches!(
+        ReadError::TooManyObjects { count, max: 3 }
+    );
+    assert_eq!(
         refused(limits(1000, 1000, u64::MAX)),
-        ReadError::ObjectTooLarge { max: 1000, .. }
-    ));
-    assert!(matches!(
+        ReadError::ObjectTooLarge {
+            size: big,
+            max: 1000
+        }
+    );
+    assert_eq!(
         refused(limits(1000, usize::MAX, 100_000)),
         ReadError::TotalTooLarge { max: 100_000 }
-    ));
-    assert!(refused(limits(3, usize::MAX, u64::MAX)).is_limit());
+    );
 }
 
 /// A pack whose one blob entry says `size` and holds `content`.
@@ -898,14 +911,17 @@ fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() 
         Some(ReadError::TotalTooLarge { max: u64::MAX })
     );
 
-    // Three pass the first pass; then no allocator holds what the first one makes.
-    assert!(matches!(
-        read(&deltas_claiming_2_to_the_55(3)),
-        Err(ReadError::Delta {
-            error: DeltaError::OutOfMemory { .. },
-            ..
+    // Three pass the first pass; then no allocator holds what the first one makes. The first
+    // delta starts after the header, the blob's 1-byte entry header and its stream.
+    assert_eq!(
+        read(&deltas_claiming_2_to_the_55(3)).err(),
+        Some(ReadError::Delta {
+            offset: 12 + 1 + deflate(b"x").unwrap().len(),
+            error: DeltaError::OutOfMemory {
+                size: usize::try_from(1u64 << 55).unwrap()
+            },
         })
-    ));
+    );
 }
 
 #[test]

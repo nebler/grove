@@ -322,11 +322,10 @@ mod tests {
         assert!(packets.iter().all(|p| p.len() <= MAX_PACKET));
 
         for line in read.lines {
-            let Line::Data([1, rest @ ..]) = line else {
-                panic!("not a band 1 packet: {line:?}");
-            };
-
-            back.extend_from_slice(rest);
+            match line {
+                Line::Data([1, rest @ ..]) => back.extend_from_slice(rest),
+                Line::Data(_) | Line::Delim => panic!("not a band 1 packet: {line:?}"),
+            }
         }
 
         assert_eq!(back, data);
