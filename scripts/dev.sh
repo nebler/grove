@@ -11,15 +11,17 @@ DIR=${GROVE_DIR:-/root/grove}
 PORT=${GROVE_PORT:-8787}
 MEM=${GROVE_MEMORY:-2g}
 # RivetKit's native SQLite caches pages per awake actor: a VFS page cache of up to 131,072 pages
-# by default, and the pager's caches. A clone reads a repo's whole database through them, so 30
-# awake repos held ~900 MB in grove's process. A 1,024-page VFS cache brings that to ~600 MB at
-# no cost in clone time; GROVE_LOW_MEMORY=1 also shrinks the pager's caches (~400 MB), but the
-# first clone after a push is 2-3 s slower. Undocumented RivetKit 3.1.1 settings (names from its
-# native module, pinned with RivetKit 3.1.1); a repo actor warns at start if RivetKit ignores the
+# by default, and the pager's caches (8 MiB a database, 256 MiB a process). A clone reads a repo's
+# whole database through them, so 30 awake repos held ~900 MB in grove's process. A 1,024-page VFS
+# cache brings that to ~600 MB at no cost in clone time; a 1 MiB pager cache and a 32 MiB process
+# cache to ~400 MB, and grove's process after express's push from 415 to 364 MiB, at no cost in
+# push or clone time but the first clone after a push (~1 s slower: docs/perf.md). GROVE_LOW_MEMORY=0
+# leaves the pager's caches at RivetKit's sizes. Undocumented RivetKit 3.1.1 settings (names from
+# its native module, pinned with RivetKit 3.1.1); a repo actor warns at start if RivetKit ignores the
 # page cache's (packages/rivet/src/sqlite-settings.ts). GROVE_SQLITE_DEFAULTS=1 leaves RivetKit's own (README, "Memory").
 SQLITE_ENV="-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024"
-if [ "${GROVE_LOW_MEMORY:-0}" = 1 ]; then
-  SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_CACHE_SIZE_KIB=1024 -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=32768 -e RIVETKIT_SQLITE_OPT_VFS_STAGING_CACHE_TTL_MS=1000"
+if [ "${GROVE_LOW_MEMORY:-1}" = 1 ]; then
+  SQLITE_ENV="$SQLITE_ENV -e RIVETKIT_SQLITE_OPT_PAGER_CACHE_SIZE_KIB=1024 -e RIVETKIT_SQLITE_OPT_PAGER_PROCESS_CACHE_KIB=32768"
 fi
 [ "${GROVE_SQLITE_DEFAULTS:-0}" = 1 ] && SQLITE_ENV=
 # SELFHOST=1: join the self-hosted control plane (rivet-cp, see scripts/selfhost.sh) instead of starting an engine.
