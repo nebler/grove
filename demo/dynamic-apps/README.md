@@ -7,6 +7,10 @@ its hooks, over a grove instance's app actors; `demo.ts` deploys the starter app
 version, shows history and what changed, rolls back, remixes, and requests each app, with the time
 of every step. `page.html` (served at `/`) does the same with buttons.
 
+`server.ts` has no authentication: anyone who reaches its port can deploy, roll back and remix
+any app, and run code in Dynamic Apps' sandbox. Run it only on a private network, as below (its
+port is reached through an SSH tunnel).
+
 Not part of grove's workspace: install it on its own, in a container, since Dynamic Apps runs
 third-party code and is about 1 GB installed. It imports grove's sources from `../../packages`, so
 grove's own `pnpm install` must have run in the checkout.

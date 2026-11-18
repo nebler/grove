@@ -62,6 +62,9 @@ async function timed<T>(step: string, fn: () => Promise<T>): Promise<{ result: T
   return { result, ms };
 }
 
+// History's default is the newest 20; the store gives up to 1,000 per call, more than a demo app has.
+const ALL = { limit: 1000 };
+
 const server = new Hono();
 
 server.onError((e, c) => {
@@ -80,7 +83,7 @@ server.get("/api/apps/:app", async (c) => c.json({ history: await releases.histo
 // passed through deployApp's options to publishRelease, so a deploy at once can't take its place.
 server.post("/api/apps/:app/deploy", async (c) => {
   const app = c.req.param("app");
-  const version = (await releases.history(app).catch(() => [])).length + 1;
+  const version = (await releases.history(app, ALL).catch(() => [])).length + 1;
   const files = starter(version);
   const save = await timed(`save source of ${app} v${version}`, () => releases.saveSource(app, files, `v${version}`));
   const deploy = await timed(`deploy ${app} v${version} (build and publish)`, () => dynamicApps.deployApp({ appId: app, files }, { source: save.result }));
@@ -97,7 +100,7 @@ server.get("/api/apps/:app/changes", async (c) => {
 // To the release given, or else the one before the active one.
 server.post("/api/apps/:app/rollback", async (c) => {
   const app = c.req.param("app");
-  const history = await releases.history(app);
+  const history = await releases.history(app, ALL);
   const at = history.findIndex((r) => r.active);
   const to = c.req.query("release") ?? history[at + 1]?.release;
 

@@ -103,15 +103,15 @@
     return history;
   }
 
-  /** Requests the app until its answer changes from `before`: how long the watch takes to reload it. */
+  /** Requests the app until its answer changes from `before`: how long the watch takes to reload it. Fails after 50 tries. */
   async function until(before) {
     const t = performance.now();
     for (let i = 0; i < 50; i++) {
       await answer();
-      if ($("answer").textContent !== before) break;
+      if ($("answer").textContent !== before) return Math.round(performance.now() - t);
       await new Promise((r) => setTimeout(r, 100));
     }
-    return Math.round(performance.now() - t);
+    throw new Error(`the app still answered as before after ${Math.round(performance.now() - t)} ms: its watch didn't reload it`);
   }
 
   async function run(button, fn) {
