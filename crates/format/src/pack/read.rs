@@ -81,13 +81,12 @@ pub struct Limits {
     /// The most entries a pack may hold.
     ///
     /// It also bounds the reader's bookkeeping, beside its copy of the pack and the bases it
-    /// holds (whose bytes [`Limits::max_base_bytes`] bounds). On a 64-bit host an entry costs
-    /// at most about 320 bytes of it: 56 for its place in the index, and for a delta 32 to file
-    /// it under its base, up to 8 while it is ready to resolve, up to 40 to note a base the
-    /// caller lacked, and up to 181 for the node of the map of bases held (a B-tree node of 11
-    /// bases, 5 at the least, is 904 bytes). All but the map are reserved fallibly. A pack of a
-    /// million ref-deltas, each on a base it lacks, costs 88 bytes an entry by its first
-    /// [`Step::NeedBase`], 121 MB with the pack.
+    /// holds (whose bytes [`Limits::max_base_bytes`] bounds), all of it reserved fallibly but
+    /// the map of bases held. On a 64-bit host, by the reader's first [`Step::NeedBase`] an
+    /// entry costs at most 88 bytes of it: 56 for its place in the index and, for a delta, 32
+    /// to file it under its base. The steps after add, for a delta, 4 bytes while it is ready
+    /// to resolve and 20 to note a base the caller lacked, each in a vector that grows as
+    /// vectors do, and its share of the map of bases held.
     pub max_objects: u32,
     /// The most bytes a read may cost in all: each entry's stream as the first pass inflates
     /// it, for a delta also the object it makes, which the second pass builds, and every base

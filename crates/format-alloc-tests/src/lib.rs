@@ -9,6 +9,9 @@
 //! A refusal is in force on one thread only, the test's own, and only while [`refusing`] runs
 //! the call under test: the test harness, other tests and the test's own asserts allocate as
 //! usual.
+//!
+//! It also counts, while [`counting`] runs a call, the bytes the call allocates and frees on
+//! the test's thread, so a test can check what a value the call returns holds.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -21,10 +24,19 @@ struct Refusal {
     pass: usize,
 }
 
+/// The bytes allocated and freed on a thread while [`counting`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Count {
+    pub allocated: usize,
+    pub freed: usize,
+}
+
 thread_local! {
     /// The refusal in force on this thread, if any. A `Cell` of a `Copy` value with a constant
     /// start: reading it allocates nothing, so the allocator can read it.
     static REFUSAL: Cell<Option<Refusal>> = const { Cell::new(None) };
+    /// The count kept on this thread, if one is: a `Cell` as `REFUSAL` is, for the same reason.
+    static COUNT: Cell<Option<Count>> = const { Cell::new(None) };
 }
 
 /// The system's allocator, but for what the refusal in force on the calling thread refuses.
@@ -47,12 +59,22 @@ unsafe impl GlobalAlloc for Refusing {
             return std::ptr::null_mut();
         }
 
+        count(|c| Count {
+            allocated: c.allocated.wrapping_add(layout.size()),
+            ..c
+        });
+
         // SAFETY: the caller upholds `alloc`'s contract (a layout of non-zero size), which is
         // `System.alloc`'s.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(|c| Count {
+            freed: c.freed.wrapping_add(layout.size()),
+            ..c
+        });
+
         // SAFETY: `ptr` was allocated by `alloc` above, which only hands out `System`'s
         // allocations, with this `layout`.
         unsafe { System.dealloc(ptr, layout) }
@@ -75,6 +97,47 @@ fn refuses(size: usize) -> bool {
             Some(_) | None => false,
         })
         .unwrap_or(false)
+}
+
+/// Updates the count kept on this thread with `change`, if one is kept. Not while the thread is
+/// being torn down. The sums wrap rather than panic, which an allocator must not; no test
+/// allocates 2^64 bytes.
+fn count(change: impl FnOnce(Count) -> Count) {
+    COUNT
+        .try_with(|count| {
+            if let Some(c) = count.get() {
+                count.set(Some(change(c)));
+            }
+        })
+        .unwrap_or(());
+}
+
+/// Runs `call`, and returns what it returns and the bytes it allocated and freed on this
+/// thread. The count stops before this returns, or unwinds.
+pub fn counting<T>(call: impl FnOnce() -> T) -> (T, Count) {
+    /// Stops the count when dropped, on return and on unwinding alike.
+    struct Stop;
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            COUNT.set(None);
+        }
+    }
+
+    COUNT.set(Some(Count {
+        allocated: 0,
+        freed: 0,
+    }));
+
+    let stop = Stop;
+    let value = call();
+    let count = COUNT
+        .get()
+        .expect("the count is kept until `stop` is dropped");
+
+    drop(stop);
+
+    (value, count)
 }
 
 /// Runs `call` with allocations of at least `at_least` bytes refused on this thread, once

@@ -37,7 +37,7 @@ use grove_format::object::{
 use grove_format::pack::{self, At, Limits, ReadError, Reader, Step, Writer};
 use grove_format::pktline::{self, Bound, PktError};
 use grove_format::zlib::{self, ZlibError, deflate};
-use grove_format_alloc_tests::refusing;
+use grove_format_alloc_tests::{counting, refusing};
 
 /// No limit worth the name.
 const NO_LIMITS: Limits = Limits {
@@ -459,4 +459,29 @@ fn a_side_band_packet_it_cannot_hold_is_out_of_memory() {
     let packet = refusing(1, 0, || packets.next());
 
     assert_eq!(packet, Some(Err(PktError::OutOfMemory)));
+}
+
+// The figure is for a 64-bit host, as `Limits::max_objects` says.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_reader_keeps_at_most_88_bytes_an_entry_beside_the_pack_by_its_first_question() {
+    const ENTRIES: u32 = 100_000;
+
+    let (first, pack) = ref_deltas(ENTRIES, true);
+    let ((reader, step), count) = counting(|| {
+        let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+        let step = reader.next();
+
+        (reader, step)
+    });
+    let held = count.allocated - count.freed;
+    // What the reader keeps beside its copy of the pack.
+    let bookkeeping = held - reader.pack().len();
+
+    assert_eq!(step, Ok(Step::NeedBase(first)));
+    assert!(
+        bookkeeping <= 88 * ENTRIES as usize,
+        "{} bytes an entry",
+        bookkeeping as f64 / f64::from(ENTRIES)
+    );
 }
