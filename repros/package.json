@@ -1,0 +1,11 @@
+{
+  "name": "grove-rivet-repros",
+  "private": true,
+  "type": "module",
+  "description": "One script per finding in docs/rivet-notes.md, each on RivetKit's embedded engine",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "rivetkit": "3.1.1"
+  }
+}

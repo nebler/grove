@@ -28,6 +28,11 @@ export default defineConfig({
   },
   overrides: [
     {
+      // The repros are standalone scripts of 20 to 50 lines, read top to bottom in one screen.
+      files: ["repros/**"],
+      rules: { "anti-slop/require-readable-spacing": "off" },
+    },
+    {
       // The parse boundary: action arguments, a fork's input and a copy's refs arrive from the
       // network as whatever JSON a caller sent. Checking them means looking at runtime types.
       files: ["packages/artifacts/src/input.ts"],
