@@ -27,6 +27,7 @@ use std::error::Error;
 
 fn delta_errors() -> Vec<(DeltaError, &'static str)> {
     [
+        DeltaError::TooShort { len: 1 },
         DeltaError::Truncated,
         DeltaError::SizeTooLong,
         DeltaError::WrongBase {
@@ -45,6 +46,7 @@ fn delta_errors() -> Vec<(DeltaError, &'static str)> {
     .into_iter()
     .map(|e| {
         let code = match e {
+            DeltaError::TooShort { .. } => "delta.too_short",
             DeltaError::Truncated => "delta.truncated",
             DeltaError::SizeTooLong => "delta.size_too_long",
             DeltaError::WrongBase { .. } => "delta.wrong_base",

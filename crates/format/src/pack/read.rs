@@ -820,7 +820,8 @@ fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
 fn delta_error(offset: usize, error: DeltaError) -> ReadError {
     match error {
         DeltaError::OutOfMemory { size } => ReadError::OutOfMemory { size },
-        DeltaError::Truncated
+        DeltaError::TooShort { .. }
+        | DeltaError::Truncated
         | DeltaError::SizeTooLong
         | DeltaError::WrongBase { .. }
         | DeltaError::TooLarge { .. }

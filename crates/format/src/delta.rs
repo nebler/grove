@@ -16,6 +16,8 @@
 //! 00000000  reserved: git refuses it, and so does this.
 //! ```
 //!
+//! git refuses a delta of fewer than 4 bytes whatever it says, and so does this.
+//!
 //! The delta comes from whoever pushed, so every byte of it is checked: nothing here trusts a
 //! size, an offset or a length it has read.
 
@@ -25,12 +27,18 @@ use std::fmt;
 /// so adding them up cannot overflow. The TypeScript reader has the same bound.
 const VARINT_BYTES: u32 = 8;
 
+/// The fewest bytes a delta may be: git's `DELTA_SIZE_MIN`, below which its `patch_delta`
+/// refuses a delta whatever it says (`git index-pack` reports "failed to apply delta").
+const MIN_DELTA: usize = 4;
+
 /// What a copy's size of 0 stands for.
 const COPY_SIZE_OF_ZERO: u64 = 0x10000;
 
 /// Why a delta was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaError {
+    /// The delta is `len` bytes, under the 4 git requires of any delta.
+    TooShort { len: usize },
     /// The delta ends inside a size or an instruction.
     Truncated,
     /// A size takes more than 8 bytes.
@@ -54,6 +62,7 @@ impl DeltaError {
     /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match *self {
+            Self::TooShort { .. } => "delta.too_short",
             Self::Truncated => "delta.truncated",
             Self::SizeTooLong => "delta.size_too_long",
             Self::WrongBase { .. } => "delta.wrong_base",
@@ -69,6 +78,9 @@ impl DeltaError {
 impl fmt::Display for DeltaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::TooShort { len } => {
+                write!(f, "delta of {len} bytes, under the {MIN_DELTA} git reads")
+            }
             Self::Truncated => write!(f, "delta ends inside a size or an instruction"),
             Self::SizeTooLong => write!(f, "delta size takes over {VARINT_BYTES} bytes"),
             Self::WrongBase { declared, actual } => {
@@ -185,6 +197,10 @@ pub(crate) fn result_size(delta: &[u8]) -> Result<u64, DeltaError> {
 /// A [`DeltaError`] saying what is wrong with the delta, the base or the size. Nothing here
 /// panics on any input.
 pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, DeltaError> {
+    if delta.len() < MIN_DELTA {
+        return Err(DeltaError::TooShort { len: delta.len() });
+    }
+
     let mut delta = Reader { rest: delta };
     let declared = delta.varint()?;
 
@@ -304,7 +320,18 @@ mod tests {
 
     #[test]
     fn makes_an_empty_result() {
-        assert_eq!(on_base(&[12, 0]).unwrap(), b"");
+        // Sizes padded to the 4 bytes git requires of a delta: each says 0 in two bytes.
+        assert_eq!(apply(b"", &[0x80, 0, 0x80, 0], NO_LIMIT).unwrap(), b"");
+    }
+
+    #[test]
+    fn refuses_a_delta_of_fewer_than_4_bytes_as_git_does() {
+        assert_eq!(
+            apply(b"", &[0, 0], NO_LIMIT),
+            Err(DeltaError::TooShort { len: 2 })
+        );
+        assert_eq!(on_base(&[12, 0, 0]), Err(DeltaError::TooShort { len: 3 }));
+        assert_eq!(on_base(&[]), Err(DeltaError::TooShort { len: 0 }));
     }
 
     #[test]
@@ -333,7 +360,7 @@ mod tests {
 
     #[test]
     fn refuses_the_reserved_instruction() {
-        assert_eq!(on_base(&[12, 1, 0]), Err(DeltaError::ReservedOp));
+        assert_eq!(on_base(&[12, 1, 0, 0]), Err(DeltaError::ReservedOp));
     }
 
     #[test]
@@ -357,15 +384,19 @@ mod tests {
 
     #[test]
     fn refuses_a_delta_that_ends_early() {
-        assert_eq!(on_base(&[]), Err(DeltaError::Truncated), "no base size");
-        assert_eq!(on_base(&[12]), Err(DeltaError::Truncated), "no result size");
+        // Each at least the 4 bytes git requires, so it is refused for where it ends.
         assert_eq!(
-            on_base(&[12, 0x80]),
+            on_base(&[0x8c, 0x80, 0x80, 0x80]),
             Err(DeltaError::Truncated),
-            "inside a size"
+            "inside the base's size"
         );
         assert_eq!(
-            on_base(&[12, 7, 0x90]),
+            on_base(&[12, 0x80, 0x80, 0x80]),
+            Err(DeltaError::Truncated),
+            "inside the result's size"
+        );
+        assert_eq!(
+            on_base(&[12, 7, 0x91, 0]),
             Err(DeltaError::Truncated),
             "a copy without its size byte"
         );

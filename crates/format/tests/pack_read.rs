@@ -18,11 +18,12 @@ mod common;
 
 use common::{
     Git, NO_LIMITS, Objects, ReadAll, blob_chain, history_with_deltas, lying_pack, read, read_all,
-    signed, thin_pack,
+    signed, thin_pack, write_pack,
 };
+use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectType, hash};
-use grove_format::pack::{BASE_BYTES, Encoding, Limits, ReadError, Reader, Step};
-use grove_format::zlib::ZlibError;
+use grove_format::pack::{BASE_BYTES, Encoding, Entry, Limits, ReadError, Reader, Step};
+use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
 
 /// Every object read is git's, type and content, and every one of git's was read.
@@ -351,4 +352,42 @@ fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_doe
             "{made:?}"
         );
     }
+}
+
+#[test]
+fn refuses_a_delta_of_fewer_than_4_bytes_as_git_does() {
+    let hello = hash(ObjectType::Blob, b"hello");
+    let (blob, delta) = (deflate(b"hello").unwrap(), deflate(&[5, 0]).unwrap());
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id: hello,
+                kind: ObjectType::Blob,
+                size: 5,
+                z: &blob,
+            },
+            Entry::Delta {
+                id: hash(ObjectType::Blob, b""),
+                base: hello,
+                size: 2,
+                z: &delta,
+            },
+        ],
+        true,
+    );
+    let git = Git::new().try_bytes(&pack, &["index-pack", "--stdin"]);
+
+    assert!(
+        git.as_ref()
+            .is_err_and(|e| e.contains("failed to apply delta")),
+        "{git:?}"
+    );
+    // After the header, the blob's 1-byte entry header and its stream.
+    assert_eq!(
+        read(&pack).err(),
+        Some(ReadError::Delta {
+            offset: 13 + blob.len(),
+            error: DeltaError::TooShort { len: 2 }
+        })
+    );
 }
