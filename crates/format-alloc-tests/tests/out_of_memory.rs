@@ -461,27 +461,83 @@ fn a_side_band_packet_it_cannot_hold_is_out_of_memory() {
     assert_eq!(packet, Some(Err(PktError::OutOfMemory)));
 }
 
-// The figure is for a 64-bit host, as `Limits::max_objects` says.
+// The figures are for a 64-bit host, as `Limits::max_objects` says.
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_reader_keeps_at_most_88_bytes_an_entry_beside_the_pack_by_its_first_question() {
+fn a_new_reader_keeps_at_most_88_bytes_an_entry_beside_the_pack() {
     const ENTRIES: u32 = 100_000;
 
-    let (first, pack) = ref_deltas(ENTRIES, true);
-    let ((reader, step), count) = counting(|| {
-        let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-        let step = reader.next();
-
-        (reader, step)
-    });
+    let (_, pack) = ref_deltas(ENTRIES, true);
+    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
     let held = count.allocated - count.freed;
     // What the reader keeps beside its copy of the pack.
     let bookkeeping = held - reader.pack().len();
 
-    assert_eq!(step, Ok(Step::NeedBase(first)));
     assert!(
         bookkeeping <= 88 * ENTRIES as usize,
         "{} bytes an entry",
         bookkeeping as f64 / f64::from(ENTRIES)
+    );
+}
+
+// 1,000 deltas wait for a base that comes after them, so all are ready at once when it does;
+// the last entry's base is in no pack, so the read then stops at a question.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
+    const DELTAS: usize = 1000;
+
+    let on_empty = [0, 1, 1, b'x'];
+    let on_absent = [5, 1, 1, b'x'];
+    let (z_empty, z_absent, z_blob) = (
+        deflate(&on_empty).unwrap(),
+        deflate(&on_absent).unwrap(),
+        deflate(b"").unwrap(),
+    );
+    let empty = hash(ObjectType::Blob, b"");
+    let absent = ObjectId([1; 20]);
+    let delta = |base, z| pack::Entry::Delta {
+        id: hash(ObjectType::Blob, b"x"),
+        base,
+        size: 4,
+        z,
+    };
+    let mut entries = vec![delta(empty, &z_empty[..]); DELTAS];
+
+    entries.push(pack::Entry::Whole {
+        id: empty,
+        kind: ObjectType::Blob,
+        size: 0,
+        z: &z_blob,
+    });
+    entries.push(delta(absent, &z_absent[..]));
+
+    let pack = write_pack(&entries, false);
+    let ((reader, objects, asked), count) = counting(|| {
+        let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+        let mut objects = 0;
+
+        // Each object is dropped as it comes, as a caller that has stored it would.
+        let asked = loop {
+            match reader.next().unwrap() {
+                Step::Object(_) => objects += 1,
+                Step::NeedBase(id) => break Some(id),
+                Step::Done(_) => break None,
+            }
+        };
+
+        (reader, objects, asked)
+    });
+    let held = count.allocated - count.freed;
+    let bookkeeping = held - reader.pack().len();
+
+    assert_eq!((objects, asked), (DELTAS + 1, Some(absent)));
+    // 88 for the index and the filing, and 8 for a place in the list of the ready, which has
+    // room for 1,024. The map of bases held is empty again and keeps nothing.
+    assert!(
+        bookkeeping <= 96 * entries.len(),
+        "{} bytes for {} entries",
+        bookkeeping,
+        entries.len()
     );
 }
