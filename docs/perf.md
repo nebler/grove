@@ -1,9 +1,86 @@
-# grove against plain git (2026-11-17, provisional)
+# grove against plain git (2026-11-17; after the fixes, 2026-11-18)
 
 What grove costs next to plain git on the same machine, and where grove's time goes. Change 6 of
 [simplify-plan.md](simplify-plan.md). These numbers are **provisional**: another agent ran an
 end-to-end suite on the same VPS during the run (below). The official run comes later on a quiet
 machine, and again after the store is simplified: `scripts/perf.sh` reruns everything.
+
+## After the fixes (2026-11-18)
+
+Five commits (`bbd5f13` to `c718465`) on the simplified store (`688ee83`): a push stores 200 rows
+a statement and fills quarantine per batch; a fetch's commit walk stops where it meets the
+client's history; a clone names its history through a parents index in one query; a push's graph
+check walks the push's own objects in memory; and migrate reads no row on start. Measured with
+`scripts/perf.sh` as below, on an isolated instance (`grove-fast`, own engine, 1500 MiB, test
+hooks off), at `c718465`; 1-minute load during the run: min 0.64, median 2.00, max 5.15 (another
+agent's lighter tests). Medians of 5 runs (3 for asleep and concurrent clones).
+
+| metric | before (this page's table) | after | plain git | grove / git now (before) |
+|---|---|---|---|---|
+| push, whole repository | 23.6 s | 9.9 s | 0.96 s | 10x (24x) |
+| push, whole repository: server CPU | 33.9 s | 15.6 s | 1.34 s | 12x (25x) |
+| push, one small commit | 117 ms | 117 ms | 65 ms | 1.8x (1.8x) |
+| clone, awake | 4.9 s | 3.6 s | 0.64 s | 5.7x (7.7x) |
+| clone, awake: server CPU | 5.4 s | 4.5 s | 0.11 s | 41x (53x) |
+| clone, asleep (after 45 s idle) | 13.6 s | 16.4 s (see below) | 0.64 s | 26x (21x) |
+| fetch, one new commit | 1.66 s | 128 ms | 60 ms | 2.1x (26x) |
+| fetch, one new commit: server CPU | 1.89 s | 139 ms | 24 ms | 5.8x (73x) |
+| ls-remote | 82 ms | 83 ms | 38 ms | 2.2x (2.2x) |
+| 10 clones at once: total | 27.6 s | 25.9 s | 2.95 s | 8.8x (9.3x) |
+| 10 clones at once: server CPU | 47.8 s | 42.6 s | 0.81 s | 52x (57x) |
+| 10 clones at once: peak memory | 1,347 MiB | 1,371 MiB | 21 MiB | 65x (64x) |
+| fork (server's `forkMs`) | 164 ms | 289 ms (same instance, `688ee83`: 300 ms) | none | |
+| disk a repository takes (logical) | 56 MiB | 56 MiB, plus the parents index (about 6,700 short rows) | 10 MiB | 5.6x (5.6x) |
+
+The asleep clone is the one number that depends on the engine's state more than on the code:
+this instance's engine had served hours of runs. On the same instance, one after the other, the
+commit before the fixes (`688ee83`) took 24.2 s asleep (planning 18.0 s) and `c718465` 18.1 s
+(planning 12.8 s): 25% faster. Under the profiler the tree walk is 10.5 s of a 20.7 s asleep
+clone, and the engine burns 24 CPU-s serving pages; an intermediate version whose start scanned
+the whole objects table (fixed in `c718465`) cloned asleep in 10.2 s, because that one scan
+paged the table in sequentially. The walks' pages sitting among the blobs' bytes is the cost.
+
+What each fix gained on its own (`scripts/perf.sh`-like runs, medians of 3, load about 1):
+
+| fix | metric | before | after |
+|---|---|---|---|
+| multi-row inserts, quarantine per batch (`bbd5f13`) | push; its storing | 21.4 s; 14.5 s | 13.2 s; 6.2 s |
+| the fetch's walk stops at the client's history (`275f521`) | one-commit fetch; its planning | 1.70 s; 1,583 ms | 136 ms; 12 ms |
+| parents index for the clone's commit walk (`cb2b585`) | clone; its planning | 5.2 s; 2.9 s | 3.7 s; 1.6 s |
+| the check walks the push's own objects (`45125b8`) | push; its check | 13.5 s; ~6.5 s | 10.0 s; 2.7 s |
+| migrate reads no row on start (`c718465`) | `forkMs` | 430 ms (3.9 s in a perf run) | 310 ms |
+
+### What is now the top cost
+
+From `scripts/perf.sh profile` at `c718465` (the profiler slows grove; shares, not seconds).
+
+- **Push (9.9 s):** reading the pack, 30%: zlib is 22% of the push, inflating every entry (twice:
+  once to index it, once to resolve it) and deflating again every object that came as a delta
+  (`deflate_fast`, `longest_match`, `compress_block` are the hottest native symbols). Then the
+  graph check, 20%, half of it the strict fsck of tree entries, and most of that the dot-name
+  checks (`isHfsDot`, `__name`: 10% of the push). Storing's SQL is 9%; the main thread is idle
+  29%. Next: store a resolved delta without deflating its result again (the delta row is enough
+  to send it; resolve on read, or keep its compressed bytes from git's pack), and give the
+  dot-name checks a fast path (only a name starting with `.` or holding `~` can match).
+- **Clone, awake (3.6 s):** reading the 32,576 rows back to send them, ~45% (`entriesOf`: a
+  `storedSizes` query per 400 ids, then a query per 8 MiB run, objects and deltas apart); the
+  tree walk, ~21% (inflating and parsing every tree); the delta-base query, ~12%; the commit walk
+  is down to ~7%. The main thread is idle half the time: the cost is per-row reads, not one hot
+  loop. Next, short of stored packs: read sizes and bodies in one query per run, and fold
+  `planPack`'s base lookup into the read of the deltas.
+- **Clone, asleep:** the tree walk paging trees in from the engine, scattered among blobs (above).
+  Next: keep commits and trees apart from blob bytes (item 5 below).
+- **Fetch of one new commit (128 ms):** grove's own work is about 20 ms (planning 9 ms); the rest
+  is the two HTTP requests' fixed cost through RivetKit's routing, as ls-remote's 83 ms against
+  git's 38 ms shows. Nothing left in the store to win here.
+
+**Stored packs (item 4 below)?** A clone is 5.7x git and an asleep clone ~26x; a push 10x. The
+push's remaining cost is CPU in reading the pack, which stored packs would not remove (git's own
+index-pack does that work too, in C). The clone's is reading 32,576 rows back and the asleep tree
+walk: stored packs would remove both for a full clone, and nothing smaller is likely to bring a
+clone under ~2x. The numbers justify stored packs for clones only if a clone near git's speed, or
+an asleep clone under a few seconds, is a goal; items 5 and 6 below get part of the way without
+a storage redesign.
 
 ## How it was measured
 
@@ -118,7 +195,7 @@ pages from the engine as it reads them.
 under the common commit: 6,186 commits, read and inflated one level (one query) at a time. That is
 1.5 s of the 1.66 s. Plain git answers from the commit graph in 64 ms.
 
-## What would most likely close the gap (suggestions; no store code was changed)
+## What would most likely close the gap (2026-11-17; items 1 to 3 are done, see above)
 
 Ranked by the time they would likely save on the metrics above. Gains are rough guesses.
 
