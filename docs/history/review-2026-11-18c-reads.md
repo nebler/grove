@@ -46,3 +46,13 @@ fixed in the commit that adds this section:
 
 Both confirmed that no route stores a blob over 32 MiB, so the MEMORY_LIMIT of `readBlob` can't be
 reached end to end.
+
+## The second re-check (a5dadf8)
+
+Opus: correctness 9, readability 9, performance 8, tests 8, overall 9; the three findings fixed, no
+blockers. So both reviewers stand at 9 overall (Sol's 9 is of 964b88b, before the `log` change).
+
+| Finding | Done |
+|---|---|
+| `log`'s 64 MiB counts characters, not bytes: a message of bytes that aren't UTF-8 is up to twice that in memory and three times as JSON. Bounded, never unbounded. | The doc and the comment say characters. |
+| Unverified: a returned commit's `tree` and `parents` may be slices that keep the whole commit body alive in the actor (V8), so commits with a large extra header weigh more there than `weight` counts. The walk's 1 GiB meter bounds it; the caller is not affected. | Left: not shown, and `format/objects.ts` was being edited by the memory pass. |

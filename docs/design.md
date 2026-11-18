@@ -190,7 +190,8 @@ The store's own (`meter.ts` and beside the code that uses them):
 Also: delta bases held at once 256 MiB; a push's own bodies kept for its check 64 MiB; haves looked
 at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a read
 that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`) 64 MiB, refused from the
-stored size before it is inflated, and the commits one `log` returns 64 MiB together (both
+stored size before it is inflated, and the commits one `log` returns 64 MiB of characters together, so up to three times that as
+bytes (both
 MEMORY_LIMIT in grove-artifacts); a
 `.gitmodules` 1 MiB; sent delta chains 50 deep; a gc waits 15 s for requests; an unread pack is
 aborted after 30 s.

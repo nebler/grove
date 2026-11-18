@@ -28,7 +28,7 @@ function commitInfo(oid: string, c: Commit): CommitInfo {
 // The most commits one `log` call returns.
 export const MAX_LOG = 1000;
 
-/** About what a commit takes in the caller's memory: its text, and its parents' ids. */
+/** About what a commit takes in the caller's memory, in characters: its text, and its parents' ids. A character is one to three bytes there. */
 function weight(c: Commit): number {
   return c.message.length + c.author.length + c.committer.length + 40 * (c.parents.length + 1);
 }
