@@ -436,7 +436,7 @@ fn refuses_every_prefix_of_a_pack_with_an_error_never_a_panic() {
 }
 
 #[test]
-fn reads_or_refuses_300_mutated_packs_never_panicking() {
+fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_panicking() {
     let git = history_with_deltas();
     let original = git.pack(&["main~3"], &["--delta-base-offset"]);
     let objects = git.objects();
@@ -446,6 +446,22 @@ fn reads_or_refuses_300_mutated_packs_never_panicking() {
         max_total_bytes: 1 << 30,
         max_base_bytes: BASE_BYTES,
     };
+    // Where each zlib stream's second byte is. It says only how hard the stream was compressed:
+    // after git's 0x78, any of 0x01, 0x5e, 0x9c and 0xda leaves the stream as valid. The
+    // reader finds the streams; what it reads of the mutated packs is checked below.
+    let levels: Vec<usize> = {
+        let mut reader = Reader::new(original.clone(), limits).unwrap();
+        let mut levels = Vec::new();
+
+        while let Step::Object(o) = reader.next().unwrap() {
+            levels.push(match o.encoding.unwrap() {
+                Encoding::Whole(z) => z.start + 1,
+                Encoding::Delta(d) => d.z.start + 1,
+            });
+        }
+
+        levels
+    };
     // A fixed sequence, so a failure happens again on the next run.
     let mut seed = 1u64;
     let mut random = |below: usize| {
@@ -454,26 +470,57 @@ fn reads_or_refuses_300_mutated_packs_never_panicking() {
             .wrapping_add(1442695040888963407);
         (seed >> 33) as usize % below
     };
+    let (mut read, mut refused) = (0, 0);
 
     for _ in 0..300 {
         let mut pack = original.clone();
 
         for _ in 0..1 + random(4) {
-            // Half the changes hit the header and first entries, where the sizes and types are.
-            let at = if random(2) == 0 {
-                8 + random(64)
-            } else {
-                random(pack.len() - 20)
-            };
-
-            pack[at] = random(256) as u8;
+            match random(4) {
+                // Changes a pack survives: the version, and how hard a stream says it was
+                // compressed.
+                0 => pack[7] = [2, 3][random(2)],
+                1 => pack[levels[random(levels.len())]] = [0x01, 0x5e, 0x9c, 0xda][random(4)],
+                // Any byte of the header and first entries, where the sizes and types are.
+                2 => pack[8 + random(64)] = random(256) as u8,
+                _ => pack[random(original.len() - 20)] = random(256) as u8,
+            }
         }
 
-        // Read or refused, either may be right; a panic fails the test.
-        if let Err(e) = read_all(&signed(&pack[..pack.len() - 20]), &objects, limits) {
-            assert!(e.code().starts_with("pack."), "{e}");
+        // Read or refused, either may be right; a panic fails the test. What is read is what
+        // a pack must make: each object's id is the hash of its type and data, and as many
+        // objects as the header counts.
+        let Ok(mut reader) = Reader::new(signed(&pack[..pack.len() - 20]), limits) else {
+            refused += 1;
+            continue;
+        };
+        let mut handed_on = 0;
+
+        loop {
+            match reader.next() {
+                Ok(Step::Object(o)) => {
+                    assert_eq!(o.id, hash(o.kind, &o.data));
+                    handed_on += 1;
+                }
+                Ok(Step::NeedBase(id)) => match objects.get(&id) {
+                    Some((kind, data)) => reader.give_base(*kind, data.clone()),
+                    None => reader.no_base(),
+                },
+                Ok(Step::Done(count)) => {
+                    assert_eq!(handed_on, count);
+                    read += 1;
+                    break;
+                }
+                Err(_) => {
+                    refused += 1;
+                    break;
+                }
+            }
         }
     }
+
+    // Both happen, so each check above was reached.
+    assert!(read > 0 && refused > 0, "{read} read, {refused} refused");
 }
 
 #[test]
@@ -962,10 +1009,13 @@ fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
         ],
         true,
     );
+    // What the read costs: the blob's 1 byte; the delta's 7 (base size 1, result size 2, a copy
+    // of 3 bytes, an insert of 1 and its "y"); and the 2 bytes the delta makes.
+    assert_eq!(delta.len(), 7);
     let at = Limits {
         max_objects: 2,
         max_object_bytes: delta.len(),
-        max_total_bytes: Reader::new(pack.clone(), NO_LIMITS).unwrap().charged(),
+        max_total_bytes: 1 + 7 + 2,
         max_base_bytes: 1,
     };
     let over = [
