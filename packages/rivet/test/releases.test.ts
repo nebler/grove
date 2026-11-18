@@ -1,28 +1,93 @@
-// RivetHost's remix over app actors that answer as Rivet's do: what a fork's duplicate_key means
-// depends on whether an earlier try of the same call was answered "overloaded".
+// RivetHost's remix and RivetWatch over app actors that answer as Rivet's do. A fork's duplicate_key
+// means success only after an overloaded try, and only if the target is a copy of the source; the
+// watch is driven through fake connections whose status and events each test sets, on fake timers.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LocalWatch, Releases } from "grove-releases";
 import { ConflictError } from "grove-store";
 import { RivetError } from "rivetkit";
-import { type AppActors, RivetHost } from "../src/releases.js";
+import { type AppActors, RivetHost, RivetWatch } from "../src/releases.js";
+import type { BranchMoved } from "../src/upkeep.js";
 
-/** App actors by key; `fork` runs the next of `forks`, each of which may make the child and then answers as Rivet did. */
-function actors(forks: ((made: Set<string>, to: string) => void)[]) {
-  const made = new Set(["app"]);
+type Status = "idle" | "connecting" | "connected" | "disconnected";
 
-  const unused = (): never => {
-    throw new Error("remix doesn't call this");
-  };
+/** A connection whose status and events the test sets. It goes on sending after dispose, as a late event would. */
+class FakeConn {
+  disposed = false;
+  readonly #moved = new Set<(e: BranchMoved) => void>();
+  readonly #opened = new Set<() => void>();
+  readonly #statuses = new Set<(s: Status) => void>();
+
+  on(_: "branchMoved", callback: (e: BranchMoved) => void) {
+    this.#moved.add(callback);
+
+    return () => this.#moved.delete(callback);
+  }
+
+  onOpen(callback: () => void) {
+    this.#opened.add(callback);
+
+    return () => this.#opened.delete(callback);
+  }
+
+  onStatusChange(callback: (s: Status) => void) {
+    this.#statuses.add(callback);
+
+    return () => this.#statuses.delete(callback);
+  }
+
+  async dispose() {
+    this.disposed = true;
+  }
+
+  /** As RivetKit opens: the status, then the open handlers. */
+  open() {
+    this.status("connected");
+
+    for (const f of this.#opened) f();
+  }
+
+  status(s: Status) {
+    for (const f of this.#statuses) f(s);
+  }
+
+  moved(branch: string) {
+    for (const f of this.#moved) f({ branch, from: null, to: "c" });
+  }
+}
+
+const unused = (): never => {
+  throw new Error("not called here");
+};
+
+/** App actors by key, each with its refs (source, releases, active); `fork` runs the next of `forks`, which answers as Rivet did. */
+function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<string>, to: string) => void)[]) {
+  const refs = new Map<string, (string | null)[]>([["app", ["s1", "r1", "r1"]]]);
+  const unreadable = new Set<string>();
+  const conns: FakeConn[] = [];
 
   const handle = (id: string): ReturnType<AppActors["get"]> => ({
     resolve: async () => {
-      if (!made.has(id)) throw new RivetError("actor", "not_found", `no actor ${id}`);
+      if (!refs.has(id)) throw new RivetError("actor", "not_found", `no actor ${id}`);
 
       return `actor-${id}`;
     },
-    connect: unused,
-    resolveRef: unused,
+    connect: () => {
+      assert.equal(conns.filter((c) => !c.disposed).length, 0, "two connections at once");
+
+      const c = new FakeConn();
+
+      conns.push(c);
+
+      return c;
+    },
+    resolveRef: async (ref) => {
+      const r = refs.get(id);
+
+      if (r === undefined || unreadable.has(id)) throw new RivetError("actor", "internal_error", "unreadable");
+
+      return r[["refs/heads/source", "refs/heads/releases", "refs/heads/active"].indexOf(ref)] ?? null;
+    },
     commit: unused,
     updateRefs: unused,
     read: unused,
@@ -36,23 +101,25 @@ function actors(forks: ((made: Set<string>, to: string) => void)[]) {
     get: ([id = ""]: string[]) => handle(id),
     getOrCreate: ([id = ""]: string[]) => handle(id),
     fork: async (_: string, { key: [to = ""] }: { key: string[] }) => {
-      forks.shift()?.(made, to);
+      forks.shift()?.(refs, unreadable, to);
 
       return {};
     },
   };
 
-  return new Releases(new RivetHost(apps), new LocalWatch(), { maxRequestBytes: 1, maxResponseBytes: 1 });
+  return { releases: new Releases(new RivetHost(apps), new LocalWatch(), { maxRequestBytes: 1, maxResponseBytes: 1 }), watch: new RivetWatch(apps), conns };
 }
 
 const overloaded = () => new RivetError("guard", "overloaded", "overloaded");
 const duplicate = () => new RivetError("actor", "duplicate_key", "duplicate key");
 
+const copy = (refs: Map<string, (string | null)[]>, to: string) => refs.set(to, [...(refs.get("app") ?? [])]);
+
 describe("remix on Rivet", () => {
-  it("a remix onto an id someone else created after remix looked: a conflict", async () => {
-    const releases = actors([
-      (made, to) => {
-        made.add(to);
+  it("a remix onto an id someone else created after remix looked: a conflict, though it is a copy", async () => {
+    const { releases } = host([
+      (refs, _, to) => {
+        copy(refs, to);
         throw duplicate();
       },
     ]);
@@ -61,9 +128,9 @@ describe("remix on Rivet", () => {
   });
 
   it("an overloaded try that made the child, then duplicate_key: the remix succeeded", async () => {
-    const releases = actors([
-      (made, to) => {
-        made.add(to);
+    const { releases } = host([
+      (refs, _, to) => {
+        copy(refs, to);
         throw overloaded();
       },
       () => {
@@ -72,5 +139,152 @@ describe("remix on Rivet", () => {
     ]);
 
     await releases.remix("app", "fork");
+  });
+
+  it("an overloaded try that made nothing, then a publish made the target, then duplicate_key: a conflict", async () => {
+    const { releases } = host([
+      () => {
+        throw overloaded();
+      },
+      (refs, _, to) => {
+        refs.set(to, [null, "p1", "p1"]);
+        throw duplicate();
+      },
+    ]);
+
+    await assert.rejects(releases.remix("app", "fork"), ConflictError);
+  });
+
+  it("an overloaded try, then duplicate_key, and the target's refs can't be read: a conflict", async () => {
+    const { releases } = host([
+      (refs, unreadable, to) => {
+        copy(refs, to);
+        unreadable.add(to);
+        throw overloaded();
+      },
+      () => {
+        throw duplicate();
+      },
+    ]);
+
+    await assert.rejects(releases.remix("app", "fork"), ConflictError);
+  });
+});
+
+// RivetWatch's waits: a retry after RivetKit gives up, and a first attempt that says nothing.
+const RETRY_MS = 2000;
+const FIRST_TRY_MS = 20_000;
+
+describe("RivetWatch", () => {
+  it("each open calls `changed`, as does a move of active; RivetKit giving up after a live connection: the watch connects again and its open calls `changed`", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const { watch, conns } = host([]);
+    let changed = 0;
+    const watching = watch.watch("app", () => changed++);
+    const [first] = conns;
+
+    assert.ok(first);
+    first.open();
+
+    const unsubscribe = await watching;
+
+    assert.equal(changed, 1);
+    first.moved("refs/heads/active");
+    first.moved("refs/heads/source");
+    assert.equal(changed, 2);
+
+    // The actor was destroyed: RivetKit stops trying, the watch disposes the connection and waits.
+    first.status("disconnected");
+    first.status("idle");
+    assert.equal(first.disposed, true);
+    t.mock.timers.tick(RETRY_MS - 1);
+    assert.equal(conns.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(conns.length, 2);
+    conns[1]?.open();
+    assert.equal(changed, 3);
+    unsubscribe();
+    assert.equal(conns[1]?.disposed, true);
+  });
+
+  it("a first attempt that fails resolves the watch while RivetKit tries again; the later open calls `changed`", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const { watch, conns } = host([]);
+    let changed = 0;
+    const watching = watch.watch("app", () => changed++);
+
+    // A refused connection: RivetKit says "disconnected" and keeps trying on the same connection.
+    conns[0]?.status("disconnected");
+
+    const unsubscribe = await watching;
+
+    assert.equal(changed, 0);
+    conns[0]?.open();
+    assert.equal(changed, 1);
+    assert.equal(conns.length, 1);
+    unsubscribe();
+  });
+
+  it("a first attempt that says nothing resolves the watch when RivetKit gives it up, 20 s on", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const { watch, conns } = host([]);
+    let resolved = false;
+    const watching = watch.watch("app", () => {}).then((u) => ((resolved = true), u));
+
+    t.mock.timers.tick(FIRST_TRY_MS - 1);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(resolved, false);
+    t.mock.timers.tick(1);
+
+    const unsubscribe = await watching;
+
+    unsubscribe();
+    assert.equal(conns[0]?.disposed, true);
+  });
+
+  it("unsubscribe while a retry is pending leaves no timer and no connection; a disposed connection's late events do nothing", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const { watch, conns } = host([]);
+    let changed = 0;
+    const watching = watch.watch("app", () => changed++);
+    const [first] = conns;
+
+    assert.ok(first);
+
+    // No actor for the app yet: RivetKit gives up, and the watch will try again.
+    first.status("disconnected");
+    first.status("idle");
+
+    const unsubscribe = await watching;
+
+    unsubscribe();
+    t.mock.timers.runAll();
+    assert.equal(conns.length, 1);
+    assert.ok(conns.every((c) => c.disposed));
+
+    first.open();
+    first.moved("refs/heads/active");
+    first.status("idle");
+    t.mock.timers.runAll();
+    assert.equal(changed, 0);
+    assert.equal(conns.length, 1);
+  });
+
+  it("after unsubscribe, a live connection's events do nothing", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const { watch, conns } = host([]);
+    let changed = 0;
+    const watching = watch.watch("app", () => changed++);
+
+    conns[0]?.open();
+    (await watching)();
+    conns[0]?.moved("refs/heads/active");
+    conns[0]?.open();
+    assert.equal(changed, 1);
   });
 });

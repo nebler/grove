@@ -12,12 +12,21 @@ import type { BranchMoved } from "./upkeep.js";
 
 const ACTIVE = "refs/heads/active";
 
+// What a remix copies: an app is these three branches (grove-releases).
+const APP_REFS = ["refs/heads/source", "refs/heads/releases", ACTIVE];
+
 // Rivet forks an actor 16 deep (a fork of a fork ...); past that it answers fork_too_deep.
 const FORK_DEPTH = 16;
 
 // RivetKit gives up a connection to an actor that doesn't exist (and on a few errors it doesn't
 // retry): a watch then connects again this much later.
 const RETRY_MS = 2000;
+
+// RivetKit 3.1.1 gives up an attempt that hasn't opened after 20 s (actor-conn.ts,
+// CONNECT_TIMEOUT_MS) and tries again without a status change or an error: an engine that holds
+// the connection, or a host that drops its packets, leaves the status at "connecting". A refused
+// or dropped connection says "disconnected" at once. This timer is how `watch` sees the first.
+const FIRST_TRY_MS = 20_000;
 
 /** What the host uses of the app actor's handle; rivetApps' typed client has it (tsc checks that there). */
 interface AppHandle {
@@ -119,6 +128,20 @@ async function exists(h: AppHandle): Promise<boolean> {
   }
 }
 
+/** The app's APP_REFS, in order. */
+function refsOf(h: AppHandle): Promise<(string | null)[]> {
+  return Promise.all(APP_REFS.map((ref) => call(h.resolveRef(ref))));
+}
+
+/** Whether the app's refs are `refs`; false if they can't be read. */
+async function hasRefs(h: AppHandle, refs: (string | null)[]): Promise<boolean> {
+  try {
+    return (await refsOf(h)).every((ref, i) => ref === refs[i]);
+  } catch {
+    return false;
+  }
+}
+
 /** Rivet as grove-releases' host: an app actor per app. */
 export class RivetHost implements Host {
   readonly maxArtifactBytes = LIMITS.maxFileBytes;
@@ -144,7 +167,8 @@ export class RivetHost implements Host {
 
   /** Rivet's fork of the app's actor, as namespace.ts calls it. No clone past Rivet's depth: refused. */
   async fork(from: string, to: string): Promise<void> {
-    const source = await this.#apps.get([from]).resolve();
+    const parent = this.#apps.get([from]);
+    const [source, copied] = await Promise.all([parent.resolve(), refsOf(parent)]);
     let overloaded = false;
 
     try {
@@ -164,9 +188,12 @@ export class RivetHost implements Host {
 
       if (e.code !== "duplicate_key") throw e;
 
-      // Rivet makes one child per key: after an overloaded try that may have made it, the key is
-      // this call's own. Without one, someone else made `to` since remix looked.
-      if (!overloaded) throw new ConflictError(`app ${to}`, null, await this.#apps.get([to]).resolve());
+      // Without an overloaded try, someone else made `to` since remix looked. After one, which may
+      // or may not have made it, `to` is this remix's if it is a copy of `from` as it was read
+      // above; else (a publish, a save or another remix made it), or unread, the caller is told.
+      const target = this.#apps.get([to]);
+
+      if (!overloaded || !(await hasRefs(target, copied))) throw new ConflictError(`app ${to}`, null, await target.resolve().catch(() => null));
     }
 
     this.#known.add(to);
@@ -178,9 +205,10 @@ export class RivetHost implements Host {
  * open are lost (a broadcast, not a delivery), so every connection that opens calls `changed`, the
  * first included. RivetKit reconnects a dropped connection by itself; where it gives up (no actor
  * for the app yet, an actor destroyed, a refused token) the watch connects again RETRY_MS later,
- * until unsubscribed. `watch` resolves when the first connection opens, or when it gives up: for an
- * app that has no actor yet the subscription is not live then, and its first open calls `changed`.
- * An open connection keeps the app's actor awake (docs/design.md, "Releases", says what that costs).
+ * until unsubscribed. `watch` resolves when the first connection opens, or once its first attempt
+ * has failed in any way (with RivetKit or the watch still trying): the subscription is not live
+ * then, and its first open calls `changed`. An open connection keeps the app's actor awake
+ * (docs/design.md, "Releases", says what that costs).
  */
 export class RivetWatch implements Watch {
   readonly #apps: AppActors;
@@ -192,35 +220,52 @@ export class RivetWatch implements Watch {
   watch(appId: string, changed: () => void): Promise<() => void> {
     const handle = this.#apps.get([appId]);
     let conn: AppConn | null = null;
-    let timer: NodeJS.Timeout | undefined;
+    let retry: NodeJS.Timeout | undefined;
     let stopped = false;
 
     const unsubscribe = () => {
       stopped = true;
-      clearTimeout(timer);
+      clearTimeout(retry);
       void conn?.dispose();
       conn = null;
     };
 
-    return new Promise((settled) => {
+    return new Promise((resolve) => {
+      const firstTry = setTimeout(() => resolve(unsubscribe), FIRST_TRY_MS);
+
+      const settle = () => {
+        clearTimeout(firstTry);
+        resolve(unsubscribe);
+      };
+
       const connect = () => {
         const c = handle.connect();
+        // A disposed connection's late events do nothing.
+        const current = () => !stopped && conn === c;
 
         conn = c;
         c.on("branchMoved", (e) => {
-          if (e.branch === ACTIVE) changed();
+          if (current() && e.branch === ACTIVE) changed();
         });
         c.onOpen(() => {
+          if (!current()) return;
+
+          // Before `watch` resolves on the first open: Dynamic Apps' first load waits for the
+          // watch before it reads, so this call costs it no second load (docs/design.md).
           changed();
-          settled(unsubscribe);
+          settle();
         });
         c.onStatusChange((status) => {
-          if (status !== "idle" || stopped || conn !== c) return;
+          if (!current() || (status !== "disconnected" && status !== "idle")) return;
 
-          settled(unsubscribe);
+          // An attempt failed: RivetKit tries again ("disconnected") or has given up ("idle").
+          settle();
+
+          if (status !== "idle") return;
+
           void c.dispose();
           conn = null;
-          timer = setTimeout(connect, RETRY_MS);
+          retry = setTimeout(connect, RETRY_MS);
         });
       };
 

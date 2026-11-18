@@ -254,7 +254,10 @@ An app is one repository with three branches:
 
 - `source`: the app's files, one commit per deploy (`saveSource`): the files given, and a deletion
   of every other file of the commit before, except a file where a written path's directory now is
-  (`a` when `a/b.ts` is written), which the write replaces.
+  (`a` when `a/b.ts` is written), which the write replaces. A save of more than 2,000 files
+  (Dynamic Apps' own `maxFiles`) or with a path over 4,096 bytes (the store's) is refused before
+  the app's actor is created; each old file's question, is a written path under it, is a binary
+  search of the sorted names, so a long path costs its length, not its length squared.
 - `releases`: one commit per release, never rewritten: the artifact's bytes (`artifact`) and its
   fields (`release.json`, with the `source` commit it was built from). A release's id is its commit.
 - `active`: one commit of `releases`. Moving it activates a release; a rollback moves it back.
@@ -267,7 +270,9 @@ An app is one repository with three branches:
    (`usesRivetKit`).
 2. Read `active`. This publish moves it from there and from nowhere else.
 3. The source: `options.source`, which `deployApp`'s second argument passes on (the commit
-   `saveSource` returned), checked to be on `source` unless it is the tip; without it, the tip.
+   `saveSource` returned), checked to be on `source` unless it is the tip; without it, the tip. A
+   publish told a source opens the app without creating it: for an app that doesn't exist, it is
+   not found and nothing is made.
 4. If the newest release has the same buildId and hash, it is this one (a retry). Otherwise commit
    the artifact and `release.json` on `releases`, without `expect`, so two publishes both append.
 5. Move `active` from what step 2 read, compare-and-set. The actor broadcasts the move.
@@ -281,7 +286,8 @@ conflict.
 
 **Rollback** checks that the release is on `releases` (`inHistory`, so a commit of `source` whose
 files are named `release.json` and `artifact` is refused) and moves `active` compare-and-set. A
-release more than 10,000 back is not found. `changes` checks both releases the same way.
+release more than 10,000 back is not found, and the error says the search stops there (it can't
+tell such a release from none). `changes` checks both releases the same way.
 
 **Load**: `active`'s commit, its `release.json` and `artifact`. Dynamic Apps checks the hash.
 
@@ -290,16 +296,33 @@ connection. Events sent while no connection is open are lost (a broadcast), so e
 `changed`, the first included, and a move made before the watch was live is never missed; it costs
 a reload. RivetKit reconnects a dropped connection itself, with backoff up to 30 s (16 s after a
 4 s outage in the e2e check). Where it gives up (the app has no actor yet, an actor destroyed, a
-refused token) the watch connects again 2 s later, until unsubscribed. `watch` resolves at the
-first open; for an app with no actor yet, when that first try gives up, so the subscription is not
-live then, and its first open calls `changed`.
+refused token) the watch connects again 2 s later, until unsubscribed. A late event from a
+connection the watch has disposed does nothing. `watch` resolves at the first open, or once the
+first attempt has failed, with the retry still running: a refused or dropped connection, which
+RivetKit 3.1.1 reports as "disconnected" while it tries again, or "idle" when it gives up; or 20 s
+on, when RivetKit gives up an attempt that never opened, which it does without a status change or
+an error (an engine that holds the connection, packets dropped), so only a timer sees it. Resolved
+that way, the subscription is not live, and its first open calls `changed`. (While RivetKit's
+client is still looking up the engine's metadata, which it retries forever, every call waits, the
+load too: the watch's 20 s doesn't make that request answer.)
+
+The first open's `changed` comes before `watch` resolves. Dynamic Apps 0.3.2 (`#appEntry`,
+`#resolveAndPrepare`) starts a load only after the watch has resolved, and reads its epoch then;
+an invalidation before that only bumps the epoch, so it costs no second load. An invalidation
+during a load makes Dynamic Apps load again: that is the cost of an open after a failed first
+attempt, or of a reconnect, and it is what keeps a move from being missed.
 
 **Remix**: Rivet's fork of the app's actor, retried while Rivet answers "overloaded", as a fork in
 the namespace is (121 ms on the VPS). The remix's `active` is its source's, so it loads at once,
-without a build, and diverges from there. Rivet answers `duplicate_key` when an earlier
-overloaded try of the same fork made the child, which is success, and when someone else created
-the target after remix looked (a publish, a save, another remix), which is a conflict: the first
-only counts after an overloaded answer.
+without a build, and diverges from there. A remix reads the source's `source`, `releases` and
+`active` as it begins. It guarantees: on success, the target exists and is a copy of the source
+(its three refs were the source's as read then); a target someone else made is never reported as
+this remix's, but a conflict. Rivet answers `duplicate_key` when the target exists. Without an
+earlier overloaded answer, someone else made it: a conflict. After one, whether that try made the
+child is not something Rivet says, so the remix reads the target's refs: equal to the source's as
+read when the remix began, success; different, or unreadable, a conflict. Two remixes of one
+source onto one id at once may then both succeed: the target is the copy each asked for. A publish
+on the source between the read and the fork can make a remix that did copy report a conflict.
 
 **gc**: every release stays reachable from `releases`, so gc never deletes one history names.
 
