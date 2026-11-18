@@ -95,7 +95,8 @@ pub enum ReadError {
     Junk,
     /// The bases deltas still need are over [`Limits::max_base_bytes`].
     BasesTooLarge { max: usize },
-    /// No memory could be had to hold a base of `size` bytes.
+    /// No memory could be had for `size` bytes: the host's limit, not the pusher's fault, so
+    /// never reported as a malformed pack.
     OutOfMemory { size: usize },
     /// The reader's own invariant broke: `what` says which. No input reaches it; it is an
     /// error rather than a panic, or a fallback that would read as valid input, all the same.
@@ -207,7 +208,7 @@ impl fmt::Display for ReadError {
                 "the pack's delta bases need over {} MiB held at once",
                 *max as f64 / MIB
             ),
-            Self::OutOfMemory { size } => write!(f, "no memory to hold a base of {size} bytes"),
+            Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes"),
             Self::Invariant(what) => write!(f, "the pack reader is broken: {what}"),
             Self::MissingBase(id) => write!(f, "unresolvable delta: no base {id}"),
             Self::Unresolved { deltas } => {
@@ -694,10 +695,7 @@ impl Reader {
             .get(e.start..e.end)
             .ok_or(ReadError::Invariant("an entry's stream outside the pack"))?;
         let inflated = zlib::inflate(z, e.size)
-            .map_err(|error| ReadError::Zlib {
-                offset: e.offset,
-                error,
-            })?
+            .map_err(|error| zlib_error(e.offset, error))?
             .data;
         let object = match e.kind {
             Kind::Whole(kind) => Object {
@@ -745,12 +743,8 @@ impl Reader {
             .bases
             .get(&key)
             .ok_or(ReadError::Invariant("a delta resolved without its base"))?;
-        let data = delta::apply(&base.data, delta, self.max_object_bytes).map_err(|error| {
-            ReadError::Delta {
-                offset: e.offset,
-                error,
-            }
-        })?;
+        let data = delta::apply(&base.data, delta, self.max_object_bytes)
+            .map_err(|error| delta_error(e.offset, error))?;
         let id = hash(base.kind, &data);
         // A delta that makes its own base is the same object twice: there is nothing to reuse.
         let encoding = (base.id != id).then_some(Encoding::Delta(Delta {
@@ -765,6 +759,35 @@ impl Reader {
             data,
             encoding,
         })
+    }
+}
+
+/// The error for the zlib stream of the entry at `offset`. Memory the host could not give is
+/// its own error: the pack is not to blame for it.
+fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
+    match error {
+        ZlibError::OutOfMemory { size } => ReadError::OutOfMemory { size },
+        ZlibError::Corrupt
+        | ZlibError::Truncated
+        | ZlibError::TooLarge { .. }
+        | ZlibError::WrongSize { .. }
+        | ZlibError::Deflate
+        | ZlibError::Invariant => ReadError::Zlib { offset, error },
+    }
+}
+
+/// The error for the delta at `offset`, with memory the host could not give its own error, as
+/// in [`zlib_error`].
+fn delta_error(offset: usize, error: DeltaError) -> ReadError {
+    match error {
+        DeltaError::OutOfMemory { size } => ReadError::OutOfMemory { size },
+        DeltaError::Truncated
+        | DeltaError::SizeTooLong
+        | DeltaError::WrongBase { .. }
+        | DeltaError::TooLarge { .. }
+        | DeltaError::CopyOutOfRange
+        | DeltaError::ReservedOp
+        | DeltaError::WrongSize => ReadError::Delta { offset, error },
     }
 }
 
@@ -849,8 +872,7 @@ fn index(
         let stream = body.get(header.start..).ok_or(ReadError::Invariant(
             "an entry's stream starting past the pack",
         ))?;
-        let made =
-            zlib::inflate(stream, size).map_err(|error| ReadError::Zlib { offset: at, error })?;
+        let made = zlib::inflate(stream, size).map_err(|error| zlib_error(at, error))?;
         let end = header
             .start
             .checked_add(made.used)
@@ -859,8 +881,8 @@ fn index(
         match header.kind {
             Kind::Whole(_) => {}
             Kind::OfsDelta(_) | Kind::RefDelta(_) => {
-                let result = delta::result_size(&made.data)
-                    .map_err(|error| ReadError::Delta { offset: at, error })?;
+                let result =
+                    delta::result_size(&made.data).map_err(|error| delta_error(at, error))?;
 
                 check_size(result)?;
                 budget.charge(result)?;
@@ -999,5 +1021,43 @@ impl Bytes<'_> {
         self.rest = rest;
 
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Tests may add, cast, assert and print; clippy.toml allows them the rest.
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::disallowed_macros
+    )]
+
+    use super::*;
+
+    #[test]
+    fn reports_memory_zlib_or_a_delta_could_not_have_as_out_of_memory_not_a_bad_pack() {
+        assert_eq!(
+            zlib_error(12, ZlibError::OutOfMemory { size: 5 }),
+            ReadError::OutOfMemory { size: 5 }
+        );
+        assert_eq!(
+            delta_error(12, DeltaError::OutOfMemory { size: 5 }),
+            ReadError::OutOfMemory { size: 5 }
+        );
+        assert_eq!(
+            zlib_error(12, ZlibError::Corrupt),
+            ReadError::Zlib {
+                offset: 12,
+                error: ZlibError::Corrupt
+            }
+        );
+        assert_eq!(
+            delta_error(12, DeltaError::ReservedOp),
+            ReadError::Delta {
+                offset: 12,
+                error: DeltaError::ReservedOp
+            }
+        );
     }
 }

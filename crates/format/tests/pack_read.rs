@@ -920,22 +920,17 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> Vec<u8> {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
-    use grove_format::delta::DeltaError;
-
     // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped.
     assert_eq!(
         Reader::new(deltas_claiming_2_to_the_55(600), NO_LIMITS).err(),
         Some(ReadError::TotalTooLarge { max: u64::MAX })
     );
 
-    // Three pass the first pass; then no allocator holds what the first one makes. The first
-    // delta starts after the header, the blob's 1-byte entry header and its stream.
+    // Three pass the first pass; then no allocator holds what the first one makes. That is the
+    // host's memory, not a malformed pack: the error is the reader's own, not a delta's.
     assert_eq!(
         read(&deltas_claiming_2_to_the_55(3)).err(),
-        Some(ReadError::Delta {
-            offset: 12 + 1 + deflate(b"x").unwrap().len(),
-            error: DeltaError::OutOfMemory { size: 1 << 55 },
-        })
+        Some(ReadError::OutOfMemory { size: 1 << 55 })
     );
 }
 
