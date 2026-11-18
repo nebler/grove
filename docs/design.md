@@ -6,11 +6,14 @@ object is copied. `grove-store` is the primitive (git's formats, a `Repository` 
 git's smart HTTP). `grove-artifacts` adds Cloudflare Artifacts' rules (namespaces, the lifecycle
 of a repository, tokens, names, limits, error codes). Two hosts run them: `grove-rivet` (Rivet
 actors, this repository) and OpenOrange's `env.ARTIFACTS` binding (Durable Objects).
+`grove-releases` keeps the releases of apps made with Rivet's Dynamic Apps on the store alone
+(see "Releases"); grove-rivet hosts it in an app actor, apart from grove-artifacts.
 
 ```
 grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespace actor, front door)
-     ▲                   ▲
-     └────────────── OpenOrange's binding (Durable Objects)
+  ▲  ▲                   ▲
+  │  └────────────── OpenOrange's binding (Durable Objects)
+  └── grove-releases  <──  grove-rivet (app actor, releases.ts)
 ```
 
 ## Threat model
@@ -167,6 +170,7 @@ later under the name. `info()` is the namespace's `info(name, id)`, a lookup of 
 | a push's object batches | objects in quarantine, no ref moved | `needsGc` on start; gc 1 s after the wake. git's retry pushes again |
 | a push's ref transaction | nothing of it (all or nothing) | the objects wait in quarantine, as above |
 | a file-API commit, `updateRefs` | nothing (one transaction) | none |
+| a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
 | a gc step | some dead back in quarantine, some deleted; the mark | the next gc marks again from what is stored and finishes |
 | a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
 | a make (create, fork, clone) whose runner died | a row whose lease lapses within 60 s, maybe a half-filled repository | grove-rivet: the namespace's next wake makes it a tombstone at once (its runners died with it) and destroys it. OpenOrange: the first binding call after the lease lapsed makes it a tombstone (`doomed`), and the recovery beside that call destroys it. On either host a request for the name after the lease lapsed does the same, and starts over on a new id |
@@ -226,6 +230,72 @@ aborted after 30 s.
 - **Not built:** `import()` from another git server, the REST API, durable events (`branchMoved` is a
   broadcast, not a delivery), shallow clones, protocol v2 for push (git doesn't use it), Cloudflare's
   100,000 entries per folder and per-repo quotas.
+
+## Releases
+
+`grove-releases` (`packages/releases`) is a release store for Rivet's Dynamic Apps
+(`@rivet-dev/dynamic-apps-core` 0.3.2): its `publishRelease`, `loadActiveRelease` and
+`watchActiveRelease` are Dynamic Apps' three hooks, and it adds history, rollback, what changed
+and remix. It uses only the store's direct calls (`commit`, `read`, `list`, `log`, `resolve`,
+`updateRefs`, `diff`). On Rivet each app is one `app` actor keyed by its id (grove-rivet `app.ts`),
+with no git HTTP and nothing of grove-artifacts: no namespace, tokens, names or error codes.
+`releases.ts` is the host (`RivetHost`) and the watch (`RivetWatch`). An app id is Dynamic Apps'
+own rule: a lowercase letter or digit, then lowercase letters, digits and `-`, at most 63.
+
+An app is one repository with three branches:
+
+- `source`: the app's files, one commit per deploy (`saveSource`).
+- `releases`: one commit per release, never rewritten: the artifact's bytes (`artifact`) and its
+  fields (`release.json`, with the `source` commit it was built from). A release's id is its commit.
+- `active`: one commit of `releases`. Moving it activates a release; a rollback moves it back.
+
+**Publish** (`publishRelease`)
+1. Refuse what Dynamic Apps' loader would refuse, so no stored release can fail to load: a
+   `byteLength` that isn't the bytes', an empty artifact, a `hash` that isn't the lowercase hex
+   SHA-256 of the bytes, an app with its own actors (`usesRivetKit`). Then the size limit.
+2. The source: `options.source`, which `deployApp`'s second argument passes on (the commit
+   `saveSource` returned), checked to be on `source`; without it, `source`'s tip.
+3. If the newest release has the same buildId and hash, it is this one (a retry). Otherwise commit
+   the artifact and `release.json` on `releases`, without `expect`, so two publishes both append.
+4. Move `active` from where it was, compare-and-set. The actor broadcasts the move.
+
+A crash between 3 and 4 leaves the release in history and not active ("After a crash"). Two
+publishes at once both store theirs; one moves `active`, the other gets a conflict.
+
+**Load**: `active`'s commit, its `release.json` and `artifact`. Dynamic Apps checks the hash.
+
+**Watch**: the app actor's `branchMoved` events for `refs/heads/active`. RivetKit reconnects a lost
+connection, and events sent meanwhile are lost, so every connection after the watch resolved calls
+`changed`, which reloads. RivetKit gives up a connection to an actor that doesn't exist, so a watch
+on an app nobody published yet looks for its actor every 2 s.
+
+**Remix**: Rivet's fork of the app's actor, retried while Rivet answers "overloaded", as a fork in
+the namespace is (121 ms on the VPS). The remix's `active` is its source's, so it loads at once,
+without a build, and diverges from there.
+
+**gc**: every release stays reachable from `releases`, so gc never deletes one history names.
+
+Limits:
+
+- **An artifact of 10 MiB.** It travels in one action, as base64 made by Buffer: RivetKit's client
+  turns a Uint8Array into base64 a byte at a time (30 MiB took 740 MB of its heap). RivetKit caps a
+  message at 64 KiB in by default; `registry.ts` raises that to 32 MiB, the cap of its BARE
+  encoding, for every actor. An action whose base64 result was 16 MiB still failed (an artifact of
+  12 MiB; 11 MiB loaded). Measured through the actor, three runs each: 1 MiB published in 244 to
+  262 ms and loaded in 120 to 229 ms; 8 MiB in 601 to 688 ms and 328 to 379 ms; 30 MiB is refused.
+  Dynamic Apps' builder allows 64 MiB: a larger artifact is refused at publish, after its build.
+- A deploy's source travels in one action too, as text; Dynamic Apps caps a source at 4 MiB.
+
+Not handled:
+
+- **A remix past Rivet's fork depth** (16 forks of forks): refused with LimitError. There is no
+  clone fallback, as grove-artifacts' fork has; a remix of an app nearer the first works.
+- **Two publishes racing**: both are stored and one is active; the other's caller gets a conflict
+  and nothing retries it.
+- **Apps that define their own actors** (`usesRivetKit`): Dynamic Apps serves them only with a
+  server environment, which this store doesn't keep, so they are refused at publish.
+- Deleting an app, and access control: the hooks trust their caller (the server running Dynamic
+  Apps); app ids come from users and are checked before they name an actor.
 
 ## Not confirmed against Cloudflare
 

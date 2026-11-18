@@ -45,6 +45,18 @@ npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's re
   `/<namespace>/<repo>.git` to the repo's actor.
 - OpenOrange's `env.ARTIFACTS` binding is the other host, on Durable Objects (branch
   `feat/artifacts-binding` of OpenOrange).
+- `packages/releases` (`grove-releases`): releases of apps made with Rivet's Dynamic Apps, on the
+  store's direct calls alone. See "Releases".
+
+## Releases
+
+`grove-releases` is a release store for Rivet's Dynamic Apps (`@rivet-dev/dynamic-apps-core`
+0.3.2): its three hooks keep every deploy, with the source it was built from, and serve one.
+On top: history, what changed between two releases, rollback (one ref move) and remix (Rivet's fork
+of the app's actor, 121 ms; the remix serves at once, without a build). On Rivet each app is one
+`app` actor, apart from the Artifacts API. An artifact is at most 10 MiB, and a remix more than 16
+deep is refused. How it works: [docs/design.md](docs/design.md), "Releases". A demo with the real
+package, a server and a timed script: [demo/dynamic-apps](demo/dynamic-apps).
 
 ## Measured against plain git
 
