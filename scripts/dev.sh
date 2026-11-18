@@ -14,7 +14,7 @@ MEM=${GROVE_MEMORY:-2g}
 # by default, and the pager's caches. A clone reads a repo's whole database through them, so 30
 # awake repos held ~900 MB in grove's process. A 1,024-page VFS cache brings that to ~600 MB at
 # no cost in clone time; GROVE_LOW_MEMORY=1 also shrinks the pager's caches (~400 MB), but the
-# first clone after a push is 2-3 s slower. Undocumented RivetKit 3.1.1 settings (names from its
+# clones after a push are 2-3x slower (docs/perf.md, "tried, not kept"). Undocumented RivetKit 3.1.1 settings (names from its
 # native module, pinned with RivetKit 3.1.1); a repo actor warns at start if RivetKit ignores the
 # page cache's (packages/rivet/src/sqlite-settings.ts). GROVE_SQLITE_DEFAULTS=1 leaves RivetKit's own (README, "Memory").
 SQLITE_ENV="-e RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES=1024"

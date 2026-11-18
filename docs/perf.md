@@ -3,7 +3,122 @@
 What grove costs next to plain git on the same machine, and where grove's time goes.
 `scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
 
-## Now (2026-11-18, commit 15223ed)
+## Now (2026-11-18, commit a650156)
+
+An isolated instance (`grove-mem`, its own engine, 1,500 MiB, test hooks off, dev.sh's default
+SQLite settings) on the VPS, plain git beside it. 1-minute load during the run: min 0.92, median
+2.08, max 4.59. Medians of 5 runs (3 for the asleep and the concurrent clones), the range in brackets.
+
+| metric | grove | plain git | grove / git |
+|---|---|---|---|
+| push, whole repository | 8.8 s (8.8–9.3) | 1.00 s (0.98–1.09) | 8.9x |
+| push, whole repository: server CPU | 14.2 s (13.4–16.8) | 1.36 s (1.26–1.38) | 10.5x |
+| push: storing objects (grove's log) | 6.9 s (6.7–7.1) | | |
+| push, one small commit | 126 ms (116–140) | 71 ms (69–80) | 1.8x |
+| clone, awake | 3.3 s (3.1–4.0) | 0.66 s (0.66–0.66; 0.77 s before `git gc`) | 5.0x |
+| clone, awake: server CPU | 4.0 s (3.7–4.8) | 0.11 s (0.11–0.14) | 37x |
+| clone: planning the pack (grove's log) | 1.5 s (1.4–1.9) | | |
+| clone, asleep (after 45 s idle) | 9.3 s (9.0–9.4) | no such state: 0.66 s | 14x |
+| clone, asleep: server CPU | 12.0 s (11.9–12.1) | | |
+| fetch, one new commit | 141 ms (134–153) | 66 ms (64–76) | 2.1x |
+| fetch, one new commit: server CPU | 136 ms (123–144) | 28 ms (25–29) | 4.9x |
+| ls-remote | 94 ms (86–107) | 43 ms (36–47) | 2.2x |
+| 10 clones at once: total | 22.2 s (22.1–23.2) | 3.0 s (3.0–3.0) | 7.4x |
+| 10 clones at once: server CPU | 35.3 s (35.3–36.8) | 0.84 s (0.83–0.86) | 42x |
+| 10 clones at once: peak memory (container: grove and its engine) | 1,322 MiB (1,292–1,339) | 21 MiB | 63x |
+| fork (server's `forkMs`) | 145 ms (134–149; 1.7 s through `api.ts`, mostly npx) | none | |
+| memory after a push | container 859 MiB (552–1,097), process 428 MiB (389–478) | under 1 MiB | |
+| disk a repository takes | 56 MiB logical; the data dir grew 113 MiB | 10 MiB | 5.6x (logical) |
+
+Against the table before (below, `15223ed`, a load about as high): push 11.4 → 8.8 s, clone
+4.2 → 3.3 s, asleep clone 11.6 → 9.3 s, ten clones 28.7 → 22.2 s. Memory did not move: the
+process after a push 422 → 428 MiB, ten clones 1,378 → 1,322 MiB. Why is the next section.
+
+## Where the memory is (2026-11-18)
+
+Measured with `scripts/perf.sh memory` (grove started with `scripts/perf/memory.cjs` preloaded)
+on a fresh `grove-mem`, at `a650156`, load about 2: each V8 heap of grove's process apart (RivetKit
+runs a worker thread with a heap of its own, about 10 MiB, beside the main thread, where the
+actors run), external and ArrayBuffer memory, the process's RSS and its anonymous part, and the
+engine's process apart. Peaks are sampled every 25 ms in the process, every 50 ms from outside.
+MiB; "heap" is used / total of the main thread's heap.
+
+| when | grove RSS (anon) | heap | ArrayBuffers | other external | engine RSS |
+|---|---|---|---|---|---|
+| idle | 161 (98) | 20 / 40 | 0 | 4 | 60 |
+| peak of express's push | 385 (319) | 91 / 107 | 75 | 4 | 304 |
+| 5 s after it, after a forced GC | 372 (306) | 34 / 52 | 27 | 26 | 213 |
+| peak of one clone | 379 (313) | 66 / 78 | 27 | 4 | 330 |
+| peak of ten clones at once | 567 (501) | 145 / 166 | 173 | 4 | 248 |
+| after them, after a forced GC | 458 | 36 / 72 | 0 | 143 | 240 |
+| 45 s idle: the actor asleep | 171 (105) | 36 / 40 | 0 | 4 | 237 |
+| peak of a clone after sleep | 300 (233) | 55 / 71 | 19 | 4 | 320 |
+
+Where it goes:
+
+- **grove's own live data is small.** V8's sampling heap profiler at a push's peak (heap 88 MiB
+  used) found 10 MiB live; the push holds its pack (10 MiB) and its commits' and trees' bodies for
+  the check (about 15 MiB) besides. At the peak of ten clones it found about 70 MiB live; a heap
+  snapshot after them and a GC, 38 MiB, with no large buffer in it. The rest of the heap and of the
+  ArrayBuffers at a peak is garbage V8 has not collected yet: a push makes about 160 MiB of inflated
+  objects and 150 MiB of deflated ones, and V8 collects ArrayBuffers once some 64 MiB of them
+  accumulate. Cutting copies did not lower the peaks (below, "tried, not kept").
+- **The awake actor's native memory is RivetKit's.** After a push and a forced GC the process's
+  anonymous memory is 306 MiB against 98 idle, while its heaps hold about 60 MiB: some 150 MiB
+  more is native, and goes when the actor sleeps (105 MiB, 30 s after its last request). Part of it
+  V8 counts as "other external": memory RivetKit's native module reports, not an ArrayBuffer, not
+  in a heap snapshot, which survives a GC and grows with the requests under way (16 MiB after one
+  clone, 143 after ten at once) until the actor sleeps. glibc's thresholds
+  (`MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`) changed nothing: the memory is held, not
+  cached by the allocator.
+- **The engine is a process of its own** (RivetKit's, started in the container; on the self-hosted
+  setup, rivet-cp): 60 MiB idle, 300 to 480 MiB once a repository is written and read, and it stays
+  there when the actor sleeps. The container's numbers in the table above include it.
+- **Node and RivetKit idle are 161 MiB RSS** (64 of it mapped files: node and RivetKit's native
+  module). So the goal of a process under 150 MiB at a push's peak is under grove's idle size, and
+  ten clones under 400 MiB is not reachable while RivetKit holds what it holds per request; neither
+  is a change in grove's code. What would move it: RivetKit giving back its per-request native
+  memory when the request ends, and a knob for it; the actor sleeping sooner (RivetKit's 30 s) at
+  the price of asleep clones (9.3 s against 3.3 s).
+
+## What the memory and speed pass gained (2026-11-18)
+
+Each fix on its own, A then B on the same isolated instance (`perf.sh`'s grove half, 3 runs
+each) or with an in-memory store bench (express's pack into `node:sqlite`, A and B interleaved,
+4 runs each, one CPU).
+
+| fix | metric | before | after |
+|---|---|---|---|
+| a commit's ids copied out of its bytes, not sliced (`cd2dbbb`) | live heap of 10 planned clones (bench) | 62.1 MiB | 45.6 MiB |
+| dot-name checks skip names with no `.` or `~` (`ccc6201`) | push; its check | 12.08 s; 4.06 s | 11.32 s; 3.47 s |
+| ... and only names that start with `.`, `g`, `~`, a non-ASCII byte, or hold `\` (`82b91ac`) | push; its check | 12.49 s; 3.68 s | 10.40 s; 2.51 s |
+| one query a table brings a batch's sizes and small bodies to send (`d29e5db`) | clone; its sending | 4.44 s; 2.51 s | 3.80 s; 1.93 s |
+| delta bases 4,096 ids a query (`0755581`) | clone; its planning | 3.69 s; 1.84 s | 3.43 s; 1.51 s |
+
+Tried, not kept:
+
+- **Fewer copies of a clone's bytes** (entries gathered 1 MiB at a time, each side-band group
+  written once): bench clone −3%; at ten clones the ArrayBuffer peak 177 → 162 MiB and RSS
+  567 → 578 MiB, noise.
+- **Deflating delta results on libuv's thread pool**: every result, push +19% and CPU +84%
+  (bench, 3 CPUs: the per-call cost of 18,500 small calls); only those of 32 KiB or more, push
+  −4.9% and CPU +8%.
+- **Inflating each pack entry once**: not built. express's pack inflates to 16 MiB (10 whole,
+  5.5 of deltas), under 1% of a push. The zlib cost is deflating the 148 MiB that deltas resolve
+  to, which only a change to what an `objects` row holds would remove (keep a delta's result
+  undeflated, resolve it on read): a storage change, left.
+- **RivetKit's pager caches at 1 MiB a database and 32 MiB a process** (dev.sh's
+  `GROVE_LOW_MEMORY=1`) as the default (`59b436e`, reverted in `a650156`): the process 5 s after
+  a push 415 → 364 MiB, but a clone right after its push 3.41 → 7.49 s, and the first clones after
+  another repository's push 3.2 → 10.2 and 7.4 s. Its staging-cache TTL of 1 s changes nothing
+  measured; `RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS=2000` no clear change.
+- **Node's `--max-semi-space-size=2`**: the push's heap total 112 → 95 MiB, RSS within noise.
+
+## Earlier runs
+
+The runs that decided the fixes, kept with their numbers.
+
+### Before the memory and speed pass (2026-11-18, `15223ed`)
 
 An isolated instance (`grove-fix`, its own engine, 1,500 MiB, test hooks off) on the VPS, plain git
 beside it. 1-minute load during the run: min 0.55, median 1.87, max 4.81 (the main instance idle
@@ -38,10 +153,6 @@ push's moves, walked to the end). Same machine, one after the other, express's p
 in-memory SQLite 4 times each: the check took 2.67 s at `32f0cde` and 2.88 s with the commit after
 this table's (`63d5f09`: objects that name nothing share one empty list), medians: about 0.2 s of
 a 10 s push, at the same memory.
-
-## Earlier runs
-
-The runs that decided the fixes, kept with their numbers.
 
 ### Before the review's fixes (2026-11-18, `5c78735`)
 
@@ -336,10 +447,14 @@ GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/de
 GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/profiler.cjs" GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
 GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh profile'
 GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'scripts/perf.sh clean'
+# where the memory is: restart grove with memory.cjs preloaded, then
+GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs" GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_MEMORY=1500m GROVE_TEST_HOOKS=0 scripts/dev.sh
+GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 scripts/dev.sh sh 'MEM_PUSHES=1 scripts/perf.sh memory'
 ```
 
 `perf.sh` writes `runs.tsv` (every run), `table.md` (medians and factors), `notes.txt` and
 `load.txt` to `PERF_OUT` (default `/tmp/grove-perf-<time>`); `profile` writes per operation a
-`.cpuprofile`, its summary (`scripts/perf/cpuprofile.mjs`), CPU per thread and `perf` reports.
+`.cpuprofile`, its summary (`scripts/perf/cpuprofile.mjs`), CPU per thread and `perf` reports;
+`memory` writes `memory.txt`.
 Run counts: `RUNS`, `BIG_RUNS`, `SLEEP_RUNS`, `CONC_RUNS`; it refuses the main instance (`grove`)
 unless `PERF_ON_MAIN=1`.

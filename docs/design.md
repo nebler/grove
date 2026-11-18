@@ -214,7 +214,9 @@ aborted after 30 s.
   trigger to mark them) walk their history a level a query on a clone, as before the index.
 - **Namespaces made before incarnation ids (2026-11-16)** are not migrated: their repositories answer
   502, and a namespace with an unfinished make fails on wake.
-- **Memory.** An awake repository holds RivetKit's SQLite page cache (`dev.sh` sets 1,024 pages);
+- **Memory.** An awake repository holds RivetKit's SQLite page cache (`dev.sh` sets 1,024 pages)
+  and some 150 MiB more of RivetKit's native memory after a push, given back when it sleeps
+  (docs/perf.md, "Where the memory is");
   RivetKit's response stream holds what the client hasn't read yet, so a 100 MiB pack to a fast client
   grew grove's process by 73 to 109 MiB.
 - **An early refusal can race the upload.** grove answers 413 to an oversized gzipped fetch without
