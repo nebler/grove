@@ -30,12 +30,14 @@
 )]
 
 use grove_format::delta::{self, DeltaError};
+use grove_format::fsck::{self, FsckError, Special};
 use grove_format::object::{
     Commit, Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash,
     parse_commit, parse_tree,
 };
 use grove_format::pack::{self, At, Limits, ReadError, Reader, Step, Writer};
-use grove_format::pktline::{self, Bound, PktError};
+use grove_format::pktline::{self, Bound, Lines, PktError};
+use grove_format::request::{self, RequestError};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{counting, refusing};
 
@@ -556,4 +558,127 @@ fn a_reader_of_one_delta_keeps_88_bytes_and_80_more_to_note_the_base_it_lacks() 
 
     assert_eq!(answer, Ok(()));
     assert_eq!((noted.allocated, noted.freed), (80, 0));
+}
+
+/// A tree of `pairs` pairs of files, `a00000` then `a00000!` and so on: sorted, and each pair
+/// leaves the first name among the files whose name may come back as a directory's, which the
+/// check keeps until the end.
+fn tree_of_candidates(pairs: usize) -> Vec<u8> {
+    (0..pairs)
+        .flat_map(|i| {
+            let name = format!("a{i:05}");
+
+            [name.clone(), format!("{name}!")]
+        })
+        .flat_map(|name| [b"100644 ", name.as_bytes(), b"\0", &[1; 20]].concat())
+        .collect()
+}
+
+#[test]
+fn names_a_trees_check_cannot_hold_are_out_of_memory() {
+    let tree = tree_of_candidates(8192);
+
+    assert_eq!(fsck::check(ObjectType::Tree, &tree), Ok(()));
+
+    // 8,192 names of 16 bytes each, held as the check goes.
+    let checked = refusing(64 << 10, 0, || fsck::check(ObjectType::Tree, &tree));
+
+    assert_eq!(checked, Err(FsckError::OutOfMemory));
+}
+
+#[test]
+fn a_gitmodules_value_it_cannot_hold_is_out_of_memory() {
+    let blob = [&b"[core]\n\tx = "[..], &vec![b'a'; 128 << 10], b"\n"].concat();
+
+    assert_eq!(fsck::check_special(Special::Gitmodules, &blob), Ok(()));
+
+    let checked = refusing(64 << 10, 0, || {
+        fsck::check_special(Special::Gitmodules, &blob)
+    });
+
+    assert_eq!(checked, Err(FsckError::OutOfMemory));
+}
+
+/// `lines` as pkt-lines and a flush, and read back.
+fn pkt_lines(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut buf: Vec<u8> = lines
+        .iter()
+        .flat_map(|l| pktline::encode(l).unwrap())
+        .collect();
+
+    buf.extend_from_slice(pktline::FLUSH);
+    buf
+}
+
+fn read_lines(buf: &[u8]) -> Lines<'_> {
+    pktline::read(
+        buf,
+        0,
+        Bound {
+            lines: usize::MAX,
+            bytes: usize::MAX,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn commands_it_cannot_hold_are_out_of_memory() {
+    let command = format!("{} {} refs/heads/a\n", ObjectId::ZERO, ObjectId([1; 20]));
+    let buf = pkt_lines(&vec![command.into_bytes(); 2000]);
+    let lines = read_lines(&buf);
+
+    assert_eq!(request::push_commands(&lines).map(|c| c.len()), Ok(2000));
+
+    // Room for the 2,000 commands the lines hold, reserved at once.
+    let read = refusing(64 << 10, 0, || {
+        request::push_commands(&lines).map(|c| c.len())
+    });
+
+    assert_eq!(read, Err(RequestError::OutOfMemory));
+}
+
+#[test]
+fn wants_haves_and_prefixes_it_cannot_hold_are_out_of_memory() {
+    let id = ObjectId([1; 20]);
+    let request = |args: &dyn Fn(usize) -> String, command: &str| {
+        let mut lines = vec![format!("command={command}\n").into_bytes(), Vec::new()];
+
+        lines.extend((0..8192).map(|i| args(i).into_bytes()));
+        lines
+    };
+    let wants = request(&|_| format!("want {id}\n"), "fetch");
+    let haves = request(&|_| format!("have {id}\n"), "fetch");
+    let prefixes = request(&|i| format!("ref-prefix refs/heads/{i}\n"), "ls-refs");
+
+    for lines in [wants, haves, prefixes] {
+        // A delim, written by hand: the second line.
+        let mut buf = pktline::encode(&lines[0]).unwrap();
+
+        buf.extend_from_slice(pktline::DELIM);
+        buf.extend(pkt_lines(&lines[2..]));
+
+        let lines = read_lines(&buf);
+
+        assert!(request::v2(&lines).is_ok());
+
+        let read = refusing(64 << 10, 0, || request::v2(&lines).err());
+
+        assert_eq!(read, Some(RequestError::OutOfMemory));
+    }
+}
+
+#[test]
+fn a_v1_fetchs_wants_it_cannot_hold_are_out_of_memory() {
+    let want = format!("want {}\n", ObjectId([1; 20]));
+    let buf = pkt_lines(&vec![want.into_bytes(); 8192]);
+    let wants = read_lines(&buf);
+    let done = pkt_lines(&[b"done\n".to_vec()]);
+    let negotiation = read_lines(&done);
+
+    assert!(request::v1(&wants, &negotiation).is_ok());
+
+    let read = refusing(64 << 10, 0, || request::v1(&wants, &negotiation).err());
+
+    assert_eq!(read, Some(RequestError::OutOfMemory));
 }
