@@ -97,6 +97,40 @@ class Repo {
     return objects;
   }
 
+  /**
+   * The first base outside the thin pack `thin` that one of its deltas names, in the pack's order,
+   * as git finds it: index-pack completes the pack from this repository (--fix-thin), appending the
+   * bases after its entries, and verify-pack lists every entry's offset and base.
+   */
+  firstBaseOutside(thin: Buffer): string {
+    const dir = mkdtempSync(join(tmpdir(), "grove-napi-thin-"));
+
+    try {
+      const file = join(dir, "thin.pack");
+
+      this.input(thin, "index-pack", "--stdin", "--fix-thin", file);
+
+      // id, type, size, size in pack, offset, and for a delta its depth and base.
+      const entries = this.git("verify-pack", "-v", file)
+        .toString()
+        .split("\n")
+        .map((line) => line.split(/\s+/))
+        .filter((f) => /^[0-9a-f]{40}$/.test(f[0] ?? ""))
+        .map((f) => ({ id: f[0] ?? "", offset: Number(f[4]), base: f[6] }))
+        .toSorted((a, b) => a.offset - b.offset)
+        .slice(0, thin.readUInt32BE(8));
+
+      const inside = new Set(entries.map((e) => e.id));
+      const first = entries.find((e) => e.base !== undefined && !inside.has(e.base))?.base;
+
+      if (first === undefined) throw new Error("git completed no base outside the pack");
+
+      return first;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   remove() {
     rmSync(this.dir, { recursive: true, force: true });
   }
@@ -254,9 +288,9 @@ describe("PackIngest", { skip }, () => {
     const objects = repo.objects();
     const thin = repo.pack(["main", "^main~1"], "--thin");
     const read = readAll(thin, objects);
-    const [first] = read.needs;
+    const first = repo.firstBaseOutside(thin);
 
-    assert.ok(first !== undefined && !read.objects.some((o) => o.id === first));
+    assert.equal(read.needs[0], first);
     assert.ok(read.objects.some((o) => o.delta?.base === first));
 
     for (const o of read.objects) assert.deepEqual(asRead(o), asGit(o.id, objects.get(o.id) ?? { kind: "blob", data: Buffer.alloc(0) }));
