@@ -7,8 +7,9 @@ import { type ZlibOptions, inflateSync } from "node:zlib";
 import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
 import { applyDelta, readVarint } from "./delta.js";
-import { type ObjectType, hashObject } from "./objects.js";
+import type { ObjectType } from "./objects.js";
 import { type StoredDelta, type StoredObject, NUM_TYPE, OFS_DELTA, REF_DELTA } from "./pack.js";
+import { hashObject } from "./switch.js";
 import { bounded, compress, decompress, inflateOptions } from "./zlib.js";
 
 /** The most one pack entry, or what a delta makes, may be (the per-file limit), and how many a pack may hold. */

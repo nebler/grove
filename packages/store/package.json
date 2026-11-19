@@ -9,6 +9,9 @@
     ".": "./src/index.ts",
     "./testing": "./test/sqlite.ts"
   },
+  "dependencies": {
+    "grove-format-napi": "workspace:*"
+  },
   "scripts": {
     "test": "tsx --test 'test/**/*.test.ts'"
   }

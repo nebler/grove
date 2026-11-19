@@ -2,8 +2,9 @@
 // is also its body in a packfile; the delta it was pushed as is kept beside it, so the packs we
 // send can reuse it.
 import { type Db, type Tx, putParents } from "./db.js";
-import { type ObjectType, hashObject } from "./format/objects.js";
+import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
+import { hashObject } from "./format/switch.js";
 import { compress, decompress } from "./format/zlib.js";
 import type { Sql } from "./sql.js";
 
