@@ -18,6 +18,7 @@
     "build:release": "../../scripts/build-addon.sh --release",
     "test": "tsx --test 'test/*.test.ts'",
     "bench": "tsx scripts/bench.ts",
-    "bench:ingest": "tsx scripts/ingest-bench.ts"
+    "bench:ingest": "tsx scripts/ingest-bench.ts",
+    "memory:hostile": "tsx scripts/hostile-memory.ts"
   }
 }
