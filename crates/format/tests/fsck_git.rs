@@ -73,6 +73,21 @@ const BY_PLATFORM: &[(&str, bool, bool)] = &[
         true,
     ),
     (".gitmodules: 0xff after a CR, then a bad name", false, true),
+    (
+        ".gitmodules: 0xff after a bare key, under a bad name",
+        false,
+        true,
+    ),
+    (
+        ".gitmodules: 0xff after the spaces after a key, under a bad name",
+        false,
+        true,
+    ),
+    (
+        ".gitmodules: 0xff after a backslash in a value, under a bad name",
+        false,
+        true,
+    ),
 ];
 
 /// Whether this platform's C `char`, which git reads a `.gitmodules` through, is signed.
@@ -601,6 +616,11 @@ const MODULES: &[(&str, &[u8])] = &[
     ("0xff after a url going above its root", b"[submodule \"x\"]\n\turl = https://h/..\xff\n"),
     ("0xff after a backslash, then a path that is an option", b"[submodule \"x\"]\n\tpath = \\\xff-x\n"),
     ("0xff after a CR, then a bad name", b"[submodule \"x\"]\n\r\xff\n[submodule \"..\"]\n\tpath = y\n"),
+    // Signed: 0xff ends a key's name, so the key is bare (or, after a backslash, a value goes on
+    // past the end of the line), and the bad name is checked. Unsigned: a line git cannot parse.
+    ("0xff after a bare key, under a bad name", b"[submodule \"..\"]\n\tpath\xff\n"),
+    ("0xff after the spaces after a key, under a bad name", b"[submodule \"..\"]\n\tx \xff\n"),
+    ("0xff after a backslash in a value, under a bad name", b"[submodule \"..\"]\n\tx = \\\xff\n"),
     // A reviewer's probe: schemes, relative urls, headers, line ends, ports and paths.
     ("an ftp url with an escaped newline", b"[submodule \"x\"]\n\turl = ftp://h/%0a\n"),
     ("an ftps url with port 0", b"[submodule \"x\"]\n\turl = ftps://h:0/x\n"),
@@ -854,7 +874,7 @@ fn agrees_with_git_fsck_on_every_spelling_of_the_special_names_and_on_what_the_f
     let verdicts = judged(&template, &cases);
 
     assert_eq!(disagreements(&verdicts), Vec::<String>::new());
-    assert_eq!(verdicts.len(), 154);
+    assert_eq!(verdicts.len(), 157);
 }
 
 #[test]

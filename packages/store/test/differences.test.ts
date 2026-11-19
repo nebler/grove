@@ -127,6 +127,9 @@ describe("pushes of a .gitmodules with 0xff, which git judges by its platform's 
     // Signed: a CR drops the 0xff after it, and git reads on to the name. Unsigned: a line git
     // cannot parse.
     ["0xff after a CR, then a bad name", '[submodule "x"]\n\r\xff\n[submodule ".."]\n\tpath = y\n', false, true],
+    // Signed: 0xff ends a key's name, so `path` is a bare key and the bad name is checked.
+    // Unsigned: a line git cannot parse, which it only notes.
+    ["0xff after a bare key, under a bad name", '[submodule ".."]\n\tpath\xff\n', false, true],
     // Signed: the end of the file, or a quote left open. Unsigned: the bad name, the path "-x\xff".
     ["0xff, then a bad name", '[submodule "a"]\n\tpath = x\xff\n[submodule ".."]\n\tpath = x\n', true, false],
     ["0xff in a quoted path that is an option", '[submodule "x"]\n\tpath = "-x\xff"\n', true, false],

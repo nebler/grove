@@ -76,6 +76,18 @@ const DIFFERS: &[(&str, &str)] = &[
         "git differs: 0xff after a CR, then a bad name",
         "disallowed submodule name",
     ),
+    (
+        "git differs: 0xff after a bare key, under a bad name",
+        "disallowed submodule name",
+    ),
+    (
+        "git differs: 0xff after the spaces after a key, under a bad name",
+        "disallowed submodule name",
+    ),
+    (
+        "git differs: 0xff after a backslash in a value, under a bad name",
+        "disallowed submodule name",
+    ),
 ];
 
 /// The problems whose TypeScript text goes on with the bytes at fault, after a space or a
@@ -227,7 +239,7 @@ fn gives_the_typescripts_answer_on_every_case_but_where_it_follows_git() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(all.len(), 922);
+    assert_eq!(all.len(), 925);
 }
 
 #[test]
