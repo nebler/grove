@@ -953,8 +953,14 @@ export function readFetchV1(body: Buffer, meter: Meter): FetchV1 {
  * Whether a ref may be named `name`, in a move that deletes it (`deleting`) or any other: git's
  * check-ref-format, from the implementation GROVE_FORMAT chose. The TypeScript's takes a ref of
  * one part under refs/ (refs/x) in any move; the Rust's, as git's receive-pack, only to delete it.
+ *
+ * A string that is not well-formed (a lone surrogate) is no name in every mode, before either
+ * looks at it: it has no UTF-8, and SQLite, like Buffer.from, would store it with U+FFFD in the
+ * surrogate's place, another name than the one asked for.
  */
 export function validRefName(name: string, deleting = false): boolean {
+  if (!name.isWellFormed()) return false;
+
   if (addon === undefined) return tsValidRefName(name);
 
   const rust = () => rustCall(() => addon.validRefName(Buffer.from(name), deleting));
