@@ -398,6 +398,59 @@ fn object_cases(b: &Base) -> Vec<Case> {
                 "tree {t}\nauthor t <t@t> 9223372036854775808 +0000\ncommitter {WHO}"
             )),
         ),
+        // A reviewer's probe: idents, dates and tags at their edges.
+        case(
+            "an author with an empty name",
+            Commit,
+            commit(&format!("tree {t}\nauthor  <t@t> 0 +0000\ncommitter {WHO}")),
+        ),
+        case(
+            "an author with an empty email",
+            Commit,
+            commit(&format!("tree {t}\nauthor t <> 0 +0000\ncommitter {WHO}")),
+        ),
+        case(
+            "a time zone of -9999",
+            Commit,
+            commit(&format!(
+                "tree {t}\nauthor t <t@t> 0 -9999\ncommitter {WHO}"
+            )),
+        ),
+        case(
+            "a date of 2^64 - 1",
+            Commit,
+            commit(&format!(
+                "tree {t}\nauthor t <t@t> 18446744073709551615 +0000\ncommitter {WHO}"
+            )),
+        ),
+        case(
+            "a date of 2^64",
+            Commit,
+            commit(&format!(
+                "tree {t}\nauthor t <t@t> 18446744073709551616 +0000\ncommitter {WHO}"
+            )),
+        ),
+        case(
+            "a tag whose name is no ref name",
+            Tag,
+            format!("object {c}\ntype commit\ntag a..b\ntagger {WHO}\n\nt\n").into_bytes(),
+        ),
+        case(
+            "a tag with a header after its tagger",
+            Tag,
+            format!("object {c}\ntype commit\ntag v1\ntagger {WHO}\nextra x\n\nt\n").into_bytes(),
+        ),
+        case(
+            "a tag with two taggers",
+            Tag,
+            format!("object {c}\ntype commit\ntag v1\ntagger {WHO}\ntagger {WHO}\n\nt\n")
+                .into_bytes(),
+        ),
+        case(
+            "a tag with a line after its name that is no tagger",
+            Tag,
+            format!("object {c}\ntype commit\ntag v1\ntaggerx\n\nt\n").into_bytes(),
+        ),
         case(
             "a date of a million digits",
             Commit,
@@ -452,6 +505,19 @@ const GIT_NAMES: &[&[u8]] = &[
     ".g\u{206a}it".as_bytes(),
     b".git\xff",
     b".gi\xc0\xaf",
+    ".git\u{200c}x".as_bytes(),
+    b"git~10",
+    b"a\\b\\git~1",
+];
+
+/// Spellings of `.gitmodules`, as files holding a bad name, which git checks only for the real
+/// aliases.
+const MODULES_FILES: &[&str] = &[
+    "g~123456",
+    "gi7eba~1234",
+    ".gitmodules\\",
+    "~1234567",
+    "x\\~1234567",
 ];
 
 /// `.gitattributes` spellings, as directories.
@@ -512,6 +578,29 @@ const MODULES: &[(&str, &[u8])] = &[
     ("a form feed before a section header", b"\x0c[submodule \"..\"]\n\tpath = x\n"),
     ("an escaped newline before a relative url's colon", b"[submodule \"x\"]\n\turl = ../x%0a:evil\n"),
     ("0xff after a url going above its root", b"[submodule \"x\"]\n\turl = https://h/..\xff\n"),
+    // A reviewer's probe: schemes, relative urls, headers, line ends, ports and paths.
+    ("an ftp url with an escaped newline", b"[submodule \"x\"]\n\turl = ftp://h/%0a\n"),
+    ("an ftps url with port 0", b"[submodule \"x\"]\n\turl = ftps://h:0/x\n"),
+    ("an https:: url without a scheme after it", b"[submodule \"x\"]\n\turl = https::h/x\n"),
+    ("an uppercase scheme, which git hands to no curl", b"[submodule \"x\"]\n\turl = HTTPS://h/%0a\n"),
+    ("a relative url of backslashes", b"[submodule \"x\"]\n\turl = .\\..\\:x\n"),
+    ("a relative url of backslashes before a slash", b"[submodule \"x\"]\n\turl = ..\\..\\/x\n"),
+    ("a section of submodule and a dot", b"[submodule.]\n\tpath = x\n"),
+    ("a section header broken by a newline", b"[submodule\n\"..\"]\n\tpath = x\n"),
+    ("CR-only lines with a bad url", b"[submodule \"a\"]\r\turl = -x\r"),
+    ("a partial BOM, then a bad name", b"\xef\xbb[submodule \"..\"]\n\tpath = x\n"),
+    ("a url with an empty port", b"[submodule \"x\"]\n\turl = https://h:/x\n"),
+    ("a url with port 000", b"[submodule \"x\"]\n\turl = https://h:000/x\n"),
+    ("a url with port 0443", b"[submodule \"x\"]\n\turl = https://h:0443/x\n"),
+    ("an https url with port 080", b"[submodule \"x\"]\n\turl = https://h:080/x\n"),
+    ("a url with port 065535", b"[submodule \"x\"]\n\turl = https://h:065535/x\n"),
+    ("a url with a user and no host", b"[submodule \"x\"]\n\turl = https://u@/x\n"),
+    ("an IPv6 url with bytes after its bracket", b"[submodule \"x\"]\n\turl = https://[::1]x/x\n"),
+    ("a url going above its root after a .", b"[submodule \"x\"]\n\turl = https://h/./..\n"),
+    ("a url whose .. removes an empty segment", b"[submodule \"x\"]\n\turl = https://h//..\n"),
+    ("a url going above its root through a half-escaped ..", b"[submodule \"x\"]\n\turl = https://h/.%2E/..\n"),
+    ("a url with .. in its query", b"[submodule \"x\"]\n\turl = https://h?/..\n"),
+    ("a url with an escaped slash before ..", b"[submodule \"x\"]\n\turl = https://h/%2f..\n"),
     ("an http:: url of a file:// url without a host", b"[submodule \"x\"]\n\turl = http::file:///x\n"),
     ("an http:: url of file:// alone", b"[submodule \"x\"]\n\turl = http::file://\n"),
     ("an https:: url of a FILE:// url with a user and no host", b"[submodule \"x\"]\n\turl = https::FILE://u@/x\n"),
@@ -583,6 +672,14 @@ fn name_cases(b: &Base) -> Vec<Case> {
         let what = format!("a directory named {:?}", String::from_utf8_lossy(name));
 
         cases.push(case(&what, ObjectType::Tree, one("40000", name, b.tree)));
+    }
+
+    for name in MODULES_FILES {
+        cases.push(file(
+            &format!("a file named {name} with a bad name"),
+            name,
+            b"[submodule \"..\"]\n\tpath = x\n",
+        ));
     }
 
     for name in ATTRIBUTES_NAMES {
@@ -709,7 +806,7 @@ fn agrees_with_git_fsck_on_commits_tags_and_trees_well_formed_and_not() {
     let verdicts = judged(&template, &cases);
 
     assert_eq!(disagreements(&verdicts), Vec::<String>::new());
-    assert_eq!(verdicts.len(), 61);
+    assert_eq!(verdicts.len(), 70);
 }
 
 #[test]
@@ -720,7 +817,7 @@ fn agrees_with_git_fsck_on_every_spelling_of_the_special_names_and_on_what_the_f
     let verdicts = judged(&template, &cases);
 
     assert_eq!(disagreements(&verdicts), Vec::<String>::new());
-    assert_eq!(verdicts.len(), 114);
+    assert_eq!(verdicts.len(), 144);
 }
 
 #[test]
