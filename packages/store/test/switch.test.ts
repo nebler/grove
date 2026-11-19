@@ -92,7 +92,8 @@ describe("a Rust error in the store", () => {
     if (!addon) return;
 
     const limits = { maxPackBytes: 1 << 20, maxObjectBytes: 1 << 20, maxObjects: 10, maxTotalBytes: 1 << 20, maxBaseBytes: 1 << 20 };
-    const blameOf = (call: () => unknown) => {
+
+    const blameOf = (call: () => void): string => {
       try {
         call();
 
@@ -101,11 +102,12 @@ describe("a Rust error in the store", () => {
         return e instanceof Error && "blame" in e ? String(e.blame) : String(e);
       }
     };
+
     const refused = new addon.PackIngest(limits, Buffer.from("not a pack at all, not at all, not"));
     const closed = new addon.PackIngest(limits, Buffer.alloc(0));
 
     closed.close();
-    assert.deepEqual([blameOf(() => refused.step(1)), blameOf(() => closed.step(1)), blameOf(() => new addon.PackIngest({ ...limits, maxObjects: 0.5 }, Buffer.alloc(0)))], ["input", "host", "host"]);
+    assert.deepEqual([blameOf(() => void refused.step(1)), blameOf(() => void closed.step(1)), blameOf(() => void new addon.PackIngest({ ...limits, maxObjects: 0.5 }, Buffer.alloc(0)))], ["input", "host", "host"]);
   });
 });
 
