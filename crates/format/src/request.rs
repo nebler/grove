@@ -886,14 +886,6 @@ fn lines_of(body: &[u8], start: usize, bound: Bound) -> Result<(Lines<'_>, Bound
     Ok((lines, counted))
 }
 
-/// `error`, refused after `spent` was counted.
-fn refused(spent: Bound) -> impl Fn(RequestError) -> Refused {
-    move |error| Refused {
-        error: BodyError::Request(error),
-        spent,
-    }
-}
-
 /// Reads a push's body: its commands, as [`push_commands`] reads them, from the pkt-lines up to
 /// the first flush, within `bound`. The pack begins at `end`. The commands borrow from `body`.
 ///
@@ -905,7 +897,10 @@ pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, Re
     let (lines, spent) = lines_of(body, 0, bound)?;
 
     Ok(Body {
-        request: push_commands(&lines).map_err(refused(spent))?,
+        request: push_commands(&lines).map_err(|error| Refused {
+            error: BodyError::Request(error),
+            spent,
+        })?,
         end: lines.end,
         spent,
     })
@@ -922,7 +917,10 @@ pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, Refused> {
     let (lines, spent) = lines_of(body, 0, bound)?;
 
     Ok(Body {
-        request: v2(&lines).map_err(refused(spent))?,
+        request: v2(&lines).map_err(|error| Refused {
+            error: BodyError::Request(error),
+            spent,
+        })?,
         end: lines.end,
         spent,
     })
@@ -966,7 +964,10 @@ pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, Refused> {
     let spent = sum(first, then).map_err(broken)?;
 
     Ok(Body {
-        request: v1(&wants, &negotiation).map_err(refused(spent))?,
+        request: v1(&wants, &negotiation).map_err(|error| Refused {
+            error: BodyError::Request(error),
+            spent,
+        })?,
         end: negotiation.end,
         spent,
     })
