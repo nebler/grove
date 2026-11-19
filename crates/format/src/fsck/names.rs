@@ -153,7 +153,7 @@ fn eq_folded(bytes: &[u8], word: &[u8]) -> bool {
 }
 
 /// What follows `word` at the start of `name`, ignoring case, as git's strncasecmp reads it:
-/// a name that ends early differs from `word`.
+/// a name that ends early differs from `word`. It borrows from `name`.
 fn strip_folded<'a>(name: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
     let (start, rest) = name.split_at_checked(word.len())?;
 
@@ -214,7 +214,7 @@ fn is_ntfs_dot(name: &[u8], word: &[u8], hash: &[u8; 6]) -> bool {
     only_spaces_and_periods(name.get(i..).unwrap_or_default(), b":")
 }
 
-/// Where each part after a backslash starts: NTFS reads `a\b` as a path.
+/// Each part of `name` after a backslash, borrowing from it: NTFS reads `a\b` as a path.
 fn after_backslashes(name: &[u8]) -> impl Iterator<Item = &[u8]> {
     name.iter()
         .enumerate()

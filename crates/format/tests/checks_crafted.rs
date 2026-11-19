@@ -728,6 +728,14 @@ fn a_v2_request_is_refused_where_git_refuses_it() {
         RequestError::UnknownCapability { line: 0 }
     );
     assert_eq!(
+        refused(&[b"object-formats\n"]),
+        RequestError::UnknownCapability { line: 0 }
+    );
+    assert_eq!(
+        refused(&[b"object-format\n"]),
+        RequestError::ObjectFormat { line: 0 }
+    );
+    assert_eq!(
         refused(&[b"object-format=sha256\n", b"command=fetch\n"]),
         RequestError::ObjectFormat { line: 0 }
     );

@@ -221,6 +221,7 @@ pub struct Command<'a> {
 }
 
 /// Reads a push's commands, as git's `read_head_info` does, from the lines before the pack.
+/// The commands borrow from the lines (`'a`); the list of them is the caller's.
 ///
 /// git also takes a shallow client's `shallow` lines and a signed push's certificate here;
 /// grove advertises neither, and reads either as a bad command, as the TypeScript does.
@@ -330,7 +331,7 @@ impl Prefixes<'_> {
 }
 
 /// Reads a protocol v2 request: its command and capabilities up to a delim, then the
-/// command's arguments up to the flush.
+/// command's arguments up to the flush. What it returns borrows from the lines (`'a`).
 ///
 /// # Errors
 ///
@@ -374,7 +375,7 @@ pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
             });
         } else if data == b"agent" || data.starts_with(b"agent=") {
             // What the client is: nothing to act on.
-        } else if data.starts_with(b"object-format") {
+        } else if data == b"object-format" || data.starts_with(b"object-format=") {
             // git wants a value, and its own.
             if data != b"object-format=sha1" {
                 return Err(RequestError::ObjectFormat { line });
@@ -398,6 +399,8 @@ enum Requested {
 }
 
 /// git's `ls_refs`: `peel`, `symrefs`, `unborn` and `ref-prefix <prefix>`, and nothing else.
+/// `args` are lines (`'a`) and their index among all the request's; the prefixes kept borrow
+/// from the lines.
 fn ls_refs<'a, 'l>(
     args: impl Iterator<Item = (usize, &'l Line<'a>)>,
 ) -> Result<LsRefs<'a>, RequestError>
@@ -528,7 +531,8 @@ pub struct V1<'a> {
 }
 
 /// Reads a protocol v0/v1 fetch: `wants`, the lines up to the first flush, and `negotiation`,
-/// the lines after it, as git's `receive_needs` and `get_common_commits` read them.
+/// the lines after it, as git's `receive_needs` and `get_common_commits` read them. The
+/// capabilities borrow from the wants' lines (`'a`).
 ///
 /// git takes a capability from any want, not only the first: `ofs-delta` and the framing are
 /// read so. With no wants, git reads no further and sends nothing: then `negotiation` is not

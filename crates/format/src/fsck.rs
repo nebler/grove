@@ -15,6 +15,11 @@
 //! which blobs a tree gives those names ([`special_files`]): git checks them as it meets them
 //! in a walk, whatever else names the same blob.
 //!
+//! Where git and the TypeScript differ, this follows git: it takes a date of 2^63 - 1, which
+//! git's `date_overflows` takes; it reads a vertical tab and a form feed in a `.gitmodules` as
+//! any other byte, as git's `isspace` does; and it leaves an escape before a relative url's
+//! first colon undecoded, as git's `url_decode` does.
+//!
 //! In a few corners this is stricter than git, as the TypeScript is:
 //!
 //! - an id in uppercase hex in a commit or a tag, which git reads;
@@ -685,6 +690,7 @@ fn order<'a>(
     })
 }
 
+/// Adds `name`, which borrows from the tree (`'a`), to the files kept.
 fn push_candidate<'a>(candidates: &mut Vec<&'a [u8]>, name: &'a [u8]) -> Result<(), FsckError> {
     candidates
         .try_reserve(1)
@@ -749,7 +755,8 @@ pub struct SpecialFiles<'a> {
 }
 
 /// The blobs the tree `data` names `.gitmodules` or `.gitattributes` (in any spelling git
-/// reads as those) and that are not symbolic links, whose content git checks too. Meant for a
+/// reads as those) and that are not symbolic links, whose content git checks too. The iterator
+/// borrows `data`. Meant for a
 /// tree [`check`] accepts: of any other it gives the special files before the first entry that
 /// does not parse, then nothing.
 pub fn special_files(data: &[u8]) -> SpecialFiles<'_> {
