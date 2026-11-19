@@ -12,7 +12,10 @@
 //!
 //! It also counts, while [`counting`] runs a call, the bytes the call allocates and frees on
 //! the test's thread, and the most it held at once, so a test can check what a value the call
-//! returns holds and what the call needed on its way.
+//! returns holds and what the call needed on its way. The Node addon's counting build
+//! (`crates/format-napi`, feature `counting`) has it as its global allocator too: JavaScript's
+//! calls cannot be handed to [`counting`] as a closure, so [`recount`] starts and reads a count
+//! between them, and [`uncounted`] leaves out what a call within one does.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -169,4 +172,57 @@ pub fn refusing<T>(at_least: usize, pass: usize, call: impl FnOnce() -> T) -> T 
     let _lift = Lift;
 
     call()
+}
+
+/// Starts a count on this thread from nothing, as [`counting`] does, and returns the one it
+/// replaces, if one was kept: for calls that cannot be run inside [`counting`], such as
+/// JavaScript's calls into the addon, counted from one call of this to the next.
+pub fn recount() -> Option<Count> {
+    COUNT.replace(Some(Count {
+        allocated: 0,
+        freed: 0,
+        peak: 0,
+    }))
+}
+
+/// Runs `call` with the count on this thread, if one is kept, left as it was: what `call`
+/// allocates and frees is not in it. The count is put back before this returns, or unwinds.
+pub fn uncounted<T>(call: impl FnOnce() -> T) -> T {
+    /// Puts the count back when dropped, on return and on unwinding alike.
+    struct Resume(Option<Count>);
+
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            COUNT.set(self.0);
+        }
+    }
+
+    let _resume = Resume(COUNT.take());
+
+    call()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COUNT, Count, recount, uncounted};
+
+    #[test]
+    fn recount_counts_from_one_call_to_the_next_and_uncounted_leaves_its_call_out() {
+        // A test's thread starts with no count.
+        let none = recount();
+        let kept = vec![1u8; 100];
+        let left_out = uncounted(|| vec![1u8; 1000]);
+        let counted = recount();
+
+        COUNT.set(None);
+
+        let expected = Count {
+            allocated: 100,
+            freed: 0,
+            peak: 100,
+        };
+
+        assert_eq!((none, counted), (None, Some(expected)));
+        drop((kept, left_out));
+    }
 }

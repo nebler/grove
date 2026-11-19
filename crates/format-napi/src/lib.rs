@@ -32,10 +32,25 @@
 //! What the addon allocates in Rust beside the core (whose allocations AGENTS.md states): napi's
 //! glue makes a `String` of a type's or a special file's name (which the store passes, at most
 //! 13 bytes), a C string of each of the five names it reads of a [`PackLimits`], and a box for a
-//! [`PackIngest`], once a read; for each byte vector it hands out, a box of 16 bytes (up to three
-//! an object, so a batch's are bounded by its objects, which its budget bounds); and an error or
-//! a panic, its message. No id or type name is written to the heap: each is made a JavaScript
-//! string from the stack or a static name.
+//! [`PackIngest`], once a read; when it makes a [`PackIngest`] (`CallbackInfo::_construct` in
+//! napi-rs 2.16.17's `bindgen_runtime/callback_info.rs`), a reference-counted cell for the
+//! instance's finalizer (an `Rc`, 32 bytes on 64 bits), freed when V8 collects the instance
+//! (`raw_finalize_unchecked`), and an entry in a thread-local `HashMap` of every instance
+//! (`REFERENCE_MAP`, `Reference::add_ref` in `js_values/value_ref.rs`), removed then too, whose
+//! table may grow, and never shrinks, to hold the most instances alive at once on the thread
+//! (one per reader not yet collected, closed or not): both are bounded by readers, not by a
+//! pack's objects; for each non-empty byte vector it hands out, a box of 16 bytes
+//! (`Env::create_arraybuffer_with_data`; up to three an object, so a batch's are bounded by its
+//! objects, which its budget bounds), freed with the vector when V8 collects its `ArrayBuffer`;
+//! and an error or a panic, its message. No id or type name is written to the heap: each is made
+//! a JavaScript string from the stack or a static name.
+//!
+//! A test holds a step to that: `test/allocations.test.ts` counts, in the counting build
+//! (feature `counting`, `scripts/build-addon.sh --counting`, whose global allocator is
+//! `crates/format-alloc-tests`'), every Rust allocation from JavaScript's call of `step` to its
+//! return but the core's own, napi's glue for the method included, and requires a box of 16
+//! bytes for each byte vector handed out and nothing else. The rest of the list rests on reading
+//! napi-rs 2.16.17's source, at the functions named.
 
 use grove_format::fsck::{self, Special};
 use grove_format::object::{ObjectType, hash};
@@ -242,7 +257,7 @@ impl PackIngest {
                 .map_err(|e| thrown(env, &e))?;
 
             self.call(env, |ingest| {
-                let batch = ingest.step(budget).map_err(Failed::Core)?;
+                let batch = core_step(ingest, budget).map_err(Failed::Core)?;
 
                 js_batch(env, batch).map_err(Failed::Handing)
             })
@@ -369,6 +384,54 @@ impl ObjectFinalize for PackIngest {
 
         Ok(())
     }
+}
+
+/// The core's step. The counting build leaves what it allocates out of the count: that is the
+/// core's own account (AGENTS.md), and the count is of what the addon and napi's glue add.
+#[cfg(feature = "counting")]
+fn core_step(ingest: &mut Ingest, budget: usize) -> StdResult<Batch, IngestError> {
+    grove_format_alloc_tests::uncounted(|| ingest.step(budget))
+}
+
+/// The core's step.
+#[cfg(not(feature = "counting"))]
+fn core_step(ingest: &mut Ingest, budget: usize) -> StdResult<Batch, IngestError> {
+    ingest.step(budget)
+}
+
+/// In the counting build only: what Rust allocated and freed on this thread since the last call,
+/// and the most it held at once, in bytes (`{ allocated, freed, peak }`), leaving out the core's
+/// steps; then it counts again from nothing. The first call, with nothing counted yet, gives
+/// zeros. The count is read before anything of this call's own is made, and started again after.
+#[cfg(feature = "counting")]
+#[napi]
+pub fn recount(env: Env) -> Result<JsObject> {
+    use grove_format_alloc_tests::{Count, recount, uncounted};
+
+    unwound(env, || {
+        let count = recount().unwrap_or(Count {
+            allocated: 0,
+            freed: 0,
+            peak: 0,
+        });
+
+        // Made uncounted: the next count is of what JavaScript calls next.
+        uncounted(|| {
+            let mut out = env.create_object()?;
+
+            for (name, n) in [
+                ("allocated", count.allocated),
+                ("freed", count.freed),
+                ("peak", count.peak),
+            ] {
+                let n = js_size(n, name).map_err(|e| thrown(env, &e))?;
+
+                out.set_property(key(env, name)?, env.create_double(n)?)?;
+            }
+
+            Ok(out)
+        })
+    })
 }
 
 /// How a call on a kept reader failed. Generic over the error only so that the unit tests can

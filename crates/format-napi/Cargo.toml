@@ -13,6 +13,14 @@ crate-type = ["cdylib"]
 grove-format = { path = "../format" }
 napi = { version = "=2.16.17", default-features = false, features = ["napi1"] }
 napi-derive = "=2.16.13"
+# Only in the counting build (the feature below).
+grove-format-alloc-tests = { path = "../format-alloc-tests", optional = true }
+
+# A build for one test, never shipped: the counting allocator of crates/format-alloc-tests as the
+# global allocator, and an export, `recount`, that reads what it counted
+# (`scripts/build-addon.sh --counting`; crates/format-napi/test/allocations.test.ts).
+[features]
+counting = ["dep:grove-format-alloc-tests"]
 
 [build-dependencies]
 napi-build = "=2.6.0"
