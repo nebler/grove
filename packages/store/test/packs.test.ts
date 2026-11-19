@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { LimitError } from "../src/errors.js";
 import { hashObject } from "../src/format/objects.js";
-import { ingestPack } from "../src/format/pack-read.js";
+import { ingestPack } from "../src/format/switch.js";
 import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
 import { pushMeter } from "../src/meter.js";
 
@@ -31,7 +31,8 @@ describe("a pushed pack's bounds", () => {
     const zeros = deflateSync(Buffer.alloc(32 << 20));
     const r = await ingest(pack(Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])));
 
-    assert.ok(r.error instanceof LimitError && /inflates to over 1024 MiB/.test(r.error.message), String(r.error));
+    // "the request inflates to over 1024 MiB" in the TypeScript's words, "the pack costs over 1024 MiB to read" in the Rust's.
+    assert.ok(r.error instanceof LimitError && /over 1024 MiB/.test(r.error.message), String(r.error));
     assert.equal(r.handed, 0);
   });
 

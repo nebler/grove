@@ -6,8 +6,7 @@ import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
 import { applyDelta, readVarint } from "../src/format/delta.js";
-import { fsckObject } from "../src/format/fsck.js";
-import { ingestPack } from "../src/format/pack-read.js";
+import { fsckObject, ingestPack, modeOf } from "../src/format/switch.js";
 import { readPktLines } from "../src/format/pktline.js";
 import { validRefName } from "../src/refs.js";
 import { entryHead, pack } from "./packs.js";
@@ -22,6 +21,9 @@ const tried = <T>(parse: () => T | Promise<T>): Attempt => async () => {
   await parse();
 };
 
+// Where the Rust follows git and the TypeScript does not, what a test expects depends on which runs.
+const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+
 // 149 bytes that summed as git's varint make NaN: 0x80 a byte until 2^shift is Infinity, then a zero.
 const NAN_VARINT = [...Array.from({ length: 148 }, () => 0x80), 0];
 
@@ -34,10 +36,14 @@ describe("numbers read from what callers send", () => {
       ["a delta's size: 149 bytes making NaN", tried(() => readVarint(Buffer.from(NAN_VARINT), 0)), /over 8 bytes/],
       ["a delta's size: 8 bytes past 2^53", tried(() => readVarint(Buffer.from([...Array.from({ length: 7 }, () => 0xff), 0x7f]), 0)), /past 2\^53/],
       ["a delta's result size, when applied", tried(() => applyDelta(Buffer.alloc(0), Buffer.from([0, ...NAN_VARINT]))), /over 8 bytes/],
-      ["a pack entry's size over 8 bytes", tried(() => ingest(pack([[Buffer.from([0xb0, ...Array.from({ length: 7 }, () => 0x80), 1])]]))), /a number over 8 bytes/],
-      ["an ofs-delta's offset over 8 bytes", tried(() => ingest(pack([[entryHead(6, 1), Buffer.from([...Array.from({ length: 8 }, () => 0xff), 1])]]))), /a number over 8 bytes/],
+      // A size of 9 bytes: git reads one (its object reader stops at 9), and this one says 2^53,
+      // over the limit of a file. The TypeScript stops at 8 bytes; the Rust, as git, at 9.
+      ["a pack entry's size of 9 bytes", tried(() => ingest(pack([[Buffer.from([0xb0, ...Array.from({ length: 7 }, () => 0x80), 1])]]))), RUST ? /an object of 8589934592.0 MiB, over the limit of 32 MiB per file/ : /a number over 8 bytes/],
+      ["an ofs-delta's offset over 8 bytes", tried(() => ingest(pack([[entryHead(6, 1), Buffer.from([...Array.from({ length: 8 }, () => 0xff), 1])]]))), /a number over 8 bytes|a distance over 8/],
       // A NaN size, charged, would pass every limit: the 40 entries of zeros after it must never be inflated.
-      ["a NaN delta first, then 1.25 GiB of zeros", tried(() => ingest(pack([[entryHead(7, NAN_VARINT.length + 1), Buffer.alloc(20, 1), deflateSync(Buffer.from([0, ...NAN_VARINT]))], ...Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])]))), /over 8 bytes/],
+      // git reads a delta's size padded with bytes that add no bits, as the Rust does: this one is
+      // 0, nothing is NaN, and the delta's base (01…01) is in no pack. The TypeScript stops at 8 bytes.
+      ["a NaN delta first, then 1.25 GiB of zeros", tried(() => ingest(pack([[entryHead(7, NAN_VARINT.length + 1), Buffer.alloc(20, 1), deflateSync(Buffer.from([0, ...NAN_VARINT]))], ...Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])]))), RUST ? /unresolvable delta: no base 0101010101010101010101010101010101010101/ : /over 8 bytes/],
       ...["00zz", "-001", "+004", " 0x4", "1e3 "].map((h): [string, Attempt, typeof InputError] => [`a pkt-line length ${JSON.stringify(h)}`, tried(() => readPktLines(Buffer.from(`${h}abcdefgh`), 0, meterOf())), InputError]),
       ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n })), InputError]),
       ...[Number.NaN, -Infinity, -1, 0.5, 2 ** 53].map((n): [string, Attempt, typeof InputError] => [`log's offset ${n}`, tried(() => repo.log("main", { offset: n })), InputError]),
@@ -49,7 +55,8 @@ describe("numbers read from what callers send", () => {
     const dated = (date: string) => fsckObject("commit", Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${date} +0000\ncommitter a <a> 0 +0000\n`));
 
     assert.equal(dated("9".repeat(1e6)), "date out of range");
-    assert.equal(dated("9223372036854775807"), "date out of range");
+    // 2^63 - 1: git's date_overflows takes it, as the Rust does; the TypeScript refuses it.
+    assert.equal(dated("9223372036854775807"), RUST ? null : "date out of range");
     assert.equal(dated("9223372036854775806"), null);
     assert.equal(validRefName(`refs/heads/${"a".repeat(4086)}`), false, "4,097 bytes");
     assert.equal(validRefName(`refs/heads/${"a".repeat(4085)}`), true);

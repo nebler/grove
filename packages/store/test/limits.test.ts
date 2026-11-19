@@ -7,7 +7,7 @@ import { deflateSync, gzipSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { listDir, readFile } from "../src/files.js";
 import { type Commit, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { ingestPack } from "../src/format/pack-read.js";
+import { ingestPack } from "../src/format/switch.js";
 import { DELIM, FLUSH, pkt, readPktLines } from "../src/format/pktline.js";
 import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
@@ -135,7 +135,9 @@ describe("limits charged where bytes are read", () => {
     const delta = Buffer.from([...varint(size), ...varint(size + 1), 0x80 | 0x40, size >> 16, 1, 0x79]);
     const deltas = Array.from({ length: 35 }, () => [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)]);
 
-    await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), /inflates to over 1024 MiB/);
+    // The TypeScript's meter says "the request inflates to over 1024 MiB", the Rust's reader,
+    // given what the meter has left, "the pack costs over 1024 MiB to read".
+    await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), /over 1024 MiB/);
   });
 
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {

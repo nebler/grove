@@ -8,7 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { applyDelta } from "../src/format/delta.js";
 import { encodeCommit, encodeTree, hashObject, parseCommit, parseRawTree, parseTree, tagTarget } from "../src/format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
-import { ingestPack } from "../src/format/pack-read.js";
+import { ingestPack } from "../src/format/switch.js";
 import { packStream } from "../src/format/pack-write.js";
 import { DELIM, FLUSH, pkt, readPktLines, sideband } from "../src/format/pktline.js";
 import { LimitError } from "../src/errors.js";
@@ -257,7 +257,9 @@ describe("reading packs git made", () => {
   });
 
   it("refuses a thin pack whose bases it can't find", async () => {
-    await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable deltas/);
+    // The TypeScript says "unresolvable deltas: bases of n never resolved", the Rust
+    // "unresolvable delta: no base <id>", naming the first base it lacked.
+    await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable delta/);
   });
 
   it("refuses a bad checksum, something that isn't a pack, and a pack version git doesn't write", async () => {
@@ -350,7 +352,8 @@ describe("entries that lie about their size", () => {
   const limits = { maxObjectBytes: 32 << 20, maxObjects: 10 };
 
   it("refuses an entry whose content isn't the size its header says, as git index-pack does", async () => {
-    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /inflates to 2 bytes, its header says 1000/);
+    // In the TypeScript's words, then the Rust's.
+    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /inflates to 2 bytes, its header says 1000|zlib stream makes 2 bytes, expected 1000/);
 
     const git = new Git();
 

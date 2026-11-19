@@ -299,7 +299,8 @@ check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unr
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
-check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the request inflates to over 1024 MiB" bases.out'
+# The TypeScript's words, then the Rust's: its reader is given what the meter has left.
+check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aqE "unpack (the request inflates to|the pack costs) over 1024 MiB" bases.out'
 ZR=$R-thin; ZT=$(api $NS create $ZR | field token)
 hostile zeros 20 0 > z0.req; post $ZT $ZR receive-pack z0.req > z0.out; hostile zeros 20 20 > z1.req; post $ZT $ZR receive-pack z1.req > z1.out; rm -f z?.req
 hostile thin 40 > thin.req; post $ZT $ZR receive-pack thin.req > thin.out
