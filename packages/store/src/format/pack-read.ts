@@ -298,7 +298,7 @@ export type Lookup = (oid: string) => Promise<Resolved | null>;
 export async function ingestPack(
   pack: Buffer,
   lookup: Lookup,
-  sink: (o: StoredObject, delta: StoredDelta | undefined, data: Buffer) => Promise<void>,
+  sink: (o: StoredObject, delta: StoredDelta | undefined, data: Buffer, whole: boolean) => Promise<void>,
   limits: PackLimits,
   meter: Meter,
 ): Promise<number> {
@@ -313,8 +313,8 @@ export async function ingestPack(
   const waitingOffset = new Waiting<number>();
   const waitingOid = new Waiting<string>();
 
-  /** Stores an object and holds it if deltas will need it; returns its oid. */
-  const done = async (e: Entry, type: ObjectType, data: Buffer, z: Buffer): Promise<string> => {
+  /** Stores an object, which came `whole` or as a delta, and holds it if deltas will need it; returns its oid. */
+  const done = async (e: Entry, type: ObjectType, data: Buffer, z: Buffer, whole: boolean): Promise<string> => {
     const oid = hashObject(type, data);
 
     offsetOid.set(e.offset, oid);
@@ -322,7 +322,7 @@ export async function ingestPack(
     const base = e.baseOffset === undefined ? e.baseOid : offsetOid.get(e.baseOffset);
     const delta = base !== undefined && base !== oid ? { base, size: e.size, z: Buffer.from(pack.subarray(e.start, e.end)) } : undefined;
 
-    await sink({ oid, type, size: data.length, z }, delta, data);
+    await sink({ oid, type, size: data.length, z }, delta, data, whole);
 
     if (byOffset.needs(e.offset)) byOffset.hold(e.offset, { type, data });
 
@@ -342,13 +342,13 @@ export async function ingestPack(
       let oid: string;
 
       if (type !== undefined) {
-        oid = await done(e, type, decompress(raw, e.size), Buffer.from(raw));
+        oid = await done(e, type, decompress(raw, e.size), Buffer.from(raw), true);
       } else if (base === null) {
         throw new Error(`delta at ${e.offset} lost its base`);
       } else {
         const data = applyDelta(base.data, decompress(raw, e.size));
 
-        oid = await done(e, base.type, data, Buffer.from(compress(data)));
+        oid = await done(e, base.type, data, Buffer.from(compress(data)), false);
 
         if (e.baseOffset !== undefined) byOffset.release(e.baseOffset);
         else if (e.baseOid !== undefined) byOid.release(e.baseOid);

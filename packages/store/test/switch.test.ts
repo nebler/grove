@@ -342,6 +342,33 @@ describe("ingestPack under both", () => {
     }]);
   });
 
+  test("counts a whole body one side handed on more often than the other, though the other handed on that body for the id once: either way round", async () => {
+    // One blob whole twice, at two deflate levels: bodies a and c.
+    const a = deflateSync(blob, { level: 1 });
+    const c = deflateSync(blob, { level: 9 });
+    const shown: [string, string][] = [];
+    // The bodies in the pack, which the TypeScript hands on, and those the Rust hands on.
+    const runs: [Buffer[], Buffer[]][] = [[[a, c], [a, a]], [[a, a], [a, c]]];
+
+    for (const [inPack, fromRust] of runs) {
+      const differences = new Differences(() => {});
+      const p = pack(inPack.map((z) => [entryHead(3, 2), z]));
+
+      const rust = async (_: Buffer, __: Lookup, sink: Sink) => {
+        for (const z of fromRust) await sink({ oid: x, type: "blob", size: 2, z }, undefined, Buffer.alloc(0), true);
+
+        return 2;
+      };
+
+      await bothIngestPack(rust, differences)(p, async () => null, async () => {}, limits, meterOf());
+      shown.push(...differences.last.map((d): [string, string] => [d.ts, d.rust]));
+    }
+
+    const line = (z: Buffer) => `2 objects; ${x} came whole, its body ${sha1(z)}`;
+
+    assert.deepEqual(shown, [[line(c), line(a)], [line(a), line(c)]]);
+  });
+
   describe("of a thin pack", () => {
     const hello = Buffer.from("hello");
     const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
@@ -354,7 +381,7 @@ describe("ingestPack under both", () => {
 
       const rust = async (_: Buffer, lookup: Lookup, sink: Sink) => {
         await lookup(helloId);
-        await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0));
+        await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0), true);
         await sink({ oid: world, type: "blob", size: 12, z: deflateSync("hello, wOrld") }, { base: helloId, size: delta.length, z: deflateSync(delta) }, Buffer.alloc(0));
 
         return 2;
@@ -376,7 +403,7 @@ describe("ingestPack under both", () => {
 
         const rust = async (_: Buffer, lookup: Lookup, sink: Sink) => {
           await lookup(helloId);
-          await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0));
+          await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0), true);
           await sink({ oid: world, type: "blob", size: 12, z: body }, { base: helloId, size: delta.length, z: deflateSync(delta) }, Buffer.alloc(0));
 
           return 2;

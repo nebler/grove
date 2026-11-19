@@ -31,9 +31,9 @@ export type Mode = "ts" | "rust" | "both";
 type HashObject = (kind: ObjectType, data: Uint8Array) => string;
 
 /**
- * What a pack's reading hands the store for each object: as `ingestPack` in pack-read.ts. The
- * Rust's reading also says whether the object came whole (`whole`), its body then the entry's own
- * stream; the TypeScript's says nothing of it, and the store does not read it.
+ * What a pack's reading hands the store for each object: as `ingestPack` in pack-read.ts. Each
+ * reading also says whether the object came whole (`whole`), its body then the entry's own
+ * stream; the store does not read it.
  */
 export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffer, whole?: boolean) => Promise<void>;
 
@@ -426,8 +426,9 @@ const readShown = (r: Read) => `${r.count} objects`;
  * often as each comes (a pack may hold one object twice), on what `objectLine` shows, and on the
  * count; or both refuse the pack, for a limit or not alike. A resolved delta's body is compared by
  * what it inflates to, not by its bytes (two deflaters), and must be one stream to its last byte.
- * An object the Rust says came whole must have a body byte for byte the same as one the
- * TypeScript handed on for that id, each body matched once. The TypeScript's reading is charged to a meter of its own with what the
+ * The objects each says came whole must be the same, by id and body byte for byte, as often as
+ * each came: a body one hands on more often than the other is a difference, whichever it is. The
+ * TypeScript's reading is charged to a meter of its own with what the
  * request's had left, and its bases are only those the Rust's reading was given: the store's
  * lookup charges the request's meter, so it is never called again, and a base the Rust did not
  * ask for is none.
@@ -472,7 +473,7 @@ export function bothIngestPack(rust: IngestPack, differences: Differences): Inge
 
     const own = new Meter({ bytes: left, items: Infinity, reach: Infinity });
     const tsLines: string[] = [];
-    // Every body the TypeScript handed on without a delta, with its id, as often as it came.
+    // Every body the TypeScript says came whole, with its id, as often as it came.
     const tsBodies: [string, string][] = [];
 
     const replayed: Lookup = async (oid) => {
@@ -483,26 +484,19 @@ export function bothIngestPack(rust: IngestPack, differences: Differences): Inge
       return base;
     };
 
-    const tsSink: Sink = async (o, delta, data) => {
+    const tsSink: Sink = async (o, delta, data, whole) => {
       tsLines.push(objectLine(o, delta, sha1(data), dataShown(o, data, false)));
 
-      if (!delta) tsBodies.push([o.oid, sha1(o.z)]);
+      if (whole) tsBodies.push([o.oid, sha1(o.z)]);
     };
 
     const t = await settled(() => tsIngestPack(pack, replayed, tsSink, limits, own));
 
-    // Each whole body of the Rust's without a match among the TypeScript's is a difference.
-    const unmatchedWhole = unmatched(rustWhole, tsBodies);
+    // Each whole body of one side without a match among the other's is a difference. Each side's
+    // leftovers are written on its own side, so a leftover can never meet its like on the other.
+    for (const [oid, body] of unmatched(rustWhole, tsBodies)) rustLines.push(`${oid} came whole, its body ${body}`);
 
-    if (unmatchedWhole.length > 0) {
-      // The first body the TypeScript handed on for each id: reversed, the first is set last.
-      const first = new Map(tsBodies.toReversed());
-
-      for (const [oid, body] of unmatchedWhole) {
-        tsLines.push(`${oid} came whole, its body ${first.get(oid) ?? "none"}`);
-        rustLines.push(`${oid} came whole, its body ${body}`);
-      }
-    }
+    for (const [oid, body] of unmatched(tsBodies, rustWhole)) tsLines.push(`${oid} came whole, its body ${body}`);
 
     const read = (o: Outcome<number>, lines: string[]): Outcome<Read> => (o.threw ? o : { threw: false, value: { count: o.value, lines: lines.toSorted() } });
     const agree = (a: Read, b: Read) => a.count === b.count && a.lines.length === b.lines.length && a.lines.every((line, i) => line === b.lines[i]);
