@@ -200,3 +200,18 @@ describe("a pack's count the TypeScript reads otherwise than git", () => {
     });
   });
 });
+
+// The same reading past the pack's end, with a right count: a ref-delta's 20-byte base id that the
+// pack cuts short. The TypeScript takes the id from the checksum's bytes and goes on to the
+// entry's size; the Rust sees that the id does not fit before the checksum. Both refuse, as git does.
+describe("a ref-delta whose base id the pack cuts short", () => {
+  // One entry: a ref-delta of 101 bytes (f5 06), one byte of its base's id, then the checksum.
+  const p = Buffer.from("5041434b0000000200000001f5060172eb71f63cbd2089c7f80fdedd32e74c36aef617", "hex");
+
+  it("a size over the per-file limit: git refuses it, as both do; the Rust calls it cut short, the TypeScript a limit", async () => {
+    assert.deepEqual(await verdicts(p, hashObject("blob", Buffer.from("x")), { ...unlimited, maxFileBytes: 100 }), {
+      grove: RUST ? "refused: pack entry at 12 is cut short" : "refused: over a limit: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file",
+      git: false,
+    });
+  });
+});
