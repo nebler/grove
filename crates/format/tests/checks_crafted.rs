@@ -436,7 +436,7 @@ fn a_gitmodules_of_one_long_section_and_many_keys_is_read_in_one_pass() {
 }
 
 #[test]
-fn a_gitmodules_over_1_mib_or_with_a_nul_a_bom_or_0xff_is_refused() {
+fn a_gitmodules_over_1_mib_or_with_a_nul_or_a_bom_is_refused() {
     assert_eq!(
         check_special(Special::Gitmodules, &vec![b' '; 1 << 20]),
         Ok(())
@@ -453,10 +453,62 @@ fn a_gitmodules_over_1_mib_or_with_a_nul_a_bom_or_0xff_is_refused() {
         check_special(Special::Gitmodules, b"\xef\xbb\xbf[core]\n"),
         Err(FsckError::GitmodulesBom)
     );
-    assert_eq!(
-        check_special(Special::Gitmodules, b"[core]\n\tx = \xff\n"),
-        Err(FsckError::GitmodulesFf { offset: 12 })
-    );
+}
+
+#[test]
+fn a_gitmodules_with_0xff_is_refused_where_either_reading_of_it_is() {
+    // Each case's verdict where git's `char` is signed (0xff is the end of the file, but the
+    // bytes after it are read on), where it is unsigned (0xff is a byte), and the crate's: the
+    // first refusal of the reading of 0xff as a byte, else of the other. fsck_git.rs has git
+    // judge them.
+    let cases: [(&[u8], Result<(), FsckError>); 10] = [
+        // A comment, a value, a section's name and the first byte: neither reading refuses.
+        (b"#\xff\n", Ok(())),
+        (b"[submodule \"x\"]\n\tpath = x\xff\n", Ok(())),
+        (b"[submodule \"..\xff\"]\n\tpath = x\n", Ok(())),
+        (b"\xff[submodule \"..\"]\n\tpath = x\n", Ok(())),
+        // Signed: the url ends at 0xff, above its root. Unsigned: a segment `..\xff`.
+        (
+            b"[submodule \"x\"]\n\turl = https://h/..\xff\n",
+            Err(FsckError::SubmoduleUrl { offset: 17 }),
+        ),
+        // Signed: the 0xff after a backslash is a line continuation, and the path goes on to
+        // `-x`. Unsigned: an escape git does not know, a line it cannot parse.
+        (
+            b"[submodule \"x\"]\n\tpath = \\\xff-x\n",
+            Err(FsckError::SubmodulePath { offset: 17 }),
+        ),
+        // Signed: a CR drops the 0xff after it, and the bad name is read. Unsigned: 0xff
+        // starts a line git cannot parse.
+        (
+            b"[submodule \"x\"]\n\r\xff\n[submodule \"..\"]\n\tpath = y\n",
+            Err(FsckError::SubmoduleName { offset: 19 }),
+        ),
+        // Signed: the file ends at 0xff. Unsigned: the bad name is read.
+        (
+            b"[submodule \"a\"]\n\tpath = x\xff\n[submodule \"..\"]\n\tpath = x\n",
+            Err(FsckError::SubmoduleName { offset: 27 }),
+        ),
+        // Signed: a quote left open, a line git cannot parse. Unsigned: a path `-x\xff`.
+        (
+            b"[submodule \"x\"]\n\tpath = \"-x\xff\"\n",
+            Err(FsckError::SubmodulePath { offset: 17 }),
+        ),
+        // The last byte: both readings refuse.
+        (
+            b"[submodule \"x\"]\n\tupdate = !x\xff",
+            Err(FsckError::SubmoduleUpdate { offset: 17 }),
+        ),
+    ];
+
+    for (blob, verdict) in cases {
+        assert_eq!(
+            check_special(Special::Gitmodules, blob),
+            verdict,
+            "{}",
+            blob.escape_ascii()
+        );
+    }
 }
 
 #[test]

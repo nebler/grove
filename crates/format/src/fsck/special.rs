@@ -16,13 +16,26 @@
 //! allows): any other value is read, not kept. A section's name is checked as it is read, once
 //! however many keys follow it.
 //!
-//! git reads these bytes through a `char`, which is signed on x86 and Apple's arm64 and
-//! unsigned on Linux's arm64, and two bytes read differently: a BOM (EF BB BF) at the start,
-//! which git skips only where `char` is unsigned, and the byte 0xff, which reads as the end of
-//! the file where `char` is signed. A `.gitmodules` with either is refused, rather than pass
-//! what one git refuses. So is one with a NUL, which cuts git's strings short, and one over
-//! 1 MiB: git refuses only one too large to load, real ones are a few KiB, and this bounds what
-//! one costs to read.
+//! git reads these bytes through a C `char`, which is signed on x86 and Apple's arm64 and
+//! unsigned on Linux's arm64, and two bytes read differently. A BOM (EF BB BF) at the start
+//! git skips only where `char` is unsigned; grove refuses it outright, as the TypeScript does,
+//! because read both ways a BOM before a good config would pass where the TypeScript refuses it,
+//! and unlike 0xff, a letter in older encodings, it is never text inside a file. The byte 0xff,
+//! where `char` is signed, is -1, which is `EOF`: `config_buf_fgetc` returns it having stepped
+//! past it, and `get_next_char` then sets the source's `eof`, which nothing clears, and returns a
+//! newline (after a CR it returns the CR, and the 0xff is dropped with `eof` left unset). The
+//! parser does not stop there: each of its loops goes on reading the bytes after the 0xff,
+//! with `eof` set from then on, so a section header is a parse error, a key's name ends at its
+//! second byte, the main loop ends at the next newline, and a value runs to its next newline;
+//! after a backslash the 0xff is a line continuation, and the value goes on past it. Where
+//! `char` is unsigned, 0xff is a byte like any other. A `.gitmodules` with a 0xff is read both
+//! ways ([`Char`]), by the one parser, and refused exactly when either reading refuses it: that
+//! refuses nothing every git accepts and accepts nothing some git refuses. The reading of 0xff
+//! as a byte goes first, so where both refuse, the error is the one the TypeScript, which reads
+//! 0xff as a byte, gives too; an error's offset means the same in both. A `.gitmodules` with a
+//! NUL, which cuts git's strings short, is refused too, and so is one over 1 MiB: git refuses
+//! only one too large to load, real ones are a few KiB, and this bounds what one costs to read
+//! (two passes over at most 1 MiB where it holds a 0xff).
 
 use super::FsckError;
 use super::url::good_url;
@@ -50,28 +63,49 @@ fn is_key_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'-'
 }
 
+/// How the `char` git reads a byte into takes 0xff: the two readings of a `.gitmodules`.
+#[derive(Clone, Copy)]
+enum Char {
+    /// x86's and Apple's arm64's: 0xff is `EOF`.
+    Signed,
+    /// Linux's arm64's: 0xff is a byte.
+    Unsigned,
+}
+
 /// git's `config_source` over a blob: its bytes one at a time, CRLF read as LF, and the end as
-/// an endless LF. It borrows the blob (`'a`).
+/// an endless LF; and where `char` is signed, a 0xff read as `get_next_char` reads `EOF`, with
+/// the bytes after it still to come. It borrows the blob (`'a`).
 struct Source<'a> {
     blob: &'a [u8],
     rest: &'a [u8],
     eof: bool,
+    char: Char,
 }
 
 impl<'a> Source<'a> {
-    fn new(blob: &'a [u8]) -> Self {
+    fn new(blob: &'a [u8], char: Char) -> Self {
         Self {
             blob,
             rest: blob,
             eof: false,
+            char,
         }
     }
 
     fn next(&mut self) -> u8 {
-        let (c, rest) = match self.rest {
-            [b'\r', b'\n', rest @ ..] => (b'\n', rest),
-            [c, rest @ ..] => (*c, rest),
-            [] => {
+        let (c, rest) = match (self.rest, self.char) {
+            ([b'\r', b'\n', rest @ ..], Char::Signed | Char::Unsigned) => (b'\n', rest),
+            // git reads the byte after a CR to see if it is a LF, and puts it back unless it is
+            // `EOF`: the 0xff is gone, and `eof` is not set.
+            ([b'\r', 0xff, rest @ ..], Char::Signed) => (b'\r', rest),
+            ([0xff, rest @ ..], Char::Signed) => {
+                self.eof = true;
+                self.rest = rest;
+
+                return b'\n';
+            }
+            ([c, rest @ ..], Char::Signed | Char::Unsigned) => (*c, rest),
+            ([], Char::Signed | Char::Unsigned) => {
                 self.eof = true;
 
                 return b'\n';
@@ -109,11 +143,18 @@ pub(super) fn check_gitmodules(blob: &[u8]) -> Result<(), FsckError> {
         return Err(FsckError::GitmodulesBom);
     }
 
-    if let Some(offset) = blob.iter().position(|&c| c == 0xff) {
-        return Err(FsckError::GitmodulesFf { offset });
+    // The value being read: git's own strbuf, and the only thing here the blob sizes. The second
+    // reading reuses it, so it holds no more than the first did.
+    let mut value = Vec::new();
+
+    read_config(blob, Char::Unsigned, &mut value)?;
+
+    // Without a 0xff the two readings are one.
+    if blob.contains(&0xff) {
+        read_config(blob, Char::Signed, &mut value)?;
     }
 
-    read_config(blob)
+    Ok(())
 }
 
 /// The section a key is in, as far as fsck cares.
@@ -134,15 +175,13 @@ enum Key {
     Other,
 }
 
-/// Reads the config `blob` as git's `git_parse_source` does, checking each key of a submodule
-/// section as git's `fsck_gitmodules_fn` does, until the end or the first line git cannot
-/// parse.
-fn read_config(blob: &[u8]) -> Result<(), FsckError> {
-    let mut s = Source::new(blob);
+/// Reads the config `blob` as git's `git_parse_source` does with a `char` like `char`, checking
+/// each key of a submodule section as git's `fsck_gitmodules_fn` does, until the end or the
+/// first line git cannot parse. Each value it keeps is read into `value`.
+fn read_config(blob: &[u8], char: Char, value: &mut Vec<u8>) -> Result<(), FsckError> {
+    let mut s = Source::new(blob, char);
     let mut comment = false;
     let mut section = Section::Other;
-    // The value being read: git's own strbuf, and the only thing here the blob sizes.
-    let mut value = Vec::new();
 
     loop {
         let start = s.offset();
@@ -167,9 +206,9 @@ fn read_config(blob: &[u8]) -> Result<(), FsckError> {
             // Only in a submodule's section whose name git allows is a value looked at.
             let keep = matches!(section, Section::Submodule { good: true, .. });
 
-            match key_value(&mut s, c, keep, &mut value)? {
+            match key_value(&mut s, c, keep, value)? {
                 KeyLine::Bare(key) => check_key(section, key, None, start)?,
-                KeyLine::Valued(key) => check_key(section, key, Some(&value), start)?,
+                KeyLine::Valued(key) => check_key(section, key, Some(value), start)?,
                 KeyLine::Broken => return Ok(()),
             }
         } else {

@@ -48,14 +48,35 @@ const STRICTER: &[&str] = &[
 ];
 
 /// Cases the crate refuses whose verdict from git depends on whether the platform's `char` is
-/// signed (x86, Apple's arm64) or not (Linux's arm64): where it is signed, git reads a BOM as a
-/// line it cannot parse and 0xff as the end of the file; where not, it skips a BOM and reads
-/// 0xff as any byte. Either verdict from git is allowed here.
-const BY_PLATFORM: &[&str] = &[
-    ".gitmodules: a BOM, then a bad name",
-    ".gitmodules: 0xff, then a bad name",
-    ".gitmodules: 0xff after a url going above its root",
+/// signed (x86, Apple's arm64) or not (Linux's arm64), with git's verdict on each (true: it
+/// accepts): where `char` is signed, git reads a BOM as a line it cannot parse, and 0xff as the
+/// end of the file, though it reads on past it (`special.rs`); where not, it skips a BOM and reads
+/// 0xff as any byte. The crate refuses each, since one git does. Git here is held to the verdict
+/// for this platform's `char`; the other was given by git 2.50.1 built with `-funsigned-char`.
+const BY_PLATFORM: &[(&str, bool, bool)] = &[
+    // (case, signed, unsigned)
+    (".gitmodules: a BOM, then a bad name", true, false),
+    (".gitmodules: 0xff, then a bad name", true, false),
+    (
+        ".gitmodules: 0xff in a quoted path that is an option",
+        true,
+        false,
+    ),
+    (
+        ".gitmodules: 0xff after a url going above its root",
+        false,
+        true,
+    ),
+    (
+        ".gitmodules: 0xff after a backslash, then a path that is an option",
+        false,
+        true,
+    ),
+    (".gitmodules: 0xff after a CR, then a bad name", false, true),
 ];
+
+/// Whether this platform's C `char`, which git reads a `.gitmodules` through, is signed.
+const SIGNED_CHAR: bool = std::ffi::c_char::MIN != 0;
 
 /// Cases git refuses for what the object names, not for the object: the store's walk checks
 /// those, not [`check`].
@@ -578,6 +599,8 @@ const MODULES: &[(&str, &[u8])] = &[
     ("a form feed before a section header", b"\x0c[submodule \"..\"]\n\tpath = x\n"),
     ("an escaped newline before a relative url's colon", b"[submodule \"x\"]\n\turl = ../x%0a:evil\n"),
     ("0xff after a url going above its root", b"[submodule \"x\"]\n\turl = https://h/..\xff\n"),
+    ("0xff after a backslash, then a path that is an option", b"[submodule \"x\"]\n\tpath = \\\xff-x\n"),
+    ("0xff after a CR, then a bad name", b"[submodule \"x\"]\n\r\xff\n[submodule \"..\"]\n\tpath = y\n"),
     // A reviewer's probe: schemes, relative urls, headers, line ends, ports and paths.
     ("an ftp url with an escaped newline", b"[submodule \"x\"]\n\turl = ftp://h/%0a\n"),
     ("an ftps url with port 0", b"[submodule \"x\"]\n\turl = ftps://h:0/x\n"),
@@ -621,6 +644,14 @@ const MODULES: &[(&str, &[u8])] = &[
     // The corners the crate is stricter in.
     ("a NUL in a value", b"[submodule \"x\"]\n\tpath = x\0y\n"),
     ("0xff, then a bad name", b"[submodule \"a\"]\n\tpath = x\xff\n[submodule \"..\"]\n\tpath = x\n"),
+    ("0xff in a quoted path that is an option", b"[submodule \"x\"]\n\tpath = \"-x\xff\"\n"),
+    // 0xff that every git reads alike: in a comment, at the end of a value, in a section's
+    // name, as the first byte and as the last.
+    ("0xff in a comment", b"#\xff\n"),
+    ("0xff at the end of a path", b"[submodule \"x\"]\n\tpath = x\xff\n"),
+    ("0xff in a section's name", b"[submodule \"..\xff\"]\n\tpath = x\n"),
+    ("0xff, the first byte, then a bad name", b"\xff[submodule \"..\"]\n\tpath = x\n"),
+    ("0xff, the last byte, after an update command", b"[submodule \"x\"]\n\tupdate = !x\xff"),
 ];
 
 /// `.gitattributes` contents.
@@ -787,8 +818,8 @@ fn disagreements(verdicts: &[(String, Result<(), String>, bool)]) -> Vec<String>
 
             let expected = if STRICTER.contains(&what.as_str()) {
                 (true, false)
-            } else if BY_PLATFORM.contains(&what.as_str()) {
-                (*git, false)
+            } else if let Some((_, signed, unsigned)) = BY_PLATFORM.iter().find(|c| c.0 == what) {
+                (if SIGNED_CHAR { *signed } else { *unsigned }, false)
             } else if NOT_ONE_OBJECT.contains(&what.as_str()) {
                 (false, true)
             } else {
@@ -820,7 +851,7 @@ fn agrees_with_git_fsck_on_every_spelling_of_the_special_names_and_on_what_the_f
     let verdicts = judged(&template, &cases);
 
     assert_eq!(disagreements(&verdicts), Vec::<String>::new());
-    assert_eq!(verdicts.len(), 144);
+    assert_eq!(verdicts.len(), 152);
 }
 
 #[test]
@@ -836,7 +867,11 @@ fn every_named_exception_is_a_case() {
         .map(|c| c.what)
         .collect();
 
-    for named in STRICTER.iter().chain(BY_PLATFORM).chain(NOT_ONE_OBJECT) {
+    for named in STRICTER
+        .iter()
+        .chain(BY_PLATFORM.iter().map(|c| &c.0))
+        .chain(NOT_ONE_OBJECT)
+    {
         assert!(names.iter().any(|n| n == named), "{named}");
     }
 }

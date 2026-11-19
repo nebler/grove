@@ -31,7 +31,8 @@
 //!   does not even note, as `1100644`, which it reads as 100644 because it keeps a mode in 16
 //!   bits; only 100664, which early git wrote, passes beside the five git writes;
 //! - a `.gitattributes` that is a symbolic link, which git only notes;
-//! - a `.gitmodules` with a NUL, a BOM or a 0xff byte, or over 1 MiB (see [`check_special`]).
+//! - a `.gitmodules` with a NUL or a BOM, or over 1 MiB, and one with a 0xff byte that some git
+//!   refuses, whether or not this platform's would (see [`check_special`]).
 //!
 //! Every problem is an error of its own ([`FsckError`]), which says where the problem is and,
 //! for a person, what git's fsck would have said.
@@ -145,8 +146,6 @@ pub enum FsckError {
     GitmodulesNul { offset: usize },
     /// A `.gitmodules` starts with a byte order mark.
     GitmodulesBom,
-    /// A `.gitmodules` has the byte 0xff at `offset`.
-    GitmodulesFf { offset: usize },
     /// The submodule section whose header starts at `offset` names a submodule git refuses:
     /// an empty name, or one with a `..` part.
     SubmoduleName { offset: usize },
@@ -207,7 +206,6 @@ impl FsckError {
             Self::GitmodulesTooLarge => "fsck.gitmodules_too_large",
             Self::GitmodulesNul { .. } => "fsck.gitmodules_nul",
             Self::GitmodulesBom => "fsck.gitmodules_bom",
-            Self::GitmodulesFf { .. } => "fsck.gitmodules_ff",
             Self::SubmoduleName { .. } => "fsck.submodule_name",
             Self::SubmoduleUrl { .. } => "fsck.submodule_url",
             Self::SubmodulePath { .. } => "fsck.submodule_path",
@@ -263,7 +261,6 @@ impl fmt::Display for FsckError {
             Self::GitmodulesTooLarge => ".gitmodules over 1 MiB",
             Self::GitmodulesNul { .. } => "NUL in .gitmodules",
             Self::GitmodulesBom => ".gitmodules starts with a BOM",
-            Self::GitmodulesFf { .. } => ".gitmodules has a 0xff byte",
             Self::SubmoduleName { .. } => "disallowed submodule name",
             Self::SubmoduleUrl { .. } => "disallowed submodule url",
             Self::SubmodulePath { .. } => "disallowed submodule path",
@@ -332,7 +329,6 @@ impl crate::CodedError for FsckError {
             | Self::GitmodulesTooLarge
             | Self::GitmodulesNul { .. }
             | Self::GitmodulesBom
-            | Self::GitmodulesFf { .. }
             | Self::SubmoduleName { .. }
             | Self::SubmoduleUrl { .. }
             | Self::SubmodulePath { .. }

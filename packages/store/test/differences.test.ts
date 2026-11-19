@@ -2,8 +2,8 @@
 // Rust follows git and the TypeScript does not (crates/format/tests/check_vectors.rs, DIFFERS),
 // and those where grove is stricter than git in every mode (crates/format/tests/fsck_git.rs,
 // STRICTER and BY_PLATFORM). Each is pushed through Repository.receive with a ref move onto it,
-// beside git's verdict (`git fsck --strict`, as fsck-oracle.ts asks it) where that verdict does
-// not depend on the platform. Under GROVE_FORMAT=both, each where the two differ is one of the
+// beside git's verdict (`git fsck --strict`, as fsck-oracle.ts asks it), for a .gitmodules with
+// 0xff the verdict for this platform's char. Under GROVE_FORMAT=both, each where the two differ is one of the
 // differences docs/development.md lists in its table. The cases of fsck.test.ts and names.test.ts
 // that are such exceptions (mode 100645, a .gitmodules with a BOM) are pushed there.
 import assert from "node:assert/strict";
@@ -54,13 +54,6 @@ describe("pushes the TypeScript and the Rust judge differently", () => {
       assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: RUST });
     });
   }
-
-  // git reads a blob's config through a `char`. Where it is signed (x86, Apple's arm64) 0xff is
-  // the end of the file, and git refuses the url as it stands; where it is unsigned (Linux on
-  // arm64) the byte is data, a segment "..\xff", and git takes the url (fsck_git.rs, BY_PLATFORM).
-  it(".gitmodules, 0xff after a url going above its root: git refuses it or not by the platform; the Rust refuses it, the TypeScript accepts it", async () => {
-    assert.equal(await pushAccepts(b, file('[submodule "x"]\n\turl = https://h/..\xff\n')), !RUST);
-  });
 });
 
 describe("pushes git accepts and grove refuses in every mode", () => {
@@ -102,10 +95,52 @@ describe("pushes git accepts and grove refuses in every mode", () => {
       assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: false });
     });
   }
+});
 
-  // As 0xff after a url above: where git's char is signed it stops at 0xff and never reads the
-  // bad name; where unsigned it reads on and refuses it (fsck_git.rs, BY_PLATFORM).
-  it(".gitmodules, 0xff then a bad name: git refuses it or not by the platform; grove refuses it", async () => {
-    assert.equal(await pushAccepts(b, file('[submodule "a"]\n\tpath = x\xff\n[submodule ".."]\n\tpath = x\n')), false);
+// git reads a blob's config through a C `char`. Where it is signed (x86, Apple's arm64) 0xff is
+// EOF: git takes it for the end of the file but reads on past it, and after a backslash it is a
+// line continuation; where it is unsigned (Linux on arm64, and the other Linux targets below) it
+// is a byte. The Rust refuses what either reading refuses (special.rs); the TypeScript reads it
+// as a byte. Git's verdict here is held to the one for this platform's char (fsck_git.rs,
+// BY_PLATFORM, has the other from a git built with -funsigned-char).
+const SIGNED_CHAR = !(process.platform === "linux" && ["arm", "arm64", "ppc64", "s390x", "riscv64"].includes(process.arch));
+
+describe("pushes of a .gitmodules with 0xff, which git judges by its platform's char", () => {
+  const template = new Git();
+  let b: Base;
+
+  before(() => {
+    b = base(template);
   });
+
+  after(() => template.remove());
+
+  // [what, the content, git's verdict where char is signed, where unsigned]
+  const cases: [string, string, boolean, boolean][] = [
+    // Every git reads these alike.
+    ["0xff in a comment", "#\xff\n", true, true],
+    ["0xff at the end of a path", '[submodule "x"]\n\tpath = x\xff\n', true, true],
+    // Signed: the url ends at 0xff, above its root. Unsigned: a segment "..\xff".
+    ["0xff after a url going above its root", '[submodule "x"]\n\turl = https://h/..\xff\n', false, true],
+    // Signed: a line continuation, then a path "-x". Unsigned: an escape git does not know.
+    ["0xff after a backslash, then a path that is an option", '[submodule "x"]\n\tpath = \\\xff-x\n', false, true],
+    // Signed: a CR drops the 0xff after it, and git reads on to the name. Unsigned: a line git
+    // cannot parse.
+    ["0xff after a CR, then a bad name", '[submodule "x"]\n\r\xff\n[submodule ".."]\n\tpath = y\n', false, true],
+    // Signed: the end of the file, or a quote left open. Unsigned: the bad name, the path "-x\xff".
+    ["0xff, then a bad name", '[submodule "a"]\n\tpath = x\xff\n[submodule ".."]\n\tpath = x\n', true, false],
+    ["0xff in a quoted path that is an option", '[submodule "x"]\n\tpath = "-x\xff"\n', true, false],
+  ];
+
+  for (const [what, content, signed, unsigned] of cases) {
+    const rust = signed && unsigned;
+    const grove = RUST ? rust : unsigned;
+    const differs = rust !== unsigned ? `; the Rust ${rust ? "accepts" : "refuses"} it, the TypeScript ${unsigned ? "accepts" : "refuses"} it` : `; grove ${grove ? "accepts" : "refuses"} it`;
+
+    it(`.gitmodules, ${what}: git ${signed ? "accepts" : "refuses"} it where char is signed, ${unsigned ? "accepts" : "refuses"} it where unsigned${differs}`, async () => {
+      const o = file(content);
+
+      assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: SIGNED_CHAR ? signed : unsigned, grove });
+    });
+  }
 });

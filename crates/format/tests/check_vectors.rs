@@ -2,10 +2,11 @@
 //! must give too, so the store can call the crate instead without a client seeing a change.
 //!
 //! `check-vectors.bin` is written by `packages/store/scripts/check-vectors.ts`: every case of
-//! `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, seeded mutations of them, and the
-//! cases where the crate follows git rather than the TypeScript ([`DIFFERS`]). Each case is a
-//! name, a kind, the bytes and the TypeScript's answer, each string after its length as 4
-//! bytes, lowest first. It needs no git, so it runs on 32 bits too.
+//! `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, seeded mutations of them, the cases
+//! where the crate follows git rather than the TypeScript ([`DIFFERS`]), and a `.gitmodules`
+//! with 0xff where the crate's two readings give the TypeScript's verdict. Each case is a name,
+//! a kind, the bytes and the TypeScript's answer, each string after its length as 4 bytes,
+//! lowest first. It needs no git, so it runs on 32 bits too.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -61,10 +62,19 @@ const DIFFERS: &[(&str, &str)] = &[
     ),
     // git's receive-pack refuses to make a ref of one part under refs/ ("funny refname").
     ("the ref refs/x (6 bytes)", ""),
-    // A 0xff ends the file where git reads it through a signed char: refused, as a BOM is.
+    // Where git reads through a signed char, 0xff is the end of the file but for the bytes
+    // after it, which are read on: the crate refuses what that reading or the other refuses.
     (
         "git differs: 0xff after a url going above its root",
-        ".gitmodules has a 0xff byte",
+        "disallowed submodule url",
+    ),
+    (
+        "git differs: 0xff after a backslash, then a path that is an option",
+        "disallowed submodule path",
+    ),
+    (
+        "git differs: 0xff after a CR, then a bad name",
+        "disallowed submodule name",
     ),
 ];
 
@@ -217,7 +227,7 @@ fn gives_the_typescripts_answer_on_every_case_but_where_it_follows_git() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(all.len(), 911);
+    assert_eq!(all.len(), 920);
 }
 
 #[test]

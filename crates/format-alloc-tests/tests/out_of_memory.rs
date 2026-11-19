@@ -744,6 +744,26 @@ fn a_gitmodules_value_no_check_reads_is_read_without_an_allocation() {
     }
 }
 
+#[test]
+fn a_gitmodules_with_0xff_is_read_twice_in_the_memory_of_one_reading() {
+    // The same blob but for the byte before the newline: 0xff, which is read both ways, and a
+    // byte that is not, which is read once. The value is longest in the first reading, which
+    // reads 0xff as a byte.
+    let blob = |last: u8| {
+        [
+            &b"[submodule \"x\"]\n\turl = "[..],
+            &vec![b'a'; 128 << 10],
+            &[last, b'\n'],
+        ]
+        .concat()
+    };
+    let [(twice, twice_count), (once, once_count)] =
+        [blob(0xff), blob(b'b')].map(|b| counting(|| fsck::check_special(Special::Gitmodules, &b)));
+
+    assert_eq!((twice, once), (Ok(()), Ok(())));
+    assert_eq!(twice_count, once_count);
+}
+
 /// `lines` as pkt-lines and a flush, and read back.
 fn pkt_lines(lines: &[Vec<u8>]) -> Vec<u8> {
     let mut buf: Vec<u8> = lines

@@ -125,7 +125,10 @@ const DIFFERS: [string, Buffer][] = [
   ["git differs: a vertical tab before a path that is an option", modules('[submodule "x"]\n\tpath =\x0b-x\n')],
   ["git differs: a form feed before a section header", modules('\x0c[submodule ".."]\n\tpath = x\n')],
   ["git differs: an escaped newline before a relative url's colon", modules('[submodule "x"]\n\turl = ../x%0a:evil\n')],
+  // A 0xff some git reads as the end of the file, where the Rust refuses what either reading refuses.
   ["git differs: 0xff after a url going above its root", modules('[submodule "x"]\n\turl = https://h/..\xff\n')],
+  ["git differs: 0xff after a backslash, then a path that is an option", modules('[submodule "x"]\n\tpath = \\\xff-x\n')],
+  ["git differs: 0xff after a CR, then a bad name", modules('[submodule "x"]\n\r\xff\n[submodule ".."]\n\tpath = y\n')],
   ["git differs: an http:: url of a file:// url without a host", modules('[submodule "x"]\n\turl = http::file:///x\n')],
   ["git differs: an http:: url of file:// alone", modules('[submodule "x"]\n\turl = http::file://\n')],
   ["git differs: an escaped newline in a segment a .. removes", modules('[submodule "x"]\n\turl = https://h/a%0a/../x\n')],
@@ -133,6 +136,19 @@ const DIFFERS: [string, Buffer][] = [
 ];
 
 for (const [what, b] of DIFFERS) add(what, "gitmodules", b, specialFileProblem("gitmodules", b));
+
+// A 0xff where the Rust's two readings give the TypeScript's verdict, which reads 0xff as a byte.
+const FF: [string, Buffer][] = [
+  ["0xff in a comment", modules("#\xff\n")],
+  ["0xff at the end of a path", modules('[submodule "x"]\n\tpath = x\xff\n')],
+  ["0xff in a section's name", modules('[submodule "..\xff"]\n\tpath = x\n')],
+  ["0xff, the first byte, then a bad name", modules('\xff[submodule ".."]\n\tpath = x\n')],
+  ["0xff, the last byte, after an update command", modules('[submodule "x"]\n\tupdate = !x\xff')],
+  ["0xff, then a bad name", modules('[submodule "a"]\n\tpath = x\xff\n[submodule ".."]\n\tpath = x\n')],
+  ["0xff in a quoted path that is an option", modules('[submodule "x"]\n\tpath = "-x\xff"\n')],
+];
+
+for (const [what, b] of FF) add(what, "gitmodules", b, specialFileProblem("gitmodules", b));
 
 // Seeded mutations: a byte flipped, a line dropped, a tree entry's name respelled.
 let seed = 1;
