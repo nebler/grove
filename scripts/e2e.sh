@@ -12,6 +12,10 @@ R=r$RANDOM
 # A namespace per run, so listing it shows only this run's repos.
 NS=e2e-$R
 PASS=0; FAIL=0
+# Under both, the requests this run sends that the TypeScript and the Rust read differently, on
+# purpose (rows of docs/development.md's table): the last check expects exactly these, counted
+# in grove's log from this run's start.
+ON_PURPOSE=0; RUN_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 api() { podman exec -e TIMES=${TIMES:-1} -e B64=${B64:-0} -w /w/packages/rivet $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
 # grove's log lines (logfmt): the last one with msg="$1" in the last 30 s, and a field of it.
@@ -75,6 +79,29 @@ hostile v0-fetch "$(git -C src rev-parse main)" > v0.req; post $T $R upload-pack
 git init -q --bare v0r
 check "a v0 client that asks for no side-band gets the raw pack after NAK, and it indexes" 'head -c 12 v0.out | cmp -s - <(printf "0008NAK\nPACK") && tail -c +9 v0.out | git -C v0r index-pack --stdin >/dev/null 2>&1'
 
+echo "== a push from a shallow clone, and a ref name that isn't UTF-8"
+SH=$R-shallow; SHT=$(api $NS create $SH | field token)
+(cd src && git push -q "$(url $SHT $SH)" main 2>&1 | tail -1)
+git clone -q --depth 1 "$(url $SHT $SH)" shallow 2>&1 | tail -1
+(cd shallow && echo s > shallow.txt && git add -A && git commit -qm "from a shallow clone" && git push origin HEAD:refs/heads/from-shallow > ../shallow.log 2>&1)
+# The client names the commit its history is cut at in a shallow line before its command. The
+# TypeScript reads that line as a command and refuses the push (400); the Rust reads it as git's
+# receive-pack does, and the store's walk finds the history whole.
+case $FORMAT in
+  ts) check "a push from a shallow clone (ts): refused as a protocol error, nothing moves" 'grep -q "400" shallow.log && ! git ls-remote "$(url $SHT $SH)" | grep -q refs/heads/from-shallow' ;;
+  *) ON_PURPOSE=$((ON_PURPOSE + 1))
+     git clone -q "$(url $SHT $SH)" shallow-full 2>&1 | tail -1; git -C shallow-full fetch -q origin from-shallow 2>/dev/null
+     check "a push from a shallow clone ($FORMAT): taken, and a full clone of it passes git fsck --strict" '[ "$(git ls-remote "$(url $SHT $SH)" refs/heads/from-shallow | cut -f1)" = "$(git -C shallow rev-parse HEAD)" ] && git -C shallow-full fsck --full --strict >/dev/null 2>&1 && [ "$(git -C shallow-full rev-parse FETCH_HEAD)" = "$(git -C shallow rev-parse HEAD)" ]' ;;
+esac
+# git takes a ref name of any bytes git's check allows; the store keys refs by string. The
+# TypeScript decodes 0xff as U+FFFD and makes that ref; the Rust refuses the ref with a reason.
+(cd src && git push "$(url $SHT $SH)" "main:refs/heads/$(printf '\377')" > ../ff.log 2>&1)
+case $FORMAT in
+  ts) check "a push of a ref named with the byte ff (ts): made, as refs/heads/U+FFFD" 'git ls-remote "$(url $SHT $SH)" | grep -q "refs/heads/$(printf "\357\277\275")"' ;;
+  *) ON_PURPOSE=$((ON_PURPOSE + 1))
+     check "a push of a ref named with the byte ff ($FORMAT): refused for that ref, as a name that is not UTF-8, nothing made" 'grep -aq "remote rejected.*ref name is not UTF-8" ff.log && [ "$(git ls-remote "$(url $SHT $SH)" | grep -c refs/heads/)" = 2 ]' ;;
+esac
+
 echo "== deltas: a pushed delta is sent back as a delta"
 DR=$R-delta; OUT=$(api $NS create $DR); DT=$(echo "$OUT" | field token)
 git init -q -b main dsrc && (cd dsrc && seq 1 20000 > big.txt && git add -A && git commit -qm v1 && for i in 2 3 4 5; do sed -i "${i}000s/.*/edit $i/" big.txt && git commit -qam v$i; done && git push -q "$(url $DT $DR)" main 2>&1 | tail -1)
@@ -93,6 +120,8 @@ AC=$(echo "$OUT" | field commit)
 check "commit through the API" '[ ${#AC} -eq 40 ]'
 git -C c1 pull --ff-only > pull.log 2>&1
 check "git pull gets the API commit (fast-forward)" '[ "$(git -C c1 rev-parse HEAD)" = "$AC" ]'
+git -C c0 -c protocol.version=0 pull -q --ff-only > pull0.log 2>&1
+check "an old client's pull (protocol v0) gets it too, and fscks" '[ "$(git -C c0 rev-parse HEAD)" = "$AC" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
 check "pull negotiated: no \"no common commits\" warning" '! grep -q "no common commits" pull.log'
 SENT=$(logline "fetch planned")
 echo "   server: $SENT"
@@ -660,9 +689,10 @@ check "the run's namespace lists no repo after deleting them all" '[ -z "$(names
 
 if [ "$FORMAT" = both ]; then
   echo "== format: the TypeScript and the Rust, run side by side"
-  # Each difference is a Node warning in grove's log (packages/store/src/format/switch.ts).
-  DIFFS=$(podman logs $C 2>&1 | grep -c GROVE_FORMAT_DIFFERENCE)
-  check "grove logged no difference between the TypeScript and the Rust since its container was made ($DIFFS)" '[ "$DIFFS" = 0 ]'
+  # Each difference is a Node warning in grove's log (packages/store/src/format/switch.ts). This
+  # run sends some on purpose (ON_PURPOSE, counted above): exactly those, and no other.
+  DIFFS=$(podman logs --since "$RUN_START" $C 2>&1 | grep -c GROVE_FORMAT_DIFFERENCE)
+  check "grove logged the $ON_PURPOSE differences this run sends on purpose (a push from a shallow clone, a ref name that isn't UTF-8) and no other since the run began ($DIFFS)" '[ "$DIFFS" = "$ON_PURPOSE" ]'
 fi
 
 echo
