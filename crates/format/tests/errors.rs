@@ -15,9 +15,11 @@
 )]
 
 use grove_format::delta::DeltaError;
+use grove_format::fsck::FsckError;
 use grove_format::object::{ObjectError, ObjectId};
 use grove_format::pack::{At, ReadError, WriteError};
 use grove_format::pktline::PktError;
+use grove_format::request::RequestError;
 use grove_format::zlib::ZlibError;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -247,6 +249,148 @@ fn write_errors() -> Vec<(WriteError, &'static str)> {
     .collect()
 }
 
+fn fsck_errors() -> Vec<(FsckError, &'static str)> {
+    [
+        FsckError::NulInHeader { offset: 1 },
+        FsckError::UnterminatedHeader,
+        FsckError::MissingTree,
+        FsckError::BadTree { offset: 1 },
+        FsckError::BadParent { offset: 1 },
+        FsckError::MissingAuthor { offset: 1 },
+        FsckError::MultipleAuthors { offset: 1 },
+        FsckError::MissingCommitter { offset: 1 },
+        FsckError::MissingName { offset: 1 },
+        FsckError::BadName { offset: 1 },
+        FsckError::MissingSpaceBeforeEmail { offset: 1 },
+        FsckError::BadEmail { offset: 1 },
+        FsckError::BadDate { offset: 1 },
+        FsckError::ZeroPaddedDate { offset: 1 },
+        FsckError::DateOutOfRange { offset: 1 },
+        FsckError::NulInCommit { offset: 1 },
+        FsckError::BadObject,
+        FsckError::BadType { offset: 1 },
+        FsckError::MissingTag { offset: 1 },
+        FsckError::TruncatedTree { offset: 1 },
+        FsckError::MalformedMode { offset: 1 },
+        FsckError::ZeroPaddedMode { offset: 1 },
+        FsckError::BadMode { offset: 1 },
+        FsckError::BadEntryName { offset: 1 },
+        FsckError::NameTooLong { offset: 1 },
+        FsckError::DotGit { offset: 1 },
+        FsckError::NullId { offset: 1 },
+        FsckError::GitmodulesSymlink { offset: 1 },
+        FsckError::GitattributesSymlink { offset: 1 },
+        FsckError::GitmodulesNotFile { offset: 1 },
+        FsckError::GitattributesNotFile { offset: 1 },
+        FsckError::DuplicateEntry { offset: 1 },
+        FsckError::NotSorted { offset: 1 },
+        FsckError::GitmodulesTooLarge,
+        FsckError::GitmodulesNul { offset: 1 },
+        FsckError::GitmodulesBom,
+        FsckError::GitmodulesFf { offset: 1 },
+        FsckError::SubmoduleName { offset: 1 },
+        FsckError::SubmoduleUrl { offset: 1 },
+        FsckError::SubmodulePath { offset: 1 },
+        FsckError::SubmoduleUpdate { offset: 1 },
+        FsckError::GitattributesTooLarge,
+        FsckError::GitattributesLongLine { offset: 1 },
+        FsckError::OutOfMemory,
+        FsckError::Invariant("what"),
+    ]
+    .into_iter()
+    .map(|e| {
+        let code = match e {
+            FsckError::NulInHeader { .. } => "fsck.nul_in_header",
+            FsckError::UnterminatedHeader => "fsck.unterminated_header",
+            FsckError::MissingTree => "fsck.missing_tree",
+            FsckError::BadTree { .. } => "fsck.bad_tree",
+            FsckError::BadParent { .. } => "fsck.bad_parent",
+            FsckError::MissingAuthor { .. } => "fsck.missing_author",
+            FsckError::MultipleAuthors { .. } => "fsck.multiple_authors",
+            FsckError::MissingCommitter { .. } => "fsck.missing_committer",
+            FsckError::MissingName { .. } => "fsck.missing_name",
+            FsckError::BadName { .. } => "fsck.bad_name",
+            FsckError::MissingSpaceBeforeEmail { .. } => "fsck.missing_space_before_email",
+            FsckError::BadEmail { .. } => "fsck.bad_email",
+            FsckError::BadDate { .. } => "fsck.bad_date",
+            FsckError::ZeroPaddedDate { .. } => "fsck.zero_padded_date",
+            FsckError::DateOutOfRange { .. } => "fsck.date_out_of_range",
+            FsckError::NulInCommit { .. } => "fsck.nul_in_commit",
+            FsckError::BadObject => "fsck.bad_object",
+            FsckError::BadType { .. } => "fsck.bad_type",
+            FsckError::MissingTag { .. } => "fsck.missing_tag",
+            FsckError::TruncatedTree { .. } => "fsck.truncated_tree",
+            FsckError::MalformedMode { .. } => "fsck.malformed_mode",
+            FsckError::ZeroPaddedMode { .. } => "fsck.zero_padded_mode",
+            FsckError::BadMode { .. } => "fsck.bad_mode",
+            FsckError::BadEntryName { .. } => "fsck.bad_entry_name",
+            FsckError::NameTooLong { .. } => "fsck.name_too_long",
+            FsckError::DotGit { .. } => "fsck.dot_git",
+            FsckError::NullId { .. } => "fsck.null_id",
+            FsckError::GitmodulesSymlink { .. } => "fsck.gitmodules_symlink",
+            FsckError::GitattributesSymlink { .. } => "fsck.gitattributes_symlink",
+            FsckError::GitmodulesNotFile { .. } => "fsck.gitmodules_not_file",
+            FsckError::GitattributesNotFile { .. } => "fsck.gitattributes_not_file",
+            FsckError::DuplicateEntry { .. } => "fsck.duplicate_entry",
+            FsckError::NotSorted { .. } => "fsck.not_sorted",
+            FsckError::GitmodulesTooLarge => "fsck.gitmodules_too_large",
+            FsckError::GitmodulesNul { .. } => "fsck.gitmodules_nul",
+            FsckError::GitmodulesBom => "fsck.gitmodules_bom",
+            FsckError::GitmodulesFf { .. } => "fsck.gitmodules_ff",
+            FsckError::SubmoduleName { .. } => "fsck.submodule_name",
+            FsckError::SubmoduleUrl { .. } => "fsck.submodule_url",
+            FsckError::SubmodulePath { .. } => "fsck.submodule_path",
+            FsckError::SubmoduleUpdate { .. } => "fsck.submodule_update",
+            FsckError::GitattributesTooLarge => "fsck.gitattributes_too_large",
+            FsckError::GitattributesLongLine { .. } => "fsck.gitattributes_long_line",
+            FsckError::OutOfMemory => "fsck.out_of_memory",
+            FsckError::Invariant(_) => "fsck.invariant",
+        };
+
+        (e, code)
+    })
+    .collect()
+}
+
+fn request_errors() -> Vec<(RequestError, &'static str)> {
+    [
+        RequestError::Unflushed,
+        RequestError::UnexpectedDelim { line: 1 },
+        RequestError::BadCommand { line: 1 },
+        RequestError::ObjectFormat { line: 1 },
+        RequestError::UnknownCapability { line: 1 },
+        RequestError::UnknownCommand { line: 1 },
+        RequestError::TwoCommands { line: 1 },
+        RequestError::NoCommand,
+        RequestError::UnexpectedLine { line: 1 },
+        RequestError::BadWant { line: 1 },
+        RequestError::BadHave { line: 1 },
+        RequestError::ExpectedHaves { line: 1 },
+        RequestError::OutOfMemory,
+    ]
+    .into_iter()
+    .map(|e| {
+        let code = match e {
+            RequestError::Unflushed => "request.unflushed",
+            RequestError::UnexpectedDelim { .. } => "request.unexpected_delim",
+            RequestError::BadCommand { .. } => "request.bad_command",
+            RequestError::ObjectFormat { .. } => "request.object_format",
+            RequestError::UnknownCapability { .. } => "request.unknown_capability",
+            RequestError::UnknownCommand { .. } => "request.unknown_command",
+            RequestError::TwoCommands { .. } => "request.two_commands",
+            RequestError::NoCommand => "request.no_command",
+            RequestError::UnexpectedLine { .. } => "request.unexpected_line",
+            RequestError::BadWant { .. } => "request.bad_want",
+            RequestError::BadHave { .. } => "request.bad_have",
+            RequestError::ExpectedHaves { .. } => "request.expected_haves",
+            RequestError::OutOfMemory => "request.out_of_memory",
+        };
+
+        (e, code)
+    })
+    .collect()
+}
+
 #[test]
 fn every_error_has_the_code_written_here_and_no_two_share_one() {
     let codes: Vec<(&str, &str)> = [
@@ -268,6 +412,14 @@ fn every_error_has_the_code_written_here_and_no_two_share_one() {
             .collect(),
         read_errors().iter().map(|(e, w)| (e.code(), *w)).collect(),
         write_errors()
+            .into_iter()
+            .map(|(e, w)| (e.code(), w))
+            .collect(),
+        fsck_errors()
+            .into_iter()
+            .map(|(e, w)| (e.code(), w))
+            .collect(),
+        request_errors()
             .into_iter()
             .map(|(e, w)| (e.code(), w))
             .collect(),
@@ -311,6 +463,8 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     assert_no_source(zlib_errors());
     assert_no_source(reads.filter(|(_, code)| !wrappers.contains(code)));
     assert_no_source(write_errors());
+    assert_no_source(fsck_errors());
+    assert_no_source(request_errors());
 }
 
 fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)>) {
