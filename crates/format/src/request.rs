@@ -45,9 +45,16 @@
 //!
 //! Everything a parse returns borrows from the lines (`'a`), but for the ids, which are
 //! parsed out, and the lists of them, which the caller owns.
+//!
+//! [`read_push`], [`read_v2`] and [`read_v1`] read a request's whole body, its pkt-lines then
+//! what they ask, within one [`Bound`], and say what reading it counted; a binding makes one
+//! call of a request. [`ref_name_str`] is where grove is stricter than git: a name that is not
+//! UTF-8, which git takes, grove's store cannot key. And [`advertisement`] writes what grove's
+//! server says it can do, beside the parsers that take what it says, so that the two cannot
+//! drift apart: the capabilities are this module's constants.
 
 use crate::object::ObjectId;
-use crate::pktline::{Line, Lines};
+use crate::pktline::{self, Bound, Line, Lines, PktError};
 use std::fmt;
 
 /// The longest ref name grove takes, in bytes. git keeps a ref as a file, so its name is at most
@@ -719,4 +726,355 @@ pub fn valid_ref_name(name: &[u8], deleting: bool) -> bool {
         && rest
             .split(|&c| c == b'/')
             .all(|part| !part.is_empty() && !part.starts_with(b".") && !part.ends_with(b".lock"))
+}
+
+/// The ref `name` as text, or `None` if it is not UTF-8.
+///
+/// git takes a ref name of any bytes but those [`valid_ref_name`] refuses. grove's store keys
+/// refs by string, so a caller that stores a ref refuses a name that is not UTF-8 rather than
+/// decode it into another name (with replacement characters) and move that ref instead: here
+/// grove is stricter than git. It borrows from `name`.
+pub fn ref_name_str(name: &[u8]) -> Option<&str> {
+    std::str::from_utf8(name).ok()
+}
+
+/// Why a request's body could not be read: its pkt-lines, or what they ask. Each is the error
+/// it wraps, as it is: its code, cause, message, source, whose fault it is and whether it is a
+/// limit are the wrapped error's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyError {
+    Pkt(PktError),
+    Request(RequestError),
+}
+
+impl BodyError {
+    /// The wrapped error's code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Pkt(error) => error.code(),
+            Self::Request(error) => error.code(),
+        }
+    }
+}
+
+impl From<PktError> for BodyError {
+    fn from(error: PktError) -> Self {
+        Self::Pkt(error)
+    }
+}
+
+impl From<RequestError> for BodyError {
+    fn from(error: RequestError) -> Self {
+        Self::Request(error)
+    }
+}
+
+impl fmt::Display for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pkt(error) => error.fmt(f),
+            Self::Request(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pkt(error) => error.source(),
+            Self::Request(error) => error.source(),
+        }
+    }
+}
+
+impl crate::CodedError for BodyError {
+    fn code(&self) -> &'static str {
+        BodyError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Pkt(error) => crate::CodedError::cause_code(error),
+            Self::Request(error) => crate::CodedError::cause_code(error),
+        }
+    }
+
+    fn is_limit(&self) -> bool {
+        match self {
+            Self::Pkt(error) => crate::CodedError::is_limit(error),
+            Self::Request(error) => crate::CodedError::is_limit(error),
+        }
+    }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::Pkt(error) => crate::CodedError::blame(error),
+            Self::Request(error) => crate::CodedError::blame(error),
+        }
+    }
+}
+
+/// A request read from its body, borrowing from it (`'a`, through `T`): what it asks, where the
+/// next byte after its lines is (a push's pack begins there), and what reading it counted
+/// against the bound, each line one (a flush and a delim too) and its bytes, which a caller
+/// charges as it would have charged its own reading.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Body<T> {
+    pub request: T,
+    pub end: usize,
+    pub spent: Bound,
+}
+
+/// What reading `lines`, from `start`, counted against its bound: each line one, the flush too,
+/// and their bytes, which are the bytes read (a flush and a delim take the 4 they count).
+fn spent(lines: &Lines<'_>, start: usize) -> Result<Bound, PktError> {
+    let broken = PktError::Invariant("lines read past their count");
+
+    Ok(Bound {
+        lines: lines
+            .lines
+            .len()
+            .checked_add(usize::from(lines.flushed))
+            .ok_or(broken)?,
+        bytes: lines.end.checked_sub(start).ok_or(broken)?,
+    })
+}
+
+/// What is left of `bound` after `spent`, which a read within it counted.
+fn less(bound: Bound, spent: Bound) -> Result<Bound, PktError> {
+    let broken = PktError::Invariant("a read counted past its bound");
+
+    Ok(Bound {
+        lines: bound.lines.checked_sub(spent.lines).ok_or(broken)?,
+        bytes: bound.bytes.checked_sub(spent.bytes).ok_or(broken)?,
+    })
+}
+
+/// Reads a push's body: its commands, as [`push_commands`] reads them, from the pkt-lines up to
+/// the first flush, within `bound`. The pack begins at `end`. The commands borrow from `body`.
+///
+/// # Errors
+///
+/// [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
+/// [`BodyError::Request`] with [`push_commands`]' errors.
+pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, BodyError> {
+    let lines = pktline::read(body, 0, bound)?;
+    let spent = spent(&lines, 0)?;
+
+    Ok(Body {
+        request: push_commands(&lines)?,
+        end: lines.end,
+        spent,
+    })
+}
+
+/// Reads a protocol v2 request's body, as [`v2`] reads it, within `bound`. What it returns
+/// borrows from `body`.
+///
+/// # Errors
+///
+/// [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
+/// [`BodyError::Request`] with [`v2`]'s errors.
+pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, BodyError> {
+    let lines = pktline::read(body, 0, bound)?;
+    let spent = spent(&lines, 0)?;
+
+    Ok(Body {
+        request: v2(&lines)?,
+        end: lines.end,
+        spent,
+    })
+}
+
+/// Reads a protocol v0/v1 fetch's body, as [`v1`] reads it: the wants up to the first flush,
+/// then the negotiation up to the next, both within one `bound`. As git does, it reads no
+/// negotiation after no wants, or after wants without their flush (which [`v1`] refuses). What
+/// it returns borrows from `body`.
+///
+/// # Errors
+///
+/// [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
+/// [`BodyError::Request`] with [`v1`]'s errors.
+pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, BodyError> {
+    let wants = pktline::read(body, 0, bound)?;
+    let first = spent(&wants, 0)?;
+    let negotiation = if wants.flushed && !wants.lines.is_empty() {
+        pktline::read(body, wants.end, less(bound, first)?)?
+    } else {
+        Lines {
+            lines: Vec::new(),
+            end: wants.end,
+            flushed: false,
+        }
+    };
+    let then = spent(&negotiation, wants.end)?;
+    let broken = PktError::Invariant("a read counted past its bound");
+    let spent = Bound {
+        lines: first.lines.checked_add(then.lines).ok_or(broken)?,
+        bytes: first.bytes.checked_add(then.bytes).ok_or(broken)?,
+    };
+
+    Ok(Body {
+        request: v1(&wants, &negotiation)?,
+        end: negotiation.end,
+        spent,
+    })
+}
+
+/// The service a client asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    /// A fetch: `git-upload-pack`.
+    UploadPack,
+    /// A push: `git-receive-pack`.
+    ReceivePack,
+}
+
+impl Service {
+    /// The service's name, as a client names it: `git-upload-pack` or `git-receive-pack`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::UploadPack => "git-upload-pack",
+            Self::ReceivePack => "git-receive-pack",
+        }
+    }
+}
+
+/// What grove's server says it is.
+const AGENT: &[u8] = b"agent=grove/0.1";
+
+/// What `git-upload-pack` advertises under protocol v2, one capability a line after
+/// `version 2`: what it is, the two commands [`v2`] serves (`ls-refs` with the `unborn`
+/// argument it takes), and the one object format it reads. [`v2`] takes no other capability;
+/// what `fetch` takes beside wants and haves (`thin-pack`, `ofs-delta`, `include-tag`,
+/// `no-progress`, `done`) every v2 server takes, unadvertised.
+const UPLOAD_PACK_V2: [&[u8]; 4] = [AGENT, b"ls-refs=unborn", b"fetch", b"object-format=sha1"];
+
+/// What `git-upload-pack` advertises under protocol v0/v1, on its first ref's line, before the
+/// HEAD it points to and [`AGENT`]: the framings and the delta form [`v1`] reads, and that it
+/// sends progress only when asked. No `thin-pack`, `shallow`, `deepen` or `multi_ack`: grove
+/// sends the whole history the wants reach.
+const UPLOAD_PACK_V1: [&[u8]; 3] = [b"side-band-64k", b"ofs-delta", b"no-progress"];
+
+/// What `git-receive-pack` advertises, before [`AGENT`]: a report of each ref, deletions, and
+/// the delta form the pack reader reads. No `atomic`, `push-options`, `push-cert`, `side-band`
+/// or `quiet`: a client sends none unless it is advertised.
+const RECEIVE_PACK: [&[u8]; 3] = [b"report-status", b"delete-refs", b"ofs-delta"];
+
+/// A ref as the server advertises it: its name, the object it names, and for an annotated tag
+/// the object its chain of tags ends at (`peeled`). The name borrows from the caller (`'a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvertisedRef<'a> {
+    pub name: &'a [u8],
+    pub id: ObjectId,
+    pub peeled: Option<ObjectId>,
+}
+
+/// What HEAD is: the full name of the ref it points to, and that ref's object if it exists. The
+/// name borrows from the caller (`'a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head<'a> {
+    pub target: &'a [u8],
+    pub id: Option<ObjectId>,
+}
+
+/// What grove's server answers `GET info/refs?service=<service>`: the service's name and a
+/// flush, then under protocol v2 (`v2`, for `git-upload-pack` only: a push is v0 under any)
+/// its capabilities a line each; otherwise every ref of `refs`, in their order, its
+/// capabilities after the first, then a flush.
+///
+/// For a fetch, HEAD comes first if its target exists, and each tag with `peeled` is followed by
+/// its peeled object, `<name>^{}`, as git's `upload-pack` lists them; a push lists neither. With
+/// no ref to list, the capabilities go on git's placeholder line, the zero id and
+/// `capabilities^{}`.
+///
+/// ```text
+/// 001e# service=git-upload-pack
+/// 0000
+/// 00a3<id> HEAD\0side-band-64k ofs-delta no-progress symref=HEAD:refs/heads/main agent=grove/0.1
+/// 003f<id> refs/heads/main
+/// 0000
+/// ```
+///
+/// # Errors
+///
+/// [`PktError::TooLong`] for a ref's line over what a pkt-line holds (a name of about 65,000
+/// bytes; the store keeps names of at most [`MAX_REF_NAME`]), and [`PktError::OutOfMemory`] if
+/// the advertisement cannot be held. It grows a line at a time.
+pub fn advertisement(
+    service: Service,
+    refs: &[AdvertisedRef<'_>],
+    head: Head<'_>,
+    v2: bool,
+) -> Result<Vec<u8>, PktError> {
+    let mut out = Vec::new();
+
+    pktline::push_line(&mut out, &[b"# service=", service.name().as_bytes()], &[])?;
+    flush(&mut out)?;
+
+    let fetch = match service {
+        Service::UploadPack => true,
+        Service::ReceivePack => false,
+    };
+
+    if v2 && fetch {
+        pktline::push_line(&mut out, &[b"version 2"], &[])?;
+
+        for capability in UPLOAD_PACK_V2 {
+            pktline::push_line(&mut out, &[capability], &[])?;
+        }
+
+        flush(&mut out)?;
+
+        return Ok(out);
+    }
+
+    let [a, b, c] = if fetch { UPLOAD_PACK_V1 } else { RECEIVE_PACK };
+    let symref: &[&[u8]] = &[b"symref=HEAD:", head.target];
+    let upload: [&[&[u8]]; 5] = [&[a], &[b], &[c], symref, &[AGENT]];
+    let receive: [&[&[u8]]; 4] = [&[a], &[b], &[c], &[AGENT]];
+    let capabilities: &[&[&[u8]]] = if fetch { &upload } else { &receive };
+    // The capabilities go on the first line written, and then on none.
+    let mut rest = capabilities;
+
+    if fetch && let Some(id) = head.id {
+        ref_line(&mut out, id, b"HEAD", b"", std::mem::take(&mut rest))?;
+    }
+
+    for r in refs {
+        ref_line(&mut out, r.id, r.name, b"", std::mem::take(&mut rest))?;
+
+        if fetch && let Some(peeled) = r.peeled {
+            ref_line(&mut out, peeled, r.name, b"^{}", &[])?;
+        }
+    }
+
+    if !rest.is_empty() {
+        ref_line(&mut out, ObjectId::ZERO, b"capabilities^{}", b"", rest)?;
+    }
+
+    flush(&mut out)?;
+
+    Ok(out)
+}
+
+/// Writes into `out` a ref's line of the advertisement: `<id> <name><suffix>`, then the
+/// `capabilities` if there are any.
+fn ref_line(
+    out: &mut Vec<u8>,
+    id: ObjectId,
+    name: &[u8],
+    suffix: &[u8],
+    capabilities: &[&[&[u8]]],
+) -> Result<(), PktError> {
+    pktline::push_line(out, &[&id.hex(), b" ", name, suffix], capabilities)
+}
+
+/// Writes a flush into `out`, reserving its room first.
+fn flush(out: &mut Vec<u8>) -> Result<(), PktError> {
+    out.try_reserve(pktline::FLUSH.len())
+        .map_err(|_| PktError::OutOfMemory)?;
+    out.extend_from_slice(pktline::FLUSH);
+
+    Ok(())
 }

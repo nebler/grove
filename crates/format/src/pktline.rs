@@ -19,7 +19,7 @@ use std::fmt;
 
 /// git's LARGE_PACKET_DATA_MAX less the length: a packet is at most 65,520 bytes, its length
 /// included.
-const MAX_PAYLOAD: usize = 65516;
+pub(crate) const MAX_PAYLOAD: usize = 65516;
 
 /// The largest side-band packet: one pkt-line of the most bytes there can be.
 pub const MAX_PACKET: usize = MAX_PAYLOAD + 4;
@@ -50,9 +50,12 @@ pub enum PktError {
     Truncated { at: usize },
     /// The line at `at` claims a length of `len`, over the 65,523 bytes git reads.
     LineTooLong { at: usize, len: usize },
-    /// The line at `at` takes the lines past the caller's bound: of lines (the flush and delims
-    /// count) or of bytes.
+    /// The line at `at` takes the lines past the caller's bound of bytes.
     TooMuch { at: usize },
+    /// The line at `at` is one more than the caller's bound of lines (the flush and delims
+    /// count): told apart from [`PktError::TooMuch`] so that a caller can say which bound it set
+    /// was crossed.
+    TooManyLines { at: usize },
     /// No memory could be had for a line to write, or for the lines read.
     OutOfMemory,
     /// This module's own invariant broke: `what` says which. No input reaches it; it is an
@@ -71,6 +74,7 @@ impl PktError {
             Self::Truncated { .. } => "pktline.truncated",
             Self::LineTooLong { .. } => "pktline.line_too_long",
             Self::TooMuch { .. } => "pktline.too_much",
+            Self::TooManyLines { .. } => "pktline.too_many_lines",
             Self::OutOfMemory => "pktline.out_of_memory",
             Self::Invariant(_) => "pktline.invariant",
         }
@@ -91,6 +95,7 @@ impl fmt::Display for PktError {
                 )
             }
             Self::TooMuch { at } => write!(f, "pkt-lines over the bound at {at}"),
+            Self::TooManyLines { at } => write!(f, "more pkt-lines than the bound counts at {at}"),
             Self::OutOfMemory => write!(f, "no memory for pkt-lines"),
             Self::Invariant(what) => write!(f, "the pkt-line reader is broken: {what}"),
         }
@@ -99,8 +104,8 @@ impl fmt::Display for PktError {
 
 impl std::error::Error for PktError {}
 
-// A pkt-line error wraps no other. Its one limit is the caller's bound on what is read; the
-// longest line is git's, not the caller's.
+// A pkt-line error wraps no other. Its limits are the caller's bound on what is read, of bytes
+// and of lines; the longest line is git's, not the caller's.
 impl crate::CodedError for PktError {
     fn code(&self) -> &'static str {
         PktError::code(self)
@@ -112,7 +117,7 @@ impl crate::CodedError for PktError {
 
     fn is_limit(&self) -> bool {
         match self {
-            Self::TooMuch { .. } => true,
+            Self::TooMuch { .. } | Self::TooManyLines { .. } => true,
             Self::TooLong { .. }
             | Self::BadPacketSize { .. }
             | Self::BadLength { .. }
@@ -128,7 +133,7 @@ impl crate::CodedError for PktError {
             Self::BadLength { .. } | Self::Truncated { .. } | Self::LineTooLong { .. } => {
                 crate::Blame::Input
             }
-            Self::TooMuch { .. } => crate::Blame::Limit,
+            Self::TooMuch { .. } | Self::TooManyLines { .. } => crate::Blame::Limit,
             Self::TooLong { .. }
             | Self::BadPacketSize { .. }
             | Self::OutOfMemory
@@ -213,7 +218,7 @@ fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) -> Result<(), PktError> {
 }
 
 /// `len` as the four lowercase hex digits of a pkt-line's length, in an array.
-fn length(len: usize) -> Result<[u8; 4], PktError> {
+pub(crate) fn length(len: usize) -> Result<[u8; 4], PktError> {
     // The callers keep a line within MAX_PACKET, which four hex digits hold.
     let [high, low] = u16::try_from(len)
         .map_err(|_| PktError::Invariant("a line past four hex digits"))?
@@ -240,7 +245,8 @@ fn hex4(digits: &[u8]) -> Option<usize> {
 /// Reads pkt-lines from `buf`, from `start` up to the first flush or the end of `buf`.
 ///
 /// Each line is counted against `bound` before it is kept, so a buffer of a million empty lines
-/// is refused after `bound.lines` of them rather than held.
+/// is refused after `bound.lines` of them rather than held. Its bytes are counted first: a line
+/// that crosses both bounds is [`PktError::TooMuch`].
 ///
 /// # Errors
 ///
@@ -273,7 +279,7 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
             .ok_or(PktError::TooMuch { at })?;
 
         if lines.len() >= bound.lines {
-            return Err(PktError::TooMuch { at });
+            return Err(PktError::TooManyLines { at });
         }
 
         match len {
@@ -328,11 +334,7 @@ pub fn sideband(
     data: &[u8],
     packet: usize,
 ) -> Result<impl Iterator<Item = Result<Vec<u8>, PktError>> + '_, PktError> {
-    // 4 bytes of length and 1 of band, then data.
-    let room = packet
-        .checked_sub(5)
-        .filter(|&room| room > 0 && packet <= MAX_PACKET)
-        .ok_or(PktError::BadPacketSize { packet })?;
+    let room = room(packet)?;
 
     Ok(data.chunks(room).map(move |chunk| {
         let mut out = Vec::new();
@@ -347,6 +349,97 @@ pub fn sideband(
 
         Ok(out)
     }))
+}
+
+/// The data a side-band packet of `packet` bytes holds: 4 bytes of length and 1 of band, then
+/// data.
+fn room(packet: usize) -> Result<usize, PktError> {
+    packet
+        .checked_sub(5)
+        .filter(|&room| room > 0 && packet <= MAX_PACKET)
+        .ok_or(PktError::BadPacketSize { packet })
+}
+
+/// The packets [`sideband`] makes of `data`, one after another in one buffer, allocated once at
+/// its length: for a caller that sends them together, such as a pack streamed a chunk at a time,
+/// which then makes one buffer a chunk rather than one a packet.
+///
+/// # Errors
+///
+/// [`PktError::BadPacketSize`] as [`sideband`] gives it, and [`PktError::OutOfMemory`] if the
+/// buffer cannot be had.
+pub fn sideband_packets(band: u8, data: &[u8], packet: usize) -> Result<Vec<u8>, PktError> {
+    let room = room(packet)?;
+    // Each packet adds 5 bytes to its data. More than usize::MAX in all is more than memory holds.
+    let len = data
+        .len()
+        .div_ceil(room)
+        .checked_mul(5)
+        .and_then(|heads| heads.checked_add(data.len()))
+        .ok_or(PktError::OutOfMemory)?;
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(len)
+        .map_err(|_| PktError::OutOfMemory)?;
+
+    for chunk in data.chunks(room) {
+        frame(&mut out, &[band], chunk)?;
+    }
+
+    Ok(out)
+}
+
+/// Writes into `out` one pkt-line of `parts` one after another, then, if there are any,
+/// a NUL and `capabilities` separated by spaces, each the concatenation of its parts; then a
+/// newline. The room is reserved first, fallibly.
+pub(crate) fn push_line(
+    out: &mut Vec<u8>,
+    parts: &[&[u8]],
+    capabilities: &[&[&[u8]]],
+) -> Result<(), PktError> {
+    let overflow = PktError::Invariant("a line's parts past usize");
+    let sum = |parts: &[&[u8]]| {
+        parts
+            .iter()
+            .try_fold(0usize, |n, part| n.checked_add(part.len()))
+    };
+    let mut len = sum(parts).ok_or(overflow)?;
+
+    // Each capability, and a NUL before the first or a space before each other.
+    for capability in capabilities {
+        len = sum(capability)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(len))
+            .ok_or(overflow)?;
+    }
+
+    // The newline.
+    len = len.checked_add(1).ok_or(overflow)?;
+
+    if len > MAX_PAYLOAD {
+        return Err(PktError::TooLong { len });
+    }
+
+    let total = len.checked_add(4).ok_or(overflow)?;
+
+    out.try_reserve(total).map_err(|_| PktError::OutOfMemory)?;
+    out.extend_from_slice(&length(total)?);
+
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+
+    for (i, capability) in capabilities.iter().enumerate() {
+        out.push(if i == 0 { 0 } else { b' ' });
+
+        for part in *capability {
+            out.extend_from_slice(part);
+        }
+    }
+
+    out.push(b'\n');
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,7 +550,10 @@ mod tests {
 
         assert!(read(buf, 0, lines(3)).is_ok());
         // The flush, at 10, is the third line and the 14th byte.
-        assert_eq!(read(buf, 0, lines(2)), Err(PktError::TooMuch { at: 10 }));
+        assert_eq!(
+            read(buf, 0, lines(2)),
+            Err(PktError::TooManyLines { at: 10 })
+        );
         assert!(read(buf, 0, bytes(14)).is_ok());
         assert_eq!(read(buf, 0, bytes(13)), Err(PktError::TooMuch { at: 10 }));
     }
@@ -484,6 +580,27 @@ mod tests {
         }
 
         assert_eq!(back, data);
+    }
+
+    #[test]
+    fn side_band_packets_in_one_buffer_are_the_packets_one_after_another() {
+        let data: Vec<u8> = (0..2500u32).map(|i| i as u8).collect();
+        let apart: Vec<Vec<u8>> = sideband(1, &data, 1000)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let together = sideband_packets(1, &data, 1000).unwrap();
+
+        // 995 bytes a packet: three packets, 15 bytes more than the data.
+        assert_eq!(apart.len(), 3);
+        assert_eq!(together, apart.concat());
+        assert_eq!((together.len(), together.capacity()), (2515, 2515));
+        assert_eq!(&together[..5], b"03e8\x01");
+        assert_eq!(sideband_packets(2, b"", 1000), Ok(Vec::new()));
+        assert_eq!(
+            sideband_packets(2, b"x", 5),
+            Err(PktError::BadPacketSize { packet: 5 })
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The object checks and the request parsers on crafted input: every prefix of a valid input,
 //! the bounds the TypeScript's `bounds.test.ts` and `numbers.test.ts` state, where each error
-//! says the problem is, and each claim of the two modules' docs. No git: these run on 32 bits
-//! too.
+//! says the problem is, and each claim of the two modules' docs; and the reading of a request's
+//! whole body and the advertisement, its bytes written out. No git: these run on 32 bits too.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -21,10 +21,11 @@ use grove_format::fsck::{
     is_dot_gitmodules, special_files,
 };
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, encode};
+use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, PktError, encode};
 use grove_format::request::{
-    Command, Fetch, Framing, LsRefs, MAX_REF_NAME, RequestError, V1, V2, push_commands, v1, v2,
-    valid_ref_name,
+    AdvertisedRef, Body, BodyError, Command, Fetch, Framing, Head, LsRefs, MAX_REF_NAME,
+    RequestError, Service, V1, V2, advertisement, push_commands, read_push, read_v1, read_v2,
+    ref_name_str, v1, v2, valid_ref_name,
 };
 
 const A: ObjectId = ObjectId([0xaa; 20]);
@@ -1037,4 +1038,504 @@ fn an_ls_refs_with_no_arguments_lists_everything() {
         }),
         Ok((false, false, false, true))
     );
+}
+
+/// `lines` as pkt-lines, written out: `F` a flush, `D` a delim.
+fn body(lines: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    for l in lines {
+        match *l {
+            "F" => out.extend_from_slice(FLUSH),
+            "D" => out.extend_from_slice(pktline::DELIM),
+            l => out.extend(encode(l.as_bytes()).unwrap()),
+        }
+    }
+
+    out
+}
+
+#[test]
+fn a_push_body_is_its_commands_where_its_pack_begins_and_what_reading_it_counted() {
+    let mut buf = body(&[
+        &format!("shallow {B}\n"),
+        &format!("{ZERO_HEX} {A} refs/heads/a\0report-status\n"),
+        "F",
+    ]);
+
+    buf.extend_from_slice(b"PACK");
+
+    // Lines of 53 and 113 bytes, then the flush's 4: the pack begins at 170.
+    assert_eq!(
+        read_push(&buf, ANY),
+        Ok(Body {
+            request: vec![Command {
+                old: None,
+                new: Some(A),
+                name: b"refs/heads/a",
+                capabilities: b"report-status",
+            }],
+            end: 170,
+            spent: Bound {
+                lines: 3,
+                bytes: 170,
+            },
+        })
+    );
+    assert_eq!(&buf[170..], b"PACK");
+}
+
+#[test]
+fn a_body_past_its_bound_says_whether_its_lines_or_its_bytes_crossed_it() {
+    // Three lines of 9 bytes, then a flush at 27: 4 lines, 31 bytes.
+    let buf = body(&["want\n", "want\n", "want\n", "F"]);
+    let bound = |lines, bytes| Bound { lines, bytes };
+
+    assert_eq!(
+        read_push(&buf, bound(3, 31)).map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::TooManyLines { at: 27 }))
+    );
+    assert_eq!(
+        read_push(&buf, bound(4, 30)).map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::TooMuch { at: 27 }))
+    );
+    // Both crossed at one line: its bytes are counted first.
+    assert_eq!(
+        read_push(&buf, bound(3, 30)).map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::TooMuch { at: 27 }))
+    );
+    // Within both, the lines are read, and refused for what they ask.
+    assert_eq!(
+        read_push(&buf, bound(4, 31)).map(|b| b.spent),
+        Err(BodyError::Request(RequestError::BadCommand { line: 0 }))
+    );
+}
+
+#[test]
+fn a_v2_body_is_its_request_and_what_reading_it_counted() {
+    let buf = body(&[
+        "command=fetch\n",
+        "D",
+        &format!("want {A}\n"),
+        "done\n",
+        "F",
+    ]);
+
+    assert_eq!(
+        read_v2(&buf, ANY),
+        Ok(Body {
+            request: V2::Fetch(Fetch {
+                wants: vec![A],
+                haves: vec![],
+                done: true,
+                ofs_delta: false,
+                thin_pack: false,
+                include_tag: false,
+                no_progress: false,
+            }),
+            end: 85,
+            // 18 bytes, the delim's 4, 50, 9 and the flush's 4.
+            spent: Bound {
+                lines: 5,
+                bytes: 85,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_v1_body_shares_one_bound_between_its_wants_and_its_negotiation() {
+    // 60 bytes and a flush, then 9 bytes and a flush at 73: 4 lines, 77 bytes. The negotiation
+    // is read to its flush, though `done` ends what is asked.
+    let want = format!("want {A} ofs-delta\n");
+    let buf = body(&[&want, "F", "done\n", "F"]);
+    let read = |lines, bytes| read_v1(&buf, Bound { lines, bytes });
+
+    assert_eq!(
+        read(4, 77),
+        Ok(Body {
+            request: V1 {
+                wants: vec![A],
+                capabilities: b" ofs-delta",
+                ofs_delta: true,
+                framing: Framing::Raw,
+                done: true,
+            },
+            end: 77,
+            spent: Bound {
+                lines: 4,
+                bytes: 77,
+            },
+        })
+    );
+    assert_eq!(
+        read(3, 77).map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::TooManyLines { at: 73 }))
+    );
+    assert_eq!(
+        read(4, 76).map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::TooMuch { at: 73 }))
+    );
+}
+
+#[test]
+fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_flush() {
+    // What follows is not pkt-lines at all: git does not read it, and neither does this.
+    let none = [FLUSH, b"zzzz"].concat();
+    let unflushed = [
+        encode(format!("want {A}\n").as_bytes()).unwrap(),
+        b"zzzz".to_vec(),
+    ]
+    .concat();
+
+    assert_eq!(
+        read_v1(&none, ANY),
+        Ok(Body {
+            request: V1 {
+                wants: vec![],
+                capabilities: b"",
+                ofs_delta: false,
+                framing: Framing::Raw,
+                done: false,
+            },
+            end: 4,
+            spent: Bound { lines: 1, bytes: 4 },
+        })
+    );
+    // The want's line is read, then "zzzz" as a length: a bad one, before any flush.
+    assert_eq!(
+        read_v1(&unflushed, ANY).map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::BadLength { at: 50 }))
+    );
+    assert_eq!(
+        read_v1(&unflushed[..50], ANY).map(|b| b.spent),
+        Err(BodyError::Request(RequestError::Unflushed))
+    );
+    // After a want and its flush, at 54, the same bytes are read, and refused.
+    assert_eq!(
+        read_v1(
+            &[&body(&[&format!("want {A}\n"), "F"]), &b"zzzz"[..]].concat(),
+            ANY
+        )
+        .map(|b| b.spent),
+        Err(BodyError::Pkt(PktError::BadLength { at: 54 }))
+    );
+}
+
+#[test]
+fn a_ref_name_that_is_not_utf8_has_no_text_and_one_that_is_is_itself() {
+    assert_eq!(ref_name_str(b"refs/heads/\xc3\xa9"), Some("refs/heads/é"));
+    assert_eq!(ref_name_str(b"refs/heads/\xff"), None);
+    // A lone half of a UTF-16 surrogate pair, as a lossy encoder would write it.
+    assert_eq!(ref_name_str(b"refs/heads/\xed\xa0\x80"), None);
+    // valid_ref_name, git's check, takes what ref_name_str refuses: grove is stricter.
+    assert!(valid_ref_name(b"refs/heads/\xff", false));
+}
+
+const AID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+const MAIN: Head<'static> = Head {
+    target: b"refs/heads/main",
+    id: Some(A),
+};
+
+/// main at A and an annotated tag v1, B, of A.
+const REFS: [AdvertisedRef<'static>; 2] = [
+    AdvertisedRef {
+        name: b"refs/heads/main",
+        id: A,
+        peeled: None,
+    },
+    AdvertisedRef {
+        name: b"refs/tags/v1",
+        id: B,
+        peeled: Some(A),
+    },
+];
+
+fn advertised(service: Service, refs: &[AdvertisedRef<'_>], head: Head<'_>, v2: bool) -> String {
+    String::from_utf8(advertisement(service, refs, head, v2).unwrap()).unwrap()
+}
+
+#[test]
+fn a_fetchs_advertisement_lists_head_first_then_each_ref_and_a_tags_peeled_object_after_it() {
+    assert_eq!(
+        advertised(Service::UploadPack, &REFS, MAIN, false),
+        [
+            "001e# service=git-upload-pack\n0000",
+            &format!(
+                "0082{AID} HEAD\0side-band-64k ofs-delta no-progress symref=HEAD:refs/heads/main agent=grove/0.1\n"
+            ),
+            &format!("003d{AID} refs/heads/main\n"),
+            &format!("003a{BID} refs/tags/v1\n"),
+            &format!("003d{AID} refs/tags/v1^{{}}\n"),
+            "0000",
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn a_pushs_advertisement_lists_neither_head_nor_a_peeled_object_and_v2_changes_nothing() {
+    let push = [
+        "001f# service=git-receive-pack\n0000",
+        &format!(
+            "0071{AID} refs/heads/main\0report-status delete-refs ofs-delta agent=grove/0.1\n"
+        ),
+        &format!("003a{BID} refs/tags/v1\n"),
+        "0000",
+    ]
+    .concat();
+
+    assert_eq!(advertised(Service::ReceivePack, &REFS, MAIN, false), push);
+    assert_eq!(advertised(Service::ReceivePack, &REFS, MAIN, true), push);
+}
+
+#[test]
+fn with_no_ref_the_capabilities_go_on_gits_placeholder_line() {
+    let unborn = Head {
+        target: b"refs/heads/main",
+        id: None,
+    };
+
+    assert_eq!(
+        advertised(Service::UploadPack, &[], unborn, false),
+        [
+            "001e# service=git-upload-pack\n0000",
+            &format!(
+                "008d{ZERO_HEX} capabilities^{{}}\0side-band-64k ofs-delta no-progress symref=HEAD:refs/heads/main agent=grove/0.1\n"
+            ),
+            "0000",
+        ]
+        .concat()
+    );
+    assert_eq!(
+        advertised(Service::ReceivePack, &[], unborn, false),
+        [
+            "001f# service=git-receive-pack\n0000",
+            &format!(
+                "0071{ZERO_HEX} capabilities^{{}}\0report-status delete-refs ofs-delta agent=grove/0.1\n"
+            ),
+            "0000",
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn under_v2_a_fetch_is_advertised_its_capabilities_alone() {
+    assert_eq!(
+        advertised(Service::UploadPack, &REFS, MAIN, true),
+        [
+            "001e# service=git-upload-pack\n0000",
+            "000eversion 2\n",
+            "0014agent=grove/0.1\n",
+            "0013ls-refs=unborn\n",
+            "000afetch\n",
+            "0017object-format=sha1\n",
+            "0000",
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn a_ref_too_long_for_a_pkt_line_is_too_long_to_advertise() {
+    // 65,516 bytes hold the id, a space, the name and a newline: a name of 65,474 fits.
+    let fits = vec![b'a'; 65474];
+    let over = vec![b'a'; 65475];
+    let one = |name: &[u8]| {
+        advertisement(
+            Service::ReceivePack,
+            &[
+                REFS[0],
+                AdvertisedRef {
+                    name,
+                    id: A,
+                    peeled: None,
+                },
+            ],
+            MAIN,
+            false,
+        )
+        .map(|a| a.len())
+    };
+
+    assert!(one(&fits).is_ok());
+    assert_eq!(one(&over), Err(PktError::TooLong { len: 65517 }));
+}
+
+/// The capabilities an advertisement names: under v2 a line each after `version 2`, otherwise
+/// those after the first line's NUL. Each without its value.
+fn capabilities(advertisement: &str) -> Vec<String> {
+    // After the service's line and its flush.
+    let service = pktline::read(advertisement.as_bytes(), 0, ANY).unwrap();
+    let lines = pktline::read(advertisement.as_bytes(), service.end, ANY).unwrap();
+    let texts: Vec<&str> = lines
+        .lines
+        .iter()
+        .map(|l| match l {
+            Line::Data(d) => std::str::from_utf8(d).unwrap().trim_end_matches('\n'),
+            Line::Delim => panic!("a delim in an advertisement"),
+        })
+        .collect();
+    let all: Vec<&str> = if texts[0] == "version 2" {
+        texts[1..].to_vec()
+    } else {
+        texts[0].split_once('\0').unwrap().1.split(' ').collect()
+    };
+
+    all.iter()
+        .map(|c| c.split('=').next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_purpose_is() {
+    let v2_reads = |lines: &[&str]| read_v2(&body(lines), ANY).map(|_| ());
+    let v1_reads = |want: &str| {
+        read_v1(&body(&[&format!("want {A} {want}\n"), "F", "done\n"]), ANY)
+            .map(|b| (b.request.framing, b.request.ofs_delta, b.request.done))
+    };
+    // Whether each command deletes its ref.
+    let push_reads = |command: &str| {
+        read_push(&body(&[command, "F"]), ANY).map(|b| {
+            b.request
+                .iter()
+                .map(|c| c.new.is_none())
+                .collect::<Vec<_>>()
+        })
+    };
+    let fetch_v2 = advertised(Service::UploadPack, &REFS, MAIN, true);
+    let fetch_v1 = advertised(Service::UploadPack, &REFS, MAIN, false);
+    let push = advertised(Service::ReceivePack, &REFS, MAIN, false);
+    let mut taken = Vec::new();
+
+    // What a client sends for each capability it is advertised, read by the parser for it.
+    for c in capabilities(&fetch_v2) {
+        let read = match c.as_str() {
+            "agent" => v2_reads(&["command=ls-refs\n", "agent=git/2.50.1\n", "F"]),
+            "ls-refs" => v2_reads(&["command=ls-refs\n", "D", "unborn\n", "F"]),
+            "fetch" => v2_reads(&[
+                "command=fetch\n",
+                "D",
+                &format!("want {A}\n"),
+                "done\n",
+                "F",
+            ]),
+            "object-format" => v2_reads(&["command=ls-refs\n", "object-format=sha1\n", "F"]),
+            other => panic!("v2 advertises {other}, which this test sends nothing for"),
+        };
+
+        taken.push((format!("v2 {c}"), read.is_ok()));
+    }
+
+    for c in capabilities(&fetch_v1) {
+        let read = match c.as_str() {
+            "side-band-64k" => v1_reads(&c).map(|f| f.0 == Framing::SideBand { packet: 65520 }),
+            "ofs-delta" => v1_reads(&c).map(|f| f.1),
+            "no-progress" => v1_reads(&c).map(|f| f.2),
+            "agent" => v1_reads("agent=git/2.50.1").map(|f| f.2),
+            // What HEAD is, for the client to know: it sends nothing back.
+            "symref" => Ok(true),
+            other => panic!("v0 advertises {other}, which this test sends nothing for"),
+        };
+
+        taken.push((format!("v0 {c}"), read == Ok(true)));
+    }
+
+    for c in capabilities(&push) {
+        let create = |caps: &str| push_reads(&format!("{ZERO_HEX} {A} refs/heads/x\0{caps}\n"));
+        let read = match c.as_str() {
+            "report-status" | "ofs-delta" => create(&c).map(|_| true),
+            "agent" => create("agent=git/2.50.1").map(|_| true),
+            "delete-refs" => push_reads(&format!("{A} {ZERO_HEX} refs/heads/x\0{c}\n"))
+                .map(|deletes| deletes == [true]),
+            other => panic!("receive-pack advertises {other}, which this test sends nothing for"),
+        };
+
+        taken.push((format!("push {c}"), read == Ok(true)));
+    }
+
+    assert!(taken.iter().all(|(_, read)| *read), "{taken:?}");
+    assert_eq!(taken.len(), 13);
+
+    // What the parsers refuse because grove does not advertise it, and what a client sends only
+    // if it is advertised (`atomic`, and `push-options`, whose options would be read as the
+    // pack), never advertised.
+    let refused = [
+        (
+            "deepen",
+            v2_reads(&[
+                "command=fetch\n",
+                "D",
+                &format!("want {A}\n"),
+                "deepen 1\n",
+                "F",
+            ]),
+        ),
+        (
+            "wait-for-done",
+            v2_reads(&[
+                "command=fetch\n",
+                "D",
+                &format!("want {A}\n"),
+                "wait-for-done\n",
+                "F",
+            ]),
+        ),
+        (
+            "server-option",
+            v2_reads(&["command=ls-refs\n", "server-option=x\n", "F"]),
+        ),
+        (
+            "shallow",
+            v2_reads(&[
+                "command=fetch\n",
+                "D",
+                &format!("want {A}\n"),
+                &format!("shallow {A}\n"),
+                "F",
+            ]),
+        ),
+        (
+            "shallow",
+            read_v1(
+                &body(&[
+                    &format!("want {A}\n"),
+                    &format!("shallow {A}\n"),
+                    "F",
+                    "done\n",
+                ]),
+                ANY,
+            )
+            .map(|_| ()),
+        ),
+        (
+            "push-cert",
+            push_reads("push-cert\0report-status\n").map(|_| ()),
+        ),
+    ];
+
+    for (name, read) in &refused {
+        assert!(read.is_err(), "{name} is read");
+    }
+
+    for name in [
+        "deepen",
+        "wait-for-done",
+        "server-option",
+        "shallow",
+        "push-cert",
+        "atomic",
+        "push-options",
+    ] {
+        for (what, a) in [("v2", &fetch_v2), ("v0", &fetch_v1), ("push", &push)] {
+            assert!(
+                !capabilities(a).iter().any(|c| c == name),
+                "{what} advertises {name}"
+            );
+        }
+    }
 }

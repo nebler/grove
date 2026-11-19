@@ -1,7 +1,8 @@
 //! Hands the fuzzer's bytes to every entry point of the object checks and the request parsers:
 //! the bytes as a commit, a tree and a tag to `fsck::check`, as a tree to `special_files`, as a
 //! `.gitmodules` and a `.gitattributes` to `check_special`, as a name to the three name checks
-//! and to `valid_ref_name`, and as pkt-lines to `push_commands`, `v2` and `v1`. None may panic.
+//! and to `valid_ref_name`, as pkt-lines to `push_commands`, `v2` and `v1`, and as a request's
+//! body to `read_push`, `read_v2` and `read_v1`. None may panic.
 //!
 //! And what they accept must hold, each checked by other code than the code under test:
 //!
@@ -12,6 +13,9 @@
 //!   deletes it too;
 //! - every command `push_commands` returns, written back as a line, is the line it was read
 //!   from (its ids in either case);
+//! - a body each of `read_push`, `read_v2` and `read_v1` reads gives what reading its lines
+//!   and parsing them apart gives, and says it counted no more than its bound, and as many
+//!   bytes as its lines take up to `end`;
 //! - the prefixes an `ls-refs` keeps match a name exactly when one of its `ref-prefix`
 //!   arguments starts it, as a plain search of them says, and match every name when there are
 //!   none. The lines are bounded at 4,096 here, so git's 65,536 prefixes, from which every
@@ -28,7 +32,9 @@ use grove_format::fsck::{
 };
 use grove_format::object::{ObjectId, ObjectType, encode_tree, parse_tree};
 use grove_format::pktline::{self, Bound, Line};
-use grove_format::request::{Command, V2, push_commands, v1, v2, valid_ref_name};
+use grove_format::request::{
+    Body, Command, V2, push_commands, read_push, read_v1, read_v2, v1, v2, valid_ref_name,
+};
 use libfuzzer_sys::fuzz_target;
 
 const BOUND: Bound = Bound {
@@ -57,6 +63,8 @@ fuzz_target!(|data: &[u8]| {
     if valid_ref_name(data, false) {
         assert!(valid_ref_name(data, true));
     }
+
+    bodies_read_as_their_parts_do(data);
 
     let Ok(first) = pktline::read(data, 0, BOUND) else {
         return;
@@ -150,5 +158,48 @@ fn prefixes_match_as_a_search_does(lines: &[Line<'_>], matches: impl Fn(&[u8]) -
         for name in [*p, shorter, &longer] {
             assert_eq!(matches(name), searched(name), "{name:?}");
         }
+    }
+}
+
+/// That each body reader gives what its two steps give, apart, and counts within `BOUND`: as
+/// many bytes as it read, to `end`, for it reads from the start.
+fn bodies_read_as_their_parts_do(data: &[u8]) {
+    let within = |end: usize, spent: Bound| {
+        assert!(spent.lines <= BOUND.lines && spent.bytes <= BOUND.bytes);
+        assert_eq!(spent.bytes, end);
+    };
+    let first = pktline::read(data, 0, BOUND);
+
+    match (read_push(data, BOUND), &first) {
+        (Ok(Body { request, end, spent }), Ok(lines)) => {
+            assert_eq!(Ok(request), push_commands(lines));
+            within(end, spent);
+        }
+        (Err(e), Ok(lines)) => assert_eq!(Err(e), push_commands(lines).map_err(Into::into).map(drop)),
+        (Err(e), Err(pkt)) => assert_eq!(e, (*pkt).into()),
+        (Ok(_), Err(_)) => panic!("a push read from lines that are not read"),
+    }
+
+    match (read_v2(data, BOUND), &first) {
+        (Ok(Body { request, end, spent }), Ok(lines)) => {
+            assert_eq!(Ok(request), v2(lines));
+            within(end, spent);
+        }
+        (Err(e), Ok(lines)) => assert_eq!(Err(e), v2(lines).map_err(Into::into).map(drop)),
+        (Err(e), Err(pkt)) => assert_eq!(e, (*pkt).into()),
+        (Ok(_), Err(_)) => panic!("a v2 request read from lines that are not read"),
+    }
+
+    // Its negotiation is read only after wants and their flush, within what the wants left.
+    if let Ok(Body { request, end, spent }) = read_v1(data, BOUND) {
+        let wants = first.expect("wants read");
+
+        if wants.flushed && !wants.lines.is_empty() {
+            let rest = pktline::read(data, wants.end, BOUND).expect("a negotiation read");
+
+            assert_eq!(Ok(request), v1(&wants, &rest));
+        }
+
+        within(end, spent);
     }
 }
