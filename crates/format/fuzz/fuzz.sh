@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Fuzzes the crate's parsers, each target for a number of seconds (30 unless given).
 #
-#   crates/format/fuzz/fuzz.sh [pack|roundtrip|parsers|all] [seconds]
+#   crates/format/fuzz/fuzz.sh [pack|roundtrip|parsers|checks|all] [seconds]
 #
 # pack feeds the pack reader packs real git made, changed, and the caller's answers; roundtrip
 # writes objects with the writer and reads them back; parsers feeds the other parsers (deltas,
-# pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made. With no target,
-# or `all`, each runs in turn.
+# pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made; checks feeds the
+# object checks and the request parsers raw bytes, from objects, special files and requests.
+# With no target, or `all`, each runs in turn.
 #
 # Needs cargo-fuzz and the nightly toolchain named below (`rustup toolchain install` it): the
 # address sanitizer the fuzzer builds with is nightly-only. A crash is saved under
@@ -82,6 +83,29 @@ seed_parsers() {
   printf '\001\000x0014command=ls-refs\n00010009peel\n0000' > "$corpus/pktlines"
 }
 
+seed_checks() {
+  local corpus=corpus/checks
+  mkdir -p "$corpus"
+  make_repo
+
+  # Each object git made, as it is: a tree, a commit, a tag.
+  for rev in main^{tree} main v1; do
+    git -C "$REPO" cat-file "$(git -C "$REPO" cat-file -t "$rev")" "$rev" > "$corpus/$(echo "$rev" | tr -c 'a-z0-9' -)"
+  done
+
+  local id
+  id=$(git -C "$REPO" rev-parse main)
+
+  printf '[submodule "lib"]\n\tpath = lib\n\turl = https://u@example.com:8080/a/../lib.git\n\tupdate = rebase\n' > "$corpus/gitmodules"
+  printf '*.c text\n*.bin binary\n' > "$corpus/gitattributes"
+  printf 'refs/heads/main' > "$corpus/ref"
+  # A push's command, an ls-refs, a v2 fetch and a v0/v1 fetch, as pkt-lines.
+  printf '%04x%s %s refs/heads/main\0report-status\n0000' 116 "$id" "$id" > "$corpus/push"
+  printf '0014command=ls-refs\n00010009peel\n001aref-prefix refs/heads\n0000' > "$corpus/ls-refs"
+  printf '0012command=fetch\n0001%04xwant %s\n0009done\n0000' 50 "$id" > "$corpus/fetch"
+  printf '%04xwant %s ofs-delta side-band-64k\n00000009done\n' 74 "$id" > "$corpus/fetch-v1"
+}
+
 run() {
   local target=$1
   local corpus=corpus/$target
@@ -90,6 +114,7 @@ run() {
     case $target in
       pack) seed_pack ;;
       parsers) seed_parsers ;;
+      checks) seed_checks ;;
       roundtrip) mkdir -p "$corpus" ;;
     esac
   fi
@@ -99,7 +124,7 @@ run() {
 }
 
 case $TARGET in
-  all) for t in pack roundtrip parsers; do run "$t"; done ;;
-  pack | roundtrip | parsers) run "$TARGET" ;;
-  *) echo "fuzz.sh: no target $TARGET (pack, roundtrip, parsers or all)" >&2; exit 2 ;;
+  all) for t in pack roundtrip parsers checks; do run "$t"; done ;;
+  pack | roundtrip | parsers | checks) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (pack, roundtrip, parsers, checks or all)" >&2; exit 2 ;;
 esac
