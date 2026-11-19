@@ -3,3 +3,4 @@ data/
 *.log
 .revision
 target/
+*.node

@@ -1,0 +1,45 @@
+[package]
+name = "grove-format-napi"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "grove-format as a Node addon: translates JavaScript's values to the core's and back, and nothing else."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+grove-format = { path = "../format" }
+napi = { version = "=2.16.17", default-features = false, features = ["napi1"] }
+napi-derive = "=2.16.13"
+
+[build-dependencies]
+napi-build = "=2.6.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+unknown_lints = "deny"
+unfulfilled_lint_expectations = "deny"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+string_slice = "deny"
+wildcard_enum_match_arm = "deny"
+let_underscore_must_use = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+disallowed_types = "deny"
