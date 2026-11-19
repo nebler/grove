@@ -1,0 +1,451 @@
+//! git as the judge of what a client may ask: each request below is handed to
+//! `git upload-pack --stateless-rpc` (under protocol v2 or v0) or `git receive-pack
+//! --stateless-rpc` in a repository of one commit, and git's verdict is whether it ran to the
+//! end (a refusal is git dying, exit status 128). The crate's verdict is whether its parser
+//! reads the request. The two must agree, but for [`GROVE_REFUSES`]. And each ref name below is
+//! judged by `git check-ref-format`.
+
+// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
+// allows the first three in test functions only, not in the helpers beside them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
+
+mod common;
+
+use common::Git;
+use grove_format::pktline::{self, Bound, DELIM, FLUSH, encode};
+use grove_format::request::{push_commands, v1, v2, valid_ref_name};
+
+/// Requests git takes and grove refuses, because they ask for what grove does not advertise:
+/// shallow clones and pushes, `wait-for-done`, server options.
+const GROVE_REFUSES: &[&str] = &[
+    "v2: a fetch deepening a shallow clone",
+    "v2: a fetch that waits for done",
+    "v2: a server option",
+    "v1: a shallow client's shallow line",
+    "push: a shallow client's shallow line",
+];
+
+#[derive(Clone, Copy)]
+enum Service {
+    V2,
+    V1,
+    Push,
+}
+
+/// `lines` as pkt-lines: `F` a flush, `D` a delim, `$C` in a line the commit's id. A request
+/// ends with its last flush or not at all.
+fn body(lines: &[&str], commit: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    for l in lines {
+        match *l {
+            "F" => out.extend_from_slice(FLUSH),
+            "D" => out.extend_from_slice(DELIM),
+            l => out.extend(encode(l.replace("$C", commit).as_bytes()).unwrap()),
+        }
+    }
+
+    out
+}
+
+const ANY: Bound = Bound {
+    lines: usize::MAX,
+    bytes: usize::MAX,
+};
+
+/// Whether the crate reads `body` as a request of `service`.
+fn crate_reads(service: Service, body: &[u8]) -> bool {
+    let Ok(first) = pktline::read(body, 0, ANY) else {
+        return false;
+    };
+
+    match service {
+        Service::V2 => v2(&first).is_ok(),
+        Service::Push => push_commands(&first).is_ok(),
+        Service::V1 => pktline::read(body, first.end, ANY)
+            .is_ok_and(|negotiation| v1(&first, &negotiation).is_ok()),
+    }
+}
+
+/// Whether git's server reads `body` to the end: its exit status, 0 or git's 128 for a request
+/// it refuses.
+fn git_reads(git: &Git, service: Service, body: &[u8]) -> bool {
+    let (args, env): (&[&str], &[(&str, &str)]) = match service {
+        Service::V2 => (
+            &["upload-pack", "--stateless-rpc", "."],
+            &[("GIT_PROTOCOL", "version=2")],
+        ),
+        Service::V1 => (&["upload-pack", "--stateless-rpc", "."], &[]),
+        Service::Push => (&["receive-pack", "--stateless-rpc", "."], &[]),
+    };
+    let out = git.output(body, args, env);
+    let status = out.status.code().unwrap();
+
+    assert!(status == 0 || status == 128, "git exited {status}");
+
+    status == 0
+}
+
+/// The requests, by name: which service, and the lines.
+fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
+    use Service::{Push, V1, V2};
+
+    let zero = "0000000000000000000000000000000000000000";
+    let push = |line: &'static str| line.replace("$Z", zero);
+
+    vec![
+        ("v2: ls-refs", V2, vec!["command=ls-refs\n", "F"]),
+        (
+            "v2: a command with a space after it",
+            V2,
+            vec!["command=ls-refs \n", "F"],
+        ),
+        (
+            "v2: ls-refs with capabilities and every argument",
+            V2,
+            vec![
+                "command=ls-refs\n",
+                "agent=git/2.50.1\n",
+                "object-format=sha1\n",
+                "D",
+                "peel\n",
+                "symrefs\n",
+                "unborn\n",
+                "ref-prefix refs/\n",
+                "F",
+            ],
+        ),
+        (
+            "v2: an unknown capability",
+            V2,
+            vec!["command=ls-refs\n", "bogus\n", "F"],
+        ),
+        (
+            "v2: an argument with a space after it",
+            V2,
+            vec!["command=ls-refs\n", "D", "peel \n", "F"],
+        ),
+        (
+            "v2: an argument without its newline",
+            V2,
+            vec!["command=ls-refs\n", "D", "peel", "F"],
+        ),
+        (
+            "v2: an argument with two newlines",
+            V2,
+            vec!["command=ls-refs\n", "D", "peel\n\n", "F"],
+        ),
+        (
+            "v2: an empty ref prefix",
+            V2,
+            vec!["command=ls-refs\n", "D", "ref-prefix \n", "F"],
+        ),
+        (
+            "v2: a second delim",
+            V2,
+            vec!["command=ls-refs\n", "D", "peel\n", "D", "F"],
+        ),
+        ("v2: no flush", V2, vec!["command=ls-refs\n", "D", "peel\n"]),
+        ("v2: an unknown command", V2, vec!["command=bogus\n", "F"]),
+        (
+            "v2: two commands",
+            V2,
+            vec!["command=fetch\n", "command=ls-refs\n", "F"],
+        ),
+        (
+            "v2: another object format",
+            V2,
+            vec!["object-format=sha256\n", "command=ls-refs\n", "F"],
+        ),
+        ("v2: a flush alone", V2, vec!["F"]),
+        (
+            "v2: a capability and no command",
+            V2,
+            vec!["agent=x\n", "F"],
+        ),
+        (
+            "v2: a fetch whose want goes on after its id",
+            V2,
+            vec!["command=fetch\n", "D", "want $Cjunk\n", "done\n", "F"],
+        ),
+        (
+            "v2: a fetch with flags",
+            V2,
+            vec![
+                "command=fetch\n",
+                "D",
+                "want $C\n",
+                "ofs-delta\n",
+                "thin-pack\n",
+                "include-tag\n",
+                "no-progress\n",
+                "done\n",
+                "F",
+            ],
+        ),
+        (
+            "v2: a fetch's done with a space after it",
+            V2,
+            vec!["command=fetch\n", "D", "want $C\n", "done \n", "F"],
+        ),
+        (
+            "v2: a fetch whose want is not an id",
+            V2,
+            vec!["command=fetch\n", "D", "want x\n", "F"],
+        ),
+        (
+            "v2: a fetch deepening a shallow clone",
+            V2,
+            vec![
+                "command=fetch\n",
+                "D",
+                "want $C\n",
+                "deepen 1\n",
+                "done\n",
+                "F",
+            ],
+        ),
+        (
+            "v2: a fetch that waits for done",
+            V2,
+            vec![
+                "command=fetch\n",
+                "D",
+                "want $C\n",
+                "wait-for-done\n",
+                "done\n",
+                "F",
+            ],
+        ),
+        (
+            "v2: a server option",
+            V2,
+            vec!["command=ls-refs\n", "server-option=x\n", "F"],
+        ),
+        (
+            "v1: wants with capabilities, then done",
+            V1,
+            vec!["want $C ofs-delta side-band-64k\n", "F", "done\n"],
+        ),
+        (
+            "v1: a have, then done",
+            V1,
+            vec![
+                "want $C\n",
+                "F",
+                "have 1111111111111111111111111111111111111111\n",
+                "done\n",
+            ],
+        ),
+        (
+            "v1: haves without done",
+            V1,
+            vec![
+                "want $C\n",
+                "F",
+                "have 1111111111111111111111111111111111111111\n",
+                "F",
+            ],
+        ),
+        (
+            "v1: negotiation that ends without a flush",
+            V1,
+            vec![
+                "want $C\n",
+                "F",
+                "have 1111111111111111111111111111111111111111\n",
+            ],
+        ),
+        (
+            "v1: a negotiation line that is no have",
+            V1,
+            vec!["want $C\n", "F", "bogus\n"],
+        ),
+        (
+            "v1: a want line that is no want",
+            V1,
+            vec!["want $C\n", "bogus\n", "F", "done\n"],
+        ),
+        (
+            "v1: done with a space after it",
+            V1,
+            vec!["want $C side-band\n", "F", "done \n"],
+        ),
+        (
+            "v1: a shallow client's shallow line",
+            V1,
+            vec!["want $C\n", "shallow $C\n", "F", "done\n"],
+        ),
+        (
+            "push: a name with a space",
+            Push,
+            vec![push("$Z $C refs/heads/a b\0report-status\n").leak(), "F"],
+        ),
+        (
+            "push: another object format",
+            Push,
+            vec![
+                push("$Z $C refs/heads/x\0report-status object-format=sha256\n").leak(),
+                "F",
+            ],
+        ),
+        (
+            "push: two commands",
+            Push,
+            vec![
+                push("$Z $C refs/heads/x\0report-status\n").leak(),
+                push("$Z $C refs/heads/y\n").leak(),
+                "F",
+            ],
+        ),
+        (
+            "push: two spaces after the old id",
+            Push,
+            vec![push("$Z  $C refs/heads/x\0report-status\n").leak(), "F"],
+        ),
+        (
+            "push: an empty name",
+            Push,
+            vec![push("$Z $C \0report-status\n").leak(), "F"],
+        ),
+        (
+            "push: a shallow client's shallow line",
+            Push,
+            vec![
+                "shallow $C\n",
+                push("$Z $C refs/heads/x\0report-status\n").leak(),
+                "F",
+            ],
+        ),
+        (
+            "push: commands without a flush",
+            Push,
+            vec![push("$Z $C refs/heads/x\0report-status\n").leak()],
+        ),
+    ]
+}
+
+#[test]
+fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
+    let git = Git::new();
+    let commit = git.commit("one");
+    let upper = commit.to_hex().to_uppercase();
+    let mut cases = requests();
+
+    cases.push((
+        "v2: a fetch whose want is in uppercase",
+        Service::V2,
+        vec!["command=fetch\n", "D", "want $U\n", "done\n", "F"],
+    ));
+    cases.push((
+        "push: ids in uppercase",
+        Service::Push,
+        vec![
+            "0000000000000000000000000000000000000000 $U refs/heads/u\0report-status\n",
+            "F",
+        ],
+    ));
+
+    let mut wrong = Vec::new();
+
+    for (what, service, lines) in &cases {
+        let lines: Vec<String> = lines.iter().map(|l| l.replace("$U", &upper)).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let request = body(&lines, &commit.to_hex());
+        let (theirs, ours) = (
+            git_reads(&git, *service, &request),
+            crate_reads(*service, &request),
+        );
+        let expected = if GROVE_REFUSES.contains(what) {
+            (true, false)
+        } else {
+            (theirs, theirs)
+        };
+
+        if (theirs, ours) != expected {
+            wrong.push(format!("{what}: git {theirs}, the crate {ours}"));
+        }
+    }
+
+    assert_eq!(wrong, Vec::<String>::new());
+    assert_eq!(cases.len(), 39);
+}
+
+/// Ref names under `refs/`, for `git check-ref-format`.
+const REF_NAMES: &[&str] = &[
+    "refs/heads/main",
+    "refs/x",
+    "refs/heads/a.b",
+    "refs/heads/-a",
+    "refs/heads/a@b",
+    "refs/heads/@",
+    "refs/heads/é",
+    "refs/heads/a{",
+    "refs/heads/a}",
+    "refs/heads/a.lock",
+    "refs/heads/a.lock/b",
+    "refs/heads/.a",
+    "refs/heads/a/.b",
+    "refs/./a",
+    "refs/heads/a..b",
+    "refs/heads/a@{b",
+    "refs/heads/@{",
+    "refs/heads/a b",
+    "refs/heads/a\tb",
+    "refs/heads/a\u{1}",
+    "refs/heads/a\u{7f}",
+    "refs/heads/a~",
+    "refs/heads/a^",
+    "refs/heads/a:",
+    "refs/heads/a?",
+    "refs/heads/a*",
+    "refs/heads/a[",
+    "refs/heads/a\\b",
+    "refs/heads/a/",
+    "refs/heads/a.",
+    "refs//a",
+    "refs/",
+];
+
+#[test]
+fn takes_the_ref_names_git_check_ref_format_takes() {
+    let git = Git::new();
+    let wrong: Vec<String> = REF_NAMES
+        .iter()
+        .filter_map(|name| {
+            let theirs = git
+                .output(b"", &["check-ref-format", name], &[])
+                .status
+                .success();
+            let ours = valid_ref_name(name.as_bytes());
+
+            (theirs != ours).then(|| format!("{name:?}: git {theirs}, the crate {ours}"))
+        })
+        .collect();
+
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn refuses_a_name_outside_refs_which_git_check_ref_format_takes() {
+    let git = Git::new();
+
+    for name in ["heads/main", "HEAD/x"] {
+        assert!(
+            git.output(b"", &["check-ref-format", name], &[])
+                .status
+                .success(),
+            "{name}"
+        );
+        assert!(!valid_ref_name(name.as_bytes()), "{name}");
+    }
+}

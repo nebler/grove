@@ -97,7 +97,7 @@ impl ObjectId {
 
     /// The id from 40 hex digits of either case, as git's `get_oid_hex` reads the ids in a
     /// commit or a tag; `None` for anything else.
-    fn from_any_hex(hex: &[u8]) -> Option<Self> {
+    pub(crate) fn from_any_hex(hex: &[u8]) -> Option<Self> {
         let mut id = [0u8; 20];
         let (pairs, []) = hex.as_chunks::<2>() else {
             return None;
