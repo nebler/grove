@@ -1,6 +1,72 @@
 // The addon's exports, written by hand to match src/lib.rs. An error is an `Error` with the
 // core's `code` (such as `object.bad_type`), `causeCode` when it wraps another error, `isLimit`,
-// and the core's message; a panic in the core is an `Error` whose code is `napi.panic`.
+// and the core's message; a panic in the core is an `Error` whose code is `napi.panic`. A value
+// the addon cannot take (a number that is not a whole number from 0 to 2^53 - 1, or more than
+// its field holds) is an `Error` whose code is `napi.bad_number`.
+
+export type Kind = "blob" | "tree" | "commit" | "tag";
 
 /** The id of an object of type `kind` with content `data`: 40 lowercase hex digits. */
-export function hashObject(kind: "blob" | "tree" | "commit" | "tag", data: Uint8Array): string;
+export function hashObject(kind: Kind, data: Uint8Array): string;
+
+/** Checks a commit, tree or tag as `git fsck --strict` does; throws the first problem (codes `fsck.*`). A blob passes. */
+export function checkObject(kind: Kind, data: Uint8Array): void;
+
+/** The blobs a tree names `.gitmodules` or `.gitattributes` (as any filesystem reads those names), and not as links. */
+export function specialFiles(tree: Uint8Array): { id: string; kind: "gitmodules" | "gitattributes" }[];
+
+/** Checks `blob` as the special file `kind`; throws the first problem. */
+export function checkSpecial(kind: "gitmodules" | "gitattributes", blob: Uint8Array): void;
+
+/** Whether a filesystem reads `name` as `.git`. */
+export function isDotGit(name: Uint8Array): boolean;
+
+/**
+ * The core's limits of a read, field for field. Each must be a whole number from 0 to 2^53 - 1
+ * (`Infinity` is refused), and `maxObjects` at most 2^32 - 1. There is no "no limit": the
+ * widest a caller can ask for is 2^53 - 1 bytes and 2^32 - 1 objects, more than a pack's header
+ * can count.
+ */
+export interface PackLimits {
+  maxPackBytes: number;
+  maxObjectBytes: number;
+  maxObjects: number;
+  maxTotalBytes: number;
+  maxBaseBytes: number;
+}
+
+/** What a step read, and what comes next: more, a base the pack lacks (its id), or the end with the count of entries. */
+export interface Batch {
+  objects: Ingested[];
+  next: { more: true } | { need: string } | { done: number };
+}
+
+/**
+ * One object as a store keeps it: its compressed bytes (a whole entry's own stream; a delta's
+ * result deflated), the delta it arrived as, and the inflated bytes of all but a blob. Every
+ * buffer is the addon's memory, moved out to JavaScript, not copied.
+ */
+export interface Ingested {
+  id: string;
+  kind: Kind;
+  size: number;
+  body: Uint8Array;
+  delta?: { base: string; size: number; body: Uint8Array };
+  data?: Uint8Array;
+}
+
+/**
+ * A push's pack, read a batch at a time. It copies the pack. After an error, every call throws
+ * that error again; after a panic (code `napi.panic`), every call throws `napi.poisoned`.
+ */
+export class PackIngest {
+  constructor(pack: Uint8Array, limits: PackLimits);
+  /** The next objects, until their bytes reach `budget`; an object larger than it comes alone. */
+  step(budget: number): Batch;
+  /** Answers a need with the base, which the reader copies and hashes. */
+  giveBase(kind: Kind, data: Uint8Array): void;
+  /** Answers a need: there is no such object. */
+  noBase(): void;
+  /** The bytes the read has cost so far, as `maxTotalBytes` counts them. */
+  charged(): number;
+}

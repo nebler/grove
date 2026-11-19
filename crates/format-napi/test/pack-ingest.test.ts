@@ -1,0 +1,390 @@
+// PackIngest against real git: packs git made read into what a store keeps, a need answered with
+// a base and with none, and every error with its code and whether it is a limit, written out.
+// Skipped, saying so, until scripts/build-addon.sh has built the addon.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { setFlagsFromString } from "node:v8";
+import { deflateSync, inflateSync } from "node:zlib";
+import { after, before, describe, test } from "node:test";
+import type { Batch, Ingested, Kind, PackIngest as PackIngestType, PackLimits } from "../index.js";
+
+const built = existsSync(new URL("../grove-format.node", import.meta.url));
+const addon = built ? await import("../index.js") : undefined;
+const skip = built ? false : "the addon is not built: run scripts/build-addon.sh";
+
+const MAX = Number.MAX_SAFE_INTEGER;
+const WIDE: PackLimits = { maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2 ** 32 - 1, maxTotalBytes: MAX, maxBaseBytes: MAX };
+
+const env = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@t",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@t",
+  GIT_AUTHOR_DATE: "1700000000 +0000",
+  GIT_COMMITTER_DATE: "1700000000 +0000",
+};
+
+const KINDS: Kind[] = ["blob", "tree", "commit", "tag"];
+
+function kindOf(name: string): Kind {
+  const kind = KINDS.find((k) => k === name);
+
+  if (kind === undefined) throw new Error(`git printed a type ${name}`);
+
+  return kind;
+}
+
+/** A repository whose packs have deltas: a large file edited commit after commit, and a tag. */
+class Repo {
+  readonly dir = mkdtempSync(join(tmpdir(), "grove-napi-"));
+
+  constructor() {
+    this.git("init", "-q", "-b", "main");
+
+    const lines = Array.from({ length: 4000 }, (_, i) => `line ${i}`);
+
+    for (let i = 0; i < 6; i++) {
+      lines[i * 500] = `edited in commit ${i}`;
+      this.write("big.txt", `${lines.join("\n")}\n`);
+      this.write(`f${i}.txt`, `file ${i}\n`);
+      this.git("add", "-A");
+      this.git("commit", "-q", "-m", `commit ${i}`);
+    }
+
+    this.git("tag", "-a", "v1", "-m", "tag");
+  }
+
+  git(...args: string[]): Buffer {
+    return this.input(Buffer.alloc(0), ...args);
+  }
+
+  input(stdin: Uint8Array, ...args: string[]): Buffer {
+    return execFileSync("git", args, { cwd: this.dir, env, input: stdin, maxBuffer: 1 << 28 });
+  }
+
+  write(path: string, text: string) {
+    execFileSync("sh", ["-c", 'cat > "$1"', "sh", join(this.dir, path)], { input: text });
+  }
+
+  pack(revs: string[], ...flags: string[]): Buffer {
+    return this.input(Buffer.from(`${revs.join("\n")}\n`), "pack-objects", "--stdout", "--revs", "-q", ...flags);
+  }
+
+  /** Every object, as `git cat-file --batch-all-objects --batch` prints it. */
+  objects(): Map<string, { kind: Kind; data: Buffer }> {
+    const out = this.git("cat-file", "--batch-all-objects", "--batch");
+    const objects = new Map<string, { kind: Kind; data: Buffer }>();
+
+    for (let at = 0; at < out.length; ) {
+      const nl = out.indexOf(10, at);
+      const [id = "", kind = "", size = ""] = out.subarray(at, nl).toString().split(" ");
+      const data = out.subarray(nl + 1, nl + 1 + Number(size));
+
+      objects.set(id, { kind: kindOf(kind), data });
+      at = nl + 1 + Number(size) + 1;
+    }
+
+    return objects;
+  }
+
+  remove() {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+/** A new reader of `pack`. */
+function reading(pack: Uint8Array, limits = WIDE): PackIngestType {
+  if (!addon) throw new Error("no addon");
+
+  return new addon.PackIngest(pack, limits);
+}
+
+/** A pack entry's header: its kind and size, 4 bits then 7 a byte. */
+function entryHead(kind: number, size: number): Buffer {
+  const out = [(kind << 4) | (size & 15)];
+
+  for (let rest = Math.floor(size / 16); rest > 0; rest = Math.floor(rest / 128)) {
+    out[out.length - 1] = (out.at(-1) ?? 0) | 0x80;
+    out.push(rest & 0x7f);
+  }
+
+  return Buffer.from(out);
+}
+
+/** A pack of `entries`, each its header and body, with its count and checksum. */
+function packOf(entries: Buffer[][]): Buffer {
+  const head = Buffer.from("PACK\0\0\0\x02\0\0\0\0", "latin1");
+
+  head.writeUInt32BE(entries.length, 8);
+
+  const body = Buffer.concat([head, ...entries.flat()]);
+
+  return Buffer.concat([body, createHash("sha1").update(body).digest()]);
+}
+
+/** Reads `pack` to the end in steps of `budget`, answering each need from `outside`: every object, and the needs. */
+function readAll(pack: Uint8Array, outside: Map<string, { kind: Kind; data: Buffer }>, budget = 8 << 20, limits = WIDE) {
+  const reader = reading(pack, limits);
+  const objects: Ingested[] = [];
+  const needs: string[] = [];
+
+  for (;;) {
+    const { objects: batch, next }: Batch = reader.step(budget);
+
+    objects.push(...batch);
+
+    if ("done" in next) return { objects, needs, count: next.done, charged: reader.charged() };
+
+    if ("need" in next) {
+      needs.push(next.need);
+
+      const base = outside.get(next.need);
+
+      if (base) reader.giveBase(base.kind, base.data);
+      else reader.noBase();
+    }
+  }
+}
+
+/** What a store keeps of an object: its type and size, and the bytes of all but a blob (null). */
+interface Kept {
+  id: string;
+  kind: Kind;
+  size: number;
+  data: Buffer | null;
+}
+
+/** What a store keeps of an object, by git. */
+const asGit = (id: string, o: { kind: Kind; data: Buffer }): Kept => ({ id, kind: o.kind, size: o.data.length, data: o.kind === "blob" ? null : o.data });
+
+/** What a store keeps of an object the addon handed on, its bytes as a Buffer for comparing. */
+const asRead = (o: Ingested): Kept => ({ id: o.id, kind: o.kind, size: o.size, data: o.data ? Buffer.from(o.data) : null });
+
+const byId = <T extends { id: string }>(list: T[]) => list.toSorted((a, b) => (a.id < b.id ? -1 : 1));
+
+/** What the addon throws: the core's code, its cause's code if any, whether it is a limit, and the message. */
+interface Thrown {
+  code: string;
+  causeCode?: string;
+  isLimit: boolean;
+  message: string;
+}
+
+/** What `fn` throws, read off the Error the addon makes; "nothing thrown" if it returns. */
+function thrownBy(fn: () => void): Thrown | "nothing thrown" {
+  try {
+    fn();
+  } catch (e) {
+    if (!(e instanceof Error) || !("code" in e) || !("isLimit" in e)) throw e;
+
+    const thrown: Thrown = { code: String(e.code), isLimit: e.isLimit === true, message: e.message };
+
+    if ("causeCode" in e) thrown.causeCode = String(e.causeCode);
+
+    return thrown;
+  }
+
+  return "nothing thrown";
+}
+
+describe("PackIngest", { skip }, () => {
+  let repo: Repo;
+
+  before(() => {
+    repo = new Repo();
+  });
+
+  after(() => repo?.remove());
+
+  test("reads git's whole, ofs-delta and ref-delta packs into git's objects, keeping bytes for all but blobs", () => {
+    const objects = repo.objects();
+    const want = byId([...objects].map(([id, o]) => asGit(id, o)));
+
+    for (const flags of [["--window=0"], ["--delta-base-offset"], []]) {
+      const read = readAll(repo.pack(["main", "v1"], ...flags), new Map());
+
+      assert.deepEqual(byId(read.objects.map(asRead)), want, flags.join(" "));
+      assert.deepEqual([read.count, read.needs], [objects.size, []]);
+    }
+  });
+
+  test("keeps a whole entry's own stream and a delta's result deflated, each inflating to git's object", () => {
+    const objects = repo.objects();
+    const pack = repo.pack(["main", "v1"], "--delta-base-offset");
+    const read = readAll(pack, new Map());
+
+    for (const o of read.objects) {
+      assert.deepEqual(inflateSync(o.body), objects.get(o.id)?.data, o.id);
+
+      // A whole entry's stream is the pack's own bytes.
+      if (!o.delta) assert.ok(pack.includes(Buffer.from(o.body)), o.id);
+    }
+
+    assert.ok(read.objects.some((o) => o.delta), "no deltas in a pack of an edited file");
+  });
+
+  test("keeps each delta with its base's id, its size and the pack's own stream of it", () => {
+    const objects = repo.objects();
+
+    for (const flags of [["--delta-base-offset"], []]) {
+      const pack = repo.pack(["main", "v1"], ...flags);
+
+      for (const o of readAll(pack, new Map()).objects) {
+        if (!o.delta) continue;
+
+        assert.ok(objects.has(o.delta.base), o.id);
+        assert.equal(inflateSync(o.delta.body).length, o.delta.size, o.id);
+        assert.ok(pack.includes(Buffer.from(o.delta.body)), o.id);
+      }
+    }
+  });
+
+  test("asks a thin pack's base: given, it reads git's objects; with none, it refuses naming that base", () => {
+    const objects = repo.objects();
+    const thin = repo.pack(["main", "^main~1"], "--thin");
+    const read = readAll(thin, objects);
+    const [first] = read.needs;
+
+    assert.ok(first !== undefined && !read.objects.some((o) => o.id === first));
+    assert.ok(read.objects.some((o) => o.delta?.base === first));
+
+    for (const o of read.objects) assert.deepEqual(asRead(o), asGit(o.id, objects.get(o.id) ?? { kind: "blob", data: Buffer.alloc(0) }));
+
+    assert.deepEqual(thrownBy(() => readAll(thin, new Map())), { code: "pack.missing_base", isLimit: false, message: `unresolvable delta: no base ${first}` });
+  });
+
+  test("a budget of 1 gives each object a batch; no budget, one batch", () => {
+    const pack = repo.pack(["main", "v1"], "--window=0");
+    const reader = reading(pack);
+    const sizes: number[] = [];
+
+    for (let b = reader.step(1); !("done" in b.next); b = reader.step(1)) sizes.push(b.objects.length);
+
+    assert.deepEqual(new Set(sizes), new Set([1]));
+    assert.equal(sizes.length, repo.objects().size);
+    assert.deepEqual(reading(pack).step(MAX).next, { done: repo.objects().size });
+  });
+
+  test("charges what the first pass inflates: every object of a pack of whole objects", () => {
+    const objects = repo.objects();
+    const whole = readAll(repo.pack(["main", "v1"], "--window=0"), new Map());
+    const inflated = [...objects.values()].reduce((n, o) => n + o.data.length, 0);
+
+    assert.equal(whole.charged, inflated);
+  });
+
+  test("frees a reader JavaScript collects: 40 readers of a 32 MiB pack grow memory by far less than 1 GiB", async () => {
+    setFlagsFromString("--expose-gc");
+
+    // SAFETY: with --expose-gc set, a new context's global `gc` is V8's collector, which takes no argument.
+    const gc = runInNewContext("gc") as () => void;
+    // Blobs under 1 MiB, stored without compression: the reader allocates each object and its
+    // copy of the pack once, at its size. (A buffer grown step by step, as an object over 1 MiB
+    // is inflated, leaves blocks that macOS's malloc keeps after they are freed, up to about
+    // 2 GB, which would hide whether a reader was.)
+
+    const pack = packOf(Array.from({ length: 32 }, () => {
+      const data = randomBytes((1 << 20) - 64);
+
+      return [entryHead(3, data.length), deflateSync(data, { level: 0 })];
+    }));
+
+    const rss = () => process.memoryUsage().rss;
+
+    gc();
+
+    const start = rss();
+
+    for (let i = 0; i < 40; i++) {
+      // Each holds its copy of the pack until JavaScript collects it.
+      reading(pack).step(0);
+      gc();
+      await new Promise(setImmediate);
+    }
+
+    assert.ok(rss() - start < 256 << 20, `${(rss() - start) >> 20} MiB more`);
+  });
+});
+
+describe("PackIngest's errors", { skip }, () => {
+  const limited = (limits: Partial<PackLimits>) => ({ ...WIDE, ...limits });
+  const ingest = reading;
+  let repo: Repo;
+  let pack: Buffer;
+
+  before(() => {
+    repo = new Repo();
+    pack = repo.pack(["main", "v1"], "--delta-base-offset");
+  });
+
+  after(() => repo?.remove());
+
+  test("each has the core's code, whether it is a limit, and the core's message", () => {
+    const flipped = Buffer.from(pack);
+
+    flipped[40] = (flipped[40] ?? 0) ^ 1;
+
+    const cases: [string, () => void, Thrown][] = [
+      ["not a pack", () => ingest(Buffer.from("not a pack at all, not at all, no")), { code: "pack.not_a_pack", isLimit: false, message: "not a packfile" }],
+      ["a bad checksum", () => ingest(flipped), { code: "pack.bad_checksum", isLimit: false, message: "pack checksum mismatch" }],
+      ["a pack over its limit", () => ingest(pack, limited({ maxPackBytes: 1024 })), { code: "pack.too_large", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
+      ["too many objects", () => ingest(pack, limited({ maxObjects: 3 })), { code: "pack.too_many_objects", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
+      ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })), { code: "pack.object_too_large", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
+      ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })), { code: "pack.total_too_large", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
+      // SAFETY: the type says what JavaScript may pass; this case passes what it may not.
+      ["an unknown kind of base", () => ingest(pack).giveBase("blobs" as Kind, Buffer.alloc(0)), { code: "object.bad_type", isLimit: false, message: "invalid object type" }],
+      ["a base nobody asked for", () => ingest(pack).noBase(), { code: "pack.unasked_base", isLimit: false, message: "a base was given when none was asked for" }],
+    ];
+
+    for (const [what, fn, want] of cases) assert.deepEqual(thrownBy(fn), want, what);
+  });
+
+  test("a zlib error carries its cause's code", () => {
+    // The first entry's stream, its first byte past the header changed: not zlib.
+    const bad = Buffer.from(pack.subarray(0, pack.length - 20));
+
+    bad[14] = 0xff;
+
+    const resigned = Buffer.concat([bad, createHash("sha1").update(bad).digest()]);
+    const error = thrownBy(() => ingest(resigned));
+
+    assert.deepEqual(error, { code: "pack.zlib", causeCode: "zlib.corrupt", isLimit: false, message: "pack entry at 12: not a zlib stream, or a corrupt one" });
+  });
+
+  test("a base that is not the one asked for is refused, and the read stays refused", () => {
+    const thin = repo.pack(["main", "^main~1"], "--thin");
+    const reader = ingest(thin);
+    let next = reader.step(MAX).next;
+
+    while ("more" in next) next = reader.step(MAX).next;
+
+    assert.ok("need" in next);
+
+    const wrong = thrownBy(() => reader.giveBase("blob", Buffer.from("not it\n")));
+    const id = createHash("sha1").update("blob 7\0not it\n").digest("hex");
+
+    assert.deepEqual(wrong, { code: "pack.wrong_base", isLimit: false, message: `base ${next.need} was asked for and ${id} given` });
+    assert.deepEqual(thrownBy(() => reader.step(MAX)), wrong);
+  });
+
+  test("a limit or a budget that is not a whole number from 0 to 2^53 - 1 is refused, Infinity too", () => {
+    const refused = (name: string) => ({ code: "napi.bad_number", isLimit: false, message: `${name} must be a whole number from 0 to 2^53 - 1 that its field holds` });
+
+    for (const n of [-1, 0.5, Number.NaN, Infinity, 2 ** 53]) {
+      assert.deepEqual(thrownBy(() => ingest(pack, limited({ maxTotalBytes: n }))), refused("maxTotalBytes"), String(n));
+      assert.deepEqual(thrownBy(() => ingest(pack).step(n)), refused("budget"), String(n));
+    }
+
+    // A pack's header counts at most 2^32 - 1 entries, the most this field holds.
+    assert.deepEqual(thrownBy(() => ingest(pack, limited({ maxObjects: 2 ** 32 }))), refused("maxObjects"));
+    assert.deepEqual(ingest(pack, limited({ maxObjects: 2 ** 32 - 1 })).charged() > 0, true);
+  });
+});
