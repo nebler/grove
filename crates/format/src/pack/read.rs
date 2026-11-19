@@ -1318,7 +1318,9 @@ fn same_base(kind: ObjectType, id: ObjectId, data: &[u8]) -> Result<(), ReadErro
 /// `len` zeros, for a copy that its caller writes (a pack, or a base given), in an allocation of
 /// that size that may fail without aborting: then [`ReadError::OutOfMemory`] `at` what the copy
 /// is of. Zeroed, though every byte is written over at once: a `Vec` whose bytes are left
-/// uninitialised until they are written needs `unsafe` (`set_len`), which this crate forbids.
+/// uninitialised until they are written needs `unsafe` (`set_len`), which this crate forbids, and
+/// js-sys's `copy_to_uninit`, which a WebAssembly binding would fill such room with, makes a
+/// `&mut [u8]` of the uninitialised bytes inside it, which Rust's rules for references do not allow.
 fn zeroed(len: usize, at: Option<At>) -> Result<Vec<u8>, ReadError> {
     let mut out = Vec::new();
 

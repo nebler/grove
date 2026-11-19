@@ -1,5 +1,6 @@
 // What a WebAssembly instance's memory does, which grows and never shrinks: it keeps what one pack
-// took for good, and reuses it for every pack after, read, refused or closed; a reader JavaScript
+// took for good, and reuses it for every pack after, read, refused or closed; a base refused for
+// its length takes nothing; a reader JavaScript
 // forgets is freed when V8 collects it, after which its memory is reused too, but V8 is not told
 // what it holds, so forgotten readers wait and grow the memory meanwhile. Measured on an Apple M4
 // Pro, 2026-11-19, release build: a new instance holds 1.1 MiB; after one pack of 1, 8 and 32 MiB
@@ -56,8 +57,36 @@ test("an instance keeps the memory one 32 MiB pack took, and 40 more packs one a
 
   const [first = 0, last = 0] = seen;
 
-  // It held the copy of the pack, and less than half as much again; then the same, to the byte.
-  assert.deepEqual([first >= 32 * MiB, first < 48 * MiB, last], [true, true, first], `${first / MiB} MiB, then ${last / MiB} MiB`);
+  // Measured 38.4 MiB, debug and release alike: the copy of the pack, an object of 1 MiB at a time
+  // and the module's own. The bound of 40 MiB misses a regression that keeps less than 1.6 MiB
+  // more (an object's vector or two), and catches a second copy of the pack or of a batch; the
+  // last is the first to the byte, which catches any growth from one pack to the next.
+  assert.deepEqual([first >= 32 * MiB, first < 40 * MiB, last], [true, true, first], `${first / MiB} MiB, then ${last / MiB} MiB`);
+});
+
+// Before the core checked a base's length before reserving its copy, each of these grew the
+// instance by 16 MiB, for good.
+test("a base refused for its length is never copied in: five unasked bases of 16 MiB leave the instance's memory as it was", { skip }, async () => {
+  if (!built) return;
+
+  const { api, memoryBytes } = await fresh();
+  const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+
+  api.hashObject("blob", Buffer.from("x"));
+
+  const start = memoryBytes();
+
+  const refused = Array.from({ length: 5 }, () => {
+    try {
+      new api.PackIngest(one, Buffer.alloc(0)).giveBase("blob", Buffer.alloc(16 * MiB));
+
+      return "nothing thrown";
+    } catch (e) {
+      return e instanceof Error && "code" in e ? e.code : e;
+    }
+  });
+
+  assert.deepEqual([refused, memoryBytes()], [Array.from({ length: 5 }, () => "pack.unasked_base"), start]);
 });
 
 /** The instance's memory, in MiB, after 40 readers of a 32 MiB pack are made and forgotten in a child Node, with a collection after each if `collect`. */
@@ -115,14 +144,18 @@ function forgetting(collect: boolean): number {
 }
 
 // Measured: 33.2 to 97.3 MiB with collections after each reader (one copy to three: the newest
-// reader's, made before the finalizers of the ones before it have run, beside those reused; the
-// most under the load of the whole suite), 354 MiB without. The bounds are 1.4 times over the one
-// and 1.8 times under the other.
+// reader's, made before the finalizers of the ones before it have run, beside those reused; 65.3
+// in twelve runs four at a time, 2026-11-20, debug build; the most under the load of the whole
+// suite), 354 to 386 MiB without. The bound of 120 MiB, 1.2 times the most measured, misses a
+// regression that leaves up to three forgotten readers' copies more alive than now, and catches
+// readers never freed (40 copies, 1.25 GiB) or freed only after several more are made; the bound of
+// 300, 1.2 times under the least, holds the statement that forgotten readers wait, and would miss
+// nothing a regression could do (V8 collecting them sooner is no regression).
 test("a forgotten reader is freed when V8 collects it, and its memory reused; without collections forgotten readers wait and grow the instance", { skip }, () => {
   if (!built) return;
 
   const collected = forgetting(true);
   const waiting = forgetting(false);
 
-  assert.deepEqual([collected < 136, waiting > 200], [true, true], `${collected} MiB collected, ${waiting} MiB waiting`);
+  assert.deepEqual([collected < 120, waiting > 300], [true, true], `${collected} MiB collected, ${waiting} MiB waiting`);
 });

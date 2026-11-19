@@ -4,135 +4,137 @@
 //! translates JavaScript's values into the core's, calls the core, and translates the answer
 //! back: no check, no limit and no decision lives here. The exports are in [`exports`], built for
 //! wasm32 only; this file holds the translation that needs no JavaScript, which `cargo test` runs
-//! on the host.
+//! on the host. Each section below says what holds, then how, then the exceptions.
 //!
-//! WHAT IS COPIED. A module's code reads only its own linear memory, one `ArrayBuffer` that
-//! JavaScript sees as `memory.buffer`, so bytes JavaScript holds are copied in before the Rust
-//! reads them, and bytes the core makes are copied out. Each export takes its arguments as
-//! JavaScript values (`&JsValue`) and does each crossing itself, so the generated glue copies
-//! nothing: a pack is copied once, by `Uint8Array::copy_to`, into the reader's own copy, which
-//! the core's [`grove_format::pack::Ingest::new_filled`] allocates (fallibly, after checking the
-//! pack's length against its limit) before it is filled; a base given is copied once into a
-//! vector the core reserves once it has checked what the base's length alone decides
-//! ([`grove_format::pack::Ingest::give_base_filled`]); a special file is copied once its length
-//! is within what the core reads ([`grove_format::fsck::check_special_len`]); an object to hash
-//! or check, a tree and a name are copied once into a vector the call drops when it returns. Every
-//! one of those vectors is reserved with `try_reserve_exact`, so a copy the instance has no room
-//! for is an error blamed on the host, never a trap. On the way out each byte vector of a batch
-//! is copied once into a new `Uint8Array` (JavaScript cannot be handed memory of the module's,
-//! as the addon hands it a vector's), and the vector is freed when its object has been made;
-//! ids and type names are made JavaScript strings from the stack and static names. So against
-//! the addon, which reads JavaScript's bytes where they lie and moves the core's vectors out,
-//! this binding makes one more copy of each object hashed or checked, the same one copy of a
-//! pack and a base, and one more copy of every byte vector it hands out.
+//! WHAT IS COPIED. Every byte JavaScript hands in is copied into the module's memory once, and
+//! every byte vector the core hands out is copied out once; nothing larger than a limit allows is
+//! copied in.
 //!
-//! THE BYTES ARE THE CALL'S. Since Rust reads only its own copy, JavaScript that runs during a
-//! call (a setter on `Object.prototype` that runs as a property of an answer is set) cannot
-//! change or detach what the core reads: the addon's rule that nothing running JavaScript happens
-//! while bytes JavaScript handed in are borrowed holds here with no care taken. The loader reads
-//! the limits (whose getters may run) before it reads the pack, as napi's glue does in the addon,
-//! so the two agree when a getter on the limits transfers the pack's buffer: the pack is then
+//! A module's code reads only its own linear memory, so each export does its crossings itself and
+//! the glue copies nothing. A pack is copied by `Uint8Array::copy_to` into the reader's own copy,
+//! which the core reserves once the pack's length is within its limit
+//! ([`grove_format::pack::Ingest::new_filled`]). A base is copied into the vector the core keeps,
+//! which it reserves once the base's length alone has passed every check that needs no bytes (asked
+//! for, the total, the room: [`grove_format::pack::Ingest::give_base_filled`]). A special file is
+//! copied once its length is within what the core reads ([`grove_format::fsck::check_special_len`]).
+//! An object to hash or check, a tree and a name are copied into a vector the call drops. Each
+//! vector is reserved with `try_reserve_exact`, so no room is an error blamed on the host, never a
+//! trap. Each byte vector of a batch is copied into a new `Uint8Array`, and freed once its object
+//! is made; ids and type names are made strings from the stack.
+//!
+//! Against the addon, which reads JavaScript's bytes where they lie and moves the core's vectors
+//! out, that is one more copy of each object hashed or checked, the same one copy of a pack and a
+//! base, and one more copy of each byte vector handed out.
+//!
+//! THE BYTES ARE THE CALL'S. JavaScript that runs during a call (a setter on `Object.prototype`, as
+//! a property of an answer is set) cannot change or detach what the core reads, since the Rust
+//! reads only its own copy. The addon's rule that nothing runs JavaScript while bytes JavaScript
+//! handed in are borrowed holds here with no care taken.
+//!
+//! The loader reads the limits, whose getters may run, before it reads the pack, as napi's glue
+//! does in the addon, so the two agree when a getter transfers the pack's buffer: the pack is then
 //! empty.
 //!
-//! SIZES. `usize` is 32 bits. A size the binding takes (`maxPackBytes`, `maxObjectBytes`,
-//! `maxBaseBytes`, a step's `budget`) is a whole number from 0 to [`max_size`], 2^32 - 1 here
-//! (2^53 - 1 in the addon), exported as `MAX_SIZE` so that a caller can clamp to it knowingly;
-//! anything over it, `Infinity` included, is refused ([`Fault::BadNumber`]), never taken as the
-//! largest. `maxTotalBytes`, a `u64` in the core, takes up to 2^53 - 1 as in the addon. The bytes
-//! themselves are bounded lower: no allocation on wasm32 may be larger than `isize::MAX`, 2^31 - 1
-//! bytes, and the module's memory is at most 4 GiB in all. So bytes of 2 GiB or more cannot be
-//! copied in and are refused as out of memory, blamed on the host, before the instance grows: by
-//! the binding as `wasm.out_of_memory` for an export's bytes (bytes of 4 GiB or more before
-//! anything else, since their length does not fit a `usize`, and a pack of 4 GiB or more from the
-//! constructor, before the core sees it), and by the core as `pack.out_of_memory` on the first step
-//! for a pack under 4 GiB, unless its limit refused it first, as the addon refuses a pack it cannot
-//! copy. A pack of 4 GiB or more cannot exist here; one of 2 GiB cannot be read.
+//! SIZES. A size the binding takes (`maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's
+//! `budget`) is a whole number from 0 to [`max_size`], which is 2^32 - 1 here, where `usize` is 32
+//! bits (2^53 - 1 in the addon); `maxTotalBytes`, a `u64` in the core, takes up to 2^53 - 1, as in
+//! the addon.
 //!
-//! ERRORS. An error crosses as the addon's do: an `Error` with the core's `code`, `causeCode`
-//! when it wraps another error, `blame`, `isLimit`, and the core's message, made by
-//! `exports::thrown` from any [`CodedError`]. The binding's own faults ([`Fault`]) keep the
-//! addon's meanings and blame, with codes of their own, `wasm.*` rather than `napi.*`: a code
-//! names who made the error, and a host that acts on one (the store acts on `pack.*` codes and
-//! on `blame` alone) is not told one binding's name by the other. An argument of the wrong type
-//! (not a string, a number or a `Uint8Array`, or a limit that is missing) is refused as napi's own
-//! glue refuses one in the addon: with napi's status as its code (`InvalidArg`, `StringExpected`
-//! or `NumberExpected`, the same in both bindings) and no `blame`, and a message of this binding's
-//! own.
+//! The largest is exported as `MAX_SIZE`, so that a caller can clamp to it knowingly; anything over
+//! it, `Infinity` included, is refused ([`Fault::BadNumber`]), never taken as the largest.
 //!
-//! A PANIC. `wasm32-unknown-unknown` cannot unwind: a panic is a trap (`unreachable`), which
-//! JavaScript sees as a `WebAssembly.RuntimeError`, and after a trap the instance's memory may be
-//! in any state, half way through a change. So there is no `catch_unwind` here, and the loader
-//! (`instance.js`) throws the instance away: the call that trapped throws `wasm.trap`, and as soon
-//! as no call into the instance runs (a call that a nested call, from a getter or a setter, trapped
-//! under throws `wasm.dead` when it ends) the loader makes a fresh one, which moves wasm-bindgen's
-//! instance id on, so that nothing calls into the dead one again, not even the glue's
-//! `FinalizationRegistry`. Every object made from the dead instance throws `wasm.dead` from then
-//! on, but `charged`, which the loader answers with what the reader said when a call into it last
-//! returned: `give_base` and `no_base` return it, and the loader asks after the others. The core
-//! has no input that panics; the test build with feature `trapping` has one export, `trap`, that
-//! does.
+//! The bytes themselves are bounded lower: no allocation on wasm32 may be larger than `isize::MAX`,
+//! 2^31 - 1 bytes, and a module's memory is at most 4 GiB. So bytes of 2 GiB or more that the core
+//! does not refuse by their length are refused as out of memory, blamed on the host, before the
+//! instance grows: by the binding as `wasm.out_of_memory` for an export's bytes (and for any of 4
+//! GiB or more, whose length a `usize` cannot hold, a pack's included), and by the core as
+//! `pack.out_of_memory` on the first step for a pack under 4 GiB within its limit. A pack of 4 GiB
+//! or more cannot exist here; one of 2 GiB cannot be read.
 //!
-//! CALLS THAT OVERLAP. JavaScript that runs during a method (a setter on `Object.prototype` for a
-//! name the batch's objects get, or for an `Error`'s `code`) can call the same reader again.
+//! ERRORS. An error crosses as the addon's do: an `Error` with the core's `code`, `causeCode` when
+//! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::thrown`
+//! from any [`CodedError`].
+//!
+//! The binding's own faults ([`Fault`]) keep the addon's meanings and blame, under codes of their
+//! own, `wasm.*` rather than `napi.*`: a code names who made the error, and a host acts on `pack.*`
+//! codes and on `blame`, never on one binding's name.
+//!
+//! An argument of the wrong type (not a string, a number or a `Uint8Array`, or a limit that is
+//! missing) is refused as napi's own glue refuses one in the addon: napi's status as its code
+//! (`InvalidArg`, `StringExpected` or `NumberExpected`, the same in both bindings), no `blame`, and
+//! a message of this binding's own.
+//!
+//! A PANIC. A trap throws the instance away, and nothing calls into it again.
+//!
+//! `wasm32-unknown-unknown` cannot unwind: a panic is a trap (`unreachable`), which JavaScript sees
+//! as a `WebAssembly.RuntimeError`, after which the instance's memory may be half way through a
+//! change. So there is no `catch_unwind` here. The loader (`instance.js`) makes the call that
+//! trapped throw `wasm.trap`, and as soon as no call into the instance runs it makes a fresh one,
+//! which moves wasm-bindgen's instance id on, so that not even the glue's `FinalizationRegistry`
+//! calls into the dead one. A call that a nested call (from a getter or a setter) trapped under
+//! throws `wasm.dead` when it ends.
+//!
+//! Every object made from the dead instance throws `wasm.dead` from then on, whatever it is given,
+//! but `charged`, which the loader answers with what the reader said when a call into it last
+//! returned (`give_base` and `no_base` return it; the loader asks after the others). The core has
+//! no input that panics; the test build with feature `trapping` has one export, `trap`, that does.
+//!
+//! CALLS THAT OVERLAP. A call made on a reader while a call on it runs (from JavaScript the first
+//! ran: a setter on `Object.prototype` for a name a batch's objects get, or for an `Error`'s
+//! `code`) throws [`Fault::Busy`]'s code and changes nothing, as in the addon.
+//!
 //! wasm-bindgen 0.2.129 keeps each object in an `Rc` of a `WasmRefCell` and borrows it for each
 //! call (`src/rt/mod.rs`): mutably for a method that takes `&mut self`, where a second call would
 //! throw wasm-bindgen's own `Error` ("recursive use of an object detected which would lead to
-//! unsafe aliasing in rust", no code) through the Rust frames between, without running their
-//! drops (`borrow_fail`, when panics do not unwind, as here). So every method takes
-//! `&self`, which wasm-bindgen borrows shared and never refuses, and the reader's state is in a
-//! `RefCell` each method borrows for its whole length, as in the addon: a call made while one
-//! runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
+//! unsafe aliasing in rust", no code) through the Rust frames between, without running their drops
+//! (`borrow_fail`). So every method takes `&self`, which wasm-bindgen borrows shared and never
+//! refuses, and the reader's state is in a `RefCell` each method borrows for its whole length.
 //!
-//! THE JAVASCRIPT IT CALLS. An exception thrown in JavaScript that a Rust frame called crosses
-//! that frame without unwinding it: its drops never run (a reader stays borrowed, and answers
-//! `wasm.busy` for good), the shadow stack's pointer is not put back, and the slots of the
-//! module's table of JavaScript values the call held are never freed (after a few hundred such
-//! calls the table cannot grow, and the instance traps in whatever call comes next). The loader
-//! cannot tell that exception from an error the binding returned. So no value of a caller's
-//! reaches the Rust that could run the caller's code as it is read: the loader (`instance.js`)
-//! reads a byte array's name, buffer, offset and length with the engine's own getters, and the
-//! five fields of the limits, itself, and hands the Rust a `Uint8Array` it made over those bytes
-//! (or `null` for anything else) and an object of those five values alone.
+//! THE JAVASCRIPT IT CALLS. No value of a caller's can make JavaScript throw through the Rust's
+//! frames. An exception that crosses a frame does not unwind it: its drops never run (a reader
+//! stays borrowed, and answers `wasm.busy` for good), the shadow stack's pointer is not put back,
+//! and the slots of the module's table of JavaScript values the call held are never freed, until
+//! after a few hundred such calls the instance traps in whatever call comes next. The loader cannot
+//! tell that exception from an error the binding returned.
 //!
-//! What the Rust then reads and calls, each through wasm-bindgen 0.2.129's glue: of a kind, a
-//! special file's name and a budget, `typeof`, and a string's characters as the glue copies it
-//! in; of the limits, `typeof` and `Reflect.get` of each field, an import that catches what it
-//! throws (and on the loader's object nothing runs); of bytes, `instanceof Uint8Array` (inside the
-//! glue's `try`), `Reflect.get` of `length` (which catches), and js-sys's `copy_to`, which reads
-//! `length` again and calls `Uint8Array.prototype.set` into the module's memory: on the loader's
-//! array the two lengths agree, and an empty copy, which would throw for a detached buffer, is
-//! never made. To answer, it makes objects, arrays and `Error`s (`new Object()`, `new Array()`,
-//! `new Error(message)`), a `Uint8Array` of each byte vector out and strings from the module's
-//! memory, and sets each property with `Reflect.set`, which catches: a setter on a prototype
-//! runs, and what it throws is returned as the call's error.
+//! So the loader reads what a caller could redefine itself: a byte array's name, buffer, offset and
+//! length with the engine's own getters, and the limits' five fields. It hands the Rust a
+//! `Uint8Array` it made over those bytes (or `null` for anything else) and an object of those five
+//! values alone. The Rust then reads a kind, a special file's name and a budget by `typeof` and the
+//! glue's copy of a string; the limits by `Reflect.get`, an import that catches; bytes by
+//! `instanceof Uint8Array` (inside the glue's `try`), `Reflect.get` of `length`, and js-sys's
+//! `copy_to`, which reads `length` again and calls `Uint8Array.prototype.set` into the module's
+//! memory: on the loader's array the two lengths agree, and an empty copy, which would throw for a
+//! detached buffer, is never made. It answers with `new Object()`, `new Array()`, `new
+//! Error(message)`, a `Uint8Array` of each byte vector and strings from its memory, and sets each
+//! property with `Reflect.set`, which catches: a setter on a prototype runs, and what it throws is
+//! the call's error.
 //!
-//! So a caller's values cannot make any of those throw through the Rust frames. Two things can.
-//! Code in the process that redefines a global or a built-in's method or getter that the glue
-//! uses at each call: `Object`, `Array`, `Error`, `Uint8Array`, `Uint8Array.prototype.set`,
-//! `Function.prototype.call`, `%TypedArray%.prototype`'s `length` getter, `String.prototype`'s
-//! `charCodeAt`, `TextEncoder.prototype.encodeInto`, `TextDecoder.prototype.decode` and
-//! `DataView.prototype`'s setters. Against it the process's memory stays sound (the module's
-//! memory is its own), as the addon keeps it against a redefined prototype, but not the instance,
-//! which the loader keeps (`test/globals.test.ts` shows a reader left busy so). And V8 finding no
-//! memory for a batch's `Uint8Array` throws a `RangeError` through the frames the same way: the
-//! host is out of memory then, and the push fails.
+//! Two things still throw through the frames. Code in the process that redefines a global or a
+//! built-in's method or getter that the glue uses at each call (`Object`, `Array`, `Error`,
+//! `Uint8Array`, `Uint8Array.prototype.set`, `Function.prototype.call`, `%TypedArray%.prototype`'s
+//! `length` getter, `String.prototype.charCodeAt`, `TextEncoder.prototype.encodeInto`,
+//! `TextDecoder.prototype.decode`, `DataView.prototype`'s setters): the process's memory stays
+//! sound, as the addon keeps it against a redefined prototype, but not the instance, which the
+//! loader keeps (`test/globals.test.ts` shows a reader left busy so). And V8 finding no memory for
+//! a batch's `Uint8Array`, which throws a `RangeError`: the host is out of memory then.
 //!
-//! MEMORY. A module's linear memory grows and never shrinks. What the core frees goes back to
-//! the allocator inside the instance and is used again, but the instance keeps the high-water
-//! mark for good: after one pack, its copy and the batches made of it, the instance holds that
-//! much memory until it is thrown away. Measured with a release build (`test/memory.test.ts` holds
-//! it to the 32 MiB case): a new
-//! instance holds 1.1 MiB; after one pack of 1, 8 and 32 MiB read to its end, 4.3, 14.4 and 38.4
-//! MiB; after 40 packs of 32 MiB one after another, read, refused or closed, still 38.4 MiB. A
-//! fresh instance, after a trap, starts again from a new one's. A [`exports::PackIngest`] frees
-//! its reader, and with it the copy of the pack, when it is closed or its read ends, as the
-//! addon's does. One that JavaScript forgets is freed when V8 collects it (wasm-bindgen's
-//! `FinalizationRegistry` frees its Rust value then), but V8 is not told what it holds (there is
-//! no `napi_adjust_external_memory` for a module's memory): it sees an object of a few bytes, so
-//! forgotten readers' copies wait for a collection that their size does not hasten, and each
-//! grows the instance's memory for good: 40 readers of a 32 MiB pack forgotten took it to 354 to
-//! 386 MiB, against 33 to 97 MiB with collections forced between them. The store closes its
-//! reader on every path.
+//! MEMORY. A module's linear memory grows and never shrinks: what the core frees is used again,
+//! but the instance keeps its high-water mark until it is thrown away.
+//!
+//! Measured with a release build and a debug one alike (`test/memory.test.ts` holds the 32 MiB
+//! case, and that a refused base takes nothing): a new instance holds 1.1 MiB; after one pack of 1,
+//! 8 and 32 MiB read to its end, 4.3, 14.4 and 38.4 MiB; after 40 packs of 32 MiB one after
+//! another, read, refused or closed, still 38.4 MiB. A fresh instance, after a trap, starts again
+//! from a new one's.
+//!
+//! A [`exports::PackIngest`] frees its reader, and with it the copy of the pack, when it is closed
+//! or its read ends, as the addon's does. One that JavaScript forgets is freed when V8 collects it
+//! (wasm-bindgen's `FinalizationRegistry`), but V8 is not told what it holds (there is no
+//! `napi_adjust_external_memory` for a module's memory), so forgotten readers' copies wait for a
+//! collection their size does not hasten, and grow the instance's memory for good: 40 readers of a
+//! 32 MiB pack forgotten took it to 354 to 386 MiB, against 33 to 97 MiB with collections forced
+//! between them. The store closes its reader on every path.
 
 // On the host, outside the unit tests, the crate is empty: there is nothing to build it for.
 #![cfg(any(target_arch = "wasm32", test))]
