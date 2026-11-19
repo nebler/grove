@@ -14,7 +14,9 @@ import { hashObject } from "../src/format/objects.js";
 import { fsckObject, ingestPack, modeOf } from "../src/format/switch.js";
 import { readPktLines } from "../src/format/pktline.js";
 import { validRefName } from "../src/refs.js";
+import type { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
+import { type Limits, unlimited } from "../src/seams.js";
 import { type Base, base, gitAccepts, pushAccepts, raw } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
@@ -72,17 +74,18 @@ describe("numbers read from what callers send", () => {
 
 /**
  * What a push of `p` through Repository.receive, moving refs/tags/x onto `id`, does: "moved", or
- * why the pack was refused (what grove logs; the pusher is told only that it was not stored). And
- * whether git indexes `p` and reads `id` back.
+ * why the pack was refused (what grove logs; the pusher is told only that it was not stored), or
+ * "over a limit" and what the pusher is told of it. And whether git indexes `p` and reads `id` back.
  */
-async function verdicts(p: Buffer, id: string): Promise<{ grove: string; git: boolean }> {
+async function verdicts(p: Buffer, id: string, limits: Limits = unlimited, meter?: Meter): Promise<{ grove: string; git: boolean }> {
   const refusals: string[] = [];
-  const repo = new Repository(memorySql(), { log: { info: () => {}, warn: (_, fields) => void refusals.push(String(fields?.reason)) } });
+  const repo = new Repository(memorySql(), { log: { info: () => {}, warn: (_, fields) => void refusals.push(String(fields?.reason)) }, limits });
 
   await repo.init({ defaultBranch: "main" });
 
-  const pushed = await repo.receive(p, [{ name: "refs/tags/x", expect: null, to: id }]);
-  const grove = pushed.results[0]?.ok === true ? "moved" : `refused: ${pushed.unpack === "ok" ? pushed.results[0]?.reason : refusals.join("; ")}`;
+  const pushed = await repo.receive(p, [{ name: "refs/tags/x", expect: null, to: id }], meter);
+  const unstored = refusals.length > 0 ? refusals.join("; ") : `over a limit: ${pushed.unpack}`;
+  const grove = pushed.results[0]?.ok === true ? "moved" : `refused: ${pushed.unpack === "ok" ? pushed.results[0]?.reason : unstored}`;
 
   const git = new Git();
 
@@ -167,6 +170,32 @@ describe("a pack's signature the TypeScript reads otherwise than git", () => {
 
     assert.deepEqual(await verdicts(p, hashObject("blob", Buffer.from("x"))), {
       grove: RUST ? "refused: not a packfile" : "moved",
+      git: false,
+    });
+  });
+});
+
+// The TypeScript reads entries until it has read as many as the header counts, so where the
+// header counts one more than the pack holds it reads the 20-byte checksum as an entry, and its
+// bytes as a size; the Rust stops at the checksum. Both refuse, as git does, but where those bytes
+// make a size over the per-file limit, or over what the request's meter has left, the TypeScript
+// calls it a limit and the Rust the pusher's input. Whether they do depends on the checksum.
+describe("a pack's count the TypeScript reads otherwise than git", () => {
+  // A blob "blob2\n", then a checksum whose first bytes (b9 c0 02) read as the header of a blob of
+  // 5,129 bytes; the count is 2.
+  const p = Buffer.from("5041434b000000020000000238789c4bcac94f523032e502000c1a0231b9c002d95b6521f9c6574a58797de5c908154354", "hex");
+  const id = hashObject("blob", Buffer.from("blob2\n"));
+
+  it("one more entry than it holds, the checksum a size over the per-file limit: git refuses it (index-pack: inflate returned -3), as both do; the Rust calls it cut short, the TypeScript a limit", async () => {
+    assert.deepEqual(await verdicts(p, id, { ...unlimited, maxFileBytes: 100 }), {
+      grove: RUST ? "refused: pack entry at 29 is cut short" : "refused: over a limit: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file",
+      git: false,
+    });
+  });
+
+  it("one more entry than it holds, the checksum a size over what the request's meter has left: as above, the TypeScript calls it the meter running out", async () => {
+    assert.deepEqual(await verdicts(p, id, unlimited, meterOf({ bytes: 1024 })), {
+      grove: RUST ? "refused: pack entry at 29 is cut short" : "refused: over a limit: the request inflates to over 0.0009765625 MiB",
       git: false,
     });
   });
