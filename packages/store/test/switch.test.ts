@@ -85,6 +85,42 @@ describe("a Rust error in the store", () => {
   });
 });
 
+describe("napi's own errors, for an argument of the wrong type", { skip: needsAddon }, () => {
+  test("have no isLimit and are thrown as they are, never as the pusher's input: a wrong typed array, a missing field, a number as the kind", () => {
+    if (!addon) return;
+
+    const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+    const { maxObjects: _, ...missing } = limits;
+
+    // Each passes what the types forbid, the way untyped JavaScript could: Reflect's argument
+    // list is untyped, and JSON.parse gives a number where a kind belongs.
+    const calls: (() => void)[] = [
+      () => void Reflect.construct(addon.PackIngest, [limits, new Uint16Array(4)]),
+      () => void Reflect.construct(addon.PackIngest, [missing, new Uint8Array()]),
+      () => addon.checkObject(JSON.parse("5"), new Uint8Array()),
+    ];
+
+    const seen = calls.map((call) => {
+      try {
+        call();
+
+        return "nothing thrown";
+      } catch (e) {
+        const error = e instanceof Error ? e : new Error(String(e));
+        const kept = translated(error);
+
+        return { code: "code" in error ? error.code : undefined, isLimit: "isLimit" in error, kept: kept === error };
+      }
+    });
+
+    assert.deepEqual(seen, [
+      { code: "InvalidArg", isLimit: false, kept: true },
+      { code: "InvalidArg", isLimit: false, kept: true },
+      { code: "StringExpected", isLimit: false, kept: true },
+    ]);
+  });
+});
+
 describe("the core's limits for a push", () => {
   test("are the per-file limit and count as given, what the meter has left, and 256 MiB of bases", () => {
     const meter = meterOf({ bytes: 1 << 30 });

@@ -196,10 +196,12 @@ export function coreLimits(limits: PackLimits, meter: Meter) {
  * `code`. Memory the host could not give, a panic, a reader thrown away after one, an invariant
  * the core found broken and a value the addon could not take are neither: none is the pusher's
  * doing or a limit, so each stays the addon's Error, which a push reports as a pack that could
- * not be stored and logs.
+ * not be stored and logs. Only an error the core or the addon made says whether it is a limit
+ * (`isLimit`): napi's own, for an argument of the wrong type (`InvalidArg`, `StringExpected`),
+ * do not, and are a bug of this store, never the pusher's input, so they are thrown as they are.
  */
 export function translated(error: Error): Error {
-  if (!("code" in error)) return error;
+  if (!("code" in error) || !("isLimit" in error)) return error;
 
   const code = String(error.code);
 
