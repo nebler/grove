@@ -10,7 +10,7 @@ import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
-import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated } from "../src/format/switch.js";
+import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated, unmatched } from "../src/format/switch.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
@@ -236,6 +236,42 @@ describe("a read through the addon that runs out of the meter", { skip: needsAdd
   });
 });
 
+describe("what a read through the addon charged, when it cannot be read", { skip: needsAddon }, () => {
+  // The real reader, but for `charged`, which throws as the host's failure would.
+  const failing = (host: Error) => {
+    if (!addon) throw new Error("no addon");
+
+    const Base = addon.PackIngest;
+
+    return {
+      ...addon,
+      PackIngest: class extends Base {
+        override charged(): number {
+          throw host;
+        }
+      },
+    };
+  };
+
+  test("fails the push with the host's error when the call returned, before anything is stored, the meter untouched", async () => {
+    const host = Object.assign(new Error("charged could not be read"), { code: "napi.bad_number", blame: "host" });
+    const stored: string[] = [];
+    const meter = meterOf({ bytes: 100 });
+    const read = rustIngestPack(failing(host))(pack([blobEntry(Buffer.from("x\n"))]), async () => null, async (o) => void stored.push(o.oid), { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter);
+
+    await assert.rejects(read, host);
+    assert.deepEqual({ stored, left: meter.left("bytes") }, { stored: [], left: 100 });
+  });
+
+  test("keeps the call's own error when the call failed too: a refused pack is refused as the input's", async () => {
+    const host = Object.assign(new Error("charged could not be read"), { code: "napi.bad_number", blame: "host" });
+    const malformed = pack([blobEntry(Buffer.from("x\n")), [entryHead(5, 1), deflateSync("y")]]);
+    const read = rustIngestPack(failing(host))(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf({ bytes: 100 }));
+
+    await assert.rejects(read, (e) => e instanceof InputError && /bad pack entry type 5/.test(e.message));
+  });
+});
+
 describe("a refused read", () => {
   test("charges the meter what it read before it refused, in every mode: a two-byte blob, then an entry of type 5, leave 98 of 100", async () => {
     const malformed = pack([blobEntry(Buffer.from("x\n")), [entryHead(5, 1), deflateSync("y")]]);
@@ -424,6 +460,33 @@ describe("ingestPack under both", () => {
     }
 
     assert.deepEqual(counts, [2, 0, 2, 0]);
+  });
+
+  test("matches whole bodies by id and body, each of the TypeScript's once, whatever the order", () => {
+    const rust: [string, string][] = [["a", "x"], ["b", "x"], ["a", "x"], ["a", "y"]];
+    const ts: [string, string][] = [["a", "y"], ["a", "x"], ["b", "y"], ["a", "y"]];
+
+    assert.deepEqual(unmatched(rust, ts), [["b", "x"], ["a", "x"]]);
+  });
+
+  test("matches 200,000 copies of one object in a look-up each: 150 ms on an M4 Pro, where searching the copies took about a minute", () => {
+    const copies = Array.from({ length: 200_000 }, (): [string, string] => [EMPTY_BLOB, "body"]);
+    const start = performance.now();
+
+    assert.deepEqual(unmatched(copies, copies), []);
+    // Searching and splicing a list of the copies for each is about 2 * 10^10 steps; a look-up
+    // each is 400,000. The bound is far from both.
+    assert.ok(performance.now() - start < 10_000);
+  });
+
+  test("through the addon finds no difference in 16,000 copies of the empty blob, 144 KB", { skip: needsAddon }, async () => {
+    if (!addon) return;
+
+    const differences = new Differences(() => {});
+    const copies = pack(Array.from({ length: 16_000 }, () => blobEntry(Buffer.alloc(0))));
+    const n = await bothIngestPack(rustIngestPack(addon), differences)(copies, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 1 << 20 }, meterOf());
+
+    assert.deepEqual({ n, bytes: copies.length, differences: differences.count }, { n: 16_000, bytes: 144_032, differences: 0 });
   });
 
   test("compares nothing when the store's sink throws, and throws what it threw", async () => {

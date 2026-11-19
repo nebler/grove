@@ -291,8 +291,9 @@ export function rustIngestPack(addon: Addon): IngestPack {
       // refused (a refusal in the first pass is the first step's). `given` is a base `lookup`
       // charged already. A reader thrown away (after a panic, a batch it could not hand on, or
       // V8 not told what it holds) still says what it had charged when a call into it last
-      // returned: only what a call that panicked charged during it is lost. The call's error is
-      // the one thrown.
+      // returned: only what a call that panicked charged during it is lost. If the call threw,
+      // its error is the one thrown. If it returned but what the reader charged cannot be read,
+      // that failure, the host's, is thrown: the read goes no further uncharged.
       const charged = <T>(call: () => T, given = false): T => {
         const result = outcome(() => readerCall(call));
         const now = outcome(() => readerCall(() => reader.charged()));
@@ -304,6 +305,8 @@ export function rustIngestPack(addon: Addon): IngestPack {
         }
 
         if (result.threw) throw result.error;
+
+        if (now.threw) throw now.error;
 
         return result.value;
       };
@@ -387,6 +390,27 @@ const dataShown = (o: StoredObject, data: Buffer, rust: boolean) => {
   return rust && data.length > 0 ? `a blob's ${data.length} bytes handed on` : "no data";
 };
 
+/**
+ * The pairs of `rust` (an id and a body, as often as each came) that match none of `ts`'s, each
+ * of `ts`'s matching once. `ts`'s are counted by id and body, and counted down as they match, so
+ * a pack of many copies of one object costs a look-up a copy, not a search of the copies.
+ */
+export function unmatched(rust: [string, string][], ts: [string, string][]): [string, string][] {
+  const left = new Map<string, number>();
+  const out: [string, string][] = [];
+
+  for (const [oid, body] of ts) left.set(`${oid} ${body}`, (left.get(`${oid} ${body}`) ?? 0) + 1);
+
+  for (const [oid, body] of rust) {
+    const n = left.get(`${oid} ${body}`) ?? 0;
+
+    if (n > 0) left.set(`${oid} ${body}`, n - 1);
+    else out.push([oid, body]);
+  }
+
+  return out;
+}
+
 /** What a reading came to: the pack's count and every object's line, sorted (the two read in different orders). */
 interface Read {
   count: number;
@@ -448,8 +472,8 @@ export function bothIngestPack(rust: IngestPack, differences: Differences): Inge
 
     const own = new Meter({ bytes: left, items: Infinity, reach: Infinity });
     const tsLines: string[] = [];
-    // Every body the TypeScript handed on without a delta, by id, as often as it came.
-    const tsBodies = new Map<string, string[]>();
+    // Every body the TypeScript handed on without a delta, with its id, as often as it came.
+    const tsBodies: [string, string][] = [];
 
     const replayed: Lookup = async (oid) => {
       const base = given.get(oid) ?? null;
@@ -462,20 +486,20 @@ export function bothIngestPack(rust: IngestPack, differences: Differences): Inge
     const tsSink: Sink = async (o, delta, data) => {
       tsLines.push(objectLine(o, delta, sha1(data), dataShown(o, data, false)));
 
-      if (!delta) tsBodies.set(o.oid, [...(tsBodies.get(o.oid) ?? []), sha1(o.z)]);
+      if (!delta) tsBodies.push([o.oid, sha1(o.z)]);
     };
 
     const t = await settled(() => tsIngestPack(pack, replayed, tsSink, limits, own));
 
-    // Each whole body of the Rust's is matched with one of the TypeScript's for that id; one
-    // without a match is a difference.
-    for (const [oid, body] of rustWhole) {
-      const bodies = tsBodies.get(oid) ?? [];
-      const at = bodies.indexOf(body);
+    // Each whole body of the Rust's without a match among the TypeScript's is a difference.
+    const unmatchedWhole = unmatched(rustWhole, tsBodies);
 
-      if (at >= 0) bodies.splice(at, 1);
-      else {
-        tsLines.push(`${oid} came whole, its body ${bodies[0] ?? "none"}`);
+    if (unmatchedWhole.length > 0) {
+      // The first body the TypeScript handed on for each id: reversed, the first is set last.
+      const first = new Map(tsBodies.toReversed());
+
+      for (const [oid, body] of unmatchedWhole) {
+        tsLines.push(`${oid} came whole, its body ${first.get(oid) ?? "none"}`);
         rustLines.push(`${oid} came whole, its body ${body}`);
       }
     }
