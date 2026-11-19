@@ -350,15 +350,19 @@ describe("PackIngest", { skip }, () => {
     assert.ok(peak < 512 << 20, `${peak >> 20} MiB more at the peak`);
   });
 
-  test("close frees the reader, and every later call, close too, throws napi.closed", () => {
+  test("close frees the reader, and every later call but charged, close too, throws napi.closed; charged still says what the read cost", () => {
     const reader = reading(repo.pack(["main", "v1"]));
     const closed = { code: "napi.closed", blame: "host", isLimit: false, message: "this PackIngest was closed" };
+    const before = reader.charged();
 
     reader.close();
 
-    for (const call of [() => reader.step(MAX), () => reader.noBase(), () => reader.giveBase("blob", Buffer.alloc(0)), () => reader.charged(), () => reader.close()]) {
+    for (const call of [() => reader.step(MAX), () => reader.noBase(), () => reader.giveBase("blob", Buffer.alloc(0)), () => reader.close()]) {
       assert.deepEqual(thrownBy(call), closed);
     }
+
+    assert.ok(before > 0);
+    assert.equal(reader.charged(), before);
   });
 
   test("reads the limits before it takes the pack: a getter that transfers the pack's buffer leaves an empty pack", () => {

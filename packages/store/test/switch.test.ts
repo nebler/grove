@@ -435,7 +435,7 @@ describe("ingestPack under both", () => {
 
     const closed = made.map((reader) => {
       try {
-        reader.charged();
+        reader.noBase();
 
         return "open";
       } catch (e) {

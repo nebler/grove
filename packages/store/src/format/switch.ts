@@ -287,8 +287,10 @@ export function rustIngestPack(addon: Addon): IngestPack {
       // Runs a call on the reader, then puts on the meter what the reader charged during it,
       // whether the call returned or threw: a refused read did the work it charged before it
       // refused (a refusal in the first pass is the first step's). `given` is a base `lookup`
-      // charged already. A reader thrown away after a panic cannot say what it charged; its
-      // error is the one thrown.
+      // charged already. A reader thrown away (after a panic, a batch it could not hand on, or
+      // V8 not told what it holds) still says what it had charged when a call into it last
+      // returned: only what a call that panicked charged during it is lost. The call's error is
+      // the one thrown.
       const charged = <T>(call: () => T, given = false): T => {
         const result = outcome(() => readerCall(call));
         const now = outcome(() => readerCall(() => reader.charged()));

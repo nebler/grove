@@ -65,8 +65,8 @@ export interface Ingested {
  * A push's pack, read a batch at a time. It copies the pack, and holds the copy until the read
  * ends (a step returns `done`, or a call throws) or `close` is called; V8 is told of it
  * meanwhile. After an error, every call throws that error again; after a panic (code
- * `napi.panic`), or a batch the addon could not make into JavaScript values, every call throws
- * `napi.poisoned`.
+ * `napi.panic`), or a batch the addon could not make into JavaScript values, every call but
+ * `charged` throws `napi.poisoned`.
  */
 export class PackIngest {
   /**
@@ -80,8 +80,11 @@ export class PackIngest {
   giveBase(kind: Kind, data: Uint8Array): void;
   /** Answers a need: there is no such object. */
   noBase(): void;
-  /** The bytes the read has cost so far, as `maxTotalBytes` counts them. */
+  /**
+   * The bytes the read has cost so far, as `maxTotalBytes` counts them, when a call into the reader last returned. It never throws
+   * `napi.poisoned` or `napi.closed`: a reader thrown away or closed says it too, all but what a call that panicked charged.
+   */
   charged(): number;
-  /** Frees the reader and its copy of the pack now. Every later call, `close` too, throws `napi.closed`; closing one thrown away after a panic does not. */
+  /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `napi.closed`; closing one thrown away after a panic does not. */
   close(): void;
 }

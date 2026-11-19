@@ -12,8 +12,11 @@
 //! owns a copy of the pack. [`PackIngest::close`] frees the reader at once, and the core drops
 //! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
 //! to close one is collected under the right pressure. A method of it that panics, or whose
-//! batch cannot be made a JavaScript value, leaves it poisoned: every later call throws
-//! [`Fault::Poisoned`]'s code. After `close`, every call throws [`Fault::Closed`]'s.
+//! batch cannot be made a JavaScript value, leaves it poisoned: every later call but `charged`
+//! throws [`Fault::Poisoned`]'s code. After `close`, every call but `charged` throws
+//! [`Fault::Closed`]'s. `charged` says what the reader had charged when a call into it last
+//! returned, which is kept beside the reader, so that throwing the reader away loses only what a
+//! call that panicked charged.
 //!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given). No JavaScript runs between napi taking a
@@ -180,6 +183,10 @@ pub struct JsDelta {
 #[napi(custom_finalize)]
 pub struct PackIngest {
     state: State,
+    /// What the reader had charged when a call into it last returned: kept here, not only in the
+    /// reader, so that a reader thrown away still says what its read cost up to the call that
+    /// threw it away.
+    charged: u64,
     /// The bytes V8 has been told this object holds: the reader's copy of the pack, while it
     /// has one.
     told: i64,
@@ -219,6 +226,7 @@ impl PackIngest {
             let pack: &[u8] = &pack;
             let ingest = Ingest::new(pack, limits);
             let mut this = Self {
+                charged: ingest.charged(),
                 state: State::Open(ingest),
                 told: 0,
             };
@@ -269,19 +277,20 @@ impl PackIngest {
         })
     }
 
-    /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them.
+    /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them,
+    /// when a call into the reader last returned. A reader thrown away or closed says it too: a
+    /// call that panicked is the one whose charges it cannot say.
     #[napi]
     pub fn charged(&mut self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let charged = self.call(env, |ingest| Ok::<_, Failed<Error>>(ingest.charged()))?;
-            let charged = js_number(charged, "charged").map_err(|e| thrown(env, &e))?;
+            let charged = js_number(self.charged, "charged").map_err(|e| thrown(env, &e))?;
 
             env.create_double(charged)
         })
     }
 
     /// Frees the reader and its copy of the pack now, rather than when JavaScript collects this
-    /// object. Every later call, `close` too, throws [`Fault::Closed`]'s code. A reader thrown
+    /// object. Every later call but `charged`, `close` too, throws [`Fault::Closed`]'s code. A reader thrown
     /// away after a panic is closed without complaint: there is nothing left to free, and a
     /// caller closing it in a `finally` must not hide the panic's error.
     #[napi]
@@ -302,7 +311,7 @@ impl PackIngest {
         env: Env,
         call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<Error>>,
     ) -> Result<T> {
-        let called = match guarded(&mut self.state, call) {
+        let called = match guarded(&mut self.state, &mut self.charged, call) {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
             Called::Returned(Err(Failed::Handing(e))) => Err(e),
@@ -393,11 +402,14 @@ enum Called<T, E> {
 }
 
 /// The second catch, inside [`unwound`]'s: the one that throws the reader away. Runs `call` on
-/// the reader in `state`, which is taken out for the call and put back only if the call returns, and does not lose what the reader handed on: a reader whose call panicked
-/// may be half way through a change, and one whose batch was lost would go on past objects
-/// nobody stored, so either is dropped, and `state` stays poisoned for good.
+/// the reader in `state`, which is taken out for the call. The reader is put back only if the
+/// call returns without losing what it handed on: a reader whose call panicked may be half way
+/// through a change, and one whose batch was lost would go on past objects nobody stored. Either
+/// is dropped, and `state` stays poisoned for good. When the call returns, `charged` is set to
+/// what the reader has charged, before the reader can be dropped.
 fn guarded<T, E>(
     state: &mut State,
+    charged: &mut u64,
     call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<E>>,
 ) -> Called<T, E> {
     let mut ingest = match std::mem::replace(state, State::Poisoned) {
@@ -420,6 +432,8 @@ fn guarded<T, E>(
 
     match ran {
         Ok((ingest, result)) => {
+            *charged = ingest.charged();
+
             if !matches!(result, Err(Failed::Handing(_))) {
                 *state = State::Open(ingest);
             }
@@ -734,9 +748,12 @@ mod tests {
     #[test]
     fn a_reader_whose_call_panicked_is_thrown_away_and_every_later_call_is_poisoned() {
         let mut state = open();
-        let returned: Called<u64, ()> = guarded(&mut state, |ingest| Ok(ingest.charged()));
-        let panicked: Called<(), ()> = guarded(&mut state, |_| panic!("on purpose"));
-        let after: Called<u64, ()> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+        let mut charged = 0;
+        let returned: Called<u64, ()> =
+            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let panicked: Called<(), ()> = guarded(&mut state, &mut charged, |_| panic!("on purpose"));
+        let after: Called<u64, ()> =
+            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
         assert_eq!(returned, Called::Returned(Ok(0)));
         assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
@@ -747,11 +764,17 @@ mod tests {
     #[test]
     fn a_reader_whose_answer_could_not_be_handed_on_is_thrown_away_and_a_refusal_keeps_it() {
         let mut state = open();
-        let refused: Called<(), &str> =
-            guarded(&mut state, |ingest| ingest.no_base().map_err(Failed::Core));
-        let kept: Called<u64, &str> = guarded(&mut state, |ingest| Ok(ingest.charged()));
-        let lost: Called<(), &str> = guarded(&mut state, |_| Err(Failed::Handing("no room")));
-        let after: Called<u64, &str> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+        let mut charged = 0;
+        let refused: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
+            ingest.no_base().map_err(Failed::Core)
+        });
+        let kept: Called<u64, &str> =
+            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let lost: Called<(), &str> = guarded(&mut state, &mut charged, |_| {
+            Err(Failed::Handing("no room"))
+        });
+        let after: Called<u64, &str> =
+            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
         assert!(matches!(refused, Called::Returned(Err(Failed::Core(_)))));
         assert_eq!(kept, Called::Returned(Ok(0)));
@@ -760,9 +783,77 @@ mod tests {
     }
 
     #[test]
+    fn what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked() {
+        use grove_format::object::hash;
+        use grove_format::pack::{Entry, Writer};
+
+        // A pack of one blob, "x\n".
+        let z = grove_format::zlib::deflate(b"x\n").unwrap();
+        let (mut writer, header) = Writer::new(1, false);
+        let entry = Entry::Whole {
+            id: hash(ObjectType::Blob, b"x\n"),
+            kind: ObjectType::Blob,
+            size: 2,
+            z: &z,
+        };
+        let pack = [
+            &header[..],
+            &writer.entry(&entry).unwrap().parts().concat(),
+            &writer.finish().unwrap(),
+        ]
+        .concat();
+        let wide = Limits {
+            max_pack_bytes: usize::MAX,
+            max_object_bytes: usize::MAX,
+            max_objects: u32::MAX,
+            max_total_bytes: u64::MAX,
+            max_base_bytes: usize::MAX,
+        };
+        let mut seen = Vec::new();
+
+        for lose in [
+            |_: &mut Ingest| -> StdResult<(), Failed<&str>> { Err(Failed::Handing("no room")) },
+            |_: &mut Ingest| -> StdResult<(), Failed<&str>> { panic!("on purpose") },
+        ] {
+            let mut state = State::Open(Ingest::new(&pack, wide));
+            let mut charged = 0;
+            let first: Called<(), &str> = guarded(&mut state, &mut charged, lose);
+
+            seen.push((charged, matches!(state, State::Poisoned)));
+
+            // Reopened, the first call reads the blob and the second loses or panics.
+            state = State::Open(Ingest::new(&pack, wide));
+            charged = 0;
+
+            let read: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
+                ingest.step(1 << 20).map(drop).map_err(Failed::Core)
+            });
+            let second: Called<(), &str> = guarded(&mut state, &mut charged, lose);
+
+            seen.push((charged, matches!(state, State::Poisoned)));
+            assert_eq!(read, Called::Returned(Ok(())));
+
+            for lost in [first, second] {
+                assert!(matches!(
+                    lost,
+                    Called::Returned(Err(Failed::Handing("no room"))) | Called::Panicked(_)
+                ));
+            }
+        }
+
+        // The first pass charged the blob's 2 bytes, and the step nothing more. A call that lost
+        // its batch says what the reader had charged when it returned, so even as the first call
+        // it keeps the 2; a call that panicked cannot, so what the call before it left is kept,
+        // nothing if it was the first.
+        assert_eq!(seen, [(2, true), (2, true), (0, true), (2, true)]);
+    }
+
+    #[test]
     fn a_closed_reader_stays_closed() {
         let mut state = State::Closed;
-        let after: Called<u64, ()> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+        let mut charged = 0;
+        let after: Called<u64, ()> =
+            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
         assert_eq!(after, Called::Closed);
         assert!(matches!(state, State::Closed));
