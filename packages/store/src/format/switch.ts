@@ -249,7 +249,19 @@ const NO_DATA = Buffer.alloc(0);
  */
 export function rustIngestPack(addon: Addon): IngestPack {
   return async (pack, lookup, sink, limits, meter) => {
-    const reader = rustCall(() => new addon.PackIngest(coreLimits(limits, meter), pack));
+    // The core's total is what the meter had left, so its refusal of the total is the meter's
+    // running out, and is reported in the meter's words: its own would name what was left.
+    const readerCall = <T>(call: () => T): T => {
+      try {
+        return rustCall(call);
+      } catch (e) {
+        if (e instanceof LimitError && "code" in e && e.code === "pack.total_too_large") throw meter.exhausted("bytes", e);
+
+        throw e;
+      }
+    };
+
+    const reader = readerCall(() => new addon.PackIngest(coreLimits(limits, meter), pack));
 
     try {
       await yielded();
@@ -260,14 +272,14 @@ export function rustIngestPack(addon: Addon): IngestPack {
       let given = 0;
 
       const charge = () => {
-        const charged = rustCall(() => reader.charged()) - given;
+        const charged = readerCall(() => reader.charged()) - given;
 
         meter.charge("bytes", charged - metered);
         metered = charged;
       };
 
       for (;;) {
-        const { objects, next } = rustCall(() => reader.step(STEP_BYTES));
+        const { objects, next } = readerCall(() => reader.step(STEP_BYTES));
 
         charge();
         await yielded();
@@ -285,13 +297,13 @@ export function rustIngestPack(addon: Addon): IngestPack {
           const base = await lookup(next.need);
 
           if (base) {
-            rustCall(() => reader.giveBase(base.type, base.data));
+            readerCall(() => reader.giveBase(base.type, base.data));
             given += base.data.length;
-          } else rustCall(() => reader.noBase());
+          } else readerCall(() => reader.noBase());
         }
       }
     } finally {
-      rustCall(() => reader.close());
+      readerCall(() => reader.close());
     }
   };
 }

@@ -46,6 +46,15 @@ export class Meter {
   left(c: Counter): number {
     return this.#left[c];
   }
+
+  /**
+   * The LimitError `charge` throws when `c` runs out, for work that was counted against what this
+   * meter had left by a reader that refused it itself (the Rust's, given `left("bytes")` as its
+   * total): the request is told the same words whoever counted.
+   */
+  exhausted(c: Counter, cause: Error): LimitError {
+    return new LimitError(SAY[c](this.#limit[c]), { cause });
+  }
 }
 
 /** A push: its pack inflated (each entry twice, and each delta's result), its thin-pack bases and the bodies its graph check walks. */

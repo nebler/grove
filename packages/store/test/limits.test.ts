@@ -13,7 +13,7 @@ import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
 import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
-import { blobEntry, entryHead, pack, varint } from "./packs.js";
+import { blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
 import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
@@ -135,9 +135,40 @@ describe("limits charged where bytes are read", () => {
     const delta = Buffer.from([...varint(size), ...varint(size + 1), 0x80 | 0x40, size >> 16, 1, 0x79]);
     const deltas = Array.from({ length: 35 }, () => [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)]);
 
-    // The TypeScript's meter says "the request inflates to over 1024 MiB", the Rust's reader,
-    // given what the meter has left, "the pack costs over 1024 MiB to read".
-    await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), /over 1024 MiB/);
+    // In every mode in the meter's words: the Rust's reader counts against what the meter has
+    // left, and the switch reports its refusal as the meter's.
+    await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), (e) => e instanceof LimitError && e.message === "the request inflates to over 1024 MiB");
+  });
+
+  it("100 blobs of 30 MiB of zeros and a delta of each, pushed as git does: refused in the first pass at 1 GiB in the meter's words, nothing stored", async () => {
+    const size = 30 << 20;
+    const blob = blobEntry(Buffer.alloc(size));
+    const delta = deflateSync(Buffer.from([...varint(size), 1, 1, 0x78]));
+    const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
+    const deltas: Buffer[][] = [];
+    // The deltas follow the 100 blobs, each an ofs-delta on its blob, as hostile.ts's `bases` builds them.
+    let at = 12 + 100 * length(blob);
+
+    for (let i = 0; i < 100; i++) {
+      const entry = [entryHead(6, 7), ofsBytes(at - (12 + i * length(blob))), delta];
+
+      deltas.push(entry);
+      at += length(entry);
+    }
+
+    const writes = { n: 0 };
+    const repo = new Repository(spied(memorySql(), (q) => void (/^\s*insert/i.test(q) && writes.n++)), { limits: LIMITS });
+
+    await repo.init({ defaultBranch: "main" });
+    writes.n = 0;
+
+    const command = pkt(`${"0".repeat(40)} ${hashObject("blob", Buffer.from("x"))} refs/heads/bases\0report-status\n`);
+    const said = await answer(repo, post("git-receive-pack", Buffer.concat([command, FLUSH, pack([...Array(100).fill(blob), ...deltas])])));
+
+    assert.deepEqual({ said, writes: writes.n }, {
+      said: "0031unpack the request inflates to over 1024 MiB\n003eng refs/heads/bases the request inflates to over 1024 MiB\n0000",
+      writes: 0,
+    });
   });
 
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {
