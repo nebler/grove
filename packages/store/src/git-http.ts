@@ -207,8 +207,9 @@ export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: 
   try {
     return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter) : uploadPackV1(repo, body, meter));
   } catch (e) {
-    // A command we don't serve, or none, as the TypeScript's reading has always answered it.
-    if (e instanceof InputError && "code" in e && e.code === "request.unknown_command") return text(e.message, 400);
+    // A command we don't serve, or none, as the TypeScript's reading has always answered both
+    // (the Rust's codes for the two: the TypeScript's reading throws the first for either).
+    if (e instanceof InputError && "code" in e && (e.code === "request.unknown_command" || e.code === "request.no_command")) return text(e.message, 400);
 
     // The message may echo what the client sent: a short prefix of it is enough.
     if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message.slice(0, 1000)}\n`), UPLOAD_RESULT);
