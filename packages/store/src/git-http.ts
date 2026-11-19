@@ -19,17 +19,15 @@
 //      and moves the refs (receive.ts); the answer is git's report-status.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { ZERO } from "./format/objects.js";
 import { InputError, LimitError } from "./errors.js";
-import { DELIM, FLUSH, pkt, readPktLines, sideband } from "./format/pktline.js";
+import type { AdvertisedRef, FetchV2, PushCommand } from "./format/request.js";
+import { DELIM, FLUSH, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/switch.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
-import { type RefMove, oidOrNull } from "./refs.js";
+import type { RefMove } from "./refs.js";
 import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
-
-const AGENT = "agent=grove/0.1";
 
 /** The most a fetch's body may hold: its wants and haves, a few MiB even for a repository with many refs. */
 export const NEGOTIATION_BYTES = 8 << 20;
@@ -101,51 +99,19 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 async function advertisementOf(repo: Repository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
   const meter = fetchMeter();
   const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
-  const peeled = new Map<string, string>();
+  const listed: AdvertisedRef[] = [];
 
-  if (service === "git-upload-pack") {
-    for (const [n, o] of refs) {
-      const p = n.startsWith("refs/tags/") ? await repo.peel(o, meter) : null;
+  for (const [name, id] of refs) {
+    const peeled = service === "git-upload-pack" && name.startsWith("refs/tags/") ? await repo.peel(id, meter) : null;
 
-      if (p !== null) peeled.set(n, p);
-    }
+    listed.push({ name, id, peeled });
   }
 
-  return new Response(new Uint8Array(advertise(service, refs, peeled, defaultBranch, v2)), {
+  const target = fullRef(defaultBranch);
+
+  return new Response(new Uint8Array(advertisement(service, listed, { target, id: refs.get(target) ?? null }, v2)), {
     headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
   });
-}
-
-function advertise(service: Service, refs: Map<string, string>, peeled: Map<string, string>, defaultBranch: string, v2: boolean): Buffer {
-  const head = [pkt(`# service=${service}\n`), FLUSH];
-
-  if (v2 && service === "git-upload-pack") {
-    const caps = ["version 2", AGENT, "ls-refs=unborn", "fetch", "object-format=sha1"];
-
-    return Buffer.concat([...head, ...caps.map((c) => pkt(`${c}\n`)), FLUSH]);
-  }
-
-  const caps = service === "git-upload-pack"
-    ? `side-band-64k ofs-delta no-progress symref=HEAD:${fullRef(defaultBranch)} ${AGENT}`
-    : `report-status delete-refs ofs-delta ${AGENT}`;
-
-  const all: [string, string][] = [];
-  const h = refs.get(fullRef(defaultBranch));
-
-  if (service === "git-upload-pack" && h) all.push(["HEAD", h]);
-
-  for (const [n, o] of refs) {
-    all.push([n, o]);
-
-    const p = peeled.get(n);
-
-    if (p !== undefined) all.push([`${n}^{}`, p]);
-  }
-
-  // The capabilities ride on the first line; with no ref, on git's placeholder line.
-  const lines = all.length === 0 ? [`${ZERO} capabilities^{}\0${caps}\n`] : all.map(([n, o], i) => (i === 0 ? `${o} ${n}\0${caps}\n` : `${o} ${n}\n`));
-
-  return Buffer.concat([...head, ...lines.map((l) => pkt(l)), FLUSH]);
 }
 
 // Reading a request's body.
@@ -241,6 +207,9 @@ export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: 
   try {
     return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter) : uploadPackV1(repo, body, meter));
   } catch (e) {
+    // A command we don't serve, or none, as the TypeScript's reading has always answered it.
+    if (e instanceof InputError && "code" in e && e.code === "request.unknown_command") return text(e.message, 400);
+
     // The message may echo what the client sent: a short prefix of it is enough.
     if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message.slice(0, 1000)}\n`), UPLOAD_RESULT);
 
@@ -248,64 +217,60 @@ export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: 
   }
 }
 
-/** The values of the lines that start with `prefix`. */
-const prefixed = (lines: string[], prefix: string) => lines.flatMap((l) => (l.startsWith(prefix) ? [l.slice(prefix.length)] : []));
-
-/** Protocol v2: `command=ls-refs` or `command=fetch`. */
+/** Protocol v2: `command=ls-refs` or `command=fetch`, or a flush alone, which is answered with nothing. */
 async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: string, meter: Meter): Promise<Response> {
-  const { lines } = readPktLines(body, 0, meter);
-  const i = lines.indexOf(DELIM);
-  const head = (i < 0 ? lines : lines.slice(0, i)).map((l) => l.toString("utf8").trim());
-  const args = (i < 0 ? [] : lines.slice(i + 1)).map((l) => l.toString("utf8").trim());
-  const command = prefixed(head, "command=")[0];
+  const request = readFetchV2(body, meter);
 
-  if (command === "ls-refs") return lsRefs(repo, args, defaultBranch, meter);
+  if (request.command === "end") return bytes(Buffer.alloc(0), UPLOAD_RESULT);
 
-  if (command !== "fetch") return text(`unknown command ${command?.slice(0, 100)}`, 400);
+  if (request.command === "ls-refs") return lsRefs(repo, request, defaultBranch, meter);
 
-  const wants = prefixed(args, "want ");
-  const common = await repo.have(prefixed(args, "have "), meter);
+  const { wants } = request;
+  const common = await repo.have(request.haves, meter);
 
   // The client is done negotiating: the pack follows at once.
-  if (args.includes("done")) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(args), meter), SIDE_BAND_64K);
+  if (request.done) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(request), meter), SIDE_BAND_64K);
 
   const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
 
   // Nothing in common yet: the client sends more haves in its next request.
   if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
 
-  const pack = await repo.send(wants, common, sendOptions(args), meter);
+  const pack = await repo.send(wants, common, sendOptions(request), meter);
 
   return streamResponse(Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]), pack, SIDE_BAND_64K);
 }
 
-const sendOptions = (args: string[]): SendOptions => ({
-  ofs: args.includes("ofs-delta"),
-  thin: args.includes("thin-pack"),
-  includeTag: args.includes("include-tag"),
+type Fetch = Extract<FetchV2, { command: "fetch" }>;
+
+const sendOptions = (request: Fetch): SendOptions => ({
+  ofs: request.ofsDelta,
+  thin: request.thinPack,
+  includeTag: request.includeTag,
 });
 
-/** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. */
-async function lsRefs(repo: Repository, args: string[], defaultBranch: string, meter: Meter): Promise<Response> {
+/** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. Which refs it asks for is answered for all of them at once. */
+async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls-refs" }>, defaultBranch: string, meter: Meter): Promise<Response> {
   const refs = await repo.refs(meter);
-  const wanted = prefixMatcher(prefixed(args, "ref-prefix "));
+  const names = [...refs.keys()];
+  const [head, ...wanted] = request.prefixes.wanted(["HEAD", ...names]);
   const target = fullRef(defaultBranch);
   const out: string[] = [];
 
-  if (wanted("HEAD")) {
+  if (head) {
     const h = refs.get(target);
-    const sym = args.includes("symrefs") ? ` symref-target:${target}` : "";
+    const sym = request.symrefs ? ` symref-target:${target}` : "";
 
     if (h) out.push(`${h} HEAD${sym}`);
-    else if (args.includes("unborn")) out.push(`unborn HEAD symref-target:${target}`);
+    else if (request.unborn) out.push(`unborn HEAD symref-target:${target}`);
   }
 
-  const peel = args.includes("peel");
+  for (const [i, n] of names.entries()) {
+    const o = refs.get(n);
 
-  for (const [n, o] of refs) {
-    if (!wanted(n)) continue;
+    if (!wanted[i] || o === undefined) continue;
 
-    const peeled = peel && n.startsWith("refs/tags/") ? await repo.peel(o, meter) : null;
+    const peeled = request.peel && n.startsWith("refs/tags/") ? await repo.peel(o, meter) : null;
 
     out.push(`${o} ${n}${peeled ? ` peeled:${peeled}` : ""}`);
   }
@@ -313,67 +278,19 @@ async function lsRefs(repo: Repository, args: string[], defaultBranch: string, m
   return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);
 }
 
-// From this many prefixes on, git ignores them and sends every ref (ls-refs.c's TOO_MANY_PREFIXES).
-const TOO_MANY_PREFIXES = 65536;
-
-/**
- * Whether a name starts with one of `prefixes`, in O(log n) a name. Keep only the prefixes no
- * other prefix starts; then the only one that can start a name is the greatest one not after it
- * in sort order, since any string that sorts between a prefix and a name it starts also starts
- * with that prefix.
- */
-function prefixMatcher(prefixes: string[]): (name: string) => boolean {
-  if (prefixes.length === 0 || prefixes.length >= TOO_MANY_PREFIXES) return () => true;
-
-  const kept: string[] = [];
-
-  for (const p of prefixes.toSorted()) {
-    const last = kept.at(-1);
-
-    if (last === undefined || !p.startsWith(last)) kept.push(p);
-  }
-
-  return (name) => {
-    let [lo, hi] = [0, kept.length];
-
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-
-      if ((kept[mid] ?? "") <= name) lo = mid + 1;
-      else hi = mid;
-    }
-
-    return lo > 0 && name.startsWith(kept[lo - 1] ?? "");
-  };
-}
-
 /** Protocol v0/v1 (old clients): no negotiation, so the whole history the wants reach is sent. */
 async function uploadPackV1(repo: Repository, body: Buffer, meter: Meter): Promise<Response> {
-  const first = readPktLines(body, 0, meter);
-  const said = first.lines.map((l) => l.toString("utf8").trim());
-  const wants = prefixed(said, "want ").flatMap((s) => s.split(" ").slice(0, 1));
-  // The haves after the wants' flush are read only to find "done", and otherwise ignored.
-  const rest = readPktLines(body, first.end, meter);
+  const { wants, done, ofsDelta, framing } = readFetchV1(body, meter);
 
-  if (!rest.lines.some((l) => l.toString("latin1").trim() === "done")) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
+  if (!done) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
 
-  // The client's capabilities follow its first want. We don't advertise thin-pack under v1.
-  const caps = said[0]?.split(" ").slice(2) ?? [];
-
-  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: caps.includes("ofs-delta"), thin: false }, meter), framingOf(caps));
+  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false }, meter), framing);
 }
 
 /** How the pack travels: in side-band packets of at most `packet` bytes (band 1), or raw for a v0/v1 client that asked for no side-band. */
 type Framing = { packet: number } | "raw";
 
 const SIDE_BAND_64K = { packet: 65520 };
-
-/** Under v0/v1 the client chooses: side-band-64k, side-band (packets of 1000 bytes), or neither. */
-function framingOf(caps: string[]): Framing {
-  if (caps.includes("side-band-64k")) return SIDE_BAND_64K;
-
-  return caps.includes("side-band") ? { packet: 1000 } : "raw";
-}
 
 /** The pack in side-band packets, gathered 1 MiB at a time, then a flush. */
 async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<Buffer> {
@@ -428,41 +345,34 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
 async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
   const meter = pushMeter();
   const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
-  let commands;
+  let pushed;
 
   try {
-    commands = readPktLines(body, 0, meter, repo.limits.maxRefBytes);
+    pushed = readPush(body, meter, repo.limits.maxRefBytes);
   } catch (e) {
     if (!(e instanceof LimitError)) throw e;
 
     // Refused with git's unpack line alone: the commands past the limit were never read, so no ref is named.
-    return { response: report(refused([], e.message, e.message)), push: refused([], e.message, e.message) };
+    return { response: report(refused([], e.message, e.message), []), push: refused([], e.message, e.message) };
   }
 
-  const moves = parseMoves(commands.lines);
-  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(commands.end), moves, meter);
+  // A ref whose name is not UTF-8 cannot be keyed by the store: it is refused on its own, and
+  // not decoded into another ref's name.
+  const moves: RefMove[] = pushed.commands.flatMap((c) => (c.text === null ? [] : [{ name: c.text, expect: c.old, to: c.new }]));
+  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(pushed.end), moves, meter);
 
-  return { response: report(push), push };
+  return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
 }
 
-/** A push's commands, `old new name`; anything else is git's "protocol error". */
-function parseMoves(lines: Buffer[]): RefMove[] {
-  return lines.map((l) => {
-    // The first command carries the client's capabilities after a NUL.
-    const command = l.toString("utf8").replace(/\n$/, "").split("\0")[0] ?? "";
-    const m = /^([0-9a-f]{40}) ([0-9a-f]{40}) (\S+)$/.exec(command);
+/** The reason a ref whose name is not UTF-8 is refused for. */
+const NOT_UTF8 = "ref name is not UTF-8";
 
-    if (!m) throw new InputError(`protocol error: expected old/new/ref, got ${JSON.stringify(command.slice(0, 100))}`);
-
-    return { name: m[3] ?? "", expect: oidOrNull(m[1] ?? ZERO), to: oidOrNull(m[2] ?? ZERO) };
-  });
-}
-
-/** git's report-status: the unpack line, then `ok` or `ng` for each ref. */
-function report(r: ReceiveResult): Response {
+/** git's report-status: the unpack line, then `ok` or `ng` for each ref, and `ng` for each ref of `unnamed`, whose name the store cannot key. */
+function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
   const status = [`unpack ${r.unpack}\n`, ...r.results.map((x) => (x.ok ? `ok ${x.name}\n` : `ng ${x.name} ${x.reason}\n`))];
+  const refused = unnamed.map((c) => Buffer.concat([Buffer.from("ng "), c.name, Buffer.from(` ${NOT_UTF8}\n`)]));
 
-  return bytes(Buffer.concat([...status.map((s) => pkt(s)), FLUSH]), RECEIVE_RESULT);
+  return bytes(Buffer.concat([...status.map((s) => pkt(s)), ...refused.map((s) => pkt(s)), FLUSH]), RECEIVE_RESULT);
 }
 
 // Responses.

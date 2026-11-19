@@ -10,6 +10,7 @@ import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
+import { type AdvertisedRef, type Head, advertisement as tsAdvertisement } from "../src/format/request.js";
 import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated, unmatched } from "../src/format/switch.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
@@ -614,5 +615,44 @@ describe("ingestPack under both", () => {
     await bothIngestPack(rustIngestPack(addon), differences)(thin, lookup, async (o) => void rustObjects.push(o.oid), limits, rustMeter);
 
     assert.deepEqual({ objects: rustObjects.toSorted(), left: rustMeter.left("bytes"), differences: differences.count }, { objects: tsObjects.toSorted(), left: tsMeter.left("bytes"), differences: 0 });
+  });
+});
+
+describe("the advertisement", () => {
+  const [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(40));
+  const head: Head = { target: "refs/heads/main", id: a ?? null };
+  const unborn: Head = { target: "refs/heads/main", id: null };
+  const one: AdvertisedRef[] = [{ name: "refs/heads/main", id: a ?? "", peeled: null }];
+  // A tag of a commit and a tag of that tag, each peeled to the commit, and a branch after them.
+  const tags: AdvertisedRef[] = [...one, { name: "refs/tags/v1", id: b ?? "", peeled: a ?? null }, { name: "refs/tags/v1-of-v1", id: c ?? "", peeled: a ?? null }, { name: "refs/heads/z", id: a ?? "", peeled: null }];
+  const cases: [string, AdvertisedRef[], Head][] = [["no ref", [], unborn], ["one ref", one, head], ["peeled tags", tags, head]];
+
+  test("of the core, packed as the switch packs it, is the TypeScript's byte for byte: a fetch's and a push's, under v0 and v2, of no ref, one and peeled tags", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const packed = (refs: AdvertisedRef[], h: Head) => [Buffer.from(`${h.id ?? "0".repeat(40)}${h.target}`), Buffer.from(refs.map((r) => `${r.id}${r.peeled ?? "0".repeat(40)}${r.name}\0`).join(""))] as const;
+    const seen: string[] = [];
+
+    for (const service of ["git-upload-pack", "git-receive-pack"] as const) {
+      for (const v2 of [false, true]) {
+        for (const [what, refs, h] of cases) {
+          const [packedHead, packedRefs] = packed(refs, h);
+          const rust = Buffer.from(addon.advertisement(service, v2, packedHead, packedRefs));
+
+          if (!rust.equals(tsAdvertisement(service, refs, h, v2))) seen.push(`${service}, v2 ${v2}, ${what}`);
+        }
+      }
+    }
+
+    assert.deepEqual(seen, []);
+  });
+
+  test("of the TypeScript, for a fetch of peeled tags, is written out", () => {
+    assert.equal(
+      tsAdvertisement("git-upload-pack", tags.slice(0, 2), head, false).toString("latin1"),
+      `001e# service=git-upload-pack\n0000` +
+        `0082${a} HEAD\0side-band-64k ofs-delta no-progress symref=HEAD:refs/heads/main agent=grove/0.1\n` +
+        `003d${a} refs/heads/main\n003a${b} refs/tags/v1\n003d${a} refs/tags/v1^{}\n0000`,
+    );
   });
 });

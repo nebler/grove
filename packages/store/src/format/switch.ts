@@ -14,7 +14,10 @@
 // its pack (`ingestPack`) and the checks a ref move makes of what it reaches (`fsckObject`,
 // `specialFiles`, `specialFileProblem`) and of a path (`isDotGit`). When a push checks its
 // objects does not change with the mode: it stores them in quarantine as it reads the pack, and
-// the walk that decides whether a ref may move checks the objects it reaches.
+// the walk that decides whether a ref may move checks the objects it reaches. Through it go too
+// what a client asks (a push's commands, `readPush`; a fetch's request, `readFetchV2` and
+// `readFetchV1`; a ref's name, `validRefName`), what the server says it can do (`advertisement`),
+// and every pkt-line the server writes (`pkt`, `sideband`, `FLUSH`, `DELIM`).
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import { InputError, LimitError } from "../errors.js";
@@ -22,9 +25,25 @@ import { Meter } from "../meter.js";
 import { isDotGit as tsIsDotGit } from "./dotnames.js";
 import { fsckObject as tsFsckObject, specialFiles as tsSpecialFiles } from "./fsck.js";
 import { type SpecialFile, specialFileProblem as tsSpecialFileProblem } from "./gitmodules.js";
-import { type ObjectType, hashObject as tsHashObject } from "./objects.js";
+import { type ObjectType, ZERO, hashObject as tsHashObject } from "./objects.js";
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
+import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
+import { validRefName as tsValidRefName } from "./refname.js";
+import {
+  type AdvertisedRef,
+  type FetchV1,
+  type FetchV2,
+  type Head,
+  type Push,
+  type PushCommand,
+  type RefPrefixes,
+  type Service,
+  advertisement as tsAdvertisement,
+  readFetchV1 as tsReadFetchV1,
+  readFetchV2 as tsReadFetchV2,
+  readPush as tsReadPush,
+} from "./request.js";
 
 export type Mode = "ts" | "rust" | "both";
 
@@ -42,7 +61,23 @@ type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits,
 type Special = { oid: string; kind: SpecialFile };
 
 /** The calls that go through this switch. */
-export type Call = "hashObject" | "ingestPack" | "fsckObject" | "specialFiles" | "specialFileProblem" | "isDotGit";
+export type Call =
+  | "hashObject"
+  | "ingestPack"
+  | "fsckObject"
+  | "specialFiles"
+  | "specialFileProblem"
+  | "isDotGit"
+  | "readPush"
+  | "readFetchV2"
+  | "refsWanted"
+  | "readFetchV1"
+  | "validRefName"
+  | "advertisement"
+  | "pkt"
+  | "sideband"
+  | "FLUSH"
+  | "DELIM";
 
 /** The most differences kept; the count goes on past it. */
 const KEPT = 100;
@@ -618,3 +653,293 @@ export function isDotGit(name: Buffer): boolean {
 
   return compared({ call: "isDotGit", kind: "name", size: name.length, agree: (a, b) => a === b, show: String }, () => tsIsDotGit(name), rust, differences);
 }
+
+// What a client asks, and the lines the server writes.
+
+/** Two byte strings alike, byte for byte. */
+const sameBytes = (a: Uint8Array, b: Uint8Array) => Buffer.compare(a, b) === 0;
+
+/** What a difference shows of a request: its first 300 characters, since a request may hold 8 MiB. */
+const clipped = <T>(show: (value: T) => string) => (value: T) => {
+  const shownValue = show(value);
+
+  return shownValue.length > 300 ? `${shownValue.slice(0, 300)}…` : shownValue;
+};
+
+/** Bytes as a difference shows them: their length and their hash. */
+const bytesShown = (b: Uint8Array) => `${b.length} bytes, ${sha1(b)}`;
+
+/**
+ * What the core may read of a request: the lines the request's meter has left, and its bytes, or
+ * `max` if that is fewer (a push's ref updates). The meter's Infinity, or a fraction, is made what
+ * the core takes, as `coreLimits` makes them.
+ */
+const boundOf = (meter: Meter, max = Infinity) => ({ lines: bytesLimit(meter.left("items")), bytes: bytesLimit(Math.min(max, meter.left("bytes"))) });
+
+/**
+ * The Rust's refusal of a request's bound, in the store's words, as the TypeScript's reading
+ * words it: past its bytes, the push's ref updates past `max` ("ref updates over 1024 KiB"),
+ * or the meter's bytes; past its lines, the meter's items ("over 1048576 pkt-lines, ..."). The
+ * code stays, the stable name of which bound it was. Any other error is the store's as
+ * `translated` makes it.
+ */
+function requestError(thrown: Error, meter: Meter, max: number): Error {
+  const error = translated(thrown);
+  const code = "code" in error ? error.code : undefined;
+
+  if (!(error instanceof LimitError)) return error;
+
+  if (code === "pktline.too_many_lines") return Object.assign(meter.exhausted("items", error), { code });
+
+  if (code === "pktline.too_much" && max <= meter.left("bytes")) return Object.assign(new LimitError(`ref updates over ${max / 1024} KiB`, { cause: error }), { code });
+
+  if (code === "pktline.too_much") return Object.assign(meter.exhausted("bytes", error), { code });
+
+  return error;
+}
+
+/** Runs a reading of a request in the addon within `meter` (and `max` bytes), then charges the meter what the core counted, as the TypeScript charges it line by line. */
+function rustRead<T extends { spent: { lines: number; bytes: number } }>(meter: Meter, max: number, call: (bound: { lines: number; bytes: number }) => T): T {
+  let read: T;
+
+  try {
+    read = call(boundOf(meter, max));
+  } catch (e) {
+    throw requestError(e instanceof Error ? e : new Error(String(e)), meter, max);
+  }
+
+  meter.charge("items", read.spent.lines);
+  meter.charge("bytes", read.spent.bytes);
+
+  return read;
+}
+
+/** A copy of what `meter` has left, for the TypeScript's reading under `both`: the request's meter is the Rust's to charge. */
+const meterLeft = (meter: Meter) => new Meter({ bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") });
+
+/** Runs `ts` and `rust` on a request, answers with `rust`'s, and records a difference: one throws and the other does not, they throw for a limit and not, or the answers disagree. A refusal's wording is not compared. */
+function comparedRequest<T>(c: Comparison<T>, ts: () => T, rust: () => T, differences: Differences): T {
+  const t = outcome(ts);
+  const r = outcome(rust);
+  const limit = (o: Outcome<T>) => o.threw && o.error instanceof LimitError;
+  const differ = t.threw !== r.threw || limit(t) !== limit(r) || (!t.threw && !r.threw && !c.agree(t.value, r.value));
+
+  if (differ) differences.add({ call: c.call, kind: c.kind, size: c.size, ts: shown(t, c.show), rust: shown(r, c.show) });
+
+  if (r.threw) throw r.error;
+
+  return r.value;
+}
+
+const commandShown = (c: PushCommand) => `${c.old ?? "none"} ${c.new ?? "none"} ${Buffer.from(c.name).toString("latin1")} as ${c.text === null ? "no text" : JSON.stringify(c.text)}`;
+
+const pushShown = (p: Push) => `${p.commands.map(commandShown).join("; ") || "no command"}, the pack at ${p.end}`;
+
+/** Two readings of a push agree on every command (its ids, its name's bytes and its text) and on where the pack begins. What follows the NUL is acted on by neither. */
+const samePush = (a: Push, b: Push) =>
+  a.end === b.end && a.commands.length === b.commands.length && a.commands.every((c, i) => {
+    const d = b.commands[i];
+
+    return d !== undefined && c.old === d.old && c.new === d.new && c.text === d.text && sameBytes(c.name, d.name);
+  });
+
+function rustReadPush(addon: Addon): (body: Buffer, meter: Meter, maxRefBytes: number) => Push {
+  return (body, meter, maxRefBytes) => {
+    const read = rustRead(meter, maxRefBytes, (bound) => addon.readPush(bound, body));
+
+    return { commands: read.commands, capabilities: read.capabilities, end: read.end };
+  };
+}
+
+/** The ref names to match, each followed by a NUL, in one buffer: one argument for the addon however many. */
+const namesBuffer = (names: string[]) => Buffer.from(names.map((n) => `${n}\0`).join(""));
+
+function rustReadFetchV2(addon: Addon): (body: Buffer, meter: Meter) => FetchV2 {
+  return (body, meter) => {
+    const read = rustRead(meter, Infinity, (bound) => ({ ...addon.readFetchV2(bound, body), bound }));
+
+    if (read.command === "end") return { command: "end" };
+
+    if (read.command === "fetch") {
+      const { wants, haves, done, ofsDelta, thinPack, includeTag } = read;
+
+      return { command: "fetch", wants, haves, done, ofsDelta, thinPack, includeTag };
+    }
+
+    // The core reads the request again for its prefixes, within the bound it was read in.
+    const prefixes: RefPrefixes = {
+      wanted: (names) => Array.from(rustCall(() => addon.refsWanted(read.bound, body, namesBuffer(names))), (flag) => flag === 1),
+    };
+
+    return { command: "ls-refs", peel: read.peel, symrefs: read.symrefs, unborn: read.unborn, prefixes };
+  };
+}
+
+const fetchV2Shown = (f: FetchV2) => {
+  if (f.command === "end") return "end";
+
+  if (f.command === "ls-refs") return `ls-refs${f.peel ? " peel" : ""}${f.symrefs ? " symrefs" : ""}${f.unborn ? " unborn" : ""}`;
+
+  const flags = [f.done && "done", f.ofsDelta && "ofs-delta", f.thinPack && "thin-pack", f.includeTag && "include-tag"].filter(Boolean).join(" ");
+
+  return `fetch of ${f.wants.join(" ") || "no want"}, having ${f.haves.join(" ") || "none"}${flags ? `, ${flags}` : ""}`;
+};
+
+/** Two readings of a v2 request agree on its command and all it asks; an ls-refs' prefixes are compared when they are asked which refs they want. */
+const sameFetchV2 = (a: FetchV2, b: FetchV2) => fetchV2Shown(a) === fetchV2Shown(b);
+
+/** An ls-refs' prefixes under `both`: each asking runs both, compares their answers, and gives the Rust's. */
+function bothPrefixes(ts: RefPrefixes, rust: RefPrefixes, differences: Differences): RefPrefixes {
+  return {
+    wanted: (names) => {
+      const shownFlags = (flags: boolean[]) => names.filter((_, i) => flags[i]).join(" ") || "none";
+      const agree = (a: boolean[], b: boolean[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+      return comparedRequest({ call: "refsWanted", kind: "names", size: names.length, agree, show: clipped(shownFlags) }, () => ts.wanted(names), () => rust.wanted(names), differences);
+    },
+  };
+}
+
+function rustReadFetchV1(addon: Addon): (body: Buffer, meter: Meter) => FetchV1 {
+  return (body, meter) => {
+    const { wants, done, ofsDelta, framing } = rustRead(meter, Infinity, (bound) => addon.readFetchV1(bound, body));
+
+    return { wants, done, ofsDelta, framing };
+  };
+}
+
+const framingShown = (f: FetchV1["framing"]) => (f === "raw" ? "raw" : `side-band of ${f.packet}`);
+
+const fetchV1Shown = (f: FetchV1) => `${f.wants.join(" ") || "no want"}${f.done ? ", done" : ""}${f.ofsDelta ? ", ofs-delta" : ""}, ${framingShown(f.framing)}`;
+
+/** A push's commands, as `readPush` in format/request.ts reads them, from the implementation GROVE_FORMAT chose, within the request's meter and `maxRefBytes` of ref updates. */
+export function readPush(body: Buffer, meter: Meter, maxRefBytes: number): Push {
+  if (addon === undefined) return tsReadPush(body, meter, maxRefBytes);
+
+  const rust = () => rustReadPush(addon)(body, meter, maxRefBytes);
+
+  if (mode !== "both") return rust();
+
+  return comparedRequest({ call: "readPush", kind: "push", size: body.length, agree: samePush, show: clipped(pushShown) }, () => tsReadPush(body, meterLeft(meter), maxRefBytes), rust, differences);
+}
+
+/** A protocol v2 request, from the implementation GROVE_FORMAT chose, within the request's meter. */
+export function readFetchV2(body: Buffer, meter: Meter): FetchV2 {
+  if (addon === undefined) return tsReadFetchV2(body, meter);
+
+  const rust = () => rustReadFetchV2(addon)(body, meter);
+
+  if (mode !== "both") return rust();
+
+  let tsPrefixes: RefPrefixes | undefined;
+
+  const ts = () => {
+    const read = tsReadFetchV2(body, meterLeft(meter));
+
+    if (read.command === "ls-refs") tsPrefixes = read.prefixes;
+
+    return read;
+  };
+
+  const read = comparedRequest({ call: "readFetchV2", kind: "fetch", size: body.length, agree: sameFetchV2, show: clipped(fetchV2Shown) }, ts, rust, differences);
+
+  if (read.command !== "ls-refs") return read;
+
+  // The TypeScript read no ls-refs: the difference is counted already, and the Rust's answers alone.
+  return tsPrefixes === undefined ? read : { ...read, prefixes: bothPrefixes(tsPrefixes, read.prefixes, differences) };
+}
+
+/** A protocol v0/v1 fetch, from the implementation GROVE_FORMAT chose, within the request's meter. */
+export function readFetchV1(body: Buffer, meter: Meter): FetchV1 {
+  if (addon === undefined) return tsReadFetchV1(body, meter);
+
+  const rust = () => rustReadFetchV1(addon)(body, meter);
+
+  if (mode !== "both") return rust();
+
+  const agree = (a: FetchV1, b: FetchV1) => fetchV1Shown(a) === fetchV1Shown(b);
+
+  return comparedRequest({ call: "readFetchV1", kind: "fetch", size: body.length, agree, show: clipped(fetchV1Shown) }, () => tsReadFetchV1(body, meterLeft(meter)), rust, differences);
+}
+
+/**
+ * Whether a ref may be named `name`, in a move that deletes it (`deleting`) or any other: git's
+ * check-ref-format, from the implementation GROVE_FORMAT chose. The TypeScript's takes a ref of
+ * one part under refs/ (refs/x) in any move; the Rust's, as git's receive-pack, only to delete it.
+ */
+export function validRefName(name: string, deleting = false): boolean {
+  if (addon === undefined) return tsValidRefName(name);
+
+  const rust = () => rustCall(() => addon.validRefName(Buffer.from(name), deleting));
+
+  if (mode !== "both") return rust();
+
+  return compared({ call: "validRefName", kind: deleting ? "deleted" : "moved", size: Buffer.byteLength(name), agree: (a, b) => a === b, show: String }, () => tsValidRefName(name), rust, differences);
+}
+
+/** HEAD and the refs as the addon takes them: each id in hex, the peeled one's or the zero id, and the name and a NUL. */
+function packedRefs(refs: AdvertisedRef[], head: Head) {
+  return {
+    head: Buffer.from(`${head.id ?? ZERO}${head.target}`),
+    refs: Buffer.from(refs.map((r) => `${r.id}${r.peeled ?? ZERO}${r.name}\0`).join("")),
+  };
+}
+
+/** What the server answers `GET info/refs?service=…`, from the implementation GROVE_FORMAT chose. */
+export function advertisement(service: Service, refs: AdvertisedRef[], head: Head, v2: boolean): Buffer {
+  if (addon === undefined) return tsAdvertisement(service, refs, head, v2);
+
+  const rust = () => {
+    const packed = packedRefs(refs, head);
+
+    return asBuffer(rustCall(() => addon.advertisement(service, v2, packed.head, packed.refs)));
+  };
+
+  if (mode !== "both") return rust();
+
+  return compared({ call: "advertisement", kind: service, size: refs.length, agree: sameBytes, show: bytesShown }, () => tsAdvertisement(service, refs, head, v2), rust, differences);
+}
+
+/** `data` as one pkt-line, from the implementation GROVE_FORMAT chose. */
+export function pkt(data: string | Uint8Array): Buffer {
+  if (addon === undefined) return tsPkt(data);
+
+  const bytes = data instanceof Uint8Array ? data : Buffer.from(data);
+  const rust = () => asBuffer(rustCall(() => addon.pkt(bytes)));
+
+  if (mode !== "both") return rust();
+
+  return compared({ call: "pkt", kind: "line", size: bytes.length, agree: sameBytes, show: bytesShown }, () => tsPkt(data), rust, differences);
+}
+
+/**
+ * `data` in side-band packets of at most `packet` bytes on `band`, from the implementation
+ * GROVE_FORMAT chose: the TypeScript's one packet at a time, the Rust's all of them in one buffer,
+ * one call into the addon.
+ */
+export function sideband(band: number, data: Buffer, packet: number): Iterable<Buffer> {
+  if (addon === undefined) return tsSideband(band, data, packet);
+
+  const rust = () => asBuffer(rustCall(() => addon.sideband(band, data, packet)));
+
+  if (mode !== "both") return [rust()];
+
+  return [compared({ call: "sideband", kind: `band ${band}`, size: data.length, agree: sameBytes, show: bytesShown }, () => Buffer.concat([...tsSideband(band, data, packet)]), rust, differences)];
+}
+
+/** A constant packet, the Rust's under `rust` and `both` (compared with the TypeScript's once, as the switch loads). */
+function constant(call: "FLUSH" | "DELIM", ts: Buffer, rust: () => Uint8Array): Buffer {
+  if (mode === "ts") return ts;
+
+  const r = asBuffer(rustCall(rust));
+
+  if (mode !== "both") return r;
+
+  return compared({ call, kind: "packet", size: ts.length, agree: sameBytes, show: bytesShown }, () => ts, () => r, differences);
+}
+
+/** The flush-pkt, which ends a section. */
+export const FLUSH: Buffer = constant("FLUSH", TS_FLUSH, () => (addon === undefined ? TS_FLUSH : addon.FLUSH));
+
+/** The delim-pkt, which separates the parts of a protocol v2 section. */
+export const DELIM: Buffer = constant("DELIM", TS_DELIM, () => (addon === undefined ? TS_DELIM : addon.DELIM));
