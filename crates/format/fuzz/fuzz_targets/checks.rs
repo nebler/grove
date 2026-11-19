@@ -88,7 +88,7 @@ fn accepted_tree(data: &[u8]) {
 }
 
 /// That each command, written back, is its line: the data lines that are not `shallow` ones,
-/// in order, their newline taken off.
+/// in order, their newline taken off, and read as git reads them, up to a second NUL.
 fn commands_are_their_lines(lines: &[Line<'_>], commands: &[Command<'_>]) {
     let read: Vec<&[u8]> = lines
         .iter()
@@ -112,23 +112,29 @@ fn commands_are_their_lines(lines: &[Line<'_>], commands: &[Command<'_>]) {
             written.extend_from_slice(c.capabilities);
         }
 
+        let mut nuls = line.iter().enumerate().filter(|&(_, &c)| c == 0);
+        let end = nuls.nth(1).map_or(line.len(), |(at, _)| at);
+
         // The ids are read in either case, and written in lowercase.
         assert!(written[..82].eq_ignore_ascii_case(&line[..82]));
-        assert_eq!(&written[82..], &line[82..]);
+        assert_eq!(&written[82..], &line[82..end]);
     }
 }
 
 /// That `matches` says a name is listed exactly when one of the `ref-prefix` arguments among
 /// `lines` starts it, or there are none: for a fixed name, and for names made of the arguments
-/// themselves and their neighbours. `BOUND` keeps the arguments far below git's 65,536.
+/// themselves and their neighbours. An argument ends at its newline or, as git holds it as a C
+/// string, at a NUL before that. `BOUND` keeps the arguments far below git's 65,536.
 fn prefixes_match_as_a_search_does(lines: &[Line<'_>], matches: impl Fn(&[u8]) -> bool) {
     let prefixes: Vec<&[u8]> = lines
         .iter()
         .filter_map(|l| match l {
-            Line::Data(d) => d
-                .strip_suffix(b"\n")
-                .unwrap_or(d)
-                .strip_prefix(b"ref-prefix "),
+            Line::Data(d) => {
+                let line = d.strip_suffix(b"\n").unwrap_or(d);
+                let end = line.iter().position(|&c| c == 0).unwrap_or(line.len());
+
+                line[..end].strip_prefix(b"ref-prefix ")
+            }
             Line::Delim => None,
         })
         .collect();

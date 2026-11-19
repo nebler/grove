@@ -673,6 +673,39 @@ fn a_v2_ls_refs_reads_its_arguments_exactly_as_git_does() {
 }
 
 #[test]
+fn a_pushs_capabilities_end_at_a_second_nul() {
+    let command = format!("{ZERO_HEX} {A} refs/heads/a\0report-status\0junk\n");
+    let buf = read(&[command.as_bytes()]);
+
+    assert_eq!(
+        push_commands(&lines(&buf)),
+        Ok(vec![Command {
+            old: None,
+            new: Some(A),
+            name: b"refs/heads/a",
+            capabilities: b"report-status",
+        }])
+    );
+}
+
+#[test]
+fn what_follows_a_nul_in_a_fetchs_line_is_not_read() {
+    let buf = read(&[
+        b"command=ls-refs\0junk\n",
+        b"DELIM",
+        b"peel\0junk\n",
+        b"ref-prefix refs/heads/\0junk\n",
+    ]);
+    let V2::LsRefs(ls) = v2(&lines(&buf)).unwrap() else {
+        panic!("not ls-refs");
+    };
+
+    assert!(ls.peel);
+    assert!(ls.prefixes.matches(b"refs/heads/main"));
+    assert!(!ls.prefixes.matches(b"refs/tags/v1"));
+}
+
+#[test]
 fn ls_refs_matches_every_ref_with_no_prefix_or_65536_and_keeps_65535() {
     let ls = |count: usize| {
         let args: Vec<String> = (0..count)

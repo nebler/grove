@@ -373,6 +373,40 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             Push,
             vec![push("$Z $C refs/heads/x\0report-status\n").leak()],
         ),
+        // git reads a line as a C string: what follows a NUL is not part of it.
+        (
+            "v2: a command with a NUL after it",
+            V2,
+            vec!["command=ls-refs\0x\n", "F"],
+        ),
+        (
+            "v2: an argument with a NUL after it",
+            V2,
+            vec!["command=ls-refs\n", "D", "peel\0x\n", "F"],
+        ),
+        (
+            "v2: a fetch's done with a NUL after it",
+            V2,
+            vec!["command=fetch\n", "D", "want $C\n", "done\0y\n", "F"],
+        ),
+        (
+            "v1: done with a NUL after it",
+            V1,
+            vec!["want $C\n", "F", "done\0x\n"],
+        ),
+        (
+            "v1: another object format after a NUL",
+            V1,
+            vec!["want $C ofs-delta\0object-format=sha256\n", "F", "done\n"],
+        ),
+        (
+            "push: another object format after a second NUL",
+            Push,
+            vec![
+                push("$Z $C refs/heads/x\0report-status\0object-format=sha256\n").leak(),
+                "F",
+            ],
+        ),
     ]
 }
 
@@ -419,7 +453,7 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(cases.len(), 44);
+    assert_eq!(cases.len(), 50);
 }
 
 #[test]

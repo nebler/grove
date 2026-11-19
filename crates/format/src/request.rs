@@ -36,6 +36,8 @@
 //! space at its end is another line. grove's TypeScript trims every line, Unicode spaces
 //! included; this reads them as git does. git also reads an id's hex digits in either case,
 //! and reads only the 40 digits of a want or a have, ignoring what follows; so does this.
+//! And git holds a line as a C string, so what follows a NUL in a fetch's line, or a second
+//! NUL in a push's first command, is not read; nor is it here.
 //!
 //! Where else the TypeScript differs, this follows git too: it reads a push's `shallow` lines,
 //! which the TypeScript refuses, and does not let a push make a ref of one part under `refs/`
@@ -153,6 +155,17 @@ impl std::error::Error for RequestError {}
 /// A line as git reads it: one trailing newline taken off.
 fn chomp(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
+}
+
+/// `bytes` up to their first NUL, where a C string ends. It borrows from `bytes`.
+fn until_nul(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&c| c == 0).next().unwrap_or_default()
+}
+
+/// A fetch's line as git compares it: the newline taken off, then, since git holds the line
+/// as a C string, only what comes before its first NUL.
+fn c_string(line: &[u8]) -> &[u8] {
+    until_nul(chomp(line))
 }
 
 /// The id in the first 40 bytes of `hex`, of either case, as git's `get_oid_hex` reads it,
@@ -277,7 +290,8 @@ pub fn push_commands<'a>(lines: &Lines<'a>) -> Result<Vec<Command<'a>>, RequestE
 
         let mut parts = data.splitn(2, |&c| c == 0);
         let command = parts.next().unwrap_or_default();
-        let capabilities = parts.next().unwrap_or_default();
+        // git reads the capabilities as a C string too: a second NUL ends them.
+        let capabilities = until_nul(parts.next().unwrap_or_default());
 
         if other_object_format(capabilities) {
             return Err(RequestError::ObjectFormat { line });
@@ -391,7 +405,7 @@ pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };
-        let data = chomp(data);
+        let data = c_string(data);
 
         if let Some(name) = data.strip_prefix(b"command=") {
             if command.is_some() {
@@ -444,7 +458,7 @@ fn ls_refs<'a>(all: &[Line<'a>], first: usize) -> Result<LsRefs<'a>, RequestErro
             return Err(RequestError::UnexpectedDelim { line });
         };
 
-        match chomp(data) {
+        match c_string(data) {
             b"peel" => ls.peel = true,
             b"symrefs" => ls.symrefs = true,
             b"unborn" => ls.unborn = true,
@@ -505,7 +519,7 @@ fn fetch(all: &[Line<'_>], first: usize) -> Result<Fetch, RequestError> {
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };
-        let arg = chomp(data);
+        let arg = c_string(data);
 
         if let Some(hex) = arg.strip_prefix(b"want ") {
             let (id, _) = id_prefix(hex).ok_or(RequestError::BadWant { line })?;
@@ -586,7 +600,7 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };
-        let (id, features) = chomp(data)
+        let (id, features) = c_string(data)
             .strip_prefix(b"want ")
             .and_then(id_prefix)
             .ok_or(RequestError::BadWant { line })?;
@@ -623,7 +637,7 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
             return Err(RequestError::UnexpectedDelim { line });
         };
 
-        let arg = chomp(data);
+        let arg = c_string(data);
 
         if arg == b"done" {
             fetch.done = true;
