@@ -413,9 +413,11 @@ impl SectionName {
 
         match self.prefix {
             Some(matched) if matched < Self::SUBMODULE.len() => {
-                self.prefix = (Self::SUBMODULE.get(matched) == Some(&c))
-                    .then(|| matched.checked_add(1))
-                    .flatten();
+                self.prefix = if Self::SUBMODULE.get(matched) == Some(&c) {
+                    matched.checked_add(1)
+                } else {
+                    None
+                };
             }
             Some(_) => self.name_byte(c),
             None => {}
@@ -513,7 +515,11 @@ fn section_header(s: &mut Source<'_>, offset: usize) -> Option<Section> {
             name.push(c);
         }
 
-        return (s.next() == b']').then(|| name.section(offset)).flatten();
+        if s.next() != b']' {
+            return None;
+        }
+
+        return name.section(offset);
     }
 }
 

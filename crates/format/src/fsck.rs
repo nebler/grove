@@ -646,9 +646,8 @@ fn less_than_slash(c: u8) -> bool {
 ///
 /// A file and a directory of one name need not be next to each other: `a`, `a.b`, `a/` is in
 /// order, and names `a` twice. So, as git does, a file whose name may come back as a
-/// directory's is kept in `candidates` until an entry shows it cannot. The names borrow from
-/// the tree (`'a`).
-/// `tree` is the tree both entries are in.
+/// directory's is kept in `candidates` until an entry shows it cannot. `tree` is the tree
+/// both entries are in, and the names borrow from it (`'a`).
 fn order<'a>(
     tree: &[u8],
     a: &RawEntry<'a>,
