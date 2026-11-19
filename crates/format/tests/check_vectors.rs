@@ -44,6 +44,8 @@ const DIFFERS: &[(&str, &str)] = &[
         "git differs: an escaped newline before a relative url's colon",
         "",
     ),
+    // git's receive-pack refuses to make a ref of one part under refs/ ("funny refname").
+    ("the ref refs/x (6 bytes)", ""),
     // A 0xff ends the file where git reads it through a signed char: refused, as a BOM is.
     (
         "git differs: 0xff after a url going above its root",
@@ -131,7 +133,15 @@ fn verdict(c: &Case<'_>) -> Result<Option<FsckError>, String> {
 
             return Err(read.join(" "));
         }
-        6 => return Err(if valid_ref_name(c.bytes) { "valid" } else { "" }.to_owned()),
+        // The TypeScript's names are of refs a push makes or moves.
+        6 => {
+            return Err(if valid_ref_name(c.bytes, false) {
+                "valid"
+            } else {
+                ""
+            }
+            .to_owned());
+        }
         kind => panic!("no kind {kind}"),
     })
 }

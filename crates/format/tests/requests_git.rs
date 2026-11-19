@@ -3,7 +3,7 @@
 //! --stateless-rpc` in a repository of one commit, and git's verdict is whether it ran to the
 //! end (a refusal is git dying, exit status 128). The crate's verdict is whether its parser
 //! reads the request. The two must agree, but for [`GROVE_REFUSES`]. And each ref name below is
-//! judged by `git check-ref-format`.
+//! judged by `git receive-pack`, in a command that creates the ref and in one that deletes it.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -482,10 +482,14 @@ fn a_push_from_a_shallow_clone_is_read_as_the_command_git_sent() {
     );
 }
 
-/// Ref names under `refs/`, for `git check-ref-format`.
+/// Ref names, for `git receive-pack` to judge in a command that creates the ref and in one
+/// that deletes it.
 const REF_NAMES: &[&str] = &[
     "refs/heads/main",
     "refs/x",
+    "refs/HEAD",
+    "refs/@",
+    "refs/x/y",
     "refs/heads/a.b",
     "refs/heads/-a",
     "refs/heads/a@b",
@@ -498,6 +502,9 @@ const REF_NAMES: &[&str] = &[
     "refs/heads/.a",
     "refs/heads/a/.b",
     "refs/./a",
+    "refs/.a",
+    "refs/a.lock",
+    "refs/a.",
     "refs/heads/a..b",
     "refs/heads/a@{b",
     "refs/heads/@{",
@@ -516,38 +523,63 @@ const REF_NAMES: &[&str] = &[
     "refs/heads/a.",
     "refs//a",
     "refs/",
+    "refs",
+    "heads/main",
+    "HEAD/x",
+    "HEAD",
 ];
 
-#[test]
-fn takes_the_ref_names_git_check_ref_format_takes() {
-    let git = Git::new();
-    let wrong: Vec<String> = REF_NAMES
-        .iter()
-        .filter_map(|name| {
-            let theirs = git
-                .output(b"", &["check-ref-format", name], &[])
-                .status
-                .success();
-            let ours = valid_ref_name(name.as_bytes());
+/// Whether `git receive-pack` takes `name` in a command that deletes the ref `deleting`, or
+/// creates it at `commit`: that its report does not call the name "funny", as `update()` in
+/// `builtin/receive-pack.c` does a name it refuses. `pack` is an empty pack, for a creation.
+fn receive_pack_takes(git: &Git, commit: &str, pack: &[u8], name: &str, deleting: bool) -> bool {
+    let zero = "0".repeat(40);
+    let (old, new) = if deleting {
+        (commit, zero.as_str())
+    } else {
+        (zero.as_str(), commit)
+    };
+    let mut request = encode(format!("{old} {new} {name}\0report-status\n").as_bytes()).unwrap();
 
-            (theirs != ours).then(|| format!("{name:?}: git {theirs}, the crate {ours}"))
-        })
-        .collect();
+    request.extend_from_slice(FLUSH);
 
-    assert_eq!(wrong, Vec::<String>::new());
+    if !deleting {
+        request.extend_from_slice(pack);
+    }
+
+    let out = git.output(&request, &["receive-pack", "--stateless-rpc", "."], &[]);
+    let report = String::from_utf8_lossy(&out.stdout);
+
+    // The command was read, and answered.
+    assert!(
+        out.status.success()
+            && (report.contains(&format!("ok {name}\n"))
+                || report.contains(&format!("ng {name} "))),
+        "{name:?}: {report}"
+    );
+
+    !report.contains(&format!("ng {name} funny refname\n"))
 }
 
 #[test]
-fn refuses_a_name_outside_refs_which_git_check_ref_format_takes() {
+fn takes_the_ref_names_git_receive_pack_takes_to_create_a_ref_and_to_delete_one() {
     let git = Git::new();
+    let commit = git.commit("one").to_hex();
+    let pack = git.bytes(b"", &["pack-objects", "--stdout", "-q"]);
+    let mut wrong = Vec::new();
 
-    for name in ["heads/main", "HEAD/x"] {
-        assert!(
-            git.output(b"", &["check-ref-format", name], &[])
-                .status
-                .success(),
-            "{name}"
-        );
-        assert!(!valid_ref_name(name.as_bytes()), "{name}");
+    for name in REF_NAMES {
+        for deleting in [false, true] {
+            let theirs = receive_pack_takes(&git, &commit, &pack, name, deleting);
+            let ours = valid_ref_name(name.as_bytes(), deleting);
+
+            if theirs != ours {
+                wrong.push(format!(
+                    "{name:?}, deleting {deleting}: git {theirs}, the crate {ours}"
+                ));
+            }
+        }
     }
+
+    assert_eq!(wrong, Vec::<String>::new());
 }

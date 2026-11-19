@@ -639,21 +639,29 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
     }
 }
 
-/// Whether `name` is a ref name grove takes: a full name under `refs/` that git's
-/// `check-ref-format` accepts, of at most [`MAX_REF_NAME`] bytes.
+/// Whether a push may name the ref `name` in a command that deletes it (`deleting`: its new id
+/// is git's zero id) or in any other, as git's receive-pack decides (`update()` in
+/// `builtin/receive-pack.c`), and it is at most [`MAX_REF_NAME`] bytes.
 ///
-/// No part between slashes is empty, starts with `.` or ends with `.lock`; the name has no
-/// `..`, no `@{`, no byte below 0x21 or 0x7f, none of `~ ^ : ? * [ \`, and does not end in
-/// `.`. Bytes from 0x80 up are allowed, as git allows them.
-pub fn valid_ref_name(name: &[u8]) -> bool {
+/// The name is under `refs/`, and what follows `refs/` is a name `git check-ref-format` takes:
+/// no part between slashes is empty, starts with `.` or ends with `.lock`; there is no `..`, no
+/// `@{`, no byte below 0x21 or 0x7f, none of `~ ^ : ? * [ \`; it does not end in `.` and is not
+/// `@`. Bytes from 0x80 up are allowed, as git allows them. And it has two parts or more
+/// (`refs/heads/main`, not `refs/main` or `refs/HEAD`), unless the command deletes the ref: git
+/// checks the name of a ref to delete with `REFNAME_ALLOW_ONELEVEL`.
+pub fn valid_ref_name(name: &[u8], deleting: bool) -> bool {
     let forbidden = |c: &u8| *c <= b' ' || *c == 0x7f || b"~^:?*[\\".contains(c);
+    let Some(rest) = name.strip_prefix(b"refs/") else {
+        return false;
+    };
 
     name.len() <= MAX_REF_NAME
-        && name.starts_with(b"refs/")
-        && !name.ends_with(b".")
-        && !name.windows(2).any(|w| w == b".." || w == b"@{")
-        && !name.iter().any(forbidden)
-        && name
+        && rest != b"@"
+        && (deleting || rest.contains(&b'/'))
+        && !rest.ends_with(b".")
+        && !rest.windows(2).any(|w| w == b".." || w == b"@{")
+        && !rest.iter().any(forbidden)
+        && rest
             .split(|&c| c == b'/')
             .all(|part| !part.is_empty() && !part.starts_with(b".") && !part.ends_with(b".lock"))
 }

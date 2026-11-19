@@ -44,7 +44,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = check_special(Special::Gitattributes, data);
     let _ = (is_dot_git(data), is_dot_gitmodules(data), is_dot_gitattributes(data));
 
-    if valid_ref_name(data) {
+    if valid_ref_name(data, false) {
         assert!(data.starts_with(b"refs/") && data.len() <= 4096);
         assert!(!data.windows(2).any(|w| w == b".."));
         assert!(!data.iter().any(|&c| c <= b' ' || c == 0x7f || b"~^:?*[\\".contains(&c)));

@@ -884,8 +884,28 @@ fn every_prefix_of_each_request_is_an_error_or_a_request() {
 fn a_ref_name_of_4096_bytes_is_valid_and_one_of_4097_is_not() {
     let name = |len: usize| [&b"refs/heads/"[..], &vec![b'a'; len - 11]].concat();
 
-    assert!(valid_ref_name(&name(MAX_REF_NAME)));
-    assert!(!valid_ref_name(&name(MAX_REF_NAME + 1)));
+    for deleting in [false, true] {
+        assert!(valid_ref_name(&name(MAX_REF_NAME), deleting));
+        assert!(!valid_ref_name(&name(MAX_REF_NAME + 1), deleting));
+    }
+}
+
+#[test]
+fn a_ref_of_one_part_under_refs_may_be_deleted_and_not_made() {
+    for name in [&b"refs/x"[..], b"refs/HEAD"] {
+        assert_eq!(
+            (valid_ref_name(name, false), valid_ref_name(name, true)),
+            (false, true)
+        );
+    }
+
+    assert_eq!(
+        (
+            valid_ref_name(b"refs/@", false),
+            valid_ref_name(b"refs/@", true)
+        ),
+        (false, false)
+    );
 }
 
 #[test]
