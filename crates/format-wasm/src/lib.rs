@@ -95,7 +95,8 @@
 //! MEMORY. A module's linear memory grows and never shrinks. What the core frees goes back to
 //! the allocator inside the instance and is used again, but the instance keeps the high-water
 //! mark for good: after one pack, its copy and the batches made of it, the instance holds that
-//! much memory until it is thrown away. Measured (`test/memory.test.ts`, release build): a new
+//! much memory until it is thrown away. Measured with a release build (`test/memory.test.ts` holds
+//! it to the 32 MiB case): a new
 //! instance holds 1.1 MiB; after one pack of 1, 8 and 32 MiB read to its end, 4.3, 14.4 and 38.4
 //! MiB; after 40 packs of 32 MiB one after another, read, refused or closed, still 38.4 MiB. A
 //! fresh instance, after a trap, starts again from a new one's. A [`exports::PackIngest`] frees
