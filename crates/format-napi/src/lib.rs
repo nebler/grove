@@ -20,14 +20,17 @@
 //! call that panicked charged.
 //!
 //! The addon stays sound and alive whatever bytes a push holds and whatever the store calls, in
-//! whatever order. It does not defend against code already running in the server's process that
-//! redefines `Object.prototype`: a setter there for `code` that throws makes a call throw the
-//! setter's error, in a debug build and a release build alike ([`unwound`] says how), but makes
-//! a debug build abort when the `Error` is one napi's glue makes before the addon runs (for an
-//! argument of the wrong type), whose `debug_assert` panics outside any catch.
+//! whatever order. Against code already running in the server's process that redefines a
+//! prototype it keeps its memory sound (the two rules below) but not the shape of what it
+//! throws, and in one case not the process: a setter on `Object.prototype` for `code` that
+//! throws makes a call throw the setter's error, in a debug build and a release build alike
+//! ([`unwound`] says how), but makes a debug build abort when the `Error` is one napi's glue
+//! makes before the addon runs (for an argument of the wrong type), whose `debug_assert` panics
+//! outside any catch.
 //!
 //! JavaScript can run during a method (a setter on `Object.prototype` for a name the batch's
-//! objects get, or for an `Error`'s `code`, runs as the addon sets it) and call the same reader
+//! objects get, or for an `Error`'s `code`, runs as the addon sets it, and making an `Error`
+//! calls `Error.prototype.toString`) and call the same reader
 //! again, and napi-rs 2 checks nothing when it makes `self` of a call. So every method takes
 //! `&self`, and the reader's state is in a `RefCell` each method borrows for its whole length: a
 //! call made while one runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
@@ -233,7 +236,9 @@ pub struct PackLimits {
 pub struct PackIngest {
     /// Borrowed by each method for its whole length (mutably by all but `charged`), so that a
     /// call JavaScript makes on this reader while one runs finds it taken and throws
-    /// [`Fault::Busy`]: napi-rs 2 would otherwise make a second `&mut` of one reader.
+    /// [`Fault::Busy`]: napi-rs 2 would otherwise make a second `&mut` of one reader. (Its glue
+    /// still forms a `Box` of the reader for an instant on each call, a second one on such a
+    /// call: every field is a cell and the box is leaked again at once, untouched.)
     state: RefCell<State>,
     /// What the reader had charged when a call into it last returned: kept here, not only in the
     /// reader, so that a reader thrown away still says what its read cost up to the call that
@@ -415,22 +420,22 @@ impl PackIngest {
         state: &mut State,
         called: Called<T, E>,
     ) -> Result<T> {
-        let called = match called {
+        // V8 is told what the reader holds now before the answer's `Error` is made: making one
+        // can run JavaScript, and a failure there must not leave V8 charged for a pack the core
+        // has freed. An answer V8 cannot be told of is lost with the call's value: thrown away.
+        if let Err(e) = self.tell(env, state) {
+            *state = State::Poisoned;
+            return Err(e);
+        }
+
+        match called {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
             Called::Returned(Err(Failed::Handing(e))) => Err(e.into()),
             Called::Panicked(message) => Err(error(env, PANIC, None, Blame::Host, false, &message)),
             Called::Poisoned => Err(thrown(env, &Fault::Poisoned)),
             Called::Closed => Err(thrown(env, &Fault::Closed)),
-        };
-
-        // An answer V8 cannot be told of is lost with the call's value: thrown away.
-        if let Err(e) = self.tell(env, state) {
-            *state = State::Poisoned;
-            return Err(e);
         }
-
-        called
     }
 
     /// Tells V8 how much this object holds now, by `state`, this object's, which the caller has
