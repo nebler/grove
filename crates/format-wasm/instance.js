@@ -14,41 +14,90 @@
 // SharedArrayBuffer are refused, `wasm.shared_buffer`, blamed on the host. Here nothing would go
 // wrong (the binding copies the bytes before the Rust reads them), but a caller must not be able to
 // tell the two bindings apart, and the addon must refuse them.
+//
+// And it hands the Rust only values the Rust can read without running a caller's code. An
+// exception thrown in JavaScript that a Rust frame called crosses that frame without unwinding it
+// (wasm32-unknown-unknown cannot unwind), so its drops never run and the instance is left half way
+// through a call. A caller's code can run wherever a value is read through a property it can
+// redefine: a typed array's `length` (an own property, a subclass's getter), its elements (an
+// object made with Uint8Array.prototype), `instanceof` (Symbol.hasInstance, or an array of another
+// realm, which fails it), a limit's getter. So the loader reads each of those itself, before the
+// Rust runs, with the engine's own getters captured here when this module is first imported: it
+// tells a Uint8Array by %TypedArray%.prototype's Symbol.toStringTag getter (which reads the
+// array's internal slot, in any realm, and runs nothing), reads its buffer, offset and length with
+// %TypedArray%.prototype's getters, tells a SharedArrayBuffer by ArrayBuffer.prototype's
+// byteLength getter (which throws for one, whatever its prototype), and hands the Rust a new
+// Uint8Array over the same bytes made with the Uint8Array constructor captured here. A
+// limits object's five fields are read once, in the addon's order, into an object of their values
+// alone. What the Rust then calls on those values is listed in src/lib.rs.
 
-// The typed arrays' own `buffer` getter, which a subclass cannot override, and a brand check of a
-// SharedArrayBuffer (its `byteLength` getter throws for any other value), in plain JavaScript, so
-// that this file needs nothing of Node's.
-const bufferOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
-const sharedLength = globalThis.SharedArrayBuffer && Object.getOwnPropertyDescriptor(globalThis.SharedArrayBuffer.prototype, "byteLength").get;
+const TypedArray = Object.getPrototypeOf(Uint8Array.prototype);
+const getterOf = (prototype, key) => Object.getOwnPropertyDescriptor(prototype, key).get;
+const nameOf = getterOf(TypedArray, Symbol.toStringTag);
+const bufferOf = getterOf(TypedArray, "buffer");
+const offsetOf = getterOf(TypedArray, "byteOffset");
+const lengthOf = getterOf(TypedArray, "length");
+const unsharedLength = getterOf(ArrayBuffer.prototype, "byteLength");
+const Bytes = Uint8Array;
+const { apply } = Reflect;
+const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
 
 /** An Error of the binding's own, blamed on the host, not a limit. */
 const fault = (code, message, options) => Object.assign(new Error(message, options), { code, blame: "host", isLimit: false });
 
-/** `bytes` as it is, or an Error if it is a typed array over a SharedArrayBuffer. Anything else is the binding's to refuse. */
-function unshared(bytes) {
-  if (sharedLength === undefined) return bytes;
+/**
+ * The name of the typed array `value` is (`Uint8Array` for a Node Buffer too), or undefined for
+ * anything else; an Error if it is one over a SharedArrayBuffer, as the addon's loader refuses any
+ * typed array over one.
+ */
+function typedArrayName(value) {
+  const name = apply(nameOf, value, []);
 
-  let buffer;
-
-  try {
-    buffer = bufferOf.call(bytes);
-  } catch {
-    return bytes;
-  }
-
-  // An ArrayBuffer, as nearly every buffer is, needs no more: the check below throws for one, and
-  // an exception on every call doubled the time to hash a small blob. A SharedArrayBuffer whose
-  // prototype was made ArrayBuffer's would pass here, which is harmless in this binding: it reads
-  // a copy of the bytes, as it reads every buffer.
-  if (buffer instanceof ArrayBuffer) return bytes;
+  if (name === undefined) return undefined;
 
   try {
-    sharedLength.call(buffer);
+    // Throws for a SharedArrayBuffer alone: a typed array's buffer is one or an ArrayBuffer.
+    apply(unsharedLength, apply(bufferOf, value, []), []);
   } catch {
-    return bytes;
+    throw fault("wasm.shared_buffer", "bytes over a SharedArrayBuffer, which another thread may write, are not read");
   }
 
-  throw fault("wasm.shared_buffer", "bytes over a SharedArrayBuffer, which another thread may write, are not read");
+  return name;
+}
+
+/**
+ * What the Rust is handed for bytes JavaScript passed: a new Uint8Array over the same bytes, made
+ * here, whose length and elements no caller's code can redefine (an empty one for a detached or
+ * empty view, over which a view cannot be made), or null for anything that is not a Uint8Array,
+ * which the Rust refuses as an argument of the wrong type.
+ */
+function plain(value) {
+  if (typedArrayName(value) !== "Uint8Array") return null;
+
+  const length = apply(lengthOf, value, []);
+
+  return length === 0 ? new Bytes(0) : new Bytes(apply(bufferOf, value, []), apply(offsetOf, value, []), length);
+}
+
+/**
+ * The fields of `limits`, read here as napi's glue reads them in the addon: in order, each once,
+ * through whatever getter or proxy the caller wrote (a getter's error is thrown as it is, and
+ * reading a field of null or undefined throws a TypeError), stopping at the first that is not a
+ * number, which the Rust refuses. An object of those values alone, which the Rust reads without
+ * running anything.
+ */
+function limitsOf(limits) {
+  const read = { __proto__: null };
+
+  for (let i = 0; i < LIMITS.length; i++) {
+    const value = limits[LIMITS[i]];
+
+    read[LIMITS[i]] = value;
+
+    if (typeof value !== "number") break;
+  }
+
+  return read;
 }
 
 /**
@@ -111,12 +160,17 @@ export function bind(glue, module) {
     #made;
     #reader;
 
+    // In the addon's order: its loader refuses a shared buffer first, then napi's glue reads the
+    // limits, whose getters may move the pack's buffer, then the pack, as it is by then.
     constructor(limits, pack) {
-      const bytes = unshared(pack);
+      typedArrayName(pack);
+
+      const read = limitsOf(limits);
+      const bytes = plain(pack);
 
       fresh(() => {
         this.#made = generation;
-        this.#reader = new glue.PackIngest(limits, bytes);
+        this.#reader = new glue.PackIngest(read, bytes);
       });
     }
 
@@ -125,7 +179,7 @@ export function bind(glue, module) {
     }
 
     giveBase(kind, data) {
-      const bytes = unshared(data);
+      const bytes = plain(data);
 
       return on(this.#made, () => this.#reader.giveBase(kind, bytes));
     }
@@ -145,11 +199,11 @@ export function bind(glue, module) {
 
   const api = {
     MAX_SIZE: fresh(() => glue.maxSize()),
-    hashObject: (kind, data) => fresh(() => glue.hashObject(kind, unshared(data))),
-    checkObject: (kind, data) => fresh(() => glue.checkObject(kind, unshared(data))),
-    specialFiles: (tree) => fresh(() => glue.specialFiles(unshared(tree))),
-    checkSpecial: (kind, blob) => fresh(() => glue.checkSpecial(kind, unshared(blob))),
-    isDotGit: (name) => fresh(() => glue.isDotGit(unshared(name))),
+    hashObject: (kind, data) => fresh(() => glue.hashObject(kind, plain(data))),
+    checkObject: (kind, data) => fresh(() => glue.checkObject(kind, plain(data))),
+    specialFiles: (tree) => fresh(() => glue.specialFiles(plain(tree))),
+    checkSpecial: (kind, blob) => fresh(() => glue.checkSpecial(kind, plain(blob))),
+    isDotGit: (name) => fresh(() => glue.isDotGit(plain(name))),
     PackIngest,
   };
 

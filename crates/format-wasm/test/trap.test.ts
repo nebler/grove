@@ -67,25 +67,29 @@ test("a trap throws wasm.trap; every object of that instance throws wasm.dead fr
   assert.deepEqual(thrown(() => old.charged()), dead);
 });
 
-test("a call during which a nested call (from a getter) trapped throws wasm.dead when it ends, and the next export gets a fresh instance", { skip }, async () => {
+test("a call during which a nested call (from a setter it ran) trapped throws wasm.dead when it ends, and the next export gets a fresh instance", { skip }, async () => {
   if (!built) return;
 
   const { api, trap } = await trapping();
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+  // An empty pack: its step sets `done` on the batch's `next`, and a setter on Object.prototype runs.
+  const reader = new api.PackIngest(limits, Buffer.alloc(0));
   let nested: ReturnType<typeof thrown> | "not called" = "not called";
 
-  const limits = {
-    maxPackBytes: 1 << 20,
-    maxObjectBytes: 1 << 20,
-    maxObjects: 1,
-    maxTotalBytes: 1 << 20,
-    get maxBaseBytes() {
+  Object.defineProperty(Object.prototype, "done", {
+    configurable: true,
+    set(value: number) {
       nested = thrown(trap);
-
-      return 1 << 20;
+      Object.defineProperty(this, "done", { value, enumerable: true, writable: true, configurable: true });
     },
-  };
+  });
 
-  assert.deepEqual(thrown(() => new api.PackIngest(limits, pack)), dead);
+  try {
+    assert.deepEqual(thrown(() => reader.step(1)), dead);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "done");
+  }
+
   assert.deepEqual(nested, trapped);
   assert.equal(api.hashObject("blob", blob), blobId);
 });

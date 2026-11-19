@@ -137,19 +137,11 @@ for (const { name, api: binding, code, index } of bindings) {
     test("bytes of 2 GiB at a check no length bounds are read by the addon; the WebAssembly binding cannot copy them in, and says out of memory, blamed on the host", () => {
       const big = new Uint8Array(2 ** 31);
       const memory = { code: "wasm.out_of_memory", message: "no room in the WebAssembly instance for a copy of 2147483648 bytes" };
-      const answer = (call: () => unknown) => {
-        try {
-          return call();
-        } catch (e) {
-          if (!(e instanceof Error)) throw e;
 
-          return { code: "code" in e ? e.code : undefined, message: e.message };
-        }
-      };
-
+      // The addon reads the 2 GiB of zeros, which are not `.git`.
       assert.deepEqual(
-        [answer(() => binding.checkObject("blob", big)), answer(() => binding.isDotGit(big))],
-        name === "napi" ? [undefined, false] : [memory, memory],
+        [verdict(() => binding.checkObject("blob", big)), verdict(() => assert.equal(binding.isDotGit(big), false))],
+        name === "napi" ? [null, null] : [memory, memory],
       );
     });
 

@@ -552,6 +552,7 @@ for (const { name, api: binding, code } of bindings) {
     test("a base of 2 GiB refused for its length (not asked for, over the total, over the room) is refused as the core refuses it, never copied", () => {
       const big = new Uint8Array(2 ** 31);
       const thin = repo.pack(["main", "^main~1"], "--thin");
+
       const asking = (limits: Partial<PackLimits>) => {
         const reader = ingest(thin, limited(limits));
         let next = reader.step(MAX).next;
@@ -560,6 +561,7 @@ for (const { name, api: binding, code } of bindings) {
 
         return { reader, need: "need" in next ? next.need : "nothing" };
       };
+
       const total = asking({ maxTotalBytes: 2 ** 30 });
       const room = asking({ maxBaseBytes: 2 ** 30 });
       const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };

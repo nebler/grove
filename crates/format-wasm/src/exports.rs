@@ -139,10 +139,10 @@ enum Failed {
 
 #[wasm_bindgen]
 impl PackIngest {
-    /// Checks `pack` against `limits` and finds its entries. The limits are read first, so that
-    /// a getter that transfers the pack's buffer leaves an empty pack, as in the addon; then the
-    /// pack is copied once, into the reader's own copy. A pack the core refuses is not thrown
-    /// here: the first step throws its error.
+    /// Checks `pack` against `limits` and finds its entries: the pack is copied once, into the
+    /// reader's own copy. The loader has read the limits' fields before the pack, as the addon
+    /// does, so that a getter that transfers the pack's buffer leaves an empty pack. A pack the
+    /// core refuses is not thrown here: the first step throws its error.
     #[wasm_bindgen(constructor)]
     pub fn new(limits: &JsValue, pack: &JsValue) -> Result<PackIngest, JsValue> {
         let limits = core_limits(limits)?;
@@ -260,8 +260,8 @@ impl PackIngest {
 
 /// The core's limits from JavaScript's: all five read first, each a number, then each a whole
 /// number from 0 to 2^53 - 1 that fits its field (a `u32` for the count, a `usize`, 32 bits, for
-/// the byte limits), as the addon converts its `PackLimits` and then checks them. A getter that
-/// throws throws from here, its error as it is.
+/// the byte limits), as the addon converts its `PackLimits` and then checks them. `limits` is the
+/// loader's object of the values it read, so reading it runs nothing of a caller's.
 fn core_limits(limits: &JsValue) -> Result<grove_format::pack::Limits, JsValue> {
     if !limits.is_object() {
         return Err(bad_argument("the limits must be an object"));
@@ -310,8 +310,10 @@ fn kind_named(value: &JsValue) -> Result<grove_format::object::ObjectType, JsVal
     kind_of(&name).map_err(|e| thrown(&e))
 }
 
-/// `value` as a `Uint8Array` (a Node `Buffer` too), or the error of an argument of the wrong
-/// type: a typed array of another kind is refused, as the addon refuses one.
+/// `value` as a `Uint8Array`, or the error of an argument of the wrong type. The loader hands the
+/// Rust a `Uint8Array` it made over the bytes of one JavaScript passed (a Node `Buffer` too, or one
+/// of another realm), and `null` for anything else, a typed array of another kind included, as
+/// the addon refuses one.
 fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
     value
         .dyn_ref::<Uint8Array>()

@@ -27,12 +27,12 @@
 //! pack and a base, and one more copy of every byte vector it hands out.
 //!
 //! THE BYTES ARE THE CALL'S. Since Rust reads only its own copy, JavaScript that runs during a
-//! call (a getter on the limits, a setter on `Object.prototype` that runs as a property of an
-//! answer is set) cannot change or detach what the core reads: the addon's rule that nothing
-//! running JavaScript happens while bytes JavaScript handed in are borrowed holds here with no
-//! care taken. The constructor reads its limits before it copies the pack all the same, as the
-//! addon does, so the two agree when a getter on the limits transfers the pack's buffer: the
-//! pack is then empty.
+//! call (a setter on `Object.prototype` that runs as a property of an answer is set) cannot
+//! change or detach what the core reads: the addon's rule that nothing running JavaScript happens
+//! while bytes JavaScript handed in are borrowed holds here with no care taken. The loader reads
+//! the limits (whose getters may run) before it reads the pack, as napi's glue does in the addon,
+//! so the two agree when a getter on the limits transfers the pack's buffer: the pack is then
+//! empty.
 //!
 //! SIZES. `usize` is 32 bits. A size the binding takes (`maxPackBytes`, `maxObjectBytes`,
 //! `maxBaseBytes`, a step's `budget`) is a whole number from 0 to [`max_size`], 2^32 - 1 here
@@ -79,20 +79,39 @@
 //! `RefCell` each method borrows for its whole length, as in the addon: a call made while one
 //! runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
 //!
-//! WHAT HOLDS AGAINST REDEFINED GLOBALS. An exception thrown in JavaScript that a Rust frame
-//! called crosses that frame without unwinding it: its drops never run, and the shadow stack's
-//! pointer is not put back. The binding calls JavaScript through `Reflect.get` and `Reflect.set`,
-//! whose imports catch, and otherwise only through calls that cannot throw on what it passes: a
-//! `Uint8Array.prototype.set` of an empty copy, which throws for a detached buffer, is never
-//! made (the glue's `instanceof` catches what it throws). But the glue looks up `Error`, `Object`,
-//! `Array` and `Uint8Array` on the global object at each call, so code in the process that
-//! redefines one to throw makes an export throw that error through its frames. The process's
-//! memory stays sound (the module's memory is its own), but the instance does not: a reader whose
-//! method was crossed so stays borrowed and answers `wasm.busy` for good, and the stack the frames
-//! held is lost, so that many such calls would overrun it. The loader cannot tell that error from
-//! one the binding returned, and keeps the instance. This is the counterpart of the addon's
-//! statement about a redefined prototype; no input reaches it, only such code
-//! (`test/globals.test.ts` shows a reader left busy so).
+//! THE JAVASCRIPT IT CALLS. An exception thrown in JavaScript that a Rust frame called crosses
+//! that frame without unwinding it: its drops never run (a reader stays borrowed, and answers
+//! `wasm.busy` for good), the shadow stack's pointer is not put back, and the slots of the
+//! module's table of JavaScript values the call held are never freed (after a few hundred such
+//! calls the table cannot grow, and the instance traps in whatever call comes next). The loader
+//! cannot tell that exception from an error the binding returned. So no value of a caller's
+//! reaches the Rust that could run the caller's code as it is read: the loader (`instance.js`)
+//! reads a byte array's name, buffer, offset and length with the engine's own getters, and the
+//! five fields of the limits, itself, and hands the Rust a `Uint8Array` it made over those bytes
+//! (or `null` for anything else) and an object of those five values alone.
+//!
+//! What the Rust then reads and calls, each through wasm-bindgen 0.2.129's glue: of a kind, a
+//! special file's name and a budget, `typeof`, and a string's characters as the glue copies it
+//! in; of the limits, `typeof` and `Reflect.get` of each field, an import that catches what it
+//! throws (and on the loader's object nothing runs); of bytes, `instanceof Uint8Array` (inside the
+//! glue's `try`), `Reflect.get` of `length` (which catches), and js-sys's `copy_to`, which reads
+//! `length` again and calls `Uint8Array.prototype.set` into the module's memory: on the loader's
+//! array the two lengths agree, and an empty copy, which would throw for a detached buffer, is
+//! never made. To answer, it makes objects, arrays and `Error`s (`new Object()`, `new Array()`,
+//! `new Error(message)`), a `Uint8Array` of each byte vector out and strings from the module's
+//! memory, and sets each property with `Reflect.set`, which catches: a setter on a prototype
+//! runs, and what it throws is returned as the call's error.
+//!
+//! So a caller's values cannot make any of those throw through the Rust frames. Two things can.
+//! Code in the process that redefines a global or a built-in's method or getter that the glue
+//! uses at each call: `Object`, `Array`, `Error`, `Uint8Array`, `Uint8Array.prototype.set`,
+//! `Function.prototype.call`, `%TypedArray%.prototype`'s `length` getter, `String.prototype`'s
+//! `charCodeAt`, `TextEncoder.prototype.encodeInto`, `TextDecoder.prototype.decode` and
+//! `DataView.prototype`'s setters. Against it the process's memory stays sound (the module's
+//! memory is its own), as the addon keeps it against a redefined prototype, but not the instance,
+//! which the loader keeps (`test/globals.test.ts` shows a reader left busy so). And V8 finding no
+//! memory for a batch's `Uint8Array` throws a `RangeError` through the frames the same way: the
+//! host is out of memory then, and the push fails.
 //!
 //! MEMORY. A module's linear memory grows and never shrinks. What the core frees goes back to
 //! the allocator inside the instance and is used again, but the instance keeps the high-water
