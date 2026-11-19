@@ -13,8 +13,10 @@
 //! nothing: a pack is copied once, by `Uint8Array::copy_to`, into the reader's own copy, which
 //! the core's [`grove_format::pack::Ingest::new_filled`] allocates (fallibly, after checking the
 //! pack's length against its limit) before it is filled; a base given is copied once into a
-//! vector the core keeps ([`grove_format::pack::Ingest::give_base_owned`]); an object to hash or
-//! check, a tree and a name are copied once into a vector the call drops when it returns. Every
+//! vector the core reserves once it has checked what the base's length alone decides
+//! ([`grove_format::pack::Ingest::give_base_filled`]); a special file is copied once its length
+//! is within what the core reads ([`grove_format::fsck::check_special_len`]); an object to hash
+//! or check, a tree and a name are copied once into a vector the call drops when it returns. Every
 //! one of those vectors is reserved with `try_reserve_exact`, so a copy the instance has no room
 //! for is an error blamed on the host, never a trap. On the way out each byte vector of a batch
 //! is copied once into a new `Uint8Array` (JavaScript cannot be handed memory of the module's,

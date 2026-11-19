@@ -368,16 +368,24 @@ impl Ingest {
         self.sticky(|reader| reader.give_base(kind, data))
     }
 
-    /// [`Ingest::give_base`] for a base the caller hands over: the reader keeps `data` rather
-    /// than copying it, so a binding that had to copy the base into this program's memory (a
-    /// WebAssembly binding, whose base lies in JavaScript's) makes the only copy. The checks,
-    /// their order and the answers are [`Ingest::give_base`]'s.
+    /// [`Ingest::give_base`] for a base of `len` bytes that is not in this program's memory to
+    /// lend as a slice, as a WebAssembly binding's base lies in JavaScript's: as
+    /// [`Ingest::new_filled`] is to [`Ingest::new`]. The checks that need only the length (that a
+    /// base was asked for, [`Limits::max_total_bytes`] and the room beside the bases held) are
+    /// made before the reader reserves its copy, so a base they refuse is never copied, however
+    /// long; then `fill` writes the base into the copy, `len` bytes, which is hashed and kept.
+    /// The checks, their order and the answers are [`Ingest::give_base`]'s.
     ///
     /// # Errors
     ///
-    /// As [`Ingest::give_base`], but for the memory of the copy, which the caller found.
-    pub fn give_base_owned(&mut self, kind: ObjectType, data: Vec<u8>) -> Result<(), IngestError> {
-        self.sticky(|reader| reader.give_base_owned(kind, data))
+    /// As [`Ingest::give_base`].
+    pub fn give_base_filled(
+        &mut self,
+        kind: ObjectType,
+        len: u64,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), IngestError> {
+        self.sticky(|reader| reader.give_base_filled(kind, len, fill))
     }
 
     /// Answers [`Next::NeedBase`]: there is no such object, as [`Reader::no_base`] says.

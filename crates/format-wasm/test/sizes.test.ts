@@ -1,7 +1,7 @@
 // What only the WebAssembly binding does with a size, where a `usize` is 32 bits: bytes of 4 GiB
 // or more have no room in a module's memory, which is at most 4 GiB in all, so they are refused as
 // out of memory, blamed on the host, before anything of them is copied or read, and never read as
-// a shorter length (a u32 read of 2^32 is 0). The sizes the binding takes, up to MAX_SIZE, are in
+// a shorter length (a u32 read of 2^32 is 0), unless the core refuses them first by their length. The sizes the binding takes, up to MAX_SIZE, are in
 // the shared suite (test/bindings/pack-ingest.test.ts). Skipped, saying so, until
 // scripts/build-wasm.sh has built the binding.
 import assert from "node:assert/strict";
@@ -25,8 +25,10 @@ function thrown(call: () => void): { code: unknown; blame: unknown; message: str
   }
 }
 
-// Zeroed pages are not touched until they are written, so the two arrays cost no real memory.
-test("bytes of 4 GiB or more are refused as out of memory, blamed on the host, at every export that takes bytes, not read as fewer", { skip }, () => {
+// Zeroed pages are not touched until they are written, so the two arrays cost no real memory. A
+// .gitattributes and a base are first checked by their length alone, which the core answers as
+// the addon's does.
+test("bytes of 4 GiB or more are refused as out of memory, blamed on the host, at every export that takes bytes and cannot refuse them by their length, not read as fewer", { skip }, () => {
   if (!wasm) return;
 
   const { PackIngest } = wasm;
@@ -41,12 +43,16 @@ test("bytes of 4 GiB or more are refused as out of memory, blamed on the host, a
         thrown(() => wasm.hashObject("blob", bytes)),
         thrown(() => wasm.checkObject("blob", bytes)),
         thrown(() => wasm.specialFiles(bytes)),
-        thrown(() => wasm.checkSpecial("gitattributes", bytes)),
         thrown(() => wasm.isDotGit(bytes)),
         thrown(() => new PackIngest(limits, bytes)),
+        thrown(() => wasm.checkSpecial("gitattributes", bytes)),
         thrown(() => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", bytes)),
       ],
-      Array.from({ length: 7 }, () => refused(size)),
+      [
+        ...Array.from({ length: 5 }, () => refused(size)),
+        { code: "fsck.gitattributes_too_large", blame: "input", message: ".gitattributes too large to parse" },
+        { code: "pack.unasked_base", blame: "host", message: "a base was given when none was asked for" },
+      ],
       String(size),
     );
   }

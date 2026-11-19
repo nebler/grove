@@ -21,9 +21,10 @@ use common::{ingest_all, write_pack};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use grove_format::object::{ObjectType, hash};
+use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Arrival, Content, Entry, Ingest, IngestError, Ingested, Next, ReadError, StoredDelta,
+    Arrival, At, Batch, Content, Entry, Ingest, IngestError, Ingested, Limits, Next, ReadError,
+    StoredDelta,
 };
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -377,71 +378,339 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
     assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(unasked));
 }
 
-#[test]
-fn a_pack_filled_in_by_the_caller_reads_as_the_same_pack_lent_and_its_base_handed_over_as_one_lent()
-{
-    // A thin pack: the blob "x\n", then a delta on "hello", which only the caller has.
+/// A call on a read, and what it answered.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Step(Result<Batch, IngestError>),
+    Base(Result<(), IngestError>),
+}
+
+/// How a read is handed its pack and its base: lent as slices (`Ingest::new`, `give_base`), or
+/// filled in by the caller (`Ingest::new_filled`, `give_base_filled`).
+#[derive(Debug, Clone, Copy)]
+enum Path {
+    Lent,
+    Filled,
+}
+
+/// Every call of a read of `pack` under `limits` through `path`, with its answer and what the
+/// read had charged after it: `early` given as a blob before the first step, if any, then steps
+/// with no budget, each need answered with the blob `base`, until the read ends.
+fn calls(
+    path: Path,
+    pack: &[u8],
+    limits: Limits,
+    early: Option<&[u8]>,
+    base: &[u8],
+) -> Vec<(Answer, u64)> {
+    let mut ingest = match path {
+        Path::Lent => Ingest::new(pack, limits),
+        Path::Filled => Ingest::new_filled(pack.len(), limits, |copy| copy.copy_from_slice(pack)),
+    };
+    let give = |ingest: &mut Ingest, data: &[u8]| match path {
+        Path::Lent => ingest.give_base(ObjectType::Blob, data),
+        Path::Filled => ingest.give_base_filled(ObjectType::Blob, data.len() as u64, |copy| {
+            copy.copy_from_slice(data)
+        }),
+    };
+    let mut out = Vec::new();
+
+    if let Some(data) = early {
+        let given = give(&mut ingest, data);
+
+        out.push((Answer::Base(given), ingest.charged()));
+    }
+
+    // A read of two objects ends within four steps and their answers.
+    while out.len() < 8 {
+        let step = ingest.step(usize::MAX);
+        let next = step.as_ref().map(|b| b.next).map_err(|e| *e);
+
+        out.push((Answer::Step(step), ingest.charged()));
+
+        match next {
+            Ok(Next::NeedBase(_)) => {
+                let given = give(&mut ingest, base);
+
+                out.push((Answer::Base(given), ingest.charged()));
+            }
+            Ok(Next::More) => {}
+            Ok(Next::Done(_)) | Err(_) => break,
+        }
+    }
+
+    out
+}
+
+/// What a call answered, by the ids of the objects a step handed on.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Step(Vec<ObjectId>, Next),
+    Given,
+    Refused(IngestError),
+}
+
+fn seen((answer, charged): &(Answer, u64)) -> (Seen, u64) {
+    let seen = match answer {
+        Answer::Step(Ok(b)) => Seen::Step(b.objects.iter().map(|o| o.id).collect(), b.next),
+        Answer::Base(Ok(())) => Seen::Given,
+        Answer::Step(Err(e)) | Answer::Base(Err(e)) => Seen::Refused(*e),
+    };
+
+    (seen, *charged)
+}
+
+/// An id written out, as git gives it.
+fn id(hex: &str) -> ObjectId {
+    ObjectId::from_hex(hex.as_bytes()).unwrap()
+}
+
+// git hash-object of "x\n", "hello", "hello, world", "", "x", "h" and "hallo".
+const X_NL: &str = "587be6b4c3f93f93c489c0111bba5596147a26cb";
+const HELLO: &str = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0";
+const HELLO_WORLD: &str = "8c01d89ae06311834ee4b1fab2f0414d35f01102";
+const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+const X: &str = "c1b0730e0133447badcfd47fd144e254807b06e1";
+const H: &str = "be54354a9433a1e798cf17a5cddffbf581e3afa2";
+const HALLO: &str = "9033296159b99df844df0d5740fc8ea1d2572a84";
+
+/// A thin pack: the blob "x\n", then "hello, world" as a delta on "hello", which only the caller
+/// has. Its first pass charges the blob's 2 bytes, the delta's 12 and its result's 12: 26.
+fn thin() -> Vec<u8> {
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
     let (zx, zd) = (stored(b"x\n"), stored(&delta));
-    let base = hash(ObjectType::Blob, b"hello");
-    let pack = write_pack(
-        &[
-            Entry::Whole {
-                id: hash(ObjectType::Blob, b"x\n"),
-                kind: ObjectType::Blob,
-                size: 2,
-                z: &zx,
-            },
-            Entry::Delta {
-                id: hash(ObjectType::Blob, b"hello, world"),
-                base,
-                size: delta.len(),
-                z: &zd,
-            },
-        ],
+    let whole = Entry::Whole {
+        id: id(X_NL),
+        kind: ObjectType::Blob,
+        size: 2,
+        z: &zx,
+    };
+    let delta = Entry::Delta {
+        id: id(HELLO_WORLD),
+        base: id(HELLO),
+        size: delta.len(),
+        z: &zd,
+    };
+
+    write_pack(&[whole, delta], false)
+}
+
+/// A case of [`both_read`]: its name, the pack, the limits, a base given before the first step,
+/// the base given when asked, and what each call answers and what the read had charged after it.
+type Case<'a> = (
+    &'a str,
+    &'a [u8],
+    Limits,
+    Option<&'a [u8]>,
+    &'a [u8],
+    Vec<(Seen, u64)>,
+);
+
+/// Both ways of handing a read its pack and its base, over each case: the same answers, call
+/// for call, and the ones written out.
+fn both_read(cases: Vec<Case<'_>>) {
+    for (what, pack, limits, early, base, want) in cases {
+        let lent = calls(Path::Lent, pack, limits, early, base);
+
+        assert_eq!(
+            calls(Path::Filled, pack, limits, early, base),
+            lent,
+            "{what}"
+        );
+        assert_eq!(lent.iter().map(seen).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+/// The calls of a read of [`thin`] whose base is refused with `e`, after which it had charged
+/// `charged`: the refusal stays.
+fn refused_base(e: ReadError, charged: u64) -> Vec<(Seen, u64)> {
+    let e = IngestError::Read(e);
+
+    vec![
+        (Seen::Step(vec![id(X_NL)], Next::NeedBase(id(HELLO))), 26),
+        (Seen::Refused(e), charged),
+        (Seen::Refused(e), charged),
+    ]
+}
+
+/// The calls of a read of [`thin`] given its base, which then charged 31.
+fn read_thin() -> Vec<(Seen, u64)> {
+    vec![
+        (Seen::Step(vec![id(X_NL)], Next::NeedBase(id(HELLO))), 26),
+        (Seen::Given, 31),
+        (Seen::Step(vec![id(HELLO_WORLD)], Next::Done(2)), 31),
+    ]
+}
+
+#[test]
+fn a_pack_filled_in_by_the_caller_reads_call_for_call_as_the_same_pack_lent() {
+    let thin = thin();
+    let (len, over) = (thin.len(), thin.len() - 1);
+    let at = |max| Limits {
+        max_pack_bytes: max,
+        ..common::NO_LIMITS
+    };
+    let refused = |e| vec![(Seen::Refused(IngestError::Read(e)), 0)];
+
+    both_read(vec![
+        (
+            "no bytes",
+            &[],
+            common::NO_LIMITS,
+            None,
+            b"",
+            vec![(Seen::Step(vec![], Next::Done(0)), 0)],
+        ),
+        (
+            "one byte",
+            b"P",
+            common::NO_LIMITS,
+            None,
+            b"",
+            refused(ReadError::NotAPack),
+        ),
+        (
+            "exactly at its limit",
+            &thin,
+            at(len),
+            None,
+            b"hello",
+            read_thin(),
+        ),
+        (
+            "one byte over",
+            &thin,
+            at(over),
+            None,
+            b"hello",
+            refused(ReadError::PackTooLarge { len, max: over }),
+        ),
+    ]);
+}
+
+#[test]
+fn a_base_filled_in_by_the_caller_is_answered_call_for_call_as_the_same_base_lent() {
+    let (thin, at) = (thin(), At::Base(id(HELLO)));
+    let room = |max| Limits {
+        max_base_bytes: max,
+        ..common::NO_LIMITS
+    };
+    let total = |max| Limits {
+        max_total_bytes: max,
+        ..common::NO_LIMITS
+    };
+    let wrong = |given| ReadError::WrongBase {
+        asked: id(HELLO),
+        given: id(given),
+    };
+    let unasked = || (Seen::Refused(IngestError::Read(ReadError::UnaskedBase)), 26);
+    // "x" as a delta on the empty blob, a base of no bytes: charged 4 and 1.
+    let ze = stored(&[0, 1, 1, b'x']);
+    let on_empty = write_pack(
+        &[Entry::Delta {
+            id: id(X),
+            base: id(EMPTY),
+            size: 4,
+            z: &ze,
+        }],
         false,
     );
-    let mut filled = Vec::new();
-    let mut ingest = Ingest::new_filled(pack.len(), common::NO_LIMITS, |copy| {
-        filled.push(copy.len());
-        copy.copy_from_slice(&pack);
-    });
+    let empty_read = vec![
+        (Seen::Step(vec![], Next::NeedBase(id(EMPTY))), 5),
+        (Seen::Given, 5),
+        (Seen::Step(vec![id(X)], Next::Done(1)), 5),
+    ];
+    let none = common::NO_LIMITS;
 
-    // Filled once, at the pack's length. The first pass charged the blob's 2 bytes, the delta's
-    // 12 and its result's 12; the base given then adds its 5.
-    assert_eq!(
-        (filled, ingest.pack_len(), ingest.charged()),
-        (vec![pack.len()], pack.len(), 26)
-    );
-
-    let first = ingest.step(usize::MAX).unwrap();
-
-    assert_eq!(first.next, Next::NeedBase(base));
-    assert_eq!(
-        ingest.give_base_owned(ObjectType::Blob, b"hello".to_vec()),
-        Ok(())
-    );
-
-    let second = ingest.step(usize::MAX).unwrap();
-    let ids = [&first, &second].map(|b| b.objects.iter().map(|o| o.id).collect::<Vec<_>>());
-
-    assert_eq!(
-        (ids, second.next, ingest.charged()),
+    both_read(vec![
         (
-            [
-                vec![hash(ObjectType::Blob, b"x\n")],
-                vec![hash(ObjectType::Blob, b"hello, world")]
-            ],
-            Next::Done(2),
-            26 + 5,
-        )
-    );
-    assert_eq!(inflated(&second.objects[0].z), b"hello, world");
+            "the one asked for",
+            &thin,
+            none,
+            None,
+            b"hello",
+            read_thin(),
+        ),
+        ("no bytes, the one", &on_empty, none, None, b"", empty_read),
+        (
+            "no bytes, not the one",
+            &thin,
+            none,
+            None,
+            b"",
+            refused_base(wrong(EMPTY), 26),
+        ),
+        (
+            "one byte, not the one",
+            &thin,
+            none,
+            None,
+            b"h",
+            refused_base(wrong(H), 27),
+        ),
+        (
+            "not the one",
+            &thin,
+            none,
+            None,
+            b"hallo",
+            refused_base(wrong(HALLO), 31),
+        ),
+        (
+            "exactly at the room",
+            &thin,
+            room(5),
+            None,
+            b"hello",
+            read_thin(),
+        ),
+        (
+            "one byte over the room",
+            &thin,
+            room(4),
+            None,
+            b"hello",
+            refused_base(ReadError::BasesTooLarge { at, max: 4 }, 31),
+        ),
+        // The room is checked before the hash: a base that is both is refused for the room.
+        (
+            "over the room, not the one",
+            &thin,
+            room(4),
+            None,
+            b"hallo",
+            refused_base(ReadError::BasesTooLarge { at, max: 4 }, 31),
+        ),
+        (
+            "exactly at the total",
+            &thin,
+            total(31),
+            None,
+            b"hello",
+            read_thin(),
+        ),
+        (
+            "one byte over the total",
+            &thin,
+            total(30),
+            None,
+            b"hello",
+            refused_base(ReadError::TotalTooLarge { at, max: 30 }, 26),
+        ),
+        (
+            "nobody asked for",
+            &thin,
+            none,
+            Some(b"hello"),
+            b"hello",
+            vec![unasked(), unasked()],
+        ),
+    ]);
 }
 
 #[test]
 fn a_pack_filled_in_by_the_caller_over_its_limit_is_refused_before_it_is_filled() {
-    let limits = grove_format::pack::Limits {
+    let limits = Limits {
         max_pack_bytes: 31,
         ..common::NO_LIMITS
     };
@@ -460,39 +729,22 @@ fn a_pack_filled_in_by_the_caller_over_its_limit_is_refused_before_it_is_filled(
 }
 
 #[test]
-fn a_base_handed_over_is_checked_as_one_lent_is_and_the_read_stays_refused() {
-    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
-    let z = stored(&delta);
-    let base = hash(ObjectType::Blob, b"hello");
+fn a_pack_filled_in_by_the_caller_is_filled_once_at_its_length() {
+    let z = stored(b"x\n");
     let pack = write_pack(
-        &[Entry::Delta {
-            id: hash(ObjectType::Blob, b"hello, world"),
-            base,
-            size: delta.len(),
+        &[Entry::Whole {
+            id: hash(ObjectType::Blob, b"x\n"),
+            kind: ObjectType::Blob,
+            size: 2,
             z: &z,
         }],
         false,
     );
-    let wrong = IngestError::Read(ReadError::WrongBase {
-        asked: base,
-        given: hash(ObjectType::Blob, b"hallo"),
+    let mut filled = Vec::new();
+    let ingest = Ingest::new_filled(pack.len(), common::NO_LIMITS, |copy| {
+        filled.push(copy.len());
+        copy.copy_from_slice(&pack);
     });
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
 
-    assert_eq!(
-        ingest.give_base_owned(ObjectType::Blob, b"hello".to_vec()),
-        Err(IngestError::Read(ReadError::UnaskedBase))
-    );
-
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
-
-    assert_eq!(
-        ingest.step(usize::MAX).map(|b| b.next),
-        Ok(Next::NeedBase(base))
-    );
-    assert_eq!(
-        ingest.give_base_owned(ObjectType::Blob, b"hallo".to_vec()),
-        Err(wrong)
-    );
-    assert_eq!(ingest.step(usize::MAX), Err(wrong));
+    assert_eq!((filled, ingest.pack_len()), (vec![pack.len()], pack.len()));
 }

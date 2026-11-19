@@ -17,8 +17,8 @@
 )]
 
 use grove_format::fsck::{
-    FsckError, Special, SpecialFile, check, check_special, is_dot_git, is_dot_gitattributes,
-    is_dot_gitmodules, special_files,
+    FsckError, Special, SpecialFile, check, check_special, check_special_len, is_dot_git,
+    is_dot_gitattributes, is_dot_gitmodules, special_files,
 };
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, encode};
@@ -433,6 +433,44 @@ fn a_gitmodules_of_one_long_section_and_many_keys_is_read_in_one_pass() {
     .concat();
 
     assert_eq!(check_special(Special::Gitmodules, &blob), Ok(()));
+}
+
+#[test]
+fn a_special_files_length_alone_says_what_its_check_says_first_of_one_too_large() {
+    let (mib, modules, attributes) = (1u64 << 20, Special::Gitmodules, Special::Gitattributes);
+    let lens = [0, mib, mib + 1, 100 * mib, 100 * mib + 1, 1 << 32, u64::MAX];
+    let modules_too_large = Err(FsckError::GitmodulesTooLarge);
+    let attributes_too_large = Err(FsckError::GitattributesTooLarge);
+
+    assert_eq!(
+        lens.map(|len| check_special_len(modules, len)),
+        [
+            Ok(()),
+            Ok(()),
+            modules_too_large,
+            modules_too_large,
+            modules_too_large,
+            modules_too_large,
+            modules_too_large
+        ]
+    );
+    assert_eq!(
+        lens.map(|len| check_special_len(attributes, len)),
+        [
+            Ok(()),
+            Ok(()),
+            Ok(()),
+            Ok(()),
+            attributes_too_large,
+            attributes_too_large,
+            attributes_too_large
+        ]
+    );
+    // And the check of the bytes says the same, first.
+    assert_eq!(
+        check_special(attributes, &vec![b'\n'; (100 << 20) + 1]),
+        attributes_too_large
+    );
 }
 
 #[test]

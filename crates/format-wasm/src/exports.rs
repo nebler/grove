@@ -27,7 +27,7 @@ pub fn max_size_js() -> Result<f64, JsValue> {
 #[wasm_bindgen(js_name = hashObject)]
 pub fn hash_object(kind: &JsValue, data: &JsValue) -> Result<JsValue, JsValue> {
     let kind = kind_named(kind)?;
-    let data = copied(data)?;
+    let data = bytes(data)?;
 
     hex(hash(kind, &data))
 }
@@ -37,7 +37,7 @@ pub fn hash_object(kind: &JsValue, data: &JsValue) -> Result<JsValue, JsValue> {
 #[wasm_bindgen(js_name = checkObject)]
 pub fn check_object(kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
     let kind = kind_named(kind)?;
-    let data = copied(data)?;
+    let data = bytes(data)?;
 
     fsck::check(kind, &data).map_err(|e| thrown(&e))
 }
@@ -48,7 +48,7 @@ pub fn check_object(kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
 /// made first, as the addon must.
 #[wasm_bindgen(js_name = specialFiles)]
 pub fn special_files(tree: &JsValue) -> Result<JsValue, JsValue> {
-    let tree = copied(tree)?;
+    let tree = bytes(tree)?;
     let (id, kind) = (JsValue::from_str("id"), JsValue::from_str("kind"));
     let files = Array::new();
 
@@ -64,14 +64,20 @@ pub fn special_files(tree: &JsValue) -> Result<JsValue, JsValue> {
 }
 
 /// Checks `blob` as the special file `kind` (`gitmodules` or `gitattributes`); throws the first
-/// problem.
+/// problem. One too large to read is refused by its length, as the core refuses it, before it is
+/// copied in.
 #[wasm_bindgen(js_name = checkSpecial)]
 pub fn check_special(kind: &JsValue, blob: &JsValue) -> Result<(), JsValue> {
     let kind = kind
         .as_string()
         .ok_or_else(|| bad_argument("expected a string"))
         .and_then(|name| special_of(&name).map_err(|e| thrown(&e)))?;
-    let blob = copied(blob)?;
+    let array = uint8_array(blob)?;
+    let len = length(&array)?;
+
+    fsck::check_special_len(kind, len).map_err(|e| thrown(&e))?;
+
+    let blob = copied(&array, len)?;
 
     fsck::check_special(kind, &blob).map_err(|e| thrown(&e))
 }
@@ -79,7 +85,7 @@ pub fn check_special(kind: &JsValue, blob: &JsValue) -> Result<(), JsValue> {
 /// Whether a filesystem reads `name` as `.git`.
 #[wasm_bindgen(js_name = isDotGit)]
 pub fn is_dot_git(name: &JsValue) -> Result<bool, JsValue> {
-    Ok(fsck::is_dot_git(&copied(name)?))
+    Ok(fsck::is_dot_git(&bytes(name)?))
 }
 
 /// In the test build only: a panic, which on this target is a trap.
@@ -141,7 +147,7 @@ impl PackIngest {
     pub fn new(limits: &JsValue, pack: &JsValue) -> Result<PackIngest, JsValue> {
         let limits = core_limits(limits)?;
         let pack = uint8_array(pack)?;
-        let len = length(&pack)?;
+        let len = length(&pack).and_then(within_memory)?;
         let ingest = Ingest::new_filled(len, limits, |copy| copy_from(&pack, copy));
 
         Ok(Self {
@@ -161,17 +167,23 @@ impl PackIngest {
         })
     }
 
-    /// Answers a need: the base is the object of type `kind` with content `data`, copied once,
-    /// into the vector the core keeps.
+    /// Answers a need: the base is the object of type `kind` with content `data`. The core checks
+    /// what it can of the base by its length (that one was asked for, the total and the room)
+    /// before it reserves the vector it keeps, which the base is then copied into, once: a base
+    /// refused for its length is never copied, however long, as in the addon, which reads it in
+    /// place.
     #[wasm_bindgen(js_name = giveBase)]
     pub fn give_base(&self, kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
         let kind = kind_named(kind)?;
         // Taken before the bytes are, as in the addon.
         let mut state = self.entered()?;
-        let data = copied(data)?;
+        let data = uint8_array(data)?;
+        let len = length(&data)?;
 
         self.run(&mut state, |ingest| {
-            ingest.give_base_owned(kind, data).map_err(Failed::Core)
+            ingest
+                .give_base_filled(kind, len, |copy| copy_from(&data, copy))
+                .map_err(Failed::Core)
         })
     }
 
@@ -308,24 +320,34 @@ fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
 }
 
 /// The length of `array`, read as the JavaScript number it is: js-sys's `length` returns a `u32`,
-/// into which a length of 2^32 or more wraps (2^32 reads as 0). Bytes of 4 GiB or more have no
-/// room in a module's memory, 4 GiB at most in all, so they are [`Fault::OutOfMemory`] before
-/// anything of them is copied, as a copy the allocator cannot give is.
-fn length(array: &Uint8Array) -> Result<usize, JsValue> {
-    let n = Reflect::get(array, &JsValue::from_str("length"))?
+/// into which a length of 2^32 or more wraps (2^32 reads as 0).
+fn length(array: &Uint8Array) -> Result<u64, JsValue> {
+    Reflect::get(array, &JsValue::from_str("length"))?
         .as_f64()
         .ok_or_else(|| bad_argument("a Uint8Array's length must be a number"))
-        .and_then(|n| whole(n, "a Uint8Array's length").map_err(|e| thrown(&e)))?;
-
-    usize::try_from(n).map_err(|_| thrown(&Fault::OutOfMemory { size: n }))
+        .and_then(|n| whole(n, "a Uint8Array's length").map_err(|e| thrown(&e)))
 }
 
-/// The bytes of `value`, a `Uint8Array`, copied into this module's memory, where alone Rust can
-/// read them: a vector of their length, reserved fallibly, so that no room for it is
-/// [`Fault::OutOfMemory`] and not a trap.
-fn copied(value: &JsValue) -> Result<Vec<u8>, JsValue> {
+/// `len` as a `usize`, the length of a copy in this module's memory. Bytes of 4 GiB or more have
+/// no room there, 4 GiB at most in all, so they are [`Fault::OutOfMemory`] before anything of
+/// them is copied, as a copy the allocator cannot give is.
+fn within_memory(len: u64) -> Result<usize, JsValue> {
+    usize::try_from(len).map_err(|_| thrown(&Fault::OutOfMemory { size: len }))
+}
+
+/// The bytes of `value`, a `Uint8Array`, copied into this module's memory ([`copied`]).
+fn bytes(value: &JsValue) -> Result<Vec<u8>, JsValue> {
     let array = uint8_array(value)?;
     let len = length(&array)?;
+
+    copied(&array, len)
+}
+
+/// The bytes of `array`, `len` of them ([`length`]), copied into this module's memory, where alone
+/// Rust can read them: a vector of their length, reserved fallibly, so that no room for it is
+/// [`Fault::OutOfMemory`] and not a trap.
+fn copied(array: &Uint8Array, len: u64) -> Result<Vec<u8>, JsValue> {
+    let len = within_memory(len)?;
     let mut out = Vec::new();
 
     out.try_reserve_exact(len)
@@ -333,7 +355,7 @@ fn copied(value: &JsValue) -> Result<Vec<u8>, JsValue> {
         .map_err(|_| thrown(&Fault::OutOfMemory { size: len as u64 }))?;
     // Within the room just reserved: nothing more is allocated.
     out.resize(len, 0);
-    copy_from(&array, &mut out);
+    copy_from(array, &mut out);
 
     Ok(out)
 }

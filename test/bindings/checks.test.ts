@@ -121,6 +121,38 @@ for (const { name, api: binding, code, index } of bindings) {
       assert.deepEqual(names.map((n) => binding.isDotGit(Buffer.from(n, "utf8"))), [true, true, true, true, false, false]);
     });
 
+    // Zeroed pages are not touched until they are written: the 2 GiB costs no real memory.
+    test("a .gitmodules or a .gitattributes too large to read is refused by its length, 1 MiB and a byte, or 2 GiB, never copied", () => {
+      const big = new Uint8Array(2 ** 31);
+      const modules = { code: "fsck.gitmodules_too_large", message: ".gitmodules over 1 MiB" };
+
+      assert.deepEqual(
+        [verdict(() => binding.checkSpecial("gitmodules", new Uint8Array((1 << 20) + 1))), verdict(() => binding.checkSpecial("gitmodules", big)), verdict(() => binding.checkSpecial("gitattributes", big))],
+        [modules, modules, { code: "fsck.gitattributes_too_large", message: ".gitattributes too large to parse" }],
+      );
+    });
+
+    // No limit of the core's bounds these: the addon reads the bytes where they lie, and the
+    // WebAssembly binding must copy them into a module whose allocations are under 2 GiB.
+    test("bytes of 2 GiB at a check no length bounds are read by the addon; the WebAssembly binding cannot copy them in, and says out of memory, blamed on the host", () => {
+      const big = new Uint8Array(2 ** 31);
+      const memory = { code: "wasm.out_of_memory", message: "no room in the WebAssembly instance for a copy of 2147483648 bytes" };
+      const answer = (call: () => unknown) => {
+        try {
+          return call();
+        } catch (e) {
+          if (!(e instanceof Error)) throw e;
+
+          return { code: "code" in e ? e.code : undefined, message: e.message };
+        }
+      };
+
+      assert.deepEqual(
+        [answer(() => binding.checkObject("blob", big)), answer(() => binding.isDotGit(big))],
+        name === "napi" ? [undefined, false] : [memory, memory],
+      );
+    });
+
     test("an unknown kind and an unknown special file are refused with the binding's codes", () => {
       // SAFETY: the types say what JavaScript may pass; these pass what they may not.
       assert.deepEqual(verdict(() => binding.checkObject("blobx" as Kind, Buffer.alloc(0))), { code: code("bad_kind"), message: "an object's type is blob, tree, commit or tag" });

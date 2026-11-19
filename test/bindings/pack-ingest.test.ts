@@ -548,6 +548,36 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(thrownBy(() => reader.step(MAX)), wrong);
     });
 
+    // Zeroed pages are not touched until they are written: the 2 GiB costs no real memory.
+    test("a base of 2 GiB refused for its length (not asked for, over the total, over the room) is refused as the core refuses it, never copied", () => {
+      const big = new Uint8Array(2 ** 31);
+      const thin = repo.pack(["main", "^main~1"], "--thin");
+      const asking = (limits: Partial<PackLimits>) => {
+        const reader = ingest(thin, limited(limits));
+        let next = reader.step(MAX).next;
+
+        while ("more" in next) next = reader.step(MAX).next;
+
+        return { reader, need: "need" in next ? next.need : "nothing" };
+      };
+      const total = asking({ maxTotalBytes: 2 ** 30 });
+      const room = asking({ maxBaseBytes: 2 ** 30 });
+      const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+
+      assert.deepEqual(
+        [
+          thrownBy(() => ingest(Buffer.alloc(0), one).giveBase("blob", big)),
+          thrownBy(() => total.reader.giveBase("blob", big)),
+          thrownBy(() => room.reader.giveBase("blob", big)),
+        ],
+        [
+          { code: "pack.unasked_base", blame: "host", isLimit: false, message: "a base was given when none was asked for" },
+          { code: "pack.total_too_large", blame: "limit", isLimit: true, message: `the pack costs over 1024 MiB to read, at the base ${total.need}` },
+          { code: "pack.bases_too_large", blame: "limit", isLimit: true, message: `the pack's delta bases need over 1024 MiB held at once, at the base ${room.need}` },
+        ],
+      );
+    });
+
     test("a limit or a budget that is not a whole number from 0 to 2^53 - 1 is refused, Infinity too", () => {
       const refused = (name: string) => ({ code: code("bad_number"), blame: "host", isLimit: false, message: `${name} must be a whole number from 0 to 2^53 - 1 that its field holds` });
 
