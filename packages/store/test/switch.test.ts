@@ -11,7 +11,9 @@ import { InputError, LimitError } from "../src/errors.js";
 import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
 import { type AdvertisedRef, type Head, advertisement as tsAdvertisement } from "../src/format/request.js";
-import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated, unmatched } from "../src/format/switch.js";
+import * as switchReaders from "../src/format/switch.js";
+import { type Difference, Differences, FLUSH, type Requests, type Sink, both, bothIngestPack, bothRequests, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated, unmatched } from "../src/format/switch.js";
+import { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
@@ -280,6 +282,75 @@ describe("a refused read", () => {
 
     await assert.rejects(ingestPack(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter), /bad pack entry type 5/);
     assert.equal(meter.left("bytes"), 98);
+  });
+});
+
+describe("a refused request", () => {
+  const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s) + 4).toString(16).padStart(4, "0")), Buffer.from(s)]);
+  const A = "a".repeat(40);
+  const meter = (items: number, bytes: number) => new Meter({ items, bytes, reach: 0 });
+  const left = (m: Meter) => ({ items: m.left("items"), bytes: m.left("bytes") });
+
+  // Each request, how it is read, the meter it is read within, and what that meter has left after
+  // the refusal: every line read before it charged, a line refused for a bound or its length not.
+  const cases: { what: string; read: (r: Requests, m: Meter) => void; items: number; bytes: number; left: { items: number; bytes: number } }[] = [
+    // "bogus\n", 10 bytes, and the flush.
+    { what: "a push of a line that is no command", read: (r, m) => void r.readPush(Buffer.concat([pkt("bogus\n"), FLUSH]), m, 1 << 20), items: 100, bytes: 1000, left: { items: 98, bytes: 986 } },
+    // command=ls-refs (20 bytes) and peel (9) fit two items; the flush is the third.
+    { what: "a v2 request past an allowance of two lines", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), pkt("peel\n"), FLUSH]), m), items: 2, bytes: 1000, left: { items: 0, bytes: 971 } },
+    // The same within 30 bytes: the 9 bytes of peel do not fit after the 20.
+    { what: "a v2 request past an allowance of 25 bytes", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), pkt("peel\n"), FLUSH]), m), items: 100, bytes: 25, left: { items: 99, bytes: 5 } },
+    // Two commands of 108 bytes within ref updates of 150 bytes: the second is not charged.
+    { what: "a push past its ref updates' bytes", read: (r, m) => void r.readPush(Buffer.concat([pkt(`${A} ${A} refs/heads/abcdefghij\n`), pkt(`${A} ${A} refs/heads/abcdefghij\n`), FLUSH]), m, 150), items: 100, bytes: 1000, left: { items: 99, bytes: 892 } },
+    // A line that says 9 bytes and has 2: charged as it said, then refused.
+    { what: "a v2 request whose last line is cut short", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 98, bytes: 971 } },
+    // A length that is not one is charged nothing.
+    { what: "a v2 request whose second length is not hex", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("00zz")]), m), items: 100, bytes: 1000, left: { items: 99, bytes: 980 } },
+    // A want (50 bytes) and its flush, then a negotiation line cut short: the wants' charges and its.
+    { what: "a v0 fetch whose negotiation is cut short", read: (r, m) => void r.readFetchV1(Buffer.concat([pkt(`want ${A}\n`), FLUSH, Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 97, bytes: 937 } },
+  ];
+
+  for (const c of cases) {
+    test(`charges what was read before the refusal, in every mode: ${c.what}`, () => {
+      const m = meter(c.items, c.bytes);
+
+      assert.throws(() => c.read(switchReaders, m));
+      assert.deepEqual(left(m), c.left);
+    });
+  }
+
+  test("is charged the same by the TypeScript and the Rust: under both, read as the switch reads it, no difference", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const differences = new Differences(() => {});
+    const readers = bothRequests(addon, differences);
+
+    const seen = cases.map((c) => {
+      const m = meter(c.items, c.bytes);
+
+      assert.throws(() => c.read(readers, m));
+
+      return left(m);
+    });
+
+    assert.deepEqual({ seen, differences: differences.count }, { seen: cases.map((c) => c.left), differences: 0 });
+  });
+
+  test("under both, a reading the two agree on but charge differently is a difference", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const real = addon;
+    // The Rust's reading, but saying it counted nothing.
+    const uncounted = { ...real, readPush: (bound: { lines: number; bytes: number }, body: Uint8Array) => ({ ...real.readPush(bound, body), spent: { lines: 0, bytes: 0 } }) };
+    const differences = new Differences(() => {});
+
+    const push = Buffer.concat([pkt(`${"0".repeat(40)} ${A} refs/heads/a\n`), FLUSH]);
+
+    bothRequests(uncounted, differences).readPush(push, meter(100, 1000), 1 << 20);
+    assert.deepEqual(differences.last.map((d) => [d.ts, d.rust]), [[
+      `none ${A} refs/heads/a as "refs/heads/a", the pack at 103, charged 2 items and 103 bytes`,
+      `none ${A} refs/heads/a as "refs/heads/a", the pack at 103, charged 0 items and 0 bytes`,
+    ]]);
   });
 });
 

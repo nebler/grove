@@ -253,6 +253,18 @@ fn hex4(digits: &[u8]) -> Option<usize> {
 /// A [`PktError`]: a length that is not four hex digits, a line longer than git reads, a line
 /// cut short, or more than the bound.
 pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktError> {
+    read_counted(buf, start, bound).map_err(|(error, _)| error)
+}
+
+/// [`read`], whose refusal also says what had been counted against `bound` by then, each line
+/// one and its bytes, so that a caller charges the work done before the refusal. A line refused
+/// for its length or for a bound is not counted: nothing of it was read. A line counted and then
+/// found cut short is, as is one there was no memory to keep.
+pub(crate) fn read_counted(
+    buf: &[u8],
+    start: usize,
+    bound: Bound,
+) -> Result<Lines<'_>, (PktError, Bound)> {
     // One for each line read: it grows with the input, so it is reserved fallibly.
     let mut lines = Vec::new();
     let mut at = start;
@@ -260,15 +272,21 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
 
     // A start past the address space has no line after it, as one past the end of `buf`.
     while let Some(head) = at.checked_add(4).and_then(|end| buf.get(at..end)) {
-        let len = hex4(head).ok_or(PktError::BadLength { at })?;
+        // What was counted before this line.
+        let before = Bound {
+            lines: lines.len(),
+            bytes,
+        };
+        let len = hex4(head).ok_or((PktError::BadLength { at }, before))?;
 
         if len > MAX_LINE {
-            return Err(PktError::LineTooLong { at, len });
+            return Err((PktError::LineTooLong { at, len }, before));
         }
 
         // The 4 bytes of `head` are in `buf`.
-        let after_head = at.checked_add(4).ok_or(PktError::Invariant(
-            "a line's length past the address space",
+        let after_head = at.checked_add(4).ok_or((
+            PktError::Invariant("a line's length past the address space"),
+            before,
         ))?;
 
         // A flush or a delim takes its 4 bytes, whatever its length says. A count past the
@@ -276,11 +294,21 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
         bytes = bytes
             .checked_add(len.max(4))
             .filter(|&bytes| bytes <= bound.bytes)
-            .ok_or(PktError::TooMuch { at })?;
+            .ok_or((PktError::TooMuch { at }, before))?;
 
         if lines.len() >= bound.lines {
-            return Err(PktError::TooManyLines { at });
+            return Err((PktError::TooManyLines { at }, before));
         }
+
+        // From here this line is counted, with its bytes.
+        let counted = Bound {
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "lines.len() is under bound.lines, checked just above"
+            )]
+            lines: lines.len() + 1,
+            bytes,
+        };
 
         match len {
             0 => {
@@ -292,19 +320,25 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
             }
             // git reads 0002 (response-end) as a delim too, and so does the TypeScript.
             1 | 2 => {
-                lines.try_reserve(1).map_err(|_| PktError::OutOfMemory)?;
+                lines
+                    .try_reserve(1)
+                    .map_err(|_| (PktError::OutOfMemory, counted))?;
                 lines.push(Line::Delim);
                 at = after_head;
             }
             _ => {
                 // A line ending past the address space ends past `buf` too.
-                let end = at.checked_add(len).ok_or(PktError::Truncated { at })?;
+                let end = at
+                    .checked_add(len)
+                    .ok_or((PktError::Truncated { at }, counted))?;
                 let line = buf
                     .get(after_head..end)
                     .filter(|_| len >= 4)
-                    .ok_or(PktError::Truncated { at })?;
+                    .ok_or((PktError::Truncated { at }, counted))?;
 
-                lines.try_reserve(1).map_err(|_| PktError::OutOfMemory)?;
+                lines
+                    .try_reserve(1)
+                    .map_err(|_| (PktError::OutOfMemory, counted))?;
                 lines.push(Line::Data(line));
                 at = end;
             }

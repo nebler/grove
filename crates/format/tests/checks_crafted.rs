@@ -23,7 +23,7 @@ use grove_format::fsck::{
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, PktError, encode};
 use grove_format::request::{
-    AdvertisedRef, Body, BodyError, Command, Fetch, Framing, Head, LsRefs, MAX_REF_NAME,
+    AdvertisedRef, Body, BodyError, Command, Fetch, Framing, Head, LsRefs, MAX_REF_NAME, Refused,
     RequestError, Service, V1, V2, advertisement, push_commands, read_push, read_v1, read_v2,
     ref_name_str, v1, v2, valid_ref_name,
 };
@@ -1085,29 +1085,88 @@ fn a_push_body_is_its_commands_where_its_pack_begins_and_what_reading_it_counted
     assert_eq!(&buf[170..], b"PACK");
 }
 
+/// A refusal of `error` after `lines` lines and `bytes` bytes were counted.
+fn refused(error: BodyError, lines: usize, bytes: usize) -> Refused {
+    Refused {
+        error,
+        spent: Bound { lines, bytes },
+    }
+}
+
 #[test]
-fn a_body_past_its_bound_says_whether_its_lines_or_its_bytes_crossed_it() {
+fn a_body_past_its_bound_says_whether_its_lines_or_its_bytes_crossed_it_and_counts_the_lines_before()
+ {
     // Three lines of 9 bytes, then a flush at 27: 4 lines, 31 bytes.
     let buf = body(&["want\n", "want\n", "want\n", "F"]);
     let bound = |lines, bytes| Bound { lines, bytes };
+    let before_the_flush = |error| refused(BodyError::Pkt(error), 3, 27);
 
     assert_eq!(
         read_push(&buf, bound(3, 31)).map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::TooManyLines { at: 27 }))
+        Err(before_the_flush(PktError::TooManyLines { at: 27 }))
     );
     assert_eq!(
         read_push(&buf, bound(4, 30)).map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::TooMuch { at: 27 }))
+        Err(before_the_flush(PktError::TooMuch { at: 27 }))
     );
     // Both crossed at one line: its bytes are counted first.
     assert_eq!(
         read_push(&buf, bound(3, 30)).map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::TooMuch { at: 27 }))
+        Err(before_the_flush(PktError::TooMuch { at: 27 }))
     );
-    // Within both, the lines are read, and refused for what they ask.
+    // Within both, the lines are read, every one counted, and refused for what they ask.
     assert_eq!(
         read_push(&buf, bound(4, 31)).map(|b| b.spent),
-        Err(BodyError::Request(RequestError::BadCommand { line: 0 }))
+        Err(refused(
+            BodyError::Request(RequestError::BadCommand { line: 0 }),
+            4,
+            31
+        ))
+    );
+}
+
+#[test]
+fn a_refused_body_counts_the_lines_read_before_the_refusal_and_a_line_cut_short_but_not_a_bad_length()
+ {
+    let v2 = |lines: &[&str]| read_v2(&body(lines), ANY).map(|b| b.spent);
+    let cut = [body(&["command=ls-refs\n"]), b"0009ab".to_vec()].concat();
+    let bad = [body(&["command=ls-refs\n"]), b"00zz".to_vec()].concat();
+    let long = [body(&["command=ls-refs\n"]), b"fff4".to_vec()].concat();
+
+    // A v2 request refused for what it asks: its 20 bytes, the delim, 10 and the flush.
+    assert_eq!(
+        v2(&["command=ls-refs\n", "D", "bogus\n", "F"]),
+        Err(refused(
+            BodyError::Request(RequestError::UnexpectedLine { line: 2 }),
+            4,
+            38
+        ))
+    );
+    // A line of 9 bytes with 2 of them there: counted, as its length said, then refused.
+    assert_eq!(
+        read_v2(&cut, ANY).map(|b| b.spent),
+        Err(refused(
+            BodyError::Pkt(PktError::Truncated { at: 20 }),
+            2,
+            29
+        ))
+    );
+    // A length that is not one, or too long for git, is not counted.
+    assert_eq!(
+        read_v2(&bad, ANY).map(|b| b.spent),
+        Err(refused(
+            BodyError::Pkt(PktError::BadLength { at: 20 }),
+            1,
+            20
+        ))
+    );
+    assert_eq!(
+        read_v2(&long, ANY).map(|b| b.spent),
+        Err(refused(
+            BodyError::Pkt(PktError::LineTooLong { at: 20, len: 65524 }),
+            1,
+            20
+        ))
     );
 }
 
@@ -1168,13 +1227,18 @@ fn a_v1_body_shares_one_bound_between_its_wants_and_its_negotiation() {
             },
         })
     );
+    // Refused at the negotiation's flush, the wants' two lines and `done` counted.
     assert_eq!(
         read(3, 77).map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::TooManyLines { at: 73 }))
+        Err(refused(
+            BodyError::Pkt(PktError::TooManyLines { at: 73 }),
+            3,
+            73
+        ))
     );
     assert_eq!(
         read(4, 76).map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::TooMuch { at: 73 }))
+        Err(refused(BodyError::Pkt(PktError::TooMuch { at: 73 }), 3, 73))
     );
 }
 
@@ -1205,11 +1269,15 @@ fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_fl
     // The want's line is read, then "zzzz" as a length: a bad one, before any flush.
     assert_eq!(
         read_v1(&unflushed, ANY).map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::BadLength { at: 50 }))
+        Err(refused(
+            BodyError::Pkt(PktError::BadLength { at: 50 }),
+            1,
+            50
+        ))
     );
     assert_eq!(
         read_v1(&unflushed[..50], ANY).map(|b| b.spent),
-        Err(BodyError::Request(RequestError::Unflushed))
+        Err(refused(BodyError::Request(RequestError::Unflushed), 1, 50))
     );
     // After a want and its flush, at 54, the same bytes are read, and refused.
     assert_eq!(
@@ -1218,7 +1286,11 @@ fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_fl
             ANY
         )
         .map(|b| b.spent),
-        Err(BodyError::Pkt(PktError::BadLength { at: 54 }))
+        Err(refused(
+            BodyError::Pkt(PktError::BadLength { at: 54 }),
+            2,
+            54
+        ))
     );
 }
 

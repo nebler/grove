@@ -91,7 +91,9 @@ use grove_format::fsck::{self, Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use grove_format::pktline::{self, PktError};
-use grove_format::request::{self, AdvertisedRef, BodyError, Fetch, Framing, Head, Service, V2};
+use grove_format::request::{
+    self, AdvertisedRef, BodyError, Fetch, Framing, Head, Refused, Service, V2,
+};
 use grove_format::{Blame, CodedError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{
@@ -308,12 +310,38 @@ impl From<Fault> for Failure {
 }
 
 impl Failure {
-    fn thrown(self, env: Env) -> Error {
+    /// The `Error` this is, with `spent`, what reading a request had counted when it failed, if
+    /// it is a request's.
+    fn thrown(self, env: Env, spent: Option<pktline::Bound>) -> Error {
         match self {
-            Self::Body(e) => thrown(env, &e),
-            Self::Pkt(e) => thrown(env, &e),
-            Self::Addon(e) => thrown(env, &e),
+            Self::Body(e) => coded(env, &e, spent),
+            Self::Pkt(e) => coded(env, &e, spent),
+            Self::Addon(e) => coded(env, &e, spent),
         }
+    }
+}
+
+/// A reading of a request that failed: why, and what the core had counted of the body by then
+/// (the core's [`Refused`], or all it counted when what failed came after the core returned),
+/// which JavaScript gets as the error's `spent` and charges, as it charges a reading that
+/// returned.
+struct Unread {
+    failure: Failure,
+    spent: pktline::Bound,
+}
+
+impl From<Refused> for Unread {
+    fn from(refused: Refused) -> Self {
+        Self {
+            failure: Failure::Body(refused.error),
+            spent: refused.spent,
+        }
+    }
+}
+
+impl Unread {
+    fn thrown(self, env: Env) -> Error {
+        self.failure.thrown(env, Some(self.spent))
     }
 }
 
@@ -358,26 +386,32 @@ struct Pushed {
 }
 
 /// The core's reading of a push's `body`, copied: the list of commands, reserved at once, and
-/// each name and the capabilities, each a vector of its own length.
-fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Failure> {
-    let read = core(|| request::read_push(body, bound)).map_err(Failure::Body)?;
+/// each name and the capabilities, each a vector of its own length. A copy that cannot be had
+/// fails with what the core counted, all of the body it read.
+fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Unread> {
+    let read = core(|| request::read_push(body, bound))?;
+    let no_room = || Unread {
+        failure: Failure::Addon(Fault::OutOfMemory),
+        spent: read.spent,
+    };
     let mut commands = Vec::new();
 
     commands
         .try_reserve_exact(read.request.len())
-        .map_err(|_| Fault::OutOfMemory)?;
+        .map_err(|_| no_room())?;
 
     for c in &read.request {
         commands.push(OwnedCommand {
             old: c.old,
             new: c.new,
-            name: copied(c.name)?,
+            name: copied(c.name).map_err(|_| no_room())?,
         });
     }
 
     Ok(Pushed {
         commands,
-        capabilities: copied(read.request.first().map_or(&[][..], |c| c.capabilities))?,
+        capabilities: copied(read.request.first().map_or(&[][..], |c| c.capabilities))
+            .map_err(|_| no_room())?,
         end: read.end,
         spent: read.spent,
     })
@@ -393,7 +427,7 @@ fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Failure> {
 pub fn read_push(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let pushed = read(body, |body| pushed(body, bound))?.map_err(|f| f.thrown(env))?;
+        let pushed = read(body, |body| pushed(body, bound))?.map_err(|u| u.thrown(env))?;
         let keys = [
             key(env, "old")?,
             key(env, "new")?,
@@ -441,8 +475,8 @@ enum OwnedV2 {
 
 /// The core's reading of a v2 `body`. An ls-refs' prefixes borrow from the body and are not
 /// kept: [`refs_wanted`] reads them again.
-fn read_v2(body: &[u8], bound: pktline::Bound) -> StdResult<(OwnedV2, pktline::Bound), Failure> {
-    let read = core(|| request::read_v2(body, bound)).map_err(Failure::Body)?;
+fn read_v2(body: &[u8], bound: pktline::Bound) -> StdResult<(OwnedV2, pktline::Bound), Unread> {
+    let read = core(|| request::read_v2(body, bound))?;
     let request = match read.request {
         V2::LsRefs(ls) => OwnedV2::LsRefs {
             peel: ls.peel,
@@ -465,7 +499,7 @@ pub fn read_fetch_v2(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObj
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
         let (request, spent) =
-            read(body, |body| read_v2(body, bound))?.map_err(|f| f.thrown(env))?;
+            read(body, |body| read_v2(body, bound))?.map_err(|u| u.thrown(env))?;
         let mut out = env.create_object()?;
         let flag = |out: &mut JsObject, name, value| -> Result<()> {
             out.set_property(key(env, name)?, env.get_boolean(value)?)
@@ -501,9 +535,10 @@ pub fn read_fetch_v2(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObj
 }
 
 /// For each name of `names` (each followed by a NUL), whether the ls-refs `body` asks for it,
-/// as the core's `Prefixes` decides: 1 or 0, a byte each.
+/// as the core's `Prefixes` decides: 1 or 0, a byte each. The reading is not charged again, so
+/// what it counted is not said.
 fn wanted(body: &[u8], names: &[u8], bound: pktline::Bound) -> StdResult<Vec<u8>, Failure> {
-    let read = core(|| request::read_v2(body, bound)).map_err(Failure::Body)?;
+    let read = core(|| request::read_v2(body, bound)).map_err(|r| Failure::Body(r.error))?;
     let V2::LsRefs(ls) = read.request else {
         return Err(Fault::NotLsRefs.into());
     };
@@ -540,7 +575,7 @@ pub fn refs_wanted(
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
         let flags = read_two(body, names, |body, names| wanted(body, names, bound))?
-            .map_err(|f| f.thrown(env))?;
+            .map_err(|f| f.thrown(env, None))?;
 
         bytes(env, flags)
     })
@@ -555,8 +590,8 @@ struct OwnedV1 {
     spent: pktline::Bound,
 }
 
-fn read_v1(body: &[u8], bound: pktline::Bound) -> StdResult<OwnedV1, Failure> {
-    let read = core(|| request::read_v1(body, bound)).map_err(Failure::Body)?;
+fn read_v1(body: &[u8], bound: pktline::Bound) -> StdResult<OwnedV1, Unread> {
+    let read = core(|| request::read_v1(body, bound))?;
 
     Ok(OwnedV1 {
         wants: read.request.wants,
@@ -573,7 +608,7 @@ fn read_v1(body: &[u8], bound: pktline::Bound) -> StdResult<OwnedV1, Failure> {
 pub fn read_fetch_v1(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let fetch = read(body, |body| read_v1(body, bound))?.map_err(|f| f.thrown(env))?;
+        let fetch = read(body, |body| read_v1(body, bound))?.map_err(|u| u.thrown(env))?;
         let mut out = env.create_object()?;
         let framing = match fetch.framing {
             Framing::Raw => key(env, "raw")?.into_unknown(),
@@ -692,7 +727,7 @@ pub fn advertisement(
             _ => return Err(thrown(env, &Fault::BadService)),
         };
         let written = read_two(head, refs, |head, refs| advertised(service, v2, head, refs))?
-            .map_err(|f| f.thrown(env))?;
+            .map_err(|f| f.thrown(env, None))?;
 
         bytes(env, written)
     })
@@ -960,7 +995,9 @@ impl PackIngest {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
             Called::Returned(Err(Failed::Handing(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(error(env, PANIC, None, Blame::Host, false, &message)),
+            Called::Panicked(message) => {
+                Err(error(env, PANIC, None, Blame::Host, false, &message, None))
+            }
             Called::Poisoned => Err(thrown(env, &Fault::Poisoned)),
             Called::Closed => Err(thrown(env, &Fault::Closed)),
         }
@@ -1469,7 +1506,7 @@ fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
         // (any other status it would make an Error of, with a `code`, and panic outside any
         // catch), so the setter's exception, which V8 holds, is what JavaScript gets.
         let made = catch_unwind(AssertUnwindSafe(|| {
-            error(env, PANIC, None, Blame::Host, false, &message)
+            error(env, PANIC, None, Blame::Host, false, &message, None)
         }));
 
         Err(made.unwrap_or_else(|_| Error::new(Status::PendingException, message)))
@@ -1485,8 +1522,15 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| String::from("a panic with no message"))
 }
 
-/// The JavaScript `Error` a core error becomes. Every export sends its errors through here.
+/// The JavaScript `Error` a core error becomes. Every export sends its errors through here, or
+/// through [`coded`].
 fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
+    coded(env, e, None)
+}
+
+/// The JavaScript `Error` a core error becomes, with `spent` (`{ lines, bytes }`) where a
+/// reading of a request failed after counting it.
+fn coded<E: CodedError>(env: Env, e: &E, spent: Option<pktline::Bound>) -> Error {
     error(
         env,
         e.code(),
@@ -1494,12 +1538,14 @@ fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
         e.blame(),
         e.is_limit(),
         &e.to_string(),
+        spent,
     )
 }
 
-/// An `Error` with `code`, `causeCode` (when there is one), `blame`, `isLimit` and `message`,
-/// which the generated glue throws as it is. If even making it fails, that failure is returned
-/// instead: napi then throws an `Error` whose code is napi's status.
+/// An `Error` with `code`, `causeCode` (when there is one), `blame`, `isLimit`, `message` and
+/// `spent` (when there is one), which the generated glue throws as it is. If even making it
+/// fails, that failure is returned instead: napi then throws an `Error` whose code is napi's
+/// status.
 fn error(
     env: Env,
     code: &str,
@@ -1507,6 +1553,7 @@ fn error(
     blame: Blame,
     limit: bool,
     message: &str,
+    spent: Option<pktline::Bound>,
 ) -> Error {
     let made = (|| {
         let plain = JsError::from(Error::new(String::from(code), message));
@@ -1518,6 +1565,10 @@ fn error(
 
         object.set_named_property("blame", env.create_string(blame.name())?)?;
         object.set_named_property("isLimit", env.get_boolean(limit)?)?;
+
+        if let Some(spent) = spent {
+            object.set_named_property("spent", js_spent(env, spent)?)?;
+        }
 
         Ok::<JsUnknown, Error>(object.into_unknown())
     })();

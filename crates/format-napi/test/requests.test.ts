@@ -221,6 +221,44 @@ describe("the addon's errors for requests", { skip }, () => {
   });
 });
 
+describe("the addon's refusal of a request", { skip }, () => {
+  test("says what reading it had counted, a line refused for a bound or its length not counted, and a bound that is no number nothing", () => {
+    if (!addon) return;
+
+    const push = Buffer.concat([pkt(`${ZERO} ${"a".repeat(40)} refs/heads/x\n`), F]);
+
+    const spent = (call: () => void) => {
+      try {
+        call();
+      } catch (e) {
+        return e instanceof Error && "spent" in e ? e.spent : "no spent";
+      }
+
+      return "read";
+    };
+
+    // "bogus\n" is 10 bytes, the push's command 99.
+    assert.deepEqual(
+      {
+        command: spent(() => addon.readPush(ANY, Buffer.concat([pkt("bogus\n"), F]))),
+        lines: spent(() => addon.readPush({ lines: 1, bytes: 1000 }, push)),
+        bytes: spent(() => addon.readPush({ lines: 10, bytes: 100 }, push)),
+        cut: spent(() => addon.readFetchV2(ANY, Buffer.from("0009ab"))),
+        length: spent(() => addon.readFetchV1(ANY, Buffer.concat([pkt(`want ${"a".repeat(40)}\n`), F, Buffer.from("00zz")]))),
+        number: spent(() => addon.readPush({ lines: 1.5, bytes: 10 }, push)),
+      },
+      {
+        command: { lines: 2, bytes: 14 },
+        lines: { lines: 1, bytes: 99 },
+        bytes: { lines: 1, bytes: 99 },
+        cut: { lines: 1, bytes: 9 },
+        length: { lines: 2, bytes: 54 },
+        number: "no spent",
+      },
+    );
+  });
+});
+
 describe("the addon's advertisement and pkt-lines", { skip }, () => {
   test("are the core's bytes: an advertisement written out, a pkt-line, side-band packets, a flush and a delim", () => {
     if (!addon) return;

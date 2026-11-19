@@ -1272,14 +1272,26 @@ fn a_bodys_lines_and_what_they_ask_that_it_cannot_hold_are_out_of_memory() {
     // v1 fetch's 8,192 wants; to 16,384 too for the v2 fetch's, after its command and delim),
     // the list of commands, reserved at once, or of the wants, grown to 4,096 of 20 bytes.
     let lines = [
-        refusing(64 << 10, 0, || request::read_push(&push, any).err()),
-        refusing(64 << 10, 0, || request::read_v1(&v1, any).err()),
-        refusing(64 << 10, 0, || request::read_v2(&v2, any).err()),
+        refusing(64 << 10, 0, || {
+            request::read_push(&push, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 0, || {
+            request::read_v1(&v1, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 0, || {
+            request::read_v2(&v2, any).err().map(|r| r.error)
+        }),
     ];
     let asked = [
-        refusing(64 << 10, 1, || request::read_push(&push, any).err()),
-        refusing(64 << 10, 2, || request::read_v1(&v1, any).err()),
-        refusing(64 << 10, 3, || request::read_v2(&v2, any).err()),
+        refusing(64 << 10, 1, || {
+            request::read_push(&push, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 2, || {
+            request::read_v1(&v1, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 3, || {
+            request::read_v2(&v2, any).err().map(|r| r.error)
+        }),
     ];
 
     assert_eq!(lines, [Some(BodyError::Pkt(PktError::OutOfMemory)); 3]);

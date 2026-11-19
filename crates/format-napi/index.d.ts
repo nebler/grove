@@ -38,7 +38,13 @@ export interface Bound {
   bytes: number;
 }
 
-/** What reading a body counted against its bound: every line it read, flushes and delims included, and their bytes. */
+/**
+ * What reading a body counted against its bound: every line it read, flushes and delims included,
+ * and their bytes. A reading that fails says it too, as its error's `spent`: what it had counted
+ * when it was refused (a line refused for its length or for the bound not counted, a line cut
+ * short counted), or all it read when what failed came after (a request the core refused for what
+ * it asks, or a copy the addon had no memory for).
+ */
 export interface Spent {
   lines: number;
   bytes: number;

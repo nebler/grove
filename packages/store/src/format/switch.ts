@@ -21,7 +21,7 @@
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import { InputError, LimitError } from "../errors.js";
-import { Meter } from "../meter.js";
+import { type Counter, Meter } from "../meter.js";
 import { isDotGit as tsIsDotGit } from "./dotnames.js";
 import { fsckObject as tsFsckObject, specialFiles as tsSpecialFiles } from "./fsck.js";
 import { type SpecialFile, specialFileProblem as tsSpecialFileProblem } from "./gitmodules.js";
@@ -698,33 +698,96 @@ function requestError(thrown: Error, meter: Meter, max: number): Error {
   return error;
 }
 
-/** Runs a reading of a request in the addon within `meter` (and `max` bytes), then charges the meter what the core counted, as the TypeScript charges it line by line. */
-function rustRead<T extends { spent: { lines: number; bytes: number } }>(meter: Meter, max: number, call: (bound: { lines: number; bytes: number }) => T): T {
+/** What a reading of a request counted, or charged: the core's `{ lines, bytes }`, items and bytes on the meter. */
+type Spent = { lines: number; bytes: number };
+
+/** What the core had counted of a request when it refused it: the `spent` the addon puts on its error, if it is there. */
+function spentOf(error: Error): Spent | undefined {
+  if (!("spent" in error) || !(error.spent instanceof Object) || !("lines" in error.spent) || !("bytes" in error.spent)) return undefined;
+
+  const lines = Number(error.spent.lines);
+  const bytes = Number(error.spent.bytes);
+
+  return Number.isSafeInteger(lines) && Number.isSafeInteger(bytes) ? { lines, bytes } : undefined;
+}
+
+/** Charges `meter` what a reading counted, a line an item, as the TypeScript charges it line by line. */
+function charge(meter: Meter, spent: Spent) {
+  meter.charge("items", spent.lines);
+  meter.charge("bytes", spent.bytes);
+}
+
+/**
+ * Runs a reading of a request in the addon within `meter` (and `max` bytes), then charges the
+ * meter what the core counted, whether the reading returned or threw: a refused reading did the
+ * work it counted before it refused, as the TypeScript's charges each line as it reads it. What
+ * was charged is told to `charged` too. The refusal's words are chosen before the charge, from
+ * what the meter had left when the reading began.
+ */
+function rustRead<T extends { spent: Spent }>(meter: Meter, max: number, call: (bound: Spent) => T, charged: (spent: Spent) => void): T {
   let read: T;
 
   try {
     read = call(boundOf(meter, max));
   } catch (e) {
-    throw requestError(e instanceof Error ? e : new Error(String(e)), meter, max);
+    const error = e instanceof Error ? e : new Error(String(e));
+    const refusal = requestError(error, meter, max);
+    const spent = spentOf(error);
+
+    if (spent !== undefined) {
+      charge(meter, spent);
+      charged(spent);
+    }
+
+    throw refusal;
   }
 
-  meter.charge("items", read.spent.lines);
-  meter.charge("bytes", read.spent.bytes);
+  charge(meter, read.spent);
+  charged(read.spent);
 
   return read;
 }
 
-/** A copy of what `meter` has left, for the TypeScript's reading under `both`: the request's meter is the Rust's to charge. */
-const meterLeft = (meter: Meter) => new Meter({ bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") });
+/**
+ * A copy of what `meter` has left, for the TypeScript's reading under `both` (the request's meter
+ * is the Rust's to charge), which counts what is taken from it, an Infinity too.
+ */
+class Tally extends Meter {
+  readonly spent: Spent = { lines: 0, bytes: 0 };
 
-/** Runs `ts` and `rust` on a request, answers with `rust`'s, and records a difference: one throws and the other does not, they throw for a limit and not, or the answers disagree. A refusal's wording is not compared. */
-function comparedRequest<T>(c: Comparison<T>, ts: () => T, rust: () => T, differences: Differences): T {
-  const t = outcome(ts);
-  const r = outcome(rust);
+  constructor(meter: Meter) {
+    super({ bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") });
+  }
+
+  override take(c: Counter, n: number): boolean {
+    const taken = super.take(c, n);
+
+    if (taken && c === "items") this.spent.lines += n;
+
+    if (taken && c === "bytes") this.spent.bytes += n;
+
+    return taken;
+  }
+}
+
+const spentShown = (s: Spent) => `charged ${s.lines} items and ${s.bytes} bytes`;
+
+/**
+ * Runs `ts` and `rust` on a request, answers with `rust`'s, and records a difference: one throws
+ * and the other does not, they throw for a limit and not, the answers disagree, or they charged
+ * the meter differently. A refusal's wording is not compared. The TypeScript charges a Tally of
+ * what `meter` has left; the Rust charges `meter`, and says what it charged.
+ */
+function comparedRequest<T>(c: Comparison<T>, meter: Meter, ts: (meter: Meter) => T, rust: (charged: (spent: Spent) => void) => T, differences: Differences): T {
+  const own = new Tally(meter);
+  const rustSpent: Spent = { lines: 0, bytes: 0 };
+  const t = outcome(() => ts(own));
+  const r = outcome(() => rust((spent) => Object.assign(rustSpent, spent)));
   const limit = (o: Outcome<T>) => o.threw && o.error instanceof LimitError;
-  const differ = t.threw !== r.threw || limit(t) !== limit(r) || (!t.threw && !r.threw && !c.agree(t.value, r.value));
+  const sameSpent = own.spent.lines === rustSpent.lines && own.spent.bytes === rustSpent.bytes;
+  const differ = t.threw !== r.threw || limit(t) !== limit(r) || !sameSpent || (!t.threw && !r.threw && !c.agree(t.value, r.value));
 
-  if (differ) differences.add({ call: c.call, kind: c.kind, size: c.size, ts: shown(t, c.show), rust: shown(r, c.show) });
+  if (differ) differences.add({ call: c.call, kind: c.kind, size: c.size, ts: `${shown(t, c.show)}, ${spentShown(own.spent)}`, rust: `${shown(r, c.show)}, ${spentShown(rustSpent)}` });
 
   if (r.threw) throw r.error;
 
@@ -743,36 +806,37 @@ const samePush = (a: Push, b: Push) =>
     return d !== undefined && c.old === d.old && c.new === d.new && c.text === d.text && sameBytes(c.name, d.name);
   });
 
-function rustReadPush(addon: Addon): (body: Buffer, meter: Meter, maxRefBytes: number) => Push {
-  return (body, meter, maxRefBytes) => {
-    const read = rustRead(meter, maxRefBytes, (bound) => addon.readPush(bound, body));
+/** What is told what a Rust reading charged, when nothing is to be told. */
+const untold = () => {};
 
-    return { commands: read.commands, capabilities: read.capabilities, end: read.end };
-  };
+function rustReadPush(addon: Addon, body: Buffer, meter: Meter, maxRefBytes: number, charged: (spent: Spent) => void = untold): Push {
+  const read = rustRead(meter, maxRefBytes, (bound) => addon.readPush(bound, body), charged);
+
+  return { commands: read.commands, capabilities: read.capabilities, end: read.end };
 }
 
 /** The ref names to match, each followed by a NUL, in one buffer: one argument for the addon however many. */
 const namesBuffer = (names: string[]) => Buffer.from(names.map((n) => `${n}\0`).join(""));
 
-function rustReadFetchV2(addon: Addon): (body: Buffer, meter: Meter) => FetchV2 {
-  return (body, meter) => {
-    const read = rustRead(meter, Infinity, (bound) => ({ ...addon.readFetchV2(bound, body), bound }));
+function rustReadFetchV2(addon: Addon, body: Buffer, meter: Meter, charged: (spent: Spent) => void = untold): FetchV2 {
+  const read = rustRead(meter, Infinity, (bound) => ({ ...addon.readFetchV2(bound, body), bound }), charged);
 
-    if (read.command === "end") return { command: "end" };
+  if (read.command === "end") return { command: "end" };
 
-    if (read.command === "fetch") {
-      const { wants, haves, done, ofsDelta, thinPack, includeTag } = read;
+  if (read.command === "fetch") {
+    const { wants, haves, done, ofsDelta, thinPack, includeTag } = read;
 
-      return { command: "fetch", wants, haves, done, ofsDelta, thinPack, includeTag };
-    }
+    return { command: "fetch", wants, haves, done, ofsDelta, thinPack, includeTag };
+  }
 
-    // The core reads the request again for its prefixes, within the bound it was read in.
-    const prefixes: RefPrefixes = {
-      wanted: (names) => Array.from(rustCall(() => addon.refsWanted(read.bound, body, namesBuffer(names))), (flag) => flag === 1),
-    };
-
-    return { command: "ls-refs", peel: read.peel, symrefs: read.symrefs, unborn: read.unborn, prefixes };
+  // The core reads the request again for its prefixes, charging nothing (the reading was charged
+  // once), within the bound the first reading was given: `read.bound`, from before that reading
+  // was charged, on purpose, so that the second reading reads what the first read.
+  const prefixes: RefPrefixes = {
+    wanted: (names) => Array.from(rustCall(() => addon.refsWanted(read.bound, body, namesBuffer(names))), (flag) => flag === 1),
   };
+
+  return { command: "ls-refs", peel: read.peel, symrefs: read.symrefs, unborn: read.unborn, prefixes };
 }
 
 const fetchV2Shown = (f: FetchV2) => {
@@ -788,78 +852,101 @@ const fetchV2Shown = (f: FetchV2) => {
 /** Two readings of a v2 request agree on its command and all it asks; an ls-refs' prefixes are compared when they are asked which refs they want. */
 const sameFetchV2 = (a: FetchV2, b: FetchV2) => fetchV2Shown(a) === fetchV2Shown(b);
 
-/** An ls-refs' prefixes under `both`: each asking runs both, compares their answers, and gives the Rust's. */
+/** An ls-refs' prefixes under `both`: each asking runs both, compares their answers, and gives the Rust's. Neither charges the meter. */
 function bothPrefixes(ts: RefPrefixes, rust: RefPrefixes, differences: Differences): RefPrefixes {
   return {
     wanted: (names) => {
       const shownFlags = (flags: boolean[]) => names.filter((_, i) => flags[i]).join(" ") || "none";
       const agree = (a: boolean[], b: boolean[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-      return comparedRequest({ call: "refsWanted", kind: "names", size: names.length, agree, show: clipped(shownFlags) }, () => ts.wanted(names), () => rust.wanted(names), differences);
+      return compared({ call: "refsWanted", kind: "names", size: names.length, agree, show: clipped(shownFlags) }, () => ts.wanted(names), () => rust.wanted(names), differences);
     },
   };
 }
 
-function rustReadFetchV1(addon: Addon): (body: Buffer, meter: Meter) => FetchV1 {
-  return (body, meter) => {
-    const { wants, done, ofsDelta, framing } = rustRead(meter, Infinity, (bound) => addon.readFetchV1(bound, body));
+function rustReadFetchV1(addon: Addon, body: Buffer, meter: Meter, charged: (spent: Spent) => void = untold): FetchV1 {
+  const { wants, done, ofsDelta, framing } = rustRead(meter, Infinity, (bound) => addon.readFetchV1(bound, body), charged);
 
-    return { wants, done, ofsDelta, framing };
-  };
+  return { wants, done, ofsDelta, framing };
 }
 
 const framingShown = (f: FetchV1["framing"]) => (f === "raw" ? "raw" : `side-band of ${f.packet}`);
 
 const fetchV1Shown = (f: FetchV1) => `${f.wants.join(" ") || "no want"}${f.done ? ", done" : ""}${f.ofsDelta ? ", ofs-delta" : ""}, ${framingShown(f.framing)}`;
 
+/** What a client asks, read by one implementation or by both. */
+export interface Requests {
+  readPush(body: Buffer, meter: Meter, maxRefBytes: number): Push;
+  readFetchV2(body: Buffer, meter: Meter): FetchV2;
+  readFetchV1(body: Buffer, meter: Meter): FetchV1;
+}
+
+/** What a client asks, read by the Rust. */
+const rustRequests = (addon: Addon): Requests => ({
+  readPush: (body, meter, maxRefBytes) => rustReadPush(addon, body, meter, maxRefBytes),
+  readFetchV2: (body, meter) => rustReadFetchV2(addon, body, meter),
+  readFetchV1: (body, meter) => rustReadFetchV1(addon, body, meter),
+});
+
+/**
+ * What a client asks, read as `both` reads it: by the TypeScript and the Rust, answering with the
+ * Rust's reading and charging the request's meter what the Rust counted, and adding to
+ * `differences` every request on which the two differ, in what they read or in what they charged.
+ * The switch's readings under `both` are these, with its own `differences`; a test may make its
+ * own, to read requests as `both` does without counting them there.
+ */
+export function bothRequests(addon: Addon, differences: Differences): Requests {
+  return {
+    readPush: (body, meter, maxRefBytes) =>
+      comparedRequest(
+        { call: "readPush", kind: "push", size: body.length, agree: samePush, show: clipped(pushShown) },
+        meter,
+        (own) => tsReadPush(body, own, maxRefBytes),
+        (charged) => rustReadPush(addon, body, meter, maxRefBytes, charged),
+        differences,
+      ),
+    readFetchV2: (body, meter) => {
+      let tsPrefixes: RefPrefixes | undefined;
+
+      const ts = (own: Meter) => {
+        const read = tsReadFetchV2(body, own);
+
+        if (read.command === "ls-refs") tsPrefixes = read.prefixes;
+
+        return read;
+      };
+
+      const read = comparedRequest({ call: "readFetchV2", kind: "fetch", size: body.length, agree: sameFetchV2, show: clipped(fetchV2Shown) }, meter, ts, (charged) => rustReadFetchV2(addon, body, meter, charged), differences);
+
+      if (read.command !== "ls-refs") return read;
+
+      // The TypeScript read no ls-refs: the difference is counted already, and the Rust's answers alone.
+      return tsPrefixes === undefined ? read : { ...read, prefixes: bothPrefixes(tsPrefixes, read.prefixes, differences) };
+    },
+    readFetchV1: (body, meter) => {
+      const agree = (a: FetchV1, b: FetchV1) => fetchV1Shown(a) === fetchV1Shown(b);
+
+      return comparedRequest({ call: "readFetchV1", kind: "fetch", size: body.length, agree, show: clipped(fetchV1Shown) }, meter, (own) => tsReadFetchV1(body, own), (charged) => rustReadFetchV1(addon, body, meter, charged), differences);
+    },
+  };
+}
+
+/** The readings of requests GROVE_FORMAT chose: none under `ts`, whose are request.ts's. */
+const requests = addon === undefined ? undefined : mode === "both" ? bothRequests(addon, differences) : rustRequests(addon);
+
 /** A push's commands, as `readPush` in format/request.ts reads them, from the implementation GROVE_FORMAT chose, within the request's meter and `maxRefBytes` of ref updates. */
 export function readPush(body: Buffer, meter: Meter, maxRefBytes: number): Push {
-  if (addon === undefined) return tsReadPush(body, meter, maxRefBytes);
-
-  const rust = () => rustReadPush(addon)(body, meter, maxRefBytes);
-
-  if (mode !== "both") return rust();
-
-  return comparedRequest({ call: "readPush", kind: "push", size: body.length, agree: samePush, show: clipped(pushShown) }, () => tsReadPush(body, meterLeft(meter), maxRefBytes), rust, differences);
+  return requests === undefined ? tsReadPush(body, meter, maxRefBytes) : requests.readPush(body, meter, maxRefBytes);
 }
 
 /** A protocol v2 request, from the implementation GROVE_FORMAT chose, within the request's meter. */
 export function readFetchV2(body: Buffer, meter: Meter): FetchV2 {
-  if (addon === undefined) return tsReadFetchV2(body, meter);
-
-  const rust = () => rustReadFetchV2(addon)(body, meter);
-
-  if (mode !== "both") return rust();
-
-  let tsPrefixes: RefPrefixes | undefined;
-
-  const ts = () => {
-    const read = tsReadFetchV2(body, meterLeft(meter));
-
-    if (read.command === "ls-refs") tsPrefixes = read.prefixes;
-
-    return read;
-  };
-
-  const read = comparedRequest({ call: "readFetchV2", kind: "fetch", size: body.length, agree: sameFetchV2, show: clipped(fetchV2Shown) }, ts, rust, differences);
-
-  if (read.command !== "ls-refs") return read;
-
-  // The TypeScript read no ls-refs: the difference is counted already, and the Rust's answers alone.
-  return tsPrefixes === undefined ? read : { ...read, prefixes: bothPrefixes(tsPrefixes, read.prefixes, differences) };
+  return requests === undefined ? tsReadFetchV2(body, meter) : requests.readFetchV2(body, meter);
 }
 
 /** A protocol v0/v1 fetch, from the implementation GROVE_FORMAT chose, within the request's meter. */
 export function readFetchV1(body: Buffer, meter: Meter): FetchV1 {
-  if (addon === undefined) return tsReadFetchV1(body, meter);
-
-  const rust = () => rustReadFetchV1(addon)(body, meter);
-
-  if (mode !== "both") return rust();
-
-  const agree = (a: FetchV1, b: FetchV1) => fetchV1Shown(a) === fetchV1Shown(b);
-
-  return comparedRequest({ call: "readFetchV1", kind: "fetch", size: body.length, agree, show: clipped(fetchV1Shown) }, () => tsReadFetchV1(body, meterLeft(meter)), rust, differences);
+  return requests === undefined ? tsReadFetchV1(body, meter) : requests.readFetchV1(body, meter);
 }
 
 /**

@@ -825,6 +825,16 @@ pub struct Body<T> {
     pub spent: Bound,
 }
 
+/// A request's body refused: why, and what reading it had counted against its bound by then,
+/// as [`Body::spent`] counts it, which a caller charges as it charges a body read, since the
+/// work was done. A line refused for its length or for the bound is not counted; a line cut
+/// short is, and a request refused for what it asks counts every line read, its flush too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub error: BodyError,
+    pub spent: Bound,
+}
+
 /// What reading `lines`, from `start`, counted against its bound: each line one, the flush too,
 /// and their bytes, which are the bytes read (a flush and a delim take the 4 they count).
 fn spent(lines: &Lines<'_>, start: usize) -> Result<Bound, PktError> {
@@ -850,19 +860,52 @@ fn less(bound: Bound, spent: Bound) -> Result<Bound, PktError> {
     })
 }
 
+/// Two counts, one after the other.
+fn sum(a: Bound, b: Bound) -> Result<Bound, PktError> {
+    let broken = PktError::Invariant("a read counted past its bound");
+
+    Ok(Bound {
+        lines: a.lines.checked_add(b.lines).ok_or(broken)?,
+        bytes: a.bytes.checked_add(b.bytes).ok_or(broken)?,
+    })
+}
+
+/// The pkt-lines of `body` from `start` within `bound`, and what reading them counted; a refusal
+/// with what was counted before it, as [`Refused`] says.
+fn lines_of(body: &[u8], start: usize, bound: Bound) -> Result<(Lines<'_>, Bound), Refused> {
+    let lines = pktline::read_counted(body, start, bound).map_err(|(error, spent)| Refused {
+        error: BodyError::Pkt(error),
+        spent,
+    })?;
+    // Nothing is counted for an invariant broken here: no input reaches it.
+    let counted = spent(&lines, start).map_err(|error| Refused {
+        error: BodyError::Pkt(error),
+        spent: Bound { lines: 0, bytes: 0 },
+    })?;
+
+    Ok((lines, counted))
+}
+
+/// `error`, refused after `spent` was counted.
+fn refused(spent: Bound) -> impl Fn(RequestError) -> Refused {
+    move |error| Refused {
+        error: BodyError::Request(error),
+        spent,
+    }
+}
+
 /// Reads a push's body: its commands, as [`push_commands`] reads them, from the pkt-lines up to
 /// the first flush, within `bound`. The pack begins at `end`. The commands borrow from `body`.
 ///
 /// # Errors
 ///
-/// [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
+/// [`Refused`], with [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
 /// [`BodyError::Request`] with [`push_commands`]' errors.
-pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, BodyError> {
-    let lines = pktline::read(body, 0, bound)?;
-    let spent = spent(&lines, 0)?;
+pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, Refused> {
+    let (lines, spent) = lines_of(body, 0, bound)?;
 
     Ok(Body {
-        request: push_commands(&lines)?,
+        request: push_commands(&lines).map_err(refused(spent))?,
         end: lines.end,
         spent,
     })
@@ -873,14 +916,13 @@ pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, Bo
 ///
 /// # Errors
 ///
-/// [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
+/// [`Refused`], with [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
 /// [`BodyError::Request`] with [`v2`]'s errors.
-pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, BodyError> {
-    let lines = pktline::read(body, 0, bound)?;
-    let spent = spent(&lines, 0)?;
+pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, Refused> {
+    let (lines, spent) = lines_of(body, 0, bound)?;
 
     Ok(Body {
-        request: v2(&lines)?,
+        request: v2(&lines).map_err(refused(spent))?,
         end: lines.end,
         spent,
     })
@@ -893,29 +935,38 @@ pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, BodyError> {
 ///
 /// # Errors
 ///
-/// [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
-/// [`BodyError::Request`] with [`v1`]'s errors.
-pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, BodyError> {
-    let wants = pktline::read(body, 0, bound)?;
-    let first = spent(&wants, 0)?;
-    let negotiation = if wants.flushed && !wants.lines.is_empty() {
-        pktline::read(body, wants.end, less(bound, first)?)?
+/// [`Refused`], with [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
+/// [`BodyError::Request`] with [`v1`]'s errors; a refusal in the negotiation counts the wants'
+/// lines too.
+pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, Refused> {
+    let (wants, first) = lines_of(body, 0, bound)?;
+    let broken = |error| Refused {
+        error: BodyError::Pkt(error),
+        spent: first,
+    };
+    let (negotiation, then) = if wants.flushed && !wants.lines.is_empty() {
+        match lines_of(body, wants.end, less(bound, first).map_err(broken)?) {
+            Ok(read) => read,
+            Err(r) => {
+                return Err(Refused {
+                    spent: sum(first, r.spent).map_err(broken)?,
+                    ..r
+                });
+            }
+        }
     } else {
-        Lines {
+        let none = Lines {
             lines: Vec::new(),
             end: wants.end,
             flushed: false,
-        }
+        };
+
+        (none, Bound { lines: 0, bytes: 0 })
     };
-    let then = spent(&negotiation, wants.end)?;
-    let broken = PktError::Invariant("a read counted past its bound");
-    let spent = Bound {
-        lines: first.lines.checked_add(then.lines).ok_or(broken)?,
-        bytes: first.bytes.checked_add(then.bytes).ok_or(broken)?,
-    };
+    let spent = sum(first, then).map_err(broken)?;
 
     Ok(Body {
-        request: v1(&wants, &negotiation)?,
+        request: v1(&wants, &negotiation).map_err(refused(spent))?,
         end: negotiation.end,
         spent,
     })

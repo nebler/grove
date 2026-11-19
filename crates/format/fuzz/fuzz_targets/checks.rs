@@ -162,12 +162,19 @@ fn prefixes_match_as_a_search_does(lines: &[Line<'_>], matches: impl Fn(&[u8]) -
 }
 
 /// That each body reader gives what its two steps give, apart, and counts within `BOUND`: as
-/// many bytes as it read, to `end`, for it reads from the start.
+/// many bytes as it read, to `end`, for it reads from the start; a refusal of what the lines ask
+/// counts all of them, and any refusal counts within `BOUND`.
 fn bodies_read_as_their_parts_do(data: &[u8]) {
     let within = |end: usize, spent: Bound| {
         assert!(spent.lines <= BOUND.lines && spent.bytes <= BOUND.bytes);
         assert_eq!(spent.bytes, end);
     };
+    let all = |lines: &pktline::Lines<'_>| Bound {
+        lines: lines.lines.len() + usize::from(lines.flushed),
+        bytes: lines.end,
+    };
+    let refused_within =
+        |spent: Bound| assert!(spent.lines <= BOUND.lines && spent.bytes <= BOUND.bytes);
     let first = pktline::read(data, 0, BOUND);
 
     match (read_push(data, BOUND), &first) {
@@ -175,8 +182,17 @@ fn bodies_read_as_their_parts_do(data: &[u8]) {
             assert_eq!(Ok(request), push_commands(lines));
             within(end, spent);
         }
-        (Err(e), Ok(lines)) => assert_eq!(Err(e), push_commands(lines).map_err(Into::into).map(drop)),
-        (Err(e), Err(pkt)) => assert_eq!(e, (*pkt).into()),
+        (Err(e), Ok(lines)) => {
+            assert_eq!(
+                Err(e.error),
+                push_commands(lines).map_err(Into::into).map(drop)
+            );
+            assert_eq!(e.spent, all(lines));
+        }
+        (Err(e), Err(pkt)) => {
+            assert_eq!(e.error, (*pkt).into());
+            refused_within(e.spent);
+        }
         (Ok(_), Err(_)) => panic!("a push read from lines that are not read"),
     }
 
@@ -185,13 +201,25 @@ fn bodies_read_as_their_parts_do(data: &[u8]) {
             assert_eq!(Ok(request), v2(lines));
             within(end, spent);
         }
-        (Err(e), Ok(lines)) => assert_eq!(Err(e), v2(lines).map_err(Into::into).map(drop)),
-        (Err(e), Err(pkt)) => assert_eq!(e, (*pkt).into()),
+        (Err(e), Ok(lines)) => {
+            assert_eq!(Err(e.error), v2(lines).map_err(Into::into).map(drop));
+            assert_eq!(e.spent, all(lines));
+        }
+        (Err(e), Err(pkt)) => {
+            assert_eq!(e.error, (*pkt).into());
+            refused_within(e.spent);
+        }
         (Ok(_), Err(_)) => panic!("a v2 request read from lines that are not read"),
     }
 
     // Its negotiation is read only after wants and their flush, within what the wants left.
-    if let Ok(Body { request, end, spent }) = read_v1(data, BOUND) {
+    let v1_read = read_v1(data, BOUND);
+
+    if let Err(e) = &v1_read {
+        refused_within(e.spent);
+    }
+
+    if let Ok(Body { request, end, spent }) = v1_read {
         let wants = first.expect("wants read");
 
         if wants.flushed && !wants.lines.is_empty() {
