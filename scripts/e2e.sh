@@ -314,14 +314,17 @@ hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
 echo "not gzip" > nogz.req
 check "a body that isn't gzip: 400, for a fetch and a push" '[ "$(post $RQ $LR upload-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ] && [ "$(post $LT $LR receive-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ]'
-# 700 MiB for one reader, the TypeScript's or the Rust's. Under both, the two read each request in
-# turn, and the switch keeps every base the Rust's reading was given until the TypeScript's has
-# read them too, and inflates each body the Rust hands on to compare it: the same requests
-# through Repository.receive (crates/format-napi/scripts/hostile-memory.ts, three runs a mode)
-# grew a process's peak by at most 1,018 MiB under ts, 889 under rust and 1,915 under both (on
-# macOS, 2026-11-19), 1.9 times the larger of the two, and up to 2.3 times in earlier runs; so
-# 700 times 2.4, rounded down to 1,700.
-case $FORMAT in both) BOUND=1700 ;; *) BOUND=700 ;; esac
+# 700 MiB for one reader, the TypeScript's or the Rust's: the bound the server's runs of the
+# TypeScript set (2026-11-17, e2e-result.txt: 390 MiB before, 567 after). A Mac cannot reproduce
+# it: crates/format-napi/scripts/hostile-memory.ts sends the same requests to a fresh process
+# through Repository.receive, which grows by more (about 1,018 MiB under ts), so only its ratios
+# between the modes carry over. Under both, the two read each request in turn, and the switch
+# keeps every base the Rust's reading was given until the TypeScript's has read them too, and
+# inflates each body the Rust hands on to compare it. On macOS (2026-11-19, three runs a mode, run
+# twice) a process's peak grew by 1,017 to 1,019 MiB under ts, 728 to 889 under rust and 1,797 to
+# 1,950 under both: at most 1.92 times the larger of the other two (1,950 / 1,017), and up to 2.3
+# times in earlier runs. So under both the bound is 700 times 2.4: 1,680.
+case $FORMAT in both) BOUND=1680 ;; *) BOUND=700 ;; esac
 H1=$(hwm); echo "   grove's peak memory under $FORMAT: $H0 MiB before, $H1 MiB after, bound $BOUND MiB"
 check "the server stayed up, and its peak memory grew by under $BOUND MiB ($FORMAT)" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt $BOUND ]'
 hostile dangling > dg.req; post $LT $LR receive-pack dg.req > dg.out
