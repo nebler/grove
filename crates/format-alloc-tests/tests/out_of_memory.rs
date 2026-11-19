@@ -660,7 +660,12 @@ fn a_commits_and_a_tags_check_allocate_nothing() {
 
 #[test]
 fn a_gitmodules_value_it_cannot_hold_is_out_of_memory() {
-    let blob = [&b"[core]\n\tx = "[..], &vec![b'a'; 128 << 10], b"\n"].concat();
+    let blob = [
+        &b"[submodule \"x\"]\n\turl = "[..],
+        &vec![b'a'; 128 << 10],
+        b"\n",
+    ]
+    .concat();
 
     assert_eq!(fsck::check_special(Special::Gitmodules, &blob), Ok(()));
 
@@ -669,6 +674,18 @@ fn a_gitmodules_value_it_cannot_hold_is_out_of_memory() {
     });
 
     assert_eq!(checked, Err(FsckError::OutOfMemory));
+}
+
+#[test]
+fn a_gitmodules_value_no_check_reads_is_read_without_an_allocation() {
+    let value = vec![b'a'; 256 << 10];
+
+    for key in [&b"[core]\n\turl = "[..], b"[submodule \"x\"]\n\tunused = "] {
+        let blob = [key, &value, b"\n"].concat();
+        let checked = refusing(1, 0, || fsck::check_special(Special::Gitmodules, &blob));
+
+        assert_eq!(checked, Ok(()));
+    }
 }
 
 /// `lines` as pkt-lines and a flush, and read back.

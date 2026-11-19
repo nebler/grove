@@ -12,8 +12,9 @@
 //! of under 2,048 bytes from a file of at most 100 MiB (`attr.h`).
 //!
 //! The parser keeps nothing that grows with the blob but the value it is reading, and only the
-//! value of a key it checks; a section's name is checked as it is read, once however many keys
-//! follow it.
+//! value of a key it checks (a `url`, `path` or `update` in a submodule's section whose name git
+//! allows): any other value is read, not kept. A section's name is checked as it is read, once
+//! however many keys follow it.
 //!
 //! git reads these bytes through a `char`, which is signed on x86 and Apple's arm64 and
 //! unsigned on Linux's arm64, and two bytes read differently: a BOM (EF BB BF) at the start,
@@ -163,11 +164,14 @@ fn read_config(blob: &[u8]) -> Result<(), FsckError> {
                 None => return Ok(()),
             }
         } else if c.is_ascii_alphabetic() {
-            let Some((key, has_value)) = key_value(&mut s, c, &mut value)? else {
-                return Ok(());
-            };
+            // Only in a submodule's section whose name git allows is a value looked at.
+            let keep = matches!(section, Section::Submodule { good: true, .. });
 
-            check_key(section, key, has_value.then_some(&value[..]), start)?;
+            match key_value(&mut s, c, keep, &mut value)? {
+                KeyLine::Bare(key) => check_key(section, key, None, start)?,
+                KeyLine::Valued(key) => check_key(section, key, Some(&value), start)?,
+                KeyLine::Broken => return Ok(()),
+            }
         } else {
             return Ok(());
         }
@@ -203,14 +207,25 @@ fn check_key(
     }
 }
 
+/// What [`key_value`] read of a line that starts with a key.
+enum KeyLine {
+    /// The key alone on its line.
+    Bare(Key),
+    /// The key and a value, which is in the caller's buffer if it was kept.
+    Valued(Key),
+    /// A line git cannot parse: git stops reading there.
+    Broken,
+}
+
 /// git's `get_value`: the rest of a key that starts with `first`, then `= value` or the end of
-/// the line. Which key it is, and whether it has a value, which is then in `value`; `None` at
-/// git's parse error.
+/// the line. The value is put in `value` if `keep` is true and the key is one fsck checks;
+/// otherwise it is read and `value` left empty.
 fn key_value(
     s: &mut Source<'_>,
     first: u8,
+    keep: bool,
     value: &mut Vec<u8>,
-) -> Result<Option<(Key, bool)>, FsckError> {
+) -> Result<KeyLine, FsckError> {
     // The longest key checked is 6 bytes: a longer one is some other key, and is not kept.
     let mut name = [0u8; 6];
     let mut len = 0usize;
@@ -247,34 +262,45 @@ fn key_value(
     }
 
     if c == b'\n' {
-        return Ok(Some((key, false)));
+        return Ok(KeyLine::Bare(key));
     }
 
-    if c != b'=' || !parse_value(s, value)? {
-        return Ok(None);
+    value.clear();
+
+    let kept = (keep && key != Key::Other).then_some(value);
+
+    if c != b'=' || !parse_value(s, kept)? {
+        return Ok(KeyLine::Broken);
     }
 
-    Ok(Some((key, true)))
+    Ok(KeyLine::Valued(key))
 }
 
-/// Adds `c` to the value being read.
-fn push(value: &mut Vec<u8>, c: u8) -> Result<(), FsckError> {
-    value.try_reserve(1).map_err(|_| FsckError::OutOfMemory)?;
-    value.push(c);
+/// Adds `c` to the value being read, which is `len` bytes long: counts it, and keeps it if the
+/// value is kept.
+fn push(value: &mut Option<&mut Vec<u8>>, len: &mut usize, c: u8) -> Result<(), FsckError> {
+    *len = len
+        .checked_add(1)
+        .ok_or(FsckError::Invariant("a value longer than its blob"))?;
+
+    if let Some(value) = value {
+        value.try_reserve(1).map_err(|_| FsckError::OutOfMemory)?;
+        value.push(c);
+    }
 
     Ok(())
 }
 
 /// git's `parse_value`: quotes, escapes (`\t`, `\b`, `\n`, `\\`, `\"` and a line break),
-/// comments, and spaces trimmed at both ends, into `value`. False at git's parse error: a
-/// quote left open or an unknown escape.
-fn parse_value(s: &mut Source<'_>, value: &mut Vec<u8>) -> Result<bool, FsckError> {
+/// comments, and spaces trimmed at both ends, into `value` if it is given (and empty); otherwise
+/// the value is only read. False at git's parse error: a quote left open or an unknown escape.
+fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bool, FsckError> {
     let mut quote = false;
     let mut comment = false;
+    // The value's length so far, whether it is kept or not.
+    let mut len = 0;
     // Where the spaces at the end begin, as git's trim_len: 0 while there are none.
     let mut trim = 0;
-
-    value.clear();
 
     loop {
         let c = s.next();
@@ -284,7 +310,9 @@ fn parse_value(s: &mut Source<'_>, value: &mut Vec<u8>) -> Result<bool, FsckErro
                 return Ok(false);
             }
 
-            if trim != 0 {
+            if let Some(value) = value
+                && trim != 0
+            {
                 value.truncate(trim);
             }
 
@@ -297,12 +325,12 @@ fn parse_value(s: &mut Source<'_>, value: &mut Vec<u8>) -> Result<bool, FsckErro
 
         if is_space(c) && !quote {
             if trim == 0 {
-                trim = value.len();
+                trim = len;
             }
 
             // Spaces before the value are skipped.
-            if !value.is_empty() {
-                push(value, c)?;
+            if len != 0 {
+                push(&mut value, &mut len, c)?;
             }
 
             continue;
@@ -326,10 +354,10 @@ fn parse_value(s: &mut Source<'_>, value: &mut Vec<u8>) -> Result<bool, FsckErro
                     _ => return Ok(false),
                 };
 
-                push(value, escaped)?;
+                push(&mut value, &mut len, escaped)?;
             }
             b'"' => quote = !quote,
-            _ => push(value, c)?,
+            _ => push(&mut value, &mut len, c)?,
         }
     }
 }
