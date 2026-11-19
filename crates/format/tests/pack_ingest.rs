@@ -264,11 +264,52 @@ fn kept_by_git_thin(thin: &[u8], git: &Git, mine: &Objects) -> Vec<Kept> {
         .collect()
 }
 
+/// The base of the first delta in `thin` whose base is not in it, from git: `index-pack
+/// --fix-thin` completes the pack, appending the bases after the thin pack's entries, and
+/// `verify-pack -v` lists each entry with its offset and a delta's base.
+fn first_base_outside(thin: &[u8], git: &Git) -> ObjectId {
+    let completed = git.copy();
+    let file = completed.dir.join("thin.pack");
+
+    completed.bytes(
+        thin,
+        &[
+            "index-pack",
+            "--stdin",
+            "--fix-thin",
+            file.to_str().unwrap(),
+        ],
+    );
+
+    let listed = completed.run(&["verify-pack", "-v", file.to_str().unwrap()]);
+    // id, type, size, size in pack, offset, and for a delta its depth and base.
+    let mut entries: Vec<(usize, ObjectId, Option<ObjectId>)> = listed
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let id = ObjectId::from_hex(f.first()?.as_bytes())?;
+            let base = f.get(6).and_then(|b| ObjectId::from_hex(b.as_bytes()));
+
+            Some((f.get(4)?.parse().ok()?, id, base))
+        })
+        .collect();
+
+    entries.sort();
+    entries.truncate(u32::from_be_bytes(thin[8..12].try_into().unwrap()) as usize);
+
+    let inside: Vec<ObjectId> = entries.iter().map(|e| e.1).collect();
+
+    entries
+        .iter()
+        .find_map(|e| e.2.filter(|base| !inside.contains(base)))
+        .unwrap()
+}
+
 #[test]
 fn refuses_a_thin_pack_whose_base_is_withheld_naming_the_first_one_asked_for() {
     let git = history_with_deltas();
     let thin = git.pack(&["main", "^main~1"], &["--thin"]);
-    let first = read_all(&thin, &git.objects(), NO_LIMITS).unwrap().asked[0];
+    let first = first_base_outside(&thin, &git);
 
     assert_eq!(
         ingest_all(&thin, &BTreeMap::new(), 8 << 20).err(),

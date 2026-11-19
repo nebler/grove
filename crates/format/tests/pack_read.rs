@@ -329,8 +329,9 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
 
 /// Reads a mutated `pack`, answering its bases from `objects`: true if it is read, false if it
 /// is refused. Either may be right; a panic fails the test. What is read is what a pack must
-/// make: each object's id is the hash of its type and data, and as many objects as the header
-/// counts.
+/// make: each object handed on is one git made, its id, type and data as `git cat-file` gave
+/// them (a mutation either leaves an object as it was or breaks it), and as many objects as the
+/// header counts.
 fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
     let Ok(mut reader) = Reader::new(pack, limits) else {
         return false;
@@ -340,7 +341,7 @@ fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
     loop {
         match reader.next() {
             Ok(Step::Object(o)) => {
-                assert_eq!(o.id, hash(o.kind, &o.data));
+                assert_eq!(objects.get(&o.id), Some(&(o.kind, o.data)), "{}", o.id);
                 handed_on += 1;
             }
             Ok(Step::NeedBase(id)) => {
