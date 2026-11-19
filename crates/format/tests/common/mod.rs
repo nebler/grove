@@ -44,15 +44,24 @@ pub(crate) struct Git {
 }
 
 impl Git {
+    /// A repository in a new directory no other test has: `create_dir` makes a directory only
+    /// where none is, atomically, so a name another test (in this binary or another, or a
+    /// directory a failed run kept) holds already is passed over for the next.
     pub(crate) fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "grove-format-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = loop {
+            let dir = std::env::temp_dir().join(format!(
+                "grove-format-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
 
-        std::fs::create_dir_all(&dir).unwrap();
+            match std::fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("{}: {e}", dir.display()),
+            }
+        };
 
         let git = Self { dir };
 
@@ -70,6 +79,12 @@ impl Git {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> std::process::Output {
+        // What git was given, kept beside the repository, so that a test that fails leaves it
+        // there with the repository (see `Drop`): a pack git was asked to index, for one.
+        if !input.is_empty() {
+            std::fs::write(self.dir.join("last-input"), input).unwrap();
+        }
+
         let mut child = Command::new("git")
             .args(args)
             .current_dir(&self.dir)
@@ -123,14 +138,20 @@ impl Git {
         out
     }
 
-    /// Runs git with `input` on stdin; its stdout, or `Err` with its stderr if it fails.
+    /// Runs git with `input` on stdin; its stdout, or `Err` with its exit status, its stderr
+    /// and where the repository is (kept if the test fails), if it fails.
     pub(crate) fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
         let out = self.output(input, args, &[]);
 
         if out.status.success() {
             Ok(out.stdout)
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+            Err(format!(
+                "git {args:?} in {}: {}: {}",
+                self.dir.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ))
         }
     }
 
@@ -303,8 +324,14 @@ impl Base {
 
 /// git's verdict on an object of type `kind`, as `fsck-oracle.ts` asks for it: in a copy of
 /// `template`, which holds the base, with `blobs` written too, does a ref at the object pass
-/// `update-ref` (which reads what it names) and `git fsck --strict`?
-pub(crate) fn git_accepts(template: &Git, kind: ObjectType, data: &[u8], blobs: &[&[u8]]) -> bool {
+/// `update-ref` (which reads what it names) and `git fsck --strict`? `Err` holds the command
+/// that refused it, its exit status and its stderr.
+pub(crate) fn git_accepts(
+    template: &Git,
+    kind: ObjectType,
+    data: &[u8],
+    blobs: &[&[u8]],
+) -> Result<(), String> {
     let git = template.copy();
 
     for blob in blobs {
@@ -323,22 +350,22 @@ pub(crate) fn git_accepts(template: &Git, kind: ObjectType, data: &[u8], blobs: 
         ],
     );
 
-    git.output(b"", &["update-ref", "refs/tags/x", &id], &[])
-        .status
-        .success()
-        && git
-            .output(b"", &["fsck", "--strict", "--no-dangling"], &[])
-            .status
-            .success()
+    git.try_bytes(b"", &["update-ref", "refs/tags/x", &id])
+        .and_then(|_| git.try_bytes(b"", &["fsck", "--strict", "--no-dangling"]))
+        .map(|_| ())
 }
 
 fn path(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+// A repository is removed with its value, unless the test is failing: then it is kept, with
+// the last input git was given, and its place printed, so what git did can be looked at.
 impl Drop for Git {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+        if std::thread::panicking() {
+            eprintln!("kept, as the test failed: {}", self.dir.display());
+        } else if let Err(e) = std::fs::remove_dir_all(&self.dir) {
             eprintln!("could not remove {}: {e}", self.dir.display());
         }
     }

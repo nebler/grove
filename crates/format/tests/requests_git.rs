@@ -77,8 +77,8 @@ fn crate_reads(service: Service, body: &[u8]) -> bool {
 }
 
 /// Whether git's server reads `body` to the end: its exit status, 0 or git's 128 for a request
-/// it refuses.
-fn git_reads(git: &Git, service: Service, body: &[u8]) -> bool {
+/// it refuses, which is `Err` with git's stderr.
+fn git_reads(git: &Git, service: Service, body: &[u8]) -> Result<(), String> {
     let (args, env): (&[&str], &[(&str, &str)]) = match service {
         Service::V2 => (
             &["upload-pack", "--stateless-rpc", "."],
@@ -90,9 +90,18 @@ fn git_reads(git: &Git, service: Service, body: &[u8]) -> bool {
     let out = git.output(body, args, env);
     let status = out.status.code().unwrap();
 
-    assert!(status == 0 || status == 128, "git exited {status}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
 
-    status == 0
+    assert!(
+        status == 0 || status == 128,
+        "git exited {status}: {stderr}"
+    );
+
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("git exited {status}: {stderr}"))
+    }
 }
 
 /// The requests, by name: which service, and the lines.
@@ -437,10 +446,8 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
         let lines: Vec<String> = lines.iter().map(|l| l.replace("$U", &upper)).collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let request = body(&lines, &commit.to_hex());
-        let (theirs, ours) = (
-            git_reads(&git, *service, &request),
-            crate_reads(*service, &request),
-        );
+        let said = git_reads(&git, *service, &request);
+        let (theirs, ours) = (said.is_ok(), crate_reads(*service, &request));
         let expected = if GROVE_REFUSES.contains(what) {
             (true, false)
         } else {
@@ -448,7 +455,7 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
         };
 
         if (theirs, ours) != expected {
-            wrong.push(format!("{what}: git {theirs}, the crate {ours}"));
+            wrong.push(format!("{what}: git {theirs} ({said:?}), the crate {ours}"));
         }
     }
 
@@ -589,7 +596,9 @@ fn receive_pack_takes(git: &Git, commit: &str, pack: &[u8], name: &str, deleting
         out.status.success()
             && (report.contains(&format!("ok {name}\n"))
                 || report.contains(&format!("ng {name} "))),
-        "{name:?}: {report}"
+        "{name:?}: {}: {report}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
 
     !report.contains(&format!("ng {name} funny refname\n"))

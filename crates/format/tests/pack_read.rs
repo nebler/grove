@@ -209,11 +209,10 @@ fn refuses_an_entry_that_is_not_the_size_its_header_says_as_git_does() {
     assert_eq!(zlib(&lying_pack(1, b"hi")), ZlibError::TooLarge { size: 1 });
 
     for pack in [lying_pack(1000, b"hi"), lying_pack(1, b"hi")] {
-        assert!(
-            Git::new()
-                .try_bytes(&pack, &["index-pack", "--stdin"])
-                .is_err()
-        );
+        let git = Git::new();
+        let indexed = git.try_bytes(&pack, &["index-pack", "--stdin"]);
+
+        assert!(indexed.is_err(), "git indexed it in {}", git.dir.display());
     }
 }
 
@@ -366,13 +365,18 @@ fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
     }
 }
 
-/// What `git index-pack --stdin --fix-thin` says of `pack` in a repository that has `has`.
-fn git_fixes_thin(pack: &[u8], has: &[u8]) -> Result<(), String> {
+/// What `git index-pack --stdin --fix-thin` says of `pack` in a repository that has `has`, and
+/// the repository, which a failing test keeps.
+fn git_fixes_thin(pack: &[u8], has: &[u8]) -> (Result<(), String>, Git) {
     let git = Git::new();
 
     git.bytes(has, &["hash-object", "-w", "--stdin"]);
-    git.try_bytes(pack, &["index-pack", "--stdin", "--fix-thin"])
-        .map(|_| ())
+
+    let fixed = git
+        .try_bytes(pack, &["index-pack", "--stdin", "--fix-thin"])
+        .map(|_| ());
+
+    (fixed, git)
 }
 
 #[test]
@@ -394,10 +398,18 @@ fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_doe
 
         assert_eq!(read.asked, ids(asked), "{made:?}");
         assert_eq!(read.order, ids(order), "{made:?}");
-        assert_eq!(git_fixes_thin(&pack, &blobs[0].1), Ok(()), "{made:?}");
+        let (fixed, _git) = git_fixes_thin(&pack, &blobs[0].1);
+
+        assert_eq!(fixed, Ok(()), "{made:?}");
 
         // Without a: refused, by git and here, for the first base the caller lacked.
-        assert!(git_fixes_thin(&pack, b"other").is_err(), "{made:?}");
+        let (fixed, git) = git_fixes_thin(&pack, b"other");
+
+        assert!(
+            fixed.is_err(),
+            "{made:?}: git fixed it in {}",
+            git.dir.display()
+        );
         assert_eq!(
             read_all(&pack, &BTreeMap::new(), NO_LIMITS).err(),
             Some(ReadError::MissingBase(ids(&asked[..1])[0])),
@@ -453,15 +465,43 @@ fn empty_blob_with_header(header: &[u8]) -> Vec<u8> {
 
 /// What git makes of `pack`: whether `git index-pack --stdin` takes it, and then whether
 /// `git cat-file -p` reads `id` back.
-fn git_indexes_and_reads(pack: &[u8], id: ObjectId) -> (bool, bool) {
+fn git_indexes_and_reads(pack: &[u8], id: ObjectId) -> GitRead {
     let git = Git::new();
-    let indexed = git.try_bytes(pack, &["index-pack", "--stdin"]).is_ok();
+    let indexed = git.try_bytes(pack, &["index-pack", "--stdin"]).map(|_| ());
     let read = indexed
-        && git
-            .try_bytes(b"", &["cat-file", "-p", &id.to_hex()])
-            .is_ok();
+        .clone()
+        .and_then(|()| git.try_bytes(b"", &["cat-file", "-p", &id.to_hex()]))
+        .map(|_| ());
 
-    (indexed, read)
+    GitRead { indexed, read, git }
+}
+
+/// What `git index-pack` and then `git cat-file` said of a pack: each `Err` holds git's exit
+/// status and stderr. It holds the repository, so a test whose assertion about it fails leaves
+/// the repository, and the pack, where the message says.
+struct GitRead {
+    indexed: Result<(), String>,
+    read: Result<(), String>,
+    git: Git,
+}
+
+impl GitRead {
+    /// Whether git indexed the pack, and whether it read the object back.
+    fn verdict(&self) -> (bool, bool) {
+        (self.indexed.is_ok(), self.read.is_ok())
+    }
+}
+
+impl std::fmt::Display for GitRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "index-pack: {:?}; cat-file: {:?}; the pack is {}",
+            self.indexed,
+            self.read,
+            self.git.dir.join("last-input").display()
+        )
+    }
 }
 
 #[test]
@@ -473,7 +513,9 @@ fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back()
     for len in [2, 8, 9] {
         let pack = empty_blob_with_header(&padded(len));
 
-        assert_eq!(git_indexes_and_reads(&pack, empty), (true, true), "{len}");
+        let git = git_indexes_and_reads(&pack, empty);
+
+        assert_eq!(git.verdict(), (true, true), "{len}: {git}");
         assert_eq!(read(&pack).unwrap().order, [empty], "{len}");
     }
 
@@ -482,7 +524,9 @@ fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back()
     for len in [10, 12] {
         let pack = empty_blob_with_header(&padded(len));
 
-        assert_eq!(git_indexes_and_reads(&pack, empty), (true, false), "{len}");
+        let git = git_indexes_and_reads(&pack, empty);
+
+        assert_eq!(git.verdict(), (true, false), "{len}: {git}");
         assert_eq!(
             read(&pack).err(),
             Some(ReadError::NumberTooLong { offset: 12 }),
@@ -528,7 +572,9 @@ fn reads_a_deltas_sizes_with_any_padding_and_refuses_a_bit_past_the_64th_as_git_
             hello_world_with_sizes(&padded(5, len), &[12]),
             hello_world_with_sizes(&[5], &padded(12, len)),
         ] {
-            assert_eq!(git_indexes_and_reads(&pack, world), (true, true), "{len}");
+            let git = git_indexes_and_reads(&pack, world);
+
+            assert_eq!(git.verdict(), (true, true), "{len}: {git}");
             assert!(read(&pack).unwrap().objects.contains_key(&world), "{len}");
         }
     }
@@ -541,11 +587,9 @@ fn reads_a_deltas_sizes_with_any_padding_and_refuses_a_bit_past_the_64th_as_git_
     for size in [bit_64, bit_70] {
         let pack = hello_world_with_sizes(&size, &[12]);
 
-        assert_eq!(
-            git_indexes_and_reads(&pack, world),
-            (false, false),
-            "{size:x?}"
-        );
+        let git = git_indexes_and_reads(&pack, world);
+
+        assert_eq!(git.verdict(), (false, false), "{size:x?}: {git}");
         assert!(
             matches!(
                 read(&pack).err(),
@@ -590,11 +634,13 @@ fn refuses_an_ofs_delta_distance_of_8_or_9_bytes_as_git_does() {
         .concat();
         let pack = signed(&body);
 
+        let git = Git::new();
+        let indexed = git.try_bytes(&pack, &["index-pack", "--stdin"]);
+
         assert!(
-            Git::new()
-                .try_bytes(&pack, &["index-pack", "--stdin"])
-                .is_err(),
-            "{len}"
+            indexed.is_err(),
+            "{len}: git indexed it in {}",
+            git.dir.display()
         );
         assert_eq!(read(&pack).err(), Some(want), "{len}");
     }
@@ -691,7 +737,9 @@ fn refuses_a_pack_over_its_own_length_before_its_checksum_however_little_it_make
     *broken.last_mut().unwrap() ^= 1;
 
     assert_eq!(pack.len(), 1_000_044);
-    assert_eq!(git_indexes_and_reads(&pack, empty), (true, true));
+    let git = git_indexes_and_reads(&pack, empty);
+
+    assert_eq!(git.verdict(), (true, true), "{git}");
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), at).unwrap().order,
         [empty]

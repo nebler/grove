@@ -751,7 +751,7 @@ fn crate_accepts(c: &Case) -> bool {
 }
 
 /// Each case's verdict from git and from the crate, a few cases at a time.
-fn judged(template: &Git, cases: &[Case]) -> Vec<(String, bool, bool)> {
+fn judged(template: &Git, cases: &[Case]) -> Vec<(String, Result<(), String>, bool)> {
     cases
         .chunks(8)
         .flat_map(|chunk| {
@@ -779,10 +779,12 @@ fn judged(template: &Git, cases: &[Case]) -> Vec<(String, bool, bool)> {
 
 /// The cases where the crate's verdict is not git's, other than those named as such; and those
 /// named whose verdicts are not as named, so a stale name fails too.
-fn disagreements(verdicts: &[(String, bool, bool)]) -> Vec<String> {
+fn disagreements(verdicts: &[(String, Result<(), String>, bool)]) -> Vec<String> {
     verdicts
         .iter()
-        .filter_map(|(what, git, ours)| {
+        .filter_map(|(what, said, ours)| {
+            let git = &said.is_ok();
+
             let expected = if STRICTER.contains(&what.as_str()) {
                 (true, false)
             } else if BY_PLATFORM.contains(&what.as_str()) {
@@ -793,7 +795,8 @@ fn disagreements(verdicts: &[(String, bool, bool)]) -> Vec<String> {
                 (*git, *git)
             };
 
-            ((*git, *ours) != expected).then(|| format!("{what}: git {git}, the crate {ours}"))
+            ((*git, *ours) != expected)
+                .then(|| format!("{what}: git {git} ({said:?}), the crate {ours}"))
         })
         .collect()
 }
