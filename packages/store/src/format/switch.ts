@@ -174,14 +174,17 @@ const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
 const STEP_BYTES = 8 << 20;
 
 /**
- * A store's setting as the core takes it. The addon refuses a limit past what its field holds
- * (napi.bad_number) and stays strict; a setting larger than that, Infinity included, is clamped
- * here to the largest the core takes, which no read can reach: no JavaScript number counts bytes
- * exactly past 2^53 - 1, and no pack's header counts more than 2^32 - 1 objects.
+ * A store's setting as the core takes it. The addon refuses a limit that is not a whole number,
+ * or past what its field holds (napi.bad_number), and stays strict. A fraction is floored here:
+ * every size and count the store compares with a limit is a whole number, so one is within 2.5
+ * exactly when it is within 2, as the TypeScript finds it. A setting larger than the core takes,
+ * Infinity included, is clamped to the largest it takes, which no read can reach: no JavaScript
+ * number counts bytes exactly past 2^53 - 1, and no pack's header counts more than 2^32 - 1
+ * objects. A negative or NaN setting is left for the addon to refuse.
  */
-const bytesLimit = (n: number) => Math.min(n, NO_LIMIT_BYTES);
+const bytesLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_BYTES);
 
-const objectsLimit = (n: number) => Math.min(n, NO_LIMIT_OBJECTS);
+const objectsLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_OBJECTS);
 
 /**
  * The core's limits for a read with the store's `limits` and `meter`, so that the same pushes are

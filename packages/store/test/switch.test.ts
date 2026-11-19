@@ -11,8 +11,10 @@ import { InputError, LimitError } from "../src/errors.js";
 import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
 import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, modeOf, rustIngestPack, sameProblem, translated } from "../src/format/switch.js";
+import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
+import { memorySql } from "./sqlite.js";
 
 const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 const WRONG = "0123456789012345678901234567890123456789";
@@ -168,6 +170,31 @@ describe("a store's limits past what the core takes", () => {
     const n = await rustIngestPack(addon)(pack([blobEntry(Buffer.from("x\n"))]), async () => null, async (o) => void stored.push(o.oid), huge, meterOf());
 
     assert.deepEqual({ n, stored }, { n: 1, stored: [tsHashObject("blob", Buffer.from("x\n"))] });
+  });
+});
+
+describe("a store's limit that is a fraction", () => {
+  const limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+  const twoBytes = pack([blobEntry(Buffer.from("x\n"))]);
+
+  const pushed = async (over: Partial<typeof limits>, meter = meterOf()) => {
+    const repo = new Repository(memorySql(), { limits: { ...limits, ...over } });
+
+    await repo.init({ defaultBranch: "main" });
+
+    return (await repo.receive(twoBytes, [], meter)).unpack;
+  };
+
+  test("is taken as the whole number below it in every mode: a per-file limit of 2.5, a count of 1.5 and a meter with 100.5 left take a two-byte blob", async () => {
+    const unpacked = [await pushed({ maxFileBytes: 2.5 }), await pushed({ maxObjects: 1.5 }), await pushed({}, meterOf({ bytes: 100.5 }))];
+
+    assert.deepEqual(unpacked, ["ok", "ok", "ok"]);
+  });
+
+  test("refuses as the TypeScript does what the whole number below it refuses: a per-file limit of 1.5 and a count of 0.5", async () => {
+    const unpacked = [await pushed({ maxFileBytes: 1.5 }), await pushed({ maxObjects: 0.5 })];
+
+    assert.deepEqual(unpacked.map((u) => /over the limit of/.test(u)), [true, true]);
   });
 });
 
