@@ -1,6 +1,7 @@
 //! Reads one pack twice, with the pack reader alone and with `Ingest` over it, giving both the
 //! same answers, and checks that `Ingest` hands on the same objects in the same order, keeps
-//! what a store keeps of each, ends the same way, and keeps each batch within its budget.
+//! what a store keeps of each (every body inflating to its object), ends the same way, and keeps
+//! each batch within its budget.
 //!
 //! An input is as the `pack` target's: two bytes and then the pack. The first byte's bit 0
 //! writes the right checksum; bits 1-2 give the type an answer gives its base as; bits 5-7
@@ -65,8 +66,8 @@ fn answer(answers: u8, asked: u32, id: ObjectId) -> Option<Vec<u8>> {
 }
 
 /// An object as a store keeps it: id, type, size, its stream if it came whole, its delta's
-/// base, size and stream, and its data unless it is a blob. A delta's result's stream is
-/// checked to inflate to the object, and left out.
+/// base, size and stream, and its data unless it is a blob. Every body `Ingest` keeps is
+/// checked to inflate to the object; a resolved delta's is then left out.
 type Kept = (
     ObjectId,
     ObjectType,
@@ -154,12 +155,12 @@ fn by_ingest(
 
             assert_eq!(o.content.data().is_none(), o.content == Content::Blob);
 
-            if o.delta.is_some() {
-                let inflated = zlib::inflate(&o.z, o.size).unwrap();
+            // Every body a store keeps inflates to its object: a whole entry's stream, a delta's
+            // result, and the result of a delta on its own base, which has no delta record.
+            let inflated = zlib::inflate(&o.z, o.size).unwrap();
 
-                assert_eq!(inflated.used, o.z.len());
-                assert_eq!(hash(o.content.kind(), &inflated.data), o.id);
-            }
+            assert_eq!(inflated.used, o.z.len());
+            assert_eq!(hash(o.content.kind(), &inflated.data), o.id);
 
             let delta = o.delta.map(|d| (d.base, d.size, d.z));
 
