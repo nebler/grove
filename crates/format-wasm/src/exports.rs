@@ -1,0 +1,526 @@
+//! The module's exports, as `#[wasm_bindgen]` makes them: for each `pub(crate)` function and
+//! method marked here, wasm-bindgen generates an exported function of the module that takes and
+//! returns numbers (an index into its table of JavaScript values, a pointer into linear memory),
+//! and the JavaScript glue that `wasm-bindgen` the command writes around it (`pkg/`), which the
+//! loader (`instance.js`) wraps. Every argument is a `&JsValue`, a JavaScript value the glue
+//! lends for the call, read here with `js_sys`; every answer is a `JsValue` built here, or a
+//! `Result` whose error the glue throws.
+
+use crate::{Fault, js_number, js_size, kind_of, max_size, size, special_name, special_of, whole};
+use grove_format::object::{ObjectId, hash};
+use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Next};
+use grove_format::{Blame, CodedError, fsck};
+use js_sys::{Array, Error, Object, Reflect, Uint8Array};
+use std::cell::{Cell, RefCell, RefMut};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
+
+/// The largest size the binding takes ([`crate::max_size`]), which the loader exports as
+/// `MAX_SIZE`: 2^32 - 1.
+#[wasm_bindgen(js_name = maxSize)]
+pub fn max_size_js() -> Result<f64, JsValue> {
+    js_number(max_size(), "MAX_SIZE").map_err(|e| thrown(&e))
+}
+
+/// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
+/// as 40 lowercase hex digits. `data` is copied in for the call and freed when it returns.
+#[wasm_bindgen(js_name = hashObject)]
+pub fn hash_object(kind: &JsValue, data: &JsValue) -> Result<JsValue, JsValue> {
+    let kind = kind_named(kind)?;
+    let data = copied(data)?;
+
+    hex(hash(kind, &data))
+}
+
+/// Checks the object `data` of type `kind` as `git fsck --strict` does; throws the first
+/// problem. A blob is any bytes.
+#[wasm_bindgen(js_name = checkObject)]
+pub fn check_object(kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
+    let kind = kind_named(kind)?;
+    let data = copied(data)?;
+
+    fsck::check(kind, &data).map_err(|e| thrown(&e))
+}
+
+/// The blobs the tree `tree` names `.gitmodules` or `.gitattributes`, in the tree's order: an
+/// array of `{ id, kind }`. Made one entry at a time as the core finds them: the tree is this
+/// call's own copy, which JavaScript that runs as an entry is set cannot touch, so no list is
+/// made first, as the addon must.
+#[wasm_bindgen(js_name = specialFiles)]
+pub fn special_files(tree: &JsValue) -> Result<JsValue, JsValue> {
+    let tree = copied(tree)?;
+    let (id, kind) = (JsValue::from_str("id"), JsValue::from_str("kind"));
+    let files = Array::new();
+
+    for (at, f) in fsck::special_files(&tree).enumerate() {
+        let file = Object::new();
+
+        set(&file, &id, &hex(f.id)?)?;
+        set(&file, &kind, &JsValue::from_str(special_name(f.kind)))?;
+        set(&files, &index(at)?, &file)?;
+    }
+
+    Ok(files.into())
+}
+
+/// Checks `blob` as the special file `kind` (`gitmodules` or `gitattributes`); throws the first
+/// problem.
+#[wasm_bindgen(js_name = checkSpecial)]
+pub fn check_special(kind: &JsValue, blob: &JsValue) -> Result<(), JsValue> {
+    let kind = kind
+        .as_string()
+        .ok_or_else(|| bad_argument("expected a string"))
+        .and_then(|name| special_of(&name).map_err(|e| thrown(&e)))?;
+    let blob = copied(blob)?;
+
+    fsck::check_special(kind, &blob).map_err(|e| thrown(&e))
+}
+
+/// Whether a filesystem reads `name` as `.git`.
+#[wasm_bindgen(js_name = isDotGit)]
+pub fn is_dot_git(name: &JsValue) -> Result<bool, JsValue> {
+    Ok(fsck::is_dot_git(&copied(name)?))
+}
+
+/// In the test build only: a panic, which on this target is a trap.
+#[cfg(feature = "trapping")]
+#[wasm_bindgen]
+#[expect(
+    clippy::panic,
+    reason = "the one export of the test build, which panics on purpose so that a test sees the loader throw the instance away"
+)]
+pub fn trap() {
+    panic!("a panic on purpose, in the trapping build");
+}
+
+/// A push's pack, read for a store a batch at a time: the core's [`Ingest`], kept between
+/// calls. wasm-bindgen keeps it in the module's memory, behind an `Rc` and a `WasmRefCell` of
+/// its own, and gives JavaScript an object holding its address; the generated class's `free`
+/// drops it, and so does a `FinalizationRegistry` when V8 collects that object.
+#[wasm_bindgen]
+pub struct PackIngest {
+    /// Borrowed by each method for its whole length (mutably by all but `charged`), so that a
+    /// call JavaScript makes on this reader while one runs finds it taken and throws
+    /// [`Fault::Busy`].
+    state: RefCell<State>,
+    /// What the reader had charged when a call into it last returned, kept so that a reader
+    /// thrown away for a lost batch, or closed, still says what its read cost.
+    charged: Cell<u64>,
+}
+
+/// Whether a [`PackIngest`] has a reader to call.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per read, which wasm-bindgen boxes whole; boxing the reader too would add an allocation that traps when it fails"
+)]
+enum State {
+    Open(Ingest),
+    /// A batch could not be made JavaScript values: the reader is thrown away.
+    Poisoned,
+    /// [`PackIngest::close`] freed the reader.
+    Closed,
+}
+
+/// How a call on a kept reader failed.
+enum Failed {
+    /// The core refused. The read ends with that error, which it returns again: the reader is
+    /// kept.
+    Core(IngestError),
+    /// The core answered, but its answer could not be made JavaScript values, for this error:
+    /// what the reader handed on is lost, so the reader is thrown away.
+    Handing(JsValue),
+}
+
+#[wasm_bindgen]
+impl PackIngest {
+    /// Checks `pack` against `limits` and finds its entries. The limits are read first, so that
+    /// a getter that transfers the pack's buffer leaves an empty pack, as in the addon; then the
+    /// pack is copied once, into the reader's own copy. A pack the core refuses is not thrown
+    /// here: the first step throws its error.
+    #[wasm_bindgen(constructor)]
+    pub fn new(limits: &JsValue, pack: &JsValue) -> Result<PackIngest, JsValue> {
+        let limits = core_limits(limits)?;
+        let pack = uint8_array(pack)?;
+        let len = length(&pack)?;
+        let ingest = Ingest::new_filled(len, limits, |copy| copy_from(&pack, copy));
+
+        Ok(Self {
+            charged: Cell::new(ingest.charged()),
+            state: RefCell::new(State::Open(ingest)),
+        })
+    }
+
+    /// The next batch: its objects cost at most `budget` bytes, unless it is one object.
+    pub fn step(&self, budget: &JsValue) -> Result<JsValue, JsValue> {
+        let budget = number(budget).and_then(|n| size(n, "budget").map_err(|e| thrown(&e)))?;
+
+        self.call(|ingest| {
+            let batch = ingest.step(budget).map_err(Failed::Core)?;
+
+            js_batch(batch).map_err(Failed::Handing)
+        })
+    }
+
+    /// Answers a need: the base is the object of type `kind` with content `data`, copied once,
+    /// into the vector the core keeps.
+    #[wasm_bindgen(js_name = giveBase)]
+    pub fn give_base(&self, kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
+        let kind = kind_named(kind)?;
+        // Taken before the bytes are, as in the addon.
+        let mut state = self.entered()?;
+        let data = copied(data)?;
+
+        self.run(&mut state, |ingest| {
+            ingest.give_base_owned(kind, data).map_err(Failed::Core)
+        })
+    }
+
+    /// Answers a need: there is no such object.
+    #[wasm_bindgen(js_name = noBase)]
+    pub fn no_base(&self) -> Result<(), JsValue> {
+        self.call(|ingest| ingest.no_base().map_err(Failed::Core))
+    }
+
+    /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them,
+    /// when a call into the reader last returned. A reader thrown away or closed says it too.
+    pub fn charged(&self) -> Result<f64, JsValue> {
+        let _entered = self.state.try_borrow().map_err(|_| thrown(&Fault::Busy))?;
+
+        js_number(self.charged.get(), "charged").map_err(|e| thrown(&e))
+    }
+
+    /// Frees the reader and its copy of the pack now. Every later call but `charged`, `close`
+    /// too, throws [`Fault::Closed`]'s code. A reader thrown away is closed without complaint.
+    pub fn close(&self) -> Result<(), JsValue> {
+        let mut state = self.entered()?;
+
+        match std::mem::replace(&mut *state, State::Closed) {
+            State::Open(_) | State::Poisoned => Ok(()),
+            State::Closed => Err(thrown(&Fault::Closed)),
+        }
+    }
+}
+
+impl PackIngest {
+    /// The reader's state, borrowed mutably until what is returned is dropped; [`Fault::Busy`]
+    /// thrown if a call on this reader is running.
+    fn entered(&self) -> Result<RefMut<'_, State>, JsValue> {
+        self.state
+            .try_borrow_mut()
+            .map_err(|_| thrown(&Fault::Busy))
+    }
+
+    /// Runs `call` on the kept reader with its state borrowed for the whole call, JavaScript
+    /// values made included.
+    fn call<T>(&self, call: impl FnOnce(&mut Ingest) -> Result<T, Failed>) -> Result<T, JsValue> {
+        let mut state = self.entered()?;
+
+        self.run(&mut state, call)
+    }
+
+    /// Runs `call` on the reader in `state`, this object's, which the caller has borrowed; keeps
+    /// what the reader has charged; throws the reader away if its answer was lost; and makes an
+    /// `Error` of a refusal.
+    fn run<T>(
+        &self,
+        state: &mut State,
+        call: impl FnOnce(&mut Ingest) -> Result<T, Failed>,
+    ) -> Result<T, JsValue> {
+        let ingest = match state {
+            State::Open(ingest) => ingest,
+            State::Poisoned => return Err(thrown(&Fault::Poisoned)),
+            State::Closed => return Err(thrown(&Fault::Closed)),
+        };
+        let result = call(ingest);
+
+        self.charged.set(ingest.charged());
+
+        match result {
+            Ok(value) => Ok(value),
+            Err(Failed::Core(e)) => Err(thrown(&e)),
+            Err(Failed::Handing(e)) => {
+                *state = State::Poisoned;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The core's limits from JavaScript's: all five read first, each a number, then each a whole
+/// number from 0 to 2^53 - 1 that fits its field (a `u32` for the count, a `usize`, 32 bits, for
+/// the byte limits), as the addon converts its `PackLimits` and then checks them. A getter that
+/// throws throws from here, its error as it is.
+fn core_limits(limits: &JsValue) -> Result<grove_format::pack::Limits, JsValue> {
+    if !limits.is_object() {
+        return Err(bad_argument("the limits must be an object"));
+    }
+
+    let read = |name| {
+        Reflect::get(limits, &JsValue::from_str(name)).and_then(|value| {
+            value
+                .as_f64()
+                .ok_or_else(|| bad_argument(&format!("{name} must be a number")))
+        })
+    };
+    let pack = read("maxPackBytes")?;
+    let object = read("maxObjectBytes")?;
+    let objects = read("maxObjects")?;
+    let total = read("maxTotalBytes")?;
+    let base = read("maxBaseBytes")?;
+    let checked = || {
+        Ok(grove_format::pack::Limits {
+            max_pack_bytes: size(pack, "maxPackBytes")?,
+            max_object_bytes: size(object, "maxObjectBytes")?,
+            max_objects: whole(objects, "maxObjects").and_then(|n| {
+                u32::try_from(n).map_err(|_| Fault::BadNumber { name: "maxObjects" })
+            })?,
+            max_total_bytes: whole(total, "maxTotalBytes")?,
+            max_base_bytes: size(base, "maxBaseBytes")?,
+        })
+    };
+
+    checked().map_err(|e: Fault| thrown(&e))
+}
+
+/// `value` as a number, or the error of an argument of the wrong type.
+fn number(value: &JsValue) -> Result<f64, JsValue> {
+    value
+        .as_f64()
+        .ok_or_else(|| bad_argument("expected a number"))
+}
+
+/// The object type named by `value`, a string.
+fn kind_named(value: &JsValue) -> Result<grove_format::object::ObjectType, JsValue> {
+    let name = value
+        .as_string()
+        .ok_or_else(|| bad_argument("expected a string"))?;
+
+    kind_of(&name).map_err(|e| thrown(&e))
+}
+
+/// `value` as a `Uint8Array` (a Node `Buffer` too), or the error of an argument of the wrong
+/// type: a typed array of another kind is refused, as the addon refuses one.
+fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
+    value
+        .dyn_ref::<Uint8Array>()
+        .cloned()
+        .ok_or_else(|| bad_argument("expected a Uint8Array"))
+}
+
+/// The length of `array`, read as the JavaScript number it is: js-sys's `length` returns a `u32`,
+/// into which a length of 2^32 or more wraps (2^32 reads as 0). Bytes of 4 GiB or more have no
+/// room in a module's memory, 4 GiB at most in all, so they are [`Fault::OutOfMemory`] before
+/// anything of them is copied, as a copy the allocator cannot give is.
+fn length(array: &Uint8Array) -> Result<usize, JsValue> {
+    let n = Reflect::get(array, &JsValue::from_str("length"))?
+        .as_f64()
+        .ok_or_else(|| bad_argument("a Uint8Array's length must be a number"))
+        .and_then(|n| whole(n, "a Uint8Array's length").map_err(|e| thrown(&e)))?;
+
+    usize::try_from(n).map_err(|_| thrown(&Fault::OutOfMemory { size: n }))
+}
+
+/// The bytes of `value`, a `Uint8Array`, copied into this module's memory, where alone Rust can
+/// read them: a vector of their length, reserved fallibly, so that no room for it is
+/// [`Fault::OutOfMemory`] and not a trap.
+fn copied(value: &JsValue) -> Result<Vec<u8>, JsValue> {
+    let array = uint8_array(value)?;
+    let len = length(&array)?;
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(len)
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+        .map_err(|_| thrown(&Fault::OutOfMemory { size: len as u64 }))?;
+    // Within the room just reserved: nothing more is allocated.
+    out.resize(len, 0);
+    copy_from(&array, &mut out);
+
+    Ok(out)
+}
+
+/// Copies `array` into `out`, a slice of its length, which the caller read with [`length`] and no
+/// JavaScript has run since, so the two agree (`copy_to` checks it). Nothing is copied when there
+/// is nothing to copy: `copy_to` calls `Uint8Array.prototype.set`, which throws for a buffer
+/// JavaScript detached (whose length is 0), and an exception thrown there would cross this
+/// module's frames, which wasm-bindgen does not catch for it, without running their drops.
+fn copy_from(array: &Uint8Array, out: &mut [u8]) {
+    if !out.is_empty() {
+        array.copy_to(out);
+    }
+}
+
+/// `id` in hex as a JavaScript string, made from the stack.
+fn hex(id: ObjectId) -> Result<JsValue, JsValue> {
+    let hex = id.hex();
+
+    std::str::from_utf8(&hex)
+        .map(JsValue::from_str)
+        .map_err(|_| thrown(&Fault::Invariant("an id's hex is not ASCII")))
+}
+
+/// `at` as an index of a JavaScript array, which counts its elements in 32 bits.
+fn index(at: usize) -> Result<JsValue, JsValue> {
+    u32::try_from(at)
+        .map(JsValue::from)
+        .map_err(|_| thrown(&Fault::BadNumber { name: "an index" }))
+}
+
+/// Sets `key` of `target` to `value` as an assignment does (`Reflect.set`, which runs a setter
+/// on the prototype for `key`, as the addon's `napi_set_property` does). A setter that throws
+/// makes this its error; a property that cannot be set (a read-only one on the prototype) an
+/// `Error` of its own.
+fn set(target: &JsValue, key: &JsValue, value: &JsValue) -> Result<(), JsValue> {
+    if Reflect::set(target, key, value)? {
+        Ok(())
+    } else {
+        Err(Error::new("a property of the answer could not be set").into())
+    }
+}
+
+/// A batch as JavaScript sees it, `{ objects, next }`, built property by property in the addon's
+/// order. Each object is made and its vectors freed before the next.
+fn js_batch(batch: Batch) -> Result<JsValue, JsValue> {
+    let keys = Keys::new();
+    let next = Object::new();
+
+    match batch.next {
+        Next::More => set(&next, &JsValue::from_str("more"), &JsValue::TRUE)?,
+        Next::NeedBase(id) => set(&next, &JsValue::from_str("need"), &hex(id)?)?,
+        Next::Done(count) => set(&next, &JsValue::from_str("done"), &JsValue::from(count))?,
+    }
+
+    let objects = Array::new();
+
+    for (at, o) in batch.objects.into_iter().enumerate() {
+        set(&objects, &index(at)?, &js_ingested(&keys, o)?)?;
+    }
+
+    let out = Object::new();
+
+    set(&out, &JsValue::from_str("objects"), &objects)?;
+    set(&out, &JsValue::from_str("next"), &next)?;
+
+    Ok(out.into())
+}
+
+/// The keys of an object's properties, made once a batch.
+struct Keys {
+    id: JsValue,
+    kind: JsValue,
+    size: JsValue,
+    body: JsValue,
+    whole: JsValue,
+    delta: JsValue,
+    data: JsValue,
+    base: JsValue,
+}
+
+impl Keys {
+    fn new() -> Self {
+        Self {
+            id: JsValue::from_str("id"),
+            kind: JsValue::from_str("kind"),
+            size: JsValue::from_str("size"),
+            body: JsValue::from_str("body"),
+            whole: JsValue::from_str("whole"),
+            delta: JsValue::from_str("delta"),
+            data: JsValue::from_str("data"),
+            base: JsValue::from_str("base"),
+        }
+    }
+}
+
+/// One object as a store keeps it, `{ id, kind, size, body, whole, delta?, data? }`: [`Ingested`],
+/// translated, each byte vector copied into a new `Uint8Array` and then freed.
+fn js_ingested(keys: &Keys, o: Ingested) -> Result<JsValue, JsValue> {
+    let size = js_size(o.size, "size").map_err(|e| thrown(&e))?;
+    let out = Object::new();
+
+    set(&out, &keys.id, &hex(o.id)?)?;
+    set(
+        &out,
+        &keys.kind,
+        &JsValue::from_str(o.content.kind().name()),
+    )?;
+    set(&out, &keys.size, &JsValue::from_f64(size))?;
+    set(&out, &keys.body, &Uint8Array::from(o.z.as_slice()))?;
+    set(
+        &out,
+        &keys.whole,
+        &JsValue::from_bool(matches!(o.arrival, Arrival::Whole)),
+    )?;
+
+    if let Arrival::Delta(d) = o.arrival {
+        let delta = Object::new();
+        let size = js_size(d.size, "size").map_err(|e| thrown(&e))?;
+
+        set(&delta, &keys.base, &hex(d.base)?)?;
+        set(&delta, &keys.size, &JsValue::from_f64(size))?;
+        set(&delta, &keys.body, &Uint8Array::from(d.z.as_slice()))?;
+        set(&out, &keys.delta, &delta)?;
+    }
+
+    match o.content {
+        Content::Blob => {}
+        Content::Commit(data) | Content::Tree(data) | Content::Tag(data) => {
+            set(&out, &keys.data, &Uint8Array::from(data.as_slice()))?;
+        }
+    }
+
+    Ok(out.into())
+}
+
+/// The JavaScript `Error` a core error, or a fault of the binding's, becomes. Every export sends
+/// its errors through here.
+fn thrown<E: CodedError>(e: &E) -> JsValue {
+    error(
+        e.code(),
+        e.cause_code(),
+        Some((e.blame(), e.is_limit())),
+        &e.to_string(),
+    )
+}
+
+/// The `Error` of an argument of the wrong type, as napi's glue makes one: a code, and no
+/// `blame` or `isLimit`, so that it is never taken for the pusher's input.
+fn bad_argument(message: &str) -> JsValue {
+    error("wasm.bad_argument", None, None, message)
+}
+
+/// An `Error` with `message`, then `code`, `causeCode` (when there is one), `blame` and
+/// `isLimit` (when given) set in that order, as the addon sets them. A setter on
+/// `Object.prototype` that throws as one is set makes its error what is thrown instead.
+fn error(code: &str, cause: Option<&str>, blamed: Option<(Blame, bool)>, message: &str) -> JsValue {
+    let e: JsValue = Error::new(message).into();
+    let made = (|| {
+        set(&e, &JsValue::from_str("code"), &JsValue::from_str(code))?;
+
+        if let Some(cause) = cause {
+            set(
+                &e,
+                &JsValue::from_str("causeCode"),
+                &JsValue::from_str(cause),
+            )?;
+        }
+
+        if let Some((blame, limit)) = blamed {
+            set(
+                &e,
+                &JsValue::from_str("blame"),
+                &JsValue::from_str(blame.name()),
+            )?;
+            set(
+                &e,
+                &JsValue::from_str("isLimit"),
+                &JsValue::from_bool(limit),
+            )?;
+        }
+
+        Ok::<(), JsValue>(())
+    })();
+
+    match made {
+        Ok(()) => e,
+        Err(thrown) => thrown,
+    }
+}

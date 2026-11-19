@@ -1,0 +1,45 @@
+# grove-format's bans (crates/format/clippy.toml), the same here: the binding is held to the core's rules.
+# Keep the three files the same (crates/format-napi/clippy.toml too).
+
+# Tests may unwrap, expect, panic and index: a failure there is the test failing. Lints with no
+# such option (arithmetic, casts) are allowed at the top of each test file and test module.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+
+# Tests may assert, print and copy: each test file and test module allows
+# clippy::disallowed_macros and clippy::disallowed_methods at its top. Nothing else here has an
+# exception.
+#
+# Clone::clone is not banned with to_vec and to_owned: clippy reports it inside every
+# #[derive(Clone)], and an exception cannot be scoped to the calls written by hand.
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "its order is not behaviour to rely on, and ids a pusher picks are its keys: use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "its order is not behaviour to rely on, and ids a pusher picks are its keys: use BTreeSet" },
+]
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "a library returns an error; the host decides whether to stop" },
+    { path = "std::process::abort", reason = "a library returns an error; aborting takes the host down with it" },
+    { path = "std::time::Instant::now", reason = "no clocks: the same bytes give the same answer" },
+    { path = "std::time::SystemTime::now", reason = "no clocks: the same bytes give the same answer" },
+    { path = "std::thread::spawn", reason = "no threads: the caller drives the crate one step at a time" },
+    { path = "slice::to_vec", reason = "a copy must say who needs to own the bytes" },
+    { path = "alloc::borrow::ToOwned::to_owned", reason = "a copy must say who needs to own the bytes" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "no printing: a library returns values and errors" },
+    { path = "std::eprintln", reason = "no printing: a library returns values and errors" },
+    { path = "std::print", reason = "no printing: a library returns values and errors" },
+    { path = "std::eprint", reason = "no printing: a library returns values and errors" },
+    { path = "std::assert", reason = "no panics: return an error, or #[expect] a lint with why it cannot fail" },
+    { path = "std::assert_eq", reason = "no panics: return an error" },
+    { path = "std::assert_ne", reason = "no panics: return an error" },
+    { path = "std::debug_assert", reason = "no panics, not even in debug builds: return an error" },
+    { path = "std::debug_assert_eq", reason = "no panics, not even in debug builds: return an error" },
+    { path = "std::debug_assert_ne", reason = "no panics, not even in debug builds: return an error" },
+]
