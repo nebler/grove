@@ -287,8 +287,8 @@ impl PackIngest {
 
     /// Frees the reader and its copy of the pack now, rather than when JavaScript collects this
     /// object. Every later call but `charged`, `close` too, throws [`Fault::Closed`]'s code. A
-    /// reader thrown away after a panic is closed without complaint: there is nothing left to free, and a
-    /// caller closing it in a `finally` must not hide the panic's error.
+    /// reader thrown away after a panic is closed without complaint: there is nothing left to
+    /// free, and a caller closing it in a `finally` must not hide the panic's error.
     #[napi]
     pub fn close(&mut self, env: Env) -> Result<()> {
         unwound(env, || {

@@ -21,11 +21,15 @@
 //! Here this is stricter than `git index-pack`: it refuses a size of more than ten bytes, the
 //! most a 64-bit number needs. index-pack takes a size padded with any number of bytes that add
 //! nothing, but git reads an object's size back (`git cat-file -s`, and before streaming a blob)
-//! from only the first 20 bytes of its delta (`get_size_from_delta` in packfile.c): a result's
-//! size that ends past them is cut short, and a base's size that fills them makes git read past
-//! its buffer, a different size on each run. grove sends on a delta as it arrived, so a client's
-//! git would misread an object grove served. Two sizes of at most ten bytes each end within the
-//! 20, where git reads them rightly.
+//! from only the first 20 bytes of its delta (`get_size_from_delta` in packfile.c). grove sends
+//! on a delta as it arrived, so a client's git would misread an object grove served. Two sizes of
+//! at most ten bytes each end within the 20, where git reads them rightly.
+//!
+//! The limit is conservative. No git writes a padded size, and git reads some longer encodings
+//! rightly, by the look of it every time (sizes of 11 and 1 bytes, 1 and 11, 19 and 1), since the
+//! bytes it cuts off add nothing. What is known to break is narrower: a result's size that
+//! crosses byte 20 (git keeps the bits before it, and reads 300 as 44), and a base's size of 20
+//! bytes or more (git reads past its buffer, a different size on each run).
 //!
 //! The delta comes from whoever pushed, so every byte of it is checked: nothing here trusts a
 //! size, an offset or a length it has read.
