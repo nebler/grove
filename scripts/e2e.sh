@@ -318,8 +318,9 @@ check "a body that isn't gzip: 400, for a fetch and a push" '[ "$(post $RQ $LR u
 # turn, and the switch keeps every base the Rust's reading was given until the TypeScript's has
 # read them too, and inflates each body the Rust hands on to compare it: the same requests
 # through Repository.receive (crates/format-napi/scripts/hostile-memory.ts, three runs a mode)
-# grew a process's peak by at most 1,010 MiB under ts, 856 under rust and 2,367 under both, 2.3
-# times the larger of the two; so 700 times 2.4, rounded down to 1,700.
+# grew a process's peak by at most 1,018 MiB under ts, 889 under rust and 1,915 under both (on
+# macOS, 2026-11-19), 1.9 times the larger of the two, and up to 2.3 times in earlier runs; so
+# 700 times 2.4, rounded down to 1,700.
 case $FORMAT in both) BOUND=1700 ;; *) BOUND=700 ;; esac
 H1=$(hwm); echo "   grove's peak memory under $FORMAT: $H0 MiB before, $H1 MiB after, bound $BOUND MiB"
 check "the server stayed up, and its peak memory grew by under $BOUND MiB ($FORMAT)" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt $BOUND ]'
