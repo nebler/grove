@@ -36,9 +36,9 @@ Through the addon, a pack is read by the core's `pack::Ingest` (the addon's `Pac
 | Core (`Limits`) | Store |
 | --- | --- |
 | `max_pack_bytes` | none here (2^53 - 1): receive.ts refuses a push over `Limits.maxPushBytes` before reading it |
-| `max_object_bytes` | `PackLimits.maxObjectBytes` (receive.ts: `Limits.maxFileBytes`); Infinity is 2^53 - 1, past which pack-read.ts refuses a size as not a safe integer |
-| `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`); Infinity is 2^32 - 1, the most a pack's header counts |
-| `max_total_bytes` | what the request's meter (meter.ts) has left of `bytes`; Infinity is 2^53 - 1 |
+| `max_object_bytes` | `PackLimits.maxObjectBytes` (receive.ts: `Limits.maxFileBytes`); Infinity, or anything over 2^53 - 1, is 2^53 - 1, past which pack-read.ts refuses a size as not a safe integer |
+| `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`); Infinity, or anything over 2^32 - 1, is 2^32 - 1, the most a pack's header counts |
+| `max_total_bytes` | what the request's meter (meter.ts) has left of `bytes`; Infinity, or anything over 2^53 - 1, is 2^53 - 1 |
 | `max_base_bytes` | pack-read.ts's `BASE_BYTES`, 256 MiB |
 
 What the reader charges goes on the meter after each step, but for the bases it was given, which `lookup` charged as it read them. A Rust error becomes a `LimitError` where it is a limit and an `InputError` otherwise, with the Rust's message and its `code`; memory the host could not give, a panic, a reader thrown away after one or closed, a broken invariant and a value the addon cannot take stay the addon's `Error`, which a push reports as a pack that could not be stored, and logs; so does an error napi's own glue throws for an argument of the wrong type (`InvalidArg`, `StringExpected`), which has no `isLimit` and is never taken for the pusher's input. The Rust follows git where the TypeScript does not: it reads an entry's size of 9 bytes and a delta's size padded with bytes that add nothing, refuses a delta under 4 bytes, and in the checks takes a date of 2^63 - 1 (`crates/format/tests/check_vectors.rs` names the others); a test whose expectation depends on that says so and names git's verdict.

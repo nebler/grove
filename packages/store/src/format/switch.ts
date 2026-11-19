@@ -173,7 +173,15 @@ const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
 /** What a step of the Rust's reading costs at most, its objects' bytes kept and inflated (or one object): one of receive.ts's transactions. */
 const STEP_BYTES = 8 << 20;
 
-const bytesLimit = (n: number) => (n === Infinity ? NO_LIMIT_BYTES : n);
+/**
+ * A store's setting as the core takes it. The addon refuses a limit past what its field holds
+ * (napi.bad_number) and stays strict; a setting larger than that, Infinity included, is clamped
+ * here to the largest the core takes, which no read can reach: no JavaScript number counts bytes
+ * exactly past 2^53 - 1, and no pack's header counts more than 2^32 - 1 objects.
+ */
+const bytesLimit = (n: number) => Math.min(n, NO_LIMIT_BYTES);
+
+const objectsLimit = (n: number) => Math.min(n, NO_LIMIT_OBJECTS);
 
 /**
  * The core's limits for a read with the store's `limits` and `meter`, so that the same pushes are
@@ -185,7 +193,7 @@ export function coreLimits(limits: PackLimits, meter: Meter) {
   return {
     maxPackBytes: NO_LIMIT_BYTES,
     maxObjectBytes: bytesLimit(limits.maxObjectBytes),
-    maxObjects: limits.maxObjects === Infinity ? NO_LIMIT_OBJECTS : limits.maxObjects,
+    maxObjects: objectsLimit(limits.maxObjects),
     maxTotalBytes: bytesLimit(meter.left("bytes")),
     maxBaseBytes: BASE_BYTES,
   };

@@ -148,6 +148,29 @@ describe("the core's limits for a push", () => {
   });
 });
 
+describe("a store's limits past what the core takes", () => {
+  const huge = { maxObjectBytes: 2 ** 60, maxObjects: 2 ** 40 };
+
+  test("are clamped to the largest it takes: 2^53 - 1 bytes and 2^32 - 1 objects", () => {
+    assert.deepEqual(coreLimits(huge, meterOf({ bytes: 2 ** 60 })), {
+      maxPackBytes: Number.MAX_SAFE_INTEGER,
+      maxObjectBytes: Number.MAX_SAFE_INTEGER,
+      maxObjects: 2 ** 32 - 1,
+      maxTotalBytes: Number.MAX_SAFE_INTEGER,
+      maxBaseBytes: 256 << 20,
+    });
+  });
+
+  test("read a pack through the addon as Infinity does", { skip: needsAddon }, async () => {
+    if (!addon) return;
+
+    const stored: string[] = [];
+    const n = await rustIngestPack(addon)(pack([blobEntry(Buffer.from("x\n"))]), async () => null, async (o) => void stored.push(o.oid), huge, meterOf());
+
+    assert.deepEqual({ n, stored }, { n: 1, stored: [tsHashObject("blob", Buffer.from("x\n"))] });
+  });
+});
+
 describe("a check's problems under both", () => {
   test("agree when both are none, or the TypeScript's text is the Rust's with the input at fault after it", () => {
     const cases: [string | null, string | null, boolean][] = [
