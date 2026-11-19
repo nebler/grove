@@ -3,12 +3,16 @@
 //
 // A panic in the Rust is a trap here (wasm32-unknown-unknown cannot unwind), which JavaScript sees
 // as a WebAssembly.RuntimeError, and after one the instance's memory may be in any state. So the
-// call that trapped throws an Error whose code is `wasm.trap`, the instance is dead from then on,
-// and every object made from it throws `wasm.dead`. The next call that needs no object of an old
-// instance (an export, or `new PackIngest`) gets a fresh one, made from the same compiled module by
-// the glue's `__wbg_reset_state` (scripts/build-wasm.sh asks wasm-bindgen for it), once no call into
-// the dead one is still running: a getter or a setter that a call ran can call again, and a call
-// whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned.
+// call that trapped throws an Error whose code is `wasm.trap`, and the instance is replaced as soon
+// as no call into it is running (a getter or a setter that a call ran can call again, and a call
+// whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned): by
+// the time the outermost call returns, the glue's `__wbg_reset_state` (scripts/build-wasm.sh asks
+// wasm-bindgen for it) has made a fresh instance from the same compiled module and moved the glue's
+// instance id on, so that nothing calls into the dead one again, not even the glue's
+// FinalizationRegistry, which frees a collected reader only in the instance that made it. Every
+// object of the dead instance throws `wasm.dead` from then on, whatever it is given, but for
+// `charged`, which says what its reader had charged when its last call returned, as the addon's
+// does after a panic.
 //
 // It also makes one check of its own, as the addon's loader does: bytes in a typed array over a
 // SharedArrayBuffer are refused, `wasm.shared_buffer`, blamed on the host. Here nothing would go
@@ -40,6 +44,7 @@ const lengthOf = getterOf(TypedArray, "length");
 const unsharedLength = getterOf(ArrayBuffer.prototype, "byteLength");
 const Bytes = Uint8Array;
 const { apply } = Reflect;
+const { RuntimeError } = WebAssembly;
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
 
 /** An Error of the binding's own, blamed on the host, not a limit. */
@@ -111,16 +116,39 @@ export function bind(glue, module) {
 
   // Which instance is current: one more each time one is replaced.
   let generation = 0;
-  // Whether the current one trapped.
+  // Whether the current one trapped, and is not replaced yet: a call into it still runs, or making
+  // a fresh one failed.
   let dead = false;
   // How many calls into the current one are running.
   let depth = 0;
 
   const gone = () => fault("wasm.dead", "this was made by a WebAssembly instance that trapped, which was thrown away");
 
-  /** Runs `call`, a call into the instance of generation `made`. */
-  function on(made, call) {
-    if (dead || made !== generation) throw gone();
+  /** Whether the instance of generation `made` can be called. */
+  const live = (made) => !dead && made === generation;
+
+  /**
+   * Replaces the instance that trapped with a fresh one. The glue moves its instance id on before it
+   * instantiates, so if that fails (no memory for one) nothing calls into the dead one all the same,
+   * and the next call tries again.
+   */
+  function replace() {
+    try {
+      glue.__wbg_reset_state();
+    } catch {
+      return;
+    }
+
+    dead = false;
+    generation += 1;
+  }
+
+  /**
+   * Runs `call`, a call into the instance of generation `made`: refused if that instance is dead, its
+   * trap made `wasm.trap`, and the instance replaced once the outermost call into it returns.
+   */
+  function callInto(made, call) {
+    if (!live(made)) throw gone();
 
     depth += 1;
 
@@ -131,7 +159,7 @@ export function bind(glue, module) {
 
       return answer;
     } catch (e) {
-      if (e instanceof WebAssembly.RuntimeError) {
+      if (e instanceof RuntimeError) {
         dead = true;
 
         throw fault("wasm.trap", `the WebAssembly instance trapped (${e.message}), and is thrown away`, { cause: e });
@@ -142,23 +170,23 @@ export function bind(glue, module) {
       throw e;
     } finally {
       depth -= 1;
+
+      if (dead && depth === 0) replace();
     }
   }
 
-  /** Runs `call` on the current instance, a fresh one if the last one trapped and no call into it runs. */
+  /** Runs `call` on the current instance, replacing it first if it trapped and replacing it failed. */
   function fresh(call) {
-    if (dead && depth === 0) {
-      glue.__wbg_reset_state();
-      dead = false;
-      generation += 1;
-    }
+    if (dead && depth === 0) replace();
 
-    return on(generation, call);
+    return callInto(generation, call);
   }
 
   class PackIngest {
     #made;
     #reader;
+    // What the reader said it had charged when a call into it last returned or threw.
+    #charged = 0;
 
     // In the addon's order: its loader refuses a shared buffer first, then napi's glue reads the
     // limits, whose getters may move the pack's buffer, then the pack, as it is by then.
@@ -172,28 +200,64 @@ export function bind(glue, module) {
         this.#made = generation;
         this.#reader = new glue.PackIngest(read, bytes);
       });
+      this.#remember();
     }
 
     step(budget) {
-      return on(this.#made, () => this.#reader.step(budget));
+      return this.#call(() => this.#reader.step(budget));
     }
 
     giveBase(kind, data) {
+      // A dead reader says so whatever it is given, before its bytes are looked at.
+      if (!live(this.#made)) throw gone();
+
       const bytes = plain(data);
 
-      return on(this.#made, () => this.#reader.giveBase(kind, bytes));
+      this.#call(() => this.#reader.giveBase(kind, bytes), true);
     }
 
     noBase() {
-      return on(this.#made, () => this.#reader.noBase());
+      this.#call(() => this.#reader.noBase(), true);
     }
 
     charged() {
-      return on(this.#made, () => this.#reader.charged());
+      return live(this.#made) ? this.#call(() => this.#reader.charged(), true) : this.#charged;
     }
 
     close() {
-      return on(this.#made, () => this.#reader.close());
+      return callInto(this.#made, () => this.#reader.close());
+    }
+
+    /**
+     * Runs `call` on the reader, and keeps what the reader has charged after it: its answer, if
+     * `answers` it (the binding's giveBase, noBase and charged return it), and otherwise, or if it
+     * threw, what one more call of `charged` says.
+     */
+    #call(call, answers = false) {
+      let returned = false;
+
+      try {
+        const answer = callInto(this.#made, call);
+
+        returned = answers;
+
+        if (answers) this.#charged = answer;
+
+        return answer;
+      } finally {
+        if (!returned) this.#remember();
+      }
+    }
+
+    /** Asks the reader what it has charged, if its instance is live and no other call on it runs. */
+    #remember() {
+      if (!live(this.#made)) return;
+
+      try {
+        this.#charged = callInto(this.#made, () => this.#reader.charged());
+      } catch {
+        // `wasm.busy`: the call on this reader that is running keeps its charge when it ends.
+      }
     }
   }
 

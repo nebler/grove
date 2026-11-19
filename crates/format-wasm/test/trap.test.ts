@@ -3,6 +3,7 @@
 // wasm32-unknown-unknown a panic is a trap, after which the instance's memory may be in any
 // state. Skipped, saying so, until that build exists.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
@@ -46,25 +47,35 @@ const blobId = "587be6b4c3f93f93c489c0111bba5596147a26cb";
 const trapped = { code: "wasm.trap", blame: "host", isLimit: false, message: "the WebAssembly instance trapped (unreachable), and is thrown away" };
 const dead = { code: "wasm.dead", blame: "host", isLimit: false, message: "this was made by a WebAssembly instance that trapped, which was thrown away" };
 
-test("a trap throws wasm.trap; every object of that instance throws wasm.dead from then on, charged too; the next export gets a fresh instance", { skip }, async () => {
+test("a trap throws wasm.trap; every object of that instance throws wasm.dead from then on, whatever it is given, and charged says what it said before; the next export gets a fresh instance", { skip }, async () => {
   if (!built) return;
 
   const { api, trap } = await trapping();
   const limits = { maxPackBytes: api.MAX_SIZE, maxObjectBytes: api.MAX_SIZE, maxObjects: 1, maxTotalBytes: api.MAX_SIZE, maxBaseBytes: api.MAX_SIZE };
   const old = new api.PackIngest(limits, pack);
+  // Its first pass charged the blob's 2 bytes.
+  const before = old.charged();
 
   assert.deepEqual(thrown(trap), trapped);
   assert.deepEqual(
-    [() => old.step(1), () => old.giveBase("blob", blob), () => old.noBase(), () => old.charged(), () => old.close()].map(thrown),
+    [
+      () => old.step(1),
+      () => old.giveBase("blob", blob),
+      // A dead reader says so before it looks at what it is given.
+      () => old.giveBase("blob", new Uint8Array(new SharedArrayBuffer(1))),
+      () => old.noBase(),
+      () => old.close(),
+    ].map(thrown),
     Array.from({ length: 5 }, () => dead),
   );
+  assert.deepEqual([before, old.charged()], [2, 2]);
 
   // A fresh instance: an export and a new reader work, and the old reader stays dead.
   const reader = new api.PackIngest(limits, pack);
 
   assert.equal(api.hashObject("blob", blob), blobId);
   assert.deepEqual(reader.step(api.MAX_SIZE).objects.map((o) => o.id), [blobId]);
-  assert.deepEqual(thrown(() => old.charged()), dead);
+  assert.deepEqual([thrown(() => old.step(1)), old.charged()], [dead, 2]);
 });
 
 test("a call during which a nested call (from a setter it ran) trapped throws wasm.dead when it ends, and the next export gets a fresh instance", { skip }, async () => {
@@ -113,4 +124,59 @@ test("the fresh instance is a new one: its memory is what a new instance starts 
   api.hashObject("blob", blob);
 
   assert.deepEqual([grown >= start + (16 << 20), memoryBytes()], [true, start]);
+});
+
+// wasm-bindgen's glue frees a collected reader from a FinalizationRegistry, which calls into the
+// instance current when the reader was made unless the glue's instance id has moved on since; it
+// moves on only when the instance is replaced. In a child Node with --expose-gc, whose every
+// WebAssembly.Instance is wrapped so that each call of an export is counted by instance.
+test("from the moment the call that trapped returns, nothing calls into the dead instance: a reader collected before the next call is not freed in it", { skip }, () => {
+  if (!built) return;
+
+  const script = `
+    import { readFileSync } from "node:fs";
+
+    const Real = WebAssembly.Instance;
+    const calls = [];
+    let made = 0;
+
+    WebAssembly.Instance = function (module, imports) {
+      const instance = new Real(module, imports);
+      const id = made++;
+      const exports = {};
+
+      for (const [key, value] of Object.entries(instance.exports)) {
+        exports[key] = typeof value === "function" ? (...args) => (calls.push(id + " " + key), value(...args)) : value;
+      }
+
+      return { exports };
+    };
+
+    const glue = await import(${JSON.stringify(new URL("grove_format_wasm.js", dir).href)});
+    const { bind } = await import(${JSON.stringify(new URL("../instance.js", import.meta.url).href)});
+    const { api, fresh } = bind(glue, readFileSync(new URL(${JSON.stringify(new URL("grove_format_wasm_bg.wasm", dir).href)})));
+    const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+    let collected = false;
+    const seen = new FinalizationRegistry(() => { collected = true; });
+
+    // Made and forgotten in instance 0.
+    (() => seen.register(new api.PackIngest(limits, Buffer.alloc(0)), "reader"))();
+
+    try {
+      fresh(() => glue.trap());
+    } catch {}
+
+    const trapped = calls.length;
+
+    for (let round = 0; round < 4 && !collected; round++) {
+      globalThis.gc();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    console.log(JSON.stringify({ collected, after: calls.slice(trapped).filter((call) => call.startsWith("0 ")) }));
+  `;
+
+  const child = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8" });
+
+  assert.deepEqual([child.status, child.stdout.trim(), child.stderr], [0, JSON.stringify({ collected: true, after: [] }), ""]);
 });

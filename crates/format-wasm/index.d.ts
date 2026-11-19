@@ -18,7 +18,8 @@
 // What one binding's host does to it that the other's cannot: a panic in the addon is an `Error`
 // whose code is `napi.panic`; a WebAssembly instance that traps (a panic, on that target) throws
 // `wasm.trap` from the call that trapped, and `wasm.dead` from every later call on an object that
-// instance made, and the next call that makes a new one gets a fresh instance.
+// instance made (but `charged`, which says what it said last), and the next call gets a fresh
+// instance.
 
 export type Kind = "blob" | "tree" | "commit" | "tag";
 
@@ -111,7 +112,8 @@ export class PackIngest {
   /**
    * The bytes the read has cost so far, as `maxTotalBytes` counts them, when a call into the reader last returned. It never throws
    * `<binding>.poisoned` or `<binding>.closed`: a reader thrown away or closed says it too, all but what a call that panicked charged.
-   * Like every method, it throws `<binding>.busy` while another call on this reader runs, and `wasm.dead` once its instance trapped.
+   * Like every method, it throws `<binding>.busy` while another call on this reader runs. Once its WebAssembly instance trapped, it says
+   * what the reader had charged when its last call before the trap returned, as the addon's says it after a panic.
    */
   charged(): number;
   /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `<binding>.closed`; closing one thrown away does not. */

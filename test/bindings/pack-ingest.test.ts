@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
@@ -409,6 +409,53 @@ for (const { name, api: binding, code } of bindings) {
 
       assert.ok(before > 0);
       assert.equal(reader.charged(), before);
+    });
+
+    test("charged still answers once its reader is thrown away for a batch it could not hand on: what it had charged when its last call returned", () => {
+      const pack = repo.pack(["main", "v1"], "--window=0");
+      const unbroken = reading(pack);
+
+      unbroken.step(1);
+      unbroken.step(1);
+
+      const reader = reading(pack);
+      const lost = new Error("from the setter");
+
+      reader.step(1);
+
+      try {
+        settingCalls(["id"], () => { throw lost; }, () => reader.step(1));
+      } catch (e) {
+        assert.equal(e, lost);
+      }
+
+      // A reader of the addon's is thrown away after a panic too, which its message names.
+      const message = name === "napi" ? "this PackIngest panicked or lost a batch before, and was thrown away" : "this PackIngest lost a batch before, and was thrown away";
+      const poisoned = { code: code("poisoned"), blame: "host", isLimit: false, message };
+
+      assert.deepEqual([thrownBy(() => reader.step(1)), reader.charged()], [poisoned, unbroken.charged()]);
+    });
+
+    // The addon's counterpart is a panic, which no input reaches and no export of its makes: its
+    // reader keeps what it had charged before the call that panicked (crates/format-napi/src/lib.rs,
+    // `what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked`).
+    const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
+    const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
+
+    test("charged still answers once its instance trapped, as the addon's does after a panic: what it had charged when its last call returned", { skip: trapSkip }, async () => {
+      const glue = await import(`${new URL("grove_format_wasm.js", trapping).href}?${Math.random()}`);
+      const { bind } = await import("../../crates/format-wasm/instance.js");
+      const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", trapping)));
+      const pack = repo.pack(["main", "v1"], "--window=0");
+      const reader = new api.PackIngest(WIDE, pack);
+
+      reader.step(1);
+
+      const before = reader.charged();
+
+      assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
+      assert.throws(() => reader.step(1), { code: "wasm.dead" });
+      assert.deepEqual([before > 0, reader.charged()], [true, before]);
     });
 
     test("reads the limits before it takes the pack: a getter that transfers the pack's buffer leaves an empty pack", () => {

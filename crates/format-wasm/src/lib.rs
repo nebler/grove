@@ -60,13 +60,15 @@
 //! A PANIC. `wasm32-unknown-unknown` cannot unwind: a panic is a trap (`unreachable`), which
 //! JavaScript sees as a `WebAssembly.RuntimeError`, and after a trap the instance's memory may be
 //! in any state, half way through a change. So there is no `catch_unwind` here, and the loader
-//! (`instance.js`) throws the instance away: the call that trapped throws `wasm.trap`, every
-//! object made from that instance throws `wasm.dead` from then on (`charged` too: what it would
-//! read is in the dead memory), and the next call of an export that makes no object of its own
-//! from an old one (`hashObject`, the checks, `new PackIngest`) gets a fresh instance. A call
-//! that a nested call (from a getter or a setter) trapped under throws `wasm.dead` when it ends.
-//! The core has no input that panics; the test build with feature `trapping` has one export,
-//! `trap`, that does.
+//! (`instance.js`) throws the instance away: the call that trapped throws `wasm.trap`, and as soon
+//! as no call into the instance runs (a call that a nested call, from a getter or a setter, trapped
+//! under throws `wasm.dead` when it ends) the loader makes a fresh one, which moves wasm-bindgen's
+//! instance id on, so that nothing calls into the dead one again, not even the glue's
+//! `FinalizationRegistry`. Every object made from the dead instance throws `wasm.dead` from then
+//! on, but `charged`, which the loader answers with what the reader said when a call into it last
+//! returned: `give_base` and `no_base` return it, and the loader asks after the others. The core
+//! has no input that panics; the test build with feature `trapping` has one export, `trap`, that
+//! does.
 //!
 //! CALLS THAT OVERLAP. JavaScript that runs during a method (a setter on `Object.prototype` for a
 //! name the batch's objects get, or for an `Error`'s `code`) can call the same reader again.

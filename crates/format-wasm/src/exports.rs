@@ -171,9 +171,10 @@ impl PackIngest {
     /// what it can of the base by its length (that one was asked for, the total and the room)
     /// before it reserves the vector it keeps, which the base is then copied into, once: a base
     /// refused for its length is never copied, however long, as in the addon, which reads it in
-    /// place.
+    /// place. Returns what the reader has charged ([`PackIngest::charged`]), which the loader
+    /// keeps, so that it can say it once the instance is gone; the interface returns nothing.
     #[wasm_bindgen(js_name = giveBase)]
-    pub fn give_base(&self, kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
+    pub fn give_base(&self, kind: &JsValue, data: &JsValue) -> Result<f64, JsValue> {
         let kind = kind_named(kind)?;
         // Taken before the bytes are, as in the addon.
         let mut state = self.entered()?;
@@ -184,13 +185,18 @@ impl PackIngest {
             ingest
                 .give_base_filled(kind, len, |copy| copy_from(&data, copy))
                 .map_err(Failed::Core)
-        })
+        })?;
+
+        self.charged_now()
     }
 
-    /// Answers a need: there is no such object.
+    /// Answers a need: there is no such object. Returns what the reader has charged, as
+    /// `give_base` does.
     #[wasm_bindgen(js_name = noBase)]
-    pub fn no_base(&self) -> Result<(), JsValue> {
-        self.call(|ingest| ingest.no_base().map_err(Failed::Core))
+    pub fn no_base(&self) -> Result<f64, JsValue> {
+        self.call(|ingest| ingest.no_base().map_err(Failed::Core))?;
+
+        self.charged_now()
     }
 
     /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them,
@@ -198,7 +204,7 @@ impl PackIngest {
     pub fn charged(&self) -> Result<f64, JsValue> {
         let _entered = self.state.try_borrow().map_err(|_| thrown(&Fault::Busy))?;
 
-        js_number(self.charged.get(), "charged").map_err(|e| thrown(&e))
+        self.charged_now()
     }
 
     /// Frees the reader and its copy of the pack now. Every later call but `charged`, `close`
@@ -214,6 +220,11 @@ impl PackIngest {
 }
 
 impl PackIngest {
+    /// What the reader had charged when a call into it last returned, as a JavaScript number.
+    fn charged_now(&self) -> Result<f64, JsValue> {
+        js_number(self.charged.get(), "charged").map_err(|e| thrown(&e))
+    }
+
     /// The reader's state, borrowed mutably until what is returned is dropped; [`Fault::Busy`]
     /// thrown if a call on this reader is running.
     fn entered(&self) -> Result<RefMut<'_, State>, JsValue> {
