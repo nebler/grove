@@ -63,7 +63,9 @@ const SIDE_BAND_64K: usize = 65520;
 const SIDE_BAND: usize = 1000;
 
 /// Why a request could not be read. `line` is the index of the line with the problem among
-/// the lines handed in.
+/// the lines handed in. [`v1`] is handed two lists, the wants and the negotiation, and counts
+/// the negotiation's lines on from the wants': with two wants, the negotiation's first line is
+/// line 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestError {
     /// The lines end without the flush git waits for.
@@ -372,14 +374,16 @@ pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
     }
 
     let all = lines.lines.as_slice();
-    // The arguments keep their index among all the lines, for the errors that name one.
-    let (head, args) = match all.iter().position(|line| *line == Line::Delim) {
-        Some(at) => (
-            all.get(..at).unwrap_or_default(),
-            all.iter().enumerate().skip(at).skip(1),
-        ),
+    // The command and capabilities, and the index of the first argument: the arguments keep
+    // their index among all the lines, for the errors that name one.
+    let (head, first_arg) = match all.iter().position(|line| *line == Line::Delim) {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "at is the index of a line, so less than their number"
+        )]
+        Some(at) => (all.get(..at).unwrap_or_default(), at + 1),
         None if all.is_empty() => return Ok(V2::End),
-        None => (all, all.iter().enumerate().skip(all.len()).skip(1)),
+        None => (all, all.len()),
     };
     let mut command = None;
 
@@ -412,8 +416,8 @@ pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
     }
 
     match command.ok_or(RequestError::NoCommand)? {
-        Requested::LsRefs => ls_refs(args).map(V2::LsRefs),
-        Requested::Fetch => fetch(args).map(V2::Fetch),
+        Requested::LsRefs => ls_refs(all, first_arg).map(V2::LsRefs),
+        Requested::Fetch => fetch(all, first_arg).map(V2::Fetch),
     }
 }
 
@@ -425,14 +429,9 @@ enum Requested {
 }
 
 /// git's `ls_refs`: `peel`, `symrefs`, `unborn` and `ref-prefix <prefix>`, and nothing else.
-/// `args` are lines (`'a`) and their index among all the request's; the prefixes kept borrow
-/// from the lines.
-fn ls_refs<'a, 'l>(
-    args: impl Iterator<Item = (usize, &'l Line<'a>)>,
-) -> Result<LsRefs<'a>, RequestError>
-where
-    'a: 'l,
-{
+/// The arguments are the request's lines `all` from `first` on; the prefixes kept borrow from
+/// the lines (`'a`).
+fn ls_refs<'a>(all: &[Line<'a>], first: usize) -> Result<LsRefs<'a>, RequestError> {
     let mut ls = LsRefs {
         peel: false,
         symrefs: false,
@@ -440,7 +439,7 @@ where
         prefixes: Prefixes { kept: Vec::new() },
     };
 
-    for (line, data) in args {
+    for (line, data) in all.iter().enumerate().skip(first) {
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };
@@ -489,11 +488,9 @@ fn push_id(ids: &mut Vec<ObjectId>, id: ObjectId) -> Result<(), RequestError> {
 }
 
 /// git's `process_args`, for what grove's `fetch` advertises: wants, haves, `done`,
-/// `thin-pack`, `ofs-delta`, `include-tag` and `no-progress`, which `git fetch -q` sends.
-fn fetch<'a, 'l>(args: impl Iterator<Item = (usize, &'l Line<'a>)>) -> Result<Fetch, RequestError>
-where
-    'a: 'l,
-{
+/// `thin-pack`, `ofs-delta`, `include-tag` and `no-progress`, which `git fetch -q` sends. The
+/// arguments are the request's lines `all` from `first` on.
+fn fetch(all: &[Line<'_>], first: usize) -> Result<Fetch, RequestError> {
     let mut fetch = Fetch {
         wants: Vec::new(),
         haves: Vec::new(),
@@ -504,7 +501,7 @@ where
         no_progress: false,
     };
 
-    for (line, data) in args {
+    for (line, data) in all.iter().enumerate().skip(first) {
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };
@@ -615,7 +612,13 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
         return Ok(fetch);
     }
 
-    for (line, data) in negotiation.lines.iter().enumerate() {
+    for (i, data) in negotiation.lines.iter().enumerate() {
+        // The negotiation's lines are counted on from the wants'.
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "both lists of lines are in memory, so their lengths sum to less than usize::MAX"
+        )]
+        let line = wants.lines.len() + i;
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };

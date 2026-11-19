@@ -817,13 +817,14 @@ fn a_v1_fetch_is_refused_where_git_refuses_it() {
     let want = format!("want {A}\n");
     let wants = read(&[want.as_bytes()]);
 
+    // The want is line 0; the negotiation's lines are counted on from it.
     assert_eq!(
         v1(&lines(&wants), &lines(&read(&[b"done \n"]))),
-        Err(RequestError::ExpectedHaves { line: 0 })
+        Err(RequestError::ExpectedHaves { line: 1 })
     );
     assert_eq!(
         v1(&lines(&wants), &lines(&read(&[b"have 12\n"]))),
-        Err(RequestError::BadHave { line: 0 })
+        Err(RequestError::BadHave { line: 1 })
     );
     assert_eq!(
         v1(&lines(&read(&[b"deepen 1\n"])), &lines(FLUSH)),
@@ -837,6 +838,24 @@ fn a_v1_fetch_is_refused_where_git_refuses_it() {
     assert_eq!(
         v1(&lines(FLUSH), &lines(b"0009bogus")).map(|f| f.wants),
         Ok(vec![])
+    );
+}
+
+#[test]
+fn a_v1_fetchs_negotiation_lines_are_counted_on_from_its_wants() {
+    let want = format!("want {A}\n");
+    let have = format!("have {B}\n");
+    let two_wants = read(&[want.as_bytes(), want.as_bytes()]);
+    let have_then_delim = read(&[have.as_bytes(), b"DELIM"]);
+
+    // The wants are lines 0 and 1, the negotiation's lines 2 and 3.
+    assert_eq!(
+        v1(&lines(&two_wants), &lines(&have_then_delim)),
+        Err(RequestError::UnexpectedDelim { line: 3 })
+    );
+    assert_eq!(
+        v1(&lines(&read(&[want.as_bytes(), b"DELIM"])), &lines(FLUSH)),
+        Err(RequestError::UnexpectedDelim { line: 1 })
     );
 }
 
