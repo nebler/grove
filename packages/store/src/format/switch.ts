@@ -335,10 +335,32 @@ export function rustIngestPack(addon: Addon): IngestPack {
 
 const sha1 = (bytes: Uint8Array) => createHash("sha1").update(bytes).digest("hex");
 
-/** What `z` inflates to, as a hash: comparing a resolved body across two deflaters. Never throws: a body that does not inflate is a difference, not a failure of the store. */
+interface InflateInfo {
+  buffer: Buffer;
+  engine: { bytesWritten: number; close(): void };
+}
+
+// With `info: true` zlib returns the engine beside the output, which says how many bytes of the
+// input the stream took (Node's zlib docs); @types/node only declares the Buffer.
+const inflateWithInfo: (b: Uint8Array, o: { info: true }) => Buffer | InflateInfo = inflateSync;
+
+/**
+ * What `z` inflates to, as a hash: comparing a resolved body across two deflaters. The stream must
+ * take the whole body: zlib stops at the stream's end and ignores bytes after it, which a store
+ * would keep and the pack writer send on as they are. Never throws: a body that does not inflate,
+ * or has bytes after its stream, is a difference, not a failure of the store.
+ */
 function inflatedHash(z: Uint8Array): string {
   try {
-    return sha1(inflateSync(z));
+    const r = inflateWithInfo(z, { info: true });
+
+    if (!("engine" in r)) return "a body zlib gave no engine for";
+
+    const used = r.engine.bytesWritten;
+
+    r.engine.close();
+
+    return used === z.length ? sha1(r.buffer) : `a body with ${z.length - used} bytes after its stream`;
   } catch {
     return "a body that does not inflate";
   }
@@ -377,9 +399,9 @@ const readShown = (r: Read) => `${r.count} objects`;
  * stops there and nothing is compared. Otherwise the two must agree, object by object and as
  * often as each comes (a pack may hold one object twice), on what `objectLine` shows, and on the
  * count; or both refuse the pack, for a limit or not alike. A resolved delta's body is compared by
- * what it inflates to, not by its bytes (two deflaters). An object the Rust says came whole must
- * have a body byte for byte the same as one the TypeScript handed on for that id, each body
- * matched once. The TypeScript's reading is charged to a meter of its own with what the
+ * what it inflates to, not by its bytes (two deflaters), and must be one stream to its last byte.
+ * An object the Rust says came whole must have a body byte for byte the same as one the
+ * TypeScript handed on for that id, each body matched once. The TypeScript's reading is charged to a meter of its own with what the
  * request's had left, and its bases are only those the Rust's reading was given: the store's
  * lookup charges the request's meter, so it is never called again, and a base the Rust did not
  * ask for is none.

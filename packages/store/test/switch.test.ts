@@ -316,6 +316,30 @@ describe("ingestPack under both", () => {
       assert.deepEqual(differences.last, [{ call: "ingestPack", kind: "pack", size: thin.length, ts: line("hello, world"), rust: line("hello, wOrld") }]);
     });
 
+    test("counts a resolved delta whose body has bytes after its stream, which zlib alone ignores: junk, and the stream twice", async () => {
+      const good = deflateSync("hello, world");
+      const seen: string[] = [];
+
+      for (const body of [Buffer.concat([good, Buffer.from("junk")]), Buffer.concat([good, good])]) {
+        const differences = new Differences(() => {});
+
+        const rust = async (_: Buffer, lookup: Lookup, sink: Sink) => {
+          await lookup(helloId);
+          await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0));
+          await sink({ oid: world, type: "blob", size: 12, z: body }, { base: helloId, size: delta.length, z: deflateSync(delta) }, Buffer.alloc(0));
+
+          return 2;
+        };
+
+        await bothIngestPack(rust, differences)(thin, async () => ({ type: "blob", data: hello }), async () => {}, limits, meterOf());
+        seen.push(...differences.last.map((d) => d.rust));
+      }
+
+      const line = (after: number) => `2 objects; ${world} blob 12 delta on ${helloId}, ${delta.length} bytes, ${sha1(deflateSync(delta))}, its body inflating to a body with ${after} bytes after its stream, no data`;
+
+      assert.deepEqual(seen, [line(4), line(good.length)]);
+    });
+
     test("never calls the store's lookup for the TypeScript's reading, which a base the Rust did not ask for is none to", async () => {
       const differences = new Differences(() => {});
       const meter = meterOf({ bytes: 1 << 20 });
