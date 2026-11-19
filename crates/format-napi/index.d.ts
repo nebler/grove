@@ -69,7 +69,8 @@ export interface Ingested {
  * ends (a step returns `done`, or a call throws) or `close` is called; V8 is told of it
  * meanwhile. After an error, every call throws that error again; after a panic (code
  * `napi.panic`), or a batch the addon could not make into JavaScript values, every call but
- * `charged` throws `napi.poisoned`.
+ * `charged` throws `napi.poisoned`. A call made while another call on the same reader runs (from JavaScript that call
+ * ran, such as a setter on `Object.prototype`) throws `napi.busy` and changes nothing.
  */
 export class PackIngest {
   /**
@@ -90,6 +91,7 @@ export class PackIngest {
   /**
    * The bytes the read has cost so far, as `maxTotalBytes` counts them, when a call into the reader last returned. It never throws
    * `napi.poisoned` or `napi.closed`: a reader thrown away or closed says it too, all but what a call that panicked charged.
+   * Like every method, it throws `napi.busy` while another call on this reader runs.
    */
   charged(): number;
   /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `napi.closed`; closing one thrown away after a panic does not. */

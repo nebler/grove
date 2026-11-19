@@ -224,12 +224,77 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
 
     const thrown: Thrown = { code: String(e.code), blame: String(e.blame), isLimit: e.isLimit === true, message: e.message };
 
-    if ("causeCode" in e) thrown.causeCode = String(e.causeCode);
+    if ("causeCode" in e && Object.hasOwn(e, "causeCode")) thrown.causeCode = String(e.causeCode);
 
     return thrown;
   }
 
   return "nothing thrown";
+}
+
+/** What `call` returned, or what it threw as thrownBy makes it. */
+function answerOf(call: () => Batch | void): Batch | void | Thrown {
+  let batch: Batch | void = undefined;
+
+  const thrown = thrownBy(() => {
+    batch = call();
+  });
+
+  return thrown === "nothing thrown" ? batch : thrown;
+}
+
+/**
+ * Every name the addon gives a property of an object it makes, an Error's included, and the
+ * indices of a batch's array of objects.
+ */
+const SET_BY_THE_ADDON = [
+  "id",
+  "kind",
+  "size",
+  "body",
+  "whole",
+  "delta",
+  "data",
+  "base",
+  "more",
+  "need",
+  "done",
+  "objects",
+  "next",
+  "code",
+  "causeCode",
+  "blame",
+  "isLimit",
+  ...Array.from({ length: 100 }, (_, i) => String(i)),
+];
+
+/** What the addon sets a property of. */
+type SetOn = Batch | Batch["next"] | Ingested | NonNullable<Ingested["delta"]> | Ingested[] | Error;
+
+/** What the addon sets a property to. */
+type SetTo = SetOn | string | number | boolean | Uint8Array;
+
+/**
+ * What `fn` returns while Object.prototype has a setter for each of `names` that calls `onSet` and
+ * then defines the property on the object it was set on, as setting it would have. Object.prototype
+ * is restored whatever happens.
+ */
+function settingCalls<T>(names: string[], onSet: () => void, fn: () => T): T {
+  try {
+    for (const name of names) {
+      Object.defineProperty(Object.prototype, name, {
+        configurable: true,
+        set(this: SetOn, value: SetTo) {
+          onSet();
+          Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+        },
+      });
+    }
+
+    return fn();
+  } finally {
+    for (const name of names) Reflect.deleteProperty(Object.prototype, name);
+  }
 }
 
 describe("PackIngest", { skip }, () => {
@@ -417,6 +482,49 @@ describe("PackIngest", { skip }, () => {
 
     assert.equal(bytes.length, 0);
     assert.deepEqual(reader.step(MAX), { objects: [], next: { done: 0 } });
+  });
+
+  test("a call made while a call on the same reader runs, from a setter on Object.prototype, throws napi.busy, and the outer call's answer is right", () => {
+    const pack = repo.pack(["main", "v1"]);
+    // The first entry's stream, its first byte past the header changed, and the pack signed again.
+    const bad = Buffer.from(pack.subarray(0, pack.length - 20));
+
+    bad[14] = 0xff;
+
+    // A batch, a refusal of the pack, a zlib error with its cause's code, and a refusal made in a
+    // call on the reader: each answer without setters, then with them.
+    const cases: [Uint8Array, (r: PackIngestType) => Batch | void][] = [
+      [pack, (r) => r.step(MAX)],
+      [Buffer.from("not a pack at all, not at all, no"), (r) => r.step(MAX)],
+      [Buffer.concat([bad, createHash("sha1").update(bad).digest()]), (r) => r.step(MAX)],
+      [pack, (r) => r.noBase()],
+    ];
+
+    const plain = cases.map(([bytes, call]) => answerOf(() => call(reading(bytes))));
+    const inner: string[] = [];
+
+    // Not again while it runs: an inner call's own Error sets `code`, which would call it again.
+    let calling = false;
+
+    const withSetters = cases.map(([bytes, call]) => {
+      const r = reading(bytes);
+      const everyMethod = [() => r.step(1), () => r.noBase(), () => r.giveBase("blob", Buffer.alloc(0)), () => r.charged(), () => r.close()];
+
+      const callEveryMethod = () => {
+        if (calling) return;
+
+        calling = true;
+        inner.push(...everyMethod.map(thrownBy).map((t) => (t === "nothing thrown" ? t : t.code)));
+        calling = false;
+      };
+
+      // An error is made plain (answerOf) once the setters are gone.
+      return answerOf(() => settingCalls(SET_BY_THE_ADDON, callEveryMethod, () => call(r)));
+    });
+
+    assert.deepEqual(withSetters, plain);
+    assert.ok(inner.length > 0, "no setter ran");
+    assert.deepEqual(new Set(inner), new Set(["napi.busy"]));
   });
 });
 

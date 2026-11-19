@@ -19,6 +19,12 @@
 //! returned, which is kept beside the reader, so that throwing the reader away loses only what a
 //! call that panicked charged.
 //!
+//! JavaScript can run during a method (a setter on `Object.prototype` for a name the batch's
+//! objects get, or for an `Error`'s `code`, runs as the addon sets it) and call the same reader
+//! again, and napi-rs 2 checks nothing when it makes `self` of a call. So every method takes
+//! `&self`, and the reader's state is in a `RefCell` each method borrows for its whole length: a
+//! call made while one runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
+//!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given); the loader refuses bytes over a
 //! `SharedArrayBuffer` before they get here ([`read`] says why there).
@@ -63,6 +69,7 @@ use napi::{
 };
 use napi_derive::napi;
 use std::any::Any;
+use std::cell::{Cell, RefCell, RefMut};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -195,14 +202,17 @@ pub struct PackLimits {
 /// calls.
 #[napi(custom_finalize)]
 pub struct PackIngest {
-    state: State,
+    /// Borrowed by each method for its whole length (mutably by all but `charged`), so that a
+    /// call JavaScript makes on this reader while one runs finds it taken and throws
+    /// [`Fault::Busy`]: napi-rs 2 would otherwise make a second `&mut` of one reader.
+    state: RefCell<State>,
     /// What the reader had charged when a call into it last returned: kept here, not only in the
     /// reader, so that a reader thrown away still says what its read cost up to the call that
-    /// threw it away.
-    charged: u64,
+    /// threw it away. Set only while `state` is borrowed mutably.
+    charged: Cell<u64>,
     /// The bytes V8 has been told this object holds: the reader's copy of the pack, while it
-    /// has one.
-    told: i64,
+    /// has one. Set only while `state` is borrowed mutably.
+    told: Cell<i64>,
 }
 
 /// Whether a [`PackIngest`] has a reader to call.
@@ -236,13 +246,13 @@ impl PackIngest {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
             // The core copies the pack before anything else.
             let ingest = read(pack, |pack| Ok(Ingest::new(pack, limits)))?;
-            let mut this = Self {
-                charged: ingest.charged(),
-                state: State::Open(ingest),
-                told: 0,
+            let this = Self {
+                charged: Cell::new(ingest.charged()),
+                state: RefCell::new(State::Open(ingest)),
+                told: Cell::new(0),
             };
 
-            this.tell(env)?;
+            this.tell(env, &*this.entered(env)?)?;
 
             Ok(this)
         })
@@ -250,7 +260,7 @@ impl PackIngest {
 
     /// The next batch: its objects cost at most `budget` bytes, unless it is one object.
     #[napi]
-    pub fn step(&mut self, env: Env, budget: f64) -> Result<JsObject> {
+    pub fn step(&self, env: Env, budget: f64) -> Result<JsObject> {
         unwound(env, || {
             let budget = whole(budget, "budget")
                 .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
@@ -267,7 +277,7 @@ impl PackIngest {
     /// Answers a need: the base is the object of type `kind` with content `data`, which the core
     /// copies.
     #[napi]
-    pub fn give_base(&mut self, env: Env, kind: String, data: JsTypedArray) -> Result<()> {
+    pub fn give_base(&self, env: Env, kind: String, data: JsTypedArray) -> Result<()> {
         unwound(env, || {
             let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
 
@@ -282,7 +292,7 @@ impl PackIngest {
 
     /// Answers a need: there is no such object.
     #[napi]
-    pub fn no_base(&mut self, env: Env) -> Result<()> {
+    pub fn no_base(&self, env: Env) -> Result<()> {
         unwound(env, || {
             self.call(env, |ingest| ingest.no_base().map_err(Failed::Core))
         })
@@ -290,11 +300,16 @@ impl PackIngest {
 
     /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them,
     /// when a call into the reader last returned. A reader thrown away or closed says it too: a
-    /// call that panicked is the one whose charges it cannot say.
+    /// call that panicked is the one whose charges it cannot say. Called while another call on
+    /// this reader runs, it throws [`Fault::Busy`]'s code, as every method does.
     #[napi]
-    pub fn charged(&mut self, env: Env) -> Result<JsNumber> {
+    pub fn charged(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let charged = js_number(self.charged, "charged").map_err(|e| thrown(env, &e))?;
+            let _entered = self
+                .state
+                .try_borrow()
+                .map_err(|_| thrown(env, &Fault::Busy))?;
+            let charged = js_number(self.charged.get(), "charged").map_err(|e| thrown(env, &e))?;
 
             env.create_double(charged)
         })
@@ -305,24 +320,42 @@ impl PackIngest {
     /// reader thrown away after a panic is closed without complaint: there is nothing left to
     /// free, and a caller closing it in a `finally` must not hide the panic's error.
     #[napi]
-    pub fn close(&mut self, env: Env) -> Result<()> {
+    pub fn close(&self, env: Env) -> Result<()> {
         unwound(env, || {
-            match std::mem::replace(&mut self.state, State::Closed) {
-                State::Open(_) | State::Poisoned => self.tell(env),
+            let mut state = self.entered(env)?;
+
+            match std::mem::replace(&mut *state, State::Closed) {
+                State::Open(_) | State::Poisoned => self.tell(env, &state),
                 State::Closed => Err(thrown(env, &Fault::Closed)),
             }
         })
+    }
+
+    /// The reader's state, borrowed mutably until what is returned is dropped; [`Fault::Busy`]
+    /// thrown if a call on this reader is running.
+    fn entered(&self, env: Env) -> Result<RefMut<'_, State>> {
+        self.state
+            .try_borrow_mut()
+            .map_err(|_| thrown(env, &Fault::Busy))
     }
 
     /// Runs `call` on the kept reader, translating its error, a panic in it and a reader thrown
     /// away or closed into JavaScript errors; then tells V8 what is held now, since the read may
     /// have ended and the core dropped its copy of the pack.
     fn call<T>(
-        &mut self,
+        &self,
         env: Env,
         call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<Error>>,
     ) -> Result<T> {
-        let called = match guarded(&mut self.state, &mut self.charged, call) {
+        // Held to the end: JavaScript that runs below (as the batch or an error is made) and
+        // calls this reader finds it taken.
+        let mut state = self.entered(env)?;
+        let mut charged = self.charged.get();
+        let called = guarded(&mut state, &mut charged, call);
+
+        self.charged.set(charged);
+
+        let called = match called {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
             Called::Returned(Err(Failed::Handing(e))) => Err(e),
@@ -332,18 +365,18 @@ impl PackIngest {
         };
 
         // An answer V8 cannot be told of is lost with the call's value: thrown away.
-        if let Err(e) = self.tell(env) {
-            self.state = State::Poisoned;
+        if let Err(e) = self.tell(env, &state) {
+            *state = State::Poisoned;
             return Err(e);
         }
 
         called
     }
 
-    /// Tells V8 how much this object holds now (the reader's copy of the pack, or nothing),
-    /// beside what it was told before.
-    fn tell(&mut self, env: Env) -> Result<()> {
-        let held = match &self.state {
+    /// Tells V8 how much this object holds now, by `state`, this object's, which the caller has
+    /// borrowed (the reader's copy of the pack, or nothing), beside what it was told before.
+    fn tell(&self, env: Env, state: &State) -> Result<()> {
+        let held = match state {
             State::Open(ingest) => ingest.pack_len(),
             State::Poisoned | State::Closed => 0,
         };
@@ -356,13 +389,13 @@ impl PackIngest {
             )
         };
         let held = i64::try_from(held).map_err(|_| bad())?;
-        let change = held.checked_sub(self.told).ok_or_else(bad)?;
+        let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
 
         if change != 0 {
             let mut env = env;
 
             env.adjust_external_memory(change)?;
-            self.told = held;
+            self.told.set(held);
         }
 
         Ok(())
@@ -373,9 +406,10 @@ impl ObjectFinalize for PackIngest {
     /// Tells V8 the memory it was told of is gone, when it collects a `PackIngest` that was
     /// neither closed nor read to its end.
     fn finalize(self, mut env: Env) -> Result<()> {
-        if self.told != 0 {
-            let gone = self
-                .told
+        let told = self.told.get();
+
+        if told != 0 {
+            let gone = told
                 .checked_neg()
                 .ok_or_else(|| Error::from_reason("the bytes told cannot be negated"))?;
 
@@ -737,6 +771,8 @@ enum Fault {
     Poisoned,
     /// A `PackIngest` that was closed.
     Closed,
+    /// A `PackIngest` called while a call on it was still running, from JavaScript that call ran.
+    Busy,
 }
 
 impl fmt::Display for Fault {
@@ -753,6 +789,10 @@ impl fmt::Display for Fault {
                 "this PackIngest panicked or lost a batch before, and was thrown away"
             ),
             Self::Closed => write!(f, "this PackIngest was closed"),
+            Self::Busy => write!(
+                f,
+                "this PackIngest was called while a call on it was still running"
+            ),
         }
     }
 }
@@ -767,6 +807,7 @@ impl CodedError for Fault {
             Self::BadSpecial => "napi.bad_special",
             Self::Poisoned => "napi.poisoned",
             Self::Closed => "napi.closed",
+            Self::Busy => "napi.busy",
         }
     }
 
@@ -786,7 +827,8 @@ impl CodedError for Fault {
             | Self::BadKind
             | Self::BadSpecial
             | Self::Poisoned
-            | Self::Closed => Blame::Host,
+            | Self::Closed
+            | Self::Busy => Blame::Host,
         }
     }
 }
@@ -1086,6 +1128,7 @@ mod tests {
             Fault::BadSpecial,
             Fault::Poisoned,
             Fault::Closed,
+            Fault::Busy,
         ];
 
         for f in faults {
