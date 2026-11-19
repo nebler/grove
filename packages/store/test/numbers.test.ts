@@ -6,10 +6,12 @@ import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
 import { applyDelta, readVarint } from "../src/format/delta.js";
+import { hashObject } from "../src/format/objects.js";
 import { fsckObject, ingestPack, modeOf } from "../src/format/switch.js";
 import { readPktLines } from "../src/format/pktline.js";
 import { validRefName } from "../src/refs.js";
-import { entryHead, pack } from "./packs.js";
+import { Git } from "./oracle.js";
+import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf, newRepo } from "./repos.js";
 
 const ingest = (p: Buffer) => ingestPack(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
@@ -61,5 +63,60 @@ describe("numbers read from what callers send", () => {
     assert.equal(validRefName(`refs/heads/${"a".repeat(4086)}`), false, "4,097 bytes");
     assert.equal(validRefName(`refs/heads/${"a".repeat(4085)}`), true);
     assert.deepEqual(readVarint(Buffer.from([0x80, 0x01]), 0), { value: 128, next: 2 });
+  });
+});
+
+/** What `ingest` stored of `p`, or what it threw; and whether git indexes `p` and reads `id` back. */
+async function verdicts(p: Buffer, id: string): Promise<{ grove: string; git: boolean }> {
+  const stored: string[] = [];
+  let grove: string;
+
+  try {
+    await ingestPack(p, async () => null, async (o) => void stored.push(o.oid), { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
+    grove = `stored ${stored.join(" ")}`;
+  } catch (e) {
+    grove = `refused: ${e instanceof Error ? e.message : String(e)}`;
+  }
+
+  const git = new Git();
+
+  try {
+    const indexed = (await git.exitAsync(p, "index-pack", "--stdin")).status === 0;
+
+    return { grove, git: indexed && (await git.exitAsync(Buffer.alloc(0), "cat-file", "-p", id)).status === 0 };
+  } finally {
+    git.remove();
+  }
+}
+
+// Where the Rust follows git and the TypeScript does not: under GROVE_FORMAT=both each of these is
+// one of the differences the suite ends with (docs/development.md names the four).
+describe("deltas the TypeScript reads otherwise than git", () => {
+  const x = Buffer.from("x");
+  const base = blobEntry(x);
+  const baseLength = base.reduce((n, b) => n + b.length, 0);
+
+  it("a delta of 2 bytes, under the 4 git requires: git refuses it (index-pack: failed to apply delta), as the Rust does; the TypeScript reads it", async () => {
+    // On the blob "x": its size 1, then a result of 0 bytes, and nothing else.
+    const delta = Buffer.from([1, 0]);
+    const p = pack([base, [entryHead(6, delta.length), ofsBytes(baseLength), deflateSync(delta)]]);
+    const empty = hashObject("blob", Buffer.alloc(0));
+
+    assert.deepEqual(await verdicts(p, empty), {
+      grove: RUST ? `refused: delta at ${12 + baseLength}: delta of 2 bytes, under the 4 git reads` : `stored ${hashObject("blob", x)} ${empty}`,
+      git: false,
+    });
+  });
+
+  it("a delta whose base's size is padded to 10 bytes with bytes that add nothing: git reads it, as the Rust does; the TypeScript refuses it", async () => {
+    // On the blob "x": its size 1 in 10 bytes, a result of 2, copy the 1 byte, insert "y".
+    const delta = Buffer.from([0x81, ...Array.from({ length: 8 }, () => 0x80), 0, 2, 0x90, 1, 1, 0x79]);
+    const p = pack([base, [entryHead(6, delta.length), ofsBytes(baseLength), deflateSync(delta)]]);
+    const xy = hashObject("blob", Buffer.from("xy"));
+
+    assert.deepEqual(await verdicts(p, xy), {
+      grove: RUST ? `stored ${hashObject("blob", x)} ${xy}` : "refused: delta size varint over 8 bytes",
+      git: true,
+    });
   });
 });
