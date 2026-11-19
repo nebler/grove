@@ -24,6 +24,11 @@
 //! entries and the bases its deltas still need, all bounded by [`Limits`]): the
 //! batch it returns, whose bytes come to at most the budget unless it is one object alone; and
 //! at most one object held back for the next step, when it did not fit the batch.
+//!
+//! The reader, and with it the copy of the pack, is dropped as soon as the read ends: when a
+//! step returns [`Next::Done`], or when any call fails, since the error stays. So a binding
+//! whose host frees the [`Ingest`] itself only when it gets round to it (a garbage collector)
+//! holds the pack no longer than the reading.
 
 use super::{Encoding, Limits, Object, ReadError, Reader, Step};
 use crate::object::{ObjectId, ObjectType};
@@ -34,12 +39,29 @@ use std::fmt;
 /// of the pack, so a binding can keep it between calls.
 ///
 /// After an error, every call to [`Ingest::step`], [`Ingest::give_base`] and
-/// [`Ingest::no_base`] returns that error again.
+/// [`Ingest::no_base`] returns that error again. After [`Next::Done`], a step returns it again
+/// with no objects, and an answer fails the read as one nobody asked for, as the reader's would.
 pub struct Ingest {
-    reader: Reader,
-    /// The object that did not fit the last batch, which starts the next.
-    held: Option<Ingested>,
-    failed: Option<IngestError>,
+    state: State,
+}
+
+/// Where a read is: reading, with its reader; or ended, the reader dropped.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per read; boxing the reader would add an allocation that aborts when it fails"
+)]
+enum State {
+    Reading {
+        reader: Reader,
+        /// The object that did not fit the last batch, which starts the next.
+        held: Option<Ingested>,
+    },
+    /// The read ended: every entry read, with the pack's count, or failed, with an error that
+    /// stays. What it cost is kept for [`Ingest::charged`].
+    Ended {
+        end: Result<u32, IngestError>,
+        charged: u64,
+    },
 }
 
 /// What one step read: the objects ready to store, and what comes next.
@@ -210,9 +232,10 @@ impl Ingest {
     /// [`IngestError::Read`] with the error [`Reader::new`] returns.
     pub fn new(pack: &[u8], limits: Limits) -> Result<Self, IngestError> {
         Ok(Self {
-            reader: Reader::new(pack, limits)?,
-            held: None,
-            failed: None,
+            state: State::Reading {
+                reader: Reader::new(pack, limits)?,
+                held: None,
+            },
         })
     }
 
@@ -228,7 +251,29 @@ impl Ingest {
     /// that cannot be had. The objects the step had read are dropped with it: a read that
     /// fails stores nothing more.
     pub fn step(&mut self, budget: usize) -> Result<Batch, IngestError> {
-        self.sticky(|ingest| ingest.batch(budget))
+        let result = match &mut self.state {
+            State::Reading { reader, held } => Self::batch(reader, held, budget),
+            State::Ended { end, .. } => {
+                return end.map(|count| Batch {
+                    objects: Vec::new(),
+                    next: Next::Done(count),
+                });
+            }
+        };
+
+        match &result {
+            Ok(Batch {
+                next: Next::Done(count),
+                ..
+            }) => self.end(Ok(*count)),
+            Ok(Batch {
+                next: Next::More | Next::NeedBase(_),
+                ..
+            }) => {}
+            Err(error) => self.end(Err(*error)),
+        }
+
+        result
     }
 
     /// Answers [`Next::NeedBase`], as [`Reader::give_base`] does.
@@ -238,7 +283,7 @@ impl Ingest {
     /// The [`IngestError`] the read fails with, as [`Reader::give_base`] says, or the error it
     /// had already failed with.
     pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), IngestError> {
-        self.sticky(|ingest| Ok(ingest.reader.give_base(kind, data)?))
+        self.sticky(|reader| reader.give_base(kind, data))
     }
 
     /// Answers [`Next::NeedBase`]: there is no such object, as [`Reader::no_base`] says.
@@ -248,42 +293,67 @@ impl Ingest {
     /// The [`IngestError`] the read fails with, as [`Reader::no_base`] says, or the error it had
     /// already failed with.
     pub fn no_base(&mut self) -> Result<(), IngestError> {
-        self.sticky(|ingest| Ok(ingest.reader.no_base()?))
+        self.sticky(Reader::no_base)
     }
 
     /// The bytes this read has cost so far, as [`Reader::charged`] counts them.
     pub fn charged(&self) -> u64 {
-        self.reader.charged()
+        match &self.state {
+            State::Reading { reader, .. } => reader.charged(),
+            State::Ended { charged, .. } => *charged,
+        }
     }
 
-    /// Runs `call` unless the read has failed, and keeps the error it fails with, as the reader
-    /// does: an error of this module's own leaves the reader past an object it never handed on.
-    fn sticky<T>(
-        &mut self,
-        call: impl FnOnce(&mut Self) -> Result<T, IngestError>,
-    ) -> Result<T, IngestError> {
-        if let Some(error) = self.failed {
-            return Err(error);
+    /// The length of the copy of the pack this read holds: 0 once the read has ended and the
+    /// reader is dropped. A binding tells its host's collector about it.
+    pub fn pack_len(&self) -> usize {
+        match &self.state {
+            State::Reading { reader, .. } => reader.pack().len(),
+            State::Ended { .. } => 0,
         }
+    }
 
-        let result = call(self);
+    /// Runs `call`, an answer to a question, on the reader unless the read has ended, and ends
+    /// the read if it fails. Once every entry is read nothing is asked, so an answer then is
+    /// one nobody asked for, and fails the read, as the reader would.
+    fn sticky(
+        &mut self,
+        call: impl FnOnce(&mut Reader) -> Result<(), ReadError>,
+    ) -> Result<(), IngestError> {
+        let result = match &mut self.state {
+            State::Reading { reader, .. } => call(reader).map_err(IngestError::Read),
+            State::Ended { end, .. } => end.and(Err(IngestError::Read(ReadError::UnaskedBase))),
+        };
 
         if let Err(error) = result {
-            self.failed = Some(error);
+            self.end(Err(error));
         }
 
         result
     }
 
-    fn batch(&mut self, budget: usize) -> Result<Batch, IngestError> {
+    /// Ends the read with `end`, dropping the reader and its copy of the pack. Every error
+    /// stays: an error of this module's own leaves the reader past an object it never handed
+    /// on, and the reader's own errors stay in it.
+    fn end(&mut self, end: Result<u32, IngestError>) {
+        let charged = self.charged();
+
+        self.state = State::Ended { end, charged };
+    }
+
+    fn batch(
+        reader: &mut Reader,
+        held: &mut Option<Ingested>,
+        budget: usize,
+    ) -> Result<Batch, IngestError> {
         let mut objects: Vec<Ingested> = Vec::new();
         let mut bytes = 0usize;
 
         loop {
-            let object = match self.held.take() {
+            let object = match held.take() {
                 Some(object) => object,
-                None => match self.reader.next()? {
-                    Step::Object(object) => self.ingested(object)?,
+                None => match reader.next()? {
+                    Step::Object(object) => Self::ingested(reader, object)?,
                     Step::NeedBase(id) => {
                         return Ok(Batch {
                             objects,
@@ -325,7 +395,7 @@ impl Ingest {
                     });
                 }
                 None => {
-                    self.held = Some(object);
+                    *held = Some(object);
 
                     return Ok(Batch {
                         objects,
@@ -338,7 +408,7 @@ impl Ingest {
 
     /// What the store keeps of `object`. The reader's inflated bytes are moved into it, or for
     /// a blob dropped here.
-    fn ingested(&self, object: Object) -> Result<Ingested, IngestError> {
+    fn ingested(reader: &Reader, object: Object) -> Result<Ingested, IngestError> {
         let Object {
             id,
             kind,
@@ -347,12 +417,12 @@ impl Ingest {
         } = object;
         let size = data.len();
         let (z, delta) = match encoding {
-            Some(Encoding::Whole(z)) => (self.copied(z, id)?, None),
+            Some(Encoding::Whole(z)) => (Self::copied(reader, z, id)?, None),
             Some(Encoding::Delta(d)) => {
                 let delta = StoredDelta {
                     base: d.base,
                     size: d.size,
-                    z: self.copied(d.z, id)?,
+                    z: Self::copied(reader, d.z, id)?,
                 };
 
                 (deflated(&data, id)?, Some(delta))
@@ -376,11 +446,15 @@ impl Ingest {
         })
     }
 
-    /// A copy of the range `z` of the pack, the object `id`'s, in an allocation that may fail.
-    fn copied(&self, z: std::ops::Range<usize>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
+    /// A copy of the range `z` of the reader's pack, the object `id`'s, in an allocation that may
+    /// fail.
+    fn copied(
+        reader: &Reader,
+        z: std::ops::Range<usize>,
+        id: ObjectId,
+    ) -> Result<Vec<u8>, IngestError> {
         let len = z.len();
-        let bytes = self
-            .reader
+        let bytes = reader
             .pack()
             .get(z)
             .ok_or(IngestError::Read(ReadError::Invariant(

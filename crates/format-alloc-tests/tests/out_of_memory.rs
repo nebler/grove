@@ -935,7 +935,8 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
         let (batch, count) = counting(|| ingest.step(budget).unwrap());
         let Batch { objects, next } = batch;
         let bytes: usize = objects.iter().map(|o| o.z.len()).sum();
-        let held = count.allocated - count.freed;
+        // The step that ends the read frees the reader's copy of the pack: more than it made.
+        let held = count.allocated.saturating_sub(count.freed);
 
         batches += 1;
         assert!(bytes <= budget, "a batch of {bytes} bytes");
@@ -952,4 +953,64 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
 
     // Three objects a batch, five times, then the last with the end.
     assert_eq!(batches, 6);
+}
+
+// The pack's copy is freed by the step that ends the read, not when the `Ingest` is dropped: a
+// binding's host may drop it much later.
+#[test]
+fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() {
+    let data = incompressible(256 << 10);
+    let z = deflate(&data).unwrap();
+    let blob = pack::Entry::Whole {
+        id: hash(ObjectType::Blob, &data),
+        kind: ObjectType::Blob,
+        size: data.len(),
+        z: &z,
+    };
+    let delta = [5, 1, 1, b'x'];
+    let delta_z = deflate(&delta).unwrap();
+    let absent = pack::Entry::Delta {
+        id: hash(ObjectType::Blob, b"x"),
+        base: ObjectId([1; 20]),
+        size: delta.len(),
+        z: &delta_z,
+    };
+
+    for (entries, end) in [
+        (vec![blob], Ok(1)),
+        (
+            vec![blob, absent],
+            Err(IngestError::Read(ReadError::MissingBase(ObjectId([1; 20])))),
+        ),
+    ] {
+        let pack = write_pack(&entries, false);
+        let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+
+        assert_eq!(ingest.step(0).map(|b| b.next), Ok(Next::More));
+
+        let (last, count) = counting(|| {
+            loop {
+                match ingest.step(0) {
+                    Ok(Batch {
+                        next: Next::Done(n),
+                        ..
+                    }) => break Ok(n),
+                    Ok(Batch {
+                        next: Next::NeedBase(_),
+                        ..
+                    }) => ingest.no_base().unwrap(),
+                    Ok(_) => {}
+                    Err(error) => break Err(error),
+                }
+            }
+        });
+
+        assert_eq!(last, end);
+        assert!(
+            count.freed >= pack.len(),
+            "{count:?}, a pack of {}",
+            pack.len()
+        );
+        assert_eq!(ingest.pack_len(), 0);
+    }
 }

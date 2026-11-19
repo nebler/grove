@@ -200,3 +200,32 @@ fn after_an_error_every_call_returns_it_again() {
     assert_eq!(ingest.no_base(), Err(missing));
     assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Err(missing));
 }
+
+#[test]
+fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_asked_for() {
+    let z = stored(b"x");
+    let id = hash(ObjectType::Blob, b"x");
+    let pack = write_pack(
+        &[Entry::Whole {
+            id,
+            kind: ObjectType::Blob,
+            size: 1,
+            z: &z,
+        }],
+        false,
+    );
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS).unwrap();
+    let unasked = IngestError::Read(ReadError::UnaskedBase);
+    let done = |objects| grove_format::pack::Batch {
+        objects,
+        next: Next::Done(1),
+    };
+
+    assert_eq!(ingest.pack_len(), pack.len());
+    assert_eq!(ingest.step(usize::MAX).map(|b| b.objects.len()), Ok(1));
+    assert_eq!((ingest.pack_len(), ingest.charged()), (0, 1));
+    assert_eq!(ingest.step(usize::MAX), Ok(done(Vec::new())));
+    assert_eq!(ingest.no_base(), Err(unasked));
+    assert_eq!(ingest.step(usize::MAX), Err(unasked));
+    assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(unasked));
+}
