@@ -35,7 +35,9 @@ use grove_format::object::{
     Commit, Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash,
     parse_commit, parse_tree,
 };
-use grove_format::pack::{self, At, Limits, ReadError, Reader, Step, Writer};
+use grove_format::pack::{
+    self, At, Batch, Ingest, IngestError, Limits, Next, ReadError, Reader, Step, Writer,
+};
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, RequestError};
 use grove_format::zlib::{self, ZlibError, deflate};
@@ -770,4 +772,184 @@ fn a_v1_fetchs_wants_it_cannot_hold_are_out_of_memory() {
     let read = refusing(64 << 10, 0, || request::v1(&wants, &negotiation).err());
 
     assert_eq!(read, Some(RequestError::OutOfMemory));
+}
+
+/// A pack of a blob, and a ref-delta on it that inserts `insert` after copying the first
+/// `copied` bytes of it (at most 64 KiB), in 127-byte inserts; the id of what the delta makes,
+/// and the length of the delta's stream.
+fn delta_inserting(base: &[u8], copied: usize, insert: &[u8]) -> (ObjectId, Vec<u8>, usize) {
+    let id = hash(ObjectType::Blob, base);
+    let mut delta = [varint(base.len()), varint(copied + insert.len())].concat();
+
+    if copied > 0 {
+        delta.extend([0x80 | 0x10 | 0x20, copied as u8, (copied >> 8) as u8]);
+    }
+
+    for chunk in insert.chunks(127) {
+        delta.push(chunk.len() as u8);
+        delta.extend_from_slice(chunk);
+    }
+
+    let made = [&base[..copied], insert].concat();
+    let (base_z, delta_z) = (deflate(base).unwrap(), deflate(&delta).unwrap());
+    let entries = [
+        pack::Entry::Whole {
+            id,
+            kind: ObjectType::Blob,
+            size: base.len(),
+            z: &base_z,
+        },
+        pack::Entry::Delta {
+            id: hash(ObjectType::Blob, &made),
+            base: id,
+            size: delta.len(),
+            z: &delta_z,
+        },
+    ];
+
+    let pack = write_pack(&entries, false);
+
+    (hash(ObjectType::Blob, &made), pack, delta_z.len())
+}
+
+#[test]
+fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so() {
+    let data = incompressible(1 << 20);
+    let z = deflate(&data).unwrap();
+    let id = hash(ObjectType::Blob, &data);
+    let pack = write_pack(
+        &[pack::Entry::Whole {
+            id,
+            kind: ObjectType::Blob,
+            size: data.len(),
+            z: &z,
+        }],
+        true,
+    );
+    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+
+    // The inflated blob takes 1 MiB and a byte; only the copy of its stream is larger.
+    assert!(z.len() > (1 << 20) + 1);
+
+    let step = refusing(z.len(), 0, || ingest.step(usize::MAX));
+    let error = IngestError::OutOfMemory { size: z.len(), id };
+
+    assert_eq!(step, Err(error));
+    assert_eq!(ingest.step(usize::MAX), Err(error));
+}
+
+#[test]
+fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
+    // On an empty base, 1 MiB inserted: a delta of more than 1 MiB, its stream larger still.
+    let (made, pack, delta_z) = delta_inserting(b"", 0, &incompressible(1 << 20));
+    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+
+    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+
+    // Inflating the delta takes its size and a byte, and its result 1 MiB: the stream, a
+    // little larger than the delta, is the first allocation this large.
+    let step = refusing(delta_z, 0, || ingest.step(0));
+
+    assert_eq!(
+        step,
+        Err(IngestError::OutOfMemory {
+            size: delta_z,
+            id: made
+        })
+    );
+}
+
+#[test]
+fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
+    // A base of 1 MiB of noise, and a delta that copies 64 KiB of it and inserts 1 MiB more.
+    let (made, pack, _) =
+        delta_inserting(&incompressible(1 << 20), 0xffff, &incompressible(1 << 20));
+    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+
+    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+
+    let made_len = 0xffff + (1 << 20);
+    // Let through the delta's inflating, its result and the copy of its stream; refuse the
+    // first room deflate asks for, half the result.
+    let step = refusing(made_len / 2, 4, || ingest.step(0));
+
+    assert_eq!(
+        step,
+        Err(IngestError::OutOfMemory {
+            size: made_len / 2,
+            id: made
+        })
+    );
+}
+
+#[test]
+fn a_batch_it_cannot_hold_is_out_of_memory() {
+    // 20,000 empty blobs in one batch: room for them grows past 128 KiB.
+    let z = deflate(b"").unwrap();
+    let blob = pack::Entry::Whole {
+        id: hash(ObjectType::Blob, b""),
+        kind: ObjectType::Blob,
+        size: 0,
+        z: &z,
+    };
+    let pack = write_pack(&vec![blob; 20_000], true);
+    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let step = refusing(128 << 10, 0, || ingest.step(usize::MAX));
+
+    assert!(
+        matches!(step, Err(IngestError::OutOfMemory { id, .. }) if id == hash(ObjectType::Blob, b"")),
+        "{step:?}"
+    );
+}
+
+// What a step holds beside the reader: its batch, at most the budget, and one object held back.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
+    let blobs: Vec<Vec<u8>> = (0..16)
+        .map(|i| {
+            let mut b = incompressible(64 << 10);
+
+            b[0] = i;
+            b
+        })
+        .collect();
+    let streams: Vec<Vec<u8>> = blobs.iter().map(|b| deflate(b).unwrap()).collect();
+    let entries: Vec<pack::Entry<'_>> = blobs
+        .iter()
+        .zip(&streams)
+        .map(|(b, z)| pack::Entry::Whole {
+            id: hash(ObjectType::Blob, b),
+            kind: ObjectType::Blob,
+            size: b.len(),
+            z,
+        })
+        .collect();
+    let pack = write_pack(&entries, true);
+    let one = streams[0].len();
+    let budget = one * 7 / 2;
+    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let mut batches = 0;
+
+    loop {
+        let (batch, count) = counting(|| ingest.step(budget).unwrap());
+        let Batch { objects, next } = batch;
+        let bytes: usize = objects.iter().map(|o| o.z.len()).sum();
+        let held = count.allocated - count.freed;
+
+        batches += 1;
+        assert!(bytes <= budget, "a batch of {bytes} bytes");
+        // Three objects, the one held back, and a vector of room for four of them.
+        assert!(
+            held <= budget + one + 4 * size_of::<pack::Ingested>(),
+            "{held} bytes held"
+        );
+
+        if let Next::Done(_) = next {
+            break;
+        }
+    }
+
+    // Three objects a batch, five times, then the last with the end.
+    assert_eq!(batches, 6);
 }

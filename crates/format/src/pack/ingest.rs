@@ -1,0 +1,426 @@
+//! Reading a push's pack for a store: what the store keeps of each object, in batches.
+//!
+//! [`Reader`] hands on each object inflated, with where its compressed bytes are in the pack.
+//! A store keeps something else: each object compressed, the delta it arrived as (so packs sent
+//! later can reuse it), and only for a commit, a tree or a tag the inflated bytes, which the
+//! check of a ref move walks before anything is read back. [`Ingest`] turns the one into the
+//! other, and hands the objects on in batches whose size the caller chooses, so that one batch
+//! fills one of the store's transactions and a binding blocks its host for one batch at a time.
+//!
+//! For each object it gives what grove's TypeScript (`ingestPack` in
+//! `packages/store/src/format/pack-read.ts`) gives its sink:
+//!
+//! - its id, type and size;
+//! - its compressed bytes: for an entry that is a whole object, the entry's own zlib stream as it
+//!   is in the pack, never compressed again; for a delta, the object it makes, deflated at
+//!   level 1 ([`zlib::deflate`]);
+//! - for a delta whose result is not its own base, the delta: its base's id (for an ofs-delta
+//!   too, which names its base by where it is in the pack), the delta's own size and the
+//!   entry's zlib stream as it is in the pack;
+//! - the inflated bytes of a commit, a tree or a tag. A blob's are never kept: a store keeps
+//!   only a blob's type for the check, and a blob may be as large as the per-file limit.
+//!
+//! What a step holds, beside what the reader holds (its copy of the pack, its index of the
+//! entries and the bases its deltas still need, all bounded by [`Limits`]): the
+//! batch it returns, whose bytes come to at most the budget unless it is one object alone; and
+//! at most one object held back for the next step, when it did not fit the batch.
+
+use super::{Encoding, Limits, Object, ReadError, Reader, Step};
+use crate::object::{ObjectId, ObjectType};
+use crate::zlib::{self, ZlibError};
+use std::fmt;
+
+/// Reads one pack for a store, a [`Batch`] at a time. It owns its [`Reader`], which owns a copy
+/// of the pack, so a binding can keep it between calls.
+///
+/// After an error, every call to [`Ingest::step`], [`Ingest::give_base`] and
+/// [`Ingest::no_base`] returns that error again.
+pub struct Ingest {
+    reader: Reader,
+    /// The object that did not fit the last batch, which starts the next.
+    held: Option<Ingested>,
+    failed: Option<IngestError>,
+}
+
+/// What one step read: the objects ready to store, and what comes next.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Batch {
+    pub objects: Vec<Ingested>,
+    pub next: Next,
+}
+
+/// What comes after a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// More objects: call [`Ingest::step`] again.
+    More,
+    /// A delta's base is not in the pack: answer with [`Ingest::give_base`] or
+    /// [`Ingest::no_base`] before the next step, as [`Step::NeedBase`].
+    NeedBase(ObjectId),
+    /// Every entry is read: the pack's count of entries.
+    Done(u32),
+}
+
+/// One object as a store keeps it. It owns its bytes, which the caller takes; it cannot be
+/// cloned, for the reason [`Object`] cannot.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ingested {
+    pub id: ObjectId,
+    /// The object's size, inflated.
+    pub size: usize,
+    /// The object compressed, as the store keeps it.
+    pub z: Vec<u8>,
+    /// The delta it arrived as, kept for packs sent later; `None` for a whole object and for a
+    /// delta that makes its own base.
+    pub delta: Option<StoredDelta>,
+    /// Its type, and for a commit, a tree or a tag its inflated bytes.
+    pub content: Content,
+}
+
+/// The delta an object arrived as: its base's id, the delta's own size and the entry's zlib
+/// stream, copied from the pack.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredDelta {
+    pub base: ObjectId,
+    pub size: usize,
+    pub z: Vec<u8>,
+}
+
+/// An object's type, with its inflated bytes for every type but a blob.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Content {
+    Blob,
+    Commit(Vec<u8>),
+    Tree(Vec<u8>),
+    Tag(Vec<u8>),
+}
+
+impl Content {
+    /// The object's type.
+    pub fn kind(&self) -> ObjectType {
+        match self {
+            Self::Blob => ObjectType::Blob,
+            Self::Commit(_) => ObjectType::Commit,
+            Self::Tree(_) => ObjectType::Tree,
+            Self::Tag(_) => ObjectType::Tag,
+        }
+    }
+
+    /// The inflated bytes: `None` for a blob.
+    pub fn data(&self) -> Option<&[u8]> {
+        match self {
+            Self::Blob => None,
+            Self::Commit(data) | Self::Tree(data) | Self::Tag(data) => Some(data),
+        }
+    }
+}
+
+impl Ingested {
+    /// The bytes it holds, as a batch counts them: its compressed bytes, its delta's and its
+    /// inflated ones. `None` past the address space, which no object reaches.
+    pub fn bytes(&self) -> Option<usize> {
+        let delta = self.delta.as_ref().map_or(0, |d| d.z.len());
+        let data = self.content.data().map_or(0, <[u8]>::len);
+
+        self.z.len().checked_add(delta)?.checked_add(data)
+    }
+}
+
+/// Why a pack could not be read for a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestError {
+    /// The reader refused the pack or the base given. This error is the reader's, as it is: its
+    /// code, cause, message and source are the reader's error's.
+    Read(ReadError),
+    /// zlib could not compress the object `id`, a delta's result. It does not for data in
+    /// memory, but its API can say so.
+    Deflate { id: ObjectId, error: ZlibError },
+    /// No memory could be had for `size` bytes for the object `id`: its compressed bytes, its
+    /// delta's, or its place in the batch.
+    OutOfMemory { size: usize, id: ObjectId },
+}
+
+impl IngestError {
+    /// A stable name for this error, the module first, which a binding hands to JavaScript
+    /// unchanged; for [`IngestError::Read`], the reader's error's.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Read(error) => error.code(),
+            Self::Deflate { .. } => "ingest.deflate",
+            Self::OutOfMemory { .. } => "ingest.out_of_memory",
+        }
+    }
+}
+
+impl From<ReadError> for IngestError {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl fmt::Display for IngestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(error) => error.fmt(f),
+            Self::Deflate { id, error } => write!(f, "object {id}: {error}"),
+            Self::OutOfMemory { size, id } => {
+                write!(f, "no memory for {size} bytes, for the object {id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IngestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => error.source(),
+            Self::Deflate { error, .. } => Some(error),
+            Self::OutOfMemory { .. } => None,
+        }
+    }
+}
+
+impl crate::CodedError for IngestError {
+    fn code(&self) -> &'static str {
+        IngestError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Read(error) => crate::CodedError::cause_code(error),
+            Self::Deflate { error, .. } => Some(error.code()),
+            Self::OutOfMemory { .. } => None,
+        }
+    }
+
+    fn is_limit(&self) -> bool {
+        match self {
+            Self::Read(error) => error.is_limit(),
+            Self::Deflate { .. } | Self::OutOfMemory { .. } => false,
+        }
+    }
+}
+
+impl Ingest {
+    /// Checks `pack` against `limits` and finds its entries, as [`Reader::new`] does, which
+    /// copies it.
+    ///
+    /// # Errors
+    ///
+    /// [`IngestError::Read`] with the error [`Reader::new`] returns.
+    pub fn new(pack: &[u8], limits: Limits) -> Result<Self, IngestError> {
+        Ok(Self {
+            reader: Reader::new(pack, limits)?,
+            held: None,
+            failed: None,
+        })
+    }
+
+    /// Reads on and returns the objects made ready, until their bytes ([`Ingested::bytes`])
+    /// reach `budget`, a base is needed, or the pack ends. A batch's bytes are at most `budget`,
+    /// unless it is one object alone: an object that would take a batch over `budget` is held
+    /// back to start the next one, and an object larger than `budget` comes in a batch of its
+    /// own. A budget of 0 gives one object a batch.
+    ///
+    /// # Errors
+    ///
+    /// The [`IngestError`] the read fails with: the reader's, or memory for an object's bytes
+    /// that cannot be had. The objects the step had read are dropped with it: a read that
+    /// fails stores nothing more.
+    pub fn step(&mut self, budget: usize) -> Result<Batch, IngestError> {
+        self.sticky(|ingest| ingest.batch(budget))
+    }
+
+    /// Answers [`Next::NeedBase`], as [`Reader::give_base`] does.
+    ///
+    /// # Errors
+    ///
+    /// The [`IngestError`] the read fails with, as [`Reader::give_base`] says, or the error it
+    /// had already failed with.
+    pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), IngestError> {
+        self.sticky(|ingest| Ok(ingest.reader.give_base(kind, data)?))
+    }
+
+    /// Answers [`Next::NeedBase`]: there is no such object, as [`Reader::no_base`] says.
+    ///
+    /// # Errors
+    ///
+    /// The [`IngestError`] the read fails with, as [`Reader::no_base`] says, or the error it had
+    /// already failed with.
+    pub fn no_base(&mut self) -> Result<(), IngestError> {
+        self.sticky(|ingest| Ok(ingest.reader.no_base()?))
+    }
+
+    /// The bytes this read has cost so far, as [`Reader::charged`] counts them.
+    pub fn charged(&self) -> u64 {
+        self.reader.charged()
+    }
+
+    /// Runs `call` unless the read has failed, and keeps the error it fails with, as the reader
+    /// does: an error of this module's own leaves the reader past an object it never handed on.
+    fn sticky<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, IngestError>,
+    ) -> Result<T, IngestError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+
+        let result = call(self);
+
+        if let Err(error) = result {
+            self.failed = Some(error);
+        }
+
+        result
+    }
+
+    fn batch(&mut self, budget: usize) -> Result<Batch, IngestError> {
+        let mut objects: Vec<Ingested> = Vec::new();
+        let mut bytes = 0usize;
+
+        loop {
+            let object = match self.held.take() {
+                Some(object) => object,
+                None => match self.reader.next()? {
+                    Step::Object(object) => self.ingested(object)?,
+                    Step::NeedBase(id) => {
+                        return Ok(Batch {
+                            objects,
+                            next: Next::NeedBase(id),
+                        });
+                    }
+                    Step::Done(count) => {
+                        return Ok(Batch {
+                            objects,
+                            next: Next::Done(count),
+                        });
+                    }
+                },
+            };
+            let total = object
+                .bytes()
+                .and_then(|n| bytes.checked_add(n))
+                .filter(|&total| total <= budget);
+
+            match total {
+                Some(total) => {
+                    push(&mut objects, object)?;
+                    bytes = total;
+
+                    if bytes == budget {
+                        return Ok(Batch {
+                            objects,
+                            next: Next::More,
+                        });
+                    }
+                }
+                // Over the budget alone: a batch of its own.
+                None if objects.is_empty() => {
+                    push(&mut objects, object)?;
+
+                    return Ok(Batch {
+                        objects,
+                        next: Next::More,
+                    });
+                }
+                None => {
+                    self.held = Some(object);
+
+                    return Ok(Batch {
+                        objects,
+                        next: Next::More,
+                    });
+                }
+            }
+        }
+    }
+
+    /// What the store keeps of `object`. The reader's inflated bytes are moved into it, or for
+    /// a blob dropped here.
+    fn ingested(&self, object: Object) -> Result<Ingested, IngestError> {
+        let Object {
+            id,
+            kind,
+            data,
+            encoding,
+        } = object;
+        let size = data.len();
+        let (z, delta) = match encoding {
+            Some(Encoding::Whole(z)) => (self.copied(z, id)?, None),
+            Some(Encoding::Delta(d)) => {
+                let delta = StoredDelta {
+                    base: d.base,
+                    size: d.size,
+                    z: self.copied(d.z, id)?,
+                };
+
+                (deflated(&data, id)?, Some(delta))
+            }
+            // A delta that makes its own base: its result was never compressed.
+            None => (deflated(&data, id)?, None),
+        };
+        let content = match kind {
+            ObjectType::Blob => Content::Blob,
+            ObjectType::Commit => Content::Commit(data),
+            ObjectType::Tree => Content::Tree(data),
+            ObjectType::Tag => Content::Tag(data),
+        };
+
+        Ok(Ingested {
+            id,
+            size,
+            z,
+            delta,
+            content,
+        })
+    }
+
+    /// A copy of the range `z` of the pack, the object `id`'s, in an allocation that may fail.
+    fn copied(&self, z: std::ops::Range<usize>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
+        let len = z.len();
+        let bytes = self
+            .reader
+            .pack()
+            .get(z)
+            .ok_or(IngestError::Read(ReadError::Invariant(
+                "an encoding's range outside the pack",
+            )))?;
+        let mut out = Vec::new();
+
+        out.try_reserve_exact(len)
+            .map_err(|_| IngestError::OutOfMemory { size: len, id })?;
+        out.extend_from_slice(bytes);
+
+        Ok(out)
+    }
+}
+
+/// `data`, the object `id`, deflated at level 1.
+fn deflated(data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
+    zlib::deflate(data).map_err(|error| match error {
+        ZlibError::OutOfMemory { size } => IngestError::OutOfMemory { size, id },
+        ZlibError::Corrupt
+        | ZlibError::Truncated
+        | ZlibError::TooLarge { .. }
+        | ZlibError::WrongSize { .. }
+        | ZlibError::Deflate
+        | ZlibError::Invariant => IngestError::Deflate { id, error },
+    })
+}
+
+/// Adds `object` to `objects`, growing it as a vector does, fallibly.
+fn push(objects: &mut Vec<Ingested>, object: Ingested) -> Result<(), IngestError> {
+    objects
+        .try_reserve(1)
+        .map_err(|_| IngestError::OutOfMemory {
+            size: objects
+                .len()
+                .checked_add(1)
+                .map_or(usize::MAX, |n| n.saturating_mul(size_of::<Ingested>())),
+            id: object.id,
+        })?;
+    objects.push(object);
+
+    Ok(())
+}

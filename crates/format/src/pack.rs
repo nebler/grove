@@ -20,11 +20,14 @@
 //! A delta's base may be another delta. A ref-delta's base need not be in the pack at all: git
 //! sends "thin" packs, whose bases the receiver already has.
 //!
-//! Reading is [`Reader`]'s job, writing [`Writer`]'s.
+//! Reading is [`Reader`]'s job, writing [`Writer`]'s; [`Ingest`] reads a push's pack into what a
+//! store keeps, in batches.
 
+mod ingest;
 mod read;
 mod write;
 
+pub use ingest::{Batch, Content, Ingest, IngestError, Ingested, Next, StoredDelta};
 pub use read::{At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step};
 pub use write::{Entry, EntryBytes, WriteError, Writer};
 

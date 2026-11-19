@@ -19,7 +19,7 @@ use grove_format::CodedError;
 use grove_format::delta::DeltaError;
 use grove_format::fsck::FsckError;
 use grove_format::object::{ObjectError, ObjectId, ObjectType};
-use grove_format::pack::{At, ReadError, WriteError};
+use grove_format::pack::{At, IngestError, ReadError, WriteError};
 use grove_format::pktline::PktError;
 use grove_format::request::RequestError;
 use grove_format::zlib::ZlibError;
@@ -253,6 +253,31 @@ fn write_errors() -> Vec<(WriteError, &'static str)> {
     .collect()
 }
 
+/// The errors of `Ingest`'s own; its `Read` variant is the reader's error, as it is (below).
+fn ingest_errors() -> Vec<(IngestError, &'static str)> {
+    let id = ObjectId::ZERO;
+
+    [
+        IngestError::Read(ReadError::NotAPack),
+        IngestError::Deflate {
+            id,
+            error: ZlibError::Deflate,
+        },
+        IngestError::OutOfMemory { size: 1, id },
+    ]
+    .into_iter()
+    .filter_map(|e| {
+        let code = match e {
+            IngestError::Read(_) => return None,
+            IngestError::Deflate { .. } => "ingest.deflate",
+            IngestError::OutOfMemory { .. } => "ingest.out_of_memory",
+        };
+
+        Some((e, code))
+    })
+    .collect()
+}
+
 fn fsck_errors() -> Vec<(FsckError, &'static str)> {
     [
         FsckError::NulInHeader { offset: 1 },
@@ -421,6 +446,10 @@ fn every_error_has_the_code_written_here_and_no_two_share_one() {
             .into_iter()
             .map(|(e, w)| (e.code(), w))
             .collect(),
+        ingest_errors()
+            .into_iter()
+            .map(|(e, w)| (e.code(), w))
+            .collect(),
         fsck_errors()
             .into_iter()
             .map(|(e, w)| (e.code(), w))
@@ -460,6 +489,16 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
         Some(&DeltaError::ReservedOp)
     );
 
+    let deflate = IngestError::Deflate {
+        id: ObjectId::ZERO,
+        error: ZlibError::Deflate,
+    };
+
+    assert_eq!(
+        deflate.source().and_then(|s| s.downcast_ref::<ZlibError>()),
+        Some(&ZlibError::Deflate)
+    );
+
     let wrappers = ["pack.zlib", "pack.delta"];
     let reads = read_errors().into_iter();
 
@@ -469,6 +508,11 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     assert_no_source(zlib_errors());
     assert_no_source(reads.filter(|(_, code)| !wrappers.contains(code)));
     assert_no_source(write_errors());
+    assert_no_source(
+        ingest_errors()
+            .into_iter()
+            .filter(|(_, code)| *code != "ingest.deflate"),
+    );
     assert_no_source(fsck_errors());
     assert_no_source(request_errors());
 }
@@ -597,6 +641,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
     let causes = [
         ("pack.zlib", "zlib.corrupt"),
         ("pack.delta", "delta.reserved_op"),
+        ("ingest.deflate", "zlib.deflate"),
     ];
     let all = [
         coded(delta_errors()),
@@ -605,6 +650,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         coded(zlib_errors()),
         coded(read_errors()),
         coded(write_errors()),
+        coded(ingest_errors()),
         coded(fsck_errors()),
         coded(request_errors()),
     ]
@@ -635,4 +681,21 @@ fn an_unknown_object_type_name_is_object_bad_type() {
         unknown.map_err(|e| e.to_string()),
         Err("invalid object type".into())
     );
+}
+
+#[test]
+fn an_ingest_error_from_the_reader_is_the_reader_error_as_it_is() {
+    let seen = |e: &dyn CodedError| {
+        (
+            e.code(),
+            e.cause_code(),
+            e.is_limit(),
+            e.to_string(),
+            e.source().map(ToString::to_string),
+        )
+    };
+
+    for (e, code) in read_errors() {
+        assert_eq!(seen(&IngestError::Read(e)), seen(&e), "{code}");
+    }
 }
