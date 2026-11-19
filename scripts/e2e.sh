@@ -82,24 +82,31 @@ check "a v0 client that asks for no side-band gets the raw pack after NAK, and i
 echo "== a push from a shallow clone, and a ref name that isn't UTF-8"
 SH=$R-shallow; SHT=$(api $NS create $SH | field token)
 (cd src && git push -q "$(url $SHT $SH)" main 2>&1 | tail -1)
-git clone -q --depth 1 "$(url $SHT $SH)" shallow 2>&1 | tail -1
-(cd shallow && echo s > shallow.txt && git add -A && git commit -qm "from a shallow clone" && git push origin HEAD:refs/heads/from-shallow > ../shallow.log 2>&1)
+# grove serves no shallow clone: the clone is made from the local source, and pushed to grove.
+git clone -q --depth 1 "file://$PWD/src" shallow 2>&1 | tail -1
+(cd shallow && echo s > shallow.txt && git add -A && git commit -qm "from a shallow clone")
+git -C shallow push "$(url $SHT $SH)" HEAD:refs/heads/from-shallow > shallow.log 2>&1
+# Sent: git names the remote it pushed to ("To ..."), or the HTTP status it was refused with.
+SHALLOW_SENT=no; [ -s shallow/.git/shallow ] && grep -q "^To \|RPC failed" shallow.log && SHALLOW_SENT=yes
+check "a shallow clone of the source, a commit on it, and its push sent to grove" '[ $SHALLOW_SENT = yes ]'
 # The client names the commit its history is cut at in a shallow line before its command. The
 # TypeScript reads that line as a command and refuses the push (400); the Rust reads it as git's
 # receive-pack does, and the store's walk finds the history whole.
 case $FORMAT in
   ts) check "a push from a shallow clone (ts): refused as a protocol error, nothing moves" 'grep -q "400" shallow.log && ! git ls-remote "$(url $SHT $SH)" | grep -q refs/heads/from-shallow' ;;
-  *) ON_PURPOSE=$((ON_PURPOSE + 1))
+  *) if [ $SHALLOW_SENT = yes ]; then ON_PURPOSE=$((ON_PURPOSE + 1)); fi
      git clone -q "$(url $SHT $SH)" shallow-full 2>&1 | tail -1; git -C shallow-full fetch -q origin from-shallow 2>/dev/null
      check "a push from a shallow clone ($FORMAT): taken, and a full clone of it passes git fsck --strict" '[ "$(git ls-remote "$(url $SHT $SH)" refs/heads/from-shallow | cut -f1)" = "$(git -C shallow rev-parse HEAD)" ] && git -C shallow-full fsck --full --strict >/dev/null 2>&1 && [ "$(git -C shallow-full rev-parse FETCH_HEAD)" = "$(git -C shallow rev-parse HEAD)" ]' ;;
 esac
 # git takes a ref name of any bytes git's check allows; the store keys refs by string. The
 # TypeScript decodes 0xff as U+FFFD and makes that ref; the Rust refuses the ref with a reason.
 (cd src && git push "$(url $SHT $SH)" "main:refs/heads/$(printf '\377')" > ../ff.log 2>&1)
+# Bytes, not characters: in a UTF-8 locale grep's . matches no byte ff.
+FF=$(printf '\377'); FFFD=$(printf '\357\277\275')
 case $FORMAT in
-  ts) check "a push of a ref named with the byte ff (ts): made, as refs/heads/U+FFFD" 'git ls-remote "$(url $SHT $SH)" | grep -q "refs/heads/$(printf "\357\277\275")"' ;;
-  *) ON_PURPOSE=$((ON_PURPOSE + 1))
-     check "a push of a ref named with the byte ff ($FORMAT): refused for that ref, as a name that is not UTF-8, nothing made" 'grep -aq "remote rejected.*ref name is not UTF-8" ff.log && [ "$(git ls-remote "$(url $SHT $SH)" | grep -c refs/heads/)" = 2 ]' ;;
+  ts) check "a push of a ref named with the byte ff (ts): made, as refs/heads/U+FFFD" 'git ls-remote "$(url $SHT $SH)" | grep -q "refs/heads/$FFFD"' ;;
+  *) if grep -q "^To " ff.log; then ON_PURPOSE=$((ON_PURPOSE + 1)); fi
+     check "a push of a ref named with the byte ff ($FORMAT): refused for that ref, as a name that is not UTF-8, and no ref holds ff or U+FFFD" 'LC_ALL=C grep -aq "remote rejected.*ref name is not UTF-8" ff.log && ! git ls-remote "$(url $SHT $SH)" | LC_ALL=C grep -aq "$FF\|$FFFD"' ;;
 esac
 
 echo "== deltas: a pushed delta is sent back as a delta"
@@ -120,12 +127,13 @@ AC=$(echo "$OUT" | field commit)
 check "commit through the API" '[ ${#AC} -eq 40 ]'
 git -C c1 pull --ff-only > pull.log 2>&1
 check "git pull gets the API commit (fast-forward)" '[ "$(git -C c1 rev-parse HEAD)" = "$AC" ]'
-git -C c0 -c protocol.version=0 pull -q --ff-only > pull0.log 2>&1
-check "an old client's pull (protocol v0) gets it too, and fscks" '[ "$(git -C c0 rev-parse HEAD)" = "$AC" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
 check "pull negotiated: no \"no common commits\" warning" '! grep -q "no common commits" pull.log'
 SENT=$(logline "fetch planned")
 echo "   server: $SENT"
 check "pull sent only the new commit's objects (<= 6)" '[ "$(echo "$SENT" | logfield objects)" -le 6 ]'
+# After the v2 pull's line is read: a v0 pull has no negotiation, and plans the whole history.
+git -C c0 -c protocol.version=0 pull -q --ff-only > pull0.log 2>&1
+check "an old client's pull (protocol v0) gets it too, and fscks" '[ "$(git -C c0 rev-parse HEAD)" = "$AC" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
 check "API commit: new file there, deleted file gone, others kept" '[ "$(cat c1/notes/agent.md)" = "written by an agent" ] && [ ! -e c1/README.md ] && [ -L c1/link ] && [ -x c1/run.sh ] && cmp -s c1/blob.bin src/blob.bin'
 check "API commit passes git fsck --strict" 'git -C c1 fsck --full --strict >/dev/null 2>&1'
 OUT=$(api $NS/$R commit "{\"expect\":\"$HEAD\",\"changes\":{\"x\":\"y\"},\"message\":\"stale\"}")
