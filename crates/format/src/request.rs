@@ -6,9 +6,11 @@
 //! `serve.c` (`process_request`), `ls-refs.c` (`ls_refs`), `upload-pack.c` (`process_args`,
 //! `receive_needs`, `get_common_commits`) and `refs.c` (`check_refname_format`).
 //!
-//! A push is commands, then a flush, then the pack:
+//! A push is commands, then a flush, then the pack; a push from a shallow clone first names
+//! the commits its history is cut at:
 //!
 //! ```text
+//! shallow <id>
 //! <old id> <new id> <ref name>\0<capabilities>
 //! <old id> <new id> <ref name>
 //! 0000
@@ -66,6 +68,8 @@ pub enum RequestError {
     UnexpectedDelim { line: usize },
     /// A push's command is not `<old id> <new id> <name>`.
     BadCommand { line: usize },
+    /// A push's `shallow` line does not hold an id.
+    BadShallow { line: usize },
     /// A push's capabilities, or a fetch's, name an object format other than SHA-1.
     ObjectFormat { line: usize },
     /// A v2 request's line before its arguments is neither a command nor a capability grove
@@ -97,6 +101,7 @@ impl RequestError {
             Self::Unflushed => "request.unflushed",
             Self::UnexpectedDelim { .. } => "request.unexpected_delim",
             Self::BadCommand { .. } => "request.bad_command",
+            Self::BadShallow { .. } => "request.bad_shallow",
             Self::ObjectFormat { .. } => "request.object_format",
             Self::UnknownCapability { .. } => "request.unknown_capability",
             Self::UnknownCommand { .. } => "request.unknown_command",
@@ -120,6 +125,7 @@ impl fmt::Display for RequestError {
             Self::Unflushed => "the request ends before its flush",
             Self::UnexpectedDelim { line } => return write!(f, "expected flush at line {line}"),
             Self::BadCommand { .. } => "protocol error: expected old/new/ref",
+            Self::BadShallow { .. } => "protocol error: expected shallow sha",
             Self::ObjectFormat { .. } => "unsupported object format",
             Self::UnknownCapability { .. } => "unknown capability",
             Self::UnknownCommand { .. } => "unknown command",
@@ -223,12 +229,18 @@ pub struct Command<'a> {
 /// Reads a push's commands, as git's `read_head_info` does, from the lines before the pack.
 /// The commands borrow from the lines (`'a`); the list of them is the caller's.
 ///
-/// git also takes a shallow client's `shallow` lines and a signed push's certificate here;
-/// grove advertises neither, and reads either as a bad command, as the TypeScript does.
+/// A push from a shallow clone sends a `shallow <id>` line for each commit its history is cut
+/// at, whatever the server advertises, and git takes them anywhere among the commands. These
+/// are read and checked as git does (an id after `shallow `, anything after the id ignored), and
+/// are not commands: whether the pack and the objects already held reach every commit a new id
+/// needs is for the store's check of what the push connects. git also takes a signed push's
+/// certificate here; grove does not advertise one, and reads it as a bad command, as the
+/// TypeScript does.
 ///
 /// # Errors
 ///
-/// [`RequestError::BadCommand`] for a line that is not a command,
+/// [`RequestError::BadCommand`] for a line that is neither a command nor a `shallow` line,
+/// [`RequestError::BadShallow`] for a `shallow` line without an id,
 /// [`RequestError::ObjectFormat`] for capabilities naming another object format,
 /// [`RequestError::UnexpectedDelim`] for a delim, [`RequestError::Unflushed`] if the lines do
 /// not end in a flush, and [`RequestError::OutOfMemory`] if the commands cannot be held.
@@ -247,7 +259,17 @@ pub fn push_commands<'a>(lines: &Lines<'a>) -> Result<Vec<Command<'a>>, RequestE
         let Line::Data(data) = *data else {
             return Err(RequestError::UnexpectedDelim { line });
         };
-        let mut parts = chomp(data).splitn(2, |&c| c == 0);
+        let data = chomp(data);
+
+        // git reads a line as a shallow one only if something follows `shallow `.
+        if let Some(hex) = data.strip_prefix(b"shallow ")
+            && !hex.is_empty()
+        {
+            id_prefix(hex).ok_or(RequestError::BadShallow { line })?;
+            continue;
+        }
+
+        let mut parts = data.splitn(2, |&c| c == 0);
         let command = parts.next().unwrap_or_default();
         let capabilities = parts.next().unwrap_or_default();
 

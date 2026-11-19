@@ -582,7 +582,7 @@ fn a_push_line_that_is_not_a_command_is_a_protocol_error_naming_it() {
     for bad in [
         format!("{ZERO_HEX}  {A} refs/heads/a"),
         format!("{ZERO_HEX} {A}"),
-        format!("shallow {A}"),
+        "shallow ".to_owned(),
         format!(
             "{ZERO_HEX} {}x refs/heads/a",
             A.to_hex().chars().skip(1).collect::<String>()
@@ -611,6 +611,31 @@ fn a_push_line_that_is_not_a_command_is_a_protocol_error_naming_it() {
     assert_eq!(
         push_commands(&lines(&unflushed)),
         Err(RequestError::Unflushed)
+    );
+}
+
+#[test]
+fn a_pushs_shallow_lines_are_checked_and_are_not_commands() {
+    let command = format!("{ZERO_HEX} {A} refs/heads/a\n");
+    let shallow = format!("shallow {B}\n");
+    let upper = format!("shallow {}junk\n", B.to_hex().to_uppercase());
+    let buf = read(&[shallow.as_bytes(), command.as_bytes(), upper.as_bytes()]);
+
+    assert_eq!(
+        push_commands(&lines(&buf)),
+        Ok(vec![Command {
+            old: None,
+            new: Some(A),
+            name: b"refs/heads/a",
+            capabilities: b"",
+        }])
+    );
+
+    let short = read(&[command.as_bytes(), b"shallow 123\n"]);
+
+    assert_eq!(
+        push_commands(&lines(&short)),
+        Err(RequestError::BadShallow { line: 1 })
     );
 }
 

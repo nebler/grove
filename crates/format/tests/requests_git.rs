@@ -21,17 +21,17 @@
 mod common;
 
 use common::Git;
-use grove_format::pktline::{self, Bound, DELIM, FLUSH, encode};
-use grove_format::request::{push_commands, v1, v2, valid_ref_name};
+use grove_format::pktline::{self, Bound, DELIM, FLUSH, Line, encode};
+use grove_format::request::{Command, push_commands, v1, v2, valid_ref_name};
 
 /// Requests git takes and grove refuses, because they ask for what grove does not advertise:
-/// shallow clones and pushes, `wait-for-done`, server options.
+/// shallow clones, `wait-for-done`, server options. (A push from a shallow clone names its
+/// shallow commits whatever is advertised, and is read.)
 const GROVE_REFUSES: &[&str] = &[
     "v2: a fetch deepening a shallow clone",
     "v2: a fetch that waits for done",
     "v2: a server option",
     "v1: a shallow client's shallow line",
-    "push: a shallow client's shallow line",
 ];
 
 #[derive(Clone, Copy)]
@@ -327,6 +327,48 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             ],
         ),
         (
+            "push: a shallow line between commands",
+            Push,
+            vec![
+                push("$Z $C refs/heads/x\0report-status\n").leak(),
+                "shallow $C\n",
+                push("$Z $C refs/heads/y\n").leak(),
+                "F",
+            ],
+        ),
+        (
+            "push: a shallow line alone",
+            Push,
+            vec!["shallow $C\n", "F"],
+        ),
+        (
+            "push: a shallow line with more after its id",
+            Push,
+            vec![
+                "shallow $Cjunk\0object-format=sha256\n",
+                push("$Z $C refs/heads/x\0report-status\n").leak(),
+                "F",
+            ],
+        ),
+        (
+            "push: a shallow line with a short id",
+            Push,
+            vec![
+                "shallow 123\n",
+                push("$Z $C refs/heads/x\0report-status\n").leak(),
+                "F",
+            ],
+        ),
+        (
+            "push: a shallow line of the word alone",
+            Push,
+            vec![
+                "shallow \n",
+                push("$Z $C refs/heads/x\0report-status\n").leak(),
+                "F",
+            ],
+        ),
+        (
             "push: commands without a flush",
             Push,
             vec![push("$Z $C refs/heads/x\0report-status\n").leak()],
@@ -377,7 +419,67 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(cases.len(), 39);
+    assert_eq!(cases.len(), 44);
+}
+
+#[test]
+fn a_push_from_a_shallow_clone_is_read_as_the_command_git_sent() {
+    let origin = Git::new();
+
+    origin.commit("one");
+
+    let tip = origin.commit("two");
+    let clone = Git::new();
+    let from = format!("file://{}", origin.dir.display());
+
+    clone.run(&["fetch", "-q", "--depth", "1", &from, "main"]);
+    clone.run(&["reset", "-q", "--hard", "FETCH_HEAD"]);
+
+    let new = clone.commit("three");
+    // git runs the receive-pack it is given through the shell: this one keeps a copy of what
+    // the client sends it.
+    let capture = clone.dir.join("request");
+    let receive_pack = format!("tee '{}' | git receive-pack", capture.display());
+    let pushed = clone.output(
+        b"",
+        &[
+            "push",
+            "--receive-pack",
+            &receive_pack,
+            &from,
+            "HEAD:refs/heads/x",
+        ],
+        &[],
+    );
+
+    assert!(
+        pushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+
+    let request = std::fs::read(&capture).unwrap();
+    let lines = pktline::read(&request, 0, ANY).unwrap();
+    // What git sent after the NUL of its command, whatever this git's agent is.
+    let Line::Data(command) = lines.lines[1] else {
+        panic!("a delim in {:?}", lines.lines);
+    };
+    let capabilities = &command[command.iter().position(|&c| c == 0).unwrap() + 1..];
+
+    assert_eq!(lines.lines.len(), 2);
+    assert_eq!(
+        lines.lines[0],
+        Line::Data(format!("shallow {tip}\n").as_bytes())
+    );
+    assert_eq!(
+        push_commands(&lines),
+        Ok(vec![Command {
+            old: None,
+            new: Some(new),
+            name: b"refs/heads/x",
+            capabilities,
+        }])
+    );
 }
 
 /// Ref names under `refs/`, for `git check-ref-format`.
