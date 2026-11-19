@@ -3,7 +3,8 @@
 //! checks `.gitmodules` and `.gitattributes` too, as `receive.fsckObjects` does) gives git's
 //! verdict, as `packages/store/test/fsck-oracle.ts` asks for it. The crate's verdict is
 //! [`check`] of the object and, for a tree, [`check_special`] of each special file it names.
-//! The two must agree, but for the cases named in [`STRICTER`] and [`NOT_ONE_OBJECT`].
+//! The two must agree, but for the cases named in [`STRICTER`], [`BY_PLATFORM`] and
+//! [`NOT_ONE_OBJECT`].
 //!
 //! The cases are those of `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, and the
 //! corners where the crate follows git and the TypeScript does not.
@@ -29,7 +30,8 @@ use grove_format::object::{ObjectId, ObjectType, hash};
 
 /// Cases git accepts and the crate refuses on purpose, as the TypeScript does: modes git only
 /// notes or reads past, uppercase hex, a date after extra space, a `.gitattributes` link, and a
-/// `.gitmodules` git reads differently by platform or would have to cut short.
+/// `.gitmodules` git accepts on every platform but that holds a BOM or a NUL, or that git
+/// would have to cut short.
 const STRICTER: &[&str] = &[
     "mode 100645",
     "mode 1100644, which git keeps in 16 bits as 100644",
@@ -40,11 +42,19 @@ const STRICTER: &[&str] = &[
     "a date after two spaces",
     "a date after a tab",
     "a .gitattributes symlink",
-    ".gitmodules: a BOM, then a bad name",
     ".gitmodules: a BOM, then a good config",
     ".gitmodules: a NUL in a value",
-    ".gitmodules: 0xff, then a bad name",
     ".gitmodules: 1 MiB and a byte of spaces",
+];
+
+/// Cases the crate refuses whose verdict from git depends on whether the platform's `char` is
+/// signed (x86, Apple's arm64) or not (Linux's arm64): where it is signed, git reads a BOM as a
+/// line it cannot parse and 0xff as the end of the file; where not, it skips a BOM and reads
+/// 0xff as any byte. Either verdict from git is allowed here.
+const BY_PLATFORM: &[&str] = &[
+    ".gitmodules: a BOM, then a bad name",
+    ".gitmodules: 0xff, then a bad name",
+    ".gitmodules: 0xff after a url going above its root",
 ];
 
 /// Cases git refuses for what the object names, not for the object: the store's walk checks
@@ -678,6 +688,8 @@ fn disagreements(verdicts: &[(String, bool, bool)]) -> Vec<String> {
         .filter_map(|(what, git, ours)| {
             let expected = if STRICTER.contains(&what.as_str()) {
                 (true, false)
+            } else if BY_PLATFORM.contains(&what.as_str()) {
+                (*git, false)
             } else if NOT_ONE_OBJECT.contains(&what.as_str()) {
                 (false, true)
             } else {
@@ -724,7 +736,7 @@ fn every_named_exception_is_a_case() {
         .map(|c| c.what)
         .collect();
 
-    for named in STRICTER.iter().chain(NOT_ONE_OBJECT) {
+    for named in STRICTER.iter().chain(BY_PLATFORM).chain(NOT_ONE_OBJECT) {
         assert!(names.iter().any(|n| n == named), "{named}");
     }
 }
