@@ -1122,6 +1122,68 @@ fn a_deltas_result_costs_a_step_no_more_than_its_bytes_say_while_it_is_deflated(
     );
 }
 
+// While a delta is applied its instructions, inflated, are held beside the result, and an
+// object's bytes do not count them: a valid delta can be several times longer than its result.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_bytes() {
+    // A base of 64 KiB of noise, and a delta that copies one byte of it at a time, 4 bytes an
+    // instruction: a result of 1 MiB from 4 MiB of instructions.
+    let base = incompressible(64 << 10);
+    let mut delta = [varint(base.len()), varint(1 << 20)].concat();
+    let mut made = Vec::new();
+
+    for i in 0..(1usize << 20) {
+        let at = (i * 7 + 1) % base.len();
+
+        delta.extend([0x80 | 0x01 | 0x02 | 0x10, at as u8, (at >> 8) as u8, 1]);
+        made.push(base[at]);
+    }
+
+    let (base_z, delta_z) = (deflate(&base).unwrap(), deflate(&delta).unwrap());
+    let pack = write_pack(
+        &[
+            pack::Entry::Whole {
+                id: hash(ObjectType::Blob, &base),
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &base_z,
+            },
+            pack::Entry::Delta {
+                id: hash(ObjectType::Blob, &made),
+                base: hash(ObjectType::Blob, &base),
+                size: delta.len(),
+                z: &delta_z,
+            },
+        ],
+        false,
+    );
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+
+    let (batch, count) = counting(|| ingest.step(0).unwrap());
+    let [o] = &batch.objects[..] else {
+        panic!("{} objects", batch.objects.len())
+    };
+    let flate2 = 128 << 10;
+    let counted = o.bytes().unwrap();
+
+    assert_eq!(o.id, hash(ObjectType::Blob, &made));
+    // The instructions and the result at once, more than the object counts; and no more than
+    // it counts, the instructions and flate2's working memory.
+    assert!(
+        count.peak >= delta.len() + made.len() && count.peak > counted,
+        "{} held at most, {counted} counted",
+        count.peak
+    );
+    assert!(
+        count.peak <= counted + delta.len() + flate2,
+        "{} held at most, {counted} counted",
+        count.peak
+    );
+}
+
 // The pack's copy is freed by the step that ends the read, not when the `Ingest` is dropped: a
 // binding's host may drop it much later.
 #[test]

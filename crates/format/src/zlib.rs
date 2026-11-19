@@ -270,18 +270,27 @@ pub(crate) fn deflate_bound(len: usize) -> Option<usize> {
 /// Compresses `data` at level 2 ([`LEVEL`]) into one allocation of [`deflate_bound`] of its
 /// length, reserved at once and written once: the stream is never moved to a larger allocation
 /// as it grows, so what it costs is that bound, not twice the output. Should the encoder ever
-/// need more, the output grows by the bound of what is left of `data`.
+/// need more, which no known input makes it, the output grows by the bound of what is left of
+/// `data`; a test reaches that growth by reserving less at first ([`deflate_into`]).
 ///
 /// # Errors
 ///
 /// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory, and
 /// [`ZlibError::OutOfMemory`] if the output cannot be held.
 pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
+    let bound = deflate_bound(data.len()).ok_or(ZlibError::OutOfMemory { size: usize::MAX })?;
+
+    deflate_into(data, bound)
+}
+
+/// [`deflate`], reserving `first` bytes for the output at first: [`deflate`] reserves the bound,
+/// which no input outgrows, and a test reserves less, to reach the growth that follows.
+fn deflate_into(data: &[u8], first: usize) -> Result<Vec<u8>, ZlibError> {
     let mut z = Compress::new(Compression::new(LEVEL), true);
     let mut out = Vec::new();
     let room = |len: usize| deflate_bound(len).ok_or(ZlibError::OutOfMemory { size: usize::MAX });
 
-    reserve(&mut out, room(data.len())?)?;
+    reserve(&mut out, first)?;
 
     loop {
         let before = (z.total_in(), z.total_out());
@@ -367,6 +376,29 @@ mod tests {
         // The bound is zlib's compressBound: 1 MiB is 1 MiB, 256, 64 and 13 bytes.
         assert_eq!(deflate_bound(1 << 20), Some((1 << 20) + 256 + 64 + 13));
         assert_eq!(deflate_bound(usize::MAX), None);
+    }
+
+    #[test]
+    fn grows_its_output_past_a_first_reservation_too_small_into_the_stream_one_allocation_makes() {
+        // Bytes no compressor shrinks, from a fixed sequence, and a run a compressor shrinks.
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..100_000)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let run = vec![b'a'; 100_000];
+
+        for data in [&noise, &run] {
+            let grown = deflate_into(data, 1).unwrap();
+            let mut back = Vec::new();
+
+            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&grown[..]), &mut back)
+                .unwrap();
+
+            assert_eq!((&grown, &back), (&deflated(data), data));
+        }
     }
 
     #[test]

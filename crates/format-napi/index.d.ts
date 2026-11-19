@@ -77,7 +77,11 @@ export class PackIngest {
    * A pack the core refuses does not throw here: the first `step` throws its error, and `charged` says what was read before the refusal.
    */
   constructor(limits: PackLimits, pack: Uint8Array);
-  /** The next objects, until their cost (each one's bytes kept and its size inflated, and the copy of a whole commit's, tree's or tag's bytes handed on) reaches `budget`; an object costing more comes alone. */
+  /**
+   * The next objects, until their cost (each one's bytes kept and its size inflated, the copy of a whole commit's, tree's or tag's
+   * bytes handed on, and for a delta's result the buffer it is deflated into) reaches `budget`; an object costing more comes alone.
+   * A delta's instructions, held while it is applied, are not in the cost: the per-file limit bounds them.
+   */
   step(budget: number): Batch;
   /** Answers a need with the base, which the reader copies and hashes. */
   giveBase(kind: Kind, data: Uint8Array): void;
