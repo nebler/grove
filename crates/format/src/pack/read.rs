@@ -2,9 +2,11 @@
 //!
 //! The first pass, in [`Reader::new`], checks the pack's length against its limit before
 //! anything else, then the header and the checksum, and finds where each entry is and what it
-//! makes, inflating each within the size its header claims. Nothing is kept of what it
-//! inflates: it learns each stream's length and checks the sizes against the limits, so a pack
-//! over them is refused before any object is handed on.
+//! makes, inflating each within the size its header claims, once that size is charged to
+//! [`Limits::max_total_bytes`]. Nothing is kept of what it inflates: it learns each stream's
+//! length and checks the sizes against the limits, so a pack over them is refused before any
+//! object is handed on. A whole entry's object goes through a small buffer and is never held
+//! ([`zlib::measure`]); a delta is held while its sizes are read, within its own size.
 //!
 //! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
@@ -1034,7 +1036,9 @@ impl Reader {
             .pack
             .get(e.start..e.end)
             .ok_or(ReadError::Invariant("an entry's stream outside the pack"))?;
-        let inflated = zlib::inflate(z, e.size)
+        // The first pass found the stream makes `e.size` bytes, within the per-file limit: its
+        // output is allocated at once.
+        let inflated = zlib::inflate_sized(z, e.size)
             .map_err(|error| zlib_error(e.offset, error))?
             .data;
         let object = match e.kind {
@@ -1254,22 +1258,27 @@ fn index(
         let stream = body.get(header.start..).ok_or(ReadError::Invariant(
             "an entry's stream starting past the pack",
         ))?;
-        let made = zlib::inflate(stream, size).map_err(|error| zlib_error(at, error))?;
-        let end = header
-            .start
-            .checked_add(made.used)
-            .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
-
-        match header.kind {
-            Kind::Whole(_) => {}
+        // A whole entry is measured, its object made through a small buffer and kept nowhere,
+        // so a pack of large objects costs this pass no more memory than a pack of small ones.
+        // A delta is inflated whole, within its own size, to read the size it makes: its two
+        // sizes lead it, but git lets them be padded to any length.
+        let used = match header.kind {
+            Kind::Whole(_) => zlib::measure(stream, size).map_err(|error| zlib_error(at, error))?,
             Kind::OfsDelta(_) | Kind::RefDelta(_) => {
+                let made = zlib::inflate(stream, size).map_err(|error| zlib_error(at, error))?;
                 let result =
                     delta::result_size(&made.data).map_err(|error| delta_error(at, error))?;
 
                 check_size(at, result)?;
                 budget.charge(result, At::Entry(at))?;
+
+                made.used
             }
-        }
+        };
+        let end = header
+            .start
+            .checked_add(used)
+            .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
 
         // Past the room reserved, it grows as the entries are found.
         entries.try_reserve(1).map_err(|_| ReadError::OutOfMemory {

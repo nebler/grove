@@ -577,6 +577,22 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
     );
 }
 
+// The first pass learns where a whole entry ends without holding the object: a blob of
+// 32 MiB of zeros, its stream 32 KiB, costs the reader its copy of the pack, its bookkeeping
+// and zlib's fixed working memory (under 64 KiB), never the 32 MiB.
+#[test]
+fn the_first_pass_allocates_nothing_the_size_of_a_whole_entrys_object() {
+    let (_, pack) = delta_on_zeros(32 << 20, true);
+    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+
+    assert!(
+        count.allocated - reader.pack().len() < 128 << 10,
+        "{} bytes allocated beside the copy of a pack of {}",
+        count.allocated - reader.pack().len(),
+        reader.pack().len()
+    );
+}
+
 // A vector's first entry reserves room for four: one base lacked costs 80 bytes, not 20.
 #[cfg(target_pointer_width = "64")]
 #[test]
@@ -900,9 +916,10 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
     assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
 
     let made_len = 0xffff + (1 << 20);
-    // Let through the delta's inflating, its result and the copy of its stream; refuse the
-    // first room deflate asks for, half the result.
-    let step = refusing(made_len / 2, 4, || ingest.step(0));
+    // Let through the delta's inflating (one allocation of its size: the first pass found it),
+    // its result and the copy of its stream; refuse the first room deflate asks for, half the
+    // result.
+    let step = refusing(made_len / 2, 3, || ingest.step(0));
 
     assert_eq!(
         step,
