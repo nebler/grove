@@ -34,6 +34,7 @@ fn delta_errors() -> Vec<(DeltaError, &'static str)> {
         DeltaError::TooShort { len: 1 },
         DeltaError::Truncated,
         DeltaError::SizeTooLong,
+        DeltaError::PaddedSize,
         DeltaError::WrongBase {
             declared: 1,
             actual: 2,
@@ -53,6 +54,7 @@ fn delta_errors() -> Vec<(DeltaError, &'static str)> {
             DeltaError::TooShort { .. } => "delta.too_short",
             DeltaError::Truncated => "delta.truncated",
             DeltaError::SizeTooLong => "delta.size_too_long",
+            DeltaError::PaddedSize => "delta.padded_size",
             DeltaError::WrongBase { .. } => "delta.wrong_base",
             DeltaError::TooLarge { .. } => "delta.too_large",
             DeltaError::CopyOutOfRange => "delta.copy_out_of_range",

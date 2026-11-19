@@ -18,6 +18,15 @@
 //!
 //! git refuses a delta of fewer than 4 bytes whatever it says, and so does this.
 //!
+//! Here this is stricter than `git index-pack`: it refuses a size of more than ten bytes, the
+//! most a 64-bit number needs. index-pack takes a size padded with any number of bytes that add
+//! nothing, but git reads an object's size back (`git cat-file -s`, and before streaming a blob)
+//! from only the first 20 bytes of its delta (`get_size_from_delta` in packfile.c): a result's
+//! size that ends past them is cut short, and a base's size that fills them makes git read past
+//! its buffer, a different size on each run. grove sends on a delta as it arrived, so a client's
+//! git would misread an object grove served. Two sizes of at most ten bytes each end within the
+//! 20, where git reads them rightly.
+//!
 //! The delta comes from whoever pushed, so every byte of it is checked: nothing here trusts a
 //! size, an offset or a length it has read.
 
@@ -25,6 +34,10 @@ use std::fmt;
 
 /// The bits of a size: a `u64`, as git's `size_t` on 64 bits.
 const SIZE_BITS: u32 = u64::BITS;
+
+/// The most bytes a size may take: 7 bits a byte, so ten hold 64 bits. Two such sizes take at
+/// most the 20 bytes git reads them back from (`delta_head` in `get_size_from_delta`).
+const SIZE_BYTES: u32 = SIZE_BITS.div_ceil(7);
 
 /// The fewest bytes a delta may be: git's `DELTA_SIZE_MIN`, below which its `patch_delta`
 /// refuses a delta whatever it says (`git index-pack` reports "failed to apply delta").
@@ -40,8 +53,11 @@ pub enum DeltaError {
     TooShort { len: usize },
     /// The delta ends inside a size or an instruction.
     Truncated,
-    /// A size has a bit set past the 64th, which git refuses or misreads.
+    /// A size has a bit set past the 64th, in its tenth byte, which git refuses.
     SizeTooLong,
+    /// A size takes more than ten bytes: git's index-pack takes it, but git cannot read the
+    /// object's size back rightly when the two sizes end past the delta's first 20 bytes.
+    PaddedSize,
     /// The delta was made for a base of another size.
     WrongBase { declared: u64, actual: usize },
     /// The result would be larger than the caller allows.
@@ -64,6 +80,7 @@ impl DeltaError {
             Self::TooShort { .. } => "delta.too_short",
             Self::Truncated => "delta.truncated",
             Self::SizeTooLong => "delta.size_too_long",
+            Self::PaddedSize => "delta.padded_size",
             Self::WrongBase { .. } => "delta.wrong_base",
             Self::TooLarge { .. } => "delta.too_large",
             Self::CopyOutOfRange => "delta.copy_out_of_range",
@@ -82,6 +99,7 @@ impl fmt::Display for DeltaError {
             }
             Self::Truncated => write!(f, "delta ends inside a size or an instruction"),
             Self::SizeTooLong => write!(f, "delta size over {SIZE_BITS} bits"),
+            Self::PaddedSize => write!(f, "delta size over {SIZE_BYTES} bytes"),
             Self::WrongBase { declared, actual } => {
                 write!(
                     f,
@@ -117,6 +135,7 @@ impl crate::CodedError for DeltaError {
             Self::TooShort { .. }
             | Self::Truncated
             | Self::SizeTooLong
+            | Self::PaddedSize
             | Self::WrongBase { .. }
             | Self::CopyOutOfRange
             | Self::ReservedOp
@@ -130,6 +149,7 @@ impl crate::CodedError for DeltaError {
             Self::TooShort { .. }
             | Self::Truncated
             | Self::SizeTooLong
+            | Self::PaddedSize
             | Self::WrongBase { .. }
             | Self::CopyOutOfRange
             | Self::ReservedOp
@@ -169,47 +189,32 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    /// A size, 7 bits a byte, lowest first, as git's `get_delta_hdr_size` reads it: as many
-    /// bytes as the delta has, so long as every set bit fits 64. git 2.50 reads a size padded
-    /// with any number of bytes that add no bits (`tests/pack_read.rs` gives it 100). Of a set
-    /// bit past the 64th, it refuses one in the tenth byte, the byte at bit 63 ("size_t
-    /// overflow"); one in a later byte it shifts by its distance modulo 64 (seen on arm64),
-    /// and so reads another size. This refuses every set bit past the 64th. (The TypeScript
-    /// reader refuses a size of more than 8 bytes.)
+    /// A size, 7 bits a byte, lowest first, as git's `get_delta_hdr_size` reads it, in at most
+    /// ten bytes ([`DeltaError::PaddedSize`] past them; the module's doc says why). Of a set bit
+    /// past the 64th, which only the tenth byte can hold, git refuses one ("size_t overflow"),
+    /// and so does this. (The TypeScript reader refuses a size of more than 8 bytes.)
     fn varint(&mut self) -> Result<u64, DeltaError> {
         let mut value = 0u64;
-        // Where the next byte's bits land: byte i at bit 7i. It stops counting at 64, past
-        // which a byte may only add nothing, so a delta of any length cannot overflow it.
-        let mut shift = 0u32;
 
-        loop {
+        // Where each byte's bits land: byte i at bit 7i, for the ten bytes a size may take.
+        for shift in (0..SIZE_BITS).step_by(7) {
             let byte = self.byte()?;
             let bits = u64::from(byte & 0x7f);
+            let moved = bits << shift;
 
-            if shift < SIZE_BITS {
-                let moved = bits << shift;
-
-                // Bits shifted past the 64th would be lost.
-                if moved >> shift != bits {
-                    return Err(DeltaError::SizeTooLong);
-                }
-
-                value |= moved;
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "shift is under 64 in this branch, so the sum is under 71"
-                )]
-                let next = (shift + 7).min(SIZE_BITS);
-
-                shift = next;
-            } else if bits != 0 {
+            // Bits shifted past the 64th would be lost.
+            if moved >> shift != bits {
                 return Err(DeltaError::SizeTooLong);
             }
+
+            value |= moved;
 
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
         }
+
+        Err(DeltaError::PaddedSize)
     }
 
     /// A copy's offset or size: for each of the `count` bits of `mask` that is set, from the
@@ -473,8 +478,8 @@ mod tests {
 
     #[test]
     fn reads_a_size_padded_with_bytes_that_add_nothing_and_refuses_a_bit_past_the_64th() {
-        // The base's size, 12, in 20 bytes; then the result's, 0.
-        let padded = [&[0x8c][..], &[0x80; 18], &[0, 0]].concat();
+        // The base's size, 12, in 10 bytes; then the result's, 0, in 10.
+        let padded = [&[0x8c][..], &[0x80; 8], &[0, 0x80], &[0x80; 8], &[0]].concat();
 
         assert_eq!(on_base(&padded).unwrap(), b"");
         // Bit 63 is the last a size holds: this base size is 2^63 + 12.
@@ -485,12 +490,32 @@ mod tests {
                 actual: 12
             })
         );
-        // Bit 64, in the tenth byte; then bit 70, in the eleventh.
-        for past in [
-            [&[0x8c][..], &[0x80; 8], &[0x02, 0]],
-            [&[0x8c][..], &[0x80; 9], &[0x01]],
-        ] {
-            assert_eq!(on_base(&past.concat()), Err(DeltaError::SizeTooLong));
+        // Bit 64, in the tenth byte.
+        assert_eq!(
+            on_base(&[&[0x8c][..], &[0x80; 8], &[0x02, 0]].concat()),
+            Err(DeltaError::SizeTooLong)
+        );
+    }
+
+    #[test]
+    fn refuses_a_size_of_more_than_10_bytes_which_git_cannot_read_back() {
+        // 12 in 11 bytes, as the base's size and as the result's; then 12 in 20 bytes, and a
+        // size whose eleventh byte holds bit 70.
+        let eleven = [&[0x8c][..], &[0x80; 9], &[0]].concat();
+        let cases = [
+            [&eleven[..], &[0]].concat(),
+            [&[12][..], &eleven].concat(),
+            [&[0x8c][..], &[0x80; 18], &[0, 0]].concat(),
+            [&[0x8c][..], &[0x80; 9], &[0x01, 0]].concat(),
+        ];
+
+        for delta in cases {
+            assert_eq!(on_base(&delta), Err(DeltaError::PaddedSize), "{delta:x?}");
+            assert_eq!(
+                result_size(&delta),
+                Err(DeltaError::PaddedSize),
+                "{delta:x?}"
+            );
         }
     }
 

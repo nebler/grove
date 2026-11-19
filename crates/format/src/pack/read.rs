@@ -1183,6 +1183,7 @@ fn delta_error(offset: usize, error: DeltaError) -> ReadError {
         DeltaError::TooShort { .. }
         | DeltaError::Truncated
         | DeltaError::SizeTooLong
+        | DeltaError::PaddedSize
         | DeltaError::WrongBase { .. }
         | DeltaError::TooLarge { .. }
         | DeltaError::CopyOutOfRange
@@ -1311,8 +1312,8 @@ fn index(
         ))?;
         // A whole entry is measured, its object made through a small buffer and kept nowhere,
         // so a pack of large objects costs this pass no more memory than a pack of small ones.
-        // A delta is inflated whole, within its own size, to read the size it makes: its two
-        // sizes lead it, but git lets them be padded to any length.
+        // A delta is inflated whole, within its own size, and the size it makes is read from the
+        // two sizes that lead it, which take at most 20 bytes (`delta.rs` refuses more).
         let used = match header.kind {
             Kind::Whole(_) => zlib::measure(stream, size).map_err(|error| zlib_error(at, error))?,
             Kind::OfsDelta(_) | Kind::RefDelta(_) => {

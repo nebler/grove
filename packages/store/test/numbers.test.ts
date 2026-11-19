@@ -43,9 +43,10 @@ describe("numbers read from what callers send", () => {
       ["a pack entry's size of 9 bytes", tried(() => ingest(pack([[Buffer.from([0xb0, ...Array.from({ length: 7 }, () => 0x80), 1])]]))), RUST ? /an object of 8589934592.0 MiB, over the limit of 32 MiB per file/ : /a number over 8 bytes/],
       ["an ofs-delta's offset over 8 bytes", tried(() => ingest(pack([[entryHead(6, 1), Buffer.from([...Array.from({ length: 8 }, () => 0xff), 1])]]))), /a number over 8 bytes|a distance over 8/],
       // A NaN size, charged, would pass every limit: the 40 entries of zeros after it must never be inflated.
-      // git reads a delta's size padded with bytes that add no bits, as the Rust does: this one is
-      // 0, nothing is NaN, and the delta's base (01…01) is in no pack. The TypeScript stops at 8 bytes.
-      ["a NaN delta first, then 1.25 GiB of zeros", tried(() => ingest(pack([[entryHead(7, NAN_VARINT.length + 1), Buffer.alloc(20, 1), deflateSync(Buffer.from([0, ...NAN_VARINT]))], ...Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])]))), RUST ? /unresolvable delta: no base 0101010101010101010101010101010101010101/ : /over 8 bytes/],
+      // git's index-pack reads a delta's size padded with bytes that add no bits (this one is 0),
+      // but git cannot read it back past the delta's first 20 bytes: the Rust refuses a size over
+      // 10 bytes, the TypeScript one over 8.
+      ["a NaN delta first, then 1.25 GiB of zeros", tried(() => ingest(pack([[entryHead(7, NAN_VARINT.length + 1), Buffer.alloc(20, 1), deflateSync(Buffer.from([0, ...NAN_VARINT]))], ...Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])]))), RUST ? /delta at 12: delta size over 10 bytes/ : /over 8 bytes/],
       ...["00zz", "-001", "+004", " 0x4", "1e3 "].map((h): [string, Attempt, typeof InputError] => [`a pkt-line length ${JSON.stringify(h)}`, tried(() => readPktLines(Buffer.from(`${h}abcdefgh`), 0, meterOf())), InputError]),
       ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n })), InputError]),
       ...[Number.NaN, -Infinity, -1, 0.5, 2 ** 53].map((n): [string, Attempt, typeof InputError] => [`log's offset ${n}`, tried(() => repo.log("main", { offset: n })), InputError]),

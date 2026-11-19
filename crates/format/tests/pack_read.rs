@@ -539,8 +539,20 @@ fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back()
 /// A pack of the blob "hello" and a ref-delta on it that makes "hello, world" with its two
 /// sizes written as `base_size` and `result_size`.
 fn hello_world_with_sizes(base_size: &[u8], result_size: &[u8]) -> Vec<u8> {
+    hello_and_delta(base_size, result_size, b", world")
+}
+
+/// A pack of the blob "hello" and a ref-delta on it that makes "hello" and then `tail`, with its
+/// two sizes written as `base_size` and `result_size`: a copy of the 5 bytes, then `tail` in
+/// inserts of at most 127 bytes.
+fn hello_and_delta(base_size: &[u8], result_size: &[u8], tail: &[u8]) -> Vec<u8> {
     let hello = hash(ObjectType::Blob, b"hello");
-    let delta = [base_size, result_size, &[0x90, 5, 7], b", world"].concat();
+    let inserts: Vec<u8> = tail
+        .chunks(127)
+        .flat_map(|chunk| [&[chunk.len() as u8][..], chunk].concat())
+        .collect();
+    let delta = [base_size, result_size, &[0x90, 5], &inserts].concat();
+    let result = [&b"hello"[..], tail].concat();
     let (blob, z) = (deflate(b"hello").unwrap(), deflate(&delta).unwrap());
 
     write_pack(
@@ -552,7 +564,7 @@ fn hello_world_with_sizes(base_size: &[u8], result_size: &[u8]) -> Vec<u8> {
                 z: &blob,
             },
             Entry::Delta {
-                id: hash(ObjectType::Blob, b"hello, world"),
+                id: hash(ObjectType::Blob, &result),
                 base: hello,
                 size: delta.len(),
                 z: &z,
@@ -562,46 +574,112 @@ fn hello_world_with_sizes(base_size: &[u8], result_size: &[u8]) -> Vec<u8> {
     )
 }
 
+/// `value` (under 128) in `len` bytes: the bytes after the first add no bits.
+fn padded(value: u8, len: usize) -> Vec<u8> {
+    match len {
+        1 => vec![value],
+        _ => [&[value | 0x80][..], &vec![0x80; len - 2], &[0]].concat(),
+    }
+}
+
+/// What git reads back of the object `id` in `pack`, which `git index-pack` must take: the size
+/// `git cat-file -s` gives and whether `git cat-file blob` gives `content`, on each of `runs`
+/// runs. A size git reads wrongly by chance would show as more than one answer.
+fn git_reads_back(pack: &[u8], id: ObjectId, content: &[u8], runs: usize) -> Vec<(String, bool)> {
+    let git = Git::new();
+
+    git.bytes(pack, &["index-pack", "--stdin"]);
+
+    (0..runs)
+        .map(|_| {
+            let size = git.try_bytes(b"", &["cat-file", "-s", &id.to_hex()]);
+            let blob = git.try_bytes(b"", &["cat-file", "blob", &id.to_hex()]);
+
+            (
+                size.map_or_else(|e| e, |s| String::from_utf8(s).unwrap().trim().to_owned()),
+                blob.is_ok_and(|b| b == content),
+            )
+        })
+        .collect()
+}
+
+// git reads a delta's two sizes back from its first 20 bytes alone (`get_size_from_delta`), and
+// its index-pack takes them however long. These are the cases on either side of the crate's rule,
+// a size of at most 10 bytes, each with an answer git gives the same way on every run; a base's
+// size of 20 bytes or more, past which git reads outside its buffer, is left out: git's answer is
+// undefined there, and the crate refuses it as it refuses 11 (`delta.rs`'s tests).
 #[test]
-fn reads_a_deltas_sizes_with_any_padding_and_refuses_a_bit_past_the_64th_as_git_does() {
-    let world = hash(ObjectType::Blob, b"hello, world");
-    // `value` (under 128) in `len` bytes: the bytes after the first add no bits.
-    let padded = |value: u8, len: usize| [&[value | 0x80][..], &vec![0x80; len - 2], &[0]].concat();
+fn reads_a_deltas_sizes_of_up_to_10_bytes_and_refuses_more_as_git_reads_them_back() {
+    let tail_300: Vec<u8> = (0..295u32).map(|i| (i * 7 + 3) as u8).collect();
+    // The base's size in `a` bytes and the result's in `b`; what `git cat-file -s` says; whether
+    // the crate reads the pack. 300 is [0xac, 0x02]; 12 fits one byte.
+    let cases: [(usize, usize, &[u8], &str, bool); 7] = [
+        (1, 1, b", world", "12", true),
+        (10, 1, b", world", "12", true),
+        (1, 10, b", world", "12", true),
+        (10, 10, b", world", "12", true),
+        (11, 1, b", world", "12", false),
+        (19, 1, b", world", "12", false),
+        (19, 2, &tail_300, "44", false),
+    ];
 
-    for len in [8, 9, 10, 11, 12, 100] {
-        for pack in [
-            hello_world_with_sizes(&padded(5, len), &[12]),
-            hello_world_with_sizes(&[5], &padded(12, len)),
-        ] {
-            let git = git_indexes_and_reads(&pack, world);
+    for (a, b, tail, git_size, read_by_crate) in cases {
+        let content = [&b"hello"[..], tail].concat();
+        let result_size = match b {
+            2 => vec![0xac, 0x02],
+            _ => padded(content.len() as u8, b),
+        };
+        let pack = hello_and_delta(&padded(5, a), &result_size, tail);
+        let id = hash(ObjectType::Blob, &content);
+        let git = git_reads_back(&pack, id, &content, 5);
 
-            assert_eq!(git.verdict(), (true, true), "{len}: {git}");
-            assert!(read(&pack).unwrap().objects.contains_key(&world), "{len}");
+        assert_eq!(git, vec![(String::from(git_size), true); 5], "{a} and {b}");
+
+        // Everything the crate reads, git reads back rightly: its size, every time.
+        let right = git_size == content.len().to_string();
+
+        assert!(right || !read_by_crate, "{a} and {b}");
+
+        match read(&pack) {
+            Ok(r) => assert!(read_by_crate && r.objects.contains_key(&id), "{a} and {b}"),
+            Err(e) => assert!(
+                !read_by_crate
+                    && matches!(
+                        e,
+                        ReadError::Delta {
+                            error: DeltaError::PaddedSize,
+                            ..
+                        }
+                    ),
+                "{a} and {b}: {e:?}"
+            ),
         }
     }
+}
 
-    // The base's size 5 with a bit past the 64th: bit 64 in the tenth byte, which git
-    // refuses as an overflow, and bit 70 in the eleventh, which it reads as another size.
+#[test]
+fn refuses_a_deltas_size_with_a_bit_past_the_64th_as_git_does() {
+    let world = hash(ObjectType::Blob, b"hello, world");
+    // The base's size 5 with bit 64 set, in the tenth byte: git refuses it as an overflow
+    // ("size_t overflow"). A bit past it is in an eleventh byte, which the crate refuses as a
+    // size of more than 10 bytes, and which git shifts by more than 64 bits, which C leaves
+    // undefined.
     let bit_64 = [&[0x85][..], &[0x80; 8], &[0x02]].concat();
-    let bit_70 = [&[0x85][..], &[0x80; 9], &[0x01]].concat();
+    let pack = hello_world_with_sizes(&bit_64, &[12]);
 
-    for size in [bit_64, bit_70] {
-        let pack = hello_world_with_sizes(&size, &[12]);
+    let git = git_indexes_and_reads(&pack, world);
 
-        let git = git_indexes_and_reads(&pack, world);
-
-        assert_eq!(git.verdict(), (false, false), "{size:x?}: {git}");
-        assert!(
-            matches!(
-                read(&pack).err(),
-                Some(ReadError::Delta {
-                    error: DeltaError::SizeTooLong,
-                    ..
-                })
-            ),
-            "{size:x?}"
-        );
-    }
+    assert_eq!(git.verdict(), (false, false), "{git}");
+    assert!(
+        matches!(
+            read(&pack).err(),
+            Some(ReadError::Delta {
+                error: DeltaError::SizeTooLong,
+                ..
+            })
+        ),
+        "{bit_64:x?}"
+    );
 }
 
 #[test]
