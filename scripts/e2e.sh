@@ -315,9 +315,10 @@ check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(po
 echo "not gzip" > nogz.req
 check "a body that isn't gzip: 400, for a fetch and a push" '[ "$(post $RQ $LR upload-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ] && [ "$(post $LT $LR receive-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ]'
 # 700 MiB for one reader, the TypeScript's or the Rust's: chosen in commit fe78952
-# (2026-11-17), which cites no run. The first recorded run of it, e2e-result.txt at a9f8032
-# (commit 6029945, 2026-11-18), grew by 177 MiB, from 390 MiB before the hostile requests to 567
-# after; the bound leaves room above that run. A Mac cannot reproduce
+# (2026-11-17), which cites no run. The 13 runs e2e-result.txt has recorded since grew by 153 to
+# 252 MiB: the first (commit 29dd732, 2026-11-17) by 252, from 377 MiB before the hostile requests
+# to 629 after, the last (at a9f8032, commit 6029945, 2026-11-18) by 177, from 390 to 567; the
+# bound leaves room above them. A Mac cannot reproduce
 # it: crates/format-napi/scripts/hostile-memory.ts sends the same requests to a fresh process
 # through Repository.receive, which grows by more (about 1,018 MiB under ts), so only its ratios
 # between the modes carry over. Under both, the two read each request in turn, and the switch
