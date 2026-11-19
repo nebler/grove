@@ -39,7 +39,7 @@ use grove_format::pack::{self, At, Limits, ReadError, Reader, Step, Writer};
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, RequestError};
 use grove_format::zlib::{self, ZlibError, deflate};
-use grove_format_alloc_tests::{counting, refusing};
+use grove_format_alloc_tests::{Count, counting, refusing};
 
 /// No limit worth the name.
 const NO_LIMITS: Limits = Limits {
@@ -580,10 +580,82 @@ fn names_a_trees_check_cannot_hold_are_out_of_memory() {
 
     assert_eq!(fsck::check(ObjectType::Tree, &tree), Ok(()));
 
-    // 8,192 names of 16 bytes each, held as the check goes.
+    // Room for a name for each of the 16,383 entries after the first, reserved at once.
     let checked = refusing(64 << 10, 0, || fsck::check(ObjectType::Tree, &tree));
 
     assert_eq!(checked, Err(FsckError::OutOfMemory));
+}
+
+/// A tree of files named `names`, in that order.
+fn tree_of(names: impl Iterator<Item = String>) -> Vec<u8> {
+    names
+        .flat_map(|name| [b"100644 ", name.as_bytes(), b"\0", &[1; 20]].concat())
+        .collect()
+}
+
+// The figure is for a 64-bit host, where a name held is a reference of 16 bytes.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_trees_check_allocates_at_most_16_bytes_for_each_entry_but_the_last() {
+    const ENTRIES: usize = 20_000;
+
+    // Half the names stay among those that may come back as a directory's.
+    let alternating = tree_of_candidates(ENTRIES / 2);
+    // Every name but the last does: `a`, `a!`, `a!!` and so on.
+    let chained = tree_of((0..1000).map(|i| format!("a{}", "!".repeat(i))));
+    // None does.
+    let plain = tree_of((0..ENTRIES).map(|i| format!("a{i:05}")));
+    let [alternating, chained, plain] =
+        [alternating, chained, plain].map(|tree| counting(|| fsck::check(ObjectType::Tree, &tree)));
+
+    assert_eq!(alternating.0, Ok(()));
+    assert!(
+        alternating.1.allocated <= 16 * (ENTRIES - 1),
+        "{:?}",
+        alternating.1
+    );
+    assert_eq!(alternating.1.freed, alternating.1.allocated);
+    assert_eq!(
+        chained,
+        (
+            Ok(()),
+            Count {
+                allocated: 16 * 999,
+                freed: 16 * 999
+            }
+        )
+    );
+    assert_eq!(
+        plain,
+        (
+            Ok(()),
+            Count {
+                allocated: 0,
+                freed: 0
+            }
+        )
+    );
+}
+
+#[test]
+fn a_commits_and_a_tags_check_allocate_nothing() {
+    let who = "t <t@t> 0 +0000";
+    let commit = format!(
+        "tree {}\nauthor {who}\ncommitter {who}\n\nm\n",
+        ObjectId([1; 20])
+    );
+    let tag = format!(
+        "object {}\ntype commit\ntag v1\ntagger {who}\n\nt\n",
+        ObjectId([1; 20])
+    );
+    let checked = refusing(1, 0, || {
+        [
+            fsck::check(ObjectType::Commit, commit.as_bytes()),
+            fsck::check(ObjectType::Tag, tag.as_bytes()),
+        ]
+    });
+
+    assert_eq!(checked, [Ok(()), Ok(())]);
 }
 
 #[test]

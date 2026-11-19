@@ -282,6 +282,13 @@ impl std::error::Error for FsckError {}
 
 /// Checks the object `data` of type `kind` as `git fsck --strict` does. A blob is any bytes.
 ///
+/// Only a tree's check allocates, and only if a file's name in it may come back as a
+/// directory's (the file `a`, then `a.b`, then perhaps the directory `a`): it keeps those
+/// names, as git's name stack does. When it keeps the first, it reserves room, once, for one
+/// for each entry from there to the end, the most it can keep from then on. So the check of a
+/// tree of `e` entries holds at most `e - 1` references to names in the tree, 16 bytes each on
+/// a 64-bit host (8 on 32 bits), and frees them before it returns.
+///
 /// # Errors
 ///
 /// The [`FsckError`] for the first problem found, in the order the TypeScript looks for them,
@@ -641,7 +648,9 @@ fn less_than_slash(c: u8) -> bool {
 /// order, and names `a` twice. So, as git does, a file whose name may come back as a
 /// directory's is kept in `candidates` until an entry shows it cannot. The names borrow from
 /// the tree (`'a`).
+/// `tree` is the tree both entries are in.
 fn order<'a>(
+    tree: &[u8],
     a: &RawEntry<'a>,
     b: &RawEntry<'a>,
     candidates: &mut Vec<&'a [u8]>,
@@ -672,6 +681,19 @@ fn order<'a>(
     let (c1, c2) = (after(a), after(b));
 
     if c1 == 0 && less_than_slash(c2) {
+        // A file is kept only as the first of two entries, so from `a` on at most one is kept
+        // for each entry from `b` to the end: room for that many, once, and the list never
+        // grows past it.
+        if candidates.capacity() == 0 {
+            let from_b = tree
+                .get(b.offset..)
+                .ok_or(FsckError::Invariant("an entry past its tree"))?;
+
+            candidates
+                .try_reserve_exact(raw_entries(from_b).count())
+                .map_err(|_| FsckError::OutOfMemory)?;
+        }
+
         push_candidate(candidates, a.name)?;
     } else if c2 == b'/' && less_than_slash(c1) {
         while let Some(file) = candidates.pop() {
@@ -718,7 +740,7 @@ fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
 fn check_tree(data: &[u8]) -> Result<(), FsckError> {
     let mut previous: Option<RawEntry<'_>> = None;
     // Files whose names may come back as a directory's: git's name stack. It grows with the
-    // tree, so it is reserved fallibly.
+    // tree, so it is reserved fallibly, and only once one is kept (see `order`).
     let mut candidates = Vec::new();
 
     for entry in raw_entries(data) {
@@ -728,7 +750,7 @@ fn check_tree(data: &[u8]) -> Result<(), FsckError> {
         check_entry(&entry)?;
 
         if let Some(before) = &previous {
-            match order(before, &entry, &mut candidates)? {
+            match order(data, before, &entry, &mut candidates)? {
                 Order::Sorted => {}
                 Order::Duplicate => return Err(FsckError::DuplicateEntry { offset }),
                 Order::Unsorted if named_before(data, &entry) => {
