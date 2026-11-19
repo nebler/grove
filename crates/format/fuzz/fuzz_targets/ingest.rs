@@ -14,7 +14,7 @@
 
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Batch, Content, Encoding, Ingest, IngestError, Limits, Next, ReadError, Reader, Step,
+    Arrival, Batch, Content, Encoding, Ingest, IngestError, Limits, Next, ReadError, Reader, Step,
 };
 use grove_format::zlib;
 use libfuzzer_sys::fuzz_target;
@@ -145,8 +145,8 @@ fn by_ingest(
 
         for o in objects {
             let z = match &o.delta {
-                Some(_) => None,
-                None => Some(o.z.clone()),
+                Arrival::Whole => Some(o.z.clone()),
+                Arrival::Delta(_) | Arrival::OwnBase => None,
             };
             let data = o.content.data().map(<[u8]>::to_vec);
 
@@ -159,7 +159,10 @@ fn by_ingest(
             assert_eq!(inflated.used, o.z.len());
             assert_eq!(hash(o.content.kind(), &inflated.data), o.id);
 
-            let delta = o.delta.map(|d| (d.base, d.size, d.z));
+            let delta = match o.delta {
+                Arrival::Delta(d) => Some((d.base, d.size, d.z)),
+                Arrival::Whole | Arrival::OwnBase => None,
+            };
 
             kept.push((o.id, o.content.kind(), o.size, z, delta, data));
         }
@@ -206,23 +209,11 @@ fuzz_target!(|input: &[u8]| {
     ][usize::from((flags >> 1) & 3)];
     let budget = BUDGETS[usize::from(flags >> 5)];
     let (alone, ended) = by_reader(&pack, given_as, *answers);
+    // A delta on its own base is `Arrival::OwnBase`: neither a stream of the pack's nor a delta,
+    // as the reader gives it.
     let (ingested, ingest_ended) = by_ingest(&pack, given_as, *answers, budget);
     // A batch, and an object held back for the next, are never handed on when the read fails.
     assert!(ingested.len() <= alone.len());
-
-    // A delta on its own base is kept with its result compressed again, and no stream of the
-    // pack's: the reader alone gives neither a stream nor a delta for it.
-    let ingested: Vec<Kept> = ingested
-        .into_iter()
-        .zip(&alone)
-        .map(|(mut i, a)| {
-            if a.3.is_none() && a.4.is_none() {
-                i.3 = None;
-            }
-
-            i
-        })
-        .collect();
 
     assert_eq!(ingested[..], alone[..ingested.len()]);
     assert_eq!(ingest_ended, ended.map_err(IngestError::Read));

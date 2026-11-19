@@ -27,7 +27,7 @@ mod ingest;
 mod read;
 mod write;
 
-pub use ingest::{Batch, Content, Ingest, IngestError, Ingested, Next, StoredDelta};
+pub use ingest::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Next, StoredDelta};
 pub use read::{At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step};
 pub use write::{Entry, EntryBytes, WriteError, Writer};
 

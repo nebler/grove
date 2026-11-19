@@ -12,12 +12,13 @@ import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
 import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated } from "../src/format/switch.js";
 import { Repository } from "../src/repository.js";
-import { blobEntry, entryHead, pack } from "./packs.js";
+import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 const WRONG = "0123456789012345678901234567890123456789";
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 describe("GROVE_FORMAT", () => {
   test("is ts unset, and takes ts, rust and both", () => {
@@ -272,7 +273,7 @@ describe("ingestPack under both", () => {
     const other = deflateSync(blob, { level: 1 });
 
     const rust = async (_: Buffer, __: Lookup, sink: Sink) => {
-      await sink({ oid: x, type: "blob", size: 2, z: other }, undefined, Buffer.alloc(0));
+      await sink({ oid: x, type: "blob", size: 2, z: other }, undefined, Buffer.alloc(0), true);
 
       return 1;
     };
@@ -308,7 +309,7 @@ describe("ingestPack under both", () => {
 
       await bothIngestPack(rust, differences)(thin, async () => ({ type: "blob", data: hello }), async () => {}, limits, meterOf());
 
-      const line = (body: string) => `2 objects; ${world} blob 12 delta on ${helloId}, ${delta.length} bytes, ${sha1(deflateSync(delta))}, its body inflating to ${sha1(body)}`;
+      const line = (body: string) => `2 objects; ${world} blob 12 delta on ${helloId}, ${delta.length} bytes, ${sha1(deflateSync(delta))}, its body inflating to ${sha1(body)}, no data`;
 
       assert.deepEqual(differences.last, [{ call: "ingestPack", kind: "pack", size: thin.length, ts: line("hello, world"), rust: line("hello, wOrld") }]);
     });
@@ -331,6 +332,57 @@ describe("ingestPack under both", () => {
 
       assert.deepEqual({ lookups, left: meter.left("bytes"), differences: differences.count }, { lookups: 0, left: 1 << 20, differences: 1 });
     });
+  });
+
+  test("counts a commit whose id and body are right but whose bytes handed on for the graph check are not, and a blob's bytes handed on at all", async () => {
+    const differences = new Differences(() => {});
+    const commit = Buffer.from(`tree ${EMPTY_TREE}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nm\n`);
+    const c = tsHashObject("commit", commit);
+    const both = pack([[entryHead(1, commit.length), deflateSync(commit)], blobEntry(blob)]);
+
+    const rust = async (_: Buffer, __: Lookup, sink: Sink) => {
+      await sink({ oid: c, type: "commit", size: commit.length, z: deflateSync(commit) }, undefined, Buffer.from("not the commit"), true);
+      await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0), true);
+
+      return 2;
+    };
+
+    await bothIngestPack(rust, differences)(both, async () => null, async () => {}, limits, meterOf());
+
+    assert.deepEqual(differences.last.map((d) => [d.ts, d.rust]), [[
+      `2 objects; ${c} commit ${commit.length} no delta, its body inflating to ${sha1(commit)}, its data ${sha1(commit)}`,
+      `2 objects; ${c} commit ${commit.length} no delta, its body inflating to ${sha1(commit)}, its data ${sha1("not the commit")}`,
+    ]]);
+
+    const blobOnly = new Differences(() => {});
+
+    await bothIngestPack(async (_, __, sink) => {
+      await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, blob, true);
+
+      return 1;
+    }, blobOnly)(oneBlob, async () => null, async () => {}, limits, meterOf());
+
+    assert.deepEqual(blobOnly.last.map((d) => d.rust), [`1 objects; ${x} blob 2 no delta, its body inflating to ${sha1(blob)}, a blob's 2 bytes handed on`]);
+  });
+
+  test("through the addon finds no difference in a pack that holds one object twice: a blob whole at two deflate levels, and a blob whole and a delta that makes it again", { skip: needsAddon }, async () => {
+    if (!addon) return;
+
+    const twice = pack([[entryHead(3, 2), deflateSync(blob, { level: 1 })], [entryHead(3, 2), deflateSync(blob, { level: 9 })]]);
+    const first = blobEntry(blob);
+    // An ofs-delta on the entry before it that copies its 2 bytes: the same blob again.
+    const again = [entryHead(6, 4), ofsBytes(first.reduce((n, b) => n + b.length, 0)), deflateSync(Buffer.from([2, 2, 0x90, 2]))];
+    const ownBase = pack([first, again]);
+    const counts: number[] = [];
+
+    for (const p of [twice, ownBase]) {
+      const differences = new Differences(() => {});
+      const n = await bothIngestPack(rustIngestPack(addon), differences)(p, async () => null, async () => {}, limits, meterOf());
+
+      counts.push(n, differences.count);
+    }
+
+    assert.deepEqual(counts, [2, 0, 2, 0]);
   });
 
   test("compares nothing when the store's sink throws, and throws what it threw", async () => {

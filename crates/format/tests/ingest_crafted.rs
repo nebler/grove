@@ -23,7 +23,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use grove_format::object::{ObjectType, hash};
 use grove_format::pack::{
-    Content, Entry, Ingest, IngestError, Ingested, Next, ReadError, StoredDelta,
+    Arrival, Content, Entry, Ingest, IngestError, Ingested, Next, ReadError, StoredDelta,
 };
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -150,6 +150,47 @@ fn a_blob_that_inflates_far_beyond_its_stream_costs_a_batch_its_inflated_size() 
 }
 
 #[test]
+fn a_delta_that_makes_its_own_base_says_so_and_keeps_its_object_deflated() {
+    let base = b"hello".to_vec();
+    let id = hash(ObjectType::Blob, &base);
+    // Copy all 5 bytes of the base: the same object again.
+    let delta = [5, 5, 0x90, 5];
+    let (zb, zd) = (stored(&base), stored(&delta));
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id,
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &zb,
+            },
+            Entry::Delta {
+                id,
+                base: id,
+                size: delta.len(),
+                z: &zd,
+            },
+        ],
+        false,
+    );
+    let read = ingest_all(&pack, &BTreeMap::new(), usize::MAX).unwrap();
+    let seen: Vec<_> = read
+        .objects
+        .iter()
+        .map(|o| (o.id, &o.delta, inflated(&o.z)))
+        .collect();
+
+    assert_eq!(
+        seen,
+        [
+            (id, &Arrival::Whole, base.clone()),
+            (id, &Arrival::OwnBase, base.clone())
+        ]
+    );
+    assert_eq!(read.objects[0].z, zb);
+}
+
+#[test]
 fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
     let base = b"hello".to_vec();
     let id = hash(ObjectType::Blob, &base);
@@ -184,7 +225,7 @@ fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
             id,
             size: 5,
             z: zb,
-            delta: None,
+            delta: Arrival::Whole,
             content: Content::Blob,
         }
     );
@@ -192,7 +233,7 @@ fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
         (from_delta.size, &from_delta.delta, inflated(&from_delta.z)),
         (
             12,
-            &Some(StoredDelta {
+            &Arrival::Delta(StoredDelta {
                 base: id,
                 size: delta.len(),
                 z: zd

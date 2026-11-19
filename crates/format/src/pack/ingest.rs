@@ -93,13 +93,35 @@ pub struct Ingested {
     pub id: ObjectId,
     /// The object's size, inflated.
     pub size: usize,
-    /// The object compressed, as the store keeps it.
+    /// The object compressed, as the store keeps it: a whole entry's stream as it is in the
+    /// pack, or the object deflated.
     pub z: Vec<u8>,
-    /// The delta it arrived as, kept for packs sent later; `None` for a whole object and for a
-    /// delta that makes its own base.
-    pub delta: Option<StoredDelta>,
+    /// How it arrived: whole, or as a delta, which is kept for packs sent later unless it makes
+    /// its own base.
+    pub delta: Arrival,
     /// Its type, and for a commit, a tree or a tag its inflated bytes.
     pub content: Content,
+}
+
+/// How an object arrived in the pack, which says what its `z` is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// A whole entry: its `z` is the entry's own stream, never compressed again.
+    Whole,
+    /// A delta on another object, kept: its `z` is the object it makes, deflated.
+    Delta(StoredDelta),
+    /// A delta that makes its own base: nothing to reuse. Its `z` is the object deflated.
+    OwnBase,
+}
+
+impl Arrival {
+    /// The delta kept, if there is one.
+    pub fn kept(&self) -> Option<&StoredDelta> {
+        match self {
+            Self::Delta(d) => Some(d),
+            Self::Whole | Self::OwnBase => None,
+        }
+    }
 }
 
 /// The delta an object arrived as: its base's id, the delta's own size and the entry's zlib
@@ -146,7 +168,7 @@ impl Ingested {
     /// blob that inflates far beyond its stream costs what inflating it did. `None` past the
     /// address space, which no object reaches.
     pub fn bytes(&self) -> Option<usize> {
-        let delta = self.delta.as_ref().map_or(0, |d| d.z.len());
+        let delta = self.delta.kept().map_or(0, |d| d.z.len());
 
         self.z.len().checked_add(delta)?.checked_add(self.size)
     }
@@ -429,7 +451,7 @@ impl Ingest {
         } = object;
         let size = data.len();
         let (z, delta) = match encoding {
-            Some(Encoding::Whole(z)) => (Self::copied(reader, z, id)?, None),
+            Some(Encoding::Whole(z)) => (Self::copied(reader, z, id)?, Arrival::Whole),
             Some(Encoding::Delta(d)) => {
                 let delta = StoredDelta {
                     base: d.base,
@@ -437,10 +459,10 @@ impl Ingest {
                     z: Self::copied(reader, d.z, id)?,
                 };
 
-                (deflated(&data, id)?, Some(delta))
+                (deflated(&data, id)?, Arrival::Delta(delta))
             }
             // A delta that makes its own base: its result was never compressed.
-            None => (deflated(&data, id)?, None),
+            None => (deflated(&data, id)?, Arrival::OwnBase),
         };
         let content = match kind {
             ObjectType::Blob => Content::Blob,

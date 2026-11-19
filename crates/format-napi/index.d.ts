@@ -54,6 +54,8 @@ export interface Ingested {
   kind: Kind;
   size: number;
   body: Uint8Array;
+  /** Whether it came whole: `body` is then its entry's stream as it is in the pack. A delta that makes its own base has neither this nor `delta`. */
+  whole: boolean;
   delta?: { base: string; size: number; body: Uint8Array };
   data?: Uint8Array;
 }

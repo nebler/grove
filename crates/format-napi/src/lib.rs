@@ -23,7 +23,7 @@
 
 use grove_format::fsck::{self, Special};
 use grove_format::object::{ObjectType, hash};
-use grove_format::pack::{Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
+use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use grove_format::{Blame, CodedError};
 use napi::bindgen_prelude::{Array, Either3, ObjectFinalize, Uint8Array};
 use napi::{Env, Error, JsBoolean, JsError, JsNumber, JsObject, JsString, JsUnknown, Result};
@@ -152,6 +152,8 @@ pub struct JsIngested {
     pub kind: String,
     pub size: f64,
     pub body: Uint8Array,
+    /// Whether it came whole, so that `body` is its entry's stream as it is in the pack.
+    pub whole: bool,
     pub delta: Option<JsDelta>,
     pub data: Option<Uint8Array>,
 }
@@ -506,13 +508,14 @@ fn js_ingested(o: Ingested) -> std::result::Result<JsIngested, Fault> {
             Some(Uint8Array::new(data))
         }
     };
+    let whole = matches!(o.delta, Arrival::Whole);
     let delta = match o.delta {
-        Some(d) => Some(JsDelta {
+        Arrival::Delta(d) => Some(JsDelta {
             base: d.base.to_hex(),
             size: js_size(d.size, "size")?,
             body: Uint8Array::new(d.z),
         }),
-        None => None,
+        Arrival::Whole | Arrival::OwnBase => None,
     };
 
     Ok(JsIngested {
@@ -520,6 +523,7 @@ fn js_ingested(o: Ingested) -> std::result::Result<JsIngested, Fault> {
         kind: String::from(kind.name()),
         size: js_size(o.size, "size")?,
         body: Uint8Array::new(o.z),
+        whole,
         delta,
         data,
     })

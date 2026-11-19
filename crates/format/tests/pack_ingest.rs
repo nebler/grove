@@ -22,7 +22,7 @@ use common::{
 };
 use flate2::read::ZlibDecoder;
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::pack::{IngestError, Next, ReadError};
+use grove_format::pack::{Arrival, IngestError, Next, ReadError};
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -132,7 +132,7 @@ fn kept_by_ingest(read: &IngestAll, objects: &Objects) -> Vec<Kept> {
         .objects
         .iter()
         .map(|o| {
-            let delta = o.delta.as_ref().map(|d| (d.base, d.size, d.z.clone()));
+            let delta = o.delta.kept().map(|d| (d.base, d.size, d.z.clone()));
             let z = if delta.is_some() {
                 assert_eq!(inflated(&o.z), objects[&o.id].1, "{}", o.id);
                 None
@@ -189,7 +189,10 @@ fn a_pack_of_deltas_keeps_some_deltas() {
     let read = ingest_all(&pack, &BTreeMap::new(), 8 << 20).unwrap();
 
     assert_eq!(
-        read.objects.iter().filter(|o| o.delta.is_some()).count(),
+        read.objects
+            .iter()
+            .filter(|o| o.delta.kept().is_some())
+            .count(),
         Git::deltas_in(&pack)
     );
     assert!(Git::deltas_in(&pack) >= 4);
@@ -218,7 +221,7 @@ fn reads_a_thin_pack_with_its_bases_given_and_keeps_each_delta_on_a_base_outside
         assert!(
             read.objects
                 .iter()
-                .any(|o| o.delta.as_ref().map(|d| d.base) == Some(*id))
+                .any(|o| o.delta.kept().map(|d| d.base) == Some(*id))
         );
     }
 
@@ -283,14 +286,15 @@ type Handed = (
 );
 
 /// Every object a read handed on, in order, as [`Handed`]. These packs are git's, which holds
-/// no delta on itself: an object without a delta came whole.
+/// no delta on itself.
 fn as_reader_gives(read: &IngestAll) -> Vec<Handed> {
     read.objects
         .iter()
         .map(|o| {
             let arrived = match &o.delta {
-                Some(d) => Err((d.base, d.size, d.z.clone())),
-                None => Ok(o.z.clone()),
+                Arrival::Delta(d) => Err((d.base, d.size, d.z.clone())),
+                Arrival::Whole => Ok(o.z.clone()),
+                Arrival::OwnBase => panic!("{}: a delta on itself in a pack git made", o.id),
             };
 
             (
