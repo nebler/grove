@@ -174,7 +174,12 @@ const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
 /** The most entries a pack's header can count: the store's "no limit" on objects. */
 const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
 
-/** What a step of the Rust's reading costs at most, its objects' bytes kept and inflated (or one object): one of receive.ts's transactions. */
+/**
+ * What a step of the Rust's reading costs at most, its objects' bytes kept and inflated (or one
+ * object): 8 MiB, the size at which receive.ts cuts its transactions (BATCH_BYTES). The two count
+ * differently: a transaction counts what is stored (compressed bytes and a row's overhead), a step
+ * also what each object inflates to, so a step hands on at most a transaction's worth, often less.
+ */
 const STEP_BYTES = 8 << 20;
 
 /**

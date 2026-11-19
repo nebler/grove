@@ -36,6 +36,10 @@ use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+/// The standard library's `Result`. `Result` in this file is napi's, `Result<T, napi::Error>`,
+/// which every export returns; this is for the helpers whose errors are the addon's own.
+type StdResult<T, E> = std::result::Result<T, E>;
+
 /// The code of the error a panic in the core becomes. No input should reach one; if one does,
 /// JavaScript sees this code rather than the process aborting.
 const PANIC: &str = "napi.panic";
@@ -296,7 +300,7 @@ impl PackIngest {
     fn call<T>(
         &mut self,
         env: Env,
-        call: impl FnOnce(&mut Ingest) -> std::result::Result<T, Failed<Error>>,
+        call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<Error>>,
     ) -> Result<T> {
         let called = match guarded(&mut self.state, call) {
             Called::Returned(Ok(value)) => Ok(value),
@@ -362,7 +366,8 @@ impl ObjectFinalize for PackIngest {
     }
 }
 
-/// How a call on a kept reader failed.
+/// How a call on a kept reader failed. Generic over the error only so that the unit tests can
+/// use one that needs no napi `Env`; the addon's is napi's `Error`.
 #[derive(Debug, PartialEq, Eq)]
 enum Failed<E> {
     /// The core refused. The read ends with that error, which it returns again: the reader is
@@ -373,10 +378,11 @@ enum Failed<E> {
     Handing(E),
 }
 
-/// What a call on a kept reader came to, before it is a JavaScript value.
+/// What a call on a kept reader came to, before it is a JavaScript value. Generic only so that
+/// the unit tests can compare what [`guarded`] returns; the addon's `E` is napi's `Error`.
 #[derive(Debug, PartialEq, Eq)]
 enum Called<T, E> {
-    Returned(std::result::Result<T, Failed<E>>),
+    Returned(StdResult<T, Failed<E>>),
     /// The call panicked, with this message; the reader is thrown away.
     Panicked(String),
     /// A call before this one panicked or lost a batch: there is no reader to call.
@@ -385,13 +391,13 @@ enum Called<T, E> {
     Closed,
 }
 
-/// Runs `call` on the reader in `state`, which is taken out for the call and put back only if
-/// the call returns, and does not lose what the reader handed on: a reader whose call panicked
+/// The second catch, inside [`unwound`]'s: the one that throws the reader away. Runs `call` on
+/// the reader in `state`, which is taken out for the call and put back only if the call returns, and does not lose what the reader handed on: a reader whose call panicked
 /// may be half way through a change, and one whose batch was lost would go on past objects
 /// nobody stored, so either is dropped, and `state` stays poisoned for good.
 fn guarded<T, E>(
     state: &mut State,
-    call: impl FnOnce(&mut Ingest) -> std::result::Result<T, Failed<E>>,
+    call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<E>>,
 ) -> Called<T, E> {
     let mut ingest = match std::mem::replace(state, State::Poisoned) {
         State::Open(ingest) => ingest,
@@ -425,7 +431,7 @@ fn guarded<T, E>(
 
 /// The core's limits from JavaScript's: each a whole number from 0 to 2^53 - 1, which must also
 /// fit its field (a `u32` for the count, a `usize`, 32 bits on wasm32, for the byte limits).
-fn core_limits(limits: &PackLimits) -> std::result::Result<Limits, Fault> {
+fn core_limits(limits: &PackLimits) -> StdResult<Limits, Fault> {
     let size = |n: f64, name| {
         whole(n, name).and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name }))
     };
@@ -442,7 +448,7 @@ fn core_limits(limits: &PackLimits) -> std::result::Result<Limits, Fault> {
 
 /// `n` as a `u64` if it is a whole number from 0 to 2^53 - 1: not NaN, an infinity, negative or
 /// fractional.
-fn whole(n: f64, name: &'static str) -> std::result::Result<u64, Fault> {
+fn whole(n: f64, name: &'static str) -> StdResult<u64, Fault> {
     #[expect(
         clippy::cast_precision_loss,
         reason = "2^53 - 1 is a whole number an f64 holds exactly"
@@ -462,7 +468,7 @@ fn whole(n: f64, name: &'static str) -> std::result::Result<u64, Fault> {
 }
 
 /// `n` as a JavaScript number, if it is one exactly.
-fn js_number(n: u64, name: &'static str) -> std::result::Result<f64, Fault> {
+fn js_number(n: u64, name: &'static str) -> StdResult<f64, Fault> {
     if n <= MAX_SAFE {
         #[expect(
             clippy::cast_precision_loss,
@@ -476,7 +482,7 @@ fn js_number(n: u64, name: &'static str) -> std::result::Result<f64, Fault> {
 
 /// A size as a JavaScript number. The core's sizes are at most its limits, which came from
 /// JavaScript numbers; past 2^53 - 1 is refused all the same.
-fn js_size(n: usize, name: &'static str) -> std::result::Result<f64, Fault> {
+fn js_size(n: usize, name: &'static str) -> StdResult<f64, Fault> {
     u64::try_from(n)
         .map_err(|_| Fault::BadNumber { name })
         .and_then(|n| js_number(n, name))
@@ -495,7 +501,7 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
         .objects
         .into_iter()
         .map(js_ingested)
-        .collect::<std::result::Result<Vec<_>, Fault>>()
+        .collect::<StdResult<Vec<_>, Fault>>()
         .map_err(|e| thrown(env, &e))?;
     let mut out = env.create_object()?;
 
@@ -505,7 +511,7 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
     Ok(out)
 }
 
-fn js_ingested(o: Ingested) -> std::result::Result<JsIngested, Fault> {
+fn js_ingested(o: Ingested) -> StdResult<JsIngested, Fault> {
     let kind = o.content.kind();
     let data = match o.content {
         Content::Blob => None,
@@ -535,7 +541,7 @@ fn js_ingested(o: Ingested) -> std::result::Result<JsIngested, Fault> {
 }
 
 /// The special file named `name`.
-fn special_of(name: &str) -> std::result::Result<Special, Fault> {
+fn special_of(name: &str) -> StdResult<Special, Fault> {
     match name {
         "gitmodules" => Ok(Special::Gitmodules),
         "gitattributes" => Ok(Special::Gitattributes),
@@ -611,9 +617,9 @@ impl CodedError for Fault {
     }
 }
 
-/// Runs `f`, all of an export after napi's glue has converted its arguments, and turns a panic
-/// in it into an `Error` whose code is [`PANIC`] and whose message is the panic's, so that a
-/// panic never unwinds into Node.
+/// The first catch. Runs `f`, all of an export after napi's glue has converted its arguments,
+/// and turns a panic in it into an `Error` whose code is [`PANIC`] and whose message is the
+/// panic's, so that a panic never unwinds into Node.
 ///
 /// Unwind safety: what `f` touches is the export's own arguments, dropped with it, and for a
 /// method of [`PackIngest`] its state, whose reader [`guarded`] takes out for each call into the
