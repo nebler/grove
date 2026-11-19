@@ -36,14 +36,16 @@
 // alone. What the Rust then calls on those values is listed in src/lib.rs.
 
 const TypedArray = Object.getPrototypeOf(Uint8Array.prototype);
-const getterOf = (prototype, key) => Object.getOwnPropertyDescriptor(prototype, key).get;
+
+// Each getter as a function of its receiver, as Node's own primordials make them: the bound `call`
+// calls the getter captured here, whatever a caller later does to the prototypes or to `call`.
+const getterOf = (prototype, key) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(prototype, key).get);
 const nameOf = getterOf(TypedArray, Symbol.toStringTag);
 const bufferOf = getterOf(TypedArray, "buffer");
 const offsetOf = getterOf(TypedArray, "byteOffset");
 const lengthOf = getterOf(TypedArray, "length");
 const unsharedLength = getterOf(ArrayBuffer.prototype, "byteLength");
 const Bytes = Uint8Array;
-const { apply } = Reflect;
 const { RuntimeError } = WebAssembly;
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
 
@@ -56,13 +58,13 @@ const fault = (code, message, options) => Object.assign(new Error(message, optio
  * typed array over one.
  */
 function typedArrayName(value) {
-  const name = apply(nameOf, value, []);
+  const name = nameOf(value);
 
   if (name === undefined) return undefined;
 
   try {
     // Throws for a SharedArrayBuffer alone: a typed array's buffer is one or an ArrayBuffer.
-    apply(unsharedLength, apply(bufferOf, value, []), []);
+    unsharedLength(bufferOf(value));
   } catch {
     throw fault("wasm.shared_buffer", "bytes over a SharedArrayBuffer, which another thread may write, are not read");
   }
@@ -79,9 +81,9 @@ function typedArrayName(value) {
 function plain(value) {
   if (typedArrayName(value) !== "Uint8Array") return null;
 
-  const length = apply(lengthOf, value, []);
+  const length = lengthOf(value);
 
-  return length === 0 ? new Bytes(0) : new Bytes(apply(bufferOf, value, []), apply(offsetOf, value, []), length);
+  return length === 0 ? new Bytes(0) : new Bytes(bufferOf(value), offsetOf(value), length);
 }
 
 /**
