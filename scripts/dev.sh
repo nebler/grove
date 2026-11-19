@@ -32,19 +32,40 @@ else
   NET="-p 127.0.0.1:$PORT:8787 -e GROVE_LISTEN=0.0.0.0 -e GROVE_PUBLIC_URL=http://127.0.0.1:$PORT"
 fi
 IMAGE=docker.io/library/node:22-bookworm-slim
+# GROVE_FORMAT: which format layer grove runs (packages/store/src/format/switch.ts): ts (the
+# default), rust or both. For rust and both, the Node addon is built on the server first, with
+# scripts/build-addon.sh in a Rust container: the server has no Rust and grove's container no cargo.
+# The image is Debian bookworm, as grove's is, so the addon links against the glibc it loads with;
+# its Rust is rust-toolchain.toml's. RUSTUP_TOOLCHAIN makes rustup use the image's toolchain as it
+# is, rather than fetch the file's wasm targets and components on every run. Cargo's registry
+# (.cargo-registry) and target directory stay on the server between runs, so a rebuild is quick.
+FORMAT=${GROVE_FORMAT:-ts}
+case "$FORMAT" in
+  ts|rust|both) ;;
+  *) echo "GROVE_FORMAT is \"$FORMAT\": it must be ts (the default), rust or both" >&2; exit 2 ;;
+esac
+RUST_IMAGE=docker.io/library/rust:1.99.1-slim-bookworm
 # The crash tests (scripts/e2e.sh) pause a push with test hooks; an instance not run for them sets 0.
 TEST_HOOKS=${GROVE_TEST_HOOKS:-1}
 cd "$(dirname "$0")/.."
-rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools ./ "$HOST:$DIR/"
+# Never Rust's builds or the addon this machine built (another OS's): the server builds its own,
+# and --delete leaves what is excluded, so its build and cargo's registry stay between runs.
+rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools \
+  --exclude target --exclude '*.node' --exclude /.cargo-registry ./ "$HOST:$DIR/"
 # The commit synced, for e2e.sh's first line ("+" if the working tree differs from it).
 ssh "$HOST" "echo $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . 2>/dev/null || echo +) > $DIR/.revision"
 case "${1:-restart}" in
   restart)
+    # Built before grove is stopped: if the build fails, set -e ends this script and the running
+    # grove is left as it was.
+    if [ "$FORMAT" != ts ]; then
+      ssh "$HOST" "cd $DIR && mkdir -p .cargo-registry && podman run --rm -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
+    fi
     ssh "$HOST" "cd $DIR && mkdir -p data && \
       ( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) ) && \
       podman rm -f $NAME >/dev/null 2>&1; \
-      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
-      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; echo $NAME up $WHERE" ;;
+      podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS -e GROVE_FORMAT=$FORMAT ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
+      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; echo $NAME up $WHERE, format $FORMAT" ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;
 esac

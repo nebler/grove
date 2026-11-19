@@ -33,8 +33,9 @@ wait_up() {
   done
   sleep 2
 }
-# What ran where: dev.sh writes the synced commit to .revision.
-echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)") on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
+# What ran where: dev.sh writes the synced commit to .revision, and passes GROVE_FORMAT (unset is ts).
+FORMAT=$(podman exec $C printenv GROVE_FORMAT 2>/dev/null || echo ts)
+echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), format $FORMAT, on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
 cd "$W"
 
 echo "== create"
@@ -635,6 +636,13 @@ echo "== cleanup: every repo this run made is deleted"
 names() { api $NS list '{"limit":200}' | sed -n 's/.*"name": "\([^"]*\)".*/\1/p'; }
 for _ in 1 2 3; do for n in $(names); do api $NS delete "$n" >/dev/null; done; done
 check "the run's namespace lists no repo after deleting them all" '[ -z "$(names)" ]'
+
+if [ "$FORMAT" = both ]; then
+  echo "== format: the TypeScript and the Rust, run side by side"
+  # Each difference is a Node warning in grove's log (packages/store/src/format/switch.ts).
+  DIFFS=$(podman logs $C 2>&1 | grep -c GROVE_FORMAT_DIFFERENCE)
+  check "grove logged no difference between the TypeScript and the Rust since its container was made ($DIFFS)" '[ "$DIFFS" = 0 ]'
+fi
 
 echo
 echo "passed $PASS, failed $FAIL"
