@@ -9,9 +9,12 @@
 // `limit` or `host`), `isLimit`, and the core's message. A value a binding cannot take (a number
 // that is not a whole number from 0 to 2^53 - 1, or more than its field holds) is an `Error` whose
 // code is `<binding>.bad_number`, blamed on the host. An argument of the wrong type is an `Error`
-// with a code and no `blame` and no `isLimit`: in the addon napi's own glue refuses it before the
-// addon sees it, with napi's status as its code (such as `InvalidArg` or `StringExpected`); in the
-// WebAssembly binding, `wasm.bad_argument`. Bytes in a typed array over a SharedArrayBuffer, which
+// with no `blame` and no `isLimit`, whose code is napi's status for it in both bindings: `InvalidArg`
+// (bytes that are not a Uint8Array, a limit that is missing), `StringExpected` (a kind, a special
+// file) or `NumberExpected` (a limit, a budget). In the addon napi's own glue makes it before the
+// addon sees the argument. The code and the absence of `blame` are what a caller may act on; the
+// message is each binding's own. Limits that are null or undefined throw the engine's `TypeError`,
+// with no code, in both. Bytes in a typed array over a SharedArrayBuffer, which
 // another thread may write, are refused by the loader (index.js, instance.js) at every export that
 // takes bytes: an `Error` whose code is `<binding>.shared_buffer`, blamed on the host, not a limit.
 //

@@ -70,7 +70,7 @@ pub fn special_files(tree: &JsValue) -> Result<JsValue, JsValue> {
 pub fn check_special(kind: &JsValue, blob: &JsValue) -> Result<(), JsValue> {
     let kind = kind
         .as_string()
-        .ok_or_else(|| bad_argument("expected a string"))
+        .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))
         .and_then(|name| special_of(&name).map_err(|e| thrown(&e)))?;
     let array = uint8_array(blob)?;
     let len = length(&array)?;
@@ -275,14 +275,20 @@ impl PackIngest {
 /// loader's object of the values it read, so reading it runs nothing of a caller's.
 fn core_limits(limits: &JsValue) -> Result<grove_format::pack::Limits, JsValue> {
     if !limits.is_object() {
-        return Err(bad_argument("the limits must be an object"));
+        return Err(bad_argument(INVALID_ARG, "the limits must be an object"));
     }
 
     let read = |name| {
         Reflect::get(limits, &JsValue::from_str(name)).and_then(|value| {
-            value
-                .as_f64()
-                .ok_or_else(|| bad_argument(&format!("{name} must be a number")))
+            value.as_f64().ok_or_else(|| {
+                // napi's glue calls a field that is not there missing, and one of another type
+                // not a number.
+                if value.is_undefined() {
+                    bad_argument(INVALID_ARG, &format!("{name} is missing"))
+                } else {
+                    bad_argument(NUMBER_EXPECTED, &format!("{name} must be a number"))
+                }
+            })
         })
     };
     let pack = read("maxPackBytes")?;
@@ -309,14 +315,14 @@ fn core_limits(limits: &JsValue) -> Result<grove_format::pack::Limits, JsValue> 
 fn number(value: &JsValue) -> Result<f64, JsValue> {
     value
         .as_f64()
-        .ok_or_else(|| bad_argument("expected a number"))
+        .ok_or_else(|| bad_argument(NUMBER_EXPECTED, "expected a number"))
 }
 
 /// The object type named by `value`, a string.
 fn kind_named(value: &JsValue) -> Result<grove_format::object::ObjectType, JsValue> {
     let name = value
         .as_string()
-        .ok_or_else(|| bad_argument("expected a string"))?;
+        .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))?;
 
     kind_of(&name).map_err(|e| thrown(&e))
 }
@@ -329,7 +335,7 @@ fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
     value
         .dyn_ref::<Uint8Array>()
         .cloned()
-        .ok_or_else(|| bad_argument("expected a Uint8Array"))
+        .ok_or_else(|| bad_argument(INVALID_ARG, "expected a Uint8Array"))
 }
 
 /// The length of `array`, read as the JavaScript number it is: js-sys's `length` returns a `u32`,
@@ -337,7 +343,7 @@ fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
 fn length(array: &Uint8Array) -> Result<u64, JsValue> {
     Reflect::get(array, &JsValue::from_str("length"))?
         .as_f64()
-        .ok_or_else(|| bad_argument("a Uint8Array's length must be a number"))
+        .ok_or_else(|| bad_argument(INVALID_ARG, "a Uint8Array's length must be a number"))
         .and_then(|n| whole(n, "a Uint8Array's length").map_err(|e| thrown(&e)))
 }
 
@@ -516,10 +522,20 @@ fn thrown<E: CodedError>(e: &E) -> JsValue {
     )
 }
 
-/// The `Error` of an argument of the wrong type, as napi's glue makes one: a code, and no
-/// `blame` or `isLimit`, so that it is never taken for the pusher's input.
-fn bad_argument(message: &str) -> JsValue {
-    error("wasm.bad_argument", None, None, message)
+/// The code of an argument of the wrong type where napi's glue would find it invalid: bytes that
+/// are not a `Uint8Array`, a limit that is missing. The three codes are napi's statuses, as napi's
+/// glue gives them in the addon, so that both bindings give the same code for each argument.
+const INVALID_ARG: &str = "InvalidArg";
+/// The code of an argument that is not a string where one is taken: a kind, a special file.
+const STRING_EXPECTED: &str = "StringExpected";
+/// The code of an argument that is not a number where one is taken: a budget, a limit.
+const NUMBER_EXPECTED: &str = "NumberExpected";
+
+/// The `Error` of an argument of the wrong type, as napi's glue makes one: `code`, one of the
+/// three above, and no `blame` or `isLimit`, so that it is never taken for the pusher's input.
+/// The message is this binding's own.
+fn bad_argument(code: &str, message: &str) -> JsValue {
+    error(code, None, None, message)
 }
 
 /// An `Error` with `message`, then `code`, `causeCode` (when there is one), `blame` and

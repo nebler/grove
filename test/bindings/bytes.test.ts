@@ -87,7 +87,7 @@ for (const { name, api } of bindings) {
         [
           "an object made with Uint8Array.prototype: refused, its elements never read",
           () => [answerOf(() => api.hashObject("blob", made)), elementsRead],
-          [{ code: name === "napi" ? "InvalidArg" : "wasm.bad_argument", blame: undefined, message: name === "napi" ? "" : "expected a Uint8Array" }, []],
+          [{ code: "InvalidArg", blame: undefined, message: name === "napi" ? "" : "expected a Uint8Array" }, []],
         ],
         ["x in a Uint8Array of another realm", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array([120])")), X],
         ["a detached Uint8Array", () => api.hashObject("blob", detached()), EMPTY],

@@ -54,8 +54,10 @@
 //! addon's meanings and blame, with codes of their own, `wasm.*` rather than `napi.*`: a code
 //! names who made the error, and a host that acts on one (the store acts on `pack.*` codes and
 //! on `blame` alone) is not told one binding's name by the other. An argument of the wrong type
-//! (not a string, a number or a `Uint8Array`, or limits that are not an object) is refused as
-//! napi's own glue refuses one, with a code (`wasm.bad_argument`) and no `blame`.
+//! (not a string, a number or a `Uint8Array`, or a limit that is missing) is refused as napi's own
+//! glue refuses one in the addon: with napi's status as its code (`InvalidArg`, `StringExpected`
+//! or `NumberExpected`, the same in both bindings) and no `blame`, and a message of this binding's
+//! own.
 //!
 //! A PANIC. `wasm32-unknown-unknown` cannot unwind: a panic is a trap (`unreachable`), which
 //! JavaScript sees as a `WebAssembly.RuntimeError`, and after a trap the instance's memory may be
