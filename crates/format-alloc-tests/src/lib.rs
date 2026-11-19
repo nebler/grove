@@ -11,7 +11,8 @@
 //! usual.
 //!
 //! It also counts, while [`counting`] runs a call, the bytes the call allocates and frees on
-//! the test's thread, so a test can check what a value the call returns holds.
+//! the test's thread, and the most it held at once, so a test can check what a value the call
+//! returns holds and what the call needed on its way.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -24,11 +25,14 @@ struct Refusal {
     pass: usize,
 }
 
-/// The bytes allocated and freed on a thread while [`counting`] runs.
+/// The bytes allocated and freed on a thread while [`counting`] runs, and the most allocated
+/// and not yet freed at any moment (`peak`), counted from the start: what the call held at
+/// once, less what it freed of memory allocated before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Count {
     pub allocated: usize,
     pub freed: usize,
+    pub peak: usize,
 }
 
 thread_local! {
@@ -59,9 +63,15 @@ unsafe impl GlobalAlloc for Refusing {
             return std::ptr::null_mut();
         }
 
-        count(|c| Count {
-            allocated: c.allocated.wrapping_add(layout.size()),
-            ..c
+        count(|c| {
+            let allocated = c.allocated.wrapping_add(layout.size());
+
+            Count {
+                allocated,
+                // Nothing held when more was freed than allocated: memory from before the count.
+                peak: c.peak.max(allocated.saturating_sub(c.freed)),
+                ..c
+            }
         });
 
         // SAFETY: the caller upholds `alloc`'s contract (a layout of non-zero size), which is
@@ -127,6 +137,7 @@ pub fn counting<T>(call: impl FnOnce() -> T) -> (T, Count) {
     COUNT.set(Some(Count {
         allocated: 0,
         freed: 0,
+        peak: 0,
     }));
 
     let stop = Stop;

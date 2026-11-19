@@ -250,19 +250,38 @@ fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
         .map_err(|_| ZlibError::OutOfMemory { size: len })
 }
 
-/// Compresses `data` at level 1: fast, since storage is cheap and pushes are not.
+/// The level [`deflate`] compresses at. `flate2`'s pure-Rust backend at level 1 stores about a
+/// tenth more than zlib's level 1 (which grove's TypeScript uses) for the same objects; at level
+/// 2 slightly less, for about a third more time deflating. A store keeps these bodies and sends
+/// them on in every fetch, so the smaller is worth the time.
+const LEVEL: u32 = 2;
+
+/// The most `len` bytes deflate to, as zlib's `compressBound` reckons it: the bytes, five more
+/// for each 16 KiB stored block that holds them, and the stream's header and checksum. `None`
+/// past the address space. `flate2`'s backend writes a stored block where a compressed one would
+/// be larger, so it stays within this too.
+pub(crate) fn deflate_bound(len: usize) -> Option<usize> {
+    len.checked_add(len >> 12)?
+        .checked_add(len >> 14)?
+        .checked_add(len >> 25)?
+        .checked_add(13)
+}
+
+/// Compresses `data` at level 2 ([`LEVEL`]) into one allocation of [`deflate_bound`] of its
+/// length, reserved at once and written once: the stream is never moved to a larger allocation
+/// as it grows, so what it costs is that bound, not twice the output. Should the encoder ever
+/// need more, the output grows by the bound of what is left of `data`.
 ///
 /// # Errors
 ///
 /// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory, and
 /// [`ZlibError::OutOfMemory`] if the output cannot be held.
 pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
-    let mut z = Compress::new(Compression::fast(), true);
+    let mut z = Compress::new(Compression::new(LEVEL), true);
     let mut out = Vec::new();
+    let room = |len: usize| deflate_bound(len).ok_or(ZlibError::OutOfMemory { size: usize::MAX });
 
-    // Half the input to start with, which most of what git stores fits in; past it, the output
-    // doubles as the stream fills it, each time an allocation that may fail.
-    reserve(&mut out, (data.len() / 2).max(64))?;
+    reserve(&mut out, room(data.len())?)?;
 
     loop {
         let before = (z.total_in(), z.total_out());
@@ -281,12 +300,12 @@ pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
         }
 
         if out.len() == out.capacity() {
-            let twice = out
+            let more = out
                 .len()
-                .checked_mul(2)
+                .checked_add(room(rest.len())?)
                 .ok_or(ZlibError::OutOfMemory { size: usize::MAX })?;
 
-            reserve(&mut out, twice)?;
+            reserve(&mut out, more)?;
         } else if (z.total_in(), z.total_out()) == before {
             // There is room for output and the encoder made none: it is stuck.
             return Err(ZlibError::Deflate);
@@ -321,11 +340,11 @@ mod tests {
     }
 
     #[test]
-    fn deflates_data_that_outgrows_the_room_reserved_first() {
-        // Bytes no compressor shrinks, from a fixed sequence: the output is larger than the
-        // half of the input reserved first, so it has to grow.
-        let mut seed = 1u64;
-        let data: Vec<u8> = (0..100_000)
+    fn deflates_into_one_allocation_of_its_bound_that_no_input_outgrows() {
+        // Bytes no compressor shrinks, from a fixed sequence, at every length to 600 and at
+        // lengths that end blocks; and runs a compressor shrinks.
+        let mut seed = 7u64;
+        let noise: Vec<u8> = (0..(1 << 20) + 300)
             .map(|_| {
                 seed = seed
                     .wrapping_mul(6364136223846793005)
@@ -333,10 +352,40 @@ mod tests {
                 (seed >> 56) as u8
             })
             .collect();
-        let z = deflated(&data);
+        let lengths =
+            (0..600).chain([16 << 10, (31 << 10) + 1, 64 << 10, 1 << 20, (1 << 20) + 300]);
 
-        assert!(z.len() > data.len(), "{}", z.len());
-        assert_eq!(inflate(&z, data.len()).unwrap().data, data);
+        for len in lengths {
+            for data in [&noise[..len], &vec![b'a'; len]] {
+                let z = deflated(data);
+
+                assert_eq!(z.capacity(), deflate_bound(len).unwrap(), "{len} bytes");
+                assert_eq!(inflate(&z, len).unwrap().data, data, "{len} bytes");
+            }
+        }
+
+        // The bound is zlib's compressBound: 1 MiB is 1 MiB, 256, 64 and 13 bytes.
+        assert_eq!(deflate_bound(1 << 20), Some((1 << 20) + 256 + 64 + 13));
+        assert_eq!(deflate_bound(usize::MAX), None);
+    }
+
+    #[test]
+    fn deflates_at_level_2_smaller_than_at_level_1() {
+        // Text of the kind git stores: lines that repeat with a counter in them.
+        let text: Vec<u8> = (0..20_000)
+            .flat_map(|i| format!("line {i}: the quick brown fox, {}\n", i % 97).into_bytes())
+            .collect();
+        let mut level1 = Compress::new(Compression::new(1), true);
+        let mut one = Vec::with_capacity(text.len());
+
+        level1
+            .compress_vec(&text, &mut one, FlushCompress::Finish)
+            .unwrap();
+
+        let two = deflated(&text);
+
+        assert_eq!(&two[..2], [0x78, 0x5e], "the header of a level of 2 to 5");
+        assert!(two.len() < one.len(), "{} against {}", two.len(), one.len());
     }
 
     #[test]

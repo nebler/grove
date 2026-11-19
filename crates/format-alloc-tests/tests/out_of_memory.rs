@@ -145,8 +145,13 @@ fn a_deflated_stream_it_cannot_hold_is_out_of_memory() {
     let data = vec![0; 4 << 20];
     let deflated = refusing(1 << 20, 0, || deflate(&data));
 
-    // The first room it asks for: half the input.
-    assert_eq!(deflated, Err(ZlibError::OutOfMemory { size: 2 << 20 }));
+    // The room it asks for, at once: zlib's compressBound of 4 MiB, 4 MiB, 1,024, 256 and 13.
+    assert_eq!(
+        deflated,
+        Err(ZlibError::OutOfMemory {
+            size: (4 << 20) + 1024 + 256 + 13
+        })
+    );
 }
 
 #[test]
@@ -670,7 +675,8 @@ fn a_trees_check_allocates_at_most_16_bytes_for_each_entry_but_the_last() {
             Ok(()),
             Count {
                 allocated: 16 * 999,
-                freed: 16 * 999
+                freed: 16 * 999,
+                peak: 16 * 999
             }
         )
     );
@@ -680,7 +686,8 @@ fn a_trees_check_allocates_at_most_16_bytes_for_each_entry_but_the_last() {
             Ok(()),
             Count {
                 allocated: 0,
-                freed: 0
+                freed: 0,
+                peak: 0
             }
         )
     );
@@ -917,14 +924,14 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
 
     let made_len = 0xffff + (1 << 20);
     // Let through the delta's inflating (one allocation of its size: the first pass found it),
-    // its result and the copy of its stream; refuse the first room deflate asks for, half the
-    // result.
+    // its result and the copy of its stream; refuse the room deflate asks for, zlib's
+    // compressBound of the result: 1,114,111 bytes, 271, 67 and 13.
     let step = refusing(made_len / 2, 3, || ingest.step(0));
 
     assert_eq!(
         step,
         Err(IngestError::OutOfMemory {
-            size: made_len / 2,
+            size: made_len + 271 + 67 + 13,
             id: made
         })
     );
@@ -1033,6 +1040,66 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
 
     // Three objects a batch, five times, then the last with the end.
     assert_eq!(batches, 6);
+}
+
+// A delta's result is deflated into one buffer of the bound of its size, and its stream copied
+// out of it to one of its own length: what the step holds then, the object, the buffer and the
+// copy, is what the object's bytes count, beside flate2's own working memory.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_deltas_result_costs_a_step_no_more_than_its_bytes_say_while_it_is_deflated() {
+    // A base of 1 MiB of noise, and a delta that copies all of it, 64 KiB at a time (a copy
+    // with no size bytes is of 64 KiB), and inserts a byte: a result of 1 MiB and a byte.
+    let base = incompressible(1 << 20);
+    let mut delta = [varint(base.len()), varint(base.len() + 1)].concat();
+
+    delta.push(0x80);
+
+    for k in 1..16u8 {
+        delta.extend([0x80 | 0x04, k]);
+    }
+
+    delta.extend([1, b'y']);
+
+    let made = [&base[..], b"y"].concat();
+    let (base_z, delta_z) = (deflate(&base).unwrap(), deflate(&delta).unwrap());
+    let pack = write_pack(
+        &[
+            pack::Entry::Whole {
+                id: hash(ObjectType::Blob, &base),
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &base_z,
+            },
+            pack::Entry::Delta {
+                id: hash(ObjectType::Blob, &made),
+                base: hash(ObjectType::Blob, &base),
+                size: delta.len(),
+                z: &delta_z,
+            },
+        ],
+        false,
+    );
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+
+    let (batch, count) = counting(|| ingest.step(0).unwrap());
+    let [o] = &batch.objects[..] else {
+        panic!("{} objects", batch.objects.len())
+    };
+    // flate2's working memory to deflate, as this allocator measures it (the module doc above).
+    let flate2 = 128 << 10;
+
+    assert_eq!(o.id, hash(ObjectType::Blob, &made));
+    // The result does not shrink: the copy of its stream is as large as the result.
+    assert!(o.z.len() > made.len(), "{}", o.z.len());
+    assert!(
+        count.peak <= o.bytes().unwrap() + flate2,
+        "{} held at most, {} counted",
+        count.peak,
+        o.bytes().unwrap()
+    );
 }
 
 // The pack's copy is freed by the step that ends the read, not when the `Ingest` is dropped: a

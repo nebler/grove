@@ -13,7 +13,7 @@
 //! - its id, type and size;
 //! - its compressed bytes: for an entry that is a whole object, the entry's own zlib stream as it
 //!   is in the pack, never compressed again; for a delta, the object it makes, deflated at
-//!   level 1 ([`zlib::deflate`]);
+//!   level 2 ([`zlib::deflate`]);
 //! - for a delta whose result is not its own base, the delta: its base's id (for an ofs-delta
 //!   too, which names its base by where it is in the pack), the delta's own size and the
 //!   entry's zlib stream as it is in the pack;
@@ -22,12 +22,15 @@
 //!
 //! What a step does and holds, beside what the reader holds (its copy of the pack, its index of
 //! the entries and the bases its deltas still need, all bounded by [`Limits`]): it makes the
-//! objects of the batch it returns, whose cost ([`Ingested::bytes`]: each object's bytes kept
-//! and its size inflated, which the step made whether it keeps it or not, and for a commit, a
-//! tree or a tag that came whole its size once more, the copy of its bytes it hands on) comes
-//! to at most the budget unless the batch is one object alone; and it holds at most one object back for the
-//! next step, when it did not fit the batch. So a step's work is bounded by its budget and one
-//! object, however far its objects inflate.
+//! objects of the batch it returns, whose cost ([`Ingested::bytes`]) comes to at most the budget
+//! unless the batch is one object alone; and it holds at most one object back for the next
+//! step, when it did not fit the batch. An object's cost is what making it held: its bytes kept
+//! and its size inflated, which the step made whether it keeps it or not; for a commit, a tree
+//! or a tag that came whole, its size once more, the copy of its bytes it hands on; and for a
+//! delta's result, the buffer [`zlib::deflate`] writes it into, of `zlib::deflate_bound` of
+//! its size, held while the step copies the stream out of it and then freed. So a step's work
+//! and memory are bounded by its budget and one object, however far its objects inflate, beside
+//! the fixed working memory `flate2` allocates for itself.
 //!
 //! The reader, and with it the copy of the pack, is dropped as soon as the read ends: when a
 //! step returns [`Next::Done`], or when any call fails, since the error stays. So a binding
@@ -167,24 +170,28 @@ impl Content {
 
 impl Ingested {
     /// What it costs a batch: its compressed bytes, its delta's, and its size inflated, twice
-    /// for a commit, a tree or a tag that came whole. The step made the inflated bytes of every
-    /// object, a blob's too, which it then dropped, so a blob that inflates far beyond its
-    /// stream costs what inflating it did. A whole entry inflates into an allocation one byte
-    /// larger than the object (`zlib::inflate_sized`), so a commit's, a tree's or a tag's bytes,
-    /// which are handed on, are copied once more to one of their own size. `None` past the
-    /// address space, which no object reaches.
+    /// for a commit, a tree or a tag that came whole, and for a delta's result the buffer it was
+    /// deflated into. The step made the inflated bytes of every object, a blob's too, which it
+    /// then dropped, so a blob that inflates far beyond its stream costs what inflating it did.
+    /// A whole entry inflates into an allocation one byte larger than the object
+    /// (`zlib::inflate_sized`), so a commit's, a tree's or a tag's bytes, which are handed on,
+    /// are copied once more to one of their own size. A delta's result is deflated into one
+    /// allocation of `zlib::deflate_bound` of its size, from which its stream is copied to one of
+    /// its own length: while it is copied, the step holds the object, that buffer and the copy
+    /// at once. `None` past the address space, which no object reaches.
     pub fn bytes(&self) -> Option<usize> {
         let delta = self.arrival.kept().map_or(0, |d| d.z.len());
-        let copied = match self.arrival {
-            Arrival::Whole => self.content.data().map_or(0, <[u8]>::len),
-            Arrival::Delta(_) | Arrival::OwnBase => 0,
+        let (copied, deflating) = match self.arrival {
+            Arrival::Whole => (self.content.data().map_or(0, <[u8]>::len), 0),
+            Arrival::Delta(_) | Arrival::OwnBase => (0, zlib::deflate_bound(self.size)?),
         };
 
         self.z
             .len()
             .checked_add(delta)?
             .checked_add(self.size)?
-            .checked_add(copied)
+            .checked_add(copied)?
+            .checked_add(deflating)
     }
 }
 
@@ -539,7 +546,7 @@ fn exact(bytes: Vec<u8>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
     Ok(out)
 }
 
-/// `data`, the object `id`, deflated at level 1, in a vector whose capacity is its length.
+/// `data`, the object `id`, deflated at level 2, in a vector whose capacity is its length.
 fn deflated(data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
     let z = zlib::deflate(data).map_err(|error| match error {
         ZlibError::OutOfMemory { size } => IngestError::OutOfMemory { size, id },
