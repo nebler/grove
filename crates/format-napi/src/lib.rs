@@ -18,8 +18,12 @@
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given). No JavaScript runs between napi taking a
 //! buffer's address and the copy: the constructor takes its limits, whose getters a caller may
-//! write, before the pack. Bytes going out are moved: each `Vec` the core returns becomes the
-//! memory of a JavaScript `Uint8Array`, which frees it when collected.
+//! write, before the pack. Bytes going out are moved, not copied here: each `Vec` the core
+//! returns becomes the memory of a JavaScript `Uint8Array`, which frees it when collected. napi's
+//! `Uint8Array::new` first shrinks a vector with room to spare, a copy in an allocation that
+//! aborts when memory runs out, so the core hands on every vector with a capacity of its length,
+//! having copied it, fallibly, where it had allocated more (a deflated body, an inflated object's
+//! spare byte); for those the core's copy is the one copy.
 
 use grove_format::fsck::{self, Special};
 use grove_format::object::{ObjectType, hash};
@@ -145,7 +149,8 @@ pub struct Done {
     pub done: u32,
 }
 
-/// One object as a store keeps it: [`Ingested`], translated; its bytes moved, not copied.
+/// One object as a store keeps it: [`Ingested`], translated; its bytes moved, each vector a
+/// capacity of its length, so napi's shrink copies nothing.
 #[napi(object, js_name = "Ingested")]
 pub struct JsIngested {
     pub id: String,
@@ -478,8 +483,8 @@ fn js_size(n: usize, name: &'static str) -> std::result::Result<f64, Fault> {
 }
 
 /// A batch as JavaScript sees it, `{ objects, next }`, made here rather than by napi's glue, so
-/// that a failure to make it is the step's to handle; every byte vector moved into a
-/// `Uint8Array`.
+/// that a failure to make it is the step's to handle; every byte vector, whose capacity the core
+/// made its length, moved into a `Uint8Array`.
 fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
     let next = match batch.next {
         Next::More => Either3::A(More { more: true }),

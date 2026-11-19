@@ -47,7 +47,8 @@ export interface Batch {
 /**
  * One object as a store keeps it: its compressed bytes (a whole entry's own stream; a delta's
  * result deflated), the delta it arrived as, and the inflated bytes of all but a blob. Every
- * buffer is the addon's memory, moved out to JavaScript, not copied.
+ * buffer is the addon's memory, moved out to JavaScript: the core copied it once where it had
+ * allocated more than its length, and the addon copies nothing.
  */
 export interface Ingested {
   id: string;

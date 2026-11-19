@@ -94,7 +94,8 @@ pub struct Ingested {
     /// The object's size, inflated.
     pub size: usize,
     /// The object compressed, as the store keeps it: a whole entry's stream as it is in the
-    /// pack, or the object deflated.
+    /// pack, or the object deflated. Every vector of an `Ingested` has a capacity of its length,
+    /// so a binding hands it to its host without a copy.
     pub z: Vec<u8>,
     /// How it arrived: whole, or as a delta, which is kept for packs sent later unless it makes
     /// its own base.
@@ -466,9 +467,9 @@ impl Ingest {
         };
         let content = match kind {
             ObjectType::Blob => Content::Blob,
-            ObjectType::Commit => Content::Commit(data),
-            ObjectType::Tree => Content::Tree(data),
-            ObjectType::Tag => Content::Tag(data),
+            ObjectType::Commit => Content::Commit(exact(data, id)?),
+            ObjectType::Tree => Content::Tree(exact(data, id)?),
+            ObjectType::Tag => Content::Tag(exact(data, id)?),
         };
 
         Ok(Ingested {
@@ -504,9 +505,30 @@ impl Ingest {
     }
 }
 
-/// `data`, the object `id`, deflated at level 1.
+/// `bytes`, the object `id`'s, in a vector whose capacity is its length: as it is if it is
+/// already, or copied into one, an allocation that may fail. A binding hands such a vector to
+/// its host as it is (napi's `Uint8Array::new` shrinks one with room to spare, a copy that
+/// aborts when memory runs out).
+fn exact(bytes: Vec<u8>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
+    if bytes.capacity() == bytes.len() {
+        return Ok(bytes);
+    }
+
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(bytes.len())
+        .map_err(|_| IngestError::OutOfMemory {
+            size: bytes.len(),
+            id,
+        })?;
+    out.extend_from_slice(&bytes);
+
+    Ok(out)
+}
+
+/// `data`, the object `id`, deflated at level 1, in a vector whose capacity is its length.
 fn deflated(data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
-    zlib::deflate(data).map_err(|error| match error {
+    let z = zlib::deflate(data).map_err(|error| match error {
         ZlibError::OutOfMemory { size } => IngestError::OutOfMemory { size, id },
         ZlibError::Corrupt
         | ZlibError::Truncated
@@ -514,7 +536,9 @@ fn deflated(data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
         | ZlibError::WrongSize { .. }
         | ZlibError::Deflate
         | ZlibError::Invariant => IngestError::Deflate { id, error },
-    })
+    })?;
+
+    exact(z, id)
 }
 
 /// Adds `object` to `objects`, growing it as a vector does, fallibly.

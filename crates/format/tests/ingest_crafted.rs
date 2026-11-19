@@ -191,6 +191,56 @@ fn a_delta_that_makes_its_own_base_says_so_and_keeps_its_object_deflated() {
 }
 
 #[test]
+fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
+    let tree = [&b"100644 a\0"[..], &[7; 20]].concat();
+    let base = vec![b'a'; 1000];
+    let id = hash(ObjectType::Blob, &base);
+    let delta = common::append_delta(1000, b"b");
+    let (zt, zb, zd) = (stored(&tree), stored(&base), stored(&delta));
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id: hash(ObjectType::Tree, &tree),
+                kind: ObjectType::Tree,
+                size: tree.len(),
+                z: &zt,
+            },
+            Entry::Whole {
+                id,
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &zb,
+            },
+            Entry::Delta {
+                id: hash(ObjectType::Blob, &[&base[..], b"b"].concat()),
+                base: id,
+                size: delta.len(),
+                z: &zd,
+            },
+        ],
+        false,
+    );
+    let read = ingest_all(&pack, &BTreeMap::new(), usize::MAX).unwrap();
+    let spare: Vec<usize> = read
+        .objects
+        .iter()
+        .flat_map(|o| {
+            let data = o.content.data().map(|_| match &o.content {
+                Content::Commit(d) | Content::Tree(d) | Content::Tag(d) => d.capacity() - d.len(),
+                Content::Blob => 0,
+            });
+            let delta = o.delta.kept().map(|d| d.z.capacity() - d.z.len());
+
+            [Some(o.z.capacity() - o.z.len()), data, delta]
+        })
+        .flatten()
+        .collect();
+
+    // The tree's body and bytes; the blob's body; the delta's result's body and its delta.
+    assert_eq!(spare, [0, 0, 0, 0, 0]);
+}
+
+#[test]
 fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
     let base = b"hello".to_vec();
     let id = hash(ObjectType::Blob, &base);

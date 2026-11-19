@@ -931,6 +931,36 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
 }
 
 #[test]
+fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
+    // A commit of 1 MiB of noise: its stream is larger still.
+    let data = incompressible(1 << 20);
+    let z = deflate(&data).unwrap();
+    let id = hash(ObjectType::Commit, &data);
+    let pack = write_pack(
+        &[pack::Entry::Whole {
+            id,
+            kind: ObjectType::Commit,
+            size: data.len(),
+            z: &z,
+        }],
+        true,
+    );
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    // Let through the commit's inflating (its size and a byte) and the copy of its stream;
+    // refuse the copy of its bytes to an allocation of their own size.
+    let step = refusing(data.len(), 2, || ingest.step(usize::MAX));
+
+    assert_eq!(
+        step,
+        Err(IngestError::OutOfMemory {
+            size: data.len(),
+            id
+        })
+    );
+}
+
+#[test]
 fn a_batch_it_cannot_hold_is_out_of_memory() {
     // 20,000 empty blobs in one batch: room for them grows past 128 KiB.
     let z = deflate(b"").unwrap();
