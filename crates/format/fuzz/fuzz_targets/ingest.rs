@@ -144,7 +144,7 @@ fn by_ingest(
         assert!(bytes <= budget || objects.len() == 1, "{bytes} bytes over {budget}");
 
         for o in objects {
-            let z = match &o.delta {
+            let z = match &o.arrival {
                 Arrival::Whole => Some(o.z.clone()),
                 Arrival::Delta(_) | Arrival::OwnBase => None,
             };
@@ -159,7 +159,7 @@ fn by_ingest(
             assert_eq!(inflated.used, o.z.len());
             assert_eq!(hash(o.content.kind(), &inflated.data), o.id);
 
-            let delta = match o.delta {
+            let delta = match o.arrival {
                 Arrival::Delta(d) => Some((d.base, d.size, d.z)),
                 Arrival::Whole | Arrival::OwnBase => None,
             };

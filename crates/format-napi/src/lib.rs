@@ -548,8 +548,8 @@ fn js_ingested(o: Ingested) -> StdResult<JsIngested, Fault> {
             Some(Uint8Array::new(data))
         }
     };
-    let whole = matches!(o.delta, Arrival::Whole);
-    let delta = match o.delta {
+    let whole = matches!(o.arrival, Arrival::Whole);
+    let delta = match o.arrival {
         Arrival::Delta(d) => Some(JsDelta {
             base: d.base.to_hex(),
             size: js_size(d.size, "size")?,

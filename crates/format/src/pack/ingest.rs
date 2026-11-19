@@ -23,8 +23,9 @@
 //! What a step does and holds, beside what the reader holds (its copy of the pack, its index of
 //! the entries and the bases its deltas still need, all bounded by [`Limits`]): it makes the
 //! objects of the batch it returns, whose cost ([`Ingested::bytes`]: each object's bytes kept
-//! and its size inflated, which the step made whether it keeps it or not) comes to at most the
-//! budget unless the batch is one object alone; and it holds at most one object back for the
+//! and its size inflated, which the step made whether it keeps it or not, and for a commit, a
+//! tree or a tag that came whole its size once more, the copy of its bytes it hands on) comes
+//! to at most the budget unless the batch is one object alone; and it holds at most one object back for the
 //! next step, when it did not fit the batch. So a step's work is bounded by its budget and one
 //! object, however far its objects inflate.
 //!
@@ -33,6 +34,7 @@
 //! whose host frees the [`Ingest`] itself only when it gets round to it (a garbage collector)
 //! holds the pack no longer than the reading.
 
+use super::read::Refused;
 use super::{Encoding, Limits, Object, ReadError, Reader, Step};
 use crate::object::{ObjectId, ObjectType};
 use crate::zlib::{self, ZlibError};
@@ -99,7 +101,7 @@ pub struct Ingested {
     pub z: Vec<u8>,
     /// How it arrived: whole, or as a delta, which is kept for packs sent later unless it makes
     /// its own base.
-    pub delta: Arrival,
+    pub arrival: Arrival,
     /// Its type, and for a commit, a tree or a tag its inflated bytes.
     pub content: Content,
 }
@@ -164,14 +166,25 @@ impl Content {
 }
 
 impl Ingested {
-    /// What it costs a batch: its compressed bytes, its delta's, and its size inflated. The
-    /// step made the inflated bytes of every object, a blob's too, which it then dropped, so a
-    /// blob that inflates far beyond its stream costs what inflating it did. `None` past the
+    /// What it costs a batch: its compressed bytes, its delta's, and its size inflated, twice
+    /// for a commit, a tree or a tag that came whole. The step made the inflated bytes of every
+    /// object, a blob's too, which it then dropped, so a blob that inflates far beyond its
+    /// stream costs what inflating it did. A whole entry inflates into an allocation one byte
+    /// larger than the object (`zlib::inflate_sized`), so a commit's, a tree's or a tag's bytes,
+    /// which are handed on, are copied once more to one of their own size. `None` past the
     /// address space, which no object reaches.
     pub fn bytes(&self) -> Option<usize> {
-        let delta = self.delta.kept().map_or(0, |d| d.z.len());
+        let delta = self.arrival.kept().map_or(0, |d| d.z.len());
+        let copied = match self.arrival {
+            Arrival::Whole => self.content.data().map_or(0, <[u8]>::len),
+            Arrival::Delta(_) | Arrival::OwnBase => 0,
+        };
 
-        self.z.len().checked_add(delta)?.checked_add(self.size)
+        self.z
+            .len()
+            .checked_add(delta)?
+            .checked_add(self.size)?
+            .checked_add(copied)
     }
 }
 
@@ -265,7 +278,7 @@ impl Ingest {
     pub fn new(pack: &[u8], limits: Limits) -> Self {
         let state = match Reader::new_charged(pack, limits) {
             Ok(reader) => State::Reading { reader, held: None },
-            Err((error, charged)) => State::Ended {
+            Err(Refused { error, charged }) => State::Ended {
                 end: Err(IngestError::Read(error)),
                 charged,
             },
@@ -451,7 +464,7 @@ impl Ingest {
             encoding,
         } = object;
         let size = data.len();
-        let (z, delta) = match encoding {
+        let (z, arrival) = match encoding {
             Some(Encoding::Whole(z)) => (Self::copied(reader, z, id)?, Arrival::Whole),
             Some(Encoding::Delta(d)) => {
                 let delta = StoredDelta {
@@ -476,7 +489,7 @@ impl Ingest {
             id,
             size,
             z,
-            delta,
+            arrival,
             content,
         })
     }

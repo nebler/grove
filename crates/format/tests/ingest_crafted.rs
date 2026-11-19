@@ -47,8 +47,8 @@ fn stored(data: &[u8]) -> Vec<u8> {
 #[test]
 fn a_budget_makes_the_batches_written_here() {
     // Blobs a, b and c cost 189, 389 and 589: their 100, 200 and 300 bytes of stream, which a
-    // blob keeps, and their 89, 189 and 289 inflated, which it does not. The tree costs its
-    // 40-byte stream and its 29 bytes.
+    // blob keeps, and their 89, 189 and 289 inflated, which it does not. The tree costs 98: its
+    // 40-byte stream, its 29 bytes inflated, and the copy of them it hands on.
     let blob = |len: usize| vec![b'a' + (len % 26) as u8; len];
     let (a, b, c) = (blob(89), blob(189), blob(289));
     let tree = [&b"100644 a\0"[..], &hash(ObjectType::Blob, &a).0].concat();
@@ -98,7 +98,7 @@ fn a_budget_makes_the_batches_written_here() {
             (vec![], Next::Done(4)),
         ]
     );
-    // Under the costliest: b and the tree come to 458, over it, and c comes alone.
+    // Under the costliest: b and the tree come to 487, over it, and c comes alone.
     assert_eq!(
         batches(400),
         [
@@ -110,7 +110,7 @@ fn a_budget_makes_the_batches_written_here() {
         ]
     );
     assert_eq!(
-        batches(458),
+        batches(487),
         [
             (vec![a], Next::More),
             (vec![b, t], Next::More),
@@ -177,7 +177,7 @@ fn a_delta_that_makes_its_own_base_says_so_and_keeps_its_object_deflated() {
     let seen: Vec<_> = read
         .objects
         .iter()
-        .map(|o| (o.id, &o.delta, inflated(&o.z)))
+        .map(|o| (o.id, &o.arrival, inflated(&o.z)))
         .collect();
 
     assert_eq!(
@@ -229,7 +229,7 @@ fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
                 Content::Commit(d) | Content::Tree(d) | Content::Tag(d) => d.capacity() - d.len(),
                 Content::Blob => 0,
             });
-            let delta = o.delta.kept().map(|d| d.z.capacity() - d.z.len());
+            let delta = o.arrival.kept().map(|d| d.z.capacity() - d.z.len());
 
             [Some(o.z.capacity() - o.z.len()), data, delta]
         })
@@ -275,12 +275,16 @@ fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
             id,
             size: 5,
             z: zb,
-            delta: Arrival::Whole,
+            arrival: Arrival::Whole,
             content: Content::Blob,
         }
     );
     assert_eq!(
-        (from_delta.size, &from_delta.delta, inflated(&from_delta.z)),
+        (
+            from_delta.size,
+            &from_delta.arrival,
+            inflated(&from_delta.z)
+        ),
         (
             12,
             &Arrival::Delta(StoredDelta {

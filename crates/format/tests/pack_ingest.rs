@@ -132,7 +132,7 @@ fn kept_by_ingest(read: &IngestAll, objects: &Objects) -> Vec<Kept> {
         .objects
         .iter()
         .map(|o| {
-            let delta = o.delta.kept().map(|d| (d.base, d.size, d.z.clone()));
+            let delta = o.arrival.kept().map(|d| (d.base, d.size, d.z.clone()));
             let z = if delta.is_some() {
                 assert_eq!(inflated(&o.z), objects[&o.id].1, "{}", o.id);
                 None
@@ -191,7 +191,7 @@ fn a_pack_of_deltas_keeps_some_deltas() {
     assert_eq!(
         read.objects
             .iter()
-            .filter(|o| o.delta.kept().is_some())
+            .filter(|o| o.arrival.kept().is_some())
             .count(),
         Git::deltas_in(&pack)
     );
@@ -221,7 +221,7 @@ fn reads_a_thin_pack_with_its_bases_given_and_keeps_each_delta_on_a_base_outside
         assert!(
             read.objects
                 .iter()
-                .any(|o| o.delta.kept().map(|d| d.base) == Some(*id))
+                .any(|o| o.arrival.kept().map(|d| d.base) == Some(*id))
         );
     }
 
@@ -332,7 +332,7 @@ fn as_reader_gives(read: &IngestAll) -> Vec<Handed> {
     read.objects
         .iter()
         .map(|o| {
-            let arrived = match &o.delta {
+            let arrived = match &o.arrival {
                 Arrival::Delta(d) => Err((d.base, d.size, d.z.clone())),
                 Arrival::Whole => Ok(o.z.clone()),
                 Arrival::OwnBase => panic!("{}: a delta on itself in a pack git made", o.id),
