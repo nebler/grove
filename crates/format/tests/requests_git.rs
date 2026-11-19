@@ -2,7 +2,7 @@
 //! `git upload-pack --stateless-rpc` (under protocol v2 or v0) or `git receive-pack
 //! --stateless-rpc` in a repository of one commit, and git's verdict is whether it ran to the
 //! end (a refusal is git dying, exit status 128). The crate's verdict is whether its parser
-//! reads the request. The two must agree, but for [`GROVE_REFUSES`]. And each ref name below is
+//! reads the request. The two must agree, but for [`GROVE_REFUSES`] and [`CRATE_REFUSES`]. And each ref name below is
 //! judged by `git receive-pack`, in a command that creates the ref and in one that deletes it;
 //! a name that is not UTF-8, which git takes, grove refuses. And git's own client reads grove's
 //! advertisement as it reads its own server's.
@@ -37,6 +37,16 @@ const GROVE_REFUSES: &[&str] = &[
     "v2: a fetch that waits for done",
     "v2: a server option",
     "v1: a shallow client's shallow line",
+];
+
+/// Requests git takes and the crate refuses though grove advertises what they ask, found by the
+/// store's differential (`request-differences.test.ts`): a delim in a v0/v1 request, which git's
+/// `receive_needs` and `get_common_commits` end at as they end at a flush (they stop at anything
+/// that is not a line). No client sends one. Not changed: docs/development.md lists it among the
+/// differences, with git's verdict.
+const CRATE_REFUSES: &[&str] = &[
+    "v1: a delim where the wants' flush is",
+    "v1: a delim in the negotiation",
 ];
 
 #[derive(Clone, Copy)]
@@ -414,6 +424,16 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             vec!["want $C ofs-delta\0object-format=sha256\n", "F", "done\n"],
         ),
         (
+            "v1: a delim where the wants' flush is",
+            V1,
+            vec!["want $C\n", "D", "done\n"],
+        ),
+        (
+            "v1: a delim in the negotiation",
+            V1,
+            vec!["want $C\n", "F", "D", "done\n"],
+        ),
+        (
             "push: another object format after a second NUL",
             Push,
             vec![
@@ -453,7 +473,7 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
         let request = body(&lines, &commit.to_hex());
         let said = git_reads(&git, *service, &request);
         let (theirs, ours) = (said.is_ok(), crate_reads(*service, &request));
-        let expected = if GROVE_REFUSES.contains(what) {
+        let expected = if GROVE_REFUSES.contains(what) || CRATE_REFUSES.contains(what) {
             (true, false)
         } else {
             (theirs, theirs)
@@ -465,7 +485,7 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(cases.len(), 50);
+    assert_eq!(cases.len(), 52);
 }
 
 #[test]
