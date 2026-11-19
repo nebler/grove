@@ -1,5 +1,6 @@
-// The loader's one export, for index.js and for the tests of this binding alone: what instance.js
-// says.
+// The loader's one export, for index.js, for a runtime that is not Node (the package exports it as
+// `grove-format-wasm/instance`, beside `./glue` and `./module.wasm`), and for the tests of this
+// binding alone: what instance.js says.
 import type * as Api from "./index.js";
 
 export interface Bound {

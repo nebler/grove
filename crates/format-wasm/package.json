@@ -11,7 +11,13 @@
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
-    }
+    },
+    "./instance": {
+      "types": "./instance.d.ts",
+      "default": "./instance.js"
+    },
+    "./glue": "./pkg/grove_format_wasm.js",
+    "./module.wasm": "./pkg/grove_format_wasm_bg.wasm"
   },
   "scripts": {
     "build": "../../scripts/build-wasm.sh",
