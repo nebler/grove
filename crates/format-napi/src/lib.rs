@@ -367,7 +367,7 @@ impl ObjectFinalize for PackIngest {
 }
 
 /// How a call on a kept reader failed. Generic over the error only so that the unit tests can
-/// use one that needs no napi `Env`; the addon's is napi's `Error`.
+/// compare it with `assert_eq!`: the addon's is napi's `Error`, which has no `PartialEq`.
 #[derive(Debug, PartialEq, Eq)]
 enum Failed<E> {
     /// The core refused. The read ends with that error, which it returns again: the reader is
@@ -379,7 +379,8 @@ enum Failed<E> {
 }
 
 /// What a call on a kept reader came to, before it is a JavaScript value. Generic only so that
-/// the unit tests can compare what [`guarded`] returns; the addon's `E` is napi's `Error`.
+/// the unit tests can compare what [`guarded`] returns: the addon's `E` is napi's `Error`, which
+/// has no `PartialEq`.
 #[derive(Debug, PartialEq, Eq)]
 enum Called<T, E> {
     Returned(StdResult<T, Failed<E>>),
