@@ -43,8 +43,8 @@ describe("the addon's hashObject", { skip }, () => {
     assert.equal(addon?.hashObject("blob", big), gitHash("blob", big));
   });
 
-  test("throws an Error with the core's code, not a limit, and git's words for an unknown kind", () => {
-    const kind: string = "blobs";
+  test("throws an Error of the host's for an unknown kind, which the store passes, not the pusher: the addon's code, not a limit", () => {
+    const kind: string = "tre";
     let thrown: unknown;
 
     try {
@@ -57,7 +57,7 @@ describe("the addon's hashObject", { skip }, () => {
     assert.ok(thrown instanceof Error);
     assert.deepEqual(
       { ...thrown, message: thrown.message },
-      { message: "invalid object type", code: "object.bad_type", blame: "input", isLimit: false },
+      { message: "an object's type is blob, tree, commit or tag", code: "napi.bad_kind", blame: "host", isLimit: false },
     );
   });
 });

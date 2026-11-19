@@ -56,7 +56,7 @@ const MAX_SAFE: u64 = (1 << 53) - 1;
 #[napi]
 pub fn hash_object(env: Env, kind: String, data: Uint8Array) -> Result<JsString> {
     unwound(env, || {
-        let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
+        let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
         // Borrows JavaScript's memory, which is only ours until this call returns.
         let data: &[u8] = &data;
 
@@ -69,7 +69,7 @@ pub fn hash_object(env: Env, kind: String, data: Uint8Array) -> Result<JsString>
 #[napi]
 pub fn check_object(env: Env, kind: String, data: Uint8Array) -> Result<()> {
     unwound(env, || {
-        let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
+        let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
         // Borrows JavaScript's memory, which is only ours until this call returns.
         let data: &[u8] = &data;
 
@@ -258,7 +258,7 @@ impl PackIngest {
     #[napi]
     pub fn give_base(&mut self, env: Env, kind: String, data: Uint8Array) -> Result<()> {
         unwound(env, || {
-            let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
+            let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
             // Borrows JavaScript's memory, which is only ours until this call returns; the core
             // copies what it keeps.
             let data: &[u8] = &data;
@@ -569,6 +569,13 @@ fn js_ingested(o: Ingested) -> StdResult<JsIngested, Fault> {
     })
 }
 
+/// The object type named `name`. The store passes it, never the pusher, so an unknown one is
+/// the host's fault ([`Fault::BadKind`]), as an unknown special file is; the core's own refusal
+/// of a type (`object.bad_type`) is of the input's bytes.
+fn kind_of(name: &str) -> StdResult<ObjectType, Fault> {
+    ObjectType::try_from(name.as_bytes()).map_err(|_| Fault::BadKind)
+}
+
 /// The special file named `name`.
 fn special_of(name: &str) -> StdResult<Special, Fault> {
     match name {
@@ -591,6 +598,8 @@ fn special_name(kind: Special) -> &'static str {
 enum Fault {
     /// A number that is not a whole number from 0 to 2^53 - 1, or more than its field holds.
     BadNumber { name: &'static str },
+    /// An object type's name other than `blob`, `tree`, `commit` and `tag`.
+    BadKind,
     /// A special file's name other than `gitmodules` and `gitattributes`.
     BadSpecial,
     /// A `PackIngest` whose method panicked before, or lost a batch it could not hand on.
@@ -608,6 +617,7 @@ impl fmt::Display for Fault {
                 f,
                 "{name} must be a whole number from 0 to 2^53 - 1 that its field holds"
             ),
+            Self::BadKind => write!(f, "an object's type is blob, tree, commit or tag"),
             Self::BadSpecial => write!(f, "a special file is gitmodules or gitattributes"),
             Self::Poisoned => write!(
                 f,
@@ -625,6 +635,7 @@ impl CodedError for Fault {
     fn code(&self) -> &'static str {
         match self {
             Self::BadNumber { .. } => "napi.bad_number",
+            Self::BadKind => "napi.bad_kind",
             Self::BadSpecial => "napi.bad_special",
             Self::Poisoned => "napi.poisoned",
             Self::Closed => "napi.closed",
@@ -640,11 +651,12 @@ impl CodedError for Fault {
         false
     }
 
-    // A value the store should not have passed, a reader it should not call, or memory the host
-    // could not give: its own.
+    // A value the store should not have passed (a number, a type's or a special file's name), a
+    // reader it should not call, or memory the host could not give: its own.
     fn blame(&self) -> Blame {
         match self {
             Self::BadNumber { .. }
+            | Self::BadKind
             | Self::BadSpecial
             | Self::Poisoned
             | Self::Closed
@@ -863,6 +875,7 @@ mod tests {
     fn every_fault_of_the_addon_is_the_hosts_and_none_a_limit() {
         let faults = [
             Fault::BadNumber { name: "n" },
+            Fault::BadKind,
             Fault::BadSpecial,
             Fault::Poisoned,
             Fault::Closed,

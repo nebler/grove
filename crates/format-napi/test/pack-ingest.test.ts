@@ -426,7 +426,7 @@ describe("PackIngest's errors", { skip }, () => {
       ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })).step(MAX), { code: "pack.object_too_large", blame: "limit", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
       ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })).step(MAX), { code: "pack.total_too_large", blame: "limit", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
       // SAFETY: the type says what JavaScript may pass; this case passes what it may not.
-      ["an unknown kind of base", () => ingest(pack).giveBase("blobs" as Kind, Buffer.alloc(0)), { code: "object.bad_type", blame: "input", isLimit: false, message: "invalid object type" }],
+      ["an unknown kind of base", () => ingest(pack).giveBase("bloby" as Kind, Buffer.alloc(0)), { code: "napi.bad_kind", blame: "host", isLimit: false, message: "an object's type is blob, tree, commit or tag" }],
       ["a base nobody asked for", () => ingest(pack).noBase(), { code: "pack.unasked_base", blame: "host", isLimit: false, message: "a base was given when none was asked for" }],
     ];
 

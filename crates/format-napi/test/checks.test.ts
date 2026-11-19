@@ -91,9 +91,9 @@ describe("the addon's special files and names", { skip }, () => {
     assert.deepEqual(names.map((n) => addon?.isDotGit(Buffer.from(n, "utf8"))), [true, true, true, true, false, false]);
   });
 
-  test("an unknown kind is refused with the core's code, an unknown special file with the addon's", () => {
+  test("an unknown kind and an unknown special file are refused with the addon's codes", () => {
     // SAFETY: the types say what JavaScript may pass; these pass what they may not.
-    assert.deepEqual(verdict(() => addon?.checkObject("blobs" as Kind, Buffer.alloc(0))), { code: "object.bad_type", message: "invalid object type" });
+    assert.deepEqual(verdict(() => addon?.checkObject("blobx" as Kind, Buffer.alloc(0))), { code: "napi.bad_kind", message: "an object's type is blob, tree, commit or tag" });
     // SAFETY: as above.
     assert.deepEqual(verdict(() => addon?.checkSpecial("gitconfig" as "gitmodules", Buffer.alloc(0))), { code: "napi.bad_special", message: "a special file is gitmodules or gitattributes" });
   });

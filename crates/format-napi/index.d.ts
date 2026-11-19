@@ -1,5 +1,5 @@
 // The addon's exports, written by hand to match src/lib.rs. An error the core or the addon made
-// is an `Error` with the core's `code` (such as `object.bad_type`), `causeCode` when it wraps
+// is an `Error` with the core's `code` (such as `pack.bad_checksum`), `causeCode` when it wraps
 // another error, `blame` (whose fault: `input`, `limit` or `host`), `isLimit`, and the core's
 // message; a panic in the core is an `Error` whose code
 // is `napi.panic`. A value the addon cannot take (a number that is not a whole number from 0 to
