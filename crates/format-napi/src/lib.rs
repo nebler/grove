@@ -19,6 +19,13 @@
 //! returned, which is kept beside the reader, so that throwing the reader away loses only what a
 //! call that panicked charged.
 //!
+//! The addon stays sound and alive whatever bytes a push holds and whatever the store calls, in
+//! whatever order. It does not defend against code already running in the server's process that
+//! redefines `Object.prototype`: a setter there for `code` that throws makes a call throw the
+//! setter's error, in a debug build and a release build alike ([`unwound`] says how), but makes
+//! a debug build abort when the `Error` is one napi's glue makes before the addon runs (for an
+//! argument of the wrong type), whose `debug_assert` panics outside any catch.
+//!
 //! JavaScript can run during a method (a setter on `Object.prototype` for a name the batch's
 //! objects get, or for an `Error`'s `code`, runs as the addon sets it) and call the same reader
 //! again, and napi-rs 2 checks nothing when it makes `self` of a call. So every method takes
@@ -900,14 +907,17 @@ impl CodedError for Fault {
 /// core; a panic around that leaves the state as it was between calls.
 fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
-        Err(error(
-            env,
-            PANIC,
-            None,
-            Blame::Host,
-            false,
-            &panic_message(payload.as_ref()),
-        ))
+        let message = panic_message(payload.as_ref());
+        // Making it can panic as the first did: in a debug build, napi-rs's `debug_assert` that
+        // `napi_create_error` succeeded fails when a setter on `Object.prototype` for `code`
+        // throws. Then the status `PendingException` alone, which napi's glue throws nothing for
+        // (any other status it would make an Error of, with a `code`, and panic outside any
+        // catch), so the setter's exception, which V8 holds, is what JavaScript gets.
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            error(env, PANIC, None, Blame::Host, false, &message)
+        }));
+
+        Err(made.unwrap_or_else(|_| Error::new(Status::PendingException, message)))
     })
 }
 

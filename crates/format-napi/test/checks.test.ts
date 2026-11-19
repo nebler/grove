@@ -3,6 +3,7 @@
 // fsck.test.ts and names.test.ts ask it) written beside what the addon throws. Skipped, saying
 // so, until scripts/build-addon.sh has built the addon.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { describe, test } from "node:test";
@@ -226,6 +227,53 @@ describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
         { id: "9".repeat(40), kind: "gitattributes" },
       ],
     ]);
+  });
+});
+
+/** What a child Node printed and how it ended. */
+interface Ended {
+  printed: string;
+  status: number | null;
+  signal: string | null;
+}
+
+describe("a setter on Object.prototype for `code` that throws", { skip }, () => {
+  /**
+   * What a child Node prints and how it ends, after it calls `call` (JavaScript calling `addon`) with
+   * such a setter: "the setter's error" if that is what the call throws. A child, so that an abort
+   * is a failed test and not the end of the run. Also whether it printed a Rust panic.
+   */
+  function withThrowingCode(call: string): [Ended, boolean] {
+    const script = `
+      const addon = await import(${JSON.stringify(new URL("../index.js", import.meta.url).href)});
+      const thrown = new Error("from the setter");
+
+      Object.defineProperty(Object.prototype, "code", { configurable: true, set() { throw thrown; } });
+
+      try {
+        ${call};
+        console.log("nothing thrown");
+      } catch (e) {
+        console.log(e === thrown ? "the setter's error" : "another error");
+      } finally {
+        delete Object.prototype.code;
+      }
+    `;
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+
+    return [{ printed: child.stdout.trim(), status: child.status, signal: child.signal }, child.stderr.includes("panicked")];
+  }
+
+  test("makes an error the addon makes throw the setter's error, and Node lives on; one napi's glue makes aborts a debug build only", () => {
+    const failing = `addon.checkObject("tree", Buffer.from(${JSON.stringify(tree([["100644", "b", blob], ["100644", "a", blob]]).toString("latin1"))}, "latin1"))`;
+    // A debug build panics as it makes the Error (napi-rs's debug_assert), and catches it; a release build has no such assert.
+    const [addonMade, debug] = withThrowingCode(failing);
+    // A kind that is not a string: napi's glue refuses it, and makes the Error, before the addon runs.
+    const [glueMade] = withThrowingCode("addon.checkObject(7, Buffer.alloc(1))");
+    const lives: Ended = { printed: "the setter's error", status: 0, signal: null };
+
+    assert.deepEqual([addonMade, glueMade], [lives, debug ? { printed: "", status: null, signal: "SIGABRT" } : lives]);
   });
 });
 
