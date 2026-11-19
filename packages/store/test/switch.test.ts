@@ -81,7 +81,7 @@ describe("a Rust error in the store", () => {
   });
 
   test("is neither when the core says it is the host's, whatever its code: memory, a panic, a reader thrown away, a broken invariant, a failed deflate, a cause that is the host's, a value the addon can't take", () => {
-    for (const code of ["pack.out_of_memory", "ingest.out_of_memory", "fsck.out_of_memory", "napi.panic", "napi.poisoned", "pack.invariant", "ingest.deflate", "pack.zlib", "napi.bad_number"]) {
+    for (const code of ["pack.out_of_memory", "ingest.out_of_memory", "fsck.out_of_memory", "napi.panic", "napi.poisoned", "napi.out_of_memory", "pack.invariant", "ingest.deflate", "pack.zlib", "napi.bad_number"]) {
       const error = translated(fromAddon(code, "host"));
 
       assert.ok(!(error instanceof LimitError) && !(error instanceof InputError), code);

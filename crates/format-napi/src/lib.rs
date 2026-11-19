@@ -498,16 +498,30 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
         Next::NeedBase(id) => Either3::B(Need { need: id.to_hex() }),
         Next::Done(count) => Either3::C(Done { done: count }),
     };
-    let objects = batch
-        .objects
-        .into_iter()
-        .map(js_ingested)
-        .collect::<StdResult<Vec<_>, Fault>>()
-        .map_err(|e| thrown(env, &e))?;
+    let mut objects = room_for(batch.objects.len()).map_err(|e| thrown(env, &e))?;
+
+    for o in batch.objects {
+        objects.push(js_ingested(o).map_err(|e| thrown(env, &e))?);
+    }
+
     let mut out = env.create_object()?;
 
     out.set("objects", objects)?;
     out.set("next", next)?;
+
+    Ok(out)
+}
+
+/// An empty vector with room for `len` values, reserved fallibly: a batch's objects, as many as
+/// its budget allows, a number the pack chooses. Generic only so that the unit tests can call it:
+/// dropping a vector of [`JsIngested`] calls Node, which a test binary does not link.
+fn room_for<T>(len: usize) -> StdResult<Vec<T>, Fault> {
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(len).map_err(|_| Fault::OutOfMemory {
+        // A size past the address space is reported as the largest there is.
+        size: len.saturating_mul(size_of::<T>()),
+    })?;
 
     Ok(out)
 }
@@ -569,6 +583,8 @@ enum Fault {
     Poisoned,
     /// A `PackIngest` that was closed.
     Closed,
+    /// No memory could be had for `size` bytes of the addon's own.
+    OutOfMemory { size: usize },
 }
 
 impl fmt::Display for Fault {
@@ -584,6 +600,7 @@ impl fmt::Display for Fault {
                 "this PackIngest panicked or lost a batch before, and was thrown away"
             ),
             Self::Closed => write!(f, "this PackIngest was closed"),
+            Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes"),
         }
     }
 }
@@ -597,6 +614,7 @@ impl CodedError for Fault {
             Self::BadSpecial => "napi.bad_special",
             Self::Poisoned => "napi.poisoned",
             Self::Closed => "napi.closed",
+            Self::OutOfMemory { .. } => "napi.out_of_memory",
         }
     }
 
@@ -608,12 +626,15 @@ impl CodedError for Fault {
         false
     }
 
-    // A value the store should not have passed, or a reader it should not call: its own.
+    // A value the store should not have passed, a reader it should not call, or memory the host
+    // could not give: its own.
     fn blame(&self) -> Blame {
         match self {
-            Self::BadNumber { .. } | Self::BadSpecial | Self::Poisoned | Self::Closed => {
-                Blame::Host
-            }
+            Self::BadNumber { .. }
+            | Self::BadSpecial
+            | Self::Poisoned
+            | Self::Closed
+            | Self::OutOfMemory { .. } => Blame::Host,
         }
     }
 }
@@ -754,11 +775,30 @@ mod tests {
             Fault::BadSpecial,
             Fault::Poisoned,
             Fault::Closed,
+            Fault::OutOfMemory { size: 1 },
         ];
 
         for f in faults {
             assert_eq!((f.blame(), f.is_limit()), (Blame::Host, false), "{f}");
         }
+    }
+
+    // On 32 bits no allocation of 2^55 bytes can even be asked for; the request is refused all
+    // the same, as a capacity past the address space.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn room_for_a_batch_no_allocator_can_hold_is_an_error_of_the_host_not_an_abort() {
+        // A value of the size of a `JsIngested`, which a test can drop without Node.
+        type Like = [u8; size_of::<JsIngested>()];
+        let len = (1usize << 55) / size_of::<Like>();
+
+        assert_eq!(
+            room_for::<Like>(len).err(),
+            Some(Fault::OutOfMemory {
+                size: len * size_of::<Like>()
+            })
+        );
+        assert_eq!(room_for::<Like>(3).map(|v| v.capacity()), Ok(3));
     }
 
     #[test]
