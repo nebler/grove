@@ -227,7 +227,7 @@ fn gives_the_typescripts_answer_on_every_case_but_where_it_follows_git() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(all.len(), 920);
+    assert_eq!(all.len(), 922);
 }
 
 #[test]

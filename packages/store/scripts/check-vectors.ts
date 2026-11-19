@@ -144,6 +144,8 @@ const FF: [string, Buffer][] = [
   ["0xff in a section's name", modules('[submodule "..\xff"]\n\tpath = x\n')],
   ["0xff, the first byte, then a bad name", modules('\xff[submodule ".."]\n\tpath = x\n')],
   ["0xff, the last byte, after an update command", modules('[submodule "x"]\n\tupdate = !x\xff')],
+  ["0xff, then a path that is an option", modules('[submodule "x"]\n\tpath = x\xffpath = -x\n')],
+  ["0xff, then a section with a bad name", modules('[submodule "x"]\n\tpath = x\xff[submodule ".."]\n\tpath = y\n')],
   ["0xff, then a bad name", modules('[submodule "a"]\n\tpath = x\xff\n[submodule ".."]\n\tpath = x\n')],
   ["0xff in a quoted path that is an option", modules('[submodule "x"]\n\tpath = "-x\xff"\n')],
 ];

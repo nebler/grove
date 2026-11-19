@@ -461,12 +461,19 @@ fn a_gitmodules_with_0xff_is_refused_where_either_reading_of_it_is() {
     // bytes after it are read on), where it is unsigned (0xff is a byte), and the crate's: the
     // first refusal of the reading of 0xff as a byte, else of the other. fsck_git.rs has git
     // judge them.
-    let cases: [(&[u8], Result<(), FsckError>); 10] = [
+    let cases: [(&[u8], Result<(), FsckError>); 12] = [
         // A comment, a value, a section's name and the first byte: neither reading refuses.
         (b"#\xff\n", Ok(())),
         (b"[submodule \"x\"]\n\tpath = x\xff\n", Ok(())),
         (b"[submodule \"..\xff\"]\n\tpath = x\n", Ok(())),
         (b"\xff[submodule \"..\"]\n\tpath = x\n", Ok(())),
+        // Signed: `eof` stays set past the 0xff, so a key after it ends at its second byte and a
+        // section header is a line git cannot parse. Unsigned: a value of all of it.
+        (b"[submodule \"x\"]\n\tpath = x\xffpath = -x\n", Ok(())),
+        (
+            b"[submodule \"x\"]\n\tpath = x\xff[submodule \"..\"]\n\tpath = y\n",
+            Ok(()),
+        ),
         // Signed: the url ends at 0xff, above its root. Unsigned: a segment `..\xff`.
         (
             b"[submodule \"x\"]\n\turl = https://h/..\xff\n",

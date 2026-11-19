@@ -652,6 +652,9 @@ const MODULES: &[(&str, &[u8])] = &[
     ("0xff in a section's name", b"[submodule \"..\xff\"]\n\tpath = x\n"),
     ("0xff, the first byte, then a bad name", b"\xff[submodule \"..\"]\n\tpath = x\n"),
     ("0xff, the last byte, after an update command", b"[submodule \"x\"]\n\tupdate = !x\xff"),
+    // A key and a section after a 0xff, which git where `char` is signed reads with `eof` set.
+    ("0xff, then a path that is an option", b"[submodule \"x\"]\n\tpath = x\xffpath = -x\n"),
+    ("0xff, then a section with a bad name", b"[submodule \"x\"]\n\tpath = x\xff[submodule \"..\"]\n\tpath = y\n"),
 ];
 
 /// `.gitattributes` contents.
@@ -851,7 +854,7 @@ fn agrees_with_git_fsck_on_every_spelling_of_the_special_names_and_on_what_the_f
     let verdicts = judged(&template, &cases);
 
     assert_eq!(disagreements(&verdicts), Vec::<String>::new());
-    assert_eq!(verdicts.len(), 152);
+    assert_eq!(verdicts.len(), 154);
 }
 
 #[test]
