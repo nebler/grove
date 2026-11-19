@@ -16,6 +16,7 @@
 // objects does not change with the mode: it stores them in quarantine as it reads the pack, and
 // the walk that decides whether a ref may move checks the objects it reaches.
 import { createHash } from "node:crypto";
+import { inflateSync } from "node:zlib";
 import { InputError, LimitError } from "../errors.js";
 import { Meter } from "../meter.js";
 import { isDotGit as tsIsDotGit } from "./dotnames.js";
@@ -287,11 +288,22 @@ export function rustIngestPack(addon: Addon): IngestPack {
   };
 }
 
-/** What both readings must agree on of an object: its id, type and size, and its delta's base, size and bytes. */
-function objectLine(o: StoredObject, delta: StoredDelta | undefined): string {
-  const arrived = delta ? `delta on ${delta.base}, ${delta.size} bytes, ${createHash("sha1").update(delta.z).digest("hex")}` : "whole";
+const sha1 = (bytes: Uint8Array) => createHash("sha1").update(bytes).digest("hex");
 
-  return `${o.oid} ${o.type} ${o.size} ${arrived}`;
+/** What `z` inflates to, as a hash: comparing a resolved body across two deflaters. Never throws: a body that does not inflate is a difference, not a failure of the store. */
+function inflatedHash(z: Uint8Array): string {
+  try {
+    return sha1(inflateSync(z));
+  } catch {
+    return "a body that does not inflate";
+  }
+}
+
+/** What both readings must agree on of an object: its id, type and size, its delta's base, size and bytes, and the object its body inflates to (`inflated`, a hash). */
+function objectLine(o: StoredObject, delta: StoredDelta | undefined, inflated: string): string {
+  const arrived = delta ? `delta on ${delta.base}, ${delta.size} bytes, ${sha1(delta.z)}` : "no delta";
+
+  return `${o.oid} ${o.type} ${o.size} ${arrived}, its body inflating to ${inflated}`;
 }
 
 /** What a reading came to: the pack's count and every object's line, sorted (the two read in different orders). */
@@ -306,16 +318,21 @@ const readShown = (r: Read) => `${r.count} objects`;
  * `ingestPack` under `both`: the Rust reads the pack and its objects are stored, then the
  * TypeScript reads it too and stores nothing; if the store's sink or lookup throws, the reading
  * stops there and nothing is compared. Otherwise the two must agree on the objects (id, type and
- * size), each delta's base and bytes, and the count, or both refuse the pack, for a limit or not
- * alike; a resolved delta's compressed body is not compared (two deflaters). The TypeScript's
- * reading is charged to a meter of its own with what the request's had left, and asks for its
- * bases from what the Rust's reading was given, so the request is charged once.
+ * size), each delta's base and bytes, the object each body inflates to, a whole entry's body byte
+ * for byte, and the count, or both refuse the pack, for a limit or not alike. A resolved delta's
+ * body is compared by what it inflates to, not by its bytes (two deflaters): an object without a
+ * delta record whose two bodies differ is a whole entry, whose bodies must be the same bytes, if
+ * the TypeScript's is the pack's own stream, and otherwise a delta on its own base. The
+ * TypeScript's reading is charged to a meter of its own with what the request's had left, and its
+ * bases are only those the Rust's reading was given: the store's lookup charges the request's
+ * meter, so it is never called again, and a base the Rust did not ask for is none.
  */
 export function bothIngestPack(rust: IngestPack, differences: Differences): IngestPack {
   return async (pack, lookup, sink, limits, meter) => {
     const left = meter.left("bytes");
     const given = new Map<string, Resolved | null>();
     const rustLines: string[] = [];
+    const rustBodies = new Map<string, string>();
     // What the store's own sink and lookup threw: a failure of the store, not of a reading.
     const stores = new Set<unknown>();
 
@@ -337,7 +354,8 @@ export function bothIngestPack(rust: IngestPack, differences: Differences): Inge
     };
 
     const r = await settled(() => rust(pack, remembered, async (o, delta, data) => {
-      rustLines.push(objectLine(o, delta));
+      rustLines.push(objectLine(o, delta, inflatedHash(o.z)));
+      rustBodies.set(o.oid, sha1(o.z));
       await storing(() => sink(o, delta, data));
     }, limits, meter));
 
@@ -348,14 +366,28 @@ export function bothIngestPack(rust: IngestPack, differences: Differences): Inge
     const tsLines: string[] = [];
 
     const replayed: Lookup = async (oid) => {
-      const base = given.has(oid) ? (given.get(oid) ?? null) : await lookup(oid);
+      const base = given.get(oid) ?? null;
 
       if (base) own.charge("bytes", base.data.length);
 
       return base;
     };
 
-    const t = await settled(() => tsIngestPack(pack, replayed, async (o, delta) => void tsLines.push(objectLine(o, delta)), limits, own));
+    const tsSink: Sink = async (o, delta, data) => {
+      tsLines.push(objectLine(o, delta, sha1(data)));
+
+      const body = sha1(o.z);
+      const rustBody = rustBodies.get(o.oid);
+
+      // Two bodies that differ, for an object without a delta record: if the TypeScript's is the
+      // pack's own stream, the object came whole and the two must be the same bytes.
+      if (!delta && rustBody !== undefined && rustBody !== body && pack.includes(o.z)) {
+        tsLines.push(`${o.oid} came whole, its body ${body}`);
+        rustLines.push(`${o.oid} came whole, its body ${rustBody}`);
+      }
+    };
+
+    const t = await settled(() => tsIngestPack(pack, replayed, tsSink, limits, own));
     const read = (o: Outcome<number>, lines: string[]): Outcome<Read> => (o.threw ? o : { threw: false, value: { count: o.value, lines: lines.toSorted() } });
     const agree = (a: Read, b: Read) => a.count === b.count && a.lines.length === b.lines.length && a.lines.every((line, i) => line === b.lines[i]);
     const limit = (o: Outcome<number>) => o.threw && o.error instanceof LimitError;

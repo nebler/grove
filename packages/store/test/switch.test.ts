@@ -3,6 +3,7 @@
 // logged, and never thrown; how a Rust error, the store's limits and a check's problem cross; and
 // a pack's reading under both.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { describe, test } from "node:test";
 import { deflateSync } from "node:zlib";
@@ -181,6 +182,75 @@ describe("ingestPack under both", () => {
     const n = await bothIngestPack(rust, differences)(oneBlob, async () => null, async (o) => void stored.push(o.oid), limits, meterOf());
 
     assert.deepEqual({ n, stored, count: differences.count, call: differences.last[0]?.call }, { n: 1, stored: [WRONG], count: 1, call: "ingestPack" });
+  });
+
+  const sha1 = (bytes: Uint8Array | string) => createHash("sha1").update(bytes).digest("hex");
+  const x = tsHashObject("blob", blob);
+
+  test("counts a whole object whose body is not the pack's own stream, though it inflates to the object", async () => {
+    const differences = new Differences(() => {});
+    const other = deflateSync(blob, { level: 1 });
+
+    const rust = async (_: Buffer, __: Lookup, sink: Sink) => {
+      await sink({ oid: x, type: "blob", size: 2, z: other }, undefined, Buffer.alloc(0));
+
+      return 1;
+    };
+
+    await bothIngestPack(rust, differences)(oneBlob, async () => null, async () => {}, limits, meterOf());
+
+    assert.deepEqual(differences.last, [{
+      call: "ingestPack",
+      kind: "pack",
+      size: oneBlob.length,
+      ts: `1 objects; ${x} came whole, its body ${sha1(deflateSync(blob))}`,
+      rust: `1 objects; ${x} came whole, its body ${sha1(other)}`,
+    }]);
+  });
+
+  describe("of a thin pack", () => {
+    const hello = Buffer.from("hello");
+    const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
+    const helloId = tsHashObject("blob", hello);
+    const world = tsHashObject("blob", Buffer.from("hello, world"));
+    const thin = pack([blobEntry(blob), [entryHead(7, delta.length), Buffer.from(helloId, "hex"), deflateSync(delta)]]);
+
+    test("counts a resolved delta whose body does not inflate to its object", async () => {
+      const differences = new Differences(() => {});
+
+      const rust = async (_: Buffer, lookup: Lookup, sink: Sink) => {
+        await lookup(helloId);
+        await sink({ oid: x, type: "blob", size: 2, z: deflateSync(blob) }, undefined, Buffer.alloc(0));
+        await sink({ oid: world, type: "blob", size: 12, z: deflateSync("hello, wOrld") }, { base: helloId, size: delta.length, z: deflateSync(delta) }, Buffer.alloc(0));
+
+        return 2;
+      };
+
+      await bothIngestPack(rust, differences)(thin, async () => ({ type: "blob", data: hello }), async () => {}, limits, meterOf());
+
+      const line = (body: string) => `2 objects; ${world} blob 12 delta on ${helloId}, ${delta.length} bytes, ${sha1(deflateSync(delta))}, its body inflating to ${sha1(body)}`;
+
+      assert.deepEqual(differences.last, [{ call: "ingestPack", kind: "pack", size: thin.length, ts: line("hello, world"), rust: line("hello, wOrld") }]);
+    });
+
+    test("never calls the store's lookup for the TypeScript's reading, which a base the Rust did not ask for is none to", async () => {
+      const differences = new Differences(() => {});
+      const meter = meterOf({ bytes: 1 << 20 });
+      let lookups = 0;
+
+      const rust = async () => 0;
+
+      const lookup = async () => {
+        lookups++;
+        meter.charge("bytes", hello.length);
+
+        return { type: "blob" as const, data: hello };
+      };
+
+      await bothIngestPack(rust, differences)(thin, lookup, async () => {}, limits, meter);
+
+      assert.deepEqual({ lookups, left: meter.left("bytes"), differences: differences.count }, { lookups: 0, left: 1 << 20, differences: 1 });
+    });
   });
 
   test("compares nothing when the store's sink throws, and throws what it threw", async () => {
