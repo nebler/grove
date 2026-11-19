@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 grove-format = { path = ".." }
-sha1 = "0.10"
+sha1 = "0.11"
 
 [[bin]]
 name = "pack"
