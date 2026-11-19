@@ -365,6 +365,22 @@ fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bo
 /// A section's name as git joins it (`section` or `section.subsection`), checked a byte at a
 /// time as it is read rather than kept: whether it is a submodule's, and whether git allows the
 /// submodule's name.
+///
+/// For the header `[submodule "a/.."]`, the name is `submodule.a/..`, and the state after each
+/// part of it is:
+///
+/// ```text
+/// read          prefix    empty  named  dots     climbs
+/// (nothing)     Some(0)   true   false  Some(0)  false
+/// submodule     Some(9)   false  false  Some(0)  false
+/// .             Some(10)  false  false  Some(0)  false   all of `submodule.` matched
+/// a             Some(10)  false  true   None     false   a part that is not dots
+/// /             Some(10)  false  true   Some(0)  false   a new part; the last was no `..`
+/// ..            Some(10)  false  true   Some(2)  false
+/// ```
+///
+/// At the `]`, the last part is `..` (`dots` is `Some(2)`): a submodule's section, whose name
+/// git refuses.
 struct SectionName {
     /// How much of `submodule.` the name has matched so far, or `None` once it differs.
     prefix: Option<usize>,
