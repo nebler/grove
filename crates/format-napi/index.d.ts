@@ -6,6 +6,9 @@
 // 2^53 - 1, or more than its field holds) is an `Error` whose code is `napi.bad_number`. An
 // argument of the wrong type is refused by napi's own glue before the addon sees it: an `Error`
 // whose code is napi's status (such as `InvalidArg` or `StringExpected`), with no `blame` and no `isLimit`.
+// Bytes in a typed array over a SharedArrayBuffer, which another thread may write, are refused by
+// the loader (index.js) at every export that takes bytes: an `Error` whose code is
+// `napi.shared_buffer`, blamed on the host, not a limit.
 
 export type Kind = "blob" | "tree" | "commit" | "tag";
 

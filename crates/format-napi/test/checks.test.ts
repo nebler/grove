@@ -98,3 +98,41 @@ describe("the addon's special files and names", { skip }, () => {
     assert.deepEqual(verdict(() => addon?.checkSpecial("gitconfig" as "gitmodules", Buffer.alloc(0))), { code: "napi.bad_special", message: "a special file is gitmodules or gitattributes" });
   });
 });
+
+describe("bytes over a SharedArrayBuffer", { skip }, () => {
+  test("are refused at every export that takes bytes, with napi.shared_buffer blamed on the host; the same bytes in an ArrayBuffer, or a Buffer, are read", () => {
+    if (!addon) return;
+
+    const { PackIngest } = addon;
+    const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+    const calls: [string, (b: Uint8Array) => unknown][] = [
+      ["hashObject", (b) => addon.hashObject("blob", b)],
+      ["checkObject", (b) => addon.checkObject("blob", b)],
+      ["specialFiles", (b) => addon.specialFiles(b)],
+      ["checkSpecial", (b) => addon.checkSpecial("gitattributes", b)],
+      ["isDotGit", (b) => addon.isDotGit(b)],
+      ["new PackIngest", (b) => new PackIngest(limits, b).close()],
+      ["giveBase", (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
+    ];
+    const outcome = (call: () => unknown) => {
+      try {
+        call();
+
+        return "read";
+      } catch (e) {
+        if (!(e instanceof Error)) throw e;
+
+        // giveBase on a reader that asked for nothing: the core's own refusal, past the bytes.
+        if ("code" in e && e.code !== "napi.shared_buffer") return "read";
+
+        return { code: "code" in e ? e.code : undefined, blame: "blame" in e ? e.blame : undefined, isLimit: "isLimit" in e ? e.isLimit : undefined };
+      }
+    };
+    const shared = new Uint8Array(new SharedArrayBuffer(1));
+
+    assert.deepEqual(
+      calls.map(([what, call]) => [what, outcome(() => call(shared)), outcome(() => call(new Uint8Array(1))), outcome(() => call(Buffer.from([1])))]),
+      calls.map(([what]) => [what, { code: "napi.shared_buffer", blame: "host", isLimit: false }, "read", "read"]),
+    );
+  });
+});

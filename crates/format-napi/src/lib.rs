@@ -3,10 +3,11 @@
 //! here, so the WebAssembly binding to come behaves the same.
 //!
 //! An error reaches JavaScript as an `Error` with the core's `code`, `causeCode` when it wraps
-//! another error, `blame` (`input`, `limit` or `host`), `isLimit`, and the core's message (its `Display`), all made by [`thrown`]. A
-//! panic does not reach Node: everything an export does once napi's glue has converted its
-//! arguments (translating them, calling the core, and making the value JavaScript gets back)
-//! runs inside [`unwound`], and a panic becomes an `Error` whose code is [`PANIC`].
+//! another error, `blame` (`input`, `limit` or `host`), `isLimit`, and the core's message (its
+//! `Display`), all made by [`thrown`]. A panic does not reach Node: everything an export does
+//! once napi's glue has converted its arguments (translating them, calling the core, and making
+//! the value JavaScript gets back) runs inside [`unwound`], and a panic becomes an `Error` whose
+//! code is [`PANIC`].
 //!
 //! [`PackIngest`] is the one value JavaScript keeps between calls: it owns its reader, which
 //! owns a copy of the pack. [`PackIngest::close`] frees the reader at once, and the core drops
@@ -19,21 +20,32 @@
 //! call that panicked charged.
 //!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
-//! where it keeps them (the pack, a base given). No JavaScript runs between napi taking a
-//! buffer's address and the copy: the constructor takes its limits, whose getters a caller may
-//! write, before the pack. Bytes going out are moved, not copied here: each `Vec` the core
-//! returns becomes the memory of a JavaScript `Uint8Array`, which frees it when collected. napi's
-//! `Uint8Array::new` first shrinks a vector with room to spare, a copy in an allocation that
-//! aborts when memory runs out, so the core hands on every vector with a capacity of its length,
-//! having copied it, fallibly, where it had allocated more (a deflated body, an inflated object's
-//! spare byte); for those the core's copy is the one copy.
+//! where it keeps them (the pack, a base given); the loader refuses bytes over a
+//! `SharedArrayBuffer` before they get here ([`read`] says why there).
+//! No JavaScript runs between the addon taking a buffer's address and the copy: the constructor
+//! takes its limits, whose getters a caller may write, before the pack. Bytes going out are
+//! moved, not copied here: each `Vec` the core returns becomes the memory of a JavaScript
+//! `ArrayBuffer`, which frees it when collected. The core hands on every vector with a capacity
+//! of its length, having copied it, fallibly, where it had allocated more (a deflated body, an
+//! inflated object's spare byte), so JavaScript holds no room it cannot see.
+//!
+//! What the addon allocates in Rust beside the core (whose allocations AGENTS.md states): napi's
+//! glue makes a `String` of a type's or a special file's name (which the store passes, at most
+//! 13 bytes), a C string of each of the five names it reads of a [`PackLimits`], and a box for a
+//! [`PackIngest`], once a read; for each byte vector it hands out, a box of 16 bytes (up to three
+//! an object, so a batch's are bounded by its objects, which its budget bounds); and an error or
+//! a panic, its message. No id or type name is written to the heap: each is made a JavaScript
+//! string from the stack or a static name.
 
 use grove_format::fsck::{self, Special};
 use grove_format::object::{ObjectType, hash};
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use grove_format::{Blame, CodedError};
-use napi::bindgen_prelude::{Array, Either3, ObjectFinalize, Uint8Array};
-use napi::{Env, Error, JsBoolean, JsError, JsNumber, JsObject, JsString, JsUnknown, Result};
+use napi::bindgen_prelude::ObjectFinalize;
+use napi::{
+    Env, Error, JsBoolean, JsError, JsNumber, JsObject, JsString, JsTypedArray, JsTypedArrayValue,
+    JsUnknown, Result, Status, TypedArrayType,
+};
 use napi_derive::napi;
 use std::any::Any;
 use std::fmt;
@@ -54,77 +66,103 @@ const MAX_SAFE: u64 = (1 << 53) - 1;
 /// as 40 lowercase hex digits. `data` is borrowed for this call only: the core reads it where
 /// JavaScript holds it, and nothing keeps it.
 #[napi]
-pub fn hash_object(env: Env, kind: String, data: Uint8Array) -> Result<JsString> {
+pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsString> {
     unwound(env, || {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-        // Borrows JavaScript's memory, which is only ours until this call returns.
-        let data: &[u8] = &data;
 
-        env.create_string(&hash(kind, data).to_hex())
+        read(data, |data| {
+            env.create_string_latin1(&hash(kind, data).hex())
+        })
     })
 }
 
 /// Checks the object `data` of type `kind` as `git fsck --strict` does; throws the first
 /// problem. A blob is any bytes. `data` is read where it lies.
 #[napi]
-pub fn check_object(env: Env, kind: String, data: Uint8Array) -> Result<()> {
+pub fn check_object(env: Env, kind: String, data: JsTypedArray) -> Result<()> {
     unwound(env, || {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-        // Borrows JavaScript's memory, which is only ours until this call returns.
-        let data: &[u8] = &data;
 
-        fsck::check(kind, data).map_err(|e| thrown(env, &e))
+        read(data, |data| {
+            fsck::check(kind, data).map_err(|e| thrown(env, &e))
+        })
     })
 }
 
-/// A blob a tree names as a special file: its id, and which file.
-#[napi(object)]
-pub struct SpecialFile {
-    pub id: String,
-    pub kind: String,
-}
-
-/// The blobs the tree `tree` names `.gitmodules` or `.gitattributes`, in the tree's order.
+/// The blobs the tree `tree` names `.gitmodules` or `.gitattributes`, in the tree's order: an
+/// array of `{ id, kind }`, each id written from the stack and each kind a static name.
 #[napi]
-pub fn special_files(env: Env, tree: Uint8Array) -> Result<Array> {
+pub fn special_files(env: Env, tree: JsTypedArray) -> Result<JsObject> {
     unwound(env, || {
-        // Borrows JavaScript's memory, which is only ours until this call returns.
-        let tree: &[u8] = &tree;
-        let mut files = env.create_array(0)?;
+        read(tree, |tree| {
+            let (id, kind) = (key(env, "id")?, key(env, "kind")?);
+            let mut files = env.create_empty_array()?;
 
-        for f in fsck::special_files(tree) {
-            files.insert(SpecialFile {
-                id: f.id.to_hex(),
-                kind: String::from(special_name(f.kind)),
-            })?;
-        }
+            for (at, f) in fsck::special_files(tree).enumerate() {
+                let at = index(env, at)?;
+                let mut file = env.create_object()?;
 
-        Ok(files)
+                file.set_property(id, env.create_string_latin1(&f.id.hex())?)?;
+                file.set_property(kind, key(env, special_name(f.kind))?)?;
+                files.set_element(at, file)?;
+            }
+
+            Ok(files)
+        })
     })
 }
 
 /// Checks `blob` as the special file `kind` (`gitmodules` or `gitattributes`); throws the first
 /// problem.
 #[napi]
-pub fn check_special(env: Env, kind: String, blob: Uint8Array) -> Result<()> {
+pub fn check_special(env: Env, kind: String, blob: JsTypedArray) -> Result<()> {
     unwound(env, || {
         let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-        // Borrows JavaScript's memory, which is only ours until this call returns.
-        let blob: &[u8] = &blob;
 
-        fsck::check_special(kind, blob).map_err(|e| thrown(env, &e))
+        read(blob, |blob| {
+            fsck::check_special(kind, blob).map_err(|e| thrown(env, &e))
+        })
     })
 }
 
 /// Whether a filesystem reads `name` as `.git`.
 #[napi]
-pub fn is_dot_git(env: Env, name: Uint8Array) -> Result<JsBoolean> {
+pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
     unwound(env, || {
-        // Borrows JavaScript's memory, which is only ours until this call returns.
-        let name: &[u8] = &name;
-
-        env.get_boolean(fsck::is_dot_git(name))
+        read(name, |name| env.get_boolean(fsck::is_dot_git(name)))
     })
+}
+
+/// Runs `call` on the bytes of `array`, a `Uint8Array` (a Node `Buffer` too), where JavaScript
+/// holds them: they are only ours until this call returns, and nothing keeps them. Read through
+/// napi's `JsTypedArray`, which allocates nothing in Rust (its `Uint8Array` allocates an `Arc` for
+/// each argument). A typed array of another kind is refused as napi's own glue
+/// refuses an argument of the wrong type, with its status (`InvalidArg`) and no `blame`.
+///
+/// One over a `SharedArrayBuffer` is not refused here: napi-rs 2 cannot tell its buffer from an
+/// `ArrayBuffer` (Node 24's `napi_get_arraybuffer_info` reads either), so the loader, `index.js`,
+/// refuses it before the addon is called.
+fn read<T>(array: JsTypedArray, call: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    let wrong = |what| Error::new(Status::InvalidArg, what);
+    let JsTypedArrayValue {
+        arraybuffer,
+        byte_offset,
+        length,
+        typedarray_type,
+        ..
+    } = array.into_value()?;
+
+    if typedarray_type != TypedArrayType::Uint8 {
+        return Err(wrong("expected a Uint8Array"));
+    }
+
+    let buffer = arraybuffer.into_value()?;
+    let bytes = byte_offset
+        .checked_add(length)
+        .and_then(|end| buffer.get(byte_offset..end))
+        .ok_or_else(|| wrong("a Uint8Array that ends past its buffer"))?;
+
+    call(bytes)
 }
 
 /// The limits of a read, each a whole number from 0 to 2^53 - 1 that fits the core's field:
@@ -136,46 +174,6 @@ pub struct PackLimits {
     pub max_objects: f64,
     pub max_total_bytes: f64,
     pub max_base_bytes: f64,
-}
-
-/// [`Next::More`]: `{ more: true }`.
-#[napi(object)]
-pub struct More {
-    pub more: bool,
-}
-
-/// [`Next::NeedBase`]: `{ need: id }`.
-#[napi(object)]
-pub struct Need {
-    pub need: String,
-}
-
-/// [`Next::Done`]: `{ done: count }`.
-#[napi(object)]
-pub struct Done {
-    pub done: u32,
-}
-
-/// One object as a store keeps it: [`Ingested`], translated; its bytes moved, each vector a
-/// capacity of its length, so napi's shrink copies nothing.
-#[napi(object, js_name = "Ingested")]
-pub struct JsIngested {
-    pub id: String,
-    pub kind: String,
-    pub size: f64,
-    pub body: Uint8Array,
-    /// Whether it came whole, so that `body` is its entry's stream as it is in the pack.
-    pub whole: bool,
-    pub delta: Option<JsDelta>,
-    pub data: Option<Uint8Array>,
-}
-
-/// The delta an object arrived as.
-#[napi(object, js_name = "Delta")]
-pub struct JsDelta {
-    pub base: String,
-    pub size: f64,
-    pub body: Uint8Array,
 }
 
 /// A push's pack, read for a store a batch at a time: the core's [`Ingest`], kept between
@@ -218,13 +216,11 @@ impl PackIngest {
     /// after them, the pack's address is read when no JavaScript can run before it is copied: a
     /// buffer transferred by then reads as empty.
     #[napi(constructor)]
-    pub fn new(env: Env, limits: PackLimits, pack: Uint8Array) -> Result<Self> {
+    pub fn new(env: Env, limits: PackLimits, pack: JsTypedArray) -> Result<Self> {
         unwound(env, || {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
-            // Borrows JavaScript's memory, which is only ours until this call returns; the core
-            // copies it before anything else.
-            let pack: &[u8] = &pack;
-            let ingest = Ingest::new(pack, limits);
+            // The core copies the pack before anything else.
+            let ingest = read(pack, |pack| Ok(Ingest::new(pack, limits)))?;
             let mut this = Self {
                 charged: ingest.charged(),
                 state: State::Open(ingest),
@@ -256,15 +252,15 @@ impl PackIngest {
     /// Answers a need: the base is the object of type `kind` with content `data`, which the core
     /// copies.
     #[napi]
-    pub fn give_base(&mut self, env: Env, kind: String, data: Uint8Array) -> Result<()> {
+    pub fn give_base(&mut self, env: Env, kind: String, data: JsTypedArray) -> Result<()> {
         unwound(env, || {
             let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-            // Borrows JavaScript's memory, which is only ours until this call returns; the core
-            // copies what it keeps.
-            let data: &[u8] = &data;
 
-            self.call(env, |ingest| {
-                ingest.give_base(kind, data).map_err(Failed::Core)
+            // The core copies what it keeps.
+            read(data, |data| {
+                self.call(env, |ingest| {
+                    ingest.give_base(kind, data).map_err(Failed::Core)
+                })
             })
         })
     }
@@ -290,8 +286,8 @@ impl PackIngest {
     }
 
     /// Frees the reader and its copy of the pack now, rather than when JavaScript collects this
-    /// object. Every later call but `charged`, `close` too, throws [`Fault::Closed`]'s code. A reader thrown
-    /// away after a panic is closed without complaint: there is nothing left to free, and a
+    /// object. Every later call but `charged`, `close` too, throws [`Fault::Closed`]'s code. A
+    /// reader thrown away after a panic is closed without complaint: there is nothing left to free, and a
     /// caller closing it in a `finally` must not hide the panic's error.
     #[napi]
     pub fn close(&mut self, env: Env) -> Result<()> {
@@ -504,69 +500,141 @@ fn js_size(n: usize, name: &'static str) -> StdResult<f64, Fault> {
 }
 
 /// A batch as JavaScript sees it, `{ objects, next }`, made here rather than by napi's glue, so
-/// that a failure to make it is the step's to handle; every byte vector, whose capacity the core
-/// made its length, moved into a `Uint8Array`.
+/// that a failure to make it is the step's to handle. It is built property by property: napi's
+/// `#[napi(object)]` would allocate a C string in Rust for every field of every object. Each id
+/// and type name is written from the stack ([`Told`]), and every byte vector is moved into an
+/// `ArrayBuffer`, not copied.
 fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
-    let next = match batch.next {
-        Next::More => Either3::A(More { more: true }),
-        Next::NeedBase(id) => Either3::B(Need { need: id.to_hex() }),
-        Next::Done(count) => Either3::C(Done { done: count }),
-    };
-    let mut objects = room_for(batch.objects.len()).map_err(|e| thrown(env, &e))?;
+    let keys = Keys::new(env)?;
+    let mut next = env.create_object()?;
 
-    for o in batch.objects {
-        objects.push(js_ingested(o).map_err(|e| thrown(env, &e))?);
+    match batch.next {
+        Next::More => next.set_property(key(env, "more")?, env.get_boolean(true)?)?,
+        Next::NeedBase(id) => {
+            next.set_property(key(env, "need")?, env.create_string_latin1(&id.hex())?)?;
+        }
+        Next::Done(count) => next.set_property(key(env, "done")?, env.create_uint32(count)?)?,
+    }
+
+    let mut objects = env.create_empty_array()?;
+
+    for (at, o) in batch.objects.into_iter().enumerate() {
+        objects.set_element(index(env, at)?, js_ingested(env, &keys, o)?)?;
     }
 
     let mut out = env.create_object()?;
 
-    out.set("objects", objects)?;
-    out.set("next", next)?;
+    out.set_property(key(env, "objects")?, objects)?;
+    out.set_property(key(env, "next")?, next)?;
 
     Ok(out)
 }
 
-/// An empty vector with room for `len` values, reserved fallibly: a batch's objects, as many as
-/// its budget allows, a number the pack chooses. Generic only so that the unit tests can call it:
-/// dropping a vector of [`JsIngested`] calls Node, which a test binary does not link.
-fn room_for<T>(len: usize) -> StdResult<Vec<T>, Fault> {
-    let mut out = Vec::new();
-
-    out.try_reserve_exact(len).map_err(|_| Fault::OutOfMemory {
-        // A size past the address space is reported as the largest there is.
-        size: len.saturating_mul(size_of::<T>()),
-    })?;
-
-    Ok(out)
+/// `at` as an index of a JavaScript array, which counts its elements in 32 bits.
+fn index(env: Env, at: usize) -> Result<u32> {
+    u32::try_from(at).map_err(|_| thrown(env, &Fault::BadNumber { name: "an index" }))
 }
 
-fn js_ingested(o: Ingested) -> StdResult<JsIngested, Fault> {
-    let kind = o.content.kind();
-    let data = match o.content {
-        Content::Blob => None,
-        Content::Commit(data) | Content::Tree(data) | Content::Tag(data) => {
-            Some(Uint8Array::new(data))
-        }
-    };
-    let whole = matches!(o.arrival, Arrival::Whole);
-    let delta = match o.arrival {
-        Arrival::Delta(d) => Some(JsDelta {
-            base: d.base.to_hex(),
-            size: js_size(d.size, "size")?,
-            body: Uint8Array::new(d.z),
-        }),
-        Arrival::Whole | Arrival::OwnBase => None,
+/// `name` as a JavaScript string: a property's key or a static name, made by V8 from the
+/// static bytes.
+fn key(env: Env, name: &'static str) -> Result<JsString> {
+    env.create_string_latin1(name.as_bytes())
+}
+
+/// The keys of an object's properties, made once a batch.
+struct Keys {
+    id: JsString,
+    kind: JsString,
+    size: JsString,
+    body: JsString,
+    whole: JsString,
+    delta: JsString,
+    data: JsString,
+    base: JsString,
+}
+
+impl Keys {
+    fn new(env: Env) -> Result<Self> {
+        Ok(Self {
+            id: key(env, "id")?,
+            kind: key(env, "kind")?,
+            size: key(env, "size")?,
+            body: key(env, "body")?,
+            whole: key(env, "whole")?,
+            delta: key(env, "delta")?,
+            data: key(env, "data")?,
+            base: key(env, "base")?,
+        })
+    }
+}
+
+/// What JavaScript is told of an object beside its bytes, with nothing on the heap: its id and
+/// its delta's base in hex on the stack, its type's static name, and its sizes as JavaScript
+/// numbers.
+#[derive(Debug, PartialEq)]
+struct Told {
+    id: [u8; 40],
+    kind: &'static str,
+    size: f64,
+    whole: bool,
+    /// The delta it arrived as, if one is kept: its base's id and the delta's size.
+    delta: Option<([u8; 40], f64)>,
+}
+
+fn told(o: &Ingested) -> StdResult<Told, Fault> {
+    let delta = match o.arrival.kept() {
+        Some(d) => Some((d.base.hex(), js_size(d.size, "size")?)),
+        None => None,
     };
 
-    Ok(JsIngested {
-        id: o.id.to_hex(),
-        kind: String::from(kind.name()),
+    Ok(Told {
+        id: o.id.hex(),
+        kind: o.content.kind().name(),
         size: js_size(o.size, "size")?,
-        body: Uint8Array::new(o.z),
-        whole,
+        whole: matches!(o.arrival, Arrival::Whole),
         delta,
-        data,
     })
+}
+
+/// One object as a store keeps it, `{ id, kind, size, body, whole, delta?, data? }`: [`Ingested`],
+/// translated, its bytes moved.
+fn js_ingested(env: Env, keys: &Keys, o: Ingested) -> Result<JsObject> {
+    let told = told(&o).map_err(|e| thrown(env, &e))?;
+    let mut out = env.create_object()?;
+
+    out.set_property(keys.id, env.create_string_latin1(&told.id)?)?;
+    out.set_property(keys.kind, key(env, told.kind)?)?;
+    out.set_property(keys.size, env.create_double(told.size)?)?;
+    out.set_property(keys.body, bytes(env, o.z)?)?;
+    out.set_property(keys.whole, env.get_boolean(told.whole)?)?;
+
+    if let (Arrival::Delta(d), Some((base, size))) = (o.arrival, told.delta) {
+        let mut delta = env.create_object()?;
+
+        delta.set_property(keys.base, env.create_string_latin1(&base)?)?;
+        delta.set_property(keys.size, env.create_double(size)?)?;
+        delta.set_property(keys.body, bytes(env, d.z)?)?;
+        out.set_property(keys.delta, delta)?;
+    }
+
+    match o.content {
+        Content::Blob => {}
+        Content::Commit(data) | Content::Tree(data) | Content::Tag(data) => {
+            out.set_property(keys.data, bytes(env, data)?)?;
+        }
+    }
+
+    Ok(out)
+}
+
+/// `data` moved into a JavaScript `Uint8Array`, which frees it when collected. napi keeps the
+/// vector's length and capacity for that in a box of its own, 16 bytes.
+fn bytes(env: Env, data: Vec<u8>) -> Result<JsTypedArray> {
+    let len = data.len();
+
+    env.create_arraybuffer_with_data(data)?
+        .into_raw()
+        .into_typedarray(TypedArrayType::Uint8, len, 0)
 }
 
 /// The object type named `name`. The store passes it, never the pusher, so an unknown one is
@@ -606,8 +674,6 @@ enum Fault {
     Poisoned,
     /// A `PackIngest` that was closed.
     Closed,
-    /// No memory could be had for `size` bytes of the addon's own.
-    OutOfMemory { size: usize },
 }
 
 impl fmt::Display for Fault {
@@ -624,7 +690,6 @@ impl fmt::Display for Fault {
                 "this PackIngest panicked or lost a batch before, and was thrown away"
             ),
             Self::Closed => write!(f, "this PackIngest was closed"),
-            Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes"),
         }
     }
 }
@@ -639,7 +704,6 @@ impl CodedError for Fault {
             Self::BadSpecial => "napi.bad_special",
             Self::Poisoned => "napi.poisoned",
             Self::Closed => "napi.closed",
-            Self::OutOfMemory { .. } => "napi.out_of_memory",
         }
     }
 
@@ -651,16 +715,15 @@ impl CodedError for Fault {
         false
     }
 
-    // A value the store should not have passed (a number, a type's or a special file's name), a
-    // reader it should not call, or memory the host could not give: its own.
+    // A value the store should not have passed (a number, a type's or a special file's name) or
+    // a reader it should not call: its own.
     fn blame(&self) -> Blame {
         match self {
             Self::BadNumber { .. }
             | Self::BadKind
             | Self::BadSpecial
             | Self::Poisoned
-            | Self::Closed
-            | Self::OutOfMemory { .. } => Blame::Host,
+            | Self::Closed => Blame::Host,
         }
     }
 }
@@ -861,6 +924,87 @@ mod tests {
     }
 
     #[test]
+    fn what_javascript_is_told_of_a_batchs_objects_is_made_without_an_allocation() {
+        use grove_format::object::hash;
+        use grove_format::pack::{Entry, Writer};
+        use grove_format::zlib::deflate;
+        use grove_format_alloc_tests::counting;
+
+        // 200 blobs, a commit, and a delta that makes "hello, world" of the blob "hello".
+        let blobs: Vec<Vec<u8>> = (0..200).map(|i| format!("{i}\n").into_bytes()).collect();
+        let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n".to_vec();
+        let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+        let mut wholes: Vec<(ObjectType, &[u8])> = vec![(ObjectType::Commit, &commit)];
+
+        wholes.extend(blobs.iter().map(|b| (ObjectType::Blob, b.as_slice())));
+        wholes.push((ObjectType::Blob, b"hello"));
+
+        let zs: Vec<Vec<u8>> = wholes.iter().map(|(_, d)| deflate(d).unwrap()).collect();
+        let delta_z = deflate(&delta).unwrap();
+        let mut entries: Vec<Entry<'_>> = wholes
+            .iter()
+            .zip(&zs)
+            .map(|((kind, d), z)| Entry::Whole {
+                id: hash(*kind, d),
+                kind: *kind,
+                size: d.len(),
+                z,
+            })
+            .collect();
+
+        entries.push(Entry::Delta {
+            id: hash(ObjectType::Blob, b"hello, world"),
+            base: hash(ObjectType::Blob, b"hello"),
+            size: delta.len(),
+            z: &delta_z,
+        });
+
+        let (mut writer, header) = Writer::new(203, false);
+        let mut pack = header.to_vec();
+
+        for e in &entries {
+            pack.extend(writer.entry(e).unwrap().parts().concat());
+        }
+
+        pack.extend(writer.finish().unwrap());
+
+        let wide = Limits {
+            max_pack_bytes: usize::MAX,
+            max_object_bytes: usize::MAX,
+            max_objects: u32::MAX,
+            max_total_bytes: u64::MAX,
+            max_base_bytes: usize::MAX,
+        };
+        let batch = Ingest::new(&pack, wide).step(usize::MAX).unwrap();
+        let (seen, count) = counting(|| {
+            let mut seen = (0, 0, 0);
+
+            for o in &batch.objects {
+                let t = told(o).unwrap();
+
+                seen.0 += 1;
+                seen.1 += usize::from(t.kind == "commit");
+                seen.2 += usize::from(t.delta.is_some());
+            }
+
+            seen
+        });
+
+        // Every object told, the commit and the delta among them, and not a byte allocated.
+        assert_eq!((seen, count.allocated), ((203, 1, 1), 0));
+        assert_eq!(
+            told(&batch.objects[202]).unwrap(),
+            Told {
+                id: *b"8c01d89ae06311834ee4b1fab2f0414d35f01102",
+                kind: "blob",
+                size: 12.0,
+                whole: false,
+                delta: Some((*b"b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", 12.0)),
+            }
+        );
+    }
+
+    #[test]
     fn a_closed_reader_stays_closed() {
         let mut state = State::Closed;
         let mut charged = 0;
@@ -879,30 +1023,11 @@ mod tests {
             Fault::BadSpecial,
             Fault::Poisoned,
             Fault::Closed,
-            Fault::OutOfMemory { size: 1 },
         ];
 
         for f in faults {
             assert_eq!((f.blame(), f.is_limit()), (Blame::Host, false), "{f}");
         }
-    }
-
-    // On 32 bits no allocation of 2^55 bytes can even be asked for; the request is refused all
-    // the same, as a capacity past the address space.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn room_for_a_batch_no_allocator_can_hold_is_an_error_of_the_host_not_an_abort() {
-        // A value of the size of a `JsIngested`, which a test can drop without Node.
-        type Like = [u8; size_of::<JsIngested>()];
-        let len = (1usize << 55) / size_of::<Like>();
-
-        assert_eq!(
-            room_for::<Like>(len).err(),
-            Some(Fault::OutOfMemory {
-                size: len * size_of::<Like>()
-            })
-        );
-        assert_eq!(room_for::<Like>(3).map(|v| v.capacity()), Ok(3));
     }
 
     #[test]

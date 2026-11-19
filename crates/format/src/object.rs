@@ -129,8 +129,9 @@ impl ObjectId {
         self.to_string()
     }
 
-    /// The id as 40 lowercase hex digits, in an array: nothing is allocated.
-    fn hex(self) -> [u8; 40] {
+    /// The id as 40 lowercase hex digits, in an array: nothing is allocated. A binding makes
+    /// its host's string from it, on a push's path, where [`ObjectId::to_hex`] would allocate.
+    pub fn hex(self) -> [u8; 40] {
         let mut hex = [0u8; 40];
         let (pairs, _) = hex.as_chunks_mut::<2>();
 
