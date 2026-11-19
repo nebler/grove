@@ -744,28 +744,41 @@ impl Reader {
     /// of it, cannot be had. A pack over [`Limits::max_pack_bytes`] is refused before anything
     /// else is looked at, its copy included.
     pub fn new(pack: &[u8], limits: Limits) -> Result<Self, ReadError> {
+        Self::new_charged(pack, limits).map_err(|(error, _)| error)
+    }
+
+    /// [`Reader::new`], which on a refusal also says what the first pass had charged to
+    /// [`Limits::max_total_bytes`] by then, as [`Reader::charged`] would have: each entry's
+    /// size, and a delta's result, charged before it was inflated. A caller with a wider budget
+    /// debits it, so a refused pack costs it the work done, as a read pack does.
+    pub(crate) fn new_charged(pack: &[u8], limits: Limits) -> Result<Self, (ReadError, u64)> {
         if pack.len() > limits.max_pack_bytes {
-            return Err(ReadError::PackTooLarge {
-                len: pack.len(),
-                max: limits.max_pack_bytes,
-            });
+            return Err((
+                ReadError::PackTooLarge {
+                    len: pack.len(),
+                    max: limits.max_pack_bytes,
+                },
+                0,
+            ));
         }
 
         // Copied first, and only the copy read from here on: what is checked is what is kept.
-        let pack = copy(pack, None)?;
+        let pack = copy(pack, None).map_err(|error| (error, 0))?;
         let mut budget = Budget {
             charged: 0,
             max: limits.max_total_bytes,
         };
         // An empty pack is a push with nothing to send: no entries.
-        let (count, entries) = if pack.is_empty() {
-            (0, Vec::new())
+        let indexed = if pack.is_empty() {
+            Ok((0, Vec::new()))
         } else {
-            let count = check_header(&pack, &limits)?;
-
-            (count, index(&pack, count, &limits, &mut budget)?)
+            check_header(&pack, &limits).and_then(|count| {
+                index(&pack, count, &limits, &mut budget).map(|entries| (count, entries))
+            })
         };
-        let bases = Bases::new(&entries, limits.max_base_bytes)?;
+        let (count, entries) = indexed.map_err(|error| (error, budget.charged))?;
+        let bases =
+            Bases::new(&entries, limits.max_base_bytes).map_err(|error| (error, budget.charged))?;
 
         Ok(Self {
             pack,

@@ -126,10 +126,7 @@ fn by_ingest(
     budget: usize,
 ) -> (Vec<Kept>, Result<u32, IngestError>) {
     let mut kept = Vec::new();
-    let mut ingest = match Ingest::new(pack, LIMITS) {
-        Ok(ingest) => ingest,
-        Err(error) => return (kept, Err(error)),
-    };
+    let mut ingest = Ingest::new(pack, LIMITS);
     let mut asked = 0;
 
     // Each step hands on an object, asks for a base or ends: no read takes more steps than

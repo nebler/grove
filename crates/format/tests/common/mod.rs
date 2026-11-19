@@ -555,7 +555,7 @@ pub(crate) fn ingest_all(
     outside: &Objects,
     budget: usize,
 ) -> Result<IngestAll, IngestError> {
-    let mut ingest = Ingest::new(pack, NO_LIMITS)?;
+    let mut ingest = Ingest::new(pack, NO_LIMITS);
     let mut all = IngestAll {
         batches: Vec::new(),
         objects: Vec::new(),

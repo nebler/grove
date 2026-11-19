@@ -229,18 +229,20 @@ impl crate::CodedError for IngestError {
 
 impl Ingest {
     /// Checks `pack` against `limits` and finds its entries, as [`Reader::new`] does, which
-    /// copies it.
-    ///
-    /// # Errors
-    ///
-    /// [`IngestError::Read`] with the error [`Reader::new`] returns.
-    pub fn new(pack: &[u8], limits: Limits) -> Result<Self, IngestError> {
-        Ok(Self {
-            state: State::Reading {
-                reader: Reader::new(pack, limits)?,
-                held: None,
+    /// copies it. A pack the reader refuses ends the read at once: the first step returns
+    /// [`IngestError::Read`] with the reader's error, and [`Ingest::charged`] says what the
+    /// first pass had cost before it refused, so that a caller debits the work done whether the
+    /// pack was read or refused.
+    pub fn new(pack: &[u8], limits: Limits) -> Self {
+        let state = match Reader::new_charged(pack, limits) {
+            Ok(reader) => State::Reading { reader, held: None },
+            Err((error, charged)) => State::Ended {
+                end: Err(IngestError::Read(error)),
+                charged,
             },
-        })
+        };
+
+        Self { state }
     }
 
     /// Reads on and returns the objects made ready, until their cost ([`Ingested::bytes`])

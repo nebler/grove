@@ -247,8 +247,10 @@ const NO_DATA = Buffer.alloc(0);
 
 /**
  * `ingestPack` through the addon: the same objects to `sink` (a blob's data empty), the same bases
- * asked of `lookup`, the work charged to `meter`. The reader is closed on every path, so its copy
- * of the pack is freed when the read is over, not when V8 collects the reader.
+ * asked of `lookup`, the work charged to `meter`, after each call on the reader, failed or not.
+ * The addon's constructor refuses no pack: a pack refused in the first pass is the first step's
+ * error, and what the first pass charged is charged then. The reader is closed on every path, so
+ * its copy of the pack is freed when the read is over, not when V8 collects the reader.
  */
 export function rustIngestPack(addon: Addon): IngestPack {
   return async (pack, lookup, sink, limits, meter) => {
@@ -269,22 +271,33 @@ export function rustIngestPack(addon: Addon): IngestPack {
     try {
       await yielded();
 
-      // What the reader has charged that the meter has not: the bases given were charged as
-      // `lookup` read them.
+      // What of the reader's charges is accounted for: put on the meter, or, for a base given,
+      // charged by `lookup` as it read it.
       let metered = 0;
-      let given = 0;
 
-      const charge = () => {
-        const charged = readerCall(() => reader.charged()) - given;
+      // Runs a call on the reader, then puts on the meter what the reader charged during it,
+      // whether the call returned or threw: a refused read did the work it charged before it
+      // refused (a refusal in the first pass is the first step's). `given` is a base `lookup`
+      // charged already. A reader thrown away after a panic cannot say what it charged; its
+      // error is the one thrown.
+      const charged = <T>(call: () => T, given = false): T => {
+        const result = outcome(() => readerCall(call));
+        const now = outcome(() => readerCall(() => reader.charged()));
 
-        meter.charge("bytes", charged - metered);
-        metered = charged;
+        if (!now.threw) {
+          if (!given) meter.charge("bytes", now.value - metered);
+
+          metered = now.value;
+        }
+
+        if (result.threw) throw result.error;
+
+        return result.value;
       };
 
       for (;;) {
-        const { objects, next } = readerCall(() => reader.step(STEP_BYTES));
+        const { objects, next } = charged(() => reader.step(STEP_BYTES));
 
-        charge();
         await yielded();
 
         for (const o of objects) {
@@ -299,10 +312,8 @@ export function rustIngestPack(addon: Addon): IngestPack {
         if ("need" in next) {
           const base = await lookup(next.need);
 
-          if (base) {
-            readerCall(() => reader.giveBase(base.type, base.data));
-            given += base.data.length;
-          } else readerCall(() => reader.noBase());
+          if (base) charged(() => reader.giveBase(base.type, base.data), true);
+          else charged(() => reader.noBase());
         }
       }
     } finally {

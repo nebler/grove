@@ -191,7 +191,9 @@ enum State {
 #[napi]
 impl PackIngest {
     /// Checks `pack` against `limits` and finds its entries. The core copies the pack; the
-    /// buffer JavaScript handed in is not kept.
+    /// buffer JavaScript handed in is not kept. A pack the core refuses is not thrown here: the
+    /// first step throws its error, and `charged` says what the first pass had cost by then.
+    /// Only a limit the addon cannot take, or a panic, throws from the constructor.
     ///
     /// The limits come first: napi's glue converts the arguments in order, and reading the
     /// limits object may run the caller's getters, which could transfer the pack's buffer. Taken
@@ -204,7 +206,7 @@ impl PackIngest {
             // Borrows JavaScript's memory, which is only ours until this call returns; the core
             // copies it before anything else.
             let pack: &[u8] = &pack;
-            let ingest = Ingest::new(pack, limits).map_err(|e| thrown(env, &e))?;
+            let ingest = Ingest::new(pack, limits);
             let mut this = Self {
                 state: State::Open(ingest),
                 told: 0,
@@ -655,19 +657,16 @@ mod tests {
     use super::*;
 
     fn open() -> State {
-        State::Open(
-            Ingest::new(
-                b"",
-                Limits {
-                    max_pack_bytes: 0,
-                    max_object_bytes: 0,
-                    max_objects: 0,
-                    max_total_bytes: 0,
-                    max_base_bytes: 0,
-                },
-            )
-            .unwrap(),
-        )
+        State::Open(Ingest::new(
+            b"",
+            Limits {
+                max_pack_bytes: 0,
+                max_object_bytes: 0,
+                max_objects: 0,
+                max_total_bytes: 0,
+                max_base_bytes: 0,
+            },
+        ))
     }
 
     #[test]

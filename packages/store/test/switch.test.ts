@@ -10,7 +10,7 @@ import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
-import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, modeOf, rustIngestPack, sameProblem, translated } from "../src/format/switch.js";
+import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated } from "../src/format/switch.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
@@ -195,6 +195,16 @@ describe("a store's limit that is a fraction", () => {
     const unpacked = [await pushed({ maxFileBytes: 1.5 }), await pushed({ maxObjects: 0.5 })];
 
     assert.deepEqual(unpacked.map((u) => /over the limit of/.test(u)), [true, true]);
+  });
+});
+
+describe("a refused read", () => {
+  test("charges the meter what it read before it refused, in every mode: a two-byte blob, then an entry of type 5, leave 98 of 100", async () => {
+    const malformed = pack([blobEntry(Buffer.from("x\n")), [entryHead(5, 1), deflateSync("y")]]);
+    const meter = meterOf({ bytes: 100 });
+
+    await assert.rejects(ingestPack(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter), /bad pack entry type 5/);
+    assert.equal(meter.left("bytes"), 98);
   });
 });
 

@@ -65,7 +65,10 @@ export interface Ingested {
  * `napi.poisoned`.
  */
 export class PackIngest {
-  /** The limits come first: reading them may run a getter, which must not be able to change the pack before it is copied. */
+  /**
+   * The limits come first: reading them may run a getter, which must not be able to change the pack before it is copied.
+   * A pack the core refuses does not throw here: the first `step` throws its error, and `charged` says what was read before the refusal.
+   */
   constructor(limits: PackLimits, pack: Uint8Array);
   /** The next objects, until their cost (each one's bytes kept and its size inflated) reaches `budget`; an object costing more comes alone. */
   step(budget: number): Batch;

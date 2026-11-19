@@ -873,7 +873,7 @@ fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so(
         }],
         true,
     );
-    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
     // The inflated blob takes 1 MiB and a byte; only the copy of its stream is larger.
     assert!(z.len() > (1 << 20) + 1);
@@ -889,7 +889,7 @@ fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so(
 fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
     // On an empty base, 1 MiB inserted: a delta of more than 1 MiB, its stream larger still.
     let (made, pack, delta_z) = delta_inserting(b"", 0, &incompressible(1 << 20));
-    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
     assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
 
@@ -911,7 +911,7 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
     // A base of 1 MiB of noise, and a delta that copies 64 KiB of it and inserts 1 MiB more.
     let (made, pack, _) =
         delta_inserting(&incompressible(1 << 20), 0xffff, &incompressible(1 << 20));
-    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
     assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
 
@@ -941,7 +941,7 @@ fn a_batch_it_cannot_hold_is_out_of_memory() {
         z: &z,
     };
     let pack = write_pack(&vec![blob; 20_000], true);
-    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
     let step = refusing(128 << 10, 0, || ingest.step(usize::MAX));
 
     assert!(
@@ -978,7 +978,7 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
     let one = streams[0].len();
     // An object costs its stream and its 64 KiB inflated: three fit.
     let budget = (one + (64 << 10)) * 7 / 2;
-    let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
     let mut batches = 0;
 
     loop {
@@ -1034,7 +1034,7 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         ),
     ] {
         let pack = write_pack(&entries, false);
-        let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
+        let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
         assert_eq!(ingest.step(0).map(|b| b.next), Ok(Next::More));
 

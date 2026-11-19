@@ -217,7 +217,7 @@ fn after_an_error_every_call_returns_it_again() {
         }],
         false,
     );
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
     let missing = IngestError::Read(ReadError::MissingBase(base));
 
     assert_eq!(
@@ -229,6 +229,28 @@ fn after_an_error_every_call_returns_it_again() {
     assert_eq!(ingest.step(usize::MAX), Err(missing));
     assert_eq!(ingest.no_base(), Err(missing));
     assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Err(missing));
+}
+
+#[test]
+fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it_read() {
+    // A blob of 2 bytes, charged and inflated, then an entry of type 5, which no object has.
+    let body = [
+        &b"PACK\0\0\0\x02\0\0\0\x02"[..],
+        &[0x32],
+        &stored(b"x\n"),
+        &[0x51],
+        &stored(b"y"),
+    ]
+    .concat();
+    let mut ingest = Ingest::new(&common::signed(&body), common::NO_LIMITS);
+    let bad = IngestError::Read(ReadError::BadType {
+        number: 5,
+        offset: 12 + 1 + 13,
+    });
+
+    assert_eq!((ingest.pack_len(), ingest.charged()), (0, 2));
+    assert_eq!(ingest.step(usize::MAX), Err(bad));
+    assert_eq!(ingest.charged(), 2);
 }
 
 #[test]
@@ -244,7 +266,7 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
         }],
         false,
     );
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS).unwrap();
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
     let unasked = IngestError::Read(ReadError::UnaskedBase);
     let done = |objects| grove_format::pack::Batch {
         objects,

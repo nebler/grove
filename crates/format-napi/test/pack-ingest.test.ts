@@ -394,18 +394,32 @@ describe("PackIngest's errors", { skip }, () => {
 
   after(() => repo?.remove());
 
+  test("of the first pass are the first step's, which the constructor does not throw, and what it charged by then is charged", () => {
+    const reader = ingest(pack, limited({ maxObjectBytes: 100 }));
+
+    assert.deepEqual(thrownBy(() => reader.step(MAX)), thrownBy(() => reader.step(MAX)));
+    assert.equal(reader.charged(), 0);
+
+    // Refused at the entry that would go over 300: the entries before it are charged, it is not.
+    const total = ingest(pack, limited({ maxTotalBytes: 300 }));
+    const refused = thrownBy(() => total.step(MAX));
+
+    assert.ok(refused !== "nothing thrown" && refused.code === "pack.total_too_large");
+    assert.ok(total.charged() > 0 && total.charged() <= 300, String(total.charged()));
+  });
+
   test("each has the core's code, whether it is a limit, and the core's message", () => {
     const flipped = Buffer.from(pack);
 
     flipped[40] = (flipped[40] ?? 0) ^ 1;
 
     const cases: [string, () => void, Thrown][] = [
-      ["not a pack", () => ingest(Buffer.from("not a pack at all, not at all, no")), { code: "pack.not_a_pack", isLimit: false, message: "not a packfile" }],
-      ["a bad checksum", () => ingest(flipped), { code: "pack.bad_checksum", isLimit: false, message: "pack checksum mismatch" }],
-      ["a pack over its limit", () => ingest(pack, limited({ maxPackBytes: 1024 })), { code: "pack.too_large", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
-      ["too many objects", () => ingest(pack, limited({ maxObjects: 3 })), { code: "pack.too_many_objects", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
-      ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })), { code: "pack.object_too_large", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
-      ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })), { code: "pack.total_too_large", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
+      ["not a pack", () => ingest(Buffer.from("not a pack at all, not at all, no")).step(MAX), { code: "pack.not_a_pack", isLimit: false, message: "not a packfile" }],
+      ["a bad checksum", () => ingest(flipped).step(MAX), { code: "pack.bad_checksum", isLimit: false, message: "pack checksum mismatch" }],
+      ["a pack over its limit", () => ingest(pack, limited({ maxPackBytes: 1024 })).step(MAX), { code: "pack.too_large", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
+      ["too many objects", () => ingest(pack, limited({ maxObjects: 3 })).step(MAX), { code: "pack.too_many_objects", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
+      ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })).step(MAX), { code: "pack.object_too_large", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
+      ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })).step(MAX), { code: "pack.total_too_large", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
       // SAFETY: the type says what JavaScript may pass; this case passes what it may not.
       ["an unknown kind of base", () => ingest(pack).giveBase("blobs" as Kind, Buffer.alloc(0)), { code: "object.bad_type", isLimit: false, message: "invalid object type" }],
       ["a base nobody asked for", () => ingest(pack).noBase(), { code: "pack.unasked_base", isLimit: false, message: "a base was given when none was asked for" }],
@@ -421,7 +435,7 @@ describe("PackIngest's errors", { skip }, () => {
     bad[14] = 0xff;
 
     const resigned = Buffer.concat([bad, createHash("sha1").update(bad).digest()]);
-    const error = thrownBy(() => ingest(resigned));
+    const error = thrownBy(() => ingest(resigned).step(MAX));
 
     assert.deepEqual(error, { code: "pack.zlib", causeCode: "zlib.corrupt", isLimit: false, message: "pack entry at 12: not a zlib stream, or a corrupt one" });
   });
