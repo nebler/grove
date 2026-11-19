@@ -84,6 +84,12 @@ impl Git {
                 ("GIT_COMMITTER_DATE", "1700000000 +0000"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                // One thread for the delta search: with more, which object becomes a delta of
+                // which depends on how the threads run, and one repository packs differently
+                // from one run to the next. A test that mutates a pack needs the same pack.
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "pack.threads"),
+                ("GIT_CONFIG_VALUE_0", "1"),
             ])
             .envs(env.iter().copied())
             .stdin(Stdio::piped())

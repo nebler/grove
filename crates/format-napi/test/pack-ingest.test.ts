@@ -30,6 +30,10 @@ const env = {
   GIT_COMMITTER_EMAIL: "t@t",
   GIT_AUTHOR_DATE: "1700000000 +0000",
   GIT_COMMITTER_DATE: "1700000000 +0000",
+  // One thread for the delta search, so one repository packs the same way each run.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "pack.threads",
+  GIT_CONFIG_VALUE_0: "1",
 };
 
 const KINDS: Kind[] = ["blob", "tree", "commit", "tag"];

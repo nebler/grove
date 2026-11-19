@@ -264,7 +264,8 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
 
         levels
     };
-    // A fixed sequence, so a failure happens again on the next run.
+    // A fixed sequence, so a failure happens again on the next run: git made the pack with one
+    // thread (tests/common), so the pack it mutates is the same each run too.
     let mut seed = 1u64;
     let mut random = |below: usize| {
         seed = seed
@@ -275,64 +276,94 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
     let (mut read, mut refused) = (0, 0);
 
     for _ in 0..300 {
-        let mut pack = original.clone();
+        let mut mutations = Vec::new();
 
         for _ in 0..1 + random(4) {
-            match random(4) {
+            mutations.push(match random(4) {
                 // Changes a pack survives: the version, and how hard a stream says it was
                 // compressed.
-                0 => pack[7] = [2, 3][random(2)],
-                1 => pack[levels[random(levels.len())]] = [0x01, 0x5e, 0x9c, 0xda][random(4)],
+                0 => (7, [2, 3][random(2)]),
+                1 => (
+                    levels[random(levels.len())],
+                    [0x01, 0x5e, 0x9c, 0xda][random(4)],
+                ),
                 // Any byte of the header and first entries, where the sizes and types are.
-                2 => pack[8 + random(64)] = random(256) as u8,
-                _ => pack[random(original.len() - 20)] = random(256) as u8,
-            }
+                2 => (8 + random(64), random(256) as u8),
+                _ => (random(original.len() - 20), random(256) as u8),
+            });
         }
 
-        // Read or refused, either may be right; a panic fails the test. What is read is what
-        // a pack must make: each object's id is the hash of its type and data, and as many
-        // objects as the header counts.
-        let Ok(mut reader) = Reader::new(&signed(&pack[..pack.len() - 20]), limits) else {
-            refused += 1;
-            continue;
-        };
-        let mut handed_on = 0;
+        let mut pack = original.clone();
 
-        loop {
-            match reader.next() {
-                Ok(Step::Object(o)) => {
-                    assert_eq!(o.id, hash(o.kind, &o.data));
-                    handed_on += 1;
-                }
-                Ok(Step::NeedBase(id)) => {
-                    let answered = match objects.get(&id) {
-                        Some((kind, data)) => reader.give_base(*kind, data),
-                        None => reader.no_base(),
-                    };
+        for &(at, byte) in &mutations {
+            pack[at] = byte;
+        }
 
-                    // The answer may fail the read (a base over a limit); the next step says
-                    // so again.
-                    if answered.is_err() {
-                        assert_eq!(reader.next().err(), answered.err());
-                        refused += 1;
-                        break;
-                    }
-                }
-                Ok(Step::Done(count)) => {
-                    assert_eq!(handed_on, count);
-                    read += 1;
-                    break;
-                }
-                Err(_) => {
-                    refused += 1;
-                    break;
-                }
+        let pack = signed(&pack[..pack.len() - 20]);
+
+        // A failure leaves the pack and its mutations in a file, named here, to make a test of.
+        match std::panic::catch_unwind(|| read_mutated(&pack, &objects, limits)) {
+            Ok(true) => read += 1,
+            Ok(false) => refused += 1,
+            Err(panic) => {
+                let saved =
+                    std::env::temp_dir().join(format!("grove-mutated-pack-{}", std::process::id()));
+
+                std::fs::write(saved.with_extension("pack"), &pack).unwrap();
+                std::fs::write(
+                    saved.with_extension("txt"),
+                    format!("(offset, byte) written over git's pack: {mutations:?}\n"),
+                )
+                .unwrap();
+                eprintln!(
+                    "the failing pack and its mutations: {}.{{pack,txt}}",
+                    saved.display()
+                );
+                std::panic::resume_unwind(panic);
             }
         }
     }
 
     // Both happen, so each check above was reached.
     assert!(read > 0 && refused > 0, "{read} read, {refused} refused");
+}
+
+/// Reads a mutated `pack`, answering its bases from `objects`: true if it is read, false if it
+/// is refused. Either may be right; a panic fails the test. What is read is what a pack must
+/// make: each object's id is the hash of its type and data, and as many objects as the header
+/// counts.
+fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
+    let Ok(mut reader) = Reader::new(pack, limits) else {
+        return false;
+    };
+    let mut handed_on = 0;
+
+    loop {
+        match reader.next() {
+            Ok(Step::Object(o)) => {
+                assert_eq!(o.id, hash(o.kind, &o.data));
+                handed_on += 1;
+            }
+            Ok(Step::NeedBase(id)) => {
+                let answered = match objects.get(&id) {
+                    Some((kind, data)) => reader.give_base(*kind, data),
+                    None => reader.no_base(),
+                };
+
+                // The answer may fail the read (a base over a limit); the next step says so
+                // again.
+                if answered.is_err() {
+                    assert_eq!(reader.next().err(), answered.err());
+                    return false;
+                }
+            }
+            Ok(Step::Done(count)) => {
+                assert_eq!(handed_on, count);
+                return true;
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// What `git index-pack --stdin --fix-thin` says of `pack` in a repository that has `has`.
