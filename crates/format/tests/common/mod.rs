@@ -17,7 +17,10 @@
 )]
 
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{Encoding, Entry, Limits, ReadError, Reader, Step, Writer};
+use grove_format::pack::{
+    Batch, Encoding, Entry, Ingest, IngestError, Ingested, Limits, Next, ReadError, Reader, Step,
+    Writer,
+};
 use grove_format::zlib::deflate;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -532,4 +535,40 @@ pub(crate) fn thin_pack(blobs: &[(ObjectId, Vec<u8>)], made: &[usize]) -> Vec<u8
         .collect();
 
     write_pack(&entries, false)
+}
+
+/// What a read handed on: each batch's ids and what came next, and every object.
+pub(crate) struct IngestAll {
+    pub(crate) batches: Vec<(Vec<ObjectId>, Next)>,
+    pub(crate) objects: Vec<Ingested>,
+}
+
+/// Reads `pack` to the end in steps of `budget`, answering each base asked for from `outside`.
+pub(crate) fn ingest_all(
+    pack: &[u8],
+    outside: &Objects,
+    budget: usize,
+) -> Result<IngestAll, IngestError> {
+    let mut ingest = Ingest::new(pack, NO_LIMITS)?;
+    let mut all = IngestAll {
+        batches: Vec::new(),
+        objects: Vec::new(),
+    };
+
+    loop {
+        let Batch { objects, next } = ingest.step(budget)?;
+
+        all.batches
+            .push((objects.iter().map(|o| o.id).collect(), next));
+        all.objects.extend(objects);
+
+        match next {
+            Next::More => {}
+            Next::NeedBase(id) => match outside.get(&id) {
+                Some((kind, data)) => ingest.give_base(*kind, data)?,
+                None => ingest.no_base()?,
+            },
+            Next::Done(_) => return Ok(all),
+        }
+    }
 }

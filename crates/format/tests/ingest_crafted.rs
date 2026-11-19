@@ -1,0 +1,202 @@
+//! Reading a pack for a store (`pack::Ingest`) on packs the tests build by hand, which need no
+//! git: the batches a budget makes, what a whole entry and a delta keep, and an error that stays.
+//! The packs git makes are read in `pack_ingest.rs`.
+
+// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
+// allows the first three in test functions only, not in the helpers beside them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
+
+mod common;
+
+use common::{ingest_all, write_pack};
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use grove_format::object::{ObjectType, hash};
+use grove_format::pack::{
+    Content, Entry, Ingest, IngestError, Ingested, Next, ReadError, StoredDelta,
+};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
+/// `z` inflated by flate2 directly, not by the crate.
+fn inflated(z: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    ZlibDecoder::new(z).read_to_end(&mut out).unwrap();
+    out
+}
+
+/// A zlib stream of `data` in stored blocks: `data.len() + 11` bytes, whatever `data` is.
+fn stored(data: &[u8]) -> Vec<u8> {
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::none());
+
+    z.write_all(data).unwrap();
+    z.finish().unwrap()
+}
+
+#[test]
+fn a_budget_makes_the_batches_written_here() {
+    // Blobs a, b and c keep 100, 200 and 300 bytes (a blob keeps only its stream); the tree
+    // keeps its 40-byte stream and its 29 bytes.
+    let blob = |len: usize| vec![b'a' + (len % 26) as u8; len];
+    let (a, b, c) = (blob(89), blob(189), blob(289));
+    let tree = [&b"100644 a\0"[..], &hash(ObjectType::Blob, &a).0].concat();
+    let made = [
+        (ObjectType::Blob, &a[..]),
+        (ObjectType::Blob, &b[..]),
+        (ObjectType::Tree, &tree[..]),
+        (ObjectType::Blob, &c[..]),
+    ];
+    let streams: Vec<Vec<u8>> = made.iter().map(|(_, data)| stored(data)).collect();
+    let entries: Vec<Entry<'_>> = made
+        .iter()
+        .zip(&streams)
+        .map(|(&(kind, data), z)| Entry::Whole {
+            id: hash(kind, data),
+            kind,
+            size: data.len(),
+            z,
+        })
+        .collect();
+    let pack = write_pack(&entries, false);
+    let [a, b, t, c] = made.map(|(kind, data)| hash(kind, data));
+    let batches = |budget| ingest_all(&pack, &BTreeMap::new(), budget).unwrap().batches;
+
+    assert_eq!(
+        streams.iter().map(Vec::len).collect::<Vec<_>>(),
+        [100, 200, 40, 300]
+    );
+    assert_eq!(
+        batches(1),
+        [
+            (vec![a], Next::More),
+            (vec![b], Next::More),
+            (vec![t], Next::More),
+            (vec![c], Next::More),
+            (vec![], Next::Done(4)),
+        ]
+    );
+    assert_eq!(batches(pack.len()), [(vec![a, b, t, c], Next::Done(4))]);
+    // The largest object's: a and b fill it; the tree, then c, would go over.
+    assert_eq!(
+        batches(300),
+        [
+            (vec![a, b], Next::More),
+            (vec![t], Next::More),
+            (vec![c], Next::More),
+            (vec![], Next::Done(4)),
+        ]
+    );
+    // Under the largest: b and the tree come to 269, over it, and c comes alone.
+    assert_eq!(
+        batches(250),
+        [
+            (vec![a], Next::More),
+            (vec![b], Next::More),
+            (vec![t], Next::More),
+            (vec![c], Next::More),
+            (vec![], Next::Done(4)),
+        ]
+    );
+    assert_eq!(
+        batches(269),
+        [
+            (vec![a], Next::More),
+            (vec![b, t], Next::More),
+            (vec![c], Next::More),
+            (vec![], Next::Done(4)),
+        ]
+    );
+}
+
+#[test]
+fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
+    let base = b"hello".to_vec();
+    let id = hash(ObjectType::Blob, &base);
+    let made = b"hello, world".to_vec();
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let (zb, zd) = (stored(&base), stored(&delta));
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id,
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &zb,
+            },
+            Entry::Delta {
+                id: hash(ObjectType::Blob, &made),
+                base: id,
+                size: delta.len(),
+                z: &zd,
+            },
+        ],
+        false,
+    );
+    let read = ingest_all(&pack, &BTreeMap::new(), usize::MAX).unwrap();
+    let [whole, from_delta] = &read.objects[..] else {
+        panic!("{} objects", read.objects.len());
+    };
+
+    assert_eq!(
+        whole,
+        &Ingested {
+            id,
+            size: 5,
+            z: zb,
+            delta: None,
+            content: Content::Blob,
+        }
+    );
+    assert_eq!(
+        (from_delta.size, &from_delta.delta, inflated(&from_delta.z)),
+        (
+            12,
+            &Some(StoredDelta {
+                base: id,
+                size: delta.len(),
+                z: zd
+            }),
+            made
+        )
+    );
+}
+
+#[test]
+fn after_an_error_every_call_returns_it_again() {
+    // A thin pack of one delta on "hello", which nobody has.
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let z = stored(&delta);
+    let base = hash(ObjectType::Blob, b"hello");
+    let pack = write_pack(
+        &[Entry::Delta {
+            id: hash(ObjectType::Blob, b"hello, world"),
+            base,
+            size: delta.len(),
+            z: &z,
+        }],
+        false,
+    );
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS).unwrap();
+    let missing = IngestError::Read(ReadError::MissingBase(base));
+
+    assert_eq!(
+        ingest.step(usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(base))
+    );
+    assert_eq!(ingest.no_base(), Ok(()));
+    assert_eq!(ingest.step(usize::MAX), Err(missing));
+    assert_eq!(ingest.step(usize::MAX), Err(missing));
+    assert_eq!(ingest.no_base(), Err(missing));
+    assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Err(missing));
+}

@@ -1,5 +1,6 @@
 //! Reading a push's pack for a store (`pack::Ingest`): packs git made, read into what a store
-//! keeps, checked against what git says is in them; and the batches a budget makes.
+//! keeps, checked against what git says is in them. The packs the tests build by hand are read
+//! in `ingest_crafted.rs`.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -17,49 +18,13 @@
 mod common;
 
 use common::{
-    Arrived, Git, NO_LIMITS, Objects, ReadAll, history_with_deltas, read_all, write_pack,
+    Arrived, Git, IngestAll, NO_LIMITS, Objects, ReadAll, history_with_deltas, ingest_all, read_all,
 };
-use flate2::Compression;
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{
-    Batch, Content, Entry, Ingest, IngestError, Ingested, Next, ReadError, StoredDelta,
-};
+use grove_format::object::{ObjectId, ObjectType};
+use grove_format::pack::{IngestError, Next, ReadError};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-
-/// What a read handed on: each batch's ids and what came next, and every object.
-struct IngestAll {
-    batches: Vec<(Vec<ObjectId>, Next)>,
-    objects: Vec<Ingested>,
-}
-
-/// Reads `pack` to the end in steps of `budget`, answering each base asked for from `outside`.
-fn ingest_all(pack: &[u8], outside: &Objects, budget: usize) -> Result<IngestAll, IngestError> {
-    let mut ingest = Ingest::new(pack, NO_LIMITS)?;
-    let mut all = IngestAll {
-        batches: Vec::new(),
-        objects: Vec::new(),
-    };
-
-    loop {
-        let Batch { objects, next } = ingest.step(budget)?;
-
-        all.batches
-            .push((objects.iter().map(|o| o.id).collect(), next));
-        all.objects.extend(objects);
-
-        match next {
-            Next::More => {}
-            Next::NeedBase(id) => match outside.get(&id) {
-                Some((kind, data)) => ingest.give_base(*kind, data)?,
-                None => ingest.no_base()?,
-            },
-            Next::Done(_) => return Ok(all),
-        }
-    }
-}
+use std::io::Read;
 
 /// The bytes git's minimal varint of `size` takes in an entry's header: 4 bits, then 7 a byte.
 fn size_len(size: u64) -> usize {
@@ -308,27 +273,6 @@ fn refuses_a_thin_pack_whose_base_is_withheld_naming_the_first_one_asked_for() {
     );
 }
 
-#[test]
-fn after_an_error_every_call_returns_it_again() {
-    let git = history_with_deltas();
-    let thin = git.pack(&["main", "^main~1"], &["--thin"]);
-    let mut ingest = Ingest::new(&thin, NO_LIMITS).unwrap();
-    let error = loop {
-        match ingest.step(usize::MAX) {
-            Ok(Batch {
-                next: Next::NeedBase(_),
-                ..
-            }) => ingest.no_base().unwrap(),
-            Ok(_) => {}
-            Err(error) => break error,
-        }
-    };
-
-    assert_eq!(ingest.step(usize::MAX), Err(error));
-    assert_eq!(ingest.no_base(), Err(error));
-    assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(error));
-}
-
 /// An object as the reader hands it on: id, type, its data unless it is a blob, and how it
 /// arrived: the pack's stream of a whole object, or its delta's base, size and stream.
 type Handed = (
@@ -400,140 +344,4 @@ fn hands_on_the_objects_the_reader_alone_does_in_its_order_whatever_the_budget()
             assert_eq!(as_reader_gives(&read), reader_gives(&alone), "{budget}");
         }
     }
-}
-
-/// A zlib stream of `data` in stored blocks: `data.len() + 11` bytes, whatever `data` is.
-fn stored(data: &[u8]) -> Vec<u8> {
-    let mut z = ZlibEncoder::new(Vec::new(), Compression::none());
-
-    z.write_all(data).unwrap();
-    z.finish().unwrap()
-}
-
-#[test]
-fn a_budget_makes_the_batches_written_here() {
-    // Blobs a, b and c keep 100, 200 and 300 bytes (a blob keeps only its stream); the tree
-    // keeps its 40-byte stream and its 29 bytes.
-    let blob = |len: usize| vec![b'a' + (len % 26) as u8; len];
-    let (a, b, c) = (blob(89), blob(189), blob(289));
-    let tree = [&b"100644 a\0"[..], &hash(ObjectType::Blob, &a).0].concat();
-    let made = [
-        (ObjectType::Blob, &a[..]),
-        (ObjectType::Blob, &b[..]),
-        (ObjectType::Tree, &tree[..]),
-        (ObjectType::Blob, &c[..]),
-    ];
-    let streams: Vec<Vec<u8>> = made.iter().map(|(_, data)| stored(data)).collect();
-    let entries: Vec<Entry<'_>> = made
-        .iter()
-        .zip(&streams)
-        .map(|(&(kind, data), z)| Entry::Whole {
-            id: hash(kind, data),
-            kind,
-            size: data.len(),
-            z,
-        })
-        .collect();
-    let pack = write_pack(&entries, false);
-    let [a, b, t, c] = made.map(|(kind, data)| hash(kind, data));
-    let batches = |budget| ingest_all(&pack, &BTreeMap::new(), budget).unwrap().batches;
-
-    assert_eq!(
-        streams.iter().map(Vec::len).collect::<Vec<_>>(),
-        [100, 200, 40, 300]
-    );
-    assert_eq!(
-        batches(1),
-        [
-            (vec![a], Next::More),
-            (vec![b], Next::More),
-            (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
-        ]
-    );
-    assert_eq!(batches(pack.len()), [(vec![a, b, t, c], Next::Done(4))]);
-    // The largest object's: a and b fill it; the tree, then c, would go over.
-    assert_eq!(
-        batches(300),
-        [
-            (vec![a, b], Next::More),
-            (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
-        ]
-    );
-    // Under the largest: b and the tree come to 269, over it, and c comes alone.
-    assert_eq!(
-        batches(250),
-        [
-            (vec![a], Next::More),
-            (vec![b], Next::More),
-            (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
-        ]
-    );
-    assert_eq!(
-        batches(269),
-        [
-            (vec![a], Next::More),
-            (vec![b, t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
-        ]
-    );
-}
-
-#[test]
-fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
-    let base = b"hello".to_vec();
-    let id = hash(ObjectType::Blob, &base);
-    let made = b"hello, world".to_vec();
-    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
-    let (zb, zd) = (stored(&base), stored(&delta));
-    let pack = write_pack(
-        &[
-            Entry::Whole {
-                id,
-                kind: ObjectType::Blob,
-                size: base.len(),
-                z: &zb,
-            },
-            Entry::Delta {
-                id: hash(ObjectType::Blob, &made),
-                base: id,
-                size: delta.len(),
-                z: &zd,
-            },
-        ],
-        false,
-    );
-    let read = ingest_all(&pack, &BTreeMap::new(), usize::MAX).unwrap();
-    let [whole, from_delta] = &read.objects[..] else {
-        panic!("{} objects", read.objects.len());
-    };
-
-    assert_eq!(
-        whole,
-        &Ingested {
-            id,
-            size: 5,
-            z: zb,
-            delta: None,
-            content: Content::Blob,
-        }
-    );
-    assert_eq!(
-        (from_delta.size, &from_delta.delta, inflated(&from_delta.z)),
-        (
-            12,
-            &Some(StoredDelta {
-                base: id,
-                size: delta.len(),
-                z: zd
-            }),
-            made
-        )
-    );
 }
