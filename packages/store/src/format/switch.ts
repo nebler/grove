@@ -10,20 +10,42 @@
 //   GROVE_FORMAT_DIFFERENCE (the store's log seam is per repository and does not reach here; on
 //   the server the warning is in the container's log). A difference is never thrown.
 //
-// This is the only file that imports the addon. Only `hashObject` goes through it so far.
+// This is the only file that imports the addon. Through it go `hashObject`, a push's reading of
+// its pack (`ingestPack`) and the checks a ref move makes of what it reaches (`fsckObject`,
+// `specialFiles`, `specialFileProblem`) and of a path (`isDotGit`). When a push checks its
+// objects does not change with the mode: it stores them in quarantine as it reads the pack, and
+// the walk that decides whether a ref may move checks the objects it reaches.
+import { createHash } from "node:crypto";
+import { InputError, LimitError } from "../errors.js";
+import { Meter } from "../meter.js";
+import { isDotGit as tsIsDotGit } from "./dotnames.js";
+import { fsckObject as tsFsckObject, specialFiles as tsSpecialFiles } from "./fsck.js";
+import { type SpecialFile, specialFileProblem as tsSpecialFileProblem } from "./gitmodules.js";
 import { type ObjectType, hashObject as tsHashObject } from "./objects.js";
+import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
+import type { StoredDelta, StoredObject } from "./pack.js";
 
 export type Mode = "ts" | "rust" | "both";
 
 type HashObject = (kind: ObjectType, data: Uint8Array) => string;
 
+/** What a pack's reading hands the store for each object: as `ingestPack` in pack-read.ts. */
+export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffer) => Promise<void>;
+
+type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<number>;
+
+type Special = { oid: string; kind: SpecialFile };
+
+/** The calls that go through this switch. */
+export type Call = "hashObject" | "ingestPack" | "fsckObject" | "specialFiles" | "specialFileProblem" | "isDotGit";
+
 /** The most differences kept; the count goes on past it. */
 const KEPT = 100;
 
-/** One call whose two answers differ: what it was asked, by size, and what each answered. */
+/** One call whose two answers differ: what it was asked (a type or kind, and a size), and what each answered. */
 export interface Difference {
-  call: "hashObject";
-  kind: ObjectType;
+  call: Call;
+  kind: string;
   size: number;
   ts: string;
   rust: string;
@@ -59,23 +81,34 @@ export function modeOf(value: string | undefined): Mode {
 }
 
 /** What a call answered: a value, or what it threw. */
-type Outcome = { threw: false; value: string } | { threw: true; error: unknown };
+type Outcome<T> = { threw: false; value: T } | { threw: true; error: Error };
 
-function outcome(call: () => string): Outcome {
+function outcome<T>(call: () => T): Outcome<T> {
   try {
     return { threw: false, value: call() };
   } catch (error) {
-    return { threw: true, error };
+    return { threw: true, error: error instanceof Error ? error : new Error(String(error)) };
   }
 }
 
-/** An outcome as a difference shows it: the value, or the code and message of what was thrown. */
-function shown(o: Outcome): string {
-  if (!o.threw) return o.value;
+async function settled<T>(call: () => Promise<T>): Promise<Outcome<T>> {
+  try {
+    return { threw: false, value: await call() };
+  } catch (error) {
+    return { threw: true, error: error instanceof Error ? error : new Error(String(error)) };
+  }
+}
 
-  if (!(o.error instanceof Error)) return `throws ${String(o.error)}`;
+/** What was thrown, as a difference shows it: its code or class, and its message. */
+function shownError(error: Error): string {
+  if ("code" in error) return `throws ${String(error.code)}: ${error.message}`;
 
-  return "code" in o.error ? `throws ${String(o.error.code)}: ${o.error.message}` : `throws ${o.error.message}`;
+  return `throws ${error.name}: ${error.message}`;
+}
+
+/** An outcome as a difference shows it: the value, or what was thrown. */
+function shown<T>(o: Outcome<T>, show: (value: T) => string): string {
+  return o.threw ? shownError(o.error) : show(o.value);
 }
 
 /** `hashObject` that runs both and answers with `rust`'s, recording where the two differ. */
@@ -85,12 +118,268 @@ export function both(ts: HashObject, rust: HashObject, differences: Differences)
     const r = outcome(() => rust(kind, data));
     const differ = t.threw !== r.threw || (!t.threw && !r.threw && t.value !== r.value);
 
-    if (differ) differences.add({ call: "hashObject", kind, size: data.length, ts: shown(t), rust: shown(r) });
+    if (differ) differences.add({ call: "hashObject", kind, size: data.length, ts: shown(t, String), rust: shown(r, String) });
 
     if (r.threw) throw r.error;
 
     return r.value;
   };
+}
+
+/** How one synchronous call is compared under `both`: what it was asked, when two answers agree, and how one is shown. */
+interface Comparison<T> {
+  call: Call;
+  kind: string;
+  size: number;
+  agree: (ts: T, rust: T) => boolean;
+  show: (value: T) => string;
+}
+
+/** Runs `ts` and `rust`, answers with `rust`'s, and records a difference: one throws and the other does not, or the answers disagree. */
+function compared<T>(c: Comparison<T>, ts: () => T, rust: () => T, differences: Differences): T {
+  const t = outcome(ts);
+  const r = outcome(rust);
+  const differ = t.threw !== r.threw || (!t.threw && !r.threw && !c.agree(t.value, r.value));
+
+  if (differ) differences.add({ call: c.call, kind: c.kind, size: c.size, ts: shown(t, c.show), rust: shown(r, c.show) });
+
+  if (r.threw) throw r.error;
+
+  return r.value;
+}
+
+/**
+ * Whether two problems a check found agree: both none, or the same text. The TypeScript's text
+ * may add the input at fault after the Rust's (`bad mode 100645`, `disallowed submodule url: -x`),
+ * which the Rust leaves out: those agree on the text before it.
+ */
+export function sameProblem(ts: string | null, rust: string | null): boolean {
+  if (ts === null || rust === null) return ts === rust;
+
+  return ts === rust || ts.startsWith(`${rust} `) || ts.startsWith(`${rust}: `);
+}
+
+const problemShown = (p: string | null) => p ?? "no problem";
+
+type Addon = typeof import("grove-format-napi");
+
+/** The most a JavaScript number counts exactly: what the store's "no limit" (Infinity) becomes for the core, which takes no infinity. */
+const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
+
+/** The most entries a pack's header can count: the store's "no limit" on objects. */
+const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
+
+/** The bytes a step of the Rust's reading hands on at most (or one object): one of receive.ts's transactions. */
+const STEP_BYTES = 8 << 20;
+
+const bytesLimit = (n: number) => (n === Infinity ? NO_LIMIT_BYTES : n);
+
+/**
+ * The core's limits for a read with the store's `limits` and `meter`, so that the same pushes are
+ * refused: the per-file limit and the count as pack-read.ts checks them, everything a read
+ * inflates within what the meter has left, and the bases held at once within pack-read.ts's
+ * BASE_BYTES. The pack's own length is checked by receive.ts (maxPushBytes) before it is read.
+ */
+export function coreLimits(limits: PackLimits, meter: Meter) {
+  return {
+    maxPackBytes: NO_LIMIT_BYTES,
+    maxObjectBytes: bytesLimit(limits.maxObjectBytes),
+    maxObjects: limits.maxObjects === Infinity ? NO_LIMIT_OBJECTS : limits.maxObjects,
+    maxTotalBytes: bytesLimit(meter.left("bytes")),
+    maxBaseBytes: BASE_BYTES,
+  };
+}
+
+/**
+ * An error the addon threw as the store's own, as the TypeScript's would be: over a limit, a
+ * LimitError; the pusher's input refused, an InputError; each with the Rust's message and its
+ * `code`. Memory the host could not give, a panic, a reader thrown away after one, an invariant
+ * the core found broken and a value the addon could not take are neither: none is the pusher's
+ * doing or a limit, so each stays the addon's Error, which a push reports as a pack that could
+ * not be stored and logs.
+ */
+export function translated(error: Error): Error {
+  if (!("code" in error)) return error;
+
+  const code = String(error.code);
+
+  if ("isLimit" in error && error.isLimit === true) return Object.assign(new LimitError(error.message, { cause: error }), { code });
+
+  const host = code.startsWith("napi.") || code.endsWith(".out_of_memory") || code.endsWith(".invariant");
+
+  return host ? error : Object.assign(new InputError(error.message, { cause: error }), { code });
+}
+
+/** Runs a call into the addon, throwing what it throws as the store's error. */
+function rustCall<T>(call: () => T): T {
+  try {
+    return call();
+  } catch (e) {
+    throw translated(e instanceof Error ? e : new Error(String(e)));
+  }
+}
+
+/** A view of `bytes` as a Buffer, not a copy. */
+const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+/** A blob's bytes are never handed on: the store keeps only a blob's type. */
+const NO_DATA = Buffer.alloc(0);
+
+/** `ingestPack` through the addon: the same objects to `sink` (a blob's data empty), the same bases asked of `lookup`, the work charged to `meter`. */
+export function rustIngestPack(addon: Addon): IngestPack {
+  return async (pack, lookup, sink, limits, meter) => {
+    const reader = rustCall(() => new addon.PackIngest(pack, coreLimits(limits, meter)));
+    // What the reader has charged that the meter has not: the bases given were charged as
+    // `lookup` read them.
+    let metered = 0;
+    let given = 0;
+
+    const charge = () => {
+      const charged = rustCall(() => reader.charged()) - given;
+
+      meter.charge("bytes", charged - metered);
+      metered = charged;
+    };
+
+    for (;;) {
+      const { objects, next } = rustCall(() => reader.step(STEP_BYTES));
+
+      charge();
+
+      for (const o of objects) {
+        const z = asBuffer(o.body);
+        const delta = o.delta ? { base: o.delta.base, size: o.delta.size, z: asBuffer(o.delta.body) } : undefined;
+
+        await sink({ oid: o.id, type: o.kind, size: o.size, z }, delta, o.data ? asBuffer(o.data) : NO_DATA);
+      }
+
+      if ("done" in next) return next.done;
+
+      if ("need" in next) {
+        const base = await lookup(next.need);
+
+        if (base) {
+          rustCall(() => reader.giveBase(base.type, base.data));
+          given += base.data.length;
+        } else rustCall(() => reader.noBase());
+      }
+    }
+  };
+}
+
+/** What both readings must agree on of an object: its id, type and size, and its delta's base, size and bytes. */
+function objectLine(o: StoredObject, delta: StoredDelta | undefined): string {
+  const arrived = delta ? `delta on ${delta.base}, ${delta.size} bytes, ${createHash("sha1").update(delta.z).digest("hex")}` : "whole";
+
+  return `${o.oid} ${o.type} ${o.size} ${arrived}`;
+}
+
+/** What a reading came to: the pack's count and every object's line, sorted (the two read in different orders). */
+interface Read {
+  count: number;
+  lines: string[];
+}
+
+const readShown = (r: Read) => `${r.count} objects`;
+
+/**
+ * `ingestPack` under `both`: the Rust reads the pack and its objects are stored, then the
+ * TypeScript reads it too and stores nothing; if the store's sink or lookup throws, the reading
+ * stops there and nothing is compared. Otherwise the two must agree on the objects (id, type and
+ * size), each delta's base and bytes, and the count, or both refuse the pack, for a limit or not
+ * alike; a resolved delta's compressed body is not compared (two deflaters). The TypeScript's
+ * reading is charged to a meter of its own with what the request's had left, and asks for its
+ * bases from what the Rust's reading was given, so the request is charged once.
+ */
+export function bothIngestPack(rust: IngestPack, differences: Differences): IngestPack {
+  return async (pack, lookup, sink, limits, meter) => {
+    const left = meter.left("bytes");
+    const given = new Map<string, Resolved | null>();
+    const rustLines: string[] = [];
+    // What the store's own sink and lookup threw: a failure of the store, not of a reading.
+    const stores = new Set<unknown>();
+
+    const storing = async <T>(call: () => Promise<T>) => {
+      try {
+        return await call();
+      } catch (e) {
+        stores.add(e);
+        throw e;
+      }
+    };
+
+    const remembered: Lookup = async (oid) => {
+      const base = await storing(() => lookup(oid));
+
+      given.set(oid, base);
+
+      return base;
+    };
+
+    const r = await settled(() => rust(pack, remembered, async (o, delta, data) => {
+      rustLines.push(objectLine(o, delta));
+      await storing(() => sink(o, delta, data));
+    }, limits, meter));
+
+    // The store failed under the Rust's reading: there is nothing to compare.
+    if (r.threw && stores.has(r.error)) throw r.error;
+
+    const own = new Meter({ bytes: left, items: Infinity, reach: Infinity });
+    const tsLines: string[] = [];
+
+    const replayed: Lookup = async (oid) => {
+      const base = given.has(oid) ? (given.get(oid) ?? null) : await lookup(oid);
+
+      if (base) own.charge("bytes", base.data.length);
+
+      return base;
+    };
+
+    const t = await settled(() => tsIngestPack(pack, replayed, async (o, delta) => void tsLines.push(objectLine(o, delta)), limits, own));
+    const read = (o: Outcome<number>, lines: string[]): Outcome<Read> => (o.threw ? o : { threw: false, value: { count: o.value, lines: lines.toSorted() } });
+    const agree = (a: Read, b: Read) => a.count === b.count && a.lines.length === b.lines.length && a.lines.every((line, i) => line === b.lines[i]);
+    const limit = (o: Outcome<number>) => o.threw && o.error instanceof LimitError;
+    const tRead = read(t, tsLines);
+    const rRead = read(r, rustLines);
+    const differ = t.threw !== r.threw || limit(t) !== limit(r) || (!tRead.threw && !rRead.threw && !agree(tRead.value, rRead.value));
+
+    if (differ) differences.add({ call: "ingestPack", kind: "pack", size: pack.length, ...firstDifference(tRead, rRead) });
+
+    if (r.threw) throw r.error;
+
+    return r.value;
+  };
+}
+
+/** What each implementation answered, as a difference shows it. */
+interface Answers {
+  ts: string;
+  rust: string;
+}
+
+/** The two readings as a difference shows them: what was thrown, or the first object one has and the other has not. */
+function firstDifference(t: Outcome<Read>, r: Outcome<Read>): Answers {
+  if (t.threw || r.threw) return { ts: shown(t, readShown), rust: shown(r, readShown) };
+
+  const i = t.value.lines.findIndex((line, at) => line !== r.value.lines[at]);
+  const at = i < 0 ? t.value.lines.length : i;
+
+  return { ts: `${readShown(t.value)}; ${t.value.lines[at] ?? "no more"}`, rust: `${readShown(r.value)}; ${r.value.lines[at] ?? "no more"}` };
+}
+
+/** A check through the addon: the problem's text, or null; memory or a panic is thrown, never a problem. */
+function rustProblem(check: () => void): string | null {
+  try {
+    check();
+
+    return null;
+  } catch (e) {
+    const error = translated(e instanceof Error ? e : new Error(String(e)));
+
+    if (error instanceof InputError) return error.message;
+
+    throw error;
+  }
 }
 
 async function loadAddon(mode: Mode) {
@@ -106,8 +395,64 @@ const addon = mode === "ts" ? undefined : await loadAddon(mode);
 
 /** The differences found in this process under `both`; none under the other modes. */
 export const differences = new Differences((d) =>
-  process.emitWarning(`hashObject(${d.kind}, ${d.size} bytes): the TypeScript gives ${d.ts}, the Rust ${d.rust}`, { code: "GROVE_FORMAT_DIFFERENCE" }),
+  process.emitWarning(`${d.call}(${d.kind}, ${d.size} bytes): the TypeScript gives ${d.ts}, the Rust ${d.rust}`, { code: "GROVE_FORMAT_DIFFERENCE" }),
 );
 
 /** The id of an object of type `kind` with content `data`, from the implementation GROVE_FORMAT chose. */
 export const hashObject: HashObject = addon === undefined ? tsHashObject : mode === "both" ? both(tsHashObject, addon.hashObject, differences) : addon.hashObject;
+
+/**
+ * Reads a pushed pack and hands every object to `sink`, as pack-read.ts's `ingestPack` does,
+ * from the implementation GROVE_FORMAT chose. The Rust hands a blob's data on empty: the store
+ * keeps only a blob's type.
+ */
+export const ingestPack: IngestPack =
+  addon === undefined ? tsIngestPack : mode === "both" ? bothIngestPack(rustIngestPack(addon), differences) : rustIngestPack(addon);
+
+/** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
+export function fsckObject(type: ObjectType, data: Buffer): string | null {
+  if (addon === undefined) return tsFsckObject(type, data);
+
+  const rust = () => rustProblem(() => addon.checkObject(type, data));
+
+  if (mode !== "both") return rust();
+
+  return compared({ call: "fsckObject", kind: type, size: data.length, agree: sameProblem, show: problemShown }, () => tsFsckObject(type, data), rust, differences);
+}
+
+const specialShown = (files: Special[]) => (files.length ? files.map((f) => `${f.oid} ${f.kind}`).join(", ") : "none");
+
+/** The blobs a well-formed tree names .gitmodules or .gitattributes (as files), whose content git checks too. */
+export function specialFiles(tree: Buffer): Iterable<Special> {
+  if (addon === undefined) return tsSpecialFiles(tree);
+
+  const rust = () => rustCall(() => addon.specialFiles(tree)).map((f) => ({ oid: f.id, kind: f.kind }));
+
+  if (mode !== "both") return rust();
+
+  const agree = (a: Special[], b: Special[]) => specialShown(a) === specialShown(b);
+
+  return compared({ call: "specialFiles", kind: "tree", size: tree.length, agree, show: specialShown }, () => [...tsSpecialFiles(tree)], rust, differences);
+}
+
+/** What a .gitmodules or .gitattributes says that git refuses, or null. */
+export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | null {
+  if (addon === undefined) return tsSpecialFileProblem(kind, blob);
+
+  const rust = () => rustProblem(() => addon.checkSpecial(kind, blob));
+
+  if (mode !== "both") return rust();
+
+  return compared({ call: "specialFileProblem", kind, size: blob.length, agree: sameProblem, show: problemShown }, () => tsSpecialFileProblem(kind, blob), rust, differences);
+}
+
+/** Whether a filesystem reads `name` as `.git`. */
+export function isDotGit(name: Buffer): boolean {
+  if (addon === undefined) return tsIsDotGit(name);
+
+  const rust = () => rustCall(() => addon.isDotGit(name));
+
+  if (mode !== "both") return rust();
+
+  return compared({ call: "isDotGit", kind: "name", size: name.length, agree: (a, b) => a === b, show: String }, () => tsIsDotGit(name), rust, differences);
+}

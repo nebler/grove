@@ -1,9 +1,17 @@
 // The switch between the TypeScript and the Rust format layer (src/format/switch.ts): which
 // values of GROVE_FORMAT it takes, and that under `both` a difference is counted, kept and
-// logged, and never thrown.
+// logged, and never thrown; how a Rust error, the store's limits and a check's problem cross; and
+// a pack's reading under both.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { describe, test } from "node:test";
-import { type Difference, Differences, both, modeOf } from "../src/format/switch.js";
+import { deflateSync } from "node:zlib";
+import { InputError, LimitError } from "../src/errors.js";
+import { hashObject as tsHashObject } from "../src/format/objects.js";
+import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
+import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, modeOf, rustIngestPack, sameProblem, translated } from "../src/format/switch.js";
+import { blobEntry, entryHead, pack } from "./packs.js";
+import { meterOf } from "./repos.js";
 
 const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 const WRONG = "0123456789012345678901234567890123456789";
@@ -48,5 +56,126 @@ describe("both", () => {
     for (let size = 0; size < 101; size++) differ("blob", new Uint8Array(size));
 
     assert.deepEqual({ count: differences.count, kept: differences.last.length, first: differences.last[0]?.size }, { count: 101, kept: 100, first: 1 });
+  });
+});
+
+const addonBuilt = existsSync(new URL("../../../crates/format-napi/grove-format.node", import.meta.url));
+const addon = addonBuilt ? await import("grove-format-napi") : undefined;
+const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
+
+/** An Error as the addon throws one. */
+const fromAddon = (code: string, isLimit: boolean) => Object.assign(new Error(`message of ${code}`), { code, isLimit });
+
+describe("a Rust error in the store", () => {
+  test("is a LimitError over a limit and an InputError for input refused, with the Rust's message and code", () => {
+    const limit = translated(fromAddon("pack.too_many_objects", true));
+    const input = translated(fromAddon("pack.bad_checksum", false));
+
+    assert.ok(limit instanceof LimitError && input instanceof InputError);
+    assert.deepEqual([limit.message, input.message], ["message of pack.too_many_objects", "message of pack.bad_checksum"]);
+    assert.deepEqual(["code" in limit && limit.code, "code" in input && input.code], ["pack.too_many_objects", "pack.bad_checksum"]);
+  });
+
+  test("is neither for memory, a panic, a reader thrown away, a broken invariant or a value the addon can't take", () => {
+    for (const code of ["pack.out_of_memory", "ingest.out_of_memory", "fsck.out_of_memory", "napi.panic", "napi.poisoned", "pack.invariant", "napi.bad_number"]) {
+      const error = translated(fromAddon(code, false));
+
+      assert.ok(!(error instanceof LimitError) && !(error instanceof InputError), code);
+    }
+  });
+});
+
+describe("the core's limits for a push", () => {
+  test("are the per-file limit and count as given, what the meter has left, and 256 MiB of bases", () => {
+    const meter = meterOf({ bytes: 1 << 30 });
+
+    meter.charge("bytes", 100);
+
+    assert.deepEqual(coreLimits({ maxObjectBytes: 32 << 20, maxObjects: 50_000 }, meter), {
+      maxPackBytes: Number.MAX_SAFE_INTEGER,
+      maxObjectBytes: 32 << 20,
+      maxObjects: 50_000,
+      maxTotalBytes: (1 << 30) - 100,
+      maxBaseBytes: 256 << 20,
+    });
+  });
+
+  test("of no limit (Infinity) are the most a JavaScript number counts, and every count a pack's header holds", () => {
+    assert.deepEqual(coreLimits({ maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf()), {
+      maxPackBytes: Number.MAX_SAFE_INTEGER,
+      maxObjectBytes: Number.MAX_SAFE_INTEGER,
+      maxObjects: 2 ** 32 - 1,
+      maxTotalBytes: Number.MAX_SAFE_INTEGER,
+      maxBaseBytes: 256 << 20,
+    });
+  });
+});
+
+describe("a check's problems under both", () => {
+  test("agree when both are none, or the TypeScript's text is the Rust's with the input at fault after it", () => {
+    const cases: [string | null, string | null, boolean][] = [
+      [null, null, true],
+      ["bad mode 100645", "bad mode", true],
+      ["disallowed submodule url: -x", "disallowed submodule url", true],
+      ["missing author line", "missing author line", true],
+      ["date out of range", null, false],
+      ["bad modes", "bad mode", false],
+      ["bad email", "bad name or missing email", false],
+    ];
+
+    assert.deepEqual(cases.map(([ts, rust]) => sameProblem(ts, rust)), cases.map(([, , agree]) => agree));
+  });
+});
+
+describe("ingestPack under both", () => {
+  const blob = Buffer.from("x\n");
+  const oneBlob = pack([blobEntry(blob)]);
+  const limits = { maxObjectBytes: 1 << 20, maxObjects: 10 };
+
+  test("stores what the Rust reads, and counts another object the TypeScript does not read", async () => {
+    const differences = new Differences(() => {});
+    const stored: string[] = [];
+
+    const rust = async (_: Buffer, __: Lookup, sink: Sink) => {
+      await sink({ oid: WRONG, type: "blob", size: 2, z: Buffer.alloc(0) }, undefined, Buffer.alloc(0));
+
+      return 1;
+    };
+
+    const n = await bothIngestPack(rust, differences)(oneBlob, async () => null, async (o) => void stored.push(o.oid), limits, meterOf());
+
+    assert.deepEqual({ n, stored, count: differences.count, call: differences.last[0]?.call }, { n: 1, stored: [WRONG], count: 1, call: "ingestPack" });
+  });
+
+  test("compares nothing when the store's sink throws, and throws what it threw", async () => {
+    const differences = new Differences(() => {});
+    const killed = new Error("killed");
+
+    const rust = async (_: Buffer, __: Lookup, sink: Sink) => {
+      await sink({ oid: WRONG, type: "blob", size: 2, z: Buffer.alloc(0) }, undefined, Buffer.alloc(0));
+
+      return 1;
+    };
+
+    await assert.rejects(bothIngestPack(rust, differences)(oneBlob, async () => null, async () => { throw killed; }, limits, meterOf()), killed);
+    assert.equal(differences.count, 0);
+  });
+
+  test("through the addon reads what the TypeScript reads and charges the meter as it does", { skip: needsAddon }, async () => {
+    if (!addon) return;
+
+    const differences = new Differences(() => {});
+    const [tsMeter, rustMeter] = [meterOf({ bytes: 1 << 20 }), meterOf({ bytes: 1 << 20 })];
+    const tsObjects: string[] = [];
+    const rustObjects: string[] = [];
+    const base = Buffer.from("hello");
+    const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
+    const thin = pack([blobEntry(blob), [entryHead(7, delta.length), Buffer.from(tsHashObject("blob", base), "hex"), deflateSync(delta)]]);
+    const lookup = async () => ({ type: "blob" as const, data: base });
+
+    await tsIngestPack(thin, lookup, async (o) => void tsObjects.push(o.oid), limits, tsMeter);
+    await bothIngestPack(rustIngestPack(addon), differences)(thin, lookup, async (o) => void rustObjects.push(o.oid), limits, rustMeter);
+
+    assert.deepEqual({ objects: rustObjects.toSorted(), left: rustMeter.left("bytes"), differences: differences.count }, { objects: tsObjects.toSorted(), left: tsMeter.left("bytes"), differences: 0 });
   });
 });

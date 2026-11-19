@@ -11,9 +11,9 @@
 // parsed as each kind once in its life.
 import type { Db, Sized } from "./db.js";
 import { LimitError } from "./errors.js";
-import { fsckObject, specialFiles } from "./format/fsck.js";
-import { type SpecialFile, specialFileProblem } from "./format/gitmodules.js";
+import type { SpecialFile } from "./format/gitmodules.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseTag, rawEntries } from "./format/objects.js";
+import { fsckObject, specialFileProblem, specialFiles } from "./format/switch.js";
 import { READ_BATCH, chunks, marks } from "./sql.js";
 import { inflate } from "./storage.js";
 

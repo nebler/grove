@@ -9,7 +9,7 @@ import { PushedObjects } from "./connected.js";
 import type { Db, NewObject } from "./db.js";
 import { LimitError } from "./errors.js";
 import { parseBundle } from "./format/bundle.js";
-import { ingestPack } from "./format/pack-read.js";
+import { ingestPack } from "./format/switch.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 

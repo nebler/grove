@@ -5,8 +5,8 @@
 // as they were; callers' paths (UTF-8 text) become keys with `keyOf`.
 import type { Db } from "./db.js";
 import { MissingObject, NotFoundError } from "./errors.js";
-import { isDotGit } from "./format/dotnames.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
+import { isDotGit } from "./format/switch.js";
 import { isOid } from "./refs.js";
 import { fullRef } from "./storage.js";
 
