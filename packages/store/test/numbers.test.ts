@@ -1,10 +1,12 @@
 // Every number read from what a caller sends is refused before it is used unless it is a safe
 // whole number within its bound: NaN, Infinity, negative, fractional and over-long ones included
 // (review 2026-11-17e, Opus B1: a delta size of NaN turned off the pack's inflate bound).
-// And the pushes the TypeScript reads otherwise than git, each with git's verdict.
+// And the pushes the TypeScript reads otherwise than git, each pushed through Repository.receive
+// beside git's verdict: under GROVE_FORMAT=both each is one of the differences docs/development.md
+// lists in its table.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
 import { applyDelta, readVarint } from "../src/format/delta.js";
@@ -12,9 +14,12 @@ import { hashObject } from "../src/format/objects.js";
 import { fsckObject, ingestPack, modeOf } from "../src/format/switch.js";
 import { readPktLines } from "../src/format/pktline.js";
 import { validRefName } from "../src/refs.js";
+import { Repository } from "../src/repository.js";
+import { type Base, base, gitAccepts, pushAccepts, raw } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf, newRepo } from "./repos.js";
+import { memorySql } from "./sqlite.js";
 
 const ingest = (p: Buffer) => ingestPack(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
 
@@ -40,9 +45,6 @@ describe("numbers read from what callers send", () => {
       ["a delta's size: 149 bytes making NaN", tried(() => readVarint(Buffer.from(NAN_VARINT), 0)), /over 8 bytes/],
       ["a delta's size: 8 bytes past 2^53", tried(() => readVarint(Buffer.from([...Array.from({ length: 7 }, () => 0xff), 0x7f]), 0)), /past 2\^53/],
       ["a delta's result size, when applied", tried(() => applyDelta(Buffer.alloc(0), Buffer.from([0, ...NAN_VARINT]))), /over 8 bytes/],
-      // A size of 9 bytes: git reads one (its object reader stops at 9), and this one says 2^53,
-      // over the limit of a file. The TypeScript stops at 8 bytes; the Rust, as git, at 9.
-      ["a pack entry's size of 9 bytes", tried(() => ingest(pack([[Buffer.from([0xb0, ...Array.from({ length: 7 }, () => 0x80), 1])]]))), RUST ? /an object of 8589934592.0 MiB, over the limit of 32 MiB per file/ : /a number over 8 bytes/],
       ["an ofs-delta's offset over 8 bytes", tried(() => ingest(pack([[entryHead(6, 1), Buffer.from([...Array.from({ length: 8 }, () => 0xff), 1])]]))), /a number over 8 bytes|a distance over 8/],
       // A NaN size, charged, would pass every limit: the 40 entries of zeros after it must never be inflated.
       // git's index-pack reads a delta's size padded with bytes that add no bits (this one is 0),
@@ -60,8 +62,7 @@ describe("numbers read from what callers send", () => {
     const dated = (date: string) => fsckObject("commit", Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${date} +0000\ncommitter a <a> 0 +0000\n`));
 
     assert.equal(dated("9".repeat(1e6)), "date out of range");
-    // 2^63 - 1: git's date_overflows takes it, as the Rust does; the TypeScript refuses it.
-    assert.equal(dated("9223372036854775807"), RUST ? null : "date out of range");
+    // 2^63 - 1, which the TypeScript and the Rust judge differently, is pushed below.
     assert.equal(dated("9223372036854775806"), null);
     assert.equal(validRefName(`refs/heads/${"a".repeat(4086)}`), false, "4,097 bytes");
     assert.equal(validRefName(`refs/heads/${"a".repeat(4085)}`), true);
@@ -69,17 +70,19 @@ describe("numbers read from what callers send", () => {
   });
 });
 
-/** What `ingest` stored of `p`, or what it threw; and whether git indexes `p` and reads `id` back. */
+/**
+ * What a push of `p` through Repository.receive, moving refs/tags/x onto `id`, does: "moved", or
+ * why the pack was refused (what grove logs; the pusher is told only that it was not stored). And
+ * whether git indexes `p` and reads `id` back.
+ */
 async function verdicts(p: Buffer, id: string): Promise<{ grove: string; git: boolean }> {
-  const stored: string[] = [];
-  let grove: string;
+  const refusals: string[] = [];
+  const repo = new Repository(memorySql(), { log: { info: () => {}, warn: (_, fields) => void refusals.push(String(fields?.reason)) } });
 
-  try {
-    await ingestPack(p, async () => null, async (o) => void stored.push(o.oid), { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
-    grove = `stored ${stored.join(" ")}`;
-  } catch (e) {
-    grove = `refused: ${e instanceof Error ? e.message : String(e)}`;
-  }
+  await repo.init({ defaultBranch: "main" });
+
+  const pushed = await repo.receive(p, [{ name: "refs/tags/x", expect: null, to: id }]);
+  const grove = pushed.results[0]?.ok === true ? "moved" : `refused: ${pushed.unpack === "ok" ? pushed.results[0]?.reason : refusals.join("; ")}`;
 
   const git = new Git();
 
@@ -93,7 +96,36 @@ async function verdicts(p: Buffer, id: string): Promise<{ grove: string; git: bo
 }
 
 // Where the Rust follows git and the TypeScript does not: under GROVE_FORMAT=both each of these is
-// one of the differences the suite ends with (docs/development.md names the four).
+// one of the differences the suite ends with (docs/development.md lists them).
+describe("a pack entry's size the TypeScript reads otherwise than git", () => {
+  it("padded to 9 bytes with bytes that add nothing: git reads it (its object reader stops at 9), as the Rust does; the TypeScript refuses it", async () => {
+    // The blob "x": type 3 and size 1, then seven bytes that add nothing and a last that ends it.
+    const p = pack([[Buffer.from([0xb1, ...Array.from({ length: 7 }, () => 0x80), 0]), deflateSync("x")]]);
+
+    assert.deepEqual(await verdicts(p, hashObject("blob", Buffer.from("x"))), {
+      grove: RUST ? "moved" : "refused: pack entry at 12: a number over 8 bytes",
+      git: true,
+    });
+  });
+});
+
+describe("a commit's date the TypeScript reads otherwise than git", () => {
+  const template = new Git();
+  let b: Base;
+
+  before(() => {
+    b = base(template);
+  });
+
+  after(() => template.remove());
+
+  it("2^63 - 1: git takes it (date_overflows allows up to it), as the Rust does; the TypeScript refuses it", async () => {
+    const o = { type: "commit" as const, data: raw(`tree ${b.tree}\nauthor t <t@t> 9223372036854775807 +0000\ncommitter t <t@t> 0 +0000\n\nm\n`) };
+
+    assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: RUST });
+  });
+});
+
 describe("deltas the TypeScript reads otherwise than git", () => {
   const x = Buffer.from("x");
   const base = blobEntry(x);
@@ -106,7 +138,7 @@ describe("deltas the TypeScript reads otherwise than git", () => {
     const empty = hashObject("blob", Buffer.alloc(0));
 
     assert.deepEqual(await verdicts(p, empty), {
-      grove: RUST ? `refused: delta at ${12 + baseLength}: delta of 2 bytes, under the 4 git reads` : `stored ${hashObject("blob", x)} ${empty}`,
+      grove: RUST ? `refused: delta at ${12 + baseLength}: delta of 2 bytes, under the 4 git reads` : "moved",
       git: false,
     });
   });
@@ -118,14 +150,14 @@ describe("deltas the TypeScript reads otherwise than git", () => {
     const xy = hashObject("blob", Buffer.from("xy"));
 
     assert.deepEqual(await verdicts(p, xy), {
-      grove: RUST ? `stored ${hashObject("blob", x)} ${xy}` : "refused: delta size varint over 8 bytes",
+      grove: RUST ? "moved" : "refused: delta size varint over 8 bytes",
       git: true,
     });
   });
 });
 
-// The fifth difference: Node's "ascii" decoding clears each byte's high bit, so the TypeScript
-// reads a signature of \xd0ACK (or P\xc1CK, and so on) as PACK.
+// Node's "ascii" decoding clears each byte's high bit, so the TypeScript reads a signature of
+// \xd0ACK (or P\xc1CK, and so on) as PACK.
 describe("a pack's signature the TypeScript reads otherwise than git", () => {
   it("\\xd0ACK: git refuses it (index-pack: pack signature mismatch), as the Rust does; the TypeScript reads it", async () => {
     const p = pack([blobEntry(Buffer.from("x"))]);
@@ -134,7 +166,7 @@ describe("a pack's signature the TypeScript reads otherwise than git", () => {
     p.set(createHash("sha1").update(p.subarray(0, p.length - 20)).digest(), p.length - 20);
 
     assert.deepEqual(await verdicts(p, hashObject("blob", Buffer.from("x"))), {
-      grove: RUST ? "refused: not a packfile" : `stored ${hashObject("blob", Buffer.from("x"))}`,
+      grove: RUST ? "refused: not a packfile" : "moved",
       git: false,
     });
   });

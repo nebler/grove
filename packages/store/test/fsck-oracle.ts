@@ -88,22 +88,38 @@ async function pooled<T, R>(items: T[], f: (t: T) => Promise<R>): Promise<R[]> {
  * push's own): the two must agree.
  */
 export async function groveAccepts(b: Base, o: Judged): Promise<boolean> {
-  const objects: [ObjectType, Buffer][] = [["blob", BLOB], ["tree", tree([["100644", "a", b.blob]])], ["commit", baseCommit(b.tree)],
-    ...(o.blobs ?? []).map((x): [ObjectType, Buffer] => ["blob", x]), [o.type, o.data]];
+  const stores = memorySql();
 
-  const move = [{ name: "refs/tags/x", expect: null, to: hashObject(o.type, o.data) }];
-  const [stores, pushes] = [memorySql(), memorySql()];
+  await new Repository(stores).init({ defaultBranch: "main" });
 
-  for (const sql of [stores, pushes]) await new Repository(sql).init({ defaultBranch: "main" });
+  for (const [type, data] of objectsOf(b, o)) await stored(stores, type, data);
 
-  for (const [type, data] of objects) await stored(stores, type, data);
-
-  const viaStore = (await new Repository(stores).updateRefs(move)).results[0]?.ok === true;
-  const viaPush = (await new Repository(pushes).receive(pack(objects.map(([t, d]) => [entryHead(TYPE_NUM[t], d.length), deflateSync(d)])), move)).results[0]?.ok === true;
+  const viaStore = (await new Repository(stores).updateRefs(moveTo(o))).results[0]?.ok === true;
+  const viaPush = await pushAccepts(b, o);
 
   if (viaStore !== viaPush) throw new Error(`stored, the check ${viaStore ? "accepts" : "refuses"} it; pushed, it doesn't`);
 
   return viaStore;
+}
+
+/** The objects a case's push holds: the base's, the blobs it names, and the object. */
+const objectsOf = (b: Base, o: Judged): [ObjectType, Buffer][] => [["blob", BLOB], ["tree", tree([["100644", "a", b.blob]])], ["commit", baseCommit(b.tree)],
+  ...(o.blobs ?? []).map((x): [ObjectType, Buffer] => ["blob", x]), [o.type, o.data]];
+
+const moveTo = (o: Judged) => [{ name: "refs/tags/x", expect: null, to: hashObject(o.type, o.data) }];
+
+/**
+ * grove's verdict on a push alone: does Repository.receive, given a pack of the case's objects,
+ * move a ref onto the object? A test that must ask the format layer once a case (under
+ * GROVE_FORMAT=both, so that each difference is counted once) asks this rather than groveAccepts.
+ */
+export async function pushAccepts(b: Base, o: Judged): Promise<boolean> {
+  const sql = memorySql();
+  const repo = new Repository(sql);
+
+  await repo.init({ defaultBranch: "main" });
+
+  return (await repo.receive(pack(objectsOf(b, o).map(([t, d]) => [entryHead(TYPE_NUM[t], d.length), deflateSync(d)])), moveTo(o))).results[0]?.ok === true;
 }
 
 /** The cases where grove's verdict isn't git's, given each case's name and the verdicts it should have. */
