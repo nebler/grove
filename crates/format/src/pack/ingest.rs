@@ -20,10 +20,13 @@
 //! - the inflated bytes of a commit, a tree or a tag. A blob's are never kept: a store keeps
 //!   only a blob's type for the check, and a blob may be as large as the per-file limit.
 //!
-//! What a step holds, beside what the reader holds (its copy of the pack, its index of the
-//! entries and the bases its deltas still need, all bounded by [`Limits`]): the
-//! batch it returns, whose bytes come to at most the budget unless it is one object alone; and
-//! at most one object held back for the next step, when it did not fit the batch.
+//! What a step does and holds, beside what the reader holds (its copy of the pack, its index of
+//! the entries and the bases its deltas still need, all bounded by [`Limits`]): it makes the
+//! objects of the batch it returns, whose cost ([`Ingested::bytes`]: each object's bytes kept
+//! and its size inflated, which the step made whether it keeps it or not) comes to at most the
+//! budget unless the batch is one object alone; and it holds at most one object back for the
+//! next step, when it did not fit the batch. So a step's work is bounded by its budget and one
+//! object, however far its objects inflate.
 //!
 //! The reader, and with it the copy of the pack, is dropped as soon as the read ends: when a
 //! step returns [`Next::Done`], or when any call fails, since the error stays. So a binding
@@ -138,13 +141,14 @@ impl Content {
 }
 
 impl Ingested {
-    /// The bytes it holds, as a batch counts them: its compressed bytes, its delta's and its
-    /// inflated ones. `None` past the address space, which no object reaches.
+    /// What it costs a batch: its compressed bytes, its delta's, and its size inflated. The
+    /// step made the inflated bytes of every object, a blob's too, which it then dropped, so a
+    /// blob that inflates far beyond its stream costs what inflating it did. `None` past the
+    /// address space, which no object reaches.
     pub fn bytes(&self) -> Option<usize> {
         let delta = self.delta.as_ref().map_or(0, |d| d.z.len());
-        let data = self.content.data().map_or(0, <[u8]>::len);
 
-        self.z.len().checked_add(delta)?.checked_add(data)
+        self.z.len().checked_add(delta)?.checked_add(self.size)
     }
 }
 
@@ -239,11 +243,11 @@ impl Ingest {
         })
     }
 
-    /// Reads on and returns the objects made ready, until their bytes ([`Ingested::bytes`])
-    /// reach `budget`, a base is needed, or the pack ends. A batch's bytes are at most `budget`,
+    /// Reads on and returns the objects made ready, until their cost ([`Ingested::bytes`])
+    /// reaches `budget`, a base is needed, or the pack ends. A batch's cost is at most `budget`,
     /// unless it is one object alone: an object that would take a batch over `budget` is held
-    /// back to start the next one, and an object larger than `budget` comes in a batch of its
-    /// own. A budget of 0 gives one object a batch.
+    /// back to start the next one, and an object that costs more than `budget` comes in a batch
+    /// of its own. A budget of 0 gives one object a batch.
     ///
     /// # Errors
     ///

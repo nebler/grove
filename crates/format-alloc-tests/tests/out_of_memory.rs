@@ -902,7 +902,8 @@ fn a_batch_it_cannot_hold_is_out_of_memory() {
     );
 }
 
-// What a step holds beside the reader: its batch, at most the budget, and one object held back.
+// What a step holds beside the reader: its batch, which costs at most the budget, and one object
+// held back.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
@@ -927,14 +928,15 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
         .collect();
     let pack = write_pack(&entries, true);
     let one = streams[0].len();
-    let budget = one * 7 / 2;
+    // An object costs its stream and its 64 KiB inflated: three fit.
+    let budget = (one + (64 << 10)) * 7 / 2;
     let mut ingest = Ingest::new(&pack, NO_LIMITS).unwrap();
     let mut batches = 0;
 
     loop {
         let (batch, count) = counting(|| ingest.step(budget).unwrap());
         let Batch { objects, next } = batch;
-        let bytes: usize = objects.iter().map(|o| o.z.len()).sum();
+        let bytes: usize = objects.iter().map(|o| o.bytes().unwrap()).sum();
         // The step that ends the read frees the reader's copy of the pack: more than it made.
         let held = count.allocated.saturating_sub(count.freed);
 

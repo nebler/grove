@@ -46,8 +46,9 @@ fn stored(data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_budget_makes_the_batches_written_here() {
-    // Blobs a, b and c keep 100, 200 and 300 bytes (a blob keeps only its stream); the tree
-    // keeps its 40-byte stream and its 29 bytes.
+    // Blobs a, b and c cost 189, 389 and 589: their 100, 200 and 300 bytes of stream, which a
+    // blob keeps, and their 89, 189 and 289 inflated, which it does not. The tree costs its
+    // 40-byte stream and its 29 bytes.
     let blob = |len: usize| vec![b'a' + (len % 26) as u8; len];
     let (a, b, c) = (blob(89), blob(189), blob(289));
     let tree = [&b"100644 a\0"[..], &hash(ObjectType::Blob, &a).0].concat();
@@ -86,10 +87,10 @@ fn a_budget_makes_the_batches_written_here() {
             (vec![], Next::Done(4)),
         ]
     );
-    assert_eq!(batches(pack.len()), [(vec![a, b, t, c], Next::Done(4))]);
-    // The largest object's: a and b fill it; the tree, then c, would go over.
+    assert_eq!(batches(usize::MAX), [(vec![a, b, t, c], Next::Done(4))]);
+    // The costliest object's: a and b fill it; the tree, then c, would go over.
     assert_eq!(
-        batches(300),
+        batches(589),
         [
             (vec![a, b], Next::More),
             (vec![t], Next::More),
@@ -97,9 +98,9 @@ fn a_budget_makes_the_batches_written_here() {
             (vec![], Next::Done(4)),
         ]
     );
-    // Under the largest: b and the tree come to 269, over it, and c comes alone.
+    // Under the costliest: b and the tree come to 458, over it, and c comes alone.
     assert_eq!(
-        batches(250),
+        batches(400),
         [
             (vec![a], Next::More),
             (vec![b], Next::More),
@@ -109,11 +110,40 @@ fn a_budget_makes_the_batches_written_here() {
         ]
     );
     assert_eq!(
-        batches(269),
+        batches(458),
         [
             (vec![a], Next::More),
             (vec![b, t], Next::More),
             (vec![c], Next::More),
+            (vec![], Next::Done(4)),
+        ]
+    );
+}
+
+#[test]
+fn a_blob_that_inflates_far_beyond_its_stream_costs_a_batch_its_inflated_size() {
+    // 1 MiB of zeros deflates to about 1 KiB: four of them fill no batch of 64 KiB by their
+    // streams, but each costs a batch of its own by what it inflates to.
+    let zeros = vec![0; 1 << 20];
+    let z = grove_format::zlib::deflate(&zeros).unwrap();
+    let blob = Entry::Whole {
+        id: hash(ObjectType::Blob, &zeros),
+        kind: ObjectType::Blob,
+        size: zeros.len(),
+        z: &z,
+    };
+    let pack = write_pack(&[blob; 4], false);
+    let id = hash(ObjectType::Blob, &zeros);
+    let read = ingest_all(&pack, &BTreeMap::new(), 64 << 10).unwrap();
+
+    assert!(4 * z.len() < 64 << 10, "{} bytes of stream", z.len());
+    assert_eq!(
+        read.batches,
+        [
+            (vec![id], Next::More),
+            (vec![id], Next::More),
+            (vec![id], Next::More),
+            (vec![id], Next::More),
             (vec![], Next::Done(4)),
         ]
     );
