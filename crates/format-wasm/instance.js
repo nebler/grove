@@ -36,6 +36,12 @@ function unshared(bytes) {
     return bytes;
   }
 
+  // An ArrayBuffer, as nearly every buffer is, needs no more: the check below throws for one, and
+  // an exception on every call doubled the time to hash a small blob. A SharedArrayBuffer whose
+  // prototype was made ArrayBuffer's would pass here, which is harmless in this binding: it reads
+  // a copy of the bytes, as it reads every buffer.
+  if (buffer instanceof ArrayBuffer) return bytes;
+
   try {
     sharedLength.call(buffer);
   } catch {

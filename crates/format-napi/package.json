@@ -19,6 +19,7 @@
     "test": "GROVE_BINDING=napi tsx --test '../../test/bindings/*.test.ts' 'test/*.test.ts'",
     "bench": "tsx scripts/bench.ts",
     "bench:ingest": "tsx scripts/ingest-bench.ts",
+    "bench:bindings": "tsx scripts/bindings-bench.ts",
     "memory:hostile": "tsx scripts/hostile-memory.ts"
   }
 }
