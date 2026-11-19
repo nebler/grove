@@ -18,7 +18,7 @@ export function hashObject(kind: Kind, data: Uint8Array): string;
 /** Checks a commit, tree or tag as `git fsck --strict` does; throws the first problem (codes `fsck.*`). A blob passes. */
 export function checkObject(kind: Kind, data: Uint8Array): void;
 
-/** The blobs a tree names `.gitmodules` or `.gitattributes` (as any filesystem reads those names), and not as links. */
+/** The blobs a tree names `.gitmodules` or `.gitattributes` (as any filesystem reads those names), and not as links. Throws `napi.out_of_memory`, blamed on the host, if their list cannot be held. */
 export function specialFiles(tree: Uint8Array): { id: string; kind: "gitmodules" | "gitattributes" }[];
 
 /** Checks `blob` as the special file `kind`; throws the first problem. */

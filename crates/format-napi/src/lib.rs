@@ -28,12 +28,15 @@
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given); the loader refuses bytes over a
 //! `SharedArrayBuffer` before they get here ([`read`] says why there).
-//! No JavaScript runs between the addon taking a buffer's address and the copy: the constructor
-//! takes its limits, whose getters a caller may write, before the pack. Bytes going out are
-//! moved, not copied here: each `Vec` the core returns becomes the memory of a JavaScript
-//! `ArrayBuffer`, which frees it when collected. The core hands on every vector with a capacity
-//! of its length, having copied it, fallibly, where it had allocated more (a deflated body, an
-//! inflated object's spare byte), so JavaScript holds no room it cannot see.
+//! Nothing that can run JavaScript happens while a slice of JavaScript's bytes is alive, since
+//! JavaScript could detach the buffer under it: inside [`read`]'s borrow only the core runs and
+//! only Rust values are made (an answer, a core error kept as a value, a list of special files),
+//! and JavaScript values are made after it ends. So the constructor takes its limits, whose
+//! getters a caller may write, before the pack. Bytes going out are moved, not copied here:
+//! each `Vec` the core returns becomes the memory of a JavaScript `ArrayBuffer`, which frees it
+//! when collected. The core hands on every vector with a capacity of its length, having copied
+//! it, fallibly, where it had allocated more (a deflated body, an inflated object's spare byte),
+//! so JavaScript holds no room it cannot see.
 //!
 //! What the addon allocates in Rust beside the core (whose allocations AGENTS.md states): napi's
 //! glue makes a `String` of a type's or a special file's name (which the store passes, at most
@@ -48,6 +51,8 @@
 //! pack's objects; for each non-empty byte vector it hands out, a box of 16 bytes
 //! (`Env::create_arraybuffer_with_data`; up to three an object, so a batch's are bounded by its
 //! objects, which its budget bounds), freed with the vector when V8 collects its `ArrayBuffer`;
+//! for `specialFiles`, the list of a tree's special files, grown fallibly one entry a special
+//! file (so bounded by the tree's entries) and freed before the call returns;
 //! and an error or a panic, its message. No id or type name is written to the heap: each is made
 //! a JavaScript string from the stack or a static name.
 //!
@@ -58,7 +63,7 @@
 //! bytes for each byte vector handed out and nothing else. The rest of the list rests on reading
 //! napi-rs 2.16.17's source, at the functions named.
 
-use grove_format::fsck::{self, Special};
+use grove_format::fsck::{self, Special, SpecialFile};
 use grove_format::object::{ObjectType, hash};
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use grove_format::{Blame, CodedError};
@@ -70,6 +75,7 @@ use napi::{
 use napi_derive::napi;
 use std::any::Any;
 use std::cell::{Cell, RefCell, RefMut};
+use std::convert::Infallible;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -92,9 +98,9 @@ pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsStrin
     unwound(env, || {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
 
-        read(data, |data| {
-            env.create_string_latin1(&hash(kind, data).hex())
-        })
+        let id = read(data, |data| hash(kind, data))?;
+
+        env.create_string_latin1(&id.hex())
     })
 }
 
@@ -105,9 +111,7 @@ pub fn check_object(env: Env, kind: String, data: JsTypedArray) -> Result<()> {
     unwound(env, || {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
 
-        read(data, |data| {
-            fsck::check(kind, data).map_err(|e| thrown(env, &e))
-        })
+        read(data, |data| fsck::check(kind, data))?.map_err(|e| thrown(env, &e))
     })
 }
 
@@ -116,22 +120,35 @@ pub fn check_object(env: Env, kind: String, data: JsTypedArray) -> Result<()> {
 #[napi]
 pub fn special_files(env: Env, tree: JsTypedArray) -> Result<JsObject> {
     unwound(env, || {
-        read(tree, |tree| {
-            let (id, kind) = (key(env, "id")?, key(env, "kind")?);
-            let mut files = env.create_empty_array()?;
+        let list = read(tree, special_list)?.map_err(|e| thrown(env, &e))?;
+        let (id, kind) = (key(env, "id")?, key(env, "kind")?);
+        let mut files = env.create_empty_array()?;
 
-            for (at, f) in fsck::special_files(tree).enumerate() {
-                let at = index(env, at)?;
-                let mut file = env.create_object()?;
+        for (at, f) in list.into_iter().enumerate() {
+            let at = index(env, at)?;
+            let mut file = env.create_object()?;
 
-                file.set_property(id, env.create_string_latin1(&f.id.hex())?)?;
-                file.set_property(kind, key(env, special_name(f.kind))?)?;
-                files.set_element(at, file)?;
-            }
+            file.set_property(id, env.create_string_latin1(&f.id.hex())?)?;
+            file.set_property(kind, key(env, special_name(f.kind))?)?;
+            files.set_element(at, file)?;
+        }
 
-            Ok(files)
-        })
+        Ok(files)
     })
+}
+
+/// Every special file of `tree`, listed before any is made a JavaScript value: setting their
+/// properties may run JavaScript, which must not find `tree` still borrowed. The list grows one
+/// entry at a time, fallibly; the tree's entries bound it.
+fn special_list(tree: &[u8]) -> StdResult<Vec<SpecialFile>, Fault> {
+    let mut list = Vec::new();
+
+    for f in fsck::special_files(tree) {
+        list.try_reserve(1).map_err(|_| Fault::OutOfMemory)?;
+        list.push(f);
+    }
+
+    Ok(list)
 }
 
 /// Checks `blob` as the special file `kind` (`gitmodules` or `gitattributes`); throws the first
@@ -141,9 +158,7 @@ pub fn check_special(env: Env, kind: String, blob: JsTypedArray) -> Result<()> {
     unwound(env, || {
         let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
 
-        read(blob, |blob| {
-            fsck::check_special(kind, blob).map_err(|e| thrown(env, &e))
-        })
+        read(blob, |blob| fsck::check_special(kind, blob))?.map_err(|e| thrown(env, &e))
     })
 }
 
@@ -151,12 +166,19 @@ pub fn check_special(env: Env, kind: String, blob: JsTypedArray) -> Result<()> {
 #[napi]
 pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
     unwound(env, || {
-        read(name, |name| env.get_boolean(fsck::is_dot_git(name)))
+        let is = read(name, fsck::is_dot_git)?;
+
+        env.get_boolean(is)
     })
 }
 
 /// Runs `call` on the bytes of `array`, a `Uint8Array` (a Node `Buffer` too), where JavaScript
-/// holds them: they are only ours until this call returns, and nothing keeps them. Read through
+/// holds them: they are only ours until this call returns, and nothing keeps them. Nothing that
+/// can run JavaScript may happen in `call` (JavaScript could detach the buffer under the slice),
+/// so what it returns is `Send`, which none of napi's `Js` values (`JsObject`, `JsString`, ...) is,
+/// each holding V8's raw pointers: `call` runs the core and returns Rust values, and the caller
+/// makes JavaScript values of them after. The bound does not catch everything: napi's `Error`
+/// is `Send` all the same, so `call` returns no napi `Result`. Read through
 /// napi's `JsTypedArray`, which allocates nothing in Rust (its `Uint8Array` allocates an `Arc` for
 /// each argument). A typed array of another kind is refused as napi's own glue
 /// refuses an argument of the wrong type, with its status (`InvalidArg`) and no `blame`.
@@ -164,7 +186,7 @@ pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
 /// One over a `SharedArrayBuffer` is not refused here: napi-rs 2 cannot tell its buffer from an
 /// `ArrayBuffer` (Node 24's `napi_get_arraybuffer_info` reads either), so the loader, `index.js`,
 /// refuses it before the addon is called.
-fn read<T>(array: JsTypedArray, call: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+fn read<T: Send>(array: JsTypedArray, call: impl FnOnce(&[u8]) -> T) -> Result<T> {
     let wrong = |what| Error::new(Status::InvalidArg, what);
     let JsTypedArrayValue {
         arraybuffer,
@@ -184,7 +206,7 @@ fn read<T>(array: JsTypedArray, call: impl FnOnce(&[u8]) -> Result<T>) -> Result
         .and_then(|end| buffer.get(byte_offset..end))
         .ok_or_else(|| wrong("a Uint8Array that ends past its buffer"))?;
 
-    call(bytes)
+    Ok(call(bytes))
 }
 
 /// The limits of a read, each a whole number from 0 to 2^53 - 1 that fits the core's field:
@@ -245,7 +267,7 @@ impl PackIngest {
         unwound(env, || {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
             // The core copies the pack before anything else.
-            let ingest = read(pack, |pack| Ok(Ingest::new(pack, limits)))?;
+            let ingest = read(pack, |pack| Ingest::new(pack, limits))?;
             let this = Self {
                 charged: Cell::new(ingest.charged()),
                 state: RefCell::new(State::Open(ingest)),
@@ -280,13 +302,19 @@ impl PackIngest {
     pub fn give_base(&self, env: Env, kind: String, data: JsTypedArray) -> Result<()> {
         unwound(env, || {
             let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-
-            // The core copies what it keeps.
-            read(data, |data| {
-                self.call(env, |ingest| {
-                    ingest.give_base(kind, data).map_err(Failed::Core)
+            // Taken before the bytes are, so that a busy reader's error is made with no borrow
+            // of them, and held to the end, as in `call`.
+            let mut state = self.entered(env)?;
+            // The core copies what it keeps; its error is made a JavaScript `Error` after.
+            let called = read(data, |data| {
+                self.run(&mut state, |ingest| {
+                    ingest
+                        .give_base(kind, data)
+                        .map_err(Failed::<Infallible>::Core)
                 })
-            })
+            })?;
+
+            self.answer(env, &mut state, called)
         })
     }
 
@@ -339,9 +367,9 @@ impl PackIngest {
             .map_err(|_| thrown(env, &Fault::Busy))
     }
 
-    /// Runs `call` on the kept reader, translating its error, a panic in it and a reader thrown
-    /// away or closed into JavaScript errors; then tells V8 what is held now, since the read may
-    /// have ended and the core dropped its copy of the pack.
+    /// Runs `call` on the kept reader ([`Self::run`]) and makes what it came to a JavaScript
+    /// value or `Error`, its error, a panic in it and a reader thrown away or closed alike
+    /// ([`Self::answer`]).
     fn call<T>(
         &self,
         env: Env,
@@ -350,22 +378,47 @@ impl PackIngest {
         // Held to the end: JavaScript that runs below (as the batch or an error is made) and
         // calls this reader finds it taken.
         let mut state = self.entered(env)?;
+        let called = self.run(&mut state, call);
+
+        self.answer(env, &mut state, called)
+    }
+
+    /// Runs `call` on the reader in `state`, this object's, which the caller has borrowed, in
+    /// [`guarded`], and keeps what the reader has charged. Makes no JavaScript value of its own,
+    /// so it can run while bytes JavaScript handed in are borrowed (`give_base`).
+    fn run<T, E>(
+        &self,
+        state: &mut State,
+        call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<E>>,
+    ) -> Called<T, E> {
         let mut charged = self.charged.get();
-        let called = guarded(&mut state, &mut charged, call);
+        let called = guarded(state, &mut charged, call);
 
         self.charged.set(charged);
 
+        called
+    }
+
+    /// What a call on the reader in `state` came to, made a JavaScript value or `Error`; then
+    /// tells V8 what is held now, since the read may have ended and the core dropped its copy of
+    /// the pack.
+    fn answer<T, E: Into<Error>>(
+        &self,
+        env: Env,
+        state: &mut State,
+        called: Called<T, E>,
+    ) -> Result<T> {
         let called = match called {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
-            Called::Returned(Err(Failed::Handing(e))) => Err(e),
+            Called::Returned(Err(Failed::Handing(e))) => Err(e.into()),
             Called::Panicked(message) => Err(error(env, PANIC, None, Blame::Host, false, &message)),
             Called::Poisoned => Err(thrown(env, &Fault::Poisoned)),
             Called::Closed => Err(thrown(env, &Fault::Closed)),
         };
 
         // An answer V8 cannot be told of is lost with the call's value: thrown away.
-        if let Err(e) = self.tell(env, &state) {
+        if let Err(e) = self.tell(env, state) {
             *state = State::Poisoned;
             return Err(e);
         }
@@ -757,8 +810,8 @@ fn special_name(kind: Special) -> &'static str {
     }
 }
 
-/// What the addon itself refuses: a value JavaScript gave that has no core value, and a reader
-/// thrown away or closed. None is a limit.
+/// What the addon itself refuses: a value JavaScript gave that has no core value, a reader
+/// thrown away or closed, and memory the host could not give. None is a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
     /// A number that is not a whole number from 0 to 2^53 - 1, or more than its field holds.
@@ -773,6 +826,8 @@ enum Fault {
     Closed,
     /// A `PackIngest` called while a call on it was still running, from JavaScript that call ran.
     Busy,
+    /// No memory for the list of a tree's special files.
+    OutOfMemory,
 }
 
 impl fmt::Display for Fault {
@@ -793,6 +848,7 @@ impl fmt::Display for Fault {
                 f,
                 "this PackIngest was called while a call on it was still running"
             ),
+            Self::OutOfMemory => write!(f, "no memory to list a tree's special files"),
         }
     }
 }
@@ -808,6 +864,7 @@ impl CodedError for Fault {
             Self::Poisoned => "napi.poisoned",
             Self::Closed => "napi.closed",
             Self::Busy => "napi.busy",
+            Self::OutOfMemory => "napi.out_of_memory",
         }
     }
 
@@ -819,8 +876,8 @@ impl CodedError for Fault {
         false
     }
 
-    // A value the store should not have passed (a number, a type's or a special file's name) or
-    // a reader it should not call: its own.
+    // A value the store should not have passed (a number, a type's or a special file's name), a
+    // reader it should not call, or memory it could not give: its own.
     fn blame(&self) -> Blame {
         match self {
             Self::BadNumber { .. }
@@ -828,7 +885,8 @@ impl CodedError for Fault {
             | Self::BadSpecial
             | Self::Poisoned
             | Self::Closed
-            | Self::Busy => Blame::Host,
+            | Self::Busy
+            | Self::OutOfMemory => Blame::Host,
         }
     }
 }
@@ -1110,6 +1168,45 @@ mod tests {
     }
 
     #[test]
+    fn a_trees_special_files_are_all_listed_before_one_is_handed_on_and_no_room_is_out_of_memory() {
+        use grove_format::object::ObjectId;
+        use grove_format_alloc_tests::refusing;
+
+        // Three special files among other entries, written as a tree's bytes.
+        let entries: [(&str, &[u8], u8); 5] = [
+            ("100644", b".gitattributes", 1),
+            ("100644", b"a", 2),
+            ("100644", b".GITMODULES", 3),
+            ("40000", b"b", 4),
+            ("100644", b"gitmod~1", 5),
+        ];
+        let mut tree = Vec::new();
+
+        for (mode, name, id) in entries {
+            tree.extend([mode.as_bytes(), b" ", name, b"\0", &[id; 20]].concat());
+        }
+
+        let file = |id, kind| SpecialFile {
+            id: ObjectId([id; 20]),
+            kind,
+        };
+
+        // The whole list is a value of its own: the borrow of the tree has ended when it returns.
+        assert_eq!(
+            special_list(&tree),
+            Ok(vec![
+                file(1, Special::Gitattributes),
+                file(3, Special::Gitmodules),
+                file(5, Special::Gitmodules),
+            ])
+        );
+        assert_eq!(
+            refusing(1, 0, || special_list(&tree)),
+            Err(Fault::OutOfMemory)
+        );
+    }
+
+    #[test]
     fn a_closed_reader_stays_closed() {
         let mut state = State::Closed;
         let mut charged = 0;
@@ -1129,6 +1226,7 @@ mod tests {
             Fault::Poisoned,
             Fault::Closed,
             Fault::Busy,
+            Fault::OutOfMemory,
         ];
 
         for f in faults {

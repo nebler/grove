@@ -99,6 +99,136 @@ describe("the addon's special files and names", { skip }, () => {
   });
 });
 
+/** A special file as specialFiles gives it. */
+interface Special {
+  id: string;
+  kind: "gitmodules" | "gitattributes";
+}
+
+/** An Error's fields as answerOf reads them, each "absent" if the Error lacks it. */
+interface Thrown {
+  code: string;
+  causeCode: string;
+  blame: string;
+  isLimit: string;
+  message: string;
+}
+
+/** What a call gave. */
+type Answer = Special[] | "nothing thrown" | Thrown;
+
+/** What a call gave while a setter could move its bytes, and whether one ran. */
+interface Moved {
+  answer: Answer;
+  moved: boolean;
+}
+
+describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
+  // Every name the addon sets a property of on the way out (a special file's, an Error's, and
+  // what napi_create_error sets with a code), and the indices of an array it fills.
+  const names = ["id", "kind", "code", "causeCode", "blame", "isLimit", ...Array.from({ length: 8 }, (_, i) => String(i))];
+
+  /** What `call` gives: the special files, nothing (a check that passed), or the Error it threw, every field the addon sets on one (its own, not a setter's on Object.prototype). */
+  function answerOf(call: () => Special[] | void): Answer {
+    try {
+      return call() ?? "nothing thrown";
+    } catch (e) {
+      if (!(e instanceof Error)) throw e;
+
+      return {
+        code: Object.hasOwn(e, "code") && "code" in e ? String(e.code) : "absent",
+        causeCode: Object.hasOwn(e, "causeCode") && "causeCode" in e ? String(e.causeCode) : "absent",
+        blame: Object.hasOwn(e, "blame") && "blame" in e ? String(e.blame) : "absent",
+        isLimit: Object.hasOwn(e, "isLimit") && "isLimit" in e ? String(e.isLimit) : "absent",
+        message: e.message,
+      };
+    }
+  }
+
+  /**
+   * What `call` gives of a fresh copy of `bytes`, and whether a setter ran, while Object.prototype
+   * has a setter for each of `names` that, the first time any runs, transfers the copy's
+   * ArrayBuffer and fills the memory it moved to with zeros (V8 moves a buffer of the same length
+   * without copying it: a slice the addon still held would read the zeros); then defines the
+   * property, as setting it would have. Object.prototype is restored whatever happens.
+   */
+  function moving(bytes: Uint8Array, call: (b: Uint8Array) => Special[] | void): Moved {
+    const copy = new Uint8Array(bytes);
+    let moved = false;
+
+    try {
+      for (const name of names) {
+        Object.defineProperty(Object.prototype, name, {
+          configurable: true,
+          set(this: Special | Special[] | Error, value: string | boolean | Special) {
+            if (!moved && copy.buffer instanceof ArrayBuffer) {
+              moved = true;
+              new Uint8Array(copy.buffer.transfer()).fill(0);
+            }
+
+            Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+          },
+        });
+      }
+
+      const answer = answerOf(() => call(copy));
+
+      return { answer, moved };
+    } finally {
+      for (const name of names) Reflect.deleteProperty(Object.prototype, name);
+    }
+  }
+
+  test("changes no answer and no error of specialFiles, the checks or giveBase: each reads the bytes before it makes a JavaScript value", () => {
+    if (!addon) return;
+
+    const { PackIngest } = addon;
+
+    const several = tree([
+      ["100644", ".GITMODULES", blob],
+      ["100644", ".gitattributes", "2".repeat(40)],
+      ["100644", "a", "5".repeat(40)],
+      ["100644", "gitmod~1", "4".repeat(40)],
+      ["100644", "b", "6".repeat(40)],
+      ["100644", ".gitmodules", "7".repeat(40)],
+      ["40000", "c", "8".repeat(40)],
+      ["100644", ".gitattributes", "9".repeat(40)],
+    ]);
+
+    const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+
+    const calls: [string, Uint8Array, (b: Uint8Array) => Special[] | void][] = [
+      ["specialFiles", several, (b) => addon.specialFiles(b)],
+      ["checkObject, a tree out of order", tree([["100644", "b", blob], ["100644", "a", blob]]), (b) => addon.checkObject("tree", b)],
+      ["checkObject, a commit without an author", commit(`tree ${baseTree}\ncommitter ${who}`), (b) => addon.checkObject("commit", b)],
+      ["checkSpecial", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n'), (b) => addon.checkSpecial("gitmodules", b)],
+      ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
+    ];
+
+    const plain = calls.map(([what, bytes, call]) => [what, answerOf(() => call(new Uint8Array(bytes)))]);
+
+    const withSetters = calls.map(([what, bytes, call]) => {
+      const { answer, moved } = moving(bytes, call);
+
+      assert.ok(moved, `no setter ran in ${what}`);
+
+      return [what, answer];
+    });
+
+    assert.deepEqual(withSetters, plain);
+    assert.deepEqual(plain[0], [
+      "specialFiles",
+      [
+        { id: blob, kind: "gitmodules" },
+        { id: "2".repeat(40), kind: "gitattributes" },
+        { id: "4".repeat(40), kind: "gitmodules" },
+        { id: "7".repeat(40), kind: "gitmodules" },
+        { id: "9".repeat(40), kind: "gitattributes" },
+      ],
+    ]);
+  });
+});
+
 describe("bytes over a SharedArrayBuffer", { skip }, () => {
   test("are refused at every export that takes bytes, with napi.shared_buffer blamed on the host; the same bytes in an ArrayBuffer, or a Buffer, are read", () => {
     if (!addon) return;
