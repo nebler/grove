@@ -126,6 +126,10 @@ const DIFFERS: [string, Buffer][] = [
   ["git differs: a form feed before a section header", modules('\x0c[submodule ".."]\n\tpath = x\n')],
   ["git differs: an escaped newline before a relative url's colon", modules('[submodule "x"]\n\turl = ../x%0a:evil\n')],
   ["git differs: 0xff after a url going above its root", modules('[submodule "x"]\n\turl = https://h/..\xff\n')],
+  ["git differs: an http:: url of a file:// url without a host", modules('[submodule "x"]\n\turl = http::file:///x\n')],
+  ["git differs: an http:: url of file:// alone", modules('[submodule "x"]\n\turl = http::file://\n')],
+  ["git differs: an escaped newline in a segment a .. removes", modules('[submodule "x"]\n\turl = https://h/a%0a/../x\n')],
+  ["git differs: an escaped newline in the last segment but a .. that removes it", modules('[submodule "x"]\n\turl = https://h/a%0a/..\n')],
 ];
 
 for (const [what, b] of DIFFERS) add(what, "gitmodules", b, specialFileProblem("gitmodules", b));

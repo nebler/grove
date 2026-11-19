@@ -17,8 +17,11 @@
 //!
 //! Where git and the TypeScript differ, this follows git: it takes a date of 2^63 - 1, which
 //! git's `date_overflows` takes; it reads a vertical tab and a form feed in a `.gitmodules` as
-//! any other byte, as git's `isspace` does; and it leaves an escape before a relative url's
-//! first colon undecoded, as git's `url_decode` does.
+//! any other byte, as git's `isspace` does; it leaves an escape before a relative url's first
+//! colon undecoded, as git's `url_decode` does; it takes a `file://` url without a host behind
+//! `http::`, as git's `url_normalize` does; and it takes an escaped newline in a url's path
+//! segment that a later `..` removes, as git, which looks for a newline once it has
+//! normalized the url, does.
 //!
 //! In a few corners this is stricter than git, as the TypeScript is:
 //!

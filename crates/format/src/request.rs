@@ -37,6 +37,10 @@
 //! included; this reads them as git does. git also reads an id's hex digits in either case,
 //! and reads only the 40 digits of a want or a have, ignoring what follows; so does this.
 //!
+//! Where else the TypeScript differs, this follows git too: it reads a push's `shallow` lines,
+//! which the TypeScript refuses, and does not let a push make a ref of one part under `refs/`
+//! (`refs/foo`), which the TypeScript allows.
+//!
 //! Everything a parse returns borrows from the lines (`'a`), but for the ids, which are
 //! parsed out, and the lists of them, which the caller owns.
 

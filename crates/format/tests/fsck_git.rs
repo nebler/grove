@@ -502,6 +502,23 @@ const MODULES: &[(&str, &[u8])] = &[
     ("a form feed before a section header", b"\x0c[submodule \"..\"]\n\tpath = x\n"),
     ("an escaped newline before a relative url's colon", b"[submodule \"x\"]\n\turl = ../x%0a:evil\n"),
     ("0xff after a url going above its root", b"[submodule \"x\"]\n\turl = https://h/..\xff\n"),
+    ("an http:: url of a file:// url without a host", b"[submodule \"x\"]\n\turl = http::file:///x\n"),
+    ("an http:: url of file:// alone", b"[submodule \"x\"]\n\turl = http::file://\n"),
+    ("an https:: url of a FILE:// url with a user and no host", b"[submodule \"x\"]\n\turl = https::FILE://u@/x\n"),
+    ("an http:: url of a file:// url with an empty port and no host", b"[submodule \"x\"]\n\turl = http::file://:/x\n"),
+    ("an http:: url of a file:// url with a port and no host", b"[submodule \"x\"]\n\turl = http::file://:80/x\n"),
+    ("an http:: url of a file:// url whose host starts with a colon", b"[submodule \"x\"]\n\turl = http::file://:a:/x\n"),
+    ("an http:: url of a file:// url with a host and a port", b"[submodule \"x\"]\n\turl = http::file://h:80/x\n"),
+    ("an https url without a host but a port", b"[submodule \"x\"]\n\turl = https://:80/x\n"),
+    ("an escaped newline in a segment a .. removes", b"[submodule \"x\"]\n\turl = https://h/a%0a/../x\n"),
+    ("an escaped newline in the last segment but a .. that removes it", b"[submodule \"x\"]\n\turl = https://h/a%0a/..\n"),
+    ("an escaped newline in a segment a .. two levels up removes", b"[submodule \"x\"]\n\turl = https://h/a/%0a/../../x\n"),
+    ("an escaped newline in a segment below one a .. removes", b"[submodule \"x\"]\n\turl = https://h/a%0a/b/../x\n"),
+    ("an escaped newline after a .. removed another", b"[submodule \"x\"]\n\turl = https://h/%0a/../a%0A\n"),
+    ("a newline a .. removes, written in quotes", b"[submodule \"x\"]\n\turl = \"https://h/a\\n/../x\"\n"),
+    ("an escaped newline in the user", b"[submodule \"x\"]\n\turl = https://u%0a@h/a/../x\n"),
+    ("an escaped newline in the query after a ..", b"[submodule \"x\"]\n\turl = https://h/a/..?%0a\n"),
+    ("an escaped newline in a segment a . follows", b"[submodule \"x\"]\n\turl = https://h/a%0a/.\n"),
     // The corners the crate is stricter in.
     ("a NUL in a value", b"[submodule \"x\"]\n\tpath = x\0y\n"),
     ("0xff, then a bad name", b"[submodule \"a\"]\n\tpath = x\xff\n[submodule \"..\"]\n\tpath = x\n"),
@@ -691,7 +708,7 @@ fn agrees_with_git_fsck_on_every_spelling_of_the_special_names_and_on_what_the_f
     let verdicts = judged(&template, &cases);
 
     assert_eq!(disagreements(&verdicts), Vec::<String>::new());
-    assert_eq!(verdicts.len(), 97);
+    assert_eq!(verdicts.len(), 114);
 }
 
 #[test]

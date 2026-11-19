@@ -44,6 +44,21 @@ const DIFFERS: &[(&str, &str)] = &[
         "git differs: an escaped newline before a relative url's colon",
         "",
     ),
+    // git's url_normalize allows a file:// URL without a host.
+    (
+        "git differs: an http:: url of a file:// url without a host",
+        "",
+    ),
+    ("git differs: an http:: url of file:// alone", ""),
+    // git looks for a newline in the URL normalized, which drops a segment a .. removes.
+    (
+        "git differs: an escaped newline in a segment a .. removes",
+        "",
+    ),
+    (
+        "git differs: an escaped newline in the last segment but a .. that removes it",
+        "",
+    ),
     // git's receive-pack refuses to make a ref of one part under refs/ ("funny refname").
     ("the ref refs/x (6 bytes)", ""),
     // A 0xff ends the file where git reads it through a signed char: refused, as a BOM is.
@@ -202,7 +217,7 @@ fn gives_the_typescripts_answer_on_every_case_but_where_it_follows_git() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(all.len(), 907);
+    assert_eq!(all.len(), 911);
 }
 
 #[test]
