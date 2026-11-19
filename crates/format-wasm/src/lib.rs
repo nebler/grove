@@ -77,6 +77,21 @@
 //! `RefCell` each method borrows for its whole length, as in the addon: a call made while one
 //! runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
 //!
+//! WHAT HOLDS AGAINST REDEFINED GLOBALS. An exception thrown in JavaScript that a Rust frame
+//! called crosses that frame without unwinding it: its drops never run, and the shadow stack's
+//! pointer is not put back. The binding calls JavaScript through `Reflect.get` and `Reflect.set`,
+//! whose imports catch, and otherwise only through calls that cannot throw on what it passes: a
+//! `Uint8Array.prototype.set` of an empty copy, which throws for a detached buffer, is never
+//! made (the glue's `instanceof` catches what it throws). But the glue looks up `Error`, `Object`,
+//! `Array` and `Uint8Array` on the global object at each call, so code in the process that
+//! redefines one to throw makes an export throw that error through its frames. The process's
+//! memory stays sound (the module's memory is its own), but the instance does not: a reader whose
+//! method was crossed so stays borrowed and answers `wasm.busy` for good, and the stack the frames
+//! held is lost, so that many such calls would overrun it. The loader cannot tell that error from
+//! one the binding returned, and keeps the instance. This is the counterpart of the addon's
+//! statement about a redefined prototype; no input reaches it, only such code
+//! (`test/globals.test.ts` shows a reader left busy so).
+//!
 //! MEMORY. A module's linear memory grows and never shrinks. What the core frees goes back to
 //! the allocator inside the instance and is used again, but the instance keeps the high-water
 //! mark for good: after one pack, its copy and the batches made of it, the instance holds that
