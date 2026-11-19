@@ -970,7 +970,7 @@ export function validRefName(name: string, deleting = false): boolean {
   return compared({ call: "validRefName", kind: deleting ? "deleted" : "moved", size: Buffer.byteLength(name), agree: (a, b) => a === b, show: String }, () => tsValidRefName(name), rust, differences);
 }
 
-/** HEAD and the refs as the addon takes them: each id in hex, the peeled one's or the zero id, and the name and a NUL. */
+/** HEAD and the refs as the addon takes them, packed as its loader (crates/format-napi/index.js) says above its `advertisement`. */
 function packedRefs(refs: AdvertisedRef[], head: Head) {
   return {
     head: Buffer.from(`${head.id ?? ZERO}${head.target}`),

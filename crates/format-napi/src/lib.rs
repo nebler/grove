@@ -686,8 +686,8 @@ fn packed_id(packed: &[u8]) -> StdResult<(Option<ObjectId>, &[u8]), Fault> {
     Ok(((id != ObjectId::ZERO).then_some(id), rest))
 }
 
-/// The core's advertisement of `refs` and `head`, as the loader packs them (index.d.ts says
-/// how): the list of refs borrows their names from `refs`, and grows a ref at a time.
+/// The core's advertisement of `refs` and `head`, packed as the loader, `index.js`, says above its
+/// `advertisement`: the list of refs borrows their names from `refs`, and grows a ref at a time.
 fn advertised(service: Service, v2: bool, head: &[u8], refs: &[u8]) -> StdResult<Vec<u8>, Failure> {
     let (id, target) = packed_id(head)?;
     let mut list = Vec::new();
@@ -713,10 +713,8 @@ fn advertised(service: Service, v2: bool, head: &[u8], refs: &[u8]) -> StdResult
 
 /// What grove's server answers `GET info/refs?service=<service>`, written by the core: under
 /// protocol v2 (`v2`, which a push ignores) the capabilities, otherwise every ref of `refs` in
-/// their order. `head` is HEAD's target's id in hex (40 zeros if it does not exist) then the
-/// target's full name; `refs` is each ref's id in hex, its peeled object's in hex (40 zeros for
-/// none), then its name and a NUL. Both are the loader's packing: each is one buffer, read where
-/// it lies.
+/// their order. `head` and `refs` are each one buffer, packed as the loader, `index.js`, says
+/// above its `advertisement`, and read where they lie.
 #[napi]
 pub fn advertisement(
     env: Env,

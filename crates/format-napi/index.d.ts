@@ -85,10 +85,9 @@ export function readFetchV1(bound: Bound, body: Uint8Array): { wants: string[]; 
 export function validRefName(name: Uint8Array, deleting: boolean): boolean;
 
 /**
- * What the server answers `GET info/refs?service=<service>`. `head` is HEAD's target's id in hex,
- * or 40 zeros if it does not exist, then the target's full name. `refs` is, for each ref in the
- * order to list them, its id in hex, its peeled object's id in hex or 40 zeros, its name and a
- * NUL. Anything else is `napi.bad_refs`, an unknown service `napi.bad_service`.
+ * What the server answers `GET info/refs?service=<service>`. `head` and `refs` are packed as
+ * index.js says, above its `advertisement`; anything else is `napi.bad_refs`, an unknown service
+ * `napi.bad_service`.
  */
 export function advertisement(service: "git-upload-pack" | "git-receive-pack", v2: boolean, head: Uint8Array, refs: Uint8Array): Uint8Array;
 

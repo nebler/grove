@@ -37,7 +37,14 @@ export const readFetchV2 = (bound, body) => addon.readFetchV2(bound, unshared(bo
 export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unshared(body), unshared(names));
 export const readFetchV1 = (bound, body) => addon.readFetchV1(bound, unshared(body));
 export const validRefName = (name, deleting) => addon.validRefName(unshared(name), deleting);
+
+// The refs an advertisement lists cross as two buffers, packed so: `head` is HEAD's target's id in
+// 40 hex digits (40 zeros if it does not exist), then the target's full name; `refs` is, for each
+// ref in the order to list them, its id in 40 hex digits, its peeled object's in 40 hex digits (40
+// zeros for none), then its name and a NUL. This is the one place that says so: the addon, its
+// types and the switch point here.
 export const advertisement = (service, v2, head, refs) => addon.advertisement(service, v2, unshared(head), unshared(refs));
+
 export const pkt = (data) => addon.pkt(unshared(data));
 export const sideband = (band, data, packet) => addon.sideband(band, unshared(data), packet);
 
