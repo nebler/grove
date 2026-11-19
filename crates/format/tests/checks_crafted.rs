@@ -1438,9 +1438,9 @@ fn a_ref_too_long_for_a_pkt_line_is_too_long_to_advertise() {
     assert_eq!(one(&over), Err(PktError::TooLong { len: 65517 }));
 }
 
-/// The capabilities an advertisement names: under v2 a line each after `version 2`, otherwise
-/// those after the first line's NUL. Each without its value.
-fn capabilities(advertisement: &str) -> Vec<String> {
+/// The capabilities an advertisement names, each with its value if it has one: under v2 a line
+/// each after `version 2`, otherwise those after the first line's NUL.
+fn capabilities(advertisement: &str) -> Vec<(String, Option<String>)> {
     // After the service's line and its flush.
     let service = pktline::read(advertisement.as_bytes(), 0, ANY).unwrap();
     let lines = pktline::read(advertisement.as_bytes(), service.end, ANY).unwrap();
@@ -1459,8 +1459,27 @@ fn capabilities(advertisement: &str) -> Vec<String> {
     };
 
     all.iter()
-        .map(|c| c.split('=').next().unwrap().to_owned())
+        .map(|c| match c.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+            None => ((*c).to_owned(), None),
+        })
         .collect()
+}
+
+/// The names of what `capabilities` advertise: each capability's, and under v2 each feature its
+/// value lists (`fetch=shallow filter` advertises `shallow` and `filter`).
+fn advertised_names(capabilities: &[(String, Option<String>)], v2: bool) -> Vec<String> {
+    let mut names = Vec::new();
+
+    for (name, value) in capabilities {
+        names.push(name.clone());
+
+        if v2 && let Some(value) = value {
+            names.extend(value.split(' ').map(str::to_owned));
+        }
+    }
+
+    names
 }
 
 #[test]
@@ -1482,56 +1501,104 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
     let fetch_v2 = advertised(Service::UploadPack, &REFS, MAIN, true);
     let fetch_v1 = advertised(Service::UploadPack, &REFS, MAIN, false);
     let push = advertised(Service::ReceivePack, &REFS, MAIN, false);
+    let want = format!("want {A}\n");
     let mut taken = Vec::new();
 
-    // What a client sends for each capability it is advertised, read by the parser for it.
-    for c in capabilities(&fetch_v2) {
-        let read = match c.as_str() {
-            "agent" => v2_reads(&["command=ls-refs\n", "agent=git/2.50.1\n", "F"]),
-            "ls-refs" => v2_reads(&["command=ls-refs\n", "D", "unborn\n", "F"]),
-            "fetch" => v2_reads(&[
-                "command=fetch\n",
-                "D",
-                &format!("want {A}\n"),
-                "done\n",
-                "F",
-            ]),
-            "object-format" => v2_reads(&["command=ls-refs\n", "object-format=sha1\n", "F"]),
+    // What a client sends for each capability it is advertised, and for each feature a v2
+    // capability's value lists, read by the parser for it.
+    for (c, value) in capabilities(&fetch_v2) {
+        let features: Vec<&str> = value
+            .as_deref()
+            .map_or(Vec::new(), |v| v.split(' ').collect());
+        let reads: Vec<(String, Result<(), _>)> = match c.as_str() {
+            "agent" => vec![(
+                c.clone(),
+                v2_reads(&["command=ls-refs\n", "agent=git/2.50.1\n", "F"]),
+            )],
+            "object-format" => vec![(
+                format!("{c}={}", value.as_deref().unwrap_or_default()),
+                v2_reads(&[
+                    "command=ls-refs\n",
+                    &format!("object-format={}\n", value.as_deref().unwrap_or_default()),
+                    "F",
+                ]),
+            )],
+            "ls-refs" => std::iter::once((c.clone(), v2_reads(&["command=ls-refs\n", "F"])))
+                .chain(features.iter().map(|f| {
+                    let argument = match *f {
+                        "unborn" => "unborn\n",
+                        other => {
+                            panic!("ls-refs advertises {other}, which this test sends nothing for")
+                        }
+                    };
+
+                    (
+                        format!("ls-refs={f}"),
+                        v2_reads(&["command=ls-refs\n", "D", argument, "F"]),
+                    )
+                }))
+                .collect(),
+            "fetch" => std::iter::once((
+                c.clone(),
+                v2_reads(&["command=fetch\n", "D", &want, "done\n", "F"]),
+            ))
+            .chain(features.iter().map(|f| {
+                let argument = match *f {
+                    "shallow" => format!("shallow {A}\n"),
+                    "filter" => "filter blob:none\n".to_owned(),
+                    "wait-for-done" => "wait-for-done\n".to_owned(),
+                    "sideband-all" => "sideband-all\n".to_owned(),
+                    "packfile-uris" => "packfile-uris https\n".to_owned(),
+                    other => panic!("fetch advertises {other}, which this test sends nothing for"),
+                };
+
+                (
+                    format!("fetch={f}"),
+                    v2_reads(&["command=fetch\n", "D", &want, &argument, "done\n", "F"]),
+                )
+            }))
+            .collect(),
             other => panic!("v2 advertises {other}, which this test sends nothing for"),
         };
 
-        taken.push((format!("v2 {c}"), read.is_ok()));
+        taken.extend(
+            reads
+                .into_iter()
+                .map(|(what, read)| (format!("v2 {what}"), read.is_ok())),
+        );
     }
 
-    for c in capabilities(&fetch_v1) {
+    for (c, value) in capabilities(&fetch_v1) {
         let read = match c.as_str() {
             "side-band-64k" => v1_reads(&c).map(|f| f.0 == Framing::SideBand { packet: 65520 }),
             "ofs-delta" => v1_reads(&c).map(|f| f.1),
             "no-progress" => v1_reads(&c).map(|f| f.2),
             "agent" => v1_reads("agent=git/2.50.1").map(|f| f.2),
             // What HEAD is, for the client to know: it sends nothing back.
-            "symref" => Ok(true),
+            "symref" => Ok(value.is_some()),
             other => panic!("v0 advertises {other}, which this test sends nothing for"),
         };
 
         taken.push((format!("v0 {c}"), read == Ok(true)));
     }
 
-    for c in capabilities(&push) {
+    for (c, value) in capabilities(&push) {
         let create = |caps: &str| push_reads(&format!("{ZERO_HEX} {A} refs/heads/x\0{caps}\n"));
-        let read = match c.as_str() {
-            "report-status" | "ofs-delta" => create(&c).map(|_| true),
-            "agent" => create("agent=git/2.50.1").map(|_| true),
-            "delete-refs" => push_reads(&format!("{A} {ZERO_HEX} refs/heads/x\0{c}\n"))
+        let read = match (c.as_str(), &value) {
+            ("report-status" | "ofs-delta", None) => create(&c).map(|_| true),
+            ("agent", Some(_)) => create("agent=git/2.50.1").map(|_| true),
+            ("delete-refs", None) => push_reads(&format!("{A} {ZERO_HEX} refs/heads/x\0{c}\n"))
                 .map(|deletes| deletes == [true]),
-            other => panic!("receive-pack advertises {other}, which this test sends nothing for"),
+            (other, _) => panic!(
+                "receive-pack advertises {other} {value:?}, which this test sends nothing for"
+            ),
         };
 
         taken.push((format!("push {c}"), read == Ok(true)));
     }
 
     assert!(taken.iter().all(|(_, read)| *read), "{taken:?}");
-    assert_eq!(taken.len(), 13);
+    assert_eq!(taken.len(), 14);
 
     // What the parsers refuse because grove does not advertise it, and what a client sends only
     // if it is advertised (`atomic`, and `push-options`, whose options would be read as the
@@ -1603,9 +1670,15 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
         "atomic",
         "push-options",
     ] {
-        for (what, a) in [("v2", &fetch_v2), ("v0", &fetch_v1), ("push", &push)] {
+        for (what, a, v2) in [
+            ("v2", &fetch_v2, true),
+            ("v0", &fetch_v1, false),
+            ("push", &push, false),
+        ] {
             assert!(
-                !capabilities(a).iter().any(|c| c == name),
+                !advertised_names(&capabilities(a), v2)
+                    .iter()
+                    .any(|c| c == name),
                 "{what} advertises {name}"
             );
         }
