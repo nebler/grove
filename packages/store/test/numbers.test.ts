@@ -1,7 +1,9 @@
 // Every number read from what a caller sends is refused before it is used unless it is a safe
 // whole number within its bound: NaN, Infinity, negative, fractional and over-long ones included
 // (review 2026-11-17e, Opus B1: a delta size of NaN turned off the pack's inflate bound).
+// And the pushes the TypeScript reads otherwise than git, each with git's verdict.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
@@ -118,6 +120,22 @@ describe("deltas the TypeScript reads otherwise than git", () => {
     assert.deepEqual(await verdicts(p, xy), {
       grove: RUST ? `stored ${hashObject("blob", x)} ${xy}` : "refused: delta size varint over 8 bytes",
       git: true,
+    });
+  });
+});
+
+// The fifth difference: Node's "ascii" decoding clears each byte's high bit, so the TypeScript
+// reads a signature of \xd0ACK (or P\xc1CK, and so on) as PACK.
+describe("a pack's signature the TypeScript reads otherwise than git", () => {
+  it("\\xd0ACK: git refuses it (index-pack: pack signature mismatch), as the Rust does; the TypeScript reads it", async () => {
+    const p = pack([blobEntry(Buffer.from("x"))]);
+
+    p[0] = 0xd0;
+    p.set(createHash("sha1").update(p.subarray(0, p.length - 20)).digest(), p.length - 20);
+
+    assert.deepEqual(await verdicts(p, hashObject("blob", Buffer.from("x"))), {
+      grove: RUST ? "refused: not a packfile" : `stored ${hashObject("blob", Buffer.from("x"))}`,
+      git: false,
     });
   });
 });
