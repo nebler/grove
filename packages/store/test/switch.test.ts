@@ -221,6 +221,21 @@ describe("a store's limit that is a fraction", () => {
   });
 });
 
+describe("a read through the addon that runs out of the meter", { skip: needsAddon }, () => {
+  test("is a LimitError in the meter's words that keeps the core's code, pack.total_too_large", async () => {
+    if (!addon) return;
+
+    const read = rustIngestPack(addon)(pack([blobEntry(Buffer.alloc(100))]), async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf({ bytes: 50 }));
+
+    await assert.rejects(read, (e) => {
+      assert.ok(e instanceof LimitError);
+      assert.deepEqual({ message: e.message, code: "code" in e ? e.code : undefined }, { message: "the request inflates to over 0.0000476837158203125 MiB", code: "pack.total_too_large" });
+
+      return true;
+    });
+  });
+});
+
 describe("a refused read", () => {
   test("charges the meter what it read before it refused, in every mode: a two-byte blob, then an entry of type 5, leave 98 of 100", async () => {
     const malformed = pack([blobEntry(Buffer.from("x\n")), [entryHead(5, 1), deflateSync("y")]]);

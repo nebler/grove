@@ -264,12 +264,14 @@ const NO_DATA = Buffer.alloc(0);
 export function rustIngestPack(addon: Addon): IngestPack {
   return async (pack, lookup, sink, limits, meter) => {
     // The core's total is what the meter had left, so its refusal of the total is the meter's
-    // running out, and is reported in the meter's words: its own would name what was left.
+    // running out, and is reported in the meter's words: its own would name what was left. The
+    // code is what says which refusal it is, a stable name made to be acted on so; the error the
+    // meter makes keeps it.
     const readerCall = <T>(call: () => T): T => {
       try {
         return rustCall(call);
       } catch (e) {
-        if (e instanceof LimitError && "code" in e && e.code === "pack.total_too_large") throw meter.exhausted("bytes", e);
+        if (e instanceof LimitError && "code" in e && e.code === "pack.total_too_large") throw Object.assign(meter.exhausted("bytes", e), { code: e.code });
 
         throw e;
       }
