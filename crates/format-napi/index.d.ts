@@ -1,10 +1,11 @@
 // The addon's exports, written by hand to match src/lib.rs. An error the core or the addon made
 // is an `Error` with the core's `code` (such as `object.bad_type`), `causeCode` when it wraps
-// another error, `isLimit`, and the core's message; a panic in the core is an `Error` whose code
+// another error, `blame` (whose fault: `input`, `limit` or `host`), `isLimit`, and the core's
+// message; a panic in the core is an `Error` whose code
 // is `napi.panic`. A value the addon cannot take (a number that is not a whole number from 0 to
 // 2^53 - 1, or more than its field holds) is an `Error` whose code is `napi.bad_number`. An
 // argument of the wrong type is refused by napi's own glue before the addon sees it: an `Error`
-// whose code is napi's status (such as `InvalidArg` or `StringExpected`), with no `isLimit`.
+// whose code is napi's status (such as `InvalidArg` or `StringExpected`), with no `blame` and no `isLimit`.
 
 export type Kind = "blob" | "tree" | "commit" | "tag";
 

@@ -203,25 +203,25 @@ export function coreLimits(limits: PackLimits, meter: Meter) {
 }
 
 /**
- * An error the addon threw as the store's own, as the TypeScript's would be: over a limit, a
- * LimitError; the pusher's input refused, an InputError; each with the Rust's message and its
- * `code`. Memory the host could not give, a panic, a reader thrown away after one, an invariant
- * the core found broken and a value the addon could not take are neither: none is the pusher's
- * doing or a limit, so each stays the addon's Error, which a push reports as a pack that could
- * not be stored and logs. Only an error the core or the addon made says whether it is a limit
- * (`isLimit`): napi's own, for an argument of the wrong type (`InvalidArg`, `StringExpected`),
- * do not, and are a bug of this store, never the pusher's input, so they are thrown as they are.
+ * An error the addon threw as the store's own, as the TypeScript's would be, by whose fault the
+ * core says it is (`blame`): a limit's, a LimitError; the pusher's input, an InputError; each
+ * with the Rust's message and its `code`. The host's own (memory the host could not give, a
+ * panic, a reader thrown away after one, an invariant the core found broken, zlib failing to
+ * compress, a value the addon could not take), whatever code it travels under, stays the addon's
+ * Error, which a push reports as a pack that could not be stored and logs. napi's own errors,
+ * for an argument of the wrong type (`InvalidArg`, `StringExpected`), have no `blame`: they are a
+ * bug of this store, never the pusher's input, and are thrown as they are.
  */
 export function translated(error: Error): Error {
-  if (!("code" in error) || !("isLimit" in error)) return error;
+  if (!("code" in error) || !("blame" in error)) return error;
 
   const code = String(error.code);
 
-  if ("isLimit" in error && error.isLimit === true) return Object.assign(new LimitError(error.message, { cause: error }), { code });
+  if (error.blame === "limit") return Object.assign(new LimitError(error.message, { cause: error }), { code });
 
-  const host = code.startsWith("napi.") || code.endsWith(".out_of_memory") || code.endsWith(".invariant");
+  if (error.blame === "input") return Object.assign(new InputError(error.message, { cause: error }), { code });
 
-  return host ? error : Object.assign(new InputError(error.message, { cause: error }), { code });
+  return error;
 }
 
 /** Runs a call into the addon, throwing what it throws as the store's error. */

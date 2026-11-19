@@ -176,6 +176,7 @@ const byId = <T extends { id: string }>(list: T[]) => list.toSorted((a, b) => (a
 interface Thrown {
   code: string;
   causeCode?: string;
+  blame: string;
   isLimit: boolean;
   message: string;
 }
@@ -185,9 +186,9 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   try {
     fn();
   } catch (e) {
-    if (!(e instanceof Error) || !("code" in e) || !("isLimit" in e)) throw e;
+    if (!(e instanceof Error) || !("code" in e) || !("isLimit" in e) || !("blame" in e)) throw e;
 
-    const thrown: Thrown = { code: String(e.code), isLimit: e.isLimit === true, message: e.message };
+    const thrown: Thrown = { code: String(e.code), blame: String(e.blame), isLimit: e.isLimit === true, message: e.message };
 
     if ("causeCode" in e) thrown.causeCode = String(e.causeCode);
 
@@ -260,7 +261,7 @@ describe("PackIngest", { skip }, () => {
 
     for (const o of read.objects) assert.deepEqual(asRead(o), asGit(o.id, objects.get(o.id) ?? { kind: "blob", data: Buffer.alloc(0) }));
 
-    assert.deepEqual(thrownBy(() => readAll(thin, new Map())), { code: "pack.missing_base", isLimit: false, message: `unresolvable delta: no base ${first}` });
+    assert.deepEqual(thrownBy(() => readAll(thin, new Map())), { code: "pack.missing_base", blame: "input", isLimit: false, message: `unresolvable delta: no base ${first}` });
   });
 
   test("a budget of 1 gives each object a batch; no budget, one batch", () => {
@@ -351,7 +352,7 @@ describe("PackIngest", { skip }, () => {
 
   test("close frees the reader, and every later call, close too, throws napi.closed", () => {
     const reader = reading(repo.pack(["main", "v1"]));
-    const closed = { code: "napi.closed", isLimit: false, message: "this PackIngest was closed" };
+    const closed = { code: "napi.closed", blame: "host", isLimit: false, message: "this PackIngest was closed" };
 
     reader.close();
 
@@ -414,15 +415,15 @@ describe("PackIngest's errors", { skip }, () => {
     flipped[40] = (flipped[40] ?? 0) ^ 1;
 
     const cases: [string, () => void, Thrown][] = [
-      ["not a pack", () => ingest(Buffer.from("not a pack at all, not at all, no")).step(MAX), { code: "pack.not_a_pack", isLimit: false, message: "not a packfile" }],
-      ["a bad checksum", () => ingest(flipped).step(MAX), { code: "pack.bad_checksum", isLimit: false, message: "pack checksum mismatch" }],
-      ["a pack over its limit", () => ingest(pack, limited({ maxPackBytes: 1024 })).step(MAX), { code: "pack.too_large", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
-      ["too many objects", () => ingest(pack, limited({ maxObjects: 3 })).step(MAX), { code: "pack.too_many_objects", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
-      ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })).step(MAX), { code: "pack.object_too_large", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
-      ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })).step(MAX), { code: "pack.total_too_large", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
+      ["not a pack", () => ingest(Buffer.from("not a pack at all, not at all, no")).step(MAX), { code: "pack.not_a_pack", blame: "input", isLimit: false, message: "not a packfile" }],
+      ["a bad checksum", () => ingest(flipped).step(MAX), { code: "pack.bad_checksum", blame: "input", isLimit: false, message: "pack checksum mismatch" }],
+      ["a pack over its limit", () => ingest(pack, limited({ maxPackBytes: 1024 })).step(MAX), { code: "pack.too_large", blame: "limit", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
+      ["too many objects", () => ingest(pack, limited({ maxObjects: 3 })).step(MAX), { code: "pack.too_many_objects", blame: "limit", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
+      ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })).step(MAX), { code: "pack.object_too_large", blame: "limit", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
+      ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })).step(MAX), { code: "pack.total_too_large", blame: "limit", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
       // SAFETY: the type says what JavaScript may pass; this case passes what it may not.
-      ["an unknown kind of base", () => ingest(pack).giveBase("blobs" as Kind, Buffer.alloc(0)), { code: "object.bad_type", isLimit: false, message: "invalid object type" }],
-      ["a base nobody asked for", () => ingest(pack).noBase(), { code: "pack.unasked_base", isLimit: false, message: "a base was given when none was asked for" }],
+      ["an unknown kind of base", () => ingest(pack).giveBase("blobs" as Kind, Buffer.alloc(0)), { code: "object.bad_type", blame: "input", isLimit: false, message: "invalid object type" }],
+      ["a base nobody asked for", () => ingest(pack).noBase(), { code: "pack.unasked_base", blame: "host", isLimit: false, message: "a base was given when none was asked for" }],
     ];
 
     for (const [what, fn, want] of cases) assert.deepEqual(thrownBy(fn), want, what);
@@ -437,7 +438,7 @@ describe("PackIngest's errors", { skip }, () => {
     const resigned = Buffer.concat([bad, createHash("sha1").update(bad).digest()]);
     const error = thrownBy(() => ingest(resigned).step(MAX));
 
-    assert.deepEqual(error, { code: "pack.zlib", causeCode: "zlib.corrupt", isLimit: false, message: "pack entry at 12: not a zlib stream, or a corrupt one" });
+    assert.deepEqual(error, { code: "pack.zlib", causeCode: "zlib.corrupt", blame: "input", isLimit: false, message: "pack entry at 12: not a zlib stream, or a corrupt one" });
   });
 
   test("a base that is not the one asked for is refused, and the read stays refused", () => {
@@ -452,12 +453,12 @@ describe("PackIngest's errors", { skip }, () => {
     const wrong = thrownBy(() => reader.giveBase("blob", Buffer.from("not it\n")));
     const id = createHash("sha1").update("blob 7\0not it\n").digest("hex");
 
-    assert.deepEqual(wrong, { code: "pack.wrong_base", isLimit: false, message: `base ${next.need} was asked for and ${id} given` });
+    assert.deepEqual(wrong, { code: "pack.wrong_base", blame: "host", isLimit: false, message: `base ${next.need} was asked for and ${id} given` });
     assert.deepEqual(thrownBy(() => reader.step(MAX)), wrong);
   });
 
   test("a limit or a budget that is not a whole number from 0 to 2^53 - 1 is refused, Infinity too", () => {
-    const refused = (name: string) => ({ code: "napi.bad_number", isLimit: false, message: `${name} must be a whole number from 0 to 2^53 - 1 that its field holds` });
+    const refused = (name: string) => ({ code: "napi.bad_number", blame: "host", isLimit: false, message: `${name} must be a whole number from 0 to 2^53 - 1 that its field holds` });
 
     for (const n of [-1, 0.5, Number.NaN, Infinity, 2 ** 53]) {
       assert.deepEqual(thrownBy(() => ingest(pack, limited({ maxTotalBytes: n }))), refused("maxTotalBytes"), String(n));

@@ -57,7 +57,7 @@ describe("the addon's hashObject", { skip }, () => {
     assert.ok(thrown instanceof Error);
     assert.deepEqual(
       { ...thrown, message: thrown.message },
-      { message: "invalid object type", code: "object.bad_type", isLimit: false },
+      { message: "invalid object type", code: "object.bad_type", blame: "input", isLimit: false },
     );
   });
 });

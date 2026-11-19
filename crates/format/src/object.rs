@@ -239,6 +239,17 @@ impl crate::CodedError for ObjectError {
     fn is_limit(&self) -> bool {
         false
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::TruncatedTree { .. }
+            | Self::BadMode { .. }
+            | Self::EmptyName { .. }
+            | Self::BadCommit { .. }
+            | Self::BadType => crate::Blame::Input,
+            Self::OutOfMemory => crate::Blame::Host,
+        }
+    }
 }
 
 /// The id of an object of type `kind` with content `data`.

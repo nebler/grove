@@ -293,6 +293,55 @@ impl crate::CodedError for FsckError {
     fn is_limit(&self) -> bool {
         false
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::NulInHeader { .. }
+            | Self::UnterminatedHeader
+            | Self::MissingTree
+            | Self::BadTree { .. }
+            | Self::BadParent { .. }
+            | Self::MissingAuthor { .. }
+            | Self::MultipleAuthors { .. }
+            | Self::MissingCommitter { .. }
+            | Self::MissingName { .. }
+            | Self::BadName { .. }
+            | Self::MissingSpaceBeforeEmail { .. }
+            | Self::BadEmail { .. }
+            | Self::BadDate { .. }
+            | Self::ZeroPaddedDate { .. }
+            | Self::DateOutOfRange { .. }
+            | Self::NulInCommit { .. }
+            | Self::BadObject
+            | Self::BadType { .. }
+            | Self::MissingTag { .. }
+            | Self::TruncatedTree { .. }
+            | Self::MalformedMode { .. }
+            | Self::ZeroPaddedMode { .. }
+            | Self::BadMode { .. }
+            | Self::BadEntryName { .. }
+            | Self::NameTooLong { .. }
+            | Self::DotGit { .. }
+            | Self::NullId { .. }
+            | Self::GitmodulesSymlink { .. }
+            | Self::GitattributesSymlink { .. }
+            | Self::GitmodulesNotFile { .. }
+            | Self::GitattributesNotFile { .. }
+            | Self::DuplicateEntry { .. }
+            | Self::NotSorted { .. }
+            | Self::GitmodulesTooLarge
+            | Self::GitmodulesNul { .. }
+            | Self::GitmodulesBom
+            | Self::GitmodulesFf { .. }
+            | Self::SubmoduleName { .. }
+            | Self::SubmoduleUrl { .. }
+            | Self::SubmodulePath { .. }
+            | Self::SubmoduleUpdate { .. }
+            | Self::GitattributesTooLarge
+            | Self::GitattributesLongLine { .. } => crate::Blame::Input,
+            Self::OutOfMemory | Self::Invariant(_) => crate::Blame::Host,
+        }
+    }
 }
 
 /// Checks the object `data` of type `kind` as `git fsck --strict` does. A blob is any bytes.

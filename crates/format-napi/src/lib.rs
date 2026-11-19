@@ -3,7 +3,7 @@
 //! here, so the WebAssembly binding to come behaves the same.
 //!
 //! An error reaches JavaScript as an `Error` with the core's `code`, `causeCode` when it wraps
-//! another error, `isLimit`, and the core's message (its `Display`), all made by [`thrown`]. A
+//! another error, `blame` (`input`, `limit` or `host`), `isLimit`, and the core's message (its `Display`), all made by [`thrown`]. A
 //! panic does not reach Node: everything an export does once napi's glue has converted its
 //! arguments (translating them, calling the core, and making the value JavaScript gets back)
 //! runs inside [`unwound`], and a panic becomes an `Error` whose code is [`PANIC`].
@@ -21,10 +21,10 @@
 //! write, before the pack. Bytes going out are moved: each `Vec` the core returns becomes the
 //! memory of a JavaScript `Uint8Array`, which frees it when collected.
 
-use grove_format::CodedError;
 use grove_format::fsck::{self, Special};
 use grove_format::object::{ObjectType, hash};
 use grove_format::pack::{Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
+use grove_format::{Blame, CodedError};
 use napi::bindgen_prelude::{Array, Either3, ObjectFinalize, Uint8Array};
 use napi::{Env, Error, JsBoolean, JsError, JsNumber, JsObject, JsString, JsUnknown, Result};
 use napi_derive::napi;
@@ -295,7 +295,7 @@ impl PackIngest {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
             Called::Returned(Err(Failed::Handing(e))) => Err(e),
-            Called::Panicked(message) => Err(error(env, PANIC, None, false, &message)),
+            Called::Panicked(message) => Err(error(env, PANIC, None, Blame::Host, false, &message)),
             Called::Poisoned => Err(thrown(env, &Fault::Poisoned)),
             Called::Closed => Err(thrown(env, &Fault::Closed)),
         };
@@ -591,6 +591,15 @@ impl CodedError for Fault {
     fn is_limit(&self) -> bool {
         false
     }
+
+    // A value the store should not have passed, or a reader it should not call: its own.
+    fn blame(&self) -> Blame {
+        match self {
+            Self::BadNumber { .. } | Self::BadSpecial | Self::Poisoned | Self::Closed => {
+                Blame::Host
+            }
+        }
+    }
 }
 
 /// Runs `f`, all of an export after napi's glue has converted its arguments, and turns a panic
@@ -606,6 +615,7 @@ fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
             env,
             PANIC,
             None,
+            Blame::Host,
             false,
             &panic_message(payload.as_ref()),
         ))
@@ -623,13 +633,27 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 /// The JavaScript `Error` a core error becomes. Every export sends its errors through here.
 fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
-    error(env, e.code(), e.cause_code(), e.is_limit(), &e.to_string())
+    error(
+        env,
+        e.code(),
+        e.cause_code(),
+        e.blame(),
+        e.is_limit(),
+        &e.to_string(),
+    )
 }
 
-/// An `Error` with `code`, `causeCode` (when there is one), `isLimit` and `message`, which the
-/// generated glue throws as it is. If even making it fails, that failure is returned instead:
-/// napi then throws an `Error` whose code is napi's status.
-fn error(env: Env, code: &str, cause: Option<&str>, limit: bool, message: &str) -> Error {
+/// An `Error` with `code`, `causeCode` (when there is one), `blame`, `isLimit` and `message`,
+/// which the generated glue throws as it is. If even making it fails, that failure is returned
+/// instead: napi then throws an `Error` whose code is napi's status.
+fn error(
+    env: Env,
+    code: &str,
+    cause: Option<&str>,
+    blame: Blame,
+    limit: bool,
+    message: &str,
+) -> Error {
     let made = (|| {
         let plain = JsError::from(Error::new(String::from(code), message));
         let mut object = plain.into_unknown(env).coerce_to_object()?;
@@ -638,6 +662,7 @@ fn error(env: Env, code: &str, cause: Option<&str>, limit: bool, message: &str) 
             object.set_named_property("causeCode", env.create_string(cause)?)?;
         }
 
+        object.set_named_property("blame", env.create_string(blame.name())?)?;
         object.set_named_property("isLimit", env.get_boolean(limit)?)?;
 
         Ok::<JsUnknown, Error>(object.into_unknown())
@@ -704,6 +729,20 @@ mod tests {
 
         assert_eq!(after, Called::Closed);
         assert!(matches!(state, State::Closed));
+    }
+
+    #[test]
+    fn every_fault_of_the_addon_is_the_hosts_and_none_a_limit() {
+        let faults = [
+            Fault::BadNumber { name: "n" },
+            Fault::BadSpecial,
+            Fault::Poisoned,
+            Fault::Closed,
+        ];
+
+        for f in faults {
+            assert_eq!((f.blame(), f.is_limit()), (Blame::Host, false), "{f}");
+        }
     }
 
     #[test]

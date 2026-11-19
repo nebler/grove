@@ -15,7 +15,6 @@
     clippy::disallowed_methods
 )]
 
-use grove_format::CodedError;
 use grove_format::delta::DeltaError;
 use grove_format::fsck::FsckError;
 use grove_format::object::{ObjectError, ObjectId, ObjectType};
@@ -23,6 +22,7 @@ use grove_format::pack::{At, IngestError, ReadError, WriteError};
 use grove_format::pktline::PktError;
 use grove_format::request::RequestError;
 use grove_format::zlib::ZlibError;
+use grove_format::{Blame, CodedError};
 use std::collections::BTreeSet;
 use std::error::Error;
 
@@ -698,4 +698,126 @@ fn an_ingest_error_from_the_reader_is_the_reader_error_as_it_is() {
     for (e, code) in read_errors() {
         assert_eq!(seen(&IngestError::Read(e)), seen(&e), "{code}");
     }
+}
+
+#[test]
+fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_it_is_one() {
+    let host = [
+        "delta.out_of_memory",
+        "pktline.too_long",
+        "pktline.bad_packet_size",
+        "pktline.out_of_memory",
+        "pktline.invariant",
+        "object.out_of_memory",
+        "zlib.deflate",
+        "zlib.out_of_memory",
+        "zlib.invariant",
+        "pack.out_of_memory",
+        "pack.invariant",
+        "pack.unasked_base",
+        "pack.wrong_base",
+        "pack.wrong_count",
+        "pack.too_many_entries",
+        "pack.write_invariant",
+        "ingest.deflate",
+        "ingest.out_of_memory",
+        "fsck.out_of_memory",
+        "fsck.invariant",
+        "request.out_of_memory",
+    ];
+    let limit = [
+        "delta.too_large",
+        "pktline.too_much",
+        "pack.too_large",
+        "pack.too_many_objects",
+        "pack.object_too_large",
+        "pack.total_too_large",
+        "pack.bases_too_large",
+    ];
+    let blamed = |e: &dyn CodedError| (e.blame(), e.is_limit());
+    let all: Vec<(&'static str, (Blame, bool))> = [
+        delta_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect::<Vec<_>>(),
+        pkt_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        object_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        zlib_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        read_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        write_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        ingest_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        fsck_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        request_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+    ]
+    .concat();
+
+    for (code, seen) in all {
+        let want = if host.contains(&code) {
+            (Blame::Host, false)
+        } else if limit.contains(&code) {
+            (Blame::Limit, true)
+        } else {
+            (Blame::Input, false)
+        };
+
+        assert_eq!(seen, want, "{code}");
+    }
+}
+
+#[test]
+fn a_wrapper_whose_cause_is_the_hosts_is_the_hosts_and_otherwise_the_inputs() {
+    let zlib = |error| ReadError::Zlib { offset: 12, error };
+    let delta = |error| ReadError::Delta { offset: 12, error };
+    let seen = [
+        zlib(ZlibError::Invariant).blame(),
+        zlib(ZlibError::Deflate).blame(),
+        zlib(ZlibError::Corrupt).blame(),
+        delta(DeltaError::TooLarge {
+            declared: 2,
+            max: 1,
+        })
+        .blame(),
+        IngestError::Read(zlib(ZlibError::Invariant)).blame(),
+        IngestError::Read(zlib(ZlibError::Corrupt)).blame(),
+    ];
+
+    assert_eq!(
+        seen,
+        [
+            Blame::Host,
+            Blame::Host,
+            Blame::Input,
+            Blame::Input,
+            Blame::Host,
+            Blame::Input
+        ]
+    );
+    assert_eq!(
+        [Blame::Input, Blame::Limit, Blame::Host].map(Blame::name),
+        ["input", "limit", "host"]
+    );
 }

@@ -124,6 +124,20 @@ impl crate::CodedError for DeltaError {
             | Self::OutOfMemory { .. } => false,
         }
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::TooShort { .. }
+            | Self::Truncated
+            | Self::SizeTooLong
+            | Self::WrongBase { .. }
+            | Self::CopyOutOfRange
+            | Self::ReservedOp
+            | Self::WrongSize => crate::Blame::Input,
+            Self::TooLarge { .. } => crate::Blame::Limit,
+            Self::OutOfMemory { .. } => crate::Blame::Host,
+        }
+    }
 }
 
 /// The part of a delta not read yet. Reading moves its start forward; nothing is copied. It

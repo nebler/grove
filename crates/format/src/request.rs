@@ -165,6 +165,25 @@ impl crate::CodedError for RequestError {
     fn is_limit(&self) -> bool {
         false
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::Unflushed
+            | Self::UnexpectedDelim { .. }
+            | Self::BadCommand { .. }
+            | Self::BadShallow { .. }
+            | Self::ObjectFormat { .. }
+            | Self::UnknownCapability { .. }
+            | Self::UnknownCommand { .. }
+            | Self::TwoCommands { .. }
+            | Self::NoCommand
+            | Self::UnexpectedLine { .. }
+            | Self::BadWant { .. }
+            | Self::BadHave { .. }
+            | Self::ExpectedHaves { .. } => crate::Blame::Input,
+            Self::OutOfMemory => crate::Blame::Host,
+        }
+    }
 }
 
 /// A line as git reads it: one trailing newline taken off.

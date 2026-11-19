@@ -225,6 +225,12 @@ impl crate::CodedError for IngestError {
             Self::Deflate { .. } | Self::OutOfMemory { .. } => false,
         }
     }
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::Read(error) => crate::CodedError::blame(error),
+            Self::Deflate { .. } | Self::OutOfMemory { .. } => crate::Blame::Host,
+        }
+    }
 }
 
 impl Ingest {

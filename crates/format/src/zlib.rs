@@ -85,6 +85,15 @@ impl crate::CodedError for ZlibError {
     fn is_limit(&self) -> bool {
         false
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::Corrupt | Self::Truncated | Self::TooLarge { .. } | Self::WrongSize { .. } => {
+                crate::Blame::Input
+            }
+            Self::Deflate | Self::OutOfMemory { .. } | Self::Invariant => crate::Blame::Host,
+        }
+    }
 }
 
 /// One stream inflated.

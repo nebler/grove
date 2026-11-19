@@ -83,6 +83,14 @@ impl crate::CodedError for WriteError {
     fn is_limit(&self) -> bool {
         false
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::WrongCount { .. } | Self::TooManyEntries { .. } | Self::Invariant(_) => {
+                crate::Blame::Host
+            }
+        }
+    }
 }
 
 /// Writes a pack a piece at a time: [`Writer::new`] gives the header, [`Writer::entry`] each

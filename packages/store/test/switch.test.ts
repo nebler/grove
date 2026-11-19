@@ -67,29 +67,49 @@ const addon = addonBuilt ? await import("grove-format-napi") : undefined;
 const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
 
 /** An Error as the addon throws one. */
-const fromAddon = (code: string, isLimit: boolean) => Object.assign(new Error(`message of ${code}`), { code, isLimit });
+const fromAddon = (code: string, blame: "input" | "limit" | "host") => Object.assign(new Error(`message of ${code}`), { code, blame, isLimit: blame === "limit" });
 
 describe("a Rust error in the store", () => {
   test("is a LimitError over a limit and an InputError for input refused, with the Rust's message and code", () => {
-    const limit = translated(fromAddon("pack.too_many_objects", true));
-    const input = translated(fromAddon("pack.bad_checksum", false));
+    const limit = translated(fromAddon("pack.too_many_objects", "limit"));
+    const input = translated(fromAddon("pack.bad_checksum", "input"));
 
     assert.ok(limit instanceof LimitError && input instanceof InputError);
     assert.deepEqual([limit.message, input.message], ["message of pack.too_many_objects", "message of pack.bad_checksum"]);
     assert.deepEqual(["code" in limit && limit.code, "code" in input && input.code], ["pack.too_many_objects", "pack.bad_checksum"]);
   });
 
-  test("is neither for memory, a panic, a reader thrown away, a broken invariant or a value the addon can't take", () => {
-    for (const code of ["pack.out_of_memory", "ingest.out_of_memory", "fsck.out_of_memory", "napi.panic", "napi.poisoned", "pack.invariant", "napi.bad_number"]) {
-      const error = translated(fromAddon(code, false));
+  test("is neither when the core says it is the host's, whatever its code: memory, a panic, a reader thrown away, a broken invariant, a failed deflate, a cause that is the host's, a value the addon can't take", () => {
+    for (const code of ["pack.out_of_memory", "ingest.out_of_memory", "fsck.out_of_memory", "napi.panic", "napi.poisoned", "pack.invariant", "ingest.deflate", "pack.zlib", "napi.bad_number"]) {
+      const error = translated(fromAddon(code, "host"));
 
       assert.ok(!(error instanceof LimitError) && !(error instanceof InputError), code);
     }
   });
+
+  test("through the addon says whose fault it is: a pack that is not one is the input's, a reader closed the host's", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const limits = { maxPackBytes: 1 << 20, maxObjectBytes: 1 << 20, maxObjects: 10, maxTotalBytes: 1 << 20, maxBaseBytes: 1 << 20 };
+    const blameOf = (call: () => unknown) => {
+      try {
+        call();
+
+        return "nothing thrown";
+      } catch (e) {
+        return e instanceof Error && "blame" in e ? String(e.blame) : String(e);
+      }
+    };
+    const refused = new addon.PackIngest(limits, Buffer.from("not a pack at all, not at all, not"));
+    const closed = new addon.PackIngest(limits, Buffer.alloc(0));
+
+    closed.close();
+    assert.deepEqual([blameOf(() => refused.step(1)), blameOf(() => closed.step(1)), blameOf(() => new addon.PackIngest({ ...limits, maxObjects: 0.5 }, Buffer.alloc(0)))], ["input", "host", "host"]);
+  });
 });
 
 describe("napi's own errors, for an argument of the wrong type", { skip: needsAddon }, () => {
-  test("have no isLimit and are thrown as they are, never as the pusher's input: a wrong typed array, a missing field, a number as the kind", () => {
+  test("have no blame and are thrown as they are, never as the pusher's input: a wrong typed array, a missing field, a number as the kind", () => {
     if (!addon) return;
 
     const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
@@ -112,14 +132,14 @@ describe("napi's own errors, for an argument of the wrong type", { skip: needsAd
         const error = e instanceof Error ? e : new Error(String(e));
         const kept = translated(error);
 
-        return { code: "code" in error ? error.code : undefined, isLimit: "isLimit" in error, kept: kept === error };
+        return { code: "code" in error ? error.code : undefined, blame: "blame" in error, kept: kept === error };
       }
     });
 
     assert.deepEqual(seen, [
-      { code: "InvalidArg", isLimit: false, kept: true },
-      { code: "InvalidArg", isLimit: false, kept: true },
-      { code: "StringExpected", isLimit: false, kept: true },
+      { code: "InvalidArg", blame: false, kept: true },
+      { code: "InvalidArg", blame: false, kept: true },
+      { code: "StringExpected", blame: false, kept: true },
     ]);
   });
 });

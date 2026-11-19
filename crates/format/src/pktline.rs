@@ -122,6 +122,19 @@ impl crate::CodedError for PktError {
             | Self::Invariant(_) => false,
         }
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::BadLength { .. } | Self::Truncated { .. } | Self::LineTooLong { .. } => {
+                crate::Blame::Input
+            }
+            Self::TooMuch { .. } => crate::Blame::Limit,
+            Self::TooLong { .. }
+            | Self::BadPacketSize { .. }
+            | Self::OutOfMemory
+            | Self::Invariant(_) => crate::Blame::Host,
+        }
+    }
 }
 
 /// One pkt-line as read: its payload, or a delim. The payload borrows from the buffer read.

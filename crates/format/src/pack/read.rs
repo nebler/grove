@@ -361,6 +361,44 @@ impl crate::CodedError for ReadError {
     fn is_limit(&self) -> bool {
         ReadError::is_limit(self)
     }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            // The cause's own fault, but for a limit: a stream or a delta over its size is
+            // malformed, not over a limit the caller set, as `is_limit` says.
+            Self::Zlib { error, .. } => input_unless_host(crate::CodedError::blame(error)),
+            Self::Delta { error, .. } => input_unless_host(crate::CodedError::blame(error)),
+            Self::NotAPack
+            | Self::UnsupportedVersion(_)
+            | Self::BadChecksum
+            | Self::Truncated { .. }
+            | Self::NumberTooLong { .. }
+            | Self::BadType { .. }
+            | Self::BaseBeforePack { .. }
+            | Self::DeltaOnItself { .. }
+            | Self::Junk { .. }
+            | Self::MissingBase(_)
+            | Self::Unresolved { .. } => crate::Blame::Input,
+            Self::PackTooLarge { .. }
+            | Self::TooManyObjects { .. }
+            | Self::ObjectTooLarge { .. }
+            | Self::TotalTooLarge { .. }
+            | Self::BasesTooLarge { .. } => crate::Blame::Limit,
+            Self::OutOfMemory { .. }
+            | Self::Invariant(_)
+            | Self::UnaskedBase
+            | Self::WrongBase { .. } => crate::Blame::Host,
+        }
+    }
+}
+
+/// A wrapped error's fault as the wrapper's: the host's stays the host's, and anything else is
+/// the input's.
+fn input_unless_host(blame: crate::Blame) -> crate::Blame {
+    match blame {
+        crate::Blame::Host => crate::Blame::Host,
+        crate::Blame::Input | crate::Blame::Limit => crate::Blame::Input,
+    }
 }
 
 /// Where in a read a limit was reached or memory ran out: an entry of the pack, or a base the
