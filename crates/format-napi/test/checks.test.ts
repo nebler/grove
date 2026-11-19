@@ -14,6 +14,7 @@ const addon = built ? await import("../index.js") : undefined;
 const skip = built ? false : "the addon is not built: run scripts/build-addon.sh";
 
 const raw = (s: string) => Buffer.from(s, "latin1");
+const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s, "latin1") + 4).toString(16).padStart(4, "0")), raw(s)]);
 const blobId = (data: Buffer) => createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
 
 // The objects the cases name, as fsck-oracle.ts makes them: a blob "x\n", a tree holding it as
@@ -115,8 +116,11 @@ interface Thrown {
   message: string;
 }
 
-/** What a call gave. */
-type Answer = Special[] | "nothing thrown" | Thrown;
+/** A value the addon makes, or sets as a property of one: what a request's reading hands back. */
+type Made = string | number | boolean | null | Uint8Array | Made[] | { [key: string]: Made };
+
+/** What a call gave: the special files, a request read, nothing, or what it threw. */
+type Answer = Special[] | Made | "nothing thrown" | Thrown;
 
 /** What a call gave while a setter could move its bytes, and whether one ran. */
 interface Moved {
@@ -125,12 +129,13 @@ interface Moved {
 }
 
 describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
-  // Every name the addon sets a property of on the way out (a special file's, an Error's, and
-  // what napi_create_error sets with a code), and the indices of an array it fills.
-  const names = ["id", "kind", "code", "causeCode", "blame", "isLimit", ...Array.from({ length: 8 }, (_, i) => String(i))];
+  // Every name the addon sets a property of on the way out (a special file's, a request's, an
+  // Error's, and what napi_create_error sets with a code), and the indices of an array it fills.
+  const requestNames = ["commands", "capabilities", "end", "spent", "old", "new", "text", "name", "lines", "bytes", "command", "peel", "symrefs", "unborn", "wants", "haves", "done", "ofsDelta", "thinPack", "includeTag", "framing", "packet"];
+  const names = ["id", "kind", "code", "causeCode", "blame", "isLimit", ...requestNames, ...Array.from({ length: 8 }, (_, i) => String(i))];
 
   /** What `call` gives: the special files, nothing (a check that passed), or the Error it threw, every field the addon sets on one (its own, not a setter's on Object.prototype). */
-  function answerOf(call: () => Special[] | void): Answer {
+  function answerOf(call: () => Answer | void): Answer {
     try {
       return call() ?? "nothing thrown";
     } catch (e) {
@@ -153,7 +158,7 @@ describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
    * without copying it: a slice the addon still held would read the zeros); then defines the
    * property, as setting it would have. Object.prototype is restored whatever happens.
    */
-  function moving(bytes: Uint8Array, call: (b: Uint8Array) => Special[] | void): Moved {
+  function moving(bytes: Uint8Array, call: (b: Uint8Array) => Answer | void): Moved {
     const copy = new Uint8Array(bytes);
     let moved = false;
 
@@ -161,7 +166,7 @@ describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
       for (const name of names) {
         Object.defineProperty(Object.prototype, name, {
           configurable: true,
-          set(this: Special | Special[] | Error, value: string | boolean | Special) {
+          set(this: Special | Special[] | Error | Made[] | { [key: string]: Made }, value: Made | Special) {
             if (!moved && copy.buffer instanceof ArrayBuffer) {
               moved = true;
               new Uint8Array(copy.buffer.transfer()).fill(0);
@@ -180,7 +185,7 @@ describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
     }
   }
 
-  test("changes no answer and no error of specialFiles, the checks or giveBase: each reads the bytes before it makes a JavaScript value", () => {
+  test("changes no answer and no error of specialFiles, the checks, giveBase, the requests' readings, the advertisement or the pkt-lines: each reads the bytes before it makes a JavaScript value", () => {
     if (!addon) return;
 
     const { PackIngest } = addon;
@@ -197,13 +202,30 @@ describe("a buffer moved away by JavaScript the addon runs", { skip }, () => {
     ]);
 
     const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+    const bound = { lines: 1000, bytes: 1 << 20 };
+    const id = "a".repeat(40);
+    const push = Buffer.concat([pkt(`shallow ${id}\n`), pkt(`${"0".repeat(40)} ${id} refs/heads/\xff\0report-status\n`), Buffer.from("0000")]);
+    const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${id}\n`), pkt(`have ${id}\n`), pkt("done\n"), Buffer.from("0000")]);
+    const lsRefs = Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0001"), pkt("peel\n"), Buffer.from("0000")]);
+    const v1 = Buffer.concat([pkt(`want ${id} side-band-64k\n`), Buffer.from("0000"), pkt("done\n")]);
 
-    const calls: [string, Uint8Array, (b: Uint8Array) => Special[] | void][] = [
+    const calls: [string, Uint8Array, (b: Uint8Array) => Answer | void][] = [
       ["specialFiles", several, (b) => addon.specialFiles(b)],
       ["checkObject, a tree out of order", tree([["100644", "b", blob], ["100644", "a", blob]]), (b) => addon.checkObject("tree", b)],
       ["checkObject, a commit without an author", commit(`tree ${baseTree}\ncommitter ${who}`), (b) => addon.checkObject("commit", b)],
       ["checkSpecial", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n'), (b) => addon.checkSpecial("gitmodules", b)],
       ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
+      // What the requests' readings hand back is made after the body's borrow ends; and the
+      // errors of those that hand back bytes alone (validRefName makes no value that runs any).
+      ["readPush", push, (b) => addon.readPush(bound, b)],
+      ["readFetchV2, a fetch", fetch, (b) => addon.readFetchV2(bound, b)],
+      ["readFetchV2, an ls-refs", lsRefs, (b) => addon.readFetchV2(bound, b)],
+      ["readFetchV1", v1, (b) => addon.readFetchV1(bound, b)],
+      ["readFetchV1, refused", Buffer.concat([pkt("bogus\n"), Buffer.from("0000")]), (b) => addon.readFetchV1(bound, b)],
+      ["refsWanted, of a fetch", fetch, (b) => addon.refsWanted(bound, b, Buffer.from("HEAD\0"))],
+      ["advertisement, refs not packed", Buffer.from("refs/heads/main\0"), (b) => addon.advertisement("git-upload-pack", false, Buffer.from(`${"0".repeat(40)}refs/heads/main`), b)],
+      ["pkt, too long", Buffer.alloc(65_517), (b) => addon.pkt(b)],
+      ["sideband, no room", Buffer.from("x"), (b) => addon.sideband(1, b, 5)],
     ];
 
     const plain = calls.map(([what, bytes, call]) => [what, answerOf(() => call(new Uint8Array(bytes)))]);
@@ -278,11 +300,12 @@ describe("a setter on Object.prototype for `code` that throws", { skip }, () => 
 });
 
 describe("bytes over a SharedArrayBuffer", { skip }, () => {
-  test("are refused at every export that takes bytes, with napi.shared_buffer blamed on the host; the same bytes in an ArrayBuffer, or a Buffer, are read", () => {
+  test("are refused at every export that takes bytes, each of a call's bytes, with napi.shared_buffer blamed on the host; the same bytes in an ArrayBuffer, or a Buffer, are read", () => {
     if (!addon) return;
 
     const { PackIngest } = addon;
     const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+    const bound = { lines: 1000, bytes: 1 << 20 };
 
     const calls: [string, (b: Uint8Array) => void][] = [
       ["hashObject", (b) => void addon.hashObject("blob", b)],
@@ -292,6 +315,16 @@ describe("bytes over a SharedArrayBuffer", { skip }, () => {
       ["isDotGit", (b) => void addon.isDotGit(b)],
       ["new PackIngest", (b) => new PackIngest(limits, b).close()],
       ["giveBase", (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
+      ["readPush", (b) => void addon.readPush(bound, b)],
+      ["readFetchV2", (b) => void addon.readFetchV2(bound, b)],
+      ["refsWanted, its request", (b) => void addon.refsWanted(bound, b, Buffer.alloc(0))],
+      ["refsWanted, its names", (b) => void addon.refsWanted(bound, Buffer.from("0000"), b)],
+      ["readFetchV1", (b) => void addon.readFetchV1(bound, b)],
+      ["validRefName", (b) => void addon.validRefName(b, false)],
+      ["advertisement, its HEAD", (b) => void addon.advertisement("git-upload-pack", false, b, Buffer.alloc(0))],
+      ["advertisement, its refs", (b) => void addon.advertisement("git-upload-pack", false, Buffer.from(`${"0".repeat(40)}refs/heads/main`), b)],
+      ["pkt", (b) => void addon.pkt(b)],
+      ["sideband", (b) => void addon.sideband(1, b, 1000)],
     ];
 
     const outcome = (call: () => void): string => {
@@ -302,7 +335,8 @@ describe("bytes over a SharedArrayBuffer", { skip }, () => {
       } catch (e) {
         if (!(e instanceof Error)) throw e;
 
-        // giveBase on a reader that asked for nothing: the core's own refusal, past the bytes.
+        // giveBase on a reader that asked for nothing, a request the bytes do not make, HEAD
+        // packed wrong: the core's or the addon's own refusal, past the bytes.
         if ("code" in e && e.code !== "napi.shared_buffer") return "read";
 
         return `${"code" in e ? String(e.code) : "no code"}, blamed on ${"blame" in e ? String(e.blame) : "nobody"}, ${"isLimit" in e && e.isLimit === false ? "not " : ""}a limit`;

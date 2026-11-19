@@ -32,6 +32,18 @@ export const checkObject = (kind, data) => addon.checkObject(kind, unshared(data
 export const specialFiles = (tree) => addon.specialFiles(unshared(tree));
 export const checkSpecial = (kind, blob) => addon.checkSpecial(kind, unshared(blob));
 export const isDotGit = (name) => addon.isDotGit(unshared(name));
+export const readPush = (bound, body) => addon.readPush(bound, unshared(body));
+export const readFetchV2 = (bound, body) => addon.readFetchV2(bound, unshared(body));
+export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unshared(body), unshared(names));
+export const readFetchV1 = (bound, body) => addon.readFetchV1(bound, unshared(body));
+export const validRefName = (name, deleting) => addon.validRefName(unshared(name), deleting);
+export const advertisement = (service, v2, head, refs) => addon.advertisement(service, v2, unshared(head), unshared(refs));
+export const pkt = (data) => addon.pkt(unshared(data));
+export const sideband = (band, data, packet) => addon.sideband(band, unshared(data), packet);
+
+// The flush-pkt and the delim-pkt, made once by the core.
+export const FLUSH = addon.flush();
+export const DELIM = addon.delim();
 
 export class PackIngest extends addon.PackIngest {
   constructor(limits, pack) {

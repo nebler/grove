@@ -20,6 +20,9 @@ interface Count {
 interface Counting {
   PackIngest: new (limits: PackLimits, pack: Uint8Array) => PackIngest;
   recount(): Count;
+  readPush: typeof import("../index.js").readPush;
+  readFetchV2: typeof import("../index.js").readFetchV2;
+  refsWanted: typeof import("../index.js").refsWanted;
 }
 
 const file = new URL("../grove-format-counting.node", import.meta.url);
@@ -96,4 +99,36 @@ test("a step of 303 objects allocates in Rust, beside the core, one box of 16 by
   } finally {
     reader.close();
   }
+});
+
+const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s) + 4).toString(16).padStart(4, "0")), Buffer.from(s)]);
+const BOUND = { lines: 1 << 20, bytes: 2 ** 32 };
+const ZERO = "0".repeat(40);
+const A = "a".repeat(40);
+
+test("reading requests allocates in Rust, beside the core, what it copies of the body and the bound's two names, and nothing else", { skip }, () => {
+  if (!addon) return;
+
+  // 100 commands, each name 16 bytes, the first with 13 bytes of capabilities.
+  const push = Buffer.concat([...Array.from({ length: 100 }, (_, i) => pkt(`${ZERO} ${A} refs/heads/b${String(i).padStart(4, "0")}${i === 0 ? "\0report-status" : ""}\n`)), Buffer.from("0000")]);
+  const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${A}\n`), ...Array.from({ length: 256 }, () => pkt(`have ${A}\n`)), pkt("done\n"), Buffer.from("0000")]);
+  const lsRefs = Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0000")]);
+
+  const counted = (call: () => void) => {
+    addon.recount();
+    call();
+
+    return addon.recount().allocated;
+  };
+
+  // Every call: the C strings napi's glue makes of the bound's names, "lines" and "bytes", 6
+  // bytes each. A push: its list of commands, 72 bytes each (two optional ids of 21 bytes and a
+  // vector's 24, aligned to 8), each name and the capabilities in a vector of their length, and
+  // napi's box of 16 bytes for each of those 101 vectors handed out. A fetch's wants and haves
+  // are the core's, moved out: none of them. An ls-refs' flags, a byte for each of 3 names, and
+  // their box.
+  assert.deepEqual(
+    { push: counted(() => void addon.readPush(BOUND, push)), fetch: counted(() => void addon.readFetchV2(BOUND, fetch)), wanted: counted(() => void addon.refsWanted(BOUND, lsRefs, Buffer.from("a\0b\0c\0"))) },
+    { push: 12 + 100 * 72 + 100 * 16 + 13 + 101 * 16, fetch: 12, wanted: 12 + 3 + 16 },
+  );
 });

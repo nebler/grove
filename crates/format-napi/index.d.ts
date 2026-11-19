@@ -28,6 +28,77 @@ export function checkSpecial(kind: "gitmodules" | "gitattributes", blob: Uint8Ar
 export function isDotGit(name: Uint8Array): boolean;
 
 /**
+ * What bounds the reading of a request's body, as the core counts it: each pkt-line one (a flush
+ * and a delim too), and its bytes (4 for a flush or a delim). Each a whole number from 0 to
+ * 2^53 - 1. Past the bytes is `pktline.too_much`, past the lines `pktline.too_many_lines`, both
+ * limits; a line that crosses both is `pktline.too_much`.
+ */
+export interface Bound {
+  lines: number;
+  bytes: number;
+}
+
+/** What reading a body counted against its bound: every line it read, flushes and delims included, and their bytes. */
+export interface Spent {
+  lines: number;
+  bytes: number;
+}
+
+/** A push's command: move `name` from `old` to `new` (`null`: no ref). `text` is the name as a string if it is UTF-8, else `null`. */
+export interface PushCommand {
+  old: string | null;
+  new: string | null;
+  name: Uint8Array;
+  text: string | null;
+}
+
+/**
+ * A push's body read: its commands (a push from a shallow clone's `shallow` lines checked and
+ * skipped), what follows the first command's NUL, where the pack begins and what was counted.
+ * Errors: the core's `pktline.*` and `request.*`.
+ */
+export function readPush(bound: Bound, body: Uint8Array): { commands: PushCommand[]; capabilities: Uint8Array; end: number; spent: Spent };
+
+/** A protocol v2 request's body read. Ids are 40 lowercase hex digits, whatever case the client wrote. */
+export function readFetchV2(bound: Bound, body: Uint8Array):
+  | { command: "ls-refs"; peel: boolean; symrefs: boolean; unborn: boolean; spent: Spent }
+  | { command: "fetch"; wants: string[]; haves: string[]; done: boolean; ofsDelta: boolean; thinPack: boolean; includeTag: boolean; spent: Spent }
+  | { command: "end"; spent: Spent };
+
+/**
+ * For each of `names` (each followed by a NUL, in one buffer), whether the ls-refs `body` asks for
+ * it: a byte each, 1 or 0. The body is read again, within `bound`; one that is not an ls-refs is
+ * `napi.not_ls_refs`, names not each ending in a NUL `napi.bad_names`, both the host's.
+ */
+export function refsWanted(bound: Bound, body: Uint8Array, names: Uint8Array): Uint8Array;
+
+/** A v0/v1 fetch's body read: its wants, whether it said `done`, and how it wants the pack. */
+export function readFetchV1(bound: Bound, body: Uint8Array): { wants: string[]; done: boolean; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
+
+/** git's check of a pushed ref's name, in a command that deletes the ref (`deleting`) or any other. */
+export function validRefName(name: Uint8Array, deleting: boolean): boolean;
+
+/**
+ * What the server answers `GET info/refs?service=<service>`. `head` is HEAD's target's id in hex,
+ * or 40 zeros if it does not exist, then the target's full name. `refs` is, for each ref in the
+ * order to list them, its id in hex, its peeled object's id in hex or 40 zeros, its name and a
+ * NUL. Anything else is `napi.bad_refs`, an unknown service `napi.bad_service`.
+ */
+export function advertisement(service: "git-upload-pack" | "git-receive-pack", v2: boolean, head: Uint8Array, refs: Uint8Array): Uint8Array;
+
+/** `data` as one pkt-line; over 65,516 bytes is `pktline.too_long`, the host's. */
+export function pkt(data: Uint8Array): Uint8Array;
+
+/** `data` in side-band packets of at most `packet` bytes on `band`, one after another in one buffer. */
+export function sideband(band: number, data: Uint8Array, packet: number): Uint8Array;
+
+/** The flush-pkt, `0000`. */
+export const FLUSH: Uint8Array;
+
+/** The delim-pkt, `0001`. */
+export const DELIM: Uint8Array;
+
+/**
  * The core's limits of a read, field for field. Each must be a whole number from 0 to 2^53 - 1
  * (`Infinity` is refused), and `maxObjects` at most 2^32 - 1. There is no "no limit": the
  * widest a caller can ask for is 2^53 - 1 bytes and 2^32 - 1 objects, more than a pack's header
