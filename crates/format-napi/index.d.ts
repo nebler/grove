@@ -1,8 +1,10 @@
-// The addon's exports, written by hand to match src/lib.rs. An error is an `Error` with the
-// core's `code` (such as `object.bad_type`), `causeCode` when it wraps another error, `isLimit`,
-// and the core's message; a panic in the core is an `Error` whose code is `napi.panic`. A value
-// the addon cannot take (a number that is not a whole number from 0 to 2^53 - 1, or more than
-// its field holds) is an `Error` whose code is `napi.bad_number`.
+// The addon's exports, written by hand to match src/lib.rs. An error the core or the addon made
+// is an `Error` with the core's `code` (such as `object.bad_type`), `causeCode` when it wraps
+// another error, `isLimit`, and the core's message; a panic in the core is an `Error` whose code
+// is `napi.panic`. A value the addon cannot take (a number that is not a whole number from 0 to
+// 2^53 - 1, or more than its field holds) is an `Error` whose code is `napi.bad_number`. An
+// argument of the wrong type is refused by napi's own glue before the addon sees it: an `Error`
+// whose code is napi's status (such as `InvalidArg` or `StringExpected`), with no `isLimit`.
 
 export type Kind = "blob" | "tree" | "commit" | "tag";
 
@@ -56,12 +58,16 @@ export interface Ingested {
 }
 
 /**
- * A push's pack, read a batch at a time. It copies the pack. After an error, every call throws
- * that error again; after a panic (code `napi.panic`), every call throws `napi.poisoned`.
+ * A push's pack, read a batch at a time. It copies the pack, and holds the copy until the read
+ * ends (a step returns `done`, or a call throws) or `close` is called; V8 is told of it
+ * meanwhile. After an error, every call throws that error again; after a panic (code
+ * `napi.panic`), or a batch the addon could not make into JavaScript values, every call throws
+ * `napi.poisoned`.
  */
 export class PackIngest {
-  constructor(pack: Uint8Array, limits: PackLimits);
-  /** The next objects, until their bytes reach `budget`; an object larger than it comes alone. */
+  /** The limits come first: reading them may run a getter, which must not be able to change the pack before it is copied. */
+  constructor(limits: PackLimits, pack: Uint8Array);
+  /** The next objects, until their cost (each one's bytes kept and its size inflated) reaches `budget`; an object costing more comes alone. */
   step(budget: number): Batch;
   /** Answers a need with the base, which the reader copies and hashes. */
   giveBase(kind: Kind, data: Uint8Array): void;
@@ -69,4 +75,6 @@ export class PackIngest {
   noBase(): void;
   /** The bytes the read has cost so far, as `maxTotalBytes` counts them. */
   charged(): number;
+  /** Frees the reader and its copy of the pack now. Every later call, `close` too, throws `napi.closed`; closing one thrown away after a panic does not. */
+  close(): void;
 }

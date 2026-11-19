@@ -39,7 +39,7 @@ interface Timed {
 
 function addon(pack: Buffer): Timed {
   const start = performance.now();
-  const reader = new PackIngest(pack, WIDE);
+  const reader = new PackIngest(WIDE, pack);
   const first = performance.now() - start;
   let longest = 0;
 

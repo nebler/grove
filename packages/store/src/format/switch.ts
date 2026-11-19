@@ -225,44 +225,53 @@ const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffs
 /** A blob's bytes are never handed on: the store keeps only a blob's type. */
 const NO_DATA = Buffer.alloc(0);
 
-/** `ingestPack` through the addon: the same objects to `sink` (a blob's data empty), the same bases asked of `lookup`, the work charged to `meter`. */
+/**
+ * `ingestPack` through the addon: the same objects to `sink` (a blob's data empty), the same bases
+ * asked of `lookup`, the work charged to `meter`. The reader is closed on every path, so its copy
+ * of the pack is freed when the read is over, not when V8 collects the reader.
+ */
 export function rustIngestPack(addon: Addon): IngestPack {
   return async (pack, lookup, sink, limits, meter) => {
-    const reader = rustCall(() => new addon.PackIngest(pack, coreLimits(limits, meter)));
-    // What the reader has charged that the meter has not: the bases given were charged as
-    // `lookup` read them.
-    let metered = 0;
-    let given = 0;
+    const reader = rustCall(() => new addon.PackIngest(coreLimits(limits, meter), pack));
 
-    const charge = () => {
-      const charged = rustCall(() => reader.charged()) - given;
+    try {
+      // What the reader has charged that the meter has not: the bases given were charged as
+      // `lookup` read them.
+      let metered = 0;
+      let given = 0;
 
-      meter.charge("bytes", charged - metered);
-      metered = charged;
-    };
+      const charge = () => {
+        const charged = rustCall(() => reader.charged()) - given;
 
-    for (;;) {
-      const { objects, next } = rustCall(() => reader.step(STEP_BYTES));
+        meter.charge("bytes", charged - metered);
+        metered = charged;
+      };
 
-      charge();
+      for (;;) {
+        const { objects, next } = rustCall(() => reader.step(STEP_BYTES));
 
-      for (const o of objects) {
-        const z = asBuffer(o.body);
-        const delta = o.delta ? { base: o.delta.base, size: o.delta.size, z: asBuffer(o.delta.body) } : undefined;
+        charge();
 
-        await sink({ oid: o.id, type: o.kind, size: o.size, z }, delta, o.data ? asBuffer(o.data) : NO_DATA);
+        for (const o of objects) {
+          const z = asBuffer(o.body);
+          const delta = o.delta ? { base: o.delta.base, size: o.delta.size, z: asBuffer(o.delta.body) } : undefined;
+
+          await sink({ oid: o.id, type: o.kind, size: o.size, z }, delta, o.data ? asBuffer(o.data) : NO_DATA);
+        }
+
+        if ("done" in next) return next.done;
+
+        if ("need" in next) {
+          const base = await lookup(next.need);
+
+          if (base) {
+            rustCall(() => reader.giveBase(base.type, base.data));
+            given += base.data.length;
+          } else rustCall(() => reader.noBase());
+        }
       }
-
-      if ("done" in next) return next.done;
-
-      if ("need" in next) {
-        const base = await lookup(next.need);
-
-        if (base) {
-          rustCall(() => reader.giveBase(base.type, base.data));
-          given += base.data.length;
-        } else rustCall(() => reader.noBase());
-      }
+    } finally {
+      rustCall(() => reader.close());
     }
   };
 }

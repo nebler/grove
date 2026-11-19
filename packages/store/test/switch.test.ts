@@ -161,6 +161,51 @@ describe("ingestPack under both", () => {
     assert.equal(differences.count, 0);
   });
 
+  test("through the addon closes its reader on every path: read, refused, and the store's lookup or sink throwing", { skip: needsAddon }, async () => {
+    if (!addon) return;
+
+    const made: InstanceType<typeof addon.PackIngest>[] = [];
+    const Base = addon.PackIngest;
+
+    const counting = {
+      ...addon,
+      PackIngest: class extends Base {
+        constructor(...args: ConstructorParameters<typeof Base>) {
+          super(...args);
+          made.push(this);
+        }
+      },
+    };
+
+    const base = Buffer.from("hello");
+    const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
+    const thin = pack([blobEntry(blob), [entryHead(7, delta.length), Buffer.from(tsHashObject("blob", base), "hex"), deflateSync(delta)]]);
+    const found = async () => ({ type: "blob" as const, data: base });
+    const failed = new Error("the store failed");
+    const read = rustIngestPack(counting);
+    const outcomes: string[] = [];
+
+    for (const [lookup, sink] of [[found, async () => {}], [async () => null, async () => {}], [async () => { throw failed; }, async () => {}], [found, async () => { throw failed; }]] as const) {
+      try {
+        outcomes.push(String(await read(thin, lookup, sink, limits, meterOf())));
+      } catch (e) {
+        outcomes.push(e === failed ? "the store failed" : e instanceof InputError ? "refused" : String(e));
+      }
+    }
+
+    const closed = made.map((reader) => {
+      try {
+        reader.charged();
+
+        return "open";
+      } catch (e) {
+        return e instanceof Error && "code" in e ? String(e.code) : String(e);
+      }
+    });
+
+    assert.deepEqual({ outcomes, closed }, { outcomes: ["2", "refused", "the store failed", "the store failed"], closed: Array(4).fill("napi.closed") });
+  });
+
   test("through the addon reads what the TypeScript reads and charges the meter as it does", { skip: needsAddon }, async () => {
     if (!addon) return;
 

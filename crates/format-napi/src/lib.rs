@@ -4,27 +4,33 @@
 //!
 //! An error reaches JavaScript as an `Error` with the core's `code`, `causeCode` when it wraps
 //! another error, `isLimit`, and the core's message (its `Display`), all made by [`thrown`]. A
-//! panic does not reach Node: each export runs the core inside [`unwound`], and a panic becomes
-//! an `Error` whose code is [`PANIC`].
+//! panic does not reach Node: everything an export does once napi's glue has converted its
+//! arguments (translating them, calling the core, and making the value JavaScript gets back)
+//! runs inside [`unwound`], and a panic becomes an `Error` whose code is [`PANIC`].
 //!
 //! [`PackIngest`] is the one value JavaScript keeps between calls: it owns its reader, which
-//! owns a copy of the pack, and it is freed when JavaScript collects it. A method of it that
-//! panics leaves it poisoned: every later call throws [`Fault::Poisoned`]'s code.
+//! owns a copy of the pack. [`PackIngest::close`] frees the reader at once, and the core drops
+//! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
+//! to close one is collected under the right pressure. A method of it that panics, or whose
+//! batch cannot be made a JavaScript value, leaves it poisoned: every later call throws
+//! [`Fault::Poisoned`]'s code. After `close`, every call throws [`Fault::Closed`]'s.
 //!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
-//! where it keeps them (the pack, a base given). Bytes going out are moved: each `Vec` the core
-//! returns becomes the memory of a JavaScript `Uint8Array`, which frees it when collected.
+//! where it keeps them (the pack, a base given). No JavaScript runs between napi taking a
+//! buffer's address and the copy: the constructor takes its limits, whose getters a caller may
+//! write, before the pack. Bytes going out are moved: each `Vec` the core returns becomes the
+//! memory of a JavaScript `Uint8Array`, which frees it when collected.
 
 use grove_format::CodedError;
 use grove_format::fsck::{self, Special};
 use grove_format::object::{ObjectType, hash};
 use grove_format::pack::{Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
-use napi::bindgen_prelude::{Either3, Uint8Array};
-use napi::{Env, Error, JsError, JsUnknown, Result};
+use napi::bindgen_prelude::{Array, Either3, ObjectFinalize, Uint8Array};
+use napi::{Env, Error, JsBoolean, JsError, JsNumber, JsObject, JsString, JsUnknown, Result};
 use napi_derive::napi;
 use std::any::Any;
 use std::fmt;
-use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// The code of the error a panic in the core becomes. No input should reach one; if one does,
 /// JavaScript sees this code rather than the process aborting.
@@ -37,21 +43,27 @@ const MAX_SAFE: u64 = (1 << 53) - 1;
 /// as 40 lowercase hex digits. `data` is borrowed for this call only: the core reads it where
 /// JavaScript holds it, and nothing keeps it.
 #[napi]
-pub fn hash_object(env: Env, kind: String, data: Uint8Array) -> Result<String> {
-    let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
-    let data: &[u8] = &data;
+pub fn hash_object(env: Env, kind: String, data: Uint8Array) -> Result<JsString> {
+    unwound(env, || {
+        let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
+        // Borrows JavaScript's memory, which is only ours until this call returns.
+        let data: &[u8] = &data;
 
-    unwound(env, || hash(kind, data).to_hex())
+        env.create_string(&hash(kind, data).to_hex())
+    })
 }
 
 /// Checks the object `data` of type `kind` as `git fsck --strict` does; throws the first
 /// problem. A blob is any bytes. `data` is read where it lies.
 #[napi]
 pub fn check_object(env: Env, kind: String, data: Uint8Array) -> Result<()> {
-    let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
-    let data: &[u8] = &data;
+    unwound(env, || {
+        let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
+        // Borrows JavaScript's memory, which is only ours until this call returns.
+        let data: &[u8] = &data;
 
-    unwound(env, || fsck::check(kind, data))?.map_err(|e| thrown(env, &e))
+        fsck::check(kind, data).map_err(|e| thrown(env, &e))
+    })
 }
 
 /// A blob a tree names as a special file: its id, and which file.
@@ -63,16 +75,20 @@ pub struct SpecialFile {
 
 /// The blobs the tree `tree` names `.gitmodules` or `.gitattributes`, in the tree's order.
 #[napi]
-pub fn special_files(env: Env, tree: Uint8Array) -> Result<Vec<SpecialFile>> {
-    let tree: &[u8] = &tree;
-
+pub fn special_files(env: Env, tree: Uint8Array) -> Result<Array> {
     unwound(env, || {
-        fsck::special_files(tree)
-            .map(|f| SpecialFile {
+        // Borrows JavaScript's memory, which is only ours until this call returns.
+        let tree: &[u8] = &tree;
+        let mut files = env.create_array(0)?;
+
+        for f in fsck::special_files(tree) {
+            files.insert(SpecialFile {
                 id: f.id.to_hex(),
                 kind: String::from(special_name(f.kind)),
-            })
-            .collect()
+            })?;
+        }
+
+        Ok(files)
     })
 }
 
@@ -80,18 +96,24 @@ pub fn special_files(env: Env, tree: Uint8Array) -> Result<Vec<SpecialFile>> {
 /// problem.
 #[napi]
 pub fn check_special(env: Env, kind: String, blob: Uint8Array) -> Result<()> {
-    let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-    let blob: &[u8] = &blob;
+    unwound(env, || {
+        let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
+        // Borrows JavaScript's memory, which is only ours until this call returns.
+        let blob: &[u8] = &blob;
 
-    unwound(env, || fsck::check_special(kind, blob))?.map_err(|e| thrown(env, &e))
+        fsck::check_special(kind, blob).map_err(|e| thrown(env, &e))
+    })
 }
 
 /// Whether a filesystem reads `name` as `.git`.
 #[napi]
-pub fn is_dot_git(env: Env, name: Uint8Array) -> Result<bool> {
-    let name: &[u8] = &name;
+pub fn is_dot_git(env: Env, name: Uint8Array) -> Result<JsBoolean> {
+    unwound(env, || {
+        // Borrows JavaScript's memory, which is only ours until this call returns.
+        let name: &[u8] = &name;
 
-    unwound(env, || fsck::is_dot_git(name))
+        env.get_boolean(fsck::is_dot_git(name))
+    })
 }
 
 /// The limits of a read, each a whole number from 0 to 2^53 - 1 that fits the core's field:
@@ -103,13 +125,6 @@ pub struct PackLimits {
     pub max_objects: f64,
     pub max_total_bytes: f64,
     pub max_base_bytes: f64,
-}
-
-/// What a step read: [`Batch`], translated.
-#[napi(object, js_name = "Batch")]
-pub struct JsBatch {
-    pub objects: Vec<JsIngested>,
-    pub next: Either3<More, Need, Done>,
 }
 
 /// [`Next::More`]: `{ more: true }`.
@@ -150,99 +165,237 @@ pub struct JsDelta {
 }
 
 /// A push's pack, read for a store a batch at a time: the core's [`Ingest`], kept between
-/// calls. `None` once a method has panicked: it is thrown away, never used again.
-#[napi]
+/// calls.
+#[napi(custom_finalize)]
 pub struct PackIngest {
-    ingest: Option<Ingest>,
+    state: State,
+    /// The bytes V8 has been told this object holds: the reader's copy of the pack, while it
+    /// has one.
+    told: i64,
+}
+
+/// Whether a [`PackIngest`] has a reader to call.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per read, which napi boxes whole; boxing the reader too would add an allocation that aborts when it fails"
+)]
+enum State {
+    Open(Ingest),
+    /// A method panicked, or lost a batch it could not make a JavaScript value: the reader is
+    /// thrown away, never used again.
+    Poisoned,
+    /// [`PackIngest::close`] freed the reader.
+    Closed,
 }
 
 #[napi]
 impl PackIngest {
     /// Checks `pack` against `limits` and finds its entries. The core copies the pack; the
     /// buffer JavaScript handed in is not kept.
+    ///
+    /// The limits come first: napi's glue converts the arguments in order, and reading the
+    /// limits object may run the caller's getters, which could transfer the pack's buffer. Taken
+    /// after them, the pack's address is read when no JavaScript can run before it is copied: a
+    /// buffer transferred by then reads as empty.
     #[napi(constructor)]
-    pub fn new(env: Env, pack: Uint8Array, limits: PackLimits) -> Result<Self> {
-        let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
-        let pack: &[u8] = &pack;
-        let ingest = unwound(env, || Ingest::new(pack, limits))?.map_err(|e| thrown(env, &e))?;
+    pub fn new(env: Env, limits: PackLimits, pack: Uint8Array) -> Result<Self> {
+        unwound(env, || {
+            let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
+            // Borrows JavaScript's memory, which is only ours until this call returns; the core
+            // copies it before anything else.
+            let pack: &[u8] = &pack;
+            let ingest = Ingest::new(pack, limits).map_err(|e| thrown(env, &e))?;
+            let mut this = Self {
+                state: State::Open(ingest),
+                told: 0,
+            };
 
-        Ok(Self {
-            ingest: Some(ingest),
+            this.tell(env)?;
+
+            Ok(this)
         })
     }
 
-    /// The next batch, of at most `budget` bytes unless it is one object.
+    /// The next batch: its objects cost at most `budget` bytes, unless it is one object.
     #[napi]
-    pub fn step(&mut self, env: Env, budget: f64) -> Result<JsBatch> {
-        let budget = whole(budget, "budget")
-            .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
-            .map_err(|e| thrown(env, &e))?;
-        let batch = self.call(env, |ingest| ingest.step(budget))?;
+    pub fn step(&mut self, env: Env, budget: f64) -> Result<JsObject> {
+        unwound(env, || {
+            let budget = whole(budget, "budget")
+                .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
+                .map_err(|e| thrown(env, &e))?;
 
-        js_batch(batch).map_err(|e| thrown(env, &e))
+            self.call(env, |ingest| {
+                let batch = ingest.step(budget).map_err(Failed::Core)?;
+
+                js_batch(env, batch).map_err(Failed::Handing)
+            })
+        })
     }
 
     /// Answers a need: the base is the object of type `kind` with content `data`, which the core
     /// copies.
     #[napi]
     pub fn give_base(&mut self, env: Env, kind: String, data: Uint8Array) -> Result<()> {
-        let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
-        let data: &[u8] = &data;
+        unwound(env, || {
+            let kind = ObjectType::try_from(kind.as_bytes()).map_err(|e| thrown(env, &e))?;
+            // Borrows JavaScript's memory, which is only ours until this call returns; the core
+            // copies what it keeps.
+            let data: &[u8] = &data;
 
-        self.call(env, |ingest| ingest.give_base(kind, data))
+            self.call(env, |ingest| {
+                ingest.give_base(kind, data).map_err(Failed::Core)
+            })
+        })
     }
 
     /// Answers a need: there is no such object.
     #[napi]
     pub fn no_base(&mut self, env: Env) -> Result<()> {
-        self.call(env, Ingest::no_base)
+        unwound(env, || {
+            self.call(env, |ingest| ingest.no_base().map_err(Failed::Core))
+        })
     }
 
     /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them.
     #[napi]
-    pub fn charged(&mut self, env: Env) -> Result<f64> {
-        let charged = self.call(env, |ingest| Ok(ingest.charged()))?;
+    pub fn charged(&mut self, env: Env) -> Result<JsNumber> {
+        unwound(env, || {
+            let charged = self.call(env, |ingest| Ok::<_, Failed<Error>>(ingest.charged()))?;
+            let charged = js_number(charged, "charged").map_err(|e| thrown(env, &e))?;
 
-        js_number(charged, "charged").map_err(|e| thrown(env, &e))
+            env.create_double(charged)
+        })
+    }
+
+    /// Frees the reader and its copy of the pack now, rather than when JavaScript collects this
+    /// object. Every later call, `close` too, throws [`Fault::Closed`]'s code. A reader thrown
+    /// away after a panic is closed without complaint: there is nothing left to free, and a
+    /// caller closing it in a `finally` must not hide the panic's error.
+    #[napi]
+    pub fn close(&mut self, env: Env) -> Result<()> {
+        unwound(env, || {
+            match std::mem::replace(&mut self.state, State::Closed) {
+                State::Open(_) | State::Poisoned => self.tell(env),
+                State::Closed => Err(thrown(env, &Fault::Closed)),
+            }
+        })
     }
 
     /// Runs `call` on the kept reader, translating its error, a panic in it and a reader thrown
-    /// away into JavaScript errors.
+    /// away or closed into JavaScript errors; then tells V8 what is held now, since the read may
+    /// have ended and the core dropped its copy of the pack.
     fn call<T>(
         &mut self,
         env: Env,
-        call: impl FnOnce(&mut Ingest) -> std::result::Result<T, IngestError>,
+        call: impl FnOnce(&mut Ingest) -> std::result::Result<T, Failed<Error>>,
     ) -> Result<T> {
-        match guarded(&mut self.ingest, call) {
+        let called = match guarded(&mut self.state, call) {
             Called::Returned(Ok(value)) => Ok(value),
-            Called::Returned(Err(e)) => Err(thrown(env, &e)),
+            Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
+            Called::Returned(Err(Failed::Handing(e))) => Err(e),
             Called::Panicked(message) => Err(error(env, PANIC, None, false, &message)),
             Called::Poisoned => Err(thrown(env, &Fault::Poisoned)),
+            Called::Closed => Err(thrown(env, &Fault::Closed)),
+        };
+
+        // An answer V8 cannot be told of is lost with the call's value: thrown away.
+        if let Err(e) = self.tell(env) {
+            self.state = State::Poisoned;
+            return Err(e);
         }
+
+        called
     }
+
+    /// Tells V8 how much this object holds now (the reader's copy of the pack, or nothing),
+    /// beside what it was told before.
+    fn tell(&mut self, env: Env) -> Result<()> {
+        let held = match &self.state {
+            State::Open(ingest) => ingest.pack_len(),
+            State::Poisoned | State::Closed => 0,
+        };
+        let bad = || {
+            thrown(
+                env,
+                &Fault::BadNumber {
+                    name: "the pack's length",
+                },
+            )
+        };
+        let held = i64::try_from(held).map_err(|_| bad())?;
+        let change = held.checked_sub(self.told).ok_or_else(bad)?;
+
+        if change != 0 {
+            let mut env = env;
+
+            env.adjust_external_memory(change)?;
+            self.told = held;
+        }
+
+        Ok(())
+    }
+}
+
+impl ObjectFinalize for PackIngest {
+    /// Tells V8 the memory it was told of is gone, when it collects a `PackIngest` that was
+    /// neither closed nor read to its end.
+    fn finalize(self, mut env: Env) -> Result<()> {
+        if self.told != 0 {
+            let gone = self
+                .told
+                .checked_neg()
+                .ok_or_else(|| Error::from_reason("the bytes told cannot be negated"))?;
+
+            env.adjust_external_memory(gone)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// How a call on a kept reader failed.
+#[derive(Debug, PartialEq, Eq)]
+enum Failed<E> {
+    /// The core refused. The read ends with that error, which it returns again: the reader is
+    /// kept.
+    Core(IngestError),
+    /// The core answered, but its answer could not be made a JavaScript value, for the reason
+    /// `E`: what the reader handed on is lost, so the reader is thrown away.
+    Handing(E),
 }
 
 /// What a call on a kept reader came to, before it is a JavaScript value.
 #[derive(Debug, PartialEq, Eq)]
-enum Called<T> {
-    Returned(std::result::Result<T, IngestError>),
+enum Called<T, E> {
+    Returned(std::result::Result<T, Failed<E>>),
     /// The call panicked, with this message; the reader is thrown away.
     Panicked(String),
-    /// A call before this one panicked: there is no reader to call.
+    /// A call before this one panicked or lost a batch: there is no reader to call.
     Poisoned,
+    /// The reader was closed.
+    Closed,
 }
 
-/// Runs `call` on the reader in `slot`, which is taken out for the call and put back only if
-/// the call returns: a reader whose call panicked may be half way through a change, so it is
-/// dropped, and `slot` stays empty for good.
-fn guarded<T>(
-    slot: &mut Option<Ingest>,
-    call: impl FnOnce(&mut Ingest) -> std::result::Result<T, IngestError>,
-) -> Called<T> {
-    let Some(mut ingest) = slot.take() else {
-        return Called::Poisoned;
+/// Runs `call` on the reader in `state`, which is taken out for the call and put back only if
+/// the call returns, and does not lose what the reader handed on: a reader whose call panicked
+/// may be half way through a change, and one whose batch was lost would go on past objects
+/// nobody stored, so either is dropped, and `state` stays poisoned for good.
+fn guarded<T, E>(
+    state: &mut State,
+    call: impl FnOnce(&mut Ingest) -> std::result::Result<T, Failed<E>>,
+) -> Called<T, E> {
+    let mut ingest = match std::mem::replace(state, State::Poisoned) {
+        State::Open(ingest) => ingest,
+        State::Poisoned => return Called::Poisoned,
+        State::Closed => {
+            *state = State::Closed;
+            return Called::Closed;
+        }
     };
-    // Unwind safety is what the slot gives: after a panic nothing sees the reader again.
+    // The reader is moved into the closure, not borrowed, and moved back out with the result
+    // only if the call returns. A panic drops it as the closure unwinds, so no reader that may
+    // be half way through a change is ever reachable again, and `state`, poisoned above, never
+    // holds one. Unwind safety is what that gives: after a panic nothing sees the reader again.
     let ran = catch_unwind(AssertUnwindSafe(move || {
         let result = call(&mut ingest);
 
@@ -251,7 +404,10 @@ fn guarded<T>(
 
     match ran {
         Ok((ingest, result)) => {
-            *slot = Some(ingest);
+            if !matches!(result, Err(Failed::Handing(_))) {
+                *state = State::Open(ingest);
+            }
+
             Called::Returned(result)
         }
         Err(payload) => Called::Panicked(panic_message(payload.as_ref())),
@@ -317,8 +473,10 @@ fn js_size(n: usize, name: &'static str) -> std::result::Result<f64, Fault> {
         .and_then(|n| js_number(n, name))
 }
 
-/// A batch as JavaScript sees it; every byte vector moved into a `Uint8Array`.
-fn js_batch(batch: Batch) -> std::result::Result<JsBatch, Fault> {
+/// A batch as JavaScript sees it, `{ objects, next }`, made here rather than by napi's glue, so
+/// that a failure to make it is the step's to handle; every byte vector moved into a
+/// `Uint8Array`.
+fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
     let next = match batch.next {
         Next::More => Either3::A(More { more: true }),
         Next::NeedBase(id) => Either3::B(Need { need: id.to_hex() }),
@@ -328,9 +486,14 @@ fn js_batch(batch: Batch) -> std::result::Result<JsBatch, Fault> {
         .objects
         .into_iter()
         .map(js_ingested)
-        .collect::<std::result::Result<Vec<_>, Fault>>()?;
+        .collect::<std::result::Result<Vec<_>, Fault>>()
+        .map_err(|e| thrown(env, &e))?;
+    let mut out = env.create_object()?;
 
-    Ok(JsBatch { objects, next })
+    out.set("objects", objects)?;
+    out.set("next", next)?;
+
+    Ok(out)
 }
 
 fn js_ingested(o: Ingested) -> std::result::Result<JsIngested, Fault> {
@@ -377,15 +540,17 @@ fn special_name(kind: Special) -> &'static str {
 }
 
 /// What the addon itself refuses: a value JavaScript gave that has no core value, and a reader
-/// thrown away. None is a limit.
+/// thrown away or closed. None is a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
     /// A number that is not a whole number from 0 to 2^53 - 1, or more than its field holds.
     BadNumber { name: &'static str },
     /// A special file's name other than `gitmodules` and `gitattributes`.
     BadSpecial,
-    /// A `PackIngest` whose method panicked before.
+    /// A `PackIngest` whose method panicked before, or lost a batch it could not hand on.
     Poisoned,
+    /// A `PackIngest` that was closed.
+    Closed,
 }
 
 impl fmt::Display for Fault {
@@ -396,7 +561,11 @@ impl fmt::Display for Fault {
                 "{name} must be a whole number from 0 to 2^53 - 1 that its field holds"
             ),
             Self::BadSpecial => write!(f, "a special file is gitmodules or gitattributes"),
-            Self::Poisoned => write!(f, "this PackIngest panicked before and was thrown away"),
+            Self::Poisoned => write!(
+                f,
+                "this PackIngest panicked or lost a batch before, and was thrown away"
+            ),
+            Self::Closed => write!(f, "this PackIngest was closed"),
         }
     }
 }
@@ -409,6 +578,7 @@ impl CodedError for Fault {
             Self::BadNumber { .. } => "napi.bad_number",
             Self::BadSpecial => "napi.bad_special",
             Self::Poisoned => "napi.poisoned",
+            Self::Closed => "napi.closed",
         }
     }
 
@@ -421,11 +591,23 @@ impl CodedError for Fault {
     }
 }
 
-/// Runs `f`, the core's part of an export, and turns a panic in it into an `Error` whose code is
-/// [`PANIC`] and whose message is the panic's, so that a panic never unwinds into Node.
-fn unwound<T>(env: Env, f: impl FnOnce() -> T + UnwindSafe) -> Result<T> {
-    catch_unwind(f)
-        .map_err(|payload| error(env, PANIC, None, false, &panic_message(payload.as_ref())))
+/// Runs `f`, all of an export after napi's glue has converted its arguments, and turns a panic
+/// in it into an `Error` whose code is [`PANIC`] and whose message is the panic's, so that a
+/// panic never unwinds into Node.
+///
+/// Unwind safety: what `f` touches is the export's own arguments, dropped with it, and for a
+/// method of [`PackIngest`] its state, whose reader [`guarded`] takes out for each call into the
+/// core; a panic around that leaves the state as it was between calls.
+fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        Err(error(
+            env,
+            PANIC,
+            None,
+            false,
+            &panic_message(payload.as_ref()),
+        ))
+    })
 }
 
 /// What a panic said.
@@ -472,9 +654,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_reader_whose_call_panicked_is_thrown_away_and_every_later_call_is_poisoned() {
-        let mut slot = Some(
+    fn open() -> State {
+        State::Open(
             Ingest::new(
                 b"",
                 Limits {
@@ -486,15 +667,44 @@ mod tests {
                 },
             )
             .unwrap(),
-        );
-        let returned = guarded(&mut slot, |ingest| Ok(ingest.charged()));
-        let panicked: Called<()> = guarded(&mut slot, |_| panic!("on purpose"));
-        let after: Called<u64> = guarded(&mut slot, |ingest| Ok(ingest.charged()));
+        )
+    }
+
+    #[test]
+    fn a_reader_whose_call_panicked_is_thrown_away_and_every_later_call_is_poisoned() {
+        let mut state = open();
+        let returned: Called<u64, ()> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+        let panicked: Called<(), ()> = guarded(&mut state, |_| panic!("on purpose"));
+        let after: Called<u64, ()> = guarded(&mut state, |ingest| Ok(ingest.charged()));
 
         assert_eq!(returned, Called::Returned(Ok(0)));
         assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
         assert_eq!(after, Called::Poisoned);
-        assert!(slot.is_none());
+        assert!(matches!(state, State::Poisoned));
+    }
+
+    #[test]
+    fn a_reader_whose_answer_could_not_be_handed_on_is_thrown_away_and_a_refusal_keeps_it() {
+        let mut state = open();
+        let refused: Called<(), &str> =
+            guarded(&mut state, |ingest| ingest.no_base().map_err(Failed::Core));
+        let kept: Called<u64, &str> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+        let lost: Called<(), &str> = guarded(&mut state, |_| Err(Failed::Handing("no room")));
+        let after: Called<u64, &str> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+
+        assert!(matches!(refused, Called::Returned(Err(Failed::Core(_)))));
+        assert_eq!(kept, Called::Returned(Ok(0)));
+        assert_eq!(lost, Called::Returned(Err(Failed::Handing("no room"))));
+        assert_eq!(after, Called::Poisoned);
+    }
+
+    #[test]
+    fn a_closed_reader_stays_closed() {
+        let mut state = State::Closed;
+        let after: Called<u64, ()> = guarded(&mut state, |ingest| Ok(ingest.charged()));
+
+        assert_eq!(after, Called::Closed);
+        assert!(matches!(state, State::Closed));
     }
 
     #[test]

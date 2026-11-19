@@ -7,8 +7,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runInNewContext } from "node:vm";
-import { setFlagsFromString } from "node:v8";
 import { deflateSync, inflateSync } from "node:zlib";
 import { after, before, describe, test } from "node:test";
 import type { Batch, Ingested, Kind, PackIngest as PackIngestType, PackLimits } from "../index.js";
@@ -108,7 +106,7 @@ class Repo {
 function reading(pack: Uint8Array, limits = WIDE): PackIngestType {
   if (!addon) throw new Error("no addon");
 
-  return new addon.PackIngest(pack, limits);
+  return new addon.PackIngest(limits, pack);
 }
 
 /** A pack entry's header: its kind and size, 4 bits then 7 a byte. */
@@ -285,36 +283,101 @@ describe("PackIngest", { skip }, () => {
     assert.equal(whole.charged, inflated);
   });
 
-  test("frees a reader JavaScript collects: 40 readers of a 32 MiB pack grow memory by far less than 1 GiB", async () => {
-    setFlagsFromString("--expose-gc");
+  /** 32 blobs under 1 MiB, stored without compression, so that the reader allocates its copy of the pack and each object once, at its size (a buffer grown step by step leaves blocks macOS's malloc keeps after they are freed); then, if `thin`, a delta on "hello", which no pack has. */
+  function bigPack(thin: boolean): Buffer {
+    const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
 
-    // SAFETY: with --expose-gc set, a new context's global `gc` is V8's collector, which takes no argument.
-    const gc = runInNewContext("gc") as () => void;
-    // Blobs under 1 MiB, stored without compression: the reader allocates each object and its
-    // copy of the pack once, at its size. (A buffer grown step by step, as an object over 1 MiB
-    // is inflated, leaves blocks that macOS's malloc keeps after they are freed, up to about
-    // 2 GB, which would hide whether a reader was.)
-
-    const pack = packOf(Array.from({ length: 32 }, () => {
+    const blobs = Array.from({ length: 32 }, () => {
       const data = randomBytes((1 << 20) - 64);
 
       return [entryHead(3, data.length), deflateSync(data, { level: 0 })];
-    }));
+    });
 
-    const rss = () => process.memoryUsage().rss;
+    return packOf(thin ? [...blobs, [entryHead(7, delta.length), createHash("sha1").update("blob 5\0hello").digest(), deflateSync(delta)]] : blobs);
+  }
 
-    gc();
+  const rss = () => process.memoryUsage().rss;
 
+  // Every reader stays reachable, as V8 may leave any it has not collected yet: without the fix
+  // each holds its copy, 40 copies, 1.25 GiB (1,178 MiB measured). With it, one reading's copy
+  // and batches are alive at a time, and the batches JavaScript dropped wait for a collection
+  // and their finalizers, which Node runs when the loop yields, as a push does between steps
+  // (145 to 181 MiB measured). The bound is 2.3 times under the one and 2.8 times over the other.
+  test("frees its copy of the pack when its read ends or it is closed, though JavaScript still holds it: 40 readers of a 32 MiB pack grow memory by less than 512 MiB", async () => {
+    const pack = bigPack(true);
+    const held: PackIngestType[] = [];
     const start = rss();
 
     for (let i = 0; i < 40; i++) {
-      // Each holds its copy of the pack until JavaScript collects it.
-      reading(pack).step(0);
-      gc();
+      const reader = reading(pack);
+      let next = reader.step(8 << 20).next;
+
+      held.push(reader);
+
+      while ("more" in next) next = reader.step(8 << 20).next;
+
+      // Ended in turn: refused for want of the base, read to its end with it, closed at the question.
+      if (i % 3 === 0) {
+        reader.noBase();
+        assert.notEqual(thrownBy(() => reader.step(8 << 20)), "nothing thrown");
+      } else if (i % 3 === 1) {
+        reader.giveBase("blob", Buffer.from("hello"));
+
+        while (!("done" in reader.step(8 << 20).next));
+      } else reader.close();
+
       await new Promise(setImmediate);
     }
 
-    assert.ok(rss() - start < 256 << 20, `${(rss() - start) >> 20} MiB more`);
+    assert.ok(rss() - start < 512 << 20, `${(rss() - start) >> 20} MiB more`);
+  });
+
+  // V8 is told of each copy (napi_adjust_external_memory), and collects readers under that
+  // pressure; no statistic Node gives shows the amount told. Without it, the 40 copies wait
+  // (1,047 MiB at the peak, measured); with it, 97 MiB. The bound is 2 times under the one.
+  test("tells V8 of the copy it holds: 40 readers JavaScript forgets without reading or closing them peak under 512 MiB", async () => {
+    const pack = bigPack(false);
+    const start = rss();
+    let peak = 0;
+
+    for (let i = 0; i < 40; i++) {
+      reading(pack);
+      await new Promise(setImmediate);
+      peak = Math.max(peak, rss() - start);
+    }
+
+    assert.ok(peak < 512 << 20, `${peak >> 20} MiB more at the peak`);
+  });
+
+  test("close frees the reader, and every later call, close too, throws napi.closed", () => {
+    const reader = reading(repo.pack(["main", "v1"]));
+    const closed = { code: "napi.closed", isLimit: false, message: "this PackIngest was closed" };
+
+    reader.close();
+
+    for (const call of [() => reader.step(MAX), () => reader.noBase(), () => reader.giveBase("blob", Buffer.alloc(0)), () => reader.charged(), () => reader.close()]) {
+      assert.deepEqual(thrownBy(call), closed);
+    }
+  });
+
+  test("reads the limits before it takes the pack: a getter that transfers the pack's buffer leaves an empty pack", () => {
+    if (!addon) return;
+
+    const bytes = new Uint8Array(repo.pack(["main", "v1"]));
+
+    const limits = {
+      ...WIDE,
+      get maxBaseBytes() {
+        bytes.buffer.transfer(0);
+
+        return MAX;
+      },
+    };
+
+    const reader = new addon.PackIngest(limits, bytes);
+
+    assert.equal(bytes.length, 0);
+    assert.deepEqual(reader.step(MAX), { objects: [], next: { done: 0 } });
   });
 });
 
