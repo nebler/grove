@@ -1,7 +1,8 @@
-//! Reads one pack twice, with the pack reader alone and with `Ingest` over it, giving both the
-//! same answers, and checks that `Ingest` hands on the same objects in the same order, keeps
-//! what a store keeps of each (every body inflating to its object), ends the same way, and keeps
-//! each batch within its budget.
+//! Reads one pack three times, with the pack reader alone and with `Ingest` over it, lent the
+//! pack and its bases as slices and filled in by the caller (`Ingest::new_filled`,
+//! `Ingest::give_base_filled`), giving each the same answers, and checks that `Ingest` hands on
+//! the same objects in the same order either way, keeps what a store keeps of each (every body
+//! inflating to its object), ends the same way, and keeps each batch within its budget.
 //!
 //! An input is as the `pack` target's: two bytes and then the pack. The first byte's bit 0
 //! writes the right checksum; bits 1-2 give the type an answer gives its base as; bits 5-7
@@ -118,15 +119,21 @@ fn by_reader(pack: &[u8], given_as: ObjectType, answers: u8) -> (Vec<Kept>, Resu
     }
 }
 
-/// What `Ingest` hands on, and how the read ended; each batch checked against `budget`.
+/// What `Ingest` hands on, and how the read ended, and what it had charged then; each batch
+/// checked against `budget`. The pack and its bases are filled in by the caller if `filled`.
 fn by_ingest(
     pack: &[u8],
     given_as: ObjectType,
     answers: u8,
     budget: usize,
-) -> (Vec<Kept>, Result<u32, IngestError>) {
+    filled: bool,
+) -> (Vec<Kept>, Result<u32, IngestError>, u64) {
     let mut kept = Vec::new();
-    let mut ingest = Ingest::new(pack, LIMITS);
+    let mut ingest = if filled {
+        Ingest::new_filled(pack.len(), LIMITS, |copy| copy.copy_from_slice(pack))
+    } else {
+        Ingest::new(pack, LIMITS)
+    };
     let mut asked = 0;
 
     // Each step hands on an object, asks for a base or ends: no read takes more steps than
@@ -136,7 +143,7 @@ fn by_ingest(
             Ok(batch) => batch,
             Err(error) => {
                 assert_eq!(ingest.step(budget), Err(error));
-                return (kept, Err(error));
+                return (kept, Err(error), ingest.charged());
             }
         };
         let bytes: usize = objects.iter().map(|o| o.bytes().unwrap()).sum();
@@ -171,6 +178,11 @@ fn by_ingest(
             Next::More => {}
             Next::NeedBase(id) => {
                 let answered = match answer(answers, asked, id) {
+                    Some(data) if filled => {
+                        ingest.give_base_filled(given_as, data.len() as u64, |copy| {
+                            copy.copy_from_slice(&data)
+                        })
+                    }
                     Some(data) => ingest.give_base(given_as, &data),
                     None => ingest.no_base(),
                 };
@@ -178,10 +190,10 @@ fn by_ingest(
                 asked += 1;
 
                 if let Err(error) = answered {
-                    return (kept, Err(error));
+                    return (kept, Err(error), ingest.charged());
                 }
             }
-            Next::Done(count) => return (kept, Ok(count)),
+            Next::Done(count) => return (kept, Ok(count), ingest.charged()),
         }
     }
 
@@ -211,7 +223,11 @@ fuzz_target!(|input: &[u8]| {
     let (alone, ended) = by_reader(&pack, given_as, *answers);
     // A delta on its own base is `Arrival::OwnBase`: neither a stream of the pack's nor a delta,
     // as the reader gives it.
-    let (ingested, ingest_ended) = by_ingest(&pack, given_as, *answers, budget);
+    let lent = by_ingest(&pack, given_as, *answers, budget, false);
+
+    assert_eq!(by_ingest(&pack, given_as, *answers, budget, true), lent);
+
+    let (ingested, ingest_ended, _) = lent;
     // A batch, and an object held back for the next, are never handed on when the read fails.
     assert!(ingested.len() <= alone.len());
 
