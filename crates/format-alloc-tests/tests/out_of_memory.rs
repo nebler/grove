@@ -203,9 +203,9 @@ fn ref_deltas(count: u32, distinct: bool) -> (ObjectId, Vec<u8>) {
 #[test]
 fn deltas_filed_by_base_it_cannot_hold_are_out_of_memory() {
     let (_, pack) = ref_deltas(5000, true);
-    // The index of 56 bytes an entry is let through; the deltas filed by base, 32 bytes each,
-    // are not.
-    let read = refusing(128 << 10, 1, || Reader::new(&pack, NO_LIMITS).err());
+    // The copy of the pack and the index of 56 bytes an entry are let through; the deltas filed
+    // by base, 32 bytes each, are not.
+    let read = refusing(128 << 10, 2, || Reader::new(&pack, NO_LIMITS).err());
 
     assert_eq!(
         read,
@@ -281,11 +281,42 @@ fn a_copy_of_the_pack_it_cannot_hold_is_out_of_memory() {
         }],
         true,
     );
-    // The blob's inflated bytes are let through; the copy of the pack, larger, is not.
-    let read = refusing(data.len(), 1, || Reader::new(&pack, NO_LIMITS).err());
+    // The copy of the pack is the first allocation this large, before the blob is inflated.
+    let read = refusing(data.len(), 0, || Reader::new(&pack, NO_LIMITS).err());
 
     assert_eq!(
         read,
+        Some(ReadError::OutOfMemory {
+            size: pack.len(),
+            at: None
+        })
+    );
+}
+
+// The copy is made before anything of the pack is read, so the reader checks and keeps the same
+// bytes: a pack whose checksum is wrong is out of memory, not refused, when the copy cannot be had.
+#[test]
+fn the_copy_of_the_pack_is_made_before_anything_of_it_is_checked() {
+    let z = deflate(b"").unwrap();
+    let mut pack = write_pack(
+        &[pack::Entry::Whole {
+            id: hash(ObjectType::Blob, b""),
+            kind: ObjectType::Blob,
+            size: 0,
+            z: &z,
+        }],
+        true,
+    );
+    let last = pack.len() - 1;
+
+    pack[last] ^= 1;
+
+    assert_eq!(
+        Reader::new(&pack, NO_LIMITS).err(),
+        Some(ReadError::BadChecksum)
+    );
+    assert_eq!(
+        refusing(pack.len(), 0, || Reader::new(&pack, NO_LIMITS).err()),
         Some(ReadError::OutOfMemory {
             size: pack.len(),
             at: None

@@ -730,14 +730,17 @@ pub struct Reader {
 impl Reader {
     /// Checks `pack`'s header, checksum and limits, and finds every entry (the first pass). An
     /// empty pack is a push with nothing to send: it reads as no objects. The reader keeps a copy
-    /// of the pack, made once the first pass has found nothing wrong, for as long as it lives.
+    /// of the pack for as long as it lives. The copy is made first, once the pack's length is
+    /// within its limit, and the first pass reads the copy: what the reader keeps is what it
+    /// checked, whatever becomes of the caller's bytes (a binding's buffer that its host may
+    /// change) while it reads.
     ///
     /// # Errors
     ///
     /// A [`ReadError`] for a pack that is malformed or over `limits`, found before any object is
     /// handed on, and [`ReadError::OutOfMemory`] if the copy of the pack, or the reader's index
     /// of it, cannot be had. A pack over [`Limits::max_pack_bytes`] is refused before anything
-    /// else is looked at.
+    /// else is looked at, its copy included.
     pub fn new(pack: &[u8], limits: Limits) -> Result<Self, ReadError> {
         if pack.len() > limits.max_pack_bytes {
             return Err(ReadError::PackTooLarge {
@@ -746,23 +749,24 @@ impl Reader {
             });
         }
 
+        // Copied first, and only the copy read from here on: what is checked is what is kept.
+        let pack = copy(pack, None)?;
         let mut budget = Budget {
             charged: 0,
             max: limits.max_total_bytes,
         };
-        // An empty pack is a push with nothing to send: no entries, and nothing to copy.
+        // An empty pack is a push with nothing to send: no entries.
         let (count, entries) = if pack.is_empty() {
             (0, Vec::new())
         } else {
-            let count = check_header(pack, &limits)?;
+            let count = check_header(&pack, &limits)?;
 
-            (count, index(pack, count, &limits, &mut budget)?)
+            (count, index(&pack, count, &limits, &mut budget)?)
         };
         let bases = Bases::new(&entries, limits.max_base_bytes)?;
 
         Ok(Self {
-            // Copied last, once the first pass has found nothing wrong.
-            pack: copy(pack, None)?,
+            pack,
             max_object_bytes: limits.max_object_bytes,
             count,
             entries,
