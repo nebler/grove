@@ -73,9 +73,11 @@
 //! of a request, a C string of each of the two names it reads of a [`Bound`]; for `readPush`, the
 //! list of its commands (reserved at once, fallibly: the core's list bounds it), each name and the
 //! capabilities copied into a vector of their own length, fallibly, and moved out; for
-//! `refsWanted`, a byte a name, reserved at once, fallibly, and moved out; for `advertisement`, the
-//! list of the refs it is given, grown fallibly a ref at a time (the buffer the store packs them
-//! in bounds it); for `flush` and `delim`, their 4 bytes;
+//! `refsWanted`, a byte a name, reserved at once, fallibly, and moved out; for `advertisement`, a
+//! `String` napi's glue makes of its `service` (the store passes one of two names, at most 16
+//! bytes, and the `String` holds a NUL after it), and the list of the refs it is given, grown
+//! fallibly a ref at a time (the buffer the store packs them in bounds it); for `flush` and
+//! `delim`, their 4 bytes;
 //! and an error or a panic, its message. No id or type name is written to the heap: each is made
 //! a JavaScript string from the stack or a static name.
 //!
@@ -84,7 +86,10 @@
 //! allocator is `crates/format-alloc-tests`'), every Rust allocation from JavaScript's call of
 //! `step` to its return but the core's own, napi's glue for the method included, and requires a
 //! box of 16 bytes for each byte vector handed out and nothing else; and of `readPush`,
-//! `readFetchV2` and `refsWanted`, and requires what is listed above for each and nothing else.
+//! `readFetchV2`, `refsWanted`, `readFetchV1` and `advertisement`, and requires what is listed
+//! above for each and nothing else. The unit tests refuse each reservation of what the addon
+//! copies or lists of a request (the commands, a name, the capabilities, the flags, the refs) and
+//! require `napi.out_of_memory` and every byte allocated freed.
 //! The rest of the list rests on reading napi-rs 2.16.17's source, at the functions named.
 
 use grove_format::fsck::{self, Special, SpecialFile};
@@ -1820,6 +1825,94 @@ mod tests {
             refusing(1, 0, || special_list(&tree)),
             Err(Fault::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn what_the_addon_copies_or_lists_of_a_request_is_out_of_memory_when_it_cannot_be_had_and_nothing_leaks()
+     {
+        use grove_format_alloc_tests::{counting, refusing};
+
+        let any = pktline::Bound {
+            lines: usize::MAX,
+            bytes: usize::MAX,
+        };
+        let (zero, a) = (ObjectId::ZERO.hex(), ObjectId([0xaa; 20]).hex());
+        let (zero, a) = (
+            std::str::from_utf8(&zero).unwrap(),
+            std::str::from_utf8(&a).unwrap(),
+        );
+        let pkts = |lines: &[String]| {
+            let mut out: Vec<u8> = lines
+                .iter()
+                .flat_map(|l| pktline::encode(l.as_bytes()).unwrap())
+                .collect();
+
+            out.extend_from_slice(pktline::FLUSH);
+            out
+        };
+        // 100 commands: the core's list of them (80 bytes each) is had first, then the addon's
+        // (72 each); a name of 3,000 bytes; capabilities of 3,000 bytes.
+        let commands = pkts(
+            &(0..100)
+                .map(|i| format!("{zero} {a} refs/heads/b{i:04}\n"))
+                .collect::<Vec<_>>(),
+        );
+        let long_name = pkts(&[format!("{zero} {a} refs/heads/{}\n", "n".repeat(3000))]);
+        let long_caps = pkts(&[format!("{zero} {a} refs/heads/x\0{}\n", "c".repeat(3000))]);
+        // An ls-refs, and 5,000 names to match: a flag each.
+        let ls = pkts(&[String::from("command=ls-refs\n")]);
+        let names: Vec<u8> = (0..5000)
+            .flat_map(|i| format!("refs/heads/b{i}\0").into_bytes())
+            .collect();
+        // 200 refs to advertise: the list grows to 128 of 64 bytes, refused, before the core runs.
+        let refs: Vec<u8> = (0..200)
+            .flat_map(|i| format!("{a}{zero}refs/heads/b{i:04}\0").into_bytes())
+            .collect();
+        let head = format!("{a}refs/heads/main");
+        let list = 128 * std::mem::size_of::<AdvertisedRef<'_>>();
+        let spent = |body: &[u8], lines| pktline::Bound {
+            lines,
+            bytes: body.len(),
+        };
+        let push = |at_least, pass, body: &[u8]| {
+            counting(|| {
+                refusing(at_least, pass, || {
+                    pushed(body, any).err().map(|u| (u.failure, u.spent))
+                })
+            })
+        };
+        let flags = counting(|| refusing(5000, 0, || wanted(&ls, &names, any).err()));
+        let advertised_refs = counting(|| {
+            refusing(list, 0, || {
+                advertised(Service::UploadPack, false, head.as_bytes(), &refs).err()
+            })
+        });
+        let no_room = Failure::Addon(Fault::OutOfMemory);
+        let seen = [
+            push(7200, 1, &commands),
+            push(3000, 0, &long_name),
+            push(3000, 0, &long_caps),
+        ];
+
+        assert_eq!(std::mem::size_of::<AdvertisedRef<'_>>(), 64);
+        assert_eq!(
+            seen.iter().map(|(failed, _)| *failed).collect::<Vec<_>>(),
+            [
+                Some((no_room, spent(&commands, 101))),
+                Some((no_room, spent(&long_name, 2))),
+                Some((no_room, spent(&long_caps, 2))),
+            ]
+        );
+        assert_eq!((flags.0, advertised_refs.0), (Some(no_room), Some(no_room)));
+        assert_eq!(Fault::OutOfMemory.code(), "napi.out_of_memory");
+
+        for count in seen
+            .iter()
+            .map(|(_, c)| c)
+            .chain([&flags.1, &advertised_refs.1])
+        {
+            assert_eq!(count.allocated, count.freed, "{count:?}");
+        }
     }
 
     #[test]

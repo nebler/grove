@@ -23,6 +23,8 @@ interface Counting {
   readPush: typeof import("../index.js").readPush;
   readFetchV2: typeof import("../index.js").readFetchV2;
   refsWanted: typeof import("../index.js").refsWanted;
+  readFetchV1: typeof import("../index.js").readFetchV1;
+  advertisement: typeof import("../index.js").advertisement;
 }
 
 const file = new URL("../grove-format-counting.node", import.meta.url);
@@ -106,13 +108,17 @@ const BOUND = { lines: 1 << 20, bytes: 2 ** 32 };
 const ZERO = "0".repeat(40);
 const A = "a".repeat(40);
 
-test("reading requests allocates in Rust, beside the core, what it copies of the body and the bound's two names, and nothing else", { skip }, () => {
+test("reading requests and writing the advertisement allocate in Rust, beside the core, what they copy or list, the bound's two names and the service's, and nothing else", { skip }, () => {
   if (!addon) return;
 
   // 100 commands, each name 16 bytes, the first with 13 bytes of capabilities.
   const push = Buffer.concat([...Array.from({ length: 100 }, (_, i) => pkt(`${ZERO} ${A} refs/heads/b${String(i).padStart(4, "0")}${i === 0 ? "\0report-status" : ""}\n`)), Buffer.from("0000")]);
   const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${A}\n`), ...Array.from({ length: 256 }, () => pkt(`have ${A}\n`)), pkt("done\n"), Buffer.from("0000")]);
   const lsRefs = Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0000")]);
+  const v1 = Buffer.concat([pkt(`want ${A} side-band-64k ofs-delta\n`), ...Array.from({ length: 100 }, () => pkt(`want ${A}\n`)), Buffer.from("0000"), pkt("done\n")]);
+  // 100 refs, packed as the switch packs them, and HEAD.
+  const refs = Buffer.from(Array.from({ length: 100 }, (_, i) => `${A}${ZERO}refs/heads/b${String(i).padStart(4, "0")}\0`).join(""));
+  const head = Buffer.from(`${A}refs/heads/main`);
 
   const counted = (call: () => void) => {
     addon.recount();
@@ -126,9 +132,18 @@ test("reading requests allocates in Rust, beside the core, what it copies of the
   // vector's 24, aligned to 8), each name and the capabilities in a vector of their length, and
   // napi's box of 16 bytes for each of those 101 vectors handed out. A fetch's wants and haves
   // are the core's, moved out: none of them. An ls-refs' flags, a byte for each of 3 names, and
-  // their box.
+  // their box. A v0 fetch's 101 wants are the core's, moved out: none. An advertisement: the
+  // String napi's glue makes of the service, its 15 bytes and a NUL; the list of the refs, grown a
+  // ref at a time to 4, 8, ... 128 of 64 bytes (each growth a new allocation); and the box of the
+  // advertisement's bytes. The core's own allocations are left out of each count.
   assert.deepEqual(
-    { push: counted(() => void addon.readPush(BOUND, push)), fetch: counted(() => void addon.readFetchV2(BOUND, fetch)), wanted: counted(() => void addon.refsWanted(BOUND, lsRefs, Buffer.from("a\0b\0c\0"))) },
-    { push: 12 + 100 * 72 + 100 * 16 + 13 + 101 * 16, fetch: 12, wanted: 12 + 3 + 16 },
+    {
+      push: counted(() => void addon.readPush(BOUND, push)),
+      fetch: counted(() => void addon.readFetchV2(BOUND, fetch)),
+      wanted: counted(() => void addon.refsWanted(BOUND, lsRefs, Buffer.from("a\0b\0c\0"))),
+      v1: counted(() => void addon.readFetchV1(BOUND, v1)),
+      advertisement: counted(() => void addon.advertisement("git-upload-pack", false, head, refs)),
+    },
+    { push: 12 + 100 * 72 + 100 * 16 + 13 + 101 * 16, fetch: 12, wanted: 12 + 3 + 16, v1: 12, advertisement: 16 + 64 * (4 + 8 + 16 + 32 + 64 + 128) + 16 },
   );
 });
