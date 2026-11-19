@@ -618,18 +618,20 @@ mod tests {
 
     #[test]
     fn side_band_packets_in_one_buffer_are_the_packets_one_after_another() {
+        // Packets of 9 bytes hold 4 of data after their length and band: two packets, the
+        // second of the 3 bytes left.
+        let two = sideband_packets(1, b"abcdefg", 9).unwrap();
         let data: Vec<u8> = (0..2500u32).map(|i| i as u8).collect();
-        let apart: Vec<Vec<u8>> = sideband(1, &data, 1000)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
         let together = sideband_packets(1, &data, 1000).unwrap();
 
-        // 995 bytes a packet: three packets, 15 bytes more than the data.
-        assert_eq!(apart.len(), 3);
-        assert_eq!(together, apart.concat());
+        assert_eq!(two, b"0009\x01abcd0008\x01efg");
+        assert_eq!(two.capacity(), two.len());
+        // 995 bytes a packet: three packets, 15 bytes more than the data, the last of 510.
         assert_eq!((together.len(), together.capacity()), (2515, 2515));
         assert_eq!(&together[..5], b"03e8\x01");
+        assert_eq!(&together[1000..1005], b"03e8\x01");
+        assert_eq!(&together[2000..2005], b"0203\x01");
+        assert_eq!(&together[2005..], &data[1990..]);
         assert_eq!(sideband_packets(2, b"", 1000), Ok(Vec::new()));
         assert_eq!(
             sideband_packets(2, b"x", 5),
