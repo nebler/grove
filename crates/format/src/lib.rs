@@ -5,6 +5,7 @@
 //! today.
 
 pub mod delta;
+pub mod fsck;
 pub mod object;
 pub mod pack;
 pub mod pktline;

@@ -58,8 +58,15 @@ impl Git {
         git
     }
 
-    /// Runs git with `input` on stdin; its stdout, or `Err` with its stderr if it fails.
-    pub(crate) fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
+    /// Runs git with `input` on stdin and `env` beside the fixed environment, and waits for it.
+    /// A git that could not start, or that a signal stopped, fails the test: it never counts as
+    /// a refusal.
+    pub(crate) fn output(
+        &self,
+        input: &[u8],
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> std::process::Output {
         let mut child = Command::new("git")
             .args(args)
             .current_dir(&self.dir)
@@ -75,6 +82,7 @@ impl Git {
                 ("GIT_CONFIG_NOSYSTEM", "1"),
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ])
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -97,11 +105,33 @@ impl Git {
             assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
         }
 
+        assert!(
+            out.status.code().is_some(),
+            "git {args:?} was stopped by a signal: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        out
+    }
+
+    /// Runs git with `input` on stdin; its stdout, or `Err` with its stderr if it fails.
+    pub(crate) fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = self.output(input, args, &[]);
+
         if out.status.success() {
             Ok(out.stdout)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).into_owned())
         }
+    }
+
+    /// A repository of its own holding everything this one does: a copy of its `.git`.
+    pub(crate) fn copy(&self) -> Self {
+        let other = Self::new();
+
+        copy_dir(&self.dir.join(".git"), &other.dir.join(".git"));
+
+        other
     }
 
     pub(crate) fn bytes(&self, input: &[u8], args: &[&str]) -> Vec<u8> {
@@ -211,6 +241,86 @@ impl Git {
             .filter_map(|l| l.split(' ').nth(1)?.parse::<usize>().ok())
             .sum()
     }
+}
+
+/// Copies the directory `from` to `to`, everything in it.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The objects every case of the fsck tests may name, as `packages/store/test/fsck-oracle.ts`
+/// makes them: a blob "x\n", a tree holding it as `a`, a commit of that tree.
+pub(crate) struct Base {
+    pub(crate) blob: ObjectId,
+    pub(crate) tree: ObjectId,
+    pub(crate) commit: ObjectId,
+}
+
+/// The blob every case may name.
+pub(crate) const BASE_BLOB: &[u8] = b"x\n";
+
+impl Base {
+    /// Writes the base into `git`.
+    pub(crate) fn write(git: &Git) -> Self {
+        let id = |kind: &str, data: &[u8]| {
+            ObjectId::from_hex(
+                git.run_with(data, &["hash-object", "-w", "-t", kind, "--stdin"])
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let blob = id("blob", BASE_BLOB);
+        let tree = id("tree", &[&b"100644 a\0"[..], &blob.0].concat());
+        let commit = id(
+            "commit",
+            format!("tree {tree}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nc\n")
+                .as_bytes(),
+        );
+
+        Self { blob, tree, commit }
+    }
+}
+
+/// git's verdict on an object of type `kind`, as `fsck-oracle.ts` asks for it: in a copy of
+/// `template`, which holds the base, with `blobs` written too, does a ref at the object pass
+/// `update-ref` (which reads what it names) and `git fsck --strict`?
+pub(crate) fn git_accepts(template: &Git, kind: ObjectType, data: &[u8], blobs: &[&[u8]]) -> bool {
+    let git = template.copy();
+
+    for blob in blobs {
+        git.run_with(blob, &["hash-object", "-w", "--literally", "--stdin"]);
+    }
+
+    let id = git.run_with(
+        data,
+        &[
+            "hash-object",
+            "-w",
+            "--literally",
+            "-t",
+            kind.name(),
+            "--stdin",
+        ],
+    );
+
+    git.output(b"", &["update-ref", "refs/tags/x", &id], &[])
+        .status
+        .success()
+        && git
+            .output(b"", &["fsck", "--strict", "--no-dangling"], &[])
+            .status
+            .success()
 }
 
 fn path(p: &Path) -> &str {
