@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Fuzzes the crate's parsers, each target for a number of seconds (30 unless given).
 #
-#   crates/format/fuzz/fuzz.sh [pack|roundtrip|parsers|checks|all] [seconds]
+#   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|all] [seconds]
 #
-# pack feeds the pack reader packs real git made, changed, and the caller's answers; roundtrip
+# pack feeds the pack reader packs real git made, changed, and the caller's answers; ingest
+# reads the same packs with the reader alone and with Ingest over it, and compares; roundtrip
 # writes objects with the writer and reads them back; parsers feeds the other parsers (deltas,
 # pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made; checks feeds the
 # object checks and the request parsers raw bytes, from objects, special files and requests.
@@ -44,8 +45,9 @@ make_repo() {
   git -C "$REPO" tag -a v1 -m "a tag"
 }
 
+# seed_pack <corpus>: the packs both the pack and the ingest targets start from.
 seed_pack() {
-  local corpus=corpus/pack
+  local corpus=$1
   mkdir -p "$corpus"
   make_repo
 
@@ -112,7 +114,7 @@ run() {
 
   if [ ! -d "$corpus" ]; then
     case $target in
-      pack) seed_pack ;;
+      pack | ingest) seed_pack "$corpus" ;;
       parsers) seed_parsers ;;
       checks) seed_checks ;;
       roundtrip) mkdir -p "$corpus" ;;
@@ -124,7 +126,7 @@ run() {
 }
 
 case $TARGET in
-  all) for t in pack roundtrip parsers checks; do run "$t"; done ;;
-  pack | roundtrip | parsers | checks) run "$TARGET" ;;
-  *) echo "fuzz.sh: no target $TARGET (pack, roundtrip, parsers, checks or all)" >&2; exit 2 ;;
+  all) for t in pack ingest roundtrip parsers checks; do run "$t"; done ;;
+  pack | ingest | roundtrip | parsers | checks) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (pack, ingest, roundtrip, parsers, checks or all)" >&2; exit 2 ;;
 esac
