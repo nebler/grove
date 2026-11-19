@@ -629,8 +629,14 @@ if [ "${SELFHOST:-0}" = 1 ]; then
   for i in $(seq 1 120); do git ls-remote "$(url $FT $R-fork)" refs/heads/main >/dev/null 2>&1 && break; sleep 1; done
   echo "   git answered again ${i} s after the control plane restarted"
   check "after a control plane restart the fork's branch is unchanged" '[ -n "$BEFORE" ] && [ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$BEFORE" ]'
-  git clone -q "$(url $FT $R-fork)" after-cp 2>&1 | tail -1
+  # Traced: this clone has failed when the store stalled for seconds after the restart, and what
+  # the server sent in the pack's place is the only clue. The trace holds no token (git redacts).
+  GIT_TRACE_PACKET="$W/after-cp.trace" git clone -q "$(url $FT $R-fork)" after-cp 2>&1 | tail -1
   check "after a control plane restart a clone passes git fsck --strict" 'git -C after-cp fsck --full --strict >/dev/null 2>&1 && [ "$(git -C after-cp rev-parse HEAD)" = "$BEFORE" ]'
+  if ! git -C after-cp rev-parse HEAD >/dev/null 2>&1; then
+    echo "   the clone's last packets:"; grep -v 'pack<\|sideband' "$W/after-cp.trace" | tail -6 | cut -c1-160 | sed 's/^/   /'
+    echo "   grove's log since the restart:"; podman logs --since 60s $C 2>&1 | grep 'slow sqlite\|fetch planned\|level=error\|level=warn' | tail -6 | cut -c1-220 | sed 's/^/   /'
+  fi
 fi
 
 echo "== cleanup: every repo this run made is deleted"
