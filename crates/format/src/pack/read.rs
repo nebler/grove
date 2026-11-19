@@ -797,18 +797,35 @@ impl Reader {
     /// [`Reader::new`], which on a refusal also says what the first pass had charged to
     /// [`Limits::max_total_bytes`] by then ([`Refused`]).
     pub(crate) fn new_charged(pack: &[u8], limits: Limits) -> Result<Self, Refused> {
-        if pack.len() > limits.max_pack_bytes {
-            return Err(Refused {
-                error: ReadError::PackTooLarge {
-                    len: pack.len(),
-                    max: limits.max_pack_bytes,
-                },
-                charged: 0,
-            });
-        }
+        within_pack_limit(pack.len(), &limits)?;
 
         // Copied first, and only the copy read from here on: what is checked is what is kept.
         let pack = copy(pack, None).map_err(|error| Refused { error, charged: 0 })?;
+
+        Self::first_pass(pack, limits)
+    }
+
+    /// [`Reader::new_charged`] for a pack of `len` bytes that is not in this program's memory to
+    /// lend as a slice (a WebAssembly binding's, which lies in JavaScript's): its length is
+    /// checked against [`Limits::max_pack_bytes`], and room for the copy found, before `fill` is
+    /// called to write the pack into the copy, which is `len` bytes long, zeros until then. A pack
+    /// refused there is never filled.
+    pub(crate) fn new_filled(
+        len: usize,
+        limits: Limits,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<Self, Refused> {
+        within_pack_limit(len, &limits)?;
+
+        let mut pack = zeroed(len).map_err(|error| Refused { error, charged: 0 })?;
+
+        fill(&mut pack);
+
+        Self::first_pass(pack, limits)
+    }
+
+    /// The first pass over `pack`, the reader's own copy: its header, checksum and entries.
+    fn first_pass(pack: Vec<u8>, limits: Limits) -> Result<Self, Refused> {
         let mut budget = Budget {
             charged: 0,
             max: limits.max_total_bytes,
@@ -904,9 +921,40 @@ impl Reader {
         self.sticky(|reader| reader.take_base(kind, data))
     }
 
+    /// [`Reader::give_base`] for a base the caller hands over, which the reader keeps rather
+    /// than copies: the same checks, in the same order, and the same answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::give_base`], but for the copy's memory, which the caller found.
+    pub(crate) fn give_base_owned(
+        &mut self,
+        kind: ObjectType,
+        data: Vec<u8>,
+    ) -> Result<(), ReadError> {
+        self.sticky(|reader| {
+            let id = reader.check_base(kind, &data)?;
+
+            reader.keep_base(Base { kind, id, data })
+        })
+    }
+
     fn take_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
+        let id = self.check_base(kind, data)?;
+        let base = Base {
+            kind,
+            id,
+            data: copy(data, Some(At::Base(id)))?,
+        };
+
+        self.keep_base(base)
+    }
+
+    /// Checks a base given, before anything of it is kept: that one was asked for, that its
+    /// length is within [`Limits::max_total_bytes`], that it is the object asked for, and that
+    /// the bases held have room for it. Returns its id.
+    fn check_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<ObjectId, ReadError> {
         let id = self.asked.take().ok_or(ReadError::UnaskedBase)?;
-        let key = Key::Id(id);
         let at = At::Base(id);
 
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
@@ -921,11 +969,13 @@ impl Reader {
         // The room is checked before the copy is made, as for a base the pack makes.
         self.bases.room_for(data.len(), at)?;
 
-        let base = Base {
-            kind,
-            id,
-            data: copy(data, Some(at))?,
-        };
+        Ok(id)
+    }
+
+    /// Holds `base`, checked by [`Reader::check_base`], and wakes the deltas waiting for it.
+    fn keep_base(&mut self, base: Base) -> Result<(), ReadError> {
+        let key = Key::Id(base.id);
+        let at = At::Base(base.id);
 
         self.bases.hold(key, base, at)?;
         self.wake(key, at)
@@ -1218,6 +1268,38 @@ fn reserve_ready(ready: &mut Vec<u32>, more: usize, at: At) -> Result<(), ReadEr
 /// the address space is reported as the largest there is.
 fn bytes_of<T>(len: usize) -> usize {
     len.saturating_mul(size_of::<T>())
+}
+
+/// [`ReadError::PackTooLarge`] for a pack of `len` bytes over [`Limits::max_pack_bytes`], before
+/// anything of it is copied or looked at.
+fn within_pack_limit(len: usize, limits: &Limits) -> Result<(), Refused> {
+    if len > limits.max_pack_bytes {
+        return Err(Refused {
+            error: ReadError::PackTooLarge {
+                len,
+                max: limits.max_pack_bytes,
+            },
+            charged: 0,
+        });
+    }
+
+    Ok(())
+}
+
+/// `len` zeros, for a copy of the pack that its caller writes, in an allocation of that size
+/// that may fail without aborting: then [`ReadError::OutOfMemory`] of the pack.
+fn zeroed(len: usize) -> Result<Vec<u8>, ReadError> {
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(len)
+        .map_err(|_| ReadError::OutOfMemory {
+            size: len,
+            at: None,
+        })?;
+    // Within the room just reserved: nothing more is allocated.
+    out.resize(len, 0);
+
+    Ok(out)
 }
 
 /// A copy of `data`, in an allocation of its size that may fail without aborting: then

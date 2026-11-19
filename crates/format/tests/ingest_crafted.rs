@@ -376,3 +376,123 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
     assert_eq!(ingest.step(usize::MAX), Err(unasked));
     assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(unasked));
 }
+
+#[test]
+fn a_pack_filled_in_by_the_caller_reads_as_the_same_pack_lent_and_its_base_handed_over_as_one_lent()
+{
+    // A thin pack: the blob "x\n", then a delta on "hello", which only the caller has.
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let (zx, zd) = (stored(b"x\n"), stored(&delta));
+    let base = hash(ObjectType::Blob, b"hello");
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id: hash(ObjectType::Blob, b"x\n"),
+                kind: ObjectType::Blob,
+                size: 2,
+                z: &zx,
+            },
+            Entry::Delta {
+                id: hash(ObjectType::Blob, b"hello, world"),
+                base,
+                size: delta.len(),
+                z: &zd,
+            },
+        ],
+        false,
+    );
+    let mut filled = Vec::new();
+    let mut ingest = Ingest::new_filled(pack.len(), common::NO_LIMITS, |copy| {
+        filled.push(copy.len());
+        copy.copy_from_slice(&pack);
+    });
+
+    // Filled once, at the pack's length. The first pass charged the blob's 2 bytes, the delta's
+    // 12 and its result's 12; the base given then adds its 5.
+    assert_eq!(
+        (filled, ingest.pack_len(), ingest.charged()),
+        (vec![pack.len()], pack.len(), 26)
+    );
+
+    let first = ingest.step(usize::MAX).unwrap();
+
+    assert_eq!(first.next, Next::NeedBase(base));
+    assert_eq!(
+        ingest.give_base_owned(ObjectType::Blob, b"hello".to_vec()),
+        Ok(())
+    );
+
+    let second = ingest.step(usize::MAX).unwrap();
+    let ids = [&first, &second].map(|b| b.objects.iter().map(|o| o.id).collect::<Vec<_>>());
+
+    assert_eq!(
+        (ids, second.next, ingest.charged()),
+        (
+            [
+                vec![hash(ObjectType::Blob, b"x\n")],
+                vec![hash(ObjectType::Blob, b"hello, world")]
+            ],
+            Next::Done(2),
+            26 + 5,
+        )
+    );
+    assert_eq!(inflated(&second.objects[0].z), b"hello, world");
+}
+
+#[test]
+fn a_pack_filled_in_by_the_caller_over_its_limit_is_refused_before_it_is_filled() {
+    let limits = grove_format::pack::Limits {
+        max_pack_bytes: 31,
+        ..common::NO_LIMITS
+    };
+    let mut ingest = Ingest::new_filled(32, limits, |_| panic!("filled a pack over its limit"));
+
+    assert_eq!(
+        (ingest.step(usize::MAX), ingest.charged()),
+        (
+            Err(IngestError::Read(ReadError::PackTooLarge {
+                len: 32,
+                max: 31
+            })),
+            0
+        )
+    );
+}
+
+#[test]
+fn a_base_handed_over_is_checked_as_one_lent_is_and_the_read_stays_refused() {
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let z = stored(&delta);
+    let base = hash(ObjectType::Blob, b"hello");
+    let pack = write_pack(
+        &[Entry::Delta {
+            id: hash(ObjectType::Blob, b"hello, world"),
+            base,
+            size: delta.len(),
+            z: &z,
+        }],
+        false,
+    );
+    let wrong = IngestError::Read(ReadError::WrongBase {
+        asked: base,
+        given: hash(ObjectType::Blob, b"hallo"),
+    });
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+
+    assert_eq!(
+        ingest.give_base_owned(ObjectType::Blob, b"hello".to_vec()),
+        Err(IngestError::Read(ReadError::UnaskedBase))
+    );
+
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+
+    assert_eq!(
+        ingest.step(usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(base))
+    );
+    assert_eq!(
+        ingest.give_base_owned(ObjectType::Blob, b"hallo".to_vec()),
+        Err(wrong)
+    );
+    assert_eq!(ingest.step(usize::MAX), Err(wrong));
+}
