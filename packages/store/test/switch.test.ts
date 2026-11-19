@@ -206,6 +206,29 @@ describe("ingestPack under both", () => {
     assert.deepEqual({ outcomes, closed }, { outcomes: ["2", "refused", "the store failed", "the store failed"], closed: Array(4).fill("napi.closed") });
   });
 
+  test("through the addon yields to the event loop after the first pass and after each step", { skip: needsAddon }, async () => {
+    if (!addon) return;
+
+    // Three blobs of 6 MiB of zeros, a small pack: each costs a step of 8 MiB on its own.
+    const zeros = Buffer.alloc(6 << 20);
+    const three = pack([blobEntry(zeros), blobEntry(Buffer.concat([zeros, Buffer.from("1")])), blobEntry(Buffer.concat([zeros, Buffer.from("2")]))]);
+    let turns = 0;
+    let reading = true;
+
+    const tick = () => {
+      turns++;
+
+      if (reading) setImmediate(tick);
+    };
+
+    setImmediate(tick);
+
+    const n = await rustIngestPack(addon)(three, async () => null, async () => {}, { maxObjectBytes: 8 << 20, maxObjects: 10 }, meterOf());
+
+    reading = false;
+    assert.deepEqual({ n, turns }, { n: 3, turns: 4 });
+  });
+
   test("through the addon reads what the TypeScript reads and charges the meter as it does", { skip: needsAddon }, async () => {
     if (!addon) return;
 

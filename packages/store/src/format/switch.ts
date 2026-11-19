@@ -169,7 +169,7 @@ const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
 /** The most entries a pack's header can count: the store's "no limit" on objects. */
 const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
 
-/** The bytes a step of the Rust's reading hands on at most (or one object): one of receive.ts's transactions. */
+/** What a step of the Rust's reading costs at most, its objects' bytes kept and inflated (or one object): one of receive.ts's transactions. */
 const STEP_BYTES = 8 << 20;
 
 const bytesLimit = (n: number) => (n === Infinity ? NO_LIMIT_BYTES : n);
@@ -222,6 +222,12 @@ function rustCall<T>(call: () => T): T {
 /** A view of `bytes` as a Buffer, not a copy. */
 const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
+/**
+ * Lets Node's event loop turn. The addon's constructor (the first pass) and each step run without
+ * a break, so the reading yields after each, and a push blocks the loop for one of them at a time.
+ */
+const yielded = () => new Promise<void>((resolve) => setImmediate(resolve));
+
 /** A blob's bytes are never handed on: the store keeps only a blob's type. */
 const NO_DATA = Buffer.alloc(0);
 
@@ -235,6 +241,8 @@ export function rustIngestPack(addon: Addon): IngestPack {
     const reader = rustCall(() => new addon.PackIngest(coreLimits(limits, meter), pack));
 
     try {
+      await yielded();
+
       // What the reader has charged that the meter has not: the bases given were charged as
       // `lookup` read them.
       let metered = 0;
@@ -251,6 +259,7 @@ export function rustIngestPack(addon: Addon): IngestPack {
         const { objects, next } = rustCall(() => reader.step(STEP_BYTES));
 
         charge();
+        await yielded();
 
         for (const o of objects) {
           const z = asBuffer(o.body);
