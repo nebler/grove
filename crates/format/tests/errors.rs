@@ -1,5 +1,6 @@
 //! Every error of the crate has a stable code of its own, which a binding hands to JavaScript
-//! unchanged, and a wrapper returns the error it wraps from `source()`.
+//! unchanged, and a wrapper returns the error it wraps from `source()`. Every error answers
+//! [`CodedError`] too: its code, its cause's code and whether it is a limit.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -14,9 +15,10 @@
     clippy::disallowed_methods
 )]
 
+use grove_format::CodedError;
 use grove_format::delta::DeltaError;
 use grove_format::fsck::FsckError;
-use grove_format::object::{ObjectError, ObjectId};
+use grove_format::object::{ObjectError, ObjectId, ObjectType};
 use grove_format::pack::{At, ReadError, WriteError};
 use grove_format::pktline::PktError;
 use grove_format::request::RequestError;
@@ -100,6 +102,7 @@ fn object_errors() -> Vec<(ObjectError, &'static str)> {
         ObjectError::EmptyName { offset: 1 },
         ObjectError::BadCommit { offset: 1 },
         ObjectError::OutOfMemory,
+        ObjectError::BadType,
     ]
     .into_iter()
     .map(|e| {
@@ -109,6 +112,7 @@ fn object_errors() -> Vec<(ObjectError, &'static str)> {
             ObjectError::EmptyName { .. } => "object.empty_name",
             ObjectError::BadCommit { .. } => "object.bad_commit",
             ObjectError::OutOfMemory => "object.out_of_memory",
+            ObjectError::BadType => "object.bad_type",
         };
 
         (e, code)
@@ -566,4 +570,69 @@ fn every_check_and_request_error_says_what_is_written_here() {
 
         assert_eq!(e.to_string(), text);
     }
+}
+
+/// What a binding reads of an error, through the trait alone: its code, its cause's code and
+/// whether it is a limit.
+fn coded<E: CodedError>(
+    errors: impl IntoIterator<Item = (E, &'static str)>,
+) -> Vec<(&'static str, &'static str, Option<&'static str>, bool)> {
+    errors
+        .into_iter()
+        .map(|(e, want)| (want, e.code(), e.cause_code(), e.is_limit()))
+        .collect()
+}
+
+#[test]
+fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_limit() {
+    let limits = [
+        "delta.too_large",
+        "pktline.too_much",
+        "pack.too_large",
+        "pack.too_many_objects",
+        "pack.object_too_large",
+        "pack.total_too_large",
+        "pack.bases_too_large",
+    ];
+    let causes = [
+        ("pack.zlib", "zlib.corrupt"),
+        ("pack.delta", "delta.reserved_op"),
+    ];
+    let all = [
+        coded(delta_errors()),
+        coded(pkt_errors()),
+        coded(object_errors()),
+        coded(zlib_errors()),
+        coded(read_errors()),
+        coded(write_errors()),
+        coded(fsck_errors()),
+        coded(request_errors()),
+    ]
+    .concat();
+
+    for (want, code, cause, limit) in all {
+        let want_cause = causes
+            .iter()
+            .find(|(c, _)| *c == want)
+            .map(|&(_, cause)| cause);
+
+        assert_eq!(
+            (code, cause, limit),
+            (want, want_cause, limits.contains(&want)),
+            "{want}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_object_type_name_is_object_bad_type() {
+    let named = ObjectType::try_from(&b"blob"[..]);
+    let unknown = ObjectType::try_from(&b"foo"[..]);
+
+    assert_eq!(named, Ok(ObjectType::Blob));
+    assert_eq!(unknown, Err(ObjectError::BadType));
+    assert_eq!(
+        unknown.map_err(|e| e.to_string()),
+        Err("invalid object type".into())
+    );
 }

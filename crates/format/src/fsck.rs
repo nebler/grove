@@ -280,6 +280,21 @@ impl fmt::Display for FsckError {
 
 impl std::error::Error for FsckError {}
 
+// None of these wraps another error, and none is a limit the caller set.
+impl crate::CodedError for FsckError {
+    fn code(&self) -> &'static str {
+        FsckError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        false
+    }
+}
+
 /// Checks the object `data` of type `kind` as `git fsck --strict` does. A blob is any bytes.
 ///
 /// Only a tree's check allocates, and only if a file's name in it may come back as a

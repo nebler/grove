@@ -99,6 +99,31 @@ impl fmt::Display for PktError {
 
 impl std::error::Error for PktError {}
 
+// A pkt-line error wraps no other. Its one limit is the caller's bound on what is read; the
+// longest line is git's, not the caller's.
+impl crate::CodedError for PktError {
+    fn code(&self) -> &'static str {
+        PktError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        match self {
+            Self::TooMuch { .. } => true,
+            Self::TooLong { .. }
+            | Self::BadPacketSize { .. }
+            | Self::BadLength { .. }
+            | Self::Truncated { .. }
+            | Self::LineTooLong { .. }
+            | Self::OutOfMemory
+            | Self::Invariant(_) => false,
+        }
+    }
+}
+
 /// One pkt-line as read: its payload, or a delim. The payload borrows from the buffer read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line<'a> {

@@ -73,6 +73,16 @@ impl ObjectType {
     }
 }
 
+/// The type a name stands for, as [`ObjectType::from_name`] reads it; for any other bytes
+/// [`ObjectError::BadType`], which a binding hands to JavaScript as it is.
+impl TryFrom<&[u8]> for ObjectType {
+    type Error = ObjectError;
+
+    fn try_from(name: &[u8]) -> Result<Self, ObjectError> {
+        Self::from_name(name).ok_or(ObjectError::BadType)
+    }
+}
+
 /// An object's id: its SHA-1, as the 20 bytes themselves.
 ///
 /// 20 bytes rather than 40 hex characters because that is what packs and trees hold, so reading
@@ -179,6 +189,8 @@ pub enum ObjectError {
     BadCommit { offset: usize },
     /// No memory could be had for a tree's entries or a commit's parents.
     OutOfMemory,
+    /// A name that is not one of the four types.
+    BadType,
 }
 
 impl ObjectError {
@@ -191,6 +203,7 @@ impl ObjectError {
             Self::EmptyName { .. } => "object.empty_name",
             Self::BadCommit { .. } => "object.bad_commit",
             Self::OutOfMemory => "object.out_of_memory",
+            Self::BadType => "object.bad_type",
         }
     }
 }
@@ -205,11 +218,28 @@ impl fmt::Display for ObjectError {
                 write!(f, "commit with a bad tree or parent line at {offset}")
             }
             Self::OutOfMemory => write!(f, "no memory for a tree's entries or a commit's parents"),
+            // git's words (`git hash-object -t`), without the name: those are the caller's bytes.
+            Self::BadType => write!(f, "invalid object type"),
         }
     }
 }
 
 impl std::error::Error for ObjectError {}
+
+// None of these wraps another error, and none is a limit the caller set.
+impl crate::CodedError for ObjectError {
+    fn code(&self) -> &'static str {
+        ObjectError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        false
+    }
+}
 
 /// The id of an object of type `kind` with content `data`.
 ///

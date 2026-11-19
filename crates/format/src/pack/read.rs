@@ -293,8 +293,8 @@ impl fmt::Display for ReadError {
     }
 }
 
-// The message of a wrapper says what it wraps too: a binding hands on the code and the message
-// alone, without the chain.
+// The message of a wrapper says what it wraps too: a binding hands on the code, the cause's code
+// and the message, not the chain.
 impl std::error::Error for ReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -321,6 +321,43 @@ impl std::error::Error for ReadError {
             | Self::UnaskedBase
             | Self::WrongBase { .. } => None,
         }
+    }
+}
+
+impl crate::CodedError for ReadError {
+    fn code(&self) -> &'static str {
+        ReadError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Zlib { error, .. } => Some(error.code()),
+            Self::Delta { error, .. } => Some(error.code()),
+            Self::PackTooLarge { .. }
+            | Self::NotAPack
+            | Self::UnsupportedVersion(_)
+            | Self::TooManyObjects { .. }
+            | Self::BadChecksum
+            | Self::Truncated { .. }
+            | Self::NumberTooLong { .. }
+            | Self::BadType { .. }
+            | Self::BaseBeforePack { .. }
+            | Self::DeltaOnItself { .. }
+            | Self::ObjectTooLarge { .. }
+            | Self::TotalTooLarge { .. }
+            | Self::Junk { .. }
+            | Self::BasesTooLarge { .. }
+            | Self::OutOfMemory { .. }
+            | Self::Invariant(_)
+            | Self::MissingBase(_)
+            | Self::Unresolved { .. }
+            | Self::UnaskedBase
+            | Self::WrongBase { .. } => None,
+        }
+    }
+
+    fn is_limit(&self) -> bool {
+        ReadError::is_limit(self)
     }
 }
 

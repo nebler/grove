@@ -72,6 +72,21 @@ impl fmt::Display for ZlibError {
 
 impl std::error::Error for ZlibError {}
 
+// None of these wraps another error, and none is a limit the caller set.
+impl crate::CodedError for ZlibError {
+    fn code(&self) -> &'static str {
+        ZlibError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        false
+    }
+}
+
 /// One stream inflated.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inflated {

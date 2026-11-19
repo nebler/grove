@@ -152,6 +152,21 @@ impl fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {}
 
+// None of these wraps another error, and none is a limit the caller set.
+impl crate::CodedError for RequestError {
+    fn code(&self) -> &'static str {
+        RequestError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        false
+    }
+}
+
 /// A line as git reads it: one trailing newline taken off.
 fn chomp(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)

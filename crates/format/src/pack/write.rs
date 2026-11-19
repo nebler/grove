@@ -70,6 +70,21 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+// None of these wraps another error, and none is a limit the caller set.
+impl crate::CodedError for WriteError {
+    fn code(&self) -> &'static str {
+        WriteError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        false
+    }
+}
+
 /// Writes a pack a piece at a time: [`Writer::new`] gives the header, [`Writer::entry`] each
 /// entry's bytes and [`Writer::finish`] the checksum. The caller sends each piece on as it
 /// comes, so the pack is never held whole.

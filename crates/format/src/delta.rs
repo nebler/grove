@@ -101,6 +101,31 @@ impl fmt::Display for DeltaError {
 
 impl std::error::Error for DeltaError {}
 
+// A delta wraps no other error. Its one limit is the caller's largest result.
+impl crate::CodedError for DeltaError {
+    fn code(&self) -> &'static str {
+        DeltaError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn is_limit(&self) -> bool {
+        match self {
+            Self::TooLarge { .. } => true,
+            Self::TooShort { .. }
+            | Self::Truncated
+            | Self::SizeTooLong
+            | Self::WrongBase { .. }
+            | Self::CopyOutOfRange
+            | Self::ReservedOp
+            | Self::WrongSize
+            | Self::OutOfMemory { .. } => false,
+        }
+    }
+}
+
 /// The part of a delta not read yet. Reading moves its start forward; nothing is copied. It
 /// borrows from the delta (`'a`).
 struct Reader<'a> {
