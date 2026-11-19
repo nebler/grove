@@ -19,8 +19,8 @@
 //! git reads these bytes through a C `char`, which is signed on x86 and Apple's arm64 and
 //! unsigned on Linux's arm64, and two bytes read differently. A BOM (EF BB BF) at the start
 //! git skips only where `char` is unsigned; grove refuses it outright, as the TypeScript does,
-//! because read both ways a BOM before a good config would pass where the TypeScript refuses it,
-//! and unlike 0xff, a letter in older encodings, it is never text inside a file. The byte 0xff,
+//! because read both ways a BOM before a good config would pass where the TypeScript refuses it.
+//! (Only one at the start is a BOM: the same three bytes inside a value are text.) The byte 0xff,
 //! where `char` is signed, is -1, which is `EOF`: `config_buf_fgetc` returns it having stepped
 //! past it, and `get_next_char` then sets the source's `eof`, which nothing clears, and returns a
 //! newline (after a CR it returns the CR, and the 0xff is dropped with `eof` left unset). The
