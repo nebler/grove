@@ -489,3 +489,81 @@ fn only_the_five_limits_are_limits() {
         assert_eq!(e.is_limit(), limits.contains(&code), "{code}");
     }
 }
+
+// The messages of the object checks and the request parsers, written out: a client sees them,
+// so a changed one fails here. The matches have no catch-all arm, as above.
+#[test]
+fn every_check_and_request_error_says_what_is_written_here() {
+    for (e, _) in fsck_errors() {
+        let text = match e {
+            FsckError::NulInHeader { .. } => "NUL in the header",
+            FsckError::UnterminatedHeader => "unterminated header",
+            FsckError::MissingTree => "missing tree line first",
+            FsckError::BadTree { .. } => "bad tree line",
+            FsckError::BadParent { .. } => "bad parent line",
+            FsckError::MissingAuthor { .. } => "missing author line",
+            FsckError::MultipleAuthors { .. } => "multiple author lines",
+            FsckError::MissingCommitter { .. } => "missing committer line",
+            FsckError::MissingName { .. } => "missing name before the email",
+            FsckError::BadName { .. } => "bad name or missing email",
+            FsckError::MissingSpaceBeforeEmail { .. } => "missing space before the email",
+            FsckError::BadEmail { .. } => "bad email",
+            FsckError::BadDate { .. } => "bad date or time zone",
+            FsckError::ZeroPaddedDate { .. } => "zero-padded date",
+            FsckError::DateOutOfRange { .. } => "date out of range",
+            FsckError::NulInCommit { .. } => "NUL in the commit",
+            FsckError::BadObject => "missing or bad object line",
+            FsckError::BadType { .. } => "missing or bad type line",
+            FsckError::MissingTag { .. } => "missing tag line",
+            FsckError::TruncatedTree { .. } => "truncated tree",
+            FsckError::MalformedMode { .. } => "malformed mode",
+            FsckError::ZeroPaddedMode { .. } => "zero-padded mode",
+            FsckError::BadMode { .. } => "bad mode",
+            FsckError::BadEntryName { .. } => "bad name",
+            FsckError::NameTooLong { .. } => "a name over 4096 bytes",
+            FsckError::DotGit { .. } => "an entry named .git",
+            FsckError::NullId { .. } => "a null oid",
+            FsckError::GitmodulesSymlink { .. } => ".gitmodules is a symbolic link",
+            FsckError::GitattributesSymlink { .. } => ".gitattributes is a symbolic link",
+            FsckError::GitmodulesNotFile { .. } => ".gitmodules is not a file",
+            FsckError::GitattributesNotFile { .. } => ".gitattributes is not a file",
+            FsckError::DuplicateEntry { .. } => "duplicate entry",
+            FsckError::NotSorted { .. } => "entries not sorted",
+            FsckError::GitmodulesTooLarge => ".gitmodules over 1 MiB",
+            FsckError::GitmodulesNul { .. } => "NUL in .gitmodules",
+            FsckError::GitmodulesBom => ".gitmodules starts with a BOM",
+            FsckError::GitmodulesFf { .. } => ".gitmodules has a 0xff byte",
+            FsckError::SubmoduleName { .. } => "disallowed submodule name",
+            FsckError::SubmoduleUrl { .. } => "disallowed submodule url",
+            FsckError::SubmodulePath { .. } => "disallowed submodule path",
+            FsckError::SubmoduleUpdate { .. } => "disallowed submodule update setting",
+            FsckError::GitattributesTooLarge => ".gitattributes too large to parse",
+            FsckError::GitattributesLongLine { .. } => ".gitattributes has too long lines to parse",
+            FsckError::OutOfMemory => "no memory to check an object",
+            FsckError::Invariant(_) => "the object check is broken: what",
+        };
+
+        assert_eq!(e.to_string(), text);
+    }
+
+    for (e, _) in request_errors() {
+        let text = match e {
+            RequestError::Unflushed => "the request ends before its flush",
+            RequestError::UnexpectedDelim { .. } => "expected flush at line 1",
+            RequestError::BadCommand { .. } => "protocol error: expected old/new/ref",
+            RequestError::BadShallow { .. } => "protocol error: expected shallow sha",
+            RequestError::ObjectFormat { .. } => "unsupported object format",
+            RequestError::UnknownCapability { .. } => "unknown capability",
+            RequestError::UnknownCommand { .. } => "unknown command",
+            RequestError::TwoCommands { .. } => "a command requested after another",
+            RequestError::NoCommand => "no command requested",
+            RequestError::UnexpectedLine { .. } => "unexpected line",
+            RequestError::BadWant { .. } => "protocol error, expected to get object ID",
+            RequestError::BadHave { .. } => "expected SHA1 object",
+            RequestError::ExpectedHaves { .. } => "expected SHA1 list",
+            RequestError::OutOfMemory => "no memory for the request",
+        };
+
+        assert_eq!(e.to_string(), text);
+    }
+}
