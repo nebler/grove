@@ -406,6 +406,13 @@ pub enum SpecialFound<'a> {
     Body(&'a [u8]),
 }
 
+/// A special answer as the walk takes it: a verdict kept, or what git's check of the bytes
+/// found. It borrows a kept verdict's text for the call alone.
+enum Answer<'a> {
+    Kept(Option<&'a str>),
+    Checked(Result<(), FsckError>),
+}
+
 /// What the store is to keep after a special file's answer ([`Check::special`]). Three cases
 /// with three shapes, so that a driver that writes a row for every answer cannot write "no
 /// problem" over a problem it kept: the class of bug that let a bad `.gitmodules` pushed in two
@@ -673,6 +680,66 @@ impl Check {
         };
 
         self.broken_by(taken)
+    }
+
+    /// For a binding whose blob is not in this program's memory (a WebAssembly binding's lies in
+    /// JavaScript's), before it copies the blob in: takes the answer for the blob `id` as `kind`
+    /// by its length alone, `len` bytes, where that refuses it ([`fsck::check_special_len`]: a
+    /// file too large to read), as [`Check::special`] would take those bytes, and says what to
+    /// keep; otherwise takes nothing (`None`), and the caller hands in the bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Check::special`]. Any error breaks the check.
+    pub fn special_by_len(
+        &mut self,
+        id: ObjectId,
+        kind: Special,
+        len: u64,
+    ) -> Result<Option<Keep>, WalkError> {
+        let taken = match self.phase {
+            Phase::Broken => return Err(WalkError::Broken),
+            Phase::Specials => self.asked_slot(id, kind).and_then(|(blob, slot)| {
+                match fsck::check_special_len(kind, len) {
+                    Ok(()) => Ok(None),
+                    Err(e) => self
+                        .settle_special(id, kind, blob, slot, Answer::Checked(Err(e)))
+                        .map(Some),
+                }
+            }),
+            Phase::Idle | Phase::Walking | Phase::Settled(_) => Err(WalkError::Unasked { id }),
+        };
+
+        self.broken_by(taken)
+    }
+
+    /// The special files the last step that said [`CheckStep::Special`] handed out, for a
+    /// binding to hand on, while the walk waits for their answers; none at any other time.
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::Broken`] after an error. It does not break the check.
+    pub fn special_files(&self) -> Result<&[SpecialFile], WalkError> {
+        match self.phase {
+            Phase::Specials => Ok(&self.asked),
+            Phase::Idle | Phase::Walking | Phase::Settled(_) => Ok(&[]),
+            Phase::Broken => Err(WalkError::Broken),
+        }
+    }
+
+    /// The last root's verdict, once settled, as [`CheckStep::Settled`] says it: for a binding,
+    /// which hands on that a step settled and is then asked the verdict. Asking does no work.
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::Unsettled`] before the root is settled, [`WalkError::Broken`] after an error.
+    /// Neither breaks the check.
+    pub fn verdict(&self) -> Result<Result<(), Refusal<'_>>, WalkError> {
+        match self.phase {
+            Phase::Settled(outcome) => self.verdict_of(outcome),
+            Phase::Broken => Err(WalkError::Broken),
+            Phase::Idle | Phase::Walking | Phase::Specials => Err(WalkError::Unsettled),
+        }
     }
 
     /// What the last root takes out of quarantine with its move: the objects in quarantine it
@@ -1136,13 +1203,26 @@ impl Check {
         Ok(true)
     }
 
-    /// The special answer's work.
+    /// The special answer's work, the bytes checked only once the answer is known to be asked
+    /// for.
     fn take_special(
         &mut self,
         id: ObjectId,
         kind: Special,
         found: SpecialFound<'_>,
     ) -> Result<Keep, WalkError> {
+        let (blob, slot) = self.asked_slot(id, kind)?;
+        let answer = match found {
+            SpecialFound::Kept(text) => Answer::Kept(text),
+            SpecialFound::Body(bytes) => Answer::Checked(fsck::check_special(kind, bytes)),
+        };
+
+        self.settle_special(id, kind, blob, slot, answer)
+    }
+
+    /// Where the blob `id` handed out as `kind` waits for its answer: its place among the walk's
+    /// special files, and the name's.
+    fn asked_slot(&self, id: ObjectId, kind: Special) -> Result<(u32, usize), WalkError> {
         let unasked = WalkError::Unasked { id };
         let at = self.ids.get(&id).ok_or(unasked)?;
         let blob = node(&self.nodes, at)?.special;
@@ -1156,9 +1236,22 @@ impl Check {
             .iter()
             .position(|n| n.is_some_and(|n| n.kind == kind && n.said == Said::Out))
             .ok_or(unasked)?;
-        let (said, keep) = match found {
-            SpecialFound::Kept(None) => (Said::Whole, Keep::Nothing),
-            SpecialFound::Kept(Some(text)) => {
+
+        Ok((blob, slot))
+    }
+
+    /// Takes `answer` for the blob `id` as `kind`, at `blob` and `slot` ([`Check::asked_slot`]).
+    fn settle_special(
+        &mut self,
+        id: ObjectId,
+        kind: Special,
+        blob: u32,
+        slot: usize,
+        answer: Answer<'_>,
+    ) -> Result<Keep, WalkError> {
+        let (said, keep) = match answer {
+            Answer::Kept(None) => (Said::Whole, Keep::Nothing),
+            Answer::Kept(Some(text)) => {
                 let start = self.texts.len();
 
                 self.ids.budget().reserve(&mut self.texts, text.len())?;
@@ -1178,7 +1271,7 @@ impl Check {
                     Keep::Nothing,
                 )
             }
-            SpecialFound::Body(bytes) => match fsck::check_special(kind, bytes) {
+            Answer::Checked(checked) => match checked {
                 Ok(()) => (Said::Whole, Keep::NoProblem),
                 Err(error) => match CodedError::blame(&error) {
                     Blame::Input => (
@@ -1418,11 +1511,11 @@ impl Check {
         Ok(())
     }
 
-    /// The settled root's verdict, as the caller is told it.
-    fn verdict(&self) -> Result<Result<(), Refusal<'_>>, WalkError> {
-        match self.phase {
-            Phase::Settled(Outcome::Whole) => Ok(Ok(())),
-            Phase::Settled(Outcome::Refused(r)) => {
+    /// A settled root's verdict, as the caller is told it.
+    fn verdict_of(&self, outcome: Outcome) -> Result<Result<(), Refusal<'_>>, WalkError> {
+        match outcome {
+            Outcome::Whole => Ok(Ok(())),
+            Outcome::Refused(r) => {
                 let stored = self
                     .refusals
                     .get(index(r)?)
@@ -1445,9 +1538,6 @@ impl Check {
                     },
                 }))
             }
-            Phase::Idle | Phase::Walking | Phase::Specials | Phase::Broken => Err(
-                WalkError::Invariant("a verdict asked of a root not settled"),
-            ),
         }
     }
 

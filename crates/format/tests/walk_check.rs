@@ -1678,10 +1678,104 @@ fn wide_push_settles(max_bytes: usize) -> bool {
 fn a_push_of_100001_objects_and_1001000_names_settles_within_15_6_mib_and_not_15_5() {
     // The figure the module doc gives (16,321,792 bytes measured, 2026-11-20): 15.6 and 15.5 MiB.
     assert_eq!(
-        [
-            wide_push_settles(16_357_786),
-            wide_push_settles(16_252_928)
-        ],
+        [wide_push_settles(16_357_786), wide_push_settles(16_252_928)],
         [true, false]
     );
+}
+
+#[test]
+fn a_check_says_the_special_files_its_step_handed_out_until_each_is_answered() {
+    let store = with_modules(GOOD_MODULES);
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+    assert_eq!(check.special_files(), Ok(&[][..]));
+
+    let mut check = at_specials(&store);
+    let files = [SpecialFile {
+        id: G,
+        kind: Special::Gitmodules,
+    }];
+
+    assert_eq!(check.special_files(), Ok(&files[..]));
+    // A step that waits for them says them still.
+    assert_eq!(check.step(400), Ok(CheckStep::Wait));
+    assert_eq!(check.special_files(), Ok(&files[..]));
+    check
+        .special(G, Special::Gitmodules, SpecialFound::Kept(None))
+        .unwrap();
+    assert_eq!(check.step(400), Ok(CheckStep::Settled(Ok(()))));
+    assert_eq!(check.special_files(), Ok(&[][..]));
+
+    check.answer(G, Found::Missing).unwrap_err();
+    assert_eq!(check.special_files(), Err(WalkError::Broken));
+}
+
+#[test]
+fn a_checks_verdict_is_said_once_settled_and_not_before() {
+    let mut check = Check::new(NO_LIMIT);
+
+    assert_eq!(check.verdict(), Err(WalkError::Unsettled));
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+    assert_eq!(check.verdict(), Err(WalkError::Unsettled));
+    check.step(400).unwrap();
+    check.answer(C, Found::Missing).unwrap();
+    assert_eq!(
+        check.step(400),
+        Ok(CheckStep::Settled(Err(Refusal::Missing {
+            id: C,
+            named_as: Some(ObjectType::Commit)
+        })))
+    );
+    assert_eq!(
+        check.verdict(),
+        Ok(Err(Refusal::Missing {
+            id: C,
+            named_as: Some(ObjectType::Commit)
+        }))
+    );
+    // Asking is no work, and changes nothing.
+    let work = check.work();
+
+    assert_eq!(check.verdict().map(|v| v.is_err()), Ok(true));
+    assert_eq!(check.work(), work);
+    // An answer not asked for breaks it.
+    check.answer(C, Found::Missing).unwrap_err();
+    assert_eq!(check.verdict(), Err(WalkError::Broken));
+}
+
+#[test]
+fn a_special_file_too_large_to_read_is_taken_by_its_length_and_any_other_is_left_for_its_bytes() {
+    let store = with_modules(GOOD_MODULES);
+    let mut check = at_specials(&store);
+
+    // A .gitmodules of 1 MiB is read; its bytes are asked for.
+    assert_eq!(
+        check.special_by_len(G, Special::Gitmodules, 1 << 20),
+        Ok(None)
+    );
+    assert_eq!(check.step(400), Ok(CheckStep::Wait));
+    // One a byte over is refused by its length, as its bytes would be.
+    assert_eq!(
+        check.special_by_len(G, Special::Gitmodules, (1 << 20) + 1),
+        Ok(Some(Keep::Problem(FsckError::GitmodulesTooLarge)))
+    );
+    assert_eq!(
+        check.step(400).map(|s| match s {
+            CheckStep::Settled(v) => v.map_err(|r| r.to_string()),
+            other @ (CheckStep::Look(_) | CheckStep::Wait | CheckStep::Special(_)) => {
+                panic!("{other:?}")
+            }
+        }),
+        Ok(Err(format!("blob {G}: .gitmodules over 1 MiB")))
+    );
+
+    // As any answer: once only, and only for what was handed out.
+    let mut check = at_specials(&store);
+
+    assert_eq!(
+        check.special_by_len(B, Special::Gitmodules, u64::MAX),
+        Err(WalkError::Unasked { id: B })
+    );
+    assert_eq!(check.step(400), Err(WalkError::Broken));
 }
