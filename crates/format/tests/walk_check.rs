@@ -1,0 +1,998 @@
+//! `walk::Check` given objects and answers made by hand: what each problem refuses and in which
+//! words, which problem a root gets when there are several, where the walk stops, what several
+//! roots share, what a root lists as checked and says it reached, the protocol's edges (ids a
+//! step at a time, answers held back, unasked, twice, a root too soon, a step with no root),
+//! errors that break it, its limit, and its work, counted. No git: these run on 32 bits too.
+
+// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
+// allows the first three in test functions only, not in the helpers beside them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
+
+use grove_format::CodedError;
+use grove_format::fsck::FsckError;
+use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
+use grove_format::walk::{Check, CheckStep, Found, Limits, Read, Refusal, WalkError};
+use std::collections::BTreeMap;
+
+const NO_LIMIT: Limits = Limits {
+    max_bytes: usize::MAX,
+};
+
+const B: ObjectId = ObjectId([0xb0; 20]);
+const B2: ObjectId = ObjectId([0xb2; 20]);
+const C: ObjectId = ObjectId([0xc0; 20]);
+const C2: ObjectId = ObjectId([0xc2; 20]);
+const P: ObjectId = ObjectId([0x90; 20]);
+const P2: ObjectId = ObjectId([0x92; 20]);
+const S: ObjectId = ObjectId([0x50; 20]);
+const T: ObjectId = ObjectId([0x70; 20]);
+const T2: ObjectId = ObjectId([0x72; 20]);
+const G: ObjectId = ObjectId([0x60; 20]);
+const X: ObjectId = ObjectId([0x80; 20]);
+
+fn commit(tree: ObjectId, parents: &[ObjectId]) -> Vec<u8> {
+    let mut text = format!("tree {tree}\n");
+
+    for p in parents {
+        text += &format!("parent {p}\n");
+    }
+
+    (text + "author a <a> 1 +0000\ncommitter a <a> 1 +0000\n\nm\n").into_bytes()
+}
+
+fn tag(object: ObjectId, kind: &str) -> Vec<u8> {
+    format!("object {object}\ntype {kind}\ntag v\ntagger a <a> 1 +0000\n\nm\n").into_bytes()
+}
+
+fn tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
+    let entries: Vec<Entry<'_>> = entries
+        .iter()
+        .map(|&(mode, name, id)| Entry {
+            mode: mode.as_bytes(),
+            name: name.as_bytes(),
+            id,
+        })
+        .collect();
+
+    encode_tree(&entries).unwrap()
+}
+
+/// A tree of `entries` as they are given, which `encode_tree` would sort.
+fn raw_tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
+    let mut body = Vec::new();
+
+    for (mode, name, id) in entries {
+        body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        body.extend_from_slice(&id.0);
+    }
+
+    body
+}
+
+/// Where the driver has an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// In the push's memory, in quarantine: answered at once.
+    Pushed,
+    /// Stored, in quarantine: answered when the walk waits.
+    Quarantined,
+    /// Stored and out of quarantine: answered when the walk waits.
+    Out,
+}
+
+struct Object {
+    kind: ObjectType,
+    body: Vec<u8>,
+    at: At,
+}
+
+#[derive(Default)]
+struct Store(BTreeMap<ObjectId, Object>);
+
+impl Store {
+    fn put(&mut self, id: ObjectId, kind: ObjectType, body: Vec<u8>, at: At) -> &mut Self {
+        self.0.insert(id, Object { kind, body, at });
+        self
+    }
+
+    fn blob(&mut self, id: ObjectId, at: At) -> &mut Self {
+        self.put(id, ObjectType::Blob, b"x\n".to_vec(), at)
+    }
+
+    /// What the store answers for `id`, as connected.ts's driver would.
+    fn found(&self, id: ObjectId) -> Found<'_> {
+        match self.0.get(&id) {
+            None => Found::Missing,
+            Some(o) => match (o.at, o.kind) {
+                (At::Out, kind) => Found::Whole(kind),
+                (At::Pushed | At::Quarantined, ObjectType::Blob) => Found::Unread(ObjectType::Blob),
+                (At::Pushed | At::Quarantined, ObjectType::Commit) => {
+                    Found::Body(Read::Commit, &o.body)
+                }
+                (At::Pushed | At::Quarantined, ObjectType::Tree) => {
+                    Found::Body(Read::Tree, &o.body)
+                }
+                (At::Pushed | At::Quarantined, ObjectType::Tag) => Found::Body(Read::Tag, &o.body),
+            },
+        }
+    }
+
+    fn pushed(&self, id: ObjectId) -> bool {
+        self.0.get(&id).is_some_and(|o| o.at == At::Pushed)
+    }
+}
+
+/// What a step said, as the driver saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    Look(Vec<ObjectId>),
+    Wait,
+}
+
+/// Drives `check` to the verdict of the root it was handed, as the store's driver will: the
+/// push's own objects answered at once, the rest held back until the walk waits, then answered
+/// 400 at a time. Returns what each step asked and the verdict.
+fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Result<(), Refusal>) {
+    let mut asked = Vec::new();
+    let mut held: Vec<ObjectId> = Vec::new();
+
+    loop {
+        let ids = match check.step(max_ids).unwrap() {
+            CheckStep::Look(ids) => ids.to_vec(),
+            CheckStep::Wait => {
+                asked.push(Asked::Wait);
+                assert!(!held.is_empty(), "a wait with nothing held back");
+
+                for part in std::mem::take(&mut held).chunks(400) {
+                    for &id in part {
+                        check.answer(id, store.found(id)).unwrap();
+                    }
+                }
+
+                continue;
+            }
+            CheckStep::Settled(verdict) => return (asked, verdict),
+        };
+
+        asked.push(Asked::Look(ids.clone()));
+
+        for id in ids {
+            if store.pushed(id) {
+                check.answer(id, store.found(id)).unwrap();
+            } else {
+                held.push(id);
+            }
+        }
+    }
+}
+
+/// The verdict on one root, from a new check, in words.
+fn verdict(store: &Store, root: ObjectId, must_be: Option<ObjectType>) -> String {
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(root, must_be).unwrap();
+
+    match drive(&mut check, store, 400).1 {
+        Ok(()) => "ok".to_owned(),
+        Err(refusal) => refusal.to_string(),
+    }
+}
+
+/// The design's example: a push of C (tree T, parent P out of quarantine), T (B `a.txt`, S
+/// `src`), S (B2) and the blobs.
+fn example() -> Store {
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(T, &[P]), At::Pushed)
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", "a.txt", B), ("40000", "src", S)]),
+            At::Pushed,
+        )
+        .put(
+            S,
+            ObjectType::Tree,
+            tree(&[("100644", "b", B2)]),
+            At::Pushed,
+        )
+        .blob(B, At::Pushed)
+        .blob(B2, At::Pushed)
+        .put(P, ObjectType::Commit, commit(T2, &[P2]), At::Out);
+    store
+}
+
+#[test]
+fn a_whole_push_is_settled_whole_with_its_asks_in_walkgraphs_order() {
+    let store = example();
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
+    // The last name first, as walkGraph's stack pops them: P before T, S before B. P is not
+    // the push's: held back until the walk waits. Nothing below P is asked for.
+    assert_eq!(
+        asked,
+        [
+            Asked::Look(vec![C]),
+            Asked::Look(vec![P, T]),
+            Asked::Look(vec![S, B]),
+            Asked::Look(vec![B2]),
+            Asked::Wait,
+        ]
+    );
+    assert_eq!(verdict, Ok(()));
+    assert_eq!(check.checked().unwrap(), [C, T, S, B2, B]);
+    assert_eq!(
+        [C, P, T, S, B, B2, T2, P2].map(|id| check.reached(&id).unwrap()),
+        [true, true, true, true, true, true, false, false]
+    );
+}
+
+#[test]
+fn with_one_id_a_step_the_asks_are_walkgraphs_one_by_one() {
+    let store = example();
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 1);
+
+    assert_eq!(
+        asked,
+        [
+            Asked::Look(vec![C]),
+            Asked::Look(vec![P]),
+            Asked::Look(vec![T]),
+            Asked::Look(vec![S]),
+            Asked::Look(vec![B2]),
+            Asked::Look(vec![B]),
+            Asked::Wait,
+        ]
+    );
+    assert_eq!(verdict, Ok(()));
+}
+
+#[test]
+fn a_missing_object_refuses_what_names_it_in_the_typescripts_words() {
+    // Each a push of C over a tree T (when given), in which one object is missing.
+    let cases = [
+        (commit(T, &[]), None, format!("missing tree {T}")),
+        (
+            commit(T, &[P]),
+            Some(tree(&[])),
+            format!("missing commit {P}"),
+        ),
+        (
+            commit(T, &[]),
+            Some(tree(&[("100644", "a", B)])),
+            format!("missing blob {B}"),
+        ),
+        (
+            commit(T, &[]),
+            Some(tree(&[("40000", "d", S)])),
+            format!("missing tree {S}"),
+        ),
+    ];
+
+    for (top, below, words) in cases {
+        let mut store = Store::default();
+
+        store.put(C, ObjectType::Commit, top, At::Pushed);
+
+        if let Some(t) = below {
+            store.put(T, ObjectType::Tree, t, At::Pushed);
+        }
+
+        assert_eq!(verdict(&store, C, Some(ObjectType::Commit)), words);
+    }
+
+    let mut store = Store::default();
+
+    store
+        .put(X, ObjectType::Tag, tag(C, "commit"), At::Pushed)
+        .put(G, ObjectType::Tag, tag(T, "tree"), At::Pushed);
+    assert_eq!(verdict(&store, X, None), format!("missing commit {C}"));
+    assert_eq!(verdict(&store, G, None), format!("missing tree {T}"));
+    // A root itself: as anything, or as the commit a branch must name.
+    assert_eq!(verdict(&store, C, None), format!("missing object {C}"));
+    assert_eq!(
+        verdict(&store, C, Some(ObjectType::Commit)),
+        format!("missing commit {C}")
+    );
+}
+
+#[test]
+fn an_object_of_another_type_than_its_name_says_refuses_what_names_it() {
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(B, &[]), At::Pushed)
+        .put(C2, ObjectType::Commit, commit(T, &[T]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[]), At::Pushed)
+        .put(
+            T2,
+            ObjectType::Tree,
+            tree(&[("100644", "f", T), ("40000", "g", B)]),
+            At::Pushed,
+        )
+        .put(S, ObjectType::Tree, tree(&[("40000", "g", B)]), At::Pushed)
+        .put(X, ObjectType::Tag, tag(T, "commit"), At::Pushed)
+        .blob(B, At::Out);
+
+    let cases = [
+        (
+            C,
+            Some(ObjectType::Commit),
+            format!("{B} is a blob, not a tree"),
+        ),
+        (
+            C2,
+            Some(ObjectType::Commit),
+            format!("{T} is a tree, not a commit"),
+        ),
+        (T2, None, format!("{T} is a tree, not a blob")),
+        (S, None, format!("{B} is a blob, not a tree")),
+        (X, None, format!("{T} is a tree, not a commit")),
+        // A root under refs/heads/ must be a commit; another may be anything.
+        (
+            T,
+            Some(ObjectType::Commit),
+            format!("{T} is a tree, not a commit"),
+        ),
+        (T, None, "ok".to_owned()),
+        (B, None, "ok".to_owned()),
+    ];
+
+    for (root, must_be, words) in cases {
+        assert_eq!(verdict(&store, root, must_be), words, "{root}");
+    }
+}
+
+#[test]
+fn an_object_gits_check_refuses_refuses_what_reaches_it_with_the_checks_words_at_any_depth() {
+    let unsorted = raw_tree(&[("100644", "b", B), ("100644", "a", B)]);
+    let no_author = format!("tree {T}\ncommitter a <a> 1 +0000\n\nm\n").into_bytes();
+    let bad_tag = format!("object {C}\ntype commit\n\nm\n").into_bytes();
+
+    for depth in 0..3 {
+        let mut store = Store::default();
+        // A chain of `depth` commits above the commit whose tree is unsorted.
+        let mut top = C;
+
+        store
+            .put(C, ObjectType::Commit, commit(T, &[]), At::Pushed)
+            .put(T, ObjectType::Tree, unsorted.clone(), At::Quarantined)
+            .blob(B, At::Pushed);
+
+        for d in 0..depth {
+            let id = ObjectId([0x10 + d; 20]);
+
+            store.put(id, ObjectType::Commit, commit(T2, &[top]), At::Pushed);
+            top = id;
+        }
+
+        store.put(T2, ObjectType::Tree, tree(&[]), At::Pushed);
+        assert_eq!(
+            verdict(&store, top, Some(ObjectType::Commit)),
+            format!("tree {T}: entries not sorted"),
+            "{depth}"
+        );
+    }
+
+    let mut store = Store::default();
+
+    store.put(C, ObjectType::Commit, no_author, At::Pushed).put(
+        X,
+        ObjectType::Tag,
+        bad_tag,
+        At::Pushed,
+    );
+    assert_eq!(
+        verdict(&store, C, None),
+        format!("commit {C}: missing author line")
+    );
+    assert_eq!(
+        verdict(&store, X, None),
+        format!("tag {X}: missing tag line")
+    );
+}
+
+#[test]
+fn a_root_is_refused_for_the_first_problem_in_name_order_its_objects_own_first() {
+    let mut store = Store::default();
+
+    // C's tree is fine but for its second entry; C's parent is missing: the tree's problem
+    // comes first, as the tree is named first. C2's own check fails: that comes before any
+    // problem below it.
+    store
+        .put(C, ObjectType::Commit, commit(T, &[P]), At::Pushed)
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", "a", B), ("100644", "b", S), ("40000", "c", B2)]),
+            At::Pushed,
+        )
+        .blob(B, At::Pushed)
+        .blob(B2, At::Pushed)
+        .put(
+            C2,
+            ObjectType::Commit,
+            format!("tree {T}\nparent {P}\n").into_bytes(),
+            At::Pushed,
+        );
+
+    assert_eq!(
+        verdict(&store, C, Some(ObjectType::Commit)),
+        format!("missing blob {S}")
+    );
+    assert_eq!(
+        verdict(&store, C2, Some(ObjectType::Commit)),
+        format!("commit {C2}: missing author line")
+    );
+}
+
+#[test]
+fn the_walk_stops_at_an_object_out_of_quarantine_and_reads_nothing_below_it() {
+    let mut store = Store::default();
+
+    // P is out of quarantine; what it names is not there, and is never asked for.
+    store
+        .put(C, ObjectType::Commit, commit(T, &[P]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[("40000", "d", S)]), At::Out)
+        .put(P, ObjectType::Commit, commit(T2, &[P2]), At::Out);
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
+    assert_eq!(
+        asked,
+        [Asked::Look(vec![C]), Asked::Look(vec![P, T]), Asked::Wait]
+    );
+    assert_eq!(verdict, Ok(()));
+    assert_eq!(check.checked().unwrap(), [C]);
+    assert_eq!(
+        [C, T, P, S, T2, P2].map(|id| check.reached(&id).unwrap()),
+        [true, true, true, false, false, false]
+    );
+}
+
+/// Each root in turn, as moveRefs checks them: the verdict of each, and what each whole one
+/// checked.
+fn roots(
+    check: &mut Check,
+    store: &Store,
+    roots: &[(ObjectId, Option<ObjectType>)],
+) -> Vec<Result<Vec<ObjectId>, String>> {
+    roots
+        .iter()
+        .map(|&(root, must_be)| {
+            check.root(root, must_be).unwrap();
+
+            match drive(check, store, 400).1 {
+                Ok(()) => Ok(check.checked().unwrap().to_vec()),
+                Err(refusal) => Err(refusal.to_string()),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn roots_share_one_graph_each_judged_on_its_own_and_none_lists_what_an_earlier_one_took_out() {
+    let mut store = Store::default();
+
+    // C2 is C with a missing parent; X a tag of C.
+    store
+        .put(C, ObjectType::Commit, commit(T, &[]), At::Pushed)
+        .put(C2, ObjectType::Commit, commit(T, &[P]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[("100644", "a", B)]), At::Pushed)
+        .blob(B, At::Pushed)
+        .put(X, ObjectType::Tag, tag(C, "commit"), At::Pushed);
+
+    let commit_ = Some(ObjectType::Commit);
+    let mut check = Check::new(NO_LIMIT);
+
+    assert_eq!(
+        roots(
+            &mut check,
+            &store,
+            &[
+                (C2, commit_),
+                (C, commit_),
+                (X, None),
+                (C, commit_),
+                (C2, commit_)
+            ]
+        ),
+        [
+            Err(format!("missing commit {P}")),
+            Ok(vec![C, T, B]),
+            Ok(vec![X]),
+            Ok(vec![]),
+            Err(format!("missing commit {P}")),
+        ]
+    );
+    // The last whole root, C again, took nothing out: it reached C alone, as the TypeScript
+    // goes no further than an object out of quarantine.
+    let mut again = Check::new(NO_LIMIT);
+
+    roots(&mut again, &store, &[(C, commit_), (X, None)]);
+    assert_eq!(
+        [X, C, T, B].map(|id| again.reached(&id).unwrap()),
+        [true, true, false, false]
+    );
+}
+
+#[test]
+fn good_and_bad_roots_in_any_order_each_get_their_own_verdict() {
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(T, &[]), At::Pushed)
+        .put(C2, ObjectType::Commit, commit(T, &[P]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[]), At::Pushed);
+
+    let good = (C, Some(ObjectType::Commit));
+    let bad = (C2, Some(ObjectType::Commit));
+
+    for order in [[good, bad, good], [bad, good, bad], [bad, bad, good]] {
+        let got: Vec<bool> = roots(&mut Check::new(NO_LIMIT), &store, &order)
+            .iter()
+            .map(Result::is_ok)
+            .collect();
+
+        assert_eq!(got, order.map(|r| r == good), "{order:?}");
+    }
+}
+
+#[test]
+fn answers_may_come_in_any_order_and_be_held_back_until_the_walk_waits() {
+    let mut store = Store::default();
+
+    store
+        .put(C, ObjectType::Commit, commit(T, &[P, P2]), At::Quarantined)
+        .put(T, ObjectType::Tree, tree(&[]), At::Quarantined)
+        .put(P, ObjectType::Commit, commit(T, &[]), At::Quarantined)
+        .put(P2, ObjectType::Commit, commit(T, &[]), At::Out);
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(check.step(400).unwrap(), CheckStep::Look(&[C]));
+    assert_eq!(check.step(400).unwrap(), CheckStep::Wait);
+    check.answer(C, store.found(C)).unwrap();
+    assert_eq!(check.step(400).unwrap(), CheckStep::Look(&[P2, P, T]));
+    // The last first, the first held back past a step.
+    check.answer(T, store.found(T)).unwrap();
+    check.answer(P2, store.found(P2)).unwrap();
+    assert_eq!(check.step(400).unwrap(), CheckStep::Wait);
+    check.answer(P, store.found(P)).unwrap();
+    assert_eq!(check.step(400).unwrap(), CheckStep::Settled(Ok(())));
+    // Depth first, the last name first: P2 is out of quarantine, then P, then T below it.
+    assert_eq!(check.checked().unwrap(), [C, P, T]);
+}
+
+#[test]
+fn a_step_hands_out_at_most_max_ids_and_at_least_one() {
+    let names: Vec<(String, ObjectId)> = (0..5u8)
+        .map(|n| (format!("f{n}"), ObjectId([0x20 + n; 20])))
+        .collect();
+    let entries: Vec<(&str, &str, ObjectId)> = names
+        .iter()
+        .map(|(name, id)| ("100644", name.as_str(), *id))
+        .collect();
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+    assert_eq!(check.step(0).unwrap(), CheckStep::Look(&[T]));
+    check
+        .answer(T, Found::Body(Read::Tree, &tree(&entries)))
+        .unwrap();
+
+    let sizes: Vec<usize> = [2, 0, 400]
+        .iter()
+        .map(|&max| match check.step(max).unwrap() {
+            CheckStep::Look(ids) => ids.len(),
+            CheckStep::Wait | CheckStep::Settled(_) => 0,
+        })
+        .collect();
+
+    assert_eq!(sizes, [2, 1, 2]);
+}
+
+#[test]
+fn an_answer_not_asked_for_or_given_twice_is_the_hosts_error_and_breaks_the_check() {
+    let unasked = |check: &mut Check, id| check.answer(id, Found::Missing);
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(unasked(&mut check, C), Err(WalkError::Unasked { id: C }));
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    check.step(400).unwrap();
+    assert_eq!(unasked(&mut check, X), Err(WalkError::Unasked { id: X }));
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    check.step(400).unwrap();
+    check.answer(C, Found::Missing).unwrap();
+
+    let twice = unasked(&mut check, C);
+
+    assert_eq!(twice, Err(WalkError::Unasked { id: C }));
+    assert_eq!(twice.unwrap_err().blame(), grove_format::Blame::Host);
+    assert_eq!(check.answer(C, Found::Missing), Err(WalkError::Broken));
+}
+
+#[test]
+fn an_answer_that_would_stop_below_an_object_that_may_be_broken_is_refused() {
+    for found in [
+        Found::Spent,
+        Found::Unread(ObjectType::Commit),
+        Found::Unread(ObjectType::Tree),
+        Found::Unread(ObjectType::Tag),
+    ] {
+        let mut check = Check::new(NO_LIMIT);
+
+        check.root(C, None).unwrap();
+        check.step(400).unwrap();
+        assert_eq!(
+            check.answer(C, found),
+            Err(WalkError::Partial { id: C }),
+            "{found:?}"
+        );
+        assert_eq!(check.step(400), Err(WalkError::Broken));
+    }
+}
+
+#[test]
+fn a_root_waits_for_the_last_to_be_settled_and_a_step_needs_a_root() {
+    let mut check = Check::new(NO_LIMIT);
+
+    assert_eq!(check.step(400), Err(WalkError::NoRoot));
+    assert_eq!(check.root(C, None), Err(WalkError::Broken));
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(check.root(C2, None), Err(WalkError::RootOpen));
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+
+    // Settled, the next may come; and a step after the verdict says it again.
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    check.step(400).unwrap();
+    check.answer(C, Found::Missing).unwrap();
+
+    let missing = Err(Refusal::Missing {
+        id: C,
+        named_as: None,
+    });
+
+    assert_eq!(check.step(400), Ok(CheckStep::Settled(missing)));
+    assert_eq!(check.step(400), Ok(CheckStep::Settled(missing)));
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+    assert_eq!(
+        check.step(400),
+        Ok(CheckStep::Settled(Err(Refusal::Missing {
+            id: C,
+            named_as: Some(ObjectType::Commit),
+        })))
+    );
+}
+
+#[test]
+fn what_a_root_checked_and_reached_is_said_only_once_it_is_settled_whole() {
+    let store = example();
+    let mut check = Check::new(NO_LIMIT);
+
+    assert_eq!(check.checked(), Err(WalkError::Unsettled));
+    assert_eq!(check.reached(&C), Err(WalkError::Unsettled));
+    check.root(C, None).unwrap();
+    check.step(400).unwrap();
+    assert_eq!(check.checked(), Err(WalkError::Unsettled));
+    assert_eq!(check.reached(&C), Err(WalkError::Unsettled));
+    check.answer(C, store.found(C)).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+    assert_eq!(check.checked().map(<[ObjectId]>::len), Ok(5));
+
+    // Refused: nothing said.
+    check.root(X, Some(ObjectType::Commit)).unwrap();
+    assert_eq!(
+        drive(&mut check, &store, 400).1,
+        Err(Refusal::Missing {
+            id: X,
+            named_as: Some(ObjectType::Commit),
+        })
+    );
+    assert_eq!(check.checked(), Err(WalkError::Unsettled));
+    assert_eq!(check.reached(&C), Err(WalkError::Unsettled));
+    // Asking too soon breaks nothing.
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+}
+
+#[test]
+fn after_an_error_the_check_is_broken_and_says_nothing() {
+    let store = example();
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+    check.root(C2, None).unwrap();
+    check.step(400).unwrap();
+    assert!(check.answer(X, Found::Missing).is_err());
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+    assert_eq!(check.answer(C2, Found::Missing), Err(WalkError::Broken));
+    assert_eq!(check.root(C, None), Err(WalkError::Broken));
+    assert_eq!(check.checked(), Err(WalkError::Broken));
+    assert_eq!(check.reached(&C), Err(WalkError::Broken));
+    assert_eq!(check.forget(), Err(WalkError::Broken));
+    assert_eq!(check.check_unbroken(), Err(WalkError::Broken));
+}
+
+#[test]
+fn a_check_forgets_everything_it_met_and_refuses_answers_for_what_was_out() {
+    let store = example();
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+
+    let held = check.bytes();
+
+    check.root(C2, None).unwrap();
+    check.step(400).unwrap();
+    check.forget().unwrap();
+    assert!(check.bytes() < held, "{} then {held}", check.bytes());
+    assert_eq!(check.step(400), Err(WalkError::NoRoot));
+
+    // C is walked again from nothing: checked again, as the TypeScript's cleared graph does.
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+    check.root(C2, None).unwrap();
+    check.step(400).unwrap();
+    check.forget().unwrap();
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+    assert_eq!(check.checked().map(<[ObjectId]>::len), Ok(5));
+    assert_eq!(
+        check.answer(C2, Found::Missing),
+        Err(WalkError::Unasked { id: C2 })
+    );
+}
+
+#[test]
+fn a_check_past_its_limit_is_refused_as_too_large_at_every_point_and_holds_within_it() {
+    let store = example();
+    let whole = {
+        let mut check = Check::new(NO_LIMIT);
+
+        check.root(C, None).unwrap();
+        assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+        check.bytes()
+    };
+    let mut refused = 0;
+
+    for max_bytes in 0..=whole + 64 {
+        let limits = Limits { max_bytes };
+        let mut check = Check::new(limits);
+        let got = (|| -> Result<Result<(), Refusal>, WalkError> {
+            check.root(C, None)?;
+
+            loop {
+                let ids = match check.step(1)? {
+                    CheckStep::Look(ids) => ids.to_vec(),
+                    CheckStep::Wait => panic!("a wait with every id answered"),
+                    CheckStep::Settled(verdict) => return Ok(verdict),
+                };
+
+                for id in ids {
+                    check.answer(id, store.found(id))?;
+                }
+            }
+        })();
+
+        assert!(check.bytes() <= max_bytes, "{max_bytes}: {}", check.bytes());
+
+        match got {
+            Ok(verdict) => {
+                assert_eq!(verdict, Ok(()), "{max_bytes}");
+                assert_eq!(check.checked().unwrap(), [C, T, S, B2, B]);
+            }
+            Err(e) => {
+                assert_eq!(e, WalkError::TooLarge { max: max_bytes });
+                assert_eq!(check.step(1), Err(WalkError::Broken));
+                refused += 1;
+            }
+        }
+    }
+
+    assert!(refused > 0 && refused <= whole, "{refused} of {whole}");
+}
+
+#[test]
+fn a_refusal_says_what_git_says_for_each_kind_of_problem() {
+    let refusals = [
+        Refusal::Missing {
+            id: B,
+            named_as: Some(ObjectType::Blob),
+        },
+        Refusal::Missing {
+            id: B,
+            named_as: None,
+        },
+        Refusal::WrongType {
+            id: B,
+            is: ObjectType::Tag,
+            named_as: ObjectType::Commit,
+        },
+        Refusal::Malformed {
+            id: B,
+            kind: ObjectType::Tree,
+            error: FsckError::BadMode { offset: 0 },
+        },
+    ];
+
+    assert_eq!(
+        refusals.map(|r| r.to_string()),
+        [
+            format!("missing blob {B}"),
+            format!("missing object {B}"),
+            format!("{B} is a tag, not a commit"),
+            format!("tree {B}: bad mode"),
+        ]
+    );
+}
+
+/// The `n`th id of a family `f`.
+fn nth(f: u8, n: u32) -> ObjectId {
+    let mut id = [f; 20];
+
+    id[16..].copy_from_slice(&n.to_be_bytes());
+    ObjectId(id)
+}
+
+/// A walk of every id answered at once from `store`, to the root's verdict.
+fn at_once(check: &mut Check, store: &Store) -> Result<(), Refusal> {
+    loop {
+        let ids = match check.step(400).unwrap() {
+            CheckStep::Look(ids) => ids.to_vec(),
+            CheckStep::Wait => panic!("a wait with every id answered"),
+            CheckStep::Settled(verdict) => return verdict,
+        };
+
+        for id in ids {
+            check.answer(id, store.found(id)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_tree_naming_one_subtree_twice_at_every_level_31_deep_is_31_trees_of_work() {
+    // 2^30 paths. Per level d below the commit: the tree is popped twice (once handed out,
+    // once passed over), answered, its two names read and settled, and listed through twice.
+    let work = |depth: u32| {
+        let mut store = Store::default();
+        let mut below = X;
+
+        store.blob(X, At::Pushed);
+
+        for d in (0..=depth).rev() {
+            let id = nth(0x33, d);
+            let body = if d == depth {
+                tree(&[("100644", "x", X)])
+            } else {
+                tree(&[("40000", "a", below), ("40000", "b", below)])
+            };
+
+            store.put(id, ObjectType::Tree, body, At::Pushed);
+            below = id;
+        }
+
+        store.put(C, ObjectType::Commit, commit(below, &[]), At::Pushed);
+
+        let mut check = Check::new(NO_LIMIT);
+
+        check.root(C, Some(ObjectType::Commit)).unwrap();
+        assert_eq!(at_once(&mut check, &store), Ok(()));
+        assert_eq!(check.checked().unwrap().len() as u32, depth + 3);
+        check.work()
+    };
+
+    // With d levels of two names: the root 1; popped 2d + 3; answered d + 3; names read
+    // 2d + 2; settled: d + 2 objects and 2d + 2 names below the commit, and the d + 2 nodes
+    // after it once more; listed 2d + 3. In all 11d + 18.
+    assert_eq!(work(30), 11 * 30 + 18);
+    assert_eq!(work(15), 11 * 15 + 18);
+}
+
+#[test]
+fn a_thousand_roots_at_one_commit_cost_one_walk_and_two_each() {
+    let store = example();
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, None).unwrap();
+    assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+
+    let one = check.work();
+
+    for _ in 1..1000 {
+        check.root(C, Some(ObjectType::Commit)).unwrap();
+        assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
+        assert_eq!(check.checked().unwrap(), []);
+    }
+
+    // Each root after the first: taken, and its node listed as reached.
+    assert_eq!(check.work(), one + 999 * 2);
+}
+
+#[test]
+fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
+    // work.test.ts's: commits each of one tree of 20,000 entries naming one blob and of a
+    // parent that is not there.
+    let entries = 20_000u32;
+    let names: Vec<String> = (0..entries).map(|i| format!("f{i:07}")).collect();
+    let listed: Vec<(&str, &str, ObjectId)> =
+        names.iter().map(|n| ("100644", n.as_str(), X)).collect();
+    let mut store = Store::default();
+
+    store
+        .put(T, ObjectType::Tree, tree(&listed), At::Pushed)
+        .blob(X, At::Pushed);
+
+    let commits: Vec<ObjectId> = (0..1000).map(|i| nth(0xc1, i)).collect();
+
+    for (i, &c) in commits.iter().enumerate() {
+        let body =
+            format!("tree {T}\nparent {P}\nauthor a <a> 1 +0000\ncommitter a <a> 1 +0000\n\n{i}\n");
+
+        store.put(c, ObjectType::Commit, body.into_bytes(), At::Pushed);
+    }
+
+    let mut check = Check::new(NO_LIMIT);
+    let verdicts: Vec<Result<(), Refusal>> = commits
+        .iter()
+        .map(|&c| {
+            check.root(c, Some(ObjectType::Commit)).unwrap();
+            at_once(&mut check, &store)
+        })
+        .collect();
+
+    assert!(
+        verdicts
+            .iter()
+            .all(|v| v.map_err(|r| r.to_string()) == Err(format!("missing commit {P}")))
+    );
+
+    // The first: the root 1; popped 3 and the blob's 20,000 names; answered 4 (the commit,
+    // the tree, the parent and the blob); names read 2 + 20,000; settled the commit and the
+    // tree, their 20,002 names, and the 3 nodes after the commit once more. Each other: the
+    // root, popped, answered, its 2 names read and settled, and it settled.
+    let first = 1 + 20_003 + 4 + 20_002 + (2 + 20_002 + 3);
+
+    assert_eq!(check.work(), first + 999 * 8);
+}
