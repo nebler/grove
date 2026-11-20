@@ -2,7 +2,7 @@
 //! which a fetch's driver asks which of its wants and haves the refs reach, or over everything
 //! ([`Scope::Everything`]), which gc's driver asks what it keeps of each stored object
 //! ([`Reach::mark`]). It is kept between
-//! calls as [`super::PackIngest`] is, by the same rules: every method takes `&self` and borrows the
+//! calls as [`super::pack::PackIngest`] is, by the same rules: every method takes `&self` and borrows the
 //! walk's state for its whole length (a call made while one runs throws `napi.busy`), runs inside
 //! [`unwound`], and runs its call into the core inside a second catch, [`guarded`], that throws the
 //! walk away after a panic; V8 is told what the walk holds ([`Reach::bytes`]) after every call;
@@ -407,7 +407,7 @@ fn guarded<T, E>(
             return Called::Closed;
         }
     };
-    // Unwind safety: after a panic nothing sees the walk again, as `super::guarded` says.
+    // Unwind safety: after a panic nothing sees the walk again, as `super::pack::guarded` says.
     let ran = catch_unwind(AssertUnwindSafe(move || {
         let result = call(&mut reach);
 
