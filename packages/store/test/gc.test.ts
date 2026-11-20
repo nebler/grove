@@ -110,6 +110,34 @@ describe("Repository: crashes and gc", () => {
     assert.ok((await lock.alone(20)) !== null);
   });
 
+  it("a fetch whose pack is returned before its first read frees its share at once", async () => {
+    const lock = new Lock();
+    let returned = false;
+
+    async function* pack() {
+      try {
+        yield Buffer.from("PACK");
+      } finally {
+        returned = true;
+      }
+    }
+
+    const inner = pack();
+    const chunks = heldUntilRead(inner, await lock.share(), 60_000);
+
+    await chunks.return(undefined);
+
+    const gc = await lock.alone(20);
+
+    assert.ok(gc !== null, "the share is free without waiting for the idle limit");
+    gc();
+    assert.equal(returned, false, "a pack never started has nothing to end");
+    assert.equal((await inner.next()).done, true);
+    // Returned twice, the share is given back once.
+    await chunks.return(undefined);
+    assert.ok((await lock.share()) !== null);
+  });
+
   it("a fetch whose pack nobody reads is aborted after its idle limit and frees its share", async () => {
     const lock = new Lock();
     let returned = false;

@@ -916,6 +916,32 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
     });
   }
 
+  it("a check that panicked, whose every later call throws: its move alone is refused, and the next has a check of its own", async () => {
+    if (!addon) return;
+
+    // As the addon after a panic: the call that panicked throws, then `work` throws as the check is closed.
+    let poisoned: "no" | "yes" | "closed" = "no";
+
+    const { newCheck, counts } = counting(checksOf(addon), (c) => {
+      if (c === "step" && poisoned === "no") {
+        poisoned = "yes";
+
+        return Object.assign(new Error("panicked"), { code: "napi.panic", blame: "host" });
+      }
+
+      if (c !== "work" || poisoned !== "yes") return undefined;
+
+      poisoned = "closed";
+
+      return Object.assign(new Error("poisoned"), { code: "napi.poisoned", blame: "host" });
+    });
+
+    const a = await after(rustChecks(newCheck, () => {}));
+
+    assert.deepEqual([a.threw, a.results], ["nothing", ["refs/heads/good the check could not finish (napi.panic)", "refs/heads/bad blob <id>: disallowed submodule url", "refs/heads/wide ok"]]);
+    assert.deepEqual(counts, { made: 2, closed: 2 });
+  });
+
   it("a walk error at forget, as a spent meter makes the check forget: the push fails, and the database is as it was", async () => {
     if (!addon) return;
 

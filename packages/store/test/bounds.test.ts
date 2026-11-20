@@ -142,6 +142,13 @@ describe("CPU bounds", () => {
 
     assert.deepEqual(clashes.results.map((r) => r.ok || r.reason), ["conflicts with refs/heads/main", "conflicts with refs/tags/x/1", "conflicts with refs/tags/x/1"]);
 
+    // A name as deep as its length allows has some 2,000 directories to look for a ref at.
+    const deep = `refs/tags/${"d/".repeat(2000)}e`;
+
+    refRows = 0;
+    assert.deepEqual((await repo.updateRefs([{ name: deep, expect: null, to: commit }, { name: deep.slice(0, 999), expect: null, to: commit }])).results.map((r) => r.ok || r.reason), [true, `conflicts with ${deep}`]);
+    assert.ok(refRows <= 1, `${refRows} refs read for a name of 2,000 directories`);
+
     const replaced = await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }, { name: "refs/heads/main/b", expect: null, to: commit }]);
 
     assert.ok(replaced.results.every((r) => r.ok), "deletions go first");
