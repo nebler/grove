@@ -689,6 +689,9 @@ export function wordedAlone(ts: string, rust: string): string | undefined {
 const wordingLogged = (d: Difference) =>
   process.emitWarning(`${d.call}(${d.kind}, ${d.size} bytes): the TypeScript gives ${d.ts}, the Rust ${d.rust}`, { code: "GROVE_FORMAT_WORDING" });
 
+/** Why a move both checks took is refused where they differ in what it came to (what leaves quarantine, the old target, or a meter). */
+const DIFFERED = "the TypeScript's and the Rust's checks differ";
+
 /** A verdict a check would keep on a special file. */
 interface KeptVerdict {
   oid: string;
@@ -710,12 +713,13 @@ const keepingIn = (into: Map<string, KeptVerdict>) => (oid: string, kind: Specia
  * it would keep, and once both have returned, a verdict is kept, in the Rust's words, only where both
  * judged that file alike (both no problem, or both a problem), so that a file the two judge
  * otherwise is never read from a verdict at a later check, but judged again by both. A ref
- * moves only if both say ok: for this call, as for gc's marking, the stricter answer is used, not
- * the Rust's, since the walk's verdict is what lets a ref name a graph; what leaves quarantine is
- * what both checked, and the old target is reached only if both reached it. Where both refuse, the
- * pusher is told the Rust's text. Where the two differ in any of that, or in what the meter had
- * left, the difference is counted and both graphs are forgotten, so that a later move of the call
- * reads again what one of them took out of quarantine and the other did not. A refusal that differs
+ * moves only if both say ok and agree on what it came to: for this call, as for gc's marking, the
+ * stricter answer is used, not the Rust's, since the walk's verdict is what lets a ref name a graph.
+ * Where the two differ in the verdict, the text, what leaves quarantine, whether the old target is
+ * reached, or what the meter had left, the difference is counted, the move is refused (with the
+ * Rust's text where it refused, the TypeScript's where it alone did, else DIFFERED), and both graphs
+ * are forgotten, so that a later move of the call reads again what one of them met and the other
+ * did not. Where both refuse, the pusher is told the Rust's text. A refusal that differs
  * only in the input the TypeScript names after the problem (WORDED) is no difference: it is logged
  * with a code of its own, `GROVE_FORMAT_WORDING`, and not counted, and the graphs, which agree, are
  * kept (docs/development.md's table of words). A check that throws (the storage's error, which
@@ -758,16 +762,13 @@ export function bothChecks(ts: NewChecks, rust: NewChecks, differences: Differen
             differences.add(d);
             tc.forget();
             rc.forget();
+
+            // Any other difference refuses the move: no ref moves, and nothing leaves quarantine.
+            return !rv.ok ? rv : !tv.ok ? tv : { ok: false, reason: DIFFERED };
           }
         }
 
-        if (!rv.ok) return rv;
-
-        if (!tv.ok) return tv;
-
-        const both = new Set(tv.checked);
-
-        return { ok: true, checked: rv.checked.filter((oid) => both.has(oid)), oldReached: tv.oldReached && rv.oldReached };
+        return rv;
       },
       forget: () => {
         tc.forget();

@@ -444,6 +444,28 @@ describe("both: a ref moves only if both checks say ok", { skip: needsAddon }, (
   }
 });
 
+describe("both: a move whose checks differ in anything but words does not move", { skip: needsAddon }, () => {
+  it("both say ok and differ in what leaves quarantine: the ref does not move, nothing is published, and the difference is counted", async () => {
+    const o = new Objects();
+    const child = o.blob("child\n");
+    const tip = o.commit(o.tree([["100644", "a", child]]));
+
+    /** A side that says ok and takes `also` out of quarantine with the root. */
+    const okWith =
+      (also: string[]): NewChecks =>
+      () => ({
+        check: (_store, root) => Promise.resolve({ ok: true, checked: [root.oid, ...also], oldReached: true }),
+        forget: () => {},
+        close: () => {},
+      });
+
+    const differences = new Differences(() => {});
+    const r = await run(await database(o), [branch("main", tip)], bothChecks(okWith([child]), okWith([]), differences, () => {}));
+
+    assert.deepEqual([told(r), r.refs, r.quarantine.length, differences.count], [["refs/heads/main the TypeScript's and the Rust's checks differ"], [], o.all.size, 1]);
+  });
+});
+
 /** Both checks, the TypeScript's and the Rust's (or `rust` in its place), counting their differences into `differences`. */
 function bothOf(differences: Differences, rust?: NewChecks): NewChecks {
   return bothChecks(tsChecks, rust ?? rustOf({ work: 0 }), differences, () => {});
