@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { RUN_BYTES } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
 import { type Reached, WALK_BYTES, rustReached, tsReached } from "../src/format/reached.js";
@@ -206,6 +207,68 @@ describe("the want/have walk over a level of 1,000 refs", { skip: needsAddon }, 
     assert.deepEqual(ts.found, [[]]);
     // Spent: what is left is less than the next commit would cost.
     assert.ok(ts.left.reach < 200, String(ts.left.reach));
+  });
+});
+
+describe("a step of large commits", { skip: needsAddon }, () => {
+  /**
+   * An octopus merge of 24 commits whose messages are 1 MiB each and one of 9 MiB, which a ref
+   * names: a walk for an id no ref reaches reads all 25 in one step of the Rust's walk, 33 MiB of
+   * bodies, past RUN_BYTES (8 MiB).
+   */
+  async function octopus() {
+    const sql = memorySql();
+    await newRepo(sql);
+
+    const tree = await stored(sql, "tree", encodeTree([]));
+    const parents: string[] = [];
+
+    for (let i = 0; i < 25; i++) {
+      const message = `${String(i)}\n`.padEnd(i === 0 ? 9 << 20 : 1 << 20, "m");
+
+      parents.push(await stored(sql, "commit", encodeCommit({ tree, parents: [], author: WHO, committer: WHO, message })));
+    }
+
+    const merge = await stored(sql, "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message: "merge\n" }));
+
+    await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", merge);
+
+    return { sql, parents };
+  }
+
+  it("is answered in several calls, each holding at most RUN_BYTES of records, and a body larger than that in a call of its own", async () => {
+    if (!addon) return;
+
+    const { sql } = await octopus();
+    const sizes: number[] = [];
+    const newWalk = walksOf(addon);
+
+    const recorded = rustReached((limits, targets) => {
+      const walk = newWalk(limits, targets);
+
+      return {
+        ...walk,
+        answer: (answers) => {
+          sizes.push(answers.byteLength);
+          walk.answer(answers);
+        },
+      };
+    }, () => {});
+
+    assert.deepEqual([...(await recorded(dbOf(sql), ["1".repeat(40)]))], []);
+
+    // A record is 49 bytes and a body, 96 bytes and a message: one of 1 MiB is 1,048,721 bytes,
+    // and 7 of them fit RUN_BYTES (7,341,047), 8 do not; the one of 9 MiB is 9,437,329.
+    assert.deepEqual(sizes.toSorted((a, b) => a - b).slice(-2), [7_341_047, 9_437_329]);
+    assert.ok(sizes.every((n) => n <= RUN_BYTES || n === 9_437_329), String(sizes));
+  });
+
+  it("reaches what the TypeScript reaches and leaves every counter as it does", async () => {
+    const { sql, parents } = await octopus();
+    const { ts, rust } = await bothWays(sql, {}, [["1".repeat(40)], [parents[3] ?? ""]]);
+
+    assert.deepEqual(rust, ts);
+    assert.deepEqual(ts.found, [[], [parents[3]]]);
   });
 });
 
