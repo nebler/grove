@@ -12,6 +12,7 @@ export type Call =
   | "reached"
   | "mark"
   | "check"
+  | "select"
   | "fsckObject"
   | "specialFiles"
   | "specialFileProblem"
