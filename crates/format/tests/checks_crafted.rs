@@ -1040,6 +1040,28 @@ fn a_v1_fetch_with_no_negotiation_after_its_wants_is_answered_with_nothing_as_gi
 }
 
 #[test]
+fn a_v1_fetch_whose_wants_end_at_a_response_end_first_reads_nothing_after_it() {
+    // Found by the fuzzer: 0002, then bytes that are no pkt-lines. git ends the wants at the
+    // response end, finds none, and answers nothing (requests_git.rs).
+    let buf = [&b"0002"[..], &[0xe3; 68], b"\\]="].concat();
+
+    assert_eq!(
+        read_v1(&buf, ANY),
+        Ok(Body {
+            request: V1 {
+                wants: vec![],
+                capabilities: b"",
+                ofs_delta: false,
+                framing: Framing::Raw,
+                negotiation: Negotiation::Absent,
+            },
+            end: 4,
+            spent: Bound { lines: 1, bytes: 4 },
+        })
+    );
+}
+
+#[test]
 fn a_v1_fetch_reads_nothing_after_done() {
     let buf = [
         &body(&[&format!("want {A}\n"), "F", "done\n"])[..],

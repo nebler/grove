@@ -611,6 +611,11 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             ],
         ),
         ("v1: no want", V1, vec!["F", "done\n"]),
+        (
+            "v1: a response end first, then bytes that are no pkt-line",
+            V1,
+            vec!["R", "RAW:zzzz"],
+        ),
         ("v1: an empty request", V1, vec![]),
         // git reads nothing after done.
         (
@@ -678,7 +683,7 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
     }
 
     assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(cases.len(), 81);
+    assert_eq!(cases.len(), 82);
 }
 
 #[test]

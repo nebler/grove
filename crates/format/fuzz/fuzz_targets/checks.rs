@@ -235,12 +235,13 @@ fn bodies_read_as_their_parts_do(data: &[u8]) {
         refused_within(e.spent);
     }
 
+    // The wants end at a delim or a response end, so what follows may be no pkt-lines at all:
+    // then reading to a flush fails, and there is nothing to compare.
     if let Ok(Body { request, end, spent }) = v1_read {
         within(end, spent);
 
-        let wants = first.expect("wants read");
-
-        if wants.flushed
+        if let Ok(wants) = first
+            && wants.flushed
             && !wants.lines.is_empty()
             && data_only(&wants)
             && let Ok(rest) = pktline::read(data, wants.end, BOUND)
