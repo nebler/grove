@@ -1558,3 +1558,41 @@ impl Check {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::disallowed_macros,
+        clippy::disallowed_methods
+    )]
+
+    use super::*;
+
+    #[test]
+    fn a_name_packs_a_node_below_2_30_with_its_type_and_one_at_2_30_or_past_is_past_the_limit() {
+        let max = 1 << 20;
+        let last = Edge::new((1 << 30) - 1, ObjectType::Tag, max).unwrap();
+
+        assert_eq!(
+            (last.node(), last.named_as()),
+            ((1 << 30) - 1, ObjectType::Tag)
+        );
+
+        for (node, named_as) in [(0, ObjectType::Commit), ((1 << 30) - 1, ObjectType::Blob)] {
+            let edge = Edge::new(node, named_as, max).unwrap();
+
+            assert_eq!((edge.node(), edge.named_as()), (node, named_as));
+        }
+
+        for node in [1 << 30, (1 << 30) + 1, u32::MAX] {
+            assert_eq!(
+                Edge::new(node, ObjectType::Commit, max),
+                Err(WalkError::TooLarge { max }),
+                "{node}"
+            );
+        }
+    }
+}
