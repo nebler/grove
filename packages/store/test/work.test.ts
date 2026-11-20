@@ -216,8 +216,9 @@ describe("work per byte of hostile input", () => {
     assert.ok(large.blocks < 2.6 * small.blocks, `${small.blocks} blocks, then ${large.blocks} for twice the commits`);
 
     // The Rust's: one ref; each commit and each tree answered once; each commit's tree and parent
-    // line read (no parent for the first) and each tree's one file: 1 + 2n + (2n - 1) + n.
-    assert.deepEqual([small.work, large.work], RUST ? [5000, 10_000] : [0, 0]);
+    // line read (no parent for the first) and each tree's one file: 1 + 2n + (2n - 1) + n. Then
+    // one verdict for each stored object, n of each type and the deleted branch's three: 3n + 3.
+    assert.deepEqual([small.work, large.work], RUST ? [5000 + 3003, 10_000 + 6003] : [0, 0]);
   });
 
   it("the moves of one push share their walks, and each is still judged on its own", async () => {

@@ -272,7 +272,7 @@ export class ReachWalk {
    * is `walk.unfollowed`: the walk never read it, so what is below it was not met, and gc must delete nothing.
    */
   mark(stored: Uint8Array): Uint8Array;
-  /** The work done: ids taken from the refs, answers taken and names read, which grows with the objects read and the ids they name. */
+  /** The work done: ids taken from the refs, answers taken and names read, and gc's verdicts given (one for each stored object `mark` is asked of), which grows with the objects read and the ids they name. */
   work(): number;
   /** Frees the walk now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
   close(): void;

@@ -171,7 +171,7 @@ function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
  * core's (`mark`, `reached`). Any error of the walk's, a body it cannot read or memory past
  * `maxBytes`, is thrown, and so is a stored commit, tree or tag that trees name only as a file
  * (`walk.unfollowed`), which `mark` refuses: gc then deletes nothing. `counted` is told the walk's
- * work once it is done.
+ * work, its verdicts included, as the marking is closed.
  */
 export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxBytes = GC_WALK_BYTES): Mark {
   return async (d, roots) => {
@@ -206,8 +206,6 @@ export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxB
 
         answers.end();
       }
-
-      counted(walk.work());
     } catch (e) {
       closeAfterError([() => walk.close()]);
       throw e;
@@ -216,7 +214,8 @@ export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxB
     return {
       objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${BYTE[o.type]}`).join(""), "latin1")), page.length),
       ids: (oids) => verdictsOf(walk.reached(packed(oids)), oids.length),
-      close: () => walk.close(),
+      // The work read last, once gc has asked every page: the core counts each verdict too.
+      close: () => closeAll([() => counted(walk.work()), () => walk.close()]),
     };
   };
 }

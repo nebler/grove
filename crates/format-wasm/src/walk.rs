@@ -147,7 +147,7 @@ pub(crate) fn flags(reach: &Reach, packed: &[u8]) -> Result<Vec<u8>, Refusal> {
 /// ([`Reach::mark`]). A broken walk refuses any objects, none too; then objects not packed so
 /// are [`Fault::BadStored`]; then a walk that cannot mark refuses them, none too
 /// ([`Reach::check_marking`]); then the first object the core refuses ends the call.
-pub(crate) fn verdicts(reach: &Reach, packed: &[u8]) -> Result<Vec<u8>, Refusal> {
+pub(crate) fn verdicts(reach: &mut Reach, packed: &[u8]) -> Result<Vec<u8>, Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
     let (records, []) = packed.as_chunks::<STORED>() else {
@@ -371,14 +371,14 @@ mod tests {
 
         reach.tips(&[A]).unwrap();
         assert_eq!(
-            verdicts(&reach, &page),
+            verdicts(&mut reach, &page),
             Err(Refusal::Walk(WalkError::Unfinished))
         );
         assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
         answer_all(&mut reach, &[hex(A), vec![b'm']].concat()).unwrap();
         assert!(matches!(reach.step(400), Ok(Ask::Done)));
-        assert_eq!(verdicts(&reach, &page), Ok(vec![1, 0]));
-        assert_eq!(verdicts(&reach, b""), Ok(vec![]));
+        assert_eq!(verdicts(&mut reach, &page), Ok(vec![1, 0]));
+        assert_eq!(verdicts(&mut reach, b""), Ok(vec![]));
 
         for bad in [
             page[..40].to_vec(),
@@ -387,7 +387,7 @@ mod tests {
             stored(A, b'c').to_ascii_uppercase(),
         ] {
             assert_eq!(
-                verdicts(&reach, &bad),
+                verdicts(&mut reach, &bad),
                 Err(Refusal::Binding(Fault::BadStored)),
                 "{bad:?}"
             );
@@ -397,7 +397,7 @@ mod tests {
 
         assert!(matches!(history.step(400), Ok(Ask::Done)));
         assert_eq!(
-            verdicts(&history, b""),
+            verdicts(&mut history, b""),
             Err(Refusal::Walk(WalkError::NotEverything))
         );
     }

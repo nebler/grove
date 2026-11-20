@@ -23,7 +23,8 @@ pub enum Verdict {
 
 impl Reach {
     /// gc's verdict on the stored object `id`, of type `stored`: [`Verdict::Live`] if the walk
-    /// reached it, [`Verdict::Dead`] if not.
+    /// reached it, [`Verdict::Dead`] if not. Each object asked about, refused or not, is one
+    /// more of the walk's [`Reach::work`], as an answer is, once the walk can give a verdict.
     ///
     /// # Errors
     ///
@@ -31,9 +32,11 @@ impl Reach {
     /// [`WalkError::Unfinished`] before a step has said [`super::Ask::Done`] and
     /// [`WalkError::Broken`] after an error, as [`Reach::reached`]; and
     /// [`WalkError::Unfollowed`] for an object stored as a commit, a tree or a tag that trees
-    /// name only as a file. None of them breaks the walk.
-    pub fn mark(&self, id: &ObjectId, stored: ObjectType) -> Result<Verdict, WalkError> {
+    /// name only as a file. None of them breaks the walk. [`WalkError::Invariant`] if the work
+    /// would pass a `u64`, which no walk reaches.
+    pub fn mark(&mut self, id: &ObjectId, stored: ObjectType) -> Result<Verdict, WalkError> {
         self.check_marking()?;
+        self.count(1)?;
 
         match (self.seen(id)?, stored) {
             (None, _) => Ok(Verdict::Dead),

@@ -631,8 +631,8 @@ fn gc_keeps_what_rev_list_objects_lists_and_calls_dead_what_fsck_finds_unreachab
             order,
             ..Caller::new(&objects, &refs, Scope::Everything)
         };
-        let reach = caller.walk(&[]).reach;
-        let verdict = |want: Verdict| -> BTreeSet<ObjectId> {
+        let mut reach = caller.walk(&[]).reach;
+        let mut verdict = |want: Verdict| -> BTreeSet<ObjectId> {
             objects
                 .iter()
                 .filter(|(id, (kind, _))| reach.mark(id, *kind).unwrap() == want)

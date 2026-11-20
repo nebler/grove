@@ -363,8 +363,9 @@ impl Reach {
         }
     }
 
-    /// The work done: ids taken from the refs, answers taken and names read. It grows with
-    /// the objects and the names in the graph, not with the paths through it.
+    /// The work done: ids taken from the refs, answers taken and names read, and gc's verdicts
+    /// given ([`Reach::mark`]). It grows with the objects and the names in the graph, not with
+    /// the paths through it.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -571,7 +572,7 @@ impl Reach {
         )
     }
 
-    fn count(&mut self, n: usize) -> Result<(), WalkError> {
+    pub(super) fn count(&mut self, n: usize) -> Result<(), WalkError> {
         // One for each id or name handled: no walk handles 2^64.
         self.work = u64::try_from(n)
             .ok()

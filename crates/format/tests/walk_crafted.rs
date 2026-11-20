@@ -1017,7 +1017,7 @@ fn gc_walk(store: &Store, refs: &[ObjectId]) -> Reach {
 }
 
 /// gc's verdict on every object of `store`, in its order.
-fn marks(reach: &Reach, store: &Store) -> Vec<Result<Verdict, WalkError>> {
+fn marks(reach: &mut Reach, store: &Store) -> Vec<Result<Verdict, WalkError>> {
     store
         .iter()
         .map(|(id, kind, _)| reach.mark(id, *kind))
@@ -1045,15 +1045,17 @@ fn gc_keeps_what_the_refs_reach_through_trees_and_tags_and_calls_the_rest_dead()
         (C, ObjectType::Tree, tree(&[("100644", "z", z)])),
         (z, ObjectType::Blob, Vec::new()),
     ];
-    let reach = gc_walk(&store, &[g]);
+    let mut reach = gc_walk(&store, &[g]);
     let (live, dead) = (Ok(Verdict::Live), Ok(Verdict::Dead));
 
     assert_eq!(
-        marks(&reach, &store),
+        marks(&mut reach, &store),
         [live, live, live, live, live, live, dead, dead, dead]
     );
     // Asking changes nothing: the walk says the same again.
-    assert_eq!(marks(&reach, &store), marks(&reach, &store));
+    let first = marks(&mut reach, &store);
+
+    assert_eq!(marks(&mut reach, &store), first);
 }
 
 #[test]
@@ -1079,11 +1081,11 @@ fn a_stored_commit_tree_or_tag_that_trees_name_only_as_a_file_stops_gc() {
         (B, ObjectType::Commit, commit(D, &[])),
         (g, ObjectType::Tag, tag(D, "tree")),
     ];
-    let reach = gc_walk(&store, &[A]);
+    let mut reach = gc_walk(&store, &[A]);
     let unfollowed = |id, kind| Err(WalkError::Unfollowed { id, kind });
 
     assert_eq!(
-        marks(&reach, &store),
+        marks(&mut reach, &store),
         [
             Ok(Verdict::Live),
             Ok(Verdict::Live),
@@ -1129,10 +1131,63 @@ fn an_id_a_tree_names_as_a_file_and_another_as_a_directory_is_read_and_kept_with
         (D, ObjectType::Tree, tree(&[("100644", "e", E)])),
         (E, ObjectType::Blob, Vec::new()),
     ];
-    let reach = gc_walk(&store, &[A]);
+    let mut reach = gc_walk(&store, &[A]);
 
-    assert_eq!(marks(&reach, &store), [Ok(Verdict::Live); 5]);
+    assert_eq!(marks(&mut reach, &store), [Ok(Verdict::Live); 5]);
     assert_eq!(reach.seen(&D), Ok(Some(Seen::Asked)));
+}
+
+#[test]
+fn each_verdict_given_is_one_more_of_the_walks_work_and_one_refused_too_but_none_for_a_walk_that_gives_none()
+ {
+    // The ref at A, whose tree T names the file X and the tree C as a file.
+    let store: Store = vec![
+        (A, ObjectType::Commit, commit(T, &[])),
+        (
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", "c", C), ("100644", "x", X)]),
+        ),
+        (X, ObjectType::Blob, Vec::new()),
+        (C, ObjectType::Tree, Vec::new()),
+        (B, ObjectType::Commit, commit(T, &[])),
+    ];
+    let mut reach = gc_walk(&store, &[A]);
+    let walked = reach.work();
+    let verdicts: Vec<_> = [
+        (A, ObjectType::Commit),
+        (X, ObjectType::Blob),
+        (B, ObjectType::Commit),
+        (C, ObjectType::Tree),
+    ]
+    .iter()
+    .map(|(id, kind)| (reach.mark(id, *kind), reach.work() - walked))
+    .collect();
+
+    assert_eq!(
+        verdicts,
+        [
+            (Ok(Verdict::Live), 1),
+            (Ok(Verdict::Live), 2),
+            (Ok(Verdict::Dead), 3),
+            (
+                Err(WalkError::Unfollowed {
+                    id: C,
+                    kind: ObjectType::Tree
+                }),
+                4
+            ),
+        ]
+    );
+
+    let mut unfinished = walk(Scope::Everything, &[], A);
+    let taken = unfinished.work();
+
+    assert_eq!(
+        unfinished.mark(&A, ObjectType::Commit),
+        Err(WalkError::Unfinished)
+    );
+    assert_eq!(unfinished.work(), taken);
 }
 
 #[test]

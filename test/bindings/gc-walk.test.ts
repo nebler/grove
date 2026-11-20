@@ -259,8 +259,9 @@ for (const { name, api: binding, code } of bindings) {
 
       // Each directory among them answered missing.
       assert.deepEqual([...walk.mark(stored([[ID("1"), "blob"], [ID("2"), "tree"], [ID("3"), "commit"], [ID("4"), "tree"], [ID("5"), "blob"]]))], [1, 1, 0, 1, 0]);
-      // One tip; four answers (A, T and the two directories); the commit's one name and the tree's four, the submodule's not among them.
-      assert.equal(walk.work(), 1 + 4 + 5);
+      // One tip; four answers (A, T and the two directories); the commit's one name and the tree's
+      // four, the submodule's not among them; and the five verdicts.
+      assert.equal(walk.work(), 1 + 4 + 5 + 5);
     });
 
     test("every error has the core's code or the binding's, its cause's code, whose fault it is, and whether it is a limit", () => {

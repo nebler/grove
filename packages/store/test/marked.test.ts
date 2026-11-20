@@ -931,7 +931,10 @@ describe("the Rust's marking's driver", { skip: needsAddon }, () => {
     assert.deepEqual([looked.length, new Set(looked).size], [17, 17]);
     // The deleted branch's commit, tree and file.
     assert.equal(deleted, 3);
-    // Two tips; seventeen answers; the commits' two trees, main's tree's file and the odd tree's thirteen directories, which name 16 * 12 + 144 files.
-    assert.equal(work, 2 + 17 + 2 + 1 + 13 + 16 * 12 + 144);
+    // Two tips; seventeen answers; the commits' two trees, main's tree's file and the odd tree's
+    // thirteen directories, which name 16 * 12 + 144 files. Then a verdict for each of the 22
+    // stored objects: main's three, the deleted branch's three, and the file, the thirteen
+    // directories, the tree and the commit put here.
+    assert.equal(work, 2 + 17 + 2 + 1 + 13 + 16 * 12 + 144 + 22);
   });
 });
