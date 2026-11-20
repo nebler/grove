@@ -1350,3 +1350,30 @@ fn an_insert_refused_memory_at_any_allocation_keeps_the_ids_the_map_held() {
     // the list of runs grown to two; the list of fresh ids grown to 300.
     assert_eq!(refused, 5);
 }
+
+// The one exception to a refused insert leaving the bytes as they were: the batch grows before
+// the limit is checked, and is given its old room back by being freed and grown again; where
+// the host has no memory for that, it stays empty. The map then holds less than before, never
+// more, and every id it held.
+#[test]
+fn a_refused_insert_whose_batch_cannot_have_its_room_back_holds_fewer_bytes_and_every_id() {
+    let max_bytes = 20_000;
+    let mut map = IdMap::new(WalkLimits { max_bytes });
+    let few: Vec<ObjectId> = (0..100).map(spread).collect();
+    let many: Vec<ObjectId> = (1000..1400).map(spread).collect();
+
+    map.insert(&few).unwrap();
+
+    let held: Vec<(ObjectId, u32)> = map.iter().collect();
+    let before = map.bytes();
+
+    // The batch's growth to 400 ids, within the limit, is let through; the new run's room is
+    // past it, so the insert is refused, and the batch's room for 100 again is refused too.
+    assert_eq!(
+        refusing(1, 1, || map.insert(&many).map(<[ObjectId]>::len)),
+        Err(WalkError::TooLarge { max: max_bytes })
+    );
+    // The batch's 100 slots of 24 bytes are no longer held.
+    assert_eq!(map.bytes(), before - 100 * 24);
+    assert_eq!(map.iter().collect::<Vec<_>>(), held);
+}

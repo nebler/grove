@@ -251,8 +251,11 @@ impl IdMap {
     /// [`WalkError::OutOfMemory`] if the host has no memory for them. Either way the map holds
     /// the ids it held before. After [`WalkError::TooLarge`] it holds the bytes it held before
     /// too: the limit is checked for the whole insert before anything but the batch grows, and
-    /// the batch's new room is given back. After [`WalkError::OutOfMemory`] room the host gave
-    /// a run before it refused stays with the run, counted, for a later merge.
+    /// the batch's new room is given back, by freeing it and having its old room again. The
+    /// one exception: where the host has no memory for that old room, the batch is left empty,
+    /// and the map holds fewer bytes than before, never more. After
+    /// [`WalkError::OutOfMemory`] room the host gave a run before it refused stays with the
+    /// run, counted, for a later merge.
     pub fn insert(&mut self, ids: &[ObjectId]) -> Result<&[ObjectId], WalkError> {
         let batch_room = self.batch.capacity();
         let fresh_room = self.fresh.capacity();
