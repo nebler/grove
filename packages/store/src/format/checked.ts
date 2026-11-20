@@ -53,7 +53,7 @@ export interface CheckStore {
   keep(oid: string, kind: SpecialFile, problem: string | null): Promise<void>;
   /** What the request's meter has left. */
   left(): Allowance;
-  /** This store on a meter of its own, of the request's limits and what it has left now, that keeps nothing: for GROVE_FORMAT=both's second check. */
+  /** This store on a meter of its own, of the request's limits and what it has left now, that keeps nothing: for GROVE_FORMAT=both's TypeScript check, which runs first. */
   aside(): CheckStore;
 }
 

@@ -35,7 +35,7 @@ grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespa
 quarantine, in the transaction that stores it (`Tx.putObjects`, `db.ts`). Before a ref moves, in the
 same transaction, the check `moveRefs` asks of the switch (`format/checked.ts`: the Rust's
 `walk::Check` by default, the TypeScript's under `GROVE_FORMAT=ts`, and under `both` a ref moves only
-if both say ok) walks what the target reaches through quarantined objects, reading through
+if both say ok and agree, and a verdict on a special file is kept only where both judged it alike) walks what the target reaches through quarantined objects, reading through
 `connected.ts`'s storage: each must exist, have the type that names it, and pass `git fsck --strict`'s
 checks (`crates/format/src/fsck.rs`; `format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`),
 its `.gitmodules` and `.gitattributes` too. A check that cannot finish (a limit, an error of its own)

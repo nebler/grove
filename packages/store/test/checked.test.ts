@@ -605,6 +605,19 @@ describe("both: a verdict on a special file is kept only where both judged it al
     assert.deepEqual([again.refs, again.special, differences.count], [[], [], 3]);
   });
 
+  it("a store that changes mode trusts the verdicts the mode before kept: under ts after the Rust, a .gitmodules only the Rust takes passes unread", async () => {
+    const o = new Objects();
+    const [, modules] = TAKEN_BY_RUST[0];
+    const { blob, tip } = withModules(o, modules);
+    const next = withModules(o, modules, "next\n").tip;
+    const base = await database(o);
+    const sql = await forkSql(base.sql);
+    const first = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+    const second = await runOn(sql, base.pushed, [branch("next", next)], tsChecks);
+
+    assert.deepEqual([told(first), first.special, told(second), second.reads.filter(([q]) => q.startsWith("SELECT type, size")).length], [["refs/heads/main ok"], [[blob, "gitmodules", null]], ["refs/heads/next ok"], 0]);
+  });
+
   it("a verdict both agree on is kept once, and the next check uses it without reading the blob", async () => {
     const o = new Objects();
     const { blob, tip } = withModules(o, GOOD_MODULES);
