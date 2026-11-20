@@ -552,11 +552,6 @@ fn header_lines(data: &[u8]) -> HeaderLines<'_> {
 /// [`ObjectError::BadCommit`] if the tree or a parent line does not hold 40 hex digits, which
 /// git refuses to read too, with where the line starts, and [`ObjectError::OutOfMemory`] if the parents cannot all be held.
 pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
-    let mut lines = header_lines(data);
-    // `at` is where the line is in `data`.
-    let id = |hex: &[u8], at: usize| {
-        ObjectId::from_any_hex(hex).ok_or(ObjectError::BadCommit { offset: at })
-    };
     let mut commit = Commit {
         tree: ObjectId::ZERO,
         parents: Vec::new(),
@@ -564,26 +559,22 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
         committer: b"",
         message: b"",
     };
-    let mut at = 0;
-    let mut line = lines.next();
+    let mut links = links(data);
 
-    if let Some(hex) = line.and_then(|l| l.strip_prefix(b"tree ")) {
-        commit.tree = id(hex, at)?;
-        at = offset_in(data, lines.rest);
-        line = lines.next();
+    for link in &mut links {
+        match link? {
+            Link::Tree(tree) => commit.tree = tree,
+            Link::Parent(parent) => {
+                commit
+                    .parents
+                    .try_reserve(1)
+                    .map_err(|_| ObjectError::OutOfMemory)?;
+                commit.parents.push(parent);
+            }
+        }
     }
 
-    while let Some(hex) = line.and_then(|l| l.strip_prefix(b"parent ")) {
-        let parent = id(hex, at)?;
-
-        commit
-            .parents
-            .try_reserve(1)
-            .map_err(|_| ObjectError::OutOfMemory)?;
-        commit.parents.push(parent);
-        at = offset_in(data, lines.rest);
-        line = lines.next();
-    }
+    let (mut line, mut lines) = links.rest();
 
     while let Some(l) = line {
         if commit.author.is_empty()
@@ -604,6 +595,76 @@ pub fn parse_commit(data: &[u8]) -> Result<Commit<'_>, ObjectError> {
     commit.message = lines.rest;
 
     Ok(commit)
+}
+
+/// A line at the head of a commit that names an object: its tree or a parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    Tree(ObjectId),
+    Parent(ObjectId),
+}
+
+/// The tree line and the parent lines right after it at the head of a commit, one at a time,
+/// read as [`parse_commit`] reads them: a walk follows a commit of any number of parents
+/// without collecting them. After an error it yields nothing more. It borrows from the
+/// commit's bytes (`'a`).
+pub(crate) struct Links<'a> {
+    data: &'a [u8],
+    lines: HeaderLines<'a>,
+    /// The line not read yet, and where it starts in `data`.
+    line: Option<&'a [u8]>,
+    at: usize,
+    /// Whether no line has been read: only the first may be the tree's.
+    first: bool,
+    failed: bool,
+}
+
+impl<'a> Links<'a> {
+    /// The first header line after the links, and the lines after that.
+    fn rest(self) -> (Option<&'a [u8]>, HeaderLines<'a>) {
+        (self.line, self.lines)
+    }
+}
+
+impl Iterator for Links<'_> {
+    type Item = Result<Link, ObjectError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let line = self.line.filter(|_| !self.failed)?;
+        let tree = line.strip_prefix(b"tree ").filter(|_| self.first);
+        let (hex, link): (&[u8], fn(ObjectId) -> Link) = match tree {
+            Some(hex) => (hex, Link::Tree),
+            None => (line.strip_prefix(b"parent ")?, Link::Parent),
+        };
+
+        self.first = false;
+
+        let Some(id) = ObjectId::from_any_hex(hex) else {
+            self.failed = true;
+
+            return Some(Err(ObjectError::BadCommit { offset: self.at }));
+        };
+
+        self.at = offset_in(self.data, self.lines.rest);
+        self.line = self.lines.next();
+
+        Some(Ok(link(id)))
+    }
+}
+
+/// The links at the head of the commit `data`, which they borrow from.
+pub(crate) fn links(data: &[u8]) -> Links<'_> {
+    let mut lines = header_lines(data);
+    let line = lines.next();
+
+    Links {
+        data,
+        lines,
+        line,
+        at: 0,
+        first: true,
+        failed: false,
+    }
 }
 
 /// Encodes a commit: tree, parents, author, committer, a blank line and the message.
