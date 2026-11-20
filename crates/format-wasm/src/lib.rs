@@ -94,7 +94,7 @@
 //! caller charges it whatever then throws (a setter on `Object.prototype` as the answer is made).
 //! The loader makes a `Float64Array` of two over the caller's after the bound's getters ran, the
 //! last of a caller's code before the call, and the Rust writes it by index, which on a typed
-//! array runs nothing and cannot throw (`exports::tell`). A refusal says it too, as its `spent`.
+//! array runs nothing and cannot throw (`exports::requests::tell`). A refusal says it too, as its `spent`.
 //!
 //! A PANIC. A trap throws the instance away, and nothing calls into it again.
 //!
