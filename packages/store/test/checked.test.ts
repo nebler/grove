@@ -369,6 +369,25 @@ describe("a push's check, the TypeScript's and the Rust's", { skip: needsAddon }
     assert.deepEqual(told(second.ts), ["refs/heads/main blob <id>: disallowed submodule name: ../../hooks"]);
   });
 
+  it("a meter spent among special files: the same refusal and meter left, the TypeScript has kept the verdict it reached and the Rust none, and under both none is kept", async () => {
+    if (!addon) return;
+
+    const o = new Objects();
+    const attributes = o.blob(`*.c text\n${"# x\n".repeat(750)}`);
+    const tip = o.commit(o.tree([["100644", ".gitattributes", attributes], ["100644", ".gitmodules", o.blob(`${GOOD_MODULES}${"# x\n".repeat(750)}`)]]));
+    // Enough for the first blob read, not for the second.
+    const allowance = { bytes: 4000 };
+    const { ts, rust } = await bothWays(o, [branch("main", tip)], { allowance });
+    const spent = `refs/heads/main the request inflates to over ${4000 / 2 ** 20} MiB`;
+
+    assert.deepEqual([told(ts), told(rust), ts.left, ts.special, rust.special], [[spent], [spent], rust.left, [[attributes, "gitattributes", null]], []]);
+
+    const differences = new Differences(() => {});
+    const both = await run(await database(o), [branch("main", tip)], bothOf(differences), allowance);
+
+    assert.deepEqual([told(both), both.special, both.left, differences.count], [[spent], [], rust.left, 0]);
+  });
+
   it("a spent meter in the middle: the move is refused in the meter's words, its graph forgotten, and the next move walks again", async () => {
     const o = new Objects();
     const big = o.tree(Array.from({ length: 200 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
