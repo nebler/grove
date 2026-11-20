@@ -79,15 +79,17 @@ const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/bui
 
 /**
  * A fresh process that loads the switch with GROVE_FORMAT at `value` (unset when undefined), the
- * addon refused if `refused`: what it says is in force, the warnings it gave, and its error if it failed.
+ * addon as `addonIs` says (there; `missing`, as in a fresh clone; `broken`, there and failing to
+ * load): what it says is in force, the warnings it gave, and its error if it failed. The switch is
+ * loaded twice, by its own path and through the store's index, as a host loads it.
  */
-function started(value: string | undefined, refused: boolean) {
+function started(value: string | undefined, addonIs: "there" | "missing" | "broken") {
   const env = { ...process.env, GROVE_FORMAT: value };
-  const hooks = refused ? ["--import", "./test/addon-refused.ts"] : [];
-  const script = 'const s = await import("./src/format/switch.ts"); console.log(JSON.stringify(s.inForce))';
+  const hooks = addonIs === "there" ? [] : ["--import", addonIs === "missing" ? "./test/addon-missing.ts" : "./test/addon-refused.ts"];
+  const script = 'const s = await import("./src/format/switch.ts"); const i = await import("./src/index.ts"); if (i.inForce !== s.inForce) throw new Error("two modes in one process"); console.log(JSON.stringify(s.inForce))';
   const out = spawnSync(process.execPath, ["--import", "tsx", ...hooks, "--input-type=module", "-e", script], { cwd: new URL("..", import.meta.url), env, encoding: "utf8" });
   const warnings = out.stderr.split("\n").flatMap((line) => /\[(GROVE_FORMAT_\w+)\] Warning: (.*)/.exec(line)?.slice(1, 3) ?? []);
-  const failed = out.status === 0 ? undefined : (/Error: (GROVE_FORMAT=.*)/.exec(out.stderr)?.[1] ?? out.stderr);
+  const failed = out.status === 0 ? undefined : (/Error: (GROVE_FORMAT[ =].*)/.exec(out.stderr)?.[1] ?? out.stderr);
 
   const inForce: unknown = out.status === 0 ? JSON.parse(out.stdout) : undefined;
 
@@ -96,32 +98,40 @@ function started(value: string | undefined, refused: boolean) {
 
 describe("the mode in force, as a process starts", () => {
   test("is the Rust by default where the addon is built, and nothing is said", { skip: needsAddon }, () => {
-    assert.deepEqual(started(undefined, false), { inForce: { mode: "rust", why: "default" }, warnings: [], failed: undefined });
+    assert.deepEqual(started(undefined, "there"), { inForce: { mode: "rust", why: "default" }, warnings: [], failed: undefined });
   });
 
   test("is the Rust by default for an empty GROVE_FORMAT too", { skip: needsAddon }, () => {
-    assert.deepEqual(started("", false), { inForce: { mode: "rust", why: "default" }, warnings: [], failed: undefined });
+    assert.deepEqual(started("", "there"), { inForce: { mode: "rust", why: "default" }, warnings: [], failed: undefined });
   });
 
-  test("falls back to the TypeScript by default where the addon does not load, and says so in one warning of its own", () => {
-    const cause = "the addon did not load (refused by test/addon-refused.ts)";
+  test("falls back to the TypeScript by default where the addon is not built, unset or empty, and says so in one warning of its own, however often the switch is loaded", () => {
+    const cause = "the addon is not built";
     const said = `GROVE_FORMAT is unset and ${cause}: the format layer is the TypeScript. For the Rust, build the addon with scripts/build-addon.sh`;
+    const fellBack = { inForce: { mode: "ts", why: "fallback", cause }, warnings: ["GROVE_FORMAT_FALLBACK", said], failed: undefined };
 
-    assert.deepEqual(started(undefined, true), { inForce: { mode: "ts", why: "fallback", cause }, warnings: ["GROVE_FORMAT_FALLBACK", said], failed: undefined });
+    assert.deepEqual([started(undefined, "missing"), started("", "missing")], [fellBack, fellBack]);
   });
 
-  test("under rust fails at start where the addon does not load", () => {
+  // A deployment whose addon is there and broken must not go on as the other implementation.
+  test("fails at start by default where the addon is there and does not load: no fallback", () => {
+    const failed = "GROVE_FORMAT is unset and the Node addon is there but did not load: build it again with scripts/build-addon.sh, or set GROVE_FORMAT=ts";
+
+    assert.deepEqual(started(undefined, "broken"), { inForce: undefined, warnings: [], failed });
+  });
+
+  test("under rust fails at start where the addon does not load, broken or not built", () => {
     const failed = "GROVE_FORMAT=rust needs the Node addon, which did not load: build it with scripts/build-addon.sh";
 
-    assert.deepEqual(started("rust", true), { inForce: undefined, warnings: [], failed });
+    assert.deepEqual([started("rust", "broken"), started("rust", "missing")], [{ inForce: undefined, warnings: [], failed }, { inForce: undefined, warnings: [], failed }]);
   });
 
   test("under ts never loads the addon", () => {
-    assert.deepEqual(started("ts", true), { inForce: { mode: "ts", why: "chosen" }, warnings: [], failed: undefined });
+    assert.deepEqual(started("ts", "broken"), { inForce: { mode: "ts", why: "chosen" }, warnings: [], failed: undefined });
   });
 
   test("under both is chosen, with the addon", { skip: needsAddon }, () => {
-    assert.deepEqual(started("both", false), { inForce: { mode: "both", why: "chosen" }, warnings: [], failed: undefined });
+    assert.deepEqual(started("both", "there"), { inForce: { mode: "both", why: "chosen" }, warnings: [], failed: undefined });
   });
 });
 

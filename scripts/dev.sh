@@ -35,8 +35,10 @@ IMAGE=docker.io/library/node:22-bookworm-slim
 # GROVE_FORMAT: which format layer grove runs (packages/store/src/format/switch.ts): unset, the
 # Rust (the default), or ts, rust or both. Unless it is ts, the Node addon is built on the server
 # first, with scripts/build-addon.sh in a Rust container: the server has no Rust and grove's
-# container no cargo. A build that fails stops this script, so unset deploys the Rust; the last
-# line says the format layer in force, from grove's start line.
+# container no cargo. A build that fails stops this script, and so does a grove that came up on
+# the TypeScript with GROVE_FORMAT unset (the addon was built, so it is not there for grove), or
+# did not come up: unset deploys the Rust or fails. The last line says the format layer in force,
+# from grove's start line.
 # The image is Debian bookworm, as grove's is, so the addon links against the glibc it loads with;
 # its Rust is rust-toolchain.toml's. RUSTUP_TOOLCHAIN makes rustup use the image's toolchain as it
 # is, rather than fetch the file's wasm targets and components on every run. Cargo's registry
@@ -67,7 +69,11 @@ case "${1:-restart}" in
       ( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) ) && \
       podman rm -f $NAME >/dev/null 2>&1; \
       podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS -e GROVE_FORMAT=$FORMAT ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
-      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; echo $NAME up $WHERE, format \$(podman logs $NAME 2>/dev/null | sed -n 's/^grove: git on .*\\.git, format //p' | tail -1)" ;;
+      for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; \
+      shown=\$(podman logs $NAME 2>/dev/null | sed -n 's/^grove: git on .*\\.git, format //p' | tail -1); \
+      [ -n \"\$shown\" ] || { echo \"$NAME did not come up: its log has no start line (scripts/dev.sh logs)\" >&2; exit 1; }; \
+      case \"$FORMAT:\$shown\" in :ts*) echo \"$NAME runs the TypeScript though the addon was built: format \$shown\" >&2; exit 1 ;; esac; \
+      echo $NAME up $WHERE, format \$shown" ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;
 esac

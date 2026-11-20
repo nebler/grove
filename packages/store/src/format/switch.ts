@@ -2,9 +2,10 @@
 // crate (crates/format) through its Node addon (crates/format-napi). GROVE_FORMAT chooses, read
 // once when this module loads:
 //
-// - unset, or empty: the Rust, if the addon loads; if it does not (a clone where nobody ran
+// - unset, or empty: the Rust, if the addon loads; if it is not there (a clone where nobody ran
 //   scripts/build-addon.sh, or a machine with no Rust), the TypeScript, and the switch says so
 //   once, as a Node warning with the code GROVE_FORMAT_FALLBACK. So a clone without Rust runs.
+//   An addon that is there and does not load fails this module's loading, as under `rust`.
 // - `ts`: the TypeScript. The addon is never loaded.
 // - `rust`: the addon. If it cannot be loaded, loading this module fails at once.
 // - `both`: both run and the Rust's answer is used, but for gc's marking, where only what both
@@ -137,8 +138,8 @@ export function modeOf(value: string | undefined): Mode | undefined {
 
 /**
  * The mode this process runs and why: GROVE_FORMAT chose it, or it was unset and the addon
- * loaded (`default`, the Rust), or it was unset and the addon did not (`fallback`, the
- * TypeScript, with what went wrong).
+ * loaded (`default`, the Rust), or it was unset and the addon is not there (`fallback`, the
+ * TypeScript, with why).
  */
 export type InForce = { mode: Mode; why: "chosen" } | { mode: "rust"; why: "default" } | { mode: "ts"; why: "fallback"; cause: string };
 
@@ -882,12 +883,8 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
   };
 }
 
-/** Why the addon did not load, in a few words: the loader's require of a missing file throws MODULE_NOT_FOUND. */
-function notLoaded(e: Error): string {
-  if ("code" in e && e.code === "MODULE_NOT_FOUND") return "the addon is not built";
-
-  return `the addon did not load (${e.message.split("\n")[0] ?? ""})`;
-}
+/** Whether the addon is not there at all: its package, or the file its loader requires, which then throws MODULE_NOT_FOUND. */
+const notBuilt = (e: Error) => "code" in e && e.code === "MODULE_NOT_FOUND";
 
 /** The mode in force and the addon it runs with, from GROVE_FORMAT's value: see this file's head. */
 async function decided(value: string | undefined): Promise<{ inForce: InForce; addon: Addon | undefined }> {
@@ -906,7 +903,14 @@ async function decided(value: string | undefined): Promise<{ inForce: InForce; a
   try {
     return { inForce: { mode: "rust", why: "default" }, addon: await import("grove-format-napi") };
   } catch (e) {
-    const cause = notLoaded(e instanceof Error ? e : new Error(String(e)));
+    // Only an addon that is not there: a fresh clone on a machine without Rust. One that is there
+    // and does not load (built for another machine, or cut short) is a broken deployment, which
+    // must not go on as the other implementation with a warning for its only sign.
+    if (!(e instanceof Error) || !notBuilt(e)) {
+      throw new Error("GROVE_FORMAT is unset and the Node addon is there but did not load: build it again with scripts/build-addon.sh, or set GROVE_FORMAT=ts", { cause: e });
+    }
+
+    const cause = "the addon is not built";
 
     process.emitWarning(`GROVE_FORMAT is unset and ${cause}: the format layer is the TypeScript. For the Rust, build the addon with scripts/build-addon.sh`, { code: "GROVE_FORMAT_FALLBACK" });
 

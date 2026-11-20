@@ -5,6 +5,9 @@ What grove costs next to plain git on the same machine, and where grove's time g
 
 ## Now (2026-11-18, commit a650156)
 
+Measured through the TypeScript format layer, the only one then. The Rust, the default since
+2026-11-20, is measured against it in "The two modes in turn on the server" below.
+
 An isolated instance (`grove-mem`, its own engine, 1,500 MiB, test hooks off, dev.sh's default
 SQLite settings) on the VPS, plain git beside it. 1-minute load during the run: min 0.92, median
 2.08, max 4.59. Medians of 5 runs (3 for the asleep and the concurrent clones), the range in brackets.

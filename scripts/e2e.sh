@@ -40,7 +40,9 @@ wait_up() {
 # What ran where: dev.sh writes the synced commit to .revision. The format layer is the one in
 # force, from grove's start line ("format rust (the default)", "format ts: the addon is not
 # built"): with GROVE_FORMAT unset it depends on whether the addon loaded. FORMAT is its mode.
-SHOWN=$(podman logs $C 2>/dev/null | sed -n 's/^grove: git on .*\.git, format //p' | tail -1)
+# Read from the container's last start on: an earlier start's line would name another layer.
+STARTED=$(podman inspect -f '{{.State.StartedAt.Format "2006-01-02T15:04:05Z07:00"}}' $C) || { echo "no container $C: start grove with scripts/dev.sh" >&2; exit 2; }
+SHOWN=$(podman logs --since "$STARTED" $C 2>/dev/null | sed -n 's/^grove: git on .*\.git, format //p' | tail -1)
 FORMAT=${SHOWN%%[ :]*}
 case "$FORMAT" in
   ts|rust|both) ;;
