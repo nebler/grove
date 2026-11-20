@@ -3,10 +3,14 @@
 What grove costs next to plain git on the same machine, and where grove's time goes.
 `scripts/perf.sh` measures both servers the same way (method below, "How it was measured").
 
+> Historical note: the comparison tables below (TypeScript vs Rust) were measured while grove still
+> carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
+> mode flag. Only the Rust format layer remains; these numbers are kept as history.
+
 ## Now (2026-11-18, commit a650156)
 
-Measured through the TypeScript format layer, the only one then. The Rust, the default since
-2026-11-20, is measured against it in "The two modes in turn on the server" below.
+Measured through the former TypeScript format layer, the only one then. The Rust core, now the
+only format layer, was measured against it in "The two format layers in turn on the server" below.
 
 An isolated instance (`grove-mem`, its own engine, 1,500 MiB, test hooks off, dev.sh's default
 SQLite settings) on the VPS, plain git beside it. 1-minute load during the run: min 0.92, median
@@ -164,16 +168,16 @@ tables, the first version measured 7.3 s, 3.6 s and 1.7 s for the 3M lookups: 6.
 times Node's as measured here, so past the gate of 5 times the walk's design set at a batch of
 1. With them, the ground ids cost 1.3 times Node's lookups at a batch of 400.
 
-## A fetch's want/have walk, the TypeScript's and the Rust's (2026-11-20)
+## A fetch's want/have walk, the former TypeScript's and the Rust's (2026-11-20, historical)
 
-`reached` (`packages/store/src/format/reached.ts`) for an id no ref reaches, so that the walk
-reads the whole history: a store of 51,000 commits (50,000 on main made by `git fast-import`, a
-side commit merged every 50th), pushed through `Repository.receive` into the tests' in-memory
-SQLite and saved, then read into a fresh process for each run. `scripts/bench-walk.sh` runs it
-(`packages/store/scripts/walk-bench.ts` says how): it builds the release addon, then runs the two
-modes in turn, three runs each. Each run walks once to warm the pages and the code, then times a
-second walk on a meter with no bound, then walks a third time to measure what is held at its last
-statement. A release build of the addon on an Apple M4 Pro, Node v24.22.0.
+Measured when both format layers existed. `reached` (`packages/store/src/format/reached.ts`) for an
+id no ref reaches, so that the walk reads the whole history: a store of 51,000 commits (50,000 on
+main made by `git fast-import`, a side commit merged every 50th), pushed through
+`Repository.receive` into the tests' in-memory SQLite and saved, then read into a fresh process for
+each run. `scripts/bench-walk.sh` ran it (`packages/store/scripts/walk-bench.ts`), three runs each.
+Each run walked once to warm the pages and the code, then timed a second walk on a meter with no
+bound, then walked a third time to measure what is held at its last statement. A release build of
+the addon on an Apple M4 Pro, Node v24.22.0.
 
 | | time | peak RSS of the process | held at the last statement | the Rust walk's own bytes |
 |---|---|---|---|---|
@@ -211,17 +215,16 @@ yields to timers. Sampling at each statement gives about 200 MiB for both, mostl
 Rust's figure could not include its walk's own bytes, as it claimed. And 51,000 hex ids are about
 5 MiB, so a saving of 20 MiB was not plausible. The table above replaces them.
 
-## A fetch's selection and plan, the TypeScript's and the Rust's (2026-11-20)
+## A fetch's selection and plan, the former TypeScript's and the Rust's (2026-11-20, historical)
 
-`selected` (`packages/store/src/format/switch/select.ts`): the choice of what a fetch sends and
-the plan of its pack, every entry handed out, but no pack written. On the store of 51,000 commits
-`scripts/bench-walk.sh` makes (each commit with a tree and a blob of its own), a clone of main
-(152,000 objects) and a fetch by a client 100 commits behind on main's first parents (304
-objects), thin. `scripts/bench-select.sh` runs it (`packages/store/scripts/select-bench.ts` says
-how), as `bench-walk.sh` runs the walk: the release addon, the two modes in turn, three runs each
-in a fresh process; each run chooses once to warm, once timed, and once to measure what is held
-once the plan is made, as the pack would begin to stream. A release build on an Apple M4 Pro,
-Node v24.22.0.
+Measured when both format layers existed. `selected` (`packages/store/src/format/selected.ts`, then
+wired through the format switch): the choice of what a fetch sends and the plan of its pack, every
+entry handed out, but no pack written. On the store of 51,000 commits `scripts/bench-walk.sh` makes
+(each commit with a tree and a blob of its own), a clone of main (152,000 objects) and a fetch by a
+client 100 commits behind on main's first parents (304 objects), thin. `scripts/bench-select.sh`
+ran it (`packages/store/scripts/select-bench.ts`), three runs each in a fresh process; each run
+chose once to warm, once timed, and once to measure what is held once the plan is made, as the pack
+would begin to stream. A release build on an Apple M4 Pro, Node v24.22.0.
 
 | | time | peak RSS of the process | held once the plan is made | the Rust's own bytes at their largest |
 |---|---|---|---|---|
@@ -240,17 +243,17 @@ lists, sets and maps of hex ids: the Rust holds more, not less, once its own byt
 clone's time is mostly the database's (the same statements in both, and Node's zlib); the Rust's
 is 6 to 10 percent less. The incremental fetch is too small to tell the two apart.
 
-## gc's marking, the TypeScript's and the Rust's (2026-11-20)
+## gc's marking, the former TypeScript's and the Rust's (2026-11-20, historical)
 
-gc (`packages/store/src/gc.ts`) with each marking (`packages/store/src/format/marked.ts`) over a
-store of 200,225 objects: 50,000 commits on main made by `git fast-import` after a first of 200
-files in 20 directories, each changing one file (a commit, its tree, a directory's tree and a file
-each), and a branch of one commit, deleted. Pushed through `Repository.receive` into the tests'
-in-memory SQLite and saved, then read into a fresh process for each run. `scripts/bench-gc.sh` runs
-it (`packages/store/scripts/gc-bench.ts` says how): it builds the release addon, then runs the two
-modes in turn, three runs each. Each run times one gc on a fresh copy of the store, then runs a
-second on another copy to measure what the marking holds as gc pages the objects (its walk done,
-its live set held). A release build of the addon on an Apple M4 Pro, Node v24.22.0.
+Measured when both format layers existed. gc (`packages/store/src/gc.ts`) with each marking
+(`packages/store/src/format/marked.ts`) over a store of 200,225 objects: 50,000 commits on main
+made by `git fast-import` after a first of 200 files in 20 directories, each changing one file (a
+commit, its tree, a directory's tree and a file each), and a branch of one commit, deleted. Pushed
+through `Repository.receive` into the tests' in-memory SQLite and saved, then read into a fresh
+process for each run. `scripts/bench-gc.sh` ran it (`packages/store/scripts/gc-bench.ts`), three
+runs each. Each run timed one gc on a fresh copy of the store, then ran a second on another copy to
+measure what the marking held as gc paged the objects (its walk done, its live set held). A release
+build of the addon on an Apple M4 Pro, Node v24.22.0.
 
 | | time of a gc | kept, deleted | held as gc pages the objects | the Rust walk's own bytes |
 |---|---|---|---|---|
@@ -268,19 +271,20 @@ its live set held). A release build of the addon on an Apple M4 Pro, Node v24.22
 - **the Rust walk's own bytes**: what the walk holds counted against its limit, as for the fetch's
   walk above: the least `maxBytes` its gc finishes within, found by halving to 1 KiB, in a process
   of its own. About 31 bytes an id (its sorted runs, 24 bytes an id, and its levels and scratch
-  space): against 15.7 MiB, 5.89 MiB. Under `both` the two are held at once, about 21.6 MiB here.
-## A push's check, the TypeScript's and the Rust's (2026-11-20)
+  space): against 15.7 MiB, 5.89 MiB.
 
-A push's check before its ref moves (`packages/store/src/format/checked.ts`), through each
-implementation, on a first push of 48,222 objects: 12,000 commits on main made by `git fast-import`
-after a first of 200 files in 20 directories, each changing one file (a commit, its tree, a
-directory's tree and a file each): the history `scripts/bench-gc.sh` makes, cut to what one push may
-bring (50,000 objects; express's history was not at hand offline). Pushed as one pack through
-`Repository.receive` with no ref to move, so that every object is stored in quarantine, and saved;
-each run reads it into a fresh process, holds every object as the push's own (`PushedObjects`, as a
-push holds what it read), and moves main to the tip through `moveRefs` with one check or the other.
-`scripts/bench-check.sh` runs it (`packages/store/scripts/check-bench.ts` says how): the release
-addon, the two in turn, three runs each. An Apple M4 Pro, Node v24.22.0.
+## A push's check, the former TypeScript's and the Rust's (2026-11-20, historical)
+
+Measured when both format layers existed. A push's check before its ref moves
+(`packages/store/src/format/checked.ts`), through each implementation, on a first push of 48,222
+objects: 12,000 commits on main made by `git fast-import` after a first of 200 files in 20
+directories, each changing one file (a commit, its tree, a directory's tree and a file each): the
+history `scripts/bench-gc.sh` makes, cut to what one push may bring (50,000 objects; express's
+history was not at hand offline). Pushed as one pack through `Repository.receive` with no ref to
+move, so that every object is stored in quarantine, and saved; each run read it into a fresh
+process, held every object as the push's own (`PushedObjects`, as a push holds what it read), and
+moved main to the tip through `moveRefs` with one check or the other. `scripts/bench-check.sh` ran
+it (`packages/store/scripts/check-bench.ts`), three runs each. An Apple M4 Pro, Node v24.22.0.
 
 | | time of the check | held once settled | the Rust check's own bytes |
 |---|---|---|---|
@@ -299,14 +303,13 @@ addon, the two in turn, three runs each. An Apple M4 Pro, Node v24.22.0.
   1 KiB, in a process of its own: about 137 bytes an object here, with what each names (its node,
   its place in the map of ids, four bytes a name). Node's `memoryUsage()` does not count it.
 
-## The two modes in turn on the server (2026-11-20, `bd34fb1`)
+## The two format layers in turn on the server (2026-11-20, `bd34fb1`, historical)
 
-`scripts/perf.sh` on the server's separate instance (its own engine, 1,500 MiB), once in each mode a
-round for five rounds, the instance deployed again before each run (`GROVE_FORMAT=ts`, then
-`GROVE_FORMAT=rust`; the even rounds the other way about), so that neither mode's runs sit
-together in time as they did on 19 November (five runs of one, then five of the other). Each run
-pushes express (`BIG_RUNS=1`), with `RUNS=1 SLEEP_RUNS=1 CONC_RUNS=1`. The median of the five, and
-the least and the most.
+Measured when both format layers existed. `scripts/perf.sh` on the server's separate instance (its
+own engine, 1,500 MiB), once with the former TypeScript format layer and once with Rust per round
+for five rounds, alternating order across rounds so that neither side's runs sat together in time.
+Each run pushed express (`BIG_RUNS=1`), with `RUNS=1 SLEEP_RUNS=1 CONC_RUNS=1`. The median of the
+five, and the least and the most.
 
 | | TypeScript | Rust | |
 |---|---|---|---|

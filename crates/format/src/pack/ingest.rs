@@ -7,8 +7,7 @@
 //! other, and hands the objects on in batches whose size the caller chooses, so that one batch
 //! fills one of the store's transactions and a binding blocks its host for one batch at a time.
 //!
-//! For each object it gives what grove's TypeScript (`ingestPack` in
-//! `packages/store/src/format/pack-read.ts`) gives its sink:
+//! For each object it gives what the store's sink (`packages/store/src/format/ingest.ts`) keeps:
 //!
 //! - its id, type and size;
 //! - its compressed bytes: for an entry that is a whole object, the entry's own zlib stream as it

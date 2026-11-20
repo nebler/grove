@@ -1,14 +1,12 @@
-//! The TypeScript's selections and plans, which `walk::Select` and `walk::Plan` must make
-//! too, so the store can call the crate instead without a client seeing a change.
+//! Frozen regression vectors for `walk::Select` and `walk::Plan`.
 //!
-//! `select-vectors.bin` is written by `packages/store/scripts/select-vectors.ts`: stores made
-//! for each shape a selection must get right (an incremental fetch, a clone, include-tag with
-//! tags of tags and of what is not sent, wanted tags of a tree, a blob and a tag, a gitlink, a
-//! shared subtree, a criss-cross merge, commit times honest and lying, chains of 49, 50, 51 and
-//! 120 deltas, a loop of deltas) and 60 seeded random ones (merges, shared subtrees, tags of
-//! everything, times that lie, deltas on anything), each fetched as send.ts fetches:
-//! `selectObjects`, `followTags` where include-tag is asked, then `planPack`. The script's head
-//! says how each case is written. It needs no git, so it runs on 32 bits too.
+//! `select-vectors.bin` is a frozen fixture originally recorded from the former TypeScript
+//! selection and plan: stores made for each shape a selection must get right (an incremental fetch,
+//! a clone, include-tag with tags of tags and of what is not sent, wanted tags of a tree, a blob
+//! and a tag, a gitlink, a shared subtree, a criss-cross merge, commit times honest and lying,
+//! chains of 49, 50, 51 and 120 deltas, a loop of deltas) and 60 seeded random ones (merges,
+//! shared subtrees, tags of everything, times that lie, deltas on anything). It needs no git, so
+//! it runs on 32 bits too.
 //!
 //! Each case is driven here as the store's driver will drive it, each ask answered with the
 //! lookup it names, and a step's ids in the order of the ids, as SQLite returns the rows of an

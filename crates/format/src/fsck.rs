@@ -1,8 +1,7 @@
 //! Whether a commit, tree or tag is well formed, by the rules of `git fsck --strict` and of
 //! `git index-pack --strict` (as `receive.fsckObjects` runs it): git's errors, and the warnings
 //! `--strict` makes errors. A port of git v2.50.0's `fsck.c` (`fsck_commit`, `fsck_tag`,
-//! `fsck_ident`, `fsck_tree`, `verify_headers`, `verify_ordered`) by way of grove's TypeScript
-//! (`packages/store/src/format/fsck.ts`), whose verdicts this gives.
+//! `fsck_ident`, `fsck_tree`, `verify_headers`, `verify_ordered`).
 //!
 //! A commit is `tree`, any `parent`s, one `author` and a `committer`, each an id or an ident
 //! (`Name <email> <seconds> <+hhmm>`), with no NUL anywhere; a tag is `object`, `type`, `tag`
@@ -15,15 +14,15 @@
 //! which blobs a tree gives those names ([`special_files`]): git checks them as it meets them
 //! in a walk, whatever else names the same blob.
 //!
-//! Where git and the TypeScript differ, this follows git: it takes a date of 2^63 - 1, which
-//! git's `date_overflows` takes; it reads a vertical tab and a form feed in a `.gitmodules` as
-//! any other byte, as git's `isspace` does; it leaves an escape before a relative url's first
-//! colon undecoded, as git's `url_decode` does; it takes a `file://` url without a host behind
+//! This follows git's own rules closely: it takes a date of 2^63 - 1, which git's
+//! `date_overflows` takes; it reads a vertical tab and a form feed in a `.gitmodules` as any
+//! other byte, as git's `isspace` does; it leaves an escape before a relative url's first colon
+//! undecoded, as git's `url_decode` does; it takes a `file://` url without a host behind
 //! `http::`, as git's `url_normalize` does; and it takes an escaped newline in a url's path
-//! segment that a later `..` removes, as git, which looks for a newline once it has
-//! normalized the url, does.
+//! segment that a later `..` removes, as git, which looks for a newline once it has normalized
+//! the url, does.
 //!
-//! In a few corners this is stricter than git, as the TypeScript is:
+//! In a few corners this is stricter than git:
 //!
 //! - an id in uppercase hex in a commit or a tag, which git reads;
 //! - a date after more than one space, or a tab, which git skips;

@@ -1,12 +1,11 @@
-//! The TypeScript's verdicts on objects, special files, names and ref names, which the crate
-//! must give too, so the store can call the crate instead without a client seeing a change.
+//! Frozen regression vectors on objects, special files, names and ref names.
 //!
-//! `check-vectors.bin` is written by `packages/store/scripts/check-vectors.ts`: every case of
-//! `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, seeded mutations of them, the cases
-//! where the crate follows git rather than the TypeScript ([`DIFFERS`]), and a `.gitmodules`
-//! with 0xff where the crate's two readings give the TypeScript's verdict. Each case is a name,
-//! a kind, the bytes and the TypeScript's answer, each string after its length as 4 bytes,
-//! lowest first. It needs no git, so it runs on 32 bits too.
+//! `check-vectors.bin` is a frozen fixture originally recorded from the former TypeScript format
+//! layer: every case of `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, seeded mutations
+//! of them, the cases where the crate follows git rather than the former TypeScript ([`DIFFERS`]),
+//! and a `.gitmodules` with 0xff where the crate's two readings give the recorded verdict. Each
+//! case is a name, a kind, the bytes and the recorded answer, each string after its length as 4
+//! bytes, lowest first. It needs no git, so it runs on 32 bits too.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.

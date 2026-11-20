@@ -1,8 +1,8 @@
 //! Deltas real git made, each with its base and the object it must make.
 //!
-//! `git-deltas.bin` is written by `packages/store/scripts/delta-vectors.ts`: it has git pack six
-//! versions of one file and takes the pack apart. Each case is three byte strings, base, delta
-//! and result, each after its length as 4 bytes, lowest first.
+//! `git-deltas.bin` is a frozen fixture originally recorded by packing six versions of one file
+//! with real git and taking the pack apart. Each case is three byte strings, base, delta and
+//! result, each after its length as 4 bytes, lowest first.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
