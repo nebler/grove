@@ -22,7 +22,7 @@
 //!
 //! The reader keeps a copy of the pack, which it makes itself, and the steps hold nothing
 //! borrowed: where an object's compressed bytes are is a range of [`Reader::pack`], not a slice
-//! of it. A binding (a Node addon, a WebAssembly class) keeps the reader between calls, and a
+//! of it. The Node addon keeps the reader between calls, and a
 //! value kept between calls can neither borrow from a buffer JavaScript handed in nor from bytes
 //! it owns itself. So the binding hands JavaScript the range, and copies that range out of
 //! [`Reader::pack`] when JavaScript asks for the bytes; a Rust caller indexes it. The reader
@@ -196,8 +196,7 @@ struct Indexed {
 /// What a base is known by: an ofs-delta names its base's offset, a ref-delta its id.
 ///
 /// The maps keyed by it are `BTreeMap`s, not `HashMap`s: a ref-delta's id is 20 bytes the pusher
-/// picks, and on wasm32-unknown-unknown the standard library's hash seed is predictable, so a
-/// pusher could precompute ids that collide. A B-tree costs O(log n) whatever the keys.
+/// picks, and a B-tree is deterministic and costs O(log n) whatever the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Offset(usize),
@@ -330,27 +329,6 @@ impl Reader {
         Self::first_pass(pack, limits)
     }
 
-    /// [`Reader::new_charged`] for a pack of `len` bytes that is not in this program's memory to
-    /// lend as a slice (a WebAssembly binding's, which lies in JavaScript's): its length is
-    /// checked against [`Limits::max_pack_bytes`], and room for the copy found, before `fill` is
-    /// called to write the pack into the copy, which is `len` bytes long, zeros until then. A pack
-    /// refused there is never filled. `len` is a `u64`, so that a pack longer than a `usize` holds
-    /// (4 GiB or more on wasm32) is refused against the limit, a `usize`, as the borrowed path
-    /// refuses a pack over it, before any conversion.
-    pub(crate) fn new_filled(
-        len: u64,
-        limits: Limits,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> Result<Self, Refused> {
-        let len = within_pack_limit(len, &limits)?;
-
-        let mut pack = zeroed(len, None).map_err(|error| Refused { error, charged: 0 })?;
-
-        fill(&mut pack);
-
-        Self::first_pass(pack, limits)
-    }
-
     /// The next step: an object, a base to ask the caller for, or the end.
     ///
     /// # Errors
@@ -401,9 +379,7 @@ impl Reader {
     /// Its length counts against [`Limits::max_total_bytes`] and must fit beside the bases held
     /// ([`Limits::max_base_bytes`]), and then it is hashed: a base that is another object than
     /// the one asked for fails the read ([`ReadError::WrongBase`]), since it would otherwise be
-    /// recorded as a stored delta's base and corrupt the packs sent later. The checks that need
-    /// only its length come before the hash, so that `Reader::give_base_filled`, which has no
-    /// bytes until it has made room for them, answers as this does.
+    /// recorded as a stored delta's base and corrupt the packs sent later.
     ///
     /// # Errors
     ///
@@ -412,34 +388,6 @@ impl Reader {
     /// that cannot be had, or the error the read had already failed with.
     pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
         self.sticky(|reader| reader.take_base(kind, data))
-    }
-
-    /// [`Reader::give_base`] for a base of `len` bytes that is not in this program's memory to
-    /// lend as a slice (a WebAssembly binding's, which lies in JavaScript's): the checks that need
-    /// only the length are made first, so a base refused by them is never copied; then the copy
-    /// is reserved, `len` bytes, and `fill` writes the base into it (zeros until then), and it is
-    /// hashed and kept, at a capacity of its length. The checks, their order and the answers are
-    /// [`Reader::give_base`]'s. `len` is a `u64`, so that a caller whose bytes may be longer than
-    /// a `usize` holds (4 GiB or more on wasm32) is answered as the borrowed path would be: such
-    /// a base cannot fit beside the bases held, whose limit is a `usize`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reader::give_base`].
-    pub(crate) fn give_base_filled(
-        &mut self,
-        kind: ObjectType,
-        len: u64,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> Result<(), ReadError> {
-        self.sticky(|reader| {
-            let (id, len) = reader.admit_base(len)?;
-            let mut data = zeroed(len, Some(At::Base(id)))?;
-
-            fill(&mut data);
-            same_base(kind, id, &data)?;
-            reader.keep_base(Base { kind, id, data })
-        })
     }
 
     fn take_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
@@ -552,23 +500,6 @@ fn same_base(kind: ObjectType, id: ObjectId, data: &[u8]) -> Result<(), ReadErro
     } else {
         Err(ReadError::WrongBase { asked: id, given })
     }
-}
-
-/// `len` zeros, for a copy that its caller writes (a pack, or a base given), in an allocation of
-/// that size that may fail without aborting: then [`ReadError::OutOfMemory`] `at` what the copy
-/// is of. Zeroed, though every byte is written over at once: a `Vec` whose bytes are left
-/// uninitialised until they are written needs `unsafe` (`set_len`), which this crate forbids, and
-/// js-sys's `copy_to_uninit`, which a WebAssembly binding would fill such room with, makes a
-/// `&mut [u8]` of the uninitialised bytes inside it, which Rust's rules for references do not allow.
-fn zeroed(len: usize, at: Option<At>) -> Result<Vec<u8>, ReadError> {
-    let mut out = Vec::new();
-
-    out.try_reserve_exact(len)
-        .map_err(|_| ReadError::OutOfMemory { size: len, at })?;
-    // Within the room just reserved: nothing more is allocated.
-    out.resize(len, 0);
-
-    Ok(out)
 }
 
 /// A copy of `data`, in an allocation of its size that may fail without aborting: then

@@ -10,9 +10,7 @@ use std::fmt;
 /// Why a pack was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`](crate::pack::Limits::max_pack_bytes). A `u64`, so that a pack longer
-    /// than a `usize` holds (4 GiB or more on wasm32, in a binding's caller's memory) is refused
-    /// for its length as any other pack over its limit is.
+    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`](crate::pack::Limits::max_pack_bytes).
     PackTooLarge { len: u64, max: usize },
     /// It does not start with "PACK", or is too short to hold a header and a checksum.
     NotAPack,

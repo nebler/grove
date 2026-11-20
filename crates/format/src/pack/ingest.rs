@@ -302,27 +302,6 @@ impl Ingest {
         Self { state }
     }
 
-    /// [`Ingest::new`] for a pack of `len` bytes that is not in this program's memory to lend as
-    /// a slice, as a WebAssembly binding's pack lies in JavaScript's: `fill` writes it into the
-    /// reader's copy, a slice of `len` bytes. The copy is made by the reader all the same, so a
-    /// binding hands the pack over in one copy rather than two (its own, then the reader's). As
-    /// [`Ingest::new`] does before it copies, the length is checked against
-    /// [`Limits::max_pack_bytes`] and the room for the copy found before `fill` is called; a pack
-    /// refused there is never filled, and the first step returns the refusal. `len` is a `u64`, so
-    /// that a pack longer than a `usize` holds (4 GiB or more on wasm32) is refused for its length
-    /// as [`Ingest::new`] refuses a pack over its limit.
-    pub fn new_filled(len: u64, limits: Limits, fill: impl FnOnce(&mut [u8])) -> Self {
-        let state = match Reader::new_filled(len, limits, fill) {
-            Ok(reader) => State::Reading { reader, held: None },
-            Err(Refused { error, charged }) => State::Ended {
-                end: Err(IngestError::Read(error)),
-                charged,
-            },
-        };
-
-        Self { state }
-    }
-
     /// Reads on and returns the objects made ready, until their cost ([`Ingested::bytes`])
     /// reaches `budget`, a base is needed, or the pack ends. A batch's cost is at most `budget`,
     /// unless it is one object alone: an object that would take a batch over `budget` is held
@@ -368,26 +347,6 @@ impl Ingest {
     /// had already failed with.
     pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), IngestError> {
         self.sticky(|reader| reader.give_base(kind, data))
-    }
-
-    /// [`Ingest::give_base`] for a base of `len` bytes that is not in this program's memory to
-    /// lend as a slice, as a WebAssembly binding's base lies in JavaScript's: as
-    /// [`Ingest::new_filled`] is to [`Ingest::new`]. The checks that need only the length (that a
-    /// base was asked for, [`Limits::max_total_bytes`] and the room beside the bases held) are
-    /// made before the reader reserves its copy, so a base they refuse is never copied, however
-    /// long; then `fill` writes the base into the copy, `len` bytes, which is hashed and kept.
-    /// The checks, their order and the answers are [`Ingest::give_base`]'s.
-    ///
-    /// # Errors
-    ///
-    /// As [`Ingest::give_base`].
-    pub fn give_base_filled(
-        &mut self,
-        kind: ObjectType,
-        len: u64,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> Result<(), IngestError> {
-        self.sticky(|reader| reader.give_base_filled(kind, len, fill))
     }
 
     /// Answers [`Next::NeedBase`]: there is no such object, as [`Reader::no_base`] says.

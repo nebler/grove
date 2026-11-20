@@ -17,8 +17,8 @@
 )]
 
 use grove_format::fsck::{
-    FsckError, Special, SpecialFile, check, check_special, check_special_len, check_within,
-    is_dot_git, is_dot_gitattributes, is_dot_gitmodules, special_files,
+    FsckError, Special, SpecialFile, check, check_special, check_within, is_dot_git,
+    is_dot_gitattributes, is_dot_gitmodules, special_files,
 };
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, PktError, encode};
@@ -437,40 +437,10 @@ fn a_gitmodules_of_one_long_section_and_many_keys_is_read_in_one_pass() {
 }
 
 #[test]
-fn a_special_files_length_alone_says_what_its_check_says_first_of_one_too_large() {
-    let (mib, modules, attributes) = (1u64 << 20, Special::Gitmodules, Special::Gitattributes);
-    let lens = [0, mib, mib + 1, 100 * mib, 100 * mib + 1, 1 << 32, u64::MAX];
-    let modules_too_large = Err(FsckError::GitmodulesTooLarge);
-    let attributes_too_large = Err(FsckError::GitattributesTooLarge);
-
+fn a_gitattributes_over_100_mib_is_refused() {
     assert_eq!(
-        lens.map(|len| check_special_len(modules, len)),
-        [
-            Ok(()),
-            Ok(()),
-            modules_too_large,
-            modules_too_large,
-            modules_too_large,
-            modules_too_large,
-            modules_too_large
-        ]
-    );
-    assert_eq!(
-        lens.map(|len| check_special_len(attributes, len)),
-        [
-            Ok(()),
-            Ok(()),
-            Ok(()),
-            Ok(()),
-            attributes_too_large,
-            attributes_too_large,
-            attributes_too_large
-        ]
-    );
-    // And the check of the bytes says the same, first.
-    assert_eq!(
-        check_special(attributes, &vec![b'\n'; (100 << 20) + 1]),
-        attributes_too_large
+        check_special(Special::Gitattributes, &vec![b'\n'; (100 << 20) + 1]),
+        Err(FsckError::GitattributesTooLarge)
     );
 }
 
@@ -1372,64 +1342,6 @@ fn a_push_body_is_its_commands_where_its_pack_begins_and_what_reading_it_counted
     assert_eq!(&buf[170..], b"PACK");
 }
 
-#[test]
-fn a_body_read_only_as_far_as_its_bound_reaches_is_read_as_the_whole_body_is() {
-    let cmd = format!("{ZERO_HEX} {A} refs/heads/a\0report-status\n");
-    let want = format!("want {A}\n");
-    let bodies: Vec<Vec<u8>> = vec![
-        [body(&[&cmd, "F"]), b"PACK and more".to_vec()].concat(),
-        body(&[&cmd]),
-        [body(&[&cmd]), b"00".to_vec()].concat(),
-        [body(&[&cmd]), b"0009ab".to_vec()].concat(),
-        [body(&[&cmd]), b"00zz".to_vec()].concat(),
-        body(&["command=fetch\n", "D", &want, "done\n", "F"]),
-        [body(&["command=ls-refs\n"]), b"0009ab".to_vec()].concat(),
-        b"0009ab".to_vec(),
-        body(&[&want, "F", "done\n"]),
-        [body(&[&want, "F"]), b"0009ab".to_vec()].concat(),
-        body(&[&want, "F", &format!("have {A}\n"), "F"]),
-        b"fff8".to_vec(),
-        Vec::new(),
-    ];
-
-    for whole in &bodies {
-        for bytes in 0..=whole.len() + 5 {
-            for lines in [0, 1, 2, 3, 100] {
-                let bound = Bound { lines, bytes };
-                let part = whole.get(..bound.reach()).unwrap_or(whole);
-                let what = format!("{:?}, {bound:?}", String::from_utf8_lossy(whole));
-
-                assert_eq!(
-                    read_push(part, bound).map(|b| (b.request, b.end, b.spent)),
-                    read_push(whole, bound).map(|b| (b.request, b.end, b.spent)),
-                    "{what}"
-                );
-                // Where the input ends at a packet cut short, the v2 request's and the v1 fetch's
-                // `end` is the end of what was read: a binding hands neither on.
-                assert_eq!(
-                    read_v2(part, bound).map(|b| (b.request, b.spent)),
-                    read_v2(whole, bound).map(|b| (b.request, b.spent)),
-                    "{what}"
-                );
-                assert_eq!(
-                    read_v1(part, bound).map(|b| (b.request, b.spent)),
-                    read_v1(whole, bound).map(|b| (b.request, b.spent)),
-                    "{what}"
-                );
-            }
-        }
-    }
-
-    assert_eq!(
-        Bound {
-            lines: 0,
-            bytes: usize::MAX
-        }
-        .reach(),
-        usize::MAX
-    );
-}
-
 /// A refusal of `error` after `lines` lines and `bytes` bytes were counted.
 fn refused(error: BodyError, lines: usize, bytes: usize) -> Refused {
     Refused {
@@ -1786,19 +1698,6 @@ fn a_ref_too_long_for_a_pkt_line_is_too_long_to_advertise() {
 
     assert!(one(&fits).is_ok());
     assert_eq!(one(&over), Err(PktError::TooLong { len: 65517 }));
-}
-
-#[test]
-fn data_too_long_for_a_pkt_line_is_refused_by_its_length_alone_however_long() {
-    assert_eq!(pktline::check_encode_len(65516), Ok(()));
-    assert_eq!(encode(&[0; 65517]), Err(PktError::TooLong { len: 65517 }));
-
-    for len in [65517, 1 << 31, 1 << 32, u64::MAX] {
-        assert_eq!(
-            pktline::check_encode_len(len),
-            Err(PktError::TooLong { len })
-        );
-    }
 }
 
 /// The capabilities an advertisement names, each with its value if it has one: under v2 a line

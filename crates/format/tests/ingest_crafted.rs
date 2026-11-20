@@ -385,40 +385,15 @@ enum Answer {
     Base(Result<(), IngestError>),
 }
 
-/// How a read is handed its pack and its base: lent as slices (`Ingest::new`, `give_base`), or
-/// filled in by the caller (`Ingest::new_filled`, `give_base_filled`).
-#[derive(Debug, Clone, Copy)]
-enum Path {
-    Lent,
-    Filled,
-}
-
-/// Every call of a read of `pack` under `limits` through `path`, with its answer and what the
-/// read had charged after it: `early` given as a blob before the first step, if any, then steps
-/// with no budget, each need answered with the blob `base`, until the read ends.
-fn calls(
-    path: Path,
-    pack: &[u8],
-    limits: Limits,
-    early: Option<&[u8]>,
-    base: &[u8],
-) -> Vec<(Answer, u64)> {
-    let mut ingest = match path {
-        Path::Lent => Ingest::new(pack, limits),
-        Path::Filled => Ingest::new_filled(pack.len() as u64, limits, |copy| {
-            copy.copy_from_slice(pack);
-        }),
-    };
-    let give = |ingest: &mut Ingest, data: &[u8]| match path {
-        Path::Lent => ingest.give_base(ObjectType::Blob, data),
-        Path::Filled => ingest.give_base_filled(ObjectType::Blob, data.len() as u64, |copy| {
-            copy.copy_from_slice(data)
-        }),
-    };
+/// Every call of a read of `pack` under `limits`, with its answer and what the read had charged
+/// after it: `early` given as a blob before the first step, if any, then steps with no budget,
+/// each need answered with the blob `base`, until the read ends.
+fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<(Answer, u64)> {
+    let mut ingest = Ingest::new(pack, limits);
     let mut out = Vec::new();
 
     if let Some(data) = early {
-        let given = give(&mut ingest, data);
+        let given = ingest.give_base(ObjectType::Blob, data);
 
         out.push((Answer::Base(given), ingest.charged()));
     }
@@ -432,7 +407,7 @@ fn calls(
 
         match next {
             Ok(Next::NeedBase(_)) => {
-                let given = give(&mut ingest, base);
+                let given = ingest.give_base(ObjectType::Blob, base);
 
                 out.push((Answer::Base(given), ingest.charged()));
             }
@@ -508,18 +483,12 @@ type Case<'a> = (
     Vec<(Seen, u64)>,
 );
 
-/// Both ways of handing a read its pack and its base, over each case: the same answers, call
-/// for call, and the ones written out.
-fn both_read(cases: Vec<Case<'_>>) {
+/// Runs each case and checks what every call answers and charges against what is written out.
+fn read_cases(cases: Vec<Case<'_>>) {
     for (what, pack, limits, early, base, want) in cases {
-        let lent = calls(Path::Lent, pack, limits, early, base);
+        let got = calls(pack, limits, early, base);
 
-        assert_eq!(
-            calls(Path::Filled, pack, limits, early, base),
-            lent,
-            "{what}"
-        );
-        assert_eq!(lent.iter().map(seen).collect::<Vec<_>>(), want, "{what}");
+        assert_eq!(got.iter().map(seen).collect::<Vec<_>>(), want, "{what}");
     }
 }
 
@@ -545,7 +514,7 @@ fn read_thin() -> Vec<(Seen, u64)> {
 }
 
 #[test]
-fn a_pack_filled_in_by_the_caller_reads_call_for_call_as_the_same_pack_lent() {
+fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
     let thin = thin();
     let (len, over) = (thin.len(), thin.len() - 1);
     let at = |max| Limits {
@@ -554,7 +523,7 @@ fn a_pack_filled_in_by_the_caller_reads_call_for_call_as_the_same_pack_lent() {
     };
     let refused = |e| vec![(Seen::Refused(IngestError::Read(e)), 0)];
 
-    both_read(vec![
+    read_cases(vec![
         (
             "no bytes",
             &[],
@@ -594,7 +563,7 @@ fn a_pack_filled_in_by_the_caller_reads_call_for_call_as_the_same_pack_lent() {
 }
 
 #[test]
-fn a_base_filled_in_by_the_caller_is_answered_call_for_call_as_the_same_base_lent() {
+fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
     let (thin, at) = (thin(), At::Base(id(HELLO)));
     let room = |max| Limits {
         max_base_bytes: max,
@@ -627,7 +596,7 @@ fn a_base_filled_in_by_the_caller_is_answered_call_for_call_as_the_same_base_len
     ];
     let none = common::NO_LIMITS;
 
-    both_read(vec![
+    read_cases(vec![
         (
             "the one asked for",
             &thin,
@@ -711,69 +680,4 @@ fn a_base_filled_in_by_the_caller_is_answered_call_for_call_as_the_same_base_len
             vec![unasked(), unasked()],
         ),
     ]);
-}
-
-// On wasm32, where a `usize` is 32 bits, no `usize` holds u64::MAX, so the length is refused
-// before it is converted; on 64 bits it is the largest a `usize` holds, over the limit of one less.
-#[test]
-fn a_pack_filled_in_by_the_caller_longer_than_a_usize_holds_is_refused_for_its_length_before_it_is_filled()
- {
-    let limits = Limits {
-        max_pack_bytes: usize::MAX - 1,
-        ..common::NO_LIMITS
-    };
-    let mut ingest =
-        Ingest::new_filled(u64::MAX, limits, |_| panic!("filled a pack over its limit"));
-
-    assert_eq!(
-        (ingest.step(usize::MAX), ingest.charged()),
-        (
-            Err(IngestError::Read(ReadError::PackTooLarge {
-                len: u64::MAX,
-                max: usize::MAX - 1
-            })),
-            0
-        )
-    );
-}
-
-#[test]
-fn a_pack_filled_in_by_the_caller_over_its_limit_is_refused_before_it_is_filled() {
-    let limits = Limits {
-        max_pack_bytes: 31,
-        ..common::NO_LIMITS
-    };
-    let mut ingest = Ingest::new_filled(32, limits, |_| panic!("filled a pack over its limit"));
-
-    assert_eq!(
-        (ingest.step(usize::MAX), ingest.charged()),
-        (
-            Err(IngestError::Read(ReadError::PackTooLarge {
-                len: 32,
-                max: 31
-            })),
-            0
-        )
-    );
-}
-
-#[test]
-fn a_pack_filled_in_by_the_caller_is_filled_once_at_its_length() {
-    let z = stored(b"x\n");
-    let pack = write_pack(
-        &[Entry::Whole {
-            id: hash(ObjectType::Blob, b"x\n"),
-            kind: ObjectType::Blob,
-            size: 2,
-            z: &z,
-        }],
-        false,
-    );
-    let mut filled = Vec::new();
-    let ingest = Ingest::new_filled(pack.len() as u64, common::NO_LIMITS, |copy| {
-        filled.push(copy.len());
-        copy.copy_from_slice(&pack);
-    });
-
-    assert_eq!((filled, ingest.pack_len()), (vec![pack.len()], pack.len()));
 }

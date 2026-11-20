@@ -41,8 +41,7 @@ pub const DELIM: &[u8] = b"0001";
 /// Why pkt-lines could not be written or read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PktError {
-    /// A line to write is over 65,516 bytes, the most a pkt-line holds. A `u64`, so that
-    /// [`check_encode_len`] says it of any length, past what a `usize` holds included.
+    /// A line to write is over 65,516 bytes, the most a pkt-line holds.
     TooLong { len: u64 },
     /// A side-band packet size that leaves no room for data, or is over [`MAX_PACKET`].
     BadPacketSize { packet: usize },
@@ -175,19 +174,6 @@ pub struct Bound {
     pub bytes: usize,
 }
 
-impl Bound {
-    /// The most bytes of a buffer, from where a read within this bound starts, that the read
-    /// looks at: its bytes, and the four of one more length, which a line past the bound is
-    /// refused by. A read of only that much of a longer buffer reads the same lines, counts the
-    /// same and fails alike ([`crate::request::read_push`], `read_v2` and `read_v1` too, which
-    /// read within one bound from the body's start). A binding whose body is not in this
-    /// program's memory (a WebAssembly binding's lies in JavaScript's) copies no more of it, so
-    /// that a push's pack, which follows its commands, is not copied to read them.
-    pub fn reach(self) -> usize {
-        self.bytes.saturating_add(4)
-    }
-}
-
 /// Encodes `data` as one pkt-line.
 ///
 /// ```
@@ -205,8 +191,11 @@ impl Bound {
 /// [`PktError::TooLong`] for data over 65,516 bytes, which git would refuse to read, and
 /// [`PktError::OutOfMemory`] if the line cannot be held.
 pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
-    // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-    check_encode_len(data.len() as u64)?;
+    if data.len() > MAX_PAYLOAD {
+        return Err(PktError::TooLong {
+            len: data.len() as u64,
+        });
+    }
 
     let mut out = Vec::new();
     let len = data
@@ -219,22 +208,6 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     frame(&mut out, &[], data)?;
 
     Ok(out)
-}
-
-/// What [`encode`] says of data of `len` bytes from its length alone: the error of data too long
-/// for one line, or nothing. A binding whose data is not in this program's memory asks it before
-/// it copies the data in, so that data too long is refused as `encode` refuses it, however long,
-/// and never copied.
-///
-/// # Errors
-///
-/// [`PktError::TooLong`] for a length over 65,516 bytes.
-pub fn check_encode_len(len: u64) -> Result<(), PktError> {
-    if usize::try_from(len).map_or(true, |len| len > MAX_PAYLOAD) {
-        Err(PktError::TooLong { len })
-    } else {
-        Ok(())
-    }
 }
 
 /// Writes into `out` a pkt-line of `head` then `data`, which together are at most
