@@ -21,6 +21,7 @@ use grove_format::object::{ObjectError, ObjectId, ObjectType};
 use grove_format::pack::{At, IngestError, ReadError, WriteError};
 use grove_format::pktline::PktError;
 use grove_format::request::RequestError;
+use grove_format::walk::WalkError;
 use grove_format::zlib::ZlibError;
 use grove_format::{Blame, CodedError};
 use std::collections::BTreeSet;
@@ -422,6 +423,25 @@ fn request_errors() -> Vec<(RequestError, &'static str)> {
     .collect()
 }
 
+fn walk_errors() -> Vec<(WalkError, &'static str)> {
+    [
+        WalkError::TooLarge { max: 1 },
+        WalkError::OutOfMemory { size: 1 },
+        WalkError::Invariant("x"),
+    ]
+    .into_iter()
+    .map(|e| {
+        let code = match e {
+            WalkError::TooLarge { .. } => "walk.too_large",
+            WalkError::OutOfMemory { .. } => "walk.out_of_memory",
+            WalkError::Invariant(_) => "walk.invariant",
+        };
+
+        (e, code)
+    })
+    .collect()
+}
+
 #[test]
 fn every_error_has_the_code_written_here_and_no_two_share_one() {
     let codes: Vec<(&str, &str)> = [
@@ -455,6 +475,10 @@ fn every_error_has_the_code_written_here_and_no_two_share_one() {
             .map(|(e, w)| (e.code(), w))
             .collect(),
         request_errors()
+            .into_iter()
+            .map(|(e, w)| (e.code(), w))
+            .collect(),
+        walk_errors()
             .into_iter()
             .map(|(e, w)| (e.code(), w))
             .collect(),
@@ -515,6 +539,7 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     );
     assert_no_source(fsck_errors());
     assert_no_source(request_errors());
+    assert_no_source(walk_errors());
 }
 
 fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)>) {
@@ -636,6 +661,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         "pack.object_too_large",
         "pack.total_too_large",
         "pack.bases_too_large",
+        "walk.too_large",
     ];
     let causes = [
         ("pack.zlib", "zlib.corrupt"),
@@ -652,6 +678,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         coded(ingest_errors()),
         coded(fsck_errors()),
         coded(request_errors()),
+        coded(walk_errors()),
     ]
     .concat();
 
@@ -723,6 +750,8 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "fsck.out_of_memory",
         "fsck.invariant",
         "request.out_of_memory",
+        "walk.out_of_memory",
+        "walk.invariant",
     ];
     let limit = [
         "delta.too_large",
@@ -732,6 +761,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.object_too_large",
         "pack.total_too_large",
         "pack.bases_too_large",
+        "walk.too_large",
     ];
     let blamed = |e: &dyn CodedError| (e.blame(), e.is_limit());
     let all: Vec<(&'static str, (Blame, bool))> = [
@@ -768,6 +798,10 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
             .map(|(e, c)| (c, blamed(&e)))
             .collect(),
         request_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
+        walk_errors()
             .into_iter()
             .map(|(e, c)| (c, blamed(&e)))
             .collect(),
