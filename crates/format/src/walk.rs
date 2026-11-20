@@ -67,17 +67,19 @@ pub enum Read {
 pub enum Found<'a> {
     /// The caller has no such object, or none it will let the walk see.
     Missing,
-    /// The object is there and known whole: the walk does not go below it. Only in
-    /// [`Scope::History`]: over everything it is refused.
+    /// The object is there and known whole: the walk does not go below it. A [`Reach`] over
+    /// [`Scope::History`] takes it; over everything it is refused ([`WalkError::Partial`]). A
+    /// [`Check`] takes it, for an object out of quarantine, which an earlier push found whole.
     Whole(ObjectType),
     /// The object is there; its body was not brought (a blob, or a type the walk does not
-    /// read). Over everything, only a blob.
+    /// read). A [`Reach`] over history takes any type; over everything, and a [`Check`], only a
+    /// blob.
     Unread(ObjectType),
     /// The object's body, inflated, of the type given.
     Body(Read, &'a [u8]),
     /// The caller's budget for the walk ran out before this object could be read: the walk
-    /// stops here, as if what it had not met were not there. Only in [`Scope::History`]:
-    /// over everything it is refused.
+    /// stops here, as if what it had not met were not there. Only a [`Reach`] over
+    /// [`Scope::History`] takes it: over everything, and in a [`Check`], it is refused.
     Spent,
 }
 
