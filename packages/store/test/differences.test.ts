@@ -1,23 +1,12 @@
-// The named exceptions of the Rust's tests of the checks that a push reaches: the cases where the
-// Rust follows git and the TypeScript does not (crates/format/tests/check_vectors.rs, DIFFERS),
-// and those where grove is stricter than git in every mode (crates/format/tests/fsck_git.rs,
-// STRICTER and BY_PLATFORM). Each is pushed through Repository.receive with a ref move onto it,
-// beside git's verdict (`git fsck --strict`, as fsck-oracle.ts asks it), for a .gitmodules with
-// 0xff the verdict for this platform's char. Under GROVE_FORMAT=both, each where the two differ is one of the
-// differences docs/development.md lists in its table. The cases of fsck.test.ts and names.test.ts
-// that are such exceptions (mode 100645, a .gitmodules with a BOM) are pushed there.
+// Pushes judged against `git fsck --strict` (as fsck-oracle.ts asks it): edge cases where grove
+// matches git, where grove is deliberately stricter than git (crates/format/tests/fsck_git.rs,
+// STRICTER), and `.gitmodules` containing 0xff, where git depends on the platform's C `char`
+// signedness and grove refuses what either platform refuses.
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { hashObject } from "../src/format/objects.js";
-import { inForce } from "../src/format/switch.js";
+import { hashObject } from "../src/format/addon.js";
 import { type Base, type Judged, base, gitAccepts, pushAccepts, raw, tree } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
-
-const RUST = inForce.mode !== "ts";
-
-// Whether a push lands that the Rust takes and the TypeScript refuses: under the Rust alone. Under
-// both a ref moves only where both say ok.
-const RUST_TAKES = inForce.mode === "rust";
 
 /** A tree whose `.gitmodules` (or another name) holds `content`, as latin1. */
 const file = (content: string | Buffer, name = ".gitmodules"): Judged => {
@@ -26,7 +15,7 @@ const file = (content: string | Buffer, name = ".gitmodules"): Judged => {
   return { type: "tree", data: tree([["100644", name, hashObject("blob", data)]]), blobs: [data] };
 };
 
-describe("pushes the TypeScript and the Rust judge differently", () => {
+describe("pushes of .gitmodules edge cases that git accepts", () => {
   const template = new Git();
   let b: Base;
 
@@ -36,7 +25,6 @@ describe("pushes the TypeScript and the Rust judge differently", () => {
 
   after(() => template.remove());
 
-  // check_vectors.rs's DIFFERS, by the names it gives them, with the bytes check-vectors.ts writes.
   const followsGit: [string, string][] = [
     // git's isspace is not ASCII's: a vertical tab or a form feed is any other byte.
     ["a vertical tab before a path that is an option", '[submodule "x"]\n\tpath =\x0b-x\n'],
@@ -52,15 +40,15 @@ describe("pushes the TypeScript and the Rust judge differently", () => {
   ];
 
   for (const [what, content] of followsGit) {
-    it(`.gitmodules, ${what}: git accepts it, as the Rust does; the TypeScript refuses it`, async () => {
+    it(`.gitmodules, ${what}: git accepts it, as grove does`, async () => {
       const o = file(content);
 
-      assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: RUST_TAKES });
+      assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: true });
     });
   }
 });
 
-describe("pushes git accepts and grove refuses in every mode", () => {
+describe("pushes git accepts and grove deliberately refuses", () => {
   const template = new Git();
   let b: Base;
 
@@ -104,9 +92,9 @@ describe("pushes git accepts and grove refuses in every mode", () => {
 // git reads a blob's config through a C `char`. Where it is signed (x86, Apple's arm64) 0xff is
 // EOF: git takes it for the end of the file but reads on past it, and after a backslash it is a
 // line continuation; where it is unsigned (Linux on arm64, and the other Linux targets below) it
-// is a byte. The Rust refuses what either reading refuses (special.rs); the TypeScript reads it
-// as a byte. Git's verdict here is held to the one for this platform's char (fsck_git.rs,
-// BY_PLATFORM, has the other from a git built with -funsigned-char).
+// is a byte. grove refuses what either reading refuses (special.rs). Git's verdict here is held to
+// the one for this platform's char (fsck_git.rs, BY_PLATFORM, has the other from a git built with
+// -funsigned-char).
 const SIGNED_CHAR = !(process.platform === "linux" && ["arm", "arm64", "ppc64", "s390x", "riscv64"].includes(process.arch));
 
 describe("pushes of a .gitmodules with 0xff, which git judges by its platform's char", () => {
@@ -140,11 +128,9 @@ describe("pushes of a .gitmodules with 0xff, which git judges by its platform's 
   ];
 
   for (const [what, content, signed, unsigned] of cases) {
-    const rust = signed && unsigned;
-    const grove = RUST ? rust : unsigned;
-    const differs = rust !== unsigned ? `; the Rust ${rust ? "accepts" : "refuses"} it, the TypeScript ${unsigned ? "accepts" : "refuses"} it` : `; grove ${grove ? "accepts" : "refuses"} it`;
+    const grove = signed && unsigned;
 
-    it(`.gitmodules, ${what}: git ${signed ? "accepts" : "refuses"} it where char is signed, ${unsigned ? "accepts" : "refuses"} it where unsigned${differs}`, async () => {
+    it(`.gitmodules, ${what}: git ${signed ? "accepts" : "refuses"} it where char is signed, ${unsigned ? "accepts" : "refuses"} it where unsigned; grove ${grove ? "accepts" : "refuses"} it`, async () => {
       const o = file(content);
 
       assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: SIGNED_CHAR ? signed : unsigned, grove });

@@ -20,8 +20,7 @@
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { InputError, LimitError } from "./errors.js";
-import type { AdvertisedRef, FetchV2, PushCommand } from "./format/request.js";
-import { DELIM, FLUSH, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/switch.js";
+import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
 import type { RefMove } from "./refs.js";
@@ -220,8 +219,7 @@ export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: 
   try {
     return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter) : uploadPackV1(repo, body, meter));
   } catch (e) {
-    // A command we don't serve, or none, as the TypeScript's reading has always answered both
-    // (the Rust's codes for the two: the TypeScript's reading throws the first for either).
+    // A command we don't serve, or none: answered with HTTP 400.
     if (e instanceof InputError && "code" in e && (e.code === "request.unknown_command" || e.code === "request.no_command")) return text(e.message, 400);
 
     // The message may echo what the client sent: a short prefix of it is enough.

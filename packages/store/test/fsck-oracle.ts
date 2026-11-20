@@ -4,7 +4,8 @@
 import { cpSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import { type ObjectType, hashObject } from "../src/format/objects.js";
+import { hashObject } from "../src/format/addon.js";
+import type { ObjectType } from "../src/format/objects.js";
 import { TYPE_NUM } from "../src/format/pack.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -110,8 +111,7 @@ const moveTo = (o: Judged) => [{ name: "refs/tags/x", expect: null, to: hashObje
 
 /**
  * grove's verdict on a push alone: does Repository.receive, given a pack of the case's objects,
- * move a ref onto the object? A test that must ask the format layer once a case (under
- * GROVE_FORMAT=both, so that each difference is counted once) asks this rather than groveAccepts.
+ * move a ref onto the object?
  */
 export async function pushAccepts(b: Base, o: Judged): Promise<boolean> {
   const sql = memorySql();

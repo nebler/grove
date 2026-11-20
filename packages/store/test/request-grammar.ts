@@ -1,8 +1,6 @@
-// What a client sends, as a grammar: requests git sends (the bases), and every change to one that
-// request-differences.test.ts's differential reads through both implementations. Each change says
-// where it is (the section, the kind of the line it changes and that line as it was) and what it
-// is, so that a difference it makes is named by a row of the table of differences from the change
-// alone, never from the answers (`rowOf`), and each row says what it lets differ (`ROWS`).
+// What a client sends, as a grammar: requests git sends (the bases), and mutations of them that
+// request-differences.test.ts samples and judges against real git. Each change names its section,
+// line kind and mutation so `rowOf` classifies known cases where grove deliberately differs from git.
 
 const C = "1234567890abcdef1234567890abcdef12345678";
 const H = "abcdef1234567890abcdef1234567890abcdef12";
@@ -55,7 +53,7 @@ const delim = (section: Section): Line => ({ bytes: "D", kind: "delim", section 
 const CREATE = `${Z} ${C} refs/heads/x\0report-status agent=git/2.50.1\n`;
 
 /** A shallow clone's line, as it comes first in its push. */
-export const SHALLOW = `shallow ${H}\n`;
+const SHALLOW = `shallow ${H}\n`;
 
 /**
  * The requests git sends, one of each shape: a push of a create, of a create and a delete, from a
@@ -269,28 +267,7 @@ export function* changes(request: Request): Generator<Changed> {
   }
 }
 
-// The rows of the table of differences, as request-differences.test.ts names them, and what each
-// lets differ.
-
-/**
- * What a row lets differ between the TypeScript's reading and the Rust's: their outcomes, as
- * `<the TypeScript's>/<the Rust's>`, each `read`, `refused` (for the input) or `limit`; the fields
- * of what both read (a push's `commands` and `end`; a v2 request's `command`, a fetch's `wants`,
- * `haves`, `done`, `ofs-delta`, `thin-pack` and `include-tag`, an ls-refs' `peel`, `symrefs`,
- * `unborn` and `prefixes`, the refs it lists; a v0 fetch's `wants`, `negotiation`, `ofs-delta`
- * and `framing`); whether they may charge differently (`charges`); and, where a row's one
- * difference is known to the letter, what the differing fields must be (`caseAlone`).
- */
-export interface Allowed {
-  outcomes?: string[];
-  fields?: string[];
-  charges?: true;
-  /** The fields differ in the case of their ids alone: the Rust's are the TypeScript's in lowercase. */
-  caseAlone?: true;
-}
-
-const TS_REFUSES = ["refused/read"];
-const RUST_REFUSES = ["read/refused"];
+// Named classifications for `rowOf`.
 
 // Rows of a push.
 const SHALLOW_PUSH = "a push from a shallow clone, its shallow line first";
@@ -348,75 +325,6 @@ const V0_HAVE_NOT_ID = "v0: a have that is not an id";
 const V0_DELIM = "v0: a delim, which git reads as a flush";
 const NOTHING_AFTER = "v0: wants and their flush, then nothing";
 const AFTER_DONE = "v0: lines after done";
-
-/**
- * Each row a reading of a request can reach, and what it lets differ, as its line of the table
- * says. Where the TypeScript reads a line the Rust stops before (a pkt-line too long, a push's
- * lines after a delim, a v0 negotiation's after done or after no want), they also charge
- * differently.
- */
-export const ROWS = new Map<string, Allowed>([
-  [SHALLOW_PUSH, { outcomes: TS_REFUSES }],
-  [IDS_UPPER, { outcomes: TS_REFUSES }],
-  [NAME_SPACE, { outcomes: TS_REFUSES }],
-  [NAME_UNICODE, { outcomes: TS_REFUSES }],
-  [PUSH_FORMAT, { outcomes: RUST_REFUSES }],
-  [PUSH_UNFLUSHED, { outcomes: RUST_REFUSES }],
-  // The TypeScript decodes 0xff as U+FFFD: another name, as bytes and as text.
-  [NAME_NOT_UTF8, { fields: ["commands"] }],
-  // The TypeScript reads the delim as a line, and the lines after it, to its flush.
-  [PUSH_DELIM, { outcomes: TS_REFUSES, charges: true }],
-  // The TypeScript reads and charges the long line; the Rust refuses it before counting it.
-  [PKT_TOO_LONG, { outcomes: RUST_REFUSES, charges: true }],
-  [CAPABILITY, { outcomes: RUST_REFUSES }],
-  [LS_UNKNOWN, { outcomes: RUST_REFUSES }],
-  [FETCH_UNKNOWN, { outcomes: RUST_REFUSES }],
-  [TWO_COMMANDS, { outcomes: RUST_REFUSES }],
-  [FLUSH_ALONE, { outcomes: TS_REFUSES }],
-  [V2_FORMAT, { outcomes: RUST_REFUSES }],
-  [SECOND_DELIM, { outcomes: RUST_REFUSES }],
-  [V2_UNFLUSHED, { outcomes: RUST_REFUSES }],
-  [LS_SPACE, { outcomes: RUST_REFUSES }],
-  [FETCH_SPACE, { outcomes: RUST_REFUSES }],
-  [COMMAND_SPACE, { outcomes: RUST_REFUSES }],
-  [PREFIX_SPACE, { fields: ["prefixes"] }],
-  [EMPTY_PREFIX, { fields: ["prefixes"] }],
-  [PREFIX_FF, { fields: ["prefixes"] }],
-  [FETCH_NUL, { fields: ["done", "thin-pack", "ofs-delta", "include-tag"] }],
-  [LS_NUL, { fields: ["peel", "symrefs", "unborn", "prefixes"] }],
-  [COMMAND_NUL, { outcomes: TS_REFUSES }],
-  [WANT_UPPER, { fields: ["wants"], caseAlone: true }],
-  [WANT_AFTER, { fields: ["wants"] }],
-  [WANT_NOT_ID, { outcomes: RUST_REFUSES }],
-  [HAVE_UPPER, { fields: ["haves"], caseAlone: true }],
-  [HAVE_AFTER, { fields: ["haves"] }],
-  [HAVE_NOT_ID, { outcomes: RUST_REFUSES }],
-  [RESPONSE_END, { outcomes: RUST_REFUSES }],
-  [V0_SHALLOW, { outcomes: RUST_REFUSES }],
-  [LATER_WANT, { fields: ["ofs-delta", "framing"] }],
-  // The TypeScript reads the negotiation after no want, and finds done there.
-  [NO_WANT, { fields: ["negotiation"], charges: true }],
-  [V0_WANT_UPPER, { fields: ["wants"], caseAlone: true }],
-  [V0_WANT_AFTER, { fields: ["wants", "ofs-delta", "framing"] }],
-  [V0_WANT_NOT_ID, { outcomes: RUST_REFUSES }],
-  [WANTS_UNFLUSHED, { outcomes: RUST_REFUSES }],
-  [JS_TRIMS, { outcomes: RUST_REFUSES, fields: ["ofs-delta", "framing"] }],
-  [V0_WANT_NUL, { fields: ["wants", "ofs-delta", "framing"] }],
-  [CAPABILITY_VALUE, { fields: ["ofs-delta", "framing"] }],
-  [HAVES_UNFLUSHED, { outcomes: RUST_REFUSES }],
-  [NO_HAVE, { outcomes: RUST_REFUSES }],
-  [DONE_SPACE, { outcomes: RUST_REFUSES }],
-  [DONE_NUL, { fields: ["negotiation"] }],
-  [V0_HAVE_NOT_ID, { outcomes: RUST_REFUSES }],
-  // The TypeScript reads the delim as a line among the wants, or the negotiation's, and reads on
-  // to the next flush: other wants, no done, and other charges.
-  // The Rust, as git, reads what follows it as the negotiation, and refuses a want there.
-  [V0_DELIM, { outcomes: RUST_REFUSES, fields: ["wants", "negotiation"], charges: true }],
-  // The TypeScript answers NAK, and refuses a packet cut short there.
-  [NOTHING_AFTER, { outcomes: TS_REFUSES, fields: ["negotiation"] }],
-  // The TypeScript reads the lines after done, to the next flush, and refuses what is no pkt-line.
-  [AFTER_DONE, { outcomes: TS_REFUSES, charges: true }],
-]);
 
 /** The bytes JavaScript's trim takes off a line, of ODD's: git takes off one newline, and nothing else. */
 const TRIMMED = new Set(["space", "tab", "CR", "newline", "vertical tab", "form feed", "U+00A0", "U+2028", "U+FEFF"]);
@@ -896,21 +804,9 @@ function v0Row(c: Changed): string | undefined {
   return o.where === "space" ? V0_HAVE_NOT_ID : o.where === "start" ? NO_HAVE : undefined;
 }
 
-/** The row of the table of differences a request the two read differently belongs to, by the change made to it; undefined if none does. */
+/** The classification of a grammar change, used to recognize cases where grove deliberately differs from git. */
 export function rowOf(c: Changed): string | undefined {
   if (c.kind === "push") return pushRow(c);
 
   return c.kind === "v2" ? v2Row(c) : v0Row(c);
-}
-
-/** The shallow push's shallow line, as a pkt-line. */
-const SHALLOW_PKT = encoded([data(SHALLOW, "shallow", "push")]);
-
-/**
- * A change to the shallow push that leaves its shallow line first, as the push without that line:
- * the Rust checks the line and skips it, and must read the rest as it reads it alone, the line
- * counted beside it; the TypeScript refuses it. Undefined for any other request.
- */
-export function withoutShallowLine(c: Changed): Buffer | undefined {
-  return c.kind === "push" && c.base === "a shallow push" && c.body.subarray(0, SHALLOW_PKT.length).equals(SHALLOW_PKT) ? c.body.subarray(SHALLOW_PKT.length) : undefined;
 }

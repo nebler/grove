@@ -1,18 +1,16 @@
-// What a fetch sends, and in what order: the Rust's selection and plan (`walk::Select`,
-// `walk::Plan`, through a binding's `SelectWalk` and `PlanWalk`), driven so that each ask is the
-// query select.ts's and send.ts's TypeScript makes there (selection.ts, which the switch chooses
-// between: switch/select.ts), in the same order, charged to the same meter. send.ts takes either
-// as a `Selected`: the pack's counts before its first entry, then its entries a part at a time.
-// Nothing here imports a binding: the switch hands the driver its walks.
+// What a fetch sends, and in what order: the Rust core's selection and plan (`walk::Select`,
+// `walk::Plan`, through `addon.ts`), returning the pack's counts before its first entry and its
+// entries a part at a time as `send.ts` streams the pack.
 import { BASES_BATCH, type Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
+import { addon, selectsOf } from "./addon.js";
 import { Answers, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
 
 /**
- * The most memory the Rust's selection and plan of one fetch may hold of their own: the ids met,
- * each one's flags and slots, what is sent, and the plan's records. A fetch past it is refused as
- * a limit, as a fetch's walk past WALK_BYTES is (docs/development.md says what it holds).
+ * The most memory the selection and plan of one fetch may hold of their own: the ids met, each
+ * one's flags and slots, what is sent, and the plan's records. A fetch past it is refused as a
+ * limit, as a fetch's walk past WALK_BYTES is (docs/development.md says what it holds).
  */
 export const SELECT_BYTES = 256 << 20;
 
@@ -22,22 +20,10 @@ export interface Entry {
   base: string | undefined;
 }
 
-/** What a fetch sends as `both` compares it: what is selected, and what the client has. */
-export interface Selection {
-  oids: string[];
-  /** Trees and blobs the client has: what a thin pack's deltas may use as bases. */
-  known: Set<string>;
-}
-
-/**
- * A fetch's pack as chosen: its counts, its entries in pack order READ_BATCH at a time, and what
- * frees what holds them, which may be called more than once. `selection` is kept only where
- * `both` compares it.
- */
+/** A fetch's pack as chosen: its counts, its entries in pack order READ_BATCH at a time, and what frees what holds them, which may be called more than once. */
 export interface Planned {
   objects: number;
   deltas: number;
-  selection?: Selection | undefined;
   parts(): Iterable<Entry[]>;
   close(): void;
 }
@@ -45,15 +31,12 @@ export interface Planned {
 /** The choice of what `wants` reach beyond the `common` commits, and its plan. */
 export type Selected = (d: Db, wants: string[], common: string[], opts: { includeTag: boolean; thin: boolean }) => Promise<Planned>;
 
-/** A binding's `SelectWalk` as the switch hands it, its errors the store's, with `plan` making its `PlanWalk`. */
+/** A binding's `SelectWalk` as `addon.ts` wraps it, its errors the store's, with `plan` making its `PlanWalk`. */
 export interface SelectWalk {
   step(maxIds: number): "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags" | "wait" | "done";
   ids(): Uint8Array;
   answer(answers: Uint8Array): void;
   page(ids: Uint8Array, last: boolean): void;
-  selected(): Uint8Array;
-  known(): Uint8Array;
-  counts(): Float64Array;
   plan(thin: boolean): PlanWalk;
   work(): number;
   close(): void;
@@ -82,9 +65,8 @@ const NO_BASE = "0".repeat(40);
 const ID = /^[0-9a-f]{40}$/;
 
 /**
- * Answers one ask of the selection with the lookup select.ts makes for it (`SelectStep` in the
- * core names each), the bodies in the order `d.objects` yields them, then the rest as there and
- * not read, or missing.
+ * Answers one ask of the selection (`SelectStep` in the core names each), the bodies in the order
+ * `d.objects` yields them, then the rest as there and not read, or missing.
  */
 async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags", answers: Answers) {
   if (ask === "tagRefs") {
@@ -150,17 +132,14 @@ function entriesOf(packedEntries: Uint8Array): Entry[] {
 }
 
 /**
- * `select` through the Rust's selection and plan, driven as their module docs say. The selection
- * steps READ_BATCH ids at a time, each answered as `answer` says before the next step. Then the
- * plan asks the bases BASES_BATCH ids at a time, as `planPack`'s `d.deltaBases` queries them, and
- * is made with the last; its entries are then handed out READ_BATCH at a time as the pack
- * streams, the first step's (which may hold up to BASES_BATCH) cut to READ_BATCH, so each part is
- * the one `entriesOf` in send.ts reads in a query. The plan lives until `close`, which the pack's
+ * A fetch's choice and plan through the Rust's selection and plan. The selection steps READ_BATCH
+ * ids at a time, each answered as `answer` says before the next step. Then the plan asks the bases
+ * BASES_BATCH ids at a time, and its entries are handed out READ_BATCH at a time as the pack
+ * streams, the first step's cut to READ_BATCH. The plan lives until `close`, which the pack's
  * stream calls where it ends, fails or is returned; a fetch that fails before is closed here.
- * `counted` is told the work done once it is closed. Where `keep`, the selection is kept for
- * `both` up to `keepIds` ids (its ids, and an entry for each sent), and the entries are made at once (none kept past it).
+ * `counted` is told the work done once it is closed.
  */
-export function rustSelected(newSelect: NewSelect, counted: (work: number) => void, { maxBytes = SELECT_BYTES, keep = false, keepIds = Infinity } = {}): Selected {
+export function rustSelected(newSelect: NewSelect, counted: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
     const walk = newSelect({ maxBytes }, packed(wants), packed(common), includeTag);
     // What is to be freed: the selection, then the plan made of it (which takes it), or nothing
@@ -191,15 +170,6 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         await answer(d, walk, ask, answers);
       }
 
-      let selection: Selection | undefined;
-
-      if (keep) {
-        // What `both` would hold: the ids selected and known, and an entry for each selected.
-        const [selected = 0, known = 0] = walk.counts();
-
-        if (2 * selected + known <= keepIds) selection = { oids: unpacked(walk.selected()), known: new Set(unpacked(walk.known())) };
-      }
-
       // The selection stays open until its plan exists: a plan that cannot be made leaves it to
       // be closed (the binding throws one away that the plan took, and closing it then succeeds).
       const plan = walk.plan(thin);
@@ -222,10 +192,9 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? NO_BASE)).join(""), "latin1"));
       }
 
-      const planned: Planned = {
+      return {
         objects: plan.objects(),
         deltas: plan.deltas(),
-        selection,
         *parts() {
           let held = first;
 
@@ -246,15 +215,20 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         },
         close,
       };
-
-      if (!keep || selection === undefined) return planned;
-
-      const entries = [...planned.parts()];
-
-      return { ...planned, parts: () => entries };
     } catch (e) {
       close();
       throw e;
     }
   };
 }
+
+/** The work of every selection and plan this process has closed, which V8 cannot see. */
+let selectedWork = 0;
+
+/** What the fetch selections and plans have done so far in this process (`walk::Plan::work`). */
+export const selectWork = () => selectedWork;
+
+/** A fetch's choice and plan. */
+export const selected: Selected = rustSelected(selectsOf(addon), (work) => {
+  selectedWork += work;
+});

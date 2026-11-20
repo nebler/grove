@@ -1,17 +1,15 @@
-// What reading a push's pack costs through the TypeScript (`ingestPack`) and through the addon
-// (`PackIngest`), with a sink that stores nothing: a real repository's whole history as git packs
-// it (`git pack-objects --revs --all`), three runs each. For the addon also the first pass alone
-// (its constructor, which blocks the event loop as a step does) and the longest single step at the
-// store's 8 MiB budget. And for each, read as a push reads it (the addon through the store's
-// switch, `rustIngestPack`), the longest stretch without a yield to the event loop: the longest
-// Node could not answer anything else. That sink yields as the store's does, once for every 8 MiB
-// of bytes stored (a transaction). Build the addon with `scripts/build-addon.sh --release` first.
+// What reading a push's pack costs through the addon (`PackIngest`), with a sink that stores
+// nothing: a real repository's whole history as git packs it (`git pack-objects --revs --all`),
+// three runs each. Reports the total, the first pass alone (its constructor, which blocks the
+// event loop as a step does), the longest single step at the store's 8 MiB budget, and the
+// longest stretch without a yield to the event loop as a push reads it (`rustIngestPack`). That
+// sink yields as the store's does, once for every 8 MiB of bytes stored (a transaction). Build
+// the addon with `scripts/build-addon.sh --release` first.
 // Usage: pnpm --filter grove-format-napi bench:ingest [repository...]   (default: this one)
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as addon from "../index.js";
-import { ingestPack } from "../../../packages/store/src/format/pack-read.js";
-import { type Sink, rustIngestPack } from "../../../packages/store/src/format/switch.js";
+import { type Sink, rustIngestPack } from "../../../packages/store/src/format/ingest.js";
 import { unmetered } from "../../../packages/store/src/meter.js";
 
 const RUNS = 3;
@@ -24,15 +22,6 @@ const ms = (t: number) => `${t.toFixed(0)} ms`;
 
 function packOf(repository: string): Buffer {
   return execFileSync("git", ["-C", repository, "pack-objects", "--revs", "--all", "--stdout", "-q"], { input: "", maxBuffer: 2 ** 31 });
-}
-
-async function typescript(pack: Buffer): Promise<number> {
-  const start = performance.now();
-  const count = await ingestPack(pack, async () => null, async () => {}, NO_LIMITS, unmetered());
-
-  if (count < 0) throw new Error("no count");
-
-  return performance.now() - start;
 }
 
 /** The times of a read through the addon: in all, its first pass, and its longest step. */
@@ -98,10 +87,7 @@ async function longestBlock(read: () => Promise<number>): Promise<number> {
   return Math.max(longest, performance.now() - last);
 }
 
-const ways = {
-  typescript: (pack: Buffer) => ingestPack(pack, async () => null, yieldingSink(), NO_LIMITS, unmetered()),
-  addon: (pack: Buffer) => rustIngestPack(addon)(pack, async () => null, yieldingSink(), NO_LIMITS, unmetered()),
-};
+const ingest = rustIngestPack(addon);
 
 const repositories = process.argv.length > 2 ? process.argv.slice(2) : [fileURLToPath(new URL("../../..", import.meta.url))];
 
@@ -110,11 +96,8 @@ for (const repository of repositories) {
 
   console.log(`${repository}: a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, ${pack.readUInt32BE(8)} objects`);
 
-  const ts: string[] = [];
   const rust: string[] = [];
-  const blocked: Record<keyof typeof ways, string[]> = { typescript: [], addon: [] };
-
-  for (let run = 0; run < RUNS; run++) ts.push(ms(await typescript(pack)));
+  const blocked: string[] = [];
 
   for (let run = 0; run < RUNS; run++) {
     const r = direct(pack);
@@ -123,10 +106,9 @@ for (const repository of repositories) {
   }
 
   for (let run = 0; run < RUNS; run++) {
-    for (const way of ["typescript", "addon"] as const) blocked[way].push(ms(await longestBlock(() => ways[way](pack))));
+    blocked.push(ms(await longestBlock(() => ingest(pack, async () => null, yieldingSink(), NO_LIMITS, unmetered()))));
   }
 
-  console.log(`  typescript  ${ts.join("  ")}`);
   console.log(`  addon       ${rust.join("  ")}`);
-  console.log(`  longest without a yield, as a push reads: typescript ${blocked.typescript.join("  ")}; addon ${blocked.addon.join("  ")}`);
+  console.log(`  longest without a yield, as a push reads: ${blocked.join("  ")}`);
 }

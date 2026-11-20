@@ -1,5 +1,5 @@
 // A push, and a clone's bundle, which lands the same way:
-//   1. Read the pack (format/pack-read.ts) and store its objects in transactions of about
+//   1. Read the pack (format/ingest.ts) and store its objects in transactions of about
 //      BATCH_BYTES, each new object in quarantine.
 //   2. Move the refs in one transaction, each by compare-and-set, and each only once the graph it
 //      names is whole (refs.ts, connected.ts). The objects a move checked leave quarantine.
@@ -9,7 +9,7 @@ import { PushedObjects } from "./connected.js";
 import type { Db, NewObject } from "./db.js";
 import { LimitError } from "./errors.js";
 import { parseBundle } from "./format/bundle.js";
-import { ingestPack } from "./format/switch.js";
+import { ingestPack } from "./format/ingest.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 

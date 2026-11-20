@@ -5,12 +5,12 @@ import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
-import { applyDelta } from "../src/format/delta.js";
-import { encodeCommit, encodeTree, hashObject, parseCommit, parseRawTree, parseTree, tagTarget } from "../src/format/objects.js";
+import { hashObject } from "../src/format/addon.js";
+import { ingestPack } from "../src/format/ingest.js";
+import { encodeCommit, encodeTree, parseCommit, rawEntries, tagTarget } from "../src/format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
-import { ingestPack } from "../src/format/switch.js";
 import { packStream } from "../src/format/pack-write.js";
-import { DELIM, FLUSH, pkt, readPktLines, sideband } from "../src/format/pktline.js";
+import { pkt, sideband } from "../src/format/requests.js";
 import { LimitError } from "../src/errors.js";
 import { Git, type GitObject } from "./oracle.js";
 import { meterOf } from "./repos.js";
@@ -22,37 +22,24 @@ describe("pkt-line", () => {
     assert.equal(pkt(Buffer.from([0, 1])).toString("hex"), "303030360001");
   });
 
-  it("reads lines up to the flush, a delim-pkt as DELIM", () => {
-    const buf = Buffer.from("0006a\n0005b00010000rest");
-    const r = readPktLines(buf, 0, meterOf());
-
-    assert.deepEqual(r.lines.map((l) => (l === DELIM ? "DELIM" : l.toString())), ["a\n", "b", "DELIM"]);
-    assert.equal(r.flushed, true);
-    assert.equal(buf.subarray(r.end).toString(), "rest");
-  });
-
-  it("stops at the end without a flush", () => {
-    const r = readPktLines(Buffer.from("0006a\n"), 0, meterOf());
-
-    assert.equal(r.flushed, false);
-    assert.equal(r.lines.length, 1);
-  });
-
-  it("refuses a bad length and a truncated line", () => {
-    assert.throws(() => readPktLines(Buffer.from("zzzz"), 0, meterOf()), /bad pkt-line length/);
-    assert.throws(() => readPktLines(Buffer.from("0009ab"), 0, meterOf()), /truncated/);
-    assert.throws(() => readPktLines(Buffer.from("0003"), 0, meterOf()), /truncated/);
-  });
-
   it("splits side-band data into packets of at most 65520 bytes", () => {
     const data = Buffer.alloc(150_000, 7);
-    const packets = [...sideband(1, data)];
-    const { lines } = readPktLines(Buffer.concat([...packets, FLUSH]), 0, meterOf());
+    const wire = Buffer.concat([...sideband(1, data)]);
+    const packets: Buffer[] = [];
+    const payloads: Buffer[] = [];
+
+    for (let p = 0; p < wire.length;) {
+      const len = Number.parseInt(wire.subarray(p, p + 4).toString("latin1"), 16);
+
+      assert.ok(len >= 5 && len <= 65520);
+      packets.push(wire.subarray(p, p + len));
+      assert.equal(wire[p + 4], 1);
+      payloads.push(wire.subarray(p + 5, p + len));
+      p += len;
+    }
 
     assert.equal(packets.length, 3);
-    assert.ok(packets.every((p) => p.length <= 65520));
-    assert.ok(lines.every((l) => l[0] === 1));
-    assert.deepEqual(Buffer.concat(lines.map((l) => l.subarray(1))), data);
+    assert.deepEqual(Buffer.concat(payloads), data);
   });
 });
 
@@ -103,7 +90,7 @@ describe("objects", () => {
     assert.ok(trees.length >= 3);
 
     for (const t of trees) {
-      const entries = parseRawTree(t.data);
+      const entries = [...rawEntries(t.data)];
 
       assert.deepEqual(encodeTree(entries.toReversed()), t.data);
     }
@@ -114,7 +101,7 @@ describe("objects", () => {
 
     assert.ok(root);
 
-    const modes = new Map(parseTree(root.data).map((e) => [e.name, e.mode]));
+    const modes = new Map([...rawEntries(root.data)].map((e) => [e.name.toString("utf8"), e.mode]));
 
     assert.equal(modes.get("a"), "40000");
     assert.equal(modes.get("run.sh"), "100755");
@@ -352,8 +339,7 @@ describe("entries that lie about their size", () => {
   const limits = { maxObjectBytes: 32 << 20, maxObjects: 10 };
 
   it("refuses an entry whose content isn't the size its header says, as git index-pack does", async () => {
-    // In the TypeScript's words, then the Rust's.
-    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /inflates to 2 bytes, its header says 1000|zlib stream makes 2 bytes, expected 1000/);
+    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /zlib stream makes 2 bytes, expected 1000/);
 
     const git = new Git();
 
@@ -429,15 +415,6 @@ describe("writing packs git accepts", () => {
 });
 
 describe("deltas", () => {
-  // A delta: base size, result size, then copy (0x80 | which offset/size bytes follow) and insert ops.
-  const base = Buffer.from("hello, world");
-
-  it("copies from the base and inserts new bytes", () => {
-    const delta = Buffer.from([12, 12, 0x90, 7, 5, ...Buffer.from("there")]);
-
-    assert.equal(applyDelta(base, delta).toString(), "hello, there");
-  });
-
   it("applies a real delta git made", async () => {
     const git = historyWithDeltas();
 
@@ -449,13 +426,6 @@ describe("deltas", () => {
     } finally {
       git.remove();
     }
-  });
-
-  it("refuses a delta for another base, and copies out of range", () => {
-    assert.throws(() => applyDelta(base, Buffer.from([5, 1, 1, 0x41])), /base size mismatch/);
-    assert.throws(() => applyDelta(base, Buffer.from([12, 20, 0x90, 20])), /out of range/);
-    assert.throws(() => applyDelta(base, Buffer.from([12, 1, 0])), /bad delta op/);
-    assert.throws(() => applyDelta(base, Buffer.from([12, 5, 0x90, 2])), /result size mismatch/);
   });
 });
 

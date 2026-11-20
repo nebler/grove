@@ -1,7 +1,7 @@
-// PackIngest against real git, through each built binding (binding.ts): packs git made read into
+// PackIngest against real git, through the addon (binding.ts): packs git made read into
 // what a store keeps, a need answered with a base and with none, and every error with its code,
-// whose fault it is and whether it is a limit, written out. The binding's own errors are told by
-// their blame and by their code, the binding's name and the fault (`napi.busy`, `wasm.busy`).
+// whose fault it is and whether it is a limit, written out. The addon's own errors are told by
+// their blame and by their code (`napi.busy`).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

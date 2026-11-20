@@ -1,92 +1,25 @@
 // Which of some ids the refs reach, through commits and tags: the walk a fetch makes for its haves
-// (`commonCommits`) and its wants (`unreachable`) in select.ts. Two implementations, which
-// switch/walk.ts chooses between: the TypeScript's (`tsReached`, moved here from select.ts as it was),
-// and a driver of the Rust's walk (`rustReached`, the core's `walk::Reach` through a binding's
-// `ReachWalk`), which issues the same queries in the same order and charges the same meter in the
-// same order, so that the two stop at the same row when the meter's `reach` runs out, and a fetch's
-// second walk finds the same `reach` left after its first. Nothing here imports a binding: the
-// switch hands the driver its walks.
+// (`commonCommits`) and its wants (`unreachable`) in select.ts, driven over the Rust core's
+// `walk::Reach` through `addon.ts`.
 import type { Db } from "../db.js";
-import { READ_BATCH, RUN_BYTES, chunks } from "../sql.js";
-import { parseCommit, tagTarget } from "./objects.js";
+import { READ_BATCH, RUN_BYTES } from "../sql.js";
+import { addon, walksOf } from "./addon.js";
 import { decompress } from "./zlib.js";
 
 /** Which of `targets` the refs reach. */
 export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
 
 /**
- * The most memory the Rust's walk of one fetch may hold of its own: its ids met, its levels and its
+ * The most memory the walk of one fetch may hold of its own: its ids met, its levels and its
  * scratch space. How many ids that is depends on the history's shape (measured with the addon):
  * 2.51 million for a line of commits, 1.27 million where each commit names 8 parents, 1.02
- * million where the ids all come as refs. A walk past it is refused as a limit, as the
- * meter refuses a request past its own. The TypeScript's walk has no bound of its own but the
- * meter's `reach`, which a walk of commits that each name many parents can pass this before.
+ * million where the ids all come as refs. A walk past it is refused as a limit, as the meter
+ * refuses a request past its own.
  */
 export const WALK_BYTES = 64 << 20;
 
 /**
- * Which of `targets` the refs reach: a ref's own object, what an annotated tag points at, or a
- * commit in their history. The refs are read a page at a time, stopping once every target is
- * among them. Then the walk reads commits and tags only, each charged to the meter's `reach`
- * before it is read, and stops when every target is found or `reach` is spent: past it, what is
- * left counts as unreachable. A deleted branch's commit would otherwise cost a walk of the whole
- * history. No statement here is in a transaction, so no write waits for the walk.
- */
-export async function tsReached(d: Db, targets: string[]): Promise<Set<string>> {
-  const left = new Set(targets);
-
-  if (!left.size) return left;
-
-  const seen = new Set<string>();
-  let frontier: string[] = [];
-  let spent = false;
-
-  for await (const page of d.refPages()) {
-    for (const { oid } of page) {
-      if (seen.has(oid)) continue;
-
-      seen.add(oid);
-      left.delete(oid);
-      frontier.push(oid);
-    }
-
-    if (!left.size) break;
-  }
-
-  while (left.size && frontier.length && !spent) {
-    const next: string[] = [];
-
-    for (const part of chunks(frontier, READ_BATCH)) {
-      // A ref may name a tree or a blob: only commits and tags are read.
-      const found = await d.lookUpCommitsAndTags(part);
-      const i = found.findIndex((s) => !d.meter.take("reach", s.size));
-
-      spent = i >= 0;
-
-      for await (const o of d.objects(spent ? found.slice(0, i) : found)) {
-        const data = decompress(o.z, o.size);
-        const pointsAt = o.type === "commit" ? parseCommit(data).parents : [tagTarget(data) ?? ""];
-
-        for (const n of pointsAt) {
-          if (!n || seen.has(n)) continue;
-
-          seen.add(n);
-          left.delete(n);
-          next.push(n);
-        }
-      }
-
-      if (spent) break;
-    }
-
-    frontier = next;
-  }
-
-  return new Set(targets.filter((t) => !left.has(t)));
-}
-
-/**
- * A binding's `ReachWalk`, as the switch hands it: its errors already the store's (a limit a
+ * A binding's `ReachWalk` as `addon.ts` wraps it: its errors already the store's (a limit a
  * LimitError, a body that cannot be read an InputError, each with the core's code).
  */
 export interface Walk {
@@ -225,14 +158,12 @@ function record(out: Buffer, at: number, oid: string, type: string, data: Buffer
 }
 
 /**
- * `reached` through the Rust's walk, driven as `walk::Reach`'s module doc says, so that it asks
- * what `tsReached` asks and stops where it stops: no walk and no ref read for no targets; pages of
- * refs until the walk says every target is among them; then a step of READ_BATCH ids at a time
- * (one of `tsReached`'s chunks), looked up as it looks them up, the rows charged to `reach` in the
+ * `reached` through the Rust's walk, driven as `walk::Reach`'s module doc says: no walk and no
+ * ref read for no targets; pages of refs until the walk says every target is among them; then a
+ * step of READ_BATCH ids at a time, looked up as commits and tags, charged to `reach` in the
  * query's order up to the first that does not fit, the bodies of those charged read through
  * `d.objects` and answered in the order it yields them, then `Spent` for the row that did not fit,
- * or else `Missing` for every id the query did not return or `d.objects` left out. A step's
- * answers cross as they come, in one call or several (`Answers`), in that order. `counted` is
+ * or else `Missing` for every id the query did not return or `d.objects` left out. `counted` is
  * told the walk's work once it is done.
  */
 export function rustReached(newWalk: NewWalk, counted: (work: number) => void, maxBytes = WALK_BYTES): Reached {
@@ -282,3 +213,14 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
     }
   };
 }
+
+/** The work of every fetch walk this process has finished: a test's count of what the Rust did, which V8 cannot see. */
+let walked = 0;
+
+/** What the fetch walks have done so far in this process (`walk::Reach::work`). */
+export const walkWork = () => walked;
+
+/** Which of `targets` the refs reach. */
+export const reached: Reached = rustReached(walksOf(addon), (work) => {
+  walked += work;
+});

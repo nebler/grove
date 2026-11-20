@@ -1,5 +1,5 @@
-// gc (gc.ts) with the marking GROVE_FORMAT chooses (format/marked.ts), over a store of about
-// 200,000 objects. scripts/bench-gc.sh runs it; each run is a fresh process.
+// gc (gc.ts) with the Rust marking (format/marked.ts), over a store of about 200,000 objects.
+// scripts/bench-gc.sh runs it; each run is a fresh process.
 //
 //   gc-bench.ts make <file>   writes the store: 50,000 commits on main made by git fast-import, each
 //                             changing one of 200 files in 20 directories (so each brings a commit,
@@ -7,20 +7,19 @@
 //                             first commit's), and a branch of one commit, deleted, pushed through
 //                             Repository.receive into the tests' SQLite, saved to <file>
 //   gc-bench.ts run <file>    reads <file> into memory and runs gc: once timed, on a fresh copy;
-//                             and once, on another, to measure what the marking holds when gc
-//                             pages the objects (the walk done, its live set held), after a forced
+//                             and once, on another, to measure what the heap holds when gc pages
+//                             the objects (the walk done, its live set held), after a forced
 //                             collection, above the same before gc. Prints one line of JSON.
-//   gc-bench.ts own <file>    the Rust's walk's own bytes at their largest (`ownBytes`), in a
-//                             process of its own, since it marks some twenty times.
+//   gc-bench.ts own <file>    the walk's own bytes at their largest (`ownBytes`), in a process of
+//                             its own, since it marks some twenty times.
 //
-// What is held as gc pages the objects is the heap and the external memory in use: for `ts` the
-// marking's Set of hex ids. For `rust` the walk's own bytes are found apart (`ownBytes`), as the
-// heap does not hold them. Run with node --expose-gc.
+// The walk's own bytes are found apart (`ownBytes`), as the heap does not hold them. Run with
+// node --expose-gc.
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
 import { collectGarbage } from "../src/gc.js";
+import { addon, walksOf } from "../src/format/addon.js";
 import { GC_WALK_BYTES, rustMark } from "../src/format/marked.js";
-import { inForce, walksOf } from "../src/format/switch.js";
 import { silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "../test/oracle.js";
@@ -145,17 +144,17 @@ async function run(from: string) {
     silent,
   );
 
-  console.log(JSON.stringify({ mode: inForce.mode, ms: Math.round(ms), kept: result.reachable, deleted: result.deleted, heldMiB: Number(((atPages - before) / MIB).toFixed(1)) }));
+  console.log(JSON.stringify({ ms: Math.round(ms), kept: result.reachable, deleted: result.deleted, heldMiB: Number(((atPages - before) / MIB).toFixed(1)) }));
 }
 
 /**
- * The Rust's walk's own bytes at their largest, as counted against its limit: the least `maxBytes`
- * its marking finishes within, found by halving, each on a fresh copy of the store. Node 24's
+ * The walk's own bytes at their largest, as counted against its limit: the least `maxBytes` its
+ * marking finishes within, found by halving, each on a fresh copy of the store. Node 24's
  * `process.memoryUsage()` does not count what the addon tells V8 of (napi_adjust_external_memory),
  * so the heap and external memory leave it out.
  */
 async function ownBytes(from: string): Promise<number> {
-  const walks = walksOf(await import("grove-format-napi"));
+  const walks = walksOf(addon);
 
   const fits = (maxBytes: number) =>
     collectGarbage(memorySql({ from }), silent, rustMark(walks, () => {}, maxBytes)).then(

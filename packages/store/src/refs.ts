@@ -1,16 +1,19 @@
 // Ref moves. Every move is compare-and-set, all the moves of one call run in one transaction, and
-// a move lands only on a whole graph (format/checked.ts, through the switch; connected.ts reads
-// and keeps what it needs).
+// a move lands only on a whole graph (format/checked.ts; connected.ts reads and keeps what it needs).
 import { type PushedObjects, publish, storeOf } from "./connected.js";
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
+import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { ZERO } from "./format/objects.js";
-import { MAX_REF_NAME, overBytes } from "./format/refname.js";
-import type { Checked, Checks, NewChecks } from "./format/checked.js";
-import { checks, validRefName } from "./format/switch.js";
+import { validRefName } from "./format/requests.js";
 import { markGcNeeded } from "./storage.js";
 
-export { MAX_REF_NAME, overBytes };
+// git keeps a ref as a file, so its name is at most Linux's PATH_MAX. This also bounds the
+// lookups that check a new ref's place (one a directory).
+export const MAX_REF_NAME = 4096;
+
+/** Whether `s` is over `max` bytes as UTF-8. A string of more than `max` characters is, without being scanned. */
+export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
 /** Move `name` from `expect` to `to`; null is "doesn't exist" on either side. */
 export interface RefMove {
@@ -65,7 +68,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
     if (clash !== null) return { ok: false, reason: `conflicts with ${clash}` };
   }
 
-  return graph.check(storeOf(tx, pushed, graph.mode), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
+  return graph.check(storeOf(tx, pushed), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
 }
 
 /**
@@ -74,8 +77,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
  * ref with one under its name. A move that may leave history no ref reaches (a deletion, or a
  * target whose walk never met the old one) marks the repository as needing gc.
  * The moves' checks share one graph, so each object is walked once (format/checked.ts), and are
- * closed when the call ends, however it ends. They are the switch's (`newChecks`: a test hands in
- * one implementation or another).
+ * closed when the call ends, however it ends.
  */
 export async function moveRefs(tx: Db, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();

@@ -1,24 +1,25 @@
 // What hostile input makes grove do, counted as work rather than timed (design.md, invariant 5):
 // the blocks of grove-store's code a request runs, as V8's precise coverage counts them. A loop's
 // body counts once a turn, so work that grows faster than its input shows here at any load. What
-// the Rust does V8 cannot count: where a walk runs in the Rust (GROVE_FORMAT=rust or both), its own
-// count of its work (`walkWork` for a fetch's, `markWork` for gc's, the core's `Reach::work`;
-// `checkWork` for a push's check, the core's `Check::work`; `selectWork` for a fetch's selection
-// and plan, the core's `Plan::work`) is held to the same bound.
+// the Rust does V8 cannot count, so its own count of its work (`walkWork` for a fetch's,
+// `markWork` for gc's, the core's `Reach::work`; `checkWork` for a push's check, the core's
+// `Check::work`; `selectWork` for a fetch's selection and plan, the core's `Plan::work`) is held
+// to the same bound.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
 import { deflateSync } from "node:zlib";
-import { encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { checkWork, inForce, markWork, selectWork, walkWork } from "../src/format/switch.js";
+import { hashObject } from "../src/format/addon.js";
+import { checkWork } from "../src/format/checked.js";
+import { markWork } from "../src/format/marked.js";
+import { encodeCommit, encodeTree } from "../src/format/objects.js";
+import { walkWork } from "../src/format/reached.js";
+import { selectWork } from "../src/format/selected.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
 import { fetchInto, newRepo } from "./repos.js";
 
 const WHO = "t <t@t> 0 +0000";
-
-// Whether a fetch's want/have walk, gc's marking and a push's check run in the Rust, where V8 cannot count them.
-const RUST = inForce.mode !== "ts";
 
 // On from the start: V8 counts blocks only in functions compiled after it is.
 const session = new Session();
@@ -84,21 +85,12 @@ describe("work per byte of hostile input", () => {
     const one = await push(1, 20_000);
     const many = await push(1000, 20_000);
 
-    if (!RUST) {
-      // Each command beyond the first costs its ref's lookups, not another walk of the tree.
-      assert.ok(many.blocks < 2 * one.blocks, `${one.blocks} blocks for 1 command, ${many.blocks} for 1,000`);
-      assert.deepEqual([one.work, many.work], [0, 0]);
-
-      return;
-    }
-
     // The Rust walks the tree once, and each command beyond the first costs its root, its commit
     // and its two names.
     assert.ok(many.work < 2 * one.work, `the Rust's work: ${one.work} for 1 command, ${many.work} for 1,000`);
 
     // What its driver does for each command does not grow with the tree: 1,000 commands on it
-    // cost the JavaScript about what they cost on a tree of 2 entries, and one walk of it (the
-    // TypeScript's, under both).
+    // cost the JavaScript about what they cost on a tree of 2 entries.
     const small = await push(1000, 2);
 
     assert.ok(many.blocks < 1.5 * small.blocks + one.blocks, `${many.blocks} blocks for 1,000 commands on 20,000 entries, ${small.blocks} on 2, ${one.blocks} for one`);
@@ -132,9 +124,7 @@ describe("work per byte of hostile input", () => {
     const whole = await push(30);
 
     assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
-
-    if (RUST) assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
-    else assert.deepEqual([half.work, whole.work], [0, 0]);
+    assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
   });
 
   it("a fetch's selection over many paths to the same commits and trees reads each once: 2^30 paths cost twice what 2^15 do", { timeout: 120_000 }, async () => {
@@ -186,9 +176,7 @@ describe("work per byte of hostile input", () => {
     const whole = await fetched(30);
 
     assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
-
-    if (RUST) assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
-    else assert.deepEqual([half.work, whole.work], [0, 0]);
+    assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
   });
 
   it("a fetch's negotiation is linear: two unrelated histories whose dates lie, at two sizes", { timeout: 120_000 }, async () => {
@@ -216,7 +204,7 @@ describe("work per byte of hostile input", () => {
 
         assert.equal(value.objects, nb + 1, "b's commits and its one tree: nothing left out");
         // The have and the want are the refs' own: each walk takes the two refs and reads no commit.
-        assert.equal(walkWork() - before, RUST ? 4 : 0);
+        assert.equal(walkWork() - before, 4);
 
         return blocks;
       } finally {
@@ -275,7 +263,7 @@ describe("work per byte of hostile input", () => {
 
     // The Rust's: one ref, each commit answered once, and each parent line read once (none for the
     // first commit, one for the second, two for each after): 1 + 1,000 + 1,997, and 1 + 2,000 + 3,997.
-    assert.deepEqual([small.work, large.work], RUST ? [2998, 5998] : [0, 0]);
+    assert.deepEqual([small.work, large.work], [2998, 5998]);
   });
 
   it("gc's marking is linear: a history of commits each with a tree and a file of its own, beside a deleted branch, at two sizes", { timeout: 120_000 }, async () => {
@@ -325,7 +313,7 @@ describe("work per byte of hostile input", () => {
     // The count holds the marking to reading nothing twice and asking of no object twice; what a
     // verdict costs inside the core (one lookup in the walk's set) it does not see: the core's
     // benchmark of that set does (scripts/bench-idmap.sh).
-    assert.deepEqual([small.work, large.work], RUST ? [5000 + 3003, 10_000 + 6003] : [0, 0]);
+    assert.deepEqual([small.work, large.work], [5000 + 3003, 10_000 + 6003]);
   });
 
   it("the moves of one push share their walks, and each is still judged on its own", async () => {

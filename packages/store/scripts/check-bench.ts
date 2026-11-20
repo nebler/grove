@@ -1,6 +1,5 @@
-// A push's check before its ref moves (format/checked.ts), through the TypeScript's and through the
-// Rust's, on a first push of about 50,000 objects. scripts/bench-check.sh runs it; each run is a
-// fresh process.
+// A push's check before its ref moves (format/checked.ts) on a first push of about 50,000 objects.
+// scripts/bench-check.sh runs it; each run is a fresh process.
 //
 //   check-bench.ts make <file>    writes the store: 12,000 commits on main made by git fast-import,
 //                                 each changing one of 200 files in 20 directories (so each brings a
@@ -8,24 +7,22 @@
 //                                 with the first commit's, within a push's 50,000), pushed as one
 //                                 pack through Repository.receive with no ref to move, so that every
 //                                 object is stored in quarantine, saved to <file>
-//   check-bench.ts run <file> ts|rust
-//                                 reads <file> into memory, holds every object as the push's own
+//   check-bench.ts run <file>     reads <file> into memory, holds every object as the push's own
 //                                 (PushedObjects, as the push read its pack), and moves main to the
-//                                 tip through moveRefs with that check: once timed; and once, on
-//                                 another copy, to measure what the TypeScript's graph holds when its
-//                                 check is settled, after a forced collection, above the same before.
-//                                 Prints one line of JSON.
-//   check-bench.ts own <file>     the Rust's check's own bytes at their largest: the least `maxBytes`
-//                                 its check settles within, found by halving, each on a fresh copy.
+//                                 tip through moveRefs: once timed; and once, on another copy, to
+//                                 measure what the heap holds when the check is settled, after a
+//                                 forced collection, above the same before. Prints one line of JSON.
+//   check-bench.ts own <file>     the check's own bytes at their largest: the least `maxBytes` its
+//                                 check settles within, found by halving, each on a fresh copy.
 //
 // Node 24's `process.memoryUsage()` does not count what the addon tells V8 of, so the Rust's own
 // bytes are found apart. Run with node --expose-gc.
 import { existsSync } from "node:fs";
 import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
-import { CHECK_BYTES, type NewChecks, rustChecks, tsChecks } from "../src/format/checked.js";
+import { addon, checksOf } from "../src/format/addon.js";
+import { CHECK_BYTES, type NewChecks, checks, rustChecks } from "../src/format/checked.js";
 import type { ObjectType } from "../src/format/objects.js";
-import { checksOf } from "../src/format/switch.js";
 import { decompress } from "../src/format/zlib.js";
 import { unmetered } from "../src/meter.js";
 import { type RefResult, moveRefs } from "../src/refs.js";
@@ -33,9 +30,9 @@ import { Git } from "../test/oracle.js";
 import { newRepo } from "../test/repos.js";
 import { memorySql } from "../test/sqlite.js";
 
-const [what, file, mode] = process.argv.slice(2);
+const [what, file] = process.argv.slice(2);
 
-if ((what !== "make" && what !== "run" && what !== "own") || file === undefined || (what === "run" && mode !== "ts" && mode !== "rust")) throw new Error("usage: check-bench.ts make|own <file>, or run <file> ts|rust");
+if ((what !== "make" && what !== "run" && what !== "own") || file === undefined) throw new Error("usage: check-bench.ts make|run|own <file>");
 
 const gc = globalThis.gc;
 
@@ -114,8 +111,7 @@ async function held(): Promise<number> {
 
 const MIB = 2 ** 20;
 
-async function run(from: string, which: "ts" | "rust") {
-  const checks: NewChecks = which === "ts" ? tsChecks : rustChecks(checksOf(await import("grove-format-napi")), () => {});
+async function run(from: string) {
   // Untimed: the store read and the push's objects held, before the clock starts.
   const { sql, tip, pushed, objects } = await loaded(from);
 
@@ -134,7 +130,6 @@ async function run(from: string, which: "ts" | "rust") {
     const inner = checks();
 
     return {
-      mode: inner.mode,
       check: async (store, root, old) => {
         const r = await inner.check(store, root, old);
 
@@ -152,13 +147,13 @@ async function run(from: string, which: "ts" | "rust") {
 
   await new Db(again.sql, unmetered()).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: again.tip }], again.pushed, measuring));
 
-  console.log(JSON.stringify({ mode: which, ms: Math.round(ms), objects, heldMiB: Number(((atSettled - before) / MIB).toFixed(1)) }));
+  console.log(JSON.stringify({ ms: Math.round(ms), objects, heldMiB: Number(((atSettled - before) / MIB).toFixed(1)) }));
 }
 
-/** The Rust's check's own bytes at their largest, as counted against its limit: the least `maxBytes` its check settles within. */
+/** The check's own bytes at their largest, as counted against its limit: the least `maxBytes` its check settles within. */
 async function ownBytes(from: string): Promise<number> {
-  const checks = checksOf(await import("grove-format-napi"));
-  const fits = async (maxBytes: number) => (await moved(from, rustChecks(checks, () => {}, maxBytes))).every((r) => r.ok);
+  const newCheck = checksOf(addon);
+  const fits = async (maxBytes: number) => (await moved(from, rustChecks(newCheck, () => {}, maxBytes))).every((r) => r.ok);
   let [low, high] = [0, CHECK_BYTES];
 
   while (high - low > 1024) {
@@ -172,5 +167,5 @@ async function ownBytes(from: string): Promise<number> {
 }
 
 if (what === "make") await make(file);
-else if (what === "run" && (mode === "ts" || mode === "rust")) await run(file, mode);
+else if (what === "run") await run(file);
 else console.log(JSON.stringify({ checkMiB: Number(((await ownBytes(file)) / MIB).toFixed(2)) }));

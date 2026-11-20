@@ -1,11 +1,27 @@
-// Calls into the addon as the store makes them: the store's limits as the core takes them, the
-// addon's errors as the store's, its bytes viewed as Buffers, and its walks, checks and selections
-// as the drivers take them.
-import { InputError, LimitError } from "../../errors.js";
-import type { NewCheck } from "../checked.js";
-import type { NewWalk } from "../reached.js";
-import type { NewSelect } from "../selected.js";
-import type { Addon } from "./mode.js";
+// The store's one link to the Rust format layer's Node addon (`grove-format-napi`): every
+// wrapper and walk driver calls through here, and nothing else in the store imports the addon.
+// A start without a loadable addon fails at once with one line naming `scripts/build-addon.sh`.
+import { InputError, LimitError } from "../errors.js";
+import type { NewCheck } from "./checked.js";
+import type { ObjectType } from "./objects.js";
+import type { NewWalk } from "./reached.js";
+import type { NewSelect } from "./selected.js";
+
+export type Addon = typeof import("grove-format-napi");
+
+/** A special file in a tree whose blob git's strict fsck checks. */
+export type SpecialFile = "gitmodules" | "gitattributes";
+
+async function loaded(): Promise<Addon> {
+  try {
+    return await import("grove-format-napi");
+  } catch (e) {
+    throw new Error("the Node addon did not load: build it with scripts/build-addon.sh", { cause: e });
+  }
+}
+
+/** The Node addon, loaded once as this module loads. */
+export const addon: Addon = await loaded();
 
 /** The most a JavaScript number counts exactly: what the store's "no limit" (Infinity) becomes for the core, which takes no infinity. */
 export const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
@@ -15,26 +31,21 @@ const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
 
 /**
  * A store's setting as the core takes it. The addon refuses a limit that is not a whole number,
- * or past what its field holds (napi.bad_number), and stays strict. A fraction is floored here:
- * every size and count the store compares with a limit is a whole number, so one is within 2.5
- * exactly when it is within 2, as the TypeScript finds it. A setting larger than the core takes,
- * Infinity included, is clamped to the largest it takes, which no read can reach: no JavaScript
- * number counts bytes exactly past 2^53 - 1, and no pack's header counts more than 2^32 - 1
- * objects. A negative or NaN setting is left for the addon to refuse.
+ * or past what its field holds (`napi.bad_number`), and stays strict. A fraction is floored here:
+ * every size and count the store compares with a limit is a whole number. A setting larger than
+ * the core takes, Infinity included, is clamped to the largest it takes, which no read can reach.
+ * A negative or NaN setting is left for the addon to refuse.
  */
 export const bytesLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_BYTES);
 
 export const objectsLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_OBJECTS);
 
 /**
- * An error the addon threw as the store's own, as the TypeScript's would be, by whose fault the
- * core says it is (`blame`): a limit's, a LimitError; the pusher's input, an InputError; each
- * with the Rust's message and its `code`. The host's own (memory the host could not give, a
- * panic, a reader thrown away after one, an invariant the core found broken, zlib failing to
- * compress, a value the addon could not take), whatever code it travels under, stays the addon's
- * Error, which a push reports as a pack that could not be stored and logs. napi's own errors,
- * for an argument of the wrong type (`InvalidArg`, `StringExpected`), have no `blame`: they are a
- * bug of this store, never the pusher's input, and are thrown as they are.
+ * An error the addon threw as the store's own, by whose fault the core says it is (`blame`): a
+ * limit's becomes a LimitError, the caller's input an InputError, each keeping the Rust's message
+ * and `code`. The host's own (out of memory, a panic, a closed handle, a broken invariant, a
+ * failed deflate, or a bad argument number) stays the addon's Error. napi's own type errors have
+ * no `blame` and stay as they are, never blamed on input.
  */
 export function translated(error: Error): Error {
   if (!("code" in error) || !("blame" in error)) return error;
@@ -60,11 +71,45 @@ export function rustCall<T>(call: () => T): T {
 /** A view of `bytes` as a Buffer, not a copy. */
 export const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
+/** A check through the addon: the problem's text, or null; memory or a panic is thrown, never a problem. */
+function rustProblem(check: () => void): string | null {
+  try {
+    check();
+
+    return null;
+  } catch (e) {
+    const error = translated(e instanceof Error ? e : new Error(String(e)));
+
+    if (error instanceof InputError) return error.message;
+
+    throw error;
+  }
+}
+
+/** The SHA-1 id of a git object of type `kind` with content `data`. */
+export function hashObject(kind: ObjectType, data: Uint8Array): string {
+  return rustCall(() => addon.hashObject(kind, data));
+}
+
+/** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
+export function fsckObject(type: ObjectType, data: Buffer): string | null {
+  return rustProblem(() => addon.checkObject(type, data));
+}
+
+/** What a .gitmodules or .gitattributes says that git refuses, or null. */
+export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | null {
+  return rustProblem(() => addon.checkSpecial(kind, blob));
+}
+
+/** Whether a filesystem reads `name` as `.git`. */
+export function isDotGit(name: Buffer): boolean {
+  return rustCall(() => addon.isDotGit(name));
+}
+
 /**
- * A binding's walks as reached.ts's driver takes them: each call's error made the store's
- * (`translated`), so that a walk past its memory is a LimitError, and a stored commit or tag it
- * cannot read an InputError with the core's code (`walk.bad_commit`, `walk.bad_tag`), which refuses
- * that fetch with git's ERR line, as a limit does.
+ * A binding's walks as reached.ts's and marked.ts's drivers take them: each call's error made the
+ * store's (`translated`), so that a walk past its memory is a LimitError, and a stored object it
+ * cannot read an InputError with the core's code.
  */
 export const walksOf =
   (binding: Pick<Addon, "ReachWalk">): NewWalk =>
@@ -115,9 +160,6 @@ export const selectsOf =
       ids: () => rustCall(() => walk.ids()),
       answer: (answers) => rustCall(() => walk.answer(answers)),
       page: (ids, last) => rustCall(() => walk.page(ids, last)),
-      selected: () => rustCall(() => walk.selected()),
-      known: () => rustCall(() => walk.known()),
-      counts: () => rustCall(() => walk.counts()),
       work: () => rustCall(() => walk.work()),
       close: () => rustCall(() => walk.close()),
       plan: (thin) => {

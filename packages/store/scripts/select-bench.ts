@@ -1,6 +1,6 @@
-// A fetch's choice of what to send and its plan (`selected`, format/switch/select.ts) through the
-// implementation GROVE_FORMAT chooses, over the store walk-bench.ts makes (51,000 commits, each
-// with a tree and a blob of its own). scripts/bench-select.sh runs it; each run is a fresh process.
+// A fetch's choice of what to send and its plan (`selected`, format/selected.ts) over the store
+// walk-bench.ts makes (51,000 commits, each with a tree and a blob of its own).
+// scripts/bench-select.sh runs it; each run is a fresh process.
 //
 //   select-bench.ts run <file> clone|fetch   reads <file> into memory and chooses three times: a
 //                               clone of main, or a fetch of main by a client that has the commit
@@ -9,15 +9,15 @@
 //                               measure what is held once the plan is made, as the pack begins to
 //                               stream, after a forced collection, above the same before. Prints
 //                               one line of JSON.
-//   select-bench.ts own <file> clone|fetch   the Rust's selection's and plan's own bytes at their
-//                               largest, the least `maxBytes` the choice finishes within, found by
-//                               halving, which the heap does not hold.
+//   select-bench.ts own <file> clone|fetch   the selection's and plan's own bytes at their largest,
+//                               the least `maxBytes` the choice finishes within, found by halving,
+//                               which the heap does not hold.
 //
 // Run with node --expose-gc.
 import { LimitError } from "../src/errors.js";
+import { addon, selectsOf } from "../src/format/addon.js";
 import { parseCommit } from "../src/format/objects.js";
-import { SELECT_BYTES, rustSelected } from "../src/format/selected.js";
-import { inForce, selected, selectsOf } from "../src/format/switch.js";
+import { SELECT_BYTES, rustSelected, selected } from "../src/format/selected.js";
 import type { Sql } from "../src/sql.js";
 import { dbOf, meterOf } from "../test/repos.js";
 import { memorySql } from "../test/sqlite.js";
@@ -96,14 +96,14 @@ async function run(from: string) {
   const atMade = await held();
 
   p.close();
-  console.log(JSON.stringify({ mode: inForce.mode, kind, ms: Math.round(ms), ...counts, heldMiB: Number(((atMade - before) / MIB).toFixed(1)) }));
+  console.log(JSON.stringify({ kind, ms: Math.round(ms), ...counts, heldMiB: Number(((atMade - before) / MIB).toFixed(1)) }));
 }
 
-/** The Rust's choice's own bytes at their largest, as counted against its limit: the least `maxBytes` it finishes within. */
+/** The choice's own bytes at their largest, as counted against its limit: the least `maxBytes` it finishes within. */
 async function ownBytes(from: string): Promise<number> {
   const sql = memorySql({ from });
   const [wants, common] = await asked(sql);
-  const selects = selectsOf(await import("grove-format-napi"));
+  const selects = selectsOf(addon);
 
   const fits = async (maxBytes: number) => {
     try {

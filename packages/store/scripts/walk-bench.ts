@@ -1,6 +1,6 @@
-// A fetch's want/have walk (`reached`, format/reached.ts) through the implementation GROVE_FORMAT
-// chooses, over a store of 51,000 commits, for an id no ref reaches, so that it reads the whole
-// history. scripts/bench-walk.sh runs it; each run is a fresh process.
+// A fetch's want/have walk (`reached`, format/reached.ts) over a store of 51,000 commits, for an
+// id no ref reaches, so that it reads the whole history. scripts/bench-walk.sh runs it; each run
+// is a fresh process.
 //
 //   walk-bench.ts make <file>   writes the store: 50,000 commits on main made by git fast-import,
 //                               every 50th a merge of a side commit, pushed through
@@ -10,16 +10,15 @@
 //                               to measure what it holds when its last statement runs, after a
 //                               forced collection, above the same before the walk. Prints one
 //                               line of JSON.
-//   walk-bench.ts own <file>    the Rust's walk's own bytes at their largest (`ownBytes`), in a
-//                               process of its own, since it walks some twenty times.
+//   walk-bench.ts own <file>    the walk's own bytes at their largest (`ownBytes`), in a process
+//                               of its own, since it walks some twenty times.
 //
-// What is held at the last statement is the heap and the external memory in use: for `ts` the
-// walk's Set of hex ids and its levels. For `rust` the walk's own bytes are found apart
-// (`ownBytes`), as the heap does not hold them. Run with node --expose-gc.
+// The walk's own bytes are found apart (`ownBytes`), as the heap does not hold them. Run with
+// node --expose-gc.
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
-import { WALK_BYTES, rustReached } from "../src/format/reached.js";
-import { inForce, reached, walksOf } from "../src/format/switch.js";
+import { addon, walksOf } from "../src/format/addon.js";
+import { WALK_BYTES, reached, rustReached } from "../src/format/reached.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "../test/oracle.js";
 import { dbOf, newRepo } from "../test/repos.js";
@@ -148,7 +147,7 @@ async function run(from: string) {
   });
 
   await reached(dbOf(measured.sql), target);
-  console.log(JSON.stringify({ mode: inForce.mode, ms: Math.round(ms), statements, heldMiB: Number(((atLast - before) / MIB).toFixed(1)) }));
+  console.log(JSON.stringify({ ms: Math.round(ms), statements, heldMiB: Number(((atLast - before) / MIB).toFixed(1)) }));
 }
 
 /**
@@ -157,7 +156,7 @@ async function run(from: string) {
  * addon tells V8 of (napi_adjust_external_memory), so the heap and external memory leave it out.
  */
 async function ownBytes(sql: Sql, target: string[]): Promise<number> {
-  const walks = walksOf(await import("grove-format-napi"));
+  const walks = walksOf(addon);
 
   const fits = (maxBytes: number) =>
     rustReached(walks, () => {}, maxBytes)(dbOf(sql), target).then(

@@ -1,51 +1,32 @@
-// A fetch's want/have walk (format/reached.ts), the TypeScript's against the Rust's, on one
-// database: for each walk a fetch makes (a clone, an incremental fetch, haves the server lacks, a
-// want no ref reaches, a tag of a tag, a budget that runs out in the middle of a level, and the
-// two walks of one fetch sharing a nearly spent budget) the two reach the same targets, leave
-// the same on every counter of the meter and issue the same statements with the same arguments
-// in the same order, which `both` cannot see (it answers the TypeScript's walk with the Rust's
-// rows), and what they reach is written out. Skipped, saying so,
-// until scripts/build-addon.sh has built the addon. A step of large commits, answered in calls of
-// at most RUN_BYTES. And the stored data the two read otherwise, which only a database written by
-// hand holds (a push refuses each), and a walk past the Rust's memory: under GROVE_FORMAT=both
-// each test of them is one of the differences docs/development.md lists in its table.
+// A fetch's want/have walk (format/reached.ts): every walk a fetch makes (a clone, an incremental
+// fetch, haves the server lacks, a want no ref reaches, a tag of a tag, a budget that runs out in
+// the middle of a level, and the two walks of one fetch sharing a nearly spent budget), the walk
+// past its memory, closing on every path, a step of large commits answered in calls of at most
+// RUN_BYTES, and unusual stored data judged against git's `rev-list --all`.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
 import { Db, RUN_BYTES } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
+import { addon, fsckObject, walksOf } from "../src/format/addon.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
-import { type Reached, WALK_BYTES, rustReached, tsReached } from "../src/format/reached.js";
-import { answerBytes, bothReached, differences, fsckObject, inForce, walksOf } from "../src/format/switch.js";
+import { type Reached, WALK_BYTES, rustReached } from "../src/format/reached.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
-import type { Row, Sql, SqlValue } from "../src/sql.js";
+import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-const addonBuilt = existsSync(new URL("../../../crates/format-napi/grove-format.node", import.meta.url));
-const addon = addonBuilt ? await import("grove-format-napi") : undefined;
-const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
-
-// Where the Rust refuses what the TypeScript passes over, what a test expects depends on which runs.
-const RUST = inForce.mode !== "ts";
-
 const WHO = "t <t@t> 0 +0000";
 
-/**
- * What a run of walks on one meter came to: what each reached, sorted, or what it threw; what the
- * meter had left; and every statement the walks issued, its text and its arguments, in order, so
- * that two walks that answer alike but query otherwise (in another order, or more often) differ.
- */
 interface Walked {
   found: (string[] | string)[];
   left: Allowance;
   statements: string[];
+  work: number;
 }
 
 /** `sql`, writing each statement it runs into `log`. */
@@ -58,41 +39,32 @@ const logging = (sql: Sql, log: string[]): Sql => ({
   transaction: (fn) => sql.transaction(fn),
 });
 
-/** `targets`, one walk each, in turn on one meter of `allowance`, by `reached`. */
-async function walks(sql: Sql, allowance: Partial<Allowance>, targets: string[][], reached: Reached): Promise<Walked> {
+/** `targets`, one walk each, in turn on one meter of `allowance`. */
+async function walks(sql: Sql, allowance: Partial<Allowance>, targets: string[][]): Promise<Walked> {
   const meter = meterOf(allowance);
   const statements: string[] = [];
   const d = dbOf(logging(sql, statements), meter);
   const found: (string[] | string)[] = [];
+  let work = 0;
+
+  const walk = rustReached(walksOf(addon), (w) => {
+    work += w;
+  });
 
   for (const t of targets) {
     try {
-      found.push([...(await reached(d, t))].toSorted());
+      found.push([...(await walk(d, t))].toSorted());
     } catch (e) {
       found.push(`throws ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
-  return { found, left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") }, statements };
-}
-
-/** The same walks by the TypeScript and by the Rust, each on a meter of its own, and the Rust's work. */
-async function bothWays(sql: Sql, allowance: Partial<Allowance>, targets: string[][]) {
-  if (!addon) throw new Error("the addon is not built");
-
-  let work = 0;
-  const ts = await walks(sql, allowance, targets, tsReached);
-
-  const rust = await walks(sql, allowance, targets, rustReached(walksOf(addon), (w) => {
-    work += w;
-  }));
-
-  return { ts, rust, work };
+  return { found, left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") }, statements, work };
 }
 
 const sorted = (...ids: string[]) => ids.toSorted();
 
-describe("the want/have walk, the TypeScript's and the Rust's", { skip: needsAddon }, () => {
+describe("the want/have walk", () => {
   let git: Git;
   let sql: Sql;
   let at: (rev: string) => string;
@@ -134,65 +106,54 @@ describe("the want/have walk, the TypeScript's and the Rust's", { skip: needsAdd
 
   it("a clone's wants, every ref's own object: reached among the refs, no commit read", async () => {
     const wants = [at("main"), at("feature"), at("v1"), at("outer")];
-    const { ts, rust, work } = await bothWays(sql, {}, [wants]);
+    const r = await walks(sql, {}, [wants]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [sorted(...wants)]);
-    assert.equal(ts.left.reach, Infinity);
+    assert.deepEqual(r.found, [sorted(...wants)]);
+    assert.equal(r.left.reach, Infinity);
     // The four refs taken (main, feature, v1 and outer), and no answer.
-    assert.equal(work, 4);
+    assert.equal(r.work, 4);
   });
 
   it("an incremental fetch: a have below main, then main itself, on one meter", async () => {
-    const { ts, rust } = await bothWays(sql, {}, [[at("main~10")], [at("main")]]);
+    const r = await walks(sql, {}, [[at("main~10")], [at("main")]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[at("main~10")], [at("main")]]);
+    assert.deepEqual(r.found, [[at("main~10")], [at("main")]]);
   });
 
   it("haves the server lacks beside one it has: the walk goes through the whole history, and reaches the one", async () => {
     const lacks = "1".repeat(40);
-    const { ts, rust } = await bothWays(sql, {}, [[lacks, at("main~30"), "2".repeat(40)]]);
+    const r = await walks(sql, {}, [[lacks, at("main~30"), "2".repeat(40)]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[at("main~30")]]);
+    assert.deepEqual(r.found, [[at("main~30")]]);
   });
 
   it("a want no ref reaches, a deleted branch's commit: the whole history read, and not reached", async () => {
-    const { ts, rust, work } = await bothWays(sql, {}, [[gone]]);
+    const r = await walks(sql, {}, [[gone]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[]]);
+    assert.deepEqual(r.found, [[]]);
     // 4 refs, then every commit and tag the refs reach answered (66 of them), and each name read.
-    assert.ok(work > 4 + 66, String(work));
-    // The statements compared are the walk's: the refs read, and the lookups of commits and tags.
-    assert.deepEqual([ts.statements.some((q) => q.includes("FROM refs")), ts.statements.some((q) => q.includes("type IN ('commit', 'tag')"))], [true, true]);
+    assert.ok(r.work > 4 + 66, String(r.work));
+    assert.deepEqual([r.statements.some((q) => q.includes("FROM refs")), r.statements.some((q) => q.includes("type IN ('commit', 'tag')"))], [true, true]);
   });
 
   it("a tag of a tag: the inner tag, which no ref names, and its commit, which no branch has", async () => {
-    const { ts, rust } = await bothWays(sql, {}, [[inner], [at("outer^{commit}")]]);
+    const r = await walks(sql, {}, [[inner], [at("outer^{commit}")]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[inner], [at("outer^{commit}")]]);
+    assert.deepEqual(r.found, [[inner], [at("outer^{commit}")]]);
   });
 
-  it("the two walks of one fetch, a have then a want, on a budget the first nearly spends: the second runs out where the TypeScript's does", async () => {
-    // What the have's walk costs alone, read off a walk with more reach than it wants: the budget
-    // is placed by it, and what each walk reaches is written out below.
+  it("the two walks of one fetch, a have then a want, on a budget the first nearly spends: the second runs out", async () => {
     const wide = 1 << 30;
-    const cost = wide - (await walks(sql, { reach: wide }, [[at("main~50")]], tsReached)).left.reach;
-    const { ts, rust } = await bothWays(sql, { reach: cost + 50 }, [[at("main~50")], [at("main~58")]]);
+    const cost = wide - (await walks(sql, { reach: wide }, [[at("main~50")]])).left.reach;
+    const r = await walks(sql, { reach: cost + 50 }, [[at("main~50")], [at("main~58")]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[at("main~50")], []]);
-    assert.ok(ts.left.reach <= 50, String(ts.left.reach));
+    assert.deepEqual(r.found, [[at("main~50")], []]);
+    assert.ok(r.left.reach <= 50, String(r.left.reach));
   });
 });
 
-describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
+describe("the walk past its memory", () => {
   it("is refused as a limit, as the meter refuses a request, its code kept: a LimitError that git-http answers with its ERR line", async () => {
-    if (!addon) return;
-
     const sql = memorySql();
     const repo = await newRepo(sql);
 
@@ -209,47 +170,20 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
     assert.deepEqual(refused, [true, "walk.too_large", "the walk would hold over 4096 bytes"]);
     assert.equal(WALK_BYTES, 64 << 20);
   });
-
-  it("where the TypeScript's walk answers: the same walk, the Rust's past its memory, is a difference under both", async () => {
-    if (!addon) return;
-
-    const sql = memorySql();
-    const repo = await newRepo(sql);
-
-    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
-
-    // 4 KiB stands for WALK_BYTES, which only a history of millions of commits passes. Under
-    // both, the walk goes through the switch's comparison, which logs the difference.
-    const small = rustReached(walksOf(addon), () => {}, 4096);
-    const walk = inForce.mode === "both" ? bothReached(tsReached, small, differences) : small;
-    const before = differences.count;
-
-    const outcome = (reached: Reached) =>
-      reached(dbOf(sql), ["1".repeat(40)]).then(
-        (r) => [...r],
-        (e: Error) => [e instanceof LimitError, "code" in e ? e.code : "no code"],
-      );
-
-    assert.deepEqual({ ts: await outcome(tsReached), rust: await outcome(walk) }, { ts: [], rust: [true, "walk.too_large"] });
-    assert.equal(differences.count - before, inForce.mode === "both" ? 1 : 0);
-  });
 });
 
 describe("reached.ts", () => {
-  it("loads first, before any other module of the store's, under rust: it takes nothing from a module that loads the switch", { skip: needsAddon }, () => {
+  it("loads cleanly on its own before any other store module", () => {
     const loaded = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", 'const r = await import("./src/format/reached.ts"); console.log(typeof r.rustReached)'], {
       cwd: new URL("..", import.meta.url),
-      env: { ...process.env, GROVE_FORMAT: "rust" },
     });
 
     assert.equal(loaded.toString().trim(), "function");
   });
 });
 
-describe("the driver closes its walk", { skip: needsAddon }, () => {
+describe("the driver closes its walk", () => {
   it("on every path: an answer, a limit, a body the walk refuses, a database error in the middle, and the caller's meter throwing", async () => {
-    if (!addon) return;
-
     const sql = memorySql();
     const repo = await newRepo(sql);
 
@@ -306,52 +240,8 @@ describe("the driver closes its walk", { skip: needsAddon }, () => {
   });
 });
 
-describe("both's replay of the Rust's rows past its bound", { skip: needsAddon }, () => {
-  it("drops the rows, runs no TypeScript walk, logs one warning of its own code and no difference, and answers the Rust's", async () => {
-    if (!addon) return;
-
-    const sql = memorySql();
-    const repo = await newRepo(sql);
-
-    for (let i = 0; i < 30; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
-
-    let tsWalks = 0;
-
-    const ts: Reached = (d, targets) => {
-      tsWalks += 1;
-
-      return tsReached(d, targets);
-    };
-
-    const warned: string[] = [];
-
-    // Only this code: a difference an earlier test logged may arrive now, a turn late. That this
-    // logs none is the count of differences below.
-    const onWarning = (w: Error) => {
-      if ("code" in w && w.code === "GROVE_FORMAT_UNCOMPARED") warned.push(w.code);
-    };
-
-    const before = differences.count;
-    const rust = rustReached(walksOf(addon), () => {});
-    const target = "1".repeat(40);
-
-    process.on("warning", onWarning);
-
-    try {
-      // The 30 commits' lookups are some thousands of bytes of rows: past 1,000, within 1 MiB.
-      const over = await bothReached(ts, rust, differences, 1000)(dbOf(sql), [target]);
-      const within = await bothReached(ts, rust, differences, 1 << 20)(dbOf(sql), [target]);
-
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual({ over: [...over], within: [...within], tsWalks, warned, differences: differences.count - before }, { over: [], within: [], tsWalks: 1, warned: ["GROVE_FORMAT_UNCOMPARED"], differences: 0 });
-    } finally {
-      process.off("warning", onWarning);
-    }
-  });
-});
-
-describe("the want/have walk over a level of 1,000 refs", { skip: needsAddon }, () => {
-  it("a budget that runs out in the middle of a level, in its second batch of 400: both stop at the same row", async () => {
+describe("the want/have walk over a level of 1,000 refs", () => {
+  it("a budget that runs out in the middle of a level, in its second batch of 400", async () => {
     const sql = memorySql();
     await newRepo(sql);
 
@@ -364,20 +254,18 @@ describe("the want/have walk over a level of 1,000 refs", { skip: needsAddon }, 
 
     const sizes = await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type = 'commit'");
     const half = Math.floor((sizes[0]?.n ?? 0) / 2);
-    const { ts, rust } = await bothWays(sql, { reach: half }, [["1".repeat(40)]]);
+    const r = await walks(sql, { reach: half }, [["1".repeat(40)]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[]]);
+    assert.deepEqual(r.found, [[]]);
     // Spent: what is left is less than the next commit would cost.
-    assert.ok(ts.left.reach < 200, String(ts.left.reach));
+    assert.ok(r.left.reach < 200, String(r.left.reach));
   });
 });
 
-describe("a step of large commits", { skip: needsAddon }, () => {
+describe("a step of large commits", () => {
   /**
    * An octopus merge of 24 commits whose messages are 1 MiB each and one of 9 MiB, which a ref
-   * names: a walk for an id no ref reaches reads all 25 in one step of the Rust's walk, 33 MiB of
-   * bodies, past RUN_BYTES (8 MiB).
+   * names: a walk for an id no ref reaches reads all 25 in one step, 33 MiB of bodies, past RUN_BYTES.
    */
   async function octopus() {
     const sql = memorySql();
@@ -400,8 +288,6 @@ describe("a step of large commits", { skip: needsAddon }, () => {
   }
 
   it("is answered in several calls, each holding at most RUN_BYTES of records, and a body larger than that in a call of its own", async () => {
-    if (!addon) return;
-
     const { sql } = await octopus();
     const sizes: number[] = [];
     const newWalk = walksOf(addon);
@@ -430,8 +316,6 @@ describe("a step of large commits", { skip: needsAddon }, () => {
   // them into calls after: so the order is watched, a body as the database yields it and an
   // answer as the walk is given one.
   it("is answered as the bodies come: no more than 8 bodies are read between two answers, and all but the last answer come before the last body", async () => {
-    if (!addon) return;
-
     const { sql } = await octopus();
     const events: string[] = [];
     const newWalk = walksOf(addon);
@@ -471,19 +355,16 @@ describe("a step of large commits", { skip: needsAddon }, () => {
     assert.deepEqual({ bodies: events.filter((e) => e === "body").length, early: answersBeforeIt >= 4 }, { bodies: 26, early: true });
   });
 
-  it("reaches what the TypeScript reaches and leaves every counter as it does", async () => {
+  it("reaches a parent of the octopus merge and not an unknown id", async () => {
     const { sql, parents } = await octopus();
-    const { ts, rust } = await bothWays(sql, {}, [["1".repeat(40)], [parents[3] ?? ""]]);
+    const r = await walks(sql, {}, [["1".repeat(40)], [parents[3] ?? ""]]);
 
-    assert.deepEqual(rust, ts);
-    assert.deepEqual(ts.found, [[], [parents[3]]]);
+    assert.deepEqual(r.found, [[], [parents[3]]]);
   });
 });
 
-// Data a push refuses, written into the database by hand, as only old stored data could hold it:
-// the Rust's walk refuses the fetch, as git's rev-list refuses the repository; the TypeScript's
-// passes over the object.
-describe("stored data the two walks read otherwise", { skip: needsAddon }, () => {
+// Data a push refuses, written into the database by hand, judged against git's `rev-list --all`.
+describe("unusual stored data in the want/have walk, judged by git", () => {
   /**
    * A repository of three commits on main, and `bad` stored (its type, its body) with a ref at it:
    * a walk for the first commit reads every object of the first level, `bad` among them, before it
@@ -541,27 +422,19 @@ describe("stored data the two walks read otherwise", { skip: needsAddon }, () =>
     }
   }
 
-  /**
-   * What each walk makes of a fetch's `want` over `sql`, called directly, so that under `both` no
-   * difference is logged for it: whether it reached the want, or the refusal's code. For the
-   * cases of a row beyond its first, which a fetch through the store tests.
-   */
-  async function walkedDirectly(sql: Sql, want: string): Promise<{ ts: string; rust: string }> {
-    if (!addon) throw new Error("the addon is not built");
+  const walkDirectly: Reached = rustReached(walksOf(addon), () => {});
 
-    const outcome = (reached: Reached) =>
-      reached(dbOf(sql), [want]).then(
-        (r) => (r.has(want) ? "reached" : "not reached"),
-        (e: Error) => `refused: ${"code" in e ? String(e.code) : e.message}`,
-      );
-
-    return { ts: await outcome(tsReached), rust: await outcome(rustReached(walksOf(addon), () => {})) };
+  async function walkedDirectly(sql: Sql, want: string): Promise<string> {
+    return walkDirectly(dbOf(sql), [want]).then(
+      (r) => (r.has(want) ? "reached" : "not reached"),
+      (e: Error) => `refused: ${"code" in e ? String(e.code) : e.message}`,
+    );
   }
 
   const TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
   const commitOf = (...lines: string[]) => Buffer.from(`${lines.join("\n")}\nauthor ${WHO}\ncommitter ${WHO}\n\nm\n`);
 
-  it("a ref at a tag without object and type lines, a want below another ref: git's rev-list refuses the repository, the Rust refuses the fetch, the TypeScript passes over the tag; the same for a tag of a bad type, a space after its type, or CR line ends, which the TypeScript follows", async () => {
+  it("a ref at a tag without object and type lines, a want below another ref: git's rev-list refuses the repository, as grove does; the same for a tag of a bad type, a space after its type, or CR line ends", async () => {
     const body = Buffer.from("tag v\n\nm\n");
     const { repo, first, bad } = await withBad("tag", body);
 
@@ -576,21 +449,16 @@ describe("stored data the two walks read otherwise", { skip: needsAddon }, () =>
     for (const other of others) {
       const { sql: otherSql, first: f } = await withBad("tag", other);
 
-      verdicts.push({ git: gitsVerdict("tag", other), push: fsckObject("tag", other) !== null, walks: await walkedDirectly(otherSql, f) });
+      verdicts.push({ git: gitsVerdict("tag", other), push: fsckObject("tag", other) !== null, walk: await walkedDirectly(otherSql, f) });
     }
 
     assert.deepEqual(
       { git: gitsVerdict("tag", body), push: fsckObject("tag", body) !== null, grove: await fetched(repo, first) },
-      { git: "fatal: bad object refs/tags/bad", push: true, grove: RUST ? `refused: walk.bad_tag: tag ${bad}: no object and type lines` : "a pack" },
+      { git: "fatal: bad object refs/tags/bad", push: true, grove: `refused: walk.bad_tag: tag ${bad}: no object and type lines` },
     );
-    assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walks: { ts: "reached", rust: "refused: walk.bad_tag" } })));
+    assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walk: "refused: walk.bad_tag" })));
   });
 
-  /**
-   * git's verdict on a repository of one commit and a ref, `refs/tags/bad`, at an object of `type`
-   * whose body `bodyOf` makes of that commit's id, with no branch: the ids `rev-list --all` lists,
-   * the commit's among them where git follows the bad object to it.
-   */
   function gitLists(type: "tag" | "commit", bodyOf: (commit: string) => Buffer): string[] {
     const other = new Git();
 
@@ -609,11 +477,10 @@ describe("stored data the two walks read otherwise", { skip: needsAddon }, () =>
     }
   }
 
-  it("a ref at a commit whose parent line is in uppercase, the want its parent, which no other ref reaches: git and the Rust reach it and send the pack, the TypeScript takes the line for an id no object has; the same for a tag's object line", async () => {
+  it("a ref at a commit whose parent line is in uppercase, the want its parent, which no other ref reaches: git and grove reach it and send the pack; the same for a tag's object line", async () => {
     const upperCommit = (c: string) => commitOf(`tree ${TREE}`, `parent ${c.toUpperCase()}`);
     const upperTag = (c: string) => Buffer.from(`object ${c.toUpperCase()}\ntype commit\ntag v\ntagger ${WHO}\n\nm\n`);
 
-    /** A repository whose only ref is at the object `bodyOf` makes of its one commit's id, and that commit. */
     async function upper(type: "tag" | "commit", bodyOf: (commit: string) => Buffer) {
       const sql = memorySql();
       const repo = await newRepo(sql);
@@ -634,18 +501,18 @@ describe("stored data the two walks read otherwise", { skip: needsAddon }, () =>
         git: gitLists("commit", upperCommit),
         push: fsckObject("commit", upperCommit(commit)) !== null,
         grove: await fetched(repo, commit),
-        tag: { git: gitLists("tag", upperTag), push: fsckObject("tag", upperTag(commit)) !== null, walks: await walkedDirectly(tagged.sql, tagged.commit) },
+        tag: { git: gitLists("tag", upperTag), push: fsckObject("tag", upperTag(commit)) !== null, walk: await walkedDirectly(tagged.sql, tagged.commit) },
       },
       {
         git: ["the bad object", "the commit"],
         push: true,
-        grove: RUST ? "a pack" : `refused: no code: not our ref ${commit}`,
-        tag: { git: ["the commit"], push: true, walks: { ts: "not reached", rust: "reached" } },
+        grove: "a pack",
+        tag: { git: ["the commit"], push: true, walk: "reached" },
       },
     );
   });
 
-  it("a ref at a commit whose parent line is not hex, a want below another ref: git's rev-list refuses the repository, the Rust refuses the fetch, the TypeScript takes the line for an id no object has; the same for a tree line not hex, a parent line with bytes after its id, or CR line ends", async () => {
+  it("a ref at a commit whose parent line is not hex, a want below another ref: git's rev-list refuses the repository, as grove does; the same for a tree line not hex, a parent line with bytes after its id, or CR line ends", async () => {
     const body = commitOf(`tree ${TREE}`, `parent ${"z".repeat(40)}`);
     const { repo, first, bad } = await withBad("commit", body);
     const others = [commitOf(`tree ${"z".repeat(40)}`), commitOf(`tree ${TREE}`, `parent ${first}x`), Buffer.from(commitOf(`tree ${TREE}`).toString().replaceAll("\n", "\r\n"))];
@@ -655,107 +522,13 @@ describe("stored data the two walks read otherwise", { skip: needsAddon }, () =>
     for (const other of others) {
       const { sql: otherSql, first: f } = await withBad("commit", other);
 
-      verdicts.push({ git: gitsVerdict("commit", other), push: fsckObject("commit", other) !== null, walks: await walkedDirectly(otherSql, f) });
+      verdicts.push({ git: gitsVerdict("commit", other), push: fsckObject("commit", other) !== null, walk: await walkedDirectly(otherSql, f) });
     }
 
     assert.deepEqual(
       { git: gitsVerdict("commit", body), push: fsckObject("commit", body) !== null, grove: await fetched(repo, first) },
-      { git: "fatal: bad object refs/tags/bad", push: true, grove: RUST ? `refused: walk.bad_commit: commit ${bad}: commit with a bad tree or parent line at 46` : "a pack" },
+      { git: "fatal: bad object refs/tags/bad", push: true, grove: `refused: walk.bad_commit: commit ${bad}: commit with a bad tree or parent line at 46` },
     );
-    assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walks: { ts: "reached", rust: "refused: walk.bad_commit" } })));
+    assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walk: "refused: walk.bad_commit" })));
   });
 });
-
-describe("what both counts the kept rows as holding", { skip: needsAddon }, () => {
-  // The bound is on the count, so the count has to be near what is held: measured here on V8's
-  // heap after a collection, while the rows of a whole walk are kept and before the TypeScript's
-  // walk has read any. A history of both shapes: 2,000 commits in a line (a statement a row) under
-  // 4,000 read 400 a statement.
-  //
-  // Only the one direction is asserted, the one that matters: what is held is no more than twice
-  // what is counted, so the bound cannot let several times itself through. A count that is too
-  // high only makes both skip a comparison sooner. And the heap is read as the least of three
-  // readings after two collections each: under the load of the whole suite one reading once held
-  // garbage a single collection had not taken, and failed a test that asserted both directions.
-  it("is at least half of what V8 holds for them", async () => {
-    if (!addon) return;
-
-    setFlagsFromString("--expose-gc");
-
-    // SAFETY: with the flag set, a new context's global `gc` is V8's collector.
-    const collect = runInNewContext("gc") as () => void;
-    const sql = memorySql();
-
-    await newRepo(sql);
-
-    const tree = await stored(sql, "tree", encodeTree([]));
-    const commit = (parents: string[], message: string) => stored(sql, "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message }));
-    const merges: string[] = [];
-
-    for (let m = 0; m < 10; m++) {
-      const parents: string[] = [];
-
-      for (let i = 0; i < 400; i++) parents.push(await commit([], `${m} ${i}\n`));
-
-      merges.push(await commit(parents, `${m}\n`));
-    }
-
-    let tip = await commit(merges, "top\n");
-
-    for (let i = 0; i < 2000; i++) tip = await commit([tip], `line ${i}\n`);
-
-    await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", tip);
-
-    let counted = 0;
-
-    const counting: Sql = {
-      execute: async <R extends Row = Row>(query: string, ...params: SqlValue[]) => {
-        const rows = await sql.execute<R>(query, ...params);
-
-        if (!query.includes("hex(z)")) counted += answerBytes(query, params, rows);
-
-        return rows;
-      },
-      transaction: (fn) => sql.transaction(fn),
-    };
-
-    const rust = rustReached(walksOf(addon), () => {});
-    const target = ["1".repeat(40)];
-    let held = 0;
-    let start = 0;
-    let probed = false;
-
-    /** The heap in use, the least of three readings, each after two collections. */
-    const leastHeap = () => {
-      let least = Number.POSITIVE_INFINITY;
-
-      for (let i = 0; i < 3; i++) {
-        collect();
-        collect();
-        least = Math.min(least, process.memoryUsage().heapUsed);
-      }
-
-      return least;
-    };
-
-    // In the TypeScript walk's place: it runs while the rows are kept.
-    const probe: Reached = () => {
-      probed = true;
-      held = leastHeap() - start;
-
-      return Promise.resolve(new Set<string>());
-    };
-
-    // Once before, so that what a first walk leaves behind is not counted as held.
-    await rust(dbOf(sql), target);
-    start = leastHeap();
-    await bothReached(probe, rust, differences, Number.MAX_SAFE_INTEGER)(dbOf(counting), target);
-
-    const ratio = held / counted;
-
-    // A measurement, not a heap that shrank: the probe ran while the rows were kept, and read them as held.
-    assert.deepEqual([probed, held > 0], [true, true], `held ${held}`);
-    assert.ok(counted > 3 << 20 && ratio < 2, `counted ${counted} bytes, held ${held}: ${ratio.toFixed(2)} times`);
-  });
-});
-

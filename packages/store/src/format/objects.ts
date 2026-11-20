@@ -1,6 +1,5 @@
-// Git's objects: their ids, and the encodings of trees, commits and tags, read the way git reads
-// them. What makes one well formed is fsck.ts's job; these read what is there.
-import { createHash } from "node:crypto";
+// Git's object encodings for the file API and parents index: parsing and encoding trees, commits
+// and annotated tags. Object hashing and strict fsck live in the Rust addon (`addon.ts`).
 
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 
@@ -8,10 +7,6 @@ export type ObjectType = "commit" | "tree" | "blob" | "tag";
 export const ZERO = "0".repeat(40);
 
 const dec = new TextDecoder();
-
-export function hashObject(type: ObjectType, data: Uint8Array): string {
-  return createHash("sha1").update(`${type} ${data.length}\0`).update(data).digest("hex");
-}
 
 /** A tree entry as callers see it: its name as text (UTF-8; other bytes become U+FFFD). */
 export interface TreeEntry {
@@ -46,14 +41,8 @@ export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
   }
 }
 
-export const parseRawTree = (data: Uint8Array): RawEntry[] => [...rawEntries(data)];
-
-export function parseTree(data: Uint8Array): TreeEntry[] {
-  return parseRawTree(data).map((e) => ({ mode: e.mode, name: e.name.toString("utf8"), oid: e.oid }));
-}
-
 /** The key git sorts a tree's entries by: the name, with a directory's compared as if it ended in "/". */
-export const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, Buffer.from("/")]) : e.name);
+const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, Buffer.from("/")]) : e.name);
 
 /** Encodes a tree in git's order. */
 export function encodeTree(entries: RawEntry[]): Buffer {
@@ -128,21 +117,13 @@ export function encodeCommit(c: Commit): Buffer {
 
 const OBJECT_TYPES = new Set<string>(["commit", "tree", "blob", "tag"]);
 
-export const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined && OBJECT_TYPES.has(s);
+const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined && OBJECT_TYPES.has(s);
 
-export interface Tag {
-  object: string;
-  type: ObjectType;
-}
-
-/** An annotated tag's object and the type it says that is, from its first two lines as git reads them; null if they aren't there. */
-export function parseTag(data: Uint8Array): Tag | null {
+/** The object an annotated tag points at, from its first two lines as git reads them; null if they aren't there. */
+export function tagTarget(data: Uint8Array): string | null {
   const { lines } = headerOf(data);
   const object = /^object ([0-9a-f]{40})$/.exec(lines[0] ?? "")?.[1];
   const type = /^type (.*)$/.exec(lines[1] ?? "")?.[1];
 
-  return object !== undefined && isObjectType(type) ? { object, type } : null;
+  return object !== undefined && isObjectType(type) ? object : null;
 }
-
-/** The object an annotated tag points at. */
-export const tagTarget = (data: Uint8Array): string | null => parseTag(data)?.object ?? null;

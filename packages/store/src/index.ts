@@ -20,7 +20,7 @@ export type { ReceiveResult } from "./receive.js";
 
 export type { RefChange, RefMove, RefResult } from "./refs.js";
 
-export { type InForce, formatShown, inForce, validRefName } from "./format/switch.js";
+export { validRefName } from "./format/requests.js";
 
 export type { PackStream, SendOptions } from "./send.js";
 
