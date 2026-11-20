@@ -1,37 +1,27 @@
-// The interface of both bindings of grove's Rust crate: the Node addon (crates/format-napi) and the
-// WebAssembly binding (crates/format-wasm), each of which holds this file byte for byte
-// (test/bindings/interface.test.ts fails if the two differ), written by hand to match their src/lib.rs.
-// A caller cannot tell which binding it has but by the codes of the binding's own errors, `napi.*`
-// in the addon and `wasm.*` in the WebAssembly binding (below, `<binding>.*`).
+// The interface of grove's Rust crate through its Node addon (crates/format-napi), written by hand
+// to match src/lib.rs.
 //
-// An error the core or a binding made is an `Error` with the core's `code` (such as
+// An error the core or the addon made is an `Error` with the core's `code` (such as
 // `pack.bad_checksum`), `causeCode` when it wraps another error, `blame` (whose fault: `input`,
-// `limit` or `host`), `isLimit`, and the core's message. A value a binding cannot take (a number
+// `limit` or `host`), `isLimit`, and the core's message. A value the addon cannot take (a number
 // that is not a whole number from 0 to 2^53 - 1, or more than its field holds) is an `Error` whose
-// code is `<binding>.bad_number`, blamed on the host. An argument of the wrong type is an `Error`
-// with no `blame` and no `isLimit`, whose code is napi's status for it in both bindings: `InvalidArg`
-// (bytes that are not a Uint8Array, a limit that is missing), `StringExpected` (a kind, a special
-// file) or `NumberExpected` (a limit, a budget). In the addon napi's own glue makes it before the
-// addon sees the argument. The code and the absence of `blame` are what a caller may act on; the
-// message is each binding's own. Limits that are null or undefined throw the engine's `TypeError`,
-// with no code, in both. Bytes in a typed array over a SharedArrayBuffer, which
-// another thread may write, are refused by the loader (index.js, instance.js) at every export that
-// takes bytes: an `Error` whose code is `<binding>.shared_buffer`, blamed on the host, not a limit.
-//
-// What one binding's host does to it that the other's cannot: a panic in the addon is an `Error`
-// whose code is `napi.panic`; a WebAssembly instance that traps (a panic, on that target) throws
-// `wasm.trap` from the call that trapped, and `wasm.dead` from every later call on an object that
-// instance made (but `charged`, which says what it said last), and the next call gets a fresh
-// instance.
+// code is `napi.bad_number`, blamed on the host. An argument of the wrong type is an `Error` with
+// no `blame` and no `isLimit`, whose code is napi's status for it: `InvalidArg` (bytes that are
+// not a Uint8Array, a limit that is missing), `StringExpected` (a kind, a special file) or
+// `NumberExpected` (a limit, a budget). napi's own glue makes it before the addon sees the
+// argument. Limits that are null or undefined throw the engine's `TypeError`, with no code. Bytes
+// in a typed array over a SharedArrayBuffer, which another thread may write, are refused by the
+// loader (index.js) at every export that takes bytes: an `Error` whose code is
+// `napi.shared_buffer`, blamed on the host, not a limit. A panic in the addon is caught and thrown
+// as an `Error` whose code is `napi.panic`.
 
 export type Kind = "blob" | "tree" | "commit" | "tag";
 
 /**
- * The largest size a binding takes for `maxPackBytes`, `maxObjectBytes`, `maxBaseBytes` and a step's
- * `budget`: 2^53 - 1 in the addon, 2^32 - 1 in the WebAssembly binding, whose sizes are 32 bits.
- * Anything over it, `Infinity` included, is refused (`<binding>.bad_number`), never taken as the
- * largest: a caller that wants no limit clamps to this, knowingly. `maxTotalBytes` takes up to
- * 2^53 - 1 in both.
+ * The largest size the addon takes for `maxPackBytes`, `maxObjectBytes`, `maxBaseBytes` and a
+ * step's `budget`: 2^53 - 1 on 64-bit platforms. Anything over it, `Infinity` included, is refused
+ * (`napi.bad_number`), never taken as the largest: a caller that wants no limit clamps to this,
+ * knowingly. `maxTotalBytes` takes up to 2^53 - 1.
  */
 export const MAX_SIZE: number;
 
@@ -157,8 +147,7 @@ export interface Batch {
 /**
  * One object as a store keeps it: its compressed bytes (a whole entry's own stream; a delta's
  * result deflated), the delta it arrived as, and the inflated bytes of all but a blob. Every
- * buffer is JavaScript's own: the addon moves the core's vector out into it, the WebAssembly
- * binding copies it out of the module's memory.
+ * buffer is JavaScript's own: the addon moves the core's vector out into it.
  */
 export interface Ingested {
   id: string;
@@ -174,11 +163,10 @@ export interface Ingested {
 /**
  * A push's pack, read a batch at a time. It copies the pack, and holds the copy until the read
  * ends (a step returns `done`, or a call throws) or `close` is called; the addon tells V8 of it
- * meanwhile. After an error, every call throws that error again; after a batch the binding could
- * not make into JavaScript values, or a panic in the addon (code `napi.panic`), every call but
- * `charged` throws `<binding>.poisoned`. A call made while another call on the same reader runs
- * (from JavaScript that call ran, such as a setter on `Object.prototype`) throws `<binding>.busy`
- * and changes nothing.
+ * meanwhile. After an error, every call throws that error again; after a batch the addon could
+ * not make into JavaScript values, or a panic (code `napi.panic`), every call but `charged` throws
+ * `napi.poisoned`. A call made while another call on the same reader runs (from JavaScript that
+ * call ran, such as a setter on `Object.prototype`) throws `napi.busy` and changes nothing.
  */
 export class PackIngest {
   /**
@@ -198,12 +186,11 @@ export class PackIngest {
   noBase(): void;
   /**
    * The bytes the read has cost so far, as `maxTotalBytes` counts them, when a call into the reader last returned. It never throws
-   * `<binding>.poisoned` or `<binding>.closed`: a reader thrown away or closed says it too, all but what a call that panicked charged.
-   * Like every method, it throws `<binding>.busy` while another call on this reader runs. Once its WebAssembly instance trapped, it says
-   * what the reader had charged when its last call before the trap returned, as the addon's says it after a panic.
+   * `napi.poisoned` or `napi.closed`: a reader thrown away or closed says it too, all but what a call that panicked charged.
+   * Like every method, it throws `napi.busy` while another call on this reader runs.
    */
   charged(): number;
-  /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }
 
@@ -232,28 +219,28 @@ export type Scope = "history" | "everything";
  * not read or hold its body). Asking what it reached before it is done (`walk.unfinished`), asking
  * a walk over history to mark (`walk.not_everything`), a stored object `mark` refuses
  * (`walk.unfollowed`), and ids, answers or stored objects not packed as below
- * (`<binding>.bad_ids`, `<binding>.bad_answers`, `<binding>.bad_stored`) change nothing: the walk
+ * (`napi.bad_ids`, `napi.bad_answers`, `napi.bad_stored`) change nothing: the walk
  * goes on.
  *
  * Ids cross packed: 40 lowercase hex digits each, one after another, with nothing between;
- * anything else is `<binding>.bad_ids`. A batch of answers is one buffer of records, one an
+ * anything else is `napi.bad_ids`. A batch of answers is one buffer of records, one an
  * answer: the id in 40 lowercase hex digits, then one byte, `m` (no such object), `s` (the
  * caller's budget ran out at it: the walk stops there; over everything, `walk.partial`), `b` (a
  * blob, there and not read), or `c`, `r` or `t` (its body follows, a commit's, a tree's or a
  * tag's, inflated), and for a body its length in 8 bytes, a little-endian number, then the body.
  * The whole buffer is read before any answer is given: one not packed so is
- * `<binding>.bad_answers` and gives none. Stored objects to mark are one buffer of records too,
+ * `napi.bad_answers` and gives none. Stored objects to mark are one buffer of records too,
  * one an object: its id in 40 lowercase hex digits, then its type in one byte, `c`, `r`, `t` or
- * `b`; anything else is `<binding>.bad_stored`, and marks none.
+ * `b`; anything else is `napi.bad_stored`, and marks none.
  *
  * It holds at most `maxBytes` of its own; the addon tells V8 of it. After a panic in the addon
  * (`napi.panic`), or ids a step handed out that could not be made a JavaScript value, every call
- * throws `<binding>.poisoned`; a call made while another call on the same walk runs throws
- * `<binding>.busy` and changes nothing.
+ * throws `napi.poisoned`; a call made while another call on the same walk runs throws
+ * `napi.busy` and changes nothing.
  */
 export class ReachWalk {
   /**
-   * The limits come first, as a `PackIngest`'s do, then the scope (`history` if none; any other string is `<binding>.bad_scope`), then
+   * The limits come first, as a `PackIngest`'s do, then the scope (`history` if none; any other string is `napi.bad_scope`), then
    * the targets. Throws `walk.too_large` if the targets cannot be held. Over everything the targets change nothing but what `reached` is
    * asked of them: `tips` never says to stop.
    */
@@ -274,7 +261,7 @@ export class ReachWalk {
   mark(stored: Uint8Array): Uint8Array;
   /** The work done: ids taken from the refs, answers taken and names read, and gc's verdicts given (one for each stored object `mark` is asked of), which grows with the objects read and the ids they name. */
   work(): number;
-  /** Frees the walk now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  /** Frees the walk now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }
 
@@ -290,13 +277,13 @@ export type SpecialFile = "gitmodules" | "gitattributes";
  * takes out of quarantine (`checked`) and what it reached (`reached`).
  *
  * Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another; a root
- * is one such id, anything else `<binding>.bad_ids`. A batch of answers is one buffer of records,
+ * is one such id, anything else `napi.bad_ids`. A batch of answers is one buffer of records,
  * one an answer: the id in 40 lowercase hex digits, then one byte, `m` (no such object), `b` (a
  * blob in quarantine, not read), `w` and a type's byte, `c`, `r`, `t` or `b` (an object out of
  * quarantine, which an earlier push found whole: the walk stops there), or `c`, `r` or `t` (its
  * body follows, a commit's, a tree's or a tag's, inflated, of an object in quarantine), and for a
  * body its length in 8 bytes, a little-endian number, then the body. The whole buffer is read
- * before any answer is given: one not packed so is `<binding>.bad_answers` and gives none. The
+ * before any answer is given: one not packed so is `napi.bad_answers` and gives none. The
  * special files a step hands out (`specials`) are one buffer of records too: an id in 40 lowercase
  * hex digits and a byte, `m` (`.gitmodules`) or `a` (`.gitattributes`); a blob comes once for each
  * name. Each is answered in a call of its own, in one of two ways, so that what the store is to keep
@@ -308,16 +295,16 @@ export type SpecialFile = "gitmodules" | "gitattributes";
  * scratch counts toward too), the caller's misuse (`walk.unasked`, `walk.partial`,
  * `walk.root_open`, `walk.no_root`, `walk.unsettled`), an object the check could not make
  * (`walk.unchecked`), a graph with an object below itself (`walk.cycle`, the input's), and the
- * binding's (`<binding>.bad_ids`, `<binding>.bad_answers`, `<binding>.bad_kind`,
- * `<binding>.bad_special`, `<binding>.bad_text`). Every core error but `walk.unsettled` breaks the
+ * binding's (`napi.bad_ids`, `napi.bad_answers`, `napi.bad_kind`,
+ * `napi.bad_special`, `napi.bad_text`). Every core error but `walk.unsettled` breaks the
  * check: from then on every call but `work` and `close` throws `walk.broken`, whatever it is given.
  * A verdict that refuses a root is no error: `refusal` says it, in the words a pusher is told
  * (`missing commit <id>`, `tree <id>: bad mode`, `blob <id>: disallowed submodule url`).
  *
  * It holds at most `maxBytes` of its own; the addon tells V8 of it. After a panic in the addon
  * (`napi.panic`), or ids a step handed out that could not be made a JavaScript value, every call
- * throws `<binding>.poisoned`; a call made while another call on the same check runs throws
- * `<binding>.busy` and changes nothing.
+ * throws `napi.poisoned`; a call made while another call on the same check runs throws
+ * `napi.busy` and changes nothing.
  */
 export class CheckWalk {
   /** A check that holds at most `limits.maxBytes` of its own between calls. */
@@ -332,7 +319,7 @@ export class CheckWalk {
   specials(): Uint8Array;
   /** Answers a special file with the verdict the store keeps: `problem`, its text in UTF-8, or no problem where it is not given. Nothing new is to be kept. */
   kept(id: Uint8Array, kind: SpecialFile, problem?: Uint8Array | null): void;
-  /** Answers a special file with the blob's bytes, which the check reads as that file: what the store is to keep, `null` for no problem or the problem's text. A blob too large to read is refused by its length, and the WebAssembly binding does not copy it in. */
+  /** Answers a special file with the blob's bytes, which the check reads as that file: what the store is to keep, `null` for no problem or the problem's text. */
   judge(id: Uint8Array, kind: SpecialFile, blob: Uint8Array): string | null;
   /** The settled root's refusal, the text a pusher is told, or `null` where it is whole; `walk.unsettled` before it is settled. */
   refusal(): string | null;
@@ -344,7 +331,7 @@ export class CheckWalk {
   forget(): void;
   /** The work done: each root, each id handed out or passed over, each answer, name, special file and verdict, each object listed as checked; it grows with the objects and names, not the paths. */
   work(): number;
-  /** Frees the check now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  /** Frees the check now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }
 
@@ -358,7 +345,7 @@ export type SelectAsk = "look" | "expand" | "commits" | "trees" | "tagRefs" | "t
  * answers each id it hands out. Once a step says `"done"`, its `plan` makes a `PlanWalk` of it.
  *
  * Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another;
- * anything else is `<binding>.bad_ids`. A step names its lookup, and `ids` gives the ids it handed
+ * anything else is `napi.bad_ids`. A step names its lookup, and `ids` gives the ids it handed
  * out, as often as it is called, until the next step. `look` is the lookup of the ids, then the
  * bodies of the commits and tags found; `expand` (a clone's round) the ids and their ancestors
  * through the parents index, whose rows go back in pages (`page`); `commits` and `tags` the bodies
@@ -368,7 +355,7 @@ export type SelectAsk = "look" | "expand" | "commits" | "trees" | "tagRefs" | "t
  * lookup asks for), `u` and a type's byte, `c`, `r`, `t` or `b` (there, its body not read), or `c`,
  * `r` or `t` (its body follows, a commit's, a tree's or a tag's, inflated), and for a body its
  * length in 8 bytes, a little-endian number, then the body. The whole buffer is read before any
- * answer is given: one not packed so is `<binding>.bad_answers` and gives none.
+ * answer is given: one not packed so is `napi.bad_answers` and gives none.
  *
  * Its errors are the core's `walk.*`: a limit (`walk.too_large`); stored data that cannot be sent
  * (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`; `walk.absent`, an object the wants reach
@@ -380,8 +367,8 @@ export type SelectAsk = "look" | "expand" | "commits" | "trees" | "tagRefs" | "t
  * not packed as above, change nothing.
  *
  * It holds at most `maxBytes` of its own; the addon tells V8 of it. After a panic in the binding
- * every call throws `<binding>.poisoned`; a call made while another call on the same selection
- * runs throws `<binding>.busy` and changes nothing.
+ * every call throws `napi.poisoned`; a call made while another call on the same selection
+ * runs throws `napi.busy` and changes nothing.
  */
 export class SelectWalk {
   /** The limits come first, then the wants and the common commits (packed), each any number of times. Throws `walk.too_large` if the ids cannot be held. */
@@ -402,14 +389,14 @@ export class SelectWalk {
   counts(): Float64Array;
   /**
    * The plan of the pack of what was selected, a thin pack's where `thin`, which takes the selection: from then on it is closed
-   * (`<binding>.closed`). A selection not done throws `walk.unfinished` and is kept; one a plan cannot be made of (`walk.too_large`) is thrown away,
-   * every call but `close` then throwing `<binding>.poisoned`. The one way to make a `PlanWalk`: no export takes one of
+   * (`napi.closed`). A selection not done throws `walk.unfinished` and is kept; one a plan cannot be made of (`walk.too_large`) is thrown away,
+   * every call but `close` then throwing `napi.poisoned`. The one way to make a `PlanWalk`: no export takes one of
    * the binding's classes as an argument.
    */
   plan(thin: boolean): PlanWalk;
   /** The work done: ids taken, answers taken and names read, commits marked had and tags peeled; it grows with the objects and names, not the paths. */
   work(): number;
-  /** Frees the selection now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  /** Frees the selection now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }
 
@@ -425,7 +412,7 @@ export type PlanAsk = "bases" | "wait" | "send" | "done";
  *
  * Ids cross packed, as a `SelectWalk`'s do. A batch of bases is one buffer of records of 80 bytes:
  * the id handed out, then the base's id, or 40 zeros where it is stored whole; anything else is
- * `<binding>.bad_answers`, and gives none. Entries cross alike: each id, then its base's id (in the
+ * `napi.bad_answers`, and gives none. Entries cross alike: each id, then its base's id (in the
  * pack before it, or, in a thin pack, one the client has), or 40 zeros where it goes whole.
  *
  * Its errors are the core's `walk.*`: a limit (`walk.too_large`), the caller's misuse
@@ -449,6 +436,6 @@ export interface PlanWalk {
   deltas(): number;
   /** The work done, the selection's included: answers taken, links of chains followed and entries handed out. */
   work(): number;
-  /** Frees the plan now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  /** Frees the plan now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }

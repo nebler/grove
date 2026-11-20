@@ -5,13 +5,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { after, before, describe, test } from "node:test";
 import type { Batch, Ingested, Kind, PackIngest as PackIngestType, PackLimits } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
 import { bigPack } from "./packs.js";
 
 
@@ -240,9 +240,10 @@ function settingCalls<T>(names: string[], onSet: () => void, fn: () => T): T {
   }
 }
 
-for (const { name, api: binding, code } of bindings) {
-  // The widest sizes the binding takes, and the widest total: a JavaScript number's largest whole number.
-  const MAX = binding.MAX_SIZE;
+const name = "napi";
+
+// The widest sizes the binding takes, and the widest total: a JavaScript number's largest whole number.
+const MAX = binding.MAX_SIZE;
   const WIDE: PackLimits = { maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2 ** 32 - 1, maxTotalBytes: Number.MAX_SAFE_INTEGER, maxBaseBytes: MAX };
 
   /** A new reader of `pack`. */
@@ -434,28 +435,6 @@ for (const { name, api: binding, code } of bindings) {
       const poisoned = { code: code("poisoned"), blame: "host", isLimit: false, message };
 
       assert.deepEqual([thrownBy(() => reader.step(1)), reader.charged()], [poisoned, unbroken.charged()]);
-    });
-
-    // The addon's counterpart is a panic, which no input reaches and no export of its makes: its
-    // reader keeps what it had charged before the call that panicked (crates/format-napi/src/lib.rs,
-    // `what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked`).
-    const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
-    const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
-
-    test("charged still answers once its instance trapped, as the addon's does after a panic: what it had charged when its last call returned", { skip: trapSkip }, async () => {
-      const glue = await import(`${new URL("grove_format_wasm.js", trapping).href}?${Math.random()}`);
-      const { bind } = await import("../../crates/format-wasm/instance.js");
-      const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", trapping)));
-      const pack = repo.pack(["main", "v1"], "--window=0");
-      const reader = new api.PackIngest(WIDE, pack);
-
-      reader.step(1);
-
-      const before = reader.charged();
-
-      assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
-      assert.throws(() => reader.step(1), { code: "wasm.dead" });
-      assert.deepEqual([before > 0, reader.charged()], [true, before]);
     });
 
     test("reads the limits before it takes the pack: a getter that transfers the pack's buffer leaves an empty pack", () => {
@@ -692,12 +671,12 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(ingest(pack, limited({ maxObjects: 2 ** 32 - 1 })).charged() > 0, true);
     });
 
-    test("a size is taken up to the binding's MAX_SIZE, 2^53 - 1 for the addon and 2^32 - 1 for WebAssembly, and refused past it; maxTotalBytes up to 2^53 - 1 in both", () => {
+    test("a size is taken up to MAX_SIZE (2^53 - 1) and refused past it; maxTotalBytes up to 2^53 - 1", () => {
       const max = binding.MAX_SIZE;
       const over = (field: string) => ({ code: code("bad_number"), blame: "host", isLimit: false, message: `${field} must be a whole number from 0 to 2^53 - 1 that its field holds` });
       const sizes = ["maxPackBytes", "maxObjectBytes", "maxBaseBytes"] as const;
 
-      assert.equal(max, name === "napi" ? 2 ** 53 - 1 : 2 ** 32 - 1);
+      assert.equal(max, 2 ** 53 - 1);
 
       for (const field of sizes) {
         assert.deepEqual(ingest(pack, limited({ [field]: max })).step(max).next, { done: pack.readUInt32BE(8) }, field);
@@ -708,4 +687,3 @@ for (const { name, api: binding, code } of bindings) {
       assert.equal(ingest(pack, limited({ maxTotalBytes: 2 ** 53 - 1 })).charged() > 0, true);
     });
   });
-}

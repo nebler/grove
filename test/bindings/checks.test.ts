@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { describe, test } from "node:test";
 import type { Kind, PushCommand, Spent } from "../../crates/format-napi/index.js";
-import { type Api, bindings } from "./binding.js";
+import { type Api, api as binding, code, index } from "./binding.js";
 
 const raw = (s: string) => Buffer.from(s, "latin1");
 const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s, "latin1") + 4).toString(16).padStart(4, "0")), raw(s)]);
@@ -74,8 +74,9 @@ interface Ended {
   signal: string | null;
 }
 
-for (const { name, api: binding, code, index } of bindings) {
-  describe(`${name}: object checks`, () => {
+const name = "napi";
+
+describe(`${name}: object checks`, () => {
     // [case, kind, object, git's verdict, what the binding throws]
     const cases: [string, Kind, Buffer, "accepts" | "refuses", { code: string; message: string } | null][] = [
       ["a commit", "commit", aCommit, "accepts", null],
@@ -139,17 +140,12 @@ for (const { name, api: binding, code, index } of bindings) {
       );
     });
 
-    // No limit of the core's bounds these: the addon reads the bytes where they lie, and the
-    // WebAssembly binding must copy them into a module whose allocations are under 2 GiB.
-    test("bytes of 2 GiB at a check no length bounds are read by the addon; the WebAssembly binding cannot copy them in, and says out of memory, blamed on the host", () => {
+    // No limit of the core's bounds these: the addon reads the bytes where they lie.
+    test("bytes of 2 GiB at a check no length bounds are read by the addon", () => {
       const big = new Uint8Array(2 ** 31);
-      const memory = { code: "wasm.out_of_memory", message: "no room in the WebAssembly instance for a copy of 2147483648 bytes" };
 
       // The addon reads the 2 GiB of zeros, which are not `.git`.
-      assert.deepEqual(
-        [verdict(() => binding.checkObject("blob", big)), verdict(() => assert.equal(binding.isDotGit(big), false))],
-        name === "napi" ? [null, null] : [memory, memory],
-      );
+      assert.deepEqual([verdict(() => binding.checkObject("blob", big)), verdict(() => assert.equal(binding.isDotGit(big), false))], [null, null]);
     });
 
     test("an unknown kind and an unknown special file are refused with the binding's codes", () => {
@@ -369,4 +365,3 @@ for (const { name, api: binding, code, index } of bindings) {
       );
     });
   });
-}

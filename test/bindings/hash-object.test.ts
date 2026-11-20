@@ -1,10 +1,9 @@
-// Each binding against real git: the ids it gives are git's, and an error crosses with the
-// binding's code, whose fault it is, whether it is a limit, and the message. Run for each built
-// binding (binding.ts), so a clone without Rust still passes `pnpm check`.
+// The Node addon against real git: the ids it gives are git's, and an error crosses with the
+// addon's code, whose fault it is, whether it is a limit, and the message.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { describe, test } from "node:test";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
 
 /** The id git gives an object of type `kind` with content `data`. */
 function gitHash(kind: string, data: Uint8Array): string {
@@ -20,7 +19,7 @@ const person = "t <t@t> 1700000000 +0000";
 const commit = Buffer.from(`tree ${gitHash("tree", tree)}\nauthor ${person}\ncommitter ${person}\n\nm\n`);
 const tag = Buffer.from(`object ${gitHash("commit", commit)}\ntype commit\ntag v1\ntagger ${person}\n\nt\n`);
 
-for (const { name, api: binding, code } of bindings) describe(`${name}: hashObject`, () => {
+describe("napi: hashObject", () => {
   test("gives git's id for a blob, a tree, a commit and a tag", () => {
     const objects = [["blob", blob], ["tree", tree], ["commit", commit], ["tag", tag]] as const;
 

@@ -1,6 +1,6 @@
 //! `grove-format` as a Node addon. Each export translates JavaScript's values into the core's,
-//! calls the core, and translates the answer back: no check, no limit and no decision lives
-//! here, so the WebAssembly binding to come behaves the same.
+//! calls the core, and translates the answer back: every check, limit and decision stays in the
+//! core.
 //!
 //! An error reaches JavaScript as an `Error` with the core's `code`, `causeCode` when it wraps
 //! another error, `blame` (`input`, `limit` or `host`), `isLimit`, and the core's message (its

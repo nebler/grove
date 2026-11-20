@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { ReachWalk as ReachWalkType } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
 
 const env = {
   ...process.env,
@@ -171,7 +171,7 @@ interface Marked {
   dead: string[];
 }
 
-for (const { name, api: binding, code } of bindings) {
+const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
   /** A walk over everything from `tips`, and the ids its first step hands out. */
@@ -392,4 +392,3 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(thrownBy(() => walk.mark(shared)), { code: code("shared_buffer"), blame: "host", isLimit: false, message: "bytes over a SharedArrayBuffer, which another thread may write, are not read" });
     });
   });
-}

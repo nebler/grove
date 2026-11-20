@@ -4,12 +4,12 @@
 // out; a walk that is busy, closed, or dead after a trap; what the loader reads of its arguments.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { ReachWalk as ReachWalkType } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
 
 const env = {
   ...process.env,
@@ -152,7 +152,7 @@ const ID = (c: string) => c.repeat(40);
 /** A commit's body naming `parents`. */
 const commitBody = (...parents: string[]) => Buffer.from(`tree ${ID("0")}\n${parents.map((p) => `parent ${p}\n`).join("")}author t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\nm\n`);
 
-for (const { name, api: binding, code } of bindings) {
+const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
   /** A walk for `targets`, its tips taken, and the first ids it hands out. */
@@ -470,38 +470,10 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(asked(walk.step(binding.MAX_SIZE)), [ID("a")]);
       assert.deepEqual(thrownBy(() => walk.step(binding.MAX_SIZE + 1)), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" });
 
-      // 2^32, past a 32-bit usize: the addon takes it, the WebAssembly binding refuses it as it
-      // refuses every size past its MAX_SIZE.
-      const past: (Thrown | "nothing thrown")[] =
-        name === "napi" ? ["nothing thrown", "nothing thrown"] : ["maxBytes", "maxIds"].map((field) => ({ code: code("bad_number"), blame: "host", isLimit: false, message: `${field} must be a whole number from 0 to 2^53 - 1 that its field holds` }));
-
+      // 2^32, past a 32-bit usize: the addon takes it on 64-bit platforms.
       const other = new binding.ReachWalk(WIDE, packed([ID("c")]));
 
       other.tips(packed([ID("a")]));
-      assert.deepEqual([thrownBy(() => new binding.ReachWalk({ maxBytes: 2 ** 32 }, packed([ID("c")]))), thrownBy(() => other.step(2 ** 32))], past);
-    });
-
-    const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
-    const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
-
-    test("once its instance trapped, every call throws wasm.dead, whatever it is given", { skip: trapSkip }, async () => {
-      const glue = await import(`${new URL("grove_format_wasm.js", trapping).href}?${Math.random()}`);
-      const { bind } = await import("../../crates/format-wasm/instance.js");
-      const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", trapping)));
-      const walk = new api.ReachWalk(WIDE, packed([ID("c")]));
-
-      walk.tips(packed([ID("a")]));
-      assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
-
-      const dead = { code: "wasm.dead", blame: "host", isLimit: false, message: "this was made by a WebAssembly instance that trapped, which was thrown away" };
-      // SAFETY: the type says what JavaScript may pass; the last passes what it may not, which a dead walk does not look at.
-      const calls = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.mark(packed([])), () => walk.work(), () => walk.close(), () => walk.answer(5 as never)];
-
-      assert.deepEqual(calls.map(thrownBy), calls.map(() => dead));
-      // The fresh instance walks: with no targets, done at once.
-      const anew = new api.ReachWalk(WIDE, packed([]));
-
-      assert.deepEqual([anew.tips(packed([])), anew.step(400), [...anew.reached(packed([]))]], [true, "done", []]);
+      assert.deepEqual([thrownBy(() => new binding.ReachWalk({ maxBytes: 2 ** 32 }, packed([ID("c")]))), thrownBy(() => other.step(2 ** 32))], ["nothing thrown", "nothing thrown"]);
     });
   });
-}

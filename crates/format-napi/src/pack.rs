@@ -400,7 +400,7 @@ pub(crate) fn guarded<T, E>(
 }
 
 /// The core's limits from JavaScript's: each a whole number from 0 to 2^53 - 1, which must also
-/// fit its field (a `u32` for the count, a `usize`, 32 bits on wasm32, for the byte limits).
+/// fit its field (a `u32` for the count, a `usize` for the byte limits).
 fn core_limits(limits: &PackLimits) -> StdResult<Limits, Fault> {
     let size = |n: f64, name| {
         whole(n, name).and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name }))

@@ -4,5 +4,3 @@ data/
 .revision
 target/
 *.node
-crates/format-wasm/pkg/
-crates/format-wasm/pkg-trapping/

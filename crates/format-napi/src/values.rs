@@ -13,9 +13,8 @@ use napi_derive::napi;
 pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
 
 /// The largest size the addon takes, a byte limit or a step's budget, exported so that a caller
-/// can clamp to it knowingly: 2^53 - 1 (`MAX_SAFE`), which a `usize` holds where the addon is
-/// built (64 bits), or the most a `usize` holds where it is less. The WebAssembly binding's is
-/// 2^32 - 1. Anything over it is refused, `Infinity` included.
+/// can clamp to it knowingly: 2^53 - 1 (`MAX_SAFE`), which a `usize` holds on 64-bit platforms,
+/// or the most a `usize` holds where it is less. Anything over it is refused, `Infinity` included.
 #[napi]
 #[expect(
     clippy::cast_precision_loss,

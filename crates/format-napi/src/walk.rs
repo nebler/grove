@@ -365,9 +365,8 @@ impl ObjectFinalize for ReachWalk {
 }
 
 /// The walk for `targets`, packed. Their count is checked against the limit before they are
-/// decoded, so that nothing is allocated for more than the walk could hold, and so that the
-/// addon refuses what the WebAssembly binding refuses by the length alone, in the same order:
-/// a length that is no whole number of ids, then too many ids, then ids that are not hex.
+/// decoded, so that nothing is allocated for more than the walk could hold: a length that is no
+/// whole number of ids, then too many ids, then ids that are not hex.
 fn made(targets: &[u8], limits: Limits, scope: Scope) -> StdResult<Reach, Refusal> {
     let (count, []) = targets.as_chunks::<ID_HEX>() else {
         return Err(Refusal::Addon(Fault::BadIds));
