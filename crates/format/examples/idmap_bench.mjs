@@ -23,6 +23,7 @@ const raw = Buffer.alloc(IDS * 20);
 const asked = Buffer.alloc(LOOKUPS * 20);
 
 for (let i = 0; i < IDS; i++) id(i, raw, i * 20);
+
 for (let i = 0; i < LOOKUPS; i++) {
   if (i % 2 === 0) raw.copy(asked, i * 20, ((Math.floor(i / 2) * 7919) % IDS) * 20, ((Math.floor(i / 2) * 7919) % IDS) * 20 + 20);
   else id(IDS + i, asked, i * 20);
