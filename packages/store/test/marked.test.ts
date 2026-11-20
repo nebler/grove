@@ -496,8 +496,8 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
     counted();
   });
 
-  it("a directory of mode 040000: git lists what is below it and a push is refused (zero-padded mode); the Rust follows it by its type bits; the TypeScript keeps it as a file, and deletes what is below it; the same for 40755", async () => {
-    for (const mode of ["040000", "40755"]) {
+  it("a directory of mode 040000: git lists what is below it and a push is refused (zero-padded mode); the Rust follows it by its type bits; the TypeScript keeps it as a file, and deletes what is below it; the same for 40755 and 1040000", async () => {
+    for (const mode of ["040000", "40755", "1040000"]) {
       const { sql, repo, put, ref, objects } = await handMade();
       const f = await put("blob", Buffer.from("below\n"));
       const d = await put("tree", treeOf([["100644", "f", f]]));
@@ -513,7 +513,7 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
 
       assert.deepEqual(
         { git: gitLists(objects, [c]), push: fsckObject("tree", treeOf([[mode, "d", d]])), grove },
-        { git: [c, t, d, f].toSorted(), push: mode === "040000" ? "zero-padded mode" : byMode("bad mode 40755", "bad mode"), grove: want },
+        { git: [c, t, d, f].toSorted(), push: mode === "040000" ? "zero-padded mode" : byMode(`bad mode ${mode}`, "bad mode"), grove: want },
         mode,
       );
 
@@ -522,13 +522,15 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
 
     if (!addon) return;
 
-    // The Rust keeps what is below 40755 too.
-    const { sql, repo, put, ref } = await handMade();
-    const f = await put("blob", Buffer.from("below\n"));
-    const d = await put("tree", treeOf([["100644", "f", f]]));
+    // The Rust keeps what is below 40755 and 1040000 too.
+    for (const mode of ["40755", "1040000"]) {
+      const { sql, repo, put, ref } = await handMade();
+      const f = await put("blob", Buffer.from("below\n"));
+      const d = await put("tree", treeOf([["100644", "f", f]]));
 
-    await ref(await put("commit", commitOf(`tree ${await put("tree", treeOf([["40755", "d", d]]))}`)));
-    assert.deepEqual(await outcome(sql, repo, [d, f], () => collectGarbage(sql, kept().log, rust())), [true, true]);
+      await ref(await put("commit", commitOf(`tree ${await put("tree", treeOf([[mode, "d", d]]))}`)));
+      assert.deepEqual(await outcome(sql, repo, [d, f], () => collectGarbage(sql, kept().log, rust())), [true, true], mode);
+    }
   });
 
   it("a directory whose tree is missing, its id a delta's row: git refuses the repository and a push is refused (missing tree); the Rust counts the id reached, and keeps the row; the TypeScript deletes it", async () => {
@@ -551,7 +553,7 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
     counted();
   });
 
-  it("a ref at a tag without object and type lines: git refuses the repository and a push is refused; the Rust refuses the gc (walk.bad_tag), which deletes nothing; the TypeScript passes over the tag", async () => {
+  it("a ref at a tag with a line git cannot read: git refuses the repository and a push is refused; the Rust refuses the gc (walk.bad_tag), which deletes nothing; the TypeScript passes over the tag; for a tag without object and type lines, and one whose type line is bogus", async () => {
     const { sql, repo, gone, put, ref, objects } = await handMade();
     const body = Buffer.from("tag v\n\nm\n");
     const bad = await put("tag", body);
@@ -563,6 +565,32 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
       { git: "refuses", push: true, grove: byMode([true, false], "refused: walk.bad_tag") },
     );
     counted();
+
+    // A type line of bogus beside a good object line, through the markings themselves, which the
+    // switch does not compare: the TypeScript does not follow it to the commit, its tree and file.
+    const walked = async (chosen: Mark) => {
+      const other = await handMade();
+      const f = await other.put("blob", Buffer.from("below\n"));
+      const t = await other.put("tree", treeOf([["100644", "f", f]]));
+      const c = await other.put("commit", commitOf(`tree ${t}`));
+      const bogus = Buffer.from(`object ${c}\ntype bogus\ntag v\ntagger ${WHO}\n\nm\n`);
+      const tag = await other.put("tag", bogus);
+
+      await other.ref(tag);
+
+      return {
+        git: gitLists(other.objects, [tag]),
+        push: fsckObject("tag", bogus),
+        grove: await outcome(other.sql, other.repo, [tag, c, t, f], () => collectGarbage(other.sql, kept().log, chosen)),
+      };
+    };
+
+    const walks = { ts: await walked(tsMark), rust: addon ? await walked(rust()) : { git: "refuses", push: "missing or bad type line", grove: "refused: walk.bad_tag" } };
+
+    assert.deepEqual(walks, {
+      ts: { git: "refuses", push: "missing or bad type line", grove: [true, false, false, false] },
+      rust: { git: "refuses", push: "missing or bad type line", grove: "refused: walk.bad_tag" },
+    });
   });
 
   it("a ref at a commit whose parent line is not hex: git refuses the repository and a push is refused; the Rust refuses the gc (walk.bad_commit); the TypeScript takes the line for an id no object has; the same for a tree line not hex, a parent line with bytes after its id, and CR LF line ends", async () => {
@@ -620,7 +648,7 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
     counted();
   });
 
-  it("a ref at a commit whose parent line is in uppercase, the parent's commit no other ref reaches: git lists the parent and a push is refused; the Rust reads the line as git does, and keeps the parent; the TypeScript takes the line for an id no object has, and deletes it", async () => {
+  it("a ref at a commit whose parent line is in uppercase, the parent's commit no other ref reaches: git lists the parent and a push is refused; the Rust reads the line as git does, and keeps the parent; the TypeScript takes the line for an id no object has, and deletes it; the same for a commit's tree line and a tag's object line", async () => {
     const { sql, repo, put, ref, objects } = await handMade();
     const tree = await put("tree", treeOf([]));
     const parent = await put("commit", commitOf(`tree ${tree}`));
@@ -634,6 +662,41 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
       { git: [tree, parent, child].toSorted(), push: true, grove: byMode([true, false], [true, true]) },
     );
     counted();
+
+    // The rest through the markings themselves, which the switch does not compare, each on a
+    // database of its own: a ref at a commit whose tree line is in uppercase, and at a tag of a
+    // commit whose object line is; what is below the line is a tree naming a file.
+    for (const at of ["commit", "tag"] as const) {
+      const walked = async (chosen: Mark) => {
+        const other = await handMade();
+        const f = await other.put("blob", Buffer.from("below\n"));
+        const t = await other.put("tree", treeOf([["100644", "f", f]]));
+        const c = await other.put("commit", at === "commit" ? commitOf(`tree ${t.toUpperCase()}`) : commitOf(`tree ${t}`));
+        const tagBody = Buffer.from(`object ${c.toUpperCase()}\ntype commit\ntag v\ntagger ${WHO}\n\nm\n`);
+        const tip = at === "commit" ? c : await other.put("tag", tagBody);
+        const below = at === "commit" ? [t, f] : [c, t, f];
+
+        await other.ref(tip);
+
+        return {
+          git: gitLists(other.objects, [tip]),
+          push: at === "commit" ? fsckObject("commit", commitOf(`tree ${t.toUpperCase()}`)) : fsckObject("tag", tagBody),
+          grove: await outcome(other.sql, other.repo, below, () => collectGarbage(other.sql, kept().log, chosen)),
+          listed: [tip, ...below].toSorted(),
+        };
+      };
+
+      const ts = await walked(tsMark);
+      const push = at === "commit" ? "bad tree line" : "missing or bad object line";
+
+      assert.deepEqual({ git: ts.git, push: ts.push, grove: ts.grove }, { git: ts.listed, push, grove: at === "commit" ? [false, false] : [false, false, false] }, at);
+
+      if (!addon) continue;
+
+      const r = await walked(rust());
+
+      assert.deepEqual({ git: r.git, push: r.push, grove: r.grove }, { git: r.listed, push, grove: at === "commit" ? [true, true] : [true, true, true] }, at);
+    }
   });
 
   it("a tree that names a stored tree only as a file: git lists the tree as a file and not what is below it, and a push is refused; the Rust refuses the gc (walk.unfollowed), as it would delete what is below; the TypeScript keeps the tree and deletes what is below it", async () => {
