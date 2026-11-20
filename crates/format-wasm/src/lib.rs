@@ -124,15 +124,16 @@
 //! agree, and an empty copy, which would throw for a detached buffer, is never made. A `length`
 //! getter that code in the process redefined after the loader was imported is read once, by
 //! `copy_to`: if it lies, the panic is a trap and the instance is thrown away, never a copy of the
-//! wrong size and a wrong answer (`test/globals.test.ts`). It answers with `new Object()`, `new Array()`, `new
-//! Error(message)`, a `Uint8Array` of each byte vector and strings from its memory, and sets each
-//! property with `Reflect.set`, which catches: a setter on a prototype runs, and what it throws is
-//! the call's error.
+//! wrong size and a wrong answer (`test/globals.test.ts`). It answers with `new Object()`, `new
+//! Array()`, `new Error(message)`, a `Uint8Array` of each byte vector and strings from its memory,
+//! and sets each property with `Reflect.set`, which catches: a setter on a prototype runs, and what
+//! it throws is the call's error.
 //!
 //! Two things still throw through the frames. Code in the process that redefines, after the loader
-//! is imported, any global or built-in that the glue wasm-bindgen writes (`pkg/grove_format_wasm.js`,
-//! which `scripts/build-wasm.sh` makes) uses as a call runs: its constructors, methods and getters,
-//! and `Symbol.hasInstance` (an own one on `Uint8Array` makes every call with bytes `InvalidArg`).
+//! is imported, any global or built-in that the glue wasm-bindgen writes
+//! (`pkg/grove_format_wasm.js`, which `scripts/build-wasm.sh` makes) uses as a call runs: its
+//! constructors, methods and getters, and `Symbol.hasInstance` (an own one on `Uint8Array` makes
+//! every call with bytes `InvalidArg`).
 //! The process's memory stays sound, as the addon keeps it against a redefined prototype, but not
 //! the instance, which the loader keeps (`test/globals.test.ts` shows a reader left busy so). Nor
 //! does it hold the answers against them: a call may throw or trap, and where the glue makes the
