@@ -640,6 +640,18 @@ mod tests {
     }
 
     #[test]
+    fn what_v8_is_told_a_selection_holds_counts_the_ids_kept_beside_it() {
+        let mut w = Selecting {
+            select: selection(&hex(A), b"", false, Limits { max_bytes: 1 << 20 }).unwrap(),
+            handed: Vec::new(),
+        };
+        let core = w.select.bytes();
+
+        w.handed = Vec::with_capacity(400 * ID_HEX);
+        assert_eq!(w.bytes(), Some(core + 400 * ID_HEX));
+    }
+
+    #[test]
     fn a_walk_whose_call_panicked_is_thrown_away_and_a_refusal_keeps_it() {
         let mut state = State::Open(0u8);
         let refused: Called<()> = guarded(&mut state, |_| Err(Fault::BadIds.into()));

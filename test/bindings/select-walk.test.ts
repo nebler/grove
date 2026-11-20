@@ -349,7 +349,9 @@ for (const { name, api: binding, code, index } of bindings) {
 
         console.log(JSON.stringify({ exported: Object.keys(api).filter((k) => k.startsWith("Plan")), made }));
       `;
+
       const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
+
       // napi's words for a class with no constructor, which the WebAssembly binding's loader throws alike.
       const refused = [null, "Class contains no `constructor`, can not new it!"];
 
