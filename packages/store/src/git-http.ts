@@ -279,11 +279,13 @@ async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls
   return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);
 }
 
-/** Protocol v0/v1 (old clients): no negotiation, so the whole history the wants reach is sent. */
+/** Protocol v0/v1 (old clients): no negotiation, so the whole history the wants reach is sent. None at all is answered with nothing, as git answers it. */
 async function uploadPackV1(repo: Repository, body: Buffer, meter: Meter): Promise<Response> {
-  const { wants, done, ofsDelta, framing } = readFetchV1(body, meter);
+  const { wants, negotiation, ofsDelta, framing } = readFetchV1(body, meter);
 
-  if (!done) return bytes(pkt("NAK\n"), UPLOAD_RESULT);
+  if (negotiation === "absent") return bytes(Buffer.alloc(0), UPLOAD_RESULT);
+
+  if (negotiation === "pending") return bytes(pkt("NAK\n"), UPLOAD_RESULT);
 
   return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false }, meter), framing);
 }

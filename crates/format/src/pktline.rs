@@ -6,6 +6,8 @@
 //! 0006a\n     the line "a\n"
 //! 0000        flush: the end of a section
 //! 0001        delim: between the parts of a section (protocol v2)
+//! 0002        response end: the end of a response (protocol v2's servers send it; none takes it
+//!             in a request)
 //! ```
 //!
 //! A side-band packet is a pkt-line whose first byte says which band it is on: 1 for pack data,
@@ -142,16 +144,21 @@ impl crate::CodedError for PktError {
     }
 }
 
-/// One pkt-line as read: its payload, or a delim. The payload borrows from the buffer read.
+/// One pkt-line as read: its payload, a delim, or a response end (`0002`), which git's reader
+/// tells from a delim (`PACKET_READ_RESPONSE_END`). The payload borrows from the buffer read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line<'a> {
     Data(&'a [u8]),
     Delim,
+    ResponseEnd,
 }
 
 /// What [`read`] found. The lines borrow from the buffer it read (`'a`): nothing is copied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Lines<'a> {
+    /// The lines read. A push's commands and a v0/v1 fetch's sections, which `crate::request`
+    /// reads up to any packet that is not data, keep the delim or response end they ended at as
+    /// their last line.
     pub lines: Vec<Line<'a>>,
     /// Where the next byte after the lines (and their flush) is.
     pub end: usize,
@@ -256,6 +263,21 @@ pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktErro
     read_counted(buf, start, bound).map_err(|(error, _)| error)
 }
 
+/// Which packet ends a reading of lines.
+#[derive(Clone, Copy)]
+pub(crate) enum Until {
+    /// The first flush: a delim and a response end are lines (a protocol v2 request, whose
+    /// parser says what each means where it is).
+    Flush,
+    /// The first packet that is not data, a flush, a delim or a response end, as git's readers of
+    /// a push's commands and of a v0/v1 fetch stop at whatever `packet_reader_read` does not call
+    /// a line. A delim or a response end is kept as the last line.
+    Packet,
+    /// As [`Until::Packet`], or the first data line `last` says is the last, which is kept: a
+    /// v0/v1 negotiation's `done`, after which git reads nothing.
+    PacketOr(fn(&[u8]) -> bool),
+}
+
 /// [`read`], whose refusal also says what had been counted against `bound` by then, each line
 /// one and its bytes, so that a caller charges the work done before the refusal. A line refused
 /// for its length or for a bound is not counted: nothing of it was read. A line counted and then
@@ -264,6 +286,17 @@ pub(crate) fn read_counted(
     buf: &[u8],
     start: usize,
     bound: Bound,
+) -> Result<Lines<'_>, (PktError, Bound)> {
+    read_until(buf, start, bound, Until::Flush)
+}
+
+/// [`read_counted`], up to the packet `until` names rather than the first flush, or the end of
+/// `buf`.
+pub(crate) fn read_until(
+    buf: &[u8],
+    start: usize,
+    bound: Bound,
+    until: Until,
 ) -> Result<Lines<'_>, (PktError, Bound)> {
     // One for each line read: it grows with the input, so it is reserved fallibly.
     let mut lines = Vec::new();
@@ -318,13 +351,27 @@ pub(crate) fn read_counted(
                     flushed: true,
                 });
             }
-            // git reads 0002 (response-end) as a delim too, and so does the TypeScript.
             1 | 2 => {
                 lines
                     .try_reserve(1)
                     .map_err(|_| (PktError::OutOfMemory, counted))?;
-                lines.push(Line::Delim);
+                lines.push(if len == 1 {
+                    Line::Delim
+                } else {
+                    Line::ResponseEnd
+                });
                 at = after_head;
+
+                match until {
+                    Until::Flush => {}
+                    Until::Packet | Until::PacketOr(_) => {
+                        return Ok(Lines {
+                            lines,
+                            end: at,
+                            flushed: false,
+                        });
+                    }
+                }
             }
             _ => {
                 // A line ending past the address space ends past `buf` too.
@@ -341,6 +388,19 @@ pub(crate) fn read_counted(
                     .map_err(|_| (PktError::OutOfMemory, counted))?;
                 lines.push(Line::Data(line));
                 at = end;
+
+                match until {
+                    Until::Flush | Until::Packet => {}
+                    Until::PacketOr(last) => {
+                        if last(line) {
+                            return Ok(Lines {
+                                lines,
+                                end: at,
+                                flushed: false,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -350,6 +410,18 @@ pub(crate) fn read_counted(
         end: at,
         flushed: false,
     })
+}
+
+/// Whether the packet at `at` in `buf` is cut short: its four hex digits say 4 bytes or more, and
+/// `buf` ends before them. git peeks at the first packet of a request (protocol v2) and of a
+/// v0/v1 negotiation allowing the input to end there, and takes such a packet, as it takes no
+/// packet at all, for the input's end; a length of 3 or less is refused all the same.
+pub(crate) fn cut_short(buf: &[u8], at: usize) -> bool {
+    let head = at.checked_add(4).and_then(|end| buf.get(at..end));
+
+    head.and_then(hex4)
+        .filter(|&len| len >= 4)
+        .is_some_and(|len| at.checked_add(len).is_none_or(|end| end > buf.len()))
 }
 
 /// Wraps `data` in side-band packets of at most `packet` bytes on `band` (1 data, 2 progress,
@@ -556,9 +628,66 @@ mod tests {
     }
 
     #[test]
-    fn reads_0002_as_a_delim_and_a_payload_of_0001_as_data() {
-        assert_eq!(read(b"0002", 0, ANY).unwrap().lines, [Line::Delim]);
+    fn reads_0002_as_a_response_end_and_a_payload_of_0001_as_data() {
+        assert_eq!(read(b"0002", 0, ANY).unwrap().lines, [Line::ResponseEnd]);
         assert_eq!(read(b"00080001", 0, ANY).unwrap().lines, [data("0001")]);
+    }
+
+    #[test]
+    fn a_reading_until_any_packet_stops_after_a_delim_or_a_response_end_and_keeps_it() {
+        // After the packet that ends the section, bytes that are no pkt-line: a push's pack.
+        for (packet, line) in [(&b"0001"[..], Line::Delim), (b"0002", Line::ResponseEnd)] {
+            let buf = [&b"0006a\n"[..], packet, b"PACK"].concat();
+            let read = read_until(&buf, 0, ANY, Until::Packet).unwrap();
+
+            assert_eq!(
+                read,
+                Lines {
+                    lines: vec![data("a\n"), line],
+                    end: 10,
+                    flushed: false,
+                }
+            );
+        }
+
+        assert_eq!(
+            read_until(b"0006a\n0000PACK", 0, ANY, Until::Packet).unwrap(),
+            Lines {
+                lines: vec![data("a\n")],
+                end: 10,
+                flushed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_reading_until_a_last_line_stops_after_it_and_reads_nothing_more() {
+        let done = |line: &[u8]| line == b"done\n";
+        let buf = b"0009have\n0009done\n0003";
+
+        assert_eq!(
+            read_until(buf, 0, ANY, Until::PacketOr(done)).unwrap(),
+            Lines {
+                lines: vec![data("have\n"), data("done\n")],
+                end: 18,
+                flushed: false,
+            }
+        );
+        assert_eq!(read(buf, 0, ANY), Err(PktError::Truncated { at: 18 }));
+    }
+
+    #[test]
+    fn a_packet_is_cut_short_where_its_length_says_more_than_there_is_and_is_4_or_more() {
+        assert!(cut_short(b"0009do", 0));
+        assert!(cut_short(b"00000005", 4));
+        assert!(!cut_short(b"x0004", 1));
+        assert!(!cut_short(b"0005a", 0));
+        assert!(!cut_short(b"0003", 0));
+        assert!(!cut_short(b"0002", 0));
+        assert!(!cut_short(b"zzzz", 0));
+        // No length at all: no packet, not one cut short.
+        assert!(!cut_short(b"000", 0));
+        assert!(!cut_short(b"", 0));
     }
 
     #[test]
@@ -609,7 +738,9 @@ mod tests {
         for line in read.lines {
             match line {
                 Line::Data([1, rest @ ..]) => back.extend_from_slice(rest),
-                Line::Data(_) | Line::Delim => panic!("not a band 1 packet: {line:?}"),
+                Line::Data(_) | Line::Delim | Line::ResponseEnd => {
+                    panic!("not a band 1 packet: {line:?}")
+                }
             }
         }
 

@@ -129,8 +129,10 @@ impl Git {
             assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
         }
 
+        // A BUG aborts git, which is a verdict of its own (serve.c's on a response end in a
+        // request); any other signal is not.
         assert!(
-            out.status.code().is_some(),
+            out.status.code().is_some() || out.stderr.starts_with(b"BUG: "),
             "git {args:?} was stopped by a signal: {}",
             String::from_utf8_lossy(&out.stderr)
         );

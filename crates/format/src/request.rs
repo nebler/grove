@@ -32,6 +32,11 @@
 //! Under v0/v1 it is wants (the first with the client's capabilities after its id), a flush,
 //! then haves and `done`.
 //!
+//! A push's commands and each section of a v0/v1 fetch end at a flush, or at a delim or a
+//! response end (`0002`), which git's readers there take for a flush: they stop at any packet
+//! that is not a line. In a v2 request a delim parts the head from the arguments, and git's
+//! server refuses a response end anywhere.
+//!
 //! git reads each line with one trailing newline taken off, and nothing else: a line with a
 //! space at its end is another line. grove's TypeScript trims every line, Unicode spaces
 //! included; this reads them as git does. git also reads an id's hex digits in either case,
@@ -54,7 +59,7 @@
 //! drift apart: the capabilities are this module's constants.
 
 use crate::object::ObjectId;
-use crate::pktline::{self, Bound, Line, Lines, PktError};
+use crate::pktline::{self, Bound, Line, Lines, PktError, Until};
 use std::fmt;
 
 /// The longest ref name grove takes, in bytes. git keeps a ref as a file, so its name is at most
@@ -79,8 +84,11 @@ const SIDE_BAND: usize = 1000;
 pub enum RequestError {
     /// The lines end without the flush git waits for.
     Unflushed,
-    /// A delim where git wants a line or a flush.
+    /// A delim where git wants a line or a flush: among a v2 command's arguments.
     UnexpectedDelim { line: usize },
+    /// A response end (`0002`) in a v2 request, which git's server takes nowhere (in the head it
+    /// hits a `BUG`, among the arguments it wants the flush).
+    ResponseEnd { line: usize },
     /// A push's command is not `<old id> <new id> <name>`.
     BadCommand { line: usize },
     /// A push's `shallow` line does not hold an id.
@@ -115,6 +123,7 @@ impl RequestError {
         match *self {
             Self::Unflushed => "request.unflushed",
             Self::UnexpectedDelim { .. } => "request.unexpected_delim",
+            Self::ResponseEnd { .. } => "request.response_end",
             Self::BadCommand { .. } => "request.bad_command",
             Self::BadShallow { .. } => "request.bad_shallow",
             Self::ObjectFormat { .. } => "request.object_format",
@@ -139,6 +148,9 @@ impl fmt::Display for RequestError {
         let text = match *self {
             Self::Unflushed => "the request ends before its flush",
             Self::UnexpectedDelim { line } => return write!(f, "expected flush at line {line}"),
+            Self::ResponseEnd { line } => {
+                return write!(f, "unexpected response end packet at line {line}");
+            }
             Self::BadCommand { .. } => "protocol error: expected old/new/ref",
             Self::BadShallow { .. } => "protocol error: expected shallow sha",
             Self::ObjectFormat { .. } => "unsupported object format",
@@ -177,6 +189,7 @@ impl crate::CodedError for RequestError {
         match self {
             Self::Unflushed
             | Self::UnexpectedDelim { .. }
+            | Self::ResponseEnd { .. }
             | Self::BadCommand { .. }
             | Self::BadShallow { .. }
             | Self::ObjectFormat { .. }
@@ -272,6 +285,36 @@ fn other_object_format(list: &[u8]) -> bool {
     feature(list, b"object-format").is_some_and(|format| format != b"sha1")
 }
 
+/// Whether `line` is data, rather than a delim or a response end.
+fn is_data(line: &Line<'_>) -> bool {
+    match line {
+        Line::Data(_) => true,
+        Line::Delim | Line::ResponseEnd => false,
+    }
+}
+
+/// Whether `lines` end a section as git's readers of a push and of a v0/v1 fetch end one: at a
+/// flush, or at a delim or a response end, which they read as a flush (`packet_reader_read`
+/// returns no line for any of the three).
+fn ended(lines: &Lines<'_>) -> bool {
+    lines.flushed || !lines.lines.iter().all(is_data)
+}
+
+/// The payload of `line`, the index `at` of a v2 request's lines: git's server refuses a delim
+/// where it wants a line or a flush, and a response end anywhere.
+fn v2_data<'a>(line: Line<'a>, at: usize) -> Result<&'a [u8], RequestError> {
+    match line {
+        Line::Data(data) => Ok(data),
+        Line::Delim => Err(RequestError::UnexpectedDelim { line: at }),
+        Line::ResponseEnd => Err(RequestError::ResponseEnd { line: at }),
+    }
+}
+
+/// Whether a v0/v1 negotiation's line is `done`, after which git reads nothing.
+fn is_done(line: &[u8]) -> bool {
+    c_string(line) == b"done"
+}
+
 /// One command of a push: move `name` from `old` to `new`, where `None` is "no ref" (git's
 /// zero id). The name and the capabilities borrow from the line (`'a`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +332,9 @@ pub struct Command<'a> {
 /// Reads a push's commands, as git's `read_head_info` does, from the lines before the pack.
 /// The commands borrow from the lines (`'a`); the list of them is the caller's.
 ///
+/// The commands end at the flush, or, as git's `read_head_info` reads them, at a delim or a
+/// response end before it: the lines after one are not read.
+///
 /// A push from a shallow clone sends a `shallow <id>` line for each commit its history is cut
 /// at, whatever the server advertises, and git takes them anywhere among the commands. These
 /// are read and checked as git does (an id after `shallow `, anything after the id ignored), and
@@ -302,10 +348,10 @@ pub struct Command<'a> {
 /// [`RequestError::BadCommand`] for a line that is neither a command nor a `shallow` line,
 /// [`RequestError::BadShallow`] for a `shallow` line without an id,
 /// [`RequestError::ObjectFormat`] for capabilities naming another object format,
-/// [`RequestError::UnexpectedDelim`] for a delim, [`RequestError::Unflushed`] if the lines do
-/// not end in a flush, and [`RequestError::OutOfMemory`] if the commands cannot be held.
+/// [`RequestError::Unflushed`] if the lines end before a flush, a delim or a response end, and
+/// [`RequestError::OutOfMemory`] if the commands cannot be held.
 pub fn push_commands<'a>(lines: &Lines<'a>) -> Result<Vec<Command<'a>>, RequestError> {
-    if !lines.flushed {
+    if !ended(lines) {
         return Err(RequestError::Unflushed);
     }
 
@@ -316,10 +362,10 @@ pub fn push_commands<'a>(lines: &Lines<'a>) -> Result<Vec<Command<'a>>, RequestE
         .map_err(|_| RequestError::OutOfMemory)?;
 
     for (line, data) in lines.lines.iter().enumerate() {
-        let Line::Data(data) = *data else {
-            return Err(RequestError::UnexpectedDelim { line });
+        let data = match *data {
+            Line::Data(data) => chomp(data),
+            Line::Delim | Line::ResponseEnd => break,
         };
-        let data = chomp(data);
 
         // git reads a line as a shallow one only if something follows `shallow `.
         if let Some(hex) = data.strip_prefix(b"shallow ")
@@ -416,16 +462,28 @@ impl Prefixes<'_> {
 /// Reads a protocol v2 request: its command and capabilities up to a delim, then the
 /// command's arguments up to the flush. What it returns borrows from the lines (`'a`).
 ///
+/// No lines at all, and no flush, is the end of the input, which git answers with nothing, as
+/// it answers a flush alone: [`V2::End`].
+///
+/// The client names its object format with `object-format=<name>`, as often as it likes: git
+/// refuses a name it does not know and one with no value as it reads the line, keeps the last
+/// name it knows, and refuses it once the head is read if it is not SHA-1, so that
+/// `object-format=sha256` followed by `object-format=sha1` is read.
+///
 /// # Errors
 ///
 /// A [`RequestError`] where git's server refuses the request: a capability grove does not
 /// advertise, another object format, no command, two, or one other than `ls-refs` and
 /// `fetch`, an argument the command does not take, a want or a have without an id, lines that
-/// do not end in a flush or have a second delim. [`RequestError::OutOfMemory`] if the wants,
-/// the haves or the prefixes cannot be held.
+/// do not end in a flush or have a second delim, a response end anywhere.
+/// [`RequestError::OutOfMemory`] if the wants, the haves or the prefixes cannot be held.
 pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
     if !lines.flushed {
-        return Err(RequestError::Unflushed);
+        return if lines.lines.is_empty() {
+            Ok(V2::End)
+        } else {
+            Err(RequestError::Unflushed)
+        };
     }
 
     let all = lines.lines.as_slice();
@@ -441,12 +499,12 @@ pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
         None => (all, all.len()),
     };
     let mut command = None;
+    // The line of the last object format the client named, if it is SHA-256, which git knows and
+    // does not serve here; `None` if it named SHA-1 last, or none.
+    let mut sha256 = None;
 
     for (line, data) in head.iter().enumerate() {
-        let Line::Data(data) = *data else {
-            return Err(RequestError::UnexpectedDelim { line });
-        };
-        let data = c_string(data);
+        let data = c_string(v2_data(*data, line)?);
 
         if let Some(name) = data.strip_prefix(b"command=") {
             if command.is_some() {
@@ -461,16 +519,24 @@ pub fn v2<'a>(lines: &Lines<'a>) -> Result<V2<'a>, RequestError> {
         } else if data == b"agent" || data.starts_with(b"agent=") {
             // What the client is: nothing to act on.
         } else if data == b"object-format" || data.starts_with(b"object-format=") {
-            // git wants a value, and its own.
-            if data != b"object-format=sha1" {
-                return Err(RequestError::ObjectFormat { line });
+            // git wants a value, and the name of an object format it knows.
+            match data.strip_prefix(b"object-format=") {
+                Some(b"sha1") => sha256 = None,
+                Some(b"sha256") => sha256 = Some(line),
+                Some(_) | None => return Err(RequestError::ObjectFormat { line }),
             }
         } else {
             return Err(RequestError::UnknownCapability { line });
         }
     }
 
-    match command.ok_or(RequestError::NoCommand)? {
+    let command = command.ok_or(RequestError::NoCommand)?;
+
+    if let Some(line) = sha256 {
+        return Err(RequestError::ObjectFormat { line });
+    }
+
+    match command {
         Requested::LsRefs => ls_refs(all, first_arg).map(V2::LsRefs),
         Requested::Fetch => fetch(all, first_arg).map(V2::Fetch),
     }
@@ -495,11 +561,7 @@ fn ls_refs<'a>(all: &[Line<'a>], first: usize) -> Result<LsRefs<'a>, RequestErro
     };
 
     for (line, data) in all.iter().enumerate().skip(first) {
-        let Line::Data(data) = *data else {
-            return Err(RequestError::UnexpectedDelim { line });
-        };
-
-        match c_string(data) {
+        match c_string(v2_data(*data, line)?) {
             b"peel" => ls.peel = true,
             b"symrefs" => ls.symrefs = true,
             b"unborn" => ls.unborn = true,
@@ -557,10 +619,7 @@ fn fetch(all: &[Line<'_>], first: usize) -> Result<Fetch, RequestError> {
     };
 
     for (line, data) in all.iter().enumerate().skip(first) {
-        let Line::Data(data) = *data else {
-            return Err(RequestError::UnexpectedDelim { line });
-        };
-        let arg = c_string(data);
+        let arg = c_string(v2_data(*data, line)?);
 
         if let Some(hex) = arg.strip_prefix(b"want ") {
             let (id, _) = id_prefix(hex).ok_or(RequestError::BadWant { line })?;
@@ -593,6 +652,19 @@ pub enum Framing {
     Raw,
 }
 
+/// How a v0/v1 fetch's negotiation ended, which says what git answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Negotiation {
+    /// The client said `done`: git answers a NAK, then the pack.
+    Done,
+    /// The negotiation ended before `done`, at a flush, a delim or a response end: the client is
+    /// still negotiating, and git answers a NAK alone.
+    Pending,
+    /// There was none: no wants, or nothing after them (the input ended, or its next packet is
+    /// cut short). git answers nothing.
+    Absent,
+}
+
 /// A protocol v0/v1 fetch. The capabilities borrow from the lines (`'a`); the wants are the
 /// caller's.
 #[derive(Debug, PartialEq, Eq)]
@@ -603,29 +675,29 @@ pub struct V1<'a> {
     pub capabilities: &'a [u8],
     pub ofs_delta: bool,
     pub framing: Framing,
-    /// Whether the client said `done`; if not, it is still negotiating, and is answered with a
-    /// NAK.
-    pub done: bool,
+    pub negotiation: Negotiation,
 }
 
 /// Reads a protocol v0/v1 fetch: `wants`, the lines up to the first flush, and `negotiation`,
-/// the lines after it, as git's `receive_needs` and `get_common_commits` read them. The
-/// capabilities borrow from the wants' lines (`'a`).
+/// the lines after it, as git's `receive_needs` and `get_common_commits` read them. Each ends
+/// at a flush, or at a delim or a response end before it, which git reads as a flush there;
+/// the lines after it are not read. The capabilities borrow from the wants' lines (`'a`).
 ///
 /// git takes a capability from any want, not only the first: `ofs-delta` and the framing are
 /// read so. With no wants, git reads no further and sends nothing: then `negotiation` is not
-/// read, and `done` is false.
+/// read, and is [`Negotiation::Absent`], as it is when it holds no line and no flush (the input
+/// ended after the wants). It ends at `done`, or before it, [`Negotiation::Pending`].
 ///
 /// # Errors
 ///
 /// [`RequestError::BadWant`] for a line of the wants that is not one (grove serves no shallow
 /// clones, so `shallow` and `deepen` are not taken), [`RequestError::BadHave`] and
 /// [`RequestError::ExpectedHaves`] for a negotiation line that is not a have or `done`,
-/// [`RequestError::UnexpectedDelim`] for a delim, [`RequestError::Unflushed`] for wants
-/// without their flush or a negotiation that ends before a flush or `done`, and
-/// [`RequestError::OutOfMemory`] if the wants cannot be held.
+/// [`RequestError::Unflushed`] for wants that end before their flush, or a negotiation with
+/// lines that end before a flush or `done`, and [`RequestError::OutOfMemory`] if the wants
+/// cannot be held.
 pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, RequestError> {
-    if !wants.flushed {
+    if !ended(wants) {
         return Err(RequestError::Unflushed);
     }
 
@@ -634,12 +706,13 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
         capabilities: b"",
         ofs_delta: false,
         framing: Framing::Raw,
-        done: false,
+        negotiation: Negotiation::Absent,
     };
 
     for (line, data) in wants.lines.iter().enumerate() {
-        let Line::Data(data) = *data else {
-            return Err(RequestError::UnexpectedDelim { line });
+        let data = match *data {
+            Line::Data(data) => data,
+            Line::Delim | Line::ResponseEnd => break,
         };
         let (id, features) = c_string(data)
             .strip_prefix(b"want ")
@@ -663,9 +736,13 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
         push_id(&mut fetch.wants, id)?;
     }
 
-    if fetch.wants.is_empty() {
+    // git peeks for the negotiation allowing the input to end: with no wants, or none to peek
+    // at, it answers nothing.
+    if fetch.wants.is_empty() || (negotiation.lines.is_empty() && !negotiation.flushed) {
         return Ok(fetch);
     }
+
+    fetch.negotiation = Negotiation::Pending;
 
     for (i, data) in negotiation.lines.iter().enumerate() {
         // The negotiation's lines are counted on from the wants'.
@@ -674,14 +751,13 @@ pub fn v1<'a>(wants: &Lines<'a>, negotiation: &Lines<'_>) -> Result<V1<'a>, Requ
             reason = "both lists of lines are in memory, so their lengths sum to less than usize::MAX"
         )]
         let line = wants.lines.len() + i;
-        let Line::Data(data) = *data else {
-            return Err(RequestError::UnexpectedDelim { line });
+        let arg = match *data {
+            Line::Data(data) => c_string(data),
+            Line::Delim | Line::ResponseEnd => return Ok(fetch),
         };
 
-        let arg = c_string(data);
-
         if arg == b"done" {
-            fetch.done = true;
+            fetch.negotiation = Negotiation::Done;
 
             return Ok(fetch);
         }
@@ -870,13 +946,19 @@ fn sum(a: Bound, b: Bound) -> Result<Bound, PktError> {
     })
 }
 
-/// The pkt-lines of `body` from `start` within `bound`, and what reading them counted; a refusal
-/// with what was counted before it, as [`Refused`] says.
-fn lines_of(body: &[u8], start: usize, bound: Bound) -> Result<(Lines<'_>, Bound), Refused> {
-    let lines = pktline::read_counted(body, start, bound).map_err(|(error, spent)| Refused {
-        error: BodyError::Pkt(error),
-        spent,
-    })?;
+/// The pkt-lines of `body` from `start` within `bound`, up to the packet `until` names, and what
+/// reading them counted; a refusal with what was counted before it, as [`Refused`] says.
+fn lines_of(
+    body: &[u8],
+    start: usize,
+    bound: Bound,
+    until: Until,
+) -> Result<(Lines<'_>, Bound), Refused> {
+    let lines =
+        pktline::read_until(body, start, bound, until).map_err(|(error, spent)| Refused {
+            error: BodyError::Pkt(error),
+            spent,
+        })?;
     // Nothing is counted for an invariant broken here: no input reaches it.
     let counted = spent(&lines, start).map_err(|error| Refused {
         error: BodyError::Pkt(error),
@@ -886,15 +968,26 @@ fn lines_of(body: &[u8], start: usize, bound: Bound) -> Result<(Lines<'_>, Bound
     Ok((lines, counted))
 }
 
+/// Whether `refused` is git's end of the input where it peeks at a packet allowing the input to
+/// end, at `start` in `body`: a packet cut short there (a length of 3 or less is refused).
+fn ends_input(refused: &Refused, body: &[u8], start: usize) -> bool {
+    if let BodyError::Pkt(PktError::Truncated { at }) = refused.error {
+        at == start && pktline::cut_short(body, start)
+    } else {
+        false
+    }
+}
+
 /// Reads a push's body: its commands, as [`push_commands`] reads them, from the pkt-lines up to
-/// the first flush, within `bound`. The pack begins at `end`. The commands borrow from `body`.
+/// the first flush, or a delim or a response end before it, within `bound`. The pack begins at
+/// `end`. The commands borrow from `body`.
 ///
 /// # Errors
 ///
 /// [`Refused`], with [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
 /// [`BodyError::Request`] with [`push_commands`]' errors.
 pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, Refused> {
-    let (lines, spent) = lines_of(body, 0, bound)?;
+    let (lines, spent) = lines_of(body, 0, bound, Until::Packet)?;
 
     Ok(Body {
         request: push_commands(&lines).map_err(|error| Refused {
@@ -907,14 +1000,25 @@ pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, Re
 }
 
 /// Reads a protocol v2 request's body, as [`v2`] reads it, within `bound`. What it returns
-/// borrows from `body`.
+/// borrows from `body`. A first packet cut short is, as no packet is, the end of the input, as
+/// git's server peeks at it: [`V2::End`], counting what the cut packet's length said.
 ///
 /// # Errors
 ///
 /// [`Refused`], with [`BodyError::Pkt`] for lines that are not pkt-lines or go past `bound`, and
 /// [`BodyError::Request`] with [`v2`]'s errors.
 pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, Refused> {
-    let (lines, spent) = lines_of(body, 0, bound)?;
+    let (lines, spent) = match lines_of(body, 0, bound, Until::Flush) {
+        Ok(read) => read,
+        Err(refused) if ends_input(&refused, body, 0) => {
+            return Ok(Body {
+                request: V2::End,
+                end: body.len(),
+                spent: refused.spent,
+            });
+        }
+        Err(refused) => return Err(refused),
+    };
 
     Ok(Body {
         request: v2(&lines).map_err(|error| Refused {
@@ -927,9 +1031,11 @@ pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, Refused> {
 }
 
 /// Reads a protocol v0/v1 fetch's body, as [`v1`] reads it: the wants up to the first flush,
-/// then the negotiation up to the next, both within one `bound`. As git does, it reads no
-/// negotiation after no wants, or after wants without their flush (which [`v1`] refuses). What
-/// it returns borrows from `body`.
+/// then the negotiation up to the next or `done`, each ended as well by a delim or a response
+/// end, both within one `bound`. As git does, it reads no negotiation after no wants, or after
+/// wants without their end (which [`v1`] refuses), and nothing after `done`; and a first
+/// negotiation packet cut short is no negotiation, as git peeks at it allowing the input to
+/// end, counting what its length said. What it returns borrows from `body`.
 ///
 /// # Errors
 ///
@@ -937,14 +1043,30 @@ pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, Refused> {
 /// [`BodyError::Request`] with [`v1`]'s errors; a refusal in the negotiation counts the wants'
 /// lines too.
 pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, Refused> {
-    let (wants, first) = lines_of(body, 0, bound)?;
+    let (wants, first) = lines_of(body, 0, bound, Until::Packet)?;
     let broken = |error| Refused {
         error: BodyError::Pkt(error),
         spent: first,
     };
-    let (negotiation, then) = if wants.flushed && !wants.lines.is_empty() {
-        match lines_of(body, wants.end, less(bound, first).map_err(broken)?) {
+    let none = || Lines {
+        lines: Vec::new(),
+        end: wants.end,
+        flushed: false,
+    };
+    let (negotiation, then) = if ended(&wants) && wants.lines.iter().any(is_data) {
+        let left = less(bound, first).map_err(broken)?;
+
+        match lines_of(body, wants.end, left, Until::PacketOr(is_done)) {
             Ok(read) => read,
+            // The input ends there: the next byte is past it, though the cut packet is counted
+            // as its length said.
+            Err(r) if ends_input(&r, body, wants.end) => (
+                Lines {
+                    end: body.len(),
+                    ..none()
+                },
+                r.spent,
+            ),
             Err(r) => {
                 return Err(Refused {
                     spent: sum(first, r.spent).map_err(broken)?,
@@ -953,13 +1075,7 @@ pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, Refused> {
             }
         }
     } else {
-        let none = Lines {
-            lines: Vec::new(),
-            end: wants.end,
-            flushed: false,
-        };
-
-        (none, Bound { lines: 0, bytes: 0 })
+        (none(), Bound { lines: 0, bytes: 0 })
     };
     let spent = sum(first, then).map_err(broken)?;
 

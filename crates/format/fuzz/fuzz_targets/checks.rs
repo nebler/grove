@@ -31,7 +31,7 @@ use grove_format::fsck::{
     special_files,
 };
 use grove_format::object::{ObjectId, ObjectType, encode_tree, parse_tree};
-use grove_format::pktline::{self, Bound, Line};
+use grove_format::pktline::{self, Bound, Line, PktError};
 use grove_format::request::{
     Body, Command, V2, push_commands, read_push, read_v1, read_v2, v1, v2, valid_ref_name,
 };
@@ -70,8 +70,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
+    // The commands end at a delim or a response end, as at a flush.
+    let section = first.lines.iter().take_while(|l| matches!(l, Line::Data(_)));
+
     if let Ok(commands) = push_commands(&first) {
-        commands_are_their_lines(&first.lines, &commands);
+        commands_are_their_lines(&section.copied().collect::<Vec<_>>(), &commands);
     }
 
     if let Ok(V2::LsRefs(ls)) = v2(&first) {
@@ -102,7 +105,7 @@ fn commands_are_their_lines(lines: &[Line<'_>], commands: &[Command<'_>]) {
         .iter()
         .filter_map(|l| match l {
             Line::Data(d) => Some(d.strip_suffix(b"\n").unwrap_or(d)),
-            Line::Delim => None,
+            Line::Delim | Line::ResponseEnd => None,
         })
         .filter(|d| !(d.len() > 8 && d.starts_with(b"shallow ")))
         .collect();
@@ -143,7 +146,7 @@ fn prefixes_match_as_a_search_does(lines: &[Line<'_>], matches: impl Fn(&[u8]) -
 
                 line[..end].strip_prefix(b"ref-prefix ")
             }
-            Line::Delim => None,
+            Line::Delim | Line::ResponseEnd => None,
         })
         .collect();
     let searched =
@@ -162,12 +165,15 @@ fn prefixes_match_as_a_search_does(lines: &[Line<'_>], matches: impl Fn(&[u8]) -
 }
 
 /// That each body reader gives what its two steps give, apart, and counts within `BOUND`: as
-/// many bytes as it read, to `end`, for it reads from the start; a refusal of what the lines ask
-/// counts all of them, and any refusal counts within `BOUND`.
+/// many bytes as it read, to `end`, for it reads from the start (more only where the input ends
+/// in a packet cut short, which a v2 request or a v0/v1 negotiation may begin with, and which is
+/// counted as its length said); a refusal of what the lines ask counts all of them, and any
+/// refusal counts within `BOUND`. A push and a v0/v1 fetch end a section at a delim or a response
+/// end as at a flush, and read nothing after it: what they read is the lines up to `end`.
 fn bodies_read_as_their_parts_do(data: &[u8]) {
     let within = |end: usize, spent: Bound| {
         assert!(spent.lines <= BOUND.lines && spent.bytes <= BOUND.bytes);
-        assert_eq!(spent.bytes, end);
+        assert!(spent.bytes == end || (end == data.len() && spent.bytes > end));
     };
     let all = |lines: &pktline::Lines<'_>| Bound {
         lines: lines.lines.len() + usize::from(lines.flushed),
@@ -175,25 +181,30 @@ fn bodies_read_as_their_parts_do(data: &[u8]) {
     };
     let refused_within =
         |spent: Bound| assert!(spent.lines <= BOUND.lines && spent.bytes <= BOUND.bytes);
+    let data_only = |lines: &pktline::Lines<'_>| lines.lines.iter().all(|l| matches!(l, Line::Data(_)));
     let first = pktline::read(data, 0, BOUND);
 
-    match (read_push(data, BOUND), &first) {
-        (Ok(Body { request, end, spent }), Ok(lines)) => {
-            assert_eq!(Ok(request), push_commands(lines));
+    match read_push(data, BOUND) {
+        Ok(Body { request, end, spent }) => {
+            let lines = pktline::read(&data[..end], 0, BOUND).expect("the lines read again");
+
+            assert_eq!(Ok(request), push_commands(&lines));
+            assert_eq!(spent, all(&lines));
             within(end, spent);
         }
-        (Err(e), Ok(lines)) => {
-            assert_eq!(
-                Err(e.error),
-                push_commands(lines).map_err(Into::into).map(drop)
-            );
-            assert_eq!(e.spent, all(lines));
-        }
-        (Err(e), Err(pkt)) => {
-            assert_eq!(e.error, (*pkt).into());
+        Err(e) => {
             refused_within(e.spent);
+
+            if let Ok(lines) = &first
+                && data_only(lines)
+            {
+                assert_eq!(
+                    Err(e.error),
+                    push_commands(lines).map_err(Into::into).map(drop)
+                );
+                assert_eq!(e.spent, all(lines));
+            }
         }
-        (Ok(_), Err(_)) => panic!("a push read from lines that are not read"),
     }
 
     match (read_v2(data, BOUND), &first) {
@@ -209,10 +220,15 @@ fn bodies_read_as_their_parts_do(data: &[u8]) {
             assert_eq!(e.error, (*pkt).into());
             refused_within(e.spent);
         }
+        // A first packet cut short is the end of the input, as git's server peeks at it.
+        (Ok(Body { request, end, spent }), Err(PktError::Truncated { at: 0 })) => {
+            assert_eq!(request, V2::End);
+            within(end, spent);
+        }
         (Ok(_), Err(_)) => panic!("a v2 request read from lines that are not read"),
     }
 
-    // Its negotiation is read only after wants and their flush, within what the wants left.
+    // Its negotiation is read only after wants and their end, within what the wants left.
     let v1_read = read_v1(data, BOUND);
 
     if let Err(e) = &v1_read {
@@ -220,14 +236,16 @@ fn bodies_read_as_their_parts_do(data: &[u8]) {
     }
 
     if let Ok(Body { request, end, spent }) = v1_read {
+        within(end, spent);
+
         let wants = first.expect("wants read");
 
-        if wants.flushed && !wants.lines.is_empty() {
-            let rest = pktline::read(data, wants.end, BOUND).expect("a negotiation read");
-
+        if wants.flushed
+            && !wants.lines.is_empty()
+            && data_only(&wants)
+            && let Ok(rest) = pktline::read(data, wants.end, BOUND)
+        {
             assert_eq!(Ok(request), v1(&wants, &rest));
         }
-
-        within(end, spent);
     }
 }

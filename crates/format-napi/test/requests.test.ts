@@ -143,8 +143,8 @@ describe("the addon reads what real git sends", { skip }, () => {
       return rest;
     };
 
-    assert.deepEqual(read("v0 clone"), { wants: [second, second, tag], done: true, ofsDelta: true, framing: { packet: 65520 } });
-    assert.deepEqual(read("v0 fetch"), { wants: [third], done: true, ofsDelta: true, framing: { packet: 65520 } });
+    assert.deepEqual(read("v0 clone"), { wants: [second, second, tag], negotiation: "done", ofsDelta: true, framing: { packet: 65520 } });
+    assert.deepEqual(read("v0 fetch"), { wants: [third], negotiation: "done", ofsDelta: true, framing: { packet: 65520 } });
   });
 
   test("a push's command and a push from a shallow clone's, its shallow line read and skipped", () => {
@@ -193,7 +193,8 @@ describe("the addon's errors for requests", { skip }, () => {
 
     const cases: [string, () => void, string][] = [
       ["a bad length", () => addon.readPush(ANY, Buffer.from("00zz")), "pktline.bad_length, input"],
-      ["a line cut short", () => addon.readFetchV2(ANY, Buffer.from("0009ab")), "pktline.truncated, input"],
+      // A second line: a first one cut short git, and the core, take for the request's end.
+      ["a line cut short", () => addon.readFetchV2(ANY, Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")])), "pktline.truncated, input"],
       ["a line longer than git reads", () => addon.readFetchV1(ANY, Buffer.from("fff8")), "pktline.line_too_long, input"],
       ["past the bound's bytes", () => addon.readPush({ lines: 10, bytes: 10 }, push), "pktline.too_much, limit, a limit"],
       ["past the bound's lines", () => addon.readPush({ lines: 1, bytes: 1000 }, push), "pktline.too_many_lines, limit, a limit"],
@@ -237,13 +238,13 @@ describe("the addon's refusal of a request", { skip }, () => {
       return "read";
     };
 
-    // "bogus\n" is 10 bytes, the push's command 99.
+    // "bogus\n" is 10 bytes, the push's command 99, "command=ls-refs\n" 20.
     assert.deepEqual(
       {
         command: spent(() => addon.readPush(ANY, Buffer.concat([pkt("bogus\n"), F]))),
         lines: spent(() => addon.readPush({ lines: 1, bytes: 1000 }, push)),
         bytes: spent(() => addon.readPush({ lines: 10, bytes: 100 }, push)),
-        cut: spent(() => addon.readFetchV2(ANY, Buffer.from("0009ab"))),
+        cut: spent(() => addon.readFetchV2(ANY, Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")]))),
         length: spent(() => addon.readFetchV1(ANY, Buffer.concat([pkt(`want ${"a".repeat(40)}\n`), F, Buffer.from("00zz")]))),
         number: spent(() => addon.readPush({ lines: 1.5, bytes: 10 }, push)),
       },
@@ -251,7 +252,7 @@ describe("the addon's refusal of a request", { skip }, () => {
         command: { lines: 2, bytes: 14 },
         lines: { lines: 1, bytes: 99 },
         bytes: { lines: 1, bytes: 99 },
-        cut: { lines: 1, bytes: 9 },
+        cut: { lines: 2, bytes: 29 },
         length: { lines: 2, bytes: 54 },
         number: "no spent",
       },

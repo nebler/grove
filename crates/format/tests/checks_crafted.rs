@@ -23,9 +23,9 @@ use grove_format::fsck::{
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, PktError, encode};
 use grove_format::request::{
-    AdvertisedRef, Body, BodyError, Command, Fetch, Framing, Head, LsRefs, MAX_REF_NAME, Refused,
-    RequestError, Service, V1, V2, advertisement, push_commands, read_push, read_v1, read_v2,
-    ref_name_str, v1, v2, valid_ref_name,
+    AdvertisedRef, Body, BodyError, Command, Fetch, Framing, Head, LsRefs, MAX_REF_NAME,
+    Negotiation, Refused, RequestError, Service, V1, V2, advertisement, push_commands, read_push,
+    read_v1, read_v2, ref_name_str, v1, v2, valid_ref_name,
 };
 
 const A: ObjectId = ObjectId([0xaa; 20]);
@@ -661,10 +661,9 @@ fn a_push_line_that_is_not_a_command_is_a_protocol_error_naming_it() {
         refused(sha256.as_bytes()),
         Err(RequestError::ObjectFormat { line: 1 })
     );
-    assert_eq!(
-        refused(b"DELIM"),
-        Err(RequestError::UnexpectedDelim { line: 1 })
-    );
+    // A delim ends the commands, as git's read_head_info ends them at any packet that is not a
+    // line: the line after it is not read.
+    assert_eq!(refused(b"DELIM"), Ok(1));
 
     let unflushed = encode(good.as_bytes()).unwrap();
 
@@ -891,7 +890,7 @@ fn a_v1_fetch_reads_wants_capabilities_framing_and_done() {
             capabilities: b" ofs-delta side-band-64k agent=git/2",
             ofs_delta: true,
             framing: Framing::SideBand { packet: 65520 },
-            done: true,
+            negotiation: Negotiation::Done,
         })
     );
 
@@ -900,8 +899,8 @@ fn a_v1_fetch_reads_wants_capabilities_framing_and_done() {
     let still = v1(&lines(&wants), &lines(&read(&[have.as_bytes()])));
 
     assert_eq!(
-        still.map(|f| (f.framing, f.done)),
-        Ok((Framing::SideBand { packet: 1000 }, false))
+        still.map(|f| (f.framing, f.negotiation)),
+        Ok((Framing::SideBand { packet: 1000 }, Negotiation::Pending))
     );
 }
 
@@ -923,8 +922,9 @@ fn a_v1_fetch_is_refused_where_git_refuses_it() {
         v1(&lines(&read(&[b"deepen 1\n"])), &lines(FLUSH)),
         Err(RequestError::BadWant { line: 0 })
     );
+    // Haves that end before a flush or done: git's reader dies at the end of the input.
     assert_eq!(
-        v1(&lines(&wants), &lines(b"")),
+        v1(&lines(&wants), &lines(&have_then_end())),
         Err(RequestError::Unflushed)
     );
     // With no wants git reads no further: whatever follows is not looked at.
@@ -934,21 +934,248 @@ fn a_v1_fetch_is_refused_where_git_refuses_it() {
     );
 }
 
+/// A have's line, with no flush after it.
+fn have_then_end() -> Vec<u8> {
+    encode(format!("have {B}\n").as_bytes()).unwrap()
+}
+
 #[test]
 fn a_v1_fetchs_negotiation_lines_are_counted_on_from_its_wants() {
     let want = format!("want {A}\n");
-    let have = format!("have {B}\n");
     let two_wants = read(&[want.as_bytes(), want.as_bytes()]);
-    let have_then_delim = read(&[have.as_bytes(), b"DELIM"]);
+    let bad_have = read(&[format!("have {B}\n").as_bytes(), b"have x\n"]);
 
     // The wants are lines 0 and 1, the negotiation's lines 2 and 3.
     assert_eq!(
-        v1(&lines(&two_wants), &lines(&have_then_delim)),
-        Err(RequestError::UnexpectedDelim { line: 3 })
+        v1(&lines(&two_wants), &lines(&bad_have)),
+        Err(RequestError::BadHave { line: 3 })
+    );
+}
+
+#[test]
+fn a_delim_or_a_response_end_ends_a_v1_fetchs_wants_and_its_negotiation_as_a_flush_does() {
+    let want = format!("want {A}\n");
+    let have = format!("have {B}\n");
+    let fetch = |negotiation| V1 {
+        wants: vec![A],
+        capabilities: b"",
+        ofs_delta: false,
+        framing: Framing::Raw,
+        negotiation,
+    };
+
+    for end in ["D", "0002"] {
+        let packet = if end == "D" { "D" } else { "R" };
+        // git answers a delim or 0002 where the wants' flush is, then done, with the pack.
+        let wants_then_done = with(&[&want, packet, "done\n"]);
+        // And a have, then one of them, with a NAK.
+        let have_then_end = with(&[&want, "F", &have, packet]);
+
+        assert_eq!(
+            read_v1(&wants_then_done, ANY).map(|b| b.request),
+            Ok(fetch(Negotiation::Done)),
+            "{end}"
+        );
+        assert_eq!(
+            read_v1(&have_then_end, ANY).map(|b| b.request),
+            Ok(fetch(Negotiation::Pending)),
+            "{end}"
+        );
+    }
+}
+
+/// `lines` as pkt-lines, written out: `F` a flush, `D` a delim, `R` a response end (`0002`).
+fn with(lines: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    for l in lines {
+        match *l {
+            "R" => out.extend_from_slice(b"0002"),
+            l => out.extend(body(&[l])),
+        }
+    }
+
+    out
+}
+
+#[test]
+fn a_v1_fetch_with_no_negotiation_after_its_wants_is_answered_with_nothing_as_git_answers_it() {
+    let want = format!("want {A}\n");
+    let wants = body(&[&want, "F"]);
+    // The first negotiation packet cut short, at 54: git's peek takes it for the input's end.
+    let cut = [&wants[..], b"0009do"].concat();
+    let absent = |end, lines, bytes| Body {
+        request: V1 {
+            wants: vec![A],
+            capabilities: b"",
+            ofs_delta: false,
+            framing: Framing::Raw,
+            negotiation: Negotiation::Absent,
+        },
+        end,
+        spent: Bound { lines, bytes },
+    };
+
+    assert_eq!(read_v1(&wants, ANY), Ok(absent(54, 2, 54)));
+    // The cut packet is counted, as its length said; the input ends at 60.
+    assert_eq!(read_v1(&cut, ANY), Ok(absent(60, 3, 63)));
+    // A length of 3 there git refuses ("bad line length 3"), as it refuses a cut packet after
+    // a have.
+    assert_eq!(
+        read_v1(&[&wants[..], b"0003"].concat(), ANY).map(|b| b.request),
+        Err(refused(
+            BodyError::Pkt(PktError::Truncated { at: 54 }),
+            3,
+            58
+        ))
     );
     assert_eq!(
-        v1(&lines(&read(&[want.as_bytes(), b"DELIM"])), &lines(FLUSH)),
-        Err(RequestError::UnexpectedDelim { line: 1 })
+        read_v1(&[&wants[..], &have_then_end(), b"0009do"].concat(), ANY).map(|b| b.request),
+        Err(refused(
+            BodyError::Pkt(PktError::Truncated { at: 104 }),
+            4,
+            113
+        ))
+    );
+}
+
+#[test]
+fn a_v1_fetch_reads_nothing_after_done() {
+    let buf = [
+        &body(&[&format!("want {A}\n"), "F", "done\n"])[..],
+        b"0003zz",
+    ]
+    .concat();
+
+    // The want's 50 bytes and the flush's 4, then done's 9: the 0003 after it is not read.
+    assert_eq!(
+        read_v1(&buf, ANY).map(|b| (b.request.negotiation, b.end, b.spent)),
+        Ok((
+            Negotiation::Done,
+            63,
+            Bound {
+                lines: 3,
+                bytes: 63
+            }
+        ))
+    );
+}
+
+#[test]
+fn a_delim_or_a_response_end_ends_a_pushs_commands_and_its_pack_begins_after_it() {
+    let command = format!("{ZERO_HEX} {A} refs/heads/a\0report-status\n");
+
+    for end in ["D", "R"] {
+        let buf = [&with(&[&command, end])[..], b"PACK"].concat();
+
+        // The command's 113 bytes, then the packet's 4: the pack begins at 117.
+        assert_eq!(
+            read_push(&buf, ANY),
+            Ok(Body {
+                request: vec![Command {
+                    old: None,
+                    new: Some(A),
+                    name: b"refs/heads/a",
+                    capabilities: b"report-status",
+                }],
+                end: 117,
+                spent: Bound {
+                    lines: 2,
+                    bytes: 117,
+                },
+            }),
+            "{end}"
+        );
+    }
+}
+
+#[test]
+fn a_v2_request_with_a_response_end_is_refused_in_its_head_and_among_its_arguments() {
+    let error = |lines: &[&str]| read_v2(&with(lines), ANY).err().map(|r| r.error);
+    let at = |line| Some(BodyError::Request(RequestError::ResponseEnd { line }));
+    let want = format!("want {A}\n");
+
+    assert_eq!(error(&["command=ls-refs\n", "R", "F"]), at(1));
+    assert_eq!(error(&["R", "command=ls-refs\n", "F"]), at(0));
+    assert_eq!(error(&["command=ls-refs\n", "D", "R", "F"]), at(2));
+    assert_eq!(error(&["command=fetch\n", "D", &want, "R", "F"]), at(3));
+}
+
+#[test]
+fn a_v2_request_keeps_the_last_object_format_it_names_and_refuses_one_unknown_or_with_no_value_at_once()
+ {
+    let read = |lines: &[&str]| v2(&lines_of_text(lines)).map(|_| ());
+    let ls = |formats: &[&str]| {
+        let mut lines = vec!["command=ls-refs\n"];
+
+        lines.extend(formats);
+        read(&lines)
+    };
+
+    assert_eq!(
+        ls(&["object-format=sha256\n", "object-format=sha1\n"]),
+        Ok(())
+    );
+    // SHA-256 last: refused once the head is read, so after the line that names no command.
+    assert_eq!(
+        ls(&["object-format=sha1\n", "object-format=sha256\n"]),
+        Err(RequestError::ObjectFormat { line: 2 })
+    );
+    assert_eq!(
+        read(&["object-format=sha256\n", "agent\n"]),
+        Err(RequestError::NoCommand)
+    );
+    // No value, or a name git does not know, is refused at its line, a later sha1 unread.
+    assert_eq!(
+        ls(&["object-format\n", "object-format=sha1\n"]),
+        Err(RequestError::ObjectFormat { line: 1 })
+    );
+    assert_eq!(
+        ls(&["object-format=sha256\n", "object-format=md5\n", "bogus\n"]),
+        Err(RequestError::ObjectFormat { line: 2 })
+    );
+    assert_eq!(
+        ls(&["object-format=sha256\n", "bogus\n"]),
+        Err(RequestError::UnknownCapability { line: 2 })
+    );
+}
+
+/// `lines` as `pktline::read` reads them from [`body`] of them, with a flush after them. The
+/// bytes are leaked: a test's lines outlive the call that made them.
+fn lines_of_text(lines: &[&str]) -> Lines<'static> {
+    let mut all = lines.to_vec();
+
+    all.push("F");
+    pktline::read(body(&all).leak(), 0, ANY).unwrap()
+}
+
+#[test]
+fn a_v2_request_of_no_packet_or_of_a_first_packet_cut_short_is_the_end_as_a_flush_alone_is() {
+    let read = |buf: &[u8]| read_v2(buf, ANY).map(|b| (b.request == V2::End, b.spent));
+    let counted = |lines, bytes| Ok((true, Bound { lines, bytes }));
+
+    assert_eq!(read(b""), counted(0, 0));
+    // Fewer bytes than a length: no packet, nothing counted.
+    assert_eq!(read(b"00"), counted(0, 0));
+    // A packet of 20 bytes, 13 of them there: counted as its length said.
+    assert_eq!(read(b"0014command=ls"), counted(1, 20));
+    // A length of 3, or one that is no length, git refuses.
+    assert_eq!(
+        read(b"0003"),
+        Err(refused(BodyError::Pkt(PktError::Truncated { at: 0 }), 1, 4))
+    );
+    assert_eq!(
+        read(b"zzzz"),
+        Err(refused(BodyError::Pkt(PktError::BadLength { at: 0 }), 0, 0))
+    );
+    // A second packet cut short git refuses, as the end of the input in the middle of a request.
+    assert_eq!(
+        read(&[&body(&["command=ls-refs\n"])[..], b"0009do"].concat()),
+        Err(refused(
+            BodyError::Pkt(PktError::Truncated { at: 20 }),
+            2,
+            29
+        ))
     );
 }
 
@@ -1204,41 +1431,46 @@ fn a_v2_body_is_its_request_and_what_reading_it_counted() {
 
 #[test]
 fn a_v1_body_shares_one_bound_between_its_wants_and_its_negotiation() {
-    // 60 bytes and a flush, then 9 bytes and a flush at 73: 4 lines, 77 bytes. The negotiation
-    // is read to its flush, though `done` ends what is asked.
+    // 60 bytes and a flush, then a have of 50 bytes at 64 and a flush at 114: 4 lines, 118
+    // bytes. The negotiation is read to its flush.
     let want = format!("want {A} ofs-delta\n");
-    let buf = body(&[&want, "F", "done\n", "F"]);
+    let have = format!("have {B}\n");
+    let buf = body(&[&want, "F", &have, "F"]);
     let read = |lines, bytes| read_v1(&buf, Bound { lines, bytes });
 
     assert_eq!(
-        read(4, 77),
+        read(4, 118),
         Ok(Body {
             request: V1 {
                 wants: vec![A],
                 capabilities: b" ofs-delta",
                 ofs_delta: true,
                 framing: Framing::Raw,
-                done: true,
+                negotiation: Negotiation::Pending,
             },
-            end: 77,
+            end: 118,
             spent: Bound {
                 lines: 4,
-                bytes: 77,
+                bytes: 118,
             },
         })
     );
-    // Refused at the negotiation's flush, the wants' two lines and `done` counted.
+    // Refused at the negotiation's flush, the wants' two lines and the have counted.
     assert_eq!(
-        read(3, 77).map(|b| b.spent),
+        read(3, 118).map(|b| b.spent),
         Err(refused(
-            BodyError::Pkt(PktError::TooManyLines { at: 73 }),
+            BodyError::Pkt(PktError::TooManyLines { at: 114 }),
             3,
-            73
+            114
         ))
     );
     assert_eq!(
-        read(4, 76).map(|b| b.spent),
-        Err(refused(BodyError::Pkt(PktError::TooMuch { at: 73 }), 3, 73))
+        read(4, 117).map(|b| b.spent),
+        Err(refused(
+            BodyError::Pkt(PktError::TooMuch { at: 114 }),
+            3,
+            114
+        ))
     );
 }
 
@@ -1260,7 +1492,7 @@ fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_fl
                 capabilities: b"",
                 ofs_delta: false,
                 framing: Framing::Raw,
-                done: false,
+                negotiation: Negotiation::Absent,
             },
             end: 4,
             spent: Bound { lines: 1, bytes: 4 },
@@ -1449,7 +1681,7 @@ fn capabilities(advertisement: &str) -> Vec<(String, Option<String>)> {
         .iter()
         .map(|l| match l {
             Line::Data(d) => std::str::from_utf8(d).unwrap().trim_end_matches('\n'),
-            Line::Delim => panic!("a delim in an advertisement"),
+            Line::Delim | Line::ResponseEnd => panic!("a delim in an advertisement: {l:?}"),
         })
         .collect();
     let all: Vec<&str> = if texts[0] == "version 2" {
@@ -1486,8 +1718,13 @@ fn advertised_names(capabilities: &[(String, Option<String>)], v2: bool) -> Vec<
 fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_purpose_is() {
     let v2_reads = |lines: &[&str]| read_v2(&body(lines), ANY).map(|_| ());
     let v1_reads = |want: &str| {
-        read_v1(&body(&[&format!("want {A} {want}\n"), "F", "done\n"]), ANY)
-            .map(|b| (b.request.framing, b.request.ofs_delta, b.request.done))
+        read_v1(&body(&[&format!("want {A} {want}\n"), "F", "done\n"]), ANY).map(|b| {
+            (
+                b.request.framing,
+                b.request.ofs_delta,
+                b.request.negotiation == Negotiation::Done,
+            )
+        })
     };
     // Whether each command deletes its ref.
     let push_reads = |command: &str| {

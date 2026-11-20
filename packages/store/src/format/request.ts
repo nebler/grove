@@ -37,10 +37,14 @@ export type FetchV2 =
 /** How the pack travels: in side-band packets of at most `packet` bytes (band 1), or raw for a v0/v1 client that asked for no side-band. */
 export type Framing = { packet: number } | "raw";
 
-/** A protocol v0/v1 fetch: its wants, whether it said done, and how it wants the pack. */
+/**
+ * A protocol v0/v1 fetch: its wants, how its negotiation ended, and how it wants the pack. The
+ * negotiation is `done`, answered with the pack; `pending`, answered with a NAK; or `absent`, none
+ * at all, answered with nothing, as git answers it (the Rust's reading alone finds none).
+ */
 export interface FetchV1 {
   wants: string[];
-  done: boolean;
+  negotiation: "done" | "pending" | "absent";
   ofsDelta: boolean;
   framing: Framing;
 }
@@ -162,7 +166,7 @@ export function readFetchV1(body: Buffer, meter: Meter): FetchV1 {
   // The client's capabilities follow its first want. We don't advertise thin-pack under v1.
   const caps = said[0]?.split(" ").slice(2) ?? [];
 
-  return { wants, done, ofsDelta: caps.includes("ofs-delta"), framing: framingOf(caps) };
+  return { wants, negotiation: done ? "done" : "pending", ofsDelta: caps.includes("ofs-delta"), framing: framingOf(caps) };
 }
 
 /** Under v0/v1 the client chooses: side-band-64k, side-band (packets of 1000 bytes), or neither. */

@@ -78,8 +78,8 @@ export function readFetchV2(bound: Bound, body: Uint8Array):
  */
 export function refsWanted(bound: Bound, body: Uint8Array, names: Uint8Array): Uint8Array;
 
-/** A v0/v1 fetch's body read: its wants, whether it said `done`, and how it wants the pack. */
-export function readFetchV1(bound: Bound, body: Uint8Array): { wants: string[]; done: boolean; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
+/** A v0/v1 fetch's body read: its wants, how its negotiation ended (`done`; `pending`, answered with a NAK; `absent`, none, answered with nothing), and how it wants the pack. */
+export function readFetchV1(bound: Bound, body: Uint8Array): { wants: string[]; negotiation: "done" | "pending" | "absent"; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
 
 /** git's check of a pushed ref's name, in a command that deletes the ref (`deleting`) or any other. */
 export function validRefName(name: Uint8Array, deleting: boolean): boolean;

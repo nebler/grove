@@ -97,7 +97,7 @@ use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use grove_format::pktline::{self, PktError};
 use grove_format::request::{
-    self, AdvertisedRef, BodyError, Fetch, Framing, Head, Refused, Service, V2,
+    self, AdvertisedRef, BodyError, Fetch, Framing, Head, Negotiation, Refused, Service, V2,
 };
 use grove_format::{Blame, CodedError};
 use napi::bindgen_prelude::ObjectFinalize;
@@ -589,7 +589,7 @@ pub fn refs_wanted(
 /// A v0/v1 fetch as [`read_fetch_v1`] hands it on: nothing borrowed from the body.
 struct OwnedV1 {
     wants: Vec<ObjectId>,
-    done: bool,
+    negotiation: Negotiation,
     ofs_delta: bool,
     framing: Framing,
     spent: pktline::Bound,
@@ -600,15 +600,17 @@ fn read_v1(body: &[u8], bound: pktline::Bound) -> StdResult<OwnedV1, Unread> {
 
     Ok(OwnedV1 {
         wants: read.request.wants,
-        done: read.request.done,
+        negotiation: read.request.negotiation,
         ofs_delta: read.request.ofs_delta,
         framing: read.request.framing,
         spent: read.spent,
     })
 }
 
-/// A v0/v1 fetch's body, read by the core within `bound`: `{ wants, done, ofsDelta, framing,
-/// spent }`, `framing` `"raw"` or `{ packet }`, side-band packets of at most that many bytes.
+/// A v0/v1 fetch's body, read by the core within `bound`: `{ wants, negotiation, ofsDelta,
+/// framing, spent }`, `negotiation` `"done"`, `"pending"` (answered with a NAK) or `"absent"`
+/// (answered with nothing), `framing` `"raw"` or `{ packet }`, side-band packets of at most that
+/// many bytes.
 #[napi]
 pub fn read_fetch_v1(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObject> {
     unwound(env, || {
@@ -627,7 +629,13 @@ pub fn read_fetch_v1(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObj
         };
 
         out.set_property(key(env, "wants")?, ids(env, &fetch.wants)?)?;
-        out.set_property(key(env, "done")?, env.get_boolean(fetch.done)?)?;
+        let negotiation = match fetch.negotiation {
+            Negotiation::Done => "done",
+            Negotiation::Pending => "pending",
+            Negotiation::Absent => "absent",
+        };
+
+        out.set_property(key(env, "negotiation")?, key(env, negotiation)?)?;
         out.set_property(key(env, "ofsDelta")?, env.get_boolean(fetch.ofs_delta)?)?;
         out.set_property(key(env, "framing")?, framing)?;
         out.set_property(key(env, "spent")?, js_spent(env, fetch.spent)?)?;

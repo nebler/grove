@@ -306,8 +306,9 @@ describe("a refused request", () => {
     { what: "a v2 request whose last line is cut short", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 98, bytes: 971 } },
     // A length that is not one is charged nothing.
     { what: "a v2 request whose second length is not hex", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("00zz")]), m), items: 100, bytes: 1000, left: { items: 99, bytes: 980 } },
-    // A want (50 bytes) and its flush, then a negotiation line cut short: the wants' charges and its.
-    { what: "a v0 fetch whose negotiation is cut short", read: (r, m) => void r.readFetchV1(Buffer.concat([pkt(`want ${A}\n`), FLUSH, Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 97, bytes: 937 } },
+    // A want (50 bytes) and its flush, a have (50), then a negotiation line cut short: the wants' charges and its. (Cut short
+    // as the negotiation's first line, git and the Rust take it for the input's end, and answer nothing.)
+    { what: "a v0 fetch whose negotiation is cut short", read: (r, m) => void r.readFetchV1(Buffer.concat([pkt(`want ${A}\n`), FLUSH, pkt(`have ${A}\n`), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 96, bytes: 887 } },
   ];
 
   for (const c of cases) {

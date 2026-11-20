@@ -387,6 +387,7 @@ fn request_errors() -> Vec<(RequestError, &'static str)> {
     [
         RequestError::Unflushed,
         RequestError::UnexpectedDelim { line: 1 },
+        RequestError::ResponseEnd { line: 1 },
         RequestError::BadCommand { line: 1 },
         RequestError::BadShallow { line: 1 },
         RequestError::ObjectFormat { line: 1 },
@@ -405,6 +406,7 @@ fn request_errors() -> Vec<(RequestError, &'static str)> {
         let code = match e {
             RequestError::Unflushed => "request.unflushed",
             RequestError::UnexpectedDelim { .. } => "request.unexpected_delim",
+            RequestError::ResponseEnd { .. } => "request.response_end",
             RequestError::BadCommand { .. } => "request.bad_command",
             RequestError::BadShallow { .. } => "request.bad_shallow",
             RequestError::ObjectFormat { .. } => "request.object_format",
@@ -599,6 +601,7 @@ fn every_check_and_request_error_says_what_is_written_here() {
         let text = match e {
             RequestError::Unflushed => "the request ends before its flush",
             RequestError::UnexpectedDelim { .. } => "expected flush at line 1",
+            RequestError::ResponseEnd { .. } => "unexpected response end packet at line 1",
             RequestError::BadCommand { .. } => "protocol error: expected old/new/ref",
             RequestError::BadShallow { .. } => "protocol error: expected shallow sha",
             RequestError::ObjectFormat { .. } => "unsupported object format",
