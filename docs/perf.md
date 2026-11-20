@@ -129,6 +129,27 @@ Tried, not kept:
   measured; `RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS=2000` no clear change.
 - **Node's `--max-semi-space-size=2`**: the push's heap total 112 → 95 MiB, RSS within noise.
 
+## The walk's set of ids against a JavaScript Set (2026-11-20)
+
+`scripts/bench-idmap.sh` on an Apple M4 Pro, Node 24.22, a release build: a million SHA-1
+ids built in batches of the size given, then three million lookups, every other one a hit.
+Rust is `walk::IdMap` (sorted runs with a fan-out table each, `crates/format/src/walk/idmap.rs`),
+its bytes as it counts them against its limit; Node is a `Set` of fresh 40-character hex
+strings, its heap's growth after a forced GC. One run each; a second run moved no number by
+more than 10%.
+
+| batch | Rust build | Node build | Rust 3M lookups | Node 3M lookups | Rust bytes an id | Node bytes an id |
+|---|---|---|---|---|---|---|
+| 1 | 459 ms | 396 ms | 386 ms (129 ns each) | 1,123 ms (374 ns) | 24.3 | 77 |
+| 400 | 240 ms | 408 ms | 283 ms (94 ns) | 445 ms (148 ns) | 24.3 | 77 |
+| 100,000 | 149 ms | 396 ms | 204 ms (68 ns) | 625 ms (208 ns) | 28.7 (one batch's scratch kept) | 77 |
+| 400, ids ground to share their first 32 bits | 557 ms | | 1,307 ms (436 ns) | | 24.3 | |
+
+The last row is the worst a pusher can make it: every id in one place of every fan-out table,
+so each lookup is a binary search of each run. A `Set` has no such bound. Without the fan-out
+tables, the first version measured 7.3 s, 3.6 s and 1.7 s for the 3M lookups: 5.9 and 7.8
+times Node's at batches of 1 and 400, past the gate of 5 times the walk's design set.
+
 ## Earlier runs
 
 The runs that decided the fixes, kept with their numbers.
