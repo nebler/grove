@@ -18,4 +18,5 @@ export interface Glue {
   __wbg_reset_state(): void;
 }
 
+/** The binding over `glue`, instantiated from `module`; a glue already bound returns the binding it has, whatever `module` is. */
 export function bind(glue: Glue, module: Uint8Array | WebAssembly.Module): Bound;

@@ -49,6 +49,14 @@ const Bytes = Uint8Array;
 const { RuntimeError } = WebAssembly;
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
 
+// The binding of each glue bound. The glue holds one instance, whoever binds it (its initSync
+// returns the one it has), so whether that instance is alive is kept once per glue: a second bind
+// returns the first's binding rather than a second record of the same instance, which would stay
+// live after a trap through the first, and replace the instance under a call the first has
+// running. Returned rather than refused, so that two callers that each bind the same glue (two
+// libraries in one bundle) both work, and none can get a binding of its own to misuse.
+const bindings = new WeakMap();
+
 /** An Error of the binding's own, blamed on the host, not a limit. */
 const fault = (code, message, options) => Object.assign(new Error(message, options), { code, blame: "host", isLimit: false });
 
@@ -111,9 +119,14 @@ function limitsOf(limits) {
  * The binding over `glue`, the module wasm-bindgen's glue made of `module` (the .wasm file's bytes,
  * or a compiled WebAssembly.Module): `api`, its interface; `fresh`, which runs a call of the glue
  * as an export of the interface runs one (for a test build's own exports); and `memoryBytes`, the
- * length of the current instance's memory.
+ * length of the current instance's memory. A glue already bound returns the binding it has, whatever
+ * `module` is: the glue keeps the instance it made first.
  */
 export function bind(glue, module) {
+  const known = bindings.get(glue);
+
+  if (known !== undefined) return known;
+
   glue.initSync({ module });
 
   // Which instance is current: one more each time one is replaced.
@@ -273,5 +286,9 @@ export function bind(glue, module) {
     PackIngest,
   };
 
-  return { api, fresh, memoryBytes: () => glue.initSync().memory.buffer.byteLength };
+  const binding = { api, fresh, memoryBytes: () => glue.initSync().memory.buffer.byteLength };
+
+  bindings.set(glue, binding);
+
+  return binding;
 }

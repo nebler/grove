@@ -180,3 +180,44 @@ test("from the moment the call that trapped returns, nothing calls into the dead
 
   assert.deepEqual([child.status, child.stdout.trim(), child.stderr], [0, JSON.stringify({ collected: true, after: [] }), ""]);
 });
+
+// The glue keeps one instance whatever binds it (its initSync returns the one it has), so the
+// binding is kept with the glue: a second bind of one glue returns the binding the first made, and
+// a trap through either is seen by both.
+test("binding one glue twice gives one binding: a trap through either makes the other's readers dead, and a nested trap through one ends the other's call with wasm.dead", { skip }, async () => {
+  if (!built) return;
+
+  const glue: Trapping = await import(`${new URL("grove_format_wasm.js", dir).href}?${Math.random()}`);
+  const module = readFileSync(new URL("grove_format_wasm_bg.wasm", dir));
+  const a = bind(glue, module);
+  const b = bind(glue, module);
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+
+  // A reader of A, a trap through B.
+  const old = new a.api.PackIngest(limits, pack);
+  const before = old.charged();
+
+  assert.deepEqual(thrown(() => b.fresh(() => glue.trap())), trapped);
+  assert.deepEqual([thrown(() => old.step(1)), before, old.charged()], [dead, 2, 2]);
+
+  // B's step runs a setter, which traps through A: B's call ends with wasm.dead, and both go on
+  // with a fresh instance.
+  const reader = new b.api.PackIngest(limits, Buffer.alloc(0));
+  let nested: ReturnType<typeof thrown> | "not called" = "not called";
+
+  Object.defineProperty(Object.prototype, "done", {
+    configurable: true,
+    set(value: number) {
+      nested = thrown(() => a.fresh(() => glue.trap()));
+      Object.defineProperty(this, "done", { value, enumerable: true, writable: true, configurable: true });
+    },
+  });
+
+  try {
+    assert.deepEqual(thrown(() => reader.step(1)), dead);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "done");
+  }
+
+  assert.deepEqual([nested, a === b, a.api.hashObject("blob", blob), b.api.hashObject("blob", blob)], [trapped, true, blobId, blobId]);
+});
