@@ -723,6 +723,7 @@ describe("what both counts the kept rows as holding", { skip: needsAddon }, () =
     const target = ["1".repeat(40)];
     let held = 0;
     let start = 0;
+    let probed = false;
 
     /** The heap in use, the least of three readings, each after two collections. */
     const leastHeap = () => {
@@ -739,6 +740,7 @@ describe("what both counts the kept rows as holding", { skip: needsAddon }, () =
 
     // In the TypeScript walk's place: it runs while the rows are kept.
     const probe: Reached = () => {
+      probed = true;
       held = leastHeap() - start;
 
       return Promise.resolve(new Set<string>());
@@ -751,6 +753,8 @@ describe("what both counts the kept rows as holding", { skip: needsAddon }, () =
 
     const ratio = held / counted;
 
+    // A measurement, not a heap that shrank: the probe ran while the rows were kept, and read them as held.
+    assert.deepEqual([probed, held > 0], [true, true], `held ${held}`);
     assert.ok(counted > 3 << 20 && ratio < 2, `counted ${counted} bytes, held ${held}: ${ratio.toFixed(2)} times`);
   });
 });
