@@ -37,9 +37,16 @@ wait_up() {
   done
   sleep 2
 }
-# What ran where: dev.sh writes the synced commit to .revision, and passes GROVE_FORMAT (unset is ts).
-FORMAT=$(podman exec $C printenv GROVE_FORMAT 2>/dev/null || echo ts)
-echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), format $FORMAT, on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
+# What ran where: dev.sh writes the synced commit to .revision. The format layer is the one in
+# force, from grove's start line ("format rust (the default)", "format ts: the addon is not
+# built"): with GROVE_FORMAT unset it depends on whether the addon loaded. FORMAT is its mode.
+SHOWN=$(podman logs $C 2>/dev/null | sed -n 's/^grove: git on .*\.git, format //p' | tail -1)
+FORMAT=${SHOWN%%[ :]*}
+case "$FORMAT" in
+  ts|rust|both) ;;
+  *) echo "grove's start line names no format layer: restart it with scripts/dev.sh" >&2; exit 2 ;;
+esac
+echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), format $SHOWN, on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
 cd "$W"
 
 echo "== create"
@@ -328,7 +335,7 @@ OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
-# gc's marking (format/marked.ts, through the Rust under GROVE_FORMAT=rust or both, as the first
+# gc's marking (format/marked.ts, through the Rust under rust or both, as the first
 # line says): what only a tag reaches, or only a subdirectory, survives a gc that deletes a branch.
 echo "== gc keeps what only a tag or a subdirectory reaches"
 KR=$R-keep; OUT=$(api $NS create $KR); KT=$(echo "$OUT" | field token)
