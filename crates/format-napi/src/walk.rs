@@ -28,7 +28,8 @@
 //! instances, as for a `PackIngest` (lib.rs says which).
 
 use super::errors::{Fault, thrown, unwound};
-use super::{bytes, js_number, key, read, size};
+use super::values::{js_number, key, size};
+use super::{bytes, read};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;

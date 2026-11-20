@@ -27,8 +27,9 @@
 //! finalizer and its entry in napi's map of instances, as for a `PackIngest` (lib.rs says which).
 
 use super::errors::{Fault, thrown, unwound};
+use super::values::{js_number, key, kind_of, size, special_of};
 use super::walk::{ID_HEX, hex_of};
-use super::{bytes, js_number, key, kind_of, read, read_two, size, special_of};
+use super::{bytes, read, read_two};
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, WalkError};
