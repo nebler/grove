@@ -113,19 +113,25 @@ interface Run {
 }
 
 const KEEP = "INSERT OR REPLACE INTO special";
+
+// The first special-file lookup invalidates verdicts left by an older store.
 const BY = "verdictsBy";
 const READ_BY = "SELECT v FROM meta WHERE k = ?";
 const FORGET = "DELETE FROM special";
 const SET_META = "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
 
+/** Identifies which older store wrote the cached verdicts, if the record exists. */
 const keptByOf = async (sql: Sql) => (await sql.execute<{ v: string }>(READ_BY, BY))[0]?.v ?? null;
 
+/** Isolates the SQL that reads and invalidates cached verdicts. */
 const modeStatements = (r: Run) => r.reads.filter(([q, k]) => q === FORGET || ((q === READ_BY || q === SET_META) && k === BY));
 
+/** Checks one push on a copy of the database so its writes stay local to this run. */
 async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
   return runOn(await forkSql(base.sql), base.pushed, moves, checks, allowance);
 }
 
+/** Runs the moves on the given store and records the resulting rows, statements and meter. */
 async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
   const log: Statement[] = [];
   const meter = meterOf(allowance);
@@ -153,6 +159,7 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
   };
 }
 
+/** Counts the work of addon checks into the supplied counter. */
 function rustOf(into: { work: number }): NewChecks {
   return rustChecks(checksOf(addon), (w) => {
     into.work += w;
@@ -201,7 +208,9 @@ describe("a push's check", () => {
       const { r, work } = await checked(o, [branch("main", git.run("rev-parse", "HEAD")), { name: "refs/tags/v1", expect: null, to: git.run("rev-parse", "v1") }]);
 
       assert.deepEqual(told(r), ["refs/heads/main ok", "refs/tags/v1 ok"]);
+      // Every object in the fixture is reachable, so publishing the refs empties quarantine.
       assert.deepEqual(r.quarantine, []);
+      assert.equal(r.reads.length, 13);
       assert.ok(work > o.all.size, String(work));
     } finally {
       git.remove();
@@ -217,7 +226,7 @@ describe("a push's check", () => {
 
     const { r } = await checked(o, [branch("main", tip, old)]);
 
-    assert.deepEqual([told(r), r.quarantine], [["refs/heads/main ok"], []]);
+    assert.deepEqual([told(r), r.quarantine, r.reads.length], [["refs/heads/main ok"], [], 4]);
   });
 
   it("a missing object at each depth: a tree, a parent, a blob, a subtree two below, a tag's object", async () => {
@@ -235,6 +244,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/tree missing tree <id>", "refs/heads/parent missing commit <id>", "refs/heads/blob missing blob <id>", "refs/heads/deep missing blob <id>", "refs/tags/t missing commit <id>"]);
+    assert.equal(r.reads.length, 15);
   });
 
   it("a wrong type, and an object git's fsck refuses", async () => {
@@ -244,9 +254,14 @@ describe("a push's check", () => {
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/dir <id> is a blob, not a tree", "refs/heads/mode tree <id>: bad mode", "refs/heads/twice tree <id>: duplicate entry"]);
+    assert.equal(r.reads.length, 6);
   });
 
-  for (const order of [["good", "bad", "good2"], ["bad", "good", "good2"], ["good2", "bad", "good"]]) {
+  for (const { order, reads } of [
+    { order: ["good", "bad", "good2"], reads: 11 },
+    { order: ["bad", "good", "good2"], reads: 11 },
+    { order: ["good2", "bad", "good"], reads: 10 },
+  ]) {
     it(`several moves in one push, ${order.join(" then ")}: each judged on its own, on one graph`, async () => {
       const o = new Objects();
       const tree = o.tree([["100644", "x", o.blob("x\n")]]);
@@ -261,6 +276,7 @@ describe("a push's check", () => {
       const { r } = await checked(o, order.map((n) => branch(n, tips.get(n) ?? "")));
 
       assert.deepEqual(told(r), order.map((n) => `refs/heads/${n} ${n === "bad" ? "missing commit <id>" : "ok"}`));
+      assert.equal(r.reads.length, reads);
     });
   }
 
@@ -273,11 +289,25 @@ describe("a push's check", () => {
 
     o.kept.push([judgedWhole, "gitmodules", null], [judgedBad, "gitmodules", "a problem kept: -x"]);
 
-    const moves = [good, bad, judgedWhole, judgedBad].map((b, i) => branch(`m${i}`, o.commit(o.tree([["100644", ".gitmodules", b], ["100644", ".gitattributes", o.blob(`*.c text\n# ${i}\n`)]]))));
+    const [attr0 = "", attr1 = "", attr2 = "", attr3 = ""] = [0, 1, 2, 3].map((i) => o.blob(`*.c text\n# ${i}\n`));
+
+    const moves = [[good, attr0], [bad, attr1], [judgedWhole, attr2], [judgedBad, attr3]].map(([blob = "", attr = ""], i) =>
+      branch(`m${i}`, o.commit(o.tree([["100644", ".gitmodules", blob], ["100644", ".gitattributes", attr]]))));
+
     const { r } = await checked(o, moves);
 
     assert.deepEqual(told(r), ["refs/heads/m0 ok", "refs/heads/m1 blob <id>: disallowed submodule url", "refs/heads/m2 ok", "refs/heads/m3 blob <id>: a problem kept: -x"]);
-    assert.deepEqual([r.special.length, r.keeps.length], [8, 6]);
+
+    // Two verdicts were already kept. Each of the four attributes and two new modules is judged once.
+    const kept = [
+      [attr0, "gitattributes", null], [good, "gitmodules", null],
+      [attr1, "gitattributes", null], [bad, "gitmodules", "disallowed submodule url"],
+      [attr2, "gitattributes", null], [attr3, "gitattributes", null],
+    ];
+
+    assert.deepEqual(r.keeps, kept.map((row) => ["INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", ...row]));
+    assert.deepEqual(r.special, [...kept, ...o.kept].toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))));
+    assert.equal(r.reads.length, 26);
   });
 
   it("a push in two steps, its tree first and its .gitmodules after: nothing kept on the missing blob, and the second push reads it", async () => {
@@ -293,9 +323,10 @@ describe("a push's check", () => {
     assert.deepEqual(told(first), ["refs/heads/main missing blob <id>"]);
     assert.deepEqual(first.special, []);
 
+    // There is no verdict or body lookup for a special file whose blob is missing.
     const asks = first.reads.filter((s) => s[0].includes("FROM special") || s[0].startsWith("SELECT type, size") || modeStatements(first).includes(s));
 
-    assert.equal(asks.length, 0);
+    assert.deepEqual([first.reads.length, asks.length], [3, 0]);
 
     // The second push brings the blob, on what the first left: its tree and commit in quarantine.
     const pushed = new PushedObjects();
@@ -304,8 +335,10 @@ describe("a push's check", () => {
     await new Db(sql, meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
 
     const second = await runOn(sql, pushed, moves, rustOf(work));
+    // The store first records the verdict version when the second push brings the blob.
     const recorded = second.reads.filter(([q]) => q === FORGET || q === SET_META);
 
+    assert.equal(second.reads.length, 9);
     assert.deepEqual(recorded, [[FORGET], [SET_META, BY, "rust"]]);
     assert.deepEqual(told(second), ["refs/heads/main blob <id>: disallowed submodule name"]);
   });
@@ -318,6 +351,9 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", tip)], { allowance });
     const spent = `refs/heads/main the request inflates to over ${4000 / 2 ** 20} MiB`;
 
+    // The first blob fits in the meter. The second costs more than the remaining budget.
+    assert.deepEqual(r.left, { bytes: 812, items: Infinity, reach: Infinity });
+    assert.equal(r.reads.length, 8);
     assert.deepEqual([told(r), r.special], [[spent], []]);
   });
 
@@ -337,6 +373,8 @@ describe("a push's check", () => {
 
     const { r: whole } = await checked(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 9600 } });
 
+    assert.deepEqual([r.left, partial.left, whole.left], [2, 275, 2975].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
+    assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [4, 6, 8]);
     assert.deepEqual(told(whole), ["refs/heads/a ok", "refs/heads/b ok"]);
   });
 
@@ -349,6 +387,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", tip)], { most: 2000 });
 
     assert.deepEqual(told(r), ["refs/heads/main ok"]);
+    assert.equal(r.reads.length, 23);
     assert.ok(r.reads.some(([q]) => q.includes("FROM objects o LEFT JOIN quarantine")), "some bodies were read back");
   });
 
@@ -358,6 +397,7 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", o.commit(o.tree(entries)))]);
 
     assert.deepEqual(told(r), ["refs/heads/main missing blob <id>"]);
+    assert.equal(r.reads.length, 5);
     assert.equal(r.reads.filter(([q]) => q.includes("FROM objects o LEFT JOIN quarantine")).length, 3);
   });
 });
@@ -367,6 +407,7 @@ describe("the check past its memory", () => {
     const o = new Objects();
     const tree = o.tree(Array.from({ length: 300 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
     const moves = [branch("main", o.commit(tree))];
+    // A 4 KiB limit makes the fixture exhaust the walk budget without a huge tree.
     const small = rustChecks(checksOf(addon), () => {}, 4096);
     const r = await run(await database(o), moves, small);
 
@@ -388,21 +429,29 @@ function withModules(o: Objects, modules: string, extra = "") {
 const blobReads = (r: Run) => r.reads.filter(([q]) => q.startsWith("SELECT type, size")).length;
 
 describe("a store written by older code judges its special files again", () => {
-  it("verdicts kept by the old TypeScript layer (`verdictsBy = ts`): forgotten and judged again, and `verdictsBy` updated to rust", async () => {
-    const o = new Objects();
-    // A .gitmodules with 0xff after a backslash that the old TypeScript cached as ok, which Rust refuses.
-    const { blob, tip } = withModules(o, '[submodule "x"]\n\tpath = \\\xff-x\n');
+  for (const { mode, modules, problem } of [
+    // The old TypeScript check could cache this path as valid although Rust refuses it.
+    { mode: "ts", modules: '[submodule "x"]\n\tpath = \\\xff-x\n', problem: "disallowed submodule path" },
+    // Both implementations agreed on this verdict, which still has to be invalidated.
+    { mode: "both", modules: GOOD_MODULES, problem: null },
+  ]) {
+    it(`verdicts marked ${mode} are forgotten and judged again, and verdictsBy becomes rust`, async () => {
+      const o = new Objects();
+      const { blob, tip } = withModules(o, modules);
 
-    o.kept.push([blob, "gitmodules", null]);
-    o.keptBy = "ts";
+      o.kept.push([blob, "gitmodules", null]);
+      o.keptBy = mode;
 
-    const base = await database(o);
-    const sql = await forkSql(base.sql);
-    const r = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const r = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+      const verdict = problem === null ? "ok" : `blob <id>: ${problem}`;
 
-    assert.deepEqual([told(r), blobReads(r), modeStatements(r), await keptByOf(sql)], [["refs/heads/main blob <id>: disallowed submodule path"], 1, [[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], "rust"]);
-    assert.deepEqual(r.special, [[blob, "gitmodules", "disallowed submodule path"]]);
-  });
+      assert.deepEqual([told(r), blobReads(r), modeStatements(r), await keptByOf(sql)], [[`refs/heads/main ${verdict}`], 1, [[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], "rust"]);
+      assert.deepEqual(r.special, [[blob, "gitmodules", problem]]);
+      assert.equal(r.keeps.length, 1);
+    });
+  }
 
   it("verdicts with no `verdictsBy` record, as stores from before the record kept them: forgotten and judged again", async () => {
     const o = new Objects();
@@ -508,9 +557,11 @@ async function dump(sql: Sql): Promise<string[]> {
   return out;
 }
 
+/** Adds either a published tip to check for reachability or a kept verdict to reuse. */
 type Variant = { old?: boolean; kept?: boolean };
 
 describe("the check fails closed", () => {
+  /** Gives the check a valid ref, a bad special file and a tree too large for an inline lookup. */
   const push = (variant: Variant) => {
     const o = new Objects();
     const bad = o.commit(o.tree([["100644", ".gitmodules", o.blob(BAD_MODULES)], ["100644", "a", o.blob("a\n")]]), [], "pushed", "bad\n");
@@ -529,8 +580,10 @@ describe("the check fails closed", () => {
     return { o, moves: [branch("good", good, old), branch("bad", bad), branch("wide", wide)] };
   };
 
+  /** Captures the rows around a check so a failed move can be compared with omitting it. */
   async function after(checks: NewChecks, options: { sql?: (s: Sql) => Sql; only?: string[]; variant?: Variant; allowance?: Partial<Allowance> } = {}) {
     const { o, moves } = push(options.variant ?? {});
+    // Keep none of this push in memory so it exercises the database reads.
     const base = await database(o, 0);
     const fork = await forkSql(base.sql);
     const before = await dump(fork);
@@ -558,6 +611,7 @@ describe("the check fails closed", () => {
     assert.deepEqual(counts, { made: 3, closed: 3 });
   });
 
+  // A kept verdict exercises kept, and an existing branch tip exercises reached.
   for (const call of ["root", "step", "answer", "specials", "judge", "kept", "refusal", "checked", "reached"] as const) {
     it(`a walk error at ${call}: the move is refused with its code, the database as if it had not been asked, and the check closed`, async () => {
       let thrown = false;

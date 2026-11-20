@@ -89,7 +89,7 @@ describe("work per byte of hostile input", () => {
     // and its two names.
     assert.ok(many.work < 2 * one.work, `the Rust's work: ${one.work} for 1 command, ${many.work} for 1,000`);
 
-    // What its driver does for each command does not grow with the tree: 1,000 commands on it
+    // Each additional command costs ref lookups, so the driver work does not grow with the tree: 1,000 commands on it
     // cost the JavaScript about what they cost on a tree of 2 entries.
     const small = await push(1000, 2);
 
