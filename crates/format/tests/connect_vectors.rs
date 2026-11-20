@@ -35,7 +35,7 @@
 
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::walk::{Check, CheckStep, Found, Limits, Read, SpecialFound};
+use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, SpecialFound};
 use std::collections::{BTreeMap, BTreeSet};
 
 const GRAPHS: &[u8] = include_bytes!("connect-vectors.bin");
@@ -211,7 +211,7 @@ fn found(g: &Graph, id: ObjectId) -> Found<'_> {
 }
 
 /// Answers the special files as `checkSpecial` does: a kept verdict, or the object's bytes,
-/// keeping the new verdict in `kept`.
+/// writing into `kept` what the check says to keep.
 fn specials(check: &mut Check, g: &Graph, files: &[SpecialFile], kept: &mut Kept) {
     for f in files {
         let key = (f.id, kind_key(f.kind));
@@ -221,10 +221,10 @@ fn specials(check: &mut Check, g: &Graph, files: &[SpecialFile], kept: &mut Kept
             // The crate hands out no blob it found missing.
             None => SpecialFound::Body(&g.objects[&f.id].body),
         };
-        let new = check.special(f.id, f.kind, answer).unwrap();
-
-        if held.is_none() {
-            kept.insert(key, new.map(|e| e.to_string()));
+        match check.special(f.id, f.kind, answer).unwrap() {
+            Keep::Nothing => assert!(held.is_some(), "nothing to keep for bytes checked"),
+            Keep::NoProblem => drop(kept.insert(key, None)),
+            Keep::Problem(e) => drop(kept.insert(key, Some(e.to_string()))),
         }
     }
 }

@@ -25,7 +25,7 @@
 
 use grove_format::fsck::{self, Special};
 use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{Check, CheckStep, Found, Limits, Read, SpecialFound, WalkError};
+use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, SpecialFound, WalkError};
 use libfuzzer_sys::fuzz_target;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -326,10 +326,10 @@ fn drive(
                         Some(problem) => SpecialFound::Kept(problem.as_deref()),
                         None => SpecialFound::Body(&pool[&f.id].body),
                     };
-                    let new = check.special(f.id, f.kind, answer)?;
-
-                    if !kept.contains_key(&k) {
-                        kept.insert(k, new.map(|e| e.to_string()));
+                    match check.special(f.id, f.kind, answer)? {
+                        Keep::Nothing => assert!(kept.contains_key(&k), "nothing to keep for bytes"),
+                        Keep::NoProblem => drop(kept.insert(k, None)),
+                        Keep::Problem(e) => drop(kept.insert(k, Some(e.to_string()))),
                     }
                 }
 

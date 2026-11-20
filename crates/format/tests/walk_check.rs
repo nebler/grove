@@ -21,7 +21,7 @@ use grove_format::CodedError;
 use grove_format::fsck::{FsckError, Special, SpecialFile};
 use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
 use grove_format::walk::{
-    Check, CheckStep, Found, Limits, Problem, Read, Refusal, SpecialFound, WalkError,
+    Check, CheckStep, Found, Keep, Limits, Problem, Read, Refusal, SpecialFound, WalkError,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -153,11 +153,12 @@ impl Store {
     }
 
     /// Answers each special file as `checkSpecial` does: the verdict kept, or the blob's bytes
-    /// (none for a blob it does not have), keeping the new verdict.
+    /// (none for a blob it does not have), and writes what the check says to keep, whatever it
+    /// was answered: a driver that writes every row the check gives.
     fn answer_specials(&self, check: &mut Check, files: &[SpecialFile]) {
         for f in files {
             let kept = self.1.borrow().get(&(f.id, modules(f.kind))).cloned();
-            let new = match &kept {
+            let keep = match &kept {
                 Some(problem) => {
                     check.special(f.id, f.kind, SpecialFound::Kept(problem.as_deref()))
                 }
@@ -169,8 +170,10 @@ impl Store {
             }
             .unwrap();
 
-            if kept.is_none() {
-                self.keep(f.id, f.kind, new.map(|e| e.to_string()).as_deref());
+            match keep {
+                Keep::Nothing => {}
+                Keep::NoProblem => self.keep(f.id, f.kind, None),
+                Keep::Problem(e) => self.keep(f.id, f.kind, Some(&e.to_string())),
             }
         }
     }
@@ -1152,7 +1155,54 @@ fn a_verdict_the_store_kept_is_used_as_it_is_and_nothing_new_is_kept() {
     assert!(matches!(check.step(400), Ok(CheckStep::Special(_))));
     assert_eq!(
         check.special(G, Special::Gitmodules, SpecialFound::Kept(None)),
-        Ok(None)
+        Ok(Keep::Nothing)
+    );
+}
+
+#[test]
+fn a_special_answer_says_what_to_keep_nothing_for_a_kept_verdict_and_the_bytes_verdict_for_bytes() {
+    let good = with_modules(GOOD_MODULES);
+    let bad = with_modules(BAD_MODULES);
+    let answer = |store: &Store, found| at_specials(store).special(G, Special::Gitmodules, found);
+
+    assert_eq!(
+        [
+            answer(&good, SpecialFound::Body(GOOD_MODULES)),
+            answer(&bad, SpecialFound::Body(BAD_MODULES)),
+            // A problem kept, and no problem kept: nothing new, though the bytes say otherwise.
+            answer(
+                &good,
+                SpecialFound::Kept(Some("disallowed submodule url: -x"))
+            ),
+            answer(&bad, SpecialFound::Kept(None)),
+        ],
+        [
+            Ok(Keep::NoProblem),
+            Ok(Keep::Problem(FsckError::SubmoduleUrl { offset: 31 })),
+            Ok(Keep::Nothing),
+            Ok(Keep::Nothing),
+        ]
+    );
+}
+
+#[test]
+fn a_kept_problem_written_back_as_the_check_says_stays_a_problem() {
+    // The bug bedd3fc fixed, by another door: a driver that writes every row the check gives
+    // must not overwrite a problem kept with no problem.
+    let store = with_modules(GOOD_MODULES);
+
+    store.keep(G, Special::Gitmodules, Some("disallowed submodule url: -x"));
+    assert_eq!(
+        verdict(&store, C, Some(ObjectType::Commit)),
+        format!("blob {G}: disallowed submodule url: -x")
+    );
+    assert_eq!(
+        *store.1.borrow(),
+        BTreeMap::from([((G, true), Some("disallowed submodule url: -x".to_owned()))])
+    );
+    assert_eq!(
+        verdict(&store, C, Some(ObjectType::Commit)),
+        format!("blob {G}: disallowed submodule url: -x")
     );
 }
 
@@ -1333,7 +1383,7 @@ fn special_answers_not_asked_for_or_given_twice_are_refused_and_steps_wait_for_a
     let mut check = at_specials(&store);
 
     assert_eq!(check.step(400), Ok(CheckStep::Wait));
-    assert_eq!(whole(&mut check, Special::Gitmodules), Ok(None));
+    assert_eq!(whole(&mut check, Special::Gitmodules), Ok(Keep::Nothing));
     assert_eq!(check.step(400), Ok(CheckStep::Settled(Ok(()))));
     // Twice, and for a name it was not handed out as.
     assert_eq!(whole(&mut check, Special::Gitmodules), unasked);

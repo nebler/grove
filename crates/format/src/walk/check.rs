@@ -15,11 +15,11 @@
 //! makes its blob one to check as that file, whether or not it is new, as git's `fsck_finish`
 //! does: once the walk is over, before it settles, it hands out each such blob of the trees it
 //! read, with each name it has ([`CheckStep::Special`]); the driver answers each with the
-//! verdict the store keeps for it, or with its bytes, and keeps the new verdict
-//! ([`Check::special`]). A tree's special file with a problem is the tree's own problem, ahead of
-//! any problem below it in name order, as walkGraph sets it before it settles. Its text is
-//! `blob <id>: <problem>`, the problem as the store kept it or as [`fsck::check_special`] finds
-//! it.
+//! verdict the store keeps for it, or with its bytes, and keeps what [`Check::special`] says to
+//! keep ([`Keep`]: nothing for a verdict kept, no problem, or the problem found). A tree's
+//! special file with a problem is the tree's own problem, ahead of any problem below it in name
+//! order, as walkGraph sets it before it settles. Its text is `blob <id>: <problem>`, the
+//! problem as the store kept it or as [`fsck::check_special`] finds it.
 //!
 //! The roots of one call share one graph, as the TypeScript's `Graph` does: each object is
 //! walked and checked once, however many roots reach it, and its verdict is kept, so a thousand
@@ -57,8 +57,9 @@
 //! 5. When a step says [`CheckStep::Special`], answers each blob and name it lists with
 //!    [`Check::special`], as `checkSpecial` does: the verdict the store keeps for that blob and
 //!    name (`d.verdicts`), [`SpecialFound::Kept`]; or, where it keeps none, the blob's bytes
-//!    (`d.object`, charged), [`SpecialFound::Body`], whatever the object's type, and keeps the
-//!    verdict that returns. Steps wait until every one is answered. A blob the walk found
+//!    (`d.object`, charged), [`SpecialFound::Body`], whatever the object's type, and writes
+//!    what it returns to keep ([`Keep::NoProblem`] or [`Keep::Problem`]; never a row for
+//!    [`Keep::Nothing`]). Steps wait until every one is answered. A blob the walk found
 //!    missing is not listed: no verdict on its bytes is kept, as there are none.
 //! 6. Once settled, refuses the move with the [`Refusal`]'s text, or moves the ref, takes
 //!    [`Check::checked`] out of quarantine and asks [`Check::reached`] whether the ref's old
@@ -324,6 +325,21 @@ pub enum SpecialFound<'a> {
     Body(&'a [u8]),
 }
 
+/// What the store is to keep after a special file's answer ([`Check::special`]). Three cases
+/// with three shapes, so that a driver that writes a row for every answer cannot write "no
+/// problem" over a problem it kept: the class of bug that let a bad `.gitmodules` pushed in two
+/// steps land unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// The answer was the verdict the store keeps ([`SpecialFound::Kept`]): nothing new, and
+    /// the row is left as it is.
+    Nothing,
+    /// The bytes were checked and git's check finds no problem: keep "no problem".
+    NoProblem,
+    /// The bytes were checked and have this problem: keep it, as its text (`Display`).
+    Problem(FsckError),
+}
+
 /// Why a root is refused: the first problem in name order below it, which a pusher is told in
 /// the TypeScript's words ([`fmt::Display`]). A verdict the store kept is borrowed from the
 /// check (`'a`).
@@ -553,9 +569,9 @@ impl Check {
     }
 
     /// Takes the caller's answer for the blob `id` as the special file `kind`, one the step
-    /// handed out: the verdict the store keeps, or the bytes to check. Returns the verdict to
-    /// keep for a blob checked now ([`SpecialFound::Body`]): `None` for no problem, or the
-    /// problem, whose text the store keeps. For a verdict kept, `None`: nothing new to keep.
+    /// handed out: the verdict the store keeps, or the bytes to check. Returns what the store is
+    /// to keep ([`Keep`]): nothing for a verdict kept; for bytes checked now, no problem or the
+    /// problem found.
     ///
     /// # Errors
     ///
@@ -568,7 +584,7 @@ impl Check {
         id: ObjectId,
         kind: Special,
         found: SpecialFound<'_>,
-    ) -> Result<Option<FsckError>, WalkError> {
+    ) -> Result<Keep, WalkError> {
         let taken = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
             Phase::Specials => self.take_special(id, kind, found),
@@ -1036,7 +1052,7 @@ impl Check {
         id: ObjectId,
         kind: Special,
         found: SpecialFound<'_>,
-    ) -> Result<Option<FsckError>, WalkError> {
+    ) -> Result<Keep, WalkError> {
         let unasked = WalkError::Unasked { id };
         let at = self.ids.get(&id).ok_or(unasked)?;
         let blob = node(&self.nodes, at)?.special;
@@ -1051,7 +1067,7 @@ impl Check {
             .position(|n| n.is_some_and(|n| n.kind == kind && n.said == Said::Out))
             .ok_or(unasked)?;
         let (said, keep) = match found {
-            SpecialFound::Kept(None) => (Said::Whole, None),
+            SpecialFound::Kept(None) => (Said::Whole, Keep::Nothing),
             SpecialFound::Kept(Some(text)) => {
                 let start = self.texts.len();
 
@@ -1069,11 +1085,11 @@ impl Check {
                         kind,
                         problem,
                     })?),
-                    None,
+                    Keep::Nothing,
                 )
             }
             SpecialFound::Body(bytes) => match fsck::check_special(kind, bytes) {
-                Ok(()) => (Said::Whole, None),
+                Ok(()) => (Said::Whole, Keep::NoProblem),
                 Err(error) => match CodedError::blame(&error) {
                     Blame::Input => (
                         Said::Refused(self.refuse(Stored::Special {
@@ -1081,7 +1097,7 @@ impl Check {
                             kind,
                             problem: StoredProblem::Found(error),
                         })?),
-                        Some(error),
+                        Keep::Problem(error),
                     ),
                     Blame::Host | Blame::Limit => {
                         return Err(WalkError::Unchecked { id, error });
