@@ -1,8 +1,10 @@
 // A fetch's want/have walk (format/reached.ts), the TypeScript's against the Rust's, on one
 // database: for each walk a fetch makes (a clone, an incremental fetch, haves the server lacks, a
 // want no ref reaches, a tag of a tag, a budget that runs out in the middle of a level, and the
-// two walks of one fetch sharing a nearly spent budget) the two reach the same targets and leave
-// the same on every counter of the meter, and what they reach is written out. Skipped, saying so,
+// two walks of one fetch sharing a nearly spent budget) the two reach the same targets, leave
+// the same on every counter of the meter and issue the same statements with the same arguments
+// in the same order, which `both` cannot see (it answers the TypeScript's walk with the Rust's
+// rows), and what they reach is written out. Skipped, saying so,
 // until scripts/build-addon.sh has built the addon. A step of large commits, answered in calls of
 // at most RUN_BYTES. And the stored data the two read otherwise, which only a database written by
 // hand holds (a push refuses each), and a walk past the Rust's memory: under GROVE_FORMAT=both
@@ -32,16 +34,32 @@ const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
 
 const WHO = "t <t@t> 0 +0000";
 
-/** What a run of walks on one meter came to: what each reached, sorted, or what it threw; and what the meter had left. */
+/**
+ * What a run of walks on one meter came to: what each reached, sorted, or what it threw; what the
+ * meter had left; and every statement the walks issued, its text and its arguments, in order, so
+ * that two walks that answer alike but query otherwise (in another order, or more often) differ.
+ */
 interface Walked {
   found: (string[] | string)[];
   left: Allowance;
+  statements: string[];
 }
+
+/** `sql`, writing each statement it runs into `log`. */
+const logging = (sql: Sql, log: string[]): Sql => ({
+  execute: (query, ...params) => {
+    log.push(JSON.stringify([query, ...params]));
+
+    return sql.execute(query, ...params);
+  },
+  transaction: (fn) => sql.transaction(fn),
+});
 
 /** `targets`, one walk each, in turn on one meter of `allowance`, by `reached`. */
 async function walks(sql: Sql, allowance: Partial<Allowance>, targets: string[][], reached: Reached): Promise<Walked> {
   const meter = meterOf(allowance);
-  const d = dbOf(sql, meter);
+  const statements: string[] = [];
+  const d = dbOf(logging(sql, statements), meter);
   const found: (string[] | string)[] = [];
 
   for (const t of targets) {
@@ -52,7 +70,7 @@ async function walks(sql: Sql, allowance: Partial<Allowance>, targets: string[][
     }
   }
 
-  return { found, left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") } };
+  return { found, left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") }, statements };
 }
 
 /** The same walks by the TypeScript and by the Rust, each on a meter of its own, and the Rust's work. */
@@ -144,6 +162,8 @@ describe("the want/have walk, the TypeScript's and the Rust's", { skip: needsAdd
     assert.deepEqual(ts.found, [[]]);
     // 4 refs, then every commit and tag the refs reach answered (66 of them), and each name read.
     assert.ok(work > 4 + 66, String(work));
+    // The statements compared are the walk's: the refs read, and the lookups of commits and tags.
+    assert.deepEqual([ts.statements.some((q) => q.includes("FROM refs")), ts.statements.some((q) => q.includes("type IN ('commit', 'tag')"))], [true, true]);
   });
 
   it("a tag of a tag: the inner tag, which no ref names, and its commit, which no branch has", async () => {
