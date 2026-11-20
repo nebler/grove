@@ -93,7 +93,8 @@ check "a shallow clone of the source, a commit on it, and its push sent to grove
 # TypeScript reads that line as a command and refuses the push (400); the Rust reads it as git's
 # receive-pack does, and the store's walk finds the history whole.
 case $FORMAT in
-  ts) check "a push from a shallow clone (ts): refused as a protocol error, nothing moves" 'grep -q "400" shallow.log && ! git ls-remote "$(url $SHT $SH)" | grep -q refs/heads/from-shallow' ;;
+  # The refs are listed first, and must be: an absence a failed listing would also pass.
+  ts) check "a push from a shallow clone (ts): refused as a protocol error, nothing moves" 'grep -q "400" shallow.log && git ls-remote "$(url $SHT $SH)" > shallow-refs.txt && ! grep -q refs/heads/from-shallow shallow-refs.txt' ;;
   *) if [ $SHALLOW_SENT = yes ]; then ON_PURPOSE=$((ON_PURPOSE + 1)); fi
      git clone -q "$(url $SHT $SH)" shallow-full 2>&1 | tail -1; git -C shallow-full fetch -q origin from-shallow 2>/dev/null
      check "a push from a shallow clone ($FORMAT): taken, and a full clone of it passes git fsck --strict" '[ "$(git ls-remote "$(url $SHT $SH)" refs/heads/from-shallow | cut -f1)" = "$(git -C shallow rev-parse HEAD)" ] && git -C shallow-full fsck --full --strict >/dev/null 2>&1 && [ "$(git -C shallow-full rev-parse FETCH_HEAD)" = "$(git -C shallow rev-parse HEAD)" ]' ;;
@@ -106,7 +107,7 @@ FF=$(printf '\377'); FFFD=$(printf '\357\277\275')
 case $FORMAT in
   ts) check "a push of a ref named with the byte ff (ts): made, as refs/heads/U+FFFD" 'git ls-remote "$(url $SHT $SH)" | grep -q "refs/heads/$FFFD"' ;;
   *) if grep -q "^To " ff.log; then ON_PURPOSE=$((ON_PURPOSE + 1)); fi
-     check "a push of a ref named with the byte ff ($FORMAT): refused for that ref, as a name that is not UTF-8, and no ref holds ff or U+FFFD" 'LC_ALL=C grep -aq "remote rejected.*ref name is not UTF-8" ff.log && ! git ls-remote "$(url $SHT $SH)" | LC_ALL=C grep -aq "$FF\|$FFFD"' ;;
+     check "a push of a ref named with the byte ff ($FORMAT): refused for that ref, as a name that is not UTF-8, and no ref holds ff or U+FFFD" 'LC_ALL=C grep -aq "remote rejected.*ref name is not UTF-8" ff.log && git ls-remote "$(url $SHT $SH)" > ff-refs.txt && ! LC_ALL=C grep -aq "$FF\|$FFFD" ff-refs.txt' ;;
 esac
 
 echo "== deltas: a pushed delta is sent back as a delta"
