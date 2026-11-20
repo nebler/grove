@@ -875,7 +875,6 @@ impl Select {
         }
     }
 
-    /// Sends `id`, of rank `rank`.
     fn send(&mut self, id: ObjectId, rank: u32) -> Result<(), WalkError> {
         send(&mut self.graph, &mut self.list, id, rank)
     }
@@ -1098,7 +1097,6 @@ impl History {
     }
 }
 
-/// Adds `id`, of rank `rank`, to what is sent.
 fn send(g: &mut Graph, list: &mut Vec<ObjectId>, id: ObjectId, rank: u32) -> Result<(), WalkError> {
     g.set(rank, SENT)?;
     g.budget().reserve(list, 1)?;
@@ -1107,7 +1105,6 @@ fn send(g: &mut Graph, list: &mut Vec<ObjectId>, id: ObjectId, rank: u32) -> Res
     Ok(())
 }
 
-/// The record of the commit of rank `rank`, which was read.
 fn record(commits: &[CommitRecord], g: &Graph, rank: u32) -> Result<CommitRecord, WalkError> {
     commits
         .get(g.slot(rank)?)
@@ -1115,7 +1112,6 @@ fn record(commits: &[CommitRecord], g: &Graph, rank: u32) -> Result<CommitRecord
         .ok_or(WalkError::Invariant("a commit read with no record"))
 }
 
-/// The parents of the commit of `record`.
 fn parents(parents: &[u32], record: CommitRecord) -> Result<&[u32], WalkError> {
     let at = index(record.parents_at)?;
     let end = at

@@ -1,39 +1,17 @@
-//! Which objects of a selection go as the delta they were stored as, and in what order: it
-//! replaces `planPack` and `cutChains` in `packages/store/src/send.ts`.
+//! Which objects of a selection go as the delta they were stored as, and in what order, as
+//! `planPack` and `cutChains` in `packages/store/src/send.ts` choose. A delta is kept when its
+//! base is sent too or, in a thin pack, the client has it; a chain past 50 links (git's
+//! `pack.depth`) is cut by sending its 51st link whole, counted from the bottom, a base the
+//! client has the first link; a loop of deltas by sending one link whole. Each object then
+//! comes after the bases in the pack below it, deepest first: for the same selection, the
+//! TypeScript's order. The plan is made once the last base is answered, so its counts are
+//! ready before the first entry ([`PlanStep`] says what each ask is).
 //!
-//! An object goes as the delta it was stored as when its base is sent too, or, in a thin pack,
-//! the client has it ([`super::Select::known`]); otherwise it goes whole. A chain of deltas
-//! longer than 50 (`MAX_DEPTH`, as git's `pack.depth`) is cut by sending its 51st link whole,
-//! and the chain goes on from there; a base the client has counts as the first link. A loop of
-//! deltas (only gc deleting a base and a later push bringing it back as a delta of its own
-//! delta makes one) is cut by sending one link of it whole. Then each object comes after the
-//! chain of bases in the pack below it, so a base is always before its deltas.
-//!
-//! A driver:
-//!
-//! 1. Makes the plan from a finished selection ([`super::Select::plan`]), for a thin pack or
-//!    not.
-//! 2. Calls [`Plan::step`] with `max_ids` = 4096 (`BASES_BATCH`) while it says
-//!    [`PlanStep::Bases`]: each is one query of `d.deltaBases`, in the selection's order, and
-//!    each id is answered once with [`Plan::answer`], with its stored delta's base or none.
-//! 3. Once every id is answered the plan is made: [`Plan::objects`] and [`Plan::deltas`] give
-//!    the pack's counts for its header, and each [`Plan::step`], with `max_ids` = 400
-//!    (`READ_BATCH`, as `entriesOf` reads them), hands out the next entries in order
-//!    ([`PlanStep::Send`]) until [`PlanStep::Done`].
-//!
-//! The order is the TypeScript's for the same selection in the same order: each object of the
-//! selection in turn, after the in-pack bases below it not placed yet, deepest first. Which
-//! link of a chain is cut is decided from the bottom of the chain up, so it does not depend on
-//! the order either: the 51st delta above its first base, whether that base is sent whole or
-//! the client has it, then every 51st after it (the 102nd, the 153rd).
-//!
-//! The plan borrows nothing and keeps only what it hands out once it is made: the selection's
-//! ids in order (20 bytes each), each one's base by its place (4), its place in the pack's
-//! order (4), and the id of each base the client has (24 a delta on one). While it asks for
-//! bases it also holds the selection's map of ids (24 bytes an id met), each id's place (4)
-//! and a byte an object; it frees them once the last base is in.
-//!
-//! Any error breaks the plan: every later call is [`WalkError::Broken`].
+//! The plan borrows nothing. Once made it keeps 28 bytes an object (its id, its base's place,
+//! its place in the order) and 24 more a delta on a base the client has; while it asks for
+//! bases it also holds the selection's map of ids (24 bytes an id met), each id's place (4) and
+//! a byte an object, which it frees once the last base is in. Any error breaks the plan: every
+//! later call is [`WalkError::Broken`].
 
 use super::{Budget, IdMap, WalkError};
 use crate::object::ObjectId;
@@ -67,7 +45,6 @@ pub struct Plan {
     work: u64,
 }
 
-/// Where a plan is.
 enum State {
     Asking(Asking),
     Made(Made),
@@ -85,7 +62,6 @@ struct Asking {
     /// Each place's base, and the bases the client has, as `(place, id)`.
     bases: Vec<u32>,
     thin: Vec<(u32, ObjectId)>,
-    /// Each place's mark.
     marks: Vec<u8>,
     handed: usize,
     out: usize,
@@ -117,12 +93,13 @@ pub struct Entry {
 /// What a plan needs next, or hands out. It borrows from the plan until it is next called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanStep<'a> {
-    /// Ids whose stored delta's base to look up (`d.deltaBases`), each to be answered once
-    /// with [`Plan::answer`].
+    /// Ids whose stored delta's base to look up, in the selection's order: `d.deltaBases(ids)`,
+    /// with `max_ids` = 4096 (`BASES_BATCH`), each id answered once with [`Plan::answer`].
     Bases(&'a [ObjectId]),
     /// Every id is handed out and some are not answered.
     Wait,
-    /// The pack's next entries, in order.
+    /// The pack's next entries, in order: what `entriesOf` writes, with `max_ids` = 400
+    /// (`READ_BATCH`).
     Send(&'a [Entry]),
     /// Every entry has been handed out.
     Done,
@@ -461,7 +438,6 @@ enum Next {
 }
 
 impl Made {
-    /// The entry of the object at `place`.
     fn entry(&self, place: u32) -> Result<Entry, WalkError> {
         let at = index(place)?;
         let id = *self
