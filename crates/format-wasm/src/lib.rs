@@ -182,7 +182,7 @@
 //! another, read, refused or closed, still 38.4 MiB. A fresh instance, after a trap, starts again
 //! from a new one's.
 //!
-//! A [`exports::PackIngest`] frees its reader, and with it the copy of the pack, when it is closed
+//! A [`exports::pack::PackIngest`] frees its reader, and with it the copy of the pack, when it is closed
 //! or its read ends, as the addon's does. One that JavaScript forgets is freed when V8 collects it
 //! (wasm-bindgen's `FinalizationRegistry`), but V8 is not told what it holds (there is no
 //! `napi_adjust_external_memory` for a module's memory), so forgotten readers' copies wait for a
