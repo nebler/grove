@@ -17,30 +17,27 @@ import { blobEntry, entryHead, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-/**
- * A fresh process that loads `src/format/addon.ts` and `src/index.ts`, with the addon either
- * present, missing (`addon-missing.ts`), or broken (`addon-refused.ts`).
- */
-function started(addonIs: "there" | "missing" | "broken") {
-  const hooks = addonIs === "there" ? [] : ["--import", addonIs === "missing" ? "./test/addon-missing.ts" : "./test/addon-refused.ts"];
-  const script = 'const a = await import("./src/format/addon.ts"); const i = await import("./src/index.ts"); console.log(JSON.stringify({ ok: typeof a.addon.hashObject === "function" && typeof i.validRefName === "function" }))';
-  const out = spawnSync(process.execPath, ["--import", "tsx", ...hooks, "--input-type=module", "-e", script], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
-  const failed = out.status === 0 ? undefined : (/Error: (the Node addon .*)/.exec(out.stderr)?.[1] ?? out.stderr);
-  // SAFETY: when status is 0, the child snippet above printed JSON.stringify({ ok: boolean }).
-  const ok = out.status === 0 ? (JSON.parse(out.stdout) as { ok: boolean }).ok : false;
+/** Starts the server with a loader hook that prevents the addon from loading. */
+function failedStart(hook: string) {
+  const out = spawnSync(process.execPath, ["--import", "tsx", "--import", `./test/${hook}.ts`, "../rivet/src/server.ts"], {
+    cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 10_000,
+  });
 
-  return { ok, failed };
+  return { status: out.status, stdout: out.stdout, stderr: out.stderr };
 }
 
 describe("loading the Node addon at start", () => {
   test("loads cleanly when the addon is built", () => {
-    assert.deepEqual(started("there"), { ok: true, failed: undefined });
+    const script = 'const a = await import("./src/format/addon.ts"); const i = await import("./src/index.ts"); console.log(JSON.stringify({ ok: typeof a.addon.hashObject === "function" && typeof i.validRefName === "function" }))';
+    const out = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
+
+    assert.deepEqual([out.status, out.stdout, out.stderr], [0, '{"ok":true}\n', ""]);
   });
 
   test("fails at once with one line naming scripts/build-addon.sh when the addon is missing or broken", () => {
-    const failed = "the Node addon did not load: build it with scripts/build-addon.sh";
+    const expected = { status: 1, stdout: "", stderr: "the Node addon did not load: build it with scripts/build-addon.sh\n" };
 
-    assert.deepEqual([started("missing"), started("broken")], [{ ok: false, failed }, { ok: false, failed }]);
+    assert.deepEqual([failedStart("addon-missing"), failedStart("addon-refused")], [expected, expected]);
   });
 });
 
@@ -373,6 +370,30 @@ describe("ingestPack", () => {
     });
 
     assert.deepEqual({ outcomes, closed }, { outcomes: ["2", "refused", "the store failed", "the store failed"], closed: Array(4).fill("napi.closed") });
+  });
+
+  test("a thin pack looks up its base once and charges 26 bytes apart from the lookup", async () => {
+    const base = Buffer.from("hello");
+    const baseId = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0";
+    const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
+    const thin = pack([blobEntry(blob), [entryHead(7, delta.length), Buffer.from(baseId, "hex"), deflateSync(delta)]]);
+    const meter = meterOf({ bytes: 1 << 20 });
+    const reads: string[] = [];
+    const objects: string[] = [];
+
+    const count = await ingestPack(thin, async (id) => {
+      reads.push(id);
+
+      return { type: "blob", data: base };
+    }, async (o) => void objects.push(o.oid), limits, meter);
+
+    // The store charges the base when it reads it. Ingest must leave that charge to the lookup.
+    assert.deepEqual({ count, reads, objects, left: meter.left("bytes") }, {
+      count: 2,
+      reads: [baseId],
+      objects: ["587be6b4c3f93f93c489c0111bba5596147a26cb", "8c01d89ae06311834ee4b1fab2f0414d35f01102"],
+      left: 1_048_550,
+    });
   });
 
   test("yields to the event loop after the first pass and after each step", async () => {

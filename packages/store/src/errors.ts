@@ -29,3 +29,6 @@ export class InputError extends Error {}
 
 /** An object the graph names isn't stored: the database is broken. */
 export class MissingObject extends Error {}
+
+/** The native format addon could not load during startup. */
+export class AddonLoadError extends Error {}

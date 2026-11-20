@@ -1,7 +1,7 @@
 // The store's one link to the Rust format layer's Node addon (`grove-format-napi`): every
 // wrapper and walk driver calls through here, and nothing else in the store imports the addon.
-// A start without a loadable addon fails at once with one line naming `scripts/build-addon.sh`.
-import { InputError, LimitError } from "../errors.js";
+// The server reports an AddonLoadError before it starts listening.
+import { AddonLoadError, InputError, LimitError } from "../errors.js";
 import type { NewCheck } from "./checked.js";
 import type { ObjectType } from "./objects.js";
 import type { NewWalk } from "./reached.js";
@@ -16,7 +16,7 @@ async function loaded(): Promise<Addon> {
   try {
     return await import("grove-format-napi");
   } catch (e) {
-    throw new Error("the Node addon did not load: build it with scripts/build-addon.sh", { cause: e });
+    throw new AddonLoadError("the Node addon did not load: build it with scripts/build-addon.sh", { cause: e });
   }
 }
 
