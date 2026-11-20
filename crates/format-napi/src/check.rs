@@ -179,7 +179,7 @@ impl CheckWalk {
             // The value JavaScript gets is made inside the catch: ids handed out that cannot be
             // made one are lost, and the check thrown away, as a `ReachWalk` is.
             let called = guarded(&mut state, |check| {
-                let asked = stepped(check, max_ids)?;
+                let asked = stepped(check, max_ids, |e| thrown(env, &e))?;
 
                 js_asked(env, asked).map_err(Failed::Lost)
             });
@@ -506,13 +506,17 @@ fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
     }
 }
 
-/// What a step of `check` asks, the ids packed. Ids that cannot be packed are lost: the check
-/// handed them out.
-fn stepped<E>(check: &mut Check, max_ids: usize) -> StdResult<Asked, Failed<E>> {
+/// What a step of `check` asks, the ids packed. Ids that cannot be packed are lost, `lose`
+/// saying why: the check handed them out, and waits for their answers.
+fn stepped<E>(
+    check: &mut Check,
+    max_ids: usize,
+    lose: impl FnOnce(Fault) -> E,
+) -> StdResult<Asked, Failed<E>> {
     match check.step(max_ids).map_err(Refusal::Walk)? {
         CheckStep::Look(ids) => hex_of(ids)
             .map(Asked::Look)
-            .map_err(|e| Failed::Refused(Refusal::Addon(e))),
+            .map_err(|e| Failed::Lost(lose(e))),
         CheckStep::Wait => Ok(Asked::Wait),
         CheckStep::Special(_) => Ok(Asked::Special),
         CheckStep::Settled(_) => Ok(Asked::Settled),
@@ -791,6 +795,29 @@ mod tests {
             Ok([hex(A), vec![b'm'], hex(B), vec![b'a']].concat())
         );
         assert_eq!(packed_specials(&[]), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_step_whose_ids_cannot_be_packed_loses_them_and_the_check_is_thrown_away() {
+        use grove_format_alloc_tests::refusing;
+
+        let mut state = open();
+
+        if let State::Open(check) = &mut state {
+            check.root(A, None).unwrap();
+        }
+
+        // One id's 40 digits is the first allocation of 40 bytes or more the step makes.
+        let lost: Called<Asked, Fault> = refusing(ID_HEX, 0, || {
+            guarded(&mut state, |check| stepped(check, 400, |e| e))
+        });
+        let after: Called<u64, Fault> = guarded(&mut state, |check| Ok(check.work()));
+
+        assert_eq!(
+            lost,
+            Called::Returned(Err(Failed::Lost(Fault::OutOfMemory)))
+        );
+        assert_eq!(after, Called::Poisoned);
     }
 
     #[test]
