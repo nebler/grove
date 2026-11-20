@@ -112,7 +112,8 @@ The benchmarks are listed [below](#benchmarks).
 - the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
 - the walk that finds what the refs reach (`walk::Reach`). It is a state machine the caller answers with the objects it looks up. A fetch's want/have walk calls it through the bindings ([below](#a-fetchs-walk));
 - gc's verdict on each stored object once the walk over everything is done (`Reach::mark`, [gc's marking](#gcs-marking));
-- the check a push makes before a ref moves: that everything its new target reaches is there and well formed (`walk::Check`, [a push's check](#a-pushs-check), driven the same way).
+- the check a push makes before a ref moves: that everything its new target reaches is there and well formed (`walk::Check`, [a push's check](#a-pushs-check), driven the same way);
+- which objects a fetch sends (`walk::Select`: the wants' and the common commits' histories, the trees the client has, include-tag's tags), and the plan of its pack: which go as the deltas they were stored as, and in what order (`walk::Plan`). Both are driven the same way; nothing calls them yet: the store still selects and plans in TypeScript (`select.ts`, `send.ts`).
 
 The server runs the core unless `GROVE_FORMAT` is `ts` or the addon is not built ([above](#choosing-one-grove_format)).
 
