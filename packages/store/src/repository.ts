@@ -12,13 +12,14 @@ import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
 import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
 import type { ObjectType, TreeEntry } from "./format/objects.js";
+import { validRefName } from "./format/switch.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, log, treeById } from "./history.js";
-import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes, validRefName } from "./refs.js";
+import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { MAX_HAVES, commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
@@ -136,8 +137,14 @@ export class Repository {
     return this.#shared(() => migrate(this.#unmetered()));
   }
 
-  /** Creates the tables and sets a new repository's settings. Safe to repeat: settings already there stay. */
+  /**
+   * Creates the tables and sets a new repository's settings. Safe to repeat: settings already there
+   * stay. A default branch that is no branch name is refused (InputError), as a commit's is: HEAD
+   * would name a ref no move can make, and one not well-formed, through SQLite, the U+FFFD one.
+   */
   init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
+    if (!validRefName(fullRef(opts.defaultBranch))) return Promise.reject(new InputError(`not a branch name: ${opts.defaultBranch.slice(0, 100)}`));
+
     return this.#shared(async () => {
       const d = this.#unmetered();
 

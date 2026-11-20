@@ -4,7 +4,8 @@
 #   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|all] [seconds]
 #
 # pack feeds the pack reader packs real git made, changed, and the caller's answers; ingest
-# reads the same packs with the reader alone and with Ingest over it, and compares; roundtrip
+# reads the same packs with the reader alone and with Ingest over it, lent and filled in, and
+# compares; roundtrip
 # writes objects with the writer and reads them back; parsers feeds the other parsers (deltas,
 # pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made; checks feeds the
 # object checks and the request parsers raw bytes, from objects, special files and requests;

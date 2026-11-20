@@ -105,8 +105,10 @@ pub struct Limits {
 /// Why a pack was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`].
-    PackTooLarge { len: usize, max: usize },
+    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`]. A `u64`, so that a pack longer
+    /// than a `usize` holds (4 GiB or more on wasm32, in a binding's caller's memory) is refused
+    /// for its length as any other pack over its limit is.
+    PackTooLarge { len: u64, max: usize },
     /// It does not start with "PACK", or is too short to hold a header and a checksum.
     NotAPack,
     /// A version other than 2 or 3.
@@ -797,18 +799,38 @@ impl Reader {
     /// [`Reader::new`], which on a refusal also says what the first pass had charged to
     /// [`Limits::max_total_bytes`] by then ([`Refused`]).
     pub(crate) fn new_charged(pack: &[u8], limits: Limits) -> Result<Self, Refused> {
-        if pack.len() > limits.max_pack_bytes {
-            return Err(Refused {
-                error: ReadError::PackTooLarge {
-                    len: pack.len(),
-                    max: limits.max_pack_bytes,
-                },
-                charged: 0,
-            });
-        }
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+        within_pack_limit(pack.len() as u64, &limits)?;
 
         // Copied first, and only the copy read from here on: what is checked is what is kept.
         let pack = copy(pack, None).map_err(|error| Refused { error, charged: 0 })?;
+
+        Self::first_pass(pack, limits)
+    }
+
+    /// [`Reader::new_charged`] for a pack of `len` bytes that is not in this program's memory to
+    /// lend as a slice (a WebAssembly binding's, which lies in JavaScript's): its length is
+    /// checked against [`Limits::max_pack_bytes`], and room for the copy found, before `fill` is
+    /// called to write the pack into the copy, which is `len` bytes long, zeros until then. A pack
+    /// refused there is never filled. `len` is a `u64`, so that a pack longer than a `usize` holds
+    /// (4 GiB or more on wasm32) is refused against the limit, a `usize`, as the borrowed path
+    /// refuses a pack over it, before any conversion.
+    pub(crate) fn new_filled(
+        len: u64,
+        limits: Limits,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<Self, Refused> {
+        let len = within_pack_limit(len, &limits)?;
+
+        let mut pack = zeroed(len, None).map_err(|error| Refused { error, charged: 0 })?;
+
+        fill(&mut pack);
+
+        Self::first_pass(pack, limits)
+    }
+
+    /// The first pass over `pack`, the reader's own copy: its header, checksum and entries.
+    fn first_pass(pack: Vec<u8>, limits: Limits) -> Result<Self, Refused> {
         let mut budget = Budget {
             charged: 0,
             max: limits.max_total_bytes,
@@ -891,41 +913,92 @@ impl Reader {
 
     /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`,
     /// which the reader copies. The deltas waiting for it are resolved in the steps that follow.
-    /// Its length counts against [`Limits::max_total_bytes`], and it is hashed: a base that is
-    /// another object than the one asked for fails the read ([`ReadError::WrongBase`]), since
-    /// it would otherwise be recorded as a stored delta's base and corrupt the packs sent later.
+    /// Its length counts against [`Limits::max_total_bytes`] and must fit beside the bases held
+    /// ([`Limits::max_base_bytes`]), and then it is hashed: a base that is another object than
+    /// the one asked for fails the read ([`ReadError::WrongBase`]), since it would otherwise be
+    /// recorded as a stored delta's base and corrupt the packs sent later. The checks that need
+    /// only its length come before the hash, so that [`Reader::give_base_filled`], which has no
+    /// bytes until it has made room for them, answers as this does.
     ///
     /// # Errors
     ///
     /// The [`ReadError`] the read fails with, which [`Reader::next`] returns again: a base not
-    /// asked for or not the one asked for, a base over a limit, memory for its copy that cannot
-    /// be had, or the error the read had already failed with.
+    /// asked for, over a limit, or not the one asked for (in that order), memory for its copy
+    /// that cannot be had, or the error the read had already failed with.
     pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
         self.sticky(|reader| reader.take_base(kind, data))
     }
 
+    /// [`Reader::give_base`] for a base of `len` bytes that is not in this program's memory to
+    /// lend as a slice (a WebAssembly binding's, which lies in JavaScript's): the checks that need
+    /// only the length are made first, so a base refused by them is never copied; then the copy
+    /// is reserved, `len` bytes, and `fill` writes the base into it (zeros until then), and it is
+    /// hashed and kept, at a capacity of its length. The checks, their order and the answers are
+    /// [`Reader::give_base`]'s. `len` is a `u64`, so that a caller whose bytes may be longer than
+    /// a `usize` holds (4 GiB or more on wasm32) is answered as the borrowed path would be: such
+    /// a base cannot fit beside the bases held, whose limit is a `usize`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::give_base`].
+    pub(crate) fn give_base_filled(
+        &mut self,
+        kind: ObjectType,
+        len: u64,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), ReadError> {
+        self.sticky(|reader| {
+            let (id, len) = reader.admit_base(len)?;
+            let mut data = zeroed(len, Some(At::Base(id)))?;
+
+            fill(&mut data);
+            same_base(kind, id, &data)?;
+            reader.keep_base(Base { kind, id, data })
+        })
+    }
+
     fn take_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
-        let id = self.asked.take().ok_or(ReadError::UnaskedBase)?;
-        let key = Key::Id(id);
-        let at = At::Base(id);
-
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-        self.budget.charge(data.len() as u64, at)?;
+        let (id, _) = self.admit_base(data.len() as u64)?;
 
-        let given = hash(kind, data);
-
-        if given != id {
-            return Err(ReadError::WrongBase { asked: id, given });
-        }
-
-        // The room is checked before the copy is made, as for a base the pack makes.
-        self.bases.room_for(data.len(), at)?;
+        same_base(kind, id, data)?;
 
         let base = Base {
             kind,
             id,
-            data: copy(data, Some(at))?,
+            data: copy(data, Some(At::Base(id)))?,
         };
+
+        self.keep_base(base)
+    }
+
+    /// Checks what a base given of `len` bytes is by its length alone, before anything of it is
+    /// read or kept: that one was asked for, that its length is within
+    /// [`Limits::max_total_bytes`] (charged to it), and that the bases held have room for it.
+    /// Returns the id asked for and the length as a `usize`.
+    fn admit_base(&mut self, len: u64) -> Result<(ObjectId, usize), ReadError> {
+        let id = self.asked.take().ok_or(ReadError::UnaskedBase)?;
+        let at = At::Base(id);
+
+        self.budget.charge(len, at)?;
+
+        // A length a `usize` cannot hold is more than the room, whose limit is a `usize`.
+        let len = usize::try_from(len).map_err(|_| ReadError::BasesTooLarge {
+            at,
+            max: self.bases.max,
+        })?;
+
+        // The room is checked before the copy is made, as for a base the pack makes.
+        self.bases.room_for(len, at)?;
+
+        Ok((id, len))
+    }
+
+    /// Holds `base`, checked by [`Reader::admit_base`] and [`same_base`], and wakes the deltas
+    /// waiting for it.
+    fn keep_base(&mut self, base: Base) -> Result<(), ReadError> {
+        let key = Key::Id(base.id);
+        let at = At::Base(base.id);
 
         self.bases.hold(key, base, at)?;
         self.wake(key, at)
@@ -1218,6 +1291,50 @@ fn reserve_ready(ready: &mut Vec<u32>, more: usize, at: At) -> Result<(), ReadEr
 /// the address space is reported as the largest there is.
 fn bytes_of<T>(len: usize) -> usize {
     len.saturating_mul(size_of::<T>())
+}
+
+/// [`ReadError::PackTooLarge`] for a pack of `len` bytes over [`Limits::max_pack_bytes`], before
+/// anything of it is copied or looked at; otherwise `len` as a `usize`. A length a `usize` cannot
+/// hold is over the limit, which is a `usize`.
+fn within_pack_limit(len: u64, limits: &Limits) -> Result<usize, Refused> {
+    usize::try_from(len)
+        .ok()
+        .filter(|&n| n <= limits.max_pack_bytes)
+        .ok_or(Refused {
+            error: ReadError::PackTooLarge {
+                len,
+                max: limits.max_pack_bytes,
+            },
+            charged: 0,
+        })
+}
+
+/// [`ReadError::WrongBase`] unless `data`, of type `kind`, is the object `id` that was asked for.
+fn same_base(kind: ObjectType, id: ObjectId, data: &[u8]) -> Result<(), ReadError> {
+    let given = hash(kind, data);
+
+    if given == id {
+        Ok(())
+    } else {
+        Err(ReadError::WrongBase { asked: id, given })
+    }
+}
+
+/// `len` zeros, for a copy that its caller writes (a pack, or a base given), in an allocation of
+/// that size that may fail without aborting: then [`ReadError::OutOfMemory`] `at` what the copy
+/// is of. Zeroed, though every byte is written over at once: a `Vec` whose bytes are left
+/// uninitialised until they are written needs `unsafe` (`set_len`), which this crate forbids, and
+/// js-sys's `copy_to_uninit`, which a WebAssembly binding would fill such room with, makes a
+/// `&mut [u8]` of the uninitialised bytes inside it, which Rust's rules for references do not allow.
+fn zeroed(len: usize, at: Option<At>) -> Result<Vec<u8>, ReadError> {
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(len)
+        .map_err(|_| ReadError::OutOfMemory { size: len, at })?;
+    // Within the room just reserved: nothing more is allocated.
+    out.resize(len, 0);
+
+    Ok(out)
 }
 
 /// A copy of `data`, in an allocation of its size that may fail without aborting: then

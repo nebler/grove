@@ -37,8 +37,8 @@
 //! only one too large to load, real ones are a few KiB, and this bounds what one costs to read
 //! (two passes over at most 1 MiB where it holds a 0xff).
 
-use super::FsckError;
 use super::url::good_url;
+use super::{FsckError, Special};
 
 /// The largest `.gitmodules` grove reads.
 const GITMODULES_BYTES: usize = 1 << 20;
@@ -48,6 +48,22 @@ const ATTR_LINE: usize = 2048;
 
 /// git's `ATTR_MAX_FILE_SIZE`.
 const ATTR_FILE: usize = 100 << 20;
+
+/// The error of a special file `kind` of `len` bytes that is too large to read, the first check
+/// of each: a `.gitmodules` over 1 MiB, a `.gitattributes` over 100 MiB. A length a `usize`
+/// cannot hold is over both.
+pub(super) fn check_len(kind: Special, len: u64) -> Result<(), FsckError> {
+    let (max, error) = match kind {
+        Special::Gitmodules => (GITMODULES_BYTES, FsckError::GitmodulesTooLarge),
+        Special::Gitattributes => (ATTR_FILE, FsckError::GitattributesTooLarge),
+    };
+
+    if usize::try_from(len).map_or(true, |len| len > max) {
+        Err(error)
+    } else {
+        Ok(())
+    }
+}
 
 /// The UTF-8 byte order mark.
 const BOM: &[u8] = b"\xef\xbb\xbf";
@@ -131,9 +147,8 @@ impl<'a> Source<'a> {
 
 /// Why a blob a tree names `.gitmodules` says what git's fsck refuses.
 pub(super) fn check_gitmodules(blob: &[u8]) -> Result<(), FsckError> {
-    if blob.len() > GITMODULES_BYTES {
-        return Err(FsckError::GitmodulesTooLarge);
-    }
+    // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+    check_len(Special::Gitmodules, blob.len() as u64)?;
 
     if let Some(offset) = blob.iter().position(|&c| c == 0) {
         return Err(FsckError::GitmodulesNul { offset });
@@ -565,9 +580,8 @@ fn section_header(s: &mut Source<'_>, offset: usize) -> Option<Section> {
 /// Why a blob a tree names `.gitattributes` is one git's fsck refuses: one over 100 MiB, or a
 /// line before the first NUL of 2,048 bytes or more. One pass, holding nothing.
 pub(super) fn check_gitattributes(blob: &[u8]) -> Result<(), FsckError> {
-    if blob.len() > ATTR_FILE {
-        return Err(FsckError::GitattributesTooLarge);
-    }
+    // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+    check_len(Special::Gitattributes, blob.len() as u64)?;
 
     let text = blob.split(|&c| c == 0).next().unwrap_or_default();
     let mut offset = 0usize;

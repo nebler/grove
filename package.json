@@ -9,7 +9,7 @@
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
-    "test": "tsx --test 'packages/*/test/**/*.test.ts' 'crates/*/test/*.test.ts'"
+    "test": "tsx --test 'packages/*/test/**/*.test.ts' 'crates/*/test/*.test.ts' 'test/bindings/*.test.ts'"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.94.0",

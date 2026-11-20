@@ -39,7 +39,7 @@ use grove_format::pack::{
     self, At, Batch, Ingest, IngestError, Limits, Next, ReadError, Reader, Step, Writer,
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
-use grove_format::request::{self, RequestError};
+use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
 use grove_format::walk::{Ask, Found, IdMap, Limits as WalkLimits, Reach, Read, Scope, WalkError};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
@@ -1376,4 +1376,228 @@ fn a_refused_insert_whose_batch_cannot_have_its_room_back_holds_fewer_bytes_and_
     // The batch's 100 slots of 24 bytes are no longer held.
     assert_eq!(map.bytes(), before - 100 * 24);
     assert_eq!(map.iter().collect::<Vec<_>>(), held);
+}
+
+#[test]
+fn a_copy_of_a_pack_filled_in_by_the_caller_it_cannot_hold_is_out_of_memory_and_never_filled() {
+    let len = 256 << 10;
+    let mut ingest = refusing(len, 0, || {
+        Ingest::new_filled(len as u64, NO_LIMITS, |_| {
+            panic!("filled a copy it could not hold")
+        })
+    });
+
+    assert_eq!(
+        ingest.step(usize::MAX).err(),
+        Some(IngestError::Read(ReadError::OutOfMemory {
+            size: len,
+            at: None
+        }))
+    );
+}
+
+#[test]
+fn a_base_filled_in_by_the_caller_that_its_length_refuses_is_refused_with_no_allocation_and_never_filled()
+ {
+    let (id, pack) = delta_on_zeros(5, false);
+    let at = At::Base(id);
+    let mib = 1 << 20;
+    let small = |total, base| Limits {
+        max_total_bytes: total,
+        max_base_bytes: base,
+        ..NO_LIMITS
+    };
+    let (total, room) = (small(mib, 1 << 20), small(u64::MAX, 1 << 20));
+    // [the base's length, whether it was asked for, the limits, what the read is refused with];
+    // 2^32 and more are beyond what a usize holds on 32 bits.
+    let cases = [
+        (2 << 30, false, total, ReadError::UnaskedBase),
+        (u64::MAX, false, total, ReadError::UnaskedBase),
+        (
+            mib + 1,
+            true,
+            total,
+            ReadError::TotalTooLarge { at, max: mib },
+        ),
+        (
+            2 << 30,
+            true,
+            total,
+            ReadError::TotalTooLarge { at, max: mib },
+        ),
+        (
+            mib + 1,
+            true,
+            room,
+            ReadError::BasesTooLarge { at, max: 1 << 20 },
+        ),
+        (
+            1 << 32,
+            true,
+            room,
+            ReadError::BasesTooLarge { at, max: 1 << 20 },
+        ),
+        (
+            1 << 40,
+            true,
+            room,
+            ReadError::BasesTooLarge { at, max: 1 << 20 },
+        ),
+    ];
+
+    for (len, asked, limits, refused) in cases {
+        let mut ingest = Ingest::new(&pack, limits);
+
+        if asked {
+            assert_eq!(
+                ingest.step(usize::MAX).map(|b| b.next),
+                Ok(Next::NeedBase(id))
+            );
+        }
+
+        let (given, count) = counting(|| {
+            ingest.give_base_filled(ObjectType::Blob, len, |_| {
+                panic!("filled a base it refused")
+            })
+        });
+
+        // What it frees is the reader, which a refusal ends.
+        assert_eq!(
+            (given, count.allocated, count.peak),
+            (Err(IngestError::Read(refused)), 0, 0),
+            "{len}"
+        );
+    }
+}
+
+#[test]
+fn a_copy_of_a_base_filled_in_by_the_caller_it_cannot_hold_is_out_of_memory_and_never_filled() {
+    let size = 256 << 10;
+    let (id, pack) = delta_on_zeros(size, false);
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    assert_eq!(
+        ingest.step(usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(id))
+    );
+
+    let given = refusing(size, 0, || {
+        ingest.give_base_filled(ObjectType::Blob, size as u64, |_| {
+            panic!("filled a copy it could not hold")
+        })
+    });
+
+    assert_eq!(
+        given,
+        Err(IngestError::Read(ReadError::OutOfMemory {
+            size,
+            at: Some(At::Base(id))
+        }))
+    );
+}
+
+#[test]
+fn a_bodys_lines_and_what_they_ask_that_it_cannot_hold_are_out_of_memory() {
+    let any = Bound {
+        lines: usize::MAX,
+        bytes: usize::MAX,
+    };
+    let command = format!("{} {} refs/heads/a\n", ObjectId::ZERO, ObjectId([1; 20]));
+    let push = pkt_lines(&vec![command.into_bytes(); 4000]);
+    let want = format!("want {}\n", ObjectId([1; 20]));
+    let v1 = [
+        pkt_lines(&vec![want.clone().into_bytes(); 8192]),
+        pkt_lines(&[b"done\n".to_vec()]),
+    ]
+    .concat();
+    let mut v2 = pktline::encode(b"command=fetch\n").unwrap();
+
+    v2.extend_from_slice(pktline::DELIM);
+    v2.extend(pkt_lines(&vec![want.into_bytes(); 8192]));
+
+    assert!(request::read_push(&push, any).is_ok());
+    assert!(request::read_v1(&v1, any).is_ok());
+    assert!(request::read_v2(&v2, any).is_ok());
+
+    // The list of lines, grown past 64 KiB, comes first (4,096 lines of 24 bytes); then, with
+    // its growth let through (once, to 4,096, for the 4,000 commands; to 4,096 and 8,192 for the
+    // v1 fetch's 8,192 wants; to 16,384 too for the v2 fetch's, after its command and delim),
+    // the list of commands, reserved at once, or of the wants, grown to 4,096 of 20 bytes.
+    let lines = [
+        refusing(64 << 10, 0, || {
+            request::read_push(&push, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 0, || {
+            request::read_v1(&v1, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 0, || {
+            request::read_v2(&v2, any).err().map(|r| r.error)
+        }),
+    ];
+    let asked = [
+        refusing(64 << 10, 1, || {
+            request::read_push(&push, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 2, || {
+            request::read_v1(&v1, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 3, || {
+            request::read_v2(&v2, any).err().map(|r| r.error)
+        }),
+    ];
+
+    assert_eq!(lines, [Some(BodyError::Pkt(PktError::OutOfMemory)); 3]);
+    assert_eq!(
+        asked,
+        [Some(BodyError::Request(RequestError::OutOfMemory)); 3]
+    );
+}
+
+#[test]
+fn an_advertisement_it_cannot_hold_is_out_of_memory() {
+    let names: Vec<String> = (0..2000)
+        .map(|i| format!("refs/heads/branch-{i:04}"))
+        .collect();
+    let refs: Vec<AdvertisedRef<'_>> = names
+        .iter()
+        .map(|name| AdvertisedRef {
+            name: name.as_bytes(),
+            id: ObjectId([1; 20]),
+            peeled: None,
+        })
+        .collect();
+    let head = Head {
+        target: b"refs/heads/main",
+        id: None,
+    };
+    let written = request::advertisement(Service::UploadPack, &refs, head, false);
+
+    // 2,000 lines of 68 bytes, the first with the capabilities' 81 more, after the service's
+    // 34 and before a flush: the advertisement grows past 64 KiB.
+    assert_eq!(written.as_ref().map(Vec::len), Ok(136_118));
+    assert_eq!(
+        refusing(64 << 10, 0, || request::advertisement(
+            Service::UploadPack,
+            &refs,
+            head,
+            false
+        )
+        .err()),
+        Some(PktError::OutOfMemory)
+    );
+}
+
+#[test]
+fn side_band_packets_it_cannot_hold_are_out_of_memory() {
+    let data = vec![7; 1 << 20];
+
+    assert_eq!(
+        refusing(1 << 20, 0, || pktline::sideband_packets(
+            1,
+            &data,
+            pktline::MAX_PACKET
+        )
+        .err()),
+        Some(PktError::OutOfMemory)
+    );
 }

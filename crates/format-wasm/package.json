@@ -1,0 +1,27 @@
+{
+  "name": "grove-format-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "description": "grove-format as a WebAssembly module; scripts/build-wasm.sh builds it",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./instance": {
+      "types": "./instance.d.ts",
+      "default": "./instance.js"
+    },
+    "./glue": "./pkg/grove_format_wasm.js",
+    "./module.wasm": "./pkg/grove_format_wasm_bg.wasm"
+  },
+  "scripts": {
+    "build": "../../scripts/build-wasm.sh",
+    "build:release": "../../scripts/build-wasm.sh --release",
+    "test": "GROVE_BINDING=wasm tsx --test '../../test/bindings/*.test.ts' 'test/*.test.ts'"
+  }
+}

@@ -154,6 +154,17 @@ describe("CPU bounds", () => {
     assert.equal(lookups, 1, "only the first commit's branch was looked up");
   });
 
+  it("a ref name that is not well-formed, a lone surrogate in it, is refused in every mode, for a move and a commit's branch, and no ref is stored", async () => {
+    const repo = await newRepo();
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+    const { results, moved } = await repo.updateRefs([{ name: "refs/heads/\uD800x", expect: null, to: commit }]);
+
+    // As UTF-8 the surrogate would be U+FFFD: another name than the one asked for.
+    assert.deepEqual({ results: results.map((r) => r.ok || r.reason), moved }, { results: ["invalid ref name"], moved: [] });
+    await assert.rejects(repo.commit({ branch: "\uDC00", changes: { b: "b" }, message: "b" }), /not a branch name/);
+    assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
+  });
+
   it("a push's ref updates over its limit are refused as they are read, before anything is stored", async () => {
     const repo = new Repository(memorySql(), { limits: { maxPushBytes: 1 << 20, maxObjects: 10, maxFileBytes: 1 << 20, maxRefBytes: 4 << 10 } });
 

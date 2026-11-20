@@ -20,7 +20,7 @@ use grove_format::fsck::FsckError;
 use grove_format::object::{ObjectError, ObjectId, ObjectType};
 use grove_format::pack::{At, IngestError, ReadError, WriteError};
 use grove_format::pktline::PktError;
-use grove_format::request::RequestError;
+use grove_format::request::{BodyError, RequestError};
 use grove_format::walk::WalkError;
 use grove_format::zlib::ZlibError;
 use grove_format::{Blame, CodedError};
@@ -77,6 +77,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
         PktError::Truncated { at: 1 },
         PktError::LineTooLong { at: 1, len: 65524 },
         PktError::TooMuch { at: 1 },
+        PktError::TooManyLines { at: 1 },
         PktError::OutOfMemory,
         PktError::Invariant("what"),
     ]
@@ -89,6 +90,7 @@ fn pkt_errors() -> Vec<(PktError, &'static str)> {
             PktError::Truncated { .. } => "pktline.truncated",
             PktError::LineTooLong { .. } => "pktline.line_too_long",
             PktError::TooMuch { .. } => "pktline.too_much",
+            PktError::TooManyLines { .. } => "pktline.too_many_lines",
             PktError::OutOfMemory => "pktline.out_of_memory",
             PktError::Invariant(_) => "pktline.invariant",
         };
@@ -386,6 +388,7 @@ fn request_errors() -> Vec<(RequestError, &'static str)> {
     [
         RequestError::Unflushed,
         RequestError::UnexpectedDelim { line: 1 },
+        RequestError::ResponseEnd { line: 1 },
         RequestError::BadCommand { line: 1 },
         RequestError::BadShallow { line: 1 },
         RequestError::ObjectFormat { line: 1 },
@@ -404,6 +407,7 @@ fn request_errors() -> Vec<(RequestError, &'static str)> {
         let code = match e {
             RequestError::Unflushed => "request.unflushed",
             RequestError::UnexpectedDelim { .. } => "request.unexpected_delim",
+            RequestError::ResponseEnd { .. } => "request.response_end",
             RequestError::BadCommand { .. } => "request.bad_command",
             RequestError::BadShallow { .. } => "request.bad_shallow",
             RequestError::ObjectFormat { .. } => "request.object_format",
@@ -668,6 +672,7 @@ fn every_check_and_request_error_says_what_is_written_here() {
         let text = match e {
             RequestError::Unflushed => "the request ends before its flush",
             RequestError::UnexpectedDelim { .. } => "expected flush at line 1",
+            RequestError::ResponseEnd { .. } => "unexpected response end packet at line 1",
             RequestError::BadCommand { .. } => "protocol error: expected old/new/ref",
             RequestError::BadShallow { .. } => "protocol error: expected shallow sha",
             RequestError::ObjectFormat { .. } => "unsupported object format",
@@ -702,6 +707,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
     let limits = [
         "delta.too_large",
         "pktline.too_much",
+        "pktline.too_many_lines",
         "pack.too_large",
         "pack.too_many_objects",
         "pack.object_too_large",
@@ -775,6 +781,28 @@ fn an_ingest_error_from_the_reader_is_the_reader_error_as_it_is() {
 }
 
 #[test]
+fn a_body_error_is_the_pkt_line_or_request_error_it_wraps_as_it_is() {
+    let seen = |e: &dyn CodedError| {
+        (
+            e.code(),
+            e.cause_code(),
+            e.is_limit(),
+            e.blame(),
+            e.to_string(),
+            e.source().map(ToString::to_string),
+        )
+    };
+
+    for (e, code) in pkt_errors() {
+        assert_eq!(seen(&BodyError::Pkt(e)), seen(&e), "{code}");
+    }
+
+    for (e, code) in request_errors() {
+        assert_eq!(seen(&BodyError::Request(e)), seen(&e), "{code}");
+    }
+}
+
+#[test]
 fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_it_is_one() {
     let host = [
         "delta.out_of_memory",
@@ -809,6 +837,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
     let limit = [
         "delta.too_large",
         "pktline.too_much",
+        "pktline.too_many_lines",
         "pack.too_large",
         "pack.too_many_objects",
         "pack.object_too_large",

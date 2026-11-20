@@ -114,6 +114,25 @@ describe("gitHttp, with git as the client", () => {
     }
   });
 
+  it("answers a v2 request that names no command with 400 in every mode, as a command grove does not serve", async () => {
+    const pkt = (s: string) => `${(s.length + 4).toString(16).padStart(4, "0")}${s}`;
+    const statuses: number[] = [];
+
+    // Capabilities and no command; and an unknown command, for comparison.
+    for (const body of [`${pkt("agent=git/2.50.1\n")}0000`, `${pkt("command=bogus\n")}0000`]) {
+      const res = await fetch(`${url("w").replace("x:w@", "")}/git-upload-pack`, {
+        method: "POST",
+        headers: { authorization: `Basic ${Buffer.from("x:w").toString("base64")}`, "git-protocol": "version=2", "content-type": "application/x-git-upload-pack-request" },
+        body,
+      });
+
+      statuses.push(res.status);
+      await res.arrayBuffer();
+    }
+
+    assert.deepEqual(statuses, [400, 400]);
+  });
+
   it("clones over protocol v2 and v0, and the clones pass fsck", async () => {
     for (const version of ["2", "0"]) {
       const clone = new Git();

@@ -26,6 +26,8 @@ importers:
 
   crates/format-napi: {}
 
+  crates/format-wasm: {}
+
   packages/artifacts:
     devDependencies:
       grove-store:

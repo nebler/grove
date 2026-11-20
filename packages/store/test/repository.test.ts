@@ -122,6 +122,69 @@ describe("Repository: bundle and unbundle (a clone)", () => {
   });
 });
 
+describe("Repository: ref names that are not text", () => {
+  it("unbundles no bundle whose ref name is not UTF-8, rather than store it under U+FFFD", async () => {
+    const from = await newRepo();
+    const to = await newRepo();
+
+    await from.commit({ changes: { a: "1" }, message: "one" });
+
+    const parts: Buffer[] = [];
+
+    for await (const part of await from.bundle()) parts.push(part);
+
+    const bytes = Buffer.concat(parts);
+    const head = bytes.indexOf("\n\n");
+    // refs/heads/main as refs/heads/ and 0xff, then the pack as it was.
+    const odd = Buffer.concat([Buffer.from(bytes.subarray(0, head).toString("latin1").replace("refs/heads/main", "refs/heads/\xff"), "latin1"), bytes.subarray(head)]);
+
+    await assert.rejects(to.unbundle((async function* () {
+      yield odd;
+    })()), /a bundle's ref name is not UTF-8/);
+    assert.deepEqual(await to.refs(), new Map());
+  });
+
+  it("finds nothing at a name that is not well-formed, in every read that takes a ref, as at a ref that does not exist, beside a branch named U+FFFD", async () => {
+    const repo = await newRepo();
+    const { commit } = await repo.commit({ changes: { a: "1" }, message: "one" });
+
+    await repo.updateRefs([{ name: "refs/heads/\ufffd", expect: null, to: commit }]);
+
+    // A lone surrogate, which SQLite, as Buffer.from, would store as U+FFFD.
+    const reads = async (ref: string) => {
+      // What a read gave, as JSON, or which error it threw.
+      const settled = async <T>(read: () => Promise<T>): Promise<string> => {
+        try {
+          return `gave ${JSON.stringify(await read())}`;
+        } catch (e) {
+          return `threw ${e instanceof Error ? e.constructor.name : "a value"}`;
+        }
+      };
+
+      return {
+        resolve: await settled(() => repo.resolve(ref)),
+        read: await settled(() => repo.read(ref, "a")),
+        stat: await settled(() => repo.stat(ref, "a")),
+        list: await settled(() => repo.list(ref, "")),
+        log: await settled(async () => (await repo.log(ref)).map((c) => c.oid)),
+        diffFrom: await settled(() => repo.diff(ref, "main")),
+        diffTo: await settled(() => repo.diff("main", ref)),
+      };
+    };
+
+    assert.equal(await repo.resolve("refs/heads/\ufffd"), commit);
+    assert.deepEqual(await reads("refs/heads/\ud800"), await reads("refs/heads/nope"));
+    assert.deepEqual(await reads("\ud800"), await reads("nope"));
+    assert.deepEqual(await reads("refs/heads/nope"), { resolve: "gave null", read: "gave null", stat: "gave null", list: "gave []", log: "gave []", diffFrom: "threw NotFoundError", diffTo: "threw NotFoundError" });
+  });
+
+  it("creates no repository whose default branch is no branch name: one not well-formed would be HEAD at U+FFFD", async () => {
+    for (const defaultBranch of ["\ud800", "a..b", ""]) {
+      await assert.rejects(new Repository(memorySql()).init({ defaultBranch }), (e) => e instanceof InputError && /not a branch name/.test(e.message), defaultBranch);
+    }
+  });
+});
+
 describe("Repository: clear", () => {
   it("empties the database for a host that can't destroy it once a push under way has landed, and refuses every write after", async () => {
     const git = source();
