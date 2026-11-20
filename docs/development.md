@@ -114,7 +114,7 @@ The benchmarks are listed [below](#benchmarks).
 - the walk that finds what the refs reach (`walk::Reach`). It is a state machine the caller answers with the objects it looks up. A fetch's want/have walk calls it through the bindings ([below](#a-fetchs-walk));
 - gc's verdict on each stored object once the walk over everything is done (`Reach::mark`, [gc's marking](#gcs-marking));
 - the check a push makes before a ref moves: that everything its new target reaches is there and well formed (`walk::Check`, [a push's check](#a-pushs-check), driven the same way);
-- which objects a fetch sends (`walk::Select`: the wants' and the common commits' histories, the trees the client has, include-tag's tags), and the plan of its pack: which go as the deltas they were stored as, and in what order (`walk::Plan`). Both are driven the same way; nothing calls them yet: the store still selects and plans in TypeScript (`select.ts`, `send.ts`).
+- which objects a fetch sends (`walk::Select`: the wants' and the common commits' histories, the trees the client has, include-tag's tags), and the plan of its pack: which go as the deltas they were stored as, and in what order (`walk::Plan`). Both are driven the same way, through the bindings' `SelectWalk` and `PlanWalk` ([a fetch's selection and plan](#a-fetchs-selection-and-plan)).
 
 The server runs the core unless `GROVE_FORMAT` is `ts` or the addon is not built ([above](#choosing-one-grove_format)).
 
@@ -189,6 +189,14 @@ What the switch keeps of those rows is bounded by `REPLAY_BYTES` in `switch/walk
 
 The two must reach the same targets and leave the same on every counter of the meter (`bytes`, `items`, `reach`). Or both must refuse, for a limit or not alike.
 
+### A fetch's selection and plan
+
+The Rust chooses first, on the request's meter, and its answer is used. A fetch is not one of the two calls where the stricter answer wins: a wrong selection sends what was asked or refuses it, and the client asks again. Then the TypeScript chooses, on a meter of its own given what the request's had left, so the request is charged once (`bothSelected` in `switch/select.ts`).
+
+The two must select the same ids and find the same trees and blobs the client has, as sets; plan the same entries, each with the same base, in the same order; and count the same objects and deltas. Or both must refuse, for a limit or not alike. What the meter was charged is not compared.
+
+To compare, the Rust's plan is run to its end before the pack streams, and its selection and entries are kept. A selection of more than `COMPARED_IDS` ids (262,144: `REPLAY_BYTES` at 128 bytes an id) is not compared: the TypeScript does not choose, and one warning with the code `GROVE_FORMAT_UNCOMPARED` says so. The database is not replayed, as the walk's is: the two read objects by id, which cannot change while the fetch holds its share of the lock, and the tag refs, which a push landing between the two could change, and which would show as a difference.
+
 ### gc's marking: deleted only where both agree
 
 gc's marking is the one call whose answer under `both` is not the Rust's. Both mark the same database, one after the other. gc holds the repository's lock alone, so no write lands between the two, and nothing is replayed.
@@ -262,7 +270,7 @@ Its cost: one read of the row for a move whose check has special files to judge 
 
 ### What goes through the switch
 
-Every caller in `packages/store/src` imports these from the switch, `switch.ts`. Each call's wiring is a module of `switch/`. Three of them are walks: each goes from the refs, or from a move's target, through the objects they name.
+Every caller in `packages/store/src` imports these from the switch, `switch.ts`. Each call's wiring is a module of `switch/`. Four of them are walks: each goes from the refs, a move's target, or a fetch's wants, through the objects they name.
 
 | What | Through the switch | Wired in |
 | --- | --- | --- |
@@ -278,12 +286,14 @@ Every caller in `packages/store/src` imports these from the switch, `switch.ts`.
 | A fetch's walk: which of its haves and wants the refs reach | `reached` | `switch/walk.ts` |
 | gc's marking of what it keeps | `mark` | `switch/mark.ts` |
 | A push's check before its refs move | `checks` | `switch/check.ts` |
+| A fetch's choice of what to send, and its pack's plan | `selected` | `switch/select.ts` |
 
-The three walks each have a module of their own, which holds the TypeScript's walk and the driver of the Rust's:
+The walks each have a module of their own, which holds the TypeScript's walk and the driver of the Rust's (the fourth, two):
 
 - **`reached`:** `format/reached.ts` holds the TypeScript's walk, moved there from `select.ts` as it was, and the driver of the Rust's walk, `rustReached`. `select.ts`'s `commonCommits` and `unreachable` call it with their queries and their filters, as before.
 - **`mark`:** `format/marked.ts` holds the TypeScript's marking (`pointsAt` and `reachable`, moved there from `gc.ts` as they were) and the driver of the Rust's walk over everything, `rustMark`. `gc.ts`'s `collectGarbage` asks it the verdict on each page of the objects, the deltas and the quarantine, as it pages them.
 - **`checks`:** `format/checked.ts` holds the TypeScript's check (`walkGraph`, `visit`, `settle`, `nameProblem` and `checkSpecial`, moved there from `connected.ts` as they were) and the driver of the Rust's check, `rustChecks`. `refs.ts`'s `moveRefs` makes it once a call, and asks it of each move in turn.
+- **`selected`:** `format/selection.ts` holds the TypeScript's choice (`selectObjects`, `followTags`, `planPack` and `cutChains`, moved there from `select.ts` and `send.ts` as they were), and `format/selected.ts` the driver of the Rust's, `rustSelected`. `send.ts`'s `send` asks it once its wants are found reachable, and streams the pack from what it hands back: the counts, then the entries a part at a time.
 
 `connected.ts` keeps `publish`, and the storage both checks read and keep, `storeOf`:
 
@@ -486,6 +496,36 @@ Measured by `scripts/bench-walk.sh` on a store of 51,000 commits (a merge every 
 | Held when the walk ends | 4.1 MiB of heap | about 1.6 MiB: 0.2 MiB of heap and 1.37 MiB of its own, which Node's `process.memoryUsage()` does not show |
 
 A debug build of the addon makes the Rust's walk about 69% slower.
+
+### A fetch's selection and plan
+
+A fetch's choice of what to send goes through the Rust's `walk::Select`, the addon's `SelectWalk`, and the plan of its pack through `walk::Plan`, the addon's `PlanWalk`, made of the finished selection, which it takes. `format/selected.ts` drives both as their module docs say, so that each ask is the query the TypeScript makes there, in its order, charged to the same meter (`packages/store/test/selected.test.ts` holds the two to the same statements and arguments, in order, and the same left on each counter):
+
+1. A step of 400 ids (`READ_BATCH`), named by the lookup it asks: `look` (`lookUp`, then `objects` of the commits and tags found), `trees` (the same, reading every type but blobs, as `eachObject`), `commits` and `tags` (`lookUpOfType`, then `objects`), each answered with the bodies in the order `d.objects` yields them, the rest as there and not read, or missing.
+2. A clone's round, `expand`: `d.ancestors`, whose rows that are ids go back in pages. A row that is not (a parent line's text that a push stored as it was) names no object, and the walk reads each commit's parents itself.
+3. include-tag's `tagRefs`: `d.refPages("refs/tags/")`, a page each.
+4. Then the plan: the bases, 4,096 ids a query (`deltaBases`), as `planPack` asks them. With the last, the plan is made, and the pack's counts are known before its first entry.
+5. The entries, handed out as the pack streams, cut to 400, each part one query of `entriesOf` in `send.ts`.
+
+Ids cross packed, as the walk's do; a step's answers in buffers of records (`Answers`, which adds a record for an object there whose body was not read); a plan's bases and entries as an id and its base's id, or 40 zeros. The plan lives while the pack streams: `send` hands the stream a `close`, which it calls where the stream ends, fails or is returned, read or not; a fetch that fails before is closed by the driver.
+
+#### Its memory
+
+Bounded by `SELECT_BYTES` in `format/selected.ts`, 256 MiB, for the selection and then the plan: the ids met (24 bytes each in the map, and a flag and a slot each), what is sent, and the plan's records, 28 bytes an object. A fetch past it is refused as a limit (`walk.too_large`, a `LimitError`, git's `ERR` line), as a fetch's walk past `WALK_BYTES` is. The TypeScript's choice has no bound of its own but the meter's.
+
+#### Its errors
+
+Stored data the selection cannot send whole refuses the fetch, the input's (an `InputError` with its code, git's `ERR` line): a commit or tag it cannot read (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`), an object the wants reach that is not stored and the client does not have (`walk.absent`), an id trees name both as a file and as a directory (`walk.file_and_tree`). An answer it cannot go on from (`walk.partial`) is the host's. None is answered by sending less. Each is a row of the [selection's table](#differences-a-fetchs-selection-and-plan).
+
+#### Measured: the selection and plan
+
+Measured by `scripts/bench-select.sh` on the store of 51,000 commits `scripts/bench-walk.sh` makes: a release build on an Apple M4 Pro, 2026-11-20, three runs each. `docs/perf.md` says what each number is.
+
+| | TypeScript | Rust |
+| --- | --- | --- |
+| A clone's choice and plan, 152,000 objects | 1,148 to 1,199 ms | 1,035 to 1,085 ms |
+| Held once the plan is made | 10.9 MiB of heap | about 14 MiB: 0.5 to 0.7 MiB of heap and 13.25 MiB of its own |
+| A fetch 100 commits behind, 304 objects | 7 ms | 7 ms |
 
 ### gc's marking
 
