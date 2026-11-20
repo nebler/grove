@@ -39,6 +39,7 @@ for (const { name, api } of bindings) {
         "FLUSH",
         "MAX_SIZE",
         "PackIngest",
+        "ReachWalk",
         "advertisement",
         "checkObject",
         "checkSpecial",
@@ -61,6 +62,14 @@ for (const { name, api } of bindings) {
       }
 
       assert.deepEqual([...methods].toSorted(), ["charged", "close", "constructor", "giveBase", "noBase", "step"]);
+
+      const walkMethods = new Set<string>();
+
+      for (let p: object | null = api.ReachWalk.prototype; p !== null && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+        for (const key of Object.getOwnPropertyNames(p)) walkMethods.add(key);
+      }
+
+      assert.deepEqual([...walkMethods].toSorted(), ["answer", "close", "constructor", "reached", "step", "tips", "work"]);
     });
 
     test("an argument of the wrong type is refused with an Error that has napi's status as its code in both bindings and no blame, so it is never taken for the pusher's input", () => {
