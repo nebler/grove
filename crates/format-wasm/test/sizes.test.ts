@@ -27,14 +27,16 @@ function thrown(call: () => void): { code: unknown; blame: unknown; message: str
 }
 
 // Zeroed pages are not touched until they are written, so the two arrays cost no real memory. A
-// .gitattributes and a base are first checked by their length alone, which the core answers as
-// the addon's does; so is a pack, in the shared suite.
+// .gitattributes, a base, data to frame as a pkt-line and a side-band's packet size are first
+// checked by their length or their value alone, which the core answers as the addon's does; so is
+// a pack, in the shared suite; and a request's body is copied only as far as its bound reaches.
 test("bytes of 4 GiB or more are refused as out of memory, blamed on the host, at every export that takes bytes and cannot refuse them by their length, not read as fewer", { skip }, () => {
   if (!wasm) return;
 
   const { PackIngest } = wasm;
   // Every limit at one byte: a base is refused by its length (not asked for) before its copy.
   const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+  const bound = { lines: 10, bytes: 100 };
   const refused = (size: number) => ({ code: "wasm.out_of_memory", blame: "host", message: `no room in the WebAssembly instance for a copy of ${size} bytes` });
 
   for (const size of [2 ** 32, 2 ** 32 + 4]) {
@@ -48,11 +50,27 @@ test("bytes of 4 GiB or more are refused as out of memory, blamed on the host, a
         thrown(() => wasm.isDotGit(bytes)),
         thrown(() => wasm.checkSpecial("gitattributes", bytes)),
         thrown(() => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", bytes)),
+        thrown(() => wasm.refsWanted(bound, Buffer.from("0000"), bytes)),
+        thrown(() => wasm.validRefName(bytes, false)),
+        thrown(() => wasm.advertisement("git-upload-pack", false, bytes, Buffer.alloc(0))),
+        thrown(() => wasm.advertisement("git-upload-pack", false, Buffer.alloc(0), bytes)),
+        thrown(() => wasm.sideband(1, bytes, 1000)),
+        thrown(() => wasm.readPush(bound, bytes)),
+        thrown(() => wasm.refsWanted(bound, bytes, Buffer.alloc(0))),
+        thrown(() => wasm.pkt(bytes)),
+        thrown(() => wasm.sideband(1, bytes, 5)),
       ],
       [
         ...Array.from({ length: 4 }, () => refused(size)),
         { code: "fsck.gitattributes_too_large", blame: "input", message: ".gitattributes too large to parse" },
         { code: "pack.unasked_base", blame: "host", message: "a base was given when none was asked for" },
+        ...Array.from({ length: 5 }, () => refused(size)),
+        // A body is read as far as its bound reaches, and data to frame and a side-band's size are
+        // checked first.
+        { code: "pktline.bad_length", blame: "input", message: "bad pkt-line length at 0" },
+        { code: "pktline.bad_length", blame: "input", message: "bad pkt-line length at 0" },
+        { code: "pktline.too_long", blame: "host", message: `a pkt-line of ${size} bytes is over 65516` },
+        { code: "pktline.bad_packet_size", blame: "host", message: "side-band packets of 5 bytes" },
       ],
       String(size),
     );

@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
+import type { PushCommand } from "../index.js";
 import { type Glue, bind } from "../instance.js";
 import { entryHead, packOf } from "../../../test/bindings/packs.js";
 
@@ -103,6 +104,32 @@ test("a call during which a nested call (from a setter it ran) trapped throws wa
 
   assert.deepEqual(nested, trapped);
   assert.equal(api.hashObject("blob", blob), blobId);
+});
+
+test("a reading of a request whose result's making ran a call that trapped throws wasm.dead, and its counter holds what the core counted", { skip }, async () => {
+  if (!built) return;
+
+  const { api, trap } = await trapping();
+  const pkt = (s: string) => Buffer.concat([Buffer.from((s.length + 4).toString(16).padStart(4, "0")), Buffer.from(s)]);
+  const body = Buffer.concat([pkt(`${"0".repeat(40)} ${"a".repeat(40)} refs/heads/x\n`), Buffer.from("0000")]);
+  const counted = new Float64Array([Number.NaN, Number.NaN]);
+  let nested: ReturnType<typeof thrown> | "not called" = "not called";
+
+  Object.defineProperty(Object.prototype, "commands", {
+    configurable: true,
+    set(value: PushCommand[]) {
+      nested = thrown(trap);
+      Object.defineProperty(this, "commands", { value, enumerable: true, writable: true, configurable: true });
+    },
+  });
+
+  try {
+    assert.deepEqual(thrown(() => api.readPush({ lines: 10, bytes: 1000 }, body, counted)), dead);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "commands");
+  }
+
+  assert.deepEqual([nested, [...counted], api.readPush({ lines: 10, bytes: 1000 }, body).end], [trapped, [2, 103], 103]);
 });
 
 test("the fresh instance is a new one: its memory is what a new instance starts with, not what the dead one had grown to", { skip }, async () => {

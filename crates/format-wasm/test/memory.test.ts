@@ -2,7 +2,8 @@
 // took for good, and reuses it for every pack after, read, refused or closed; a base refused for
 // its length takes nothing; a reader JavaScript
 // forgets is freed when V8 collects it, after which its memory is reused too, but V8 is not told
-// what it holds, so forgotten readers wait and grow the memory meanwhile. Measured on an Apple M4
+// what it holds, so forgotten readers wait and grow the memory meanwhile; and a push's body is
+// copied only as far as the reading's bound reaches. Measured on an Apple M4
 // Pro, 2026-11-19, release build: a new instance holds 1.1 MiB; after one pack of 1, 8 and 32 MiB
 // read to its end, 4.3, 14.4 and 38.4 MiB; after 40 packs of 32 MiB one after another (read,
 // refused for want of a base, closed, or each in turn), what the first left, 38.4 MiB (33.2 when
@@ -87,6 +88,24 @@ test("a base refused for its length is never copied in: five unasked bases of 16
   });
 
   assert.deepEqual([refused, memoryBytes()], [Array.from({ length: 5 }, () => "pack.unasked_base"), start]);
+});
+
+// The addon reads a body where it lies; this binding copies it, but only as far as the bound
+// reaches (`bodyReach`): the commands, not the pack after them.
+test("a push's body is copied only as far as its bound reaches: five bodies of 16 MiB of pack after their commands, within a bound of 1 MiB, grow the instance's memory by less than 2 MiB", { skip }, async () => {
+  if (!built) return;
+
+  const { api, memoryBytes } = await fresh();
+  const pkt = (s: string) => Buffer.concat([Buffer.from((s.length + 4).toString(16).padStart(4, "0")), Buffer.from(s)]);
+  const commands = Buffer.concat([pkt(`${"0".repeat(40)} ${"a".repeat(40)} refs/heads/x\n`), Buffer.from("0000")]);
+  const body = Buffer.concat([commands, Buffer.from("PACK"), Buffer.alloc(16 * MiB)]);
+  const bound = { lines: 1000, bytes: 1 << 20 };
+
+  const start = memoryBytes();
+  const ends = Array.from({ length: 5 }, () => api.readPush(bound, body).end);
+
+  // The copy of each is the bound's 1 MiB and 4 bytes, which the next reuses.
+  assert.deepEqual([ends, memoryBytes() - start < 2 * MiB], [Array.from({ length: 5 }, () => commands.length), true]);
 });
 
 /** The instance's memory, in MiB, after 40 readers of a 32 MiB pack are made and forgotten in a child Node, with a collection after each if `collect`. */

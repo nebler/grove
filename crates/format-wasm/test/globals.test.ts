@@ -98,6 +98,40 @@ test("a %TypedArray%.prototype length getter redefined after load that lies trap
   assert.deepEqual([child.status, child.stdout.trim()], [0, JSON.stringify(["wasm.trap", "wasm.trap", hi, hi])]);
 });
 
+// The same of a request's body, which the loader hands on as far as the bound reaches: a getter
+// that lies about the length of the loader's own view traps before the core reads it, so the
+// counter is never written. The addon reads the engine's length and reads the push (run on
+// 2026-11-20).
+test("a %TypedArray%.prototype length getter redefined after load that lies traps a reading of a request too, which writes nothing into its counter: never a wrong reading", { skip }, () => {
+  const script = `
+    const wasm = await import(${JSON.stringify(new URL("../index.js", import.meta.url).href)});
+    const TypedArray = Object.getPrototypeOf(Uint8Array.prototype);
+    const real = Object.getOwnPropertyDescriptor(TypedArray, "length");
+    const pkt = (s) => Buffer.concat([Buffer.from((s.length + 4).toString(16).padStart(4, "0")), Buffer.from(s)]);
+    const body = Buffer.concat([pkt("0".repeat(40) + " " + "a".repeat(40) + " refs/heads/x\\n"), Buffer.from("0000")]);
+    const bound = { lines: 10, bytes: 1000 };
+    const counted = new Float64Array([-1, -1]);
+    const seen = [];
+
+    Object.defineProperty(TypedArray, "length", { ...real, get: () => 7 });
+
+    try {
+      seen.push(wasm.readPush(bound, body, counted).end);
+    } catch (e) {
+      seen.push(e.code ?? e.message);
+    } finally {
+      Object.defineProperty(TypedArray, "length", real);
+    }
+
+    seen.push([...counted], wasm.readPush(bound, body, counted).end, [...counted]);
+    console.log(JSON.stringify(seen));
+  `;
+
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+
+  assert.deepEqual([child.status, child.stdout.trim()], [0, JSON.stringify(["wasm.trap", [-1, -1], 103, [2, 103]])]);
+});
+
 // What the binding does not hold against: the glue makes each string it answers with from the
 // module's memory with TextDecoder.prototype.decode, looked up at each call, so a decode redefined
 // after load is the answer. The addon makes its strings with napi, and answers
