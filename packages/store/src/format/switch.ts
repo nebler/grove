@@ -759,11 +759,24 @@ export function bothReached(ts: Reached, rust: Reached, differences: Differences
 /** The most ids of each side a difference of gc's marking lists. */
 const SHOWN_IDS = 20;
 
-/** Ids as a difference shows them: the first SHOWN_IDS, and how many more. */
-function idsShown(set: Set<string>): string {
-  const ids = [...set].toSorted();
+/**
+ * The rows one marking keeps that the other deletes, as `bothMark` gathers them: how many, and the
+ * first SHOWN_IDS ids met, each once (an object's row and its quarantine's are one id), so that a
+ * whole subtree the two disagree on is not held to be shown.
+ */
+class Keeps {
+  rows = 0;
+  readonly ids: string[] = [];
 
-  return ids.length > SHOWN_IDS ? `${ids.slice(0, SHOWN_IDS).join(" ")} and ${ids.length - SHOWN_IDS} more` : ids.join(" ") || "none";
+  add(oid: string) {
+    this.rows += 1;
+
+    if (this.ids.length < SHOWN_IDS && !this.ids.includes(oid)) this.ids.push(oid);
+  }
+
+  shown(): string {
+    return `keeps ${this.rows} rows the other deletes${this.ids.length ? `, the first ${this.ids.join(" ")}` : ""}`;
+  }
 }
 
 /**
@@ -772,42 +785,44 @@ function idsShown(set: Set<string>): string {
  * nothing is replayed); then each row's verdict is the two's where they agree, and `kept` where
  * they do not, so that gc deletes only what both call dead and takes out of quarantine only what
  * both call live: for this one call the stricter answer is used, not the Rust's, since it alone
- * deletes. Every row the two disagree on is counted, and one difference for the gc lists them
- * (what the TypeScript keeps that the Rust deletes, and the other way round), once the marking
- * is closed. A marking that throws, as the walk or as a page is asked, is thrown: gc deletes
- * nothing; where only one threw, that is a difference too. Both live sets are held at once until
- * gc's pages are read: the TypeScript's `Set` (about 85 bytes an id) beside the Rust's walk (24
- * to 36), about 120 MB for a million objects.
+ * deletes. Every row the two disagree on is counted. A marking that throws, as the walk or as a
+ * page is asked, is thrown: gc deletes nothing. One gc is one difference at most: where only one
+ * side threw as it walked, that; else, once the marking is closed, the rows each kept that the
+ * other deletes (`Keeps`), and, where only one side threw as a page was asked, that it threw.
+ * Both live sets are held at once until gc's pages are read: the TypeScript's `Set` (about 85
+ * bytes an id) beside the Rust's walk (24 to 36), about 120 MB for a million objects.
  */
 export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
-  /** Throws what either side threw, the Rust's first, after counting a difference where only one threw. */
-  const unless = <T, U>(t: Outcome<T>, r: Outcome<U>, size: number): [T, U] => {
-    if (!t.threw && !r.threw) return [t.value, r.value];
-
-    if (t.threw !== r.threw) differences.add({ call: "mark", kind: "objects", size, ts: shown(t, () => "marks"), rust: shown(r, () => "marks") });
-
-    throw r.threw ? r.error : t.threw ? t.error : new Error("neither threw");
-  };
-
   return async (d, roots) => {
     const r = await settled(() => rust(d, roots));
     const t = await settled(() => ts(d, roots));
 
-    if (t.threw !== r.threw) {
+    if (t.threw || r.threw) {
       // The one that marked holds its walk: freed before the other's error is thrown.
       if (!t.threw) t.value.close();
 
       if (!r.threw) r.value.close();
+
+      if (t.threw !== r.threw) differences.add({ call: "mark", kind: "objects", size: roots.length * 40, ts: shown(t, () => "marks"), rust: shown(r, () => "marks") });
+
+      throw r.threw ? r.error : t.threw ? t.error : new Error("neither threw");
     }
 
-    const [tm, rm] = unless(t, r, roots.length * 40);
-    // The ids the TypeScript keeps and the Rust deletes, and the other way round: an object's
-    // row and its quarantine's are one id.
-    const tsKeeps = new Set<string>();
-    const rustKeeps = new Set<string>();
+    const [tm, rm] = [t.value, r.value];
+    const [tsKeeps, rustKeeps] = [new Keeps(), new Keeps()];
+    // What each side came to as a page was asked, where only one threw: said in the gc's one difference.
+    let threw: { ts: string; rust: string } | undefined;
 
     const asked = (oids: string[], call: (m: Marking) => Verdict[]): Verdict[] => {
-      const [tv, rv] = unless(outcome(() => call(tm)), outcome(() => call(rm)), oids.length * 40);
+      const [to, ro] = [outcome(() => call(tm)), outcome(() => call(rm))];
+
+      if (to.threw || ro.threw) {
+        if (to.threw !== ro.threw) threw = { ts: shown(to, () => "marks"), rust: shown(ro, () => "marks") };
+
+        throw ro.threw ? ro.error : to.threw ? to.error : new Error("neither threw");
+      }
+
+      const [tv, rv] = [to.value, ro.value];
 
       return oids.map((oid, k) => {
         const [a, b] = [tv[k], rv[k]];
@@ -827,8 +842,10 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
         rm.close();
         tm.close();
 
-        if (tsKeeps.size || rustKeeps.size) {
-          differences.add({ call: "mark", kind: "objects", size: (tsKeeps.size + rustKeeps.size) * 40, ts: `keeps ${idsShown(tsKeeps)}`, rust: `keeps ${idsShown(rustKeeps)}` });
+        if (threw) {
+          differences.add({ call: "mark", kind: "objects", size: (tsKeeps.rows + rustKeeps.rows) * 40, ts: `${threw.ts}, and until then ${tsKeeps.shown()}`, rust: `${threw.rust}, and until then ${rustKeeps.shown()}` });
+        } else if (tsKeeps.rows || rustKeeps.rows) {
+          differences.add({ call: "mark", kind: "objects", size: (tsKeeps.rows + rustKeeps.rows) * 40, ts: tsKeeps.shown(), rust: rustKeeps.shown() });
         }
       },
     };

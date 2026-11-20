@@ -301,12 +301,79 @@ describe("under both, gc deletes only what both markings call dead", () => {
       const [liars, rights] = liarIs === "the TypeScript" ? (["ts", "rust"] as const) : (["rust", "ts"] as const);
       const shown = own.last[0];
 
+      // The quarantined file twice: its object's row and its quarantine's.
       assert.deepEqual(
-        { call: shown?.call, liar: shown?.[liars].split(" ").toSorted(), right: shown?.[rights] },
-        { call: "mark", liar: ["keeps", goneFile, quarantined].toSorted(), right: `keeps ${mainFile}` },
+        { call: shown?.call, liar: shown?.[liars], right: shown?.[rights] },
+        { call: "mark", liar: `keeps 3 rows the other deletes, the first ${[goneFile, quarantined].toSorted().join(" ")}`, right: `keeps 1 rows the other deletes, the first ${mainFile}` },
       );
     });
   }
+});
+
+describe("under both, one gc is one report", () => {
+  /** `tsMark`, but calling the ids of `dead` dead, and throwing as it is asked of the ids of a page of `throwsAt` (the deltas' or the quarantine's), if given. */
+  const calling =
+    (dead: string[], throwsAt?: "deltas" | "quarantine"): Mark =>
+    async (d, roots) => {
+      const m = await tsMark(d, roots);
+      const twist = (oid: string, v: Verdict): Verdict => (dead.includes(oid) ? "dead" : v);
+      let pages = 0;
+
+      return {
+        objects: (page) => m.objects(page).map((v, k) => twist(page[k]?.oid ?? "", v)),
+        ids: (oids) => {
+          pages += 1;
+
+          // gc asks the deltas' page first, then the quarantine's.
+          if (throwsAt === (pages === 1 ? "deltas" : "quarantine")) throw new Error("the walk failed");
+
+          return m.ids(oids).map((v, k) => twist(oids[k] ?? "", v));
+        },
+        close: () => m.close(),
+      };
+    };
+
+  /** A repository whose main names `files` files, each its own blob, and in quarantine one of them. */
+  async function withFiles(files: number) {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const changes = Object.fromEntries(Array.from({ length: files }, (_, i) => [`f${String(i).padStart(2, "0")}`, `file ${i}`]));
+
+    await repo.commit({ changes, message: "files" });
+    await sql.execute("INSERT INTO quarantine (oid) VALUES (?)", hashObject("blob", Buffer.from("file 0")));
+
+    const blobs = Object.values(changes).map((c) => hashObject("blob", Buffer.from(c)));
+
+    return { sql, repo, blobs };
+  }
+
+  for (const throwsAt of ["deltas", "quarantine"] as const) {
+    it(`a Rust that disagrees on a page of objects and then throws on the ${throwsAt === "deltas" ? "deltas'" : "quarantine's"} page: one difference, saying it threw and what each kept until then`, async () => {
+      const { sql, repo, blobs } = await withFiles(3);
+      const own = new Differences(() => {});
+      const came = await outcome(sql, repo, [], () => collectGarbage(sql, kept().log, bothMark(tsMark, calling(blobs, throwsAt), own)));
+
+      assert.deepEqual(
+        { came, count: own.count, last: own.last.map((d) => ({ call: d.call, ts: d.ts, rust: d.rust })) },
+        {
+          came: "refused: Error: the walk failed",
+          count: 1,
+          last: [{ call: "mark", ts: `marks, and until then keeps 3 rows the other deletes, the first ${blobs.toSorted().join(" ")}`, rust: "throws Error: the walk failed, and until then keeps 0 rows the other deletes" }],
+        },
+      );
+    });
+  }
+
+  it("a Rust that disagrees on 25 stored files and 1 row of quarantine: one difference that counts the 26 rows and shows the first 20 ids, each once", async () => {
+    const { sql, blobs } = await withFiles(25);
+    const own = new Differences(() => {});
+
+    await collectGarbage(sql, kept().log, bothMark(tsMark, calling(blobs), own));
+
+    assert.deepEqual(own.last.map((d) => ({ call: d.call, ts: d.ts, rust: d.rust })), [
+      { call: "mark", ts: `keeps 26 rows the other deletes, the first ${blobs.toSorted().slice(0, 20).join(" ")}`, rust: "keeps 0 rows the other deletes" },
+    ]);
+  });
 });
 
 /** A tree's body of `entries`, each its mode, its name and its id, in the order given. */
