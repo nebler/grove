@@ -135,7 +135,9 @@ fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule
     let odd = |n| ObjectId([n; 20]);
     // A directory as git writes it and one with a leading zero; a file, an executable and a
     // link; a submodule's commit; and modes of no type git writes (a socket's, none at all),
-    // which push refuses, met as files as the TypeScript's `pointsAt` keeps them.
+    // which push refuses, met as files as the TypeScript's `pointsAt` keeps them. So are modes
+    // git reads as a submodule's that are not the six bytes it writes one as (other
+    // permission bits, a leading zero): `pointsAt` passes over "160000" alone.
     let body = tree(&[
         ("40000", "d", A),
         ("040000", "e", B),
@@ -144,6 +146,8 @@ fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule
         ("120000", "h", E),
         ("140000", "o", odd(3)),
         ("160000", "s", odd(1)),
+        ("160644", "t", odd(4)),
+        ("0160000", "u", odd(5)),
         ("777", "x", odd(2)),
     ]);
 
@@ -152,8 +156,8 @@ fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule
     assert_eq!(look(&mut reach, 400), [A, B]);
     finish(&mut reach, &[A, B]);
     assert_eq!(
-        reached(&reach, &[C, D, E, odd(3), odd(1), odd(2)]),
-        [true, true, true, true, false, true]
+        reached(&reach, &[C, D, E, odd(3), odd(1), odd(4), odd(5), odd(2)]),
+        [true, true, true, true, false, true, true, true]
     );
 }
 
@@ -789,6 +793,19 @@ fn a_finished_walk_lists_what_it_reached_in_id_order_each_asked_for_or_only_met(
             (C, Seen::Met),
         ]
     );
+    // One id at a time, for a caller that cannot keep the listing: the same, and nothing
+    // for an id the walk did not reach.
+    assert_eq!(
+        [T, X, A, B, C, D].map(|id| reach.seen(&id)),
+        [
+            Ok(Some(Seen::Asked)),
+            Ok(Some(Seen::Asked)),
+            Ok(Some(Seen::Asked)),
+            Ok(Some(Seen::Met)),
+            Ok(Some(Seen::Met)),
+            Ok(None),
+        ]
+    );
 }
 
 #[test]
@@ -796,8 +813,10 @@ fn a_walk_lists_what_it_reached_only_once_it_is_done_and_never_after_an_error() 
     let mut reach = walk(Scope::Everything, &[], A);
 
     assert_eq!(reach.ids().err(), Some(WalkError::Unfinished));
+    assert_eq!(reach.seen(&A), Err(WalkError::Unfinished));
     look(&mut reach, 400);
     assert_eq!(reach.ids().err(), Some(WalkError::Unfinished));
+    assert_eq!(reach.seen(&A), Err(WalkError::Unfinished));
 
     let body = wide_tree();
     let mut broken = Reach::new(&[], Scope::Everything, Limits { max_bytes: 20_000 }).unwrap();
@@ -806,6 +825,7 @@ fn a_walk_lists_what_it_reached_only_once_it_is_done_and_never_after_an_error() 
     look(&mut broken, 400);
     assert!(broken.answer(T, Found::Body(Read::Tree, &body)).is_err());
     assert_eq!(broken.ids().err(), Some(WalkError::Broken));
+    assert_eq!(broken.seen(&T), Err(WalkError::Broken));
 }
 
 /// Drives a walk over history for `targets` from `refs` as select.ts's `reached` does, on the

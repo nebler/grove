@@ -110,14 +110,18 @@ fn tree(
 ) -> Result<(), WalkError> {
     for entry in object::entries(body) {
         let entry = entry.map_err(|error| WalkError::BadTree { id, error })?;
-        let how = match object::type_bits(entry.mode) {
-            0o040000 => How::Ask,
+        let how = if object::type_bits(entry.mode) == 0o040000 {
+            How::Ask
+        } else if entry.mode == object::SUBMODULE_MODE {
             // A submodule's commit, of another repository.
-            0o160000 => continue,
-            // A file or a link; and a mode of no type git writes, which git's `canon_mode`
-            // reads as a submodule's but the TypeScript's `pointsAt` keeps as a file: push
-            // refuses one, so only old stored data holds it, and kept it deletes less.
-            _ => How::Meet,
+            continue;
+        } else {
+            // A file or a link; and a mode git does not write: one of no type, which git's
+            // `canon_mode` reads as a submodule's, or a submodule's type bits in any other
+            // bytes than the six git writes ("160644", "0160000"). The TypeScript's `pointsAt`
+            // passes over "160000" alone and keeps each of these as a file: push refuses
+            // them, so only old stored data holds one, and kept it deletes less.
+            How::Meet
         };
 
         budget.reserve(out, 1)?;

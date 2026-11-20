@@ -49,10 +49,26 @@
 //!
 //! In [`Scope::Everything`] it replaces `reachable` in `packages/store/src/gc.ts`, which
 //! decides what garbage collection deletes: so it never ends [`Ask::Done`] having met less
-//! than is reachable. It goes on to the end whatever the targets, asks for no blob a tree
-//! names (it meets it without a lookup) and asks for a tag's object whatever type the tag
-//! says. Its answers are a body, [`Found::Unread`] of a blob, or [`Found::Missing`]: an
-//! object the caller does not have, which is reached and names nothing, as the TypeScript
+//! than is reachable, with one case left to gc itself. It goes on to the end whatever the
+//! targets, asks for no blob a tree names (it meets it without a lookup) and asks for a
+//! tag's object whatever type the tag says. The case left: an id that trees name only as a
+//! file is never read, so if the object stored under it is a tree, a commit or a tag (which
+//! a push refuses, so only old stored data can hold it), what is below it is not met. The
+//! walk says which ids those are ([`Seen::Met`], from [`Reach::seen`] and [`Reach::ids`]),
+//! and gc, which pages through the stored objects with their types, must check each stored
+//! object that was only met before it deletes anything, and delete nothing if one is not a
+//! blob.
+//!
+//! Where it differs from gc.ts, it reaches more or refuses. An id first met as a file is
+//! asked for when something later names it to be followed, where `reachable` has it in
+//! `seen` already and never reads it. A directory is told by its mode's type bits
+//! (`040000`, `40755`), where `pointsAt` follows the string `40000` alone and keeps the
+//! others as files. A missing object a ref or a body names counts as reached. And a tag
+//! that cannot be read, a parent line that is not hex and a commit with no tree line are
+//! errors, where `pointsAt` passes over them: a walk that fails deletes nothing.
+//!
+//! Its answers over everything are a body, [`Found::Unread`] of a blob, or
+//! [`Found::Missing`]: an object the caller does not have, which is reached and names nothing, as the TypeScript
 //! passes over an id its lookup does not return (a store missing an object a ref reaches is
 //! broken already, and deleting less is the safe side). Any other answer would stop the walk
 //! below an object that is there, and is refused.
@@ -252,11 +268,9 @@ impl Reach {
     /// [`WalkError::Broken`] after an error: a walk that did not finish says nothing of what
     /// it reached, so a driver cannot take what it met so far for all there is.
     pub fn reached(&self, id: &ObjectId) -> Result<bool, WalkError> {
-        match self.phase {
-            Phase::Done => Ok(self.seen.contains(id)),
-            Phase::Broken => Err(WalkError::Broken),
-            Phase::Tips | Phase::Walking | Phase::Spent => Err(WalkError::Unfinished),
-        }
+        self.finished()?;
+
+        Ok(self.seen.contains(id))
     }
 
     /// Every id the walk reached, in the order of the ids, each with whether it was handed
@@ -271,11 +285,33 @@ impl Reach {
     /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
     /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
     pub fn ids(&self) -> Result<Ids<'_>, WalkError> {
+        self.finished()?;
+
+        Ok(Ids {
+            ids: self.seen.iter(),
+            marks: &self.marks,
+        })
+    }
+
+    /// How the walk reached `id`: handed out to be looked up, only met, or not at all
+    /// (`None`). What [`Reach::ids`] says of each id, for one id: for a caller that pages
+    /// through the stored objects and cannot keep an iterator that borrows the walk between
+    /// its pages, as a binding's host cannot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
+    /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
+    pub fn seen(&self, id: &ObjectId) -> Result<Option<Seen>, WalkError> {
+        self.finished()?;
+
+        Ok(self.seen.get(id).map(|rank| self.marks.seen(rank)))
+    }
+
+    /// That the walk is done and never broke: only then does it say what it reached.
+    fn finished(&self) -> Result<(), WalkError> {
         match self.phase {
-            Phase::Done => Ok(Ids {
-                ids: self.seen.iter(),
-                marks: &self.marks,
-            }),
+            Phase::Done => Ok(()),
             Phase::Broken => Err(WalkError::Broken),
             Phase::Tips | Phase::Walking | Phase::Spent => Err(WalkError::Unfinished),
         }
@@ -572,14 +608,8 @@ impl Iterator for Ids<'_> {
 
     fn next(&mut self) -> Option<(ObjectId, Seen)> {
         let (id, rank) = self.ids.next()?;
-        // Every rank has its mark once the walk is done (a walk that could not hold one broke).
-        // Were one missing, `Met` is the side that makes gc delete nothing.
-        let seen = match self.marks.get(rank) {
-            Ok(Mark::Out | Mark::Answered) => Seen::Asked,
-            Ok(Mark::Met | Mark::Queued) | Err(_) => Seen::Met,
-        };
 
-        Some((id, seen))
+        Some((id, self.marks.seen(rank)))
     }
 }
 
@@ -627,6 +657,16 @@ impl Marks {
             .ok_or(broken)?;
 
         Ok((rank / Self::PER_WORD, shift))
+    }
+
+    /// Whether the id of `rank` was handed out or only met. Every rank has its mark once the
+    /// walk is done (a walk that could not hold one broke). Were one missing, `Met` is the
+    /// side that makes gc delete nothing.
+    fn seen(&self, rank: u32) -> Seen {
+        match self.get(rank) {
+            Ok(Mark::Out | Mark::Answered) => Seen::Asked,
+            Ok(Mark::Met | Mark::Queued) | Err(_) => Seen::Met,
+        }
     }
 
     fn get(&self, rank: u32) -> Result<Mark, WalkError> {

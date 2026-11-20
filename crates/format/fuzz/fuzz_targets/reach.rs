@@ -92,7 +92,18 @@ fn body(kind: u8, mask: u8, raw: &[u8]) -> (Read, Vec<u8>) {
                 .zip(&names)
                 .enumerate()
                 .map(|(i, (&id, name))| Entry {
-                    mode: [&b"40000"[..], b"100644", b"160000", b"120000"][i % 4],
+                    // Every fourth a directory (`followed`); among the rest, modes git does
+                    // not write, which are met as files.
+                    mode: [
+                        &b"40000"[..],
+                        b"100644",
+                        b"160000",
+                        b"120000",
+                        b"040000",
+                        b"160644",
+                        b"140000",
+                        b"100755",
+                    ][i % 8],
                     name: name.as_bytes(),
                     id,
                 })
@@ -211,6 +222,7 @@ fuzz_target!(|data: &[u8]| {
     for &(id, seen) in &ids {
         assert_eq!(reach.reached(&id), Ok(true), "{id} listed and not reached");
         assert_eq!(seen == Seen::Asked, handed.contains(&id), "{id}: {seen:?}");
+        assert_eq!(reach.seen(&id), Ok(Some(seen)), "{id}: listed {seen:?}");
     }
 
     for id in (0..POOL as u8).map(pool) {
@@ -237,4 +249,5 @@ fn broken(reach: &mut Reach) {
     assert_eq!(reach.tips(&[id]), Err(WalkError::Broken));
     assert_eq!(reach.reached(&id), Err(WalkError::Broken));
     assert_eq!(reach.ids().err(), Some(WalkError::Broken));
+    assert_eq!(reach.seen(&id), Err(WalkError::Broken));
 }
