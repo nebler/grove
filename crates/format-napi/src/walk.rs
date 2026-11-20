@@ -40,7 +40,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 type StdResult<T, E> = std::result::Result<T, E>;
 
 /// The digits of one id as it crosses.
-const ID_HEX: usize = 40;
+pub(super) const ID_HEX: usize = 40;
 
 /// A stored object to mark as it crosses: its id's digits and its type's byte.
 const STORED: usize = 41;
@@ -426,7 +426,7 @@ fn guarded<T, E>(
 
 /// The ids packed in `packed`, 40 lowercase hex digits each: [`Fault::BadIds`] for anything
 /// else, [`Fault::OutOfMemory`] if they cannot be held.
-fn ids_of(packed: &[u8]) -> StdResult<Vec<ObjectId>, Fault> {
+pub(super) fn ids_of(packed: &[u8]) -> StdResult<Vec<ObjectId>, Fault> {
     let (ids, []) = packed.as_chunks::<ID_HEX>() else {
         return Err(Fault::BadIds);
     };
@@ -443,7 +443,7 @@ fn ids_of(packed: &[u8]) -> StdResult<Vec<ObjectId>, Fault> {
 }
 
 /// `ids` packed, 40 lowercase hex digits each.
-fn hex_of(ids: &[ObjectId]) -> StdResult<Vec<u8>, Fault> {
+pub(super) fn hex_of(ids: &[ObjectId]) -> StdResult<Vec<u8>, Fault> {
     let len = ids.len().checked_mul(ID_HEX).ok_or(Fault::OutOfMemory)?;
     let mut out = Vec::new();
 

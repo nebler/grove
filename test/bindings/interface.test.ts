@@ -35,6 +35,7 @@ for (const { name, api } of bindings) {
   describe(`${name}: the interface`, () => {
     test("exports what index.d.ts declares, and nothing else", () => {
       assert.deepEqual(Object.keys(api).toSorted(), [
+        "CheckWalk",
         "DELIM",
         "FLUSH",
         "MAX_SIZE",
@@ -70,6 +71,14 @@ for (const { name, api } of bindings) {
       }
 
       assert.deepEqual([...walkMethods].toSorted(), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
+
+      const checkMethods = new Set<string>();
+
+      for (let p: object | null = api.CheckWalk.prototype; p !== null && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+        for (const key of Object.getOwnPropertyNames(p)) checkMethods.add(key);
+      }
+
+      assert.deepEqual([...checkMethods].toSorted(), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "reached", "refusal", "root", "specials", "step", "work"]);
     });
 
     test("an argument of the wrong type is refused with an Error that has napi's status as its code in both bindings and no blame, so it is never taken for the pusher's input", () => {
@@ -129,6 +138,16 @@ for (const { name, api } of bindings) {
         ["a walk's scope that is a number", () => new api.ReachWalk({ maxBytes: 1 }, Buffer.alloc(0), 5 as never), "StringExpected", toString("Number 5 "), "expected a string"],
         // SAFETY: as above.
         ["stored objects to mark that are a string", () => new api.ReachWalk({ maxBytes: 1 }, Buffer.alloc(0), "everything").mark("x" as never), "InvalidArg", "", "expected a Uint8Array"],
+        // SAFETY: as above.
+        ["a check's root that is a string", () => new api.CheckWalk({ maxBytes: 1 }).root("x" as never), "InvalidArg", "", "expected a Uint8Array"],
+        // SAFETY: as above.
+        ["a check's root's type that is a number", () => new api.CheckWalk({ maxBytes: 1 }).root(Buffer.alloc(40), 5 as never), "StringExpected", toString("Number 5 "), "expected a string"],
+        // SAFETY: as above.
+        ["a check's special file that is a number", () => new api.CheckWalk({ maxBytes: 1 }).kept(Buffer.alloc(40), 5 as never), "StringExpected", toString("Number 5 "), "expected a string"],
+        // SAFETY: as above.
+        ["a check's blob that is a string", () => new api.CheckWalk({ maxBytes: 1 }).judge(Buffer.alloc(40), "gitmodules", "x" as never), "InvalidArg", "", "expected a Uint8Array"],
+        // SAFETY: as above.
+        ["a check's limits without their field", () => new api.CheckWalk({} as never), "InvalidArg", "Missing field `maxBytes`", "maxBytes is missing"],
         // SAFETY: as above.
         ["v2 that is a number", () => api.advertisement("git-upload-pack", 1 as never, head, Buffer.alloc(0)), "BooleanExpected", "Failed to convert napi value into rust type `bool`", "expected a boolean"],
         // SAFETY: as above.

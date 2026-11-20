@@ -9,9 +9,10 @@
 //! the value JavaScript gets back) runs inside [`unwound`], and a panic becomes an `Error` whose
 //! code is [`PANIC`].
 //!
-//! [`PackIngest`] is one of the two values JavaScript keeps between calls, beside
-//! [`walk::ReachWalk`], a fetch's walk, kept by the same rules (`walk.rs` says how, and what it
-//! allocates). A `PackIngest` owns its reader, which
+//! [`PackIngest`] is one of the three values JavaScript keeps between calls, beside
+//! [`walk::ReachWalk`], a fetch's walk and gc's, and [`check::CheckWalk`], a push's check, kept by
+//! the same rules (`walk.rs` and `check.rs` say how, and what each allocates). A `PackIngest` owns
+//! its reader, which
 //! owns a copy of the pack. [`PackIngest::close`] frees the reader at once, and the core drops
 //! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
 //! to close one is collected under the right pressure. A method of it that panics, or whose
@@ -114,6 +115,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+pub mod check;
 pub mod walk;
 
 /// The standard library's `Result`. `Result` in this file is napi's, `Result<T, napi::Error>`,
@@ -1541,6 +1543,14 @@ enum Fault {
     BadScope,
     /// Stored objects to mark not packed as `index.d.ts` says.
     BadStored,
+    /// A `CheckWalk` whose method panicked before, or lost the ids a step handed out.
+    CheckPoisoned,
+    /// A `CheckWalk` that was closed.
+    CheckClosed,
+    /// A `CheckWalk` called while a call on it was still running, from JavaScript that call ran.
+    CheckBusy,
+    /// A kept verdict's text that is not UTF-8.
+    BadText,
 }
 
 impl fmt::Display for Fault {
@@ -1579,6 +1589,13 @@ impl fmt::Display for Fault {
             Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
             Self::BadScope => write!(f, "a walk's scope is history or everything"),
             Self::BadStored => write!(f, "stored objects to mark are packed as index.d.ts says"),
+            Self::CheckPoisoned => write!(f, "this CheckWalk panicked before, and was thrown away"),
+            Self::CheckClosed => write!(f, "this CheckWalk was closed"),
+            Self::CheckBusy => write!(
+                f,
+                "this CheckWalk was called while a call on it was still running"
+            ),
+            Self::BadText => write!(f, "a kept verdict's text is UTF-8"),
         }
     }
 }
@@ -1606,6 +1623,10 @@ impl CodedError for Fault {
             Self::BadAnswers => "napi.bad_answers",
             Self::BadScope => "napi.bad_scope",
             Self::BadStored => "napi.bad_stored",
+            Self::CheckPoisoned => "napi.poisoned",
+            Self::CheckClosed => "napi.closed",
+            Self::CheckBusy => "napi.busy",
+            Self::BadText => "napi.bad_text",
         }
     }
 
@@ -1638,7 +1659,11 @@ impl CodedError for Fault {
             | Self::BadIds
             | Self::BadAnswers
             | Self::BadScope
-            | Self::BadStored => Blame::Host,
+            | Self::BadStored
+            | Self::CheckPoisoned
+            | Self::CheckClosed
+            | Self::CheckBusy
+            | Self::BadText => Blame::Host,
         }
     }
 }
@@ -2095,6 +2120,10 @@ mod tests {
             Fault::BadAnswers,
             Fault::BadScope,
             Fault::BadStored,
+            Fault::CheckPoisoned,
+            Fault::CheckClosed,
+            Fault::CheckBusy,
+            Fault::BadText,
         ];
 
         for f in faults {

@@ -277,3 +277,73 @@ export class ReachWalk {
   /** Frees the walk now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
   close(): void;
 }
+
+/** A special file as a check hands it out: `gitmodules` or `gitattributes`. */
+export type SpecialFile = "gitmodules" | "gitattributes";
+
+/**
+ * The check a push makes before a ref moves: that everything its new target reaches is there, of
+ * the type its name says, and well formed by `git fsck --strict`, its `.gitmodules` and
+ * `.gitattributes` too; the core's `walk::Check`, driven by the caller, who looks up the ids it
+ * hands out and answers each. The roots of one call share one graph: each is handed in once the
+ * last is settled (`root`), stepped until it settles, and asked its verdict (`refusal`), what it
+ * takes out of quarantine (`checked`) and what it reached (`reached`).
+ *
+ * Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another; a root
+ * is one such id, anything else `<binding>.bad_ids`. A batch of answers is one buffer of records,
+ * one an answer: the id in 40 lowercase hex digits, then one byte, `m` (no such object), `b` (a
+ * blob in quarantine, not read), `w` and a type's byte, `c`, `r`, `t` or `b` (an object out of
+ * quarantine, which an earlier push found whole: the walk stops there), or `c`, `r` or `t` (its
+ * body follows, a commit's, a tree's or a tag's, inflated, of an object in quarantine), and for a
+ * body its length in 8 bytes, a little-endian number, then the body. The whole buffer is read
+ * before any answer is given: one not packed so is `<binding>.bad_answers` and gives none. The
+ * special files a step hands out (`specials`) are one buffer of records too: an id in 40 lowercase
+ * hex digits and a byte, `m` (`.gitmodules`) or `a` (`.gitattributes`); a blob comes once for each
+ * name. Each is answered in a call of its own, in one of two ways, so that what the store is to keep
+ * cannot be misread: `kept`, with the verdict the store keeps, returns nothing (nothing new is to
+ * be kept); `judge`, with the blob's bytes, returns what is to be kept, `null` for no problem or
+ * the problem's text.
+ *
+ * Its errors are the core's `walk.*`: a limit (`walk.too_large`, which a tree's object check's
+ * scratch counts toward too), the caller's misuse (`walk.unasked`, `walk.partial`,
+ * `walk.root_open`, `walk.no_root`, `walk.unsettled`), an object the check could not make
+ * (`walk.unchecked`), a graph with an object below itself (`walk.cycle`, the input's), and the
+ * binding's (`<binding>.bad_ids`, `<binding>.bad_answers`, `<binding>.bad_kind`,
+ * `<binding>.bad_special`, `<binding>.bad_text`). Every core error but `walk.unsettled` breaks the
+ * check: from then on every call but `work` and `close` throws `walk.broken`, whatever it is given.
+ * A verdict that refuses a root is no error: `refusal` says it, in the words a pusher is told
+ * (`missing commit <id>`, `tree <id>: bad mode`, `blob <id>: disallowed submodule url`).
+ *
+ * It holds at most `maxBytes` of its own; the addon tells V8 of it. After a panic in the addon
+ * (`napi.panic`), or ids a step handed out that could not be made a JavaScript value, every call
+ * throws `<binding>.poisoned`; a call made while another call on the same check runs throws
+ * `<binding>.busy` and changes nothing.
+ */
+export class CheckWalk {
+  /** A check that holds at most `limits.maxBytes` of its own between calls. */
+  constructor(limits: WalkLimits);
+  /** Hands in the next root, one packed id, which must be a `mustBe` where that is given (a branch's: `commit`). Throws `walk.root_open` before the last root is settled. */
+  root(id: Uint8Array, mustBe?: Kind): void;
+  /** At most `maxIds` ids to look up (at least one), packed; `"wait"` until more of those out are answered; `"special"` once the walk is over and its special files are handed out (`specials`), until each is answered; or `"settled"` (`refusal`). */
+  step(maxIds: number): Uint8Array | "wait" | "special" | "settled";
+  /** Answers a batch of ids the check handed out, packed as above, in one call. */
+  answer(answers: Uint8Array): void;
+  /** The special files the last step that said `"special"` handed out, packed as above; none at any other time. */
+  specials(): Uint8Array;
+  /** Answers a special file with the verdict the store keeps: `problem`, its text in UTF-8, or no problem where it is not given. Nothing new is to be kept. */
+  kept(id: Uint8Array, kind: SpecialFile, problem?: Uint8Array | null): void;
+  /** Answers a special file with the blob's bytes, which the check reads as that file: what the store is to keep, `null` for no problem or the problem's text. A blob too large to read is refused by its length, and the WebAssembly binding does not copy it in. */
+  judge(id: Uint8Array, kind: SpecialFile, blob: Uint8Array): string | null;
+  /** The settled root's refusal, the text a pusher is told, or `null` where it is whole; `walk.unsettled` before it is settled. */
+  refusal(): string | null;
+  /** What the settled root takes out of quarantine, packed, in the order found; from then on the check counts them out of quarantine. `walk.unsettled` unless it was settled whole. */
+  checked(): Uint8Array;
+  /** For each of `ids` (packed), whether the settled root reached it, in the TypeScript's sense: a byte each, 1 or 0. `walk.unsettled` unless it was settled whole. */
+  reached(ids: Uint8Array): Uint8Array;
+  /** Forgets everything the check met, as the store forgets its graph once a meter runs out: the next root starts from nothing. */
+  forget(): void;
+  /** The work done: each root, each id handed out or passed over, each answer, name, special file and verdict, each object listed as checked; it grows with the objects and names, not the paths. */
+  work(): number;
+  /** Frees the check now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  close(): void;
+}

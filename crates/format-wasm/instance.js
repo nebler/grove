@@ -492,6 +492,94 @@ export function bind(glue, module) {
     }
   }
 
+  // A push's check, in the addon's order, as a walk is: the limits read, then each call's bytes
+  // read here, a shared buffer refused, and handed on as a walk's are. A special file's blob is
+  // handed on with its length, which the Rust checks before it copies the bytes in.
+  class CheckWalk {
+    #made;
+    #check;
+
+    constructor(limits) {
+      const read = fieldsOf(limits, WALK_LIMITS);
+
+      fresh(() => {
+        this.#made = generation;
+        this.#check = new glue.CheckWalk(read);
+      });
+    }
+
+    root(id, mustBe) {
+      return this.#withBytes(id, (bytes, length) => this.#check.root(bytes, length, named(mustBe, LONGEST_KIND)));
+    }
+
+    step(maxIds) {
+      return callInto(this.#made, () => this.#check.step(maxIds));
+    }
+
+    answer(answers) {
+      this.#withBytes(answers, (bytes, length) => this.#check.answer(bytes, length));
+    }
+
+    specials() {
+      return callInto(this.#made, () => this.#check.specials());
+    }
+
+    kept(id, kind, problem) {
+      this.#withTwo(id, problem, (ids, idLength, text, textLength) => this.#check.kept(ids, idLength, named(kind, LONGEST_SPECIAL), text, textLength));
+    }
+
+    judge(id, kind, blob) {
+      return this.#withTwo(id, blob, (ids, idLength, bytes, length) => this.#check.judge(ids, idLength, named(kind, LONGEST_SPECIAL), bytes, length));
+    }
+
+    refusal() {
+      return callInto(this.#made, () => this.#check.refusal());
+    }
+
+    checked() {
+      return callInto(this.#made, () => this.#check.checked());
+    }
+
+    reached(ids) {
+      return this.#withBytes(ids, (bytes, length) => this.#check.reached(bytes, length));
+    }
+
+    forget() {
+      return callInto(this.#made, () => this.#check.forget());
+    }
+
+    work() {
+      return callInto(this.#made, () => this.#check.work());
+    }
+
+    close() {
+      return callInto(this.#made, () => this.#check.close());
+    }
+
+    /** Runs `call` on the check with what the Rust is handed for `value`'s bytes: a dead check says so whatever it is given, before they are looked at. */
+    #withBytes(value, call) {
+      if (!live(this.#made)) throw gone();
+
+      const bytes = plain(value);
+
+      return callInto(this.#made, () => call(bytes, sizeOf(bytes)));
+    }
+
+    /** As `#withBytes`, for an id and a second byte array, which may be absent (null or undefined, handed on as it is): a shared buffer refused in either, the id's first. */
+    #withTwo(id, second, call) {
+      if (!live(this.#made)) throw gone();
+
+      typedArrayName(id);
+
+      if (second != null) typedArrayName(second);
+
+      const ids = plain(id);
+      const bytes = second == null ? second : plain(second);
+
+      return callInto(this.#made, () => call(ids, sizeOf(ids), bytes, sizeOf(bytes)));
+    }
+  }
+
   const api = {
     MAX_SIZE: fresh(() => glue.maxSize()),
     hashObject: (kind, data) => withBytes(data, (bytes, length) => glue.hashObject(named(kind, LONGEST_KIND), bytes, length)),
@@ -511,6 +599,7 @@ export function bind(glue, module) {
     DELIM: fresh(() => glue.delim()),
     PackIngest,
     ReachWalk,
+    CheckWalk,
   };
 
   const binding = { api, fresh, memoryBytes: () => glue.initSync().memory.buffer.byteLength };

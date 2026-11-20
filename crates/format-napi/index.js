@@ -128,3 +128,25 @@ export class ReachWalk extends addon.ReachWalk {
     return super.mark(unshared(stored));
   }
 }
+
+export class CheckWalk extends addon.CheckWalk {
+  root(id, mustBe) {
+    return super.root(unshared(id), mustBe);
+  }
+
+  answer(answers) {
+    return super.answer(unshared(answers));
+  }
+
+  kept(id, kind, problem) {
+    return super.kept(unshared(id), kind, unshared(problem));
+  }
+
+  judge(id, kind, blob) {
+    return super.judge(unshared(id), kind, unshared(blob));
+  }
+
+  reached(ids) {
+    return super.reached(unshared(ids));
+  }
+}
