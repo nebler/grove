@@ -689,10 +689,27 @@ export function wordedAlone(ts: string, rust: string): string | undefined {
 const wordingLogged = (d: Difference) =>
   process.emitWarning(`${d.call}(${d.kind}, ${d.size} bytes): the TypeScript gives ${d.ts}, the Rust ${d.rust}`, { code: "GROVE_FORMAT_WORDING" });
 
+/** A verdict a check would keep on a special file. */
+interface KeptVerdict {
+  oid: string;
+  kind: SpecialFile;
+  problem: string | null;
+}
+
+/** A store's `keep` that holds each verdict in `into`, by `${oid} ${kind}`, and writes nothing. */
+const keepingIn = (into: Map<string, KeptVerdict>) => (oid: string, kind: SpecialFile, problem: string | null) => {
+  into.set(`${oid} ${kind}`, { oid, kind, problem });
+
+  return Promise.resolve();
+};
+
 /**
  * A push's check under `both`: for each move, the TypeScript checks on a meter of its own, with
- * the request's limits and what it had left (`aside`), and keeps no verdict on a special file; then
- * the Rust on the request's meter, keeping what it found; each on its own graph of the call. A ref
+ * the request's limits and what it had left (`aside`); then the Rust on the request's meter; each on
+ * its own graph of the call. Neither writes a verdict on a special file as it checks: each says what
+ * it would keep, and once both have returned, a verdict is kept, in the Rust's words, only where both
+ * judged that file alike (both no problem, or both a problem), so that a file the two judge
+ * otherwise is never read from a verdict at a later check, but judged again by both. A ref
  * moves only if both say ok: for this call, as for gc's marking, the stricter answer is used, not
  * the Rust's, since the walk's verdict is what lets a ref name a graph; what leaves quarantine is
  * what both checked, and the old target is reached only if both reached it. Where both refuse, the
@@ -710,13 +727,23 @@ export function bothChecks(ts: NewChecks, rust: NewChecks, differences: Differen
 
     return {
       async check(store: CheckStore, root, old) {
-        const aside = store.aside();
+        // What each would keep, held until both have returned.
+        const [tk, rk] = [new Map<string, KeptVerdict>(), new Map<string, KeptVerdict>()];
+        const aside = { ...store.aside(), keep: keepingIn(tk) };
         const t = await settled(() => tc.check(aside, root, old));
-        const r = await settled(() => rc.check(store, root, old));
+        const r = await settled(() => rc.check({ ...store, keep: keepingIn(rk) }, root, old));
 
         if (r.threw) throw r.error;
 
         if (t.threw) throw t.error;
+
+        // Only a verdict both reached alike is kept, in the Rust's words: one either did not reach,
+        // or the other judged otherwise, is judged again by both at the next check.
+        for (const [key, v] of rk) {
+          const w = tk.get(key);
+
+          if (w !== undefined && (w.problem === null) === (v.problem === null)) await store.keep(v.oid, v.kind, v.problem);
+        }
 
         const [tv, rv] = [t.value, r.value];
         const [ts, rs] = [checkedShown(tv, aside.left()), checkedShown(rv, store.left())];

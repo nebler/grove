@@ -123,6 +123,7 @@ interface Run {
 }
 
 const KEEP = "INSERT OR REPLACE INTO special";
+const KEEP_STATEMENT = `${KEEP} (oid, kind, problem) VALUES (?, ?, ?)`;
 
 /** One push's `moves` on a copy of `base`, checked by `checks`, on a meter of `allowance`. */
 async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
@@ -441,6 +442,94 @@ describe("both: a ref moves only if both checks say ok", { skip: needsAddon }, (
       assert.deepEqual([told(r), r.refs, r.quarantine.length, differences.count], [[`refs/heads/main ${reason}`], [], 2, 1]);
     });
   }
+});
+
+/** Both checks, the TypeScript's and the Rust's (or `rust` in its place), counting their differences into `differences`. */
+function bothOf(differences: Differences, rust?: NewChecks): NewChecks {
+  return bothChecks(tsChecks, rust ?? rustOf({ work: 0 }), differences, () => {});
+}
+
+/** A commit of a tree that names `modules` as its .gitmodules (and `extra`, for another tree), and the blob's id. */
+function withModules(o: Objects, modules: string, extra = "") {
+  const blob = o.blob(modules);
+  const entries: [string, string, string][] = [["100644", ".gitmodules", blob]];
+
+  if (extra) entries.push(["100644", "x", o.blob(extra)]);
+
+  return { blob, tip: o.commit(o.tree(entries)) };
+}
+
+// The two .gitmodules the Rust takes and the TypeScript refuses (rows of docs/development.md's table).
+const TAKEN_BY_RUST = [
+  ["a url that is a helper's", '[submodule "x"]\n\turl = http::file:///x\n', "disallowed submodule url: http::file:///x"],
+  ["a path after a vertical tab", '[submodule "x"]\n\tpath =\x0b-x\n', "disallowed submodule path: -x"],
+] as const;
+
+describe("both: a verdict on a special file is kept only where both judged it alike", { skip: needsAddon }, () => {
+  for (const [what, modules, problem] of TAKEN_BY_RUST) {
+    it(`the TypeScript refusing what the Rust takes (${what}): refused at the first push and at its retry, and nothing kept`, async () => {
+      const o = new Objects();
+      const { tip } = withModules(o, modules);
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const differences = new Differences(() => {});
+      const first = await runOn(sql, base.pushed, [branch("main", tip)], bothOf(differences));
+      const again = await runOn(sql, base.pushed, [branch("main", tip)], bothOf(differences));
+
+      assert.deepEqual([told(first), told(again)], [[`refs/heads/main blob <id>: ${problem}`], [`refs/heads/main blob <id>: ${problem}`]]);
+      assert.deepEqual([again.refs, again.special, differences.count], [[], [], 2]);
+    });
+
+    it(`the TypeScript refusing what the Rust takes (${what}), two moves onto one commit in one push: both refused`, async () => {
+      const o = new Objects();
+      const { tip } = withModules(o, modules);
+      const differences = new Differences(() => {});
+      const r = await run(await database(o), [branch("a", tip), branch("b", tip)], bothOf(differences));
+
+      assert.deepEqual([told(r), r.refs, r.special, differences.count], [["a", "b"].map((n) => `refs/heads/${n} blob <id>: ${problem}`), [], [], 2]);
+    });
+  }
+
+  it("the Rust refusing what the TypeScript takes (a double): refused at the first push and at its retry, and nothing kept", async () => {
+    const o = new Objects();
+    const { blob, tip } = withModules(o, GOOD_MODULES);
+
+    // The Rust's side judges the blob a problem and refuses the move, as a stricter Rust would.
+    const strict: NewChecks = () => ({
+      async check(store) {
+        await store.keep(blob, "gitmodules", "a problem the Rust alone sees");
+
+        return { ok: false, reason: `blob ${blob}: a problem the Rust alone sees` };
+      },
+      forget: () => {},
+      close: () => {},
+    });
+
+    const base = await database(o);
+    const sql = await forkSql(base.sql);
+    const differences = new Differences(() => {});
+    const first = await runOn(sql, base.pushed, [branch("main", tip)], bothOf(differences, strict));
+    const again = await runOn(sql, base.pushed, [branch("main", tip), branch("other", tip)], bothOf(differences, strict));
+
+    assert.deepEqual([told(first), told(again)], [["refs/heads/main blob <id>: a problem the Rust alone sees"], ["main", "other"].map((n) => `refs/heads/${n} blob <id>: a problem the Rust alone sees`)]);
+    assert.deepEqual([again.refs, again.special, differences.count], [[], [], 3]);
+  });
+
+  it("a verdict both agree on is kept once, and the next check uses it without reading the blob", async () => {
+    const o = new Objects();
+    const { blob, tip } = withModules(o, GOOD_MODULES);
+    const next = withModules(o, GOOD_MODULES, "next\n").tip;
+    const base = await database(o);
+    const sql = await forkSql(base.sql);
+    const differences = new Differences(() => {});
+    const first = await runOn(sql, base.pushed, [branch("main", tip)], bothOf(differences));
+    const second = await runOn(sql, base.pushed, [branch("next", next)], bothOf(differences));
+    const blobReads = (r: Run) => r.reads.filter(([q]) => q.startsWith("SELECT type, size")).length;
+
+    assert.deepEqual([told(first), told(second), differences.count], [["refs/heads/main ok"], ["refs/heads/next ok"], 0]);
+    assert.deepEqual([first.keeps, first.special, blobReads(first)], [[[KEEP_STATEMENT, blob, "gitmodules", null]], [[blob, "gitmodules", null]], 2]);
+    assert.deepEqual([second.keeps, blobReads(second)], [[], 0]);
+  });
 });
 
 /** A check that counts what was made and closed, through `make`; `fail` makes one call throw. */
