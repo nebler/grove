@@ -40,7 +40,10 @@ use grove_format::pack::{
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
-use grove_format::walk::{Ask, Found, IdMap, Limits as WalkLimits, Reach, Read, Scope, WalkError};
+use grove_format::walk::{
+    Ask, Check, CheckStep, Found, IdMap, Limits as WalkLimits, Reach, Read, Scope, SpecialFound,
+    WalkError,
+};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
 
@@ -1600,4 +1603,239 @@ fn side_band_packets_it_cannot_hold_are_out_of_memory() {
         .err()),
         Some(PktError::OutOfMemory)
     );
+}
+
+/// A tree of a `.gitmodules` (`[9; 20]`), a directory (`[8; 20]`) and `files` files of ids spread
+/// as SHA-1s are.
+fn wide(files: u64) -> Vec<u8> {
+    let names: Vec<String> = (0..files).map(|n| format!("f{n:05}")).collect();
+    let ids: Vec<ObjectId> = (0..files).map(spread).collect();
+    let mut entries: Vec<Entry<'_>> = names
+        .iter()
+        .zip(&ids)
+        .map(|(name, &id)| Entry {
+            mode: b"100644",
+            name: name.as_bytes(),
+            id,
+        })
+        .collect();
+
+    entries.push(Entry {
+        mode: b"100644",
+        name: b".gitmodules",
+        id: ObjectId([9; 20]),
+    });
+    entries.push(Entry {
+        mode: b"40000",
+        name: b"dir",
+        id: ObjectId([8; 20]),
+    });
+
+    encode_tree(&entries).unwrap()
+}
+
+/// A check of the root tree `[3; 20]`, handed out and not answered.
+fn check_of_tree() -> Check {
+    let mut check = Check::new(WalkLimits {
+        max_bytes: usize::MAX,
+    });
+
+    check.root(ObjectId([3; 20]), None).unwrap();
+    assert!(matches!(check.step(400), Ok(CheckStep::Look(_))));
+    check
+}
+
+/// Whether `e` is a refusal for want of memory: the walk's own, or the object check's.
+fn out_of_memory(e: WalkError) -> bool {
+    matches!(
+        e,
+        WalkError::OutOfMemory { .. }
+            | WalkError::Unchecked {
+                error: FsckError::OutOfMemory,
+                ..
+            }
+    )
+}
+
+/// Runs `call` on the check `setup` makes with each allocation of at least `at_least` bytes
+/// refused in turn, until one runs whole: each refusal is out of memory, and breaks the check.
+/// How many were refused.
+fn refused_in_turn(
+    at_least: usize,
+    setup: impl Fn() -> Check,
+    call: impl Fn(&mut Check) -> Result<(), WalkError>,
+) -> usize {
+    for pass in 0.. {
+        let mut check = setup();
+
+        match refusing(at_least, pass, || call(&mut check)) {
+            Ok(()) => return pass,
+            Err(e) if out_of_memory(e) => {
+                assert_eq!(check.step(400), Err(WalkError::Broken), "{e}");
+            }
+            Err(e) => panic!("pass {pass}: {e}"),
+        }
+    }
+
+    unreachable!()
+}
+
+// A tree of 10,000 entries answered to a check of 4 KiB: refused as too large, with what it
+// left allocated within the limit and at most twice that on its way.
+#[test]
+fn a_check_reads_a_trees_names_within_its_limit() {
+    let max_bytes = 4096;
+    let body = wide(10_000);
+    let tip = ObjectId([3; 20]);
+    let mut check = Check::new(WalkLimits { max_bytes });
+
+    check.root(tip, None).unwrap();
+    assert!(matches!(check.step(400), Ok(CheckStep::Look(_))));
+
+    let (answer, count) = counting(|| check.answer(tip, Found::Body(Read::Tree, &body)));
+
+    assert_eq!(answer, Err(WalkError::TooLarge { max: max_bytes }));
+    assert!(count.allocated - count.freed <= max_bytes, "{count:?}");
+    assert!(count.peak <= 2 * max_bytes, "{count:?}");
+    assert!(check.bytes() <= max_bytes, "{}", check.bytes());
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+}
+
+// Each allocation of an answer refused in turn: its names, their nodes and the map's runs, the
+// names to settle, the queue, the tree's special files, and what the object check holds.
+#[test]
+fn an_answer_refused_memory_at_any_allocation_is_out_of_memory() {
+    let body = wide(3000);
+    let tip = ObjectId([3; 20]);
+    let refused = refused_in_turn(1, check_of_tree, |check| {
+        check.answer(tip, Found::Body(Read::Tree, &body))
+    });
+
+    assert!(refused >= 8, "{refused}");
+}
+
+/// The check of `wide(3000)` as `[3; 20]` with every name answered (its blobs unread, its
+/// directory an empty tree, its `.gitmodules` there where `whole`, missing where not, and
+/// answered kept as whole), so the next step settles it.
+fn ready_to_settle(whole: bool) -> Check {
+    let mut check = check_of_tree();
+    let body = wide(3000);
+    let empty = encode_tree(&[]).unwrap();
+    // The tree's 3,002 names, every one handed out once.
+    let mut left = 3002;
+
+    check
+        .answer(ObjectId([3; 20]), Found::Body(Read::Tree, &body))
+        .unwrap();
+
+    while left > 0 {
+        let ids = match check.step(400) {
+            Ok(CheckStep::Look(ids)) => ids.to_vec(),
+            other => panic!("{other:?}, with names left"),
+        };
+
+        for id in ids {
+            let found = match id.0[0] {
+                8 => Found::Body(Read::Tree, &empty),
+                9 if !whole => Found::Missing,
+                _ => Found::Unread(ObjectType::Blob),
+            };
+
+            check.answer(id, found).unwrap();
+            left -= 1;
+        }
+    }
+
+    if whole {
+        assert!(matches!(check.step(400), Ok(CheckStep::Special(_))));
+        check
+            .special(
+                ObjectId([9; 20]),
+                Special::Gitmodules,
+                SpecialFound::Kept(None),
+            )
+            .unwrap();
+    }
+
+    check
+}
+
+// Each allocation of the step that hands out ids, and of the one that settles, refused in
+// turn: the ids handed out; the frames, the problem kept, the queue through what is checked,
+// and its list.
+#[test]
+fn a_step_refused_memory_at_any_allocation_is_out_of_memory() {
+    let body = wide(3000);
+    let handing = refused_in_turn(
+        1,
+        || {
+            let mut check = check_of_tree();
+
+            check
+                .answer(ObjectId([3; 20]), Found::Body(Read::Tree, &body))
+                .unwrap();
+            check
+        },
+        |check| check.step(400).map(drop),
+    );
+    let settle = |check: &mut Check| match check.step(400)? {
+        CheckStep::Settled(_) => Ok(()),
+        CheckStep::Look(_) | CheckStep::Wait | CheckStep::Special(_) => {
+            panic!("a step that did not settle")
+        }
+    };
+    let refused = refused_in_turn(1, || ready_to_settle(false), settle);
+    let whole = refused_in_turn(1, || ready_to_settle(true), settle);
+
+    assert!(handing >= 1, "{handing}");
+    assert!(refused >= 2, "{refused}");
+    assert!(whole >= 3, "{whole}");
+}
+
+// A verdict the store kept, of a megabyte, handed in to a check of 64 KiB: too large, and what
+// it holds within the limit; each allocation of it refused in turn, out of memory.
+#[test]
+fn a_kept_verdict_is_held_within_the_limit_and_refused_memory_is_out_of_memory() {
+    let tree = encode_tree(&[Entry {
+        mode: b"100644",
+        name: b".gitmodules",
+        id: ObjectId([9; 20]),
+    }])
+    .unwrap();
+    let at_special = |max_bytes| {
+        let mut check = Check::new(WalkLimits { max_bytes });
+        let tip = ObjectId([3; 20]);
+
+        check.root(tip, None).unwrap();
+        check.step(400).unwrap();
+        check.answer(tip, Found::Body(Read::Tree, &tree)).unwrap();
+        check.step(400).unwrap();
+        check
+            .answer(ObjectId([9; 20]), Found::Unread(ObjectType::Blob))
+            .unwrap();
+        assert!(matches!(check.step(400), Ok(CheckStep::Special(_))));
+        check
+    };
+    let text = "x".repeat(1 << 20);
+    let kept = |check: &mut Check| {
+        check
+            .special(
+                ObjectId([9; 20]),
+                Special::Gitmodules,
+                SpecialFound::Kept(Some(&text)),
+            )
+            .map(drop)
+    };
+    let max_bytes = 64 * 1024;
+    let mut small = at_special(max_bytes);
+
+    assert_eq!(
+        kept(&mut small),
+        Err(WalkError::TooLarge { max: max_bytes })
+    );
+    assert!(small.bytes() <= max_bytes, "{}", small.bytes());
+
+    let refused = refused_in_turn(1, || at_special(usize::MAX), kept);
+
+    assert!(refused >= 1, "{refused}");
 }
