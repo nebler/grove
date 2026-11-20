@@ -229,7 +229,7 @@ git init -q -b main gsrc && (cd gsrc && for i in 1 2 3; do echo "$i" > n.txt; gi
 git -C gsrc push -q "$(url $GNT $GN)" main gone 2>&1 | tail -1; git -C gsrc push -q "$(url $GNT $GN)" --delete gone 2>&1 | tail -1
 GONE=$(git -C gsrc rev-parse gone)
 hostile v2-fetch $GONE > gone.req; post $GNT $GN upload-pack gone.req -H "git-protocol: version=2" > gone.out
-check "a fetch whose want is a deleted branch's commit: the walk goes through the whole history and refuses it, not our ref" 'grep -aq "ERR upload-pack: not our ref $GONE" gone.out && ! git ls-remote "$(url $GNT $GN)" | grep -q refs/heads/gone'
+check "a fetch whose want is a deleted branch's commit: the walk goes through the whole history and refuses it, not our ref" 'grep -aq "ERR upload-pack: not our ref $GONE" gone.out && git ls-remote "$(url $GNT $GN)" > gone-refs.txt && grep -q refs/heads/main gone-refs.txt && ! grep -q refs/heads/gone gone-refs.txt'
 
 echo "== fork past Rivet's depth of 16: a clone"
 # forks16 <repo> <prefix>: Rivet forks <prefix>1 .. <prefix>16, each of the one before.
