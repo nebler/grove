@@ -150,3 +150,23 @@ export class CheckWalk extends addon.CheckWalk {
     return super.reached(unshared(ids));
   }
 }
+
+export class SelectWalk extends addon.SelectWalk {
+  constructor(limits, wants, common, includeTag) {
+    super(limits, unshared(wants), unshared(common), includeTag);
+  }
+
+  answer(answers) {
+    return super.answer(unshared(answers));
+  }
+
+  page(ids, last) {
+    return super.page(unshared(ids), last);
+  }
+}
+
+export class PlanWalk extends addon.PlanWalk {
+  answer(bases) {
+    return super.answer(unshared(bases));
+  }
+}
