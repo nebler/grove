@@ -81,4 +81,29 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
       git.remove();
     }
   });
+
+  // The check of a special file keeps its verdict by the blob's id. A blob that is not there has
+  // no content to judge: were "no problem" kept for it (as it was, the missing blob read as an
+  // empty one), the same blob brought by a later push would pass unread.
+  it("a bad .gitmodules pushed without its blob, then with it: refused for the missing blob, then for what the blob says", async () => {
+    const git = new Git();
+    const repo = await newRepo();
+
+    try {
+      git.write(".gitmodules", BAD_MODULES);
+      git.commit("bad modules");
+      assert.equal(await gitAccepts(git), false);
+
+      const [main, tree] = [git.run("rev-parse", "main"), git.run("rev-parse", "main^{tree}")];
+      const move = [{ name: "refs/heads/main", expect: null, to: main }];
+      const reason = (r: Awaited<ReturnType<typeof repo.receive>>) => (r.results[0]?.ok === false ? r.results[0].reason : "landed");
+      // The commit and its tree alone: the tree names the blob, which the pack leaves out.
+      const withoutBlob = git.bytes(Buffer.from(`${main}\n${tree}\n`), "pack-objects", "--stdout", "-q");
+
+      assert.match(reason(await repo.receive(withoutBlob, move)), /missing blob/);
+      assert.match(reason(await repo.receive(git.pack(["main"]), move)), /disallowed submodule name/);
+    } finally {
+      git.remove();
+    }
+  });
 });

@@ -49,20 +49,27 @@ function* namesIn(type: ObjectType, data: Buffer): Generator<Want> {
 /**
  * Checks each special file's blob as each name it has: the problem of each `oid kind` that has
  * one. A kept verdict is used as it is; a blob not checked before is read (charged) and its
- * verdict kept. One blob at a time: each is at most a file's limit.
+ * verdict kept. One blob at a time: each is at most a file's limit. A blob that is not there has
+ * no verdict, and none is kept: the walk refuses the root that names it as missing, and a later
+ * push that brings the blob must find it unjudged (kept as "no problem", read as an empty file,
+ * a bad .gitmodules pushed in two steps, its tree first and its blob after, passed unread).
  */
 async function checkSpecial(d: Db, special: Map<string, Set<SpecialFile>>): Promise<Map<string, string>> {
   const kept = await d.verdicts([...special.keys()]);
   const problems = new Map<string, string>();
 
   for (const [oid, kinds] of special) {
-    let data: Buffer | null = null;
+    // Not read yet (undefined), or not there (null).
+    let data: Buffer | null | undefined;
 
     for (const kind of kinds) {
       let problem = kept.get(`${oid} ${kind}`);
 
       if (problem === undefined) {
-        data ??= (await d.object(oid))?.data ?? Buffer.alloc(0);
+        if (data === undefined) data = (await d.object(oid))?.data ?? null;
+
+        if (data === null) break;
+
         problem = specialFileProblem(kind, data);
         await d.run("INSERT OR REPLACE INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
       }
