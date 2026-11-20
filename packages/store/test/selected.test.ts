@@ -287,3 +287,48 @@ describe("both's comparison of a selection past its bound", { skip: needsAddon }
     }
   });
 });
+
+describe("a clone's rows of the parents index", { skip: needsAddon }, () => {
+  it("are handed in pages of 4,096, the last marked, at a page's end and one past it", { timeout: 120_000 }, async () => {
+    if (!addon) return;
+
+    const git = new Git();
+
+    try {
+      const commits = Array.from({ length: 8193 }, (_, i) => `commit refs/heads/main\ncommitter t <t@t> ${i} +0000\ndata 0\n\n`).join("");
+
+      git.bytes(Buffer.from(commits), "fast-import", "--quiet");
+
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+
+      await push(git, repo, ["main"]);
+
+      const newSelect = selectsOf(addon);
+      let pages: [number, boolean][] = [];
+
+      const paging: NewSelect = (...args) => {
+        const walk = newSelect(...args);
+
+        return { ...walk, page: (ids, last) => (pages.push([ids.length / 40, last]), walk.page(ids, last)) };
+      };
+
+      const handed = async (want: string) => {
+        pages = [];
+        (await rustSelected(paging, () => {})(fetchDb(sql), [want], [], { includeTag: false, thin: false })).close();
+
+        return pages;
+      };
+
+      assert.deepEqual(
+        [await handed(git.run("rev-parse", "main")), await handed(git.run("rev-parse", "main~1"))],
+        [
+          [[4096, false], [4096, false], [1, true]],
+          [[4096, false], [4096, true]],
+        ],
+      );
+    } finally {
+      git.remove();
+    }
+  });
+});

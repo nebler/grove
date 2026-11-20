@@ -4,7 +4,7 @@
 // between: switch/select.ts), in the same order, charged to the same meter. send.ts takes either
 // as a `Selected`: the pack's counts before its first entry, then its entries a part at a time.
 // Nothing here imports a binding: the switch hands the driver its walks.
-import type { Db } from "../db.js";
+import { BASES_BATCH, type Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
 import { Answers, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
@@ -71,9 +71,6 @@ export interface PlanWalk {
 
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
 
-/** Ids db.ts's `deltaBases` names in one query, as `walk::Plan` asks for them. */
-const BASES_BATCH = 4096;
-
 /** The ids of an expansion handed in one page. */
 const PAGE_IDS = 4096;
 
@@ -84,14 +81,9 @@ const NO_BASE = "0".repeat(40);
 const ID = /^[0-9a-f]{40}$/;
 
 /**
- * Answers one ask of the selection with the lookup select.ts makes for it. `look`: `d.lookUp`,
- * then `d.objects` of the commits and tags found, each answered with its body in the order it
- * yields them, a tree or a blob as there and not read, one `d.objects` no longer yields as not
- * read (which the walk refuses), and an id not found as missing. `trees`: the same, the bodies
- * of every type but blobs read, as `d.eachObject` reads them. `commits` and `tags`: the lookup of
- * those of that type (`d.eachOfType`), the rest missing. `expand`: `d.ancestors`, its rows that
- * are ids, in pages (a row that is not, a parent line's text a push stored, names no object: the
- * walk reads each commit's parents itself). `tagRefs`: `d.refPages("refs/tags/")`, a page each.
+ * Answers one ask of the selection with the lookup select.ts makes for it (`SelectStep` in the
+ * core names each), the bodies in the order `d.objects` yields them, then the rest as there and
+ * not read, or missing.
  */
 async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags", answers: Answers) {
   if (ask === "tagRefs") {
@@ -105,13 +97,26 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const ids = unpacked(walk.ids());
 
   if (ask === "expand") {
-    const rows = (await d.ancestors(ids)).filter((r) => ID.test(r));
-    const pages = [...chunks(rows, PAGE_IDS)];
-    const last = pages.pop() ?? [];
+    // A row that is not an id (a parent line's text a push stored) names no object: the walk
+    // reads each commit's parents itself. One page is held back, so that the last is marked so.
+    let held: string[] = [];
+    let page: string[] = [];
 
-    for (const page of pages) walk.page(packed(page), false);
+    for (const row of await d.ancestors(ids)) {
+      if (!ID.test(row)) continue;
 
-    walk.page(packed(last), true);
+      page.push(row);
+
+      if (page.length < PAGE_IDS) continue;
+
+      if (held.length) walk.page(packed(held), false);
+
+      [held, page] = [page, []];
+    }
+
+    if (page.length && held.length) walk.page(packed(held), false);
+
+    walk.page(packed(page.length ? page : held), true);
 
     return;
   }
