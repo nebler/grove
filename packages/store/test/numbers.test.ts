@@ -11,7 +11,7 @@ import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
 import { applyDelta, readVarint } from "../src/format/delta.js";
 import { hashObject } from "../src/format/objects.js";
-import { fsckObject, ingestPack, modeOf, validRefName } from "../src/format/switch.js";
+import { fsckObject, inForce, ingestPack, validRefName } from "../src/format/switch.js";
 import { readPktLines } from "../src/format/pktline.js";
 import type { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
@@ -32,7 +32,7 @@ const tried = <T>(parse: () => T | Promise<T>): Attempt => async () => {
 };
 
 // Where the Rust follows git and the TypeScript does not, what a test expects depends on which runs.
-const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+const RUST = inForce.mode !== "ts";
 
 // 149 bytes that summed as git's varint make NaN: 0x80 a byte until 2^shift is Infinity, then a zero.
 const NAN_VARINT = [...Array.from({ length: 148 }, () => 0x80), 0];

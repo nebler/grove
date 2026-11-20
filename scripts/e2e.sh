@@ -37,9 +37,18 @@ wait_up() {
   done
   sleep 2
 }
-# What ran where: dev.sh writes the synced commit to .revision, and passes GROVE_FORMAT (unset is ts).
-FORMAT=$(podman exec $C printenv GROVE_FORMAT 2>/dev/null || echo ts)
-echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), format $FORMAT, on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
+# What ran where: dev.sh writes the synced commit to .revision. The format layer is the one in
+# force, from grove's start line ("format rust (the default)", "format ts: the addon is not
+# built"): with GROVE_FORMAT unset it depends on whether the addon loaded. FORMAT is its mode.
+# Read from the container's last start on: an earlier start's line would name another layer.
+STARTED=$(podman inspect -f '{{.State.StartedAt.Format "2006-01-02T15:04:05Z07:00"}}' $C) || { echo "no container $C: start grove with scripts/dev.sh" >&2; exit 2; }
+SHOWN=$(podman logs --since "$STARTED" $C 2>/dev/null | sed -n 's/^grove: git on .*\.git, format //p' | tail -1)
+FORMAT=${SHOWN%%[ :]*}
+case "$FORMAT" in
+  ts|rust|both) ;;
+  *) echo "grove's start line names no format layer: restart it with scripts/dev.sh" >&2; exit 2 ;;
+esac
+echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), format $SHOWN, on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
 cd "$W"
 
 echo "== create"
@@ -328,7 +337,7 @@ OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
-# gc's marking (format/marked.ts, through the Rust under GROVE_FORMAT=rust or both, as the first
+# gc's marking (format/marked.ts, through the Rust under rust or both, as the first
 # line says): what only a tag reaches, or only a subdirectory, survives a gc that deletes a branch.
 echo "== gc keeps what only a tag or a subdirectory reaches"
 KR=$R-keep; OUT=$(api $NS create $KR); KT=$(echo "$OUT" | field token)
@@ -447,15 +456,19 @@ NMAIN=$(git -C neg rev-parse main); NFIRST=$(git -C neg rev-parse main~2); BLOBS
 # 400 distinct ids: the 100 blobs, then 300 ids of nothing; a real commit of main last, past the first 256.
 FAKE=$(for i in $(seq 1 300); do printf '%040x\n' $i; done | paste -sd, -)
 hostile haves $NMAIN 150000 "$BLOBS,$FAKE" $NFIRST > hv.req
-R0=$(reset_peak); post $NGR $NG upload-pack hv.req -H "git-protocol: version=2" > hv.out; P1=$(hwm)
+R0=$(reset_peak); NEG0=$R0; post $NGR $NG upload-pack hv.req -H "git-protocol: version=2" > hv.out; P1=$(hwm)
 echo "   150,000 haves naming 100 blobs of 1 MiB and 300 ids of nothing ($(( $(wc -c < hv.req) >> 10 )) KiB): grove $R0 MiB before, peak $P1 MiB during"
 check "a read token's fetch whose haves name 100 MiB of blobs: nothing acknowledged, and grove's peak grew by under 64 MiB" 'grep -aq "0008NAK" hv.out && ! grep -aq "ACK" hv.out && [ $(( P1 - R0 )) -lt 64 ]'
 check "a have past the first 256 is ignored (a real commit of main, sent last: NAK)" 'grep -aq "0008NAK" hv.out'
 hostile haves $NMAIN 0 x $NFIRST > hv1.req; R0=$(reset_peak); post $NGR $NG upload-pack hv1.req -H "git-protocol: version=2" -o hv1.out; P1=$(hwm)
-echo "   a fetch sending 100 MiB of blobs: grove $R0 MiB before, peak $P1 MiB during (RivetKit holds what it hasn't sent yet)"
+echo "   a fetch sending 100 MiB of blobs: grove $R0 MiB before ($NEG0 before the request ahead of it), peak $P1 MiB during (RivetKit holds what it hasn't sent yet)"
 # grove reads the pack's objects 8 MiB at a time (it read up to 400 at once before, here all 100 MiB);
 # RivetKit 3.1.1's response stream holds what hasn't been sent on yet, up to the whole pack.
-check "the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB" 'grep -aq "ACK $NFIRST" hv1.out && [ $(( P1 - R0 )) -lt 160 ]'
+# The growth is over the larger of the two readings before: between the two requests the process
+# sometimes hands memory back (293 MiB before, where sixteen runs had 361 to 476, with the same
+# peak, 482 in a range of 471 to 511), and a peak that only takes that back is no growth.
+BASE=$(( R0 > NEG0 ? R0 : NEG0 ))
+check "the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB" 'grep -aq "ACK $NFIRST" hv1.out && [ $(( P1 - BASE )) -lt 160 ]'
 GONE=$(api $NS/$NG commit '{"branch":"gone","changes":{"g":"g"},"message":"soon unreachable"}' | field commit); api $NS/$NG updateRefs "[{\"name\":\"refs/heads/gone\",\"expect\":\"$GONE\",\"to\":null}]" >/dev/null
 hostile double-tree "$(git -C neg rev-parse main^{tree})" > ndt.req; post $NGT $NG receive-pack ndt.req > ndt.out; NDQ=$(grep -ao "commit [0-9a-f]\{40\}" ndt.out | head -1 | cut -d" " -f2)
 hostile haves $NMAIN 0 x $GONE > hg.req; post $NGR $NG upload-pack hg.req -H "git-protocol: version=2" > hg.out

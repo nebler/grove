@@ -51,6 +51,7 @@ scripts/quickstart.sh api demo/hello-fork read main README.md
 ```
 
 The last command prints `hello from grove`. [Quickstart and cleanup](docs/quickstart.md).
+The quickstart runs grove's TypeScript format layer, and says so: its container has no Rust to build the default, the Rust through a Node addon ([how to run that](docs/development.md#the-rust-format-layer-in-the-server)).
 
 ## How it is built
 

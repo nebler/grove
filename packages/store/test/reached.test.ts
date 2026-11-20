@@ -20,7 +20,7 @@ import { Db, RUN_BYTES } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
 import { type Reached, WALK_BYTES, rustReached, tsReached } from "../src/format/reached.js";
-import { answerBytes, bothReached, differences, fsckObject, modeOf, walksOf } from "../src/format/switch.js";
+import { answerBytes, bothReached, differences, fsckObject, inForce, walksOf } from "../src/format/switch.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
@@ -33,7 +33,7 @@ const addon = addonBuilt ? await import("grove-format-napi") : undefined;
 const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
 
 // Where the Rust refuses what the TypeScript passes over, what a test expects depends on which runs.
-const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+const RUST = inForce.mode !== "ts";
 
 const WHO = "t <t@t> 0 +0000";
 
@@ -221,7 +221,7 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
     // 4 KiB stands for WALK_BYTES, which only a history of millions of commits passes. Under
     // both, the walk goes through the switch's comparison, which logs the difference.
     const small = rustReached(walksOf(addon), () => {}, 4096);
-    const walk = modeOf(process.env.GROVE_FORMAT) === "both" ? bothReached(tsReached, small, differences) : small;
+    const walk = inForce.mode === "both" ? bothReached(tsReached, small, differences) : small;
     const before = differences.count;
 
     const outcome = (reached: Reached) =>
@@ -231,7 +231,7 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
       );
 
     assert.deepEqual({ ts: await outcome(tsReached), rust: await outcome(walk) }, { ts: [], rust: [true, "walk.too_large"] });
-    assert.equal(differences.count - before, modeOf(process.env.GROVE_FORMAT) === "both" ? 1 : 0);
+    assert.equal(differences.count - before, inForce.mode === "both" ? 1 : 0);
   });
 });
 
@@ -483,7 +483,7 @@ describe("a step of large commits", { skip: needsAddon }, () => {
 // Data a push refuses, written into the database by hand, as only old stored data could hold it:
 // the Rust's walk refuses the fetch, as git's rev-list refuses the repository; the TypeScript's
 // passes over the object.
-describe("stored data the two walks read otherwise", () => {
+describe("stored data the two walks read otherwise", { skip: needsAddon }, () => {
   /**
    * A repository of three commits on main, and `bad` stored (its type, its body) with a ref at it:
    * a walk for the first commit reads every object of the first level, `bad` among them, before it

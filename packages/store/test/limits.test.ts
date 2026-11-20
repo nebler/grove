@@ -8,7 +8,7 @@ import { deflateSync, gzipSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { listDir, readFile } from "../src/files.js";
 import { type Commit, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { ingestPack, modeOf } from "../src/format/switch.js";
+import { inForce, ingestPack } from "../src/format/switch.js";
 import { DELIM, FLUSH, pkt, readPktLines } from "../src/format/pktline.js";
 import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
@@ -22,7 +22,7 @@ const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 <<
 const ALL = { read: true, write: true };
 
 // Where the Rust follows git and the TypeScript does not, what a test expects depends on which runs.
-const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+const RUST = inForce.mode !== "ts";
 
 const post = (service: string, body: Buffer, headers: Record<string, string> = {}) =>
   new Request(`http://x/r.git/${service}`, { method: "POST", body: new Uint8Array(body), headers });

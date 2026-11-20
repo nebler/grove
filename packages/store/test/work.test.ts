@@ -9,7 +9,7 @@ import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
 import { deflateSync } from "node:zlib";
 import { encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { markWork, modeOf, walkWork } from "../src/format/switch.js";
+import { inForce, markWork, walkWork } from "../src/format/switch.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
 import { fetchInto, newRepo } from "./repos.js";
@@ -17,7 +17,7 @@ import { fetchInto, newRepo } from "./repos.js";
 const WHO = "t <t@t> 0 +0000";
 
 // Whether a fetch's want/have walk and gc's marking run in the Rust, where V8 cannot count them.
-const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+const RUST = inForce.mode !== "ts";
 
 // On from the start: V8 counts blocks only in functions compiled after it is.
 const session = new Session();

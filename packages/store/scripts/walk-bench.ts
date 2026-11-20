@@ -19,7 +19,7 @@
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
 import { WALK_BYTES, rustReached } from "../src/format/reached.js";
-import { reached, walksOf } from "../src/format/switch.js";
+import { inForce, reached, walksOf } from "../src/format/switch.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "../test/oracle.js";
 import { dbOf, newRepo } from "../test/repos.js";
@@ -148,7 +148,7 @@ async function run(from: string) {
   });
 
   await reached(dbOf(measured.sql), target);
-  console.log(JSON.stringify({ mode: process.env.GROVE_FORMAT ?? "ts", ms: Math.round(ms), statements, heldMiB: Number(((atLast - before) / MIB).toFixed(1)) }));
+  console.log(JSON.stringify({ mode: inForce.mode, ms: Math.round(ms), statements, heldMiB: Number(((atLast - before) / MIB).toFixed(1)) }));
 }
 
 /**
