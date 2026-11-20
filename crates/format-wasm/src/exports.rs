@@ -3,8 +3,9 @@
 //! returns numbers (an index into its table of JavaScript values, a pointer into linear memory),
 //! and the JavaScript glue that `wasm-bindgen` the command writes around it (`pkg/`), which the
 //! loader (`instance.js`) wraps. Every argument is a `&JsValue`, a JavaScript value the glue
-//! lends for the call, read here with `js_sys`; every answer is a `JsValue` built here, or a
-//! `Result` whose error the glue throws.
+//! lends for the call, read here with `js_sys`, but for the length of each byte array, which the
+//! loader read with the engine's own getter and passes beside it as an `f64`; every answer is a
+//! `JsValue` built here, or a `Result` whose error the glue throws.
 
 use crate::{Fault, js_number, js_size, kind_of, max_size, size, special_name, special_of, whole};
 use grove_format::object::{ObjectId, hash};
@@ -25,9 +26,9 @@ pub fn max_size_js() -> Result<f64, JsValue> {
 /// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
 /// as 40 lowercase hex digits. `data` is copied in for the call and freed when it returns.
 #[wasm_bindgen(js_name = hashObject)]
-pub fn hash_object(kind: &JsValue, data: &JsValue) -> Result<JsValue, JsValue> {
+pub fn hash_object(kind: &JsValue, data: &JsValue, len: f64) -> Result<JsValue, JsValue> {
     let kind = kind_named(kind)?;
-    let data = bytes(data)?;
+    let data = bytes(data, len)?;
 
     hex(hash(kind, &data))
 }
@@ -35,9 +36,9 @@ pub fn hash_object(kind: &JsValue, data: &JsValue) -> Result<JsValue, JsValue> {
 /// Checks the object `data` of type `kind` as `git fsck --strict` does; throws the first
 /// problem. A blob is any bytes.
 #[wasm_bindgen(js_name = checkObject)]
-pub fn check_object(kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
+pub fn check_object(kind: &JsValue, data: &JsValue, len: f64) -> Result<(), JsValue> {
     let kind = kind_named(kind)?;
-    let data = bytes(data)?;
+    let data = bytes(data, len)?;
 
     fsck::check(kind, &data).map_err(|e| thrown(&e))
 }
@@ -47,8 +48,8 @@ pub fn check_object(kind: &JsValue, data: &JsValue) -> Result<(), JsValue> {
 /// call's own copy, which JavaScript that runs as an entry is set cannot touch, so no list is
 /// made first, as the addon must.
 #[wasm_bindgen(js_name = specialFiles)]
-pub fn special_files(tree: &JsValue) -> Result<JsValue, JsValue> {
-    let tree = bytes(tree)?;
+pub fn special_files(tree: &JsValue, len: f64) -> Result<JsValue, JsValue> {
+    let tree = bytes(tree, len)?;
     let (id, kind) = (JsValue::from_str("id"), JsValue::from_str("kind"));
     let files = Array::new();
 
@@ -67,13 +68,13 @@ pub fn special_files(tree: &JsValue) -> Result<JsValue, JsValue> {
 /// problem. One too large to read is refused by its length, as the core refuses it, before it is
 /// copied in.
 #[wasm_bindgen(js_name = checkSpecial)]
-pub fn check_special(kind: &JsValue, blob: &JsValue) -> Result<(), JsValue> {
+pub fn check_special(kind: &JsValue, blob: &JsValue, len: f64) -> Result<(), JsValue> {
     let kind = kind
         .as_string()
         .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))
         .and_then(|name| special_of(&name).map_err(|e| thrown(&e)))?;
     let array = uint8_array(blob)?;
-    let len = length(&array)?;
+    let len = length(len)?;
 
     fsck::check_special_len(kind, len).map_err(|e| thrown(&e))?;
 
@@ -84,8 +85,8 @@ pub fn check_special(kind: &JsValue, blob: &JsValue) -> Result<(), JsValue> {
 
 /// Whether a filesystem reads `name` as `.git`.
 #[wasm_bindgen(js_name = isDotGit)]
-pub fn is_dot_git(name: &JsValue) -> Result<bool, JsValue> {
-    Ok(fsck::is_dot_git(&bytes(name)?))
+pub fn is_dot_git(name: &JsValue, len: f64) -> Result<bool, JsValue> {
+    Ok(fsck::is_dot_git(&bytes(name, len)?))
 }
 
 /// In the test build only: a panic, which on this target is a trap.
@@ -145,10 +146,10 @@ impl PackIngest {
     /// core refuses is not thrown here, one over its limit by its length included, however long:
     /// the first step throws its error.
     #[wasm_bindgen(constructor)]
-    pub fn new(limits: &JsValue, pack: &JsValue) -> Result<PackIngest, JsValue> {
+    pub fn new(limits: &JsValue, pack: &JsValue, len: f64) -> Result<PackIngest, JsValue> {
         let limits = core_limits(limits)?;
         let pack = uint8_array(pack)?;
-        let len = length(&pack)?;
+        let len = length(len)?;
         let ingest = Ingest::new_filled(len, limits, |copy| copy_from(&pack, copy));
 
         Ok(Self {
@@ -175,12 +176,12 @@ impl PackIngest {
     /// place. Returns what the reader has charged ([`PackIngest::charged`]), which the loader
     /// keeps, so that it can say it once the instance is gone; the interface returns nothing.
     #[wasm_bindgen(js_name = giveBase)]
-    pub fn give_base(&self, kind: &JsValue, data: &JsValue) -> Result<f64, JsValue> {
+    pub fn give_base(&self, kind: &JsValue, data: &JsValue, len: f64) -> Result<f64, JsValue> {
         let kind = kind_named(kind)?;
         // Taken before the bytes are, as in the addon.
         let mut state = self.entered()?;
         let data = uint8_array(data)?;
-        let len = length(&data)?;
+        let len = length(len)?;
 
         self.run(&mut state, |ingest| {
             ingest
@@ -339,13 +340,13 @@ fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
         .ok_or_else(|| bad_argument(INVALID_ARG, "expected a Uint8Array"))
 }
 
-/// The length of `array`, read as the JavaScript number it is: js-sys's `length` returns a `u32`,
-/// into which a length of 2^32 or more wraps (2^32 reads as 0).
-fn length(array: &Uint8Array) -> Result<u64, JsValue> {
-    Reflect::get(array, &JsValue::from_str("length"))?
-        .as_f64()
-        .ok_or_else(|| bad_argument(INVALID_ARG, "a Uint8Array's length must be a number"))
-        .and_then(|n| whole(n, "a Uint8Array's length").map_err(|e| thrown(&e)))
+/// The length of a byte array, `len`, which the loader read with the engine's own getter, captured
+/// when it was imported, and passes as a number. Not read here through the array's `length`, which
+/// goes through `%TypedArray%.prototype`'s getter, which code in the process can redefine after the
+/// loader was imported: a getter that lied would size the copy wrongly, and the answer with it.
+/// js-sys's `copy_to` still reads `length` once, and panics if it is not this, a trap.
+fn length(len: f64) -> Result<u64, JsValue> {
+    whole(len, "a Uint8Array's length").map_err(|e| thrown(&e))
 }
 
 /// `len` as a `usize`, the length of a copy in this module's memory. Bytes of 4 GiB or more have
@@ -355,10 +356,11 @@ fn within_memory(len: u64) -> Result<usize, JsValue> {
     usize::try_from(len).map_err(|_| thrown(&Fault::OutOfMemory { size: len }))
 }
 
-/// The bytes of `value`, a `Uint8Array`, copied into this module's memory ([`copied`]).
-fn bytes(value: &JsValue) -> Result<Vec<u8>, JsValue> {
+/// The bytes of `value`, a `Uint8Array` of `len` bytes, copied into this module's memory
+/// ([`copied`]).
+fn bytes(value: &JsValue, len: f64) -> Result<Vec<u8>, JsValue> {
     let array = uint8_array(value)?;
-    let len = length(&array)?;
+    let len = length(len)?;
 
     copied(&array, len)
 }
@@ -380,8 +382,10 @@ fn copied(array: &Uint8Array, len: u64) -> Result<Vec<u8>, JsValue> {
     Ok(out)
 }
 
-/// Copies `array` into `out`, a slice of its length, which the caller read with [`length`] and no
-/// JavaScript has run since, so the two agree (`copy_to` checks it). Nothing is copied when there
+/// Copies `array` into `out`, a slice of its length, which the loader read and no JavaScript has
+/// run since, so the two agree, unless code in the process redefined `%TypedArray%.prototype`'s
+/// `length` getter: `copy_to` reads it and panics if it differs, a trap, so that such a getter
+/// gives no wrong answer, and the instance is thrown away. Nothing is copied when there
 /// is nothing to copy: `copy_to` calls `Uint8Array.prototype.set`, which throws for a buffer
 /// JavaScript detached (whose length is 0), and an exception thrown there would cross this
 /// module's frames, which wasm-bindgen does not catch for it, without running their drops.

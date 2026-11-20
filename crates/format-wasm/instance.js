@@ -95,6 +95,13 @@ function plain(value) {
 }
 
 /**
+ * The length of `bytes`, what `plain` made, read with the engine's getter: the Rust sizes its copy
+ * by this number, and never reads `length` through a getter code in the process may have redefined
+ * since this module was imported (js-sys's copy_to reads it once more, and traps if it differs).
+ */
+const sizeOf = (bytes) => (bytes === null ? 0 : lengthOf(bytes));
+
+/**
  * The fields of `limits`, read here as napi's glue reads them in the addon: in order, each once,
  * through whatever getter or proxy the caller wrote (a getter's error is thrown as it is, and
  * reading a field of null or undefined throws a TypeError), stopping at the first that is not a
@@ -197,6 +204,13 @@ export function bind(glue, module) {
     return callInto(generation, call);
   }
 
+  /** Runs `call` with what the Rust is handed for `value`'s bytes and their length, as an export. */
+  function withBytes(value, call) {
+    const bytes = plain(value);
+
+    return fresh(() => call(bytes, sizeOf(bytes)));
+  }
+
   class PackIngest {
     #made;
     #reader;
@@ -213,7 +227,7 @@ export function bind(glue, module) {
 
       fresh(() => {
         this.#made = generation;
-        this.#reader = new glue.PackIngest(read, bytes);
+        this.#reader = new glue.PackIngest(read, bytes, sizeOf(bytes));
       });
       this.#remember();
     }
@@ -228,7 +242,7 @@ export function bind(glue, module) {
 
       const bytes = plain(data);
 
-      this.#call(() => this.#reader.giveBase(kind, bytes), true);
+      this.#call(() => this.#reader.giveBase(kind, bytes, sizeOf(bytes)), true);
     }
 
     noBase() {
@@ -278,11 +292,11 @@ export function bind(glue, module) {
 
   const api = {
     MAX_SIZE: fresh(() => glue.maxSize()),
-    hashObject: (kind, data) => fresh(() => glue.hashObject(kind, plain(data))),
-    checkObject: (kind, data) => fresh(() => glue.checkObject(kind, plain(data))),
-    specialFiles: (tree) => fresh(() => glue.specialFiles(plain(tree))),
-    checkSpecial: (kind, blob) => fresh(() => glue.checkSpecial(kind, plain(blob))),
-    isDotGit: (name) => fresh(() => glue.isDotGit(plain(name))),
+    hashObject: (kind, data) => withBytes(data, (bytes, length) => glue.hashObject(kind, bytes, length)),
+    checkObject: (kind, data) => withBytes(data, (bytes, length) => glue.checkObject(kind, bytes, length)),
+    specialFiles: (tree) => withBytes(tree, (bytes, length) => glue.specialFiles(bytes, length)),
+    checkSpecial: (kind, blob) => withBytes(blob, (bytes, length) => glue.checkSpecial(kind, bytes, length)),
+    isDotGit: (name) => withBytes(name, (bytes, length) => glue.isDotGit(bytes, length)),
     PackIngest,
   };
 

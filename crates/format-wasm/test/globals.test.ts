@@ -50,3 +50,49 @@ test("a global Object that throws as a step makes its batch crosses the step's f
 
   assert.deepEqual([child.status, child.stdout.trim()], [0, JSON.stringify(["from Object", "wasm.busy", "wasm.busy"])]);
 });
+
+// The loader reads a byte array's length once, with the engine's getter it captured, and the Rust
+// sizes its copy by that number; js-sys's copy_to reads `length` again, through the prototype, and
+// panics if the two differ, a trap the loader throws the instance away for. So a getter that lies
+// is a trap, never a wrong id. The addon reads the engine's own length and gives the id of `hi`,
+// 32f95c0d1244a78b2be1bab8de17906fabb2c4a8, for each of the three (run on 2026-11-20).
+test("a %TypedArray%.prototype length getter redefined after load that lies traps, and one that throws on its second read is not read twice: never a wrong id", { skip }, () => {
+  const script = `
+    const wasm = await import(${JSON.stringify(new URL("../index.js", import.meta.url).href)});
+    const TypedArray = Object.getPrototypeOf(Uint8Array.prototype);
+    const real = Object.getOwnPropertyDescriptor(TypedArray, "length");
+    let reads = 0;
+    const getters = [
+      () => 5,
+      () => 1,
+      function () {
+        reads += 1;
+
+        if (reads > 1) throw new Error("read twice");
+
+        return real.get.call(this);
+      },
+    ];
+    const seen = [];
+
+    for (const get of getters) {
+      Object.defineProperty(TypedArray, "length", { ...real, get });
+
+      try {
+        seen.push(wasm.hashObject("blob", new TextEncoder().encode("hi")));
+      } catch (e) {
+        seen.push(e.code ?? e.message);
+      } finally {
+        Object.defineProperty(TypedArray, "length", real);
+      }
+    }
+
+    seen.push(wasm.hashObject("blob", new TextEncoder().encode("hi")));
+    console.log(JSON.stringify(seen));
+  `;
+
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+  const hi = "32f95c0d1244a78b2be1bab8de17906fabb2c4a8";
+
+  assert.deepEqual([child.status, child.stdout.trim()], [0, JSON.stringify(["wasm.trap", "wasm.trap", hi, hi])]);
+});

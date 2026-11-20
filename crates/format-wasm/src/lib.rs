@@ -104,10 +104,14 @@
 //! `Uint8Array` it made over those bytes (or `null` for anything else) and an object of those five
 //! values alone. The Rust then reads a kind, a special file's name and a budget by `typeof` and the
 //! glue's copy of a string; the limits by `Reflect.get`, an import that catches; bytes by
-//! `instanceof Uint8Array` (inside the glue's `try`), `Reflect.get` of `length`, and js-sys's
-//! `copy_to`, which reads `length` again and calls `Uint8Array.prototype.set` into the module's
-//! memory: on the loader's array the two lengths agree, and an empty copy, which would throw for a
-//! detached buffer, is never made. It answers with `new Object()`, `new Array()`, `new
+//! `instanceof Uint8Array` (inside the glue's `try`), the length the loader read and passes beside
+//! them as a number, by which the copy is sized, and js-sys's `copy_to`, which reads `length`
+//! through `%TypedArray%.prototype`'s getter, panics if it is not the size of the copy, and calls
+//! `Uint8Array.prototype.set` into the module's memory: on the loader's array the two lengths
+//! agree, and an empty copy, which would throw for a detached buffer, is never made. A `length`
+//! getter that code in the process redefined after the loader was imported is read once, by
+//! `copy_to`: if it lies, the panic is a trap and the instance is thrown away, never a copy of the
+//! wrong size and a wrong answer (`test/globals.test.ts`). It answers with `new Object()`, `new Array()`, `new
 //! Error(message)`, a `Uint8Array` of each byte vector and strings from its memory, and sets each
 //! property with `Reflect.set`, which catches: a setter on a prototype runs, and what it throws is
 //! the call's error.
