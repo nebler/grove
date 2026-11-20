@@ -27,7 +27,8 @@
 //! once a walk, napi's box of it, the cell of its finalizer and its entry in napi's map of
 //! instances, as for a `PackIngest` (lib.rs says which).
 
-use super::{Fault, bytes, js_number, key, read, size, thrown, unwound};
+use super::errors::{Fault, thrown, unwound};
+use super::{bytes, js_number, key, read, size};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
@@ -303,9 +304,9 @@ impl ReachWalk {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
             Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::error(
+            Called::Panicked(message) => Err(super::errors::error(
                 env,
-                super::PANIC,
+                super::errors::PANIC,
                 None,
                 grove_format::Blame::Host,
                 false,
@@ -420,7 +421,7 @@ fn guarded<T, E>(
 
             Called::Returned(result)
         }
-        Err(payload) => Called::Panicked(super::panic_message(payload.as_ref())),
+        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 
