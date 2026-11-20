@@ -455,3 +455,54 @@ fn a_chain_of_120_deltas_is_planned_as_a_pack_whose_chains_git_finds_50_long_at_
 
     assert_eq!(longest, Some(50));
 }
+
+#[test]
+fn a_tree_naming_one_id_as_a_file_and_as_a_directory_is_refused_by_git_and_by_the_selection() {
+    // R names T as `a` and `b`, a file and a directory in either order; T holds B. git's walk
+    // refuses it ("has tree mode, but is not a tree", "has blob mode, but is not a blob"),
+    // and so does the selection, rather than end without B.
+    for (a, b) in [("100644", "40000"), ("40000", "100644")] {
+        let git = Git::new();
+        let blob = git.run_with(b"b\n", &["hash-object", "-w", "--stdin"]);
+        let blob = ObjectId::from_hex(blob.as_bytes()).unwrap();
+        let t = written(&git, "tree", &tree_of(&[("100644", "child", blob)]));
+        let r = written(&git, "tree", &tree_of(&[(a, "a", t), (b, "b", t)]));
+        let c = git.run_with(b"m\n", &["commit-tree", &r.to_hex()]);
+        let c = ObjectId::from_hex(c.as_bytes()).unwrap();
+
+        assert!(
+            git.try_bytes(b"", &["rev-list", "--objects", &c.to_hex()])
+                .is_err()
+        );
+
+        let store = store_of(&git);
+
+        assert_eq!(
+            store.select(&[c], &[], false).err(),
+            Some(grove_format::walk::WalkError::FileAndTree { id: t }),
+            "{a} {b}"
+        );
+    }
+}
+
+/// Writes `body` as an object of `kind` in `git`, whatever git would say of it.
+fn written(git: &Git, kind: &str, body: &[u8]) -> ObjectId {
+    let id = git.run_with(
+        body,
+        &["hash-object", "-w", "--literally", "-t", kind, "--stdin"],
+    );
+
+    ObjectId::from_hex(id.as_bytes()).unwrap()
+}
+
+/// A tree of `entries` in the order given.
+fn tree_of(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
+    let mut body = Vec::new();
+
+    for (mode, name, id) in entries {
+        body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        body.extend_from_slice(&id.0);
+    }
+
+    body
+}

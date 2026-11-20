@@ -5,7 +5,8 @@
 //! thin. Answered as `db.ts` answers select.ts, a selection that finishes must hold what a
 //! traversal kept here says, which follows what git follows:
 //!
-//! - it sends each object once, everything the wants reach and the common commits do not, and
+//! - it sends each object once, everything the wants reach and the common commits do not (an
+//!   id reached as a file and named as a tree too is gone into), and
 //!   nothing the wants (or, with include-tag, the tag refs) do not reach; with no common commit
 //!   and no include-tag, exactly what the wants reach;
 //! - what it finds the client has, the common commits reach;
@@ -209,33 +210,58 @@ impl Store {
     }
 
     /// What git's walk reaches from `ids`: a commit's tree and parents, a tag's object, a
-    /// tree's entries by their modes (a directory gone into, a gitlink passed over), each
-    /// object as it is stored.
-    fn reach(&self, ids: &[ObjectId]) -> BTreeSet<ObjectId> {
-        let mut seen = BTreeSet::new();
+    /// tree's entries by their modes (a directory gone into, a gitlink passed over, any other
+    /// reached and not gone into), each object as it is stored; and the ids trees name both as
+    /// files and as trees (a commit's tree and a tag's tree count as trees), which git refuses.
+    /// Reached and gone into are kept apart: an id reached first as a file is still gone into
+    /// when something names it as a tree.
+    fn reach(&self, ids: &[ObjectId]) -> (BTreeSet<ObjectId>, bool) {
+        let mut reached = BTreeSet::new();
+        let mut expanded = BTreeSet::new();
+        let mut as_file = BTreeSet::new();
+        let mut as_tree = BTreeSet::new();
         let mut stack: Vec<ObjectId> = ids.to_vec();
 
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            reached.insert(id);
+
+            if !expanded.insert(id) {
                 continue;
             }
 
             match self.objects.get(&id) {
                 None | Some((ObjectType::Blob, _)) => {}
                 Some((ObjectType::Commit, body)) => {
-                    stack.extend(ObjectId::from_hex(&body[5..45]));
+                    let tree = ObjectId::from_hex(&body[5..45]);
+
+                    as_tree.extend(tree);
+                    stack.extend(tree);
                     stack.extend(self.parents(&id));
                 }
-                Some((ObjectType::Tag, body)) => stack.extend(ObjectId::from_hex(&body[7..47])),
+                Some((ObjectType::Tag, body)) => {
+                    let target = ObjectId::from_hex(&body[7..47]);
+
+                    if let Some(t) = target.filter(|t| {
+                        matches!(self.objects.get(t), Some((ObjectType::Tree, _)))
+                    }) {
+                        as_tree.insert(t);
+                    }
+
+                    stack.extend(target);
+                }
                 Some((ObjectType::Tree, body)) => {
                     // A tree that cannot be read is refused by the selection, which then says
                     // nothing to judge.
                     for e in grove_format::object::entries(body).map_while(Result::ok) {
                         match e.mode {
                             b"160000" => {}
-                            b"40000" | b"040000" => stack.push(e.id),
+                            b"40000" | b"040000" => {
+                                as_tree.insert(e.id);
+                                stack.push(e.id);
+                            }
                             _ => {
-                                seen.insert(e.id);
+                                as_file.insert(e.id);
+                                reached.insert(e.id);
                             }
                         }
                     }
@@ -243,7 +269,9 @@ impl Store {
             }
         }
 
-        seen
+        let mixed = as_file.intersection(&as_tree).next().is_some();
+
+        (reached, mixed)
     }
 }
 
@@ -314,10 +342,10 @@ fuzz_target!(|data: &[u8]| {
     let selected = select.selected().expect("a selection that ran out of steps").to_vec();
     let known: BTreeSet<ObjectId> = select.known().unwrap().collect();
     let sent: BTreeSet<ObjectId> = selected.iter().copied().collect();
-    let all = store.reach(&wants);
-    let had = store.reach(&common);
+    let (all, mixed) = store.reach(&wants);
+    let (had, _) = store.reach(&common);
     let needed: BTreeSet<ObjectId> = all.difference(&had).copied().collect();
-    let tagged = store.reach(&store.tag_refs);
+    let (tagged, _) = store.reach(&store.tag_refs);
 
     assert_eq!(sent.len(), selected.len(), "an object sent twice");
     assert!(needed.is_subset(&sent), "left out {:?}", needed.difference(&sent));
@@ -327,7 +355,9 @@ fuzz_target!(|data: &[u8]| {
     );
     assert!(known.is_subset(&had), "known what the client lacks");
 
+    // A clone reads every tree the wants reach, so one named both ways is refused.
     if common.is_empty() && !include_tag {
+        assert!(!mixed, "an id named as a file and as a tree, and not refused");
         assert_eq!(sent, all);
     }
 
