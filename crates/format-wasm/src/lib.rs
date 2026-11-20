@@ -46,10 +46,12 @@
 //! The bytes themselves are bounded lower: no allocation on wasm32 may be larger than `isize::MAX`,
 //! 2^31 - 1 bytes, and a module's memory is at most 4 GiB. So bytes of 2 GiB or more that the core
 //! does not refuse by their length are refused as out of memory, blamed on the host, before the
-//! instance grows: by the binding as `wasm.out_of_memory` for an export's bytes (and for any of 4
-//! GiB or more, whose length a `usize` cannot hold, a pack's included), and by the core as
-//! `pack.out_of_memory` on the first step for a pack under 4 GiB within its limit. A pack of 4 GiB
-//! or more cannot exist here; one of 2 GiB cannot be read.
+//! instance grows: by the binding as `wasm.out_of_memory` for an export's bytes (an object to hash
+//! or check, a tree, a name), and by the core as `pack.out_of_memory` on the first step for a pack
+//! within its limit. The core takes a pack's, a base's and a special file's length as a `u64` and
+//! checks it against its limit before it becomes a `usize`, so bytes of 4 GiB or more over a limit
+//! are refused as the addon refuses them: a pack of 4 GiB is `pack.too_large` on the first step in
+//! both, since no limit here is that large. A pack of 2 GiB within its limit cannot be read.
 //!
 //! ERRORS. An error crosses as the addon's do: an `Error` with the core's `code`, `causeCode` when
 //! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::thrown`

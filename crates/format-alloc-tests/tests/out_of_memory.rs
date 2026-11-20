@@ -1248,7 +1248,7 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
 fn a_copy_of_a_pack_filled_in_by_the_caller_it_cannot_hold_is_out_of_memory_and_never_filled() {
     let len = 256 << 10;
     let mut ingest = refusing(len, 0, || {
-        Ingest::new_filled(len, NO_LIMITS, |_| {
+        Ingest::new_filled(len as u64, NO_LIMITS, |_| {
             panic!("filled a copy it could not hold")
         })
     });

@@ -405,7 +405,9 @@ fn calls(
 ) -> Vec<(Answer, u64)> {
     let mut ingest = match path {
         Path::Lent => Ingest::new(pack, limits),
-        Path::Filled => Ingest::new_filled(pack.len(), limits, |copy| copy.copy_from_slice(pack)),
+        Path::Filled => Ingest::new_filled(pack.len() as u64, limits, |copy| {
+            copy.copy_from_slice(pack);
+        }),
     };
     let give = |ingest: &mut Ingest, data: &[u8]| match path {
         Path::Lent => ingest.give_base(ObjectType::Blob, data),
@@ -583,7 +585,10 @@ fn a_pack_filled_in_by_the_caller_reads_call_for_call_as_the_same_pack_lent() {
             at(over),
             None,
             b"hello",
-            refused(ReadError::PackTooLarge { len, max: over }),
+            refused(ReadError::PackTooLarge {
+                len: len as u64,
+                max: over,
+            }),
         ),
     ]);
 }
@@ -708,6 +713,30 @@ fn a_base_filled_in_by_the_caller_is_answered_call_for_call_as_the_same_base_len
     ]);
 }
 
+// On wasm32, where a `usize` is 32 bits, no `usize` holds u64::MAX, so the length is refused
+// before it is converted; on 64 bits it is the largest a `usize` holds, over the limit of one less.
+#[test]
+fn a_pack_filled_in_by_the_caller_longer_than_a_usize_holds_is_refused_for_its_length_before_it_is_filled()
+ {
+    let limits = Limits {
+        max_pack_bytes: usize::MAX - 1,
+        ..common::NO_LIMITS
+    };
+    let mut ingest =
+        Ingest::new_filled(u64::MAX, limits, |_| panic!("filled a pack over its limit"));
+
+    assert_eq!(
+        (ingest.step(usize::MAX), ingest.charged()),
+        (
+            Err(IngestError::Read(ReadError::PackTooLarge {
+                len: u64::MAX,
+                max: usize::MAX - 1
+            })),
+            0
+        )
+    );
+}
+
 #[test]
 fn a_pack_filled_in_by_the_caller_over_its_limit_is_refused_before_it_is_filled() {
     let limits = Limits {
@@ -741,7 +770,7 @@ fn a_pack_filled_in_by_the_caller_is_filled_once_at_its_length() {
         false,
     );
     let mut filled = Vec::new();
-    let ingest = Ingest::new_filled(pack.len(), common::NO_LIMITS, |copy| {
+    let ingest = Ingest::new_filled(pack.len() as u64, common::NO_LIMITS, |copy| {
         filled.push(copy.len());
         copy.copy_from_slice(&pack);
     });

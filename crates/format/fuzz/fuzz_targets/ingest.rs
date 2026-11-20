@@ -130,7 +130,8 @@ fn by_ingest(
 ) -> (Vec<Kept>, Result<u32, IngestError>, u64) {
     let mut kept = Vec::new();
     let mut ingest = if filled {
-        Ingest::new_filled(pack.len(), LIMITS, |copy| copy.copy_from_slice(pack))
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+        Ingest::new_filled(pack.len() as u64, LIMITS, |copy| copy.copy_from_slice(pack))
     } else {
         Ingest::new(pack, LIMITS)
     };

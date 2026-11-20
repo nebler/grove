@@ -627,6 +627,23 @@ for (const { name, api: binding, code } of bindings) {
       );
     });
 
+    // Zeroed pages are not touched until they are written: the 4 GiB costs no real memory. Its
+    // length is more than a 32-bit usize holds, and is refused against the limit all the same.
+    test("a pack of 4 GiB or more over its limit is refused by its length on the first step, as a limit, never copied", () => {
+      const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
+
+      const refusals = [2 ** 32, 2 ** 32 + 4].map((size) => {
+        const reader = new binding.PackIngest(one, new Uint8Array(size));
+
+        return [thrownBy(() => reader.step(1)), reader.charged()];
+      });
+
+      assert.deepEqual(refusals, [
+        [{ code: "pack.too_large", blame: "limit", isLimit: true, message: "a pack of 4096.0 MiB, over the limit of 0.00000095367431640625 MiB" }, 0],
+        [{ code: "pack.too_large", blame: "limit", isLimit: true, message: "a pack of 4096.0 MiB, over the limit of 0.00000095367431640625 MiB" }, 0],
+      ]);
+    });
+
     test("a limit or a budget that is not a whole number from 0 to 2^53 - 1 is refused, Infinity too", () => {
       const refused = (name: string) => ({ code: code("bad_number"), blame: "host", isLimit: false, message: `${name} must be a whole number from 0 to 2^53 - 1 that its field holds` });
 

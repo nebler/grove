@@ -105,8 +105,10 @@ pub struct Limits {
 /// Why a pack was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`].
-    PackTooLarge { len: usize, max: usize },
+    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`]. A `u64`, so that a pack longer
+    /// than a `usize` holds (4 GiB or more on wasm32, in a binding's caller's memory) is refused
+    /// for its length as any other pack over its limit is.
+    PackTooLarge { len: u64, max: usize },
     /// It does not start with "PACK", or is too short to hold a header and a checksum.
     NotAPack,
     /// A version other than 2 or 3.
@@ -797,7 +799,8 @@ impl Reader {
     /// [`Reader::new`], which on a refusal also says what the first pass had charged to
     /// [`Limits::max_total_bytes`] by then ([`Refused`]).
     pub(crate) fn new_charged(pack: &[u8], limits: Limits) -> Result<Self, Refused> {
-        within_pack_limit(pack.len(), &limits)?;
+        // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
+        within_pack_limit(pack.len() as u64, &limits)?;
 
         // Copied first, and only the copy read from here on: what is checked is what is kept.
         let pack = copy(pack, None).map_err(|error| Refused { error, charged: 0 })?;
@@ -809,13 +812,15 @@ impl Reader {
     /// lend as a slice (a WebAssembly binding's, which lies in JavaScript's): its length is
     /// checked against [`Limits::max_pack_bytes`], and room for the copy found, before `fill` is
     /// called to write the pack into the copy, which is `len` bytes long, zeros until then. A pack
-    /// refused there is never filled.
+    /// refused there is never filled. `len` is a `u64`, so that a pack longer than a `usize` holds
+    /// (4 GiB or more on wasm32) is refused against the limit, a `usize`, as the borrowed path
+    /// refuses a pack over it, before any conversion.
     pub(crate) fn new_filled(
-        len: usize,
+        len: u64,
         limits: Limits,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<Self, Refused> {
-        within_pack_limit(len, &limits)?;
+        let len = within_pack_limit(len, &limits)?;
 
         let mut pack = zeroed(len, None).map_err(|error| Refused { error, charged: 0 })?;
 
@@ -1289,19 +1294,19 @@ fn bytes_of<T>(len: usize) -> usize {
 }
 
 /// [`ReadError::PackTooLarge`] for a pack of `len` bytes over [`Limits::max_pack_bytes`], before
-/// anything of it is copied or looked at.
-fn within_pack_limit(len: usize, limits: &Limits) -> Result<(), Refused> {
-    if len > limits.max_pack_bytes {
-        return Err(Refused {
+/// anything of it is copied or looked at; otherwise `len` as a `usize`. A length a `usize` cannot
+/// hold is over the limit, which is a `usize`.
+fn within_pack_limit(len: u64, limits: &Limits) -> Result<usize, Refused> {
+    usize::try_from(len)
+        .ok()
+        .filter(|&n| n <= limits.max_pack_bytes)
+        .ok_or(Refused {
             error: ReadError::PackTooLarge {
                 len,
                 max: limits.max_pack_bytes,
             },
             charged: 0,
-        });
-    }
-
-    Ok(())
+        })
 }
 
 /// [`ReadError::WrongBase`] unless `data`, of type `kind`, is the object `id` that was asked for.

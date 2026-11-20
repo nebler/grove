@@ -308,8 +308,10 @@ impl Ingest {
     /// binding hands the pack over in one copy rather than two (its own, then the reader's). As
     /// [`Ingest::new`] does before it copies, the length is checked against
     /// [`Limits::max_pack_bytes`] and the room for the copy found before `fill` is called; a pack
-    /// refused there is never filled, and the first step returns the refusal.
-    pub fn new_filled(len: usize, limits: Limits, fill: impl FnOnce(&mut [u8])) -> Self {
+    /// refused there is never filled, and the first step returns the refusal. `len` is a `u64`, so
+    /// that a pack longer than a `usize` holds (4 GiB or more on wasm32) is refused for its length
+    /// as [`Ingest::new`] refuses a pack over its limit.
+    pub fn new_filled(len: u64, limits: Limits, fill: impl FnOnce(&mut [u8])) -> Self {
         let state = match Reader::new_filled(len, limits, fill) {
             Ok(reader) => State::Reading { reader, held: None },
             Err(Refused { error, charged }) => State::Ended {

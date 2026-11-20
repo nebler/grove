@@ -142,12 +142,13 @@ impl PackIngest {
     /// Checks `pack` against `limits` and finds its entries: the pack is copied once, into the
     /// reader's own copy. The loader has read the limits' fields before the pack, as the addon
     /// does, so that a getter that transfers the pack's buffer leaves an empty pack. A pack the
-    /// core refuses is not thrown here: the first step throws its error.
+    /// core refuses is not thrown here, one over its limit by its length included, however long:
+    /// the first step throws its error.
     #[wasm_bindgen(constructor)]
     pub fn new(limits: &JsValue, pack: &JsValue) -> Result<PackIngest, JsValue> {
         let limits = core_limits(limits)?;
         let pack = uint8_array(pack)?;
-        let len = length(&pack).and_then(within_memory)?;
+        let len = length(&pack)?;
         let ingest = Ingest::new_filled(len, limits, |copy| copy_from(&pack, copy));
 
         Ok(Self {
