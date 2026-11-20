@@ -167,28 +167,31 @@ test("a kind or a special file's name longer than any the binding takes is refus
   if (!built) return;
 
   const { api, memoryBytes } = await fresh();
-  const long = "Ā".repeat(2 ** 26);
+  // SAFETY: the types say what JavaScript may pass; these pass what they may not.
+  const kind = "Ā".repeat(2 ** 26) as "blob";
+  // SAFETY: as above.
+  const special = "Ā".repeat(2 ** 26) as "gitmodules";
   const x = Buffer.from("x");
   const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
   const reader = new api.PackIngest(limits, Buffer.alloc(0));
   const start = memoryBytes();
-  const codeOf = (call: () => unknown) => {
+
+  const codeOf = (call: () => void): string => {
     try {
       call();
 
       return "nothing thrown";
     } catch (e) {
-      return e instanceof Error && "code" in e ? e.code : e;
+      return e instanceof Error && "code" in e ? String(e.code) : String(e);
     }
   };
 
   assert.deepEqual(
     [
-      // SAFETY: the types say what JavaScript may pass; these pass what they may not.
-      codeOf(() => api.hashObject(long as "blob", x)),
-      codeOf(() => api.checkObject(long as "blob", x)),
-      codeOf(() => reader.giveBase(long as "blob", x)),
-      codeOf(() => api.checkSpecial(long as "gitmodules", x)),
+      codeOf(() => api.hashObject(kind, x)),
+      codeOf(() => api.checkObject(kind, x)),
+      codeOf(() => reader.giveBase(kind, x)),
+      codeOf(() => api.checkSpecial(special, x)),
       memoryBytes(),
     ],
     ["wasm.bad_kind", "wasm.bad_kind", "wasm.bad_kind", "wasm.bad_special", start],

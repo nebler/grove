@@ -232,7 +232,7 @@ test("a trap right after a call returned a setter's own WebAssembly.RuntimeError
   const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
   const reader = new api.PackIngest(limits, Buffer.alloc(0));
   const own = new WebAssembly.RuntimeError("a setter's own");
-  let caught: unknown = "nothing thrown";
+  let caughtOwn = false;
 
   Object.defineProperty(Object.prototype, "done", {
     configurable: true,
@@ -244,12 +244,12 @@ test("a trap right after a call returned a setter's own WebAssembly.RuntimeError
   try {
     reader.step(1);
   } catch (e) {
-    caught = e;
+    caughtOwn = e === own;
   } finally {
     Reflect.deleteProperty(Object.prototype, "done");
   }
 
-  assert.deepEqual([caught === own, thrown(trap), thrown(() => reader.step(1))], [true, trapped, dead]);
+  assert.deepEqual([caughtOwn, thrown(trap), thrown(() => reader.step(1))], [true, trapped, dead]);
 });
 
 // A new call has made nothing in the dead instance: it is refused for the call still running.

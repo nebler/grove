@@ -483,7 +483,7 @@ for (const { name, api: binding, code } of bindings) {
       // An empty pack: its step sets `done` on the batch's `next`.
       const reader = reading(Buffer.alloc(0));
       const own = new WebAssembly.RuntimeError("a setter's own");
-      let caught: unknown = "nothing thrown";
+      let caughtOwn = false;
 
       Object.defineProperty(Object.prototype, "done", {
         configurable: true,
@@ -495,7 +495,7 @@ for (const { name, api: binding, code } of bindings) {
       try {
         reader.step(1);
       } catch (e) {
-        caught = e;
+        caughtOwn = e === own;
       } finally {
         Reflect.deleteProperty(Object.prototype, "done");
       }
@@ -503,7 +503,7 @@ for (const { name, api: binding, code } of bindings) {
       const after = thrownBy(() => reader.step(1));
 
       // Each binding words its poisoned reader in its own way.
-      assert.equal(caught, own);
+      assert.equal(caughtOwn, true);
       assert.deepEqual(
         [after === "nothing thrown" ? after : [after.code, after.blame], other.step(MAX).objects.length > 0, binding.hashObject("blob", Buffer.from("x"))],
         [[code("poisoned"), "host"], true, "c1b0730e0133447badcfd47fd144e254807b06e1"],
