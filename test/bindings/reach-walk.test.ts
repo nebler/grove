@@ -271,6 +271,8 @@ for (const { name, api: binding, code } of bindings) {
         ["what it reached, before it is done", () => asking([ID("c")], [ID("a")]).walk.reached(packed([ID("c")])), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" }],
         ["a step after an error", () => broken().step(400), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["what it reached, after an error", () => broken().reached(packed([ID("c")])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["refs after an error", () => broken().tips(packed([])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["an answer after an error", () => broken().answer(missing(ID("a"))), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["targets that are no whole number of ids", () => void new binding.ReachWalk(WIDE, Buffer.from(`${ID("a")}b`)), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["a ref's id in uppercase", () => new binding.ReachWalk(WIDE, packed([])).tips(packed([ID("A")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["an id asked of that is not hex", () => new binding.ReachWalk(WIDE, packed([])).reached(packed([ID("x")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
@@ -285,6 +287,13 @@ for (const { name, api: binding, code } of bindings) {
         cases.map(([what, call]) => [what, thrownBy(call)]),
         cases.map(([what, , want]) => [what, want]),
       );
+    });
+
+    test("after an error its work still says what was done: one tip, and the answer refused uncounted", () => {
+      const { walk } = asking([ID("c")], [ID("a")]);
+
+      thrownBy(() => walk.answer(missing(ID("e"))));
+      assert.equal(walk.work(), 1);
     });
 
     test("a batch not packed as index.d.ts says gives no answer: the ids in it are still out, and answer after", () => {

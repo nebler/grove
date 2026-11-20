@@ -218,7 +218,7 @@ export interface WalkLimits {
  * who looks up the ids it hands out and answers each. Its errors are the core's `walk.*`: a limit
  * (`walk.too_large`), a body that cannot be read (`walk.bad_commit`, `walk.bad_tag`, the input's),
  * or the caller's misuse (`walk.unasked`, `walk.late_tips`, `walk.unfinished`, the host's), after
- * any of which every call but `close` throws `walk.broken`.
+ * any of which `tips`, `step`, `answer` and `reached` throw `walk.broken`, and `work` says what was done.
  *
  * Ids cross packed: 40 lowercase hex digits each, one after another, with nothing between;
  * anything else is `<binding>.bad_ids`. A batch of answers is one buffer of records, one an
