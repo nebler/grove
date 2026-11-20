@@ -865,14 +865,14 @@ function bothPrefixes(ts: RefPrefixes, rust: RefPrefixes, differences: Differenc
 }
 
 function rustReadFetchV1(addon: Addon, body: Buffer, meter: Meter, charged: (spent: Spent) => void = untold): FetchV1 {
-  const { wants, done, ofsDelta, framing } = rustRead(meter, Infinity, (bound) => addon.readFetchV1(bound, body), charged);
+  const { wants, negotiation, ofsDelta, framing } = rustRead(meter, Infinity, (bound) => addon.readFetchV1(bound, body), charged);
 
-  return { wants, done, ofsDelta, framing };
+  return { wants, negotiation, ofsDelta, framing };
 }
 
 const framingShown = (f: FetchV1["framing"]) => (f === "raw" ? "raw" : `side-band of ${f.packet}`);
 
-const fetchV1Shown = (f: FetchV1) => `${f.wants.join(" ") || "no want"}${f.done ? ", done" : ""}${f.ofsDelta ? ", ofs-delta" : ""}, ${framingShown(f.framing)}`;
+const fetchV1Shown = (f: FetchV1) => `${f.wants.join(" ") || "no want"}, ${f.negotiation}${f.ofsDelta ? ", ofs-delta" : ""}, ${framingShown(f.framing)}`;
 
 /** What a client asks, read by one implementation or by both. */
 export interface Requests {
@@ -881,8 +881,8 @@ export interface Requests {
   readFetchV1(body: Buffer, meter: Meter): FetchV1;
 }
 
-/** What a client asks, read by the Rust. */
-const rustRequests = (addon: Addon): Requests => ({
+/** What a client asks, read by the Rust (exported for a test that reads requests as `rust` does, beside the TypeScript's). */
+export const rustRequests = (addon: Addon): Requests => ({
   readPush: (body, meter, maxRefBytes) => rustReadPush(addon, body, meter, maxRefBytes),
   readFetchV2: (body, meter) => rustReadFetchV2(addon, body, meter),
   readFetchV1: (body, meter) => rustReadFetchV1(addon, body, meter),

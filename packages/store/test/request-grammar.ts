@@ -1,8 +1,8 @@
 // What a client sends, as a grammar: requests git sends (the bases), and every change to one that
 // request-differences.test.ts's differential reads through both implementations. Each change says
-// where it is (the section and the kind of the line it changes) and what it is, so that a
-// difference it makes is named by a row of the table of differences from the change alone,
-// never from the answers (`rowOf`).
+// where it is (the section, the kind of the line it changes and that line as it was) and what it
+// is, so that a difference it makes is named by a row of the table of differences from the change
+// alone, never from the answers (`rowOf`), and each row says what it lets differ (`ROWS`).
 
 const C = "1234567890abcdef1234567890abcdef12345678";
 const H = "abcdef1234567890abcdef1234567890abcdef12";
@@ -27,12 +27,13 @@ export interface Request {
   lines: Line[];
 }
 
-/** A request with one change: where it is and what it is, the request's bytes, and its lines if they are still lines. */
+/** A request with one change: where it is (and the line it changes as it was, in latin1: `F` a flush, `D` a delim, empty for the framing) and what it is, the request's bytes, and its lines if they are still lines. */
 export interface Changed {
   kind: Kind;
   base: string;
   section: Section | "pkt";
   line: string;
+  text: string;
   change: string;
   body: Buffer;
   lines: Line[] | undefined;
@@ -50,11 +51,21 @@ const flush = (section: Section): Line => ({ bytes: "F", kind: "flush", section 
 
 const delim = (section: Section): Line => ({ bytes: "D", kind: "delim", section });
 
-/** The requests git sends, one of each shape: a push of a create, of a create and a delete, from a shallow clone; an ls-refs and a fetch as a clone sends them, a fetch still negotiating and a flush alone; a v0 clone, fetch and negotiation. */
+/** A create's command, with the capabilities git sends. */
+const CREATE = `${Z} ${C} refs/heads/x\0report-status agent=git/2.50.1\n`;
+
+/** A shallow clone's line, as it comes first in its push. */
+export const SHALLOW = `shallow ${H}\n`;
+
+/**
+ * The requests git sends, one of each shape: a push of a create, of a create and a delete, from a
+ * shallow clone (the create's command after its shallow line); an ls-refs and a fetch as a clone
+ * sends them, a fetch still negotiating and a flush alone; a v0 clone, fetch and negotiation.
+ */
 export const BASES: Request[] = [
-  { kind: "push", base: "a create", lines: [data(`${Z} ${C} refs/heads/x\0report-status agent=git/2.50.1\n`, "command", "push"), flush("push")] },
-  { kind: "push", base: "a create and a delete", lines: [data(`${Z} ${C} refs/heads/x\0report-status ofs-delta\n`, "command", "push"), data(`${C} ${Z} refs/heads/y\n`, "command", "push"), flush("push")] },
-  { kind: "push", base: "a shallow push", lines: [data(`shallow ${H}\n`, "shallow", "push"), data(`${Z} ${C} refs/heads/x\0report-status\n`, "command", "push"), flush("push")] },
+  { kind: "push", base: "a create", lines: [data(CREATE, "command", "push"), flush("push")] },
+  { kind: "push", base: "a create and a delete", lines: [data(`${Z} ${C} refs/heads/x\0report-status ofs-delta\n`, "command", "push"), data(`${C} ${Z} refs/heads/y\n`, "next command", "push"), flush("push")] },
+  { kind: "push", base: "a shallow push", lines: [data(SHALLOW, "shallow", "push"), data(CREATE, "command", "push"), flush("push")] },
   {
     kind: "v2",
     base: "an ls-refs",
@@ -121,18 +132,43 @@ const IDS: [string, (id: string) => string][] = [
   ["x", () => "x"], ["nothing", () => ""], ["the zero id", () => Z],
 ];
 
+/**
+ * The kind of line `v` is where a change puts it, in `section`, as its text makes it: so that a
+ * second change to it is named as the same change to a line of that kind. Among a v0 fetch's
+ * wants a want is a later one; a v2 request's head line, a capability unless it is a command or an
+ * object format; a negotiation's line, a have unless it is done.
+ */
+function kindOfPut(v: string, section: Section): string {
+  const starts = (prefix: string) => v.startsWith(prefix);
+
+  if (section === "push") return starts("shallow ") ? "shallow" : "command";
+
+  if (section === "head") return starts("command=") ? "command" : starts("object-format") ? "object-format" : "capability";
+
+  if (section === "wants") return "want";
+
+  if (section === "negotiation") return starts("done") ? "done" : "have";
+
+  if (starts("want ")) return "want";
+
+  if (starts("have ")) return "have";
+
+  return starts("ref-prefix ") ? "ref-prefix" : "argument";
+}
+
 /** `request` as it is, then every change to its lines that the differential reads: to each line, then to its pkt-lines' framing. */
 export function* changes(request: Request): Generator<Changed> {
   const { kind, base, lines } = request;
-  const at = (line: string, section: Section | "pkt", change: string, changed: Line[]): Changed => ({ kind, base, section, line, change, body: encoded(changed), lines: changed });
-  const raw = (change: string, body: Buffer): Changed => ({ kind, base, section: "pkt", line: "pkt", change, body, lines: undefined });
+  const at = (line: string, section: Section | "pkt", change: string, changed: Line[], text = ""): Changed => ({ kind, base, section, line, text, change, body: encoded(changed), lines: changed });
+  const raw = (change: string, body: Buffer): Changed => ({ kind, base, section: "pkt", line: "pkt", text: "", change, body, lines: undefined });
+  const textOf = (l: Line) => (l.bytes === "F" || l.bytes === "D" ? l.bytes : l.bytes.toString("latin1"));
 
   yield at("none", "pkt", "none", lines);
 
   for (const [i, line] of lines.entries()) {
-    const one = (change: string, ...replacing: Line[]) => at(line.kind, line.section, change, [...lines.slice(0, i), ...replacing, ...lines.slice(i + 1)]);
+    const one = (change: string, ...replacing: Line[]) => at(line.kind, line.section, change, [...lines.slice(0, i), ...replacing, ...lines.slice(i + 1)], textOf(line));
     const same = (bytes: Buffer): Line => ({ ...line, bytes });
-    const put = (v: string): Line => ({ bytes: utf8(v), kind: "put", section: line.section });
+    const put = (v: string): Line => ({ bytes: utf8(v), kind: kindOfPut(v, line.section), section: line.section });
 
     yield one("deleted");
     yield one("twice", line, line);
@@ -141,7 +177,7 @@ export function* changes(request: Request): Generator<Changed> {
 
     const next = lines[i + 1];
 
-    if (next !== undefined) yield at(line.kind, line.section, "swapped with the next", [...lines.slice(0, i), next, line, ...lines.slice(i + 2)]);
+    if (next !== undefined) yield at(line.kind, line.section, "swapped with the next", [...lines.slice(0, i), next, line, ...lines.slice(i + 2)], textOf(line));
 
     for (const v of VOCABULARY) {
       yield one(`${JSON.stringify(v)} before it`, put(v), line);
@@ -177,7 +213,7 @@ export function* changes(request: Request): Generator<Changed> {
 
       const second = /[0-9a-f]{40}/.exec(text.slice(id.index + 40));
 
-      if (second && line.kind === "command") {
+      if (second && (line.kind === "command" || line.kind === "next command")) {
         const j = id.index + 40 + second.index;
 
         for (const [name, made] of IDS.slice(0, 3)) yield one(`its second id ${name}`, same(Buffer.from(`${text.slice(0, j)}${made(second[0])}${text.slice(j + 40)}`, "latin1")));
@@ -186,7 +222,7 @@ export function* changes(request: Request): Generator<Changed> {
 
     if (line.kind === "first want" || line.kind === "want") for (const c of WANT_CAPABILITIES) yield one(`capabilities ${JSON.stringify(c)}`, same(utf8(`${text.slice(0, 45)}${c}\n`)));
 
-    if (line.kind === "command" && line.section === "push") {
+    if ((line.kind === "command" || line.kind === "next command") && line.section === "push") {
       const nul = text.indexOf("\0");
       const command = nul < 0 ? text.replace(/\n$/, "") : text.slice(0, nul);
       const after = Buffer.from(nul < 0 ? "\n" : text.slice(nul), "latin1");
@@ -233,14 +269,154 @@ export function* changes(request: Request): Generator<Changed> {
   }
 }
 
-// Which row of the table a difference belongs to, by the change that made it.
+// The rows of the table of differences, as request-differences.test.ts names them, and what each
+// lets differ.
 
+/**
+ * What a row lets differ between the TypeScript's reading and the Rust's: their outcomes, as
+ * `<the TypeScript's>/<the Rust's>`, each `read`, `refused` (for the input) or `limit`; the fields
+ * of what both read (a push's `commands` and `end`; a v2 request's `command`, a fetch's `wants`,
+ * `haves`, `done`, `ofs-delta`, `thin-pack` and `include-tag`, an ls-refs' `peel`, `symrefs`,
+ * `unborn` and `prefixes`, the refs it lists; a v0 fetch's `wants`, `negotiation`, `ofs-delta`
+ * and `framing`); and whether they may charge differently (`charges`).
+ */
+export interface Allowed {
+  outcomes?: string[];
+  fields?: string[];
+  charges?: true;
+}
+
+const TS_REFUSES = ["refused/read"];
+const RUST_REFUSES = ["read/refused"];
+
+// Rows of a push.
+const SHALLOW_PUSH = "a push from a shallow clone, its shallow line first";
+const IDS_UPPER = "a push whose ids are in uppercase";
+const NAME_SPACE = "a push naming a ref with a space";
+const NAME_UNICODE = "a push naming a ref with a Unicode space";
+const PUSH_FORMAT = "a push naming another object format";
+const PUSH_UNFLUSHED = "a push whose commands end without a flush";
+const NAME_NOT_UTF8 = "a push naming a ref that is not UTF-8";
+const PUSH_DELIM = "a push whose commands end at a delim";
+const PKT_TOO_LONG = "a pkt-line of 65,530 bytes, over the 65,523 git reads";
+
+// Rows of protocol v2.
+const CAPABILITY = "a capability grove does not advertise";
+const LS_UNKNOWN = "an argument ls-refs does not take";
+const FETCH_UNKNOWN = "an argument grove does not take: deepen";
+const TWO_COMMANDS = "two commands";
+const FLUSH_ALONE = "a flush alone";
+const V2_FORMAT = "another object format";
+const SECOND_DELIM = "a second delim";
+const V2_UNFLUSHED = "a request that ends without its flush";
+const LS_SPACE = "an argument with a space at its end";
+const FETCH_SPACE = "a fetch argument with a space at its start or end";
+const COMMAND_SPACE = "a command with a space at its start or end";
+const PREFIX_SPACE = "a ref-prefix with a space at its end";
+const EMPTY_PREFIX = "an empty ref-prefix beside another";
+const PREFIX_FF = "a ref-prefix that is not UTF-8, beside a ref named U+FFFD";
+const FETCH_NUL = "a line with a NUL in it";
+const LS_NUL = "an ls-refs argument with a NUL in it";
+const COMMAND_NUL = "a command with a NUL in it";
+const WANT_UPPER = "a want in uppercase";
+const WANT_AFTER = "a want of 60,000 hex digits, a commit's id first";
+const WANT_NOT_ID = "a want that is not an id";
+const HAVE_UPPER = "a have in uppercase";
+const HAVE_AFTER = "a have with bytes after its id";
+const HAVE_NOT_ID = "a have that is not an id";
+const RESPONSE_END = "a response end in the head";
+
+// Rows of protocol v0.
+const V0_SHALLOW = "v0: a shallow line among the wants";
+const LATER_WANT = "v0: side-band asked for on a later want";
+const NO_WANT = "v0: no want";
+const V0_WANT_UPPER = "v0: a want in uppercase";
+const V0_WANT_AFTER = "v0: a want with bytes after its id";
+const V0_WANT_NOT_ID = "v0: a want that is not an id";
+const WANTS_UNFLUSHED = "v0: wants that end without their flush";
+const JS_TRIMS = "v0: a want line JavaScript trims and git does not";
+const V0_WANT_NUL = "v0: a want line with a NUL in it";
+const CAPABILITY_VALUE = "v0: a capability with a value, or after a tab";
+const HAVES_UNFLUSHED = "v0: haves that end without a flush or done";
+const NO_HAVE = "v0: a negotiation line that is no have";
+const DONE_SPACE = "v0: done with a space at its start or end";
+const DONE_NUL = "v0: done with a NUL in it";
+const V0_HAVE_NOT_ID = "v0: a have that is not an id";
+const V0_DELIM = "v0: a delim, which git reads as a flush";
+const NOTHING_AFTER = "v0: wants and their flush, then nothing";
+const AFTER_DONE = "v0: lines after done";
+
+/**
+ * Each row a reading of a request can reach, and what it lets differ, as its line of the table
+ * says. Where the TypeScript reads a line the Rust stops before (a pkt-line too long, a push's
+ * lines after a delim, a v0 negotiation's after done or after no want), they also charge
+ * differently.
+ */
+export const ROWS = new Map<string, Allowed>([
+  [SHALLOW_PUSH, { outcomes: TS_REFUSES }],
+  [IDS_UPPER, { outcomes: TS_REFUSES }],
+  [NAME_SPACE, { outcomes: TS_REFUSES }],
+  [NAME_UNICODE, { outcomes: TS_REFUSES }],
+  [PUSH_FORMAT, { outcomes: RUST_REFUSES }],
+  [PUSH_UNFLUSHED, { outcomes: RUST_REFUSES }],
+  // The TypeScript decodes 0xff as U+FFFD: another name, as bytes and as text.
+  [NAME_NOT_UTF8, { fields: ["commands"] }],
+  // The TypeScript reads the delim as a line, and the lines after it, to its flush.
+  [PUSH_DELIM, { outcomes: TS_REFUSES, charges: true }],
+  // The TypeScript reads and charges the long line; the Rust refuses it before counting it.
+  [PKT_TOO_LONG, { outcomes: RUST_REFUSES, charges: true }],
+  [CAPABILITY, { outcomes: RUST_REFUSES }],
+  [LS_UNKNOWN, { outcomes: RUST_REFUSES }],
+  [FETCH_UNKNOWN, { outcomes: RUST_REFUSES }],
+  [TWO_COMMANDS, { outcomes: RUST_REFUSES }],
+  [FLUSH_ALONE, { outcomes: TS_REFUSES }],
+  [V2_FORMAT, { outcomes: RUST_REFUSES }],
+  [SECOND_DELIM, { outcomes: RUST_REFUSES }],
+  [V2_UNFLUSHED, { outcomes: RUST_REFUSES }],
+  [LS_SPACE, { outcomes: RUST_REFUSES }],
+  [FETCH_SPACE, { outcomes: RUST_REFUSES }],
+  [COMMAND_SPACE, { outcomes: RUST_REFUSES }],
+  [PREFIX_SPACE, { fields: ["prefixes"] }],
+  [EMPTY_PREFIX, { fields: ["prefixes"] }],
+  [PREFIX_FF, { fields: ["prefixes"] }],
+  [FETCH_NUL, { fields: ["done", "thin-pack", "ofs-delta", "include-tag"] }],
+  [LS_NUL, { fields: ["peel", "symrefs", "unborn", "prefixes"] }],
+  [COMMAND_NUL, { outcomes: TS_REFUSES }],
+  [WANT_UPPER, { fields: ["wants"] }],
+  [WANT_AFTER, { fields: ["wants"] }],
+  [WANT_NOT_ID, { outcomes: RUST_REFUSES }],
+  [HAVE_UPPER, { fields: ["haves"] }],
+  [HAVE_AFTER, { fields: ["haves"] }],
+  [HAVE_NOT_ID, { outcomes: RUST_REFUSES }],
+  [RESPONSE_END, { outcomes: RUST_REFUSES }],
+  [V0_SHALLOW, { outcomes: RUST_REFUSES }],
+  [LATER_WANT, { fields: ["ofs-delta", "framing"] }],
+  // The TypeScript reads the negotiation after no want, and finds done there.
+  [NO_WANT, { fields: ["negotiation"], charges: true }],
+  [V0_WANT_UPPER, { fields: ["wants"] }],
+  [V0_WANT_AFTER, { fields: ["wants", "ofs-delta", "framing"] }],
+  [V0_WANT_NOT_ID, { outcomes: RUST_REFUSES }],
+  [WANTS_UNFLUSHED, { outcomes: RUST_REFUSES }],
+  [JS_TRIMS, { outcomes: RUST_REFUSES, fields: ["ofs-delta", "framing"] }],
+  [V0_WANT_NUL, { fields: ["wants", "ofs-delta", "framing"] }],
+  [CAPABILITY_VALUE, { fields: ["ofs-delta", "framing"] }],
+  [HAVES_UNFLUSHED, { outcomes: RUST_REFUSES }],
+  [NO_HAVE, { outcomes: RUST_REFUSES }],
+  [DONE_SPACE, { outcomes: RUST_REFUSES }],
+  [DONE_NUL, { fields: ["negotiation"] }],
+  [V0_HAVE_NOT_ID, { outcomes: RUST_REFUSES }],
+  // The TypeScript reads the delim as a line among the wants, or the negotiation's, and reads on
+  // to the next flush: other wants, no done, and other charges.
+  // The Rust, as git, reads what follows it as the negotiation, and refuses a want there.
+  [V0_DELIM, { outcomes: RUST_REFUSES, fields: ["wants", "negotiation"], charges: true }],
+  // The TypeScript answers NAK, and refuses a packet cut short there.
+  [NOTHING_AFTER, { outcomes: TS_REFUSES, fields: ["negotiation"] }],
+  // The TypeScript reads the lines after done, to the next flush, and refuses what is no pkt-line.
+  [AFTER_DONE, { outcomes: TS_REFUSES, charges: true }],
+]);
 
 /** The bytes JavaScript's trim takes off a line, of ODD's: git takes off one newline, and nothing else. */
 const TRIMMED = new Set(["space", "tab", "CR", "newline", "vertical tab", "form feed", "U+00A0", "U+2028", "U+FEFF"]);
-
-/** Of those, the ones git's isspace counts, which ends a v0 capability as a space does. */
-const GIT_SPACE = new Set(["space", "tab", "CR", "newline"]);
 
 /** Of those, the ones JavaScript's \s counts and git does not: Unicode's. */
 const UNICODE_SPACE = new Set(["U+00A0", "U+2028", "U+FEFF"]);
@@ -263,279 +439,475 @@ function put(change: string): { line: string; place: boolean } | undefined {
   return m ? { line: JSON.parse(m[1] ?? '""'), place: m[2] === "in its place" } : undefined;
 }
 
-/** What a change made of a line's id. */
-function id(change: string): "case" | "after" | "not" | "zero" | undefined {
-  const m = /^its (?:second )?id (.+)$/.exec(change);
+/** What a change made of a line's id, and whether it was the line's first id or its second. */
+function id(change: string): { made: "case" | "after" | "space after" | "not" | "zero"; second: boolean } | undefined {
+  const m = /^its (second )?id (.+)$/.exec(change);
 
   if (!m) return undefined;
 
-  if (m[1] === "uppercase" || m[1] === "half uppercase") return "case";
+  const how = m[2] ?? "";
+  const made = how === "uppercase" || how === "half uppercase" ? "case" : how === "the zero id" ? "zero" : how === "a space and x after it" ? "space after" : ["a 41st digit", "an x after it", "a NUL after it", "0xff after it"].includes(how) ? "after" : "not";
 
-  if (m[1] === "the zero id") return "zero";
-
-  return ["a 41st digit", "an x after it", "a space and x after it", "a NUL after it", "0xff after it"].includes(m[1] ?? "") ? "after" : "not";
+  return { made, second: m[1] !== undefined };
 }
 
 const nul = (what: string) => what === "NUL" || what === "NUL and y";
 
-// The rows of the table, as request-differences.test.ts names them.
-const PKT_TOO_LONG = "a pkt-line of 65,530 bytes, over the 65,523 git reads";
+/** The capabilities a change gave a line, if it did. */
+function capabilities(change: string): string | undefined {
+  const m = /^capabilities (".*")$/.exec(change);
 
-/** A v2 line put among a request's head: how the head reads it. */
-function inHead(line: string): string | undefined {
-  if (line.startsWith("command=")) return "two commands";
+  return m ? JSON.parse(m[1] ?? '""') : undefined;
+}
 
-  if (line === "object-format=sha256\n" || line === "object-format\n") return "another object format";
+/** A push's line both read as a command, and a shallow line the Rust reads and the TypeScript refuses. */
+const PUSH_COMMANDS = [`${Z} ${C} refs/heads/z\n`, `${Z} ${C} refs/heads/z\0report-status\n`];
+const SHALLOW_LINES = [`shallow ${C}\n`, `shallow ${C}junk\n`];
+
+/** What follows a push's NUL that names another object format, as git's parse_feature_value finds it (PUSH_CAPABILITIES' others name sha1 first, none, or none at a word's start). */
+const OTHER_FORMAT = new Set(["report-status object-format=sha256", "object-format=sha256", "object-format", " object-format=sha256", "\tobject-format=sha256", "object-format=sha256x", "object-format=SHA1"]);
+
+/** The rows of a push. A change to the shallow push that leaves its shallow line first is judged against the push without it (`withoutShallowLine`), not named here. */
+function pushRow(c: Changed): string | undefined {
+  const o = odd(c.change);
+  const p = put(c.change);
+  const ids = id(c.change);
+  const command = c.line === "command" || c.line === "next command";
+
+  if (c.section === "pkt") {
+    // The flush cut to 3 bytes or fewer: no flush. Cut further, a line cut short, which both refuse.
+    if (c.change === "the last line dropped" || /^its last [1-4] bytes cut$/.test(c.change)) return PUSH_UNFLUSHED;
+
+    if (/^line \d+, a flush, as 0002$/.test(c.change)) return PUSH_DELIM;
+
+    // A line made long: the TypeScript reads it (a shallow line, and then refuses it), and charges it.
+    if (/^line \d+ of 65,524 bytes$/.test(c.change)) return PKT_TOO_LONG;
+
+    // Anything after the flush is the pack's; a length in uppercase both read.
+    return undefined;
+  }
+
+  if (c.change === "a delim before it") return PUSH_DELIM;
+
+  if (c.line === "shallow") {
+    if (c.change === "swapped with the next" || c.change === "no newline") return SHALLOW_PUSH;
+
+    if (p) return SHALLOW_LINES.includes(p.line) || (!p.place && PUSH_COMMANDS.includes(p.line)) ? SHALLOW_PUSH : undefined;
+
+    // After its id the Rust reads nothing; before it, or inside it, the line is no shallow line.
+    if (o) return o.where === "end" ? SHALLOW_PUSH : undefined;
+
+    if (ids) return ids.made === "not" ? undefined : SHALLOW_PUSH;
+
+    return undefined;
+  }
+
+  if (c.line === "flush") {
+    if (c.change === "deleted") return PUSH_UNFLUSHED;
+
+    if (p?.place) return PUSH_COMMANDS.includes(p.line) ? PUSH_UNFLUSHED : undefined;
+
+    return p && SHALLOW_LINES.includes(p.line) ? SHALLOW_PUSH : undefined;
+  }
+
+  if (!command) return undefined;
+
+  if (p) return SHALLOW_LINES.includes(p.line) ? SHALLOW_PUSH : undefined;
+
+  if (c.change === "in uppercase") return IDS_UPPER;
+
+  // Ids of either case; the zero id is the same in both.
+  if (ids) return ids.made === "case" && (ids.second ? c.line === "command" : c.line === "next command") ? IDS_UPPER : undefined;
+
+  const caps = capabilities(c.change);
+
+  if (caps !== undefined) return OTHER_FORMAT.has(caps) ? PUSH_FORMAT : undefined;
+
+  if (c.change === "named with 0xff") return NAME_NOT_UTF8;
+
+  if (c.change.startsWith("named ")) {
+    const name: string = JSON.parse(c.change.slice(6));
+
+    if (/[\u00a0\u2028\u3000\ufeff]/u.test(name)) return NAME_UNICODE;
+
+    return name === "" || /[ \t\r\n\v\f]/.test(name) ? NAME_SPACE : undefined;
+  }
+
+  // At the end of a line with no capabilities, a byte goes into the name; with them, into them.
+  if (o?.where === "end" && !c.text.includes("\0")) {
+    if (UNICODE_SPACE.has(o.what)) return NAME_UNICODE;
+
+    if (TRIMMED.has(o.what)) return NAME_SPACE;
+
+    return o.what === "0xff" ? NAME_NOT_UTF8 : undefined;
+  }
+
+  return undefined;
+}
+
+/** A v2 line put among a request's head, before its command or after it, before its object format or after it: how the head reads it. */
+function inHead(line: string, beforeCommand: boolean, beforeSha1: boolean): string | undefined {
+  if (line === "command=fetch\n" || line === "command=ls-refs\n") return TWO_COMMANDS;
+
+  // Another command after the request's: the TypeScript reads the first. Before it, an unknown
+  // command both refuse.
+  if (line.startsWith("command=")) return beforeCommand ? undefined : TWO_COMMANDS;
+
+  // git keeps the last object format named: sha256 before the head's sha1 is read.
+  if (line === "object-format=sha256\n") return beforeSha1 ? undefined : V2_FORMAT;
+
+  if (line === "object-format\n") return V2_FORMAT;
 
   if (line === "agent=x\n" || line === "agent\n" || line === "object-format=sha1\n") return undefined;
 
-  return "a capability grove does not advertise";
+  return CAPABILITY;
 }
 
 /** A line put among an ls-refs' or a fetch's arguments: how the arguments read it. */
 function inArguments(line: string, command: "ls-refs" | "fetch"): string | undefined {
-  const taken = command === "ls-refs" ? ["peel\n", "symrefs\n", "unborn\n", "ref-prefix refs/heads/\n"] : ["done\n", "done", "thin-pack\n", "ofs-delta\n", "include-tag\n", "no-progress\n", `want 1234567890abcdef1234567890abcdef12345678\n`, `have abcdef1234567890abcdef1234567890abcdef12\n`];
+  const taken = command === "ls-refs" ? ["peel\n", "symrefs\n", "unborn\n", "ref-prefix refs/heads/\n"] : ["done\n", "done", "thin-pack\n", "ofs-delta\n", "include-tag\n", "no-progress\n", `want ${C}\n`, `have ${H}\n`];
 
   if (taken.includes(line)) return undefined;
 
-  if (command === "ls-refs" && line === "ref-prefix \n") return "an empty ref-prefix beside another";
+  if (command === "ls-refs" && line === "ref-prefix \n") return EMPTY_PREFIX;
 
-  if (command === "fetch" && line.startsWith("want  ")) return "a want that is not an id";
+  if (command === "fetch" && line.startsWith("want  ")) return WANT_NOT_ID;
 
-  return command === "ls-refs" ? "an argument ls-refs does not take" : "an argument grove does not take: deepen";
+  // A flush as a line's bytes, 0000, ends neither; 0001 is a line too.
+  return command === "ls-refs" ? LS_UNKNOWN : FETCH_UNKNOWN;
+}
+
+/** The rows of protocol v2. */
+function v2Row(c: Changed): string | undefined {
+  const o = odd(c.change);
+  const p = put(c.change);
+  const ids = id(c.change);
+  const command = c.base === "an ls-refs" ? "ls-refs" : "fetch";
+  const unknown = command === "ls-refs" ? LS_UNKNOWN : FETCH_UNKNOWN;
+  // The ls-refs and the done fetch name sha1 in their heads, at line 2.
+  const sha1 = c.base !== "a fetch negotiating";
+
+  if (c.change.endsWith("of 65,524 bytes")) return PKT_TOO_LONG;
+
+  // A flush alone, which the Rust answers with nothing, as no request at all; the TypeScript refuses both.
+  if (c.base === "the end") {
+    if (c.section === "pkt") return /^line \d+, a flush, as 0002$/.test(c.change) ? undefined : FLUSH_ALONE;
+
+    if (p) return p.place && (p.line === "command=fetch\n" || p.line === "command=ls-refs\n") ? V2_UNFLUSHED : undefined;
+
+    return ["deleted", "twice", "a flush before it"].includes(c.change) ? FLUSH_ALONE : undefined;
+  }
+
+  if (c.section === "pkt") {
+    if (/^(the last line dropped|its last [1-4] bytes cut|line \d+, a flush, as 0002)$/.test(c.change)) return V2_UNFLUSHED;
+
+    if (/^line \d+, a delim, as 0002$/.test(c.change)) return RESPONSE_END;
+
+    return undefined;
+  }
+
+  if (c.section === "head") {
+    if (c.line === "command") {
+      if (o && TRIMMED.has(o.what) && (o.where === "start" || o.where === "end")) return COMMAND_SPACE;
+
+      if (o && nul(o.what) && o.where === "end") return COMMAND_NUL;
+
+      if (c.change === "twice") return TWO_COMMANDS;
+
+      if (c.change === "a flush before it") return FLUSH_ALONE;
+
+      if (p?.place && p.line === "command=fetch\n" && command === "ls-refs") return FETCH_UNKNOWN;
+
+      if (p?.place && p.line === "command=ls-refs\n" && command === "fetch") return LS_UNKNOWN;
+
+      if (p && !p.place) return inHead(p.line, true, sha1);
+
+      return undefined;
+    }
+
+    if (c.line === "capability" || c.line === "object-format") {
+      const format = c.line === "object-format";
+
+      if (o?.where === "start" || c.change === "in uppercase") return CAPABILITY;
+
+      if (format && o && !(nul(o.what) && o.where === "end")) return V2_FORMAT;
+
+      if (c.change === "a delim before it" || (format && c.change === "swapped with the next")) return unknown;
+
+      // In the capability's place, before sha1; in the object format's, sha1 itself is gone.
+      if (p) return inHead(p.line, false, !(format && p.place));
+
+      return undefined;
+    }
+
+    // The delim between the head and the arguments, after the head's sha1.
+    if (c.change === "deleted" || c.change === "swapped with the next") return CAPABILITY;
+
+    if (c.change === "twice" || c.change === "a delim before it") return SECOND_DELIM;
+
+    if (p?.place) return inHead(p.line, false, false) ?? CAPABILITY;
+
+    if (p) return inHead(p.line, false, false);
+
+    return undefined;
+  }
+
+  // An argument, or the flush that ends them.
+  if (c.line === "flush") {
+    if (c.change === "deleted" || p?.place) return V2_UNFLUSHED;
+
+    if (c.change === "a delim before it") return SECOND_DELIM;
+
+    if (p) return inArguments(p.line, command);
+
+    return undefined;
+  }
+
+  if (c.change === "a delim before it") return SECOND_DELIM;
+
+  if (p) return inArguments(p.line, command);
+
+  if (c.change === "in uppercase") return unknown;
+
+  const prefix = c.text.slice("ref-prefix ".length, -1);
+
+  // A prefix of refs/heads/ and 0xff, which the TypeScript reads as the U+FFFD branch's.
+  if (c.change === "a prefix with 0xff") return prefix === "refs/heads/" ? PREFIX_FF : undefined;
+
+  if (c.change === "a prefix of U+FFFD" || c.change === "a prefix after two spaces") return undefined;
+
+  if (c.change === "an empty prefix") return EMPTY_PREFIX;
+
+  const want = c.line === "want";
+  const have = c.line === "have";
+
+  if (ids?.made === "case") return want ? WANT_UPPER : have ? HAVE_UPPER : undefined;
+
+  if (ids?.made === "after" || ids?.made === "space after") return want ? WANT_AFTER : have ? HAVE_AFTER : undefined;
+
+  if (ids?.made === "not") return want ? WANT_NOT_ID : have ? HAVE_NOT_ID : undefined;
+
+  if (ids?.made === "zero") return undefined;
+
+  const caps = capabilities(c.change);
+
+  // What a v0 want's id may be followed by, after a v2 want's: the TypeScript reads it into the id.
+  if (want && caps !== undefined) return caps === "" ? undefined : WANT_AFTER;
+
+  if (o === undefined) return undefined;
+
+  if (want || have) {
+    if (o.where === "space") return want ? WANT_NOT_ID : HAVE_NOT_ID;
+
+    if (o.where === "end" && !TRIMMED.has(o.what)) return want ? WANT_AFTER : HAVE_AFTER;
+
+    if (o.where === "start") return TRIMMED.has(o.what) ? (command === "fetch" ? FETCH_SPACE : undefined) : unknown;
+
+    return undefined;
+  }
+
+  if (c.line === "ref-prefix") {
+    if (o.where === "end" && TRIMMED.has(o.what)) return PREFIX_SPACE;
+
+    if (o.where === "end" && o.what === "0xff") return prefix === "refs/heads/" ? PREFIX_FF : undefined;
+
+    if (nul(o.what) && o.where !== "start") return LS_NUL;
+
+    if (o.where === "space" || (o.where === "end" && o.what === "x")) return undefined;
+  }
+
+  // git holds a line as a C string; the TypeScript, and the fetch's flags it reads, do not.
+  if (nul(o.what) && o.where === "end") return command === "ls-refs" ? LS_NUL : c.text === "no-progress\n" ? undefined : FETCH_NUL;
+
+  if (TRIMMED.has(o.what) && (o.where === "end" || o.where === "start")) return command === "ls-refs" ? LS_SPACE : FETCH_SPACE;
+
+  return unknown;
+}
+
+/** What follows a v0 want's id that is read differently, on the first want (whose capabilities the TypeScript reads) and on a later one (whose, it does not). */
+const FIRST_WANT_CAPABILITIES = new Map([
+  [" side-band-64k=1", CAPABILITY_VALUE],
+  [" side-band-64k\tofs-delta", CAPABILITY_VALUE],
+  [" ofs-delta=x", CAPABILITY_VALUE],
+  [" side-band-64k\0", V0_WANT_NUL],
+]);
+
+/** On a later want, after a first that asks for side-band-64k and ofs-delta: side-band alone the Rust reads as asked last. */
+const LATER_WANT_CAPABILITIES = new Map([[" side-band", LATER_WANT]]);
+
+/** A v0 want line's last word, if it is one of the capabilities both read. */
+const lastCapability = (text: string) => ["side-band", "side-band-64k", "ofs-delta"].includes(text.replace(/\n$/, "").split(" ").at(-1) ?? "");
+
+/** The rows of protocol v0. */
+function v0Row(c: Changed): string | undefined {
+  const o = odd(c.change);
+  const p = put(c.change);
+  const ids = id(c.change);
+  // A fetch's done comes after its negotiation's flush: neither reads it, nor anything after it.
+  const unread = c.base === "a fetch" && (c.line === "done" || c.line === "end" || (c.section === "pkt" && !/^line [0-4]\b/.test(c.change)));
+  // The first want's capabilities: a clone's ask for side-band-64k and ofs-delta, a fetch's for side-band and ofs-delta.
+  const firstAsks = c.base !== "a negotiation";
+
+  if (unread) return undefined;
+
+  if (c.change.endsWith("of 65,524 bytes")) return PKT_TOO_LONG;
+
+  // A flush or a delim after a clone's done.
+  if (c.line === "end" && c.change !== "the last line dropped") return c.base === "a clone" ? AFTER_DONE : undefined;
+
+  if (c.section === "pkt") {
+    // A flush as 0002 ends the section as the flush did; the TypeScript reads it as a line, and
+    // reads on, to a done (a clone's, a fetch's) it would not have read. A negotiation has none.
+    if (/^line \d+, a flush, as 0002$/.test(c.change)) return c.base === "a negotiation" ? undefined : V0_DELIM;
+
+    // A clone's done cut short, or dropped: a negotiation of nothing.
+    if (c.base === "a clone") return /^(the last line dropped|its last \d bytes cut)$/.test(c.change) ? NOTHING_AFTER : c.change === "a length of 3 after it" ? AFTER_DONE : undefined;
+
+    // A negotiation's flush cut short or dropped; cut further, its one have cut short, which is no
+    // negotiation to git and the Rust.
+    if (/^(the last line dropped|its last [1-4] bytes cut)$/.test(c.change)) return HAVES_UNFLUSHED;
+
+    return /^its last [5-6] bytes cut$/.test(c.change) ? NOTHING_AFTER : undefined;
+  }
+
+  if (c.change === "a delim before it") return V0_DELIM;
+
+  if (c.section === "wants") {
+    const first = c.line === "first want";
+
+    if (c.line === "flush") {
+      if (c.change === "deleted" || p?.place) return c.base === "a clone" ? WANTS_UNFLUSHED : V0_SHALLOW;
+
+      if (c.change === "swapped with the next") return V0_SHALLOW;
+
+      if (p) return p.line.startsWith("want ") && !p.line.startsWith("want  ") ? undefined : p.line.startsWith("want  ") ? V0_WANT_NOT_ID : V0_SHALLOW;
+
+      return undefined;
+    }
+
+    if (c.change === "deleted" || c.change === "swapped with the next") {
+      if (!first) return c.change === "swapped with the next" ? NO_HAVE : undefined;
+
+      return c.base === "a clone" ? (c.change === "swapped with the next" ? LATER_WANT : undefined) : NO_WANT;
+    }
+
+    if (c.change === "a flush before it") return first ? NO_WANT : NO_HAVE;
+
+    if (c.change === "in uppercase") return V0_SHALLOW;
+
+    if (p) {
+      if (p.line.startsWith("want  ")) return V0_WANT_NOT_ID;
+
+      if (!p.line.startsWith("want ")) return V0_SHALLOW;
+
+      // A want before the first, whose capabilities the TypeScript then does not read.
+      return first && !p.place && firstAsks ? LATER_WANT : undefined;
+    }
+
+    if (ids?.made === "case") return V0_WANT_UPPER;
+
+    if (ids?.made === "not") return V0_WANT_NOT_ID;
+
+    if (ids?.made === "after") return c.change.endsWith("a NUL after it") ? V0_WANT_NUL : V0_WANT_AFTER;
+
+    if (ids !== undefined) return undefined;
+
+    const caps = capabilities(c.change);
+
+    if (caps !== undefined) {
+      if (caps !== "" && !caps.startsWith(" ")) return V0_WANT_AFTER;
+
+      return (first ? FIRST_WANT_CAPABILITIES : LATER_WANT_CAPABILITIES).get(caps);
+    }
+
+    if (o === undefined) return undefined;
+
+    if (o.where === "start") return TRIMMED.has(o.what) ? JS_TRIMS : V0_SHALLOW;
+
+    if (o.where === "space") return V0_WANT_NOT_ID;
+
+    if (o.where !== "end") return undefined;
+
+    // At the end of a want of no capabilities, a byte after its id; of some, after the last.
+    const bare = !c.text.includes(" ", 5);
+
+    if (nul(o.what)) return bare || lastCapability(c.text) ? V0_WANT_NUL : undefined;
+
+    if (TRIMMED.has(o.what) && !["space", "tab", "CR", "newline"].includes(o.what)) return !bare && lastCapability(c.text) ? JS_TRIMS : undefined;
+
+    return bare && !TRIMMED.has(o.what) ? V0_WANT_AFTER : undefined;
+  }
+
+  // The negotiation: done ends it, and what follows done only the TypeScript reads.
+  const done = p !== undefined && (p.line === "done\n" || p.line === "done");
+
+  if (c.line === "flush") {
+    if (c.change === "swapped with the next") return c.base === "a fetch" ? AFTER_DONE : undefined;
+
+    if (c.change === "deleted") return c.base === "a negotiation" ? HAVES_UNFLUSHED : undefined;
+
+    // In the flush's place: done, then a fetch's own done; or a have, and the end of a negotiation.
+    if (p?.place && done) return c.base === "a fetch" ? AFTER_DONE : undefined;
+
+    if (p?.place) return p.line.startsWith("have ") ? (c.base === "a negotiation" ? HAVES_UNFLUSHED : undefined) : NO_HAVE;
+
+    if (p) return done ? AFTER_DONE : p.line.startsWith("have ") ? undefined : NO_HAVE;
+
+    return undefined;
+  }
+
+  if (c.line === "done") {
+    if (c.change === "deleted") return NOTHING_AFTER;
+
+    if (c.change === "twice") return AFTER_DONE;
+
+    if (p) {
+      if (done) return p.place ? undefined : AFTER_DONE;
+
+      // In done's place a have: haves, then the end.
+      return p.line.startsWith("have ") ? (p.place ? HAVES_UNFLUSHED : undefined) : NO_HAVE;
+    }
+
+    if (c.change === "in uppercase") return NO_HAVE;
+
+    if (o === undefined) return undefined;
+
+    if (TRIMMED.has(o.what) && (o.where === "end" || o.where === "start")) return DONE_SPACE;
+
+    if (nul(o.what) && o.where === "end") return DONE_NUL;
+
+    return NO_HAVE;
+  }
+
+  // A have.
+  if (c.change === "deleted" || c.change === "twice" || c.change === "swapped with the next" || c.change === "a flush before it") return undefined;
+
+  if (p) return done ? AFTER_DONE : p.line.startsWith("have ") ? undefined : NO_HAVE;
+
+  if (c.change === "in uppercase") return NO_HAVE;
+
+  if (ids?.made === "not") return V0_HAVE_NOT_ID;
+
+  if (ids !== undefined || o === undefined) return undefined;
+
+  return o.where === "space" ? V0_HAVE_NOT_ID : o.where === "start" ? NO_HAVE : undefined;
 }
 
 /** The row of the table of differences a request the two read differently belongs to, by the change made to it; undefined if none does. */
 export function rowOf(c: Changed): string | undefined {
-  const o = odd(c.change);
-  const p = put(c.change);
-  const ids = id(c.change);
-
-  if (c.change.endsWith("of 65,524 bytes")) return PKT_TOO_LONG;
-
-  if (c.kind === "push") {
-    if (c.base === "a shallow push" || c.line === "shallow" || p?.line.startsWith("shallow ")) return "a push from a shallow clone, its shallow line first";
-
-    if (ids === "case" || c.change === "in uppercase") return "a push whose ids are in uppercase";
-
-    if (/^capabilities .*object-format/.test(c.change) || p?.line.includes("object-format")) return "a push naming another object format";
-
-    if (c.change === "named with 0xff" || o?.what === "0xff") return "a push naming a ref that is not UTF-8";
-
-    if (/^named ".*(\\u00a0|\\u2028|\\u3000|\\ufeff|\u00a0|\u2028|\u3000|\ufeff)/.test(c.change) || (o && UNICODE_SPACE.has(o.what))) return "a push naming a ref with a Unicode space";
-
-    if (/^named "(refs\/heads\/a[ \\]|")/.test(c.change) || (o && TRIMMED.has(o.what))) return "a push naming a ref with a space";
-
-    if (c.section === "pkt" || (c.line === "flush" && (c.change === "deleted" || p?.place))) return "a push whose commands end without a flush";
-
-    return undefined;
-  }
-
-  if (c.kind === "v2") {
-    const command = c.base === "an ls-refs" ? "ls-refs" : "fetch";
-    const unknown = command === "ls-refs" ? "an argument ls-refs does not take" : "an argument grove does not take: deepen";
-
-    if (c.base === "the end") return p?.place ? "a request that ends without its flush" : ["twice", "a flush before it"].includes(c.change) || c.section === "pkt" ? "a flush alone" : undefined;
-
-    if (c.section === "pkt") {
-      if (/^(the last line dropped|its last [1-4] bytes cut|line \d+, a flush, as 0002)$/.test(c.change)) return "a request that ends without its flush";
-
-      return undefined;
-    }
-
-    if (c.section === "head") {
-      if (c.line === "command") {
-        if (o && TRIMMED.has(o.what) && (o.where === "start" || o.where === "end")) return "a command with a space at its start or end";
-
-        if (o && nul(o.what) && o.where === "end") return "a command with a NUL in it";
-
-        if (c.change === "twice") return "two commands";
-
-        if (c.change === "a flush before it") return "a flush alone";
-
-        if (p?.place && p.line === "command=fetch\n" && command === "ls-refs") return "an argument grove does not take: deepen";
-
-        if (p?.place && p.line === "command=ls-refs\n" && command === "fetch") return "an argument ls-refs does not take";
-
-        if (p && !p.place) return inHead(p.line);
-
-        return undefined;
-      }
-
-      if (c.line === "capability" || c.line === "object-format") {
-        if (o?.where === "start" || c.change === "in uppercase") return "a capability grove does not advertise";
-
-        if (c.line === "object-format" && o && !(nul(o.what) && o.where === "end")) return "another object format";
-
-        if (c.change === "a delim before it" || (c.line === "object-format" && c.change === "swapped with the next")) return unknown;
-
-        if (p) return inHead(p.line);
-
-        return undefined;
-      }
-
-      // The delim between the head and the arguments.
-      if (c.change === "deleted" || c.change === "swapped with the next") return "a capability grove does not advertise";
-
-      if (c.change === "twice" || c.change === "a delim before it") return "a second delim";
-
-      if (p) return inHead(p.line) ?? "a capability grove does not advertise";
-
-      return undefined;
-    }
-
-    // An argument, or the flush that ends them.
-    if (c.line === "flush") {
-      if (c.change === "deleted" || p?.place) return "a request that ends without its flush";
-
-      if (c.change === "a delim before it") return "a second delim";
-
-      if (p) return inArguments(p.line, command);
-
-      return undefined;
-    }
-
-    if (c.change === "a delim before it") return "a second delim";
-
-    if (p) return inArguments(p.line, command);
-
-    if (c.change === "in uppercase") return unknown;
-
-    if (c.change === "a prefix with 0xff") return "a ref-prefix that is not UTF-8, beside a ref named U+FFFD";
-
-    if (c.change === "an empty prefix") return "an empty ref-prefix beside another";
-
-    const want = c.line === "want";
-    const have = c.line === "have";
-
-    if (ids === "case") return want ? "a want in uppercase" : have ? "a have in uppercase" : undefined;
-
-    if (ids === "after" || (want && c.change.startsWith("capabilities "))) return want ? "a want of 60,000 hex digits, a commit's id first" : have ? "a have with bytes after its id" : undefined;
-
-    if (ids === "not") return want ? "a want that is not an id" : have ? "a have that is not an id" : undefined;
-
-    if (o === undefined) return undefined;
-
-    if (want || have) {
-      if (o.where === "space") return want ? "a want that is not an id" : "a have that is not an id";
-
-      if (o.where === "end" && !TRIMMED.has(o.what)) return want ? "a want of 60,000 hex digits, a commit's id first" : "a have with bytes after its id";
-
-      if (o.where === "start") return TRIMMED.has(o.what) ? (command === "fetch" ? "a fetch argument with a space at its start or end" : undefined) : unknown;
-
-      return undefined;
-    }
-
-    if (c.line === "ref-prefix") {
-      if (o.where === "end" && TRIMMED.has(o.what)) return "a ref-prefix with a space at its end";
-
-      if (o.where === "end" && o.what === "0xff") return "a ref-prefix that is not UTF-8, beside a ref named U+FFFD";
-
-      if (nul(o.what)) return "an ls-refs argument with a NUL in it";
-    }
-
-    if (nul(o.what) && o.where === "end") return command === "ls-refs" ? "an ls-refs argument with a NUL in it" : "a line with a NUL in it";
-
-    if (TRIMMED.has(o.what) && (o.where === "end" || o.where === "start")) return command === "ls-refs" ? "an argument with a space at its end" : "a fetch argument with a space at its start or end";
-
-    return unknown;
-  }
-
-  // Protocol v0.
-  const firstWantFlush = c.section === "wants" && c.line === "flush";
-
-  if (c.section === "pkt") {
-    if (/^line \d+, a flush, as 0002$/.test(c.change)) return "v0: a delim, which git reads as a flush";
-
-    if (/^(the last line dropped|its last \d bytes cut)$/.test(c.change)) return "v0: haves that end without a flush or done";
-
-    return undefined;
-  }
-
-  if (c.change === "a delim before it") return "v0: a delim, which git reads as a flush";
-
-  if (c.section === "wants") {
-    const unflushed = c.base === "a clone" ? "v0: wants that end without their flush" : "v0: a shallow line among the wants";
-
-    if (firstWantFlush) {
-      if (c.change === "deleted" || p?.place) return unflushed;
-
-      if (c.change === "swapped with the next") return "v0: a shallow line among the wants";
-
-      if (p) return p.line.startsWith("want ") && !p.line.startsWith("want  ") ? undefined : p.line.startsWith("want  ") ? "v0: a want that is not an id" : "v0: a shallow line among the wants";
-
-      return undefined;
-    }
-
-    const first = c.line === "first want";
-
-    if (c.change === "deleted" || c.change === "swapped with the next") return first && c.base !== "a clone" ? "v0: no want" : first ? "v0: side-band asked for on a later want" : c.change === "swapped with the next" ? "v0: a negotiation line that is no have" : undefined;
-
-    if (c.change === "a flush before it") return first ? "v0: no want" : "v0: a negotiation line that is no have";
-
-    if (c.change === "in uppercase") return "v0: a shallow line among the wants";
-
-    if (p) return p.line.startsWith("want  ") ? "v0: a want that is not an id" : p.line.startsWith("want ") ? (first && !p.place ? "v0: side-band asked for on a later want" : undefined) : "v0: a shallow line among the wants";
-
-    if (ids === "case") return "v0: a want in uppercase";
-
-    if (ids === "not") return "v0: a want that is not an id";
-
-    if (ids === "after") return c.change.endsWith("a NUL after it") ? "v0: a want line with a NUL in it" : "v0: a want with bytes after its id";
-
-    const caps = /^capabilities (".*")$/.exec(c.change);
-
-    if (caps) {
-      const text: string = JSON.parse(caps[1] ?? '""');
-
-      if (!text.startsWith(" ")) return "v0: a want with bytes after its id";
-
-      if (!first) return "v0: side-band asked for on a later want";
-
-      if (text.includes("\0")) return "v0: a want line with a NUL in it";
-
-      if (text.includes("=") || text.includes("\t")) return "v0: a capability with a value, or after a tab";
-
-      return undefined;
-    }
-
-    if (o === undefined) return undefined;
-
-    if (o.where === "start") return TRIMMED.has(o.what) ? "v0: a want line JavaScript trims and git does not" : "v0: a shallow line among the wants";
-
-    if (o.where === "space") return "v0: a want that is not an id";
-
-    if (o.where === "end") {
-      if (nul(o.what)) return "v0: a want line with a NUL in it";
-
-      if (TRIMMED.has(o.what) && !GIT_SPACE.has(o.what)) return "v0: a want line JavaScript trims and git does not";
-
-      // After a want's id, where nothing follows it.
-      if (!TRIMMED.has(o.what)) return first && c.base !== "a negotiation" ? undefined : "v0: a want with bytes after its id";
-    }
-
-    return undefined;
-  }
-
-  // The negotiation.
-  if (c.line === "flush" || c.change === "deleted") return c.change === "deleted" || p?.place ? (p && !p.line.startsWith("have ") && !p.line.startsWith("done") ? "v0: a negotiation line that is no have" : "v0: haves that end without a flush or done") : p ? "v0: a negotiation line that is no have" : undefined;
-
-  // A have in place of the last line, done: the negotiation ends with neither.
-  if (p?.place && p.line.startsWith("have ") && c.line === "done") return "v0: haves that end without a flush or done";
-
-  if (p) return p.line.startsWith("have ") || p.line.startsWith("done") ? undefined : "v0: a negotiation line that is no have";
-
-  if (c.change === "in uppercase") return "v0: a negotiation line that is no have";
-
-  if (ids === "not") return "v0: a have that is not an id";
-
-  if (o === undefined) return undefined;
-
-  if (c.line === "have") return o.where === "space" ? "v0: a have that is not an id" : o.where === "start" ? "v0: a negotiation line that is no have" : undefined;
-
-  if (TRIMMED.has(o.what) && (o.where === "end" || o.where === "start")) return "v0: done with a space at its start or end";
-
-  if (nul(o.what) && o.where === "end") return "v0: done with a NUL in it";
-
-  return "v0: a negotiation line that is no have";
+  if (c.kind === "push") return pushRow(c);
+
+  return c.kind === "v2" ? v2Row(c) : v0Row(c);
+}
+
+/** The shallow push's shallow line, as a pkt-line. */
+const SHALLOW_PKT = encoded([data(SHALLOW, "shallow", "push")]);
+
+/**
+ * A change to the shallow push that leaves its shallow line first, as the push without that line:
+ * the Rust checks the line and skips it, and must read the rest as it reads it alone, the line
+ * counted beside it; the TypeScript refuses it. Undefined for any other request.
+ */
+export function withoutShallowLine(c: Changed): Buffer | undefined {
+  return c.kind === "push" && c.base === "a shallow push" && c.body.subarray(0, SHALLOW_PKT.length).equals(SHALLOW_PKT) ? c.body.subarray(SHALLOW_PKT.length) : undefined;
 }
