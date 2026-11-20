@@ -7,14 +7,19 @@
 //! - an id is handed out once at most, and never more at a time than the step allowed;
 //! - an answer for an id not out is refused as unasked, and one for an id out is not;
 //! - after any error the walk is broken: a step, an answer and `reached` are refused;
-//! - once done, every id handed out is reached; before, `reached` is refused;
+//! - once done, every id handed out is reached; before, `reached` and `ids` are refused;
+//! - once done, `ids` lists the ids reached in id order, those handed out as asked for and
+//!   the rest as only met;
+//! - over everything, once done, every id a body read names to be followed (a commit's tree
+//!   and parents, a tag's object, a tree's directory) was handed out, even one met before as
+//!   a file;
 //! - the walk ends within the steps the input allows: a step that waits has ids out.
 //!
 //! This file may panic: a panic here is the fuzzer's finding.
 #![no_main]
 
 use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, WalkError};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Seen, WalkError};
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeSet;
 
@@ -47,6 +52,17 @@ impl<'a> Bytes<'a> {
 
         self.0 = rest;
         taken
+    }
+}
+
+/// The ids `body` makes of `kind` and `mask` names to be followed; none for raw bytes, whose
+/// names are not known here.
+fn followed(kind: u8, mask: u8) -> Vec<ObjectId> {
+    match kind % 4 {
+        0 => [pool(mask)].into_iter().chain(picked(mask)).collect(),
+        1 => vec![pool(mask >> 2)],
+        2 => picked(mask).into_iter().step_by(4).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -105,6 +121,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut handed: BTreeSet<ObjectId> = BTreeSet::new();
     let mut out: Vec<ObjectId> = Vec::new();
+    let mut follow: BTreeSet<ObjectId> = BTreeSet::new();
     let mut done = false;
 
     'walk: for _ in 0..256 {
@@ -150,7 +167,13 @@ fuzz_target!(|data: &[u8]| {
             };
 
             match reach.answer(id, found) {
-                Ok(()) => assert!(asked, "{id} answered though not out"),
+                Ok(()) => {
+                    assert!(asked, "{id} answered though not out");
+
+                    if matches!(found, Found::Body(..)) {
+                        follow.extend(followed(kind, mask));
+                    }
+                }
                 Err(WalkError::Unasked { id: e }) => {
                     assert!(!asked && e == id, "{id} refused though out");
                     return broken(&mut reach);
@@ -173,6 +196,36 @@ fuzz_target!(|data: &[u8]| {
             Err(e) => assert!(!done && e == WalkError::Unfinished, "{id}: {e:?}"),
         }
     }
+
+    let ids: Vec<(ObjectId, Seen)> = match reach.ids() {
+        Ok(ids) => ids.collect(),
+        Err(e) => {
+            assert!(!done && e == WalkError::Unfinished, "ids: {e:?}");
+            return;
+        }
+    };
+
+    assert!(done, "ids before the walk was done");
+    assert!(ids.windows(2).all(|w| w[0].0 < w[1].0), "ids out of order");
+
+    for &(id, seen) in &ids {
+        assert_eq!(reach.reached(&id), Ok(true), "{id} listed and not reached");
+        assert_eq!(seen == Seen::Asked, handed.contains(&id), "{id}: {seen:?}");
+    }
+
+    for id in (0..POOL as u8).map(pool) {
+        assert_eq!(
+            reach.reached(&id),
+            Ok(ids.iter().any(|(i, _)| *i == id)),
+            "{id} reached and not listed"
+        );
+    }
+
+    if scope == Scope::Everything {
+        for id in &follow {
+            assert!(handed.contains(id), "{id} named to be followed and never handed out");
+        }
+    }
 });
 
 /// Checks that a walk that returned an error is broken for good.
@@ -183,4 +236,5 @@ fn broken(reach: &mut Reach) {
     assert_eq!(reach.answer(id, Found::Missing), Err(WalkError::Broken));
     assert_eq!(reach.tips(&[id]), Err(WalkError::Broken));
     assert_eq!(reach.reached(&id), Err(WalkError::Broken));
+    assert_eq!(reach.ids().err(), Some(WalkError::Broken));
 }
