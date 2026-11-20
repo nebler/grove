@@ -496,7 +496,10 @@ for (const { name, api: binding, code } of bindings) {
       const calls = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.work(), () => walk.close(), () => walk.answer(5 as never)];
 
       assert.deepEqual(calls.map(thrownBy), calls.map(() => dead));
-      assert.deepEqual([...new api.ReachWalk(WIDE, packed([])).reached(packed([]))], []);
+      // The fresh instance walks: with no targets, done at once.
+      const anew = new api.ReachWalk(WIDE, packed([]));
+
+      assert.deepEqual([anew.tips(packed([])), anew.step(400), [...anew.reached(packed([]))]], [true, "done", []]);
     });
   });
 }
