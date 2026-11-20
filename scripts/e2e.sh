@@ -12,10 +12,6 @@ R=r$RANDOM
 # A namespace per run, so listing it shows only this run's repos.
 NS=e2e-$R
 PASS=0; FAIL=0
-# Under both, the requests this run sends that the TypeScript and the Rust read differently, on
-# purpose (rows of docs/development.md's table): the last check expects exactly these, counted
-# in grove's log from this run's start.
-ON_PURPOSE=0; RUN_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 api() { podman exec -e TIMES=${TIMES:-1} -e B64=${B64:-0} -w /w/packages/rivet $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
 # grove's log lines (logfmt): the last one with msg="$1" in the last 30 s, and a field of it.
@@ -37,18 +33,9 @@ wait_up() {
   done
   sleep 2
 }
-# What ran where: dev.sh writes the synced commit to .revision. The format layer is the one in
-# force, from grove's start line ("format rust (the default)", "format ts: the addon is not
-# built"): with GROVE_FORMAT unset it depends on whether the addon loaded. FORMAT is its mode.
-# Read from the container's last start on: an earlier start's line would name another layer.
-STARTED=$(podman inspect -f '{{.State.StartedAt.Format "2006-01-02T15:04:05Z07:00"}}' $C) || { echo "no container $C: start grove with scripts/dev.sh" >&2; exit 2; }
-SHOWN=$(podman logs --since "$STARTED" $C 2>/dev/null | sed -n 's/^grove: git on .*\.git, format //p' | tail -1)
-FORMAT=${SHOWN%%[ :]*}
-case "$FORMAT" in
-  ts|rust|both) ;;
-  *) echo "grove's start line names no format layer: restart it with scripts/dev.sh" >&2; exit 2 ;;
-esac
-echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), format $SHOWN, on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
+# What ran where: dev.sh writes the synced commit to .revision.
+podman inspect "$C" >/dev/null 2>&1 || { echo "no container $C: start grove with scripts/dev.sh" >&2; exit 2; }
+echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
 cd "$W"
 
 echo "== create"
@@ -98,26 +85,16 @@ git -C shallow push "$(url $SHT $SH)" HEAD:refs/heads/from-shallow > shallow.log
 # Sent: git names the remote it pushed to ("To ..."), or the HTTP status it was refused with.
 SHALLOW_SENT=no; [ -s shallow/.git/shallow ] && grep -q "^To \|RPC failed" shallow.log && SHALLOW_SENT=yes
 check "a shallow clone of the source, a commit on it, and its push sent to grove" '[ $SHALLOW_SENT = yes ]'
-# The client names the commit its history is cut at in a shallow line before its command. The
-# TypeScript reads that line as a command and refuses the push (400); the Rust reads it as git's
-# receive-pack does, and the store's walk finds the history whole.
-case $FORMAT in
-  # The refs are listed first, and must be: an absence a failed listing would also pass.
-  ts) check "a push from a shallow clone (ts): refused as a protocol error, nothing moves" 'grep -q "400" shallow.log && git ls-remote "$(url $SHT $SH)" > shallow-refs.txt && ! grep -q refs/heads/from-shallow shallow-refs.txt' ;;
-  *) if [ $SHALLOW_SENT = yes ]; then ON_PURPOSE=$((ON_PURPOSE + 1)); fi
-     git clone -q "$(url $SHT $SH)" shallow-full 2>&1 | tail -1; git -C shallow-full fetch -q origin from-shallow 2>/dev/null
-     check "a push from a shallow clone ($FORMAT): taken, and a full clone of it passes git fsck --strict" '[ "$(git ls-remote "$(url $SHT $SH)" refs/heads/from-shallow | cut -f1)" = "$(git -C shallow rev-parse HEAD)" ] && git -C shallow-full fsck --full --strict >/dev/null 2>&1 && [ "$(git -C shallow-full rev-parse FETCH_HEAD)" = "$(git -C shallow rev-parse HEAD)" ]' ;;
-esac
-# git takes a ref name of any bytes git's check allows; the store keys refs by string. The
-# TypeScript decodes 0xff as U+FFFD and makes that ref; the Rust refuses the ref with a reason.
+# The client names the commit its history is cut at in a shallow line before its command; grove
+# reads it as git's receive-pack does, and the store's walk finds the history whole.
+git clone -q "$(url $SHT $SH)" shallow-full 2>&1 | tail -1; git -C shallow-full fetch -q origin from-shallow 2>/dev/null
+check "a push from a shallow clone: taken, and a full clone of it passes git fsck --strict" '[ "$(git ls-remote "$(url $SHT $SH)" refs/heads/from-shallow | cut -f1)" = "$(git -C shallow rev-parse HEAD)" ] && git -C shallow-full fsck --full --strict >/dev/null 2>&1 && [ "$(git -C shallow-full rev-parse FETCH_HEAD)" = "$(git -C shallow rev-parse HEAD)" ]'
+# git takes a ref name of any bytes git's check allows; the store keys refs by string and refuses
+# a name that is not UTF-8 with a reason for that ref.
 (cd src && git push "$(url $SHT $SH)" "main:refs/heads/$(printf '\377')" > ../ff.log 2>&1)
 # Bytes, not characters: in a UTF-8 locale grep's . matches no byte ff.
 FF=$(printf '\377'); FFFD=$(printf '\357\277\275')
-case $FORMAT in
-  ts) check "a push of a ref named with the byte ff (ts): made, as refs/heads/U+FFFD" 'git ls-remote "$(url $SHT $SH)" | grep -q "refs/heads/$FFFD"' ;;
-  *) if grep -q "^To " ff.log; then ON_PURPOSE=$((ON_PURPOSE + 1)); fi
-     check "a push of a ref named with the byte ff ($FORMAT): refused for that ref, as a name that is not UTF-8, and no ref holds ff or U+FFFD" 'LC_ALL=C grep -aq "remote rejected.*ref name is not UTF-8" ff.log && git ls-remote "$(url $SHT $SH)" > ff-refs.txt && ! LC_ALL=C grep -aq "$FF\|$FFFD" ff-refs.txt' ;;
-esac
+check "a push of a ref named with the byte ff: refused for that ref, as a name that is not UTF-8, and no ref holds ff or U+FFFD" 'LC_ALL=C grep -aq "remote rejected.*ref name is not UTF-8" ff.log && git ls-remote "$(url $SHT $SH)" > ff-refs.txt && ! LC_ALL=C grep -aq "$FF\|$FFFD" ff-refs.txt'
 
 echo "== deltas: a pushed delta is sent back as a delta"
 DR=$R-delta; OUT=$(api $NS create $DR); DT=$(echo "$OUT" | field token)
@@ -220,7 +197,7 @@ ROC=$R-rocreate; ROT=$(api $NS create $ROC '{"readOnly":true}' | field token); O
 (git init -q -b main roc && cd roc && echo x > x && git add x && git commit -qm x && git push -q "$(url $ROT $ROC)" main > ../roc.log 2>&1); RC=$?
 check "a repo created read-only refuses the file API's commit and a push (403)" 'echo "$OUT" | grep -q read_only && [ $RC -ne 0 ] && grep -q 403 roc.log'
 
-echo "== a fetch's want/have walk (the Rust's under rust and both): an incremental fetch, and a want no ref reaches"
+echo "== a fetch's want/have walk: an incremental fetch, and a want no ref reaches"
 # Each check makes its own repository. The first fetch's have is the clone's tip, now 30 commits
 # below main and a merge: the walk reads down from the refs to find it (the acknowledgment), and
 # then finds the want among the refs.
@@ -337,8 +314,8 @@ OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
-# gc's marking (format/marked.ts, through the Rust under rust or both, as the first
-# line says): what only a tag reaches, or only a subdirectory, survives a gc that deletes a branch.
+# gc's marking (format/marked.ts): what only a tag reaches, or only a subdirectory, survives a gc
+# that deletes a branch.
 echo "== gc keeps what only a tag or a subdirectory reaches"
 KR=$R-keep; OUT=$(api $NS create $KR); KT=$(echo "$OUT" | field token)
 git init -q -b main keep && (cd keep && mkdir -p deep/er && echo only > deep/er/only && echo a > a && git add -A && git commit -qm a \
@@ -388,7 +365,7 @@ check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unr
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
-# In the meter's words in every mode: the Rust's reader counts against what the meter has left.
+# In the meter's words: the pack reader counts against what the meter has left.
 check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the request inflates to over 1024 MiB" bases.out'
 ZR=$R-thin; ZT=$(api $NS create $ZR | field token)
 hostile zeros 20 0 > z0.req; post $ZT $ZR receive-pack z0.req > z0.out; hostile zeros 20 20 > z1.req; post $ZT $ZR receive-pack z1.req > z1.out; rm -f z?.req
@@ -403,22 +380,10 @@ hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
 echo "not gzip" > nogz.req
 check "a body that isn't gzip: 400, for a fetch and a push" '[ "$(post $RQ $LR upload-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ] && [ "$(post $LT $LR receive-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ]'
-# 700 MiB for one reader, the TypeScript's or the Rust's: chosen in commit fe78952
-# (2026-11-17), which cites no run. The 13 runs e2e-result.txt has recorded since grew by 153 to
-# 252 MiB: the first (commit 29dd732, 2026-11-17) by 252, from 377 MiB before the hostile requests
-# to 629 after, the last (at a9f8032, commit 6029945, 2026-11-18) by 177, from 390 to 567; the
-# bound leaves room above them. A Mac cannot reproduce
-# it: crates/format-napi/scripts/hostile-memory.ts sends the same requests to a fresh process
-# through Repository.receive, which grows by more (about 1,018 MiB under ts), so only its ratios
-# between the modes carry over. Under both, the two read each request in turn, and the switch
-# keeps every base the Rust's reading was given until the TypeScript's has read them too, and
-# inflates each body the Rust hands on to compare it. On macOS (2026-11-19, three runs a mode, run
-# twice) a process's peak grew by 1,017 to 1,019 MiB under ts, 728 to 889 under rust and 1,797 to
-# 1,950 under both: at most 1.92 times the larger of the other two (1,950 / 1,017), and up to 2.3
-# times in earlier runs. So under both the bound is 700 times 2.4: 1,680.
-case $FORMAT in both) BOUND=1680 ;; *) BOUND=700 ;; esac
-H1=$(hwm); echo "   grove's peak memory under $FORMAT: $H0 MiB before, $H1 MiB after, bound $BOUND MiB"
-check "the server stayed up, and its peak memory grew by under $BOUND MiB ($FORMAT)" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt $BOUND ]'
+# 700 MiB leaves room above the server's runs (153 to 252 MiB growth recorded in e2e-result.txt).
+BOUND=700
+H1=$(hwm); echo "   grove's peak memory: $H0 MiB before, $H1 MiB after, bound $BOUND MiB"
+check "the server stayed up, and its peak memory grew by under $BOUND MiB" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt $BOUND ]'
 hostile dangling > dg.req; post $LT $LR receive-pack dg.req > dg.out
 check "a branch at a commit whose tree is missing: refused, no branch" 'grep -aq "ng refs/heads/dangling missing tree 1111" dg.out && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/dangling absent-refs.txt'
 hostile on-dangling > od.req; post $LT $LR receive-pack od.req > od.out
@@ -516,9 +481,7 @@ pushreq() { local line="0000000000000000000000000000000000000000 $GM2C refs/head
 pushreq step1 "$GM2C" "$(git -C gm2 rev-parse HEAD^{tree})" > gm2a.req; post $GM2T $GM2 receive-pack gm2a.req > gm2a.out
 pushreq step2 "$GM2B" > gm2b.req; post $GM2T $GM2 receive-pack gm2b.req > gm2b.out
 check "a .gitmodules pushed in two steps, its tree first: refused for the missing blob, no branch" 'grep -aq "ng refs/heads/step1 missing blob $GM2B" gm2a.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step1 absent-refs.txt'
-# The TypeScript names the submodule after the problem; the Rust (and both, which tells the Rust's) stops before it.
-case $FORMAT in ts) GM2WHY="disallowed submodule name: \.\./\.\./hooks" ;; *) GM2WHY="disallowed submodule name" ;; esac
-check "and its blob after, alone: read and refused ($FORMAT's words), no branch" 'grep -aq "ng refs/heads/step2 blob $GM2B: $GM2WHY$" gm2b.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step2 absent-refs.txt'
+check "and its blob after, alone: read and refused, no branch" 'grep -aq "ng refs/heads/step2 blob $GM2B: disallowed submodule name$" gm2b.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step2 absent-refs.txt'
 # As [path, content] pairs: RivetKit's CBOR (cbor-x) loses an object key named __proto__ on the way.
 OUT=$(api $NS/$GM commit '{"branch":"proto","changes":[["__proto__","hello"]],"message":"a file named __proto__"}'); OUT2=$(api $NS/$GM read proto __proto__)
 check "a file named __proto__ through the file API, as a [path, content] pair, is written like any other" '[ -n "$(echo "$OUT" | field commit)" ] && [ "$OUT2" = hello ]'
@@ -764,14 +727,6 @@ echo "== cleanup: every repo this run made is deleted"
 names() { api $NS list '{"limit":200}' | sed -n 's/.*"name": "\([^"]*\)".*/\1/p'; }
 for _ in 1 2 3; do for n in $(names); do api $NS delete "$n" >/dev/null; done; done
 check "the run's namespace lists no repo after deleting them all" '[ -z "$(names)" ]'
-
-if [ "$FORMAT" = both ]; then
-  echo "== format: the TypeScript and the Rust, run side by side"
-  # Each difference is a Node warning in grove's log (packages/store/src/format/switch.ts). This
-  # run sends some on purpose (ON_PURPOSE, counted above): exactly those, and no other.
-  DIFFS=$(podman logs --since "$RUN_START" $C 2>&1 | grep -c GROVE_FORMAT_DIFFERENCE)
-  check "grove logged the $ON_PURPOSE differences this run sends on purpose (a push from a shallow clone, a ref name that isn't UTF-8) and no other since the run began ($DIFFS)" '[ "$DIFFS" = "$ON_PURPOSE" ]'
-fi
 
 echo
 echo "passed $PASS, failed $FAIL"

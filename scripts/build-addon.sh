@@ -10,6 +10,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "build-addon.sh: cargo is not installed; install Rust to build the Node addon" >&2
+  exit 1
+fi
+
 OUT=grove-format.node
 
 case "${1:-}" in
