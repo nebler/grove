@@ -166,21 +166,47 @@ times Node's as measured here, so past the gate of 5 times the walk's design set
 `reached` (`packages/store/src/format/reached.ts`) for an id no ref reaches, so that the walk
 reads the whole history: a store of 51,000 commits (50,000 on main made by `git fast-import`, a
 side commit merged every 50th), pushed through `Repository.receive` into the tests' in-memory
-SQLite and saved, then read into a fresh process for each run. Each run walks once to warm the
-pages and the code, forces a GC, and times a second walk on a meter with no bound, sampling
-`process.memoryUsage()` every millisecond. A release build of the addon on an Apple M4 Pro, Node
-v24.22.0, the two modes run in turn, three runs each.
+SQLite and saved, then read into a fresh process for each run. `scripts/bench-walk.sh` runs it
+(`packages/store/scripts/walk-bench.ts` says how): it builds the release addon, then runs the two
+modes in turn, three runs each. Each run walks once to warm the pages and the code, then times a
+second walk on a meter with no bound, then walks a third time to measure what is held at its last
+statement. A release build of the addon on an Apple M4 Pro, Node v24.22.0.
 
-| | time | heap and external at the peak, above the start | RSS at the peak, above the start |
-|---|---|---|---|
-| TypeScript | 1,443 to 1,465 ms | 27.6 to 28.1 MiB | 2.8 to 14.3 MiB |
-| Rust | 1,497 to 1,540 ms | 7.3 to 7.7 MiB (the walk's own memory, which the addon tells V8 of, included) | 12.6 MiB |
+| | time | peak RSS of the process | held at the last statement | the Rust walk's own bytes |
+|---|---|---|---|---|
+| TypeScript | 1,455 to 1,459 ms | 248.3 to 249.2 MiB | 4.1 MiB | (none) |
+| Rust | 1,494 to 1,514 ms | 215.5 to 216.5 MiB | 0.2 MiB | 1.37 MiB |
 
-The time is the database's: both make the same lookups, about 50,000 of a commit or two a level
-(the history is nearly a line), and inflate each body with Node's zlib; the Rust's driver adds 3
-to 5 percent, its two crossings a lookup and the packing of each step's answers into one buffer,
-which this did not tell apart. What the Rust saves is the TypeScript's `Set` of
-hex strings. RSS moves with when V8 collects, and says less than the heap here.
+What each number is:
+
+- **time**: the second walk's wall time.
+- **peak RSS of the process**: `/usr/bin/time -l`'s maximum resident set size, for the whole
+  process. That includes the store read into memory (a database file of 29 MiB) and all three
+  walks, so it does not isolate the walk. In these runs the Rust's process peaked about 32 MiB
+  lower.
+- **held at the last statement**: the heap in use plus the external memory, after a forced
+  collection and the finalizers it queues (`--expose-gc`), as the walk's last statement starts,
+  above the same before the walk. For the TypeScript this is the walk's `Set` of 51,000 hex ids
+  and its levels.
+- **the Rust walk's own bytes**: Node 24's `process.memoryUsage()` does not count what the addon
+  tells V8 of (`napi_adjust_external_memory`): a walk of 1,000,000 refs raised RSS by 63 MiB and
+  `external` by 0.2 MiB. So the walk's own bytes are measured apart, as counted against its limit:
+  the least `maxBytes` the walk of this store finishes within, found by halving to 1 KiB, in a
+  process of its own. What the Rust holds when the walk ends is about 1.6 MiB (0.2 MiB of heap
+  and 1.37 MiB of its own), against 4.1 MiB for the TypeScript.
+
+The time is the database's: both make the same 100,001 statements (the refs, then a lookup and a
+read of bodies a level; the history is nearly a line) and inflate each body with Node's zlib. The
+Rust's driver adds 3 percent, its crossings and the packing of its answers. These are timings of a
+release build: a debug build of the addon makes the Rust's walk about 69% slower (2,516 to
+2,568 ms on this store). `scripts/dev.sh` deploys a release build.
+
+An earlier version of this section gave the heap and external memory at their peak, sampled every
+millisecond: 27.6 to 28.1 MiB for the TypeScript and 7.3 to 7.7 MiB for the Rust. Those could not
+be reproduced. The 1 ms timer never fires during a walk on an in-memory database, since nothing
+yields to timers. Sampling at each statement gives about 200 MiB for both, mostly garbage. The
+Rust's figure could not include its walk's own bytes, as it claimed. And 51,000 hex ids are about
+5 MiB, so a saving of 20 MiB was not plausible. The table above replaces them.
 
 ## Earlier runs
 
