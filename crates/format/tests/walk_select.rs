@@ -882,3 +882,42 @@ fn an_expansion_handed_in_a_page_of_one_id_at_a_time_makes_the_same_selection() 
     assert_eq!(paged.asked, whole.asked);
     assert_eq!(paged.selected, whole.selected);
 }
+
+#[test]
+fn a_directory_of_mode_040000_is_gone_into_as_git_goes_into_it() {
+    let mut store = Store::default();
+    let b = store.blob("b");
+    let d = store.tree(&[(FILE, "b", b)]);
+    let r = store.tree(&[("040000", "d", d)]);
+    let c = store.commit(r, &[], 1);
+
+    assert_eq!(
+        store.select(&[c], &[], false).unwrap().selected,
+        [c, r, d, b]
+    );
+}
+
+#[test]
+fn a_parent_and_a_tags_object_in_uppercase_hex_are_followed_as_git_reads_them() {
+    let mut store = Store::default();
+    let t = store.tree(&[]);
+    let p = store.commit(t, &[], 1);
+    let upper = p.to_string().to_uppercase();
+    let c = store.put(
+        ObjectType::Commit,
+        format!("tree {t}\nparent {upper}\ncommitter c <c> 2 +0000\n\nm\n").into_bytes(),
+    );
+    let tag = store.put(
+        ObjectType::Tag,
+        format!(
+            "object {}\ntype commit\ntag v\n\nm\n",
+            c.to_string().to_uppercase()
+        )
+        .into_bytes(),
+    );
+
+    assert_eq!(
+        store.select(&[tag], &[], false).unwrap().selected,
+        [tag, c, p, t]
+    );
+}
