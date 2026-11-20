@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fuzzes the crate's parsers, each target for a number of seconds (30 unless given).
 #
-#   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|all] [seconds]
+#   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|check|all] [seconds]
 #
 # pack feeds the pack reader packs real git made, changed, and the caller's answers; ingest
 # reads the same packs with the reader alone and with Ingest over it, lent and filled in, and
@@ -10,7 +10,8 @@
 # pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made; checks feeds the
 # object checks and the request parsers raw bytes, from objects, special files and requests;
 # reach drives the walk with answers the bytes choose, from nothing, or gc over a store the bytes
-# choose, its verdicts judged by a traversal of that store.
+# choose, its verdicts judged by a traversal of that store; check drives a push's check over
+# graphs and answers the bytes choose, its verdicts judged by a check written the plain way.
 # With no target, or `all`, each runs in turn.
 #
 # Needs cargo-fuzz and the nightly toolchain named below (`rustup toolchain install` it): the
@@ -120,7 +121,7 @@ run() {
       pack | ingest) seed_pack "$corpus" ;;
       parsers) seed_parsers ;;
       checks) seed_checks ;;
-      roundtrip | reach) mkdir -p "$corpus" ;;
+      roundtrip | reach | check) mkdir -p "$corpus" ;;
     esac
   fi
 
@@ -129,7 +130,7 @@ run() {
 }
 
 case $TARGET in
-  all) for t in pack ingest roundtrip parsers checks reach; do run "$t"; done ;;
-  pack | ingest | roundtrip | parsers | checks | reach) run "$TARGET" ;;
-  *) echo "fuzz.sh: no target $TARGET (pack, ingest, roundtrip, parsers, checks, reach or all)" >&2; exit 2 ;;
+  all) for t in pack ingest roundtrip parsers checks reach check; do run "$t"; done ;;
+  pack | ingest | roundtrip | parsers | checks | reach | check) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (pack, ingest, roundtrip, parsers, checks, reach, check or all)" >&2; exit 2 ;;
 esac

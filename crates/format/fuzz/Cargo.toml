@@ -54,6 +54,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "check"
+path = "fuzz_targets/check.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace: it builds with a nightly toolchain and the address sanitizer, and is not
 # part of `cargo test`. Run it with ./fuzz.sh.
 [workspace]
