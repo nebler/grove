@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["packages/*/src", "packages/*/test", "packages/*/scripts", "crates/*/test", "crates/*/scripts", "scripts"]
+  "include": ["packages/*/src", "packages/*/test", "packages/*/scripts", "crates/*/test", "crates/*/scripts", "test", "scripts"]
 }

@@ -1245,6 +1245,124 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
 }
 
 #[test]
+fn a_copy_of_a_pack_filled_in_by_the_caller_it_cannot_hold_is_out_of_memory_and_never_filled() {
+    let len = 256 << 10;
+    let mut ingest = refusing(len, 0, || {
+        Ingest::new_filled(len as u64, NO_LIMITS, |_| {
+            panic!("filled a copy it could not hold")
+        })
+    });
+
+    assert_eq!(
+        ingest.step(usize::MAX).err(),
+        Some(IngestError::Read(ReadError::OutOfMemory {
+            size: len,
+            at: None
+        }))
+    );
+}
+
+#[test]
+fn a_base_filled_in_by_the_caller_that_its_length_refuses_is_refused_with_no_allocation_and_never_filled()
+ {
+    let (id, pack) = delta_on_zeros(5, false);
+    let at = At::Base(id);
+    let mib = 1 << 20;
+    let small = |total, base| Limits {
+        max_total_bytes: total,
+        max_base_bytes: base,
+        ..NO_LIMITS
+    };
+    let (total, room) = (small(mib, 1 << 20), small(u64::MAX, 1 << 20));
+    // [the base's length, whether it was asked for, the limits, what the read is refused with];
+    // 2^32 and more are beyond what a usize holds on 32 bits.
+    let cases = [
+        (2 << 30, false, total, ReadError::UnaskedBase),
+        (u64::MAX, false, total, ReadError::UnaskedBase),
+        (
+            mib + 1,
+            true,
+            total,
+            ReadError::TotalTooLarge { at, max: mib },
+        ),
+        (
+            2 << 30,
+            true,
+            total,
+            ReadError::TotalTooLarge { at, max: mib },
+        ),
+        (
+            mib + 1,
+            true,
+            room,
+            ReadError::BasesTooLarge { at, max: 1 << 20 },
+        ),
+        (
+            1 << 32,
+            true,
+            room,
+            ReadError::BasesTooLarge { at, max: 1 << 20 },
+        ),
+        (
+            1 << 40,
+            true,
+            room,
+            ReadError::BasesTooLarge { at, max: 1 << 20 },
+        ),
+    ];
+
+    for (len, asked, limits, refused) in cases {
+        let mut ingest = Ingest::new(&pack, limits);
+
+        if asked {
+            assert_eq!(
+                ingest.step(usize::MAX).map(|b| b.next),
+                Ok(Next::NeedBase(id))
+            );
+        }
+
+        let (given, count) = counting(|| {
+            ingest.give_base_filled(ObjectType::Blob, len, |_| {
+                panic!("filled a base it refused")
+            })
+        });
+
+        // What it frees is the reader, which a refusal ends.
+        assert_eq!(
+            (given, count.allocated, count.peak),
+            (Err(IngestError::Read(refused)), 0, 0),
+            "{len}"
+        );
+    }
+}
+
+#[test]
+fn a_copy_of_a_base_filled_in_by_the_caller_it_cannot_hold_is_out_of_memory_and_never_filled() {
+    let size = 256 << 10;
+    let (id, pack) = delta_on_zeros(size, false);
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    assert_eq!(
+        ingest.step(usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(id))
+    );
+
+    let given = refusing(size, 0, || {
+        ingest.give_base_filled(ObjectType::Blob, size as u64, |_| {
+            panic!("filled a copy it could not hold")
+        })
+    });
+
+    assert_eq!(
+        given,
+        Err(IngestError::Read(ReadError::OutOfMemory {
+            size,
+            at: Some(At::Base(id))
+        }))
+    );
+}
+
+#[test]
 fn a_bodys_lines_and_what_they_ask_that_it_cannot_hold_are_out_of_memory() {
     let any = Bound {
         lines: usize::MAX,

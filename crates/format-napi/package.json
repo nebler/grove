@@ -16,9 +16,10 @@
   "scripts": {
     "build": "../../scripts/build-addon.sh",
     "build:release": "../../scripts/build-addon.sh --release",
-    "test": "tsx --test 'test/*.test.ts'",
+    "test": "GROVE_BINDING=napi tsx --test '../../test/bindings/*.test.ts' 'test/*.test.ts'",
     "bench": "tsx scripts/bench.ts",
     "bench:ingest": "tsx scripts/ingest-bench.ts",
+    "bench:bindings": "tsx scripts/bindings-bench.ts",
     "bench:requests": "tsx scripts/request-bench.ts",
     "memory:hostile": "tsx scripts/hostile-memory.ts"
   }

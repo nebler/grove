@@ -865,6 +865,19 @@ impl Iterator for SpecialFiles<'_> {
     }
 }
 
+/// What [`check_special`] says of a special file `kind` of `len` bytes from its length alone:
+/// the error of one too large to read, which is the first `check_special` checks, or nothing. A
+/// binding whose blob is not in this program's memory (a WebAssembly binding's lies in
+/// JavaScript's) asks it before it copies the blob in, so that one too large is refused as the
+/// core refuses it, however long, and never copied.
+///
+/// # Errors
+///
+/// [`FsckError::GitmodulesTooLarge`] or [`FsckError::GitattributesTooLarge`].
+pub fn check_special_len(kind: Special, len: u64) -> Result<(), FsckError> {
+    special::check_len(kind, len)
+}
+
 /// Checks `blob`, which a tree names as the special file `kind`, as git's fsck does: what a
 /// `.gitmodules` says of each submodule, and that a `.gitattributes` fits git's parser.
 ///

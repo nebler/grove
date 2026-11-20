@@ -123,6 +123,21 @@ const PANIC: &str = "napi.panic";
 /// The largest whole number a JavaScript number holds exactly: 2^53 - 1.
 const MAX_SAFE: u64 = (1 << 53) - 1;
 
+/// The largest size the addon takes, a byte limit or a step's budget, exported so that a caller
+/// can clamp to it knowingly: 2^53 - 1 ([`MAX_SAFE`]), which a `usize` holds where the addon is
+/// built (64 bits), or the most a `usize` holds where it is less. The WebAssembly binding's is
+/// 2^32 - 1. Anything over it is refused, `Infinity` included.
+#[napi]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the larger is at most 2^53 - 1, a whole number an f64 holds exactly; the other branch is never taken"
+)]
+pub const MAX_SIZE: f64 = if usize::BITS > 53 {
+    MAX_SAFE as f64
+} else {
+    usize::MAX as f64
+};
+
 /// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
 /// as 40 lowercase hex digits. `data` is borrowed for this call only: the core reads it where
 /// JavaScript holds it, and nothing keeps it.
