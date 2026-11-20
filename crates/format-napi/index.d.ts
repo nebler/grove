@@ -217,8 +217,14 @@ export interface WalkLimits {
  * object, never a commit's tree): a fetch's search for its wants and haves, driven by the caller,
  * who looks up the ids it hands out and answers each. Its errors are the core's `walk.*`: a limit
  * (`walk.too_large`), a body that cannot be read (`walk.bad_commit`, `walk.bad_tag`, the input's),
- * or the caller's misuse (`walk.unasked`, `walk.late_tips`, `walk.unfinished`, the host's), after
- * any of which `tips`, `step`, `answer` and `reached` throw `walk.broken`, and `work` says what was done.
+ * or the caller's misuse (`walk.unasked`, an id not handed out or answered already, and
+ * `walk.late_tips`, the host's), which break the walk: from then on every call but `work` and
+ * `close` throws `walk.broken`, whatever it is given, an empty page, batch or list of ids too, and
+ * `work` says what was done. A batch of answers the core refuses has given the answers before the
+ * bad one, and counted their work (and the bad one's answer, where the walk took it and then could
+ * not read or hold its body). Asking what it reached before it is done (`walk.unfinished`) and ids
+ * or answers not packed as below (`<binding>.bad_ids`, `<binding>.bad_answers`) change nothing: the
+ * walk goes on.
  *
  * Ids cross packed: 40 lowercase hex digits each, one after another, with nothing between;
  * anything else is `<binding>.bad_ids`. A batch of answers is one buffer of records, one an

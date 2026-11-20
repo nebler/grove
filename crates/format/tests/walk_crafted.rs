@@ -562,6 +562,8 @@ fn after_an_error_the_walk_is_broken_and_says_nothing_of_what_it_reached() {
     assert_eq!(reach.answer(T, Found::Missing), Err(WalkError::Broken));
     assert_eq!(reach.tips(&[A]), Err(WalkError::Broken));
     assert_eq!(reach.reached(&T), Err(WalkError::Broken));
+    assert_eq!(reach.check_unbroken(), Err(WalkError::Broken));
+    assert_eq!(reach.check_finished(), Err(WalkError::Broken));
     assert_eq!(WalkError::Broken.blame(), grove_format::Blame::Host);
 
     // An error of the host's breaks it as well: an answer for an id not out.
@@ -590,9 +592,13 @@ fn a_walk_says_what_it_reached_only_once_it_is_done() {
     assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
     look(&mut reach, 400);
     assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
+    assert_eq!(reach.check_finished(), Err(WalkError::Unfinished));
+    // Asked too soon, it is not broken: it goes on.
+    assert_eq!(reach.check_unbroken(), Ok(()));
     reach.answer(A, Found::Missing).unwrap();
     assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
     assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reach.check_finished(), Ok(()));
     assert_eq!(reached(&reach, &[A, B]), [true, false]);
     assert!(matches!(step(&mut reach), Ask::Done));
     assert_eq!(WalkError::Unfinished.blame(), grove_format::Blame::Host);

@@ -750,6 +750,10 @@ impl ReachWalk {
         let page = bytes(page, len)?;
 
         walk_run(&mut state, |reach| {
+            reach
+                .check_unbroken()
+                .map_err(|e| WalkFailed::Refused(Refusal::Walk(e)))?;
+
             let ids = walk::ids_of(&page).map_err(|e| WalkFailed::Refused(Refusal::Binding(e)))?;
 
             reach

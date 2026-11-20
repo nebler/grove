@@ -273,6 +273,12 @@ for (const { name, api: binding, code } of bindings) {
         ["what it reached, after an error", () => broken().reached(packed([ID("c")])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["refs after an error", () => broken().tips(packed([])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["an answer after an error", () => broken().answer(missing(ID("a"))), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["an empty batch of answers, after an error", () => broken().answer(packed([])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["no ids asked of, after an error", () => broken().reached(packed([])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["answers not packed so, after an error", () => broken().answer(Buffer.from(`${ID("a")}x`)), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["refs not packed so, after an error", () => broken().tips(Buffer.from("x")), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["ids not packed so asked of, after an error", () => broken().reached(Buffer.from("x")), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        ["no ids asked of, before it is done", () => asking([ID("c")], [ID("a")]).walk.reached(packed([])), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" }],
         ["targets that are no whole number of ids", () => void new binding.ReachWalk(WIDE, Buffer.from(`${ID("a")}b`)), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["a ref's id in uppercase", () => new binding.ReachWalk(WIDE, packed([])).tips(packed([ID("A")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["an id asked of that is not hex", () => new binding.ReachWalk(WIDE, packed([])).reached(packed([ID("x")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
@@ -294,6 +300,56 @@ for (const { name, api: binding, code } of bindings) {
 
       thrownBy(() => walk.answer(missing(ID("e"))));
       assert.equal(walk.work(), 1);
+    });
+
+    test("what it reached asked before it is done, and ids or refs not packed so, leave the walk as it was: it goes on, and answers as one never asked", () => {
+      const { walk, ids } = asking([ID("c")], [ID("a")]);
+      const later = new binding.ReachWalk(WIDE, packed([ID("c")]));
+
+      assert.deepEqual(ids, [ID("a")]);
+      const codes = [() => walk.reached(packed([ID("c")])), () => walk.reached(Buffer.from("x")), () => later.tips(Buffer.from("x"))].map((call) => {
+        const thrown = thrownBy(call);
+
+        return thrown === "nothing thrown" ? thrown : thrown.code;
+      });
+
+      assert.deepEqual(codes, ["walk.unfinished", code("bad_ids"), code("bad_ids")]);
+      walk.answer(body(ID("a"), "c", commitBody(ID("c"))));
+      assert.equal(walk.step(400), "done");
+      assert.deepEqual([[...walk.reached(packed([ID("c"), ID("e")]))], walk.work()], [[1, 0], 3]);
+      assert.deepEqual([later.tips(packed([ID("c")])), later.step(400), [...later.reached(packed([ID("c")]))]], [true, "done", [1]]);
+    });
+
+    test("a batch the core refuses has given the answers before the bad one and counted their work, and the walk is broken for good", () => {
+      const named = body(ID("a"), "c", commitBody(ID("d"), ID("e")));
+      const limited = new binding.ReachWalk({ maxBytes: 4096 }, packed([ID("c")]));
+
+      limited.tips(packed([ID("a"), ID("b")]));
+      limited.step(400);
+
+      const many = body(ID("b"), "c", commitBody(...Array.from({ length: 1000 }, (_, i) => (i + 1).toString(16).padStart(40, "0"))));
+      const batches: [string, ReachWalkType, Buffer][] = [
+        ["an id not handed out", asking([ID("c")], [ID("a"), ID("b")]).walk, Buffer.concat([named, missing(ID("f"))])],
+        ["an id twice", asking([ID("c")], [ID("a"), ID("b")]).walk, Buffer.concat([named, missing(ID("a"))])],
+        ["a body that cannot be read", asking([ID("c")], [ID("a"), ID("b")]).walk, Buffer.concat([named, body(ID("b"), "t", Buffer.from("tag v\n\nm\n"))])],
+        ["the limit", limited, Buffer.concat([named, many])],
+      ];
+
+      const after = batches.map(([what, walk, answers]) => {
+        const thrown = thrownBy(() => walk.answer(answers));
+
+        return [what, thrown === "nothing thrown" ? thrown : thrown.code, walk.work(), thrownBy(() => walk.answer(packed([])))];
+      });
+      const broken = { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" };
+
+      // Two tips, a's answer and its two parents: 5; and b's answer where it was taken, a body
+      // the walk then could not read or hold, but not an answer it would not take.
+      assert.deepEqual(after, [
+        ["an id not handed out", "walk.unasked", 5, broken],
+        ["an id twice", "walk.unasked", 5, broken],
+        ["a body that cannot be read", "walk.bad_tag", 6, broken],
+        ["the limit", "walk.too_large", 6, broken],
+      ]);
     });
 
     test("a batch not packed as index.d.ts says gives no answer: the ids in it are still out, and answer after", () => {

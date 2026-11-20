@@ -76,9 +76,11 @@
 //! An id counts as reached once something names it, whether or not the caller has it: a ref
 //! at a missing object reaches it, and nothing below it.
 //!
-//! Any error breaks the walk for good: every later call is refused with
-//! [`WalkError::Broken`], and [`Reach::reached`] answers only once the walk is done and was
-//! never broken, so no driver reads a set of ids out of a walk that did not finish.
+//! Any error of [`Reach::tips`], [`Reach::step`] or [`Reach::answer`] breaks the walk for
+//! good: every later call is refused with [`WalkError::Broken`], and [`Reach::reached`]
+//! answers only once the walk is done and was never broken, so no driver reads a set of ids
+//! out of a walk that did not finish. Asking what it reached too soon
+//! ([`WalkError::Unfinished`]) changes nothing: the walk goes on.
 
 use super::names::{self, How, Name};
 use super::{Ask, Budget, Found, IdMap, Limits, Read, Scope, WalkError, idmap};
@@ -290,7 +292,7 @@ impl Reach {
     /// [`WalkError::Broken`] after an error: a walk that did not finish says nothing of what
     /// it reached, so a driver cannot take what it met so far for all there is.
     pub fn reached(&self, id: &ObjectId) -> Result<bool, WalkError> {
-        self.finished()?;
+        self.check_finished()?;
 
         Ok(self.seen.contains(id))
     }
@@ -307,7 +309,7 @@ impl Reach {
     /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
     /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
     pub fn ids(&self) -> Result<Ids<'_>, WalkError> {
-        self.finished()?;
+        self.check_finished()?;
 
         Ok(Ids {
             ids: self.seen.iter(),
@@ -325,13 +327,33 @@ impl Reach {
     /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
     /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
     pub fn seen(&self, id: &ObjectId) -> Result<Option<Seen>, WalkError> {
-        self.finished()?;
+        self.check_finished()?;
 
         Ok(self.seen.get(id).map(|rank| self.marks.seen(rank)))
     }
 
-    /// That the walk is done and never broke: only then does it say what it reached.
-    fn finished(&self) -> Result<(), WalkError> {
+    /// That the walk never broke: for a binding, which refuses a call on a broken walk before
+    /// it reads what it was handed, though that be nothing the walk would be given (an empty
+    /// batch of answers).
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::Broken`] after an error.
+    pub fn check_unbroken(&self) -> Result<(), WalkError> {
+        match self.phase {
+            Phase::Broken => Err(WalkError::Broken),
+            Phase::Tips | Phase::Walking | Phase::Spent | Phase::Done => Ok(()),
+        }
+    }
+
+    /// That the walk is done and never broke: only then does it say what it reached. For a
+    /// binding asked what it reached of no ids, so that it answers as for some.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
+    /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
+    pub fn check_finished(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Done => Ok(()),
             Phase::Broken => Err(WalkError::Broken),

@@ -145,6 +145,10 @@ impl ReachWalk {
             let mut state = self.entered(env)?;
             let called = read(page, |page| {
                 guarded(&mut state, |reach| {
+                    reach
+                        .check_unbroken()
+                        .map_err(|e| Failed::Refused(Refusal::Walk(e)))?;
+
                     let ids = ids_of(page).map_err(|e| Failed::Refused(Refusal::Addon(e)))?;
 
                     reach
@@ -412,8 +416,10 @@ fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
 
 /// Gives the walk every answer packed in `packed`, once the whole buffer has been read and
 /// found packed as the module says: a buffer that is not is [`Fault::BadAnswers`], and gives
-/// none.
+/// none. A broken walk refuses any buffer, an empty one too.
 fn answer_all(reach: &mut Reach, packed: &[u8]) -> StdResult<(), Refusal> {
+    reach.check_unbroken().map_err(Refusal::Walk)?;
+
     for answer in Answers(packed) {
         answer.map_err(Refusal::Addon)?;
     }
@@ -427,11 +433,22 @@ fn answer_all(reach: &mut Reach, packed: &[u8]) -> StdResult<(), Refusal> {
     Ok(())
 }
 
-/// A byte for each of `ids`, packed: 1 where the walk reached it.
+/// A byte for each of `ids`, packed: 1 where the walk reached it. A broken walk refuses any
+/// ids, none too; then ids not packed so are [`Fault::BadIds`]; then a walk not done refuses
+/// them, none too.
 fn flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
+    reach.check_unbroken().map_err(Refusal::Walk)?;
+
     let (ids, []) = packed.as_chunks::<ID_HEX>() else {
         return Err(Refusal::Addon(Fault::BadIds));
     };
+
+    if !ids.iter().all(|hex| ObjectId::from_hex(hex).is_some()) {
+        return Err(Refusal::Addon(Fault::BadIds));
+    }
+
+    reach.check_finished().map_err(Refusal::Walk)?;
+
     let mut out = Vec::new();
 
     out.try_reserve_exact(ids.len())
