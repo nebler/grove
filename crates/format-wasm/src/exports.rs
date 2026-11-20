@@ -18,6 +18,7 @@ pub mod errors;
 pub mod objects;
 pub mod pack;
 pub mod requests;
+pub mod select;
 pub mod values;
 pub mod walk;
 

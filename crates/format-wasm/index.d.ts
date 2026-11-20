@@ -347,3 +347,101 @@ export class CheckWalk {
   /** Frees the check now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
   close(): void;
 }
+
+/** What a selection asks: one of the store's lookups each (`look`, `expand`, `commits`, `trees`, `tags`, whose ids `ids` gives), the tag refs, to wait, or nothing more. */
+export type SelectAsk = "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags" | "wait" | "done";
+
+/**
+ * Which objects a fetch sends: what its wants reach that its common commits do not, the trees and
+ * blobs the client has at the border (`known`), and with include-tag the annotated tags of what is
+ * sent; the core's `walk::Select`, driven by the caller, who makes the lookup each step names and
+ * answers each id it hands out. Once a step says `"done"`, a `PlanWalk` is made of it.
+ *
+ * Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another;
+ * anything else is `<binding>.bad_ids`. A step names its lookup, and `ids` gives the ids it handed
+ * out, as often as it is called, until the next step. `look` is the lookup of the ids, then the
+ * bodies of the commits and tags found; `expand` (a clone's round) the ids and their ancestors
+ * through the parents index, whose rows go back in pages (`page`); `commits` and `tags` the bodies
+ * of those of that type; `trees` the bodies of the commits, trees and tags; `tagRefs` the tag refs'
+ * ids, in the refs' order, in pages. A batch of answers is one buffer of records, one an answer:
+ * the id in 40 lowercase hex digits, then one byte, `m` (no such object, or none of the type the
+ * lookup asks for), `u` and a type's byte, `c`, `r`, `t` or `b` (there, its body not read), or `c`,
+ * `r` or `t` (its body follows, a commit's, a tree's or a tag's, inflated), and for a body its
+ * length in 8 bytes, a little-endian number, then the body. The whole buffer is read before any
+ * answer is given: one not packed so is `<binding>.bad_answers` and gives none.
+ *
+ * Its errors are the core's `walk.*`: a limit (`walk.too_large`); stored data that cannot be sent
+ * (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`; `walk.absent`, an object the wants reach
+ * that is not there and the client does not have; `walk.file_and_tree`, an id trees name both as
+ * a file and as a directory, the input's); the caller's misuse (`walk.unasked`, an id not handed
+ * out or answered already; `walk.unasked_page`; `walk.partial`, an answer it cannot go on from,
+ * the host's); which break the selection: from then on every call but `work` and `close` throws
+ * `walk.broken`. Asking what it selected before it is done (`walk.unfinished`), and ids or answers
+ * not packed as above, change nothing.
+ *
+ * It holds at most `maxBytes` of its own; the addon tells V8 of it. After a panic in the binding
+ * every call throws `<binding>.poisoned`; a call made while another call on the same selection
+ * runs throws `<binding>.busy` and changes nothing.
+ */
+export class SelectWalk {
+  /** The limits come first, then the wants and the common commits (packed), each any number of times. Throws `walk.too_large` if the ids cannot be held. */
+  constructor(limits: WalkLimits, wants: Uint8Array, common: Uint8Array, includeTag: boolean);
+  /** What the selection needs next: a lookup of at most `maxIds` ids (at least one), the tag refs, `"wait"` until a page or an answer comes, or `"done"`. */
+  step(maxIds: number): SelectAsk;
+  /** The ids the last step handed out, packed; none after `tagRefs`, `wait` or `done`. */
+  ids(): Uint8Array;
+  /** Answers a batch of ids the selection handed out, packed as above, in one call. */
+  answer(answers: Uint8Array): void;
+  /** A page of the answer to `expand` (the ancestors' rows, in order) or to `tagRefs` (packed ids); `last` for the last, which may be empty. */
+  page(ids: Uint8Array, last: boolean): void;
+  /** What the fetch sends, each once, packed, in order. Only once a step has said `"done"` (else `walk.unfinished`). */
+  selected(): Uint8Array;
+  /** The trees and blobs the client has, packed, in the order of the ids: what a thin pack's deltas may use as bases. Only once done. */
+  known(): Uint8Array;
+  /** The work done: ids taken, answers taken and names read, commits marked had and tags peeled; it grows with the objects and names, not the paths. */
+  work(): number;
+  /** Frees the selection now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  close(): void;
+}
+
+/** What a plan asks or hands out: the bases of `ids`, to wait, the pack's next `entries`, or nothing more. */
+export type PlanAsk = "bases" | "wait" | "send" | "done";
+
+/**
+ * The plan of a fetch's pack: which of the objects selected go as the delta they were stored as,
+ * and in what order; the core's `walk::Plan`. It takes a selection that is done, which is closed
+ * from then on (`<binding>.closed`). It asks the base each id handed out is stored as a delta of
+ * (`bases`), and once the last is answered it is made: `objects` and `deltas` say the pack's counts,
+ * before the first entry; then it hands out the pack's entries in order (`send`).
+ *
+ * Ids cross packed, as a `SelectWalk`'s do. A batch of bases is one buffer of records of 80 bytes:
+ * the id handed out, then the base's id, or 40 zeros where it is stored whole; anything else is
+ * `<binding>.bad_answers`, and gives none. Entries cross alike: each id, then its base's id (in the
+ * pack before it, or, in a thin pack, one the client has), or 40 zeros where it goes whole.
+ *
+ * Its errors are the core's `walk.*`: a limit (`walk.too_large`), the caller's misuse
+ * (`walk.unasked`), which break the plan, after which every call but `work` and `close` throws
+ * `walk.broken`; and asking its counts before it is made (`walk.unfinished`), which changes
+ * nothing. It holds at most the selection's `maxBytes` of its own; poisoned, busy and closed as a
+ * `SelectWalk`.
+ */
+export class PlanWalk {
+  /** The plan of `selection`'s pack, a thin pack's where `thin`. A selection not done throws `walk.unfinished` and is kept. */
+  constructor(selection: SelectWalk, thin: boolean);
+  /** At most `maxIds` ids whose bases to look up (`ids`), `"wait"` until they are answered, at most `maxIds` entries of the pack (`entries`), or `"done"`. */
+  step(maxIds: number): PlanAsk;
+  /** The ids the last step said `bases` for, packed; none at any other time. */
+  ids(): Uint8Array;
+  /** The entries the last step said `send` for, packed as above; none at any other time. */
+  entries(): Uint8Array;
+  /** Answers a batch of the ids handed out with their bases, packed as above, in one call. */
+  answer(bases: Uint8Array): void;
+  /** How many objects the pack holds: every one selected. Only once made (else `walk.unfinished`). */
+  objects(): number;
+  /** How many of them go as deltas. Only once made. */
+  deltas(): number;
+  /** The work done, the selection's included: answers taken, links of chains followed and entries handed out. */
+  work(): number;
+  /** Frees the plan now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  close(): void;
+}
