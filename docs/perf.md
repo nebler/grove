@@ -208,6 +208,41 @@ yields to timers. Sampling at each statement gives about 200 MiB for both, mostl
 Rust's figure could not include its walk's own bytes, as it claimed. And 51,000 hex ids are about
 5 MiB, so a saving of 20 MiB was not plausible. The table above replaces them.
 
+## The two modes in turn on the server (2026-11-20, `bd34fb1`)
+
+`scripts/perf.sh` on the server's separate instance (its own engine, 1,500 MiB), once in each mode a
+round for five rounds, the instance deployed again before each run (`GROVE_FORMAT=ts`, then
+`GROVE_FORMAT=rust`; the even rounds the other way about), so that neither mode's runs sit
+together in time as they did on 19 November (five runs of one, then five of the other). Each run
+pushes express (`BIG_RUNS=1`), with `RUNS=1 SLEEP_RUNS=1 CONC_RUNS=1`. The median of the five, and
+the least and the most.
+
+| | TypeScript | Rust | |
+|---|---|---|---|
+| push, whole repository | 9,638 ms (9,487 to 9,792) | 8,013 ms (7,766 to 8,539) | 17% less; every Rust run under every TypeScript run |
+| push, whole repository, server cpu | 14,886 ms (14,728 to 15,599) | 12,154 ms (11,945 to 12,427) | 18% less; no overlap |
+| push: storing objects (log) | 7,324 ms (7,257 to 7,412) | 6,319 ms (6,158 to 6,736) | 14% less; no overlap |
+| memory after a push: process | 387 MiB (373 to 394) | 330 MiB (323 to 333) | 57 MiB less; no overlap |
+| clone, awake | 3,448 ms (3,251 to 3,507) | 3,371 ms (3,296 to 3,415) | the same: the ranges overlap |
+| clone, awake, server cpu | 4,135 ms (3,989 to 4,313) | 3,880 ms (3,663 to 4,062) | 6% less; the ranges overlap |
+| clone: planning the pack (log) | 1,552 ms (1,485 to 1,591) | 1,529 ms (1,493 to 1,540) | the same |
+| push, one small commit | 146 ms (141 to 166) | 142 ms (135 to 145) | the same |
+| fetch, one new commit | 168 ms (157 to 181) | 165 ms (159 to 180) | the same |
+| 10 clones at once: total | 24,962 ms (23,179 to 25,324) | 23,980 ms (23,218 to 24,489) | 4% less; the ranges overlap |
+| 10 clones at once: peak memory | 770 MiB (730 to 785) | 769 MiB (739 to 786) | the same |
+| clone, asleep | 11,967 ms (9,848 to 13,621) | 12,450 ms (10,707 to 14,503) | the same: both rose round by round |
+
+Plain git pushed the same repository in 1,049 ms (997 to 1,080) beside the TypeScript's runs.
+
+What it says: through the Rust a large push is about a sixth faster and takes about a sixth less
+of the server's CPU, in every round, whichever mode ran first; everything else is the same within
+the runs' spread. The push's gain is the pack's reading and the object checks (steps 1 and 2);
+the requests' parsing (step 3) and a fetch's want/have walk (step 6) are too small a part of any
+of these operations to show. The clone from sleep rose in both modes as the rounds went on (the
+disk filled from 5.9 to 4.2 GB free), so its rounds are not comparable with each other, only the
+two modes within a round, which do not differ in one direction. The runs are in
+`/root/grove-alt/<mode>-<round>/runs.tsv` on the server.
+
 ## Earlier runs
 
 The runs that decided the fixes, kept with their numbers.
