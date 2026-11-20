@@ -308,6 +308,7 @@ for (const { name, api: binding, code } of bindings) {
       const later = new binding.ReachWalk(WIDE, packed([ID("c")]));
 
       assert.deepEqual(ids, [ID("a")]);
+
       const codes = [() => walk.reached(packed([ID("c")])), () => walk.reached(Buffer.from("x")), () => later.tips(Buffer.from("x"))].map((call) => {
         const thrown = thrownBy(call);
 
@@ -329,6 +330,7 @@ for (const { name, api: binding, code } of bindings) {
       limited.step(400);
 
       const many = body(ID("b"), "c", commitBody(...Array.from({ length: 1000 }, (_, i) => (i + 1).toString(16).padStart(40, "0"))));
+
       const batches: [string, ReachWalkType, Buffer][] = [
         ["an id not handed out", asking([ID("c")], [ID("a"), ID("b")]).walk, Buffer.concat([named, missing(ID("f"))])],
         ["an id twice", asking([ID("c")], [ID("a"), ID("b")]).walk, Buffer.concat([named, missing(ID("a"))])],
@@ -341,6 +343,7 @@ for (const { name, api: binding, code } of bindings) {
 
         return [what, thrown === "nothing thrown" ? thrown : thrown.code, walk.work(), thrownBy(() => walk.answer(packed([])))];
       });
+
       const broken = { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" };
 
       // Two tips, a's answer and its two parents: 5; and b's answer where it was taken, a body
