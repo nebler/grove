@@ -1,8 +1,9 @@
 //! What an object names, as git's walk over objects (`list-objects.c`, `revision.c`) reads
 //! them: a commit its tree and its parents, a tag the object it says, a tree each entry, a
 //! directory as a tree and a file or a link as a blob. A submodule's entry names a commit of
-//! another repository, so nothing here; git's tree walker reads every mode that is no file,
-//! link or directory as one.
+//! another repository, so nothing here. An entry of a mode of no type git writes (`140000`,
+//! say), which git's tree walker reads as a submodule's, is met as a file, as grove's
+//! TypeScript keeps it: gc deletes less.
 //!
 //! Each name is one the walk asks for (it reads what the caller says the object is) or one it
 //! only meets: a tree's file or link, which gc keeps and never reads, as grove's TypeScript
@@ -111,9 +112,12 @@ fn tree(
         let entry = entry.map_err(|error| WalkError::BadTree { id, error })?;
         let how = match object::type_bits(entry.mode) {
             0o040000 => How::Ask,
-            0o100000 | 0o120000 => How::Meet,
-            // A submodule's commit, and what git's `canon_mode` reads as one.
-            _ => continue,
+            // A submodule's commit, of another repository.
+            0o160000 => continue,
+            // A file or a link; and a mode of no type git writes, which git's `canon_mode`
+            // reads as a submodule's but the TypeScript's `pointsAt` keeps as a file: push
+            // refuses one, so only old stored data holds it, and kept it deletes less.
+            _ => How::Meet,
         };
 
         budget.reserve(out, 1)?;

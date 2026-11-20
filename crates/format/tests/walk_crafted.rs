@@ -130,18 +130,21 @@ fn over_everything_a_commit_names_its_tree_then_its_parents() {
 }
 
 #[test]
-fn a_tree_names_its_directories_to_ask_for_and_its_files_to_meet_and_no_submodule() {
+fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule_to_meet() {
     let mut reach = walk(Scope::Everything, &[], T);
+    let odd = |n| ObjectId([n; 20]);
     // A directory as git writes it and one with a leading zero; a file, an executable and a
-    // link; a submodule's commit, and a mode of no type, which git reads as one.
+    // link; a submodule's commit; and modes of no type git writes (a socket's, none at all),
+    // which push refuses, met as files as the TypeScript's `pointsAt` keeps them.
     let body = tree(&[
         ("40000", "d", A),
         ("040000", "e", B),
         ("100644", "f", C),
         ("100755", "g", D),
         ("120000", "h", E),
-        ("160000", "s", ObjectId([1; 20])),
-        ("777", "x", ObjectId([2; 20])),
+        ("140000", "o", odd(3)),
+        ("160000", "s", odd(1)),
+        ("777", "x", odd(2)),
     ]);
 
     assert_eq!(look(&mut reach, 400), [T]);
@@ -149,8 +152,8 @@ fn a_tree_names_its_directories_to_ask_for_and_its_files_to_meet_and_no_submodul
     assert_eq!(look(&mut reach, 400), [A, B]);
     finish(&mut reach, &[A, B]);
     assert_eq!(
-        reached(&reach, &[C, D, E, ObjectId([1; 20]), ObjectId([2; 20])]),
-        [true, true, true, false, false]
+        reached(&reach, &[C, D, E, odd(3), odd(1), odd(2)]),
+        [true, true, true, true, false, true]
     );
 }
 
