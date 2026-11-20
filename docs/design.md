@@ -33,15 +33,19 @@ grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespa
 
 **1. A ref only ever points at a complete, well-formed graph.** Every new object is stored in
 quarantine, in the transaction that stores it (`Tx.putObjects`, `db.ts`). Before a ref moves, in the
-same transaction, `checkConnected` (`connected.ts`) walks what the target reaches through quarantined
-objects: each must exist, have the type that names it, and pass `git fsck --strict`'s checks
-(`format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`). Only then do the checked objects
+same transaction, the check `moveRefs` asks of the switch (`format/checked.ts`: the Rust's
+`walk::Check` by default, the TypeScript's under `GROVE_FORMAT=ts`, and under `both` a ref moves only
+if both say ok) walks what the target reaches through quarantined objects, reading through
+`connected.ts`'s storage: each must exist, have the type that names it, and pass `git fsck --strict`'s
+checks (`crates/format/src/fsck.rs`; `format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`),
+its `.gitmodules` and `.gitattributes` too. A check that cannot finish (a limit, an error of its own)
+refuses the move, and keeps no verdict. Only then do the checked objects
 leave quarantine (`publish`). An object out of quarantine was found whole before, so the walk stops
 there. Every ref move goes through `moveRefs` (`refs.ts`): pushes, `updateRefs`, the file API's
 `commit`, a clone's refs and a seal. Reads by id see only objects out of quarantine. A fetch refuses
 a want that is in quarantine and sends what the want reaches; after a gc that crashed, that can
 include an object still in quarantine (Known limits).
-*Tests:* "agrees with git on 50 commits, tags and trees" (`fsck.test.ts`) and "agrees with git on
+*Tests:* "refuses exactly the branches whose history git fsck --strict finds broken" (`test/bindings/check-walk.test.ts`), the two checks compared on one database (`checked.test.ts`), "agrees with git on 50 commits, tags and trees" (`fsck.test.ts`) and "agrees with git on
 every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`), git the judge; "no object
 is ever stored outside quarantine" (`writes.test.ts`); e2e "a branch at a commit whose tree is
 missing: refused" and "a whole commit whose parent is that refused one: refused too".
@@ -88,7 +92,7 @@ bytes, or, where one query sizes and reads objects (`#one`, `lookUp`, `lookUpToS
 returns a body only if it fits what the meter has left and the method charges it then. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
-push share one walk (`Graph`, `connected.ts`), and a fetch reads each commit once and bounds its
+push share one walk (`Checks`, `format/checked.ts`), and a fetch reads each commit once and bounds its
 negotiation once (`walkCommits`, `select.ts`). Public methods check their arguments (lengths, counts,
 safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
 (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
@@ -121,8 +125,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 2. `receive` (`receive.ts`) reads the pack in two passes (`format/pack-read.ts`): index every entry,
    then resolve each object as soon as its base is. Objects are stored in transactions of about
    8 MiB, 200 rows a statement, each new one in quarantine.
-3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then `checkConnected`
-   walks the push's own commits and trees in memory and reads the rest back, on one graph that all
+3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
+   (`format/checked.ts`, through the switch) walks the push's own commits and trees in memory and
+   reads the rest back, on one graph that all
    the moves share, so each object is walked once; the objects a landing move found whole leave
    quarantine. The answer is git's report-status; the host broadcasts what moved.
 
