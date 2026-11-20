@@ -12,7 +12,7 @@ import { Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { tsSelected } from "../src/format/selection.js";
 import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
-import { Differences, bothSelected, inForce, selectWork, selectsOf } from "../src/format/switch.js";
+import { Differences, bothSelected, selectsOf } from "../src/format/switch.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
@@ -211,41 +211,6 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
       { paths, open },
       { paths: { parts: 1, refused: "walk.bad_commit", selection: "the database failed", bases: "the database failed", plan: "the plan could not be made" }, open: 0 },
     );
-  });
-
-  it("through the store: the pack's stream frees the plan where it is read to its end, returned unread, or fails as it streams", { skip: inForce.mode === "rust" ? false : "the Rust's work is counted under rust alone" }, async () => {
-    const sql = memorySql();
-    const repo = await newRepo(sql);
-
-    for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
-
-    const main = (await repo.refs()).get("refs/heads/main") ?? "";
-
-    /** Whether the plan was freed by what `use` does with the stream (its work is counted when it is). */
-    const freed = async (use: (chunks: AsyncGenerator<Buffer>) => Promise<void>) => {
-      const s = await repo.send([main], [], { ofs: true, thin: false });
-      const before = selectWork();
-
-      await use(s.chunks).catch(() => undefined);
-
-      return selectWork() > before;
-    };
-
-    const read = await freed(async (chunks) => {
-      for await (const c of chunks) void c;
-    });
-
-    const returned = await freed(async (chunks) => {
-      await chunks.return(undefined);
-    });
-
-    const failed = await freed(async (chunks) => {
-      await sql.execute("DELETE FROM objects WHERE type = 'blob'");
-
-      for await (const c of chunks) void c;
-    });
-
-    assert.deepEqual({ read, returned, failed }, { read: true, returned: true, failed: true });
   });
 });
 

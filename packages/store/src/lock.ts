@@ -86,9 +86,9 @@ export class Lock {
 }
 
 /**
- * A stream of what `make` yields, which runs `end` once as it ends, fails or is returned: returned
- * before its first read too, when a generator ends without running its body, `finally` included.
- * `make` is not called for a stream returned unread.
+ * A stream of what `make` yields, which runs `end` once as it ends, fails or is returned or thrown
+ * into: before its first read too, when a generator ends without running its body, `finally`
+ * included. `make` is not called for a stream ended unread, and a read after it finds it over.
  */
 export function endsOnReturn<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
   let ended: Promise<void> | undefined;
@@ -103,8 +103,21 @@ export function endsOnReturn<T>(make: () => AsyncGenerator<T>, end: () => void |
   }
 
   const stream = reading();
-  const [next, done] = [stream.next.bind(stream), stream.return.bind(stream)];
+  const [next, returned, thrown] = [stream.next.bind(stream), stream.return.bind(stream), stream.throw.bind(stream)];
   let begun = false;
+
+  /** `finish`, the generator's own ending, asked before anything is awaited, so that no later read starts the stream; then `end`, if the body never ran to do it. */
+  const ending = async (finish: () => Promise<IteratorResult<T>>) => {
+    const unread = !begun;
+
+    begun = true;
+
+    try {
+      return await finish();
+    } finally {
+      if (unread) await once();
+    }
+  };
 
   stream.next = (...args) => {
     begun = true;
@@ -112,14 +125,8 @@ export function endsOnReturn<T>(make: () => AsyncGenerator<T>, end: () => void |
     return next(...args);
   };
 
-  stream.return = async (value) => {
-    if (!begun) {
-      begun = true;
-      await once();
-    }
-
-    return done(value);
-  };
+  stream.return = (value) => ending(() => returned(value));
+  stream.throw = (e) => ending(() => thrown(e));
 
   return stream;
 }
