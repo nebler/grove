@@ -46,6 +46,8 @@ A small set of TypeScript helpers remains under `packages/store/src/format/` for
 - `zlib.ts`: `compress` and `decompress` (used by storage and walk drivers).
 - `bundle.ts`: `bundleHead` and `parseBundle` (used for clone-based forks past Rivet's fork depth).
 
+In `db.ts`, `putParents` uses TypeScript's `parseCommit` to fill the parents index that selection pages through, which is safe because Rust reads the commits and follows the parents named in their bodies.
+
 ### Building the addon
 
 A checkout runs whatever addon is beside it. Nothing checks that it was built from the crates as they are. After a change under `crates/`, build it again (`scripts/dev.sh` always does, on the server).
@@ -170,14 +172,17 @@ Every core error carries `blame` (`CodedError`):
 
 ## Where grove differs from git
 
-grove follows real git (`git fsck --strict`, `git index-pack --strict`, `git upload-pack`, `git receive-pack`) everywhere except these deliberate rules:
+The tests compare grove with `git fsck --strict`, `git index-pack --strict`, `git rev-list --objects`, `git upload-pack`, and `git receive-pack`. The following differences are covered by those tests or by grove's own limit tests.
 
 - **Non-UTF-8 ref names:** git accepts arbitrary valid ref-name bytes in reftable repos; grove keys refs by string, so `readPush` refuses a non-UTF-8 ref name per ref (`ref name is not UTF-8`), `validRefName` refuses lone surrogates on the file API, and `unbundle` refuses non-UTF-8 ref names.
-- **Unadvertised protocol features:** grove refuses capabilities and arguments it does not advertise (`deepen`, `deepen-since`, `wait-for-done`, `server-option`, v2 `shallow`, v0 `shallow`/`deepen`, `push-cert`) and ignores `atomic` and omitted `report-status`. `checks_crafted.rs` verifies that `advertisement` only advertises what the parsers accept.
+- **Unadvertised protocol features:** grove refuses capabilities and arguments it does not advertise (`deepen`, `deepen-since`, `wait-for-done`, `server-option`, v2 `shallow`, v0 `shallow`/`deepen`, `push-cert`) and ignores `atomic`. It still sends a status report when a push omits `report-status`. `checks_crafted.rs` verifies that `advertisement` only advertises what the parsers accept.
+- **Protocol v0/v1 negotiation.** Git acknowledges haves it holds, while grove replies with NAK during negotiation and sends the history reachable from the wants when the client finishes.
+- **Refusal text.** Both report invalid ref names per ref, but Git says `funny refname` and grove says `invalid ref name`.
 - **Pack header and delta size varint bounds:** entry headers of 10+ bytes and delta size varints over 10 bytes are refused even where `git index-pack` accepts padded encodings, because git's own `get_size_from_delta` misreads or overreads beyond 20 bytes.
 - **Stricter object and special-file fsck (`fsck_git.rs`):** grove refuses modes git does not write (such as `100645`, `1100644`, `140000`), uppercase hex object ids in commits or tags, dates after more than one space or a tab, a `.gitattributes` symlink, and a `.gitmodules` with a BOM, a NUL in a value, or over 1 MiB. For `.gitmodules` containing `0xff`, git's behavior depends on whether C `char` is signed (x86, Apple arm64) or unsigned (Linux arm64); grove refuses the union of what either platform's git refuses.
 - **Bounded walk memory:** fetch walks (`WALK_BYTES`, 64 MiB), push checks (`CHECK_BYTES`, 64 MiB), fetch selections (`SELECT_BYTES`, 256 MiB), and gc markings (`GC_WALK_BYTES`, 256 MiB) fail with `walk.too_large` past their caps instead of growing without bound.
-- **Fail-closed on corrupt stored graphs:** gc refuses rather than deleting when stored data contains corrupt objects or a stored commit/tree/tag named only as a file (`walk.unfollowed`), and fetch selection refuses on missing or inconsistent stored objects (`walk.absent`, `walk.file_and_tree`, `walk.partial`).
+- **Unusual stored graphs.** GC keeps descendants of a tree named both as a file and as a directory, and keeps a reached delta row even if its tree is missing. Git's `rev-list` rejects both graphs. If a stored tree is named only as a file, `rev-list` lists the tree and stops there, while GC refuses with `walk.unfollowed` to avoid deleting descendants. GC also refuses malformed stored objects. Fetch selection refuses missing or inconsistent stored objects (`walk.absent`, `walk.file_and_tree`, `walk.partial`).
+- **Malformed committer time during fetch.** Selection reads a non-decimal time such as `1e3` as zero. In the regression test, this cuts the walk over the client's history short and grove sends four objects where `git rev-list --objects` lists one.
 
 ## Benchmarks
 
