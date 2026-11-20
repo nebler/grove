@@ -1,7 +1,8 @@
 //! `walk::Reach` given objects and answers made by hand: what each type of body names in each
-//! scope, bodies that cannot be read, answers the walk did not ask for, refs handed in late, a
-//! spent budget and a limit. No git: these run on 32 bits too. The walks over repositories git
-//! made are in `walk_reach.rs`.
+//! scope, bodies that cannot be read, answers the walk did not ask for or cannot go on from,
+//! refs handed in late, a spent budget, a limit, a walk broken by an error, and the asks a
+//! fetch's driver makes, against the TypeScript's. No git: these run on 32 bits too. The walks
+//! over repositories git made are in `walk_reach.rs`.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -74,6 +75,29 @@ fn look(reach: &mut Reach, max_ids: usize) -> Vec<ObjectId> {
     }
 }
 
+/// Answers `out`, the ids handed out and not answered, then every id the walk hands out, as
+/// missing, until it is done: what it reached is then what it had met.
+fn finish(reach: &mut Reach, out: &[ObjectId]) {
+    let mut out = out.to_vec();
+
+    loop {
+        for id in out.drain(..) {
+            reach.answer(id, Found::Missing).unwrap();
+        }
+
+        match reach.step(400).unwrap() {
+            Ask::Look(ids) => out.extend_from_slice(ids),
+            Ask::Wait => panic!("a wait with every id answered"),
+            Ask::Done => return,
+        }
+    }
+}
+
+/// Which of `ids` a finished walk reached.
+fn reached(reach: &Reach, ids: &[ObjectId]) -> Vec<bool> {
+    ids.iter().map(|id| reach.reached(id).unwrap()).collect()
+}
+
 fn step(reach: &mut Reach) -> Ask<'static> {
     match reach.step(400).unwrap() {
         Ask::Look(_) => panic!("a look, where a wait or the end was due"),
@@ -90,7 +114,8 @@ fn over_history_a_commit_names_its_parents_and_not_its_tree() {
     assert_eq!(look(&mut reach, 400), [A]);
     reach.answer(A, Found::Body(Read::Commit, &body)).unwrap();
     assert_eq!(look(&mut reach, 400), [B, C]);
-    assert!(!reach.reached(&T));
+    finish(&mut reach, &[B, C]);
+    assert_eq!(reached(&reach, &[A, B, C, T]), [true, true, true, false]);
 }
 
 #[test]
@@ -121,10 +146,29 @@ fn a_tree_names_its_directories_to_ask_for_and_its_files_to_meet_and_no_submodul
     assert_eq!(look(&mut reach, 400), [T]);
     reach.answer(T, Found::Body(Read::Tree, &body)).unwrap();
     assert_eq!(look(&mut reach, 400), [A, B]);
+    finish(&mut reach, &[A, B]);
+    assert_eq!(
+        reached(&reach, &[C, D, E, ObjectId([1; 20]), ObjectId([2; 20])]),
+        [true, true, true, false, false]
+    );
+}
 
-    let met = [C, D, E, ObjectId([1; 20]), ObjectId([2; 20])].map(|id| reach.reached(&id));
+#[test]
+fn a_tree_that_names_one_id_as_a_file_and_as_a_directory_asks_for_it_once() {
+    let mut reach = walk(Scope::Everything, &[], T);
+    let body = tree(&[("100644", "a", A), ("40000", "b", A), ("40000", "c", B)]);
 
-    assert_eq!(met, [true, true, true, false, false]);
+    look(&mut reach, 400);
+    reach.answer(T, Found::Body(Read::Tree, &body)).unwrap();
+    // Asked for as the directory names it, and read as what the caller finds.
+    assert_eq!(look(&mut reach, 400), [A, B]);
+
+    let inner = tree(&[("100644", "f", C)]);
+
+    reach.answer(A, Found::Body(Read::Tree, &inner)).unwrap();
+    reach.answer(B, Found::Missing).unwrap();
+    assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reached(&reach, &[A, B, C]), [true, true, true]);
 }
 
 #[test]
@@ -144,38 +188,73 @@ fn over_history_a_tree_names_nothing_and_a_tags_object_is_asked_for_whatever_its
     look(&mut trees, 400);
     trees.answer(T, Found::Body(Read::Tree, &body)).unwrap();
     assert!(matches!(trees.step(400).unwrap(), Ask::Done));
-    assert!(!trees.reached(&C));
+    assert_eq!(trees.reached(&C), Ok(false));
+}
 
-    // Over everything the tag's blob is met, not asked for.
-    let mut everything = walk(Scope::Everything, &[], A);
+#[test]
+fn over_everything_a_tags_object_is_asked_for_whatever_type_the_tag_says_and_read_as_found() {
+    // The tag says blob; the object is a tree, whose file is reached through it.
+    let mut reach = walk(Scope::Everything, &[], A);
+    let lie = tag(B, "blob");
+    let body = tree(&[("100644", "f", C)]);
 
-    look(&mut everything, 400);
-    everything
-        .answer(A, Found::Body(Read::Tag, &blob_tag))
-        .unwrap();
-    assert!(matches!(everything.step(400).unwrap(), Ask::Done));
-    assert!(everything.reached(&B));
+    look(&mut reach, 400);
+    reach.answer(A, Found::Body(Read::Tag, &lie)).unwrap();
+    assert_eq!(look(&mut reach, 400), [B]);
+    reach.answer(B, Found::Body(Read::Tree, &body)).unwrap();
+    assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reached(&reach, &[B, C]), [true, true]);
 }
 
 #[test]
 fn an_object_answered_without_its_body_names_nothing() {
-    for found in [
-        Found::Missing,
-        Found::Whole(ObjectType::Commit),
-        Found::Unread(ObjectType::Blob),
+    for (scope, found) in [
+        (Scope::Everything, Found::Missing),
+        (Scope::Everything, Found::Unread(ObjectType::Blob)),
+        (Scope::History, Found::Missing),
+        (Scope::History, Found::Whole(ObjectType::Commit)),
+        (Scope::History, Found::Unread(ObjectType::Tree)),
     ] {
-        let mut reach = walk(Scope::Everything, &[], A);
+        let mut reach = walk(scope, &[E], A);
 
         look(&mut reach, 400);
         reach.answer(A, found).unwrap();
         assert!(matches!(reach.step(400).unwrap(), Ask::Done), "{found:?}");
-        assert!(reach.reached(&A));
+        assert_eq!(reach.reached(&A), Ok(true));
     }
 }
 
 #[test]
+fn over_everything_an_answer_that_would_stop_below_an_object_breaks_the_walk() {
+    for found in [
+        Found::Spent,
+        Found::Whole(ObjectType::Tree),
+        Found::Whole(ObjectType::Blob),
+        Found::Unread(ObjectType::Commit),
+        Found::Unread(ObjectType::Tree),
+        Found::Unread(ObjectType::Tag),
+    ] {
+        let mut reach = walk(Scope::Everything, &[], A);
+
+        look(&mut reach, 400);
+        assert_eq!(
+            reach.answer(A, found),
+            Err(WalkError::Partial { id: A }),
+            "{found:?}"
+        );
+        assert_eq!(reach.step(400), Err(WalkError::Broken), "{found:?}");
+        assert_eq!(reach.reached(&A), Err(WalkError::Broken), "{found:?}");
+    }
+
+    assert_eq!(
+        WalkError::Partial { id: A }.blame(),
+        grove_format::Blame::Host
+    );
+}
+
+#[test]
 fn a_body_that_cannot_be_read_is_an_error_saying_which_object_and_where() {
-    let cases: [(Scope, Read, &[u8], WalkError); 4] = [
+    let cases: [(Scope, Read, &[u8], WalkError); 5] = [
         (
             Scope::History,
             Read::Commit,
@@ -183,6 +262,16 @@ fn a_body_that_cannot_be_read_is_an_error_saying_which_object_and_where() {
             WalkError::BadCommit {
                 id: A,
                 error: ObjectError::BadCommit { offset: 0 },
+            },
+        ),
+        // A parent line's offset, after a tree line of 46 bytes.
+        (
+            Scope::Everything,
+            Read::Commit,
+            format!("tree {T}\nparent x\n\n").leak().as_bytes(),
+            WalkError::BadCommit {
+                id: A,
+                error: ObjectError::BadCommit { offset: 46 },
             },
         ),
         // No tree line: over history no matter, over everything git's "bogus commit".
@@ -230,19 +319,28 @@ fn a_body_that_cannot_be_read_is_an_error_saying_which_object_and_where() {
 
 #[test]
 fn an_answer_the_walk_did_not_ask_for_is_the_hosts_error() {
-    let mut reach = walk(Scope::History, &[E], A);
     let body = commit(T, &[B, C]);
     let unasked = |id| Err(WalkError::Unasked { id });
+    // A walk that has handed out A, been answered for it, and handed out B of B and C.
+    let at_b = || {
+        let mut reach = walk(Scope::History, &[E], A);
 
-    // Before it is handed out, a second time, an id never met, and one of the next level.
-    assert_eq!(reach.answer(A, Found::Missing), unasked(A));
-    look(&mut reach, 400);
-    reach.answer(A, Found::Body(Read::Commit, &body)).unwrap();
-    assert_eq!(reach.answer(A, Found::Missing), unasked(A));
-    assert_eq!(reach.answer(D, Found::Missing), unasked(D));
-    assert_eq!(reach.answer(B, Found::Missing), unasked(B));
-    assert_eq!(look(&mut reach, 1), [B]);
-    assert_eq!(reach.answer(C, Found::Missing), unasked(C));
+        look(&mut reach, 400);
+        reach.answer(A, Found::Body(Read::Commit, &body)).unwrap();
+        assert_eq!(look(&mut reach, 1), [B]);
+        reach
+    };
+
+    // Before it is handed out.
+    let mut fresh = walk(Scope::History, &[E], A);
+
+    assert_eq!(fresh.answer(A, Found::Missing), unasked(A));
+
+    // A second time, an id never met, and one of the level not handed out yet.
+    for id in [A, D, C] {
+        assert_eq!(at_b().answer(id, Found::Missing), unasked(id));
+    }
+
     assert_eq!(
         WalkError::Unasked { id: A }.blame(),
         grove_format::Blame::Host
@@ -282,23 +380,35 @@ fn a_walk_waits_for_the_last_answer_of_a_level_before_the_next() {
 }
 
 #[test]
-fn tips_say_when_every_target_is_met_and_the_walk_then_has_nothing_to_do() {
+fn over_history_tips_say_when_every_target_is_met_and_the_walk_then_has_nothing_to_do() {
     let mut reach = Reach::new(&[B, A, B], Scope::History, NO_LIMIT).unwrap();
 
     assert!(!reach.tips(&[C, A]).unwrap());
     assert!(reach.tips(&[B]).unwrap());
     assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reached(&reach, &[A, B, C, D]), [true, true, true, false]);
 
+    // With no targets the TypeScript reads no ref: an empty page says so, and the walk is
+    // done.
     let mut none = Reach::new(&[], Scope::History, NO_LIMIT).unwrap();
 
     assert!(none.tips(&[]).unwrap());
     assert!(matches!(step(&mut none), Ask::Done));
+}
 
-    // Over everything the walk goes on to the end, whatever the targets.
-    let mut everything = Reach::new(&[A], Scope::Everything, NO_LIMIT).unwrap();
+#[test]
+fn over_everything_tips_never_say_the_refs_may_stop_whatever_the_targets() {
+    for targets in [&[][..], &[A], &[A, B, C]] {
+        let mut reach = Reach::new(targets, Scope::Everything, NO_LIMIT).unwrap();
+        let said: Vec<bool> = [&[][..], &[A], &[B, A], &[C]]
+            .iter()
+            .map(|page| reach.tips(page).unwrap())
+            .collect();
 
-    assert!(everything.tips(&[A]).unwrap());
-    assert_eq!(look(&mut everything, 400), [A]);
+        assert_eq!(said, [false; 4], "{targets:?}");
+        // And the walk goes on to every ref of every page.
+        assert_eq!(look(&mut reach, 400), [A, B, C], "{targets:?}");
+    }
 }
 
 #[test]
@@ -310,8 +420,9 @@ fn a_spent_budget_ends_the_walk_and_answers_still_out_are_taken() {
     look(&mut reach, 400);
     reach.answer(A, Found::Spent).unwrap();
     reach.answer(C, Found::Body(Read::Commit, &c)).unwrap();
-    assert!(!reach.reached(&D));
+    assert_eq!(reach.reached(&D), Err(WalkError::Unfinished));
     assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reached(&reach, &[A, B, C, D]), [true, true, true, false]);
     reach.answer(B, Found::Missing).unwrap();
     assert_eq!(
         reach.answer(B, Found::Missing),
@@ -323,14 +434,7 @@ fn a_spent_budget_ends_the_walk_and_answers_still_out_are_taken() {
 fn a_walk_past_its_limit_is_refused_as_too_large() {
     let max_bytes = 4096;
     let limits = Limits { max_bytes };
-    let many: Vec<ObjectId> = (0..1000u32)
-        .map(|n| {
-            let mut id = [0; 20];
-
-            id[..4].copy_from_slice(&n.to_be_bytes());
-            ObjectId(id)
-        })
-        .collect();
+    let many: Vec<ObjectId> = (0..1000u32).map(|n| nth(0, n)).collect();
     let too_large = WalkError::TooLarge { max: max_bytes };
 
     assert_eq!(
@@ -342,4 +446,191 @@ fn a_walk_past_its_limit_is_refused_as_too_large() {
 
     assert_eq!(reach.tips(&many), Err(too_large));
     assert!(too_large.is_limit());
+}
+
+#[test]
+fn a_walk_holds_what_it_counts_within_its_limit() {
+    let max_bytes = 20_000;
+    let mut reach = Reach::new(&[E], Scope::Everything, Limits { max_bytes }).unwrap();
+    let before = reach.bytes();
+    let tips: Vec<ObjectId> = (0..100u32).map(|n| nth(1, n)).collect();
+
+    reach.tips(&tips).unwrap();
+
+    let after = reach.bytes();
+
+    // 100 ids held (24 bytes each) and queued (20 bytes and a 4-byte number each), at least.
+    assert!(
+        after >= before + 100 * (24 + 20 + 4),
+        "{before} then {after}"
+    );
+    assert!(after <= max_bytes, "{after}");
+
+    // Past the limit it is refused, and what it holds is still within it.
+    let more: Vec<ObjectId> = (0..1000u32).map(|n| nth(2, n)).collect();
+    let mut again = Reach::new(&[E], Scope::Everything, Limits { max_bytes }).unwrap();
+
+    assert_eq!(
+        again.tips(&more),
+        Err(WalkError::TooLarge { max: max_bytes })
+    );
+    assert!(again.bytes() <= max_bytes, "{}", again.bytes());
+}
+
+/// A tree of the directories A, B and C and 3,000 files.
+fn wide_tree() -> Vec<u8> {
+    let files: Vec<(String, ObjectId)> = (0..3000u32)
+        .map(|n| (format!("f{n:04}"), nth(0x33, n)))
+        .collect();
+    let mut entries: Vec<(&str, &str, ObjectId)> =
+        vec![("40000", "a", A), ("40000", "b", B), ("40000", "c", C)];
+
+    entries.extend(
+        files
+            .iter()
+            .map(|(name, id)| ("100644", name.as_str(), *id)),
+    );
+    tree(&entries)
+}
+
+#[test]
+fn after_an_error_the_walk_is_broken_and_says_nothing_of_what_it_reached() {
+    // The reviewer's case: the tree's names do not fit, and its 3 directories would be lost
+    // if the walk then said it was done.
+    let body = wide_tree();
+    let mut reach = Reach::new(&[], Scope::Everything, Limits { max_bytes: 20_000 }).unwrap();
+
+    reach.tips(&[T]).unwrap();
+    look(&mut reach, 400);
+    assert_eq!(
+        reach.answer(T, Found::Body(Read::Tree, &body)),
+        Err(WalkError::TooLarge { max: 20_000 })
+    );
+    assert_eq!(reach.step(400), Err(WalkError::Broken));
+    assert_eq!(reach.answer(T, Found::Missing), Err(WalkError::Broken));
+    assert_eq!(reach.tips(&[A]), Err(WalkError::Broken));
+    assert_eq!(reach.reached(&T), Err(WalkError::Broken));
+    assert_eq!(WalkError::Broken.blame(), grove_format::Blame::Host);
+
+    // An error of the host's breaks it as well: an answer for an id not out.
+    let mut unasked = walk(Scope::History, &[E], A);
+
+    look(&mut unasked, 400);
+    assert_eq!(
+        unasked.answer(B, Found::Missing),
+        Err(WalkError::Unasked { id: B })
+    );
+    assert_eq!(unasked.answer(A, Found::Missing), Err(WalkError::Broken));
+    assert_eq!(unasked.step(400), Err(WalkError::Broken));
+
+    // And refs handed in late.
+    let mut late = walk(Scope::History, &[E], A);
+
+    look(&mut late, 400);
+    assert_eq!(late.tips(&[B]), Err(WalkError::LateTips));
+    assert_eq!(late.answer(A, Found::Missing), Err(WalkError::Broken));
+}
+
+#[test]
+fn a_walk_says_what_it_reached_only_once_it_is_done() {
+    let mut reach = walk(Scope::Everything, &[], A);
+
+    assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
+    look(&mut reach, 400);
+    assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
+    reach.answer(A, Found::Missing).unwrap();
+    assert_eq!(reach.reached(&A), Err(WalkError::Unfinished));
+    assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(reached(&reach, &[A, B]), [true, false]);
+    assert!(matches!(step(&mut reach), Ask::Done));
+    assert_eq!(WalkError::Unfinished.blame(), grove_format::Blame::Host);
+}
+
+/// The `n`th id of a family `f`: distinct for every (f, n).
+fn nth(f: u8, n: u32) -> ObjectId {
+    let mut id = [f; 20];
+
+    id[..4].copy_from_slice(&n.to_be_bytes());
+    ObjectId(id)
+}
+
+/// Drives a walk over history from `R` (a commit whose parents are `P0` to `P899`, each `Pi`'s
+/// one parent `Qi`) for the one target `Q5`, 400 ids a step, as a fetch's driver does: each
+/// step's ids answered in order, a body charged to `budget` before it is answered, and once
+/// one does not fit, `Spent` and nothing more charged or answered. Returns the asks, and the
+/// walk once done.
+fn fetch_walk(budget: usize) -> (Vec<Vec<ObjectId>>, Reach) {
+    let r = nth(0x50, 9999);
+    let ps: Vec<ObjectId> = (0..900).map(|n| nth(0x51, n)).collect();
+    let body_of = |id: ObjectId| {
+        if id == r {
+            Some(commit(T, &ps))
+        } else {
+            ps.iter()
+                .position(|p| *p == id)
+                .map(|n| commit(T, &[nth(0x52, n as u32)]))
+        }
+    };
+    let mut reach = Reach::new(&[nth(0x52, 5)], Scope::History, NO_LIMIT).unwrap();
+    let mut left = budget;
+    let mut asked = Vec::new();
+    let mut spent = false;
+
+    reach.tips(&[r]).unwrap();
+
+    while let Ask::Look(ids) = reach.step(400).unwrap() {
+        let ids = ids.to_vec();
+
+        for &id in &ids {
+            if spent {
+                break;
+            }
+
+            match body_of(id) {
+                None => reach.answer(id, Found::Missing).unwrap(),
+                Some(body) if body.len() > left => {
+                    spent = true;
+                    reach.answer(id, Found::Spent).unwrap();
+                }
+                Some(body) => {
+                    left -= body.len();
+                    reach.answer(id, Found::Body(Read::Commit, &body)).unwrap();
+                }
+            }
+        }
+
+        asked.push(ids);
+    }
+
+    (asked, reach)
+}
+
+#[test]
+fn over_history_the_level_in_which_the_last_target_is_met_is_handed_out_to_its_end_as_the_typescript_does()
+ {
+    let r = nth(0x50, 9999);
+    let p = |range: std::ops::Range<u32>| range.map(|n| nth(0x51, n)).collect::<Vec<_>>();
+
+    // `reached` in select.ts: the refs page holds R, so left = {Q5} and frontier = [R]. Level 1:
+    // the one chunk [R] is charged and read; it names P0..P899, none a target. Level 2:
+    // frontier = P0..P899, in chunks of READ_BATCH (400): [P0..P399] is read and P5 names Q5,
+    // so left is empty, but the `for` over chunks goes on: [P400..P799], then [P800..P899],
+    // each charged and read. Only then does the `while` look at `left.size` and stop: Q0..Q899
+    // are never looked up.
+    let (asked, reach) = fetch_walk(usize::MAX);
+
+    assert_eq!(asked, [vec![r], p(0..400), p(400..800), p(800..900)]);
+    assert_eq!(reach.reached(&nth(0x52, 5)), Ok(true));
+    // Once Q5 is met the rest are taken and not read: the work is the ref, 901 answers, and
+    // the names of R (900) and of P0 to P5 (one each).
+    assert_eq!(reach.work(), 1 + 901 + 900 + 6);
+
+    // With room for R and 500 of the P: the second chunk's charge fails at P500
+    // (`findIndex` = 100), so `spent`, P400..P499 are read and the `for` breaks: the third
+    // chunk is never looked up.
+    let one = commit(T, &[nth(0x52, 0)]).len();
+    let (asked, reach) = fetch_walk(commit(T, &p(0..900)).len() + 500 * one);
+
+    assert_eq!(asked, [vec![r], p(0..400), p(400..800)]);
+    assert_eq!(reach.reached(&nth(0x52, 5)), Ok(true));
 }

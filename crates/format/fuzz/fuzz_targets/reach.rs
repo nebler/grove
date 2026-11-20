@@ -6,7 +6,8 @@
 //!
 //! - an id is handed out once at most, and never more at a time than the step allowed;
 //! - an answer for an id not out is refused as unasked, and one for an id out is not;
-//! - every id handed out is reached;
+//! - after any error the walk is broken: a step, an answer and `reached` are refused;
+//! - once done, every id handed out is reached; before, `reached` is refused;
 //! - the walk ends within the steps the input allows: a step that waits has ids out.
 //!
 //! This file may panic: a panic here is the fuzzer's finding.
@@ -99,13 +100,14 @@ fuzz_target!(|data: &[u8]| {
     let tips = picked(bytes.next());
 
     if reach.tips(&tips).is_err() {
-        return;
+        return broken(&mut reach);
     }
 
     let mut handed: BTreeSet<ObjectId> = BTreeSet::new();
     let mut out: Vec<ObjectId> = Vec::new();
+    let mut done = false;
 
-    for _ in 0..256 {
+    'walk: for _ in 0..256 {
         let max_ids = usize::from(bytes.next() % 4);
 
         match reach.step(max_ids) {
@@ -118,8 +120,11 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             Ok(Ask::Wait) => assert!(!out.is_empty(), "a wait with nothing out"),
-            Ok(Ask::Done) => break,
-            Err(_) => return,
+            Ok(Ask::Done) => {
+                done = true;
+                break;
+            }
+            Err(_) => return broken(&mut reach),
         }
 
         // Answer some of what is out, and now and then an id that may not be.
@@ -148,9 +153,9 @@ fuzz_target!(|data: &[u8]| {
                 Ok(()) => assert!(asked, "{id} answered though not out"),
                 Err(WalkError::Unasked { id: e }) => {
                     assert!(!asked && e == id, "{id} refused though out");
-                    continue;
+                    return broken(&mut reach);
                 }
-                Err(_) => return,
+                Err(_) => return broken(&mut reach),
             }
 
             out.retain(|o| *o != id);
@@ -158,11 +163,24 @@ fuzz_target!(|data: &[u8]| {
 
         // Unanswered, the walk would wait for ever: the input has run out.
         if bytes.0.is_empty() {
-            break;
+            break 'walk;
         }
     }
 
     for id in &handed {
-        assert!(reach.reached(id), "{id} handed out and not reached");
+        match reach.reached(id) {
+            Ok(reached) => assert!(done && reached, "{id} handed out and not reached"),
+            Err(e) => assert!(!done && e == WalkError::Unfinished, "{id}: {e:?}"),
+        }
     }
 });
+
+/// Checks that a walk that returned an error is broken for good.
+fn broken(reach: &mut Reach) {
+    let id = pool(0);
+
+    assert_eq!(reach.step(1).err(), Some(WalkError::Broken));
+    assert_eq!(reach.answer(id, Found::Missing), Err(WalkError::Broken));
+    assert_eq!(reach.tips(&[id]), Err(WalkError::Broken));
+    assert_eq!(reach.reached(&id), Err(WalkError::Broken));
+}

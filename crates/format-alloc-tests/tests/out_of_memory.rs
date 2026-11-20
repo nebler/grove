@@ -40,7 +40,7 @@ use grove_format::pack::{
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, RequestError};
-use grove_format::walk::{IdMap, Limits as WalkLimits, WalkError};
+use grove_format::walk::{Ask, Found, IdMap, Limits as WalkLimits, Reach, Read, Scope, WalkError};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
 
@@ -1243,6 +1243,32 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         );
         assert_eq!(ingest.pack_len(), 0);
     }
+}
+
+// A commit of 10,000 parents, answered to a walk of 4 KiB: its parents are read in place, and
+// collected only as far as the limit lets. Collected whole first (as `parse_commit` collects
+// them), they took 491,520 bytes before the limit was looked at.
+#[test]
+fn a_walk_reads_a_commits_parents_within_its_limit() {
+    let max_bytes = 4096;
+    let parents = format!("parent {}\n", ObjectId([1; 20])).repeat(10_000);
+    let commit = format!("tree {}\n{parents}\n", ObjectId([2; 20]));
+    let tip = ObjectId([3; 20]);
+    let mut reach = Reach::new(&[], Scope::Everything, WalkLimits { max_bytes }).unwrap();
+
+    reach.tips(&[tip]).unwrap();
+    assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
+
+    let (answer, count) =
+        counting(|| reach.answer(tip, Found::Body(Read::Commit, commit.as_bytes())));
+
+    assert_eq!(answer, Err(WalkError::TooLarge { max: max_bytes }));
+    // What the call left allocated is within the limit; on its way it held at most twice
+    // that: a vector grown is copied from its old room to its new, both held for a moment.
+    assert!(count.allocated - count.freed <= max_bytes, "{count:?}");
+    assert!(count.peak <= 2 * max_bytes, "{count:?}");
+    assert!(reach.bytes() <= max_bytes, "{}", reach.bytes());
+    assert_eq!(reach.step(400), Err(WalkError::Broken));
 }
 
 /// The `n`th of a list of ids spread as SHA-1s are.

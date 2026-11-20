@@ -11,6 +11,7 @@
 //! ids to look up ([`Ask::Look`]), says it must have an answer before it can go on
 //! ([`Ask::Wait`]) or that it is done ([`Ask::Done`]); and answers each id it was handed with
 //! what it found ([`Found`]), in any order and whenever it likes before the walk waits on it.
+//! Once a call fails, the walk is broken: every later call fails too.
 
 mod idmap;
 mod names;
@@ -52,15 +53,17 @@ pub enum Read {
 pub enum Found<'a> {
     /// The caller has no such object, or none it will let the walk see.
     Missing,
-    /// The object is there and known whole: the walk does not go below it.
+    /// The object is there and known whole: the walk does not go below it. Only in
+    /// [`Scope::History`]: over everything it is refused.
     Whole(ObjectType),
     /// The object is there; its body was not brought (a blob, or a type the walk does not
-    /// read).
+    /// read). Over everything, only a blob.
     Unread(ObjectType),
     /// The object's body, inflated, of the type given.
     Body(Read, &'a [u8]),
     /// The caller's budget for the walk ran out before this object could be read: the walk
-    /// stops here, as if what it had not met were not there.
+    /// stops here, as if what it had not met were not there. Only in [`Scope::History`]:
+    /// over everything it is refused.
     Spent,
 }
 
@@ -96,6 +99,14 @@ pub enum WalkError {
     Unasked { id: ObjectId },
     /// The caller handed in refs once the walk had started on them.
     LateTips,
+    /// The caller answered `id` with something a walk over everything cannot go on from: its
+    /// budget spent, or the object known whole or not read though it is no blob. The walk
+    /// would stop below `id`, and what is there would go unmet.
+    Partial { id: ObjectId },
+    /// The walk was driven, or asked what it reached, after an error broke it.
+    Broken,
+    /// The walk was asked what it reached before it was done.
+    Unfinished,
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -112,6 +123,9 @@ impl WalkError {
             Self::BadTag { .. } => "walk.bad_tag",
             Self::Unasked { .. } => "walk.unasked",
             Self::LateTips => "walk.late_tips",
+            Self::Partial { .. } => "walk.partial",
+            Self::Broken => "walk.broken",
+            Self::Unfinished => "walk.unfinished",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -127,6 +141,12 @@ impl fmt::Display for WalkError {
             Self::BadTag { id } => write!(f, "tag {id}: no object and type lines"),
             Self::Unasked { id } => write!(f, "an answer for {id}, which the walk did not ask for"),
             Self::LateTips => write!(f, "refs handed in after the walk started"),
+            Self::Partial { id } => write!(
+                f,
+                "an answer for {id} below which a walk over everything cannot go on"
+            ),
+            Self::Broken => write!(f, "the walk was driven on after an error"),
+            Self::Unfinished => write!(f, "the walk was asked what it reached before it was done"),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
@@ -141,6 +161,9 @@ impl std::error::Error for WalkError {
             | Self::BadTag { .. }
             | Self::Unasked { .. }
             | Self::LateTips
+            | Self::Partial { .. }
+            | Self::Broken
+            | Self::Unfinished
             | Self::Invariant(_) => None,
         }
     }
@@ -159,6 +182,9 @@ impl crate::CodedError for WalkError {
             | Self::BadTag { .. }
             | Self::Unasked { .. }
             | Self::LateTips
+            | Self::Partial { .. }
+            | Self::Broken
+            | Self::Unfinished
             | Self::Invariant(_) => None,
         }
     }
@@ -172,6 +198,9 @@ impl crate::CodedError for WalkError {
             | Self::BadTag { .. }
             | Self::Unasked { .. }
             | Self::LateTips
+            | Self::Partial { .. }
+            | Self::Broken
+            | Self::Unfinished
             | Self::Invariant(_) => false,
         }
     }
@@ -187,6 +216,9 @@ impl crate::CodedError for WalkError {
             Self::OutOfMemory { .. }
             | Self::Unasked { .. }
             | Self::LateTips
+            | Self::Partial { .. }
+            | Self::Broken
+            | Self::Unfinished
             | Self::Invariant(_) => crate::Blame::Host,
         }
     }

@@ -239,7 +239,7 @@ fn over_history_reaches_what_git_lists_of_commits_and_tags_and_what_the_tags_nam
         let walked = caller.walk(&targets);
         let reached: BTreeSet<ObjectId> = targets
             .iter()
-            .filter(|t| walked.reach.reached(t))
+            .filter(|t| walked.reach.reached(t).unwrap())
             .copied()
             .collect();
 
@@ -271,15 +271,22 @@ fn over_everything_reaches_what_rev_list_objects_lists() {
         let walked = caller.walk(&targets);
         let reached: BTreeSet<ObjectId> = targets
             .iter()
-            .filter(|t| walked.reach.reached(t))
+            .filter(|t| walked.reach.reached(t).unwrap())
             .copied()
             .collect();
         let asked: BTreeSet<ObjectId> = walked.asked.concat().into_iter().collect();
 
         assert_eq!(reached, want, "{max_ids} at a time");
-        // No blob is asked for but a ref's own.
+        // No blob is asked for but a ref's own and a tag's object (here `tb`'s), and that
+        // only where no tree met it first.
+        let blobs: BTreeSet<ObjectId> = asked
+            .iter()
+            .filter(|id| objects[*id].0 == ObjectType::Blob)
+            .copied()
+            .collect();
+
         assert!(
-            asked.iter().all(|id| objects[id].0 != ObjectType::Blob),
+            blobs.is_subset(&BTreeSet::from([git.id("main:a")])),
             "{max_ids} at a time"
         );
     }
@@ -365,11 +372,11 @@ fn hands_out_a_level_whole_before_the_next_in_the_order_its_ids_were_met() {
             ids(&["main^1~2"]),
         ]
     );
-    assert!(!reversed.reach.reached(&nowhere[0]));
+    assert_eq!(reversed.reach.reached(&nowhere[0]), Ok(false));
 }
 
 #[test]
-fn over_history_stops_once_every_target_is_met() {
+fn over_history_stops_at_the_end_of_the_level_in_which_every_target_is_met() {
     let git = octopus();
     let objects = git.objects();
     let refs = refs_of(&git);
@@ -382,10 +389,10 @@ fn over_history_stops_once_every_target_is_met() {
             vec![git.id("main^1"), git.id("main^2"), git.id("main^3")],
         ]
     );
-    assert!(walked.reach.reached(&git.id("main^2~1")));
+    assert!(walked.reach.reached(&git.id("main^2~1")).unwrap());
     // Met while main^2 was read, beside the target, though not asked for.
-    assert!(walked.reach.reached(&git.id("main^1~1")));
-    assert!(!walked.reach.reached(&git.id("main^1~2")));
+    assert!(walked.reach.reached(&git.id("main^1~1")).unwrap());
+    assert!(!walked.reach.reached(&git.id("main^1~2")).unwrap());
 }
 
 #[test]
@@ -412,7 +419,7 @@ fn a_spent_budget_stops_the_walk_where_it_runs_out() {
             let rev = format!("main~{i}");
 
             assert_eq!(
-                walked.reach.reached(&git.id(&rev)),
+                walked.reach.reached(&git.id(&rev)).unwrap(),
                 i <= k,
                 "{k} bodies, {rev}"
             );
@@ -430,7 +437,7 @@ fn a_spent_budget_stops_the_walk_where_it_runs_out() {
     .walk(&[ObjectId([0x11; 20])]);
     let met: Vec<bool> = ["main^1~1", "main^2", "main^2~1", "main^3", "main^3~1"]
         .iter()
-        .map(|r| walked.reach.reached(&git.id(r)))
+        .map(|r| walked.reach.reached(&git.id(r)).unwrap())
         .collect();
 
     assert_eq!(met, [true, true, false, true, false]);
@@ -452,8 +459,8 @@ fn a_missing_object_is_reached_and_nothing_below_it() {
     for scope in [Scope::History, Scope::Everything] {
         let walked = Caller::new(&objects, &refs, scope).walk(&[git.id("main~3")]);
 
-        assert!(walked.reach.reached(&git.id("main~2")));
-        assert!(!walked.reach.reached(&git.id("main~3")));
+        assert!(walked.reach.reached(&git.id("main~2")).unwrap());
+        assert!(!walked.reach.reached(&git.id("main~3")).unwrap());
     }
 }
 
@@ -467,8 +474,8 @@ fn a_target_no_ref_reaches_is_not_reached_after_the_whole_history() {
     let commits = listed(&git, &["rev-list", "--all"]);
     let asked: BTreeSet<ObjectId> = walked.asked.concat().into_iter().collect();
 
-    assert!(!walked.reach.reached(&gone));
-    assert!(walked.reach.reached(&git.id("main")));
+    assert!(!walked.reach.reached(&gone).unwrap());
+    assert!(walked.reach.reached(&git.id("main")).unwrap());
     assert!(commits.is_subset(&asked));
 }
 
@@ -505,4 +512,49 @@ fn the_work_grows_with_the_graph_not_with_the_paths_through_it() {
     // One ref; 61 commits answered; 2 names a merge and 1 each other commit but the root.
     assert_eq!(walked.reach.work(), 1 + 61 + 20 * 2 + 40);
     assert_eq!(walked.asked.concat().len(), 61);
+}
+
+#[test]
+fn over_everything_a_tag_that_says_blob_of_a_tree_is_followed_as_the_tree_it_is() {
+    let git = Git::new();
+
+    git.write("a", b"a\n");
+    git.commit("one");
+
+    // A tree no commit names, of a directory of one file.
+    let blob = git.run_with(b"hidden\n", &["hash-object", "-w", "--stdin"]);
+    let dir = git.run_with(format!("100644 blob {blob}\tf\n").as_bytes(), &["mktree"]);
+    let top = git.run_with(format!("040000 tree {dir}\td\n").as_bytes(), &["mktree"]);
+    let text = format!("object {top}\ntype blob\ntag lie\ntagger t <t@t> 1 +0000\n\nm\n");
+    // git mktag refuses a tag whose type is not its object's; --literally writes it unchecked.
+    let lie = git.run_with(
+        text.as_bytes(),
+        &["hash-object", "-t", "tag", "-w", "--literally", "--stdin"],
+    );
+
+    git.run(&["update-ref", "refs/tags/lie", &lie]);
+
+    // git's own walk dies on it: `rev-list --objects --all` says "object <top> is a tree, not
+    // a blob" and "bad tag pointer", and exits 128. A walk gc trusts must not stop at the
+    // lie: it follows the tree as the tree it is and reaches all of it.
+    assert!(
+        git.try_bytes(b"", &["rev-list", "--objects", "--all"])
+            .is_err()
+    );
+
+    let mut want = listed(&git, &["rev-list", "--objects", "main"]);
+
+    want.extend([&lie, &top, &dir, &blob].map(|h| ObjectId::from_hex(h.as_bytes()).unwrap()));
+
+    let objects = git.objects();
+    let refs = refs_of(&git);
+    let targets = every_id(&objects);
+    let walked = Caller::new(&objects, &refs, Scope::Everything).walk(&targets);
+    let reached: BTreeSet<ObjectId> = targets
+        .iter()
+        .filter(|t| walked.reach.reached(t).unwrap())
+        .copied()
+        .collect();
+
+    assert_eq!(reached, want);
 }

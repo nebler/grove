@@ -438,6 +438,9 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
         WalkError::BadTag { id: ObjectId::ZERO },
         WalkError::Unasked { id: ObjectId::ZERO },
         WalkError::LateTips,
+        WalkError::Partial { id: ObjectId::ZERO },
+        WalkError::Broken,
+        WalkError::Unfinished,
         WalkError::Invariant("x"),
     ]
     .into_iter()
@@ -450,6 +453,9 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             WalkError::BadTag { .. } => "walk.bad_tag",
             WalkError::Unasked { .. } => "walk.unasked",
             WalkError::LateTips => "walk.late_tips",
+            WalkError::Partial { .. } => "walk.partial",
+            WalkError::Broken => "walk.broken",
+            WalkError::Unfinished => "walk.unfinished",
             WalkError::Invariant(_) => "walk.invariant",
         };
 
@@ -795,6 +801,9 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "walk.out_of_memory",
         "walk.unasked",
         "walk.late_tips",
+        "walk.partial",
+        "walk.broken",
+        "walk.unfinished",
         "walk.invariant",
     ];
     let limit = [

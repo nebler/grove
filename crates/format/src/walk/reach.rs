@@ -4,30 +4,55 @@
 //! level is handed out in the order its ids were met, `max_ids` at a time, and the next level
 //! is the ids the answers name that no level had, in the order the answers came and the
 //! objects name them. A level is handed out whole before the next starts, however many ids a
-//! step may take: so a caller that answers each step's ids in the order its query returns
-//! them, and charges each body to a budget before it is read, meets the same ids in the same
-//! order as grove's TypeScript (`reached` in `packages/store/src/select.ts`), and its budget
-//! runs out at the same object. Where it runs out the caller answers [`Found::Spent`], and the
-//! walk stops: what it met is reached, the rest is not.
+//! step may take.
 //!
-//! In [`Scope::History`] the walk stops too once every target is met. In
-//! [`Scope::Everything`] it goes on to the end, and asks for no blob: a blob that a tree or
-//! tag names is met without being looked up.
+//! In [`Scope::History`] it replaces `reached` in `packages/store/src/select.ts`, and asks for
+//! what that asks for, in the same batches and order, and stops where it stops, if the driver
+//! does as the TypeScript does:
+//!
+//! - With no targets it reads no ref (the TypeScript returns before it reads one):
+//!   `tips(&[])` returns true, and [`Reach::step`] is then done.
+//! - It reads pages of refs until [`Reach::tips`] says every target is among them.
+//! - It calls `step` with `max_ids` = 400 (`READ_BATCH`), looks the ids up, and answers them
+//!   in the order its query returned the rows, each id it found as a commit or a tag charged
+//!   to the meter's `reach` before it is answered, then the ids the query did not return.
+//! - Where a charge fails it answers that id [`Found::Spent`], charges nothing more and need
+//!   answer nothing more: the next `step` is [`Ask::Done`], and what was not met is not
+//!   reached, as the TypeScript counts it.
+//!
+//! Once every target is met the level being handed out is still handed out to its end, as
+//! the TypeScript's loop over a level's batches goes on to its end before it looks at what is
+//! left: the meter is shared by a fetch's two walks (`have`, then `send`), so the second walk
+//! must find the same `reach` left as it does in the TypeScript. Its answers are taken and
+//! not read. Then the walk is done.
+//!
+//! In [`Scope::Everything`] it replaces `reachable` in `packages/store/src/gc.ts`, which
+//! decides what garbage collection deletes: so it never ends [`Ask::Done`] having met less
+//! than is reachable. It goes on to the end whatever the targets, asks for no blob a tree
+//! names (it meets it without a lookup) and asks for a tag's object whatever type the tag
+//! says. Its answers are a body, [`Found::Unread`] of a blob, or [`Found::Missing`]: an
+//! object the caller does not have, which is reached and names nothing, as the TypeScript
+//! passes over an id its lookup does not return (a store missing an object a ref reaches is
+//! broken already, and deleting less is the safe side). Any other answer would stop the walk
+//! below an object that is there, and is refused.
 //!
 //! An id counts as reached once something names it, whether or not the caller has it: a ref
 //! at a missing object reaches it, and nothing below it.
+//!
+//! Any error breaks the walk for good: every later call is refused with
+//! [`WalkError::Broken`], and [`Reach::reached`] answers only once the walk is done and was
+//! never broken, so no driver reads a set of ids out of a walk that did not finish.
 
-use super::names::{self, Name};
+use super::names::{self, How, Name};
 use super::{Ask, Found, IdMap, Limits, Read, Scope, WalkError};
 use crate::object::{ObjectId, ObjectType};
 
 /// A walk down from the refs, to find which of some targets they reach, or to meet
 /// everything they reach. It owns everything it holds; bodies handed in are read during the
 /// call and not kept.
-///
-/// After an error it is not to be driven further.
 pub struct Reach {
     scope: Scope,
+    phase: Phase,
     /// Every id met, with the order it was met in, which `ranks` lists for a level.
     seen: IdMap,
     /// The ids asked about, sorted, each once.
@@ -46,13 +71,33 @@ pub struct Reach {
     /// The level after this one, as the answers make it.
     next: Vec<ObjectId>,
     next_ranks: Vec<u32>,
-    /// What the last body named, split into what the walk asks for and blobs it does not.
+    /// What the last body named, split into what the walk asks for and what it only meets.
     names: Vec<Name>,
     follow: Vec<ObjectId>,
-    blobs: Vec<ObjectId>,
-    started: bool,
-    spent: bool,
+    meet: Vec<ObjectId>,
     work: u64,
+}
+
+/// Where a walk is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Taking refs: no step yet.
+    Tips,
+    /// Handing out ids and reading answers.
+    Walking,
+    /// The caller's budget ran out: answers are taken and not read, and the next step ends it.
+    Spent,
+    /// A step said [`Ask::Done`]: what was met is what was reached.
+    Done,
+    /// A call failed: nothing more is done, and nothing is said of what was reached.
+    Broken,
+}
+
+/// What a step hands out, before it is borrowed from the level.
+enum Next {
+    Look(usize, usize),
+    Wait,
+    Done,
 }
 
 impl Reach {
@@ -73,6 +118,7 @@ impl Reach {
 
         Ok(Self {
             scope,
+            phase: Phase::Tips,
             seen,
             left: sorted.len(),
             targets: sorted,
@@ -85,36 +131,42 @@ impl Reach {
             next_ranks: Vec::new(),
             names: Vec::new(),
             follow: Vec::new(),
-            blobs: Vec::new(),
-            started: false,
-            spent: false,
+            meet: Vec::new(),
             work: 0,
         })
     }
 
-    /// Takes a page of the refs' ids, in the order the refs are listed; true once every
-    /// target is among the ids met, so the caller can stop reading refs. With no targets,
-    /// true at once.
+    /// Whether a driver need read no more refs: in [`Scope::History`], once every target is
+    /// among the ids met (with no targets, before the first page). Never in
+    /// [`Scope::Everything`]: everything every ref reaches is kept, so every ref is read.
+    fn all_met(&self) -> bool {
+        match self.scope {
+            Scope::History => self.left == 0,
+            Scope::Everything => false,
+        }
+    }
+
+    /// Takes a page of the refs' ids, in the order the refs are listed. True where the driver
+    /// may stop reading refs: in [`Scope::History`], once every target is among the ids met,
+    /// and with no targets at once, so a driver with none need read no ref (it may call this
+    /// with an empty page, or skip the refs). Never in [`Scope::Everything`], whatever the
+    /// targets: everything every ref reaches is kept, so a driver reads every page.
     ///
     /// # Errors
     ///
     /// [`WalkError::LateTips`] once [`Reach::step`] has been called, and
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the ids cannot be held.
+    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the ids cannot be held. Any
+    /// error breaks the walk.
     pub fn tips(&mut self, page: &[ObjectId]) -> Result<bool, WalkError> {
-        if self.started {
-            return Err(WalkError::LateTips);
-        }
+        let taken = match self.phase {
+            Phase::Tips => self.take_tips(page),
+            Phase::Walking | Phase::Spent | Phase::Done => Err(WalkError::LateTips),
+            Phase::Broken => return Err(WalkError::Broken),
+        };
 
-        meet(
-            &mut self.seen,
-            &self.targets,
-            &mut self.left,
-            page,
-            Some((&mut self.level, &mut self.ranks)),
-        )?;
-        self.count(page.len())?;
+        self.broken_by(taken)?;
 
-        Ok(self.left == 0)
+        Ok(self.all_met())
     }
 
     /// What the walk needs next: at most `max_ids` ids to look up (at least one), to wait
@@ -122,25 +174,130 @@ impl Reach {
     ///
     /// # Errors
     ///
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the walk cannot hold its
-    /// record of which ids are answered.
+    /// [`WalkError::Broken`] after an error; [`WalkError::TooLarge`] or
+    /// [`WalkError::OutOfMemory`] if the walk cannot hold its record of which ids are
+    /// answered, which breaks it.
     pub fn step(&mut self, max_ids: usize) -> Result<Ask<'_>, WalkError> {
-        let broken = WalkError::Invariant("a level handed out past its end");
+        let next = match self.phase {
+            Phase::Broken => return Err(WalkError::Broken),
+            Phase::Tips | Phase::Walking | Phase::Spent | Phase::Done => self.advance(max_ids),
+        };
 
-        self.started = true;
+        match self.broken_by(next)? {
+            Next::Wait => Ok(Ask::Wait),
+            Next::Done => Ok(Ask::Done),
+            Next::Look(start, end) => {
+                if let Some(ids) = self.level.get(start..end) {
+                    return Ok(Ask::Look(ids));
+                }
 
-        if self.finished() {
-            return Ok(Ask::Done);
+                self.phase = Phase::Broken;
+
+                Err(WalkError::Invariant("a level handed out past its end"))
+            }
+        }
+    }
+
+    /// Takes the caller's answer for `id`, one the walk handed out. A body is read now: the
+    /// ids it names that no level had go into the next level. In [`Scope::History`],
+    /// [`Found::Spent`] stops the walk; once it is stopped, or every target is met, answers
+    /// for ids it handed out are taken and not read.
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::Unasked`] for an id not handed out, or answered already;
+    /// [`WalkError::Partial`] in [`Scope::Everything`] for an answer that is not a body, a
+    /// blob or an absence; [`WalkError::BadCommit`], [`WalkError::BadTree`] or
+    /// [`WalkError::BadTag`] for a body that cannot be read; [`WalkError::TooLarge`] or
+    /// [`WalkError::OutOfMemory`] if what it names cannot be held. Any of them breaks the
+    /// walk, and after one every answer is [`WalkError::Broken`].
+    pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
+        let taken = match self.phase {
+            Phase::Broken => return Err(WalkError::Broken),
+            Phase::Tips | Phase::Walking | Phase::Spent | Phase::Done => self.take(id, found),
+        };
+
+        self.broken_by(taken)
+    }
+
+    /// Whether the walk reached `id`: a ref's id, or one an object it read names.
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::Unfinished`] before a step has said [`Ask::Done`], and
+    /// [`WalkError::Broken`] after an error: a walk that did not finish says nothing of what
+    /// it reached, so a driver cannot take what it met so far for all there is.
+    pub fn reached(&self, id: &ObjectId) -> Result<bool, WalkError> {
+        match self.phase {
+            Phase::Done => Ok(self.seen.contains(id)),
+            Phase::Broken => Err(WalkError::Broken),
+            Phase::Tips | Phase::Walking | Phase::Spent => Err(WalkError::Unfinished),
+        }
+    }
+
+    /// The work done: ids taken from the refs, answers taken and names read. It grows with
+    /// the objects and the names in the graph, not with the paths through it.
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
+    /// The bytes the walk holds, as counted against its limit: its ids, its levels and its
+    /// scratch space. For a binding to tell its host's collector.
+    pub fn bytes(&self) -> usize {
+        self.seen.bytes()
+    }
+
+    /// Breaks the walk if `r` is an error, and returns it.
+    fn broken_by<T>(&mut self, r: Result<T, WalkError>) -> Result<T, WalkError> {
+        if r.is_err() {
+            self.phase = Phase::Broken;
         }
 
-        // The next level once this one is handed out and answered.
-        while self.handed == self.level.len() {
+        r
+    }
+
+    fn take_tips(&mut self, page: &[ObjectId]) -> Result<(), WalkError> {
+        meet(
+            &mut self.seen,
+            &self.targets,
+            &mut self.left,
+            page,
+            Some((&mut self.level, &mut self.ranks)),
+        )?;
+        self.count(page.len())
+    }
+
+    /// The step's work, with what it hands out as a range of the level.
+    fn advance(&mut self, max_ids: usize) -> Result<Next, WalkError> {
+        let broken = WalkError::Invariant("a level handed out past its end");
+
+        match self.phase {
+            Phase::Tips | Phase::Walking => self.phase = Phase::Walking,
+            Phase::Spent | Phase::Done | Phase::Broken => {
+                self.phase = Phase::Done;
+                return Ok(Next::Done);
+            }
+        }
+
+        loop {
+            if self.handed < self.level.len() {
+                // A level is begun only while a target is left to find, as the TypeScript's
+                // `while` looks at what is left only between levels.
+                if self.handed == 0 && self.all_met() {
+                    self.phase = Phase::Done;
+                    return Ok(Next::Done);
+                }
+
+                break;
+            }
+
             if self.out > 0 {
-                return Ok(Ask::Wait);
+                return Ok(Next::Wait);
             }
 
             if self.next.is_empty() {
-                return Ok(Ask::Done);
+                self.phase = Phase::Done;
+                return Ok(Next::Done);
             }
 
             std::mem::swap(&mut self.level, &mut self.next);
@@ -165,55 +322,53 @@ impl Reach {
         self.handed = end;
         self.out = self.out.checked_add(count).ok_or(broken)?;
 
-        Ok(Ask::Look(self.level.get(start..end).ok_or(broken)?))
+        Ok(Next::Look(start, end))
     }
 
-    /// Takes the caller's answer for `id`, one the walk handed out. A body is read now: the
-    /// ids it names that no level had go into the next level. [`Found::Spent`] stops the
-    /// walk; once it is stopped or done, answers for ids it handed out are taken and not
-    /// read.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unasked`] for an id not handed out, or answered already;
-    /// [`WalkError::BadCommit`], [`WalkError::BadTree`] or [`WalkError::BadTag`] for a body
-    /// that cannot be read; [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if what it
-    /// names cannot be held.
-    pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
+    /// The answer's work.
+    fn take(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         self.mark_answered(id)?;
         self.count(1)?;
 
-        if self.finished() {
-            return Ok(());
+        // Over everything, an answer that stops below an object that is there would leave
+        // what is under it unmet, and gc would delete it.
+        match (self.scope, found) {
+            (
+                Scope::Everything,
+                Found::Spent
+                | Found::Whole(_)
+                | Found::Unread(ObjectType::Commit | ObjectType::Tree | ObjectType::Tag),
+            ) => return Err(WalkError::Partial { id }),
+            (
+                Scope::Everything,
+                Found::Missing | Found::Unread(ObjectType::Blob) | Found::Body(..),
+            )
+            | (
+                Scope::History,
+                Found::Missing
+                | Found::Whole(_)
+                | Found::Unread(_)
+                | Found::Spent
+                | Found::Body(..),
+            ) => {}
+        }
+
+        // Once spent or done, the answers still out are taken unread.
+        match self.phase {
+            Phase::Walking => {}
+            Phase::Tips | Phase::Spent | Phase::Done | Phase::Broken => return Ok(()),
         }
 
         match found {
             Found::Missing | Found::Whole(_) | Found::Unread(_) => Ok(()),
             Found::Spent => {
-                self.spent = true;
+                self.phase = Phase::Spent;
                 Ok(())
             }
+            // Every target met, in history: the rest of the level is handed out and taken,
+            // and not read.
+            Found::Body(..) if self.all_met() => Ok(()),
             Found::Body(read, body) => self.read(id, read, body),
-        }
-    }
-
-    /// Whether the walk has met `id`: a ref's id, or one an object it read names.
-    pub fn reached(&self, id: &ObjectId) -> bool {
-        self.seen.contains(id)
-    }
-
-    /// The work done: ids taken from the refs, answers taken and names read. It grows with
-    /// the objects and the names in the graph, not with the paths through it.
-    pub fn work(&self) -> u64 {
-        self.work
-    }
-
-    /// Whether the walk has nothing more to do: its budget is spent, or, looking through
-    /// history, every target is met.
-    fn finished(&self) -> bool {
-        match self.scope {
-            Scope::History => self.spent || self.left == 0,
-            Scope::Everything => self.spent,
         }
     }
 
@@ -258,22 +413,17 @@ impl Reach {
         )?;
         self.count(self.names.len())?;
         self.follow.clear();
-        self.blobs.clear();
+        self.meet.clear();
         self.seen
             .budget()
             .reserve(&mut self.follow, self.names.len())?;
 
         for name in &self.names {
-            match (self.scope, name.kind) {
-                // Looking through history, a tag's object is asked for whatever its type, as
-                // the TypeScript asks.
-                (Scope::History, _)
-                | (Scope::Everything, ObjectType::Commit | ObjectType::Tree | ObjectType::Tag) => {
-                    self.follow.push(name.id)
-                }
-                (Scope::Everything, ObjectType::Blob) => {
-                    self.seen.budget().reserve(&mut self.blobs, 1)?;
-                    self.blobs.push(name.id);
+            match name.how {
+                How::Ask => self.follow.push(name.id),
+                How::Meet => {
+                    self.seen.budget().reserve(&mut self.meet, 1)?;
+                    self.meet.push(name.id);
                 }
             }
         }
@@ -289,7 +439,7 @@ impl Reach {
             &mut self.seen,
             &self.targets,
             &mut self.left,
-            &self.blobs,
+            &self.meet,
             None,
         )
     }
