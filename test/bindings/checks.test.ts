@@ -246,12 +246,9 @@ for (const { name, api: binding, code, index } of bindings) {
         ["checkObject, a commit without an author", commit(`tree ${baseTree}\ncommitter ${who}`), (b) => binding.checkObject("commit", b)],
         ["checkSpecial", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n'), (b) => binding.checkSpecial("gitmodules", b)],
         ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
-      ];
-
-      // The WebAssembly binding has no request functions yet.
-      const requestCalls: typeof calls = [
-        // What the requests' readings hand back is made after the body's borrow ends; and the
-        // errors of those that hand back bytes alone (validRefName makes no value that runs any).
+        // What the requests' readings hand back is made once the body is read (the addon's borrow
+        // of it ended, the WebAssembly binding's copy made); and the errors of those that hand
+        // back bytes alone (validRefName makes no value that runs any).
         ["readPush", push, (b) => binding.readPush(bound, b)],
         ["readFetchV2, a fetch", fetch, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV2, an ls-refs", lsRefs, (b) => binding.readFetchV2(bound, b)],
@@ -262,8 +259,6 @@ for (const { name, api: binding, code, index } of bindings) {
         ["pkt, too long", Buffer.alloc(65_517), (b) => binding.pkt(b)],
         ["sideband, no room", Buffer.from("x"), (b) => binding.sideband(1, b, 5)],
       ];
-
-      if (name === "napi") calls.push(...requestCalls);
 
       const plain = calls.map(([what, bytes, call]) => [what, answerOf(() => call(new Uint8Array(bytes)))]);
 
@@ -338,10 +333,6 @@ for (const { name, api: binding, code, index } of bindings) {
         ["isDotGit", (b) => void binding.isDotGit(b)],
         ["new PackIngest", (b) => new PackIngest(limits, b).close()],
         ["giveBase", (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
-      ];
-
-      // The WebAssembly binding has no request functions yet.
-      const requestCalls: typeof calls = [
         ["readPush", (b) => void binding.readPush(bound, b)],
         ["readFetchV2", (b) => void binding.readFetchV2(bound, b)],
         ["refsWanted, its request", (b) => void binding.refsWanted(bound, b, Buffer.alloc(0))],
@@ -353,8 +344,6 @@ for (const { name, api: binding, code, index } of bindings) {
         ["pkt", (b) => void binding.pkt(b)],
         ["sideband", (b) => void binding.sideband(1, b, 1000)],
       ];
-
-      if (name === "napi") calls.push(...requestCalls);
 
       const outcome = (call: () => void): string => {
         try {

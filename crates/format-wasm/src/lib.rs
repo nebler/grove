@@ -168,7 +168,9 @@
 pub mod exports;
 
 use grove_format::fsck::Special;
-use grove_format::object::ObjectType;
+use grove_format::object::{ObjectId, ObjectType};
+use grove_format::pktline::{self, PktError};
+use grove_format::request::{self, AdvertisedRef, BodyError, Head, Service, V2};
 use grove_format::{Blame, CodedError};
 use std::fmt;
 
@@ -249,6 +251,110 @@ fn special_name(kind: Special) -> &'static str {
     }
 }
 
+/// What bounds the reading of a request's body, from the two numbers the loader read of
+/// JavaScript's `{ lines, bytes }`: each a size ([`size`]), as the addon's are.
+fn bound_of(lines: f64, bytes: f64) -> Result<pktline::Bound, Fault> {
+    Ok(pktline::Bound {
+        lines: size(lines, "lines")?,
+        bytes: size(bytes, "bytes")?,
+    })
+}
+
+/// The service named `name`.
+fn service_of(name: &str) -> Result<Service, Fault> {
+    match name {
+        "git-upload-pack" => Ok(Service::UploadPack),
+        "git-receive-pack" => Ok(Service::ReceivePack),
+        _ => Err(Fault::BadService),
+    }
+}
+
+/// `n` as a side-band's band: a whole number that a byte holds.
+fn band_of(n: f64) -> Result<u8, Fault> {
+    whole(n, "band").and_then(|n| u8::try_from(n).map_err(|_| Fault::BadNumber { name: "band" }))
+}
+
+/// Why a request's reading, or what is made of it, failed: the core's errors and the binding's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Body(BodyError),
+    Pkt(PktError),
+    Binding(Fault),
+}
+
+impl From<Fault> for Failure {
+    fn from(fault: Fault) -> Self {
+        Self::Binding(fault)
+    }
+}
+
+/// The id in 40 hex digits at the start of `packed`, `None` for git's zero id, and what follows,
+/// as the addon reads it.
+fn packed_id(packed: &[u8]) -> Result<(Option<ObjectId>, &[u8]), Fault> {
+    let (hex, rest) = packed.split_at_checked(40).ok_or(Fault::BadRefs)?;
+    let id = ObjectId::from_hex(hex).ok_or(Fault::BadRefs)?;
+
+    Ok(((id != ObjectId::ZERO).then_some(id), rest))
+}
+
+/// The core's advertisement of `refs` and `head`, packed as the loaders say (the addon's
+/// `index.js`, above its `advertisement`), unpacked as the addon unpacks them: the list of refs
+/// borrows their names from `refs`, and grows a ref at a time, fallibly.
+fn advertised(service: Service, v2: bool, head: &[u8], refs: &[u8]) -> Result<Vec<u8>, Failure> {
+    let (id, target) = packed_id(head)?;
+    let mut list = Vec::new();
+    let mut rest = refs;
+
+    while !rest.is_empty() {
+        let (id, after) = packed_id(rest)?;
+        let (peeled, after) = packed_id(after)?;
+        let nul = after.iter().position(|&c| c == 0).ok_or(Fault::BadRefs)?;
+        let (name, tail) = after.split_at_checked(nul).ok_or(Fault::BadRefs)?;
+
+        list.try_reserve(1).map_err(|_| Fault::NoRoom {
+            what: "the list of refs to advertise",
+        })?;
+        list.push(AdvertisedRef {
+            name,
+            id: id.ok_or(Fault::BadRefs)?,
+            peeled,
+        });
+        rest = tail.get(1..).ok_or(Fault::BadRefs)?;
+    }
+
+    request::advertisement(service, &list, Head { target, id }, v2).map_err(Failure::Pkt)
+}
+
+/// For each name of `names` (each followed by a NUL), whether the ls-refs `body` asks for it, as
+/// the core's `Prefixes` decides: 1 or 0, a byte each, as the addon answers. The reading is not
+/// charged again, so what it counted is not said.
+fn wanted(body: &[u8], names: &[u8], bound: pktline::Bound) -> Result<Vec<u8>, Failure> {
+    let read = request::read_v2(body, bound).map_err(|r| Failure::Body(r.error))?;
+    let V2::LsRefs(ls) = read.request else {
+        return Err(Fault::NotLsRefs.into());
+    };
+    let Some(all) = names.strip_suffix(b"\0") else {
+        return if names.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(Fault::BadNames.into())
+        };
+    };
+    let mut flags = Vec::new();
+
+    flags
+        .try_reserve_exact(names.iter().filter(|&&c| c == 0).count())
+        .map_err(|_| Fault::NoRoom {
+            what: "a flag for each ref name",
+        })?;
+
+    for name in all.split(|&c| c == 0) {
+        flags.push(u8::from(ls.prefixes.matches(name)));
+    }
+
+    Ok(flags)
+}
+
 /// What the binding itself refuses: the addon's faults, under codes of this binding's. None is a
 /// limit, and each is the host's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +374,18 @@ enum Fault {
     /// No room in the instance's memory for a copy of the bytes JavaScript handed in: `size`
     /// bytes, which may be 4 GiB or more, past what a `usize` holds here.
     OutOfMemory { size: u64 },
+    /// No room in the instance's memory for `what` the binding lists beside the core: the refs
+    /// to advertise, the flags of the refs an ls-refs wants (the addon's `out_of_memory` for
+    /// what it copies or lists).
+    NoRoom { what: &'static str },
+    /// A service's name other than `git-upload-pack` and `git-receive-pack`.
+    BadService,
+    /// Refs or HEAD to advertise not packed as the loaders pack them.
+    BadRefs,
+    /// Ref names to match that do not each end with a NUL.
+    BadNames,
+    /// Refs asked of a request that is not an ls-refs.
+    NotLsRefs,
     /// An id's hex that is not ASCII: a broken invariant of the core's.
     Invariant(&'static str),
 }
@@ -294,6 +412,11 @@ impl fmt::Display for Fault {
                 f,
                 "no room in the WebAssembly instance for a copy of {size} bytes"
             ),
+            Self::NoRoom { what } => write!(f, "no room in the WebAssembly instance for {what}"),
+            Self::BadService => write!(f, "a service is git-upload-pack or git-receive-pack"),
+            Self::BadRefs => write!(f, "refs to advertise are packed as index.d.ts says"),
+            Self::BadNames => write!(f, "ref names to match each end with a NUL"),
+            Self::NotLsRefs => write!(f, "only an ls-refs asks for refs"),
             Self::Invariant(what) => write!(f, "broken invariant: {what}"),
         }
     }
@@ -310,7 +433,11 @@ impl CodedError for Fault {
             Self::Poisoned => "wasm.poisoned",
             Self::Closed => "wasm.closed",
             Self::Busy => "wasm.busy",
-            Self::OutOfMemory { .. } => "wasm.out_of_memory",
+            Self::OutOfMemory { .. } | Self::NoRoom { .. } => "wasm.out_of_memory",
+            Self::BadService => "wasm.bad_service",
+            Self::BadRefs => "wasm.bad_refs",
+            Self::BadNames => "wasm.bad_names",
+            Self::NotLsRefs => "wasm.not_ls_refs",
             Self::Invariant(_) => "wasm.invariant",
         }
     }
@@ -334,6 +461,11 @@ impl CodedError for Fault {
             | Self::Closed
             | Self::Busy
             | Self::OutOfMemory { .. }
+            | Self::NoRoom { .. }
+            | Self::BadService
+            | Self::BadRefs
+            | Self::BadNames
+            | Self::NotLsRefs
             | Self::Invariant(_) => Blame::Host,
         }
     }
@@ -387,6 +519,11 @@ mod tests {
             Fault::Closed,
             Fault::Busy,
             Fault::OutOfMemory { size: 1 },
+            Fault::NoRoom { what: "x" },
+            Fault::BadService,
+            Fault::BadRefs,
+            Fault::BadNames,
+            Fault::NotLsRefs,
             Fault::Invariant("x"),
         ];
         let seen: Vec<_> = faults
@@ -404,9 +541,95 @@ mod tests {
                 ("wasm.closed", Blame::Host, false),
                 ("wasm.busy", Blame::Host, false),
                 ("wasm.out_of_memory", Blame::Host, false),
+                ("wasm.out_of_memory", Blame::Host, false),
+                ("wasm.bad_service", Blame::Host, false),
+                ("wasm.bad_refs", Blame::Host, false),
+                ("wasm.bad_names", Blame::Host, false),
+                ("wasm.not_ls_refs", Blame::Host, false),
                 ("wasm.invariant", Blame::Host, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_bound_a_service_and_a_band_are_read_as_the_addon_reads_them() {
+        assert_eq!(
+            bound_of(3.0, 40.0),
+            Ok(pktline::Bound {
+                lines: 3,
+                bytes: 40
+            })
+        );
+        assert_eq!(bound_of(1.5, 40.0), Err(Fault::BadNumber { name: "lines" }));
+        assert_eq!(
+            bound_of(1.0, f64::INFINITY),
+            Err(Fault::BadNumber { name: "bytes" })
+        );
+        assert_eq!(service_of("git-receive-pack"), Ok(Service::ReceivePack));
+        assert_eq!(service_of("git-upload-archive"), Err(Fault::BadService));
+        assert_eq!(band_of(255.0), Ok(255));
+        assert_eq!(band_of(256.0), Err(Fault::BadNumber { name: "band" }));
+    }
+
+    #[test]
+    fn refs_to_advertise_are_unpacked_as_the_loaders_pack_them_and_refused_otherwise() {
+        let (a, zero) = ("a".repeat(40), "0".repeat(40));
+        let head = format!("{a}refs/heads/main");
+        let refs = format!("{a}{zero}refs/heads/main\0{a}{a}refs/tags/v1\0");
+        let ok = advertised(Service::UploadPack, false, head.as_bytes(), refs.as_bytes());
+        let written = String::from_utf8(ok.unwrap()).unwrap();
+        let bad = |head: &str, refs: &str| {
+            advertised(Service::UploadPack, false, head.as_bytes(), refs.as_bytes())
+        };
+        let refused = Err(Failure::Binding(Fault::BadRefs));
+
+        assert!(
+            written.contains(&format!("{a} refs/tags/v1^{{}}\n")),
+            "{written}"
+        );
+        assert_eq!(bad("abc", ""), refused);
+        assert_eq!(bad(&head, "refs/heads/main\0"), refused);
+        assert_eq!(bad(&head, &format!("{a}{zero}refs/heads/main")), refused);
+        assert_eq!(
+            bad(&head, &format!("{zero}{zero}refs/heads/main\0")),
+            refused
+        );
+        assert_eq!(bad(&head, &format!("{}{zero}x\0", "A".repeat(40))), refused);
+    }
+
+    #[test]
+    fn the_refs_an_ls_refs_wants_are_a_flag_a_name_and_only_an_ls_refs_wants_any() {
+        let any = pktline::Bound {
+            lines: 100,
+            bytes: 1000,
+        };
+        let line = |s: &str| pktline::encode(s.as_bytes()).unwrap();
+        let ls = [
+            line("command=ls-refs\n"),
+            pktline::DELIM.to_vec(),
+            line("ref-prefix refs/heads/\n"),
+            pktline::FLUSH.to_vec(),
+        ]
+        .concat();
+        let fetch = [line("command=fetch\n"), pktline::FLUSH.to_vec()].concat();
+
+        assert_eq!(
+            wanted(&ls, b"refs/heads/a\0HEAD\0\0", any),
+            Ok(vec![1, 0, 0])
+        );
+        assert_eq!(wanted(&ls, b"", any), Ok(vec![]));
+        assert_eq!(
+            wanted(&ls, b"HEAD", any),
+            Err(Failure::Binding(Fault::BadNames))
+        );
+        assert_eq!(
+            wanted(&fetch, b"HEAD\0", any),
+            Err(Failure::Binding(Fault::NotLsRefs))
+        );
+        assert!(matches!(
+            wanted(b"00zz", b"", any),
+            Err(Failure::Body(BodyError::Pkt(PktError::BadLength { at: 0 })))
+        ));
     }
 
     #[test]

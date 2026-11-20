@@ -61,11 +61,13 @@ const memoryBuffer = getterOf(WebAssembly.Memory.prototype, "buffer");
 const u32At = Function.prototype.call.bind(DataView.prototype.getUint32);
 const View = DataView;
 const Bytes = Uint8Array;
+const Doubles = Float64Array;
 
 // Whether a value thrown is a WebAssembly.RuntimeError, by the prototype as it is now: `instanceof`
 // asks a Symbol.hasInstance that code in the process can define later, to hide a trap.
 const isRuntimeError = Function.prototype.call.bind(Object.prototype.isPrototypeOf, WebAssembly.RuntimeError.prototype);
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
+const BOUND = ["lines", "bytes"];
 
 // The binding of each glue bound. The glue holds one instance, whoever binds it (its initSync
 // returns the one it has), so whether that instance is alive is kept once per glue: a second bind
@@ -106,14 +108,15 @@ function typedArrayName(value) {
  * empty view, over which a view cannot be made); null for anything that is not a Uint8Array, which
  * the Rust refuses as an argument of the wrong type; or undefined for a Uint8Array that a resize of
  * its buffer left out of bounds, whose length the engine gives as 0, and which the Rust refuses as
- * the addon does, not reads as no bytes.
+ * the addon does, not reads as no bytes. At most `most` of the bytes, from the start: a request's
+ * body as far as the Rust says its bound reaches.
  */
-function plain(value) {
+function plain(value, most = Number.MAX_SAFE_INTEGER) {
   if (typedArrayName(value) !== "Uint8Array") return null;
 
   const length = lengthOf(value);
 
-  if (length !== 0) return new Bytes(bufferOf(value), offsetOf(value), length);
+  if (length !== 0) return new Bytes(bufferOf(value), offsetOf(value), length > most ? most : length);
 
   if (!detachedOf(bufferOf(value))) {
     try {
@@ -133,10 +136,11 @@ function plain(value) {
  */
 const sizeOf = (bytes) => (bytes == null ? 0 : lengthOf(bytes));
 
-// The longest name the Rust takes for an object's type ("commit") and for a special file
-// ("gitattributes").
+// The longest name the Rust takes for an object's type ("commit"), for a special file
+// ("gitattributes") and for a service ("git-receive-pack").
 const LONGEST_KIND = 6;
 const LONGEST_SPECIAL = 13;
+const LONGEST_SERVICE = 16;
 
 /**
  * `name`, or an empty string, which the Rust refuses as it refuses any name it does not know, if it
@@ -147,24 +151,40 @@ const LONGEST_SPECIAL = 13;
 const named = (name, longest) => (typeof name === "string" && name.length > longest ? "" : name);
 
 /**
- * The fields of `limits`, read here as napi's glue reads them in the addon: in order, each once,
- * through whatever getter or proxy the caller wrote (a getter's error is thrown as it is, and
- * reading a field of null or undefined throws a TypeError), stopping at the first that is not a
- * number, which the Rust refuses. An object of those values alone, which the Rust reads without
- * running anything.
+ * The fields `names` of `object` (a read's limits, a request's bound), read here as napi's glue
+ * reads them in the addon: in order, each once, through whatever getter or proxy the caller wrote
+ * (a getter's error is thrown as it is, and reading a field of null or undefined throws a
+ * TypeError), stopping at the first that is not a number, which the Rust refuses. An object of
+ * those values alone, which the Rust reads without running anything.
  */
-function limitsOf(limits) {
+function fieldsOf(object, names) {
   const read = { __proto__: null };
 
-  for (let i = 0; i < LIMITS.length; i++) {
-    const value = limits[LIMITS[i]];
+  for (let i = 0; i < names.length; i++) {
+    const value = object[names[i]];
 
-    read[LIMITS[i]] = value;
+    read[names[i]] = value;
 
     if (typeof value !== "number") break;
   }
 
   return read;
+}
+
+/**
+ * What the Rust is handed for a reading's `counted`: undefined for none (undefined or null, both of
+ * which napi takes for none); a Float64Array of two made here over the caller's, which the Rust
+ * writes by index, and which no caller's code can change between this and the write; or null for
+ * anything else (another kind of array, one of another length, one detached or out of bounds,
+ * whose length the engine gives as 0), which the Rust refuses once the core has run, as the addon
+ * does. Made after the bound's getters have run, as the addon reads it after them.
+ */
+function counterOf(value) {
+  if (value === undefined || value === null) return undefined;
+
+  if (typedArrayName(value) !== "Float64Array" || lengthOf(value) !== 2) return null;
+
+  return new Doubles(bufferOf(value), offsetOf(value), 2);
 }
 
 /**
@@ -280,6 +300,50 @@ export function bind(glue, module) {
     return fresh(() => call(bytes, sizeOf(bytes)));
   }
 
+  /**
+   * A reading of a request's body by `read` (the glue's export): in the addon's order, a typed
+   * array over a SharedArrayBuffer refused, the body's then the counter's; the bound read, its
+   * getters run; then, in one call into the instance, the Rust asked how far the bound reaches,
+   * which refuses a bound the reading would refuse, and the reading handed that much of the body.
+   */
+  const reading =
+    (read) =>
+    (bound, body, counted) => {
+      typedArrayName(body);
+      typedArrayName(counted);
+
+      const fields = fieldsOf(bound, BOUND);
+
+      return fresh(() => {
+        const bytes = plain(body, glue.bodyReach(fields));
+
+        return read(fields, bytes, sizeOf(bytes), counterOf(counted));
+      });
+    };
+
+  /** `refsWanted`: the body as a reading's, as far as its bound reaches, and the names whole. */
+  function refsWanted(bound, body, names) {
+    typedArrayName(body);
+    typedArrayName(names);
+
+    const fields = fieldsOf(bound, BOUND);
+
+    return fresh(() => {
+      const bytes = plain(body, glue.bodyReach(fields));
+      const wanted = plain(names);
+
+      return glue.refsWanted(fields, bytes, sizeOf(bytes), wanted, sizeOf(wanted));
+    });
+  }
+
+  /** `advertisement`: both buffers' bytes, and the service's name bounded, as `named` says. */
+  function advertisement(service, v2, head, refs) {
+    const ofHead = plain(head);
+    const ofRefs = plain(refs);
+
+    return fresh(() => glue.advertisement(named(service, LONGEST_SERVICE), v2, ofHead, sizeOf(ofHead), ofRefs, sizeOf(ofRefs)));
+  }
+
   class PackIngest {
     #made;
     #reader;
@@ -291,7 +355,7 @@ export function bind(glue, module) {
     constructor(limits, pack) {
       typedArrayName(pack);
 
-      const read = limitsOf(limits);
+      const read = fieldsOf(limits, LIMITS);
       const bytes = plain(pack);
 
       fresh(() => {
@@ -374,6 +438,16 @@ export function bind(glue, module) {
     specialFiles: (tree) => withBytes(tree, (bytes, length) => glue.specialFiles(bytes, length)),
     checkSpecial: (kind, blob) => withBytes(blob, (bytes, length) => glue.checkSpecial(named(kind, LONGEST_SPECIAL), bytes, length)),
     isDotGit: (name) => withBytes(name, (bytes, length) => glue.isDotGit(bytes, length)),
+    readPush: reading((bound, body, length, counted) => glue.readPush(bound, body, length, counted)),
+    readFetchV2: reading((bound, body, length, counted) => glue.readFetchV2(bound, body, length, counted)),
+    refsWanted,
+    readFetchV1: reading((bound, body, length, counted) => glue.readFetchV1(bound, body, length, counted)),
+    validRefName: (name, deleting) => withBytes(name, (bytes, length) => glue.validRefName(bytes, length, deleting)),
+    advertisement,
+    pkt: (data) => withBytes(data, (bytes, length) => glue.pkt(bytes, length)),
+    sideband: (band, data, packet) => withBytes(data, (bytes, length) => glue.sideband(band, bytes, length, packet)),
+    FLUSH: fresh(() => glue.flush()),
+    DELIM: fresh(() => glue.delim()),
     PackIngest,
   };
 

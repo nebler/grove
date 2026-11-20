@@ -9,4 +9,22 @@ import { bind } from "./instance.js";
 
 const { api } = bind(glue, readFileSync(new URL("./pkg/grove_format_wasm_bg.wasm", import.meta.url)));
 
-export const { MAX_SIZE, hashObject, checkObject, specialFiles, checkSpecial, isDotGit, PackIngest } = api;
+export const {
+  MAX_SIZE,
+  hashObject,
+  checkObject,
+  specialFiles,
+  checkSpecial,
+  isDotGit,
+  readPush,
+  readFetchV2,
+  refsWanted,
+  readFetchV1,
+  validRefName,
+  advertisement,
+  pkt,
+  sideband,
+  FLUSH,
+  DELIM,
+  PackIngest,
+} = api;
