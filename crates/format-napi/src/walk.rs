@@ -4,7 +4,7 @@
 //! ([`Reach::mark`]). It is kept between
 //! calls as [`super::pack::PackIngest`] is, by the same rules: every method takes `&self` and borrows the
 //! walk's state for its whole length (a call made while one runs throws `napi.busy`), runs inside
-//! [`unwound`], and runs its call into the core inside a second catch, [`guarded`], that throws the
+//! `unwound`, and runs its call into the core inside a second catch, `guarded`, that throws the
 //! walk away after a panic; V8 is told what the walk holds ([`Reach::bytes`]) after every call;
 //! and [`ReachWalk::close`] frees it at once.
 //!

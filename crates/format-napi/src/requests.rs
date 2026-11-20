@@ -188,7 +188,7 @@ pub(crate) fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Un
 /// `name` its bytes, and `text` the name as a string where it is UTF-8 (the core's
 /// `ref_name_str`), else `null`. `capabilities` are what follows the first command's NUL;
 /// `end` is where the pack begins, and `spent` what the reading counted (`{ lines, bytes }`),
-/// which is written into `counted` too, if it is given, whatever the call then throws ([`tell`]).
+/// which is written into `counted` too, if it is given, whatever the call then throws (`tell`).
 /// The bound comes first: reading it may run a getter, which must not find the body borrowed.
 #[napi]
 pub fn read_push(

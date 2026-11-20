@@ -1,5 +1,5 @@
 //! A push's check, kept between calls: [`CheckWalk`]. What needs no JavaScript is in
-//! [`crate::check`].
+//! `crate::check`.
 
 use super::Call;
 use super::bytes::{bytes, copied, length, uint8_array};
@@ -14,7 +14,7 @@ use std::cell::{RefCell, RefMut};
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 /// The check of a push's ref moves, one root after another on one graph: the core's [`Check`],
-/// kept between calls as a [`ReachWalk`] is, by the same rules: `&self` and a `RefCell`
+/// kept between calls as a [`ReachWalk`](super::walk::ReachWalk) is, by the same rules: `&self` and a `RefCell`
 /// (`wasm.busy`), and a state thrown away when the ids a step handed out could not be made
 /// JavaScript values. Every byte array is copied in once, but a special file's blob that the core
 /// refuses by its length alone, which is never copied ([`Check::special_by_len`]).

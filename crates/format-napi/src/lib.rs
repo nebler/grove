@@ -4,21 +4,21 @@
 //!
 //! An error reaches JavaScript as an `Error` with the core's `code`, `causeCode` when it wraps
 //! another error, `blame` (`input`, `limit` or `host`), `isLimit`, and the core's message (its
-//! `Display`), all made by [`thrown`]. A panic does not reach Node: everything an export does
+//! `Display`), all made by `thrown`. A panic does not reach Node: everything an export does
 //! once napi's glue has converted its arguments (translating them, calling the core, and making
-//! the value JavaScript gets back) runs inside [`unwound`], and a panic becomes an `Error` whose
-//! code is [`PANIC`].
+//! the value JavaScript gets back) runs inside `unwound`, and a panic becomes an `Error` whose
+//! code is `PANIC`.
 //!
-//! [`PackIngest`] is one of the three values JavaScript keeps between calls, beside
+//! [`PackIngest`](pack::PackIngest) is one of the three values JavaScript keeps between calls, beside
 //! [`walk::ReachWalk`], a fetch's walk and gc's, and [`check::CheckWalk`], a push's check, kept by
 //! the same rules (`walk.rs` and `check.rs` say how, and what each allocates). A `PackIngest` owns
 //! its reader, which
-//! owns a copy of the pack. [`PackIngest::close`] frees the reader at once, and the core drops
+//! owns a copy of the pack. [`PackIngest::close`](pack::PackIngest::close) frees the reader at once, and the core drops
 //! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
 //! to close one is collected under the right pressure. A method of it that panics, or whose
 //! batch cannot be made a JavaScript value, leaves it poisoned: every later call but `charged`
-//! throws [`Fault::Poisoned`]'s code. After `close`, every call but `charged` throws
-//! [`Fault::Closed`]'s. `charged` says what the reader had charged when a call into it last
+//! throws `Fault::Poisoned`'s code. After `close`, every call but `charged` throws
+//! `Fault::Closed`'s. `charged` says what the reader had charged when a call into it last
 //! returned, which is kept beside the reader, so that throwing the reader away loses only what a
 //! call that panicked charged.
 //!
@@ -27,7 +27,7 @@
 //! prototype it keeps its memory sound (the two rules below) but not the shape of what it
 //! throws, and in one case not the process: a setter on `Object.prototype` for `code` that
 //! throws makes a call throw the setter's error, in a debug build and a release build alike
-//! ([`unwound`] says how), but makes a debug build abort when the `Error` is one napi's glue
+//! (`unwound` says how), but makes a debug build abort when the `Error` is one napi's glue
 //! makes before the addon runs (for an argument of the wrong type), whose `debug_assert` panics
 //! outside any catch.
 //!
@@ -36,20 +36,20 @@
 //! calls `Error.prototype.toString`) and call the same reader
 //! again, and napi-rs 2 checks nothing when it makes `self` of a call. So every method takes
 //! `&self`, and the reader's state is in a `RefCell` each method borrows for its whole length: a
-//! call made while one runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
+//! call made while one runs on the same reader throws `Fault::Busy`'s code and changes nothing.
 //!
-//! What a client asks is read in one call a request: [`read_push`], [`read_fetch_v2`] and
-//! [`read_fetch_v1`] each take the body and a [`Bound`] and hand back what the core read and what
+//! What a client asks is read in one call a request: [`read_push`](requests::read_push), [`read_fetch_v2`](requests::read_fetch_v2) and
+//! [`read_fetch_v1`](requests::read_fetch_v1) each take the body and a [`Bound`](requests::Bound) and hand back what the core read and what
 //! reading it counted, which the store charges to the request's meter; an ls-refs' prefixes are
-//! matched against every ref name in one more call, [`refs_wanted`], which reads the request
-//! again rather than keep a value that borrows from it. [`advertisement`] is the core's, and so
-//! is every pkt-line the server writes ([`pkt`], [`sideband`], [`flush`], [`delim`]).
+//! matched against every ref name in one more call, [`refs_wanted`](requests::refs_wanted), which reads the request
+//! again rather than keep a value that borrows from it. [`advertisement`](requests::advertisement) is the core's, and so
+//! is every pkt-line the server writes ([`pkt`](requests::pkt), [`sideband`](requests::sideband), [`flush`](requests::flush), [`delim`](requests::delim)).
 //!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given); the loader refuses bytes over a
-//! `SharedArrayBuffer` before they get here ([`read`] says why there).
+//! `SharedArrayBuffer` before they get here (`read` says why there).
 //! Nothing that can run JavaScript happens while a slice of JavaScript's bytes is alive, since
-//! JavaScript could detach the buffer under it: inside [`read`]'s borrow only the core runs and
+//! JavaScript could detach the buffer under it: inside `read`'s borrow only the core runs and
 //! only Rust values are made (an answer, a core error kept as a value, a list of special files),
 //! and JavaScript values are made after it ends. So the constructor takes its limits, whose
 //! getters a caller may write, before the pack. Bytes going out are moved, not copied here:
@@ -60,8 +60,8 @@
 //!
 //! What the addon allocates in Rust beside the core (whose allocations AGENTS.md states): napi's
 //! glue makes a `String` of a type's or a special file's name (which the store passes, at most
-//! 13 bytes), a C string of each of the five names it reads of a [`PackLimits`], and a box for a
-//! [`PackIngest`], once a read; when it makes a [`PackIngest`] (`CallbackInfo::_construct` in
+//! 13 bytes), a C string of each of the five names it reads of a [`PackLimits`](pack::PackLimits), and a box for a
+//! [`PackIngest`](pack::PackIngest), once a read; when it makes a [`PackIngest`](pack::PackIngest) (`CallbackInfo::_construct` in
 //! napi-rs 2.16.17's `bindgen_runtime/callback_info.rs`), a reference-counted cell for the
 //! instance's finalizer (an `Rc`, 32 bytes on 64 bits), freed when V8 collects the instance
 //! (`raw_finalize_unchecked`), and an entry in a thread-local `HashMap` of every instance
@@ -73,7 +73,7 @@
 //! objects, which its budget bounds), freed with the vector when V8 collects its `ArrayBuffer`;
 //! for `specialFiles`, the list of a tree's special files, grown fallibly one entry a special
 //! file (so bounded by the tree's entries) and freed before the call returns; for each reading
-//! of a request, a C string of each of the two names it reads of a [`Bound`]; for `readPush`, the
+//! of a request, a C string of each of the two names it reads of a [`Bound`](requests::Bound); for `readPush`, the
 //! list of its commands (reserved at once, fallibly: the core's list bounds it), each name and the
 //! capabilities copied into a vector of their own length, fallibly, and moved out; for
 //! `refsWanted`, a byte a name, reserved at once, fallibly, and moved out; for `advertisement`, a

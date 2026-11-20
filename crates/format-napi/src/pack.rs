@@ -1,5 +1,5 @@
 //! A push's pack, read for a store a batch at a time by a reader JavaScript keeps between
-//! calls: [`PackIngest`], and the second catch, [`guarded`], which throws a reader away.
+//! calls: [`PackIngest`], and the second catch, `guarded`, which throws a reader away.
 
 use super::StdResult;
 use super::bytes::{bytes, read};
@@ -136,7 +136,7 @@ impl PackIngest {
     /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them,
     /// when a call into the reader last returned. A reader thrown away or closed says it too: a
     /// call that panicked is the one whose charges it cannot say. Called while another call on
-    /// this reader runs, it throws [`Fault::Busy`]'s code, as every method does.
+    /// this reader runs, it throws `Fault::Busy`'s code, as every method does.
     #[napi]
     pub fn charged(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -151,7 +151,7 @@ impl PackIngest {
     }
 
     /// Frees the reader and its copy of the pack now, rather than when JavaScript collects this
-    /// object. Every later call but `charged`, `close` too, throws [`Fault::Closed`]'s code. A
+    /// object. Every later call but `charged`, `close` too, throws `Fault::Closed`'s code. A
     /// reader thrown away after a panic is closed without complaint: there is nothing left to
     /// free, and a caller closing it in a `finally` must not hide the panic's error.
     #[napi]

@@ -10,7 +10,7 @@ use grove_format::object::ObjectId;
 use js_sys::{Error, Reflect};
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
-/// The largest size the binding takes ([`crate::max_size`]), which the loader exports as
+/// The largest size the binding takes (`crate::max_size`), which the loader exports as
 /// `MAX_SIZE`: 2^32 - 1.
 #[wasm_bindgen(js_name = maxSize)]
 pub fn max_size_js() -> Result<f64, JsValue> {

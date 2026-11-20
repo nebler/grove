@@ -1,5 +1,5 @@
 //! A fetch's walk and gc's, kept between calls: [`ReachWalk`]. What needs no JavaScript is in
-//! [`crate::walk`].
+//! `crate::walk`.
 
 use super::Call;
 use super::bytes::{bytes, copied, length, uint8_array};
@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 /// Which of some targets the refs reach, through commits and tags, or everything they reach: the
 /// core's [`Reach`] in `Scope::History` or `Scope::Everything`, kept between calls as a
-/// [`PackIngest`] is, by the same rules: `&self` and a
+/// [`PackIngest`](super::pack::PackIngest) is, by the same rules: `&self` and a
 /// `RefCell` (`wasm.busy`), and a state thrown away when the ids a step handed out could not be
 /// made JavaScript values. Every byte array is copied in once; the answers' bodies are read from
 /// that copy.

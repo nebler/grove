@@ -1,8 +1,8 @@
 //! The addon's [`CheckWalk`]: the core's [`Check`], the walk that decides whether a pushed ref may
 //! move, kept between calls by the rules [`super::walk::ReachWalk`] keeps: every method takes
 //! `&self` and borrows the check's state for its whole length (a call made while one runs throws
-//! `napi.busy`), runs inside [`unwound`], and runs its call into the core inside a second catch,
-//! [`guarded`], that throws the check away after a panic; V8 is told what the check holds
+//! `napi.busy`), runs inside `unwound`, and runs its call into the core inside a second catch,
+//! `guarded`, that throws the check away after a panic; V8 is told what the check holds
 //! ([`Check::bytes`]) after every call; and [`CheckWalk::close`] frees it at once.
 //!
 //! Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another. A
