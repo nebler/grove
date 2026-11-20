@@ -127,14 +127,14 @@
 //! property with `Reflect.set`, which catches: a setter on a prototype runs, and what it throws is
 //! the call's error.
 //!
-//! Two things still throw through the frames. Code in the process that redefines a global or a
-//! built-in's method or getter that the glue uses at each call (`Object`, `Array`, `Error`,
-//! `Uint8Array`, `Uint8Array.prototype.set`, `Function.prototype.call`, `%TypedArray%.prototype`'s
-//! `length` getter, `String.prototype.charCodeAt`, `TextEncoder.prototype.encodeInto`,
-//! `TextDecoder.prototype.decode`, `DataView.prototype`'s setters): the process's memory stays
-//! sound, as the addon keeps it against a redefined prototype, but not the instance, which the
-//! loader keeps (`test/globals.test.ts` shows a reader left busy so). And V8 finding no memory for
-//! a batch's `Uint8Array`, which throws a `RangeError`: the host is out of memory then.
+//! Two things still throw through the frames. Code in the process that redefines, after the loader
+//! is imported, any global or built-in that the glue wasm-bindgen writes (`pkg/grove_format_wasm.js`,
+//! which `scripts/build-wasm.sh` makes) uses as a call runs: its constructors, methods and getters,
+//! and `Symbol.hasInstance` (an own one on `Uint8Array` makes every call with bytes `InvalidArg`).
+//! The process's memory stays sound, as the addon keeps it against a redefined prototype, but not
+//! the instance, which the loader keeps (`test/globals.test.ts` shows a reader left busy so); a
+//! call may throw, or trap, but gives no wrong answer. And V8 finding no memory for a batch's
+//! `Uint8Array`, which throws a `RangeError`: the host is out of memory then.
 //!
 //! MEMORY. A module's linear memory grows and never shrinks: what the core frees is used again,
 //! but the instance keeps its high-water mark until it is thrown away.
