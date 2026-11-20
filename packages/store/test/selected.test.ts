@@ -250,7 +250,7 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
 });
 
 describe("both's comparison of a selection past its bound", { skip: needsAddon }, () => {
-  it("runs no TypeScript choice, logs one warning of its own code and no difference, and answers the Rust's", async () => {
+  it("counts what it would keep, the entries too, before any id is copied out: one id past it, no TypeScript choice, one warning of its own code, no difference, and the Rust's answer", async () => {
     if (!addon) return;
 
     const sql = memorySql();
@@ -259,32 +259,52 @@ describe("both's comparison of a selection past its bound", { skip: needsAddon }
     for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
 
     const main = (await repo.refs()).get("refs/heads/main") ?? "";
-    const warnings: string[] = [];
-    const listen = (w: Error) => warnings.push("code" in w ? String(w.code) : w.name);
-    let tsRan = false;
+    const newSelect = selectsOf(addon);
 
-    const ts: Selected = (...args) => {
-      tsRan = true;
+    /** What `both` did with a bound of `keepIds`: the entries it answered, whether the TypeScript chose, the differences, the warnings, and the ids copied out of the selection. */
+    const compared = async (keepIds: number) => {
+      const warnings: string[] = [];
+      const listen = (w: Error) => warnings.push("code" in w ? String(w.code) : w.name);
+      let [tsRan, copied] = [false, 0];
 
-      return tsSelected(...args);
+      const ts: Selected = (...args) => {
+        tsRan = true;
+
+        return tsSelected(...args);
+      };
+
+      const copying: NewSelect = (...args) => {
+        const walk = newSelect(...args);
+
+        return { ...walk, selected: () => (copied += 1, walk.selected()), known: () => (copied += 1, walk.known()) };
+      };
+
+      const differences = new Differences(() => {});
+      const both = bothSelected(ts, rustSelected(copying, () => {}, { keep: true, keepIds }), differences);
+
+      process.on("warning", listen);
+
+      try {
+        const p = await both(fetchDb(sql), [main], [], { includeTag: false, thin: false });
+        const entries = [...p.parts()].flat().length;
+
+        p.close();
+        await new Promise((resolve) => setImmediate(resolve));
+
+        return { entries, tsRan, differences: differences.count, warnings, copied };
+      } finally {
+        process.off("warning", listen);
+      }
     };
 
-    const differences = new Differences(() => {});
-    const both = bothSelected(ts, rustSelected(selectsOf(addon), () => {}, { keep: true, keepIds: 3 }), differences);
-
-    process.on("warning", listen);
-
-    try {
-      const p = await both(fetchDb(sql), [main], [], { includeTag: false, thin: false });
-      // Five commits, each with a tree of its own and a new blob.
-      const entries = [...p.parts()].flat().length;
-
-      p.close();
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual({ entries, tsRan, differences: differences.count, warnings }, { entries: 15, tsRan: false, differences: 0, warnings: ["GROVE_FORMAT_UNCOMPARED"] });
-    } finally {
-      process.off("warning", listen);
-    }
+    // Five commits, each with a tree of its own and a new blob: 15 selected, none known, 15 entries.
+    assert.deepEqual(
+      [await compared(29), await compared(30)],
+      [
+        { entries: 15, tsRan: false, differences: 0, warnings: ["GROVE_FORMAT_UNCOMPARED"], copied: 0 },
+        { entries: 15, tsRan: true, differences: 0, warnings: [], copied: 2 },
+      ],
+    );
   });
 });
 

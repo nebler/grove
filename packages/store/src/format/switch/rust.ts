@@ -117,6 +117,7 @@ export const selectsOf =
       page: (ids, last) => rustCall(() => walk.page(ids, last)),
       selected: () => rustCall(() => walk.selected()),
       known: () => rustCall(() => walk.known()),
+      counts: () => rustCall(() => walk.counts()),
       work: () => rustCall(() => walk.work()),
       close: () => rustCall(() => walk.close()),
       plan: (thin) => {

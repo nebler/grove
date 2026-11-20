@@ -53,6 +53,7 @@ export interface SelectWalk {
   page(ids: Uint8Array, last: boolean): void;
   selected(): Uint8Array;
   known(): Uint8Array;
+  counts(): Float64Array;
   plan(thin: boolean): PlanWalk;
   work(): number;
   close(): void;
@@ -157,7 +158,7 @@ function entriesOf(packedEntries: Uint8Array): Entry[] {
  * the one `entriesOf` in send.ts reads in a query. The plan lives until `close`, which the pack's
  * stream calls where it ends, fails or is returned; a fetch that fails before is closed here.
  * `counted` is told the work done once it is closed. Where `keep`, the selection is kept for
- * `both` up to `keepIds` ids, and the entries are made at once (none kept past it).
+ * `both` up to `keepIds` ids (its ids, and an entry for each sent), and the entries are made at once (none kept past it).
  */
 export function rustSelected(newSelect: NewSelect, counted: (work: number) => void, { maxBytes = SELECT_BYTES, keep = false, keepIds = Infinity } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
@@ -193,9 +194,10 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
       let selection: Selection | undefined;
 
       if (keep) {
-        const [selected, known] = [walk.selected(), walk.known()];
+        // What `both` would hold: the ids selected and known, and an entry for each selected.
+        const [selected = 0, known = 0] = walk.counts();
 
-        if ((selected.length + known.length) / 40 <= keepIds) selection = { oids: unpacked(selected), known: new Set(unpacked(known)) };
+        if (2 * selected + known <= keepIds) selection = { oids: unpacked(walk.selected()), known: new Set(unpacked(walk.known())) };
       }
 
       // The selection stays open until its plan exists: a plan that cannot be made leaves it to

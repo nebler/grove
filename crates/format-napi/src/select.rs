@@ -24,11 +24,11 @@
 use super::bytes::{bytes, copied, read, read_two};
 use super::errors::{Fault, thrown, unwound};
 use super::plan::PlanWalk;
-use super::values::{js_number, key, size};
+use super::values::{js_number, js_size, key, size};
 use super::walk::{ID_HEX, WalkLimits, hex_of, ids_of};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
-use napi::bindgen_prelude::ObjectFinalize;
+use napi::bindgen_prelude::{Float64Array, ObjectFinalize};
 use napi::{Env, Error, JsNumber, JsString, JsTypedArray, Result};
 use napi_derive::napi;
 use std::cell::{Cell, RefCell, RefMut};
@@ -355,6 +355,21 @@ impl SelectWalk {
     #[napi]
     pub fn plan(&self, env: Env, thin: bool) -> Result<PlanWalk> {
         unwound(env, || PlanWalk::of(env, self, thin))
+    }
+
+    /// How many ids `selected` and `known` would copy out, as two numbers, without copying
+    /// them; once done.
+    #[napi]
+    pub fn counts(&self, env: Env) -> Result<Float64Array> {
+        unwound(env, || {
+            let mut state = self.kept.entered(env)?;
+            let (selected, known) = self.kept.call(env, &mut state, |w| {
+                Ok((w.select.selected()?.len(), w.select.known()?.count()))
+            })?;
+            let number = |n: usize| js_size(n, "a count").map_err(|e| thrown(env, &e));
+
+            Ok(Float64Array::new(vec![number(selected)?, number(known)?]))
+        })
     }
 
     /// The work the selection has done ([`Select::work`]).

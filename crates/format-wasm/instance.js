@@ -625,6 +625,10 @@ export function bind(glue, module) {
       return callInto(this.#made, () => this.#walk.known());
     }
 
+    counts() {
+      return callInto(this.#made, () => this.#walk.counts());
+    }
+
     work() {
       return callInto(this.#made, () => this.#walk.work());
     }

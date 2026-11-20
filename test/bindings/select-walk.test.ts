@@ -211,6 +211,8 @@ for (const { name, api: binding, code, index } of bindings) {
       const border = [common, repo.id("side~1")].flatMap((c) => [repo.id(`${c}^{tree}`), ...repo.git("ls-tree", "-r", "-t", "--format=%(objectname)", c).trim().split("\n")]);
 
       assert.deepEqual(unpacked(walk.known()), [...new Set(border)].toSorted());
+      // Counted without copying them out.
+      assert.deepEqual([...walk.counts()], [repo.listed("main", `^${common}`).length, new Set(border).size]);
     });
 
     test("a plan asks each selected id's base, counts before the first entry, and sends a delta after its base, or on a base the client has in a thin pack", () => {

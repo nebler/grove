@@ -14,7 +14,7 @@ use crate::select::{self, Handed};
 use crate::walk::{Refusal, hex_of, ids_of};
 use crate::{Fault, js_number, js_size, size};
 use grove_format::walk::{Limits, Page, Plan, Select};
-use js_sys::Uint8Array;
+use js_sys::{Float64Array, Uint8Array};
 use std::cell::{RefCell, RefMut};
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
@@ -200,6 +200,19 @@ impl SelectWalk {
                 handed: Handed::Nothing,
             })),
         })
+    }
+
+    /// How many ids `selected` and `known` would copy out, as two numbers, without copying them.
+    pub fn counts(&self) -> Result<JsValue, JsValue> {
+        let _call = Call::enter()?;
+
+        let mut state = self.entered()?;
+        let w = open(&mut state, Fault::SelectClosed)?;
+        let selected = w.select.selected().map_err(|e| thrown(&e))?.len();
+        let known = w.select.known().map_err(|e| thrown(&e))?.count();
+        let number = |n: usize| js_size(n, "a count").map_err(|e| thrown(&e));
+
+        Ok(Float64Array::from([number(selected)?, number(known)?].as_slice()).into())
     }
 
     /// The work the selection has done.

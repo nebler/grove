@@ -398,6 +398,8 @@ export class SelectWalk {
   selected(): Uint8Array;
   /** The trees and blobs the client has, packed, in the order of the ids: what a thin pack's deltas may use as bases. Only once done. */
   known(): Uint8Array;
+  /** How many ids `selected` and `known` would give, as two numbers, without copying them out. Only once done. */
+  counts(): Float64Array;
   /**
    * The plan of the pack of what was selected, a thin pack's where `thin`, which takes the selection: from then on it is closed
    * (`<binding>.closed`). A selection not done throws `walk.unfinished` and is kept; one a plan cannot be made of (`walk.too_large`) is thrown away,

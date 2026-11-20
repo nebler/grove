@@ -91,7 +91,7 @@ for (const { name, api } of bindings) {
         return [...out].toSorted();
       };
 
-      assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "known", "page", "plan", "selected", "step", "work"]);
+      assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "counts", "ids", "known", "page", "plan", "selected", "step", "work"]);
 
       // A plan is made by a selection alone: its class is the one its prototype names.
       const done = new api.SelectWalk({ maxBytes: 1 << 20 }, new Uint8Array(0), new Uint8Array(0), false);

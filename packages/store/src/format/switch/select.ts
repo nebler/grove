@@ -35,6 +35,17 @@ const idsShown = (ids: string[]) => (ids.length <= 20 ? ids.join(" ") || "none" 
 const choseShown = (c: Chose) =>
   `${c.objects} objects, ${c.deltas} deltas; selected ${idsShown(c.selected)}; known ${idsShown(c.known)}; entries ${idsShown(c.entries.map((e) => (e.base === undefined ? e.oid : `${e.oid}@${e.base}`)))}`;
 
+const sameIds = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
+
+/** Whether two choices agree, compared field by field; the shown text is made only for a difference. */
+const agree = (t: Chose, r: Chose) =>
+  t.objects === r.objects &&
+  t.deltas === r.deltas &&
+  sameIds(t.selected, r.selected) &&
+  sameIds(t.known, r.known) &&
+  t.entries.length === r.entries.length &&
+  t.entries.every((e, i) => e.oid === r.entries[i]?.oid && e.base === r.entries[i]?.base);
+
 /** A choice made whole: its selection as sets (sorted) and its entries in order, the plan freed. */
 function chose(p: Planned): Chose {
   try {
@@ -57,7 +68,7 @@ function chose(p: Planned): Chose {
  * own, with what the request's had left before, so that the request is charged once. They must
  * select the same ids and find the same known, as sets, plan the same entries in the same order,
  * each with the same base, and count the same; or both refuse, for a limit or not alike. A
- * selection of more than `comparedIds` ids is not compared: the TypeScript does not choose, and
+ * selection that would keep more than COMPARED_IDS ids (selected, known and entries) is not compared: the TypeScript does not choose, and
  * one warning says so, with a code of its own (`GROVE_FORMAT_UNCOMPARED`). The database is not
  * replayed, as it is for the fetch's walk: what the two read are objects by id, which cannot
  * change while the fetch holds its share of the lock, and the tag refs, which a push landing
@@ -77,7 +88,7 @@ export function bothSelected(ts: Selected, rust: Selected, differences: Differen
     const rc: Outcome<Chose> = r.threw ? r : { threw: false, value: chose(r.value) };
     const t = await settled(async () => chose(await ts(d.through((sql) => sql, own), wants, common, opts)));
     const limit = (o: Outcome<Chose>) => o.threw && o.error instanceof LimitError;
-    const differ = t.threw !== rc.threw || limit(t) !== limit(rc) || (!t.threw && !rc.threw && choseShown(t.value) !== choseShown(rc.value));
+    const differ = t.threw !== rc.threw || limit(t) !== limit(rc) || (!t.threw && !rc.threw && !agree(t.value, rc.value));
 
     if (differ) differences.add({ call: "select", kind: "fetch", size: wants.length * 40, ts: shown(t, choseShown), rust: shown(rc, choseShown) });
 
