@@ -683,8 +683,9 @@ impl PackIngest {
     }
 }
 
-/// Which of some targets the refs reach, through commits and tags: the core's [`Reach`] in
-/// `Scope::History`, kept between calls as a [`PackIngest`] is, by the same rules: `&self` and a
+/// Which of some targets the refs reach, through commits and tags, or everything they reach: the
+/// core's [`Reach`] in `Scope::History` or `Scope::Everything`, kept between calls as a
+/// [`PackIngest`] is, by the same rules: `&self` and a
 /// `RefCell` (`wasm.busy`), and a state thrown away when the ids a step handed out could not be
 /// made JavaScript values. Every byte array is copied in once; the answers' bodies are read from
 /// that copy.
@@ -712,12 +713,20 @@ enum WalkFailed {
 
 #[wasm_bindgen]
 impl ReachWalk {
-    /// A walk that looks for `targets` (packed ids), within `limits`, the loader's object of the
-    /// one value it read, `maxBytes`, before it read the targets. Targets the core would refuse by
-    /// their count, or that are no whole number of ids, are refused by their length before they
-    /// are copied in, as the addon refuses them once read.
+    /// A walk in `scope` (`history`, or none, or `everything`, a name the loader bounded as
+    /// `named` says) that looks for `targets` (packed ids), within `limits`, the loader's object
+    /// of the one value it read, `maxBytes`, before it read the targets. As in the addon, whose
+    /// glue converts the arguments first: a scope that is not a string, then the limits, then the
+    /// scope's name. Targets the core would refuse by their count, or that are no whole number of
+    /// ids, are refused by their length before they are copied in, as the addon refuses them once
+    /// read.
     #[wasm_bindgen(constructor)]
-    pub fn new(limits: &JsValue, targets: &JsValue, len: f64) -> Result<ReachWalk, JsValue> {
+    pub fn new(
+        limits: &JsValue,
+        targets: &JsValue,
+        len: f64,
+        scope: &JsValue,
+    ) -> Result<ReachWalk, JsValue> {
         let _call = Call::enter()?;
 
         if !limits.is_object() {
@@ -725,16 +734,26 @@ impl ReachWalk {
         }
 
         let max_bytes = field(limits, "maxBytes")?;
+        let scope = if scope.is_undefined() || scope.is_null() {
+            None
+        } else {
+            Some(
+                scope
+                    .as_string()
+                    .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))?,
+            )
+        };
         let limits = Limits {
             max_bytes: size(max_bytes, "maxBytes").map_err(|e| thrown(&e))?,
         };
+        let scope = walk::scope_of(scope.as_deref()).map_err(|e| thrown(&e))?;
         let array = uint8_array(targets)?;
         let len = length(len)?;
 
         walk::check_targets_len(len, limits).map_err(refused)?;
 
         let targets = copied(&array, len)?;
-        let reach = walk::made(&targets, limits).map_err(refused)?;
+        let reach = walk::made(&targets, limits, scope).map_err(refused)?;
 
         Ok(Self {
             state: RefCell::new(WalkState::Open(reach)),
@@ -806,6 +825,19 @@ impl ReachWalk {
         })?;
 
         Ok(Uint8Array::from(flags.as_slice()).into())
+    }
+
+    /// gc's verdict on each of `stored` (packed): a byte each, 1 to keep it, 0 to delete it.
+    pub fn mark(&self, stored: &JsValue, len: f64) -> Result<JsValue, JsValue> {
+        let _call = Call::enter()?;
+
+        let mut state = self.entered()?;
+        let stored = bytes(stored, len)?;
+        let verdicts = walk_run(&mut state, |reach| {
+            walk::verdicts(reach, &stored).map_err(WalkFailed::Refused)
+        })?;
+
+        Ok(Uint8Array::from(verdicts.as_slice()).into())
     }
 
     /// The work the walk has done.

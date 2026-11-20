@@ -1537,6 +1537,10 @@ enum Fault {
     BadIds,
     /// A walk's answers not packed as `index.d.ts` says.
     BadAnswers,
+    /// A walk's scope other than `history` and `everything`.
+    BadScope,
+    /// Stored objects to mark not packed as `index.d.ts` says.
+    BadStored,
 }
 
 impl fmt::Display for Fault {
@@ -1573,6 +1577,8 @@ impl fmt::Display for Fault {
             ),
             Self::BadIds => write!(f, "ids are 40 lowercase hex digits each, one after another"),
             Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
+            Self::BadScope => write!(f, "a walk's scope is history or everything"),
+            Self::BadStored => write!(f, "stored objects to mark are packed as index.d.ts says"),
         }
     }
 }
@@ -1598,6 +1604,8 @@ impl CodedError for Fault {
             Self::WalkBusy => "napi.busy",
             Self::BadIds => "napi.bad_ids",
             Self::BadAnswers => "napi.bad_answers",
+            Self::BadScope => "napi.bad_scope",
+            Self::BadStored => "napi.bad_stored",
         }
     }
 
@@ -1628,7 +1636,9 @@ impl CodedError for Fault {
             | Self::WalkClosed
             | Self::WalkBusy
             | Self::BadIds
-            | Self::BadAnswers => Blame::Host,
+            | Self::BadAnswers
+            | Self::BadScope
+            | Self::BadStored => Blame::Host,
         }
     }
 }
@@ -2083,6 +2093,8 @@ mod tests {
             Fault::WalkBusy,
             Fault::BadIds,
             Fault::BadAnswers,
+            Fault::BadScope,
+            Fault::BadStored,
         ];
 
         for f in faults {

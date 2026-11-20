@@ -1,5 +1,7 @@
 //! The addon's [`ReachWalk`]: the core's [`Reach`] over commits and tags ([`Scope::History`]),
-//! which a fetch's driver asks which of its wants and haves the refs reach. It is kept between
+//! which a fetch's driver asks which of its wants and haves the refs reach, or over everything
+//! ([`Scope::Everything`]), which gc's driver asks what it keeps of each stored object
+//! ([`Reach::mark`]). It is kept between
 //! calls as [`super::PackIngest`] is, by the same rules: every method takes `&self` and borrows the
 //! walk's state for its whole length (a call made while one runs throws `napi.busy`), runs inside
 //! [`unwound`], and runs its call into the core inside a second catch, [`guarded`], that throws the
@@ -9,21 +11,25 @@
 //! Ids cross packed, in one buffer, never as an array of strings: 40 lowercase hex digits each,
 //! one after another, with nothing between. A batch of answers is one buffer too, read where it
 //! lies, its bodies borrowed from it for the call: for each answer, the id in 40 lowercase hex
-//! digits, then one byte, `m` (the object is missing), `s` (the budget ran out at it), or `c` or
-//! `t` (its body follows, a commit's or a tag's), and for a body its length in 8 bytes, a
-//! little-endian number, then the body. The whole buffer is read before any answer is given, so
-//! a buffer not packed so changes nothing. `index.d.ts` says the same, for JavaScript.
+//! digits, then one byte, `m` (the object is missing), `s` (the budget ran out at it), `b` (a
+//! blob, there and not read), or `c`, `r` or `t` (its body follows, a commit's, a tree's or a
+//! tag's), and for a body its length in 8 bytes, a little-endian number, then the body. The
+//! whole buffer is read before any answer is given, so a buffer not packed so changes nothing.
+//! Stored objects to mark cross as one buffer too: for each, its id in 40 lowercase hex digits
+//! and its type in one byte, `c`, `r`, `t` or `b`, every record read before any is marked.
+//! `index.d.ts` says the same, for JavaScript.
 //!
 //! What it allocates in Rust beside the core: the targets' ids (once their count is within the
 //! walk's limit), a page's ids, and the ids asked whether they were reached, decoded into a
 //! vector reserved at once, fallibly, and freed as the call returns; the ids a step hands out, 40 bytes an id, reserved at once, fallibly, and moved
-//! out; a byte an id for what `reached` answers, reserved at once, fallibly, and moved out; and,
+//! out; a byte an id for what `reached` answers, and a byte an object for what `mark` answers,
+//! each reserved at once, fallibly, and moved out; and,
 //! once a walk, napi's box of it, the cell of its finalizer and its entry in napi's map of
 //! instances, as for a `PackIngest` (lib.rs says which).
 
 use super::{Fault, bytes, js_number, key, read, size, thrown, unwound};
-use grove_format::object::ObjectId;
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, WalkError};
+use grove_format::object::{ObjectId, ObjectType};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, Error, JsBoolean, JsNumber, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
@@ -36,14 +42,17 @@ type StdResult<T, E> = std::result::Result<T, E>;
 /// The digits of one id as it crosses.
 const ID_HEX: usize = 40;
 
+/// A stored object to mark as it crosses: its id's digits and its type's byte.
+const STORED: usize = 41;
+
 /// The limits of a walk: [`Limits`], a whole number from 0 to `MAX_SIZE`.
 #[napi(object)]
 pub struct WalkLimits {
     pub max_bytes: f64,
 }
 
-/// Which of some targets the refs reach, through commits and tags: the core's [`Reach`] in
-/// [`Scope::History`], kept between calls.
+/// Which of some targets the refs reach, through commits and tags, or everything they reach:
+/// the core's [`Reach`] in [`Scope::History`] or [`Scope::Everything`], kept between calls.
 #[napi(custom_finalize)]
 pub struct ReachWalk {
     /// Borrowed mutably by each method for its whole length, so that a call JavaScript makes on
@@ -115,16 +124,23 @@ enum Asked {
 
 #[napi]
 impl ReachWalk {
-    /// A walk that looks for `targets` (packed ids), holding at most `limits.max_bytes` of its
-    /// own. The limits come first, as a `PackIngest`'s do: reading them may run a getter, which
-    /// must not find the targets borrowed.
+    /// A walk in `scope` (`history`, or none, or `everything`) that looks for `targets` (packed
+    /// ids), holding at most `limits.max_bytes` of its own. The limits come first, as a
+    /// `PackIngest`'s do: reading them may run a getter, which must not find the targets
+    /// borrowed. Then the scope, then the targets.
     #[napi(constructor)]
-    pub fn new(env: Env, limits: WalkLimits, targets: JsTypedArray) -> Result<Self> {
+    pub fn new(
+        env: Env,
+        limits: WalkLimits,
+        targets: JsTypedArray,
+        scope: Option<String>,
+    ) -> Result<Self> {
         unwound(env, || {
             let limits = Limits {
                 max_bytes: size(limits.max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?,
             };
-            let made = read(targets, |targets| made(targets, limits))?;
+            let scope = scope_of(scope.as_deref()).map_err(|e| thrown(env, &e))?;
+            let made = read(targets, |targets| made(targets, limits, scope))?;
             let this = Self {
                 state: RefCell::new(State::Open(made.map_err(|e| e.thrown(env))?)),
                 told: Cell::new(0),
@@ -216,6 +232,23 @@ impl ReachWalk {
             let flags = self.answer_of(env, &mut state, called)?;
 
             bytes(env, flags)
+        })
+    }
+
+    /// gc's verdict on each of `stored` (packed as the module says): a byte each, 1 to keep it
+    /// and 0 to delete it. Only once a step has said `"done"`, of a walk over everything.
+    #[napi]
+    pub fn mark(&self, env: Env, stored: JsTypedArray) -> Result<JsTypedArray> {
+        unwound(env, || {
+            let mut state = self.entered(env)?;
+            let called = read(stored, |stored| {
+                guarded(&mut state, |reach| {
+                    verdicts(reach, stored).map_err(Failed::<Infallible>::Refused)
+                })
+            })?;
+            let verdicts = self.answer_of(env, &mut state, called)?;
+
+            bytes(env, verdicts)
         })
     }
 
@@ -333,7 +366,7 @@ impl ObjectFinalize for ReachWalk {
 /// decoded, so that nothing is allocated for more than the walk could hold, and so that the
 /// addon refuses what the WebAssembly binding refuses by the length alone, in the same order:
 /// a length that is no whole number of ids, then too many ids, then ids that are not hex.
-fn made(targets: &[u8], limits: Limits) -> StdResult<Reach, Refusal> {
+fn made(targets: &[u8], limits: Limits, scope: Scope) -> StdResult<Reach, Refusal> {
     let (count, []) = targets.as_chunks::<ID_HEX>() else {
         return Err(Refusal::Addon(Fault::BadIds));
     };
@@ -342,7 +375,16 @@ fn made(targets: &[u8], limits: Limits) -> StdResult<Reach, Refusal> {
 
     let ids = ids_of(targets).map_err(Refusal::Addon)?;
 
-    Reach::new(&ids, Scope::History, limits).map_err(Refusal::Walk)
+    Reach::new(&ids, scope, limits).map_err(Refusal::Walk)
+}
+
+/// The scope a walk's name says: `history`, or none, for a fetch's; `everything` for gc's.
+fn scope_of(name: Option<&str>) -> StdResult<Scope, Fault> {
+    match name {
+        None | Some("history") => Ok(Scope::History),
+        Some("everything") => Ok(Scope::Everything),
+        Some(_) => Err(Fault::BadScope),
+    }
 }
 
 /// The second catch, inside [`unwound`]'s: the one that throws the walk away. Makes no
@@ -472,6 +514,57 @@ fn flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
+/// A byte for each stored object packed in `packed`: 1 where gc keeps it, 0 where it deletes it
+/// ([`Reach::mark`]). A broken walk refuses any objects, none too; then objects not packed so
+/// are [`Fault::BadStored`]; then a walk that cannot mark refuses them, none too
+/// ([`Reach::check_marking`]); then the first object the core refuses ends the call.
+fn verdicts(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
+    reach.check_unbroken().map_err(Refusal::Walk)?;
+
+    let (records, []) = packed.as_chunks::<STORED>() else {
+        return Err(Refusal::Addon(Fault::BadStored));
+    };
+
+    if !records.iter().all(|r| stored(r).is_some()) {
+        return Err(Refusal::Addon(Fault::BadStored));
+    }
+
+    reach.check_marking().map_err(Refusal::Walk)?;
+
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(records.len())
+        .map_err(|_| Refusal::Addon(Fault::OutOfMemory))?;
+
+    for r in records {
+        let (id, kind) = stored(r).ok_or(Refusal::Addon(Fault::BadStored))?;
+        let verdict = reach.mark(&id, kind).map_err(Refusal::Walk)?;
+
+        out.push(match verdict {
+            Verdict::Live => 1,
+            Verdict::Dead => 0,
+        });
+    }
+
+    Ok(out)
+}
+
+/// A stored object's id and type, from its record.
+fn stored(record: &[u8; STORED]) -> Option<(ObjectId, ObjectType)> {
+    let (hex, [kind]) = record.split_first_chunk::<ID_HEX>()? else {
+        return None;
+    };
+    let kind = match kind {
+        b'c' => ObjectType::Commit,
+        b'r' => ObjectType::Tree,
+        b't' => ObjectType::Tag,
+        b'b' => ObjectType::Blob,
+        _ => return None,
+    };
+
+    Some((ObjectId::from_hex(hex)?, kind))
+}
+
 /// The answers packed in a buffer, in order, each borrowing its body from it (`'a`). A record
 /// not packed as the module says is [`Fault::BadAnswers`], and ends them.
 struct Answers<'a>(&'a [u8]);
@@ -503,7 +596,9 @@ fn record(packed: &[u8]) -> StdResult<((ObjectId, Found<'_>), &[u8]), Fault> {
     let read = match what {
         b'm' => return Ok(((id, Found::Missing), rest)),
         b's' => return Ok(((id, Found::Spent), rest)),
+        b'b' => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
         b'c' => Read::Commit,
+        b'r' => Read::Tree,
         b't' => Read::Tag,
         _ => return Err(Fault::BadAnswers),
     };
@@ -564,6 +659,9 @@ mod tests {
             vec![b's'],
             body(A, b'c', b"tree x\n"),
             body(B, b't', b""),
+            hex(A),
+            vec![b'b'],
+            body(B, b'r', b"100644 x"),
         ]
         .concat();
         let read: Vec<_> = Answers(&packed).collect();
@@ -575,6 +673,8 @@ mod tests {
                 Ok((B, Found::Spent)),
                 Ok((A, Found::Body(Read::Commit, b"tree x\n"))),
                 Ok((B, Found::Body(Read::Tag, b""))),
+                Ok((A, Found::Unread(ObjectType::Blob))),
+                Ok((B, Found::Body(Read::Tree, b"100644 x"))),
             ]
         );
     }
@@ -610,6 +710,57 @@ mod tests {
             // A was not answered: it is still out, and answers now.
             assert_eq!(answer_all(reach, &good), Ok(()));
         }
+    }
+
+    #[test]
+    fn a_scope_is_history_by_default_or_by_name_or_everything_and_nothing_else() {
+        assert_eq!(scope_of(None), Ok(Scope::History));
+        assert_eq!(scope_of(Some("history")), Ok(Scope::History));
+        assert_eq!(scope_of(Some("everything")), Ok(Scope::Everything));
+
+        for bad in ["", "History", "everything ", "all"] {
+            assert_eq!(scope_of(Some(bad)), Err(Fault::BadScope), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stored_objects_cross_as_an_id_and_a_type_byte_and_are_marked_a_byte_each() {
+        let limits = Limits { max_bytes: 1 << 20 };
+        let mut reach = made(&[], limits, Scope::Everything).unwrap();
+        let stored = |id: ObjectId, kind: u8| [hex(id), vec![kind]].concat();
+        let page = [stored(A, b'c'), stored(B, b'b')].concat();
+
+        reach.tips(&[A]).unwrap();
+        assert_eq!(
+            verdicts(&reach, &page),
+            Err(Refusal::Walk(WalkError::Unfinished))
+        );
+        assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
+        answer_all(&mut reach, &[hex(A), vec![b'm']].concat()).unwrap();
+        assert!(matches!(reach.step(400), Ok(Ask::Done)));
+        assert_eq!(verdicts(&reach, &page), Ok(vec![1, 0]));
+        assert_eq!(verdicts(&reach, b""), Ok(vec![]));
+
+        for bad in [
+            page[..40].to_vec(),
+            [page.clone(), vec![b'c']].concat(),
+            stored(A, b'x'),
+            stored(A, b'c').to_ascii_uppercase(),
+        ] {
+            assert_eq!(
+                verdicts(&reach, &bad),
+                Err(Refusal::Addon(Fault::BadStored)),
+                "{bad:?}"
+            );
+        }
+
+        let mut history = made(&[], limits, Scope::History).unwrap();
+
+        assert!(matches!(history.step(400), Ok(Ask::Done)));
+        assert_eq!(
+            verdicts(&history, b""),
+            Err(Refusal::Walk(WalkError::NotEverything))
+        );
     }
 
     #[test]
