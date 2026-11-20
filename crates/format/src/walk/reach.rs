@@ -176,6 +176,28 @@ impl Reach {
         })
     }
 
+    /// [`Reach::new`]'s refusal of `count` targets by their count alone, before they are read:
+    /// [`WalkError::TooLarge`] where holding them would take a walk with `limits` past its
+    /// limit. For a binding that must copy the targets in before the walk can see them, so that
+    /// it refuses as [`Reach::new`] does, and copies nothing, whatever their count.
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::TooLarge`], as [`Reach::new`] gives it for that many targets.
+    pub fn check_targets(count: usize, limits: Limits) -> Result<(), WalkError> {
+        let fits = count
+            .checked_mul(size_of::<ObjectId>())
+            .is_some_and(|bytes| bytes <= limits.max_bytes);
+
+        if fits {
+            Ok(())
+        } else {
+            Err(WalkError::TooLarge {
+                max: limits.max_bytes,
+            })
+        }
+    }
+
     /// Whether a driver need read no more refs: in [`Scope::History`], once every target is
     /// among the ids met (with no targets, before the first page). Never in
     /// [`Scope::Everything`]: everything every ref reaches is kept, so every ref is read.

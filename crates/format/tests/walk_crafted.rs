@@ -467,6 +467,40 @@ fn a_walk_past_its_limit_is_refused_as_too_large() {
 }
 
 #[test]
+fn targets_refused_by_their_count_alone_are_those_a_walk_refuses() {
+    // 20 bytes a target: 50 of them fit 1,000 bytes and 51 do not.
+    let limits = Limits { max_bytes: 1000 };
+    let verdicts: Vec<_> = [0usize, 1, 50, 51, 1000, usize::MAX]
+        .iter()
+        .map(|&count| {
+            let by_count = Reach::check_targets(count, limits).err();
+            let made = if count <= 1000 {
+                let targets: Vec<ObjectId> = (0..count as u32).map(|n| nth(3, n)).collect();
+
+                Reach::new(&targets, Scope::History, limits).err()
+            } else {
+                by_count
+            };
+
+            (count, by_count, made)
+        })
+        .collect();
+    let too_large = Some(WalkError::TooLarge { max: 1000 });
+
+    assert_eq!(
+        verdicts,
+        [
+            (0, None, None),
+            (1, None, None),
+            (50, None, None),
+            (51, too_large, too_large),
+            (1000, too_large, too_large),
+            (usize::MAX, too_large, too_large),
+        ]
+    );
+}
+
+#[test]
 fn a_walk_holds_what_it_counts_within_its_limit() {
     let max_bytes = 20_000;
     let mut reach = Reach::new(&[E], Scope::Everything, Limits { max_bytes }).unwrap();
