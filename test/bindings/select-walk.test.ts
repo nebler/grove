@@ -215,12 +215,17 @@ for (const { name, api: binding, code, index } of bindings) {
       assert.deepEqual([...walk.counts()], [repo.listed("main", `^${common}`).length, new Set(border).size]);
     });
 
-    test("a plan asks each selected id's base, counts before the first entry, and sends a delta after its base, or on a base the client has in a thin pack", () => {
+    test("a plan asks each selected id's base, counts before the first entry, sends a delta after its base in the pack, and one on a base the client has only in a thin pack", () => {
       const common = repo.id("main~3");
-      const blob = repo.id("main:f2.txt");
-      const before = repo.id(`${common}:f2.txt`);
+      // What is sent, by name: the four commits above the client's, their trees, and three blobs.
+      const revs = ["main", "main~1", "main~2", "side", "main^{tree}", "main~1^{tree}", "main~2^{tree}", "side^{tree}", "main:f1.txt", "main:f2.txt", "main:side.txt"];
+      const named = new Map(revs.map((r) => [repo.id(r), r]));
+      const nameOf = (id: string) => (id === ID("0") ? "-" : (named.get(id) ?? "main~3:same.txt"));
+      // f1.txt is stored as a delta of f2.txt, which is sent after it in the selection; side.txt as
+      // one of same.txt, which the client has.
+      const bases = new Map([[repo.id("main:f1.txt"), repo.id("main:f2.txt")], [repo.id("main:side.txt"), repo.id(`${common}:same.txt`)]]);
 
-      const plans = [false, true].map((thin) => {
+      const planned = (thin: boolean) => {
         const walk = new binding.SelectWalk(WIDE, packed([repo.id("main")]), packed([common]), false);
 
         driven(walk);
@@ -231,26 +236,44 @@ for (const { name, api: binding, code, index } of bindings) {
         assert.equal(plan.step(4096), "bases");
         assert.deepEqual(unpacked(plan.ids()), selected);
         assert.deepEqual(thrownBy(() => plan.objects()), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" });
-        // The blob of f2.txt is stored as a delta of the client's; every other whole.
-        plan.answer(Buffer.from(selected.map((id) => `${id}${id === blob ? before : ID("0")}`).join(""), "latin1"));
+        plan.answer(Buffer.from(selected.map((id) => `${id}${bases.get(id) ?? ID("0")}`).join(""), "latin1"));
 
         const counts = [plan.objects(), plan.deltas()];
         const entries: string[] = [];
 
         for (let ask = plan.step(400); ask !== "done"; ask = plan.step(400)) {
           assert.equal(ask, "send");
-          entries.push(...(Buffer.from(plan.entries()).toString("latin1").match(/.{80}/g) ?? []));
+
+          for (const e of Buffer.from(plan.entries()).toString("latin1").match(/.{80}/g) ?? []) entries.push(`${nameOf(e.slice(0, 40))} on ${nameOf(e.slice(40))}`);
         }
 
         plan.close();
 
-        return { counts, delta: entries.find((e) => e.startsWith(blob)), entries: entries.length, selected: selected.length };
-      });
+        return { counts, entries };
+      };
 
-      assert.deepEqual(plans, [
-        { counts: [plans[0]?.selected, 0], delta: `${blob}${ID("0")}`, entries: plans[0]?.selected, selected: plans[0]?.selected },
-        { counts: [plans[1]?.selected, 1], delta: `${blob}${before}`, entries: plans[1]?.selected, selected: plans[1]?.selected },
-      ]);
+      // The selection's order, but f2.txt moved before f1.txt, its delta.
+      const order = (side: string) => [
+        "main on -",
+        "main~1 on -",
+        "side on -",
+        "main~2 on -",
+        "main^{tree} on -",
+        "main~1^{tree} on -",
+        "side^{tree} on -",
+        "main~2^{tree} on -",
+        "main:f2.txt on -",
+        "main:f1.txt on main:f2.txt",
+        side,
+      ];
+
+      assert.deepEqual(
+        [planned(false), planned(true)],
+        [
+          { counts: [11, 1], entries: order("main:side.txt on -") },
+          { counts: [11, 2], entries: order("main:side.txt on main~3:same.txt") },
+        ],
+      );
     });
 
     test("a plan of a selection takes it: the selection is closed, and one not done is refused and kept", () => {
