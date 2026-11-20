@@ -212,6 +212,48 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
   });
 });
 
+describe("both's replay of the Rust's rows past its bound", { skip: needsAddon }, () => {
+  it("drops the rows, runs no TypeScript walk, logs one warning of its own code and no difference, and answers the Rust's", async () => {
+    if (!addon) return;
+
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 30; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    let tsWalks = 0;
+
+    const ts: Reached = (d, targets) => {
+      tsWalks += 1;
+
+      return tsReached(d, targets);
+    };
+
+    const warned: string[] = [];
+
+    const onWarning = (w: Error) => {
+      if ("code" in w) warned.push(String(w.code));
+    };
+
+    const before = differences.count;
+    const rust = rustReached(walksOf(addon), () => {});
+    const target = "1".repeat(40);
+
+    process.on("warning", onWarning);
+
+    try {
+      // The 30 commits' lookups are some thousands of bytes of rows: past 1,000, within 1 MiB.
+      const over = await bothReached(ts, rust, differences, 1000)(dbOf(sql), [target]);
+      const within = await bothReached(ts, rust, differences, 1 << 20)(dbOf(sql), [target]);
+
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual({ over: [...over], within: [...within], tsWalks, warned, differences: differences.count - before }, { over: [], within: [], tsWalks: 1, warned: ["GROVE_FORMAT_UNCOMPARED"], differences: 0 });
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+});
+
 describe("the want/have walk over a level of 1,000 refs", { skip: needsAddon }, () => {
   it("a budget that runs out in the middle of a level, in its second batch of 400: both stop at the same row", async () => {
     const sql = memorySql();

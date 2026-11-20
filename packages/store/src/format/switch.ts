@@ -624,22 +624,50 @@ const walkedShown = (w: Walked) => `${w.found.join(" ") || "nothing"} reached, $
  */
 const readsBodies = (query: string) => query.includes("hex(z)");
 
-/** The answers a walk got from the database, by statement and parameters, in the order it got them. */
-type Answered = Map<string, Row[][]>;
+/**
+ * The most `both` keeps of the rows the Rust's walk got, to answer the TypeScript's walk with
+ * (`Answered`), counted as `rowBytes` counts them. A walk that gets more (a want on a deleted
+ * branch of a large history: about a million rows) is not compared, so that a mode for testing,
+ * which end-to-end runs use on the server, does not hold 100 to 200 MiB outside every limit.
+ */
+export const REPLAY_BYTES = 32 << 20;
+
+/** The answers a walk got from the database, by statement and parameters, in the order it got them, and their bytes as `rowBytes` counts them; null once those passed the bound, when none is kept. */
+interface Answered {
+  rows: Map<string, Row[][]> | null;
+  bytes: number;
+}
 
 const statementKey = (query: string, params: SqlValue[]) => JSON.stringify([query, ...params.map(String)]);
 
-/** `sql`, keeping in `answered` every answer but those that read bodies. */
+/**
+ * What a row is counted as holding: 64 bytes for itself and, for each value, 8 and the length of
+ * its text. The rows kept are ids, types and sizes (bodies are never kept), so that is near what
+ * V8 holds for them.
+ */
+function rowBytes(row: Row): number {
+  let n = 64;
+
+  for (const v of Object.values(row)) n += 8 + String(v).length;
+
+  return n;
+}
+
+/** `sql`, keeping in `answered` every answer but those that read bodies, until they pass `bound`; then none. */
 const recording =
-  (answered: Answered) =>
+  (answered: Answered, bound: number) =>
   (sql: Sql): Sql => ({
     async execute<R extends Row = Row>(query: string, ...params: SqlValue[]): Promise<R[]> {
       const rows = await sql.execute<R>(query, ...params);
+      const kept = answered.rows;
 
-      if (!readsBodies(query)) {
+      if (kept && !readsBodies(query)) {
         const key = statementKey(query, params);
 
-        answered.set(key, [...(answered.get(key) ?? []), rows]);
+        for (const r of rows) answered.bytes += rowBytes(r);
+
+        if (answered.bytes > bound) answered.rows = null;
+        else kept.set(key, [...(kept.get(key) ?? []), rows]);
       }
 
       return rows;
@@ -657,7 +685,7 @@ const replaying =
   (answered: Answered) =>
   (sql: Sql): Sql => ({
     execute<R extends Row = Row>(query: string, ...params: SqlValue[]): Promise<R[]> {
-      const rows = answered.get(statementKey(query, params))?.shift();
+      const rows = answered.rows?.get(statementKey(query, params))?.shift();
 
       // SAFETY: these rows are the database's answer to this very statement, which `recording`
       // kept as the rows it returned to a caller who named the same columns.
@@ -672,12 +700,14 @@ const replaying =
  * left before the Rust's walk, so that the request is charged once, and answered what the Rust's
  * walk was answered (`replaying`), so that a write that lands between the two walks is no
  * difference. The two must reach the same targets and leave the same on each counter, or both
- * refuse, for a limit or not alike.
+ * refuse, for a limit or not alike. Where the Rust's walk got more rows than `replayBytes`, they
+ * are dropped as it goes, the TypeScript does not walk, and one warning says so, with a code of its
+ * own (`GROVE_FORMAT_UNCOMPARED`): it is no difference.
  */
-export function bothReached(ts: Reached, rust: Reached, differences: Differences): Reached {
+export function bothReached(ts: Reached, rust: Reached, differences: Differences, replayBytes = REPLAY_BYTES): Reached {
   return async (d, targets) => {
     const own = new Meter(leftOf(d.meter));
-    const answered: Answered = new Map();
+    const answered: Answered = { rows: new Map(), bytes: 0 };
 
     const outcomeOf = async (walk: Reached, on: Db): Promise<Outcome<Walked>> => {
       const o = await settled(() => walk(on, targets));
@@ -685,7 +715,16 @@ export function bothReached(ts: Reached, rust: Reached, differences: Differences
       return o.threw ? o : { threw: false, value: { found: [...o.value].toSorted(), left: leftOf(on.meter) } };
     };
 
-    const r = await outcomeOf(rust, d.through(recording(answered), d.meter));
+    const r = await outcomeOf(rust, d.through(recording(answered, replayBytes), d.meter));
+
+    if (!answered.rows) {
+      process.emitWarning(`reached(ids, ${targets.length * 40} bytes): not compared, the Rust's walk got over ${replayBytes} bytes of rows to answer the TypeScript's with`, { code: "GROVE_FORMAT_UNCOMPARED" });
+
+      if (r.threw) throw r.error;
+
+      return new Set(r.value.found);
+    }
+
     const t = await outcomeOf(ts, d.through(replaying(answered), own));
     const limit = (o: Outcome<Walked>) => o.threw && o.error instanceof LimitError;
     const differ = t.threw !== r.threw || limit(t) !== limit(r) || (!t.threw && !r.threw && walkedShown(t.value) !== walkedShown(r.value));
