@@ -328,6 +328,28 @@ OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
+# gc's marking (format/marked.ts, through the Rust under GROVE_FORMAT=rust or both, as the first
+# line says): what only a tag reaches, or only a subdirectory, survives a gc that deletes a branch.
+echo "== gc keeps what only a tag or a subdirectory reaches"
+KR=$R-keep; OUT=$(api $NS create $KR); KT=$(echo "$OUT" | field token)
+git init -q -b main keep && (cd keep && mkdir -p deep/er && echo only > deep/er/only && echo a > a && git add -A && git commit -qm a \
+  && git checkout -qb tagged && echo t > tagged.txt && git add -A && git commit -qm tagged && git tag -a keep -m keep && git checkout -q main \
+  && git tag -a a-tree -m a-tree "$(git mktree </dev/null)" && git tag -a a-blob -m a-blob "$(echo only-a-tag | git hash-object -w --stdin)" \
+  && git checkout -qb gone && echo g > g && git add -A && git commit -qm gone && git checkout -q main \
+  && git push -q "$(url $KT $KR)" main tagged gone keep a-tree a-blob 2>&1 | tail -1 && git push -q "$(url $KT $KR)" :tagged :gone 2>&1 | tail -1)
+git clone -q "$(url $KT $KR)" keep-before 2>&1 | tail -1
+OUT=$(api $NS/$KR gc); echo "   gc: $(echo "$OUT" | tr -d '\n ')"
+check "gc deletes the deleted branch's commit, tree and file, and nothing a tag reaches" 'echo "$OUT" | grep -q "\"deleted\": 3"'
+git clone -q "$(url $KT $KR)" keep-after 2>&1 | tail -1
+check "after gc, a commit only a tag reaches, and its file, are whole" '[ "$(git -C keep-after rev-parse keep^{commit})" = "$(git -C keep rev-parse tagged)" ] && [ "$(git -C keep-after cat-file blob keep^{commit}:tagged.txt)" = t ]'
+check "after gc, a tag of a tree and a tag of a blob keep their objects" '[ "$(git -C keep-after cat-file -t a-tree^{})" = tree ] && [ "$(git -C keep-after cat-file blob a-blob^{})" = only-a-tag ]'
+check "after gc, a file only a subdirectory names is there" '[ "$(git -C keep-after cat-file blob main:deep/er/only)" = only ]'
+check "after gc, a clone passes git fsck --full --strict" 'git -C keep-after fsck --full --strict >/dev/null 2>&1'
+check "after gc, the deleted branches are absent from a listing that holds main" 'git ls-remote "$(url $KT $KR)" > keep-refs.txt && grep -q refs/heads/main keep-refs.txt && ! grep -q -e refs/heads/gone -e refs/heads/tagged keep-refs.txt'
+(cd keep && echo b > b && git add -A && git commit -qm b && git push -q "$(url $KT $KR)" main 2>&1 | tail -1)
+git -C keep-before fetch -q origin 2>&1 | tail -1
+check "a fetch after the gc, into a clone made before it, brings the new commit and still fscks" '[ "$(git -C keep-before rev-parse origin/main)" = "$(git -C keep rev-parse main)" ] && git -C keep-before fsck --full --strict >/dev/null 2>&1'
+
 echo "== Cloudflare's limits and error codes"
 LR=$R-lim; OUT=$(api $NS create $LR); LT=$(echo "$OUT" | field token)
 git init -q -b main lim && (cd lim && echo a > a && git add a && git commit -qm a && git push -q "$(url $LT $LR)" main)

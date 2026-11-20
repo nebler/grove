@@ -94,17 +94,19 @@ export interface Walk {
   step(maxIds: number): Uint8Array | "wait" | "done";
   answer(answers: Uint8Array): void;
   reached(ids: Uint8Array): Uint8Array;
+  mark(stored: Uint8Array): Uint8Array;
   work(): number;
   close(): void;
 }
 
-export type NewWalk = (limits: { maxBytes: number }, targets: Uint8Array) => Walk;
+/** A walk over history (a fetch's, here) or over everything (gc's, in marked.ts). */
+export type NewWalk = (limits: { maxBytes: number }, targets: Uint8Array, scope?: "history" | "everything") => Walk;
 
 /** Ids as a walk takes them: 40 hex digits each, one after another (index.d.ts). */
-const packed = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
+export const packed = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
 
 /** The ids a step handed out. */
-function unpacked(ids: Uint8Array): string[] {
+export function unpacked(ids: Uint8Array): string[] {
   const text = Buffer.from(ids.buffer, ids.byteOffset, ids.byteLength).toString("latin1");
   const out: string[] = [];
 
@@ -113,7 +115,7 @@ function unpacked(ids: Uint8Array): string[] {
   return out;
 }
 
-/** A record's head: the id, `c` or `t`, and the body's length in 8 bytes (index.d.ts). */
+/** A record's head: the id, its type's byte, and the body's length in 8 bytes (index.d.ts). */
 const HEAD = 49;
 
 /** The room an `Answers` starts with; it doubles as records need, up to RUN_BYTES. */
@@ -127,7 +129,7 @@ const FIRST_ROOM = 64 << 10;
  * body larger than RUN_BYTES goes in a call of its own, in a buffer made for it: then the driver
  * holds that body twice, as it was inflated and as its record, beside the run.
  */
-class Answers {
+export class Answers {
   readonly #walk: Walk;
   #buffer = Buffer.alloc(0);
   #at = 0;
@@ -144,7 +146,15 @@ class Answers {
     this.#room(41).write(`${oid}s`, this.#at - 41, 41, "latin1");
   }
 
-  /** A body: the TypeScript reads any object that is not a commit as a tag, and so is it answered. */
+  /** A blob that is there, not read: gc's walk asks for one a ref or a tag names. */
+  blob(oid: string) {
+    this.#room(41).write(`${oid}b`, this.#at - 41, 41, "latin1");
+  }
+
+  /**
+   * A body: a commit's, a tree's (gc's walk alone asks for one), or any other object's as a tag's,
+   * as the fetch's TypeScript reads any object that is not a commit as a tag.
+   */
   body(oid: string, type: string, data: Buffer) {
     const length = HEAD + data.length;
 
@@ -191,7 +201,7 @@ class Answers {
 /** Writes a body's record into `out` at `at`, and returns `out`. */
 function record(out: Buffer, at: number, oid: string, type: string, data: Buffer): Buffer {
   out.write(oid, at, 40, "latin1");
-  out[at + 40] = type === "commit" ? 0x63 : 0x74;
+  out[at + 40] = type === "commit" ? 0x63 : type === "tree" ? 0x72 : 0x74;
   out.writeUInt32LE(data.length % 2 ** 32, at + 41);
   out.writeUInt32LE(Math.floor(data.length / 2 ** 32), at + 45);
   data.copy(out, at + HEAD);

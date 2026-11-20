@@ -208,6 +208,35 @@ yields to timers. Sampling at each statement gives about 200 MiB for both, mostl
 Rust's figure could not include its walk's own bytes, as it claimed. And 51,000 hex ids are about
 5 MiB, so a saving of 20 MiB was not plausible. The table above replaces them.
 
+## gc's marking, the TypeScript's and the Rust's (2026-11-20)
+
+gc (`packages/store/src/gc.ts`) with each marking (`packages/store/src/format/marked.ts`) over a
+store of 200,225 objects: 50,000 commits on main made by `git fast-import` after a first of 200
+files in 20 directories, each changing one file (a commit, its tree, a directory's tree and a file
+each), and a branch of one commit, deleted. Pushed through `Repository.receive` into the tests'
+in-memory SQLite and saved, then read into a fresh process for each run. `scripts/bench-gc.sh` runs
+it (`packages/store/scripts/gc-bench.ts` says how): it builds the release addon, then runs the two
+modes in turn, three runs each. Each run times one gc on a fresh copy of the store, then runs a
+second on another copy to measure what the marking holds as gc pages the objects (its walk done,
+its live set held). A release build of the addon on an Apple M4 Pro, Node v24.22.0.
+
+| | time of a gc | kept, deleted | held as gc pages the objects | the Rust walk's own bytes |
+|---|---|---|---|---|
+| TypeScript | 3,433 to 3,455 ms | 200,222, 3 | 15.7 MiB | (none) |
+| Rust | 2,926 to 2,939 ms | 200,222, 3 | 0.0 MiB | 5.89 MiB |
+
+- **time of a gc**: the whole gc, its walk, its pages of the three tables and its few deletes;
+  the walk is most of it. Both read the same rows with the same queries (`lookUp`, then the bodies a
+  run at a time) and inflate each body with Node's zlib; the Rust's took 15 percent less, where the two differ only
+  in who parses the trees, commits and tags and keeps the set (not profiled further).
+- **held as gc pages the objects**: the heap in use plus the external memory, after a forced
+  collection and the finalizers it queues (`--expose-gc`), as gc's first page of the objects is
+  read, above the same before gc. For the TypeScript this is its `Set` of 200,222 hex ids, about 82
+  bytes an id; for the Rust nothing of the heap.
+- **the Rust walk's own bytes**: what the walk holds counted against its limit, as for the fetch's
+  walk above: the least `maxBytes` its gc finishes within, found by halving to 1 KiB, in a process
+  of its own. About 31 bytes an id (its sorted runs, 24 bytes an id, and its levels and scratch
+  space): against 15.7 MiB, 5.89 MiB. Under `both` the two are held at once, about 21.6 MiB here.
 ## The two modes in turn on the server (2026-11-20, `bd34fb1`)
 
 `scripts/perf.sh` on the server's separate instance (its own engine, 1,500 MiB), once in each mode a

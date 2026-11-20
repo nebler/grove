@@ -1,15 +1,18 @@
-//! The translation of a walk's ids and answers, as the addon's `walk.rs` makes it, with no
-//! JavaScript: ids packed as 40 lowercase hex digits each, one after another, and a batch of
-//! answers as one buffer of records (`index.d.ts` says how), read whole before any answer is
-//! given. The export, `ReachWalk`, is in [`crate::exports`]; it reads these from its own copy of
+//! The translation of a walk's ids, answers and stored objects, as the addon's `walk.rs` makes
+//! it, with no JavaScript: ids packed as 40 lowercase hex digits each, one after another, a
+//! batch of answers as one buffer of records, and stored objects to mark as one buffer of an id
+//! and a type's byte each (`index.d.ts` says how), each read whole before any is used. The export, `ReachWalk`, is in [`crate::exports`]; it reads these from its own copy of
 //! the bytes JavaScript handed in.
 
 use crate::Fault;
-use grove_format::object::ObjectId;
-use grove_format::walk::{Found, Limits, Reach, Read, Scope, WalkError};
+use grove_format::object::{ObjectId, ObjectType};
+use grove_format::walk::{Found, Limits, Reach, Read, Scope, Verdict, WalkError};
 
 /// The digits of one id as it crosses.
 pub(crate) const ID_HEX: usize = 40;
+
+/// A stored object to mark as it crosses: its id's digits and its type's byte.
+const STORED: usize = 41;
 
 /// [`ID_HEX`], to divide a length JavaScript gave.
 const ID_HEX_LONG: u64 = 40;
@@ -37,11 +40,20 @@ pub(crate) fn check_targets_len(len: u64, limits: Limits) -> Result<(), Refusal>
     Reach::check_targets(count, limits).map_err(Refusal::Walk)
 }
 
-/// The walk for `targets`, packed.
-pub(crate) fn made(targets: &[u8], limits: Limits) -> Result<Reach, Refusal> {
+/// The walk in `scope` for `targets`, packed.
+pub(crate) fn made(targets: &[u8], limits: Limits, scope: Scope) -> Result<Reach, Refusal> {
     let ids = ids_of(targets).map_err(Refusal::Binding)?;
 
-    Reach::new(&ids, Scope::History, limits).map_err(Refusal::Walk)
+    Reach::new(&ids, scope, limits).map_err(Refusal::Walk)
+}
+
+/// The scope a walk's name says: `history`, or none, for a fetch's; `everything` for gc's.
+pub(crate) fn scope_of(name: Option<&str>) -> Result<Scope, Fault> {
+    match name {
+        None | Some("history") => Ok(Scope::History),
+        Some("everything") => Ok(Scope::Everything),
+        Some(_) => Err(Fault::BadScope),
+    }
 }
 
 /// The ids packed in `packed`: [`Fault::BadIds`] for anything else, [`Fault::NoRoom`] if they
@@ -131,6 +143,60 @@ pub(crate) fn flags(reach: &Reach, packed: &[u8]) -> Result<Vec<u8>, Refusal> {
     Ok(out)
 }
 
+/// A byte for each stored object packed in `packed`: 1 where gc keeps it, 0 where it deletes it
+/// ([`Reach::mark`]). A broken walk refuses any objects, none too; then objects not packed so
+/// are [`Fault::BadStored`]; then a walk that cannot mark refuses them, none too
+/// ([`Reach::check_marking`]); then the first object the core refuses ends the call.
+pub(crate) fn verdicts(reach: &mut Reach, packed: &[u8]) -> Result<Vec<u8>, Refusal> {
+    reach.check_unbroken().map_err(Refusal::Walk)?;
+
+    let (records, []) = packed.as_chunks::<STORED>() else {
+        return Err(Refusal::Binding(Fault::BadStored));
+    };
+
+    if !records.iter().all(|r| stored(r).is_some()) {
+        return Err(Refusal::Binding(Fault::BadStored));
+    }
+
+    reach.check_marking().map_err(Refusal::Walk)?;
+
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(records.len()).map_err(|_| {
+        Refusal::Binding(Fault::NoRoom {
+            what: "a verdict for each object",
+        })
+    })?;
+
+    for r in records {
+        let (id, kind) = stored(r).ok_or(Refusal::Binding(Fault::BadStored))?;
+        let verdict = reach.mark(&id, kind).map_err(Refusal::Walk)?;
+
+        out.push(match verdict {
+            Verdict::Live => 1,
+            Verdict::Dead => 0,
+        });
+    }
+
+    Ok(out)
+}
+
+/// A stored object's id and type, from its record.
+fn stored(record: &[u8; STORED]) -> Option<(ObjectId, ObjectType)> {
+    let (hex, [kind]) = record.split_first_chunk::<ID_HEX>()? else {
+        return None;
+    };
+    let kind = match kind {
+        b'c' => ObjectType::Commit,
+        b'r' => ObjectType::Tree,
+        b't' => ObjectType::Tag,
+        b'b' => ObjectType::Blob,
+        _ => return None,
+    };
+
+    Some((ObjectId::from_hex(hex)?, kind))
+}
+
 /// The answers packed in a buffer, in order, each borrowing its body from it (`'a`). A record not
 /// packed so is [`Fault::BadAnswers`], and ends them.
 struct Answers<'a>(&'a [u8]);
@@ -162,7 +228,9 @@ fn record(packed: &[u8]) -> Result<((ObjectId, Found<'_>), &[u8]), Fault> {
     let read = match what {
         b'm' => return Ok(((id, Found::Missing), rest)),
         b's' => return Ok(((id, Found::Spent), rest)),
+        b'b' => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
         b'c' => Read::Commit,
+        b'r' => Read::Tree,
         b't' => Read::Tag,
         _ => return Err(Fault::BadAnswers),
     };
@@ -228,7 +296,10 @@ mod tests {
 
         let targets: Vec<u8> = (0..51u8).flat_map(|n| hex(ObjectId([n; 20]))).collect();
 
-        assert_eq!(made(&targets, limits).err(), too_large.err());
+        assert_eq!(
+            made(&targets, limits, Scope::History).err(),
+            too_large.err()
+        );
     }
 
     #[test]
@@ -240,6 +311,9 @@ mod tests {
             vec![b's'],
             body(A, b'c', b"tree x\n"),
             body(B, b't', b""),
+            hex(A),
+            vec![b'b'],
+            body(B, b'r', b"100644 x"),
         ]
         .concat();
         let read: Vec<_> = Answers(&packed).collect();
@@ -251,13 +325,15 @@ mod tests {
                 Ok((B, Found::Spent)),
                 Ok((A, Found::Body(Read::Commit, b"tree x\n"))),
                 Ok((B, Found::Body(Read::Tag, b""))),
+                Ok((A, Found::Unread(ObjectType::Blob))),
+                Ok((B, Found::Body(Read::Tree, b"100644 x"))),
             ]
         );
     }
 
     #[test]
     fn what_was_reached_is_a_byte_an_id_once_the_walk_is_done() {
-        let mut reach = made(&hex(B), Limits { max_bytes: 1 << 20 }).unwrap();
+        let mut reach = made(&hex(B), Limits { max_bytes: 1 << 20 }, Scope::History).unwrap();
         let both = [hex(A), hex(B)].concat();
 
         reach.tips(&[A]).unwrap();
@@ -272,6 +348,57 @@ mod tests {
         assert_eq!(
             flags(&reach, &both[..41]),
             Err(Refusal::Binding(Fault::BadIds))
+        );
+    }
+
+    #[test]
+    fn a_scope_is_history_by_default_or_by_name_or_everything_and_nothing_else() {
+        assert_eq!(scope_of(None), Ok(Scope::History));
+        assert_eq!(scope_of(Some("history")), Ok(Scope::History));
+        assert_eq!(scope_of(Some("everything")), Ok(Scope::Everything));
+
+        for bad in ["", "History", "everything ", "all"] {
+            assert_eq!(scope_of(Some(bad)), Err(Fault::BadScope), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stored_objects_cross_as_an_id_and_a_type_byte_and_are_marked_a_byte_each() {
+        let limits = Limits { max_bytes: 1 << 20 };
+        let mut reach = made(&[], limits, Scope::Everything).unwrap();
+        let stored = |id: ObjectId, kind: u8| [hex(id), vec![kind]].concat();
+        let page = [stored(A, b'c'), stored(B, b'b')].concat();
+
+        reach.tips(&[A]).unwrap();
+        assert_eq!(
+            verdicts(&mut reach, &page),
+            Err(Refusal::Walk(WalkError::Unfinished))
+        );
+        assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
+        answer_all(&mut reach, &[hex(A), vec![b'm']].concat()).unwrap();
+        assert!(matches!(reach.step(400), Ok(Ask::Done)));
+        assert_eq!(verdicts(&mut reach, &page), Ok(vec![1, 0]));
+        assert_eq!(verdicts(&mut reach, b""), Ok(vec![]));
+
+        for bad in [
+            page[..40].to_vec(),
+            [page.clone(), vec![b'c']].concat(),
+            stored(A, b'x'),
+            stored(A, b'c').to_ascii_uppercase(),
+        ] {
+            assert_eq!(
+                verdicts(&mut reach, &bad),
+                Err(Refusal::Binding(Fault::BadStored)),
+                "{bad:?}"
+            );
+        }
+
+        let mut history = made(&[], limits, Scope::History).unwrap();
+
+        assert!(matches!(history.step(400), Ok(Ask::Done)));
+        assert_eq!(
+            verdicts(&mut history, b""),
+            Err(Refusal::Walk(WalkError::NotEverything))
         );
     }
 
@@ -293,7 +420,7 @@ mod tests {
         ];
 
         for packed in cases {
-            let mut reach = made(&hex(B), Limits { max_bytes: 1 << 20 }).unwrap();
+            let mut reach = made(&hex(B), Limits { max_bytes: 1 << 20 }, Scope::History).unwrap();
 
             reach.tips(&[A]).unwrap();
             assert!(matches!(reach.step(400), Ok(Ask::Look(_))));

@@ -9,7 +9,8 @@
 # writes objects with the writer and reads them back; parsers feeds the other parsers (deltas,
 # pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made; checks feeds the
 # object checks and the request parsers raw bytes, from objects, special files and requests;
-# reach drives the walk with answers the bytes choose, from nothing.
+# reach drives the walk with answers the bytes choose, from nothing, or gc over a store the bytes
+# choose, its verdicts judged by a traversal of that store.
 # With no target, or `all`, each runs in turn.
 #
 # Needs cargo-fuzz and the nightly toolchain named below (`rustup toolchain install` it): the

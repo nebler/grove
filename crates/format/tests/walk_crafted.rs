@@ -1,8 +1,9 @@
 //! `walk::Reach` given objects and answers made by hand: what each type of body names in each
 //! scope, bodies that cannot be read, answers the walk did not ask for or cannot go on from,
 //! refs handed in late, a spent budget, a limit, a walk broken by an error, and the asks a
-//! fetch's driver makes, against the TypeScript's. No git: these run on 32 bits too. The walks
-//! over repositories git made are in `walk_reach.rs`.
+//! fetch's driver makes, against the TypeScript's; and gc's verdict on stored objects made by
+//! hand. No git: these run on 32 bits too. The walks over repositories git made are in
+//! `walk_reach.rs`.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -19,7 +20,7 @@
 
 use grove_format::CodedError;
 use grove_format::object::{Entry, ObjectError, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Seen, WalkError};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Seen, Verdict, WalkError};
 
 const NO_LIMIT: Limits = Limits {
     max_bytes: usize::MAX,
@@ -981,4 +982,255 @@ fn a_fetchs_two_walks_over_history_share_one_reach_as_the_typescripts_have_and_s
     assert_eq!(asked, [vec![r1, r2], vec![pc, pb, m, pa]]);
     assert_eq!(send.reached(&qa), Ok(true));
     assert_eq!(left, size(pb) - 1);
+}
+
+/// A store made by hand: each object's id, type and body.
+type Store = Vec<(ObjectId, ObjectType, Vec<u8>)>;
+
+/// A walk over everything from `refs`, driven as gc's driver drives it: each id handed out
+/// looked up in `store`, a blob answered unread, a commit, a tree or a tag with its body, and
+/// an id the store lacks as missing.
+fn gc_walk(store: &Store, refs: &[ObjectId]) -> Reach {
+    let mut reach = Reach::new(&[], Scope::Everything, NO_LIMIT).unwrap();
+
+    reach.tips(refs).unwrap();
+
+    loop {
+        let ids = match reach.step(400).unwrap() {
+            Ask::Look(ids) => ids.to_vec(),
+            Ask::Wait => panic!("a wait with every id answered"),
+            Ask::Done => return reach,
+        };
+
+        for id in ids {
+            let found = match store.iter().find(|(i, ..)| *i == id) {
+                None => Found::Missing,
+                Some((_, ObjectType::Blob, _)) => Found::Unread(ObjectType::Blob),
+                Some((_, ObjectType::Commit, body)) => Found::Body(Read::Commit, body),
+                Some((_, ObjectType::Tree, body)) => Found::Body(Read::Tree, body),
+                Some((_, ObjectType::Tag, body)) => Found::Body(Read::Tag, body),
+            };
+
+            reach.answer(id, found).unwrap();
+        }
+    }
+}
+
+/// gc's verdict on every object of `store`, in its order.
+fn marks(reach: &mut Reach, store: &Store) -> Vec<Result<Verdict, WalkError>> {
+    store
+        .iter()
+        .map(|(id, kind, _)| reach.mark(id, *kind))
+        .collect()
+}
+
+#[test]
+fn gc_keeps_what_the_refs_reach_through_trees_and_tags_and_calls_the_rest_dead() {
+    // A ref at the tag G of the commit A, whose tree T holds the file X and the directory D,
+    // which holds the file E. The commit B, the tree C and the blob Z nothing reaches.
+    let g = ObjectId([0x60; 20]);
+    let z = ObjectId([0x20; 20]);
+    let store: Store = vec![
+        (g, ObjectType::Tag, tag(A, "commit")),
+        (A, ObjectType::Commit, commit(T, &[])),
+        (
+            T,
+            ObjectType::Tree,
+            tree(&[("40000", "d", D), ("100644", "x", X)]),
+        ),
+        (D, ObjectType::Tree, tree(&[("100755", "e", E)])),
+        (X, ObjectType::Blob, Vec::new()),
+        (E, ObjectType::Blob, Vec::new()),
+        (B, ObjectType::Commit, commit(T, &[A])),
+        (C, ObjectType::Tree, tree(&[("100644", "z", z)])),
+        (z, ObjectType::Blob, Vec::new()),
+    ];
+    let mut reach = gc_walk(&store, &[g]);
+    let (live, dead) = (Ok(Verdict::Live), Ok(Verdict::Dead));
+
+    assert_eq!(
+        marks(&mut reach, &store),
+        [live, live, live, live, live, live, dead, dead, dead]
+    );
+    // Asking changes nothing: the walk says the same again.
+    let first = marks(&mut reach, &store);
+
+    assert_eq!(marks(&mut reach, &store), first);
+}
+
+#[test]
+fn a_stored_commit_tree_or_tag_that_trees_name_only_as_a_file_stops_gc() {
+    // The tree T names, as files, the blob X, the tree D (which holds E), the commit B and
+    // the tag G: only stored data a push would have refused holds such a tree.
+    let g = ObjectId([0x60; 20]);
+    let store: Store = vec![
+        (A, ObjectType::Commit, commit(T, &[])),
+        (
+            T,
+            ObjectType::Tree,
+            tree(&[
+                ("100644", "b", B),
+                ("100644", "d", D),
+                ("120000", "g", g),
+                ("100644", "x", X),
+            ]),
+        ),
+        (X, ObjectType::Blob, Vec::new()),
+        (D, ObjectType::Tree, tree(&[("100644", "e", E)])),
+        (E, ObjectType::Blob, Vec::new()),
+        (B, ObjectType::Commit, commit(D, &[])),
+        (g, ObjectType::Tag, tag(D, "tree")),
+    ];
+    let mut reach = gc_walk(&store, &[A]);
+    let unfollowed = |id, kind| Err(WalkError::Unfollowed { id, kind });
+
+    assert_eq!(
+        marks(&mut reach, &store),
+        [
+            Ok(Verdict::Live),
+            Ok(Verdict::Live),
+            Ok(Verdict::Live),
+            unfollowed(D, ObjectType::Tree),
+            // E was not met: what is below D was not read, which is why gc must stop.
+            Ok(Verdict::Dead),
+            unfollowed(B, ObjectType::Commit),
+            unfollowed(g, ObjectType::Tag),
+        ]
+    );
+
+    let refused = WalkError::Unfollowed {
+        id: D,
+        kind: ObjectType::Tree,
+    };
+
+    assert_eq!(refused.code(), "walk.unfollowed");
+    assert_eq!(refused.blame(), grove_format::Blame::Input);
+    assert!(!refused.is_limit());
+    assert_eq!(
+        refused.to_string(),
+        format!("tree {D} is named only as a file: what is below it was not met")
+    );
+    // The refusal breaks nothing: the walk still says what it reached.
+    assert_eq!(reach.check_finished(), Ok(()));
+    assert_eq!(reached(&reach, &[D, E]), [true, false]);
+}
+
+#[test]
+fn an_id_a_tree_names_as_a_file_and_another_as_a_directory_is_read_and_kept_with_what_is_below_it()
+{
+    // T names D as a file; T's directory S, read a level later, names D as a directory.
+    let s = ObjectId([0x50; 20]);
+    let store: Store = vec![
+        (A, ObjectType::Commit, commit(T, &[])),
+        (
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", "d", D), ("40000", "s", s)]),
+        ),
+        (s, ObjectType::Tree, tree(&[("40000", "d", D)])),
+        (D, ObjectType::Tree, tree(&[("100644", "e", E)])),
+        (E, ObjectType::Blob, Vec::new()),
+    ];
+    let mut reach = gc_walk(&store, &[A]);
+
+    assert_eq!(marks(&mut reach, &store), [Ok(Verdict::Live); 5]);
+    assert_eq!(reach.seen(&D), Ok(Some(Seen::Asked)));
+}
+
+#[test]
+fn each_verdict_given_is_one_more_of_the_walks_work_and_one_refused_too_but_none_for_a_walk_that_gives_none()
+ {
+    // The ref at A, whose tree T names the file X and the tree C as a file.
+    let store: Store = vec![
+        (A, ObjectType::Commit, commit(T, &[])),
+        (
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", "c", C), ("100644", "x", X)]),
+        ),
+        (X, ObjectType::Blob, Vec::new()),
+        (C, ObjectType::Tree, Vec::new()),
+        (B, ObjectType::Commit, commit(T, &[])),
+    ];
+    let mut reach = gc_walk(&store, &[A]);
+    let walked = reach.work();
+    let verdicts: Vec<_> = [
+        (A, ObjectType::Commit),
+        (X, ObjectType::Blob),
+        (B, ObjectType::Commit),
+        (C, ObjectType::Tree),
+    ]
+    .iter()
+    .map(|(id, kind)| (reach.mark(id, *kind), reach.work() - walked))
+    .collect();
+
+    assert_eq!(
+        verdicts,
+        [
+            (Ok(Verdict::Live), 1),
+            (Ok(Verdict::Live), 2),
+            (Ok(Verdict::Dead), 3),
+            (
+                Err(WalkError::Unfollowed {
+                    id: C,
+                    kind: ObjectType::Tree
+                }),
+                4
+            ),
+        ]
+    );
+
+    let mut unfinished = walk(Scope::Everything, &[], A);
+    let taken = unfinished.work();
+
+    assert_eq!(
+        unfinished.mark(&A, ObjectType::Commit),
+        Err(WalkError::Unfinished)
+    );
+    assert_eq!(unfinished.work(), taken);
+}
+
+#[test]
+fn a_walk_over_history_unfinished_or_broken_gives_no_verdict() {
+    let mut history = walk(Scope::History, &[], A);
+
+    let out = look(&mut history, 400);
+
+    finish(&mut history, &out);
+    assert_eq!(history.check_finished(), Ok(()));
+    assert_eq!(
+        history.mark(&A, ObjectType::Commit),
+        Err(WalkError::NotEverything)
+    );
+    assert_eq!(history.check_marking(), Err(WalkError::NotEverything));
+    assert_eq!(WalkError::NotEverything.code(), "walk.not_everything");
+    assert_eq!(WalkError::NotEverything.blame(), grove_format::Blame::Host);
+
+    let mut unfinished = walk(Scope::Everything, &[], A);
+
+    assert_eq!(
+        unfinished.mark(&A, ObjectType::Commit),
+        Err(WalkError::Unfinished)
+    );
+    look(&mut unfinished, 400);
+    assert_eq!(
+        unfinished.mark(&B, ObjectType::Blob),
+        Err(WalkError::Unfinished)
+    );
+    assert_eq!(unfinished.check_marking(), Err(WalkError::Unfinished));
+    // Asked too soon, it goes on, and then answers.
+    finish(&mut unfinished, &[A]);
+    assert_eq!(unfinished.check_marking(), Ok(()));
+    assert_eq!(unfinished.mark(&A, ObjectType::Commit), Ok(Verdict::Live));
+
+    let mut broken = walk(Scope::Everything, &[], T);
+
+    look(&mut broken, 400);
+    assert!(
+        broken
+            .answer(T, Found::Body(Read::Tree, b"40000 d"))
+            .is_err()
+    );
+    assert_eq!(broken.mark(&T, ObjectType::Tree), Err(WalkError::Broken));
+    assert_eq!(broken.check_marking(), Err(WalkError::Broken));
 }

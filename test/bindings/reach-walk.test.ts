@@ -373,7 +373,7 @@ for (const { name, api: binding, code } of bindings) {
       walk.close();
 
       const closed = { code: code("closed"), blame: "host", isLimit: false, message: "this ReachWalk was closed" };
-      const calls = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.work(), () => walk.close()];
+      const calls = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.mark(packed([])), () => walk.work(), () => walk.close()];
 
       assert.deepEqual(calls.map(thrownBy), calls.map(() => closed));
     });
@@ -384,7 +384,7 @@ for (const { name, api: binding, code } of bindings) {
       let calling = false;
       const names = ["code", "causeCode", "blame", "isLimit"];
 
-      const everyMethod = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.work(), () => walk.close()];
+      const everyMethod = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.mark(packed([])), () => walk.work(), () => walk.close()];
 
       let outer: Thrown | "nothing thrown" = "nothing thrown";
 
@@ -495,7 +495,7 @@ for (const { name, api: binding, code } of bindings) {
 
       const dead = { code: "wasm.dead", blame: "host", isLimit: false, message: "this was made by a WebAssembly instance that trapped, which was thrown away" };
       // SAFETY: the type says what JavaScript may pass; the last passes what it may not, which a dead walk does not look at.
-      const calls = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.work(), () => walk.close(), () => walk.answer(5 as never)];
+      const calls = [() => walk.tips(packed([])), () => walk.step(1), () => walk.answer(missing(ID("a"))), () => walk.reached(packed([])), () => walk.mark(packed([])), () => walk.work(), () => walk.close(), () => walk.answer(5 as never)];
 
       assert.deepEqual(calls.map(thrownBy), calls.map(() => dead));
       // The fresh instance walks: with no targets, done at once.

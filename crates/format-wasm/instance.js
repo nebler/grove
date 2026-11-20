@@ -141,10 +141,11 @@ function plain(value, most = Number.MAX_SAFE_INTEGER) {
 const sizeOf = (bytes) => (bytes == null ? 0 : lengthOf(bytes));
 
 // The longest name the Rust takes for an object's type ("commit"), for a special file
-// ("gitattributes") and for a service ("git-receive-pack").
+// ("gitattributes"), for a service ("git-receive-pack") and for a walk's scope ("everything").
 const LONGEST_KIND = 6;
 const LONGEST_SPECIAL = 13;
 const LONGEST_SERVICE = 16;
+const LONGEST_SCOPE = 10;
 
 /**
  * `name`, or an empty string, which the Rust refuses as it refuses any name it does not know, if it
@@ -441,7 +442,7 @@ export function bind(glue, module) {
     #made;
     #walk;
 
-    constructor(limits, targets) {
+    constructor(limits, targets, scope) {
       typedArrayName(targets);
 
       const read = fieldsOf(limits, WALK_LIMITS);
@@ -449,7 +450,7 @@ export function bind(glue, module) {
 
       fresh(() => {
         this.#made = generation;
-        this.#walk = new glue.ReachWalk(read, bytes, sizeOf(bytes));
+        this.#walk = new glue.ReachWalk(read, bytes, sizeOf(bytes), named(scope, LONGEST_SCOPE));
       });
     }
 
@@ -467,6 +468,10 @@ export function bind(glue, module) {
 
     reached(ids) {
       return this.#withBytes(ids, (bytes, length) => this.#walk.reached(bytes, length));
+    }
+
+    mark(stored) {
+      return this.#withBytes(stored, (bytes, length) => this.#walk.mark(bytes, length));
     }
 
     work() {

@@ -2,7 +2,11 @@
 // branch's. It holds the repository's lock alone (Repository.gc), so while it marks and deletes no
 // ref moves, no push stores and no fetch reads: an object it finds dead stays dead until it is gone.
 //
-// 1. Mark: walk from every ref; what the walk doesn't reach is dead.
+// 1. Mark: walk from every ref; what the walk doesn't reach is dead. Who walks is GROVE_FORMAT's
+//    choice (format/switch.ts's `mark`, driven in format/marked.ts); here the tables are paged and
+//    each row given its verdict. A marking that fails (a body it cannot read, the Rust's walk past
+//    its memory, a stored tree that trees name only as a file) stops gc before step 2: nothing is
+//    written, and the repository needs a gc as much as it did.
 // 2. Put every dead object back into quarantine, so a gc stopped half-way never leaves an object
 //    out of quarantine (known whole) without the objects it names.
 // 3. Take the live objects that are in quarantine out of it.
@@ -12,11 +16,13 @@
 // mark or the quarantine for the next gc, which starts over.
 import { publish } from "./connected.js";
 import { Db } from "./db.js";
-import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
+import { type Mark, type Marking, type Stored, closeAfterError } from "./format/marked.js";
+import type { ObjectType } from "./format/objects.js";
+import { mark as chosenMark } from "./format/switch.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
-import { deleteMeta, inflate } from "./storage.js";
+import { deleteMeta } from "./storage.js";
 
 /**
  * Rows one transaction moves into or out of quarantine, and rows one query of the marking reads.
@@ -29,58 +35,8 @@ export const MOVE_ROWS = 2000;
 const DELETE_BYTES = 32 << 20;
 const DELETE_ROWS = 500;
 
-/** The objects a commit, tag or tree names. A tree's blobs go straight into `seen`: they are never read. */
-function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
-  if (type === "commit") {
-    const c = parseCommit(data);
-
-    return [c.tree, ...c.parents];
-  }
-
-  if (type === "tag") {
-    const target = tagTarget(data);
-
-    return target ? [target] : [];
-  }
-
-  if (type !== "tree") return [];
-
-  const next: string[] = [];
-
-  for (const e of rawEntries(data)) {
-    if (e.mode === TREE_MODE) next.push(e.oid);
-    else if (e.mode !== SUBMODULE_MODE) seen.add(e.oid);
-  }
-
-  return next;
-}
-
-/** Every object `roots` reach: commits, tags, trees, and the blobs the trees name (never read). */
-async function reachable(d: Db, roots: string[]): Promise<Set<string>> {
-  const seen = new Set<string>();
-  let frontier = roots;
-
-  while (frontier.length) {
-    const next: string[] = [];
-
-    for (const part of chunks([...new Set(frontier)].filter((o) => !seen.has(o)), READ_BATCH)) {
-      const found = await d.lookUp(part);
-
-      for (const s of found) seen.add(s.oid);
-
-      for await (const o of d.objects(found.filter((s) => s.type !== "blob"))) {
-        // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
-        for (const n of pointsAt(o.type, inflate(o), seen)) next.push(n);
-      }
-    }
-
-    frontier = next;
-  }
-
-  return seen;
-}
-
 export interface GcResult {
+  /** The stored objects kept. */
   reachable: number;
   deleted: number;
   ms: number;
@@ -91,18 +47,21 @@ export interface GcResult {
 // ids and sizes, not bodies.
 const PAGES = {
   refs: "SELECT name AS k, oid, 0 AS size FROM refs WHERE name > ? ORDER BY name LIMIT ?",
-  objects: "SELECT oid AS k, oid, size FROM objects WHERE oid > ? ORDER BY oid LIMIT ?",
+  objects: "SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ?",
   deltas: "SELECT oid AS k, oid, size FROM deltas WHERE oid > ? ORDER BY oid LIMIT ?",
   quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ? ORDER BY oid LIMIT ?",
 };
 
-async function* pages(sql: Sql, query: string): AsyncGenerator<{ oid: string; size: number }> {
+type Row = { oid: string; size: number; type: ObjectType };
+
+/** The rows of `query`, a page of at most MOVE_ROWS at a time. */
+async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   let after = "";
 
   for (;;) {
-    const rows = await sql.execute<{ k: string; oid: string; size: number }>(query, after, MOVE_ROWS);
+    const rows = await sql.execute<Row & { k: string }>(query, after, MOVE_ROWS);
 
-    yield* rows;
+    yield rows;
 
     if (rows.length < MOVE_ROWS) return;
 
@@ -110,29 +69,69 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<{ oid: string; si
   }
 }
 
-/** What the refs reach (`live`); every other object and delta, with its size (`dead`); and the live ones still in quarantine. */
-async function mark(sql: Sql, d: Db): Promise<{ live: Set<string>; dead: Map<string, number>; toPublish: string[] }> {
+/** What gc's marking came to. */
+interface Marked {
+  /** The stored objects kept. */
+  reachable: number;
+  /** Every other object and delta, with its size. */
+  dead: Map<string, number>;
+  /** The live ones still in quarantine. */
+  toPublish: string[];
+}
+
+/** What `chosen` marks of the database, its marking closed whatever happens. */
+async function mark(sql: Sql, d: Db, chosen: Mark): Promise<Marked> {
   const roots: string[] = [];
 
-  for await (const r of pages(sql, PAGES.refs)) roots.push(r.oid);
+  for await (const page of pages(sql, PAGES.refs)) for (const r of page) roots.push(r.oid);
 
-  const live = await reachable(d, roots);
-  const dead = new Map<string, number>();
+  const marking: Marking = await chosen(d, roots);
+  let marked: Marked;
 
-  for await (const r of pages(sql, PAGES.objects)) if (!live.has(r.oid)) dead.set(r.oid, r.size);
+  try {
+    let reachable = 0;
+    const dead = new Map<string, number>();
 
-  // A delta row of a dead object, or of one already gone, goes too.
-  for await (const r of pages(sql, PAGES.deltas)) if (!live.has(r.oid) && !dead.has(r.oid)) dead.set(r.oid, r.size);
+    for await (const page of pages(sql, PAGES.objects)) {
+      const verdicts = marking.objects(page.map((r): Stored => ({ oid: r.oid, type: r.type })));
 
-  const toPublish: string[] = [];
+      page.forEach((r, k) => {
+        if (verdicts[k] === "dead") dead.set(r.oid, r.size);
+        else reachable += 1;
+      });
+    }
 
-  // Quarantine ends empty: what a ref reaches leaves it, the rest is deleted with it.
-  for await (const r of pages(sql, PAGES.quarantine)) {
-    if (live.has(r.oid)) toPublish.push(r.oid);
-    else if (!dead.has(r.oid)) dead.set(r.oid, 0);
+    // A delta row of a dead object, or of one already gone, goes too.
+    for await (const page of pages(sql, PAGES.deltas)) {
+      const verdicts = marking.ids(page.map((r) => r.oid));
+
+      page.forEach((r, k) => {
+        if (verdicts[k] === "dead" && !dead.has(r.oid)) dead.set(r.oid, r.size);
+      });
+    }
+
+    const toPublish: string[] = [];
+
+    // Quarantine ends empty: what a ref reaches leaves it, the rest is deleted with it; under
+    // GROVE_FORMAT=both, a row the two markings disagree on stays.
+    for await (const page of pages(sql, PAGES.quarantine)) {
+      const verdicts = marking.ids(page.map((r) => r.oid));
+
+      page.forEach((r, k) => {
+        if (verdicts[k] === "live") toPublish.push(r.oid);
+        else if (verdicts[k] === "dead" && !dead.has(r.oid)) dead.set(r.oid, 0);
+      });
+    }
+
+    marked = { reachable, dead, toPublish };
+  } catch (e) {
+    closeAfterError([() => marking.close()]);
+    throw e;
   }
 
-  return { live, dead, toPublish };
+  marking.close();
+
+  return marked;
 }
 
 /** The dead in delete batches of at most DELETE_BYTES and DELETE_ROWS. */
@@ -161,11 +160,16 @@ async function quarantine(d: Db, oids: string[]) {
   }
 }
 
-/** Runs gc's steps (above). The caller holds the lock alone. */
-export async function collectGarbage(sql: Sql, log: Log): Promise<GcResult> {
+/**
+ * Runs gc's steps (above). The caller holds the lock alone. A marking that throws stops gc before
+ * its first write, and what it threw is thrown as it is: the database is as it was, the "gc
+ * needed" mark included, so the host tries again when it would have. `chosen` is GROVE_FORMAT's
+ * marking unless a test hands in its own.
+ */
+export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  const { live, dead, toPublish } = await mark(sql, d);
+  const { reachable, dead, toPublish } = await mark(sql, d, chosen);
 
   const steps: ((tx: Db) => Promise<void>)[] = [
     ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Db) => quarantine(tx, part)),
@@ -180,7 +184,7 @@ export async function collectGarbage(sql: Sql, log: Log): Promise<GcResult> {
 
   const ms = Math.round(performance.now() - t);
 
-  log.info("gc done", { reachable: live.size, deleted: dead.size, ms });
+  log.info("gc done", { reachable, deleted: dead.size, ms });
 
-  return { reachable: live.size, deleted: dead.size, ms };
+  return { reachable, deleted: dead.size, ms };
 }

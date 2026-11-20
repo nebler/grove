@@ -108,8 +108,8 @@ export class PackIngest extends addon.PackIngest {
 }
 
 export class ReachWalk extends addon.ReachWalk {
-  constructor(limits, targets) {
-    super(limits, unshared(targets));
+  constructor(limits, targets, scope) {
+    super(limits, unshared(targets), scope);
   }
 
   tips(page) {
@@ -122,5 +122,9 @@ export class ReachWalk extends addon.ReachWalk {
 
   reached(ids) {
     return super.reached(unshared(ids));
+  }
+
+  mark(stored) {
+    return super.mark(unshared(stored));
   }
 }

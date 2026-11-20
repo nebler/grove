@@ -5,7 +5,8 @@
 //! caller's [`Limits`] (which say what that bounds, between calls and within one).
 //!
 //! [`Reach`] finds which of some ids the refs reach, as a fetch asks of its wants and haves,
-//! or marks everything they reach, as gc does. [`IdMap`] is the set of ids a walk has met.
+//! or marks everything they reach, as gc does; [`Reach::mark`] then says of each stored object
+//! whether gc keeps it ([`Verdict`]). [`IdMap`] is the set of ids a walk has met.
 //!
 //! A walk is driven as [`crate::pack::Ingest`] is: the caller calls `step`, which hands out
 //! ids to look up ([`Ask::Look`]), says it must have an answer before it can go on
@@ -14,10 +15,12 @@
 //! Once a call fails, the walk is broken: every later call fails too.
 
 mod idmap;
+mod mark;
 mod names;
 mod reach;
 
 pub use idmap::{IdMap, Iter};
+pub use mark::Verdict;
 pub use reach::{Ids, Reach, Seen};
 
 use crate::object::{ObjectError, ObjectId, ObjectType};
@@ -112,6 +115,12 @@ pub enum WalkError {
     Broken,
     /// The walk was asked what it reached before it was done.
     Unfinished,
+    /// A walk over history was asked what gc keeps: it never read a tree, so it cannot say.
+    NotEverything,
+    /// The stored object `id` is of `kind`, a commit, a tree or a tag, and trees name it only
+    /// as a file: the walk never read it, so what is below it was not met, and gc must delete
+    /// nothing. Only stored data a push would have refused holds one.
+    Unfollowed { id: ObjectId, kind: ObjectType },
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -131,6 +140,8 @@ impl WalkError {
             Self::Partial { .. } => "walk.partial",
             Self::Broken => "walk.broken",
             Self::Unfinished => "walk.unfinished",
+            Self::NotEverything => "walk.not_everything",
+            Self::Unfollowed { .. } => "walk.unfollowed",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -152,6 +163,12 @@ impl fmt::Display for WalkError {
             ),
             Self::Broken => write!(f, "the walk was driven on after an error"),
             Self::Unfinished => write!(f, "the walk was asked what it reached before it was done"),
+            Self::NotEverything => write!(f, "a walk over history was asked what gc keeps"),
+            Self::Unfollowed { id, kind } => write!(
+                f,
+                "{} {id} is named only as a file: what is below it was not met",
+                kind.name()
+            ),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
@@ -169,6 +186,8 @@ impl std::error::Error for WalkError {
             | Self::Partial { .. }
             | Self::Broken
             | Self::Unfinished
+            | Self::NotEverything
+            | Self::Unfollowed { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -190,6 +209,8 @@ impl crate::CodedError for WalkError {
             | Self::Partial { .. }
             | Self::Broken
             | Self::Unfinished
+            | Self::NotEverything
+            | Self::Unfollowed { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -206,6 +227,8 @@ impl crate::CodedError for WalkError {
             | Self::Partial { .. }
             | Self::Broken
             | Self::Unfinished
+            | Self::NotEverything
+            | Self::Unfollowed { .. }
             | Self::Invariant(_) => false,
         }
     }
@@ -217,13 +240,14 @@ impl crate::CodedError for WalkError {
             Self::BadCommit { error, .. } | Self::BadTree { error, .. } => {
                 crate::CodedError::blame(error)
             }
-            Self::BadTag { .. } => crate::Blame::Input,
+            Self::BadTag { .. } | Self::Unfollowed { .. } => crate::Blame::Input,
             Self::OutOfMemory { .. }
             | Self::Unasked { .. }
             | Self::LateTips
             | Self::Partial { .. }
             | Self::Broken
             | Self::Unfinished
+            | Self::NotEverything
             | Self::Invariant(_) => crate::Blame::Host,
         }
     }
