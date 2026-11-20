@@ -467,6 +467,16 @@ for (const { name, api: binding, code } of bindings) {
 
       assert.deepEqual(asked(walk.step(binding.MAX_SIZE)), [ID("a")]);
       assert.deepEqual(thrownBy(() => walk.step(binding.MAX_SIZE + 1)), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" });
+
+      // 2^32, past a 32-bit usize: the addon takes it, the WebAssembly binding refuses it as it
+      // refuses every size past its MAX_SIZE.
+      const past: (Thrown | "nothing thrown")[] =
+        name === "napi" ? ["nothing thrown", "nothing thrown"] : ["maxBytes", "maxIds"].map((field) => ({ code: code("bad_number"), blame: "host", isLimit: false, message: `${field} must be a whole number from 0 to 2^53 - 1 that its field holds` }));
+
+      const other = new binding.ReachWalk(WIDE, packed([ID("c")]));
+
+      other.tips(packed([ID("a")]));
+      assert.deepEqual([thrownBy(() => new binding.ReachWalk({ maxBytes: 2 ** 32 }, packed([ID("c")]))), thrownBy(() => other.step(2 ** 32))], past);
     });
 
     const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);

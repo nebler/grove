@@ -53,7 +53,8 @@
 //! empty.
 //!
 //! SIZES. A size the binding takes (`maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's
-//! `budget`, a request's bound's `lines` and `bytes`, a side-band's `packet`) is a whole number
+//! `budget`, a request's bound's `lines` and `bytes`, a side-band's `packet`, a walk's `maxBytes`
+//! and a walk's step's `maxIds`) is a whole number
 //! from 0 to [`max_size`], which is 2^32 - 1 here, where `usize` is 32
 //! bits (2^53 - 1 in the addon); `maxTotalBytes`, a `u64` in the core, takes up to 2^53 - 1, as in
 //! the addon.

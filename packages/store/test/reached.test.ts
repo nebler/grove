@@ -232,6 +232,66 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
   });
 });
 
+describe("the driver closes its walk", { skip: needsAddon }, () => {
+  it("on every path: an answer, a limit, a body the walk refuses, a database error in the middle, and the caller's meter throwing", async () => {
+    if (!addon) return;
+
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    const bad = memorySql();
+    const badRepo = await newRepo(bad);
+
+    await badRepo.commit({ changes: { a: "a" }, message: "a" });
+    await bad.execute("INSERT INTO refs (name, oid) VALUES ('refs/tags/bad', ?)", await stored(bad, "tag", Buffer.from("tag v\n\nm\n")));
+
+    let open = 0;
+    const newWalk = walksOf(addon);
+
+    const counted = (limits: { maxBytes: number }, targets: Uint8Array) => {
+      const walk = newWalk(limits, targets);
+
+      open += 1;
+
+      return {
+        ...walk,
+        close: () => {
+          walk.close();
+          open -= 1;
+        },
+      };
+    };
+
+    // A database that fails on its third statement: a lookup, in the middle of the walk.
+    let statements = 0;
+
+    const failing: Sql = {
+      execute: (query, ...params) => {
+        statements += 1;
+
+        return statements === 3 ? Promise.reject(new Error("the database failed")) : sql.execute(query, ...params);
+      },
+      transaction: (fn) => sql.transaction(fn),
+    };
+
+    const target = ["1".repeat(40)];
+    const outcome = (p: Promise<Set<string>>) => p.then((r) => [...r], (e: Error) => ("code" in e ? String(e.code) : e.message));
+
+    const paths = {
+      answered: await outcome(rustReached(counted, () => {})(dbOf(sql), target)),
+      limit: await outcome(rustReached(counted, () => {}, 4096)(dbOf(sql), target)),
+      refused: await outcome(rustReached(counted, () => {})(dbOf(bad), target)),
+      database: await outcome(rustReached(counted, () => {})(dbOf(failing), target)),
+      // Bodies are charged to `bytes` as they are read: 1,000 bytes are spent within the first levels.
+      meter: await outcome(rustReached(counted, () => {})(dbOf(sql, meterOf({ bytes: 1000 })), target)),
+    };
+
+    assert.deepEqual({ paths, open }, { paths: { answered: [], limit: "walk.too_large", refused: "walk.bad_tag", database: "the database failed", meter: "the request inflates to over 0.00095367431640625 MiB" }, open: 0 });
+  });
+});
+
 describe("both's replay of the Rust's rows past its bound", { skip: needsAddon }, () => {
   it("drops the rows, runs no TypeScript walk, logs one warning of its own code and no difference, and answers the Rust's", async () => {
     if (!addon) return;
