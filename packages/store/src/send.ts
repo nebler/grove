@@ -12,6 +12,7 @@ import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
 import type { Entry } from "./format/selected.js";
 import { selected } from "./format/switch.js";
+import { endsOnReturn } from "./lock.js";
 import { unreachable } from "./select.js";
 import type { Log } from "./seams.js";
 
@@ -42,35 +43,15 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
 
   const planned = await selected(d, wants, common, { includeTag: opts.includeTag ?? false, thin: opts.thin });
 
-  log.info("fetch planned", { objects: planned.objects, deltas: planned.deltas, common: common.length, ms: Math.round(performance.now() - t) });
+  // From here the plan is open: whatever fails before the stream is handed back closes it.
+  try {
+    log.info("fetch planned", { objects: planned.objects, deltas: planned.deltas, common: common.length, ms: Math.round(performance.now() - t) });
 
-  return { objects: planned.objects, deltas: planned.deltas, chunks: closedAtEnd(packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
-}
-
-/**
- * `chunks`, calling `close` once it ends, fails or is returned, though it was never read: a
- * generator returned before its first read ends without running its body, `finally` included
- * (lock.ts's `heldUntilRead`, which returns this one in every case, says the same).
- */
-function closedAtEnd(chunks: AsyncGenerator<Buffer>, close: () => void): AsyncGenerator<Buffer> {
-  async function* reading(): AsyncGenerator<Buffer> {
-    try {
-      yield* chunks;
-    } finally {
-      close();
-    }
+    return { objects: planned.objects, deltas: planned.deltas, chunks: endsOnReturn(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
+  } catch (e) {
+    planned.close();
+    throw e;
   }
-
-  const stream = reading();
-  const end = stream.return.bind(stream);
-
-  stream.return = async (value) => {
-    close();
-
-    return end(value);
-  };
-
-  return stream;
 }
 
 /**
