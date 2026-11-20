@@ -21,6 +21,7 @@ use grove_format::object::{ObjectError, ObjectId, ObjectType};
 use grove_format::pack::{At, IngestError, ReadError, WriteError};
 use grove_format::pktline::PktError;
 use grove_format::request::{BodyError, RequestError};
+use grove_format::walk::WalkError;
 use grove_format::zlib::ZlibError;
 use grove_format::{Blame, CodedError};
 use std::collections::BTreeSet;
@@ -426,6 +427,47 @@ fn request_errors() -> Vec<(RequestError, &'static str)> {
     .collect()
 }
 
+fn walk_errors() -> Vec<(WalkError, &'static str)> {
+    [
+        WalkError::TooLarge { max: 1 },
+        WalkError::OutOfMemory { size: 1 },
+        WalkError::BadCommit {
+            id: ObjectId::ZERO,
+            error: ObjectError::BadCommit { offset: 0 },
+        },
+        WalkError::BadTree {
+            id: ObjectId::ZERO,
+            error: ObjectError::TruncatedTree { offset: 0 },
+        },
+        WalkError::BadTag { id: ObjectId::ZERO },
+        WalkError::Unasked { id: ObjectId::ZERO },
+        WalkError::LateTips,
+        WalkError::Partial { id: ObjectId::ZERO },
+        WalkError::Broken,
+        WalkError::Unfinished,
+        WalkError::Invariant("x"),
+    ]
+    .into_iter()
+    .map(|e| {
+        let code = match e {
+            WalkError::TooLarge { .. } => "walk.too_large",
+            WalkError::OutOfMemory { .. } => "walk.out_of_memory",
+            WalkError::BadCommit { .. } => "walk.bad_commit",
+            WalkError::BadTree { .. } => "walk.bad_tree",
+            WalkError::BadTag { .. } => "walk.bad_tag",
+            WalkError::Unasked { .. } => "walk.unasked",
+            WalkError::LateTips => "walk.late_tips",
+            WalkError::Partial { .. } => "walk.partial",
+            WalkError::Broken => "walk.broken",
+            WalkError::Unfinished => "walk.unfinished",
+            WalkError::Invariant(_) => "walk.invariant",
+        };
+
+        (e, code)
+    })
+    .collect()
+}
+
 #[test]
 fn every_error_has_the_code_written_here_and_no_two_share_one() {
     let codes: Vec<(&str, &str)> = [
@@ -459,6 +501,10 @@ fn every_error_has_the_code_written_here_and_no_two_share_one() {
             .map(|(e, w)| (e.code(), w))
             .collect(),
         request_errors()
+            .into_iter()
+            .map(|(e, w)| (e.code(), w))
+            .collect(),
+        walk_errors()
             .into_iter()
             .map(|(e, w)| (e.code(), w))
             .collect(),
@@ -519,6 +565,31 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     );
     assert_no_source(fsck_errors());
     assert_no_source(request_errors());
+    assert_no_source(
+        walk_errors()
+            .into_iter()
+            .filter(|(_, code)| !["walk.bad_commit", "walk.bad_tree"].contains(code)),
+    );
+
+    let commit = WalkError::BadCommit {
+        id: ObjectId::ZERO,
+        error: ObjectError::BadCommit { offset: 3 },
+    };
+    let tree = WalkError::BadTree {
+        id: ObjectId::ZERO,
+        error: ObjectError::EmptyName { offset: 3 },
+    };
+
+    assert_eq!(
+        commit
+            .source()
+            .and_then(|s| s.downcast_ref::<ObjectError>()),
+        Some(&ObjectError::BadCommit { offset: 3 })
+    );
+    assert_eq!(
+        tree.source().and_then(|s| s.downcast_ref::<ObjectError>()),
+        Some(&ObjectError::EmptyName { offset: 3 })
+    );
 }
 
 fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)>) {
@@ -642,11 +713,14 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         "pack.object_too_large",
         "pack.total_too_large",
         "pack.bases_too_large",
+        "walk.too_large",
     ];
     let causes = [
         ("pack.zlib", "zlib.corrupt"),
         ("pack.delta", "delta.reserved_op"),
         ("ingest.deflate", "zlib.deflate"),
+        ("walk.bad_commit", "object.bad_commit"),
+        ("walk.bad_tree", "object.truncated_tree"),
     ];
     let all = [
         coded(delta_errors()),
@@ -658,6 +732,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         coded(ingest_errors()),
         coded(fsck_errors()),
         coded(request_errors()),
+        coded(walk_errors()),
     ]
     .concat();
 
@@ -751,6 +826,13 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "fsck.out_of_memory",
         "fsck.invariant",
         "request.out_of_memory",
+        "walk.out_of_memory",
+        "walk.unasked",
+        "walk.late_tips",
+        "walk.partial",
+        "walk.broken",
+        "walk.unfinished",
+        "walk.invariant",
     ];
     let limit = [
         "delta.too_large",
@@ -761,6 +843,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.object_too_large",
         "pack.total_too_large",
         "pack.bases_too_large",
+        "walk.too_large",
     ];
     let blamed = |e: &dyn CodedError| (e.blame(), e.is_limit());
     let all: Vec<(&'static str, (Blame, bool))> = [
@@ -800,6 +883,10 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
             .into_iter()
             .map(|(e, c)| (c, blamed(&e)))
             .collect(),
+        walk_errors()
+            .into_iter()
+            .map(|(e, c)| (c, blamed(&e)))
+            .collect(),
     ]
     .concat();
 
@@ -831,6 +918,16 @@ fn a_wrapper_whose_cause_is_the_hosts_is_the_hosts_and_otherwise_the_inputs() {
         .blame(),
         IngestError::Read(zlib(ZlibError::Invariant)).blame(),
         IngestError::Read(zlib(ZlibError::Corrupt)).blame(),
+        WalkError::BadCommit {
+            id: ObjectId::ZERO,
+            error: ObjectError::OutOfMemory,
+        }
+        .blame(),
+        WalkError::BadCommit {
+            id: ObjectId::ZERO,
+            error: ObjectError::BadCommit { offset: 0 },
+        }
+        .blame(),
     ];
 
     assert_eq!(
@@ -839,6 +936,8 @@ fn a_wrapper_whose_cause_is_the_hosts_is_the_hosts_and_otherwise_the_inputs() {
             Blame::Host,
             Blame::Host,
             Blame::Input,
+            Blame::Input,
+            Blame::Host,
             Blame::Input,
             Blame::Host,
             Blame::Input

@@ -30,6 +30,11 @@
 //! core's reading of the call's copy, its names and capabilities each copied into a new
 //! `Uint8Array`, with nothing listed first, as the addon must; the refs to advertise and the flags
 //! of the refs an ls-refs wants are listed fallibly ([`Fault::NoRoom`]), as the addon lists them.
+//! A walk's targets are refused by their length, when they are no whole number of ids or more than
+//! the walk can hold, before they are copied in ([`grove_format::walk::Reach::check_targets`]);
+//! a page of refs, the ids asked whether they were reached and a batch of answers, which no limit
+//! bounds, are copied into a vector the call drops, and the answers' bodies read from that copy;
+//! the ids a step hands out are copied into a new `Uint8Array` ([`walk`] says how they are packed).
 //! A kind, a special file's name and a service's name are copied in by the glue before the Rust
 //! reads them, so the loader hands on a string longer than any name the Rust takes as an empty
 //! one, which the Rust refuses alike (`test/memory.test.ts`).
@@ -48,7 +53,8 @@
 //! empty.
 //!
 //! SIZES. A size the binding takes (`maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's
-//! `budget`, a request's bound's `lines` and `bytes`, a side-band's `packet`) is a whole number
+//! `budget`, a request's bound's `lines` and `bytes`, a side-band's `packet`, a walk's `maxBytes`
+//! and a walk's step's `maxIds`) is a whole number
 //! from 0 to [`max_size`], which is 2^32 - 1 here, where `usize` is 32
 //! bits (2^53 - 1 in the addon); `maxTotalBytes`, a `u64` in the core, takes up to 2^53 - 1, as in
 //! the addon.
@@ -187,6 +193,7 @@
 
 #[cfg(target_arch = "wasm32")]
 pub mod exports;
+mod walk;
 
 use grove_format::fsck::Special;
 use grove_format::object::{ObjectId, ObjectType};
@@ -409,6 +416,16 @@ enum Fault {
     NotLsRefs,
     /// An id's hex that is not ASCII: a broken invariant of the core's.
     Invariant(&'static str),
+    /// A `ReachWalk` that lost the ids a step handed out.
+    WalkPoisoned,
+    /// A `ReachWalk` that was closed.
+    WalkClosed,
+    /// A `ReachWalk` called while a call on it was still running, from JavaScript that call ran.
+    WalkBusy,
+    /// Ids for a walk that are not 40 lowercase hex digits each, one after another.
+    BadIds,
+    /// A walk's answers not packed as `index.d.ts` says.
+    BadAnswers,
 }
 
 impl fmt::Display for Fault {
@@ -439,6 +456,17 @@ impl fmt::Display for Fault {
             Self::BadNames => write!(f, "ref names to match each end with a NUL"),
             Self::NotLsRefs => write!(f, "only an ls-refs asks for refs"),
             Self::Invariant(what) => write!(f, "broken invariant: {what}"),
+            Self::WalkPoisoned => write!(
+                f,
+                "this ReachWalk lost the ids it handed out before, and was thrown away"
+            ),
+            Self::WalkClosed => write!(f, "this ReachWalk was closed"),
+            Self::WalkBusy => write!(
+                f,
+                "this ReachWalk was called while a call on it was still running"
+            ),
+            Self::BadIds => write!(f, "ids are 40 lowercase hex digits each, one after another"),
+            Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
         }
     }
 }
@@ -460,6 +488,11 @@ impl CodedError for Fault {
             Self::BadNames => "wasm.bad_names",
             Self::NotLsRefs => "wasm.not_ls_refs",
             Self::Invariant(_) => "wasm.invariant",
+            Self::WalkPoisoned => "wasm.poisoned",
+            Self::WalkClosed => "wasm.closed",
+            Self::WalkBusy => "wasm.busy",
+            Self::BadIds => "wasm.bad_ids",
+            Self::BadAnswers => "wasm.bad_answers",
         }
     }
 
@@ -487,7 +520,12 @@ impl CodedError for Fault {
             | Self::BadRefs
             | Self::BadNames
             | Self::NotLsRefs
-            | Self::Invariant(_) => Blame::Host,
+            | Self::Invariant(_)
+            | Self::WalkPoisoned
+            | Self::WalkClosed
+            | Self::WalkBusy
+            | Self::BadIds
+            | Self::BadAnswers => Blame::Host,
         }
     }
 }
@@ -546,6 +584,11 @@ mod tests {
             Fault::BadNames,
             Fault::NotLsRefs,
             Fault::Invariant("x"),
+            Fault::WalkPoisoned,
+            Fault::WalkClosed,
+            Fault::WalkBusy,
+            Fault::BadIds,
+            Fault::BadAnswers,
         ];
         let seen: Vec<_> = faults
             .iter()
@@ -568,6 +611,11 @@ mod tests {
                 ("wasm.bad_names", Blame::Host, false),
                 ("wasm.not_ls_refs", Blame::Host, false),
                 ("wasm.invariant", Blame::Host, false),
+                ("wasm.poisoned", Blame::Host, false),
+                ("wasm.closed", Blame::Host, false),
+                ("wasm.busy", Blame::Host, false),
+                ("wasm.bad_ids", Blame::Host, false),
+                ("wasm.bad_answers", Blame::Host, false),
             ]
         );
     }

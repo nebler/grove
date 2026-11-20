@@ -25,6 +25,13 @@ export const marks = (n: number) => Array.from({ length: n }, () => "?").join(",
 /** How many oids one IN list names: well under SQLite's limit of bound parameters. */
 export const READ_BATCH = 400;
 
+/**
+ * What one query returns of objects' stored bytes: a run, or one object larger than this. Here
+ * beside READ_BATCH, not in db.ts, which re-exports it, so that format/reached.ts can take it
+ * without loading db.ts, which loads the switch, which loads reached.ts.
+ */
+export const RUN_BYTES = 8 << 20;
+
 /** `items` in lists of at most `n`. */
 export function chunks<T>(items: T[], n: number): T[][] {
   const out: T[][] = [];

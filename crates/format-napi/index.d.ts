@@ -206,3 +206,53 @@ export class PackIngest {
   /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
   close(): void;
 }
+
+/** The limits of a walk: the most memory it may hold of its own between calls, in bytes, a whole number from 0 to `MAX_SIZE`. */
+export interface WalkLimits {
+  maxBytes: number;
+}
+
+/**
+ * Which of some targets the refs reach, through commits and tags (a commit's parents, a tag's
+ * object, never a commit's tree): a fetch's search for its wants and haves, driven by the caller,
+ * who looks up the ids it hands out and answers each. Its errors are the core's `walk.*`: a limit
+ * (`walk.too_large`), a body that cannot be read (`walk.bad_commit`, `walk.bad_tag`, the input's),
+ * or the caller's misuse (`walk.unasked`, an id not handed out or answered already, and
+ * `walk.late_tips`, the host's), which break the walk: from then on every call but `work` and
+ * `close` throws `walk.broken`, whatever bytes it is given, an empty page, batch or list of ids
+ * too (an argument of the wrong type, or a number of ids that is no size, is still refused as
+ * that, before the walk is asked), and `work` says what was done. A batch of answers the core refuses has given the answers before the
+ * bad one, and counted their work (and the bad one's answer, where the walk took it and then could
+ * not read or hold its body). Asking what it reached before it is done (`walk.unfinished`) and ids
+ * or answers not packed as below (`<binding>.bad_ids`, `<binding>.bad_answers`) change nothing: the
+ * walk goes on.
+ *
+ * Ids cross packed: 40 lowercase hex digits each, one after another, with nothing between;
+ * anything else is `<binding>.bad_ids`. A batch of answers is one buffer of records, one an
+ * answer: the id in 40 lowercase hex digits, then one byte, `m` (no such commit or tag), `s` (the
+ * caller's budget ran out at it: the walk stops there), or `c` or `t` (its body follows, a
+ * commit's or a tag's, inflated), and for a body its length in 8 bytes, a little-endian number,
+ * then the body. The whole buffer is read before any answer is given: one not packed so is
+ * `<binding>.bad_answers` and gives none.
+ *
+ * It holds at most `maxBytes` of its own; the addon tells V8 of it. After a panic in the addon
+ * (`napi.panic`), or ids a step handed out that could not be made a JavaScript value, every call
+ * throws `<binding>.poisoned`; a call made while another call on the same walk runs throws
+ * `<binding>.busy` and changes nothing.
+ */
+export class ReachWalk {
+  /** The limits come first, as a `PackIngest`'s do. Throws `walk.too_large` if the targets cannot be held. */
+  constructor(limits: WalkLimits, targets: Uint8Array);
+  /** Takes a page of the refs' ids, in the order the refs are listed; true once every target is among the ids met, and the caller may read no more refs. */
+  tips(page: Uint8Array): boolean;
+  /** At most `maxIds` ids to look up (at least one), packed; `"wait"` until more of those out are answered; or `"done"`. */
+  step(maxIds: number): Uint8Array | "wait" | "done";
+  /** Answers a batch of ids the walk handed out, packed as above, in one call. */
+  answer(answers: Uint8Array): void;
+  /** For each of `ids` (packed), whether the walk reached it: a byte each, 1 or 0. Only once a step has said `"done"` (else `walk.unfinished`). */
+  reached(ids: Uint8Array): Uint8Array;
+  /** The work done: ids taken from the refs, answers taken and names read, which grows with the commits and tags read and the ids they name. */
+  work(): number;
+  /** Frees the walk now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
+  close(): void;
+}

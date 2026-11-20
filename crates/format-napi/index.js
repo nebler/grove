@@ -106,3 +106,21 @@ export class PackIngest extends addon.PackIngest {
     return super.giveBase(kind, unshared(data));
   }
 }
+
+export class ReachWalk extends addon.ReachWalk {
+  constructor(limits, targets) {
+    super(limits, unshared(targets));
+  }
+
+  tips(page) {
+    return super.tips(unshared(page));
+  }
+
+  answer(answers) {
+    return super.answer(unshared(answers));
+  }
+
+  reached(ids) {
+    return super.reached(unshared(ids));
+  }
+}

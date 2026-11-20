@@ -27,4 +27,5 @@ export const {
   FLUSH,
   DELIM,
   PackIngest,
+  ReachWalk,
 } = api;

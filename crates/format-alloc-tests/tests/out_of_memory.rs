@@ -40,6 +40,7 @@ use grove_format::pack::{
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
+use grove_format::walk::{Ask, Found, IdMap, Limits as WalkLimits, Reach, Read, Scope, WalkError};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
 
@@ -1242,6 +1243,139 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         );
         assert_eq!(ingest.pack_len(), 0);
     }
+}
+
+// A commit of 10,000 parents, answered to a walk of 4 KiB: its parents are read in place, and
+// collected only as far as the limit lets. Collected whole first (as `parse_commit` collects
+// them), they took 491,520 bytes before the limit was looked at.
+#[test]
+fn a_walk_reads_a_commits_parents_within_its_limit() {
+    let max_bytes = 4096;
+    let parents = format!("parent {}\n", ObjectId([1; 20])).repeat(10_000);
+    let commit = format!("tree {}\n{parents}\n", ObjectId([2; 20]));
+    let tip = ObjectId([3; 20]);
+    let mut reach = Reach::new(&[], Scope::Everything, WalkLimits { max_bytes }).unwrap();
+
+    reach.tips(&[tip]).unwrap();
+    assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
+
+    let (answer, count) =
+        counting(|| reach.answer(tip, Found::Body(Read::Commit, commit.as_bytes())));
+
+    assert_eq!(answer, Err(WalkError::TooLarge { max: max_bytes }));
+    // What the call left allocated is within the limit; on its way it held at most twice
+    // that: a vector grown is copied from its old room to its new, both held for a moment.
+    assert!(count.allocated - count.freed <= max_bytes, "{count:?}");
+    assert!(count.peak <= 2 * max_bytes, "{count:?}");
+    assert!(reach.bytes() <= max_bytes, "{}", reach.bytes());
+    assert_eq!(reach.step(400), Err(WalkError::Broken));
+}
+
+// The reviewer's case: a commit of 10,000 parents under a limit of 64 KiB allocated 57.8 MB on
+// its way to being refused, since near the limit the list of names grew by one at a time, each
+// growth a copy. Grown to the most the limit lets once doubling does not fit, it is copied at
+// most once more: what is allocated is the doublings up to the limit (under twice the limit)
+// and that last growth, with the walk's other small vectors.
+#[test]
+fn a_walk_near_its_limit_grows_a_vector_at_most_once_more_before_it_is_refused() {
+    let max_bytes = 64 * 1024;
+    let parents = format!("parent {}\n", ObjectId([1; 20])).repeat(10_000);
+    let commit = format!("tree {}\n{parents}\n", ObjectId([2; 20]));
+    let tip = ObjectId([3; 20]);
+    let mut reach = Reach::new(&[], Scope::Everything, WalkLimits { max_bytes }).unwrap();
+
+    reach.tips(&[tip]).unwrap();
+    assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
+
+    let (answer, count) =
+        counting(|| reach.answer(tip, Found::Body(Read::Commit, commit.as_bytes())));
+
+    assert_eq!(answer, Err(WalkError::TooLarge { max: max_bytes }));
+    assert!(count.allocated <= 3 * max_bytes, "{count:?}");
+}
+
+/// The `n`th of a list of ids spread as SHA-1s are.
+fn spread(n: u64) -> ObjectId {
+    hash(ObjectType::Blob, &n.to_le_bytes())
+}
+
+// Each allocation of an insert refused in turn: the batch, the fan-out tables, the room for
+// the merges, the new run, the list of runs and of fresh ids. Each refusal is out of memory,
+// and the map holds the ids it held, with their numbers.
+#[test]
+fn an_insert_refused_memory_at_any_allocation_keeps_the_ids_the_map_held() {
+    // A run of 100 ids, then 300 more, which take it in: the new run is the larger, so the
+    // merge is into its room.
+    let before: Vec<Vec<ObjectId>> = vec![(0..100).map(spread).collect()];
+    let batch: Vec<ObjectId> = (5000..5300).map(spread).collect();
+    let held: Vec<(ObjectId, u32)> = {
+        let mut map = IdMap::new(WalkLimits {
+            max_bytes: usize::MAX,
+        });
+
+        for b in &before {
+            map.insert(b).unwrap();
+        }
+
+        map.iter().collect()
+    };
+    let mut refused = 0;
+
+    for pass in 0.. {
+        let mut map = IdMap::new(WalkLimits {
+            max_bytes: usize::MAX,
+        });
+
+        for b in &before {
+            map.insert(b).unwrap();
+        }
+
+        let inserted = refusing(1, pass, || map.insert(&batch).map(<[ObjectId]>::len));
+
+        match inserted {
+            Ok(n) => {
+                assert_eq!(n, 300);
+                break;
+            }
+            Err(e) => {
+                assert!(matches!(e, WalkError::OutOfMemory { .. }), "{pass}: {e:?}");
+                assert_eq!(map.iter().collect::<Vec<_>>(), held, "{pass}");
+                assert_eq!(map.insert(&batch).unwrap().len(), 300, "{pass}");
+                refused += 1;
+            }
+        }
+    }
+
+    // The batch grown to 300; the new run's room for 400, the merge's; its fan-out table;
+    // the list of runs grown to two; the list of fresh ids grown to 300.
+    assert_eq!(refused, 5);
+}
+
+// The one exception to a refused insert leaving the bytes as they were: the batch grows before
+// the limit is checked, and is given its old room back by being freed and grown again; where
+// the host has no memory for that, it stays empty. The map then holds less than before, never
+// more, and every id it held.
+#[test]
+fn a_refused_insert_whose_batch_cannot_have_its_room_back_holds_fewer_bytes_and_every_id() {
+    let max_bytes = 20_000;
+    let mut map = IdMap::new(WalkLimits { max_bytes });
+    let few: Vec<ObjectId> = (0..100).map(spread).collect();
+    let many: Vec<ObjectId> = (1000..1400).map(spread).collect();
+
+    map.insert(&few).unwrap();
+
+    let held: Vec<(ObjectId, u32)> = map.iter().collect();
+    let before = map.bytes();
+
+    // The batch's growth to 400 ids, within the limit, is let through; the new run's room is
+    // past it, so the insert is refused, and the batch's room for 100 again is refused too.
+    assert_eq!(
+        refusing(1, 1, || map.insert(&many).map(<[ObjectId]>::len)),
+        Err(WalkError::TooLarge { max: max_bytes })
+    );
+    // The batch's 100 slots of 24 bytes are no longer held.
+    assert_eq!(map.bytes(), before - 100 * 24);
+    assert_eq!(map.iter().collect::<Vec<_>>(), held);
 }
 
 #[test]

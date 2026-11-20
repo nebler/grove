@@ -129,6 +129,85 @@ Tried, not kept:
   measured; `RIVETKIT_SQLITE_OPT_IDLE_RELEASE_MS=2000` no clear change.
 - **Node's `--max-semi-space-size=2`**: the push's heap total 112 → 95 MiB, RSS within noise.
 
+## The walk's set of ids against a JavaScript Set (2026-11-20)
+
+`scripts/bench-idmap.sh` on an Apple M4 Pro, Node v24.22.0, a release build: a million SHA-1
+ids built in batches of the size given, then three million lookups, every other one a hit.
+Rust is `walk::IdMap` (sorted runs with a fan-out table each, `crates/format/src/walk/idmap.rs`),
+its bytes as it counts them against its limit; Node is a `Set` of fresh 40-character hex
+strings, its heap's growth after a forced GC (the Set and the strings it keeps). Each side's
+build times the inserts alone: Rust's ids are made as 20 bytes and Node's strings from them
+before the clock starts, so Node's build does not include the hex conversion a parse would
+do. Each row makes its strings afresh, the lookups' too, so no string comes to a row with the
+hash V8 computed and kept for it in an earlier one. Medians of three runs; no number moved by
+more than 9% between them.
+
+| batch | Rust build | Node build | Rust 3M lookups | Node 3M lookups | Rust bytes an id | Node bytes an id |
+|---|---|---|---|---|---|---|
+| 1 | 488 ms | 232 ms | 382 ms (127 ns each) | 1,125 ms (375 ns) | 24.3 | 77.1 |
+| 400 | 244 ms | 225 ms | 287 ms (96 ns) | 979 ms (326 ns) | 24.3 | 77.0 |
+| 100,000 | 150 ms | 224 ms | 205 ms (68 ns) | 1,083 ms (361 ns) | 28.7 (one batch's scratch kept) | 77.0 |
+| 400, ids ground to share their first 32 bits | 503 ms | | 1,297 ms (432 ns) | | 24.3 | |
+
+The first version of this benchmark built the lookups' strings once for all rows and timed
+Node's hex conversion inside its build: it put Node's build at 396 to 408 ms, and its lookups
+after the first row at 445 and 625 ms, from strings whose hashes V8 had kept from the first
+row. Measured fairly, Node builds a Set faster than Rust builds its runs at batches of 1 and
+400 (2.1 and 1.1 times), and Rust looks up 2.9 to 5.3 times faster.
+
+The last row is the worst a pusher can make it: every id in one place of every fan-out table,
+so each lookup is a binary search of each run. A `Set` has no such bound. Without the fan-out
+tables, the first version measured 7.3 s, 3.6 s and 1.7 s for the 3M lookups: 6.5, 3.7 and 1.6
+times Node's as measured here, so past the gate of 5 times the walk's design set at a batch of
+1. With them, the ground ids cost 1.3 times Node's lookups at a batch of 400.
+
+## A fetch's want/have walk, the TypeScript's and the Rust's (2026-11-20)
+
+`reached` (`packages/store/src/format/reached.ts`) for an id no ref reaches, so that the walk
+reads the whole history: a store of 51,000 commits (50,000 on main made by `git fast-import`, a
+side commit merged every 50th), pushed through `Repository.receive` into the tests' in-memory
+SQLite and saved, then read into a fresh process for each run. `scripts/bench-walk.sh` runs it
+(`packages/store/scripts/walk-bench.ts` says how): it builds the release addon, then runs the two
+modes in turn, three runs each. Each run walks once to warm the pages and the code, then times a
+second walk on a meter with no bound, then walks a third time to measure what is held at its last
+statement. A release build of the addon on an Apple M4 Pro, Node v24.22.0.
+
+| | time | peak RSS of the process | held at the last statement | the Rust walk's own bytes |
+|---|---|---|---|---|
+| TypeScript | 1,455 to 1,459 ms | 248.3 to 249.2 MiB | 4.1 MiB | (none) |
+| Rust | 1,494 to 1,514 ms | 215.5 to 216.5 MiB | 0.2 MiB | 1.37 MiB |
+
+What each number is:
+
+- **time**: the second walk's wall time.
+- **peak RSS of the process**: `/usr/bin/time -l`'s maximum resident set size, for the whole
+  process. That includes the store read into memory (a database file of 29 MiB) and all three
+  walks, so it does not isolate the walk. In these runs the Rust's process peaked about 32 MiB
+  lower.
+- **held at the last statement**: the heap in use plus the external memory, after a forced
+  collection and the finalizers it queues (`--expose-gc`), as the walk's last statement starts,
+  above the same before the walk. For the TypeScript this is the walk's `Set` of 51,000 hex ids
+  and its levels.
+- **the Rust walk's own bytes**: Node 24's `process.memoryUsage()` does not count what the addon
+  tells V8 of (`napi_adjust_external_memory`): a walk of 1,000,000 refs raised RSS by 63 MiB and
+  `external` by 0.2 MiB. So the walk's own bytes are measured apart, as counted against its limit:
+  the least `maxBytes` the walk of this store finishes within, found by halving to 1 KiB, in a
+  process of its own. What the Rust holds when the walk ends is about 1.6 MiB (0.2 MiB of heap
+  and 1.37 MiB of its own), against 4.1 MiB for the TypeScript.
+
+The time is the database's: both make the same 100,001 statements (the refs, then a lookup and a
+read of bodies a level; the history is nearly a line) and inflate each body with Node's zlib. The
+Rust's driver adds 3 percent, its crossings and the packing of its answers. These are timings of a
+release build: a debug build of the addon makes the Rust's walk about 69% slower (2,516 to
+2,568 ms on this store). `scripts/dev.sh` deploys a release build.
+
+An earlier version of this section gave the heap and external memory at their peak, sampled every
+millisecond: 27.6 to 28.1 MiB for the TypeScript and 7.3 to 7.7 MiB for the Rust. Those could not
+be reproduced. The 1 ms timer never fires during a walk on an in-memory database, since nothing
+yields to timers. Sampling at each statement gives about 200 MiB for both, mostly garbage. The
+Rust's figure could not include its walk's own bytes, as it claimed. And 51,000 hex ids are about
+5 MiB, so a saving of 20 MiB was not plausible. The table above replaces them.
+
 ## Earlier runs
 
 The runs that decided the fixes, kept with their numbers.

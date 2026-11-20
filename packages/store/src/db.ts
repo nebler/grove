@@ -14,7 +14,7 @@ import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
 import { parseCommit } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
-import { READ_BATCH, type Sql, type SqlValue, chunks, marks } from "./sql.js";
+import { READ_BATCH, RUN_BYTES, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
 
 export interface GitObject {
@@ -35,8 +35,7 @@ export interface Sized {
   z?: Buffer;
 }
 
-/** What one query returns of objects' stored bytes: a run, or one object larger than this. */
-export const RUN_BYTES = 8 << 20;
+export { RUN_BYTES };
 
 /** `items` in order, in runs of at most RUN_BYTES by `bytes`, or one alone when it is larger. */
 export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number): Generator<T[]> {
@@ -90,6 +89,15 @@ export class Db {
   constructor(sql: Sql, meter: Meter) {
     this.#sql = sql;
     this.meter = meter;
+  }
+
+  /**
+   * This database seen through `wrap`, charged to `meter`: for GROVE_FORMAT=both (format/switch.ts),
+   * whose second reading must neither charge the request again nor see a database that a write has
+   * changed since the first.
+   */
+  through(wrap: (sql: Sql) => Sql, meter: Meter): Db {
+    return new Db(wrap(this.#sql), meter);
   }
 
   /** `fn` in one transaction (sql.ts), charged to the same meter. */

@@ -9,7 +9,9 @@
 //! the value JavaScript gets back) runs inside [`unwound`], and a panic becomes an `Error` whose
 //! code is [`PANIC`].
 //!
-//! [`PackIngest`] is the one value JavaScript keeps between calls: it owns its reader, which
+//! [`PackIngest`] is one of the two values JavaScript keeps between calls, beside
+//! [`walk::ReachWalk`], a fetch's walk, kept by the same rules (`walk.rs` says how, and what it
+//! allocates). A `PackIngest` owns its reader, which
 //! owns a copy of the pack. [`PackIngest::close`] frees the reader at once, and the core drops
 //! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
 //! to close one is collected under the right pressure. A method of it that panics, or whose
@@ -111,6 +113,8 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::convert::Infallible;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+pub mod walk;
 
 /// The standard library's `Result`. `Result` in this file is napi's, `Result<T, napi::Error>`,
 /// which every export returns; this is for the helpers whose errors are the addon's own.
@@ -1523,6 +1527,16 @@ enum Fault {
     BadNames,
     /// Refs asked of a request that is not an ls-refs.
     NotLsRefs,
+    /// A `ReachWalk` whose method panicked before, or lost the ids a step handed out.
+    WalkPoisoned,
+    /// A `ReachWalk` that was closed.
+    WalkClosed,
+    /// A `ReachWalk` called while a call on it was still running, from JavaScript that call ran.
+    WalkBusy,
+    /// Ids for a walk that are not 40 lowercase hex digits each, one after another.
+    BadIds,
+    /// A walk's answers not packed as `index.d.ts` says.
+    BadAnswers,
 }
 
 impl fmt::Display for Fault {
@@ -1548,6 +1562,17 @@ impl fmt::Display for Fault {
             Self::BadRefs => write!(f, "refs to advertise are packed as index.d.ts says"),
             Self::BadNames => write!(f, "ref names to match each end with a NUL"),
             Self::NotLsRefs => write!(f, "only an ls-refs asks for refs"),
+            Self::WalkPoisoned => write!(
+                f,
+                "this ReachWalk panicked or lost the ids it handed out before, and was thrown away"
+            ),
+            Self::WalkClosed => write!(f, "this ReachWalk was closed"),
+            Self::WalkBusy => write!(
+                f,
+                "this ReachWalk was called while a call on it was still running"
+            ),
+            Self::BadIds => write!(f, "ids are 40 lowercase hex digits each, one after another"),
+            Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
         }
     }
 }
@@ -1568,6 +1593,11 @@ impl CodedError for Fault {
             Self::BadRefs => "napi.bad_refs",
             Self::BadNames => "napi.bad_names",
             Self::NotLsRefs => "napi.not_ls_refs",
+            Self::WalkPoisoned => "napi.poisoned",
+            Self::WalkClosed => "napi.closed",
+            Self::WalkBusy => "napi.busy",
+            Self::BadIds => "napi.bad_ids",
+            Self::BadAnswers => "napi.bad_answers",
         }
     }
 
@@ -1593,7 +1623,12 @@ impl CodedError for Fault {
             | Self::BadService
             | Self::BadRefs
             | Self::BadNames
-            | Self::NotLsRefs => Blame::Host,
+            | Self::NotLsRefs
+            | Self::WalkPoisoned
+            | Self::WalkClosed
+            | Self::WalkBusy
+            | Self::BadIds
+            | Self::BadAnswers => Blame::Host,
         }
     }
 }
@@ -2043,6 +2078,11 @@ mod tests {
             Fault::BadRefs,
             Fault::BadNames,
             Fault::NotLsRefs,
+            Fault::WalkPoisoned,
+            Fault::WalkClosed,
+            Fault::WalkBusy,
+            Fault::BadIds,
+            Fault::BadAnswers,
         ];
 
         for f in faults {

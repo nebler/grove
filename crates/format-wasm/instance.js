@@ -71,6 +71,7 @@ const Doubles = Float64Array;
 const isRuntimeError = Function.prototype.call.bind(Object.prototype.isPrototypeOf, WebAssembly.RuntimeError.prototype);
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
 const BOUND = ["lines", "bytes"];
+const WALK_LIMITS = ["maxBytes"];
 
 // The binding of each glue bound. The glue holds one instance, whoever binds it (its initSync
 // returns the one it has), so whether that instance is alive is kept once per glue: a second bind
@@ -434,6 +435,58 @@ export function bind(glue, module) {
     }
   }
 
+  // A walk, in the addon's order, as a reader is: a shared buffer refused, the limits read, then
+  // the targets. Every byte array it is handed is read here as a reader's pack is.
+  class ReachWalk {
+    #made;
+    #walk;
+
+    constructor(limits, targets) {
+      typedArrayName(targets);
+
+      const read = fieldsOf(limits, WALK_LIMITS);
+      const bytes = plain(targets);
+
+      fresh(() => {
+        this.#made = generation;
+        this.#walk = new glue.ReachWalk(read, bytes, sizeOf(bytes));
+      });
+    }
+
+    tips(page) {
+      return this.#withBytes(page, (bytes, length) => this.#walk.tips(bytes, length));
+    }
+
+    step(maxIds) {
+      return callInto(this.#made, () => this.#walk.step(maxIds));
+    }
+
+    answer(answers) {
+      this.#withBytes(answers, (bytes, length) => this.#walk.answer(bytes, length));
+    }
+
+    reached(ids) {
+      return this.#withBytes(ids, (bytes, length) => this.#walk.reached(bytes, length));
+    }
+
+    work() {
+      return callInto(this.#made, () => this.#walk.work());
+    }
+
+    close() {
+      return callInto(this.#made, () => this.#walk.close());
+    }
+
+    /** Runs `call` on the walk with what the Rust is handed for `value`'s bytes: a dead walk says so whatever it is given, before they are looked at. */
+    #withBytes(value, call) {
+      if (!live(this.#made)) throw gone();
+
+      const bytes = plain(value);
+
+      return callInto(this.#made, () => call(bytes, sizeOf(bytes)));
+    }
+  }
+
   const api = {
     MAX_SIZE: fresh(() => glue.maxSize()),
     hashObject: (kind, data) => withBytes(data, (bytes, length) => glue.hashObject(named(kind, LONGEST_KIND), bytes, length)),
@@ -452,6 +505,7 @@ export function bind(glue, module) {
     FLUSH: fresh(() => glue.flush()),
     DELIM: fresh(() => glue.delim()),
     PackIngest,
+    ReachWalk,
   };
 
   const binding = { api, fresh, memoryBytes: () => glue.initSync().memory.buffer.byteLength };

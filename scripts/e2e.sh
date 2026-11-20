@@ -211,6 +211,26 @@ ROC=$R-rocreate; ROT=$(api $NS create $ROC '{"readOnly":true}' | field token); O
 (git init -q -b main roc && cd roc && echo x > x && git add x && git commit -qm x && git push -q "$(url $ROT $ROC)" main > ../roc.log 2>&1); RC=$?
 check "a repo created read-only refuses the file API's commit and a push (403)" 'echo "$OUT" | grep -q read_only && [ $RC -ne 0 ] && grep -q 403 roc.log'
 
+echo "== a fetch's want/have walk (the Rust's under rust and both): an incremental fetch, and a want no ref reaches"
+# Each check makes its own repository. The first fetch's have is the clone's tip, now 30 commits
+# below main and a merge: the walk reads down from the refs to find it (the acknowledgment), and
+# then finds the want among the refs.
+WK=$R-walk; WKT=$(api $NS create $WK | field token)
+git init -q -b main wsrc && (cd wsrc && for i in $(seq 1 20); do echo "$i" > n.txt; git add n.txt; git commit -qm "c$i"; done)
+git -C wsrc push -q "$(url $WKT $WK)" main 2>&1 | tail -1
+git clone -q "$(url $WKT $WK)" wclone 2>&1 | tail -1
+(cd wsrc && git checkout -qb side main~5 && echo s > s.txt && git add s.txt && git commit -qm side && git checkout -q main \
+  && for i in $(seq 21 50); do echo "$i" > n.txt; git add n.txt; git commit -qm "c$i"; done && git merge -q --no-ff -m merge side)
+git -C wsrc push -q "$(url $WKT $WK)" main 2>&1 | tail -1
+GIT_TRACE_PACKET="$W/wfetch.trace" git -C wclone fetch -q origin 2>&1 | tail -1
+check "an incremental fetch after 31 new commits and a merge: its have acknowledged, only what is new sent, and it fscks" '[ "$(git -C wclone rev-parse origin/main)" = "$(git -C wsrc rev-parse main)" ] && grep -aq "ACK $(git -C wclone rev-parse main)" "$W/wfetch.trace" && [ "$(logline "fetch planned" | logfield objects)" -le 100 ] && git -C wclone fsck --full --strict >/dev/null 2>&1'
+GN=$R-gone; GNT=$(api $NS create $GN | field token)
+git init -q -b main gsrc && (cd gsrc && for i in 1 2 3; do echo "$i" > n.txt; git add n.txt; git commit -qm "c$i"; done && git checkout -qb gone && echo g > g.txt && git add g.txt && git commit -qm gone)
+git -C gsrc push -q "$(url $GNT $GN)" main gone 2>&1 | tail -1; git -C gsrc push -q "$(url $GNT $GN)" --delete gone 2>&1 | tail -1
+GONE=$(git -C gsrc rev-parse gone)
+hostile v2-fetch $GONE > gone.req; post $GNT $GN upload-pack gone.req -H "git-protocol: version=2" > gone.out
+check "a fetch whose want is a deleted branch's commit: the walk goes through the whole history and refuses it, not our ref" 'grep -aq "ERR upload-pack: not our ref $GONE" gone.out && git ls-remote "$(url $GNT $GN)" > gone-refs.txt && grep -q refs/heads/main gone-refs.txt && ! grep -q refs/heads/gone gone-refs.txt'
+
 echo "== fork past Rivet's depth of 16: a clone"
 # forks16 <repo> <prefix>: Rivet forks <prefix>1 .. <prefix>16, each of the one before.
 forks16() { local i; api $NS fork $1 ${2}1 >/dev/null; for i in $(seq 2 16); do api $NS fork $2$((i-1)) $2$i >/dev/null; done; }
