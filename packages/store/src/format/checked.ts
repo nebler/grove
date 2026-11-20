@@ -77,7 +77,8 @@ export type NewChecks = () => Checks;
  * The most memory the Rust's check of one call may hold of its own: every object its roots meet,
  * what each names, and its scratch. 15.6 MiB held a push of 100,001 objects and 1,001,000 names
  * (crates/format/src/walk/check.rs), so this is about four times that. A check past it refuses the
- * move with the limit's text and forgets the graph, as a spent meter does. The TypeScript's has no
+ * move with the limit's text and is closed, its graph with it, where a spent meter forgets the
+ * graph of a check that goes on. The TypeScript's has no
  * bound of its own but the meter's bytes.
  */
 export const CHECK_BYTES = 64 << 20;
@@ -583,8 +584,9 @@ const codeOf = (e: Error) => ("code" in e ? String(e.code) : "none");
 /**
  * The Rust's checks of one call: one `CheckWalk`, made at the first root and kept while no root
  * fails it. A root past the check's memory (`walk.too_large`) or past the meter is refused with the
- * limit's text, and the graph forgotten; any other error the check throws refuses the move with its
- * code and the check is closed, a new one made for the next root; an error of the storage is thrown
+ * limit's text: past the meter the graph is forgotten and the check goes on; past its own limit, as
+ * for any other error the check throws (which refuses the move with its code), the check is closed
+ * and a new one made for the next root; an error of the storage is thrown
  * as it is, and fails the call. `counted` is told each check's work as it is closed.
  */
 export function rustChecks(newCheck: NewCheck, counted: (work: number) => void, maxBytes = CHECK_BYTES): NewChecks {

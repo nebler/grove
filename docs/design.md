@@ -39,7 +39,8 @@ if both say ok and agree, and a verdict on a special file is kept only where bot
 `connected.ts`'s storage: each must exist, have the type that names it, and pass `git fsck --strict`'s
 checks (`crates/format/src/fsck.rs`; `format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`),
 its `.gitmodules` and `.gitattributes` too. A check that cannot finish (a limit, an error of its own)
-refuses the move, and keeps no verdict. Only then do the checked objects
+refuses the move, and keeps no verdict; but under `ts`, where a verdict is written as each special
+file is judged, one judged before the request's meter ran out among them stays (`docs/development.md`). Only then do the checked objects
 leave quarantine (`publish`). An object out of quarantine was found whole before, so the walk stops
 there. Every ref move goes through `moveRefs` (`refs.ts`): pushes, `updateRefs`, the file API's
 `commit`, a clone's refs and a seal. Reads by id see only objects out of quarantine. A fetch refuses
