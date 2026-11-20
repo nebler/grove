@@ -1,25 +1,10 @@
-//! The addon's [`SelectWalk`] and [`PlanWalk`]: the core's [`Select`], which objects a fetch
-//! sends, and [`Plan`], which of them go as stored deltas and in what order, kept between calls
-//! by the rules [`super::walk::ReachWalk`] keeps: every method takes `&self` and borrows the
-//! state for its whole length (a call made while one runs throws `napi.busy`), runs inside
-//! `unwound`, and runs its call into the core inside a second catch, `guarded`, that throws the
-//! walk away after a panic; V8 is told what the walk holds ([`Select::bytes`], then
-//! [`Plan::bytes`]) after every call; and `close` frees it at once. A plan is made of a finished
-//! selection (`new PlanWalk(selection, thin)`), which it takes: the selection is closed then.
-//!
-//! Ids cross packed, 40 lowercase hex digits each, one after another, as a `ReachWalk`'s do. A
-//! step says what it asks by name; the ids it hands out are kept beside the walk until the next
-//! step, and `ids()` copies them out, so that ids which could not be made a JavaScript value
-//! are not lost. A batch of answers is one buffer of records, as a `ReachWalk`'s: the id, then
-//! `m` (missing), `u` and a type's byte, `c`, `r`, `t` or `b` (there, its body not read), or
-//! `c`, `r` or `t` and a body as a `ReachWalk`'s. A plan's bases are records of 80 bytes: the id,
-//! then the base's id, or 40 zeros where it is stored whole; its entries cross alike.
-//!
-//! What it allocates in Rust beside the core: the wants, the common commits and a page's ids,
-//! decoded into vectors reserved at once, fallibly, and freed as the call returns; the ids or
-//! entries a step hands out, reserved fallibly and kept until the next step; what `ids`,
-//! `entries`, `selected` and `known` copy out, reserved at once, fallibly, and moved out; and
-//! napi's box, finalizer cell and map entry of each walk, as for a `PackIngest` (lib.rs).
+//! The addon's [`SelectWalk`], the core's [`Select`], kept between calls by `ReachWalk`'s rules
+//! (`walk.rs`): `&self` and a `RefCell` (`napi.busy`), two catches (`napi.panic`, then
+//! `napi.poisoned`), V8 told what it holds after every call, `close`. Its `plan` makes the
+//! [`PlanWalk`](super::plan::PlanWalk) that takes it. A step's ids are kept beside the walk
+//! until the next step, so `ids()` can be called again and nothing is lost. How ids, answers,
+//! bases and entries cross is in `index.d.ts`. Beside the core it allocates, fallibly, the ids
+//! decoded for a call, the ids a step hands out, and what it copies out.
 
 use super::bytes::{bytes, copied, read, read_two};
 use super::errors::{Fault, thrown, unwound};
