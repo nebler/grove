@@ -20,7 +20,7 @@ mod common;
 
 use common::select::{Planned, Store};
 use grove_format::object::ObjectId;
-use grove_format::walk::{Entry, PlanStep, WalkError};
+use grove_format::walk::{Entry, Limits, PlanStep, WalkError};
 use std::collections::BTreeMap;
 
 /// A commit of one tree that holds `n` blobs, `f000` and on, in that order: what a clone of it
@@ -356,4 +356,78 @@ fn chains_of_any_length_cost_work_linear_in_the_objects() {
     let [a, b, c] = [100, 200, 300].map(work);
 
     assert_eq!(c - b, b - a);
+}
+
+// A plan holds what it keeps of the selection (the ids, their places, what is sent) and a
+// few bytes an object beside: less than the selection held as it walked its trees. So under
+// a limit the selection fits, the plan fits too, at each of its stages (its records, the
+// thin bases, the chains and the order, the entries handed out), and a limit too small is
+// refused by the selection. Each of the plan's own allocations refused is out of memory:
+// `crates/format-alloc-tests`.
+#[test]
+fn a_plan_made_from_a_selection_within_its_limit_stays_within_it_to_its_last_entry() {
+    // The client has C1 and its blob K; C2 sends 60 blobs, a chain of deltas on K.
+    let mut store = Store::default();
+    let known = store.blob("known");
+    let t1 = store.tree(&[("100644", "k", known)]);
+    let c1 = store.commit(t1, &[], 1);
+    let ids: Vec<ObjectId> = (0..60).map(|i| store.blob(&format!("d{i}"))).collect();
+    let names: Vec<String> = (0..60).map(|i| format!("d{i:02}")).collect();
+    let entries: Vec<(&str, &str, ObjectId)> = names
+        .iter()
+        .zip(&ids)
+        .map(|(n, id)| ("100644", n.as_str(), *id))
+        .collect();
+    let t2 = store.tree(&entries);
+    let c2 = store.commit(t2, &[c1], 2);
+
+    store.bases.insert(ids[0], known);
+
+    for i in 1..60 {
+        store.bases.insert(ids[i], ids[i - 1]);
+    }
+
+    let whole = {
+        let s = store.select(&[c2], &[c1], false).unwrap();
+
+        store.plan(s.select, true).unwrap()
+    };
+    let mut stages = BTreeMap::new();
+
+    for max_bytes in (0..40_000).step_by(16) {
+        let limits = Limits { max_bytes };
+        let stage = match store.select_with(&[c2], &[c1], false, 400, limits) {
+            Err(e) => Err(("selection", e)),
+            Ok(s) => match s.select.plan(true) {
+                Err(e) => Err(("the plan's records", e)),
+                Ok(mut plan) => match store.plan_bases(&mut plan, 4096) {
+                    Err(e) => Err(("the bases, the chains and the order", e)),
+                    Ok(_) => {
+                        assert!(plan.bytes() <= max_bytes, "{max_bytes}");
+
+                        let mut entries = Vec::new();
+                        let sent = loop {
+                            assert!(plan.bytes() <= max_bytes, "{max_bytes}");
+
+                            match plan.step(400) {
+                                Ok(PlanStep::Send(e)) => entries.extend_from_slice(e),
+                                Ok(PlanStep::Done) => break Ok(entries),
+                                Ok(step) => panic!("{step:?}"),
+                                Err(e) => break Err(("the entries handed out", e)),
+                            }
+                        };
+
+                        sent.map(|entries| assert_eq!(entries, whole.entries, "{max_bytes}"))
+                    }
+                },
+            },
+        };
+
+        if let Err((at, e)) = stage {
+            assert_eq!(e, WalkError::TooLarge { max: max_bytes }, "{at}");
+            *stages.entry(at).or_insert(0) += 1;
+        }
+    }
+
+    assert_eq!(stages.keys().copied().collect::<Vec<_>>(), ["selection"]);
 }

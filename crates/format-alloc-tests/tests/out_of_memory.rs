@@ -41,8 +41,8 @@ use grove_format::pack::{
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
 use grove_format::walk::{
-    Ask, Check, CheckStep, Found, IdMap, Limits as WalkLimits, Reach, Read, Scope, SpecialFound,
-    WalkError,
+    Ask, Check, CheckStep, Found, IdMap, Limits as WalkLimits, Page, Plan, PlanStep, Reach, Read,
+    Scope, Select, SelectStep, SpecialFound, WalkError,
 };
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
@@ -1888,4 +1888,270 @@ fn a_kept_verdict_is_held_within_the_limit_and_refused_memory_is_out_of_memory()
     let refused = refused_in_turn(1, || at_special(usize::MAX), kept);
 
     assert!(refused >= 1, "{refused}");
+}
+
+/// The objects a fetch's selection is answered from, the history in it (what any expansion is
+/// answered with) and its tag refs' ids, with the stored deltas' bases.
+struct Fetched {
+    objects: std::collections::BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
+    history: Vec<ObjectId>,
+    tags: Vec<ObjectId>,
+    bases: std::collections::BTreeMap<ObjectId, ObjectId>,
+}
+
+impl Fetched {
+    fn put(&mut self, kind: ObjectType, data: Vec<u8>) -> ObjectId {
+        let id = hash(kind, &data);
+
+        self.objects.insert(id, (kind, data));
+        id
+    }
+
+    fn tree(&mut self, entries: &[(&str, &str, ObjectId)]) -> ObjectId {
+        let entries: Vec<Entry<'_>> = entries
+            .iter()
+            .map(|(mode, name, id)| Entry {
+                mode: mode.as_bytes(),
+                name: name.as_bytes(),
+                id: *id,
+            })
+            .collect();
+
+        self.put(ObjectType::Tree, encode_tree(&entries).unwrap())
+    }
+
+    fn commit(&mut self, tree: ObjectId, parents: &[ObjectId], time: u64) -> ObjectId {
+        let parents: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
+        let body = format!("tree {tree}\n{parents}committer c <c> {time} +0000\n\nm\n");
+        let id = self.put(ObjectType::Commit, body.into_bytes());
+
+        self.history.push(id);
+        id
+    }
+
+    fn tag(&mut self, object: ObjectId, kind: ObjectType) -> ObjectId {
+        let body = format!("object {object}\ntype {}\ntag t\n\nm\n", kind.name());
+        let id = self.put(ObjectType::Tag, body.into_bytes());
+
+        self.tags.push(id);
+        id
+    }
+}
+
+/// Six commits with a merge, each tree holding a shared subtree and blobs, each blob after the
+/// first stored as a delta of the one before, and a tag of a commit and one of that tag. The
+/// first commit, which an incremental fetch has, and the last.
+fn fetched() -> (Fetched, ObjectId, ObjectId) {
+    let mut f = Fetched {
+        objects: std::collections::BTreeMap::new(),
+        history: Vec::new(),
+        tags: Vec::new(),
+        bases: std::collections::BTreeMap::new(),
+    };
+    let shared = f.put(ObjectType::Blob, b"shared".to_vec());
+    let sub = f.tree(&[("100644", "s", shared)]);
+    let mut blobs: Vec<ObjectId> = Vec::new();
+    let mut parents: Vec<ObjectId> = Vec::new();
+    let mut first = ObjectId::ZERO;
+    let mut side = ObjectId::ZERO;
+
+    for i in 0..6u64 {
+        let blob = f.put(ObjectType::Blob, format!("version {i}").into_bytes());
+
+        if let Some(&before) = blobs.last() {
+            f.bases.insert(blob, before);
+        }
+
+        blobs.push(blob);
+
+        let tree = f.tree(&[("40000", "d", sub), ("100644", "f", blob)]);
+        let commit = f.commit(tree, &parents, i);
+
+        if i == 0 {
+            first = commit;
+        }
+
+        if i == 2 {
+            side = f.commit(sub, &[commit], i);
+        }
+
+        parents = if i == 3 {
+            vec![commit, side]
+        } else {
+            vec![commit]
+        };
+    }
+
+    let last = parents[0];
+    let tag = f.tag(last, ObjectType::Commit);
+
+    f.tag(tag, ObjectType::Tag);
+
+    (f, first, last)
+}
+
+/// The step's kind of lookup.
+#[derive(Clone, Copy)]
+enum Looked {
+    Look,
+    Commits,
+    Trees,
+    Tags,
+}
+
+/// What the lookup of `kind` finds of `id`, as db.ts answers select.ts.
+fn looked_up<'a>(f: &'a Fetched, kind: Looked, id: &ObjectId) -> Found<'a> {
+    let Some((t, body)) = f.objects.get(id) else {
+        return Found::Missing;
+    };
+
+    match (kind, t) {
+        (Looked::Look | Looked::Commits, ObjectType::Commit) => Found::Body(Read::Commit, body),
+        (Looked::Look | Looked::Tags, ObjectType::Tag) => Found::Body(Read::Tag, body),
+        (Looked::Look, ObjectType::Tree | ObjectType::Blob) => Found::Unread(*t),
+        (Looked::Trees, ObjectType::Tree) => Found::Body(Read::Tree, body),
+        (Looked::Trees, ObjectType::Blob) => Found::Unread(ObjectType::Blob),
+        (Looked::Trees, ObjectType::Commit) => Found::Body(Read::Commit, body),
+        (Looked::Trees, ObjectType::Tag) => Found::Body(Read::Tag, body),
+        (Looked::Commits | Looked::Tags, _) => Found::Missing,
+    }
+}
+
+/// Copies `ids` (at most 8) into `into`, which is on the stack: a driver whose allocations
+/// are refused must make none of its own. How many.
+fn copied(ids: &[ObjectId], into: &mut [ObjectId; 8]) -> usize {
+    into[..ids.len()].copy_from_slice(ids);
+    ids.len()
+}
+
+/// Drives `select` to its end, 8 ids a step, allocating nothing itself.
+fn drive_select(select: &mut Select, f: &Fetched) -> Result<(), WalkError> {
+    let mut ids = [ObjectId::ZERO; 8];
+
+    loop {
+        let (kind, n) = match select.step(8)? {
+            SelectStep::Done => return Ok(()),
+            SelectStep::Wait => panic!("a wait with every id answered"),
+            SelectStep::Expand(_) => {
+                select.page(Page::Last(&f.history))?;
+                continue;
+            }
+            SelectStep::TagRefs => {
+                select.page(Page::Last(&f.tags))?;
+                continue;
+            }
+            SelectStep::Look(s) => (Looked::Look, copied(s, &mut ids)),
+            SelectStep::Commits(s) => (Looked::Commits, copied(s, &mut ids)),
+            SelectStep::Trees(s) => (Looked::Trees, copied(s, &mut ids)),
+            SelectStep::Tags(s) => (Looked::Tags, copied(s, &mut ids)),
+        };
+
+        for id in &ids[..n] {
+            select.answer(*id, looked_up(f, kind, id))?;
+        }
+    }
+}
+
+/// Drives `plan` to its end, 8 ids a step, allocating nothing itself.
+fn drive_plan(plan: &mut Plan, f: &Fetched) -> Result<(), WalkError> {
+    let mut ids = [ObjectId::ZERO; 8];
+
+    while plan.objects().is_err() {
+        let n = match plan.step(8)? {
+            PlanStep::Bases(s) => copied(s, &mut ids),
+            step @ (PlanStep::Wait | PlanStep::Send(_) | PlanStep::Done) => {
+                panic!("{step:?} before the plan is made")
+            }
+        };
+
+        for id in &ids[..n] {
+            plan.answer(*id, f.bases.get(id).copied())?;
+        }
+    }
+
+    while plan.step(8)? != PlanStep::Done {}
+
+    Ok(())
+}
+
+/// Runs a selection of `wants` beyond `common` with each allocation of it refused in turn,
+/// until one runs whole: each refusal is out of memory, and breaks the selection. How many
+/// were refused.
+fn selection_refused_in_turn(f: &Fetched, wants: &[ObjectId], common: &[ObjectId]) -> usize {
+    for pass in 0.. {
+        let mut select = Select::new(
+            wants,
+            common,
+            true,
+            WalkLimits {
+                max_bytes: usize::MAX,
+            },
+        )
+        .unwrap();
+
+        match refusing(1, pass, || drive_select(&mut select, f)) {
+            Ok(()) => return pass,
+            Err(e @ WalkError::OutOfMemory { .. }) => {
+                assert_eq!(select.step(8), Err(WalkError::Broken), "{e}");
+            }
+            Err(e) => panic!("pass {pass}: {e}"),
+        }
+    }
+
+    unreachable!()
+}
+
+// Each allocation of a clone and of an incremental fetch with include-tag refused in turn: the
+// map's runs, the table, the commits' records and parents, the rounds, the levels, the trees'
+// names, what is sent and the tags.
+#[test]
+fn a_selection_refused_memory_at_any_allocation_is_out_of_memory() {
+    let (f, first, last) = fetched();
+    let clone = selection_refused_in_turn(&f, &[last], &[]);
+    let fetch = selection_refused_in_turn(&f, &[last], &[first]);
+
+    assert!(clone >= 60, "{clone}");
+    assert!(fetch >= 60, "{fetch}");
+}
+
+// Each allocation of a thin pack's plan refused in turn: the plan's own records, its thin
+// bases, the chains' depths and the order, the entries handed out.
+#[test]
+fn a_plan_refused_memory_at_any_allocation_is_out_of_memory() {
+    let (f, first, last) = fetched();
+
+    for pass in 0.. {
+        let mut select = Select::new(
+            &[last],
+            &[first],
+            true,
+            WalkLimits {
+                max_bytes: usize::MAX,
+            },
+        )
+        .unwrap();
+
+        drive_select(&mut select, &f).unwrap();
+
+        let mut plan: Option<Plan> = None;
+        let planned = refusing(1, pass, || {
+            let plan = plan.insert(select.plan(true)?);
+
+            drive_plan(plan, &f)
+        });
+
+        match planned {
+            Ok(()) => {
+                assert!(pass >= 8, "{pass}");
+                assert!(plan.unwrap().deltas().unwrap() > 0);
+                return;
+            }
+            Err(e @ WalkError::OutOfMemory { .. }) => {
+                if let Some(plan) = &mut plan {
+                    assert_eq!(plan.step(8), Err(WalkError::Broken), "{e}");
+                }
+            }
+            Err(e) => panic!("pass {pass}: {e}"),
+        }
+    }
 }
