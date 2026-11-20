@@ -40,6 +40,7 @@ use grove_format::pack::{
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, RequestError};
+use grove_format::walk::{IdMap, Limits as WalkLimits, WalkError};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
 
@@ -1242,4 +1243,61 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         );
         assert_eq!(ingest.pack_len(), 0);
     }
+}
+
+/// The `n`th of a list of ids spread as SHA-1s are.
+fn spread(n: u64) -> ObjectId {
+    hash(ObjectType::Blob, &n.to_le_bytes())
+}
+
+// Each allocation of an insert refused in turn: the batch, the fan-out tables, the room for
+// the merges, the new run, the list of runs and of fresh ids. Each refusal is out of memory,
+// and the map holds the ids it held, with their numbers.
+#[test]
+fn an_insert_refused_memory_at_any_allocation_keeps_the_ids_the_map_held() {
+    // A run of 100 ids, then 300 more, which take it in: the new run is the larger, so the
+    // merge is into its room.
+    let before: Vec<Vec<ObjectId>> = vec![(0..100).map(spread).collect()];
+    let batch: Vec<ObjectId> = (5000..5300).map(spread).collect();
+    let held: Vec<(ObjectId, u32)> = {
+        let mut map = IdMap::new(WalkLimits {
+            max_bytes: usize::MAX,
+        });
+
+        for b in &before {
+            map.insert(b).unwrap();
+        }
+
+        map.iter().collect()
+    };
+    let mut refused = 0;
+
+    for pass in 0.. {
+        let mut map = IdMap::new(WalkLimits {
+            max_bytes: usize::MAX,
+        });
+
+        for b in &before {
+            map.insert(b).unwrap();
+        }
+
+        let inserted = refusing(1, pass, || map.insert(&batch).map(<[ObjectId]>::len));
+
+        match inserted {
+            Ok(n) => {
+                assert_eq!(n, 300);
+                break;
+            }
+            Err(e) => {
+                assert!(matches!(e, WalkError::OutOfMemory { .. }), "{pass}: {e:?}");
+                assert_eq!(map.iter().collect::<Vec<_>>(), held, "{pass}");
+                assert_eq!(map.insert(&batch).unwrap().len(), 300, "{pass}");
+                refused += 1;
+            }
+        }
+    }
+
+    // The batch grown to 300; the new run's room for 400, the merge's; its fan-out table;
+    // the list of runs grown to two; the list of fresh ids grown to 300.
+    assert_eq!(refused, 5);
 }

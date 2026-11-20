@@ -59,8 +59,27 @@ impl Model {
     }
 }
 
+/// Everything `map` says against `model`: the length, every id's number, ids never inserted,
+/// and the ids in order.
+fn same(map: &IdMap, model: &Model, absent: &[ObjectId], at: &str) {
+    assert_eq!(map.len(), model.0.len(), "{at}");
+
+    for (id, &n) in &model.0 {
+        assert_eq!(map.get(id), Some(n), "{at}: {id}");
+    }
+
+    for id in absent {
+        assert_eq!(map.get(id), None, "{at}: {id}");
+    }
+
+    let listed: Vec<(ObjectId, u32)> = map.iter().collect();
+    let modelled: Vec<(ObjectId, u32)> = model.0.iter().map(|(&id, &n)| (id, n)).collect();
+
+    assert_eq!(listed, modelled, "{at}");
+}
+
 /// Inserts each batch into a map and the model, and compares everything after each: what was
-/// added, every id's number, ids never inserted, the length and the ids in order.
+/// added, and all [`same`] compares.
 fn against_model(batches: &[Vec<ObjectId>], absent: &[ObjectId]) {
     let mut map = IdMap::new(NO_LIMIT);
     let mut model = Model::default();
@@ -69,21 +88,8 @@ fn against_model(batches: &[Vec<ObjectId>], absent: &[ObjectId]) {
         let want = model.insert(batch);
 
         assert_eq!(map.insert(batch).unwrap(), &want[..], "batch {i}");
-        assert_eq!(map.len(), model.0.len(), "batch {i}");
+        same(&map, &model, absent, &format!("batch {i}"));
     }
-
-    for (id, &n) in &model.0 {
-        assert_eq!(map.get(id), Some(n), "{id}");
-    }
-
-    for id in absent {
-        assert_eq!(map.get(id), None, "{id}");
-    }
-
-    let listed: Vec<(ObjectId, u32)> = map.iter().collect();
-    let modelled: Vec<(ObjectId, u32)> = model.0.into_iter().collect();
-
-    assert_eq!(listed, modelled);
 }
 
 #[test]
@@ -201,4 +207,76 @@ fn holds_24_bytes_an_id_and_its_tables() {
     let bytes = map.bytes();
 
     assert!((2_400_000..2_500_000).contains(&bytes), "{bytes} bytes");
+}
+
+#[test]
+fn a_refused_insert_leaves_the_bytes_as_they_were_and_room_for_what_fits() {
+    // The reviewer's case: 20,000 ids refused left their batch's 480,000 bytes counted, and
+    // 5,000 that fit an empty map were then refused.
+    let max_bytes = 500_000;
+    let mut map = IdMap::new(Limits { max_bytes });
+    let few: Vec<ObjectId> = (0..100).map(id).collect();
+    let many: Vec<ObjectId> = (1000..21_000).map(id).collect();
+    let fits: Vec<ObjectId> = (30_000..35_000).map(id).collect();
+
+    map.insert(&few).unwrap();
+
+    let before = map.bytes();
+
+    assert_eq!(
+        map.insert(&many),
+        Err(WalkError::TooLarge { max: max_bytes })
+    );
+    assert_eq!(map.bytes(), before);
+    assert_eq!(map.insert(&fits).unwrap(), &fits[..]);
+}
+
+#[test]
+fn a_limit_met_at_any_point_of_an_insert_leaves_the_map_as_the_model_and_its_bytes_as_they_were() {
+    // Batches that make fan-out tables and set off merges of several runs; limits a little
+    // apart, so the refusal falls at every reservation in turn: the batch, the fan-out
+    // tables, the room for the merges, the new run and the list of fresh ids.
+    let batches: Vec<Vec<ObjectId>> = [100u64, 30, 300, 70, 1000, 5, 2500, 40, 600]
+        .iter()
+        .scan(0u64, |next, &size| {
+            let batch = (*next..*next + size)
+                .map(id)
+                .chain((0..*next).step_by(9).map(id));
+
+            *next += size;
+            Some(batch.collect())
+        })
+        .collect();
+    let absent: Vec<ObjectId> = (900_000..900_050).map(id).collect();
+    let mut refused = std::collections::BTreeSet::new();
+    let mut refusals = 0;
+
+    for max_bytes in (0..400_000).step_by(1499) {
+        let mut map = IdMap::new(Limits { max_bytes });
+        let mut model = Model::default();
+
+        for (i, batch) in batches.iter().enumerate() {
+            let before = map.bytes();
+
+            match map.insert(batch) {
+                Ok(fresh) => assert_eq!(fresh, &model.insert(batch)[..]),
+                Err(e) => {
+                    let at = format!("{max_bytes} bytes, batch {i}");
+
+                    assert_eq!(e, WalkError::TooLarge { max: max_bytes }, "{at}");
+                    assert_eq!(map.bytes(), before, "{at}");
+                    same(&map, &model, &absent, &at);
+                    refused.insert(i);
+                    refusals += 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    // The batches need about 250 KB at their peak: the limits under it refuse, in each batch
+    // that grows the map past what it held, and a small batch after a large one fits in the
+    // room the large one left.
+    assert!(refusals > 150, "{refusals} refusals");
+    assert_eq!(refused, [0, 1, 2, 4, 6].into());
 }

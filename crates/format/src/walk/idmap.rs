@@ -19,7 +19,7 @@
 //! standard library cannot grow a B-tree without aborting when memory runs out; a vector it
 //! can. A lookup is a search in each run, an insert costs O(log n) moves an id, amortized.
 
-use super::{Budget, Limits, WalkError};
+use super::{Budget, Limits, WalkError, bytes_of};
 use crate::object::ObjectId;
 use std::cmp::Ordering;
 
@@ -133,18 +133,51 @@ fn prefix(id: &ObjectId, bits: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The places of a fan-out table by `bits` first bits, the one at the end included: 0 for
+/// none.
+fn places(bits: u32) -> Result<usize, WalkError> {
+    if bits == 0 {
+        return Ok(0);
+    }
+
+    1usize
+        .checked_shl(bits)
+        .and_then(|n| n.checked_add(1))
+        .ok_or(WalkError::Invariant("a fan-out table past 2^16 places"))
+}
+
+/// The bytes a vector of `T` with room for `capacity` grows by to have room for `len`: none
+/// where it has the room.
+fn growth<T>(capacity: usize, len: usize) -> Result<usize, WalkError> {
+    let more = len
+        .max(capacity)
+        .checked_sub(capacity)
+        .ok_or(WalkError::Invariant("a growth below nothing"))?;
+
+    bytes_of::<T>(more)
+}
+
+/// Gives back the room scratch vector `v` grew past `room` by, by freeing it and having its old
+/// room again; its contents are not needed. Where the host has no memory for the old room, it
+/// stays empty, holding less than before.
+fn give_back<T>(budget: &mut Budget, v: &mut Vec<T>, room: usize) -> Result<(), WalkError> {
+    if v.capacity() <= room {
+        return Ok(());
+    }
+
+    budget.free(std::mem::take(v))?;
+
+    match budget.reserve_exact(v, room) {
+        Ok(()) | Err(WalkError::OutOfMemory { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Room in `run`'s table for a run of `len` ids, before anything else changes, so a refusal
 /// leaves the run as it was; and the bits that table is by.
 fn reserve_fanout(budget: &mut Budget, run: &mut Run, len: usize) -> Result<u32, WalkError> {
     let bits = fanout_bits(len);
-    let places = if bits == 0 {
-        0
-    } else {
-        1usize
-            .checked_shl(bits)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(WalkError::Invariant("a fan-out table past 2^16 places"))?
-    };
+    let places = places(bits)?;
     // The old table stays in use until the new one is written over it.
     if let Some(more) = places.checked_sub(run.fanout.len()) {
         budget.reserve_exact(&mut run.fanout, more)?;
@@ -216,11 +249,33 @@ impl IdMap {
     ///
     /// [`WalkError::TooLarge`] if holding them would pass the limit, and
     /// [`WalkError::OutOfMemory`] if the host has no memory for them. Either way the map holds
-    /// what it held before.
+    /// the ids it held before. After [`WalkError::TooLarge`] it holds the bytes it held before
+    /// too: the limit is checked for the whole insert before anything but the batch grows, and
+    /// the batch's new room is given back. After [`WalkError::OutOfMemory`] room the host gave
+    /// a run before it refused stays with the run, counted, for a later merge.
     pub fn insert(&mut self, ids: &[ObjectId]) -> Result<&[ObjectId], WalkError> {
+        let batch_room = self.batch.capacity();
+        let fresh_room = self.fresh.capacity();
+
         self.fresh.clear();
         self.batch.clear();
 
+        let added = self.add(ids);
+
+        if let Err(e) = added {
+            let given_back = give_back(&mut self.budget, &mut self.batch, batch_room)
+                .and_then(|()| give_back(&mut self.budget, &mut self.fresh, fresh_room));
+
+            self.fresh.clear();
+
+            return Err(given_back.err().unwrap_or(e));
+        }
+
+        Ok(&self.fresh)
+    }
+
+    /// The insert's work: on success the ids added are in `fresh`.
+    fn add(&mut self, ids: &[ObjectId]) -> Result<(), WalkError> {
         let too_large = WalkError::TooLarge {
             max: self.budget.max(),
         };
@@ -245,7 +300,7 @@ impl IdMap {
         let added = self.batch.len();
 
         if added == 0 {
-            return Ok(&self.fresh);
+            return Ok(());
         }
 
         // Numbered from `len`, and each must fit a u32.
@@ -261,8 +316,17 @@ impl IdMap {
         }
 
         // Every allocation before any change, the merges' too, so a refusal changes no id
-        // held. Room already reserved in a run stays with it, counted, for a later merge.
+        // held; and the limit checked for all of them first, so a refusal grows nothing.
         let need = cascade(&self.runs, added)?;
+        let within = self
+            .planned(&need, added)?
+            .checked_add(self.budget.held())
+            .is_some_and(|held| held <= self.budget.max());
+
+        if !within {
+            return Err(too_large);
+        }
+
         let mut run = Run {
             slots: Vec::new(),
             fanout: Vec::new(),
@@ -294,39 +358,69 @@ impl IdMap {
         self.runs.push(run);
         self.len = after;
         // Only a broken invariant fails here: the room was had above.
-        self.merge()?;
+        self.merge()
+    }
 
-        Ok(&self.fresh)
+    /// The bytes [`IdMap::reserve_cascade`] must have at least, beyond what is held, for the
+    /// plan `need` and `added` more ids.
+    fn planned(&self, need: &[usize; MAX_RUNS], added: usize) -> Result<usize, WalkError> {
+        let past = WalkError::TooLarge {
+            max: self.budget.max(),
+        };
+        let none = Run {
+            slots: Vec::new(),
+            fanout: Vec::new(),
+            bits: 0,
+        };
+        let runs_len = self.runs.len().checked_add(1).ok_or(past)?;
+        let mut bytes = growth::<Run>(self.runs.capacity(), runs_len)?
+            .checked_add(growth::<ObjectId>(self.fresh.capacity(), added)?)
+            .ok_or(past)?;
+
+        for (r, &len) in self.runs.iter().chain([&none]).zip(need) {
+            let len = len.max(r.slots.len());
+            let slots = growth::<Slot>(r.slots.capacity(), len)?;
+            let fanout = growth::<u32>(r.fanout.capacity(), places(fanout_bits(len))?)?;
+
+            bytes = bytes
+                .checked_add(slots)
+                .and_then(|b| b.checked_add(fanout))
+                .ok_or(past)?;
+        }
+
+        Ok(bytes)
     }
 
     /// Reserves the room `need` says (see [`cascade`]) in the runs, in `run`, the new one, and
-    /// in the map's own vectors for `added` more ids.
+    /// in the map's own vectors for `added` more ids: what has a final length first, the list
+    /// of fresh ids last, so its doubling takes only room the plan left.
     fn reserve_cascade(
         &mut self,
         need: &[usize; MAX_RUNS],
         run: &mut Run,
         added: usize,
     ) -> Result<(), WalkError> {
-        self.budget.reserve(&mut self.fresh, added)?;
-        self.budget.reserve(&mut self.runs, 1)?;
+        {
+            let mut runs = self.runs.iter_mut().chain([&mut *run]);
 
-        let mut runs = self.runs.iter_mut().chain([run]);
+            for (r, &len) in (&mut runs).zip(need) {
+                let len = len.max(r.slots.len());
+                let more = len
+                    .checked_sub(r.slots.len())
+                    .ok_or(WalkError::Invariant("a run's room below its length"))?;
 
-        for (r, &len) in (&mut runs).zip(need) {
-            let len = len.max(r.slots.len());
-            let more = len
-                .checked_sub(r.slots.len())
-                .ok_or(WalkError::Invariant("a run's room below its length"))?;
+                self.budget.reserve_exact(&mut r.slots, more)?;
+                reserve_fanout(&mut self.budget, r, len)?;
+            }
 
-            self.budget.reserve_exact(&mut r.slots, more)?;
-            reserve_fanout(&mut self.budget, r, len)?;
+            // `need` has a place for each run and the new one.
+            if runs.next().is_some() {
+                return Err(WalkError::Invariant("a run with no place in the plan"));
+            }
         }
 
-        // `need` has a place for each run and the new one.
-        match runs.next() {
-            Some(_) => Err(WalkError::Invariant("a run with no place in the plan")),
-            None => Ok(()),
-        }
+        self.budget.reserve_exact(&mut self.runs, 1)?;
+        self.budget.reserve(&mut self.fresh, added)
     }
 
     /// Merges the last run into the one before it while it is at least a quarter of its
