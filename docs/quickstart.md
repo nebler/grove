@@ -25,7 +25,14 @@ The first time, Docker also pulls the node image (about 250 MB on disk). You sho
 ```
 installing and starting...
 grove is up: git on http://127.0.0.1:8787/<namespace>/<repo>.git
+format ts: the addon is not built
+(the quickstart runs the TypeScript format layer; for the Rust, run grove from a checkout after scripts/build-addon.sh: docs/development.md)
 ```
+
+grove's format layer (git's objects, packs and protocol) is the Rust by default, through a Node
+addon that `scripts/build-addon.sh` builds with cargo. The container has no Rust and the
+committed files no addon, so the quickstart runs the TypeScript one, which grove falls back to
+and says so. Every step below works the same under either.
 
 ## 2. Create a repository
 

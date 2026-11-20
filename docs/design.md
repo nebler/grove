@@ -151,8 +151,9 @@ seals. A source over the clone cap fails with INVALID_INPUT and nothing is left 
 clone whose request fails starts over once, on a new incarnation.
 
 **gc** (`gc.ts`), holding the lock alone
-1. Mark: walk from every ref; every other object and delta is dead. Who walks is `GROVE_FORMAT`'s
-   choice (`format/marked.ts`, through `format/switch.ts`): the TypeScript, the Rust's
+1. Mark: walk from every ref; every other object and delta is dead. Who walks is the mode in
+   force (`format/marked.ts`, through `format/switch.ts`; `GROVE_FORMAT` chooses, and unset is the
+   Rust where its addon is built, the TypeScript where it is not): the TypeScript, the Rust's
    `walk::Reach` over everything and its `mark`, or under `both` the two, of which only what both
    call dead is deleted. A marking that fails (a commit, tree or tag it cannot read; the Rust's walk
    past 256 MiB; a stored commit, tree or tag that trees name only as a file, which the Rust's walk
