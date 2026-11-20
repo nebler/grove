@@ -1420,7 +1420,7 @@ fn a_refusal_for_a_special_file_says_blob_and_the_problem_found_or_kept() {
 }
 
 #[test]
-fn an_object_found_below_itself_counts_as_whole_there_and_the_walk_ends() {
+fn an_object_found_below_itself_fails_the_walk_as_the_inputs_fault() {
     // Ids that are not hashes: T names S, which names T; C is its own parent.
     let mut store = Store::default();
 
@@ -1433,16 +1433,155 @@ fn an_object_found_below_itself_counts_as_whole_there_and_the_walk_ends() {
 
     check.root(C, Some(ObjectType::Commit)).unwrap();
 
-    let (asked, verdict) = drive(&mut check, &store, 400);
+    for _ in 0..3 {
+        let CheckStep::Look(ids) = check.step(400).unwrap() else {
+            panic!("no ids handed out")
+        };
 
+        let ids = ids.to_vec();
+
+        for id in ids {
+            check.answer(id, store.found(id)).unwrap();
+        }
+    }
+
+    let error = check.step(400).unwrap_err();
+
+    // Settled from C: T, then S, below which T is found again.
+    assert_eq!(error, WalkError::Cycle { id: T });
     assert_eq!(
-        asked,
-        [
-            Asked::Look(vec![C]),
-            Asked::Look(vec![T]),
-            Asked::Look(vec![S])
-        ]
+        (
+            error.code(),
+            CodedError::blame(&error),
+            CodedError::is_limit(&error)
+        ),
+        ("walk.cycle", grove_format::Blame::Input, false)
     );
-    assert_eq!(verdict, Ok(()));
-    assert_eq!(check.checked().unwrap(), [C, T, S]);
+    assert_eq!(
+        error.to_string(),
+        format!("{T} is below itself: the graph cannot be judged")
+    );
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+    assert_eq!(check.checked(), Err(WalkError::Broken));
+}
+
+/// The cycle a reviewer made: commit A names B, then the missing X; B names A. Both of tree T,
+/// an empty tree.
+fn crafted_cycle() -> Store {
+    let (a, b) = (C, C2);
+    let mut store = Store::default();
+
+    store
+        .put(a, ObjectType::Commit, commit(T, &[b, X]), At::Pushed)
+        .put(b, ObjectType::Commit, commit(T, &[a]), At::Pushed)
+        .put(T, ObjectType::Tree, tree(&[]), At::Pushed);
+    store
+}
+
+/// What each of `order`'s roots gets on one check, in turn: its verdict in words, or the error
+/// that ended the walk.
+fn in_turn(store: &Store, order: &[ObjectId]) -> Vec<Result<String, WalkError>> {
+    let mut check = Check::new(NO_LIMIT);
+    let mut said = Vec::new();
+
+    for &root in order {
+        if let Err(e) = check.root(root, Some(ObjectType::Commit)) {
+            said.push(Err(e));
+            continue;
+        }
+
+        let verdict = loop {
+            match check.step(400) {
+                Ok(CheckStep::Look(ids)) => {
+                    let ids = ids.to_vec();
+
+                    for id in ids {
+                        check.answer(id, store.found(id)).unwrap();
+                    }
+                }
+                Ok(CheckStep::Settled(v)) => {
+                    break Ok(v.err().map_or("ok".to_owned(), |r| r.to_string()));
+                }
+                Ok(CheckStep::Wait | CheckStep::Special(_)) => panic!("nothing held back"),
+                Err(e) => break Err(e),
+            }
+        };
+
+        said.push(verdict);
+    }
+
+    said
+}
+
+#[test]
+fn a_crafted_cycle_beside_a_missing_object_fails_the_walk_whichever_root_comes_first() {
+    let store = crafted_cycle();
+
+    // Before, root A was refused for X and B then settled ok, though B reaches A and A reaches
+    // the missing X. Now the walk fails, and every later root is refused as broken.
+    assert_eq!(
+        in_turn(&store, &[C, C2]),
+        [Err(WalkError::Cycle { id: C }), Err(WalkError::Broken)]
+    );
+    assert_eq!(
+        in_turn(&store, &[C2, C]),
+        [Err(WalkError::Cycle { id: C2 }), Err(WalkError::Broken)]
+    );
+}
+
+#[test]
+fn objects_reached_again_through_a_second_parent_before_they_settle_are_no_cycle() {
+    // Ids that are hashes, so no object is below itself. A history of five commits, each a
+    // merge of the one before and of a side commit on the one before that; every commit's tree
+    // shares a subtree with the trees before it, at another depth, and half the objects are
+    // stored in quarantine, answered only when the walk waits: so objects are met again through
+    // a second parent while the walk is still handing out the levels below them.
+    let hash = grove_format::object::hash;
+    let mut store = Store::default();
+    let blob = hash(ObjectType::Blob, b"x\n");
+    let shared = tree(&[("100644", "f", blob)]);
+    let shared_id = hash(ObjectType::Tree, &shared);
+    let mut parents: Vec<ObjectId> = Vec::new();
+    let mut deeper = shared_id;
+    let mut tips = Vec::new();
+
+    store.blob(blob, At::Quarantined);
+    store.put(shared_id, ObjectType::Tree, shared, At::Quarantined);
+
+    for n in 0..5u8 {
+        let wrap = tree(&[("40000", "d", deeper), ("40000", "s", shared_id)]);
+        let wrap_id = hash(ObjectType::Tree, &wrap);
+        let at = if n % 2 == 0 {
+            At::Pushed
+        } else {
+            At::Quarantined
+        };
+        let body = commit(wrap_id, &parents);
+        let id = hash(ObjectType::Commit, &body);
+
+        store.put(wrap_id, ObjectType::Tree, wrap, at);
+        store.put(id, ObjectType::Commit, body, at);
+        deeper = wrap_id;
+        parents = [Some(id), parents.first().copied()]
+            .into_iter()
+            .flatten()
+            .collect();
+        tips.push(id);
+    }
+
+    for max_ids in [1, 400] {
+        let mut check = Check::new(NO_LIMIT);
+
+        for &tip in tips.iter().rev() {
+            check.root(tip, Some(ObjectType::Commit)).unwrap();
+            assert_eq!(drive(&mut check, &store, max_ids).1, Ok(()), "{max_ids}");
+        }
+
+        let mut check = Check::new(NO_LIMIT);
+
+        for &tip in &tips {
+            check.root(tip, Some(ObjectType::Commit)).unwrap();
+            assert_eq!(drive(&mut check, &store, max_ids).1, Ok(()), "{max_ids}");
+        }
+    }
 }

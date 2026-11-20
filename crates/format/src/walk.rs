@@ -138,6 +138,10 @@ pub enum WalkError {
     /// A [`Check`] could not check the object `id`: git's check of it found no memory, or
     /// broke. No verdict on the object.
     Unchecked { id: ObjectId, error: FsckError },
+    /// A [`Check`] found the object `id` below itself: only ids that are not the hashes of
+    /// their bodies make a cycle, and a graph with one cannot be judged (the TypeScript counts
+    /// the object whole there). The input's fault.
+    Cycle { id: ObjectId },
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -163,6 +167,7 @@ impl WalkError {
             Self::NoRoot => "walk.no_root",
             Self::Unsettled => "walk.unsettled",
             Self::Unchecked { .. } => "walk.unchecked",
+            Self::Cycle { .. } => "walk.cycle",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -196,6 +201,7 @@ impl fmt::Display for WalkError {
                 "the check was asked what a root reached before it was settled whole"
             ),
             Self::Unchecked { id, error } => write!(f, "{id} could not be checked: {error}"),
+            Self::Cycle { id } => write!(f, "{id} is below itself: the graph cannot be judged"),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
@@ -219,6 +225,7 @@ impl std::error::Error for WalkError {
             | Self::RootOpen
             | Self::NoRoot
             | Self::Unsettled
+            | Self::Cycle { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -246,6 +253,7 @@ impl crate::CodedError for WalkError {
             | Self::RootOpen
             | Self::NoRoot
             | Self::Unsettled
+            | Self::Cycle { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -268,6 +276,7 @@ impl crate::CodedError for WalkError {
             | Self::NoRoot
             | Self::Unsettled
             | Self::Unchecked { .. }
+            | Self::Cycle { .. }
             | Self::Invariant(_) => false,
         }
     }
@@ -281,7 +290,9 @@ impl crate::CodedError for WalkError {
             }
             // Only an object's check that could not be made: the host's.
             Self::Unchecked { error, .. } => crate::CodedError::blame(error),
-            Self::BadTag { .. } | Self::Unfollowed { .. } => crate::Blame::Input,
+            Self::BadTag { .. } | Self::Unfollowed { .. } | Self::Cycle { .. } => {
+                crate::Blame::Input
+            }
             Self::OutOfMemory { .. }
             | Self::Unasked { .. }
             | Self::LateTips

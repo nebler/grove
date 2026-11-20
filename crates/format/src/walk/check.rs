@@ -90,8 +90,11 @@
 //!
 //! A root's verdict holds for a graph whose ids are the hashes of their bodies, which a driver
 //! that hashed what it stored gives: so no object reaches itself. Of ids that are not, no loop
-//! makes the walk go on for ever, and an object found again below itself counts as whole there,
-//! as in the TypeScript.
+//! makes the walk go on for ever, and an object found below itself as the walk settles fails it
+//! ([`WalkError::Cycle`], the input's fault), where the TypeScript counts it whole there: a
+//! graph with a cycle cannot be judged, and counting it whole could settle ok a root that
+//! reaches a missing object. An object met again through a second parent is no cycle: only an
+//! object below itself is.
 //!
 //! Any error breaks the walk for good: every later call is refused with
 //! [`WalkError::Broken`], and nothing is said of what a root reached. A driver makes a new one
@@ -1247,12 +1250,15 @@ impl Check {
                 top.next = top.next.checked_add(1).ok_or(broken)?;
             }
 
-            // A child still open is below itself, which hashing rules out: whole here, as in
-            // the TypeScript.
+            // A node is open only while it is on the frames above, so a child still open is
+            // below itself, which ids that are hashes rule out. The TypeScript counts it whole
+            // there, which can settle a root ok that reaches a problem; by the rule (in doubt,
+            // no ok) the walk fails.
             let verdict = match (problem, child.judged) {
                 (Some(problem), _) => Some(self.refuse(problem)?),
                 (None, Judged::Refused(r)) => Some(r),
-                (None, Judged::Unsettled | Judged::Open | Judged::Whole) => None,
+                (None, Judged::Open) => return Err(WalkError::Cycle { id: child.id }),
+                (None, Judged::Unsettled | Judged::Whole) => None,
             };
 
             if let Some(r) = verdict {

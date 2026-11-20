@@ -457,6 +457,7 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             id: ObjectId::ZERO,
             error: FsckError::OutOfMemory,
         },
+        WalkError::Cycle { id: ObjectId::ZERO },
         WalkError::Invariant("x"),
     ]
     .into_iter()
@@ -478,6 +479,7 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             WalkError::NoRoot => "walk.no_root",
             WalkError::Unsettled => "walk.unsettled",
             WalkError::Unchecked { .. } => "walk.unchecked",
+            WalkError::Cycle { .. } => "walk.cycle",
             WalkError::Invariant(_) => "walk.invariant",
         };
 
