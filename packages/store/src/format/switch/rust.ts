@@ -104,9 +104,9 @@ export const checksOf =
     };
   };
 
-/** A binding's selection as selected.ts's driver takes it: each call's error made the store's (`translated`), and `plan` the binding's `PlanWalk` of it. */
+/** A binding's selection as selected.ts's driver takes it: each call's error made the store's (`translated`), and `plan` the plan it makes. */
 export const selectsOf =
-  (binding: Pick<Addon, "SelectWalk" | "PlanWalk">): NewSelect =>
+  (binding: Pick<Addon, "SelectWalk">): NewSelect =>
   (limits, wants, common, includeTag) => {
     const walk = rustCall(() => new binding.SelectWalk(limits, wants, common, includeTag));
 
@@ -120,7 +120,7 @@ export const selectsOf =
       work: () => rustCall(() => walk.work()),
       close: () => rustCall(() => walk.close()),
       plan: (thin) => {
-        const plan = rustCall(() => new binding.PlanWalk(walk, thin));
+        const plan = rustCall(() => walk.plan(thin));
 
         return {
           step: (maxIds) => rustCall(() => plan.step(maxIds)),

@@ -122,7 +122,7 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   return "nothing thrown";
 }
 
-for (const { name, api: binding, code } of bindings) {
+for (const { name, api: binding, code, index } of bindings) {
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
   describe(`${name}: SelectWalk and PlanWalk`, () => {
@@ -224,7 +224,7 @@ for (const { name, api: binding, code } of bindings) {
         driven(walk);
 
         const selected = unpacked(walk.selected());
-        const plan = new binding.PlanWalk(walk, thin);
+        const plan = walk.plan(thin);
 
         assert.equal(plan.step(4096), "bases");
         assert.deepEqual(unpacked(plan.ids()), selected);
@@ -254,12 +254,12 @@ for (const { name, api: binding, code } of bindings) {
     test("a plan of a selection takes it: the selection is closed, and one not done is refused and kept", () => {
       const walk = new binding.SelectWalk(WIDE, packed([repo.id("main")]), packed([repo.id("main~1")]), false);
 
-      assert.deepEqual(thrownBy(() => new binding.PlanWalk(walk, false)), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" });
+      assert.deepEqual(thrownBy(() => walk.plan(false)), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" });
       driven(walk);
-      new binding.PlanWalk(walk, false).close();
+      walk.plan(false).close();
 
       const closed = { code: code("closed"), blame: "host", isLimit: false, message: "this SelectWalk was closed, or a plan was made of it" };
-      const calls = [() => walk.step(1), () => walk.ids(), () => walk.answer(missing(ID("a"))), () => walk.page(packed([]), true), () => walk.selected(), () => walk.known(), () => walk.work(), () => new binding.PlanWalk(walk, false), () => walk.close()];
+      const calls = [() => walk.step(1), () => walk.ids(), () => walk.answer(missing(ID("a"))), () => walk.page(packed([]), true), () => walk.selected(), () => walk.known(), () => walk.work(), () => walk.plan(false), () => walk.close()];
 
       assert.deepEqual(calls.map(thrownBy), calls.map(() => closed));
     });
@@ -288,7 +288,7 @@ for (const { name, api: binding, code } of bindings) {
       walk.answer(Buffer.concat([first, second].map((id) => answerOf(id, ["commit", "tag"]))));
       driven(walk);
 
-      const plan = new binding.PlanWalk(walk, false);
+      const plan = walk.plan(false);
 
       assert.equal(plan.step(4096), "bases");
 
@@ -314,7 +314,7 @@ for (const { name, api: binding, code } of bindings) {
           set(this: Error, value: string) {
             if (!calling) {
               calling = true;
-              inner.push(thrownBy(() => walk.step(1)), thrownBy(() => walk.close()), thrownBy(() => new binding.PlanWalk(walk, false)));
+              inner.push(thrownBy(() => walk.step(1)), thrownBy(() => walk.close()), thrownBy(() => walk.plan(false)));
               calling = false;
             }
 
@@ -329,6 +329,33 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(new Set(inner.map((t) => (t === "nothing thrown" ? t : t.code))), new Set([code("busy")]));
     });
 
+    test("a plan is made by its selection alone: no class of the binding is an argument, and nothing JavaScript passes makes a plan's class", () => {
+      // In a child, since taking another class's object for a selection could abort the process.
+      const script = `
+        const api = await import(${JSON.stringify(index.href)});
+        const limits = { maxBytes: 1 << 20 };
+        const none = new Uint8Array(0);
+        const done = new api.SelectWalk(limits, none, none, false);
+
+        done.step(1);
+
+        const plan = done.plan(false);
+        const closed = new api.CheckWalk(limits);
+
+        closed.close();
+
+        const given = [new api.ReachWalk(limits, none), new api.CheckWalk(limits), closed, plan, new api.SelectWalk(limits, none, none, false), {}, undefined];
+        const made = given.map((g) => { try { new plan.constructor(g, false); return "made"; } catch (e) { return [e.code, e.message]; } });
+
+        console.log(JSON.stringify({ exported: Object.keys(api).filter((k) => k.startsWith("Plan")), made }));
+      `;
+      const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
+      // napi's words for a class with no constructor, which the WebAssembly binding's loader throws alike.
+      const refused = [null, "Class contains no `constructor`, can not new it!"];
+
+      assert.deepEqual(out, { exported: [], made: Array.from({ length: 7 }, () => refused) });
+    });
+
     const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
     const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
 
@@ -341,7 +368,7 @@ for (const { name, api: binding, code } of bindings) {
 
       assert.equal(done.step(1), "done");
 
-      const plan = new api.PlanWalk(done, false);
+      const plan = done.plan(false);
 
       assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
 

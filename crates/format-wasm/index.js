@@ -30,5 +30,4 @@ export const {
   ReachWalk,
   CheckWalk,
   SelectWalk,
-  PlanWalk,
 } = api;

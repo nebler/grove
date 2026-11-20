@@ -355,7 +355,7 @@ export type SelectAsk = "look" | "expand" | "commits" | "trees" | "tagRefs" | "t
  * Which objects a fetch sends: what its wants reach that its common commits do not, the trees and
  * blobs the client has at the border (`known`), and with include-tag the annotated tags of what is
  * sent; the core's `walk::Select`, driven by the caller, who makes the lookup each step names and
- * answers each id it hands out. Once a step says `"done"`, a `PlanWalk` is made of it.
+ * answers each id it hands out. Once a step says `"done"`, its `plan` makes a `PlanWalk` of it.
  *
  * Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another;
  * anything else is `<binding>.bad_ids`. A step names its lookup, and `ids` gives the ids it handed
@@ -398,6 +398,12 @@ export class SelectWalk {
   selected(): Uint8Array;
   /** The trees and blobs the client has, packed, in the order of the ids: what a thin pack's deltas may use as bases. Only once done. */
   known(): Uint8Array;
+  /**
+   * The plan of the pack of what was selected, a thin pack's where `thin`, which takes the selection: from then on it is closed
+   * (`<binding>.closed`). A selection not done throws `walk.unfinished` and is kept. The one way to make a `PlanWalk`: no export takes one of
+   * the binding's classes as an argument.
+   */
+  plan(thin: boolean): PlanWalk;
   /** The work done: ids taken, answers taken and names read, commits marked had and tags peeled; it grows with the objects and names, not the paths. */
   work(): number;
   /** Frees the selection now. Every later call, `close` too, throws `<binding>.closed`; closing one thrown away does not. */
@@ -409,8 +415,8 @@ export type PlanAsk = "bases" | "wait" | "send" | "done";
 
 /**
  * The plan of a fetch's pack: which of the objects selected go as the delta they were stored as,
- * and in what order; the core's `walk::Plan`. It takes a selection that is done, which is closed
- * from then on (`<binding>.closed`). It asks the base each id handed out is stored as a delta of
+ * and in what order; the core's `walk::Plan`, made by a finished selection's `plan`, never by
+ * `new` (its class is not exported, and `new` of it throws). It asks the base each id handed out is stored as a delta of
  * (`bases`), and once the last is answered it is made: `objects` and `deltas` say the pack's counts,
  * before the first entry; then it hands out the pack's entries in order (`send`).
  *
@@ -425,9 +431,7 @@ export type PlanAsk = "bases" | "wait" | "send" | "done";
  * nothing. It holds at most the selection's `maxBytes` of its own; poisoned, busy and closed as a
  * `SelectWalk`.
  */
-export class PlanWalk {
-  /** The plan of `selection`'s pack, a thin pack's where `thin`. A selection not done throws `walk.unfinished` and is kept. */
-  constructor(selection: SelectWalk, thin: boolean);
+export interface PlanWalk {
   /** At most `maxIds` ids whose bases to look up (`ids`), `"wait"` until they are answered, at most `maxIds` entries of the pack (`entries`), or `"done"`. */
   step(maxIds: number): PlanAsk;
   /** The ids the last step said `bases` for, packed; none at any other time. */

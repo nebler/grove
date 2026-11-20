@@ -23,6 +23,7 @@
 
 use super::bytes::{bytes, copied, read, read_two};
 use super::errors::{Fault, thrown, unwound};
+use super::plan::PlanWalk;
 use super::values::{js_number, key, size};
 use super::walk::{ID_HEX, WalkLimits, hex_of, ids_of};
 use grove_format::object::{ObjectId, ObjectType};
@@ -52,7 +53,8 @@ pub(super) trait Walk {
     const BUSY: Fault;
     const POISONED: Fault;
     const CLOSED: Fault;
-    fn bytes(&self) -> usize;
+    /// What it holds, the core's bytes and what the addon keeps beside them; none past a `usize`.
+    fn bytes(&self) -> Option<usize>;
 }
 
 impl Walk for Selecting {
@@ -60,8 +62,8 @@ impl Walk for Selecting {
     const POISONED: Fault = Fault::SelectPoisoned;
     const CLOSED: Fault = Fault::SelectClosed;
 
-    fn bytes(&self) -> usize {
-        self.select.bytes()
+    fn bytes(&self) -> Option<usize> {
+        self.select.bytes().checked_add(self.handed.capacity())
     }
 }
 
@@ -185,7 +187,7 @@ impl<W: Walk> Kept<W> {
     fn tell(&self, env: Env, state: &State<W>) -> Result<()> {
         let held = match state {
             State::Open(walk) => walk.bytes(),
-            State::Poisoned | State::Closed => 0,
+            State::Poisoned | State::Closed => Some(0),
         };
         let bad = || {
             thrown(
@@ -195,7 +197,7 @@ impl<W: Walk> Kept<W> {
                 },
             )
         };
-        let held = i64::try_from(held).map_err(|_| bad())?;
+        let held = held.and_then(|h| i64::try_from(h).ok()).ok_or_else(bad)?;
         let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
 
         if change != 0 {
@@ -346,6 +348,13 @@ impl SelectWalk {
 
             bytes(env, ids)
         })
+    }
+
+    /// The plan of the pack of what was selected, a thin pack's where `thin`, which takes the
+    /// selection once a step has said `done`: from then on it is closed, and V8 is told so.
+    #[napi]
+    pub fn plan(&self, env: Env, thin: bool) -> Result<PlanWalk> {
+        unwound(env, || PlanWalk::of(env, self, thin))
     }
 
     /// The work the selection has done ([`Select::work`]).

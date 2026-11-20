@@ -172,6 +172,31 @@ impl SelectWalk {
         Ok(Uint8Array::from(hex.as_slice()).into())
     }
 
+    /// The plan of the pack of what was selected, a thin pack's where `thin`. It takes the
+    /// selection once it is done, which is closed from then on; one not done is refused and
+    /// kept, as in the addon. A plan has no constructor: this is the one way to make one.
+    pub fn plan(&self, thin: &JsValue) -> Result<PlanWalk, JsValue> {
+        let _call = Call::enter()?;
+
+        let thin = boolean(thin)?;
+        let mut from = self.entered()?;
+        let w = open(&mut from, Fault::SelectClosed)?;
+
+        w.select.selected().map_err(|e| thrown(&e))?;
+
+        let Kept::Open(w) = std::mem::replace(&mut *from, Kept::Closed) else {
+            return Err(thrown(&Fault::SelectClosed));
+        };
+        let plan = w.select.plan(thin).map_err(|e| thrown(&e))?;
+
+        Ok(PlanWalk {
+            state: RefCell::new(Kept::Open(Planning {
+                plan,
+                handed: Handed::Nothing,
+            })),
+        })
+    }
+
     /// The work the selection has done.
     pub fn work(&self) -> Result<f64, JsValue> {
         let _call = Call::enter()?;
@@ -205,32 +230,6 @@ impl SelectWalk {
 
 #[wasm_bindgen]
 impl PlanWalk {
-    /// The plan of the pack of what `selection` selected, a thin pack's where `thin`. It takes
-    /// the selection once it is done, which is closed from then on; one not done is refused and
-    /// kept, as in the addon.
-    #[wasm_bindgen(constructor)]
-    pub fn new(selection: &SelectWalk, thin: &JsValue) -> Result<PlanWalk, JsValue> {
-        let _call = Call::enter()?;
-
-        let thin = boolean(thin)?;
-        let mut from = selection.entered()?;
-        let w = open(&mut from, Fault::SelectClosed)?;
-
-        w.select.selected().map_err(|e| thrown(&e))?;
-
-        let Kept::Open(w) = std::mem::replace(&mut *from, Kept::Closed) else {
-            return Err(thrown(&Fault::SelectClosed));
-        };
-        let plan = w.select.plan(thin).map_err(|e| thrown(&e))?;
-
-        Ok(Self {
-            state: RefCell::new(Kept::Open(Planning {
-                plan,
-                handed: Handed::Nothing,
-            })),
-        })
-    }
-
     /// What the plan needs next, by name; its ids or entries, if any, are kept.
     pub fn step(&self, max_ids: &JsValue) -> Result<JsValue, JsValue> {
         let _call = Call::enter()?;

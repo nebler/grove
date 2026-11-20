@@ -40,7 +40,6 @@ for (const { name, api } of bindings) {
         "FLUSH",
         "MAX_SIZE",
         "PackIngest",
-        "PlanWalk",
         "ReachWalk",
         "SelectWalk",
         "advertisement",
@@ -92,8 +91,13 @@ for (const { name, api } of bindings) {
         return [...out].toSorted();
       };
 
-      assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "known", "page", "selected", "step", "work"]);
-      assert.deepEqual(methodsOf(api.PlanWalk), ["answer", "close", "constructor", "deltas", "entries", "ids", "objects", "step", "work"]);
+      assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "known", "page", "plan", "selected", "step", "work"]);
+
+      // A plan is made by a selection alone: its class is the one its prototype names.
+      const done = new api.SelectWalk({ maxBytes: 1 << 20 }, new Uint8Array(0), new Uint8Array(0), false);
+
+      done.step(1);
+      assert.deepEqual(methodsOf(done.plan(false).constructor), ["answer", "close", "constructor", "deltas", "entries", "ids", "objects", "step", "work"]);
     });
 
     test("an argument of the wrong type is refused with an Error that has napi's status as its code in both bindings and no blame, so it is never taken for the pusher's input", () => {

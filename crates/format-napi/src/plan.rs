@@ -1,7 +1,8 @@
 //! The addon's [`PlanWalk`]: the core's [`Plan`] of a fetch's pack, which of what was selected
 //! goes as its stored delta and in what order, kept between calls by the rules of
 //! [`super::select::SelectWalk`] (`select.rs` says them, how its bases and entries cross, and what
-//! it allocates). It is made of a finished selection, which it takes.
+//! it allocates). It is made only by a finished selection's `plan`, which it takes: it has no
+//! constructor, and `new` of its class throws.
 
 use super::bytes::{bytes, copied, read};
 use super::errors::{Fault, thrown, unwound};
@@ -46,32 +47,37 @@ impl Walk for Planning {
     const POISONED: Fault = Fault::PlanPoisoned;
     const CLOSED: Fault = Fault::PlanClosed;
 
-    fn bytes(&self) -> usize {
-        self.plan.bytes()
+    fn bytes(&self) -> Option<usize> {
+        let handed = match &self.handed {
+            Handed::Nothing => 0,
+            Handed::Ids(v) | Handed::Entries(v) => v.capacity(),
+        };
+
+        self.plan.bytes().checked_add(handed)
+    }
+}
+
+impl PlanWalk {
+    /// The plan of `selection`, which [`SelectWalk::plan`] takes: the one way to make a
+    /// `PlanWalk`, so that no export takes one of the addon's classes as an argument (napi-rs 2
+    /// unwraps one without checking its class).
+    pub(super) fn of(env: Env, selection: &SelectWalk, thin: bool) -> Result<Self> {
+        let mut from = selection.kept.entered(env)?;
+        let called = planned(&mut from, thin);
+        let plan = selection.kept.answer_of(env, &mut from, called)?;
+        let walk = Planning {
+            plan,
+            handed: Handed::Nothing,
+        };
+
+        Ok(Self {
+            kept: Kept::new(env, walk)?,
+        })
     }
 }
 
 #[napi]
 impl PlanWalk {
-    /// The plan of the pack of what `selection` selected, a thin pack's where `thin`. It takes
-    /// the selection once it is done: from then on the selection is closed, and V8 is told so.
-    #[napi(constructor)]
-    pub fn new(env: Env, selection: &SelectWalk, thin: bool) -> Result<Self> {
-        unwound(env, || {
-            let mut from = selection.kept.entered(env)?;
-            let called = planned(&mut from, thin);
-            let plan = selection.kept.answer_of(env, &mut from, called)?;
-            let walk = Planning {
-                plan,
-                handed: Handed::Nothing,
-            };
-
-            Ok(Self {
-                kept: Kept::new(env, walk)?,
-            })
-        })
-    }
-
     /// What the plan needs next, by name: `bases` (at most `max_ids` ids, which `ids` gives),
     /// `wait`, `send` (at most `max_ids` entries, which `entries` gives) or `done`.
     #[napi]

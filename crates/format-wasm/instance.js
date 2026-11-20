@@ -582,8 +582,7 @@ export function bind(glue, module) {
   }
 
   // A fetch's selection, as a walk is: a shared buffer refused, the limits read, then the ids.
-  // Its plan takes it: the glue's selection is found by the loader's, which no caller can forge.
-  const selections = new WeakMap();
+  // Only its `plan` makes a plan, which takes it (`MADE` below).
 
   class SelectWalk {
     #made;
@@ -600,7 +599,6 @@ export function bind(glue, module) {
         this.#made = generation;
         this.#walk = new glue.SelectWalk(read, ofWants, sizeOf(ofWants), ofCommon, sizeOf(ofCommon), includeTag);
       });
-      selections.set(this, { made: this.#made, walk: this.#walk });
     }
 
     step(maxIds) {
@@ -635,6 +633,10 @@ export function bind(glue, module) {
       return callInto(this.#made, () => this.#walk.close());
     }
 
+    plan(thin) {
+      return callInto(this.#made, () => new PlanWalk(MADE, this.#made, this.#walk.plan(thin)));
+    }
+
     /** Runs `call` on the selection with what the Rust is handed for `value`'s bytes: a dead one says so whatever it is given, before they are looked at. */
     #withBytes(value, call) {
       if (!live(this.#made)) throw gone();
@@ -645,21 +647,19 @@ export function bind(glue, module) {
     }
   }
 
-  // The plan of a selection's pack, made of the loader's selection; anything else is refused as
-  // the addon refuses an argument that is not its class.
+  // The plan of a selection's pack, which only the selection's `plan` makes: `new` of its class
+  // from anywhere else throws as the addon's does, for a class with no constructor.
+  const MADE = Symbol("made by a selection's plan");
+
   class PlanWalk {
     #made;
     #plan;
 
-    constructor(selection, thin) {
-      const of = selections.get(selection);
+    constructor(made, generationMade, plan) {
+      if (made !== MADE) throw new Error("Class contains no `constructor`, can not new it!");
 
-      if (of === undefined) throw Object.assign(new Error("expected a SelectWalk"), { code: "InvalidArg" });
-
-      callInto(of.made, () => {
-        this.#made = generation;
-        this.#plan = new glue.PlanWalk(of.walk, thin);
-      });
+      this.#made = generationMade;
+      this.#plan = plan;
     }
 
     step(maxIds) {
@@ -720,7 +720,6 @@ export function bind(glue, module) {
     ReachWalk,
     CheckWalk,
     SelectWalk,
-    PlanWalk,
   };
 
   const binding = { api, fresh, memoryBytes: () => glue.initSync().memory.buffer.byteLength };

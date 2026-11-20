@@ -151,6 +151,14 @@ export class CheckWalk extends addon.CheckWalk {
   }
 }
 
+// A plan, which only a selection's `plan` makes: its class is not exported, and napi's has no
+// constructor. The loader's methods are put on the one the addon returns.
+class PlanWalk extends addon.PlanWalk {
+  answer(bases) {
+    return super.answer(unshared(bases));
+  }
+}
+
 export class SelectWalk extends addon.SelectWalk {
   constructor(limits, wants, common, includeTag) {
     super(limits, unshared(wants), unshared(common), includeTag);
@@ -163,10 +171,8 @@ export class SelectWalk extends addon.SelectWalk {
   page(ids, last) {
     return super.page(unshared(ids), last);
   }
-}
 
-export class PlanWalk extends addon.PlanWalk {
-  answer(bases) {
-    return super.answer(unshared(bases));
+  plan(thin) {
+    return Object.setPrototypeOf(super.plan(thin), PlanWalk.prototype);
   }
 }
