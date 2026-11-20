@@ -37,6 +37,7 @@ if (inForce.mode !== "ts") throw new Error(`the format layer is ${inForce.mode}:
 const OUT = new URL("../../../crates/format/tests/connect-vectors.bin", import.meta.url);
 
 type At = "pushed" | "quarantined" | "out";
+
 type Kind = "gitmodules" | "gitattributes";
 
 const AT: Record<At, number> = { pushed: 0, quarantined: 1, out: 2 };
@@ -132,6 +133,7 @@ for (const at of ["pushed", "quarantined"] as const) {
 }
 
 graph("an empty tree", (g) => g.root(g.commit(g.tree([]))));
+
 graph("annotated tags: of a commit, of a tag, of a tree and of a blob", (g) => {
   const blob = g.blob("x\n");
   const tree = g.tree([["100644", "x", blob]]);
@@ -140,6 +142,7 @@ graph("annotated tags: of a commit, of a tag, of a tree and of a blob", (g) => {
 
   g.root(tag, null).root(g.tag(tag, "tag"), null).root(g.tag(tree, "tree"), null).root(g.tag(blob, "blob"), null);
 });
+
 graph("roots that may be anything: a tree, a blob", (g) => {
   const blob = g.blob("x\n");
 
@@ -148,13 +151,21 @@ graph("roots that may be anything: a tree, a blob", (g) => {
 
 // Missing objects, at each place a name can be.
 graph("a missing tree", (g) => g.root(g.commit(nothing(1))));
+
 graph("a missing parent", (g) => g.root(g.commit(g.tree([]), [nothing(2)])));
+
 graph("a missing blob", (g) => g.root(g.commit(g.tree([["100644", "a", nothing(3)]]))));
+
 graph("a missing subtree", (g) => g.root(g.commit(g.tree([["40000", "d", nothing(4)]]))));
+
 graph("a missing link's blob", (g) => g.root(g.commit(g.tree([["120000", "l", nothing(5)]]))));
+
 graph("a submodule's commit, which is never there", (g) => g.root(g.commit(g.tree([["160000", "m", nothing(6)]]))));
+
 for (const type of ["commit", "tree", "blob", "tag"]) graph(`a tag of a missing ${type}`, (g) => g.root(g.tag(nothing(7), type), null));
+
 graph("a missing root, of a branch and of another ref", (g) => g.root(nothing(8)).root(nothing(8), null));
+
 graph("a missing object deep below", (g) => {
   let tree = g.tree([["100644", "f", nothing(9)]]);
 
@@ -169,17 +180,24 @@ graph("a parent that is a tree", (g) => {
 
   g.root(g.commit(tree, [tree]));
 });
+
 graph("a commit's tree that is a blob", (g) => g.root(g.commit(g.blob("x\n"))));
+
 graph("a commit's tree that is a commit", (g) => g.root(g.commit(g.commit(g.tree([])))));
+
 graph("a directory that is a blob", (g) => g.root(g.commit(g.tree([["40000", "d", g.blob("x\n")]]))));
+
 graph("a file that is a tree", (g) => g.root(g.commit(g.tree([["100644", "f", g.tree([])]]))));
+
 graph("a link that is a commit", (g) => g.root(g.commit(g.tree([["120000", "l", g.commit(g.tree([]))]]))));
+
 graph("tags whose type is not their object's", (g) => {
   const tree = g.tree([]);
   const commit = g.commit(tree);
 
   g.root(g.tag(commit, "tree"), null).root(g.tag(tree, "commit"), null).root(g.tag(g.blob("x\n"), "tag"), null).root(g.tag(commit, "blob"), null);
 });
+
 graph("a branch at a tree, a tag and a blob", (g) => {
   const blob = g.blob("x\n");
   const tree = g.tree([["100644", "x", blob]]);
@@ -215,21 +233,29 @@ for (const [what, entries] of brokenTrees) {
 }
 
 graph("a commit with no author", (g) => g.root(g.put("commit", raw(`tree ${g.tree([])}\ncommitter ${WHO}\n\nm\n`))));
+
 graph("a commit with a parent line that is not hex", (g) => g.root(g.put("commit", raw(`tree ${g.tree([])}\nparent xyz\nauthor ${WHO}\ncommitter ${WHO}\n\nm\n`))));
+
 graph("a commit with a NUL in its header", (g) => g.root(g.put("commit", raw(`tree ${g.tree([])}\nauthor a\0 <a> 1 +0000\ncommitter ${WHO}\n\nm\n`))));
+
 graph("a parent with a bad date, two below", (g) => {
   const tree = g.tree([]);
   const bad = g.put("commit", raw(`tree ${tree}\nauthor a <a> 01 +0000\ncommitter ${WHO}\n\nm\n`));
 
   g.root(g.commit(tree, [g.commit(tree, [bad])]));
 });
+
 graph("a tag with no tag line", (g) => g.root(g.put("tag", raw(`object ${g.commit(g.tree([]))}\ntype commit\n\nm\n`)), null));
+
 graph("a tag with a bad type", (g) => g.root(g.put("tag", raw(`object ${g.commit(g.tree([]))}\ntype thing\ntag v\n\nm\n`)), null));
 
 // Several problems: the first in name order.
 graph("a tree's problem before a missing parent", (g) => g.root(g.commit(g.tree([["100644", "a", nothing(10)]]), [nothing(11)])));
+
 graph("a first parent missing, a second of another type", (g) => g.root(g.commit(g.tree([]), [nothing(12), g.tree([["100644", "x", g.blob("x\n")]])])));
+
 graph("an object's own problem before the names below it", (g) => g.root(g.put("commit", raw(`tree ${nothing(13)}\nauthor ${WHO}\n\nm\n`))));
+
 graph("entries with problems, in name order", (g) => g.root(g.commit(g.tree([["100644", "c", nothing(14)], ["40000", "a", g.blob("x\n")], ["100644", "b", g.tree([])]]))));
 
 // Shared subtrees: each walked once, each verdict the same.
@@ -240,6 +266,7 @@ graph("one subtree named twice at every level", (g) => {
 
   g.root(g.commit(tree));
 });
+
 graph("one broken subtree named twice at every level", (g) => {
   let tree = g.tree([["100644", "x", nothing(15)]]);
 
@@ -247,6 +274,7 @@ graph("one broken subtree named twice at every level", (g) => {
 
   g.root(g.commit(tree));
 });
+
 graph("a diamond of commits", (g) => {
   const tree = g.tree([["100644", "x", g.blob("x\n")]]);
   const base = g.commit(tree, [], "pushed", "base\n");
@@ -271,6 +299,7 @@ graph("a diamond of commits", (g) => {
       for (const which of order.split(" ")) g.root(which === "good" ? c.good : which === "bad" ? c.bad : c.tag, which === "tag" ? null : "commit");
     });
   }
+
   graph("a root whose history an earlier root took out of quarantine", (g) => {
     const tree = g.tree([["100644", "x", g.blob("x\n")]]);
     const first = g.commit(tree, [], "pushed", "1\n");
@@ -288,12 +317,19 @@ graph("a diamond of commits", (g) => {
 
 // Objects out of quarantine at each depth: the walk stops there.
 graph("a root out of quarantine", (g) => g.root(g.commit(g.tree([], "out"), [], "out")));
+
 graph("a tree out of quarantine whose blob is missing", (g) => g.root(g.commit(g.tree([["100644", "a", nothing(17)]], "out"))));
+
 graph("a parent out of quarantine whose tree is missing", (g) => g.root(g.commit(g.tree([]), [g.commit(nothing(18), [], "out")])));
+
 graph("a subtree out of quarantine two below", (g) => g.root(g.commit(g.tree([["40000", "d", g.tree([["40000", "e", g.tree([["100644", "f", nothing(19)]], "out")]])]]))));
+
 graph("a blob out of quarantine", (g) => g.root(g.commit(g.tree([["100644", "a", g.blob("x\n", "out")]]))));
+
 graph("an object out of quarantine of another type than its name says", (g) => g.root(g.commit(g.tree([["40000", "d", g.blob("x\n", "out")]]))));
+
 graph("a broken tree out of quarantine", (g) => g.root(g.commit(g.rawTree([["100644", "b", nothing(20)], ["100644", "a", nothing(20)]], "out"))));
+
 graph("objects the push holds and the store holds, mixed", (g) => {
   const blob = g.blob("x\n", "quarantined");
   const sub = g.tree([["100644", "x", blob], ["100644", "y", g.blob("y\n")]], "quarantined");
@@ -335,35 +371,45 @@ for (const [what, name, text] of SPECIAL) {
 }
 
 graph("a .gitmodules that is missing", (g) => g.root(g.commit(g.tree([["100644", ".gitmodules", nothing(21)]]))));
+
 graph("a .gitmodules that is a tree", (g) => g.root(g.commit(g.tree([["100644", ".gitmodules", g.tree([["100644", "a", g.blob("x\n")]])]]))));
+
 graph("a .gitmodules that is a tree out of quarantine", (g) => g.root(g.commit(g.tree([["100644", ".gitmodules", g.tree([], "out")]]))));
+
 graph("a bad .gitmodules before a missing entry", (g) => g.root(g.commit(g.tree([["100644", "!a", nothing(22)], ["100644", ".gitmodules", g.blob(BAD_URL)]]))));
+
 graph("a bad .gitmodules in a subtree, after a missing entry above", (g) => {
   const sub = g.tree([["100644", ".gitmodules", g.blob(BAD_URL)]]);
 
   g.root(g.commit(g.tree([["100644", "a", nothing(23)], ["40000", "z", sub]])));
 });
+
 graph("one blob, both special files, in one tree", (g) => {
   const blob = g.blob(BAD_URL);
 
   g.root(g.commit(g.tree([["100644", ".gitattributes", blob], ["100644", ".gitmodules", blob]])));
 });
+
 graph("one blob, both special files, in two trees", (g) => {
   const blob = g.blob(LONG_ATTRIBUTES);
 
   g.root(g.commit(g.tree([["100644", ".gitmodules", blob], ["40000", "d", g.tree([["100644", ".gitattributes", blob]])]])));
 });
+
 graph("a bad .gitmodules named by the trees of two roots", (g) => {
   const blob = g.blob(BAD_NAME);
 
   g.root(g.commit(g.tree([["100644", ".gitmodules", blob]]))).root(g.commit(g.tree([["100644", ".gitmodules", blob], ["100644", "b", g.blob("b\n")]])));
 });
+
 graph("a good .gitmodules named by the trees of two roots", (g) => {
   const blob = g.blob(GOOD_MODULES);
 
   g.root(g.commit(g.tree([["100644", ".gitmodules", blob]]))).root(g.commit(g.tree([["100644", ".gitmodules", blob], ["100644", "b", g.blob("b\n")]])));
 });
+
 graph("a bad .gitmodules in a tree out of quarantine", (g) => g.root(g.commit(g.tree([["40000", "d", g.tree([["100644", ".gitmodules", g.blob(BAD_URL)]], "out")]]))));
+
 graph("a .gitmodules in a broken tree", (g) => g.root(g.commit(g.rawTree([["100644", ".gitmodules", g.blob(BAD_URL)], ["100644", ".gitmodules", g.blob(GOOD_MODULES)]]))));
 
 /** A random number in [0, 1) from `seed`: mulberry32. */
@@ -387,6 +433,7 @@ const TEXTS = ["x\n", "y\n", GOOD_MODULES, BAD_URL, BAD_NAME, GOOD_ATTRIBUTES, L
 for (let seed = 1; seed <= 400; seed++) {
   graph(`random ${seed}`, (g) => {
     const r = random(seed);
+
     const pick = <T>(xs: T[]): T => {
       const x = xs[Math.floor(r() * xs.length)];
 
@@ -394,6 +441,7 @@ for (let seed = 1; seed <= 400; seed++) {
 
       return x;
     };
+
     const chance = (p: number) => r() < p;
     const at = (): At => pick(["pushed", "pushed", "quarantined", "out"]);
     const absent = () => nothing(0x30 + Math.floor(r() * 4));
@@ -402,6 +450,7 @@ for (let seed = 1; seed <= 400; seed++) {
 
     for (let i = 0, n = 1 + Math.floor(r() * 5); i < n; i++) {
       const names = [...new Set(Array.from({ length: Math.floor(r() * 4) }, () => pick(NAMES)))];
+
       const entries = names.map((name): [string, string, string] => {
         const kind = r();
 
@@ -411,6 +460,7 @@ for (let seed = 1; seed <= 400; seed++) {
 
         return ["160000", name, absent()];
       });
+
       const broken = chance(0.06);
 
       trees.push(broken ? g.rawTree([...entries.reverse(), ["100645", "zz", pick(blobs)]], at()) : g.tree(entries, at()));
@@ -438,7 +488,7 @@ for (let seed = 1; seed <= 400; seed++) {
       return g.tag(object, type, at());
     });
 
-    for (const b of blobs) if (chance(0.15)) g.keep(b, pick(["gitmodules", "gitattributes"] as Kind[]), chance(0.5) ? null : "a problem kept");
+    for (const b of blobs) if (chance(0.15)) g.keep(b, pick<Kind>(["gitmodules", "gitattributes"]), chance(0.5) ? null : "a problem kept");
 
     for (let i = 0, n = 1 + Math.floor(r() * 4); i < n; i++) {
       const root = pick([...commits, ...commits, ...tags, ...trees, absent()]);
@@ -525,4 +575,5 @@ for (const g of graphs) {
 }
 
 writeFileSync(OUT, Buffer.concat(out));
+
 console.log(`${graphs.length} graphs, ${roots} roots (${refused} refused) to ${OUT.pathname}`);
