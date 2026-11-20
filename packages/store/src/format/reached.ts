@@ -120,7 +120,7 @@ const HEAD = 49;
 const FIRST_ROOM = 64 << 10;
 
 /**
- * A step's answers, packed as index.d.ts says, given to the walk as they come: each record is
+ * A walk's answers, packed as index.d.ts says, given to the walk as they come: each record is
  * written into one buffer, which is handed to `walk.answer` before a record would take it past
  * RUN_BYTES, and at the end of the step. So the driver holds at most RUN_BYTES of records beside
  * the run of compressed rows `d.objects` read, as the TypeScript holds one body beside that run. A
@@ -221,6 +221,10 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
         if (walk.tips(packed(page.map((r) => r.oid)))) break;
       }
 
+      // One per walk: its buffer, which grows to what a step's records need up to RUN_BYTES, is
+      // used again by every step.
+      const answers = new Answers(walk);
+
       for (let ask = walk.step(READ_BATCH); ask !== "done"; ask = walk.step(READ_BATCH)) {
         // Every id handed out is answered before the next step, so the walk never waits.
         if (ask === "wait") throw new Error("the walk waits for an answer, though every id it handed out was answered");
@@ -228,7 +232,6 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
         const ids = unpacked(ask);
         const found = await d.lookUpCommitsAndTags(ids);
         const i = found.findIndex((s) => !d.meter.take("reach", s.size));
-        const answers = new Answers(walk);
         const answered = new Set<string>();
 
         for await (const o of d.objects(i >= 0 ? found.slice(0, i) : found)) {
