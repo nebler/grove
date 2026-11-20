@@ -46,9 +46,11 @@ pub(crate) struct Selected {
     pub(crate) select: Select,
 }
 
-/// A made plan: its entries in order, and its counts.
+/// A made plan: the ids whose bases it asked for, ask by ask, its entries in order, and its
+/// counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Planned {
+    pub(crate) asked: Vec<Vec<ObjectId>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) objects: usize,
     pub(crate) deltas: usize,
@@ -61,6 +63,9 @@ pub(crate) struct Store {
     pub(crate) tag_refs: Vec<ObjectId>,
     /// The base each object stored as a delta was stored against.
     pub(crate) bases: BTreeMap<ObjectId, ObjectId>,
+    /// Whether a step's ids are answered in the order of the ids, as SQLite returns the rows
+    /// of an `IN` over its key, rather than in the order handed out.
+    pub(crate) by_id: bool,
 }
 
 impl Store {
@@ -159,7 +164,13 @@ impl Store {
                 SelectStep::Tags(ids) => Asked::Tags(ids.to_vec()),
             };
 
-            for id in ask.ids() {
+            let mut answering = ask.ids().to_vec();
+
+            if self.by_id {
+                answering.sort_unstable();
+            }
+
+            for id in &answering {
                 select.answer(*id, self.found(&ask, id))?;
             }
 
@@ -200,7 +211,9 @@ impl Store {
     }
 
     /// What `d.ancestors` gives: `ids` as they are, then the parents of each commit, breadth
-    /// first, each once, whether stored or not (the parents index names them).
+    /// first, each once, whether stored or not (the parents index names them). As SQLite
+    /// walks its recursive query: a queue, each row's parents in the index's order, which is
+    /// the parents' ids'.
     pub(crate) fn ancestors(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -211,8 +224,11 @@ impl Store {
                 continue;
             }
 
+            let mut parents = self.parents(&id);
+
+            parents.sort_unstable();
             out.push(id);
-            queue.extend(self.parents(&id));
+            queue.extend(parents);
         }
 
         out
@@ -236,7 +252,7 @@ impl Store {
     pub(crate) fn plan(&self, select: Select, thin: bool) -> Result<Planned, WalkError> {
         let mut plan = select.plan(thin)?;
 
-        self.plan_bases(&mut plan, 4096)?;
+        let asked = self.plan_bases(&mut plan, 4096)?;
 
         let objects = plan.objects()?;
         let deltas = plan.deltas()?;
@@ -251,14 +267,21 @@ impl Store {
         }
 
         Ok(Planned {
+            asked,
             entries,
             objects,
             deltas,
         })
     }
 
-    /// Answers every base `plan` asks for, `max_ids` at a time.
-    pub(crate) fn plan_bases(&self, plan: &mut Plan, max_ids: usize) -> Result<(), WalkError> {
+    /// Answers every base `plan` asks for, `max_ids` at a time; what it asked, ask by ask.
+    pub(crate) fn plan_bases(
+        &self,
+        plan: &mut Plan,
+        max_ids: usize,
+    ) -> Result<Vec<Vec<ObjectId>>, WalkError> {
+        let mut asked = Vec::new();
+
         while plan.objects().is_err() {
             let ids = match plan.step(max_ids)? {
                 PlanStep::Bases(ids) => ids.to_vec(),
@@ -267,11 +290,13 @@ impl Store {
                 }
             };
 
-            for id in ids {
-                plan.answer(id, self.bases.get(&id).copied())?;
+            for id in &ids {
+                plan.answer(*id, self.bases.get(id).copied())?;
             }
+
+            asked.push(ids);
         }
 
-        Ok(())
+        Ok(asked)
     }
 }

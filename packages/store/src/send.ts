@@ -98,7 +98,7 @@ function cutChains(oids: string[], sending: Set<string>, base: Map<string, strin
   }
 }
 
-interface Plan {
+export interface Plan {
   order: string[];
   base: Map<string, string>;
 }
@@ -109,7 +109,7 @@ interface Plan {
  * client. A loop of deltas can happen only after gc deleted a base and a later push brought it
  * back as a delta of its own delta; it is cut like a chain that is too long.
  */
-async function planPack(d: Db, { oids, known }: Selection, thin: boolean): Promise<Plan> {
+export async function planPack(d: Db, { oids, known }: Selection, thin: boolean): Promise<Plan> {
   const sending = new Set(oids);
   const base = new Map<string, string>();
 
