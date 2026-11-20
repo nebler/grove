@@ -156,8 +156,7 @@ fn store_of(git: &Git) -> Store {
             .lines()
             .map(|l| ObjectId::from_hex(l.as_bytes()).unwrap())
             .collect(),
-        bases: BTreeMap::new(),
-        by_id: false,
+        ..Store::default()
     }
 }
 

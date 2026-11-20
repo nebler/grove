@@ -7,6 +7,7 @@ use grove_format::object::{Entry as TreeEntry, ObjectId, ObjectType, encode_tree
 use grove_format::walk::{
     Entry, Found, Limits, Page, Plan, PlanStep, Read, Select, SelectStep, WalkError,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) const NO_LIMIT: Limits = Limits {
@@ -66,6 +67,10 @@ pub(crate) struct Store {
     /// Whether a step's ids are answered in the order of the ids, as SQLite returns the rows
     /// of an `IN` over its key, rather than in the order handed out.
     pub(crate) by_id: bool,
+    /// How many ids an expansion's pages hold, the last with the rest; 0 for one page.
+    pub(crate) page: usize,
+    /// The most bytes a selection driven here held after any call, error or not.
+    pub(crate) peak: Cell<usize>,
 }
 
 impl Store {
@@ -136,45 +141,30 @@ impl Store {
         let mut select = Select::new(wants, common, include_tag, limits)?;
         let mut asked = Vec::new();
 
+        self.peak.set(self.peak.get().max(select.bytes()));
+
         loop {
-            let ask = match select.step(max_ids)? {
-                SelectStep::Done => break,
+            let step = select.step(max_ids).map(|step| match step {
+                SelectStep::Done => None,
                 SelectStep::Wait => panic!("a wait with every id answered"),
-                SelectStep::TagRefs => {
-                    asked.push(Asked::TagRefs);
+                SelectStep::TagRefs => Some(Asked::TagRefs),
+                SelectStep::Expand(ids) => Some(Asked::Expand(ids.to_vec())),
+                SelectStep::Look(ids) => Some(Asked::Look(ids.to_vec())),
+                SelectStep::Commits(ids) => Some(Asked::Commits(ids.to_vec())),
+                SelectStep::Trees(ids) => Some(Asked::Trees(ids.to_vec())),
+                SelectStep::Tags(ids) => Some(Asked::Tags(ids.to_vec())),
+            });
+            let answered = match self.noted(&select, step)? {
+                None => break,
+                Some(ask) => {
+                    let answered = self.answer(&mut select, &ask);
 
-                    for page in self.tag_refs.chunks(2) {
-                        select.page(Page::More(page))?;
-                    }
-
-                    select.page(Page::Last(&[]))?;
-                    continue;
+                    asked.push(ask);
+                    answered
                 }
-                SelectStep::Expand(ids) => {
-                    let ids = ids.to_vec();
-                    let expanded = self.ancestors(&ids);
-
-                    asked.push(Asked::Expand(ids));
-                    select.page(Page::Last(&expanded))?;
-                    continue;
-                }
-                SelectStep::Look(ids) => Asked::Look(ids.to_vec()),
-                SelectStep::Commits(ids) => Asked::Commits(ids.to_vec()),
-                SelectStep::Trees(ids) => Asked::Trees(ids.to_vec()),
-                SelectStep::Tags(ids) => Asked::Tags(ids.to_vec()),
             };
 
-            let mut answering = ask.ids().to_vec();
-
-            if self.by_id {
-                answering.sort_unstable();
-            }
-
-            for id in &answering {
-                select.answer(*id, self.found(&ask, id))?;
-            }
-
-            asked.push(ask);
+            self.noted(&select, answered)?;
         }
 
         Ok(Selected {
@@ -183,6 +173,59 @@ impl Store {
             known: select.known()?.collect(),
             select,
         })
+    }
+
+    /// Notes what `select` holds, and hands on `r`.
+    fn noted<T>(&self, select: &Select, r: Result<T, WalkError>) -> Result<T, WalkError> {
+        self.peak.set(self.peak.get().max(select.bytes()));
+
+        r
+    }
+
+    /// Answers `ask`: each id with what its lookup finds, a step's ids in the order handed out
+    /// or of the ids; an expansion and the tag refs with their pages.
+    fn answer(&self, select: &mut Select, ask: &Asked) -> Result<(), WalkError> {
+        match ask {
+            Asked::TagRefs => {
+                for page in self.tag_refs.chunks(2) {
+                    let r = select.page(Page::More(page));
+
+                    self.noted(select, r)?;
+                }
+
+                select.page(Page::Last(&[]))
+            }
+            Asked::Expand(ids) => {
+                let expanded = self.ancestors(ids);
+                let (more, last) = match self.page {
+                    0 => (&[][..], &expanded[..]),
+                    n => expanded.split_at(expanded.len() / n * n),
+                };
+
+                for page in more.chunks(self.page.max(1)) {
+                    let r = select.page(Page::More(page));
+
+                    self.noted(select, r)?;
+                }
+
+                select.page(Page::Last(last))
+            }
+            Asked::Look(_) | Asked::Commits(_) | Asked::Trees(_) | Asked::Tags(_) => {
+                let mut answering = ask.ids().to_vec();
+
+                if self.by_id {
+                    answering.sort_unstable();
+                }
+
+                for id in &answering {
+                    let r = select.answer(*id, self.found(ask, id));
+
+                    self.noted(select, r)?;
+                }
+
+                Ok(())
+            }
+        }
     }
 
     /// What the lookup of `ask` finds of `id`.

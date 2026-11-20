@@ -591,6 +591,8 @@ fn ladder(levels: usize, depth: usize) -> (Store, ObjectId, ObjectId) {
     (store, a, first)
 }
 
+/// The walk's own counter of work, not a count of instructions: it holds the walk to its claim
+/// that each object and name is handled a bounded number of times, whatever the paths.
 #[test]
 fn many_paths_to_the_same_commits_and_trees_cost_work_linear_in_the_graph() {
     let work = |levels: usize, depth: usize, incremental: bool| {
@@ -625,18 +627,24 @@ fn a_limit_too_small_is_too_large_and_one_large_enough_makes_the_same_selection(
     for max_bytes in (0..20_000).step_by(97) {
         let limits = Limits { max_bytes };
 
+        store.peak.set(0);
+
         match store.select_with(&[tip], &[first], true, 400, limits) {
-            Ok(s) => {
-                assert_eq!(s.selected, whole.selected, "{max_bytes}");
-                assert!(s.select.bytes() <= max_bytes, "{max_bytes}");
-            }
+            Ok(s) => assert_eq!(s.selected, whole.selected, "{max_bytes}"),
             Err(e) => assert_eq!(e, WalkError::TooLarge { max: max_bytes }),
         }
+
+        // Between calls, refused or not, it never held more than the limit.
+        assert!(
+            store.peak.get() <= max_bytes,
+            "{max_bytes}: {}",
+            store.peak.get()
+        );
     }
 }
 
 #[test]
-fn a_clone_holds_under_200_bytes_a_commit_as_it_walks_history_and_under_100_an_object_once_done() {
+fn a_clone_holds_under_200_bytes_a_commit_as_it_walks_history_and_under_100_an_object_after() {
     // 2,000 commits in a line, each of its own tree of one blob: 6,000 objects.
     let mut store = Store::default();
     let mut parents = vec![];
@@ -691,5 +699,186 @@ fn a_clone_holds_under_200_bytes_a_commit_as_it_walks_history_and_under_100_an_o
         done / 6000
     );
     assert!(history < 2000 * 200, "{history}");
+    assert!(trees < 6000 * 100, "{trees}");
     assert!(done < 6000 * 100, "{done}");
+}
+
+/// A commit of a root tree R holding T twice, as a file (`f`) and as a directory (`d`), in
+/// the order `file_first` says (by name); T holds the blob B. The ids: the commit, R, T, B.
+fn twice(store: &mut Store, file_first: bool, time: u64) -> [ObjectId; 4] {
+    let b = store.blob("b");
+    let t = store.tree(&[(FILE, "child", b)]);
+    let (file, dir) = if file_first { ("a", "b") } else { ("b", "a") };
+    let r = store.tree(&[(FILE, file, t), (DIR, dir, t)]);
+
+    [store.commit(r, &[], time), r, t, b]
+}
+
+#[test]
+fn an_id_one_tree_names_as_a_file_and_as_a_directory_is_refused_in_either_order() {
+    for file_first in [true, false] {
+        let mut store = Store::default();
+        let [c, _, t, _] = twice(&mut store, file_first, 1);
+
+        assert_eq!(
+            refused(&store, &[c], &[]),
+            WalkError::FileAndTree { id: t },
+            "{file_first}"
+        );
+    }
+}
+
+#[test]
+fn an_id_named_as_a_file_and_as_a_directory_at_two_levels_is_refused_either_way_round() {
+    for file_deeper in [true, false] {
+        let mut store = Store::default();
+        let b = store.blob("b");
+        let t = store.tree(&[(FILE, "child", b)]);
+        let (mode_deep, mode_top) = if file_deeper {
+            (FILE, DIR)
+        } else {
+            (DIR, FILE)
+        };
+        let d = store.tree(&[(mode_deep, "x", t)]);
+        let r = store.tree(&[(DIR, "a", d), (mode_top, "t", t)]);
+        let c = store.commit(r, &[], 1);
+
+        assert_eq!(
+            refused(&store, &[c], &[]),
+            WalkError::FileAndTree { id: t },
+            "{file_deeper}"
+        );
+    }
+}
+
+#[test]
+fn the_clients_side_refuses_an_id_named_both_ways_too() {
+    for file_first in [true, false] {
+        let mut store = Store::default();
+        let [c1, ..] = twice(&mut store, file_first, 1);
+        let new = store.blob("new");
+        let t2 = store.tree(&[(FILE, "new", new)]);
+        let c2 = store.commit(t2, &[c1], 2);
+
+        assert!(
+            matches!(refused(&store, &[c2], &[c1]), WalkError::FileAndTree { .. }),
+            "{file_first}"
+        );
+    }
+}
+
+#[test]
+fn a_tree_sent_from_or_known_whole_that_a_tree_names_as_a_file_is_refused() {
+    // A wanted tag of T, a tree, and a commit whose tree names T as a file.
+    let mut store = Store::default();
+    let b = store.blob("b");
+    let t = store.tree(&[(FILE, "child", b)]);
+    let r = store.tree(&[(FILE, "f", t)]);
+    let c = store.commit(r, &[], 1);
+    let tag = store.tag(t, ObjectType::Tree, "t");
+
+    assert_eq!(
+        refused(&store, &[tag, c], &[]),
+        WalkError::FileAndTree { id: t }
+    );
+
+    // The client has C1 of tree R1; what is sent names R1 as a file.
+    let mut store = Store::default();
+    let one = store.blob("1");
+    let r1 = store.tree(&[(FILE, "f", one)]);
+    let c1 = store.commit(r1, &[], 1);
+    let r2 = store.tree(&[(FILE, "old", r1)]);
+    let c2 = store.commit(r2, &[c1], 2);
+
+    assert_eq!(
+        refused(&store, &[c2], &[c1]),
+        WalkError::FileAndTree { id: r1 }
+    );
+}
+
+#[test]
+fn a_missing_commit_the_wants_meet_that_the_clients_walk_reaches_later_is_passed_over() {
+    // W's parent M is not stored. The wants' walk looks M up in its second round; the
+    // client's, from H through G1 and G2 (all newer than W), marks M had in its third.
+    let mut store = Store::default();
+    let m = ObjectId([0x99; 20]);
+    let tree = |store: &mut Store, name: &str| {
+        let b = store.blob(name);
+
+        store.tree(&[(FILE, "f", b)])
+    };
+    let tw = tree(&mut store, "w");
+    let w = store.commit(tw, &[m], 100);
+    let tg2 = tree(&mut store, "g2");
+    let g2 = store.commit(tg2, &[m], 200);
+    let tg1 = tree(&mut store, "g1");
+    let g1 = store.commit(tg1, &[g2], 200);
+    let th = tree(&mut store, "h");
+    let h = store.commit(th, &[g1], 200);
+    let s = store.select(&[w], &[h], false).unwrap();
+    let bw = grove_format::object::hash(ObjectType::Blob, b"w");
+
+    assert_eq!(
+        s.asked[..3],
+        [
+            Asked::Look(vec![h, w]),
+            Asked::Look(vec![g1, m]),
+            Asked::Look(vec![g2]),
+        ]
+    );
+    assert_eq!(s.selected, [w, tw, bw]);
+}
+
+#[test]
+fn a_commit_the_clients_walk_cannot_read_is_refused() {
+    let mut store = Store::default();
+    let t = store.tree(&[]);
+    let bad = store.put(
+        ObjectType::Commit,
+        format!("tree {t}\nparent xyz\n\nm").into_bytes(),
+    );
+    let h = store.commit(t, &[bad], 2);
+    let w = store.commit(t, &[], 3);
+
+    assert_eq!(refused(&store, &[w], &[h]).code(), "walk.bad_commit");
+}
+
+#[test]
+fn a_border_commit_read_for_its_tree_that_cannot_be_read_is_refused() {
+    // P is the client's and W's parent; it is not found as history is walked, so the border
+    // asks for it again, and gets a body with no tree line.
+    let mut store = Store::default();
+    let t = store.tree(&[]);
+    let p = ObjectId([0x77; 20]);
+    let w = store.commit(t, &[p], 2);
+    let body = &store.objects[&w].1;
+    let mut select = Select::new(&[w], &[p], false, NO_LIMIT).unwrap();
+
+    assert_eq!(select.step(400).unwrap(), SelectStep::Look(&[p, w]));
+    select.answer(p, Found::Missing).unwrap();
+    select.answer(w, Found::Body(Read::Commit, body)).unwrap();
+    assert_eq!(select.step(400).unwrap(), SelectStep::Commits(&[p]));
+    assert_eq!(
+        select
+            .answer(p, Found::Body(Read::Commit, b"parent 0000\n\nm"))
+            .map_err(|e| e.code()),
+        Err("walk.bad_commit")
+    );
+    assert_eq!(select.step(400), Err(WalkError::Broken));
+}
+
+#[test]
+fn an_expansion_handed_in_a_page_of_one_id_at_a_time_makes_the_same_selection() {
+    let (store, tip, _) = ladder(5, 3);
+    let whole = store.select(&[tip], &[], true).unwrap();
+    let paged = Store {
+        page: 1,
+        objects: store.objects.clone(),
+        ..Store::default()
+    }
+    .select(&[tip], &[], true)
+    .unwrap();
+
+    assert_eq!(paged.asked, whole.asked);
+    assert_eq!(paged.selected, whole.selected);
 }
