@@ -251,6 +251,24 @@ function gitattributesProblem(blob: Buffer): string | null {
   return null;
 }
 
+/**
+ * What a .gitmodules names, read as git reads it: each submodule's name (`name`), or each value
+ * given to its `url`, `path` or `update`. switch.ts reads from it the input the TypeScript's words
+ * for a problem name, where the Rust's stop before it.
+ */
+export function submoduleInputs(blob: Buffer, of: "name" | "url" | "path" | "update"): string[] {
+  const out: string[] = [];
+
+  readConfig(blob, (at, key, value) => {
+    if (!at.startsWith("submodule.")) return;
+
+    if (of === "name") out.push(at.slice("submodule.".length));
+    else if (key === of && value !== null) out.push(value);
+  });
+
+  return out;
+}
+
 export type SpecialFile = "gitmodules" | "gitattributes";
 
 /** Why a blob named as `kind` says what git refuses, or null. */

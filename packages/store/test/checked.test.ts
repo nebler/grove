@@ -37,6 +37,9 @@ const WHO = "t <t@t> 0 +0000";
 
 type At = "pushed" | "quarantined" | "out";
 
+// Every object a test of this file made, by id: the input a refusal in other words names is read from it.
+const made = new Map<string, Buffer>();
+
 /** The objects of a database to check, each the push's own, stored in quarantine, or out of it; the verdicts kept; the refs there before. */
 class Objects {
   readonly all = new Map<string, { type: ObjectType; data: Buffer; at: At }>();
@@ -47,6 +50,7 @@ class Objects {
     const oid = hashObject(type, data);
 
     this.all.set(oid, { type, data, at });
+    made.set(oid, data);
 
     return oid;
   }
@@ -158,11 +162,15 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
   };
 }
 
-/** `ts`'s text in the Rust's words where the two differ in them alone: the TypeScript's `bad mode 100645` is the Rust's `bad mode`. */
-const inRustsWords = (ts: string, rust: string | undefined) => (rust !== undefined && wordedAlone(ts, rust) !== undefined ? rust : ts);
+/** The object a refusal names (`tree <id>: …`), as a test made it. */
+const namedIn = (reason: string) => made.get(/^(?:tree|blob) ([0-9a-f]{40}): /.exec(reason)?.[1] ?? "") ?? null;
 
-/** A kept problem's text in the Rust's words, as above. */
-const keptInRustsWords = (ts: string | null, rust: string | null | undefined) => (ts === null || rust === undefined || rust === null ? ts : inRustsWords(`x: ${ts}`, `x: ${rust}`).slice(3));
+/** `ts`'s text in the Rust's words where the two differ in them alone: the TypeScript's `bad mode 100645` is the Rust's `bad mode`. */
+const inRustsWords = (ts: string, rust: string | undefined) => (rust !== undefined && wordedAlone(ts, rust, namedIn(rust)) !== undefined ? rust : ts);
+
+/** A kept problem's text on the blob `oid` in the Rust's words, as above. */
+const keptInRustsWords = (oid: string, ts: string | null, rust: string | null | undefined) =>
+  ts === null || rust === undefined || rust === null ? ts : inRustsWords(`blob ${oid}: ${ts}`, `blob ${oid}: ${rust}`).slice(47);
 
 /** A kept problem's text, as a statement holds it. */
 const textOf = (v: SqlValue | undefined) => (v === null || v === undefined ? null : String(v));
@@ -175,8 +183,8 @@ function inWords(ts: Run, rust: Run): Run {
     return r.ok || !other || other.ok ? r : { ...r, reason: inRustsWords(r.reason, other.reason) };
   });
 
-  const special = ts.special.map(([oid, kind, problem]): [string, string, string | null] => [oid, kind, keptInRustsWords(problem, rust.special.find(([o, k]) => o === oid && k === kind)?.[2])]);
-  const keeps = ts.keeps.map(([q, oid, kind, problem], i): Statement => [q, oid ?? null, kind ?? null, keptInRustsWords(textOf(problem), textOf(rust.keeps[i]?.[3]))]);
+  const special = ts.special.map(([oid, kind, problem]): [string, string, string | null] => [oid, kind, keptInRustsWords(oid, problem, rust.special.find(([o, k]) => o === oid && k === kind)?.[2])]);
+  const keeps = ts.keeps.map(([q, oid, kind, problem], i): Statement => [q, oid ?? null, kind ?? null, keptInRustsWords(String(oid), textOf(problem), textOf(rust.keeps[i]?.[3]))]);
 
   return { ...ts, results, special, keeps };
 }
@@ -329,6 +337,9 @@ describe("a push's check, the TypeScript's and the Rust's", { skip: needsAddon }
     const o = new Objects();
     const modules = Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n');
     const blob = hashObject("blob", modules);
+
+    made.set(blob, modules);
+
     const moves = [branch("main", o.commit(o.tree([["100644", ".gitmodules", blob]])))];
     const base = await database(o);
     const [tsSql, rustSql] = [await forkSql(base.sql), await forkSql(base.sql)];
@@ -427,6 +438,44 @@ function saying(verdict: { ok: true } | { ok: false; reason: string }): NewCheck
     close: () => {},
   });
 }
+
+describe("wordedAlone: the TypeScript's text beyond the Rust's is the input at fault, read from the object", () => {
+  const blob = "ab".repeat(20);
+  const tree = (entries: [string, string][]) => Buffer.concat(entries.map(([mode, name]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(blob, "hex")])));
+  const id = "cd".repeat(20);
+
+  // Each form: the object, the Rust's words, the TypeScript's, and a text as long that is not the input.
+  const forms: [string, Buffer, string, string, string][] = [
+    ["bad mode", tree([["100645", "a"]]), "tree", "bad mode 100645", "bad mode unrelated extra diagnostic"],
+    ["bad name", tree([["100644", "a/b"]]), "tree", 'bad name "a/b"', 'bad name "a/c"'],
+    ["duplicate entry", tree([["100644", "a"], ["100644", "a"]]), "tree", 'duplicate entry "a"', 'duplicate entry "a" twice'],
+    ["disallowed submodule name", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n'), "blob", "disallowed submodule name: ../../hooks", "disallowed submodule name: x"],
+    ["disallowed submodule name", Buffer.from('[submodule ""]\n\tpath = x\n'), "blob", "disallowed submodule name: ", "disallowed submodule name: and more"],
+    ["disallowed submodule url", Buffer.from(BAD_MODULES), "blob", "disallowed submodule url: -x", "disallowed submodule url: -x, and why"],
+    ["disallowed submodule path", Buffer.from('[submodule "x"]\n\tpath =\x0b-x\n'), "blob", "disallowed submodule path: -x", "disallowed submodule path: x"],
+    ["disallowed submodule update setting", Buffer.from('[submodule "x"]\n\tupdate = !rm -rf /\n'), "blob", "disallowed submodule update setting: !rm -rf /", "disallowed submodule update setting: !rm"],
+  ];
+
+  for (const [words, object, type, ts, other] of forms) {
+    it(`${ts}: wording where the object holds the input, counted where it does not, or where the object is not at hand`, () => {
+      const rust = `${type} ${id}: ${words}`;
+
+      assert.deepEqual(
+        [wordedAlone(`${type} ${id}: ${ts}`, rust, object), wordedAlone(`${type} ${id}: ${other}`, rust, object), wordedAlone(`${type} ${id}: ${ts}`, rust, null)],
+        [words, undefined, undefined],
+      );
+    });
+  }
+
+  it("two refusals of other objects, or of other problems, are not wording", () => {
+    const object = tree([["100645", "a"]]);
+
+    assert.deepEqual(
+      [wordedAlone(`tree ${id}: bad mode 100645`, `tree ${blob}: bad mode`, object), wordedAlone(`tree ${id}: bad mode 100645`, `blob ${id}: bad mode`, object), wordedAlone(`tree ${id}: bad name 100645`, `tree ${id}: bad mode`, object)],
+      [undefined, undefined, undefined],
+    );
+  });
+});
 
 describe("both: a ref moves only if both checks say ok", { skip: needsAddon }, () => {
   for (const [what, ts, rust, reason] of [

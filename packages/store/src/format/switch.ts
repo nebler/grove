@@ -31,10 +31,10 @@ import { InputError, LimitError } from "../errors.js";
 import { type Allowance, type Counter, Meter } from "../meter.js";
 import { isDotGit as tsIsDotGit } from "./dotnames.js";
 import { fsckObject as tsFsckObject, specialFiles as tsSpecialFiles } from "./fsck.js";
-import { type SpecialFile, specialFileProblem as tsSpecialFileProblem } from "./gitmodules.js";
+import { type SpecialFile, specialFileProblem as tsSpecialFileProblem, submoduleInputs } from "./gitmodules.js";
 import type { Db } from "../db.js";
 import type { Row, Sql, SqlValue } from "../sql.js";
-import { type ObjectType, ZERO, hashObject as tsHashObject } from "./objects.js";
+import { type ObjectType, type RawEntry, ZERO, rawEntries, hashObject as tsHashObject } from "./objects.js";
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
@@ -666,23 +666,73 @@ const checkedShown = (c: Checked, left: Allowance) =>
 
 /**
  * The problems whose TypeScript words name the input at fault after them, and the Rust's do not
- * (the core's `FsckError` stops before the pusher's bytes): each with what the TypeScript puts
- * between the words and the input. A refusal of one of these that differs only so is a change of
- * words, not of verdict (docs/development.md's table of words has a row for each).
+ * (the core's `FsckError` stops before the pusher's bytes): each with the type of the object it is
+ * found in, what the TypeScript puts between the words and the input, and the inputs of that kind
+ * an object holds: a tree's entries' modes or names, a .gitmodules' names or values as git reads
+ * them (crates/format/tests/connect_vectors.rs reads the one at the problem's offset; no offset
+ * crosses the binding, so each input of the kind is a candidate). A refusal
+ * of one of these that differs only so is a change of words, not of verdict (docs/development.md's
+ * table of words has a row for each).
  */
-const WORDED: [string, string][] = [
-  ["bad mode", " "],
-  ["bad name", " "],
-  ["duplicate entry", " "],
-  ["disallowed submodule name", ": "],
-  ["disallowed submodule url", ": "],
-  ["disallowed submodule path", ": "],
-  ["disallowed submodule update setting", ": "],
+const WORDED: [string, ObjectType, string, (object: Buffer) => string[]][] = [
+  ["bad mode", "tree", " ", (tree) => entriesOf(tree).map((e) => e.mode)],
+  ["bad name", "tree", " ", (tree) => entriesOf(tree).map((e) => `"${e.name.toString("latin1")}"`)],
+  ["duplicate entry", "tree", " ", (tree) => entriesOf(tree).map((e) => `"${e.name.toString("latin1")}"`)],
+  ["disallowed submodule name", "blob", ": ", (blob) => submoduleInputs(blob, "name")],
+  ["disallowed submodule url", "blob", ": ", (blob) => submoduleInputs(blob, "url")],
+  ["disallowed submodule path", "blob", ": ", (blob) => submoduleInputs(blob, "path")],
+  ["disallowed submodule update setting", "blob", ": ", (blob) => submoduleInputs(blob, "update")],
 ];
 
-/** Of two refusals' texts, which of WORDED's problems they differ in alone: the TypeScript's the Rust's with the input after it (which may be empty: a submodule of no name); or none. */
-export function wordedAlone(ts: string, rust: string): string | undefined {
-  return WORDED.find(([words, between]) => rust.endsWith(`: ${words}`) && ts.startsWith(`${rust}${between}`))?.[0];
+/** A tree's entries, as far as they parse. */
+function entriesOf(tree: Buffer): RawEntry[] {
+  const out: RawEntry[] = [];
+
+  try {
+    for (const e of rawEntries(tree)) out.push(e);
+  } catch {
+    // A truncated entry ends what can be named.
+  }
+
+  return out;
+}
+
+/**
+ * Of two refusals' texts, which of WORDED's problems they differ in alone; or none. They do where
+ * the Rust's is `<type> <id>: <words>` and the TypeScript's is the Rust's, what it puts between,
+ * and one of the inputs of that kind `object` (the bytes of the object both name) holds: which may
+ * be empty, a submodule of no name. Where the switch has not got the object (null), a difference
+ * in text is a difference.
+ */
+export function wordedAlone(ts: string, rust: string, object: Buffer | null): string | undefined {
+  if (object === null) return undefined;
+
+  const named = /^(tree|blob) [0-9a-f]{40}: (.*)$/s.exec(rust);
+  const form = WORDED.find(([words, type, between]) => named?.[1] === type && named[2] === words && ts.startsWith(`${rust}${between}`));
+
+  if (form === undefined) return undefined;
+
+  const [words, , between, inputs] = form;
+
+  return inputs(object).includes(ts.slice(rust.length + between.length)) ? words : undefined;
+}
+
+/** The id of the object a refusal names (`tree <id>: …`), or null. */
+const refusedIn = (reason: string) => /^(?:tree|blob) ([0-9a-f]{40}): /.exec(reason)?.[1] ?? null;
+
+/** The bytes of `oid`, the push's own in memory or read on a meter of their own; null where they cannot be had within it. */
+async function objectAt(store: CheckStore, oid: string): Promise<Buffer | null> {
+  const pushed = store.pushed(oid)?.data;
+
+  if (pushed !== undefined) return pushed;
+
+  try {
+    return await store.aside().blob(oid);
+  } catch (e) {
+    if (e instanceof LimitError) return null;
+
+    throw e;
+  }
 }
 
 /** A check's refusal in other words alone, logged with a code of its own: it is no difference, and is not counted with them. */
@@ -753,7 +803,8 @@ export function bothChecks(ts: NewChecks, rust: NewChecks, differences: Differen
         const [ts, rs] = [checkedShown(tv, aside.left()), checkedShown(rv, store.left())];
 
         if (ts !== rs) {
-          const words = !tv.ok && !rv.ok && checkedShown({ ...tv, reason: "" }, aside.left()) === checkedShown({ ...rv, reason: "" }, store.left()) ? wordedAlone(tv.reason, rv.reason) : undefined;
+          const id = !tv.ok && !rv.ok && checkedShown({ ...tv, reason: "" }, aside.left()) === checkedShown({ ...rv, reason: "" }, store.left()) ? refusedIn(rv.reason) : null;
+          const words = !tv.ok && !rv.ok && id !== null ? wordedAlone(tv.reason, rv.reason, await objectAt(store, id)) : undefined;
           const d = { call: "check" as const, kind: root.type ?? "object", size: 40, ts, rust: rs };
 
           // A refusal in other words alone: the two agree, and the graphs are kept.
