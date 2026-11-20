@@ -181,7 +181,8 @@ impl ObjectFinalize for PlanWalk {
 
 /// The plan of the selection in `state`, which it takes, leaving the state closed. A selection
 /// not done (or broken) is refused and kept, so that the refusal loses nothing; one the plan
-/// cannot be made of is lost with the plan's error, as the core says.
+/// cannot be made of is lost with the plan's error, as the core says, and thrown away (poisoned),
+/// so that closing it, as its driver does after the error, succeeds.
 fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
     let walk = match std::mem::replace(state, State::Poisoned) {
         State::Open(walk) => walk,
@@ -201,10 +202,11 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
     let ran = catch_unwind(AssertUnwindSafe(move || walk.select.plan(thin)));
 
     match ran {
-        Ok(plan) => {
+        Ok(Ok(plan)) => {
             *state = State::Closed;
-            Called::Returned(plan.map_err(Refusal::from))
+            Called::Returned(Ok(plan))
         }
+        Ok(Err(e)) => Called::Returned(Err(e.into())),
         Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }

@@ -442,6 +442,8 @@ enum Fault {
     CheckBusy,
     /// A kept verdict's text that is not UTF-8.
     BadText,
+    /// A `SelectWalk` that a plan could not be made of, and which was thrown away.
+    SelectPoisoned,
     /// A `SelectWalk` that was closed, or that a plan was made of.
     SelectClosed,
     /// A `SelectWalk` called while a call on it was still running, from JavaScript that call ran.
@@ -503,6 +505,10 @@ impl fmt::Display for Fault {
                 "this CheckWalk was called while a call on it was still running"
             ),
             Self::BadText => write!(f, "a kept verdict's text is UTF-8"),
+            Self::SelectPoisoned => write!(
+                f,
+                "this SelectWalk panicked, or a plan could not be made of it, and was thrown away"
+            ),
             Self::SelectClosed => write!(f, "this SelectWalk was closed, or a plan was made of it"),
             Self::SelectBusy => write!(
                 f,
@@ -545,6 +551,7 @@ impl CodedError for Fault {
             Self::CheckClosed => "wasm.closed",
             Self::CheckBusy => "wasm.busy",
             Self::BadText => "wasm.bad_text",
+            Self::SelectPoisoned => "wasm.poisoned",
             Self::SelectClosed | Self::PlanClosed => "wasm.closed",
             Self::SelectBusy | Self::PlanBusy => "wasm.busy",
         }
@@ -586,6 +593,7 @@ impl CodedError for Fault {
             | Self::CheckClosed
             | Self::CheckBusy
             | Self::BadText
+            | Self::SelectPoisoned
             | Self::SelectClosed
             | Self::SelectBusy
             | Self::PlanClosed
@@ -659,6 +667,7 @@ mod tests {
             Fault::CheckClosed,
             Fault::CheckBusy,
             Fault::BadText,
+            Fault::SelectPoisoned,
             Fault::SelectClosed,
             Fault::SelectBusy,
             Fault::PlanClosed,
@@ -696,6 +705,7 @@ mod tests {
                 ("wasm.closed", Blame::Host, false),
                 ("wasm.busy", Blame::Host, false),
                 ("wasm.bad_text", Blame::Host, false),
+                ("wasm.poisoned", Blame::Host, false),
                 ("wasm.closed", Blame::Host, false),
                 ("wasm.busy", Blame::Host, false),
                 ("wasm.closed", Blame::Host, false),

@@ -40,10 +40,12 @@ struct Planning {
     handed: Handed,
 }
 
-/// Whether a walk can be called: open, or freed by `close` (or, a selection, taken by its plan).
+/// Whether a walk can be called: open, freed by `close` (or, a selection, taken by its plan), or,
+/// a selection, thrown away by a plan that could not be made of it, which `close` then frees.
 enum Kept<W> {
     Open(W),
     Closed,
+    ThrownAway,
 }
 
 #[wasm_bindgen]
@@ -187,7 +189,10 @@ impl SelectWalk {
         let Kept::Open(w) = std::mem::replace(&mut *from, Kept::Closed) else {
             return Err(thrown(&Fault::SelectClosed));
         };
-        let plan = w.select.plan(thin).map_err(|e| thrown(&e))?;
+        let plan = w.select.plan(thin).map_err(|e| {
+            *from = Kept::ThrownAway;
+            thrown(&e)
+        })?;
 
         Ok(PlanWalk {
             state: RefCell::new(Kept::Open(Planning {
@@ -214,7 +219,7 @@ impl SelectWalk {
         let mut state = self.entered()?;
 
         match std::mem::replace(&mut *state, Kept::Closed) {
-            Kept::Open(_) => Ok(()),
+            Kept::Open(_) | Kept::ThrownAway => Ok(()),
             Kept::Closed => Err(thrown(&Fault::SelectClosed)),
         }
     }
@@ -325,7 +330,7 @@ impl PlanWalk {
         let mut state = self.entered()?;
 
         match std::mem::replace(&mut *state, Kept::Closed) {
-            Kept::Open(_) => Ok(()),
+            Kept::Open(_) | Kept::ThrownAway => Ok(()),
             Kept::Closed => Err(thrown(&Fault::PlanClosed)),
         }
     }
@@ -339,10 +344,11 @@ impl PlanWalk {
     }
 }
 
-/// The walk in `state`, or `closed`'s error.
+/// The walk in `state`, or `closed`'s error, or the error of a selection thrown away.
 fn open<W>(state: &mut Kept<W>, closed: Fault) -> Result<&mut W, JsValue> {
     match state {
         Kept::Open(w) => Ok(w),
         Kept::Closed => Err(thrown(&closed)),
+        Kept::ThrownAway => Err(thrown(&Fault::SelectPoisoned)),
     }
 }

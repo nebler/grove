@@ -121,7 +121,7 @@ describe("the Rust's choice past its memory", { skip: needsAddon }, () => {
 });
 
 describe("the driver frees its selection and its plan", { skip: needsAddon }, () => {
-  it("on every path: read to the end, closed unread or part read, a commit it cannot read, and a database error in the selection or in the bases", async () => {
+  it("on every path: read to the end, closed unread or part read, a commit it cannot read, a database error in the selection or in the bases, and a plan that cannot be made", async () => {
     if (!addon) return;
 
     const sql = memorySql();
@@ -135,6 +135,7 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
     await sql.execute("DELETE FROM quarantine");
 
     let open = 0;
+    let failPlan = false;
     const newSelect = selectsOf(addon);
 
     const counting: NewSelect = (...args) => {
@@ -149,6 +150,8 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
           open -= 1;
         },
         plan: (thin) => {
+          if (failPlan) throw new Error("the plan could not be made");
+
           const plan = walk.plan(thin);
 
           // The plan takes the selection: one walk is open still, the plan.
@@ -191,9 +194,23 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
       refused: await outcome(select(fetchDb(sql), [bad], [], opts)),
       selection: await outcome(select(fetchDb(failingAt("WITH RECURSIVE")), [main], [], opts)),
       bases: await outcome(select(fetchDb(failingAt("FROM deltas")), [main], [], opts)),
+      plan: await outcome(
+        (async () => {
+          failPlan = true;
+
+          try {
+            return await select(fetchDb(sql), [main], [], opts);
+          } finally {
+            failPlan = false;
+          }
+        })(),
+      ),
     };
 
-    assert.deepEqual({ paths, open }, { paths: { parts: 1, refused: "walk.bad_commit", selection: "the database failed", bases: "the database failed" }, open: 0 });
+    assert.deepEqual(
+      { paths, open },
+      { paths: { parts: 1, refused: "walk.bad_commit", selection: "the database failed", bases: "the database failed", plan: "the plan could not be made" }, open: 0 },
+    );
   });
 
   it("through the store: the pack's stream frees the plan where it is read to its end, returned unread, or fails as it streams", { skip: inForce.mode === "rust" ? false : "the Rust's work is counted under rust alone" }, async () => {

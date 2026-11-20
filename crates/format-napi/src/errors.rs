@@ -64,7 +64,7 @@ pub(crate) enum Fault {
     CheckBusy,
     /// A kept verdict's text that is not UTF-8.
     BadText,
-    /// A `SelectWalk` whose method panicked before.
+    /// A `SelectWalk` whose method panicked before, or that a plan could not be made of.
     SelectPoisoned,
     /// A `SelectWalk` that was closed, or that a plan was made of.
     SelectClosed,

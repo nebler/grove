@@ -70,7 +70,7 @@ impl Walk for Selecting {
 /// Whether a kept walk can be called.
 pub(super) enum State<W> {
     Open(W),
-    /// A call panicked: the walk is thrown away.
+    /// A call panicked, or a plan could not be made of the selection: the walk is thrown away.
     Poisoned,
     /// `close` freed it, or a plan took the selection.
     Closed,

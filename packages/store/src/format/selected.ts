@@ -158,7 +158,7 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
   return async (d, wants, common, { includeTag, thin }) => {
     const walk = newSelect({ maxBytes }, packed(wants), packed(common), includeTag);
     // What is to be freed: the selection, then the plan made of it (which takes it), or nothing
-    // once closed, or once a plan that could not be made took the selection with it.
+    // once closed.
     let open: SelectWalk | PlanWalk | undefined = walk;
 
     const close = () => {
@@ -193,8 +193,8 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         if ((selected.length + known.length) / 40 <= keepIds) selection = { oids: unpacked(selected), known: new Set(unpacked(known)) };
       }
 
-      open = undefined;
-
+      // The selection stays open until its plan exists: a plan that cannot be made leaves it to
+      // be closed (the binding throws one away that the plan took, and closing it then succeeds).
       const plan = walk.plan(thin);
 
       open = plan;

@@ -400,7 +400,8 @@ export class SelectWalk {
   known(): Uint8Array;
   /**
    * The plan of the pack of what was selected, a thin pack's where `thin`, which takes the selection: from then on it is closed
-   * (`<binding>.closed`). A selection not done throws `walk.unfinished` and is kept. The one way to make a `PlanWalk`: no export takes one of
+   * (`<binding>.closed`). A selection not done throws `walk.unfinished` and is kept; one a plan cannot be made of (`walk.too_large`) is thrown away,
+   * every call but `close` then throwing `<binding>.poisoned`. The one way to make a `PlanWalk`: no export takes one of
    * the binding's classes as an argument.
    */
   plan(thin: boolean): PlanWalk;
