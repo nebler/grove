@@ -14,9 +14,9 @@
 //! little-endian number, then the body. The whole buffer is read before any answer is given, so
 //! a buffer not packed so changes nothing. `index.d.ts` says the same, for JavaScript.
 //!
-//! What it allocates in Rust beside the core: the targets' and a page's ids, and the ids asked
-//! whether they were reached, decoded into a vector reserved at once, fallibly, and freed as the
-//! call returns; the ids a step hands out, 40 bytes an id, reserved at once, fallibly, and moved
+//! What it allocates in Rust beside the core: the targets' ids (once their count is within the
+//! walk's limit), a page's ids, and the ids asked whether they were reached, decoded into a
+//! vector reserved at once, fallibly, and freed as the call returns; the ids a step hands out, 40 bytes an id, reserved at once, fallibly, and moved
 //! out; a byte an id for what `reached` answers, reserved at once, fallibly, and moved out; and,
 //! once a walk, napi's box of it, the cell of its finalizer and its entry in napi's map of
 //! instances, as for a `PackIngest` (lib.rs says which).
@@ -329,8 +329,17 @@ impl ObjectFinalize for ReachWalk {
     }
 }
 
-/// The walk for `targets`, packed.
+/// The walk for `targets`, packed. Their count is checked against the limit before they are
+/// decoded, so that nothing is allocated for more than the walk could hold, and so that the
+/// addon refuses what the WebAssembly binding refuses by the length alone, in the same order:
+/// a length that is no whole number of ids, then too many ids, then ids that are not hex.
 fn made(targets: &[u8], limits: Limits) -> StdResult<Reach, Refusal> {
+    let (count, []) = targets.as_chunks::<ID_HEX>() else {
+        return Err(Refusal::Addon(Fault::BadIds));
+    };
+
+    Reach::check_targets(count.len(), limits).map_err(Refusal::Walk)?;
+
     let ids = ids_of(targets).map_err(Refusal::Addon)?;
 
     Reach::new(&ids, Scope::History, limits).map_err(Refusal::Walk)

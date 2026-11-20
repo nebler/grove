@@ -263,6 +263,7 @@ for (const { name, api: binding, code } of bindings) {
 
       const cases: [string, () => void, Thrown][] = [
         ["targets past the limit", () => void new binding.ReachWalk({ maxBytes: 39 }, packed([ID("a"), ID("b")])), { code: "walk.too_large", blame: "limit", isLimit: true, message: "the walk would hold over 39 bytes" }],
+        ["targets past the limit, by their length, though they are not hex", () => void new binding.ReachWalk({ maxBytes: 0 }, Buffer.from("z".repeat(40))), { code: "walk.too_large", blame: "limit", isLimit: true, message: "the walk would hold over 0 bytes" }],
         ["refs past the limit", () => new binding.ReachWalk({ maxBytes: 4096 }, packed([ID("e")])).tips(packed(Array.from({ length: 1000 }, (_, i) => i.toString(16).padStart(40, "0")))), { code: "walk.too_large", blame: "limit", isLimit: true, message: "the walk would hold over 4096 bytes" }],
         ["a tag without its object and type lines", () => asking([ID("c")], [ID("a")]).walk.answer(body(ID("a"), "t", Buffer.from("tag v\n\nm\n"))), { code: "walk.bad_tag", blame: "input", isLimit: false, message: `tag ${ID("a")}: no object and type lines` }],
         ["a commit whose parent is not hex", () => asking([ID("c")], [ID("a")]).walk.answer(body(ID("a"), "c", Buffer.from(`tree ${ID("0")}\nparent ${"z".repeat(40)}\n\n`))), { code: "walk.bad_commit", causeCode: "object.bad_commit", blame: "input", isLimit: false, message: `commit ${ID("a")}: commit with a bad tree or parent line at 46` }],
