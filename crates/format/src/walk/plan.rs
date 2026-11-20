@@ -24,8 +24,8 @@
 //! The order is the TypeScript's for the same selection in the same order: each object of the
 //! selection in turn, after the in-pack bases below it not placed yet, deepest first. Which
 //! link of a chain is cut is decided from the bottom of the chain up, so it does not depend on
-//! the order either: the links at depths 51, 102 and so on above a whole base, or 50, 101 and
-//! so on above a base the client has.
+//! the order either: the 51st delta above its first base, whether that base is sent whole or
+//! the client has it, then every 51st after it (the 102nd, the 153rd).
 //!
 //! The plan borrows nothing and keeps only what it hands out once it is made: the selection's
 //! ids in order (20 bytes each), each one's base by its place (4), its place in the pack's
