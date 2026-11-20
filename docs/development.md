@@ -33,7 +33,7 @@ The core has a second binding, the WebAssembly binding, which nothing imports ye
 
 `packages/store/src/format/switch/mode.ts` chooses which implementation the store runs. It reads `GROVE_FORMAT` once, at start. When `GROVE_FORMAT` is unset, it chooses by whether the addon loads. The value it settles on is the mode in force. Every caller in `packages/store/src` imports the format layer's calls from the switch, `packages/store/src/format/switch.ts` ([what goes through it](#what-goes-through-the-switch)).
 
-The mode changes who reads and checks, not when. A push stores its objects in quarantine as it reads the pack. Quarantine is where a pushed object waits, unpublished, until a check lets a ref name it; gc also takes out of quarantine what it finds live. The walk that decides whether a ref may move checks the objects it reaches.
+The mode changes who reads and checks, not when. A push stores its objects in quarantine as it reads the pack. Quarantine is where a pushed object waits, unpublished, until a check lets a ref name it; garbage collection (gc) also takes out of quarantine what it finds live. The walk that decides whether a ref may move checks the objects it reaches.
 
 ### Choosing one: `GROVE_FORMAT`
 
@@ -76,7 +76,7 @@ The benchmarks are listed [below](#benchmarks).
 - **The three modes:** with the addon built, run all three.
   - `pnpm check` runs the suite through the Rust (the default).
   - `GROVE_FORMAT=ts pnpm test` runs the whole suite through the TypeScript.
-  - `GROVE_FORMAT=both pnpm test 2>&1 | tee /dev/stderr | grep -c GROVE_FORMAT_DIFFERENCE` runs it through both. The count of differences printed last must be 87: one for each row of the [tables of differences](#where-the-rust-and-the-typescript-differ), and nothing else. (The [table of words](#where-only-the-words-differ) is logged as `GROVE_FORMAT_WORDING`, not counted.)
+  - `GROVE_FORMAT=both pnpm test 2>&1 | tee /dev/stderr | grep -ac GROVE_FORMAT_DIFFERENCE` runs it through both (`-a`: the output of the tests of hostile input holds bytes that make `grep` take it for binary and count nothing). The count of differences printed last must be 87: one for each row of the [tables of differences](#where-the-rust-and-the-typescript-differ), and nothing else. (The [table of words](#where-only-the-words-differ) is logged as `GROVE_FORMAT_WORDING`, not counted.)
   - Without the addon, `pnpm check` runs through the TypeScript (the fallback), and the tests that need the addon skip, saying so.
 - **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Three of them read a file that a script writes:
   - the test of git's deltas reads one that `pnpm tsx packages/store/scripts/delta-vectors.ts` writes;
@@ -118,7 +118,7 @@ The server runs the core unless `GROVE_FORMAT` is `ts` or the addon is not built
 
 ## How `both` compares the two
 
-Under `both`, both implementations run and the Rust's answer is used. The two exceptions are gc's marking and a push's check, below.
+Under `both`, both implementations run and the Rust's answer is used. The two exceptions are gc's marking and a push's check, below. This section says only what `both` adds; what each call does in the ordinary modes is in [Each call's path through the switch](#each-calls-path-through-the-switch).
 
 A difference is another value, or one side throwing where the other does not.
 
@@ -156,7 +156,7 @@ The objects each says came whole (`whole`) must be the same, by id and body byte
 
 ### The object checks
 
-A check must agree on the verdict and on the text. The TypeScript's text may add no input after the Rust's: `bad mode 100645` and `bad mode` agree.
+A check must agree on the verdict and on the text. The comparison ignores input that the TypeScript's text adds after the Rust's: `bad mode 100645` and `bad mode` agree.
 
 ### Requests and the lines the server writes
 
@@ -187,7 +187,7 @@ What the switch keeps of those rows is bounded by `REPLAY_BYTES` in `switch/walk
 
 The two must reach the same targets and leave the same on every counter of the meter (`bytes`, `items`, `reach`). Or both must refuse, for a limit or not alike.
 
-### gc's marking: kept only where both agree
+### gc's marking: deleted only where both agree
 
 gc's marking is the one call whose answer under `both` is not the Rust's. Both mark the same database, one after the other. gc holds the repository's lock alone, so no write lands between the two, and nothing is replayed.
 
@@ -490,7 +490,11 @@ A debug build of the addon makes the Rust's walk about 69% slower.
 gc's marking goes through the Rust's `walk::Reach` (`Scope::Everything`) and its verdict on each stored object, `Reach::mark`. In the addon these are `ReachWalk`, made with the scope `everything`, and its `mark`. `format/marked.ts`'s `rustMark` drives it. It reads what the TypeScript's `reachable` reads, with the same queries, unmetered as gc has always been:
 
 1. The refs' ids, which gc.ts pages as before, handed to the walk 2,000 a call.
-2. Then a step of 400 ids (`READ_BATCH`), looked up by `lookUp` (every type). The blobs are answered as there, and not read (`b`). The bodies of the commits, trees and tags are read by `d.objects`, inflated in JavaScript (Node's zlib), and answered as they come: at most `RUN_BYTES` of records a call, as the fetch's driver does (`Answers`). Every id the query did not return is answered missing. A tree of 10 MiB goes in a call of its own. A level of thousands of trees is never held at once.
+2. Then a step of 400 ids (`READ_BATCH`), looked up by `lookUp` (every type):
+   - The blobs are answered as there, and not read (`b`).
+   - The bodies of the commits, trees and tags are read by `d.objects` and inflated in JavaScript (Node's zlib).
+   - They are answered as they come: at most `RUN_BYTES` of records a call, as the fetch's driver does (`Answers`). A tree of 10 MiB goes in a call of its own. A level of thousands of trees is never held at once.
+   - Every id the query did not return is answered missing.
 3. Then gc pages the objects (2,000 a query, `MOVE_ROWS`, each with its type), the deltas and the quarantine, as before. It asks the walk of each page in one call:
    - `mark` for the objects: a byte each, 1 to keep, 0 to delete, which the core decides;
    - `reached` for the deltas and the quarantine, which have no type.
@@ -503,7 +507,7 @@ Its memory is bounded by `GC_WALK_BYTES` in `format/marked.ts`, 256 MiB, about 3
 
 #### It fails closed
 
-gc must fail closed. So every error of a marking stops it before its second step. So does the core's refusal of a stored commit, tree or tag that trees name only as a file (`walk.unfollowed`). The walk meets a tree's files without reading them, so what is below such an object was not met, and would be called dead. Only stored data a push refuses holds one.
+gc must fail closed. So every error of a marking stops gc before it writes or deletes anything. So does the core's refusal of a stored commit, tree or tag that trees name only as a file (`walk.unfollowed`). The walk meets a tree's files without reading them, so what is below such an object was not met, and would be called dead. Only stored data a push refuses holds one.
 
 gc throws the marking's error as it is, before its first write, and logs nothing, as before the switch:
 
@@ -640,7 +644,7 @@ Each is stated and tested in `crates/format-wasm/src/lib.rs`.
 - **Sizes are at most `MAX_SIZE`, 2^32 - 1.** This holds for `maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's budget, a request's bound's `lines` and `bytes`, a side-band's packet size, and a walk's `maxBytes` and a step's `maxIds` (`ReachWalk`; `test/bindings/reach-walk.test.ts` gives each 2^32, which the addon takes). The addon's `MAX_SIZE` is 2^53 - 1. Both export theirs, and refuse more, `Infinity` too. So the switch's "no limit" (2^53 - 1) would be refused for them. `maxTotalBytes`, which counts what a whole read costs, takes up to 2^53 - 1 in both.
 - **Bytes of 2 GiB or more cannot be copied into the module.** No allocation on wasm32 is larger. They are out of memory, blamed on the host, unless the core refuses them by their length before any copy is made, as it refuses them in the addon: a pack over its limit, a base not asked for or over the total or the room, a special file too large to read, data too long for a pkt-line, and data to put in side-band packets of a size with no room.
 - **A request's body is copied only as far as its bound lets the core read it** (`pktline::Bound::reach`), so a push's pack is not copied to read its commands (`crates/format-wasm/test/memory.test.ts`). It answers as in the addon, whatever its length.
-- **Where no limit bounds the bytes, it says out of memory.** That is an object to hash or check, a tree whose special files are listed, a name, ref names to match, HEAD and the refs to advertise, and data for side-band packets. The addon reads these where they lie; the WebAssembly binding says out of memory (`test/bindings/checks.test.ts`, `test/bindings/requests.test.ts`).
+- **Bytes of 2 GiB or more that no limit bounds are out of memory.** They cannot be copied into the module (no allocation on wasm32 is larger), unless the core refuses them by their length before any copy, as above. Where no limit bounds them, that is an object to hash or check, a tree whose special files are listed, a name, ref names to match, HEAD and the refs to advertise, and data for side-band packets. The addon reads these where they lie; the WebAssembly binding says out of memory (`test/bindings/checks.test.ts`, `test/bindings/requests.test.ts`).
 - **Every buffer is copied in once, and every byte vector of a batch out once.** The addon reads in place and moves vectors out.
 - **A panic is a trap.** After it, the loader throws the instance away, and replaces it as soon as no call into it runs. The call throws `wasm.trap`. Every object that instance made throws `wasm.dead`, but `charged`, which says what its reader had charged when its last call before the trap returned, as the addon's does after a panic. So the [accounting](#what-it-charges) holds, with a trap for a panic.
 - **The module's memory never shrinks.** It keeps what its largest pack took (38.4 MiB after a pack of 32 MiB, measured).
@@ -882,7 +886,7 @@ One row for each problem, since each is reached by a different input:
 | A submodule's path that is an option | `blob <id>: disallowed submodule path` | `blob <id>: disallowed submodule path: -x` | "agrees with git on every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`) |
 | A submodule's update setting that is a command | `blob <id>: disallowed submodule update setting` | `blob <id>: disallowed submodule update setting: !rm -rf /` | "agrees with git on every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`) |
 
-### What a push's check does otherwise, that no answer shows
+### Internal differences in a push's check, which no answer shows
 
 A push's check reads otherwise in three ways no answer shows, which `checked.test.ts` states:
 
