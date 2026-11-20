@@ -1701,6 +1701,56 @@ fn a_check_reads_a_trees_names_within_its_limit() {
     assert_eq!(check.step(400), Err(WalkError::Broken));
 }
 
+/// A tree of the file `a` and then `files` files `a.00000`, …: each a name git's check keeps,
+/// since `a` may come back as a directory, so the check's scratch grows with the tree.
+fn kept_names(files: u32) -> Vec<u8> {
+    let names: Vec<String> = (0..files).map(|n| format!("a.{n:05}")).collect();
+    let mut entries = vec![Entry {
+        mode: b"100644",
+        name: b"a",
+        id: ObjectId([7; 20]),
+    }];
+
+    entries.extend(names.iter().map(|name| Entry {
+        mode: b"100644",
+        name: name.as_bytes(),
+        id: ObjectId([7; 20]),
+    }));
+
+    encode_tree(&entries).unwrap()
+}
+
+// A tree whose check keeps a name for each of its 20,000 entries, answered to a check of 4 KiB:
+// refused as too large before the object check reserves its scratch, so the most held at once
+// stays within twice the limit, the walk's peak inside a call. Before, the object check took
+// 319,984 bytes outside the walk's limit and only the names after it were refused.
+#[test]
+fn a_check_holds_the_object_checks_scratch_within_its_limit() {
+    let max_bytes = 4096;
+    let body = kept_names(20_000);
+    let tip = ObjectId([3; 20]);
+    let mut check = Check::new(WalkLimits { max_bytes });
+
+    check.root(tip, None).unwrap();
+    assert!(matches!(check.step(400), Ok(CheckStep::Look(_))));
+
+    let (answer, count) = counting(|| check.answer(tip, Found::Body(Read::Tree, &body)));
+
+    assert_eq!(answer, Err(WalkError::TooLarge { max: max_bytes }));
+    assert!(count.peak <= 2 * max_bytes, "{count:?}");
+    assert!(check.bytes() <= max_bytes, "{}", check.bytes());
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+
+    // Under a limit that holds the scratch, the tree is read whole.
+    let mut check = Check::new(WalkLimits {
+        max_bytes: 64 << 20,
+    });
+
+    check.root(tip, None).unwrap();
+    assert!(matches!(check.step(400), Ok(CheckStep::Look(_))));
+    assert_eq!(check.answer(tip, Found::Body(Read::Tree, &body)), Ok(()));
+}
+
 // Each allocation of an answer refused in turn: its names, their nodes and the map's runs, the
 // names to settle, the queue, the tree's special files, and what the object check holds.
 #[test]

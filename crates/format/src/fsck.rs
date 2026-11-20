@@ -161,6 +161,9 @@ pub enum FsckError {
     GitattributesLongLine { offset: usize },
     /// No memory could be had for a `.gitmodules` value, or for the names a tree's check holds.
     OutOfMemory,
+    /// The names a tree's check must hold would take it past `max` bytes, the caller's room
+    /// for them ([`check_within`]). Never from [`check`].
+    ScratchTooLarge { max: usize },
     /// This module's own invariant broke: `what` says which. No input reaches it.
     Invariant(&'static str),
 }
@@ -213,6 +216,7 @@ impl FsckError {
             Self::GitattributesTooLarge => "fsck.gitattributes_too_large",
             Self::GitattributesLongLine { .. } => "fsck.gitattributes_long_line",
             Self::OutOfMemory => "fsck.out_of_memory",
+            Self::ScratchTooLarge { .. } => "fsck.scratch_too_large",
             Self::Invariant(_) => "fsck.invariant",
         }
     }
@@ -268,6 +272,9 @@ impl fmt::Display for FsckError {
             Self::GitattributesTooLarge => ".gitattributes too large to parse",
             Self::GitattributesLongLine { .. } => ".gitattributes has too long lines to parse",
             Self::OutOfMemory => "no memory to check an object",
+            Self::ScratchTooLarge { max } => {
+                return write!(f, "the check of a tree would hold over {max} bytes");
+            }
             Self::Invariant(what) => return write!(f, "the object check is broken: {what}"),
         };
 
@@ -277,7 +284,8 @@ impl fmt::Display for FsckError {
 
 impl std::error::Error for FsckError {}
 
-// None of these wraps another error, and none is a limit the caller set.
+// None of these wraps another error, and only the room a caller gave a tree's check is a limit
+// the caller set.
 impl crate::CodedError for FsckError {
     fn code(&self) -> &'static str {
         FsckError::code(self)
@@ -288,7 +296,7 @@ impl crate::CodedError for FsckError {
     }
 
     fn is_limit(&self) -> bool {
-        false
+        matches!(self, Self::ScratchTooLarge { .. })
     }
 
     fn blame(&self) -> crate::Blame {
@@ -335,6 +343,7 @@ impl crate::CodedError for FsckError {
             | Self::SubmoduleUpdate { .. }
             | Self::GitattributesTooLarge
             | Self::GitattributesLongLine { .. } => crate::Blame::Input,
+            Self::ScratchTooLarge { .. } => crate::Blame::Limit,
             Self::OutOfMemory | Self::Invariant(_) => crate::Blame::Host,
         }
     }
@@ -354,9 +363,22 @@ impl crate::CodedError for FsckError {
 /// The [`FsckError`] for the first problem found, in the order the TypeScript looks for them,
 /// [`FsckError::OutOfMemory`] if a tree's check cannot hold the names it keeps.
 pub fn check(kind: ObjectType, data: &[u8]) -> Result<(), FsckError> {
+    check_within(kind, data, usize::MAX)
+}
+
+/// [`check`], with the names a tree's check holds bounded: where they would take more than
+/// `max_scratch` bytes, counted as [`check`] says before any is reserved, the check is refused
+/// ([`FsckError::ScratchTooLarge`]) and holds nothing. For a caller with a memory limit of its
+/// own, a walk, which gives the room it has left. Problems found before the names are kept
+/// come first, as in [`check`].
+///
+/// # Errors
+///
+/// As [`check`], and [`FsckError::ScratchTooLarge`].
+pub fn check_within(kind: ObjectType, data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     match kind {
         ObjectType::Blob => Ok(()),
-        ObjectType::Tree => check_tree(data),
+        ObjectType::Tree => check_tree(data, max_scratch),
         ObjectType::Commit => {
             check_header(data)?;
             check_commit(data)
@@ -713,6 +735,7 @@ fn order<'a>(
     a: &RawEntry<'a>,
     b: &RawEntry<'a>,
     candidates: &mut Vec<&'a [u8]>,
+    max_scratch: usize,
 ) -> Result<Order, FsckError> {
     let common = a.name.len().min(b.name.len());
     let (Some(a_start), Some(b_start)) = (a.name.get(..common), b.name.get(..common)) else {
@@ -748,8 +771,18 @@ fn order<'a>(
                 .get(b.offset..)
                 .ok_or(FsckError::Invariant("an entry past its tree"))?;
 
+            let room = raw_entries(from_b).count();
+            let too_large = FsckError::ScratchTooLarge { max: max_scratch };
+
+            if room
+                .checked_mul(size_of::<&[u8]>())
+                .is_none_or(|bytes| bytes > max_scratch)
+            {
+                return Err(too_large);
+            }
+
             candidates
-                .try_reserve_exact(raw_entries(from_b).count())
+                .try_reserve_exact(room)
                 .map_err(|_| FsckError::OutOfMemory)?;
         }
 
@@ -796,7 +829,7 @@ fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
 
 /// fsck.c's `fsck_tree`: entries parse, have git's modes and plain names, are sorted, and no
 /// name repeats.
-fn check_tree(data: &[u8]) -> Result<(), FsckError> {
+fn check_tree(data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     let mut previous: Option<RawEntry<'_>> = None;
     // Files whose names may come back as a directory's: git's name stack. It grows with the
     // tree, so it is reserved fallibly, and only once one is kept (see `order`).
@@ -809,7 +842,7 @@ fn check_tree(data: &[u8]) -> Result<(), FsckError> {
         check_entry(&entry)?;
 
         if let Some(before) = &previous {
-            match order(data, before, &entry, &mut candidates)? {
+            match order(data, before, &entry, &mut candidates, max_scratch)? {
                 Order::Sorted => {}
                 Order::Duplicate => return Err(FsckError::DuplicateEntry { offset }),
                 Order::Unsorted if named_before(data, &entry) => {

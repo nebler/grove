@@ -82,9 +82,12 @@
 //! and each object listed as checked or reached once for each root.
 //!
 //! Memory: every id, object, name, verdict and queue the walk holds is counted against
-//! [`Limits::max_bytes`], and past it the walk is refused ([`WalkError::TooLarge`]). Not
-//! counted: the bodies handed in, and what [`crate::fsck::check`] holds while it checks one, which
-//! it frees before it returns. What it holds grows over the call's roots (every object met, each
+//! [`Limits::max_bytes`], and past it the walk is refused ([`WalkError::TooLarge`]). So is the
+//! scratch the object check of a tree holds ([`crate::fsck::check_within`]), given what the walk
+//! has left and freed before it returns, so the walk's peak inside a call (at most twice the
+//! limit) holds for a body's check too. Not counted: the bodies handed in, and the value a
+//! `.gitmodules` check reads ([`crate::fsck::check_special`]), at most 1 MiB, the most git
+//! reads of that file, which it frees before it returns. What it holds grows over the call's roots (every object met, each
 //! problem found, the text of each kept verdict handed in) until it forgets ([`Check::bytes`]
 //! says how much, for a binding to tell its host's collector).
 //!
@@ -880,8 +883,15 @@ impl Check {
     /// Checks the body of the object `id` at `at`, and meets what it names.
     fn visit(&mut self, at: u32, id: ObjectId, read: Read, body: &[u8]) -> Result<(), WalkError> {
         let kind = type_of(read);
+        // The object check's scratch is charged to the walk: it may hold what the walk has
+        // left, and frees it before it returns, so the walk's peak holds for it too.
+        let budget = self.ids.budget();
+        let room = budget
+            .max()
+            .checked_sub(budget.held())
+            .ok_or(WalkError::Invariant("a walk holding past its limit"))?;
 
-        if let Err(error) = fsck::check(kind, body) {
+        if let Err(error) = fsck::check_within(kind, body, room) {
             return match CodedError::blame(&error) {
                 Blame::Input => {
                     let r = self.refuse(Stored::Malformed { id, kind, error })?;
@@ -890,8 +900,12 @@ impl Check {
 
                     Ok(())
                 }
+                // Its scratch past what the walk has left.
+                Blame::Limit => Err(WalkError::TooLarge {
+                    max: self.limits.max_bytes,
+                }),
                 // No memory to check it, or the check broken: no verdict on the object.
-                Blame::Host | Blame::Limit => Err(WalkError::Unchecked { id, error }),
+                Blame::Host => Err(WalkError::Unchecked { id, error }),
             };
         }
 
