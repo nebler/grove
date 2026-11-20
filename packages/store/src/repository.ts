@@ -137,8 +137,14 @@ export class Repository {
     return this.#shared(() => migrate(this.#unmetered()));
   }
 
-  /** Creates the tables and sets a new repository's settings. Safe to repeat: settings already there stay. */
+  /**
+   * Creates the tables and sets a new repository's settings. Safe to repeat: settings already there
+   * stay. A default branch that is no branch name is refused (InputError), as a commit's is: HEAD
+   * would name a ref no move can make, and one not well-formed, through SQLite, the U+FFFD one.
+   */
   init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
+    if (!validRefName(fullRef(opts.defaultBranch))) return Promise.reject(new InputError(`not a branch name: ${opts.defaultBranch.slice(0, 100)}`));
+
     return this.#shared(async () => {
       const d = this.#unmetered();
 

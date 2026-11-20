@@ -69,9 +69,12 @@ export async function peel(d: Db, oid: string): Promise<string | null> {
 /**
  * A commit id for `ref`: a branch, a tag (peeled to its commit), a full ref name, HEAD (the
  * default branch) or a commit id. A commit named by id must be out of quarantine: one a ref has
- * reached.
+ * reached. A string that is not well-formed (a lone surrogate) names nothing: SQLite would look
+ * it up with U+FFFD in the surrogate's place, another ref's name.
  */
 export async function resolve(d: Db, ref: string): Promise<string | null> {
+  if (!ref.isWellFormed()) return null;
+
   if (isOid(ref)) return (await d.publishedType(ref)) === "commit" ? ref : null;
 
   const name = ref === "HEAD" ? fullRef((await d.meta("defaultBranch")) ?? "main") : ref;
