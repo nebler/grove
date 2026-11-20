@@ -3,11 +3,15 @@
 // 51 named edge cases and a 312-request sample from the request grammar (request-grammar.ts).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { after, before, describe, it } from "node:test";
+import { InputError, LimitError } from "../src/errors.js";
+import { type FetchV1, type FetchV2, type PushCommand, readFetchV1, readFetchV2, readPush } from "../src/format/requests.js";
+import { fetchMeter, pushMeter } from "../src/meter.js";
 import { gitHttp } from "../src/git-http.js";
 import type { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
-import { BASES, type Changed, changes, rowOf } from "./request-grammar.js";
+import { BASES, type Changed, changes, pairs, rowOf, withoutShallowLine } from "./request-grammar.js";
 import { newRepo, push } from "./repos.js";
 
 const ZERO = "0".repeat(40);
@@ -124,6 +128,7 @@ export async function groveVerdict(repo: Repository, service: Service, request: 
   return service === "push" ? reported(answer) : fetched(answer);
 }
 
+/** A request and its verdicts. Git also checks the variants in `also`. The `odd` repo has a U+FFFD branch. */
 interface Case {
   what: string;
   service: Service;
@@ -139,34 +144,46 @@ const command = (name: string | Buffer, caps = "report-status") => Buffer.concat
 const latin1 = (s: string) => Buffer.from(s, "latin1");
 
 const CASES: Case[] = [
-  // A push.
+  // A shallow line is allowed on a push. The store checks whether the history connects.
   { what: "a push from a shallow clone, its shallow line first", service: "push", lines: ["shallow $C\n", command("refs/heads/shallow"), "F"], git: "ok refs/heads/shallow", grove: "ok refs/heads/shallow" },
   { what: "a push whose ids are in uppercase", service: "push", lines: [`${ZERO} $U refs/heads/upper\0report-status\n`, "F"], git: "ok refs/heads/upper", grove: "ok refs/heads/upper" },
+  // Git checks the bytes after the second id as a name and can refuse that ref alone.
   { what: "a push naming a ref with a space", service: "push", lines: [command("refs/heads/a b"), "F"], git: "ng refs/heads/a b funny refname", grove: "ng refs/heads/a b invalid ref name" },
+  // Git permits bytes from 0x80 up in ref names, including UTF-8 encoded spaces.
   { what: "a push naming a ref with a Unicode space", service: "push", lines: [command("refs/heads/a\u00a0b"), "F"], git: "ok refs/heads/a\u00c2\u00a0b", grove: "ok refs/heads/a\u00c2\u00a0b", also: [[[command("refs/heads/a\u2028b"), "F"], "ok refs/heads/a\u00e2\u0080\u00a8b"]] },
   { what: "a push naming another object format", service: "push", lines: [command("refs/heads/sha256", "report-status object-format=sha256"), "F"], git: "refused", grove: "refused", also: [[[command("refs/heads/o", "object-format"), "F"], "refused"], [[command("refs/heads/o", "object-format=SHA1"), "F"], "refused"], [[command("refs/heads/o1"), command("refs/heads/o2", "object-format=sha256"), "F"], "refused"]] },
   { what: "a push whose commands end without a flush", service: "push", lines: [command("refs/heads/unflushed")], git: "refused", grove: "refused" },
   // The store keys refs by UTF-8 string, so grove refuses non-UTF-8 ref names per ref.
   { what: "a push naming a ref that is not UTF-8", service: "push", lines: [command(Buffer.from("refs/heads/\xff", "latin1")), "F"], git: "ok refs/heads/\xff", grove: "ng refs/heads/\xff ref name is not UTF-8" },
   { what: "a push making a ref of one part under refs/", service: "push", lines: [command("refs/x"), "F"], git: "ng refs/x funny refname", grove: "ng refs/x invalid ref name" },
+  // Git ends push commands at any packet that is not a data line.
   { what: "a push whose commands end at a delim", service: "push", lines: [command("refs/heads/delim"), "D"], git: "ok refs/heads/delim", grove: "ok refs/heads/delim", also: [[[command("refs/heads/response-end"), "R"], "ok refs/heads/response-end"]] },
   // Protocol v2.
   { what: "a pkt-line of 65,530 bytes, over the 65,523 git reads", service: "v2", lines: ["command=ls-refs\n", "D", `ref-prefix ${"a".repeat(65_515)}\n`, "F"], git: "refused", grove: "refused" },
   { what: "a capability grove does not advertise", service: "v2", lines: ["command=ls-refs\n", "bogus\n", "F"], git: "refused", grove: "refused" },
+  // Git refuses an unknown argument even though it allows arguments such as deepen where advertised.
   { what: "an argument ls-refs does not take", service: "v2", lines: ["command=ls-refs\n", "D", "bogus\n", "F"], git: "refused", grove: "refused", also: [[["command=ls-refs\n", "D", "want $C\n", "F"], "refused"], [["command=ls-refs\n", "D", "\n", "F"], "refused"]] },
   { what: "an argument grove does not take: deepen", service: "v2", lines: ["command=fetch\n", "D", "want $C\n", "deepen 1\n", "done\n", "F"], git: "a pack", grove: "refused" },
   { what: "two commands", service: "v2", lines: ["command=fetch\n", "command=ls-refs\n", "F"], git: "refused", grove: "refused" },
+  // Git also answers nothing when the initial packet is absent or cut short.
   { what: "a flush alone", service: "v2", lines: ["F"], git: "nothing", grove: "nothing", also: [[[], "nothing"], [[new Raw("0014command=ls")], "nothing"]] },
+  // Git hits a BUG when it sees a response-end packet in the request head.
   { what: "a response end in the head", service: "v2", lines: ["command=ls-refs\n", "R", "F"], git: "refused", grove: "refused", also: [[["R", "command=ls-refs\n", "F"], "refused"]] },
+  // Git uses the last object format named. A later sha256 still fails.
   { what: "another object format", service: "v2", lines: ["command=ls-refs\n", "object-format=sha256\n", "F"], git: "refused", grove: "refused", also: [[["command=ls-refs\n", "object-format=sha1\n", "object-format=sha256\n", "F"], "refused"]] },
   { what: "a second delim", service: "v2", lines: ["command=ls-refs\n", "D", "peel\n", "D", "F"], git: "refused", grove: "refused" },
   { what: "a request that ends without its flush", service: "v2", lines: ["command=ls-refs\n", "D", "peel\n"], git: "refused", grove: "refused" },
+  // Git removes one trailing newline, leaving all other bytes in the argument.
   { what: "an argument with a space at its end", service: "v2", lines: ["command=ls-refs\n", "D", "peel \n", "F"], git: "refused", grove: "refused", also: [[["command=ls-refs\n", "D", " peel\n", "F"], "refused"], [["command=ls-refs\n", "D", "peel\n\n", "F"], "refused"]] },
   { what: "a fetch argument with a space at its start or end", service: "v2", lines: ["command=fetch\n", "D", "want $C\n", "done \n", "F"], git: "refused", grove: "refused", also: [[["command=fetch\n", "D", " want $C\n", "done\n", "F"], "refused"], [["command=fetch\n", "D", "want $C\n", "thin-pack\t\n", "done\n", "F"], "refused"]] },
   { what: "a command with a space at its start or end", service: "v2", lines: ["command=ls-refs \n", "F"], git: "refused", grove: "refused", also: [[[" command=ls-refs\n", "F"], "refused"]] },
+  // The space is part of the prefix, so it matches none of the refs.
   { what: "a ref-prefix with a space at its end", service: "v2", lines: ["command=ls-refs\n", "D", "ref-prefix refs/heads/ \n", "F"], git: "listed nothing", grove: "listed nothing" },
+  // An empty prefix matches every ref even when another prefix is present.
   { what: "an empty ref-prefix beside another", service: "v2", lines: ["command=ls-refs\n", "D", "ref-prefix refs/heads/\n", "ref-prefix \n", "F"], git: "listed HEAD refs/heads/main", grove: "listed HEAD refs/heads/main" },
+  // Git compares prefix bytes, so 0xff cannot match the UTF-8 replacement character.
   { what: "a ref-prefix that is not UTF-8, beside a ref named U+FFFD", service: "v2", lines: ["command=ls-refs\n", "D", latin1("ref-prefix refs/heads/\xff\n"), "F"], git: "listed nothing", grove: "listed nothing", odd: true },
+  // Git reads the line as a C string, so done followed by a NUL still ends negotiation.
   { what: "a line with a NUL in it", service: "v2", lines: ["command=fetch\n", "D", "want $C\n", "done\0y\n", "F"], git: "a pack", grove: "a pack" },
   { what: "an ls-refs argument with a NUL in it", service: "v2", lines: ["command=ls-refs\n", "D", "ref-prefix refs/heads/\0x\n", "F"], git: "listed refs/heads/main", grove: "listed refs/heads/main" },
   { what: "a command with a NUL in it", service: "v2", lines: ["command=ls-refs\0y\n", "F"], git: "listed HEAD refs/heads/main", grove: "listed HEAD refs/heads/main" },
@@ -178,28 +195,37 @@ const CASES: Case[] = [
   // Protocol v0.
   { what: "v0: haves that end without a flush or done", service: "v0", lines: ["want $C\n", "F", `have ${"1".repeat(40)}\n`], git: "refused", grove: "refused" },
   { what: "v0: a negotiation line that is no have", service: "v0", lines: ["want $C\n", "F", "bogus\n", "F"], git: "refused", grove: "refused" },
+  // Git advertises shallow fetches and accepts their shallow line.
   { what: "v0: a shallow line among the wants", service: "v0", lines: ["want $C\n", "shallow $C\n", "F", "done\n"], git: "a raw pack", grove: "refused" },
   { what: "v0: side-band asked for on a later want", service: "v0", lines: ["want $C\n", "want $C side-band-64k\n", "F", "done\n"], git: "a pack in side-band", grove: "a pack in side-band" },
   { what: "v0: no want", service: "v0", lines: ["F", "done\n"], git: "nothing", grove: "nothing" },
+  // The initial negotiation peek permits EOF or a packet cut short.
   { what: "v0: wants and their flush, then nothing", service: "v0", lines: ["want $C\n", "F"], git: "nothing", grove: "nothing", also: [[["want $C\n", "F", new Raw("0009do")], "nothing"]] },
+  // Git stops reading at done, even if non-pkt-line bytes follow.
   { what: "v0: lines after done", service: "v0", lines: ["want $C\n", "F", "done\n", new Raw("0003")], git: "a raw pack", grove: "a raw pack", also: [[["want $C\n", "F", "done\n", new Raw("zzzz")], "a raw pack"]] },
   { what: "v0: a want in uppercase", service: "v0", lines: ["want $U\n", "F", "done\n"], git: "a raw pack", grove: "a raw pack" },
+  // After the 40 digits, Git takes the remaining bytes as capabilities.
   { what: "v0: a want with bytes after its id", service: "v0", lines: ["want $C0\n", "F", "done\n"], git: "a raw pack", grove: "a raw pack", also: [[["want $Cside-band-64k\n", "F", "done\n"], "a pack in side-band"], [["want $C\tside-band-64k\n", "F", "done\n"], "a pack in side-band"]] },
   { what: "v0: a want that is not an id", service: "v0", lines: ["want x\n", "F", "done\n"], git: "refused", grove: "refused" },
   { what: "v0: wants that end without their flush", service: "v0", lines: ["want $C\n"], git: "refused", grove: "refused" },
+  // A vertical tab is part of the capability name for Git.
   { what: "v0: a want line JavaScript trims and git does not", service: "v0", lines: ["want $C ofs-delta side-band-64k\v\n", "F", "done\n"], git: "a raw pack", grove: "a raw pack", also: [[[" want $C\n", "F", "done\n"], "refused"]] },
   { what: "v0: a want line with a NUL in it", service: "v0", lines: ["want $C side-band-64k\0x\n", "F", "done\n"], git: "a pack in side-band", grove: "a pack in side-band", also: [[["want $C\0 side-band-64k\n", "F", "done\n"], "a raw pack"]] },
+  // Git ends a capability name at a space, a tab, a NUL or an equals sign.
   { what: "v0: a capability with a value, or after a tab", service: "v0", lines: ["want $C side-band-64k=1\n", "F", "done\n"], git: "a pack in side-band", grove: "a pack in side-band", also: [[["want $C ofs-delta\tside-band-64k\n", "F", "done\n"], "a pack in side-band"]] },
   { what: "v0: done with a space at its start or end", service: "v0", lines: ["want $C\n", "F", "done \n"], git: "refused", grove: "refused", also: [[["want $C\n", "F", " done\n"], "refused"]] },
   { what: "v0: done with a NUL in it", service: "v0", lines: ["want $C\n", "F", "done\0y\n"], git: "a raw pack", grove: "a raw pack" },
   { what: "v0: a have that is not an id", service: "v0", lines: ["want $C\n", "F", "have x\n", "done\n"], git: "refused", grove: "refused" },
+  // Git treats a delim or a response-end as a flush here.
   { what: "v0: a delim, which git reads as a flush", service: "v0", lines: ["want $C\n", "D", "done\n"], git: "a raw pack", grove: "a raw pack", also: [[["want $C\n", "R", "done\n"], "a raw pack"], [["want $C\n", "F", `have ${"1".repeat(40)}\n`, "D"], "NAK"]] },
 ];
 
 describe("requests through gitHttp beside git's verdict", () => {
   // Each with its refs kept in a table: a Mac's filesystem refuses a file name that is not UTF-8.
   const git = new Git("reftable");
+  // Pushes start with the same commit but make refs that a fetch must not list.
   const pushed = new Git("reftable");
+  // Only the non-UTF-8 prefix case needs a branch named U+FFFD.
   const odd = new Git("reftable");
   let fetching: Repository;
   let pushing: Repository;
@@ -229,6 +255,7 @@ describe("requests through gitHttp beside git's verdict", () => {
         const request = body(lines, commit);
         const ended = lines.some((l) => l === "F" || l === "D" || l === "R");
 
+        // A push to a commit both sides already hold sends an empty pack after its commands.
         return c.service === "push" && ended ? Buffer.concat([request, git.bytes(Buffer.alloc(0), "pack-objects", "--stdout", "-q")]) : request;
       };
 
@@ -247,6 +274,119 @@ describe("requests through gitHttp beside git's verdict", () => {
 });
 
 const keyOf = (c: Changed) => `${c.kind}, ${c.base}: ${c.section}, ${c.line} ${JSON.stringify(c.text)}, ${c.change}`;
+
+
+// These names let the ls-refs fixture distinguish byte prefixes and overlapping prefixes.
+const NAMES = ["HEAD", "refs/heads/main", "refs/heads/x", "refs/tags/v1", "refs/heads/\ufffd", "refs/notes/n"];
+
+type PushFields = { commands: (Omit<PushCommand, "name"> & { name: string })[]; capabilities: string; end: number };
+
+type FetchFields = Exclude<FetchV2, { command: "ls-refs" }> | Omit<Extract<FetchV2, { command: "ls-refs" }>, "prefixes"> & { wanted: boolean[] };
+
+type ReadingFields = PushFields | FetchV1 | FetchFields;
+
+interface Reading {
+  outcome: "read" | "refused" | "limit";
+  fields: ReadingFields | null;
+  items: number;
+  bytes: number;
+}
+
+function reading(kind: Service, body: Buffer): Reading {
+  const meter = kind === "push" ? pushMeter() : fetchMeter();
+  const [items, bytes] = [meter.left("items"), meter.left("bytes")];
+  const charged = (outcome: Reading["outcome"], fields: ReadingFields | null): Reading => ({ outcome, fields, items: items - meter.left("items"), bytes: bytes - meter.left("bytes") });
+
+  try {
+    if (kind === "push") {
+      const p = readPush(body, meter, 1 << 20);
+      const commands = p.commands.map(({ name, ...command }) => ({ ...command, name: Buffer.from(name).toString("hex") }));
+
+      return charged("read", { commands, capabilities: Buffer.from(p.capabilities).toString("hex"), end: p.end });
+    }
+
+    if (kind === "v0") return charged("read", readFetchV1(body, meter));
+
+    const f = readFetchV2(body, meter);
+
+    if (f.command !== "ls-refs") return charged("read", f);
+
+    const { prefixes, ...fields } = f;
+
+    return charged("read", { ...fields, wanted: prefixes.wanted(NAMES) });
+  } catch (e) {
+    if (!(e instanceof InputError || e instanceof LimitError)) throw e;
+
+    return charged(e instanceof LimitError ? "limit" : "refused", null);
+  }
+}
+
+const singles = () => BASES.flatMap((base) => [...changes(base)]);
+
+describe("the addon reads every change to the request grammar", () => {
+  // Each digest covers the outcomes, fields and charges in mutation order for one base.
+  const groups = [
+    {
+      what: "single changes", make: singles, total: 7166, shallow: 325,
+      expected: {
+        "a clone": "dbc631604e29fea97b0355519150fb61d28bf8da5b904b5113b20945ac7ea7b6",
+        "a create": "a51fedd58c62bc3b60743a387409823ce2407ec59c063dcad3ffc9e30c04f1f1",
+        "a create and a delete": "2737f23f0a838eb86ae9c7c9202820252563d79950013379a567ed4aa5641815",
+        "a fetch": "2854bd44617fda8dfc2377b884b1c9f856abadc58291630e80c62473929ed0ab",
+        "a fetch negotiating": "86f8b7efcf72c1c7f8fd073eef459f801a7b9cbddd5a826fbbe12e8ac572b4e1",
+        "a fetch that is done": "7ccef7b287a58914e14eb40f8fef2004963bda2d7f0d13b72d281fc1be616708",
+        "a negotiation": "eca3a3804befd3d0e631b0ed67870d1adb5fc5168d8e15f14ef28ac327cee93f",
+        "a shallow push": "e748c713e58610f6960b2b5f9065a019829505b8cb49990a1daf733b69d9542f",
+        "an ls-refs": "b1d8b6cb908696b08448c6278426f50a85c9e1f65b1aa1e1d180c375e3a9b401",
+        "the end": "a1b4748262318659cfacdbca9af31672e9eb0b0c0f5d2135e7d22d3f01f6f65c",
+      },
+    },
+    {
+      what: "pairs of changes", make: pairs, total: 4000, shallow: 202,
+      expected: {
+        "a clone": "b0571c512f5070d45862d7b31b2f12e45bbe601b28437673615a172c0f03476e",
+        "a create": "0bde2c09eb7024a0437cafb9747be7f8992c898276060ea51657200a61e7f413",
+        "a create and a delete": "ff5775ae8ac58766dad56c84fed14e1b37b32c7f1f889bbc4f5a1c456d47395f",
+        "a fetch": "6e2144d5aae622b95f51ac95b5b10896891d0e20527764b4a4f272548128c1d2",
+        "a fetch negotiating": "0f8256e1d29eeec13e9954f82fa540f6f7b7a1aa6178e9e3978a3f673940d63e",
+        "a fetch that is done": "2c0f5be3facf3aa7c442df8eede0b8e71791e1017dcdfb67e5362aa012a7a746",
+        "a negotiation": "8b23802807af44052ef4076445e31defae96bbf6fc3a3582572eb9151a689844",
+        "a shallow push": "1a77b6328127c1847daba7503966d1bc6c9e2ff4f804b5a73e3266353e1633ac",
+        "an ls-refs": "6d439b512ea8dac00ec48222441e433534ab3812fe6c35864e7b7386bab85c6b",
+      },
+    },
+  ];
+
+  for (const { what, make, total, shallow, expected } of groups) {
+    it(`${what} preserve the recorded readings and charges, including the shallow line's separate charge`, () => {
+      const byBase = new Map<string, ReturnType<typeof createHash>>();
+      let [checked, shallowChecked] = [0, 0];
+
+      for (const c of make()) {
+        const own = reading(c.kind, c.body);
+        const digest = byBase.get(c.base) ?? createHash("sha256");
+
+        digest.update(JSON.stringify(own) + "\n");
+        byBase.set(c.base, digest);
+        checked += 1;
+
+        const without = withoutShallowLine(c);
+
+        if (without === undefined) continue;
+
+        // The shallow line is skipped after the reader counts its one packet and 53 bytes.
+        const alone = reading("push", without);
+        const fields = alone.fields !== null && "end" in alone.fields ? { ...alone.fields, end: alone.fields.end + 53 } : alone.fields;
+
+        assert.deepEqual(own, { ...alone, fields, items: alone.items + 1, bytes: alone.bytes + 53 }, keyOf(c));
+        shallowChecked += 1;
+      }
+
+      assert.deepEqual({ checked, shallowChecked }, { checked: total, shallowChecked: shallow });
+      assert.deepEqual(Object.fromEntries([...byBase].map(([base, digest]) => [base, digest.digest("hex")])), expected);
+    });
+  }
+});
 
 /** The grammar's ids, and the ids of a real repository put in their place: the change's line made with them, in their case. */
 function realIds(body: Buffer, ids: [string, string][]): Buffer {
@@ -268,6 +408,7 @@ const GROVE_REFUSES = new Set(["an argument grove does not take: deepen", "v0: a
  * Where grove's store answers a push otherwise than git for what it does not advertise: an atomic
  * push, which git advertises and acts on and grove ignores; and a push whose first command asks
  * for no report-status, which git answers with no report and grove reports.
+ * A client following grove's advertisement sends neither request.
  */
 function groveIgnores(c: Changed): string | undefined {
   const caps = /^capabilities (".*")$/.exec(c.change)?.[1];

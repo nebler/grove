@@ -1,5 +1,5 @@
 // What a client sends, as a grammar: requests git sends (the bases), and mutations of them that
-// request-differences.test.ts samples and judges against real git. Each change names its section,
+// request-differences.test.ts reads through the addon and samples against real git. Each change names its section,
 // line kind and mutation so `rowOf` classifies known cases where grove deliberately differs from git.
 
 const C = "1234567890abcdef1234567890abcdef12345678";
@@ -809,4 +809,44 @@ export function rowOf(c: Changed): string | undefined {
   if (c.kind === "push") return pushRow(c);
 
   return c.kind === "v2" ? v2Row(c) : v0Row(c);
+}
+
+/** A push that still starts with the shallow fixture line can be read with that line removed. */
+export function withoutShallowLine(c: Changed): Buffer | undefined {
+  return c.kind === "push" && c.base === "a shallow push" && c.body.subarray(0, SHALLOW_PKT.length).equals(SHALLOW_PKT) ? c.body.subarray(SHALLOW_PKT.length) : undefined;
+}
+
+const SHALLOW_PKT = encoded([data(SHALLOW, "shallow", "push")]);
+
+/** The same 4,000 pairs each run, with the second change applied to the first one's lines. */
+export function* pairs(): Generator<Changed> {
+  // The seed keeps the sampled pairs stable.
+  let state = 0x9e3779b9;
+
+  const random = () => {
+    state = (state + 0x6d2b79f5) | 0;
+
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+
+  const pick = <T>(all: T[]): T | undefined => all[Math.floor(random() * all.length)];
+  // The other bases already cover what a change can make of a flush alone.
+  const bases = BASES.filter((b) => b.base !== "the end");
+  const firsts = bases.map((base) => [...changes(base)].filter((c) => c.lines !== undefined));
+
+  for (let n = 0; n < 4000; n++) {
+    const i = Math.floor(random() * bases.length);
+    const base = bases[i];
+    const first = pick(firsts[i] ?? []);
+
+    if (base === undefined || first?.lines === undefined) continue;
+
+    const second = pick([...changes({ ...base, lines: first.lines })]);
+
+    if (second !== undefined) yield second;
+  }
 }
