@@ -2,7 +2,9 @@
 # The walk's set of ids against a JavaScript Set: a million ids built in batches of 1, 400 and
 # 100,000, then three million lookups, half of them hits. Time and bytes held, Rust (a release
 # build of crates/format/examples/idmap_bench.rs) then Node (idmap_bench.mjs, heap growth after
-# a forced GC). On the machine it runs on; nothing else.
+# a forced GC). Each side times its inserts alone, of ids made before its clock starts, and
+# each row makes them afresh (idmap_bench.mjs says why). On the machine it runs on; nothing
+# else.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

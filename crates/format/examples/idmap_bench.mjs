@@ -1,6 +1,11 @@
 // The JavaScript half of idmap_bench.rs: a Set of fresh 40-character hex strings, as the
 // TypeScript's walks keep ids, built of a million in batches and asked three million times.
 // Run with `node --expose-gc`; scripts/bench-idmap.sh does.
+//
+// What is timed is what the Rust times: the build is the inserts alone, of strings made
+// before the clock starts (the Rust's ids are made before its clock starts too, as 20 bytes),
+// and the lookups are the lookups alone. Every row makes its strings afresh, so none comes
+// to a row with its hash already computed and kept by V8 from an earlier row.
 import { createHash } from "node:crypto";
 
 const IDS = 1_000_000;
@@ -23,22 +28,25 @@ for (let i = 0; i < LOOKUPS; i++) {
   else id(IDS + i, asked, i * 20);
 }
 
-// Fresh strings, made before the clock starts, as a parse makes them; none hashed yet.
-const lookups = Array.from({ length: LOOKUPS }, (_, i) => asked.toString("hex", i * 20, i * 20 + 20));
+/** Fresh strings of the ids in `bytes`, as a parse makes them: none hashed yet. */
+const strings = (bytes, n) => Array.from({ length: n }, (_, i) => bytes.toString("hex", i * 20, i * 20 + 20));
 
 console.log("batch\tbuild_ms\tlookups_ms\tns_per_lookup\theap_bytes\tbytes_per_id\thits");
 
 for (const batch of [1, 400, 100_000]) {
+  // Measured before the strings are made: what is held at the end is the Set and the ids'
+  // strings it keeps, as a walk's Set keeps the strings it parsed.
   globalThis.gc();
   const before = process.memoryUsage().heapUsed;
+  let ids = strings(raw, IDS);
+  const lookups = strings(asked, LOOKUPS);
   const set = new Set();
   let start = performance.now();
 
   for (let i = 0; i < IDS; i += batch) {
     const end = Math.min(i + batch, IDS);
 
-    // Each id a fresh string, as parsed from a body.
-    for (let j = i; j < end; j++) set.add(raw.toString("hex", j * 20, j * 20 + 20));
+    for (let j = i; j < end; j++) set.add(ids[j]);
   }
 
   const built = performance.now() - start;
@@ -50,6 +58,9 @@ for (const batch of [1, 400, 100_000]) {
 
   const looked = performance.now() - start;
 
+  // The lookups' strings and the array of the ids' are not the Set's: let them go.
+  lookups.length = 0;
+  ids = undefined;
   globalThis.gc();
   const held = process.memoryUsage().heapUsed - before;
 

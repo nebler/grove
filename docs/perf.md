@@ -131,24 +131,35 @@ Tried, not kept:
 
 ## The walk's set of ids against a JavaScript Set (2026-11-20)
 
-`scripts/bench-idmap.sh` on an Apple M4 Pro, Node 24.22, a release build: a million SHA-1
+`scripts/bench-idmap.sh` on an Apple M4 Pro, Node v24.22.0, a release build: a million SHA-1
 ids built in batches of the size given, then three million lookups, every other one a hit.
 Rust is `walk::IdMap` (sorted runs with a fan-out table each, `crates/format/src/walk/idmap.rs`),
 its bytes as it counts them against its limit; Node is a `Set` of fresh 40-character hex
-strings, its heap's growth after a forced GC. One run each; a second run moved no number by
-more than 10%.
+strings, its heap's growth after a forced GC (the Set and the strings it keeps). Each side's
+build times the inserts alone: Rust's ids are made as 20 bytes and Node's strings from them
+before the clock starts, so Node's build does not include the hex conversion a parse would
+do. Each row makes its strings afresh, the lookups' too, so no string comes to a row with the
+hash V8 computed and kept for it in an earlier one. Medians of three runs; no number moved by
+more than 9% between them.
 
 | batch | Rust build | Node build | Rust 3M lookups | Node 3M lookups | Rust bytes an id | Node bytes an id |
 |---|---|---|---|---|---|---|
-| 1 | 459 ms | 396 ms | 386 ms (129 ns each) | 1,123 ms (374 ns) | 24.3 | 77 |
-| 400 | 240 ms | 408 ms | 283 ms (94 ns) | 445 ms (148 ns) | 24.3 | 77 |
-| 100,000 | 149 ms | 396 ms | 204 ms (68 ns) | 625 ms (208 ns) | 28.7 (one batch's scratch kept) | 77 |
-| 400, ids ground to share their first 32 bits | 557 ms | | 1,307 ms (436 ns) | | 24.3 | |
+| 1 | 488 ms | 232 ms | 382 ms (127 ns each) | 1,125 ms (375 ns) | 24.3 | 77.1 |
+| 400 | 244 ms | 225 ms | 287 ms (96 ns) | 979 ms (326 ns) | 24.3 | 77.0 |
+| 100,000 | 150 ms | 224 ms | 205 ms (68 ns) | 1,083 ms (361 ns) | 28.7 (one batch's scratch kept) | 77.0 |
+| 400, ids ground to share their first 32 bits | 503 ms | | 1,297 ms (432 ns) | | 24.3 | |
+
+The first version of this benchmark built the lookups' strings once for all rows and timed
+Node's hex conversion inside its build: it put Node's build at 396 to 408 ms, and its lookups
+after the first row at 445 and 625 ms, from strings whose hashes V8 had kept from the first
+row. Measured fairly, Node builds a Set faster than Rust builds its runs at batches of 1 and
+400 (2.1 and 1.1 times), and Rust looks up 2.9 to 5.3 times faster.
 
 The last row is the worst a pusher can make it: every id in one place of every fan-out table,
 so each lookup is a binary search of each run. A `Set` has no such bound. Without the fan-out
-tables, the first version measured 7.3 s, 3.6 s and 1.7 s for the 3M lookups: 5.9 and 7.8
-times Node's at batches of 1 and 400, past the gate of 5 times the walk's design set.
+tables, the first version measured 7.3 s, 3.6 s and 1.7 s for the 3M lookups: 6.5, 3.7 and 1.6
+times Node's as measured here, so past the gate of 5 times the walk's design set at a batch of
+1. With them, the ground ids cost 1.3 times Node's lookups at a batch of 400.
 
 ## Earlier runs
 
