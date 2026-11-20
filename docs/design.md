@@ -109,8 +109,8 @@ memory, refused before it is trusted".
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | objects no ref move has checked (invariant 1) |
 | `parents` | commit, parent | a clone names its whole history in one recursive query instead of a query per level |
-| `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once |
-| `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied` |
+| `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once by the checks of one mode (`verdictsBy` in `meta` names it; under another mode they are deleted and judged again) |
+| `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy` |
 
 Bodies are read back as `hex(z)`: RivetKit 3.1.1 returns a BLOB as a JS array of numbers.
 
