@@ -87,7 +87,7 @@ enum Verdict {
 }
 
 /// What the crate makes of `body` as a request of `service`, read as grove's store reads it.
-fn crate_verdict(service: Service, body: &[u8]) -> Verdict {
+fn crate_reads(service: Service, body: &[u8]) -> Verdict {
     match service {
         Service::V2 => match read_v2(body, ANY) {
             Err(_) => Verdict::Refused,
@@ -112,7 +112,7 @@ fn crate_verdict(service: Service, body: &[u8]) -> Verdict {
 /// What git's server makes of `body`: refused if it died (git's 128) or hit a `BUG` (it aborts),
 /// which is `Err` with git's stderr; otherwise nothing, or for a v0/v1 fetch a NAK alone or a
 /// pack, or something else.
-fn git_verdict(git: &Git, service: Service, body: &[u8]) -> Result<Verdict, String> {
+fn git_reads(git: &Git, service: Service, body: &[u8]) -> Result<Verdict, String> {
     let (args, env): (&[&str], &[(&str, &str)]) = match service {
         Service::V2 => (
             &["upload-pack", "--stateless-rpc", "."],
@@ -666,9 +666,9 @@ fn reads_what_gits_server_reads_and_refuses_what_it_refuses() {
         let lines: Vec<String> = lines.iter().map(|l| l.replace("$U", &upper)).collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let request = body(&lines, &commit.to_hex());
-        let said = git_verdict(&git, *service, &request);
+        let said = git_reads(&git, *service, &request);
         let theirs = said.clone().unwrap_or(Verdict::Refused);
-        let ours = crate_verdict(*service, &request);
+        let ours = crate_reads(*service, &request);
         let expected = if GROVE_REFUSES.contains(what) {
             Verdict::Refused
         } else {
