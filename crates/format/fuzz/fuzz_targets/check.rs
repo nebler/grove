@@ -18,7 +18,7 @@
 //!
 //! An object names only ids after its own in the pool, so no object is below itself, as with
 //! ids that are hashes. Where the first byte allows it, an object may name any id: then only
-//! that the check ends without a panic is held.
+//! that the check ends without a panic, settled or failed as below itself (`walk.cycle`), is held.
 //!
 //! This file may panic: a panic here is the fuzzer's finding.
 #![no_main]
@@ -406,6 +406,12 @@ fuzz_target!(|data: &[u8]| {
         });
         let said = match walked {
             Ok(said) => said,
+            // An object below itself, which only a graph whose names may go anywhere makes,
+            // fails the walk; any other graph only past the limit.
+            Err(WalkError::Cycle { .. }) if any => {
+                assert_eq!(check.step(1), Err(WalkError::Broken));
+                return;
+            }
             Err(e) => {
                 assert_eq!(e, WalkError::TooLarge { max: max_bytes }, "{e}");
                 assert!(check.bytes() <= max_bytes);
