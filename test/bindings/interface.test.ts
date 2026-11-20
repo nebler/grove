@@ -146,6 +146,15 @@ for (const { name, api } of bindings) {
         ["a check's special file that is a number", () => new api.CheckWalk({ maxBytes: 1 }).kept(Buffer.alloc(40), 5 as never), "StringExpected", toString("Number 5 "), "expected a string"],
         // SAFETY: as above.
         ["a check's blob that is a string", () => new api.CheckWalk({ maxBytes: 1 }).judge(Buffer.alloc(40), "gitmodules", "x" as never), "InvalidArg", "", "expected a Uint8Array"],
+        // A kept verdict is no problem only where it is null or undefined.
+        ...([["x", ""], [5, ""], [{}, ""], [new Uint16Array(1), "expected a Uint8Array"], [new DataView(new ArrayBuffer(1)), ""]] as const).map(([problem, napi]): [string, () => void, string, string, string] => [
+          `a check's kept problem that is ${Object.prototype.toString.call(problem)}`,
+          // SAFETY: as above.
+          () => new api.CheckWalk({ maxBytes: 1 }).kept(Buffer.alloc(40), "gitmodules", problem as never),
+          "InvalidArg",
+          napi,
+          "expected a Uint8Array",
+        ]),
         // SAFETY: as above.
         ["a check's limits without their field", () => new api.CheckWalk({} as never), "InvalidArg", "Missing field `maxBytes`", "maxBytes is missing"],
         // SAFETY: as above.

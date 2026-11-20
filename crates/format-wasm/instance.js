@@ -525,7 +525,8 @@ export function bind(glue, module) {
     }
 
     kept(id, kind, problem) {
-      this.#withTwo(id, problem, (ids, idLength, text, textLength) => this.#check.kept(ids, idLength, named(kind, LONGEST_SPECIAL), text, textLength));
+      // Whether a problem was given, told apart here: `plain` makes null of what is not a Uint8Array, which the Rust refuses only as a problem given.
+      this.#withTwo(id, problem, (ids, idLength, text, textLength) => this.#check.kept(ids, idLength, named(kind, LONGEST_SPECIAL), problem != null, text, textLength));
     }
 
     judge(id, kind, blob) {
@@ -565,7 +566,7 @@ export function bind(glue, module) {
       return callInto(this.#made, () => call(bytes, sizeOf(bytes)));
     }
 
-    /** As `#withBytes`, for an id and a second byte array, which may be absent (null or undefined, handed on as it is): a shared buffer refused in either, the id's first. */
+    /** As `#withBytes`, for an id and a second byte array, which may be absent (null or undefined, handed on as it is; a caller that takes it to be absent says so to the Rust apart): a shared buffer refused in either, the id's first. */
     #withTwo(id, second, call) {
       if (!live(this.#made)) throw gone();
 

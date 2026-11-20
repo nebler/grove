@@ -103,8 +103,10 @@ for (const { name, api } of bindings) {
             answerOf(() => api.hashObject("blob", shrunk(0, 8, 4))),
             answerOf(() => [...api.pkt(shrunk(2, 6, 4))]),
             answerOf(() => void api.readPush({ lines: 10, bytes: 100 }, shrunk(0, 8, 4))),
+            // A kept verdict's text too: not taken for no problem.
+            answerOf(() => new api.CheckWalk({ maxBytes: 1 }).kept(Buffer.from("a".repeat(40)), "gitmodules", shrunk(4, 4, 2))),
           ],
-          Array.from({ length: 6 }, () => ({ code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" })),
+          Array.from({ length: 7 }, () => ({ code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" })),
         ],
         ["a Uint8Array of another realm over a SharedArrayBuffer", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array(new SharedArrayBuffer(1))")), sharedFault(name)],
         [

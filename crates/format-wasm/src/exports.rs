@@ -1029,12 +1029,16 @@ impl CheckWalk {
     }
 
     /// Answers the special file `id` as `kind` with the verdict the store keeps: `problem`'s
-    /// text (UTF-8), or no problem where it is null or undefined.
+    /// text (UTF-8) where one was `given`, or no problem where the caller passed null or
+    /// undefined. The loader tells the two apart, since it hands on what is not a `Uint8Array` as
+    /// null: a problem given that is not one is refused as an argument of the wrong type, as the
+    /// addon refuses it, never taken for no problem.
     pub fn kept(
         &self,
         id: &JsValue,
         len: f64,
         kind: &JsValue,
+        given: bool,
         problem: &JsValue,
         problem_len: f64,
     ) -> Result<(), JsValue> {
@@ -1043,10 +1047,10 @@ impl CheckWalk {
         let kind = special_named(kind)?;
         let mut state = self.entered()?;
         let id = bytes(id, len)?;
-        let problem = if problem.is_undefined() || problem.is_null() {
-            None
-        } else {
+        let problem = if given {
             Some(bytes(problem, problem_len)?)
+        } else {
+            None
         };
 
         check_run(&mut state, |check| {
