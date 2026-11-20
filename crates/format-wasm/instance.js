@@ -7,7 +7,8 @@
 // memory may be in any state. So the
 // call that trapped throws an Error whose code is `wasm.trap`, and the instance is replaced as soon
 // as no call into it is running (a getter or a setter that a call ran can call again, and a call
-// whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned): by
+// whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned, and a
+// new call made meanwhile is refused, `wasm.dead` in words of its own): by
 // the time the outermost call returns, the glue's `__wbg_reset_state` (scripts/build-wasm.sh asks
 // wasm-bindgen for it) has made a fresh instance from the same compiled module and moved the glue's
 // instance id on, so that nothing calls into the dead one again, not even the glue's
@@ -229,9 +230,15 @@ export function bind(glue, module) {
     }
   }
 
-  /** Runs `call` on the current instance, replacing it first if it trapped and replacing it failed. */
+  /**
+   * Runs `call` on the current instance, replacing it first if it trapped and replacing it failed;
+   * refused if it trapped in a call that is still running, which has to return before it is
+   * replaced.
+   */
   function fresh(call) {
     if (dead && depth === 0) replace();
+
+    if (dead) throw fault("wasm.dead", "the WebAssembly instance trapped in a call that is still running, and is replaced when that call returns");
 
     return callInto(generation, call);
   }
@@ -274,40 +281,48 @@ export function bind(glue, module) {
 
       const bytes = plain(data);
 
-      this.#call(() => this.#reader.giveBase(named(kind, LONGEST_KIND), bytes, sizeOf(bytes)), true);
+      this.#charging(() => this.#reader.giveBase(named(kind, LONGEST_KIND), bytes, sizeOf(bytes)));
     }
 
     noBase() {
-      this.#call(() => this.#reader.noBase(), true);
+      this.#charging(() => this.#reader.noBase());
     }
 
     charged() {
-      return live(this.#made) ? this.#call(() => this.#reader.charged(), true) : this.#charged;
+      return live(this.#made) ? this.#charging(() => this.#reader.charged()) : this.#charged;
     }
 
     close() {
       return callInto(this.#made, () => this.#reader.close());
     }
 
+    /** Runs `call` on the reader, then keeps what the reader has charged, whether it returned or threw. */
+    #call(call) {
+      try {
+        return callInto(this.#made, call);
+      } finally {
+        this.#remember();
+      }
+    }
+
     /**
-     * Runs `call` on the reader, and keeps what the reader has charged after it: its answer, if
-     * `answers` it (the binding's giveBase, noBase and charged return it), and otherwise, or if it
-     * threw, what one more call of `charged` says.
+     * Runs `call` on the reader, a call of the binding's that returns what the reader has charged
+     * (giveBase, noBase and charged), and keeps that; if it threw, keeps what the reader says.
      */
-    #call(call, answers = false) {
-      let returned = false;
+    #charging(call) {
+      let charged;
 
       try {
-        const answer = callInto(this.#made, call);
+        charged = callInto(this.#made, call);
+      } catch (e) {
+        this.#remember();
 
-        returned = answers;
-
-        if (answers) this.#charged = answer;
-
-        return answer;
-      } finally {
-        if (!returned) this.#remember();
+        throw e;
       }
+
+      this.#charged = charged;
+
+      return charged;
     }
 
     /** Asks the reader what it has charged, if its instance is live and no other call on it runs. */

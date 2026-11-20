@@ -251,3 +251,33 @@ test("a trap right after a call returned a setter's own WebAssembly.RuntimeError
 
   assert.deepEqual([caught === own, thrown(trap), thrown(() => reader.step(1))], [true, trapped, dead]);
 });
+
+// A new call has made nothing in the dead instance: it is refused for the call still running.
+test("a new export called after a trap while a call into that instance still runs throws wasm.dead in words of its own, and works once that call returns", { skip }, async () => {
+  if (!built) return;
+
+  const { api, trap } = await trapping();
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+  const reader = new api.PackIngest(limits, Buffer.alloc(0));
+  let during: ReturnType<typeof thrown> | "not called" = "not called";
+
+  Object.defineProperty(Object.prototype, "done", {
+    configurable: true,
+    set(value: number) {
+      thrown(trap);
+      during = thrown(() => api.hashObject("blob", blob));
+      Object.defineProperty(this, "done", { value, enumerable: true, writable: true, configurable: true });
+    },
+  });
+
+  try {
+    assert.deepEqual(thrown(() => reader.step(1)), dead);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "done");
+  }
+
+  assert.deepEqual(
+    [during, api.hashObject("blob", blob)],
+    [{ code: "wasm.dead", blame: "host", isLimit: false, message: "the WebAssembly instance trapped in a call that is still running, and is replaced when that call returns" }, blobId],
+  );
+});

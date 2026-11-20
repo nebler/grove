@@ -87,10 +87,12 @@
 //! count of the calls running, the error is the caller's; otherwise, a trap. Between taking a
 //! caller's error and returning it a call allocates nothing, so nothing traps there.
 //!
-//! Every object made from the dead instance throws `wasm.dead` from then on, whatever it is given,
-//! but `charged`, which the loader answers with what the reader said when a call into it last
-//! returned (`give_base` and `no_base` return it; the loader asks after the others). The core has
-//! no input that panics; the test build with feature `trapping` has one export, `trap`, that does.
+//! An export called while such a call still runs throws `wasm.dead` too, saying that it waits for
+//! that call. Every object made from the dead instance throws `wasm.dead` from then on, whatever it
+//! is given, but `charged`, which the loader answers with what the reader said when a call into it
+//! last returned (`give_base` and `no_base` return it; the loader asks after the others). The core
+//! has no input that panics; the test build with feature `trapping` has one export, `trap`, that
+//! does.
 //!
 //! CALLS THAT OVERLAP. A call made on a reader while a call on it runs (from JavaScript the first
 //! ran: a setter on `Object.prototype` for a name a batch's objects get, or for an `Error`'s
