@@ -91,7 +91,7 @@ test("a base refused for its length is never copied in: five unasked bases of 16
 });
 
 // The addon reads a body where it lies; this binding copies it, but only as far as the bound
-// reaches (`bodyReach`): the commands, not the pack after them.
+// reaches (`bodyReach`): the commands and what of the pack lies within that reach, not all of it.
 test("a push's body is copied only as far as its bound reaches: five bodies of 16 MiB of pack after their commands, within a bound of 1 MiB, grow the instance's memory by less than 2 MiB", { skip }, async () => {
   if (!built) return;
 

@@ -207,9 +207,29 @@ for (const { name, api: binding, code } of bindings) {
         ["a line too long to write", () => binding.pkt(Buffer.alloc(65_517)), "pktline.too_long, host"],
         ["side-band packets with no room", () => binding.sideband(1, Buffer.from("x"), 5), "pktline.bad_packet_size, host"],
         ["a band past a byte", () => binding.sideband(256, Buffer.from("x"), 1000), `${code("bad_number")}, host`],
+        // SAFETY: the types say what JavaScript may pass; this passes what it may not.
+        ["side-band data that is no Uint8Array, with no room either: the data is refused first", () => binding.sideband(1, new Int8Array(1) as never, 5), "InvalidArg, no blame"],
       ];
 
       assert.deepEqual(cases.map(([what, call]) => [what, thrown(call)]), cases.map(([what, , want]) => [what, want]));
+    });
+  });
+
+  describe(`${name}: a bound's sizes`, () => {
+    // The shared tests read within a bound both bindings take (ANY); each binding's own limit is here.
+    test("are at most the binding's MAX_SIZE: a bound of it is read within, and one past it is refused as no size", () => {
+      const push = Buffer.concat([pkt(`${ZERO} ${"a".repeat(40)} refs/heads/x\n`), F]);
+      const most = binding.MAX_SIZE;
+
+      assert.deepEqual(
+        [
+          thrown(() => binding.readPush({ lines: most, bytes: most }, push)),
+          thrown(() => binding.readPush({ lines: 10, bytes: most + 1 }, push)),
+          thrown(() => binding.readPush({ lines: most + 1, bytes: 10 }, push)),
+          thrown(() => binding.sideband(1, Buffer.from("x"), most + 1)),
+        ],
+        ["nothing thrown", `${code("bad_number")}, host`, `${code("bad_number")}, host`, `${code("bad_number")}, host`],
+      );
     });
   });
 

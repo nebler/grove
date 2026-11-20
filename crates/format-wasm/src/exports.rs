@@ -440,7 +440,8 @@ pub fn pkt(data: &JsValue, len: f64) -> Result<JsValue, JsValue> {
 
 /// `data` in side-band packets of at most `packet` bytes on `band`, one after another in one
 /// buffer, written by the core. A packet size that leaves no room is refused, as the core refuses
-/// it (its `sideband` of no data), before the data is copied in.
+/// it (its `sideband` of no data), before the data is copied in, and after data that is no
+/// `Uint8Array` is refused, as the addon's glue refuses that before the core sees the size.
 #[wasm_bindgen]
 pub fn sideband(
     band: &JsValue,
@@ -455,12 +456,14 @@ pub fn sideband(
     let band = band_of(band).map_err(|e| thrown(&e))?;
     let packet = size(packet, "packet").map_err(|e| thrown(&e))?;
 
+    let array = uint8_array(data)?;
+
     // The iterator over no data makes no packet: it is the core's check of the size alone.
     pktline::sideband(band, &[], packet)
         .map(drop)
         .map_err(|e| thrown(&e))?;
 
-    let data = bytes(data, len)?;
+    let data = copied(&array, length(len)?)?;
     let packets = pktline::sideband_packets(band, &data, packet).map_err(|e| thrown(&e))?;
 
     Ok(Uint8Array::from(packets.as_slice()).into())

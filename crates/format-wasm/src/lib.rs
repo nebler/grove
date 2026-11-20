@@ -18,9 +18,9 @@
 //! for, the total, the room: [`grove_format::pack::Ingest::give_base_filled`]). A special file is
 //! copied once its length is within what the core reads ([`grove_format::fsck::check_special_len`]).
 //! A request's body is copied only as far as its bound lets the core read it
-//! ([`grove_format::pktline::Bound::reach`], which the loader asks first, `bodyReach`): a push's
-//! commands, not the pack after them; the core reads that much as it reads the whole body (its
-//! tests say so). Data to frame as a pkt-line is copied once its length is within one
+//! ([`grove_format::pktline::Bound::reach`], which the loader asks first, `bodyReach`): of a
+//! push, its commands and no more of the pack after them than the bound's reach, not the whole
+//! pack; the core reads that much as it reads the whole body (its tests say so). Data to frame as a pkt-line is copied once its length is within one
 //! ([`grove_format::pktline::check_encode_len`]), and data for side-band packets once their size
 //! has room (the core's `sideband` of no data). An object to hash or check, a tree, a name, ref
 //! names to match and the refs and HEAD to advertise are copied into a vector the call drops. Each

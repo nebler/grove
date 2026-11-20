@@ -95,8 +95,16 @@ for (const { name, api } of bindings) {
         ["a Uint8Array that follows its buffer's length from where the buffer now ends: no bytes", () => api.hashObject("blob", shrunk(2, undefined, 2)), EMPTY],
         [
           "a Uint8Array its buffer's resize left out of bounds: refused, not read as no bytes",
-          () => [answerOf(() => api.hashObject("blob", shrunk(4, 4, 2))), answerOf(() => api.hashObject("blob", shrunk(4, undefined, 2))), answerOf(() => new api.PackIngest(one, shrunk(4, 0, 2)).step(1))],
-          Array.from({ length: 3 }, () => ({ code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" })),
+          () => [
+            answerOf(() => api.hashObject("blob", shrunk(4, 4, 2))),
+            answerOf(() => api.hashObject("blob", shrunk(4, undefined, 2))),
+            answerOf(() => new api.PackIngest(one, shrunk(4, 0, 2)).step(1)),
+            // From where the buffer still is, to past its end: the engine says its length is 0 too.
+            answerOf(() => api.hashObject("blob", shrunk(0, 8, 4))),
+            answerOf(() => [...api.pkt(shrunk(2, 6, 4))]),
+            answerOf(() => void api.readPush({ lines: 10, bytes: 100 }, shrunk(0, 8, 4))),
+          ],
+          Array.from({ length: 6 }, () => ({ code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" })),
         ],
         ["a Uint8Array of another realm over a SharedArrayBuffer", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array(new SharedArrayBuffer(1))")), sharedFault(name)],
         [
