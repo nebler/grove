@@ -1,10 +1,11 @@
 //! A push's check, kept between calls: [`CheckWalk`]. What needs no JavaScript is in
 //! [`crate::check`].
 
+use super::Call;
 use super::bytes::{bytes, copied, length, uint8_array};
 use super::errors::{INVALID_ARG, STRING_EXPECTED, bad_argument, thrown};
 use super::values::{field, number, special_named};
-use super::{Call, refused};
+use super::walk::refused;
 use crate::walk::{self, Refusal};
 use crate::{Fault, check, js_number, kind_of, size};
 use grove_format::walk::{Check, CheckStep, Keep, Limits, SpecialFound, WalkError};
