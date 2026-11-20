@@ -184,7 +184,7 @@ echo "   Rivet fork: $(echo "$OUT" | field forkMs) ms"
 check "fork returns a token" '[ -n "$FT" ]'
 git clone -q "$(url $FT $R-fork)" f1 2>&1 | tail -2
 check "fork has the source's main" '[ "$(git -C f1 rev-parse HEAD)" = "$MAIN" ]'
-check "defaultBranchOnly: fork has no feature branch" '! git ls-remote "$(url $FT $R-fork)" | grep -q feature'
+check "defaultBranchOnly: fork has no feature branch" 'git ls-remote "$(url $FT $R-fork)" > absent-refs.txt && ! grep -q feature absent-refs.txt'
 OUT=$(api $NS/$R-fork readCommit $MAIN)
 check "defaultBranchOnly: the kept branch's commit reads by id at once" 'echo "$OUT" | grep -q "\"oid\": \"$MAIN\""'
 check "source still has its feature branch" 'git ls-remote "$(url $T $R)" | grep -q refs/heads/feature'
@@ -192,7 +192,7 @@ FEAT=$(git ls-remote "$(url $T $R)" refs/heads/feature | cut -f1); OUT=$(api $NS
 hostile v2-fetch $FEAT > fw.req; post $FT $R-fork upload-pack fw.req -H "git-protocol: version=2" > fw.out
 check "defaultBranchOnly: the dropped branch's commit can't be read by id or fetched from the fork" '[ "$OUT" = null ] && grep -aq "ERR upload-pack: not our ref $FEAT" fw.out'
 OUT=$(api $NS/$R-fork updateRefs "[{\"name\":\"refs/heads/back\",\"expect\":null,\"to\":\"$FEAT\"}]")
-check "defaultBranchOnly: the fork was made without it, so updateRefs to it is refused (missing), no branch" 'echo "$OUT" | grep -q "missing commit $FEAT" && ! git ls-remote "$(url $FT $R-fork)" | grep -q refs/heads/back'
+check "defaultBranchOnly: the fork was made without it, so updateRefs to it is refused (missing), no branch" 'echo "$OUT" | grep -q "missing commit $FEAT" && git ls-remote "$(url $FT $R-fork)" > absent-refs.txt && ! grep -q refs/heads/back absent-refs.txt'
 cd f1 && echo "fork only" > forked.txt && git add -A && git commit -qm "in the fork" && git push -q origin main 2>&1 | tail -2; cd "$W"
 check "push to the fork moves the fork" '[ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$(git -C f1 rev-parse HEAD)" ]'
 check "the source is unchanged" '[ "$(git ls-remote "$(url $T $R)" refs/heads/main | cut -f1)" = "$MAIN" ]'
@@ -206,7 +206,7 @@ git clone -q "$(url $RT $R-ro)" ro 2>&1 | tail -1
 (cd ro && echo x > x && git add x && git commit -qm x && git push -q origin main >../ro.log 2>&1); RC=$?
 check "readOnly fork: clone works, push refused with 403" '[ -d ro/.git ] && [ $RC -ne 0 ] && grep -q 403 ro.log'
 DFT=$(api $NS fork $R $R-def | field token); AFT=$(api $NS fork $R $R-all '{"defaultBranchOnly":false}' | field token)
-check "a fork keeps only the default branch unless told otherwise (Cloudflare's default)" '! git ls-remote "$(url $DFT $R-def)" | grep -q feature && git ls-remote "$(url $AFT $R-all)" | grep -q refs/heads/feature'
+check "a fork keeps only the default branch unless told otherwise (Cloudflare's default)" 'git ls-remote "$(url $DFT $R-def)" > absent-refs.txt && ! grep -q feature absent-refs.txt && git ls-remote "$(url $AFT $R-all)" | grep -q refs/heads/feature'
 ROC=$R-rocreate; ROT=$(api $NS create $ROC '{"readOnly":true}' | field token); OUT=$(api $NS/$ROC commit '{"changes":{"x":"y"},"message":"x"}')
 (git init -q -b main roc && cd roc && echo x > x && git add x && git commit -qm x && git push -q "$(url $ROT $ROC)" main > ../roc.log 2>&1); RC=$?
 check "a repo created read-only refuses the file API's commit and a push (403)" 'echo "$OUT" | grep -q read_only && [ $RC -ne 0 ] && grep -q 403 roc.log'
@@ -231,7 +231,7 @@ CK16=$(api $NS createToken ${CH}16 read 3600 | field plaintext); CK17=$(api $NS 
 check "the clone has the source's refs (a branch, an annotated tag) and history, commit for commit" 'diff <(git ls-remote "$(url $CK16 ${CH}16)") <(git ls-remote "$(url $CK17 ${CH}17)") >/dev/null && [ "$(git ls-remote "$(url $CK17 ${CH}17)" | wc -l)" = 5 ] \
   && git -C chain17 fetch -q origin side && diff <(git -C chain16 rev-list --all) <(git -C chain17 rev-list --all) >/dev/null'
 OUT=$(api $NS fork ${CH}16 ${CH}-one)
-check "a clone keeps only the default branch unless told otherwise, as a fork does" '[ "$(echo "$OUT" | field mode)" = clone ] && ! git ls-remote "$(url $(echo "$OUT" | field token) ${CH}-one)" | grep -q side'
+check "a clone keeps only the default branch unless told otherwise, as a fork does" '[ "$(echo "$OUT" | field mode)" = clone ] && git ls-remote "$(url $(echo "$OUT" | field token) ${CH}-one)" > absent-refs.txt && ! grep -q side absent-refs.txt'
 
 echo "== tokens"
 check "no token: refused with 401" '! git ls-remote "http://127.0.0.1:$P/$NS/$R.git" >nt.log 2>&1 && [ "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$P/$NS/$R.git/info/refs?service=git-upload-pack")" = 401 ]'
@@ -312,12 +312,12 @@ echo "== Cloudflare's limits and error codes"
 LR=$R-lim; OUT=$(api $NS create $LR); LT=$(echo "$OUT" | field token)
 git init -q -b main lim && (cd lim && echo a > a && git add a && git commit -qm a && git push -q "$(url $LT $LR)" main)
 (cd lim && git checkout -qb big && head -c 34000000 /dev/urandom > big.bin && git add big.bin && git commit -qm big && git push "$(url $LT $LR)" big >../lim-file.log 2>&1); RC=$?
-check "a file over 32 MiB: push refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "per file" lim-file.log && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/big'
+check "a file over 32 MiB: push refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "per file" lim-file.log && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/big absent-refs.txt'
 (cd lim && git checkout -q main && git checkout -qb huge && for i in 1 2 3; do head -c 25000000 /dev/urandom > h$i.bin; done && git add h?.bin && git commit -qm huge && git push "$(url $LT $LR)" huge >../lim-push.log 2>&1); RC=$?
-check "a push over 64 MiB: refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "over the limit of 64 MiB" lim-push.log && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/huge'
+check "a push over 64 MiB: refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "over the limit of 64 MiB" lim-push.log && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/huge absent-refs.txt'
 (cd lim && git checkout -q main && awk 'BEGIN { for (i = 1; i <= 50000; i++) { s = i "\n"; printf "blob\nmark :%d\ndata %d\n%s\n", i, length(s), s }
   printf "commit refs/heads/many\ncommitter t <t@t> 0 +0000\ndata 5\nmany\n\n"; for (i = 1; i <= 50000; i++) printf "M 100644 :%d f%d\n", i, i }' | git fast-import --quiet && git push "$(url $LT $LR)" many >../lim-many.log 2>&1); RC=$?
-check "a push of 50,002 objects: refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "over the limit of 50000" lim-many.log && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/many'
+check "a push of 50,002 objects: refused with git's unpack error, no branch" '[ $RC -ne 0 ] && grep -q "over the limit of 50000" lim-many.log && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/many absent-refs.txt'
 check "after the refused pushes the repo still clones and fscks" 'git clone -q "$(url $LT $LR)" lim-clone 2>/dev/null && git -C lim-clone fsck --full --strict >/dev/null 2>&1 && [ "$(git -C lim-clone rev-parse HEAD)" = "$(git -C lim rev-parse main)" ]'
 OUT=$(api $NS create "$(printf "a%.0s" $(seq 64))"); OUT2=$(api $NS create .hidden)
 check "names: 64 characters or a leading dot: INVALID_REPO_NAME (10101)" 'echo "$OUT" | grep -q "INVALID_REPO_NAME.*10101" && echo "$OUT2" | grep -q INVALID_REPO_NAME'
@@ -333,7 +333,7 @@ echo "== hostile input: bounded in memory, refused before it is trusted"
 hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
 STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
 hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out; WHY=$(logline "push refused")
-check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread, the pusher told only that, the reason in the log" 'grep -aq "unpack the pack could not be stored" bomb.out && echo "$WHY" | grep -q "zlib stream makes more than the 1 bytes" && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/bomb'
+check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread, the pusher told only that, the reason in the log" 'grep -aq "unpack the pack could not be stored" bomb.out && echo "$WHY" | grep -q "zlib stream makes more than the 1 bytes" && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/bomb absent-refs.txt'
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
@@ -369,14 +369,14 @@ case $FORMAT in both) BOUND=1680 ;; *) BOUND=700 ;; esac
 H1=$(hwm); echo "   grove's peak memory under $FORMAT: $H0 MiB before, $H1 MiB after, bound $BOUND MiB"
 check "the server stayed up, and its peak memory grew by under $BOUND MiB ($FORMAT)" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt $BOUND ]'
 hostile dangling > dg.req; post $LT $LR receive-pack dg.req > dg.out
-check "a branch at a commit whose tree is missing: refused, no branch" 'grep -aq "ng refs/heads/dangling missing tree 1111" dg.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/dangling'
+check "a branch at a commit whose tree is missing: refused, no branch" 'grep -aq "ng refs/heads/dangling missing tree 1111" dg.out && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/dangling absent-refs.txt'
 hostile on-dangling > od.req; post $LT $LR receive-pack od.req > od.out
-check "a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)" 'grep -aq "ng refs/heads/on-dangling missing tree 1111" od.out && ! git ls-remote "$(url $LT $LR)" | grep -q on-dangling'
+check "a whole commit whose parent is that refused one: refused too (the parent stayed in quarantine)" 'grep -aq "ng refs/heads/on-dangling missing tree 1111" od.out && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q on-dangling absent-refs.txt'
 hostile blob-branch > bb.req; post $LT $LR receive-pack bb.req > bb.out
-check "a branch at a blob: refused" 'grep -aq "ng refs/heads/blobby .* is a blob, not a commit" bb.out && ! git ls-remote "$(url $LT $LR)" | grep -q blobby'
+check "a branch at a blob: refused" 'grep -aq "ng refs/heads/blobby .* is a blob, not a commit" bb.out && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q blobby absent-refs.txt'
 LMAIN=$(git -C lim rev-parse main)
 hostile double-tree "$(git -C lim rev-parse main^{tree})" > dt.req; post $LT $LR receive-pack dt.req > dt.out
-check "a commit with two tree lines (git reads the first, a missing one): refused as malformed, no branch" 'grep -aq "ng refs/heads/double commit .*: missing author line" dt.out && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/double'
+check "a commit with two tree lines (git reads the first, a missing one): refused as malformed, no branch" 'grep -aq "ng refs/heads/double commit .*: missing author line" dt.out && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/double absent-refs.txt'
 DQ=$(grep -ao "commit [0-9a-f]\{40\}" dt.out | head -1 | cut -d" " -f2); hostile v2-fetch "$DQ" > dq.req; post $RQ $LR upload-pack dq.req -H "git-protocol: version=2" > dq.out
 check "the refused commit can't be fetched by id, or read through the file API" 'grep -aq "ERR upload-pack: not our ref $DQ" dq.out && [ "$(api $NS/$LR readCommit $DQ)" = null ]'
 hostile forward 8000 > fw8.req; post $LT $LR receive-pack fw8.req > fw8.out; FWD=$(logline "push stored" | logfield ms)
@@ -385,9 +385,9 @@ echo "   8,000 ref-deltas stored: $FWD ms in pack order, $REV ms last first (sto
 check "8,000 ref-deltas sent last first: resolved in linear time (as fast as in order, within 1.5x)" 'grep -aq "ok refs/tags/reversed" rv.out && [ "$(echo "$STORED" | logfield objects)" = 8001 ] && [ $(( REV * 2 )) -lt $(( FWD * 3 )) ]'
 for ref in refs/heads/a.lock/b refs/heads/x..y; do hostile refname $ref $LMAIN > rn.req; post $LT $LR receive-pack rn.req >> rn.out; done
 (cd lim && git push "$(url $LT $LR)" main:refs/heads/main/child > ../rn-git.log 2>&1)
-check "ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused" '[ "$(grep -ac "invalid ref name" rn.out)" = 2 ] && grep -q "conflicts with refs/heads/main" rn-git.log && ! git ls-remote "$(url $LT $LR)" | grep -q "a.lock\|main/child"'
+check "ref names git refuses (a.lock/b, x..y), and a branch under an existing one (main/child): refused" '[ "$(grep -ac "invalid ref name" rn.out)" = 2 ] && grep -q "conflicts with refs/heads/main" rn-git.log && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q "a.lock\|main/child" absent-refs.txt'
 hostile junk $LMAIN > jk.req; post $LT $LR receive-pack jk.req > jk.out; WHY=$(logline "push refused")
-check "a pack with bytes after its last entry: refused, as git's index-pack does, no branch; the reason in the log" 'grep -aq "unpack the pack could not be stored" jk.out && echo "$WHY" | grep -q "pack has junk at the end" && ! git ls-remote "$(url $LT $LR)" | grep -q refs/heads/junk'
+check "a pack with bytes after its last entry: refused, as git's index-pack does, no branch; the reason in the log" 'grep -aq "unpack the pack could not be stored" jk.out && echo "$WHY" | grep -q "pack has junk at the end" && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/junk absent-refs.txt'
 hostile bad-pkt > bp.req; post $RQ $LR upload-pack bp.req -H "git-protocol: version=2" > bp.out
 check "a pkt-line length of 00zz: git's ERR, not read as a flush" 'grep -aq "ERR upload-pack: bad pkt-line length" bp.out'
 hostile extra-blob $LMAIN > xb.req; post $LT $LR receive-pack xb.req > xb.out; OUT=$(api $NS/$LR info)
@@ -440,13 +440,13 @@ git init -q --bare gm-strict.git && git -C gm-strict.git config receive.fsckObje
 (cd gm && git push -q ../gm-strict.git main > ../gm-git.log 2>&1); GRC=$?
 (cd gm && git push -q "$(url $GMT $GM)" main > ../gm-grove.log 2>&1); RC=$?
 OUT=$(api $NS/$GM commit '{"changes":{".gitmodules":"[submodule \"x\"]\n\turl = --upload-pack=touch /tmp/pwned\n"},"message":"m"}')
-check "a submodule named ../../hooks: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gm-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gm-grove.log && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/main'
-check "a file-API commit of a .gitmodules whose url is an option: INVALID_INPUT, nothing moves" 'echo "$OUT" | grep -q "INVALID_INPUT" && echo "$OUT" | grep -q "disallowed submodule url" && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/main'
+check "a submodule named ../../hooks: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gm-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gm-grove.log && git ls-remote "$(url $GMT $GM)" > absent-refs.txt && ! grep -q refs/heads/main absent-refs.txt'
+check "a file-API commit of a .gitmodules whose url is an option: INVALID_INPUT, nothing moves" 'echo "$OUT" | grep -q "INVALID_INPUT" && echo "$OUT" | grep -q "disallowed submodule url" && git ls-remote "$(url $GMT $GM)" > absent-refs.txt && ! grep -q refs/heads/main absent-refs.txt'
 git init -q -b main gma && (cd gma && mkdir sub && cp ../gm/.gitmodules . && cp .gitmodules sub/.gitattributes && git add -A && git commit -qm "one blob, two names")
 git init -q --bare gma-strict.git && git -C gma-strict.git config receive.fsckObjects true
 (cd gma && git push -q ../gma-strict.git main > ../gma-git.log 2>&1); GRC=$?
 (cd gma && git push -q "$(url $GMT $GM)" main:refs/heads/alias > ../gma-grove.log 2>&1); RC=$?
-check "the same blob as .gitmodules and as sub/.gitattributes: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gma-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gma-grove.log && ! git ls-remote "$(url $GMT $GM)" | grep -q refs/heads/alias'
+check "the same blob as .gitmodules and as sub/.gitattributes: git refuses the push (gitmodulesName), grove too; no branch" '[ $GRC -ne 0 ] && grep -q gitmodulesName gma-git.log && [ $RC -ne 0 ] && grep -q "disallowed submodule name" gma-grove.log && git ls-remote "$(url $GMT $GM)" > absent-refs.txt && ! grep -q refs/heads/alias absent-refs.txt'
 OUT=$(api $NS/$GM commit '{"branch":"plain","changes":{"notes.txt":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"a plain file"}')
 OUT2=$(api $NS/$GM commit '{"branch":"plain","changes":{".gitmodules":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"the same blob as .gitmodules"}')
 check "a blob committed as a plain file, then as .gitmodules: the second commit is refused, the branch stays" '[ -n "$(echo "$OUT" | field commit)" ] && echo "$OUT2" | grep -q "disallowed submodule name" && [ "$(git ls-remote "$(url $GMT $GM)" refs/heads/plain | cut -f1)" = "$(echo "$OUT" | field commit)" ]'

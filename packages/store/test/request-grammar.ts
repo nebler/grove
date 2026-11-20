@@ -278,12 +278,15 @@ export function* changes(request: Request): Generator<Changed> {
  * of what both read (a push's `commands` and `end`; a v2 request's `command`, a fetch's `wants`,
  * `haves`, `done`, `ofs-delta`, `thin-pack` and `include-tag`, an ls-refs' `peel`, `symrefs`,
  * `unborn` and `prefixes`, the refs it lists; a v0 fetch's `wants`, `negotiation`, `ofs-delta`
- * and `framing`); and whether they may charge differently (`charges`).
+ * and `framing`); whether they may charge differently (`charges`); and, where a row's one
+ * difference is known to the letter, what the differing fields must be (`caseAlone`).
  */
 export interface Allowed {
   outcomes?: string[];
   fields?: string[];
   charges?: true;
+  /** The fields differ in the case of their ids alone: the Rust's are the TypeScript's in lowercase. */
+  caseAlone?: true;
 }
 
 const TS_REFUSES = ["refused/read"];
@@ -382,10 +385,10 @@ export const ROWS = new Map<string, Allowed>([
   [FETCH_NUL, { fields: ["done", "thin-pack", "ofs-delta", "include-tag"] }],
   [LS_NUL, { fields: ["peel", "symrefs", "unborn", "prefixes"] }],
   [COMMAND_NUL, { outcomes: TS_REFUSES }],
-  [WANT_UPPER, { fields: ["wants"] }],
+  [WANT_UPPER, { fields: ["wants"], caseAlone: true }],
   [WANT_AFTER, { fields: ["wants"] }],
   [WANT_NOT_ID, { outcomes: RUST_REFUSES }],
-  [HAVE_UPPER, { fields: ["haves"] }],
+  [HAVE_UPPER, { fields: ["haves"], caseAlone: true }],
   [HAVE_AFTER, { fields: ["haves"] }],
   [HAVE_NOT_ID, { outcomes: RUST_REFUSES }],
   [RESPONSE_END, { outcomes: RUST_REFUSES }],
@@ -393,7 +396,7 @@ export const ROWS = new Map<string, Allowed>([
   [LATER_WANT, { fields: ["ofs-delta", "framing"] }],
   // The TypeScript reads the negotiation after no want, and finds done there.
   [NO_WANT, { fields: ["negotiation"], charges: true }],
-  [V0_WANT_UPPER, { fields: ["wants"] }],
+  [V0_WANT_UPPER, { fields: ["wants"], caseAlone: true }],
   [V0_WANT_AFTER, { fields: ["wants", "ofs-delta", "framing"] }],
   [V0_WANT_NOT_ID, { outcomes: RUST_REFUSES }],
   [WANTS_UNFLUSHED, { outcomes: RUST_REFUSES }],

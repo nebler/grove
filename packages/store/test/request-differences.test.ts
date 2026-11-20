@@ -395,7 +395,17 @@ function shallowWrong(kind: Changed["kind"], body: Buffer, without: Buffer): str
 }
 
 /** Each change the grammar makes to each base, and what differs when both read it. */
-const singles = () => BASES.flatMap((base) => [...changes(base)].map((c) => ({ c, differs: differing(reading(typescript, c.kind, c.body), reading(rust(), c.kind, c.body)) })));
+const singles = () =>
+  BASES.flatMap((base) =>
+    [...changes(base)].map((c) => {
+      const [ts, rs] = [reading(typescript, c.kind, c.body), reading(rust(), c.kind, c.body)];
+
+      return { c, ts, rs, differs: differing(ts, rs) };
+    }),
+  );
+
+/** The fields of `differs` in which the Rust's reading is not the TypeScript's in lowercase. */
+const notCaseAlone = (differs: string[], ts: Reading, rs: Reading) => differs.filter((k) => ts.fields[k]?.toLowerCase() !== rs.fields[k]);
 
 const keyOf = (c: Changed) => `${c.kind}, ${c.base}: ${c.section}, ${c.line} ${JSON.stringify(c.text)}, ${c.change}`;
 
@@ -425,7 +435,7 @@ describe("every change the grammar makes to a request git sends, read by the Typ
     let [different, shallow] = [0, 0];
     const wrong: string[] = [];
 
-    for (const { c, differs } of read) {
+    for (const { c, ts, rs, differs } of read) {
       const key = keyOf(c);
       const without = withoutShallowLine(c);
 
@@ -446,6 +456,9 @@ describe("every change the grammar makes to a request git sends, read by the Typ
       if (differs.length > 0 && row === undefined) wrong.push(`${key}: differs in ${differs.join(", ")}, and no row names it`);
       else if (differs.length === 0 && row !== undefined) wrong.push(`${key}: named "${row}", and not read differently`);
       else if (row !== undefined) for (const a of unallowed(differs, [row])) wrong.push(`${key}: differs in ${a}, which "${row}" does not let differ`);
+
+      // A row that lets a field differ lets it differ in any value, but for these, whose one difference is the case of an id.
+      if (row !== undefined && ROWS.get(row)?.caseAlone === true) for (const k of notCaseAlone(differs, ts, rs)) wrong.push(`${key}: ${k} differs in more than its case`);
     }
 
     assert.deepEqual({ changes: read.length, shallow, different, wrong, rows: [...seen].toSorted() }, { changes: 7166, shallow: 325, different: 4758, wrong: [], rows: NAMED });
