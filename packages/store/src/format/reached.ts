@@ -17,7 +17,9 @@ export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
 
 /**
  * The most memory the Rust's walk of one fetch may hold of its own: its ids met, its levels and its
- * scratch space, about 2.6 million commits and tags. A walk past it is refused as a limit, as the
+ * scratch space. How many ids that is depends on the history's shape (measured with the addon):
+ * 2.51 million for a line of commits, 1.27 million where each commit names 8 parents, 1.02
+ * million where the ids all come as refs. A walk past it is refused as a limit, as the
  * meter refuses a request past its own. The TypeScript's walk has no bound of its own but the
  * meter's `reach`, which a walk of commits that each name many parents can pass this before.
  */
