@@ -120,6 +120,25 @@ fn over_history_a_commit_names_its_parents_and_not_its_tree() {
 }
 
 #[test]
+fn over_history_a_parent_or_a_tags_object_in_uppercase_hex_is_followed_as_git_follows_it() {
+    let upper = |body: Vec<u8>| String::from_utf8(body).unwrap().replace("b0b0", "B0B0");
+    let commit_body = upper(commit(T, &[B]));
+    let tag_body = upper(tag(B, "commit"));
+
+    assert!(commit_body.contains("parent B0B0") && tag_body.contains("object B0B0"));
+
+    for (read, body) in [(Read::Commit, commit_body), (Read::Tag, tag_body)] {
+        let mut reach = walk(Scope::History, &[E], A);
+
+        assert_eq!(look(&mut reach, 400), [A]);
+        reach.answer(A, Found::Body(read, body.as_bytes())).unwrap();
+        assert_eq!(look(&mut reach, 400), [B]);
+        finish(&mut reach, &[B]);
+        assert_eq!(reached(&reach, &[B]), [true], "{read:?}");
+    }
+}
+
+#[test]
 fn over_everything_a_commit_names_its_tree_then_its_parents() {
     let mut reach = walk(Scope::Everything, &[], A);
     let body = commit(T, &[B, C]);

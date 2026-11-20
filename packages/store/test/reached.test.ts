@@ -3,9 +3,10 @@
 // want no ref reaches, a tag of a tag, a budget that runs out in the middle of a level, and the
 // two walks of one fetch sharing a nearly spent budget) the two reach the same targets and leave
 // the same on every counter of the meter, and what they reach is written out. Skipped, saying so,
-// until scripts/build-addon.sh has built the addon. And the stored data the two read otherwise,
-// which only a database written by hand holds (a push refuses both): under GROVE_FORMAT=both each
-// is one of the differences docs/development.md lists in its table.
+// until scripts/build-addon.sh has built the addon. A step of large commits, answered in calls of
+// at most RUN_BYTES. And the stored data the two read otherwise, which only a database written by
+// hand holds (a push refuses each), and a walk past the Rust's memory: under GROVE_FORMAT=both
+// each test of them is one of the differences docs/development.md lists in its table.
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +15,7 @@ import { RUN_BYTES } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
 import { type Reached, WALK_BYTES, rustReached, tsReached } from "../src/format/reached.js";
-import { modeOf, walksOf } from "../src/format/switch.js";
+import { bothReached, differences, fsckObject, modeOf, walksOf } from "../src/format/switch.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
@@ -185,6 +186,30 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
     assert.deepEqual(refused, [true, "walk.too_large", "the walk would hold over 4096 bytes"]);
     assert.equal(WALK_BYTES, 64 << 20);
   });
+
+  it("where the TypeScript's walk answers: the same walk, the Rust's past its memory, is a difference under both", async () => {
+    if (!addon) return;
+
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    // 4 KiB stands for WALK_BYTES, which only a history of millions of commits passes. Under
+    // both, the walk goes through the switch's comparison, which logs the difference.
+    const small = rustReached(walksOf(addon), () => {}, 4096);
+    const walk = modeOf(process.env.GROVE_FORMAT) === "both" ? bothReached(tsReached, small, differences) : small;
+    const before = differences.count;
+
+    const outcome = (reached: Reached) =>
+      reached(dbOf(sql), ["1".repeat(40)]).then(
+        (r) => [...r],
+        (e: Error) => [e instanceof LimitError, "code" in e ? e.code : "no code"],
+      );
+
+    assert.deepEqual({ ts: await outcome(tsReached), rust: await outcome(walk) }, { ts: [], rust: [true, "walk.too_large"] });
+    assert.equal(differences.count - before, modeOf(process.env.GROVE_FORMAT) === "both" ? 1 : 0);
+  });
 });
 
 describe("the want/have walk over a level of 1,000 refs", { skip: needsAddon }, () => {
@@ -293,7 +318,7 @@ describe("stored data the two walks read otherwise", () => {
 
     await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/tags/bad', ?)", bad);
 
-    return { repo, first, bad };
+    return { sql, repo, first, bad };
   }
 
   /** git's verdict on a repository whose ref `refs/tags/bad` is at an object of `type` with `body`: `rev-list --all`'s error. */
@@ -333,24 +358,127 @@ describe("stored data the two walks read otherwise", () => {
     }
   }
 
-  it("a ref at a tag without object and type lines, a want below another ref: git's rev-list refuses the repository, the Rust refuses the fetch, the TypeScript passes over the tag", async () => {
+  /**
+   * What each walk makes of a fetch's `want` over `sql`, called directly, so that under `both` no
+   * difference is logged for it: whether it reached the want, or the refusal's code. For the
+   * cases of a row beyond its first, which a fetch through the store tests.
+   */
+  async function walkedDirectly(sql: Sql, want: string): Promise<{ ts: string; rust: string }> {
+    if (!addon) throw new Error("the addon is not built");
+
+    const outcome = (reached: Reached) =>
+      reached(dbOf(sql), [want]).then(
+        (r) => (r.has(want) ? "reached" : "not reached"),
+        (e: Error) => `refused: ${"code" in e ? String(e.code) : e.message}`,
+      );
+
+    return { ts: await outcome(tsReached), rust: await outcome(rustReached(walksOf(addon), () => {})) };
+  }
+
+  const TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+  const commitOf = (...lines: string[]) => Buffer.from(`${lines.join("\n")}\nauthor ${WHO}\ncommitter ${WHO}\n\nm\n`);
+
+  it("a ref at a tag without object and type lines, a want below another ref: git's rev-list refuses the repository, the Rust refuses the fetch, the TypeScript passes over the tag; the same for a tag of a bad type, a space after its type, or CR line ends, which the TypeScript follows", async () => {
     const body = Buffer.from("tag v\n\nm\n");
     const { repo, first, bad } = await withBad("tag", body);
 
+    const others = [
+      `object ${first}\ntype commitx\ntag v\ntagger ${WHO}\n\nm\n`,
+      `object ${first}\ntype commit \ntag v\ntagger ${WHO}\n\nm\n`,
+      `object ${first}\r\ntype commit\r\ntag v\r\ntagger ${WHO}\r\n\r\nm\r\n`,
+    ].map((b) => Buffer.from(b));
+
+    const verdicts = [];
+
+    for (const other of others) {
+      const { sql: otherSql, first: f } = await withBad("tag", other);
+
+      verdicts.push({ git: gitsVerdict("tag", other), push: fsckObject("tag", other) !== null, walks: await walkedDirectly(otherSql, f) });
+    }
+
     assert.deepEqual(
-      { git: gitsVerdict("tag", body), grove: await fetched(repo, first) },
-      { git: "fatal: bad object refs/tags/bad", grove: RUST ? `refused: walk.bad_tag: tag ${bad}: no object and type lines` : "a pack" },
+      { git: gitsVerdict("tag", body), push: fsckObject("tag", body) !== null, grove: await fetched(repo, first) },
+      { git: "fatal: bad object refs/tags/bad", push: true, grove: RUST ? `refused: walk.bad_tag: tag ${bad}: no object and type lines` : "a pack" },
+    );
+    assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walks: { ts: "reached", rust: "refused: walk.bad_tag" } })));
+  });
+
+  /**
+   * git's verdict on a repository of one commit and a ref, `refs/tags/bad`, at an object of `type`
+   * whose body `bodyOf` makes of that commit's id, with no branch: the ids `rev-list --all` lists,
+   * the commit's among them where git follows the bad object to it.
+   */
+  function gitLists(type: "tag" | "commit", bodyOf: (commit: string) => Buffer): string[] {
+    const other = new Git();
+
+    try {
+      other.commit("a");
+
+      const commit = other.run("rev-parse", "HEAD");
+      const id = other.bytes(bodyOf(commit), "hash-object", "-t", type, "--literally", "-w", "--stdin").toString().trim();
+
+      writeFileSync(join(other.dir, ".git/refs/tags/bad"), `${id}\n`);
+      other.run("update-ref", "-d", "refs/heads/main");
+
+      return other.run("rev-list", "--all").split("\n").map((l) => (l === commit ? "the commit" : l === id ? "the bad object" : l));
+    } finally {
+      other.remove();
+    }
+  }
+
+  it("a ref at a commit whose parent line is in uppercase, the want its parent, which no other ref reaches: git and the Rust reach it and send the pack, the TypeScript takes the line for an id no object has; the same for a tag's object line", async () => {
+    const upperCommit = (c: string) => commitOf(`tree ${TREE}`, `parent ${c.toUpperCase()}`);
+    const upperTag = (c: string) => Buffer.from(`object ${c.toUpperCase()}\ntype commit\ntag v\ntagger ${WHO}\n\nm\n`);
+
+    /** A repository whose only ref is at the object `bodyOf` makes of its one commit's id, and that commit. */
+    async function upper(type: "tag" | "commit", bodyOf: (commit: string) => Buffer) {
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
+      const bad = await stored(sql, type, bodyOf(commit));
+
+      await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }]);
+      await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/tags/bad', ?)", bad);
+
+      return { sql, repo, commit };
+    }
+
+    const { repo, commit } = await upper("commit", upperCommit);
+    const tagged = await upper("tag", upperTag);
+
+    assert.deepEqual(
+      {
+        git: gitLists("commit", upperCommit),
+        push: fsckObject("commit", upperCommit(commit)) !== null,
+        grove: await fetched(repo, commit),
+        tag: { git: gitLists("tag", upperTag), push: fsckObject("tag", upperTag(commit)) !== null, walks: await walkedDirectly(tagged.sql, tagged.commit) },
+      },
+      {
+        git: ["the bad object", "the commit"],
+        push: true,
+        grove: RUST ? "a pack" : `refused: no code: not our ref ${commit}`,
+        tag: { git: ["the commit"], push: true, walks: { ts: "not reached", rust: "reached" } },
+      },
     );
   });
 
-  it("a ref at a commit whose parent line is not hex, a want below another ref: git's rev-list refuses the repository, the Rust refuses the fetch, the TypeScript takes the line for an id no object has", async () => {
-    const tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    const body = Buffer.from(`tree ${tree}\nparent ${"z".repeat(40)}\nauthor ${WHO}\ncommitter ${WHO}\n\nm\n`);
+  it("a ref at a commit whose parent line is not hex, a want below another ref: git's rev-list refuses the repository, the Rust refuses the fetch, the TypeScript takes the line for an id no object has; the same for a tree line not hex, a parent line with bytes after its id, or CR line ends", async () => {
+    const body = commitOf(`tree ${TREE}`, `parent ${"z".repeat(40)}`);
     const { repo, first, bad } = await withBad("commit", body);
+    const others = [commitOf(`tree ${"z".repeat(40)}`), commitOf(`tree ${TREE}`, `parent ${first}x`), Buffer.from(commitOf(`tree ${TREE}`).toString().replaceAll("\n", "\r\n"))];
+
+    const verdicts = [];
+
+    for (const other of others) {
+      const { sql: otherSql, first: f } = await withBad("commit", other);
+
+      verdicts.push({ git: gitsVerdict("commit", other), push: fsckObject("commit", other) !== null, walks: await walkedDirectly(otherSql, f) });
+    }
 
     assert.deepEqual(
-      { git: gitsVerdict("commit", body), grove: await fetched(repo, first) },
-      { git: "fatal: bad object refs/tags/bad", grove: RUST ? `refused: walk.bad_commit: commit ${bad}: commit with a bad tree or parent line at 46` : "a pack" },
+      { git: gitsVerdict("commit", body), push: fsckObject("commit", body) !== null, grove: await fetched(repo, first) },
+      { git: "fatal: bad object refs/tags/bad", push: true, grove: RUST ? `refused: walk.bad_commit: commit ${bad}: commit with a bad tree or parent line at 46` : "a pack" },
     );
+    assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walks: { ts: "reached", rust: "refused: walk.bad_commit" } })));
   });
 });

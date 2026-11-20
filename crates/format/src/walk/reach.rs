@@ -45,7 +45,9 @@
 //! be read is [`WalkError::BadTag`], where the TypeScript's `tagTarget` gives nothing and it
 //! passes over the tag; and a parent line that is not an id in hex is
 //! [`WalkError::BadCommit`], where `parseCommit` takes its text for an id no object has. Both
-//! in [`Scope::History`] too, and both only on stored data a push would have refused.
+//! in [`Scope::History`] too, and both only on stored data a push would have refused. And it
+//! reads a parent or a tag's object in uppercase hex, as git does, where the TypeScript takes
+//! the text for an id no object has: also only on stored data a push would have refused.
 //!
 //! In [`Scope::Everything`] it replaces `reachable` in `packages/store/src/gc.ts`, which
 //! decides what garbage collection deletes: so it never ends [`Ask::Done`] having met less
