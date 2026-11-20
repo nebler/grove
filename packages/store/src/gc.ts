@@ -16,7 +16,7 @@
 // mark or the quarantine for the next gc, which starts over.
 import { publish } from "./connected.js";
 import { Db } from "./db.js";
-import type { Mark, Marking, Stored } from "./format/marked.js";
+import { type Mark, type Marking, type Stored, closeAfterError } from "./format/marked.js";
 import type { ObjectType } from "./format/objects.js";
 import { mark as chosenMark } from "./format/switch.js";
 import { unmetered } from "./meter.js";
@@ -69,13 +69,24 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   }
 }
 
-/** The stored objects kept (`reachable`); every other object and delta, with its size (`dead`); and the live ones still in quarantine. */
-async function mark(sql: Sql, d: Db, chosen: Mark): Promise<{ reachable: number; dead: Map<string, number>; toPublish: string[] }> {
+/** What gc's marking came to. */
+interface Marked {
+  /** The stored objects kept. */
+  reachable: number;
+  /** Every other object and delta, with its size. */
+  dead: Map<string, number>;
+  /** The live ones still in quarantine. */
+  toPublish: string[];
+}
+
+/** What `chosen` marks of the database, its marking closed whatever happens. */
+async function mark(sql: Sql, d: Db, chosen: Mark): Promise<Marked> {
   const roots: string[] = [];
 
   for await (const page of pages(sql, PAGES.refs)) for (const r of page) roots.push(r.oid);
 
   const marking: Marking = await chosen(d, roots);
+  let marked: Marked;
 
   try {
     let reachable = 0;
@@ -112,10 +123,15 @@ async function mark(sql: Sql, d: Db, chosen: Mark): Promise<{ reachable: number;
       });
     }
 
-    return { reachable, dead, toPublish };
-  } finally {
-    marking.close();
+    marked = { reachable, dead, toPublish };
+  } catch (e) {
+    closeAfterError([() => marking.close()]);
+    throw e;
   }
+
+  marking.close();
+
+  return marked;
 }
 
 /** The dead in delete batches of at most DELETE_BYTES and DELETE_ROWS. */

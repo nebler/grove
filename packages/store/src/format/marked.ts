@@ -112,6 +112,36 @@ export const tsMark: Mark = async (d, roots) => {
   };
 };
 
+/**
+ * Runs every one of `closes`, whatever each throws, then throws the first error one threw: a
+ * marking that fails to free its walk never keeps the next from being freed.
+ */
+export function closeAll(closes: (() => void)[]): void {
+  let failed: { error: unknown } | undefined;
+
+  for (const close of closes) {
+    try {
+      close();
+    } catch (error) {
+      failed ??= { error };
+    }
+  }
+
+  if (failed) throw failed.error;
+}
+
+/**
+ * Runs every one of `closes`, whatever each throws, for a caller that throws the error that stopped
+ * the marking next: what a close throws never hides it.
+ */
+export function closeAfterError(closes: (() => void)[]): void {
+  try {
+    closeAll(closes);
+  } catch {
+    // The caller's error, which came first, stands.
+  }
+}
+
 /** A stored object to mark, as index.d.ts packs it: its id and its type's byte. */
 const BYTE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
 
@@ -179,7 +209,7 @@ export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxB
 
       counted(walk.work());
     } catch (e) {
-      walk.close();
+      closeAfterError([() => walk.close()]);
       throw e;
     }
 

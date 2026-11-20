@@ -34,7 +34,7 @@ import { type ObjectType, ZERO, hashObject as tsHashObject } from "./objects.js"
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
-import { type Mark, type Marking, type Verdict, rustMark, tsMark } from "./marked.js";
+import { type Mark, type Marking, type Verdict, closeAfterError, closeAll, rustMark, tsMark } from "./marked.js";
 import { type NewWalk, type Reached, rustReached, tsReached } from "./reached.js";
 import { validRefName as tsValidRefName } from "./refname.js";
 import {
@@ -798,12 +798,12 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
     const t = await settled(() => ts(d, roots));
 
     if (t.threw || r.threw) {
-      // The one that marked holds its walk: freed before the other's error is thrown.
-      if (!t.threw) t.value.close();
-
-      if (!r.threw) r.value.close();
-
       if (t.threw !== r.threw) differences.add({ call: "mark", kind: "objects", size: roots.length * 40, ts: shown(t, () => "marks"), rust: shown(r, () => "marks") });
+
+      // The one that marked holds its walk: freed before the other's error is thrown.
+      const held = [r, t].flatMap((o) => (o.threw ? [] : [() => o.value.close()]));
+
+      closeAfterError(held);
 
       throw r.threw ? r.error : t.threw ? t.error : new Error("neither threw");
     }
@@ -835,17 +835,22 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
       });
     };
 
+    /** The gc's one difference, if the two came to any. */
+    const report = () => {
+      const size = (tsKeeps.rows + rustKeeps.rows) * 40;
+
+      if (threw) differences.add({ call: "mark", kind: "objects", size, ts: `${threw.ts}, and until then ${tsKeeps.shown()}`, rust: `${threw.rust}, and until then ${rustKeeps.shown()}` });
+      else if (tsKeeps.rows || rustKeeps.rows) differences.add({ call: "mark", kind: "objects", size, ts: tsKeeps.shown(), rust: rustKeeps.shown() });
+    };
+
     return {
       objects: (page) => asked(page.map((o) => o.oid), (m) => m.objects(page)),
       ids: (oids) => asked(oids, (m) => m.ids(oids)),
       close: () => {
-        rm.close();
-        tm.close();
-
-        if (threw) {
-          differences.add({ call: "mark", kind: "objects", size: (tsKeeps.rows + rustKeeps.rows) * 40, ts: `${threw.ts}, and until then ${tsKeeps.shown()}`, rust: `${threw.rust}, and until then ${rustKeeps.shown()}` });
-        } else if (tsKeeps.rows || rustKeeps.rows) {
-          differences.add({ call: "mark", kind: "objects", size: (tsKeeps.rows + rustKeeps.rows) * 40, ts: tsKeeps.shown(), rust: rustKeeps.shown() });
+        try {
+          closeAll([() => rm.close(), () => tm.close()]);
+        } finally {
+          report();
         }
       },
     };

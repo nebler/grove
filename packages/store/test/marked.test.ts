@@ -786,6 +786,55 @@ describe("a gc whose marking fails writes nothing, as a gc did before the switch
     assert.deepEqual(await refused(() => failing_(), rustMark(fake((s) => new Uint8Array(s.length / 41).fill(2)), () => {})), { came: "refused: Error: the walk gave a verdict of 2", warned: [] });
   });
 
+  describe("a walk whose close throws: every marking is closed, and the first error stands", () => {
+    /** A walk that throws `step`'s error as it steps, if given, and `marks`' as a page is marked, and whose close throws; `closed` counts its closes. */
+    const throwing = (closed: string[], fails: { step?: string; marks?: string }): NewWalk => () => ({
+      tips: () => false,
+      step: () => {
+        if (fails.step) throw new Error(fails.step);
+
+        return "done";
+      },
+      answer: () => {},
+      reached: (ids) => new Uint8Array(ids.length / 40).fill(1),
+      mark: (stored) => {
+        if (fails.marks) throw new Error(fails.marks);
+
+        return new Uint8Array(stored.length / 41).fill(1);
+      },
+      work: () => 0,
+      close: () => {
+        closed.push("rust");
+        throw new Error("close failed");
+      },
+    });
+
+    /** `tsMark`, its closes counted in `closed`. */
+    const watchedTs: (closed: string[]) => Mark = (closed) => async (d, roots) => {
+      const m = await tsMark(d, roots);
+
+      return { ...m, close: () => (closed.push("ts"), m.close()) };
+    };
+
+    for (const [name, fails, chosen, want] of [
+      ["the Rust's walk failing as it steps", { step: "step failed" }, "rust", ["step failed", ["rust"]]],
+      ["under both, the Rust's walk failing as it steps", { step: "step failed" }, "both", ["step failed", ["rust", "ts"]]],
+      ["the Rust's walk failing as a page is marked", { marks: "mark failed" }, "rust", ["mark failed", ["rust"]]],
+      ["under both, the Rust's walk failing as a page is marked", { marks: "mark failed" }, "both", ["mark failed", ["rust", "ts"]]],
+      ["under both, the Rust's walk marking every page", {}, "both", ["close failed", ["rust", "ts"]]],
+    ] as const) {
+      it(name, async () => {
+        const closed: string[] = [];
+        const rustSide = rustMark(throwing(closed, fails), () => {});
+        const marking = chosen === "rust" ? rustSide : bothMark(watchedTs(closed), rustSide, new Differences(() => {}));
+        const came = await refused(() => failing_(), marking);
+
+        // refused makes three stores, each a gc.
+        assert.deepEqual([came?.came, closed], [`refused: Error: ${want[0]}`, [...want[1], ...want[1], ...want[1]]]);
+      });
+    }
+  });
+
   describe("the Rust's", { skip: needsAddon }, () => {
     it("past its memory: a limit of no bytes, standing for GC_WALK_BYTES", async () => {
       assert.deepEqual(await refused(() => failing_(), rust(0)), said("walk.too_large"));
