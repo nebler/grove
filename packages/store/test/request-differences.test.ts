@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { readFetchV1, readFetchV2, readPush } from "../src/format/request.js";
-import { type Requests, modeOf, rustRequests } from "../src/format/switch.js";
+import { type Requests, inForce, rustRequests } from "../src/format/switch.js";
 import { gitHttp } from "../src/git-http.js";
 import { fetchMeter, pushMeter } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
@@ -22,7 +22,7 @@ import { Git } from "./oracle.js";
 import { BASES, type Changed, ROWS, type Request, SHALLOW, changes, rowOf, withoutShallowLine } from "./request-grammar.js";
 import { newRepo, push } from "./repos.js";
 
-const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+const RUST = inForce.mode !== "ts";
 
 const ZERO = "0".repeat(40);
 
@@ -576,7 +576,7 @@ function groveIgnores(c: Changed): string | undefined {
 /** Whether a verdict is a refusal: of the request, or of a ref it names. */
 const refuses = (verdict: string) => verdict === "refused" || verdict.includes("ng ");
 
-describe("a sample of the grammar's requests, a real repository's ids in them, judged by git and answered by the store under rust", { skip: needsAddon || (modeOf(process.env.GROVE_FORMAT) === "rust" ? false : "run under GROVE_FORMAT=rust: under both, its requests would be differences") }, () => {
+describe("a sample of the grammar's requests, a real repository's ids in them, judged by git and answered by the store under rust", { skip: needsAddon || (inForce.mode === "rust" ? false : "run under rust (GROVE_FORMAT=rust, or unset with the addon built): under both, its requests would be differences") }, () => {
   const git = new Git();
   let fetching: Repository;
   let [first, tip] = ["", ""];

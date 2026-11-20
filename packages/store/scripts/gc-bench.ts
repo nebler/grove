@@ -20,7 +20,7 @@ import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
 import { collectGarbage } from "../src/gc.js";
 import { GC_WALK_BYTES, rustMark } from "../src/format/marked.js";
-import { walksOf } from "../src/format/switch.js";
+import { inForce, walksOf } from "../src/format/switch.js";
 import { silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "../test/oracle.js";
@@ -145,7 +145,7 @@ async function run(from: string) {
     silent,
   );
 
-  console.log(JSON.stringify({ mode: process.env.GROVE_FORMAT ?? "ts", ms: Math.round(ms), kept: result.reachable, deleted: result.deleted, heldMiB: Number(((atPages - before) / MIB).toFixed(1)) }));
+  console.log(JSON.stringify({ mode: inForce.mode, ms: Math.round(ms), kept: result.reachable, deleted: result.deleted, heldMiB: Number(((atPages - before) / MIB).toFixed(1)) }));
 }
 
 /**

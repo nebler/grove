@@ -14,7 +14,7 @@ import { collectGarbage } from "../src/gc.js";
 import { GC_WALK_BYTES, type Mark, type Verdict, rustMark, tsMark } from "../src/format/marked.js";
 import { type ObjectType, hashObject } from "../src/format/objects.js";
 import type { NewWalk } from "../src/format/reached.js";
-import { Differences, bothMark, differences, fsckObject, modeOf, walksOf } from "../src/format/switch.js";
+import { Differences, bothMark, differences, fsckObject, inForce, walksOf } from "../src/format/switch.js";
 import type { Log } from "../src/seams.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { type GcOutcome, Repository } from "../src/repository.js";
@@ -27,7 +27,7 @@ const addonBuilt = existsSync(new URL("../../../crates/format-napi/grove-format.
 const addon = addonBuilt ? await import("grove-format-napi") : undefined;
 const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
 
-const MODE = modeOf(process.env.GROVE_FORMAT);
+const MODE = inForce.mode;
 
 const WHO = "t <t@t> 0 +0000";
 

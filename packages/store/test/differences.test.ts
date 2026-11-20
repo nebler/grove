@@ -9,11 +9,11 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { hashObject } from "../src/format/objects.js";
-import { modeOf } from "../src/format/switch.js";
+import { inForce } from "../src/format/switch.js";
 import { type Base, type Judged, base, gitAccepts, pushAccepts, raw, tree } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 
-const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
+const RUST = inForce.mode !== "ts";
 
 /** A tree whose `.gitmodules` (or another name) holds `content`, as latin1. */
 const file = (content: string | Buffer, name = ".gitmodules"): Judged => {
