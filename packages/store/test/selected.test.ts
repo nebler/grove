@@ -12,7 +12,7 @@ import { Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { tsSelected } from "../src/format/selection.js";
 import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
-import { inForce, selectWork, selectsOf } from "../src/format/switch.js";
+import { Differences, bothSelected, inForce, selectWork, selectsOf } from "../src/format/switch.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
@@ -229,5 +229,44 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
     });
 
     assert.deepEqual({ read, returned, failed }, { read: true, returned: true, failed: true });
+  });
+});
+
+describe("both's comparison of a selection past its bound", { skip: needsAddon }, () => {
+  it("runs no TypeScript choice, logs one warning of its own code and no difference, and answers the Rust's", async () => {
+    if (!addon) return;
+
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
+
+    const main = (await repo.refs()).get("refs/heads/main") ?? "";
+    const warnings: string[] = [];
+    const listen = (w: Error) => warnings.push("code" in w ? String(w.code) : w.name);
+    let tsRan = false;
+
+    const ts: Selected = (...args) => {
+      tsRan = true;
+
+      return tsSelected(...args);
+    };
+
+    const differences = new Differences(() => {});
+    const both = bothSelected(ts, rustSelected(selectsOf(addon), () => {}, { keep: true, keepIds: 3 }), differences);
+
+    process.on("warning", listen);
+
+    try {
+      const p = await both(fetchDb(sql), [main], [], { includeTag: false, thin: false });
+      // Five commits, each with a tree of its own and a new blob.
+      const entries = [...p.parts()].flat().length;
+
+      p.close();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual({ entries, tsRan, differences: differences.count, warnings }, { entries: 15, tsRan: false, differences: 0, warnings: ["GROVE_FORMAT_UNCOMPARED"] });
+    } finally {
+      process.off("warning", listen);
+    }
   });
 });
