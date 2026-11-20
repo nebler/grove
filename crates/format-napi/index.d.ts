@@ -219,8 +219,9 @@ export interface WalkLimits {
  * (`walk.too_large`), a body that cannot be read (`walk.bad_commit`, `walk.bad_tag`, the input's),
  * or the caller's misuse (`walk.unasked`, an id not handed out or answered already, and
  * `walk.late_tips`, the host's), which break the walk: from then on every call but `work` and
- * `close` throws `walk.broken`, whatever it is given, an empty page, batch or list of ids too, and
- * `work` says what was done. A batch of answers the core refuses has given the answers before the
+ * `close` throws `walk.broken`, whatever bytes it is given, an empty page, batch or list of ids
+ * too (an argument of the wrong type, or a number of ids that is no size, is still refused as
+ * that, before the walk is asked), and `work` says what was done. A batch of answers the core refuses has given the answers before the
  * bad one, and counted their work (and the bad one's answer, where the walk took it and then could
  * not read or hold its body). Asking what it reached before it is done (`walk.unfinished`) and ids
  * or answers not packed as below (`<binding>.bad_ids`, `<binding>.bad_answers`) change nothing: the

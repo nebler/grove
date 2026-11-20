@@ -271,6 +271,8 @@ for (const { name, api: binding, code } of bindings) {
         ["refs after the walk started", () => asking([ID("c")], [ID("a")]).walk.tips(packed([ID("b")])), { code: "walk.late_tips", blame: "host", isLimit: false, message: "refs handed in after the walk started" }],
         ["what it reached, before it is done", () => asking([ID("c")], [ID("a")]).walk.reached(packed([ID("c")])), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" }],
         ["a step after an error", () => broken().step(400), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
+        // An argument that is no size is refused as that, before the walk is asked, broken or not.
+        ["a step of no size, after an error", () => broken().step(-1), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" }],
         ["what it reached, after an error", () => broken().reached(packed([ID("c")])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["refs after an error", () => broken().tips(packed([])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["an answer after an error", () => broken().answer(missing(ID("a"))), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],

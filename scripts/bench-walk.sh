@@ -7,13 +7,14 @@
 # for each run: the timed walk's wall time; the process's peak resident memory; what the walk held
 # at its last statement, after a forced collection, above the same before it (the heap and external
 # memory in use). And, once, in a process of its own, the Rust's walk's own bytes at their largest,
-# which that heap does not hold. On the machine it runs on; nothing else.
+# which that heap does not hold. On the machine it runs on; nothing else. It ends by building the
+# debug addon again, which the tests expect beside the sources, where the release build went.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 scripts/build-addon.sh --release
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; scripts/build-addon.sh > /dev/null' EXIT
 node --expose-gc --import tsx packages/store/scripts/walk-bench.ts make "$work/walk.db"
 
 echo "Node $(node --version); a walk of the whole history, 51,000 commits"

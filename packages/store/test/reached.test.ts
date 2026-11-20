@@ -14,14 +14,16 @@ import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { RUN_BYTES } from "../src/db.js";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { Db, RUN_BYTES } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
 import { type Reached, WALK_BYTES, rustReached, tsReached } from "../src/format/reached.js";
-import { bothReached, differences, fsckObject, modeOf, walksOf } from "../src/format/switch.js";
+import { answerBytes, bothReached, differences, fsckObject, modeOf, walksOf } from "../src/format/switch.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
-import type { Sql } from "../src/sql.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -424,6 +426,51 @@ describe("a step of large commits", { skip: needsAddon }, () => {
     assert.ok(sizes.every((n) => n <= RUN_BYTES || n === 9_437_329), String(sizes));
   });
 
+  // The sizes of the calls alone would hold for a driver that kept every body first and cut
+  // them into calls after: so the order is watched, a body as the database yields it and an
+  // answer as the walk is given one.
+  it("is answered as the bodies come: no more than 8 bodies are read between two answers, and all but the last answer come before the last body", async () => {
+    if (!addon) return;
+
+    const { sql } = await octopus();
+    const events: string[] = [];
+    const newWalk = walksOf(addon);
+
+    const recorded = rustReached((limits, targets) => {
+      const walk = newWalk(limits, targets);
+
+      return {
+        ...walk,
+        answer: (answers) => {
+          events.push("answer");
+          walk.answer(answers);
+        },
+      };
+    }, () => {});
+
+    // The database, its `objects` saying each body it yields.
+    class Watched extends Db {
+      override async *objects(...items: Parameters<Db["objects"]>) {
+        for await (const o of super.objects(...items)) {
+          events.push("body");
+          yield o;
+        }
+      }
+    }
+
+    const watched = new Watched(sql, meterOf());
+
+    await recorded(watched, ["1".repeat(40)]);
+
+    // The merge is a step of its own (a body, an answer); then the 25 commits, in runs.
+    const runs = events.join(" ").split("answer").map((run) => run.trim().split(" ").filter((e) => e === "body").length);
+    const lastBody = events.lastIndexOf("body");
+    const answersBeforeIt = events.slice(0, lastBody).filter((e) => e === "answer").length;
+
+    assert.ok(runs.every((n) => n <= 8), String(runs));
+    assert.deepEqual({ bodies: events.filter((e) => e === "body").length, early: answersBeforeIt >= 4 }, { bodies: 26, early: true });
+  });
+
   it("reaches what the TypeScript reaches and leaves every counter as it does", async () => {
     const { sql, parents } = await octopus();
     const { ts, rust } = await bothWays(sql, {}, [["1".repeat(40)], [parents[3] ?? ""]]);
@@ -618,3 +665,76 @@ describe("stored data the two walks read otherwise", () => {
     assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walks: { ts: "reached", rust: "refused: walk.bad_commit" } })));
   });
 });
+
+describe("what both counts the kept rows as holding", { skip: needsAddon }, () => {
+  // The bound is on the count, so the count has to be near what is held: measured here on V8's
+  // heap after a collection, while the rows of a whole walk are kept and before the TypeScript's
+  // walk has read any. A history of both shapes: 2,000 commits in a line (a statement a row) under
+  // 4,000 read 400 a statement.
+  it("is within twice what V8 holds for them, more or less", async () => {
+    if (!addon) return;
+
+    setFlagsFromString("--expose-gc");
+
+    // SAFETY: with the flag set, a new context's global `gc` is V8's collector.
+    const collect = runInNewContext("gc") as () => void;
+    const sql = memorySql();
+
+    await newRepo(sql);
+
+    const tree = await stored(sql, "tree", encodeTree([]));
+    const commit = (parents: string[], message: string) => stored(sql, "commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message }));
+    const merges: string[] = [];
+
+    for (let m = 0; m < 10; m++) {
+      const parents: string[] = [];
+
+      for (let i = 0; i < 400; i++) parents.push(await commit([], `${m} ${i}\n`));
+
+      merges.push(await commit(parents, `${m}\n`));
+    }
+
+    let tip = await commit(merges, "top\n");
+
+    for (let i = 0; i < 2000; i++) tip = await commit([tip], `line ${i}\n`);
+
+    await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", tip);
+
+    let counted = 0;
+
+    const counting: Sql = {
+      execute: async <R extends Row = Row>(query: string, ...params: SqlValue[]) => {
+        const rows = await sql.execute<R>(query, ...params);
+
+        if (!query.includes("hex(z)")) counted += answerBytes(query, params, rows);
+
+        return rows;
+      },
+      transaction: (fn) => sql.transaction(fn),
+    };
+
+    const rust = rustReached(walksOf(addon), () => {});
+    const target = ["1".repeat(40)];
+    let held = 0;
+    let start = 0;
+
+    // In the TypeScript walk's place: it runs while the rows are kept.
+    const probe: Reached = () => {
+      collect();
+      held = process.memoryUsage().heapUsed - start;
+
+      return Promise.resolve(new Set<string>());
+    };
+
+    // Once before, so that what a first walk leaves behind is not counted as held.
+    await rust(dbOf(sql), target);
+    collect();
+    start = process.memoryUsage().heapUsed;
+    await bothReached(probe, rust, differences, Number.MAX_SAFE_INTEGER)(dbOf(counting), target);
+
+    const ratio = held / counted;
+
+    assert.ok(counted > 3 << 20 && ratio > 0.5 && ratio < 2, `counted ${counted} bytes, held ${held}: ${ratio.toFixed(2)} times`);
+  });
+});
+

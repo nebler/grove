@@ -626,13 +626,13 @@ const readsBodies = (query: string) => query.includes("hex(z)");
 
 /**
  * The most `both` keeps of the rows the Rust's walk got, to answer the TypeScript's walk with
- * (`Answered`), counted as `rowBytes` counts them. A walk that gets more (a want on a deleted
+ * (`Answered`), counted as `answerBytes` counts them. A walk that gets more (a want on a deleted
  * branch of a large history: about a million rows) is not compared, so that a mode for testing,
- * which end-to-end runs use on the server, does not hold 100 to 200 MiB outside every limit.
+ * which end-to-end runs use on the server, does not hold several hundred MiB outside every limit.
  */
 export const REPLAY_BYTES = 32 << 20;
 
-/** The answers a walk got from the database, by statement and parameters, in the order it got them, and their bytes as `rowBytes` counts them; null once those passed the bound, when none is kept. */
+/** The answers a walk got from the database, by statement and parameters, in the order it got them, and their bytes as `answerBytes` counts them; null once those passed the bound, when none is kept. */
 interface Answered {
   rows: Map<string, Row[][]> | null;
   bytes: number;
@@ -640,15 +640,28 @@ interface Answered {
 
 const statementKey = (query: string, params: SqlValue[]) => JSON.stringify([query, ...params.map(String)]);
 
-/**
- * What a row is counted as holding: 64 bytes for itself and, for each value, 8 and the length of
- * its text. The rows kept are ids, types and sizes (bodies are never kept), so that is near what
- * V8 holds for them.
- */
-function rowBytes(row: Row): number {
-  let n = 64;
+// What V8 holds for a kept answer beside its text, measured on the heap after a collection while
+// the rows of a whole walk were kept: 53.2 MiB for a line of 51,000 commits (one row a statement)
+// and 13.1 MiB for 20,000 commits read 400 a statement. A count of the rows' text alone (64 bytes
+// a row, 8 a value) came to a sixth of the first, and left the statements' keys out.
+const STATEMENT_BYTES = 320;
+const ROW_BYTES = 352;
+const VALUE_BYTES = 32;
 
-  for (const v of Object.values(row)) n += 8 + String(v).length;
+/**
+ * What keeping one answer is counted as holding: for the statement its key and
+ * `STATEMENT_BYTES`, for each row `ROW_BYTES`, and for each value `VALUE_BYTES` and the length
+ * of its text. The rows kept are ids, types and sizes (bodies are never kept). Within a tenth of
+ * what V8 held in both measurements above, which a test holds to within twice.
+ */
+export function answerBytes(query: string, params: SqlValue[], rows: Row[]): number {
+  let n = STATEMENT_BYTES + statementKey(query, params).length;
+
+  for (const row of rows) {
+    n += ROW_BYTES;
+
+    for (const v of Object.values(row)) n += VALUE_BYTES + String(v).length;
+  }
 
   return n;
 }
@@ -664,7 +677,7 @@ const recording =
       if (kept && !readsBodies(query)) {
         const key = statementKey(query, params);
 
-        for (const r of rows) answered.bytes += rowBytes(r);
+        answered.bytes += answerBytes(query, params, rows);
 
         if (answered.bytes > bound) answered.rows = null;
         else kept.set(key, [...(kept.get(key) ?? []), rows]);
