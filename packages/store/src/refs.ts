@@ -1,11 +1,13 @@
 // Ref moves. Every move is compare-and-set, all the moves of one call run in one transaction, and
-// a move lands only on a whole graph (connected.ts).
-import { Graph, type PushedObjects, checkConnected, publish } from "./connected.js";
+// a move lands only on a whole graph (format/checked.ts, through the switch; connected.ts reads
+// and keeps what it needs).
+import { type PushedObjects, publish, storeOf } from "./connected.js";
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { ZERO } from "./format/objects.js";
 import { MAX_REF_NAME, overBytes } from "./format/refname.js";
-import { validRefName } from "./format/switch.js";
+import type { Checked, Checks, NewChecks } from "./format/checked.js";
+import { checks, validRefName } from "./format/switch.js";
 import { markGcNeeded } from "./storage.js";
 
 export { MAX_REF_NAME, overBytes };
@@ -48,22 +50,22 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
 }
 
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
-async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Graph): Promise<{ reason: string } | { checked: string[]; reached: ReadonlySet<string> }> {
-  if (!validRefName(m.name, m.to === null)) return { reason: "invalid ref name" };
+async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks): Promise<Checked> {
+  if (!validRefName(m.name, m.to === null)) return { ok: false, reason: "invalid ref name" };
 
-  if (current !== m.expect) return { reason: "stale info (ref moved)" };
+  if (current !== m.expect) return { ok: false, reason: "stale info (ref moved)" };
 
-  if (m.to === null) return { checked: [], reached: new Set() };
+  if (m.to === null) return { ok: true, checked: [], oldReached: false };
 
   if (current === null) {
     // git keeps refs as files: a new ref can't be where another ref's directory is, or under another ref.
     const dirs = [...m.name.matchAll(/\//g)].slice(1).map((s) => m.name.slice(0, s.index));
     const clash = await tx.clashingRef(dirs, m.name);
 
-    if (clash !== null) return { reason: `conflicts with ${clash}` };
+    if (clash !== null) return { ok: false, reason: `conflicts with ${clash}` };
   }
 
-  return checkConnected(tx, [{ oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }], pushed, graph);
+  return graph.check(storeOf(tx, pushed), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
 }
 
 /**
@@ -71,31 +73,47 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
  * whole; the others are refused, each on its own. Deletions go first, so one call can replace a
  * ref with one under its name. A move that may leave history no ref reaches (a deletion, or a
  * target whose walk never met the old one) marks the repository as needing gc.
- * The moves' checks share one graph, so each object is walked once (connected.ts).
+ * The moves' checks share one graph, so each object is walked once (format/checked.ts), and are
+ * closed when the call ends, however it ends. They are the switch's (`newChecks`: a test hands in
+ * one implementation or another).
  */
-export async function moveRefs(tx: Db, moves: RefMove[], pushed?: PushedObjects): Promise<RefResult[]> {
+export async function moveRefs(tx: Db, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
-  const graph = new Graph();
+  const graph = newChecks();
   let orphans = false;
 
-  for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
-    const current = await tx.ref(m.name);
-    const r = await checkMove(tx, m, current, pushed, graph);
+  try {
+    for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
+      const current = await tx.ref(m.name);
+      const r = await checkMove(tx, m, current, pushed, graph);
 
-    if ("reason" in r) {
-      results.set(m, { name: m.name, ok: false, reason: r.reason });
-      continue;
+      if (!r.ok) {
+        results.set(m, { name: m.name, ok: false, reason: r.reason });
+        continue;
+      }
+
+      await publish(tx, r.checked);
+
+      if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
+      else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);
+
+      if (current !== null && current !== m.to && !r.oldReached) orphans = true;
+
+      results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
+    }
+  } catch (e) {
+    // The call fails, and its transaction is rolled back: the checks are freed, and the error stands.
+    try {
+      graph.close();
+    } catch {
+      // The first error stands.
     }
 
-    await publish(tx, r.checked);
-
-    if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
-    else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);
-
-    if (current !== null && current !== m.to && !r.reached.has(current)) orphans = true;
-
-    results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
+    throw e;
   }
+
+  // A check that cannot be closed fails the call: its transaction is rolled back, and no ref moves.
+  graph.close();
 
   if (orphans) await markGcNeeded(tx);
 

@@ -130,11 +130,12 @@ const FIRST_ROOM = 64 << 10;
  * holds that body twice, as it was inflated and as its record, beside the run.
  */
 export class Answers {
-  readonly #walk: Walk;
+  readonly #walk: Pick<Walk, "answer">;
   #buffer = Buffer.alloc(0);
   #at = 0;
 
-  constructor(walk: Walk) {
+  /** For a walk, or a push's check (checked.ts), whose answers are packed alike. */
+  constructor(walk: Pick<Walk, "answer">) {
     this.#walk = walk;
   }
 
@@ -151,8 +152,15 @@ export class Answers {
     this.#room(41).write(`${oid}b`, this.#at - 41, 41, "latin1");
   }
 
+  /** An object out of quarantine, of `type`, which an earlier push found whole: a push's check alone takes one. */
+  whole(oid: string, type: string) {
+    const letter = type === "commit" ? "c" : type === "tree" ? "r" : type === "tag" ? "t" : "b";
+
+    this.#room(42).write(`${oid}w${letter}`, this.#at - 42, 42, "latin1");
+  }
+
   /**
-   * A body: a commit's, a tree's (gc's walk alone asks for one), or any other object's as a tag's,
+   * A body: a commit's, a tree's (gc's walk and a push's check alone ask for one), or any other object's as a tag's,
    * as the fetch's TypeScript reads any object that is not a commit as a tag.
    */
   body(oid: string, type: string, data: Buffer) {

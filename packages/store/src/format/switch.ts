@@ -38,6 +38,7 @@ import { type ObjectType, ZERO, hashObject as tsHashObject } from "./objects.js"
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
+import { type CheckStore, type Checked, type NewCheck, type NewChecks, rustChecks, tsChecks } from "./checked.js";
 import { type Mark, type Marking, type Verdict, closeAfterError, closeAll, rustMark, tsMark } from "./marked.js";
 import { type NewWalk, type Reached, rustReached, tsReached } from "./reached.js";
 import { validRefName as tsValidRefName } from "./refname.js";
@@ -77,6 +78,7 @@ export type Call =
   | "ingestPack"
   | "reached"
   | "mark"
+  | "check"
   | "fsckObject"
   | "specialFiles"
   | "specialFileProblem"
@@ -636,6 +638,119 @@ export const walksOf =
     };
   };
 
+/** A binding's push check as checked.ts's driver takes it: each call's error made the store's (`translated`). */
+export const checksOf =
+  (binding: Pick<Addon, "CheckWalk">): NewCheck =>
+  (limits) => {
+    const check = rustCall(() => new binding.CheckWalk(limits));
+
+    return {
+      root: (id, mustBe) => rustCall(() => check.root(id, mustBe)),
+      step: (maxIds) => rustCall(() => check.step(maxIds)),
+      answer: (answers) => rustCall(() => check.answer(answers)),
+      specials: () => rustCall(() => check.specials()),
+      kept: (id, kind, problem) => rustCall(() => check.kept(id, kind, problem)),
+      judge: (id, kind, blob) => rustCall(() => check.judge(id, kind, blob)),
+      refusal: () => rustCall(() => check.refusal()),
+      checked: () => rustCall(() => check.checked()),
+      reached: (ids) => rustCall(() => check.reached(ids)),
+      forget: () => rustCall(() => check.forget()),
+      work: () => rustCall(() => check.work()),
+      close: () => rustCall(() => check.close()),
+    };
+  };
+
+/** What a move's check came to, as `both` compares it: the verdict, what leaves quarantine, whether the old target is still reached, and what the meter had left. */
+const checkedShown = (c: Checked, left: Allowance) =>
+  `${c.ok ? `ok, ${c.checked.length} out of quarantine (${c.checked.join(" ") || "none"}), the old target ${c.oldReached ? "" : "not "}reached` : `refused: ${c.reason}`}, ${left.bytes} bytes, ${left.items} items and ${left.reach} of reach left`;
+
+/**
+ * The problems whose TypeScript words name the input at fault after them, and the Rust's do not
+ * (the core's `FsckError` stops before the pusher's bytes): each with what the TypeScript puts
+ * between the words and the input. A refusal of one of these that differs only so is a change of
+ * words, not of verdict (docs/development.md's table of words has a row for each).
+ */
+const WORDED: [string, string][] = [
+  ["bad mode", " "],
+  ["bad name", " "],
+  ["duplicate entry", " "],
+  ["disallowed submodule name", ": "],
+  ["disallowed submodule url", ": "],
+  ["disallowed submodule path", ": "],
+  ["disallowed submodule update setting", ": "],
+];
+
+/** Of two refusals' texts, which of WORDED's problems they differ in alone: the TypeScript's the Rust's with the input after it (which may be empty: a submodule of no name); or none. */
+export function wordedAlone(ts: string, rust: string): string | undefined {
+  return WORDED.find(([words, between]) => rust.endsWith(`: ${words}`) && ts.startsWith(`${rust}${between}`))?.[0];
+}
+
+/** A check's refusal in other words alone, logged with a code of its own: it is no difference, and is not counted with them. */
+const wordingLogged = (d: Difference) =>
+  process.emitWarning(`${d.call}(${d.kind}, ${d.size} bytes): the TypeScript gives ${d.ts}, the Rust ${d.rust}`, { code: "GROVE_FORMAT_WORDING" });
+
+/**
+ * A push's check under `both`: for each move, the TypeScript checks on a meter of its own, with
+ * the request's limits and what it had left (`aside`), and keeps no verdict on a special file; then
+ * the Rust on the request's meter, keeping what it found; each on its own graph of the call. A ref
+ * moves only if both say ok: for this call, as for gc's marking, the stricter answer is used, not
+ * the Rust's, since the walk's verdict is what lets a ref name a graph; what leaves quarantine is
+ * what both checked, and the old target is reached only if both reached it. Where both refuse, the
+ * pusher is told the Rust's text. Where the two differ in any of that, or in what the meter had
+ * left, the difference is counted and both graphs are forgotten, so that a later move of the call
+ * reads again what one of them took out of quarantine and the other did not. A refusal that differs
+ * only in the input the TypeScript names after the problem (WORDED) is no difference: it is logged
+ * with a code of its own, `GROVE_FORMAT_WORDING`, and not counted, and the graphs, which agree, are
+ * kept (docs/development.md's table of words). A check that throws (the storage's error, which
+ * fails the call) is thrown, the Rust's first.
+ */
+export function bothChecks(ts: NewChecks, rust: NewChecks, differences: Differences, reworded: (d: Difference) => void = wordingLogged): NewChecks {
+  return () => {
+    const [tc, rc] = [ts(), rust()];
+
+    return {
+      async check(store: CheckStore, root, old) {
+        const aside = store.aside();
+        const t = await settled(() => tc.check(aside, root, old));
+        const r = await settled(() => rc.check(store, root, old));
+
+        if (r.threw) throw r.error;
+
+        if (t.threw) throw t.error;
+
+        const [tv, rv] = [t.value, r.value];
+        const [ts, rs] = [checkedShown(tv, aside.left()), checkedShown(rv, store.left())];
+
+        if (ts !== rs) {
+          const words = !tv.ok && !rv.ok && checkedShown({ ...tv, reason: "" }, aside.left()) === checkedShown({ ...rv, reason: "" }, store.left()) ? wordedAlone(tv.reason, rv.reason) : undefined;
+          const d = { call: "check" as const, kind: root.type ?? "object", size: 40, ts, rust: rs };
+
+          // A refusal in other words alone: the two agree, and the graphs are kept.
+          if (words !== undefined) reworded(d);
+          else {
+            differences.add(d);
+            tc.forget();
+            rc.forget();
+          }
+        }
+
+        if (!rv.ok) return rv;
+
+        if (!tv.ok) return tv;
+
+        const both = new Set(tv.checked);
+
+        return { ok: true, checked: rv.checked.filter((oid) => both.has(oid)), oldReached: tv.oldReached && rv.oldReached };
+      },
+      forget: () => {
+        tc.forget();
+        rc.forget();
+      },
+      close: () => closeAll([() => rc.close(), () => tc.close()]),
+    };
+  };
+}
+
 /** What a meter has left of each counter. */
 const leftOf = (meter: Meter): Allowance => ({ bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") });
 
@@ -976,6 +1091,20 @@ const countMark = (work: number) => {
 
 /** gc's marking (marked.ts), from the implementation GROVE_FORMAT chose; under `both`, the stricter of the two. */
 export const mark: Mark = addon === undefined ? tsMark : mode === "both" ? bothMark(tsMark, rustMark(walksOf(addon), countMark), differences) : rustMark(walksOf(addon), countMark);
+
+/** The work of every Rust push check this process has closed, which V8 cannot see. */
+let checkedWork = 0;
+
+/** What the Rust's push checks have done so far in this process (`walk::Check::work`); 0 under `ts`. */
+export const checkWork = () => checkedWork;
+
+const countCheck = (work: number) => {
+  checkedWork += work;
+};
+
+/** A push's checks before its refs move (checked.ts), from the implementation GROVE_FORMAT chose; under `both`, a ref moves only if both say ok. */
+export const checks: NewChecks =
+  addon === undefined ? tsChecks : mode === "both" ? bothChecks(tsChecks, rustChecks(checksOf(addon), countCheck), differences) : rustChecks(checksOf(addon), countCheck);
 
 /** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
 export function fsckObject(type: ObjectType, data: Buffer): string | null {

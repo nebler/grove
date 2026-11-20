@@ -1,0 +1,609 @@
+// A push's check before its refs move (format/checked.ts), the TypeScript's against the Rust's,
+// on two copies of one database: for each kind of push (a clone-sized first push, an incremental
+// one on published history, a missing object at each depth, a wrong type, an object fsck refuses,
+// several moves good and bad in each order, special files good, bad and judged already, a push in
+// two steps, a spent meter, bodies past what a push keeps in memory, and more than 400 stored
+// objects to look up in one step) the two give each move the same verdict, publish the same
+// objects, keep the same verdicts on special files, leave the same on each counter of the meter,
+// and issue the same reads in the same order, which `both` cannot see; what each move came to is
+// written out. Where they differ is stated: the Rust's words for a problem stop before the input
+// the TypeScript names after it (`wordedAlone`), it writes the verdicts it keeps once a root is
+// settled rather than as it judges each, and it does not read a special file's verdict or bytes
+// where its blob is missing. Then `both`'s rule, a ref moved only where both say ok, with one side
+// made to disagree; and every way the Rust's check can fail, each failing closed. Skipped, saying
+// so, until scripts/build-addon.sh has built the addon.
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { describe, it } from "node:test";
+import { PushedObjects } from "../src/connected.js";
+import { Db } from "../src/db.js";
+import { type Check, type Checks, type NewCheck, type NewChecks, rustChecks, tsChecks } from "../src/format/checked.js";
+import { type ObjectType, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
+import { Differences, bothChecks, checksOf, differences, inForce, wordedAlone } from "../src/format/switch.js";
+import { compress } from "../src/format/zlib.js";
+import type { Allowance } from "../src/meter.js";
+import { type RefMove, type RefResult, moveRefs } from "../src/refs.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
+import { migrate } from "../src/storage.js";
+import { Git } from "./oracle.js";
+import { meterOf } from "./repos.js";
+import { forkSql, memorySql } from "./sqlite.js";
+
+const addonBuilt = existsSync(new URL("../../../crates/format-napi/grove-format.node", import.meta.url));
+const addon = addonBuilt ? await import("grove-format-napi") : undefined;
+const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
+
+const WHO = "t <t@t> 0 +0000";
+
+type At = "pushed" | "quarantined" | "out";
+
+/** The objects of a database to check, each the push's own, stored in quarantine, or out of it; the verdicts kept; the refs there before. */
+class Objects {
+  readonly all = new Map<string, { type: ObjectType; data: Buffer; at: At }>();
+  readonly kept: [string, "gitmodules" | "gitattributes", string | null][] = [];
+  readonly refs: [string, string][] = [];
+
+  put(type: ObjectType, data: Buffer, at: At = "pushed"): string {
+    const oid = hashObject(type, data);
+
+    this.all.set(oid, { type, data, at });
+
+    return oid;
+  }
+
+  blob(text: string, at: At = "pushed") {
+    return this.put("blob", Buffer.from(text, "latin1"), at);
+  }
+
+  tree(entries: [string, string, string][], at: At = "pushed") {
+    return this.put("tree", encodeTree(entries.map(([mode, name, oid]) => ({ mode, name: Buffer.from(name), oid }))), at);
+  }
+
+  /** A tree of `entries` in the order given, as git's own commands would not write it. */
+  rawTree(entries: [string, string, string][], at: At = "pushed") {
+    return this.put("tree", Buffer.concat(entries.map(([mode, name, oid]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(oid, "hex")]))), at);
+  }
+
+  commit(tree: string, parents: string[] = [], at: At = "pushed", message = "m\n") {
+    return this.put("commit", encodeCommit({ tree, parents, author: WHO, committer: WHO, message }), at);
+  }
+}
+
+/** An id no object has. */
+const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
+
+/** The database `o` describes, and the push's own objects, of which it keeps at most `most` bytes of bodies in memory. */
+async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
+  const sql = memorySql();
+  const d = new Db(sql, meterOf());
+  const pushed = new PushedObjects(most);
+
+  await migrate(d);
+  await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
+
+  for (const [oid, x] of o.all) {
+    if (x.at === "out") await d.run("DELETE FROM quarantine WHERE oid = ?", oid);
+
+    if (x.at === "pushed") pushed.add(oid, x.type, x.data);
+  }
+
+  for (const [oid, kind, problem] of o.kept) await d.run("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
+
+  for (const [name, oid] of o.refs) await d.run("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
+
+  return { sql, pushed };
+}
+
+/** A statement as it was run: its text, then its arguments. */
+type Statement = [string, ...SqlValue[]];
+
+/** `sql`, writing each statement it runs, its text and its arguments, into `log`. */
+const logging = (sql: Sql, log: Statement[]): Sql => ({
+  execute: <R extends Row = Row>(query: string, ...params: SqlValue[]) => {
+    log.push([query, ...params]);
+
+    return sql.execute<R>(query, ...params);
+  },
+  transaction: (fn) => sql.transaction((tx) => fn(logging(tx, log))),
+});
+
+/** What a run of one push's moves came to. */
+interface Run {
+  results: RefResult[];
+  /** What the call threw, or null. */
+  threw: string | null;
+  quarantine: string[];
+  special: [string, string, string | null][];
+  refs: [string, string][];
+  left: Allowance;
+  /** Every statement but the verdicts kept, in order. */
+  reads: Statement[];
+  /** The verdicts kept on special files, in order. */
+  keeps: Statement[];
+}
+
+const KEEP = "INSERT OR REPLACE INTO special";
+
+/** One push's `moves` on a copy of `base`, checked by `checks`, on a meter of `allowance`. */
+async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
+  return runOn(await forkSql(base.sql), base.pushed, moves, checks, allowance);
+}
+
+/** One push's `moves` on `sql`, its own objects `pushed`, as `run`. */
+async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
+  const log: Statement[] = [];
+  const meter = meterOf(allowance);
+  const d = new Db(logging(sql, log), meter);
+  let results: RefResult[] = [];
+  let threw: string | null = null;
+
+  try {
+    results = await d.transaction((tx) => moveRefs(tx, moves, pushed, checks));
+  } catch (e) {
+    threw = e instanceof Error ? e.message : String(e);
+  }
+
+  const column = async (query: string) => (await sql.execute<Row>(query)).map((r) => Object.values(r).map((v) => (v === null ? null : String(v))));
+
+  return {
+    results,
+    threw,
+    quarantine: (await column("SELECT oid FROM quarantine ORDER BY oid")).map(([oid]) => oid ?? ""),
+    special: (await column("SELECT oid, kind, problem FROM special ORDER BY oid, kind")).map(([oid, kind, problem]): [string, string, string | null] => [oid ?? "", kind ?? "", problem ?? null]),
+    refs: (await column("SELECT name, oid FROM refs ORDER BY name")).map(([name, oid]): [string, string] => [name ?? "", oid ?? ""]),
+    left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") },
+    reads: log.filter(([q]) => !q.startsWith(KEEP)),
+    keeps: log.filter(([q]) => q.startsWith(KEEP)),
+  };
+}
+
+/** `ts`'s text in the Rust's words where the two differ in them alone: the TypeScript's `bad mode 100645` is the Rust's `bad mode`. */
+const inRustsWords = (ts: string, rust: string | undefined) => (rust !== undefined && wordedAlone(ts, rust) !== undefined ? rust : ts);
+
+/** A kept problem's text in the Rust's words, as above. */
+const keptInRustsWords = (ts: string | null, rust: string | null | undefined) => (ts === null || rust === undefined || rust === null ? ts : inRustsWords(`x: ${ts}`, `x: ${rust}`).slice(3));
+
+/** A kept problem's text, as a statement holds it. */
+const textOf = (v: SqlValue | undefined) => (v === null || v === undefined ? null : String(v));
+
+/** The TypeScript's run told in the Rust's words, where the two differ in them alone. */
+function inWords(ts: Run, rust: Run): Run {
+  const results = ts.results.map((r, i) => {
+    const other = rust.results[i];
+
+    return r.ok || !other || other.ok ? r : { ...r, reason: inRustsWords(r.reason, other.reason) };
+  });
+
+  const special = ts.special.map(([oid, kind, problem]): [string, string, string | null] => [oid, kind, keptInRustsWords(problem, rust.special.find(([o, k]) => o === oid && k === kind)?.[2])]);
+  const keeps = ts.keeps.map(([q, oid, kind, problem], i): Statement => [q, oid ?? null, kind ?? null, keptInRustsWords(textOf(problem), textOf(rust.keeps[i]?.[3]))]);
+
+  return { ...ts, results, special, keeps };
+}
+
+/** The Rust's checks, counting their work into `into`. */
+function rustOf(into: { work: number }): NewChecks {
+  if (!addon) throw new Error("the addon is not built");
+
+  return rustChecks(checksOf(addon), (w) => {
+    into.work += w;
+  });
+}
+
+/** The same push by the TypeScript and by the Rust, each on a copy of one database, and the Rust's work. */
+async function bothWays(o: Objects, moves: RefMove[], options: { allowance?: Partial<Allowance>; most?: number } = {}) {
+  if (!addon) throw new Error("the addon is not built");
+
+  let work = 0;
+  const base = await database(o, options.most);
+  const ts = await run(base, moves, tsChecks, options.allowance);
+
+  const rust = await run(base, moves, rustChecks(checksOf(addon), (w) => {
+    work += w;
+  }), options.allowance);
+
+  return { ts, rust, work };
+}
+
+/** What each move came to, as a pusher is told it: `ok`, or the reason, ids written `<id>`; or what the call threw. */
+const told = (r: Run) => r.threw ?? r.results.map((m) => `${m.name} ${m.ok ? "ok" : m.reason.replace(/[0-9a-f]{40}/g, "<id>")}`);
+
+const GOOD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = https://example.com/lib\n';
+const BAD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = -x\n';
+
+const branch = (name: string, to: string, expect: string | null = null): RefMove => ({ name: `refs/heads/${name}`, expect, to });
+
+describe("a push's check, the TypeScript's and the Rust's", { skip: needsAddon }, () => {
+  it("a clone-sized first push, from git: every move whole, every object reached out of quarantine, the same reads", { timeout: 60_000 }, async () => {
+    const git = new Git();
+
+    try {
+      git.write(".gitmodules", GOOD_MODULES);
+
+      for (let i = 0; i < 40; i++) {
+        git.write(`src/d${i % 5}/f${i}.txt`, `${i}\n`);
+        git.write("README", `r ${i}\n`);
+        git.commit(`c ${i}`);
+      }
+
+      git.run("tag", "-a", "v1", "-m", "v1", "HEAD~10");
+
+      const o = new Objects();
+
+      for (const [oid, x] of git.objects()) o.all.set(oid, { type: x.type, data: x.data, at: "pushed" });
+
+      const { ts, rust, work } = await bothWays(o, [branch("main", git.run("rev-parse", "HEAD")), { name: "refs/tags/v1", expect: null, to: git.run("rev-parse", "v1") }]);
+
+      assert.deepEqual(rust, inWords(ts, rust));
+      assert.deepEqual(told(ts), ["refs/heads/main ok", "refs/tags/v1 ok"]);
+      // Everything left quarantine but nothing: every object git made is reached.
+      assert.deepEqual(ts.quarantine, []);
+      assert.ok(work > o.all.size, String(work));
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("an incremental push on published history: the walk stops at what is out of quarantine", async () => {
+    const o = new Objects();
+    const old = o.commit(o.tree([["100644", "a", o.blob("a\n", "out")]], "out"), [], "out");
+    const tip = o.commit(o.tree([["100644", "a", o.blob("a\n", "out")], ["100644", "b", o.blob("b\n")]]), [old]);
+
+    o.refs.push(["refs/heads/main", old]);
+
+    const { ts, rust } = await bothWays(o, [branch("main", tip, old)]);
+
+    assert.deepEqual(rust, inWords(ts, rust));
+    assert.deepEqual([told(ts), ts.quarantine], [["refs/heads/main ok"], []]);
+  });
+
+  it("a missing object at each depth: a tree, a parent, a blob, a subtree two below, a tag's object", async () => {
+    const o = new Objects();
+    const deep = o.tree([["40000", "d", o.tree([["40000", "e", o.tree([["100644", "f", nothing(1)]])]])]]);
+
+    const moves = [
+      branch("tree", o.commit(nothing(2))),
+      branch("parent", o.commit(o.tree([]), [nothing(3)])),
+      branch("blob", o.commit(o.tree([["100644", "a", nothing(4)]]))),
+      branch("deep", o.commit(deep)),
+      { name: "refs/tags/t", expect: null, to: o.put("tag", Buffer.from(`object ${nothing(5)}\ntype commit\ntag t\ntagger ${WHO}\n\nm\n`)) },
+    ];
+
+    const { ts, rust } = await bothWays(o, moves);
+
+    assert.deepEqual(rust, inWords(ts, rust));
+    assert.deepEqual(told(ts), ["refs/heads/tree missing tree <id>", "refs/heads/parent missing commit <id>", "refs/heads/blob missing blob <id>", "refs/heads/deep missing blob <id>", "refs/tags/t missing commit <id>"]);
+  });
+
+  it("a wrong type, and an object git's fsck refuses: the Rust's words stop before the input", async () => {
+    const o = new Objects();
+    const blob = o.blob("x\n");
+    const moves = [branch("dir", o.commit(o.tree([["40000", "d", blob]]))), branch("mode", o.commit(o.rawTree([["100645", "a", blob]]))), branch("twice", o.commit(o.rawTree([["100644", "a", blob], ["100644", "a", blob]])))];
+    const { ts, rust } = await bothWays(o, moves);
+
+    assert.deepEqual(rust, inWords(ts, rust));
+    assert.deepEqual([told(ts), told(rust)], [
+      ["refs/heads/dir <id> is a blob, not a tree", "refs/heads/mode tree <id>: bad mode 100645", 'refs/heads/twice tree <id>: duplicate entry "a"'],
+      ["refs/heads/dir <id> is a blob, not a tree", "refs/heads/mode tree <id>: bad mode", "refs/heads/twice tree <id>: duplicate entry"],
+    ]);
+  });
+
+  for (const order of [["good", "bad", "good2"], ["bad", "good", "good2"], ["good2", "bad", "good"]]) {
+    it(`several moves in one push, ${order.join(" then ")}: each judged on its own, on one graph`, async () => {
+      const o = new Objects();
+      const tree = o.tree([["100644", "x", o.blob("x\n")]]);
+      const good = o.commit(tree, [], "pushed", "good\n");
+
+      const tips = new Map([
+        ["good", good],
+        ["bad", o.commit(tree, [nothing(6)], "pushed", "bad\n")],
+        ["good2", o.commit(tree, [good], "pushed", "good2\n")],
+      ]);
+
+      const { ts, rust } = await bothWays(o, order.map((n) => branch(n, tips.get(n) ?? "")));
+
+      assert.deepEqual(rust, inWords(ts, rust));
+      assert.deepEqual(told(ts), order.map((n) => `refs/heads/${n} ${n === "bad" ? "missing commit <id>" : "ok"}`));
+    });
+  }
+
+  it("special files good, bad, and judged already (as whole and as a problem): each verdict kept once, the same", async () => {
+    const o = new Objects();
+    const good = o.blob(GOOD_MODULES);
+    const bad = o.blob(BAD_MODULES);
+    const judgedWhole = o.blob(`${BAD_MODULES}# judged whole\n`);
+    const judgedBad = o.blob(`${GOOD_MODULES}# judged bad\n`);
+
+    o.kept.push([judgedWhole, "gitmodules", null], [judgedBad, "gitmodules", "a problem kept: -x"]);
+
+    const moves = [good, bad, judgedWhole, judgedBad].map((b, i) => branch(`m${i}`, o.commit(o.tree([["100644", ".gitmodules", b], ["100644", ".gitattributes", o.blob(`*.c text\n# ${i}\n`)]]))));
+    const { ts, rust } = await bothWays(o, moves);
+
+    assert.deepEqual(rust, inWords(ts, rust));
+    assert.deepEqual(told(ts), ["refs/heads/m0 ok", "refs/heads/m1 blob <id>: disallowed submodule url: -x", "refs/heads/m2 ok", "refs/heads/m3 blob <id>: a problem kept: -x"]);
+    // Two kept before; each blob new as each name it has, once: four .gitattributes and two .gitmodules.
+    assert.deepEqual([ts.special.length, ts.keeps.length, rust.keeps.length], [8, 6, 6]);
+  });
+
+  it("a push in two steps, its tree first and its .gitmodules after: nothing kept on the missing blob, and the second push reads it", async () => {
+    const o = new Objects();
+    const modules = Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n');
+    const blob = hashObject("blob", modules);
+    const moves = [branch("main", o.commit(o.tree([["100644", ".gitmodules", blob]])))];
+    const base = await database(o);
+    const [tsSql, rustSql] = [await forkSql(base.sql), await forkSql(base.sql)];
+    const work = { work: 0 };
+    const first = { ts: await runOn(tsSql, base.pushed, moves, tsChecks), rust: await runOn(rustSql, base.pushed, moves, rustOf(work)) };
+
+    assert.deepEqual(told(first.ts), ["refs/heads/main missing blob <id>"]);
+    assert.deepEqual([first.ts.special, first.rust.special], [[], []]);
+
+    // The one read the two make otherwise: the TypeScript asks for the verdict and the bytes of a
+    // special file whose blob the walk found missing, and the Rust hands out no such file.
+    const asks = (r: Run) => r.reads.filter(([q]) => q.includes("FROM special") || q.startsWith("SELECT type, size"));
+
+    assert.deepEqual([asks(first.ts).length, asks(first.rust).length], [2, 0]);
+    assert.deepEqual(first.rust, { ...inWords(first.ts, first.rust), reads: first.ts.reads.filter((q) => !asks(first.ts).includes(q)) });
+
+    // The second push brings the blob, on what the first left: its tree and commit in quarantine.
+    const pushed = new PushedObjects();
+
+    pushed.add(blob, "blob", modules);
+
+    for (const sql of [tsSql, rustSql]) await new Db(sql, meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
+
+    const second = { ts: await runOn(tsSql, pushed, moves, tsChecks), rust: await runOn(rustSql, pushed, moves, rustOf(work)) };
+
+    assert.deepEqual(second.rust, inWords(second.ts, second.rust));
+    assert.deepEqual(told(second.ts), ["refs/heads/main blob <id>: disallowed submodule name: ../../hooks"]);
+  });
+
+  it("a spent meter in the middle: the move is refused in the meter's words, its graph forgotten, and the next move walks again", async () => {
+    const o = new Objects();
+    const big = o.tree(Array.from({ length: 200 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
+    const first = o.commit(big, [], "pushed", "1\n");
+    const second = o.commit(o.tree([["100644", "x", o.blob("x\n")]]), [], "pushed", "2\n");
+
+    for (const bytes of [100, 9000, 9600]) {
+      const { ts, rust } = await bothWays(o, [branch("a", first), branch("b", second)], { allowance: { bytes } });
+
+      assert.deepEqual(rust, inWords(ts, rust), String(bytes));
+    }
+
+    const { ts } = await bothWays(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 100 } });
+
+    assert.deepEqual(told(ts), ["a", "b"].map((n) => `refs/heads/${n} the request inflates to over ${100 / 2 ** 20} MiB`));
+  });
+
+  it("a push larger than what it keeps in memory: the bodies past it read back, the same verdicts and reads", async () => {
+    const o = new Objects();
+    let tip = o.commit(o.tree([["100644", "a", o.blob("0\n")]]), [], "pushed", "0\n");
+
+    for (let i = 1; i < 30; i++) tip = o.commit(o.tree([["100644", "a", o.blob(`${i}\n`)]]), [tip], "pushed", `${i}\n`);
+
+    const { ts, rust } = await bothWays(o, [branch("main", tip)], { most: 2000 });
+
+    assert.deepEqual(rust, inWords(ts, rust));
+    assert.deepEqual(told(ts), ["refs/heads/main ok"]);
+    assert.ok(ts.reads.some(([q]) => q.includes("FROM objects o LEFT JOIN quarantine")), "some bodies were read back");
+  });
+
+  it("more than 400 stored objects to look up in one step: a tree of 1,000 blobs in quarantine, one missing", async () => {
+    const o = new Objects();
+    const entries = Array.from({ length: 1000 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(4, "0")}`, i === 777 ? nothing(7) : o.blob(`${i}\n`, "quarantined")]);
+    const { ts, rust } = await bothWays(o, [branch("main", o.commit(o.tree(entries)))]);
+
+    assert.deepEqual(rust, inWords(ts, rust));
+    assert.deepEqual(told(ts), ["refs/heads/main missing blob <id>"]);
+    assert.equal(ts.reads.filter(([q]) => q.includes("FROM objects o LEFT JOIN quarantine")).length, 3);
+  });
+});
+
+describe("where the two differ: the Rust's check past its memory", { skip: needsAddon }, () => {
+  it("where the TypeScript's check answers: the same push, the Rust's past its memory, is refused as a limit, a difference under both", async () => {
+    if (!addon) return;
+
+    const o = new Objects();
+    const tree = o.tree(Array.from({ length: 300 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
+    const moves = [branch("main", o.commit(tree))];
+    // 4 KiB stands for CHECK_BYTES, which only a push of millions of names passes. Under both, the
+    // check goes through the switch's comparison, which logs the difference.
+    const small = rustChecks(checksOf(addon), () => {}, 4096);
+    const checks = inForce.mode === "both" ? bothChecks(tsChecks, small, differences) : small;
+    const base = await database(o);
+    const before = differences.count;
+    const [ts, rust] = [await run(base, moves, tsChecks), await run(base, moves, checks)];
+
+    assert.deepEqual([told(ts), told(rust), rust.refs, rust.quarantine.length], [["refs/heads/main ok"], ["refs/heads/main the walk would hold over 4096 bytes"], [], o.all.size]);
+    assert.equal(differences.count - before, inForce.mode === "both" ? 1 : 0);
+  });
+});
+
+/** One side of `both` that always says `verdict`, closing nothing it did not open. */
+function saying(verdict: { ok: true } | { ok: false; reason: string }): NewChecks {
+  return () => ({
+    check: (_store, root) => Promise.resolve(verdict.ok ? { ok: true, checked: [root.oid], oldReached: true } : verdict),
+    forget: () => {},
+    close: () => {},
+  });
+}
+
+describe("both: a ref moves only if both checks say ok", { skip: needsAddon }, () => {
+  for (const [what, ts, rust, reason] of [
+    ["the TypeScript says ok, the Rust refuses", saying({ ok: true }), saying({ ok: false, reason: "the Rust refuses" }), "the Rust refuses"],
+    ["the Rust says ok, the TypeScript refuses", saying({ ok: false, reason: "the TypeScript refuses" }), saying({ ok: true }), "the TypeScript refuses"],
+  ] as const) {
+    it(`${what}: the ref does not move, nothing is published, and the difference is counted`, async () => {
+      const o = new Objects();
+      const tip = o.commit(o.tree([]));
+      const differences = new Differences(() => {});
+      const r = await run(await database(o), [branch("main", tip)], bothChecks(ts, rust, differences, () => {}));
+
+      assert.deepEqual([told(r), r.refs, r.quarantine.length, differences.count], [[`refs/heads/main ${reason}`], [], 2, 1]);
+    });
+  }
+});
+
+/** A check that counts what was made and closed, through `make`; `fail` makes one call throw. */
+function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefined) {
+  const counts = { made: 0, closed: 0 };
+
+  /** Throws what `fail` says `call` throws. */
+  const at = (call: keyof Check) => {
+    const e = fail?.(call);
+
+    if (e) throw e;
+  };
+
+  const newCheck: NewCheck = (limits) => {
+    const check = make(limits);
+
+    counts.made += 1;
+
+    return {
+      root: (id, mustBe) => (at("root"), check.root(id, mustBe)),
+      step: (maxIds) => (at("step"), check.step(maxIds)),
+      answer: (answers) => (at("answer"), check.answer(answers)),
+      specials: () => (at("specials"), check.specials()),
+      kept: (id, kind, problem) => (at("kept"), check.kept(id, kind, problem)),
+      judge: (id, kind, blob) => (at("judge"), check.judge(id, kind, blob)),
+      refusal: () => (at("refusal"), check.refusal()),
+      checked: () => (at("checked"), check.checked()),
+      reached: (ids) => (at("reached"), check.reached(ids)),
+      forget: () => (at("forget"), check.forget()),
+      work: () => (at("work"), check.work()),
+      close: () => {
+        counts.closed += 1;
+        check.close();
+        at("close");
+      },
+    };
+  };
+
+  return { newCheck, counts };
+}
+
+describe("the Rust's check fails closed", { skip: needsAddon }, () => {
+  /** A push of one branch whose tree names a bad .gitmodules and a file, and a second branch whole. */
+  // And a third, whole, of a tree too large for a lookup to bring with its row, which is read by
+  // a statement of its own. Nothing is kept in memory: each object is looked up.
+  const push = () => {
+    const o = new Objects();
+    const bad = o.commit(o.tree([["100644", ".gitmodules", o.blob(BAD_MODULES)], ["100644", "a", o.blob("a\n")]]), [], "pushed", "bad\n");
+    const good = o.commit(o.tree([["100644", ".gitmodules", o.blob(GOOD_MODULES)]]), [], "pushed", "good\n");
+    const wide = o.commit(o.tree(Array.from({ length: 1000 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(4, "0")}`, o.blob(`${i}\n`)])), [], "pushed", "wide\n");
+
+    return { o, moves: [branch("good", good), branch("bad", bad), branch("wide", wide)] };
+  };
+
+  /** What is left of the push once it ran through `checks`: the refs, what is in quarantine, the verdicts kept. */
+  async function after(checks: NewChecks, sql?: (s: Sql) => Sql) {
+    const { o, moves } = push();
+    const base = await database(o, 0);
+    const fork = await forkSql(base.sql);
+    const d = new Db(sql ? sql(fork) : fork, meterOf());
+    let threw = "nothing";
+    let results: RefResult[] = [];
+
+    try {
+      results = await d.transaction((tx) => moveRefs(tx, moves, base.pushed, checks));
+    } catch (e) {
+      threw = e instanceof Error ? e.message : String(e);
+    }
+
+    const refs = await fork.execute("SELECT name FROM refs");
+    const quarantine = await fork.execute("SELECT oid FROM quarantine");
+    const special = await fork.execute("SELECT oid FROM special");
+
+    return { threw, results: results.map((r) => `${r.name} ${r.ok ? "ok" : r.reason.replace(/[0-9a-f]{40}/g, "<id>")}`), refs: refs.length, quarantine: quarantine.length, special: special.length, objects: o.all.size };
+  }
+
+  it("past its memory limit: the move is refused with the limit's text, nothing of it published or kept, and the check closed", async () => {
+    if (!addon) return;
+
+    const { newCheck, counts } = counting(checksOf(addon));
+    const a = await after(rustChecks(newCheck, () => {}, 64));
+
+    assert.deepEqual(a, { threw: "nothing", results: ["good", "bad", "wide"].map((n) => `refs/heads/${n} the walk would hold over 64 bytes`), refs: 0, quarantine: a.objects, special: 0, objects: a.objects });
+    assert.deepEqual(counts, { made: 3, closed: 3 });
+  });
+
+  // Each a call the first move makes; `reached` and `kept` it does not (a new ref, no verdict kept).
+  for (const call of ["root", "step", "answer", "specials", "judge", "refusal", "checked"] as const) {
+    it(`a walk error at ${call}: the move is refused with its code, the ref does not move, and the check is closed`, async () => {
+      if (!addon) return;
+
+      let thrown = false;
+
+      const { newCheck, counts } = counting(checksOf(addon), (c) => {
+        if (c !== call || thrown) return undefined;
+
+        thrown = true;
+
+        return Object.assign(new Error("on purpose"), { code: "walk.invariant", blame: "host" });
+      });
+
+      const a = await after(rustChecks(newCheck, () => {}));
+
+      // The first move is refused, with nothing of it published or kept; the next two have a
+      // check of their own: the bad one refused, and only its verdicts kept; the wide one moves.
+      assert.deepEqual({ ...a, quarantine: a.quarantine < a.objects }, {
+        threw: "nothing",
+        results: ["refs/heads/good the check could not finish (walk.invariant)", "refs/heads/bad blob <id>: disallowed submodule url", "refs/heads/wide ok"],
+        refs: 1,
+        quarantine: true,
+        special: 1,
+        objects: a.objects,
+      });
+      assert.deepEqual(counts, { made: 2, closed: 2 });
+    });
+  }
+
+  for (const statement of ["SELECT o.oid", "SELECT oid, type, size, hex(z)", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
+    it(`a database error at ${statement}: the push fails, no ref moves, nothing is published or kept, and every check is closed`, async () => {
+      if (!addon) return;
+
+      const { newCheck, counts } = counting(checksOf(addon));
+
+      const failing = (s: Sql): Sql => ({
+        execute: <R extends Row = Row>(q: string, ...p: SqlValue[]) => (q.startsWith(statement) ? Promise.reject(new Error("disk I/O error")) : s.execute<R>(q, ...p)),
+        transaction: (fn) => s.transaction((tx) => fn(failing(tx))),
+      });
+      // The objects not pushed in memory are read back, so each lookup is made.
+
+      const a = await after(rustChecks(newCheck, () => {}), failing);
+
+      assert.deepEqual({ ...a, results: [] }, { threw: "disk I/O error", results: [], refs: 0, quarantine: a.objects, special: 0, objects: a.objects });
+      assert.deepEqual(counts, { made: 1, closed: 1 });
+    });
+  }
+
+  it("a close that throws: the push fails, no ref moves, nothing is published or kept", async () => {
+    if (!addon) return;
+
+    const { newCheck, counts } = counting(checksOf(addon), (c) => (c === "close" ? Object.assign(new Error("no close"), { code: "napi.closed", blame: "host" }) : undefined));
+    const a = await after(rustChecks(newCheck, () => {}));
+
+    assert.deepEqual({ ...a, results: [] }, { threw: "no close", results: [], refs: 0, quarantine: a.objects, special: 0, objects: a.objects });
+    assert.deepEqual(counts, { made: 1, closed: 1 });
+  });
+
+  it("under both, a close that throws on one side still closes the other", async () => {
+    if (!addon) return;
+
+    let closed = 0;
+
+    const side = (): Checks => ({
+      check: () => Promise.resolve({ ok: false, reason: "no" }),
+      forget: () => {},
+      close: () => {
+        closed += 1;
+
+        throw new Error("no close");
+      },
+    });
+
+    const a = await after(bothChecks(side, side, new Differences(() => {}), () => {}));
+
+    assert.deepEqual([a.threw, a.refs, a.special, closed], ["no close", 0, 0, 2]);
+  });
+});

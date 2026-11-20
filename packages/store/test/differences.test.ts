@@ -15,6 +15,10 @@ import { Git } from "./oracle.js";
 
 const RUST = inForce.mode !== "ts";
 
+// Whether a push lands that the Rust takes and the TypeScript refuses: under the Rust alone. Under
+// both a ref moves only where both say ok.
+const RUST_TAKES = inForce.mode === "rust";
+
 /** A tree whose `.gitmodules` (or another name) holds `content`, as latin1. */
 const file = (content: string | Buffer, name = ".gitmodules"): Judged => {
   const data = Buffer.isBuffer(content) ? content : raw(content);
@@ -51,7 +55,7 @@ describe("pushes the TypeScript and the Rust judge differently", () => {
     it(`.gitmodules, ${what}: git accepts it, as the Rust does; the TypeScript refuses it`, async () => {
       const o = file(content);
 
-      assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: RUST });
+      assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: RUST_TAKES });
     });
   }
 });

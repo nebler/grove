@@ -2,21 +2,21 @@
 // the blocks of grove-store's code a request runs, as V8's precise coverage counts them. A loop's
 // body counts once a turn, so work that grows faster than its input shows here at any load. What
 // the Rust does V8 cannot count: where a walk runs in the Rust (GROVE_FORMAT=rust or both), its own
-// count of its work (`walkWork` for a fetch's, `markWork` for gc's, the core's `Reach::work`) is
-// held to the same bound.
+// count of its work (`walkWork` for a fetch's, `markWork` for gc's, the core's `Reach::work`;
+// `checkWork` for a push's check, the core's `Check::work`) is held to the same bound.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
 import { deflateSync } from "node:zlib";
 import { encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { inForce, markWork, walkWork } from "../src/format/switch.js";
+import { checkWork, inForce, markWork, walkWork } from "../src/format/switch.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
 import { fetchInto, newRepo } from "./repos.js";
 
 const WHO = "t <t@t> 0 +0000";
 
-// Whether a fetch's want/have walk and gc's marking run in the Rust, where V8 cannot count them.
+// Whether a fetch's want/have walk, gc's marking and a push's check run in the Rust, where V8 cannot count them.
 const RUST = inForce.mode !== "ts";
 
 // On from the start: V8 counts blocks only in functions compiled after it is.
@@ -67,24 +67,73 @@ function brokenCommits(commits: number, entries: number) {
 
 describe("work per byte of hostile input", () => {
   it("a push's check walks each object once: 1,000 refused ref commands on one tree of 20,000 entries cost about what one does", { timeout: 120_000 }, async () => {
-    const { objects, tips } = brokenCommits(1000, 20_000);
-    const p = packOf(objects);
-
-    const push = async (n: number) => {
+    const push = async (n: number, entries: number) => {
+      const { objects, tips } = brokenCommits(1000, entries);
+      const p = packOf(objects);
       const repo = await newRepo();
+      const before = checkWork();
       const { value, blocks } = await counted(() => repo.receive(p, tips.slice(0, n).map((to, i) => ({ name: `refs/heads/b${i}`, expect: null, to }))));
 
       assert.equal(value.results.length, n);
       assert.ok(value.results.every((r) => !r.ok));
 
-      return blocks;
+      return { blocks, work: checkWork() - before };
     };
 
-    const one = await push(1);
-    const many = await push(1000);
+    const one = await push(1, 20_000);
+    const many = await push(1000, 20_000);
 
-    // Each command beyond the first costs its ref's lookups, not another walk of the tree.
-    assert.ok(many < 2 * one, `${one} blocks for 1 command, ${many} for 1,000`);
+    if (!RUST) {
+      // Each command beyond the first costs its ref's lookups, not another walk of the tree.
+      assert.ok(many.blocks < 2 * one.blocks, `${one.blocks} blocks for 1 command, ${many.blocks} for 1,000`);
+      assert.deepEqual([one.work, many.work], [0, 0]);
+
+      return;
+    }
+
+    // The Rust walks the tree once, and each command beyond the first costs its root, its commit
+    // and its two names.
+    assert.ok(many.work < 2 * one.work, `the Rust's work: ${one.work} for 1 command, ${many.work} for 1,000`);
+
+    // What its driver does for each command does not grow with the tree: 1,000 commands on it
+    // cost the JavaScript about what they cost on a tree of 2 entries, and one walk of it (the
+    // TypeScript's, under both).
+    const small = await push(1000, 2);
+
+    assert.ok(many.blocks < 1.5 * small.blocks + one.blocks, `${many.blocks} blocks for 1,000 commands on 20,000 entries, ${small.blocks} on 2, ${one.blocks} for one`);
+  });
+
+  it("a push's check of a tree naming one subtree twice at every level is a walk of its trees: 2^30 paths cost twice what 2^15 do", { timeout: 120_000 }, async () => {
+    const push = async (levels: number) => {
+      const blob = Buffer.from("x\n");
+      let tree = encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: hashObject("blob", blob) }]);
+      const trees = [tree];
+
+      for (let i = 0; i < levels; i++) {
+        const oid = hashObject("tree", tree);
+
+        tree = encodeTree([{ mode: "40000", name: Buffer.from("a"), oid }, { mode: "40000", name: Buffer.from("b"), oid }]);
+        trees.push(tree);
+      }
+
+      const commit = encodeCommit({ tree: hashObject("tree", tree), parents: [], author: WHO, committer: WHO, message: "deep\n" });
+      const p = packOf([["commit", commit], ...trees.map((t): [keyof typeof PACK_KIND, Buffer] => ["tree", t]), ["blob", blob]]);
+      const repo = await newRepo();
+      const before = checkWork();
+      const { value, blocks } = await counted(() => repo.receive(p, [{ name: "refs/heads/main", expect: null, to: hashObject("commit", commit) }]));
+
+      assert.ok(value.results.every((r) => r.ok));
+
+      return { blocks, work: checkWork() - before };
+    };
+
+    const half = await push(15);
+    const whole = await push(30);
+
+    assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
+
+    if (RUST) assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
+    else assert.deepEqual([half.work, whole.work], [0, 0]);
   });
 
   it("a fetch's negotiation is linear: two unrelated histories whose dates lie, at two sizes", { timeout: 120_000 }, async () => {
