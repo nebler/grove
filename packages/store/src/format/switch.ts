@@ -14,9 +14,9 @@ import { type ObjectType, type RawEntry, ZERO, rawEntries, hashObject as tsHashO
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
-import { type CheckStore, type Checked, type NewCheck, type NewChecks, rustChecks, tsChecks } from "./checked.js";
+import { type CheckStore, type Checked, type NewChecks, rustChecks, tsChecks } from "./checked.js";
 import { type Mark, type Marking, type Verdict, closeAfterError, closeAll, rustMark, tsMark } from "./marked.js";
-import { type NewWalk, type Reached, rustReached, tsReached } from "./reached.js";
+import { type Reached, rustReached, tsReached } from "./reached.js";
 import { validRefName as tsValidRefName } from "./refname.js";
 import {
   type AdvertisedRef,
@@ -47,6 +47,7 @@ import {
   differences,
 } from "./switch/both.js";
 import { type Addon, started, inForce } from "./switch/mode.js";
+import { NO_LIMIT_BYTES, bytesLimit, objectsLimit, translated, rustCall, asBuffer, walksOf, checksOf } from "./switch/rust.js";
 
 export type { Call, Difference } from "./switch/both.js";
 
@@ -55,6 +56,8 @@ export { Differences, both, differences } from "./switch/both.js";
 export type { Mode, InForce } from "./switch/mode.js";
 
 export { modeOf, formatShown, inForce } from "./switch/mode.js";
+
+export { translated, walksOf, checksOf } from "./switch/rust.js";
 
 const mode = inForce.mode;
 const addon = started.addon;
@@ -83,12 +86,6 @@ export function sameProblem(ts: string | null, rust: string | null): boolean {
 
 const problemShown = (p: string | null) => p ?? "no problem";
 
-/** The most a JavaScript number counts exactly: what the store's "no limit" (Infinity) becomes for the core, which takes no infinity. */
-const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
-
-/** The most entries a pack's header can count: the store's "no limit" on objects. */
-const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
-
 /**
  * What a step of the Rust's reading costs at most, its objects' bytes kept and inflated (or one
  * object): 8 MiB, the size at which receive.ts cuts its transactions (BATCH_BYTES). The two count
@@ -96,19 +93,6 @@ const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
  * also what each object inflates to, so a step hands on at most a transaction's worth, often less.
  */
 const STEP_BYTES = 8 << 20;
-
-/**
- * A store's setting as the core takes it. The addon refuses a limit that is not a whole number,
- * or past what its field holds (napi.bad_number), and stays strict. A fraction is floored here:
- * every size and count the store compares with a limit is a whole number, so one is within 2.5
- * exactly when it is within 2, as the TypeScript finds it. A setting larger than the core takes,
- * Infinity included, is clamped to the largest it takes, which no read can reach: no JavaScript
- * number counts bytes exactly past 2^53 - 1, and no pack's header counts more than 2^32 - 1
- * objects. A negative or NaN setting is left for the addon to refuse.
- */
-const bytesLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_BYTES);
-
-const objectsLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_OBJECTS);
 
 /**
  * The core's limits for a read with the store's `limits` and `meter`, so that the same pushes are
@@ -125,40 +109,6 @@ export function coreLimits(limits: PackLimits, meter: Meter) {
     maxBaseBytes: BASE_BYTES,
   };
 }
-
-/**
- * An error the addon threw as the store's own, as the TypeScript's would be, by whose fault the
- * core says it is (`blame`): a limit's, a LimitError; the pusher's input, an InputError; each
- * with the Rust's message and its `code`. The host's own (memory the host could not give, a
- * panic, a reader thrown away after one, an invariant the core found broken, zlib failing to
- * compress, a value the addon could not take), whatever code it travels under, stays the addon's
- * Error, which a push reports as a pack that could not be stored and logs. napi's own errors,
- * for an argument of the wrong type (`InvalidArg`, `StringExpected`), have no `blame`: they are a
- * bug of this store, never the pusher's input, and are thrown as they are.
- */
-export function translated(error: Error): Error {
-  if (!("code" in error) || !("blame" in error)) return error;
-
-  const code = String(error.code);
-
-  if (error.blame === "limit") return Object.assign(new LimitError(error.message, { cause: error }), { code });
-
-  if (error.blame === "input") return Object.assign(new InputError(error.message, { cause: error }), { code });
-
-  return error;
-}
-
-/** Runs a call into the addon, throwing what it throws as the store's error. */
-function rustCall<T>(call: () => T): T {
-  try {
-    return call();
-  } catch (e) {
-    throw translated(e instanceof Error ? e : new Error(String(e)));
-  }
-}
-
-/** A view of `bytes` as a Buffer, not a copy. */
-const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 /**
  * Lets Node's event loop turn. The addon's constructor (the first pass) and each step run without
@@ -456,50 +406,6 @@ function rustProblem(check: () => void): string | null {
     throw error;
   }
 }
-
-/**
- * A binding's walks as reached.ts's driver takes them: each call's error made the store's
- * (`translated`), so that a walk past its memory is a LimitError, and a stored commit or tag it
- * cannot read an InputError with the core's code (`walk.bad_commit`, `walk.bad_tag`), which refuses
- * that fetch with git's ERR line, as a limit does.
- */
-export const walksOf =
-  (binding: Pick<Addon, "ReachWalk">): NewWalk =>
-  (limits, targets, scope) => {
-    const walk = rustCall(() => new binding.ReachWalk(limits, targets, scope));
-
-    return {
-      tips: (page) => rustCall(() => walk.tips(page)),
-      step: (maxIds) => rustCall(() => walk.step(maxIds)),
-      answer: (answers) => rustCall(() => walk.answer(answers)),
-      reached: (ids) => rustCall(() => walk.reached(ids)),
-      mark: (stored) => rustCall(() => walk.mark(stored)),
-      work: () => rustCall(() => walk.work()),
-      close: () => rustCall(() => walk.close()),
-    };
-  };
-
-/** A binding's push check as checked.ts's driver takes it: each call's error made the store's (`translated`). */
-export const checksOf =
-  (binding: Pick<Addon, "CheckWalk">): NewCheck =>
-  (limits) => {
-    const check = rustCall(() => new binding.CheckWalk(limits));
-
-    return {
-      root: (id, mustBe) => rustCall(() => check.root(id, mustBe)),
-      step: (maxIds) => rustCall(() => check.step(maxIds)),
-      answer: (answers) => rustCall(() => check.answer(answers)),
-      specials: () => rustCall(() => check.specials()),
-      kept: (id, kind, problem) => rustCall(() => check.kept(id, kind, problem)),
-      judge: (id, kind, blob) => rustCall(() => check.judge(id, kind, blob)),
-      refusal: () => rustCall(() => check.refusal()),
-      checked: () => rustCall(() => check.checked()),
-      reached: (ids) => rustCall(() => check.reached(ids)),
-      forget: () => rustCall(() => check.forget()),
-      work: () => rustCall(() => check.work()),
-      close: () => rustCall(() => check.close()),
-    };
-  };
 
 /** What a move's check came to, as `both` compares it: the verdict, what leaves quarantine, whether the old target is still reached, and what the meter had left. */
 const checkedShown = (c: Checked, left: Allowance) =>
