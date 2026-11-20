@@ -29,4 +29,5 @@ export const {
   PackIngest,
   ReachWalk,
   CheckWalk,
+  SelectWalk,
 } = api;

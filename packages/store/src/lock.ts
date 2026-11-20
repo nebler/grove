@@ -86,53 +86,59 @@ export class Lock {
 }
 
 /**
- * `chunks`, calling `release` once it ends, fails or is returned, or once nobody has asked for its
- * next chunk for `idleMs` (counted from now, so a stream never read is released too): a client
- * that stops reading must not keep gc waiting. After the timeout, the next read fails.
+ * A stream of what `make` yields, which runs `end` once as it ends, fails or is returned or thrown
+ * into: before its first read too, when a generator ends without running its body, `finally`
+ * included. `make` is not called for a stream ended unread, and a read after it finds it over.
+ * Where the stream fails and `end` fails too, the stream's error stands.
  */
-export function heldUntilRead(chunks: AsyncGenerator<Buffer>, release: Release, idleMs: number): AsyncGenerator<Buffer> {
-  let idle = false;
+export function endsOnReturn<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
+  let ended: Promise<void> | undefined;
 
-  const abort = () => {
-    idle = true;
-    void chunks.return(undefined).then(release, release);
+  /** `end`, once however often it is asked; its error is thrown unless another is already on its way. */
+  const finish = async (failing: boolean) => {
+    try {
+      await (ended ??= Promise.resolve().then(end));
+    } catch (e) {
+      if (!failing) throw e;
+    }
   };
 
-  let timer = setTimeout(abort, idleMs);
+  async function* reading(): AsyncGenerator<T> {
+    let failing = false;
 
-  // A stream left unread mustn't keep the process up.
-  timer.unref();
-
-  async function* reading(): AsyncGenerator<Buffer> {
     try {
-      for (;;) {
-        clearTimeout(timer);
-
-        if (idle) throw new Error(`the pack was not read for ${idleMs / 1000} s; the fetch was aborted`);
-
-        const r = await chunks.next();
-
-        if (r.done) return;
-
-        timer = setTimeout(abort, idleMs);
-        timer.unref();
-        yield r.value;
-      }
+      yield* make();
+    } catch (e) {
+      failing = true;
+      throw e;
     } finally {
-      clearTimeout(timer);
-
-      try {
-        await chunks.return(undefined);
-      } finally {
-        release();
-      }
+      await finish(failing);
     }
   }
 
   const stream = reading();
-  const end = stream.return.bind(stream);
+  const [next, returned, thrown] = [stream.next.bind(stream), stream.return.bind(stream), stream.throw.bind(stream)];
   let begun = false;
-  const next = stream.next.bind(stream);
+  // Ended before its first read: the body never runs, so `end` is run by the calls that end it.
+  let unread = false;
+
+  /** The generator's own ending, asked before anything is awaited so that no later read starts the stream; then `end`, awaited by every call that ends a stream ended unread. */
+  const ending = async (own: () => Promise<IteratorResult<T>>) => {
+    if (!begun) unread = true;
+
+    begun = true;
+
+    let failing = false;
+
+    try {
+      return await own();
+    } catch (e) {
+      failing = true;
+      throw e;
+    } finally {
+      if (unread) await finish(failing);
+    }
+  };
 
   stream.next = (...args) => {
     begun = true;
@@ -140,11 +146,23 @@ export function heldUntilRead(chunks: AsyncGenerator<Buffer>, release: Release, 
     return next(...args);
   };
 
-  // A generator returned before its first read ends without running its body, `finally`
-  // included: the share would be held until the idle limit. So that return frees it here.
-  stream.return = async (value) => {
-    if (!begun) {
-      begun = true;
+  stream.return = (value) => ending(() => returned(value));
+  stream.throw = (e) => ending(() => thrown(e));
+
+  return stream;
+}
+
+/**
+ * `chunks`, calling `release` once it ends, fails or is returned, or once nobody has asked for its
+ * next chunk for `idleMs` (counted from now, so a stream never read is released too): a client
+ * that stops reading must not keep gc waiting. After the timeout, the next read fails.
+ */
+export function heldUntilRead(chunks: AsyncGenerator<Buffer>, release: Release, idleMs: number): AsyncGenerator<Buffer> {
+  let idle = false;
+  let freed: Promise<void> | undefined;
+
+  const free = () =>
+    (freed ??= (async () => {
       clearTimeout(timer);
 
       try {
@@ -152,10 +170,32 @@ export function heldUntilRead(chunks: AsyncGenerator<Buffer>, release: Release, 
       } finally {
         release();
       }
-    }
+    })());
 
-    return end(value);
+  const abort = () => {
+    idle = true;
+    // Nobody is reading to be told; the share is released whether the pack ends well or not.
+    free().then(undefined, () => undefined);
   };
 
-  return stream;
+  let timer = setTimeout(abort, idleMs);
+
+  // A stream left unread mustn't keep the process up.
+  timer.unref();
+
+  return endsOnReturn(async function* () {
+    for (;;) {
+      clearTimeout(timer);
+
+      if (idle) throw new Error(`the pack was not read for ${idleMs / 1000} s; the fetch was aborted`);
+
+      const r = await chunks.next();
+
+      if (r.done) return;
+
+      timer = setTimeout(abort, idleMs);
+      timer.unref();
+      yield r.value;
+    }
+  }, free);
 }

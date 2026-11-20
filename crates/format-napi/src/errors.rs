@@ -64,6 +64,18 @@ pub(crate) enum Fault {
     CheckBusy,
     /// A kept verdict's text that is not UTF-8.
     BadText,
+    /// A `SelectWalk` whose method panicked before, or that a plan could not be made of.
+    SelectPoisoned,
+    /// A `SelectWalk` that was closed, or that a plan was made of.
+    SelectClosed,
+    /// A `SelectWalk` called while a call on it was still running, from JavaScript that call ran.
+    SelectBusy,
+    /// A `PlanWalk` whose method panicked before.
+    PlanPoisoned,
+    /// A `PlanWalk` that was closed.
+    PlanClosed,
+    /// A `PlanWalk` called while a call on it was still running, from JavaScript that call ran.
+    PlanBusy,
 }
 
 impl fmt::Display for Fault {
@@ -109,6 +121,20 @@ impl fmt::Display for Fault {
                 "this CheckWalk was called while a call on it was still running"
             ),
             Self::BadText => write!(f, "a kept verdict's text is UTF-8"),
+            Self::SelectPoisoned => {
+                write!(f, "this SelectWalk panicked before, and was thrown away")
+            }
+            Self::SelectClosed => write!(f, "this SelectWalk was closed, or a plan was made of it"),
+            Self::SelectBusy => write!(
+                f,
+                "this SelectWalk was called while a call on it was still running"
+            ),
+            Self::PlanPoisoned => write!(f, "this PlanWalk panicked before, and was thrown away"),
+            Self::PlanClosed => write!(f, "this PlanWalk was closed"),
+            Self::PlanBusy => write!(
+                f,
+                "this PlanWalk was called while a call on it was still running"
+            ),
         }
     }
 }
@@ -140,6 +166,9 @@ impl CodedError for Fault {
             Self::CheckClosed => "napi.closed",
             Self::CheckBusy => "napi.busy",
             Self::BadText => "napi.bad_text",
+            Self::SelectPoisoned | Self::PlanPoisoned => "napi.poisoned",
+            Self::SelectClosed | Self::PlanClosed => "napi.closed",
+            Self::SelectBusy | Self::PlanBusy => "napi.busy",
         }
     }
 
@@ -176,7 +205,13 @@ impl CodedError for Fault {
             | Self::CheckPoisoned
             | Self::CheckClosed
             | Self::CheckBusy
-            | Self::BadText => Blame::Host,
+            | Self::BadText
+            | Self::SelectPoisoned
+            | Self::SelectClosed
+            | Self::SelectBusy
+            | Self::PlanPoisoned
+            | Self::PlanClosed
+            | Self::PlanBusy => Blame::Host,
         }
     }
 }

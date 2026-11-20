@@ -507,7 +507,7 @@ pub struct Commit<'a> {
 ///
 /// One at a time rather than collected, so an object of millions of short lines costs nothing
 /// to read the first two of.
-struct HeaderLines<'a> {
+pub(crate) struct HeaderLines<'a> {
     rest: &'a [u8],
 }
 
@@ -621,7 +621,7 @@ pub(crate) struct Links<'a> {
 
 impl<'a> Links<'a> {
     /// The first header line after the links, and the lines after that.
-    fn rest(self) -> (Option<&'a [u8]>, HeaderLines<'a>) {
+    pub(crate) fn rest(self) -> (Option<&'a [u8]>, HeaderLines<'a>) {
         (self.line, self.lines)
     }
 }

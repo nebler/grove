@@ -39,7 +39,7 @@ The mode changes who reads and checks, not when. A push stores its objects in qu
 
 - **Unset, or empty (the default):** the Rust, as under `rust`, if the addon loads. The addon is `crates/format-napi`, built by `scripts/build-addon.sh`.
   - If the addon is not there at all, the store runs the TypeScript, as under `ts`, and grove says so once at start. This is the case in a clone where nobody built it, or on a machine with no Rust (Node's `MODULE_NOT_FOUND` for the addon's file).
-  - If the addon is there and does not load (built for another machine, or cut short), starting fails at once, as under `rust`. Falling back there would leave a broken deployment running as the other implementation, which answers 87 inputs otherwise, with a warning for its only sign.
+  - If the addon is there and does not load (built for another machine, or cut short), starting fails at once, as under `rust`. Falling back there would leave a broken deployment running as the other implementation, which answers 96 inputs otherwise, with a warning for its only sign.
 - **`ts`:** the TypeScript. The addon is never loaded. gc does what it did before its marking went through the switch, but for two things:
   - `GcResult.reachable` (and the "gc done" log) counts the stored objects kept, not the ids the walk met. A marking hands back verdicts on stored rows, and no set of ids.
   - The page of objects gc reads also reads each row's `type`. The Rust's `mark` needs it; the TypeScript's ignores it.
@@ -76,7 +76,7 @@ The benchmarks are listed [below](#benchmarks).
 - **The three modes:** with the addon built, run all three.
   - `pnpm check` runs the suite through the Rust (the default).
   - `GROVE_FORMAT=ts pnpm test` runs the whole suite through the TypeScript.
-  - `GROVE_FORMAT=both pnpm test 2>&1 | tee /dev/stderr | grep -ac GROVE_FORMAT_DIFFERENCE` runs it through both (`-a`: the output of the tests of hostile input holds bytes that make `grep` take it for binary and count nothing). The count of differences printed last must be 87: one for each row of the [tables of differences](#where-the-rust-and-the-typescript-differ), and nothing else. (The [table of words](#where-only-the-words-differ) is logged as `GROVE_FORMAT_WORDING`, not counted.)
+  - `GROVE_FORMAT=both pnpm test 2>&1 | tee /dev/stderr | grep -ac GROVE_FORMAT_DIFFERENCE` runs it through both (`-a`: the output of the tests of hostile input holds bytes that make `grep` take it for binary and count nothing). The count of differences printed last must be 96: one for each counted row of the [tables of differences](#where-the-rust-and-the-typescript-differ), and nothing else. (The [table of words](#where-only-the-words-differ) is logged as `GROVE_FORMAT_WORDING`, not counted.)
   - Without the addon, `pnpm check` runs through the TypeScript (the fallback), and the tests that need the addon skip, saying so.
 - **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Three of them read a file that a script writes:
   - the test of git's deltas reads one that `pnpm tsx packages/store/scripts/delta-vectors.ts` writes;
@@ -87,14 +87,15 @@ The benchmarks are listed [below](#benchmarks).
   - `cargo build --tests --target wasm32-unknown-unknown -p grove-format` checks that its tests build there. It is a build because `cargo check` does not report a constant that overflows there.
   - `cargo clippy --all-targets` holds the core to the lints in its `Cargo.toml`.
   - `cargo clippy --target wasm32-unknown-unknown -p grove-format-wasm` lints the WebAssembly binding, whose exports are built for wasm32 alone.
-- **`cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors`:** the Rust tests that need no git, run under [wasmtime](https://wasmtime.dev), where a `usize` is 32 bits.
-- **`crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
+- **`cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors --test walk_select --test walk_plan --test select_vectors`:** the Rust tests that need no git, run under [wasmtime](https://wasmtime.dev), where a `usize` is 32 bits.
+- **`crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
   - `pack` feeds the pack reader packs real git made, choosing the caller's answers too. It checks each object's encoding against the pack.
   - `ingest` reads the same packs with the reader alone, and with `Ingest` at a budget it chooses, lent the pack and its bases and filled in by the caller (`new_filled`, `give_base_filled`). It checks that they hand on the same objects and end alike, and that the two `Ingest`s charge alike.
   - `roundtrip` writes objects with the writer and reads them back.
   - `parsers` feeds deltas, pkt-lines, commits, tags, trees and zlib raw bytes.
   - `checks` feeds the object checks and the request parsers raw bytes. It checks that an accepted tree is sorted and an accepted ref name clean.
   - `reach` does one of two things. It drives the walk with answers it chooses, and checks what the walk hands out, refuses and reaches against a record of its own. Or it drives gc over a store it makes, as gc's driver drives it, and checks every verdict against a traversal of that store kept beside it: nothing it reaches is called dead, nothing else is kept, and a stored commit, tree or tag it reaches only as a file is refused.
+  - `select` does one of two things. It drives a fetch's selection and its plan over a store it makes, as the store's driver will, and checks them against a traversal of that store: everything the wants reach and the common commits do not is sent, nothing the wants (or the tag refs) do not reach, exactly what they reach in a clone, which refuses an id trees name as a file and as a directory; and the plan sends each object once, each delta after its base or on one the client has, no chain past 50. Or it drives the selection with answers, pages and steps it chooses, and checks that none panics, an answer for an id not out is refused, and every call after an error is refused.
 - **`cargo deny check advisories`:** the crates in `Cargo.lock` against the RustSec advisory database (`deny.toml`). Run it when the lock file changes and before a release.
 - **`scripts/e2e.sh`:** real git and curl against a running instance, including a push stopped at a hook and a server killed during it.
   - Its first line names the commit and the format layer in force, from grove's start line (`format rust (the default)`, `format ts: the addon is not built`). Its memory bound follows that mode.
@@ -112,7 +113,8 @@ The benchmarks are listed [below](#benchmarks).
 - the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
 - the walk that finds what the refs reach (`walk::Reach`). It is a state machine the caller answers with the objects it looks up. A fetch's want/have walk calls it through the bindings ([below](#a-fetchs-walk));
 - gc's verdict on each stored object once the walk over everything is done (`Reach::mark`, [gc's marking](#gcs-marking));
-- the check a push makes before a ref moves: that everything its new target reaches is there and well formed (`walk::Check`, [a push's check](#a-pushs-check), driven the same way).
+- the check a push makes before a ref moves: that everything its new target reaches is there and well formed (`walk::Check`, [a push's check](#a-pushs-check), driven the same way);
+- which objects a fetch sends (`walk::Select`: the wants' and the common commits' histories, the trees the client has, include-tag's tags), and the plan of its pack: which go as the deltas they were stored as, and in what order (`walk::Plan`). Both are driven the same way, through the bindings' `SelectWalk` and `PlanWalk` ([a fetch's selection and plan](#a-fetchs-selection-and-plan)).
 
 The server runs the core unless `GROVE_FORMAT` is `ts` or the addon is not built ([above](#choosing-one-grove_format)).
 
@@ -187,6 +189,14 @@ What the switch keeps of those rows is bounded by `REPLAY_BYTES` in `switch/walk
 
 The two must reach the same targets and leave the same on every counter of the meter (`bytes`, `items`, `reach`). Or both must refuse, for a limit or not alike.
 
+### A fetch's selection and plan
+
+The Rust chooses first, on the request's meter, and its answer is used. A fetch is not one of the two calls where the stricter answer wins: a wrong selection sends what was asked or refuses it, and the client asks again. Then the TypeScript chooses, on a meter of its own given what the request's had left, so the request is charged once (`bothSelected` in `switch/select.ts`).
+
+The two must select the same ids and find the same trees and blobs the client has, as sets; plan the same entries, each with the same base, in the same order; and count the same objects and deltas. Or both must refuse, for a limit or not alike. What the meter was charged is not compared.
+
+To compare, the Rust's plan is run to its end before the pack streams, and its selection and entries are kept. A selection that would keep more than `COMPARED_IDS` ids (262,144: `REPLAY_BYTES` at 128 bytes an id), counting what is selected, what is known and an entry for each object sent, is not compared; it is counted (`counts()`) before any id is copied out: the TypeScript does not choose, and one warning with the code `GROVE_FORMAT_UNCOMPARED` says so. The database is not replayed, as the walk's is: the two read objects by id, which cannot change while the fetch holds its share of the lock, and the tag refs, which a push landing between the two could change, and which would show as a difference.
+
 ### gc's marking: deleted only where both agree
 
 gc's marking is the one call whose answer under `both` is not the Rust's. Both mark the same database, one after the other. gc holds the repository's lock alone, so no write lands between the two, and nothing is replayed.
@@ -260,7 +270,7 @@ Its cost: one read of the row for a move whose check has special files to judge 
 
 ### What goes through the switch
 
-Every caller in `packages/store/src` imports these from the switch, `switch.ts`. Each call's wiring is a module of `switch/`. Three of them are walks: each goes from the refs, or from a move's target, through the objects they name.
+Every caller in `packages/store/src` imports these from the switch, `switch.ts`. Each call's wiring is a module of `switch/`. Four of them are walks: each goes from the refs, a move's target, or a fetch's wants, through the objects they name.
 
 | What | Through the switch | Wired in |
 | --- | --- | --- |
@@ -276,12 +286,14 @@ Every caller in `packages/store/src` imports these from the switch, `switch.ts`.
 | A fetch's walk: which of its haves and wants the refs reach | `reached` | `switch/walk.ts` |
 | gc's marking of what it keeps | `mark` | `switch/mark.ts` |
 | A push's check before its refs move | `checks` | `switch/check.ts` |
+| A fetch's choice of what to send, and its pack's plan | `selected` | `switch/select.ts` |
 
-The three walks each have a module of their own, which holds the TypeScript's walk and the driver of the Rust's:
+The walks each have a module of their own, which holds the TypeScript's walk and the driver of the Rust's (the fourth, two):
 
 - **`reached`:** `format/reached.ts` holds the TypeScript's walk, moved there from `select.ts` as it was, and the driver of the Rust's walk, `rustReached`. `select.ts`'s `commonCommits` and `unreachable` call it with their queries and their filters, as before.
 - **`mark`:** `format/marked.ts` holds the TypeScript's marking (`pointsAt` and `reachable`, moved there from `gc.ts` as they were) and the driver of the Rust's walk over everything, `rustMark`. `gc.ts`'s `collectGarbage` asks it the verdict on each page of the objects, the deltas and the quarantine, as it pages them.
 - **`checks`:** `format/checked.ts` holds the TypeScript's check (`walkGraph`, `visit`, `settle`, `nameProblem` and `checkSpecial`, moved there from `connected.ts` as they were) and the driver of the Rust's check, `rustChecks`. `refs.ts`'s `moveRefs` makes it once a call, and asks it of each move in turn.
+- **`selected`:** `format/selection.ts` holds the TypeScript's choice (`selectObjects`, `followTags`, `planPack` and `cutChains`, moved there from `select.ts` and `send.ts` as they were), and `format/selected.ts` the driver of the Rust's, `rustSelected`. `send.ts`'s `send` asks it once its wants are found reachable, and streams the pack from what it hands back: the counts, then the entries a part at a time.
 
 `connected.ts` keeps `publish`, and the storage both checks read and keep, `storeOf`:
 
@@ -485,6 +497,36 @@ Measured by `scripts/bench-walk.sh` on a store of 51,000 commits (a merge every 
 
 A debug build of the addon makes the Rust's walk about 69% slower.
 
+### A fetch's selection and plan
+
+A fetch's choice of what to send goes through the Rust's `walk::Select`, the addon's `SelectWalk`, and the plan of its pack through `walk::Plan`, the addon's `PlanWalk`, which only the finished selection's `plan(thin)` makes, taking the selection. No export of either binding takes one of its classes as an argument: napi-rs 2 unwraps such an argument without checking its class, so another class's object would be read as a selection. `format/selected.ts` drives both as their module docs say, so that each ask is the query the TypeScript makes there, in its order, charged to the same meter (`packages/store/test/selected.test.ts` holds the two to the same statements and arguments, in order, and the same left on each counter):
+
+1. A step of 400 ids (`READ_BATCH`), named by the lookup it asks: `look` (`lookUp`, then `objects` of the commits and tags found), `trees` (the same, reading every type but blobs, as `eachObject`), `commits` and `tags` (`lookUpOfType`, then `objects`), each answered with the bodies in the order `d.objects` yields them, the rest as there and not read, or missing.
+2. A clone's round, `expand`: `d.ancestors`, whose rows that are ids go back in pages of 4,096 as they are read, one page held back to mark the last. A row that is not (a parent line's text that a push stored as it was) names no object, and the walk reads each commit's parents itself.
+3. include-tag's `tagRefs`: `d.refPages("refs/tags/")`, a page each.
+4. Then the plan: the bases, 4,096 ids a query (`deltaBases`), as `planPack` asks them. With the last, the plan is made, and the pack's counts are known before its first entry.
+5. The entries, handed out as the pack streams, cut to 400, each part one query of `entriesOf` in `send.ts`.
+
+Ids cross packed, as the walk's do; a step's answers in buffers of records (`Answers`, which adds a record for an object there whose body was not read); a plan's bases and entries as an id and its base's id, or 40 zeros. The plan lives while the pack streams. `send` wraps the pack's stream in `endsOnReturn` (`lock.ts`), which closes the plan where the stream ends, fails or is returned, returned before its first read too; `heldUntilRead` and a bundle's head use the same, so a bundle returned before it reaches its pack, or left unread past the idle limit, frees the plan and the lock as a fetch does (`packages/store/test/streams.test.ts`). A fetch that fails before the stream is handed back (in the selection, the plan, or a log that throws) closes it there; a selection whose plan cannot be made is thrown away, and closing it succeeds.
+
+#### Its memory
+
+Bounded by `SELECT_BYTES` in `format/selected.ts`, 256 MiB, for the selection and then the plan: the ids met (24 bytes each in the map, and a flag and a slot each), what is sent, and the plan's records, 28 bytes an object. A fetch past it is refused as a limit (`walk.too_large`, a `LimitError`, git's `ERR` line), as a fetch's walk past `WALK_BYTES` is. The TypeScript's choice has no bound of its own but the meter's.
+
+#### Its errors
+
+Stored data the selection cannot send whole refuses the fetch, the input's (an `InputError` with its code, git's `ERR` line): a commit or tag it cannot read (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`), an object the wants reach that is not stored and the client does not have (`walk.absent`), an id trees name both as a file and as a directory (`walk.file_and_tree`). An answer it cannot go on from (`walk.partial`) is the host's. None is answered by sending less. Each is a row of the [selection's table](#differences-a-fetchs-selection-and-plan).
+
+#### Measured: the selection and plan
+
+Measured by `scripts/bench-select.sh` on the store of 51,000 commits `scripts/bench-walk.sh` makes: a release build on an Apple M4 Pro, 2026-11-20, three runs each. `docs/perf.md` says what each number is.
+
+| | TypeScript | Rust |
+| --- | --- | --- |
+| A clone's choice and plan, 152,000 objects | 1,148 to 1,199 ms | 1,035 to 1,085 ms |
+| Held once the plan is made | 10.9 MiB of heap | about 14 MiB: 0.5 to 0.7 MiB of heap and 13.25 MiB of its own |
+| A fetch 100 commits behind, 304 objects | 7 ms | 7 ms |
+
 ### gc's marking
 
 gc's marking goes through the Rust's `walk::Reach` (`Scope::Everything`) and its verdict on each stored object, `Reach::mark`. In the addon these are `ReachWalk`, made with the scope `everything`, and its `mark`. `format/marked.ts`'s `rustMark` drives it. It reads what the TypeScript's `reachable` reads, with the same queries, unmetered as gc has always been:
@@ -672,7 +714,7 @@ The loader's own reading of each byte array (the engine's getters, and a new `Ui
 
 The Rust is the default; `ts` keeps the TypeScript's answers. So each row below is a change a server sees when it moves from `ts` to the default, and `both` logs each.
 
-The tables list every input that a push, a fetch or a commit through the file API can reach on which the two implementations give different answers, as far as the evidence below reaches. There are 87 rows. Under `both`, each is one difference, and the suite has no other.
+The tables list every input that a push, a fetch or a commit through the file API can reach on which the two implementations give different answers, as far as the evidence below reaches. There are 98 rows, and 96 are counted: two of a fetch's selection's are not, as [their section](#differences-a-fetchs-selection-and-plan) says. Under `both`, each counted row is one difference, and the suite has no other.
 
 ### The evidence
 
@@ -859,6 +901,24 @@ One row.
 | Input | git | Rust (the default) | TypeScript | Test |
 | --- | --- | --- | --- | --- |
 | A push whose Rust check would hold more than `CHECK_BYTES` (64 MiB): of the order of four million names (the test: a limit of 4 KiB, over a tree of 300 files) | takes it | refuses the move as a limit ("the walk would hold over 67108864 bytes"), and closes the check, its graph with it: the next move starts a new one | checks it within the meter's bytes, and moves the ref | "where the TypeScript's check answers: the same push, the Rust's past its memory, ..." (`checked.test.ts`) |
+
+### Differences: a fetch's selection and plan
+
+Eleven rows; nine are counted, each a test in `packages/store/test/selection-differences.test.ts` that fetches stored data through `Repository.send` and asks git (`git rev-list --objects`, the objects written with `hash-object --literally`). The first is not counted: `both` compares what is selected and planned, not what the meter was charged. The last no stored data reaches: an object deleted during a fetch, which gc's lock prevents. A committer time past 2^53 seconds, and the first row, a push can reach; the rest only stored data a push would have refused. The core's own tests are in `crates/format/tests` (`walk_select.rs`, `walk_select_git.rs`, `select_vectors.rs`); the selection's other answers are the TypeScript's, set for set and in order, over the cases of `select-vectors.ts`, and its statements are the TypeScript's, in order (`packages/store/test/selected.test.ts`).
+
+| Input | git | Rust | TypeScript | Test |
+| --- | --- | --- | --- | --- |
+| include-tag, two tags that name one tag (not counted) | sends both and the tag | reads the tag named once: the next level holds each id once | puts it in the next level twice: the same rows, charged twice only where the copies fall in two batches of 400 | "the_one_difference_in_the_lookups_is_a_level_of_tags_that_names_an_id_twice" (`select_vectors.rs`) |
+| A commit the selection reads (wanted, the client's, or at the border) with no tree line, or a parent line that is not hex | `rev-list --objects` refuses it ("bad object") | refuses the fetch (`walk.bad_commit`) | takes the line's text for an id no object has; with no tree line, lists an empty id as the tree, and fails writing the pack ("missing object") | "a wanted commit with no tree line" |
+| A wanted tag whose `object` line cannot be read | refuses it | refuses the fetch (`walk.bad_tag`) | sends the tag and nothing below it | "a wanted tag whose object line is not an id" |
+| An object the wants reach that is not stored, and that the client's walk does not reach | refuses it ("missing") | refuses the fetch (`walk.absent`) | leaves out a commit or tag and what is below it; lists a tree, and fails writing the pack ("missing object") | "a wanted commit whose tree is not stored" |
+| A tree naming one id as a file and as a directory (the same a level apart, and on the client's side) | refuses it ("has tree mode, but is not a tree") | refuses the fetch (`walk.file_and_tree`) | reads the id once, as whichever it met first: as a file, nothing below it is sent | "a tree naming one tree as a file and as a directory" |
+| A tree on the client's side answered as a commit or a tag (a directory naming a commit) | passes over it (`rev-list --objects W --not H` lists what H lacks) | passes over it: nothing below it is known, which sends more | reads its body as a tree's, and mostly fails ("truncated tree entry") | "a directory of the client's that names a commit" |
+| The same on the side sent | refuses it | refuses the fetch (`walk.partial`) | reads its body as a tree's: fails, or, where the bytes read as a tree, sends what they name | "a directory to send that names a commit whose bytes read as a tree" |
+| A directory of mode `040000` | goes into it (`canon_mode`) | goes into it, by its mode's type bits | sends it as a file, and nothing below it | "a directory of mode 040000" |
+| A parent line, or a tag's `object` line, in uppercase hex | reads it | reads it, and sends what it names (the parents index's row of it, which is not an id, the driver drops) | takes the text for an id no object has, and sends nothing below it | "a parent line and a tag's object line in uppercase hex" |
+| A committer time of more than 2^53 seconds, or one fsck refuses (`-5`, `+5`, `1e3`, `0x10`, `Infinity`) | its negotiation is its own; `rev-list` sends only what the client lacks | compares times as `u64`s, and reads the rest as 0 | compares doubles, and reads the rest as numbers | "a committer time git's fsck refuses (1e3)". No time changes more than how far the client's walk goes, and so how much is sent |
+| A commit or tag the lookup found that `d.objects` no longer yields (no stored data reaches it) | — | refuses the fetch (`walk.partial`) | sends the commit without its tree | "an_answer_the_selection_cannot_go_on_from_is_partial" (`walk_select.rs`) |
 
 ### Where only the words differ
 

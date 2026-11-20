@@ -460,6 +460,9 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             error: FsckError::OutOfMemory,
         },
         WalkError::Cycle { id: ObjectId::ZERO },
+        WalkError::Absent { id: ObjectId::ZERO },
+        WalkError::UnaskedPage,
+        WalkError::FileAndTree { id: ObjectId::ZERO },
         WalkError::Invariant("x"),
     ]
     .into_iter()
@@ -482,6 +485,9 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             WalkError::Unsettled => "walk.unsettled",
             WalkError::Unchecked { .. } => "walk.unchecked",
             WalkError::Cycle { .. } => "walk.cycle",
+            WalkError::Absent { .. } => "walk.absent",
+            WalkError::UnaskedPage => "walk.unasked_page",
+            WalkError::FileAndTree { .. } => "walk.file_and_tree",
             WalkError::Invariant(_) => "walk.invariant",
         };
 
@@ -872,6 +878,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "walk.no_root",
         "walk.unsettled",
         "walk.unchecked",
+        "walk.unasked_page",
         "walk.invariant",
     ];
     let limit = [

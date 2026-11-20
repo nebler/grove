@@ -70,8 +70,8 @@ const LOOK_UP_FOR_CHECK = `SELECT o.oid, o.type, o.size, length(o.z) AS stored, 
 
 type SizedRow = { oid: string; type: ObjectType; size: number; stored: number; q: number; zh: string | null };
 
-// Ids one query of the deltas' bases names, as one JSON parameter.
-const BASES_BATCH = 4096;
+/** Ids one query of the deltas' bases names, as one JSON parameter; `walk::Plan` asks as many at a time. */
+export const BASES_BATCH = 4096;
 
 // What an id read from the parents index is charged: about its row.
 const ID_BYTES = 100;

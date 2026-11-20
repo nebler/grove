@@ -9,9 +9,10 @@
 //! the value JavaScript gets back) runs inside `unwound`, and a panic becomes an `Error` whose
 //! code is `PANIC`.
 //!
-//! [`PackIngest`](pack::PackIngest) is one of the three values JavaScript keeps between calls, beside
-//! [`walk::ReachWalk`], a fetch's walk and gc's, and [`check::CheckWalk`], a push's check, kept by
-//! the same rules (`walk.rs` and `check.rs` say how, and what each allocates). A `PackIngest` owns
+//! [`PackIngest`](pack::PackIngest) is one of the five values JavaScript keeps between calls, beside
+//! [`walk::ReachWalk`], a fetch's walk and gc's, [`check::CheckWalk`], a push's check, and
+//! [`select::SelectWalk`] and [`plan::PlanWalk`], a fetch's selection and its pack's plan, kept by
+//! the same rules (`walk.rs`, `check.rs` and `select.rs` say how, and what each allocates). A `PackIngest` owns
 //! its reader, which
 //! owns a copy of the pack. [`PackIngest::close`](pack::PackIngest::close) frees the reader at once, and the core drops
 //! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
@@ -100,7 +101,9 @@ pub mod check;
 pub mod errors;
 pub mod objects;
 pub mod pack;
+pub mod plan;
 pub mod requests;
+pub mod select;
 pub mod values;
 pub mod walk;
 

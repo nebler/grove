@@ -16,6 +16,8 @@
     clippy::disallowed_methods
 )]
 
+pub(crate) mod select;
+
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
     Batch, Encoding, Entry, Ingest, IngestError, Ingested, Limits, Next, ReadError, Reader, Step,

@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/objects.js";
+import { inForce } from "../src/format/switch.js";
 import { NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
 import { RUN_BYTES } from "../src/db.js";
 import { Repository } from "../src/repository.js";
@@ -15,6 +16,9 @@ import { dbOf, fetchInto, meterOf, newRepo, push, stored } from "./repos.js";
 import { counted, gated, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
+
+// How many choices of what a fetch sends read the database: under both, the Rust's and the TypeScript's.
+const CHOICES = inForce.mode === "both" ? 2 : 1;
 
 /** A request whose body is a stream: Node needs `duplex`, which the DOM's RequestInit doesn't declare. */
 interface StreamInit extends RequestInit {
@@ -208,7 +212,7 @@ describe("what a request reads", () => {
 
       assert.deepEqual(common, [tip]);
       assert.equal(objects, 3, "the commit, its tree and its blob");
-      assert.ok(read <= 12, `read ${read} objects`);
+      assert.ok(read <= 12 * CHOICES, `read ${read} objects`);
 
       // The old branch is below main: everything it reaches the client has.
       assert.equal((await fetchInto(repo, [git.run("rev-parse", "old")], [commit])).objects, 0);
@@ -237,8 +241,8 @@ describe("what a request reads", () => {
       const { objects } = await fetchInto(repo, [git.run("rev-parse", "main")]);
 
       assert.equal(objects, 81 + 2, "81 commits, a tree and a blob");
-      assert.ok(read <= 2 * objects, `read ${read} objects`);
-      assert.ok(queries <= 15, `${queries} queries: the history is one, not one per level (41)`);
+      assert.ok(read <= 2 * objects * CHOICES, `read ${read} objects`);
+      assert.ok(queries <= 15 * CHOICES, `${queries} queries: the history is one, not one per level (41)`);
 
       // The index is a hint: without it the walk goes a level a query, and sends the same.
       await inner.execute("DELETE FROM parents");

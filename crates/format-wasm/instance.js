@@ -581,6 +581,128 @@ export function bind(glue, module) {
     }
   }
 
+  // A fetch's selection, as a walk is: a shared buffer refused, the limits read, then the ids.
+  // Only its `plan` makes a plan, which takes it (`MADE` below).
+
+  class SelectWalk {
+    #made;
+    #walk;
+
+    constructor(limits, wants, common, includeTag) {
+      typedArrayName(wants);
+      typedArrayName(common);
+
+      const read = fieldsOf(limits, WALK_LIMITS);
+      const [ofWants, ofCommon] = [plain(wants), plain(common)];
+
+      fresh(() => {
+        this.#made = generation;
+        this.#walk = new glue.SelectWalk(read, ofWants, sizeOf(ofWants), ofCommon, sizeOf(ofCommon), includeTag);
+      });
+    }
+
+    step(maxIds) {
+      return callInto(this.#made, () => this.#walk.step(maxIds));
+    }
+
+    ids() {
+      return callInto(this.#made, () => this.#walk.ids());
+    }
+
+    answer(answers) {
+      this.#withBytes(answers, (bytes, length) => this.#walk.answer(bytes, length));
+    }
+
+    page(ids, last) {
+      this.#withBytes(ids, (bytes, length) => this.#walk.page(bytes, length, last));
+    }
+
+    selected() {
+      return callInto(this.#made, () => this.#walk.selected());
+    }
+
+    known() {
+      return callInto(this.#made, () => this.#walk.known());
+    }
+
+    counts() {
+      return callInto(this.#made, () => this.#walk.counts());
+    }
+
+    work() {
+      return callInto(this.#made, () => this.#walk.work());
+    }
+
+    close() {
+      return callInto(this.#made, () => this.#walk.close());
+    }
+
+    plan(thin) {
+      return callInto(this.#made, () => new PlanWalk(MADE, this.#made, this.#walk.plan(thin)));
+    }
+
+    /** Runs `call` on the selection with what the Rust is handed for `value`'s bytes: a dead one says so whatever it is given, before they are looked at. */
+    #withBytes(value, call) {
+      if (!live(this.#made)) throw gone();
+
+      const bytes = plain(value);
+
+      return callInto(this.#made, () => call(bytes, sizeOf(bytes)));
+    }
+  }
+
+  // The plan of a selection's pack, which only the selection's `plan` makes: `new` of its class
+  // from anywhere else throws as the addon's does, for a class with no constructor.
+  const MADE = Symbol("made by a selection's plan");
+
+  class PlanWalk {
+    #made;
+    #plan;
+
+    constructor(made, generationMade, plan) {
+      if (made !== MADE) throw new Error("Class contains no `constructor`, can not new it!");
+
+      this.#made = generationMade;
+      this.#plan = plan;
+    }
+
+    step(maxIds) {
+      return callInto(this.#made, () => this.#plan.step(maxIds));
+    }
+
+    ids() {
+      return callInto(this.#made, () => this.#plan.ids());
+    }
+
+    entries() {
+      return callInto(this.#made, () => this.#plan.entries());
+    }
+
+    answer(bases) {
+      if (!live(this.#made)) throw gone();
+
+      const bytes = plain(bases);
+
+      callInto(this.#made, () => this.#plan.answer(bytes, sizeOf(bytes)));
+    }
+
+    objects() {
+      return callInto(this.#made, () => this.#plan.objects());
+    }
+
+    deltas() {
+      return callInto(this.#made, () => this.#plan.deltas());
+    }
+
+    work() {
+      return callInto(this.#made, () => this.#plan.work());
+    }
+
+    close() {
+      return callInto(this.#made, () => this.#plan.close());
+    }
+  }
+
   const api = {
     MAX_SIZE: fresh(() => glue.maxSize()),
     hashObject: (kind, data) => withBytes(data, (bytes, length) => glue.hashObject(named(kind, LONGEST_KIND), bytes, length)),
@@ -601,6 +723,7 @@ export function bind(glue, module) {
     PackIngest,
     ReachWalk,
     CheckWalk,
+    SelectWalk,
   };
 
   const binding = { api, fresh, memoryBytes: () => glue.initSync().memory.buffer.byteLength };

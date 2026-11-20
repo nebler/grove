@@ -211,6 +211,35 @@ yields to timers. Sampling at each statement gives about 200 MiB for both, mostl
 Rust's figure could not include its walk's own bytes, as it claimed. And 51,000 hex ids are about
 5 MiB, so a saving of 20 MiB was not plausible. The table above replaces them.
 
+## A fetch's selection and plan, the TypeScript's and the Rust's (2026-11-20)
+
+`selected` (`packages/store/src/format/switch/select.ts`): the choice of what a fetch sends and
+the plan of its pack, every entry handed out, but no pack written. On the store of 51,000 commits
+`scripts/bench-walk.sh` makes (each commit with a tree and a blob of its own), a clone of main
+(152,000 objects) and a fetch by a client 100 commits behind on main's first parents (304
+objects), thin. `scripts/bench-select.sh` runs it (`packages/store/scripts/select-bench.ts` says
+how), as `bench-walk.sh` runs the walk: the release addon, the two modes in turn, three runs each
+in a fresh process; each run chooses once to warm, once timed, and once to measure what is held
+once the plan is made, as the pack would begin to stream. A release build on an Apple M4 Pro,
+Node v24.22.0.
+
+| | time | peak RSS of the process | held once the plan is made | the Rust's own bytes at their largest |
+|---|---|---|---|---|
+| clone, TypeScript | 1,148 to 1,199 ms | 402.2 to 409.4 MiB | 10.9 MiB | (none) |
+| clone, Rust | 1,035 to 1,085 ms | 398.4 to 403.3 MiB | 0.5 to 0.7 MiB | 13.25 MiB |
+| fetch, TypeScript | 7 ms | 141.8 to 142.6 MiB | -0.3 to 0.1 MiB | (none) |
+| fetch, Rust | 7 ms | 142.2 to 143.1 MiB | -0.3 to 0.1 MiB | 0.04 MiB |
+
+The numbers are what the walk's table's are: peak RSS is the whole process's, the store read into
+memory included; held is the heap and external memory after a forced collection, above the same
+before, which does not count what the addon tells V8 of; and the Rust's own bytes are found apart,
+the least `maxBytes` the choice finishes within, by halving to 4 KiB. So for a clone the Rust
+holds about 14 MiB (0.5 to 0.7 MiB of heap and 13.25 MiB of its own: the selection's map of ids
+and flags, then the plan's 28 bytes an object), against 10.9 MiB of heap for the TypeScript's
+lists, sets and maps of hex ids: the Rust holds more, not less, once its own bytes are counted. A
+clone's time is mostly the database's (the same statements in both, and Node's zlib); the Rust's
+is 6 to 10 percent less. The incremental fetch is too small to tell the two apart.
+
 ## gc's marking, the TypeScript's and the Rust's (2026-11-20)
 
 gc (`packages/store/src/gc.ts`) with each marking (`packages/store/src/format/marked.ts`) over a

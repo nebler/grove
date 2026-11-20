@@ -1,0 +1,195 @@
+// A fetch's pack stream (`Repository.send`) and a bundle's (`Repository.bundle`) free what they
+// hold on every way they end: returned or thrown into, unread or after the first chunk, read to
+// the end, failing as they stream, left unread past the idle limit, and a failure between the plan
+// and the stream's handoff. Each frees, at once, the repository's share of its lock (a gc that
+// does not wait runs) and, under the Rust, its plan, whose work is counted only when it is closed.
+// The idle limit is long in every case but its own, so that no ending passes by waiting for it.
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { inForce, selectWork } from "../src/format/switch.js";
+import { endsOnReturn } from "../src/lock.js";
+import { Repository } from "../src/repository.js";
+import { type Log, silent } from "../src/seams.js";
+import type { Sql } from "../src/sql.js";
+import { memorySql } from "./sqlite.js";
+
+// The Rust's plan's work is counted when it is closed. Under ts there is none to count, and under
+// both the comparison counts work while it plans, which says nothing of the stream's plan.
+const RUST = inForce.mode === "rust";
+
+const IDLE_MS = 20;
+
+async function filled(sql: Sql, streamIdleMs: number, log: Log = silent): Promise<{ repo: Repository; main: string }> {
+  const repo = new Repository(sql, { streamIdleMs, log });
+
+  await repo.init({ defaultBranch: "main" });
+
+  for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
+
+  return { repo, main: (await repo.refs()).get("refs/heads/main") ?? "" };
+}
+
+const thrown = new Error("thrown into the stream");
+
+/** What `use` does with a stream, by how it ends. */
+const uses: [string, (chunks: AsyncGenerator<Buffer>, sql: Sql) => Promise<void>][] = [
+  ["returned unread", async (chunks) => void (await chunks.return(undefined))],
+  [
+    "returned unread and read in the same breath: the read finds it over",
+    async (chunks) => {
+      const [, read] = await Promise.all([chunks.return(undefined), chunks.next()]);
+
+      assert.equal(read.done, true);
+    },
+  ],
+  [
+    "returned after its first chunk",
+    async (chunks) => {
+      await chunks.next();
+      await chunks.return(undefined);
+    },
+  ],
+  ["thrown into unread", (chunks) => assert.rejects(chunks.throw(thrown), thrown)],
+  [
+    "thrown into after its first chunk",
+    async (chunks) => {
+      await chunks.next();
+      await assert.rejects(chunks.throw(thrown), thrown);
+    },
+  ],
+  [
+    "read to its end",
+    async (chunks) => {
+      for await (const c of chunks) void c;
+    },
+  ],
+  [
+    "failing as it streams",
+    async (chunks, sql) => {
+      await sql.execute("DELETE FROM objects WHERE type = 'blob'");
+
+      await assert.rejects(async () => {
+        for await (const c of chunks) void c;
+      });
+    },
+  ],
+];
+
+/**
+ * Whether the plan is closed now, under the Rust, and the share free: a gc that waits for a held
+ * share would wait GC_WAIT_MS and come back deferred, far past this test's patience for it.
+ */
+async function freed(repo: Repository, before: number) {
+  const plan = RUST ? selectWork() > before : true;
+  const gc = await Promise.race([repo.gc(), new Promise<{ deferred: string }>((resolve) => setTimeout(() => resolve({ deferred: "still waiting after a second" }), 1000).unref())]);
+
+  return { lock: !("deferred" in gc), plan };
+}
+
+describe("a pack's stream frees its share and its plan however it ends", () => {
+  for (const [what, use] of uses) {
+    for (const kind of ["send", "bundle"] as const) {
+      it(`${kind}, ${what}`, { timeout: 30_000 }, async () => {
+        const sql = memorySql();
+        // An idle limit no case reaches: what frees the stream is its ending.
+        const { repo, main } = await filled(sql, 600_000);
+        const before = selectWork();
+        const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
+
+        await use(chunks, sql);
+        assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+      });
+    }
+  }
+
+  for (const kind of ["send", "bundle"] as const) {
+    it(`${kind}, left unread past the idle limit`, { timeout: 30_000 }, async () => {
+      const { repo, main } = await filled(memorySql(), IDLE_MS);
+      const before = selectWork();
+      const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
+
+      assert.deepEqual(RUST ? selectWork() > before : false, false, "held while the stream may still be read");
+      await new Promise((resolve) => setTimeout(resolve, 10 * IDLE_MS));
+      assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+      await assert.rejects(chunks.next(), /was not read/);
+    });
+  }
+
+  it("a failure between the plan and the stream's handoff (a log that throws) frees both", { timeout: 30_000 }, async () => {
+    let failing = false;
+
+    const throwing: Log = {
+      info: () => {
+        if (failing) throw new Error("the log failed");
+      },
+      warn: () => {},
+    };
+
+    const { repo, main } = await filled(memorySql(), 600_000, throwing);
+    const before = selectWork();
+
+    failing = true;
+
+    await assert.rejects(repo.send([main], [], { ofs: true, thin: false }), /the log failed/);
+    failing = false;
+    assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+  });
+});
+
+describe("endsOnReturn", () => {
+  async function* two(): AsyncGenerator<number> {
+    yield 1;
+    yield 2;
+  }
+
+  it("ended unread twice at once: neither ending is over before the one end is", async () => {
+    let [ends, release] = [0, () => {}];
+
+    const stream = endsOnReturn(two, async () => {
+      await new Promise<void>((resolve) => (release = resolve));
+      ends += 1;
+    });
+
+    const over: string[] = [];
+    const first = stream.return(undefined).then(() => over.push("first"));
+    const second = stream.return(undefined).then(() => over.push("second"));
+    const third = stream.throw(new Error("thrown")).then(undefined, () => over.push("third"));
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual([over, ends], [[], 0], "all three wait for the end");
+    release();
+    await Promise.all([first, second, third]);
+    assert.deepEqual([over.toSorted(), ends], [["first", "second", "third"], 1]);
+  });
+
+  it("where the stream fails and its end fails too, the stream's error stands; an end that fails alone is thrown", async () => {
+    const failingEnd = () => Promise.reject(new Error("the end failed"));
+    const caller = new Error("the caller's");
+
+    async function* failing(): AsyncGenerator<number> {
+      yield 1;
+
+      throw new Error("the stream failed");
+    }
+
+    // Thrown into unread, and after a read; failing as it is read; then the end alone, on a return and at the stream's own end.
+    await assert.rejects(endsOnReturn(two, failingEnd).throw(caller), caller);
+
+    const read = endsOnReturn(two, failingEnd);
+
+    await read.next();
+    await assert.rejects(read.throw(caller), caller);
+
+    const broken = endsOnReturn(failing, failingEnd);
+
+    await broken.next();
+    await assert.rejects(broken.next(), /the stream failed/);
+    await assert.rejects(endsOnReturn(two, failingEnd).return(undefined), /the end failed/);
+
+    const whole = endsOnReturn(two, failingEnd);
+
+    await whole.next();
+    await whole.next();
+    await assert.rejects(whole.next(), /the end failed/);
+  });
+});

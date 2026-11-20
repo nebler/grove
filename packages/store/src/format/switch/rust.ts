@@ -1,9 +1,10 @@
 // Calls into the addon as the store makes them: the store's limits as the core takes them, the
-// addon's errors as the store's, its bytes viewed as Buffers, and its walks and checks as the
-// drivers take them.
+// addon's errors as the store's, its bytes viewed as Buffers, and its walks, checks and selections
+// as the drivers take them.
 import { InputError, LimitError } from "../../errors.js";
 import type { NewCheck } from "../checked.js";
 import type { NewWalk } from "../reached.js";
+import type { NewSelect } from "../selected.js";
 import type { Addon } from "./mode.js";
 
 /** The most a JavaScript number counts exactly: what the store's "no limit" (Infinity) becomes for the core, which takes no infinity. */
@@ -100,5 +101,38 @@ export const checksOf =
       forget: () => rustCall(() => check.forget()),
       work: () => rustCall(() => check.work()),
       close: () => rustCall(() => check.close()),
+    };
+  };
+
+/** A binding's selection as selected.ts's driver takes it: each call's error made the store's (`translated`), and `plan` the plan it makes. */
+export const selectsOf =
+  (binding: Pick<Addon, "SelectWalk">): NewSelect =>
+  (limits, wants, common, includeTag) => {
+    const walk = rustCall(() => new binding.SelectWalk(limits, wants, common, includeTag));
+
+    return {
+      step: (maxIds) => rustCall(() => walk.step(maxIds)),
+      ids: () => rustCall(() => walk.ids()),
+      answer: (answers) => rustCall(() => walk.answer(answers)),
+      page: (ids, last) => rustCall(() => walk.page(ids, last)),
+      selected: () => rustCall(() => walk.selected()),
+      known: () => rustCall(() => walk.known()),
+      counts: () => rustCall(() => walk.counts()),
+      work: () => rustCall(() => walk.work()),
+      close: () => rustCall(() => walk.close()),
+      plan: (thin) => {
+        const plan = rustCall(() => walk.plan(thin));
+
+        return {
+          step: (maxIds) => rustCall(() => plan.step(maxIds)),
+          ids: () => rustCall(() => plan.ids()),
+          entries: () => rustCall(() => plan.entries()),
+          answer: (bases) => rustCall(() => plan.answer(bases)),
+          objects: () => rustCall(() => plan.objects()),
+          deltas: () => rustCall(() => plan.deltas()),
+          work: () => rustCall(() => plan.work()),
+          close: () => rustCall(() => plan.close()),
+        };
+      },
     };
   };

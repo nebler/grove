@@ -7,8 +7,9 @@
 //! [`Reach`] finds which of some ids the refs reach, as a fetch asks of its wants and haves,
 //! or marks everything they reach, as gc does; [`Reach::mark`] then says of each stored object
 //! whether gc keeps it ([`Verdict`]). [`Check`] decides whether what a ref's new target
-//! reaches is there and well formed, before a push moves the ref. [`IdMap`] is the set of ids a
-//! walk has met.
+//! reaches is there and well formed, before a push moves the ref. [`Select`] chooses what a
+//! fetch sends, and its [`Plan`] which of that goes as deltas, and in what order. [`IdMap`] is
+//! the set of ids a walk has met.
 //!
 //! A walk is driven as [`crate::pack::Ingest`] is: the caller calls `step`, which hands out
 //! ids to look up ([`Ask::Look`], [`CheckStep::Look`]), says it must have an answer before it
@@ -21,12 +22,16 @@ mod check;
 mod idmap;
 mod mark;
 mod names;
+mod plan;
 mod reach;
+mod select;
 
 pub use check::{Check, CheckStep, Keep, Problem, Refusal, SpecialFound};
 pub use idmap::{IdMap, Iter};
 pub use mark::Verdict;
+pub use plan::{Entry, Plan, PlanStep};
 pub use reach::{Ids, Reach, Seen};
+pub use select::{Known, Page, Select, SelectStep};
 
 use crate::fsck::FsckError;
 use crate::object::{ObjectError, ObjectId, ObjectType};
@@ -144,6 +149,16 @@ pub enum WalkError {
     /// their bodies make a cycle, and a graph with one cannot be judged (the TypeScript counts
     /// the object whole there). The input's fault.
     Cycle { id: ObjectId },
+    /// A [`Select`] found the object `id` missing, which the wants reach and the client
+    /// lacks: it cannot be sent, nor what is below it. Only stored data a push would have
+    /// refused holds one.
+    Absent { id: ObjectId },
+    /// A page of ids was handed to a [`Select`] that had asked for none, or had had its last.
+    UnaskedPage,
+    /// A [`Select`] met `id` named by trees both as a file and as a directory: it does not
+    /// read a file's body, so what is below `id` would go unsent. No two objects of two types
+    /// share an id, so only stored data a push would have refused holds one.
+    FileAndTree { id: ObjectId },
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -170,6 +185,9 @@ impl WalkError {
             Self::Unsettled => "walk.unsettled",
             Self::Unchecked { .. } => "walk.unchecked",
             Self::Cycle { .. } => "walk.cycle",
+            Self::Absent { .. } => "walk.absent",
+            Self::UnaskedPage => "walk.unasked_page",
+            Self::FileAndTree { .. } => "walk.file_and_tree",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -204,6 +222,9 @@ impl fmt::Display for WalkError {
             ),
             Self::Unchecked { id, error } => write!(f, "{id} could not be checked: {error}"),
             Self::Cycle { id } => write!(f, "{id} is below itself: the graph cannot be judged"),
+            Self::Absent { id } => write!(f, "{id} is to be sent and is not stored"),
+            Self::UnaskedPage => write!(f, "a page of ids the walk did not ask for"),
+            Self::FileAndTree { id } => write!(f, "{id} is named as a file and as a directory"),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
@@ -228,6 +249,9 @@ impl std::error::Error for WalkError {
             | Self::NoRoot
             | Self::Unsettled
             | Self::Cycle { .. }
+            | Self::Absent { .. }
+            | Self::UnaskedPage
+            | Self::FileAndTree { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -256,6 +280,9 @@ impl crate::CodedError for WalkError {
             | Self::NoRoot
             | Self::Unsettled
             | Self::Cycle { .. }
+            | Self::Absent { .. }
+            | Self::UnaskedPage
+            | Self::FileAndTree { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -279,6 +306,9 @@ impl crate::CodedError for WalkError {
             | Self::Unsettled
             | Self::Unchecked { .. }
             | Self::Cycle { .. }
+            | Self::Absent { .. }
+            | Self::UnaskedPage
+            | Self::FileAndTree { .. }
             | Self::Invariant(_) => false,
         }
     }
@@ -292,9 +322,11 @@ impl crate::CodedError for WalkError {
             }
             // Only an object's check that could not be made: the host's.
             Self::Unchecked { error, .. } => crate::CodedError::blame(error),
-            Self::BadTag { .. } | Self::Unfollowed { .. } | Self::Cycle { .. } => {
-                crate::Blame::Input
-            }
+            Self::BadTag { .. }
+            | Self::Unfollowed { .. }
+            | Self::Cycle { .. }
+            | Self::Absent { .. }
+            | Self::FileAndTree { .. } => crate::Blame::Input,
             Self::OutOfMemory { .. }
             | Self::Unasked { .. }
             | Self::LateTips
@@ -305,6 +337,7 @@ impl crate::CodedError for WalkError {
             | Self::RootOpen
             | Self::NoRoot
             | Self::Unsettled
+            | Self::UnaskedPage
             | Self::Invariant(_) => crate::Blame::Host,
         }
     }
@@ -373,6 +406,17 @@ impl Budget {
         }
 
         self.grow(v, want)
+    }
+
+    /// Counts `v`'s room as held: for a walk that keeps `v` after its count was cleared
+    /// ([`IdMap::recount`]).
+    pub(crate) fn count<T>(&mut self, v: &Vec<T>) -> Result<(), WalkError> {
+        self.held = self
+            .held
+            .checked_add(bytes_of::<T>(v.capacity())?)
+            .ok_or(WalkError::Invariant("a count past the address space"))?;
+
+        Ok(())
     }
 
     /// Frees `v` and what it held.

@@ -10,7 +10,7 @@ export type { Mode, InForce } from "./switch/mode.js";
 
 export { modeOf, formatShown, inForce } from "./switch/mode.js";
 
-export { translated, walksOf, checksOf } from "./switch/rust.js";
+export { translated, walksOf, checksOf, selectsOf } from "./switch/rust.js";
 
 export { sameProblem, hashObject, fsckObject, specialFiles, specialFileProblem, isDotGit } from "./switch/objects.js";
 
@@ -23,6 +23,8 @@ export { REPLAY_BYTES, answerBytes, bothReached, walkWork, reached } from "./swi
 export { bothMark, markWork, mark } from "./switch/mark.js";
 
 export { wordedAlone, bothChecks, checkWork, checks } from "./switch/check.js";
+
+export { COMPARED_IDS, bothSelected, selectWork, selected } from "./switch/select.js";
 
 export type { Requests } from "./switch/requests.js";
 

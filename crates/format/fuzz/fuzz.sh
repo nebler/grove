@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fuzzes the crate's parsers, each target for a number of seconds (30 unless given).
 #
-#   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|check|all] [seconds]
+#   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|check|select|all] [seconds]
 #
 # pack feeds the pack reader packs real git made, changed, and the caller's answers; ingest
 # reads the same packs with the reader alone and with Ingest over it, lent and filled in, and
@@ -11,7 +11,9 @@
 # object checks and the request parsers raw bytes, from objects, special files and requests;
 # reach drives the walk with answers the bytes choose, from nothing, or gc over a store the bytes
 # choose, its verdicts judged by a traversal of that store; check drives a push's check over
-# graphs and answers the bytes choose, its verdicts judged by a check written the plain way.
+# graphs and answers the bytes choose, its verdicts judged by a check written the plain way;
+# select drives a fetch's selection and its plan over a store the bytes choose, judged by a
+# traversal of that store, or with answers the bytes choose.
 # With no target, or `all`, each runs in turn.
 #
 # Needs cargo-fuzz and the nightly toolchain named below (`rustup toolchain install` it): the
@@ -121,7 +123,7 @@ run() {
       pack | ingest) seed_pack "$corpus" ;;
       parsers) seed_parsers ;;
       checks) seed_checks ;;
-      roundtrip | reach | check) mkdir -p "$corpus" ;;
+      roundtrip | reach | check | select) mkdir -p "$corpus" ;;
     esac
   fi
 
@@ -130,7 +132,7 @@ run() {
 }
 
 case $TARGET in
-  all) for t in pack ingest roundtrip parsers checks reach check; do run "$t"; done ;;
-  pack | ingest | roundtrip | parsers | checks | reach | check) run "$TARGET" ;;
-  *) echo "fuzz.sh: no target $TARGET (pack, ingest, roundtrip, parsers, checks, reach, check or all)" >&2; exit 2 ;;
+  all) for t in pack ingest roundtrip parsers checks reach check select; do run "$t"; done ;;
+  pack | ingest | roundtrip | parsers | checks | reach | check | select) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (pack, ingest, roundtrip, parsers, checks, reach, check, select or all)" >&2; exit 2 ;;
 esac

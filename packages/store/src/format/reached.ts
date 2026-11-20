@@ -134,7 +134,7 @@ export class Answers {
   #buffer = Buffer.alloc(0);
   #at = 0;
 
-  /** For a walk, or a push's check (checked.ts), whose answers are packed alike. */
+  /** For a walk, a push's check (checked.ts) or a fetch's selection (selected.ts), whose answers are packed alike. */
   constructor(walk: Pick<Walk, "answer">) {
     this.#walk = walk;
   }
@@ -150,6 +150,13 @@ export class Answers {
   /** A blob that is there, not read: gc's walk asks for one a ref or a tag names. */
   blob(oid: string) {
     this.#room(41).write(`${oid}b`, this.#at - 41, 41, "latin1");
+  }
+
+  /** An object there whose body was not read, of `type`: a fetch's selection alone takes one. */
+  unread(oid: string, type: string) {
+    const letter = type === "commit" ? "c" : type === "tree" ? "r" : type === "tag" ? "t" : "b";
+
+    this.#room(42).write(`${oid}u${letter}`, this.#at - 42, 42, "latin1");
   }
 
   /** An object out of quarantine, of `type`, which an earlier push found whole: a push's check alone takes one. */

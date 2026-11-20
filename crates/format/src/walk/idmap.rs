@@ -467,6 +467,45 @@ impl IdMap {
         &mut self.budget
     }
 
+    /// Frees the map and returns what it counted in, still counting whatever else a walk grew
+    /// through it: for a walk that keeps its other vectors after it no longer needs the ids.
+    pub(crate) fn into_budget(self) -> Result<Budget, WalkError> {
+        let Self {
+            runs,
+            mut budget,
+            batch,
+            fresh,
+            ..
+        } = self;
+        let mut runs = runs;
+
+        while let Some(run) = runs.pop() {
+            budget.free_run(run)?;
+        }
+
+        budget.free(runs)?;
+        budget.free(batch)?;
+        budget.free(fresh)?;
+
+        Ok(budget)
+    }
+
+    /// Counts again only what the map itself holds, forgetting whatever else a walk grew
+    /// through its budget: for a walk that drops the rest and counts what it keeps
+    /// ([`Budget::count`]).
+    pub(crate) fn recount(&mut self) -> Result<(), WalkError> {
+        self.budget.held = 0;
+
+        for run in &self.runs {
+            self.budget.count(&run.slots)?;
+            self.budget.count(&run.fanout)?;
+        }
+
+        self.budget.count(&self.runs)?;
+        self.budget.count(&self.batch)?;
+        self.budget.count(&self.fresh)
+    }
+
     /// Every id it holds with its number, in the order of the ids.
     pub fn iter(&self) -> Iter<'_> {
         Iter {
