@@ -18,7 +18,7 @@ mod names;
 mod reach;
 
 pub use idmap::{IdMap, Iter};
-pub use reach::Reach;
+pub use reach::{Ids, Reach, Seen};
 
 use crate::object::{ObjectError, ObjectId, ObjectType};
 use std::fmt;

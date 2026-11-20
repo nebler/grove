@@ -1,10 +1,15 @@
 //! Which ids the refs reach: a breadth-first walk down from the refs' ids, a level at a time.
 //!
 //! The refs come first, a page at a time ([`Reach::tips`]): they are the first level. Each
-//! level is handed out in the order its ids were met, `max_ids` at a time, and the next level
-//! is the ids the answers name that no level had, in the order the answers came and the
-//! objects name them. A level is handed out whole before the next starts, however many ids a
-//! step may take.
+//! level is handed out in the order its ids were queued, `max_ids` at a time, and the next
+//! level is the ids the answers name to be followed that no level had, in the order the
+//! answers came and the objects name them. A level is handed out whole before the next
+//! starts, however many ids a step may take. Each id is handed out once at most.
+//!
+//! A name to be followed is a ref, a commit's tree or parent, a tag's object or a tree's
+//! directory; a tree's file or link is only met. An id first met as a file and then named to
+//! be followed (a directory of another tree, a commit's tree, a tag's object) is queued then,
+//! and handed out: whatever it is, what is below it is reached.
 //!
 //! In [`Scope::History`] it replaces `reached` in `packages/store/src/select.ts`, and asks for
 //! what that asks for, in the same batches and order, and stops where it stops, if the driver
@@ -44,7 +49,7 @@
 //! never broken, so no driver reads a set of ids out of a walk that did not finish.
 
 use super::names::{self, How, Name};
-use super::{Ask, Found, IdMap, Limits, Read, Scope, WalkError};
+use super::{Ask, Budget, Found, IdMap, Limits, Read, Scope, WalkError, idmap};
 use crate::object::{ObjectId, ObjectType};
 
 /// A walk down from the refs, to find which of some targets they reach, or to meet
@@ -53,19 +58,22 @@ use crate::object::{ObjectId, ObjectType};
 pub struct Reach {
     scope: Scope,
     phase: Phase,
-    /// Every id met, with the order it was met in, which `ranks` lists for a level.
+    /// Every id met, with the order it was met in: its rank, by which `marks` keeps what
+    /// was done with it.
     seen: IdMap,
+    /// Where each id met stands, by rank.
+    marks: Marks,
     /// The ids asked about, sorted, each once.
     targets: Vec<ObjectId>,
     /// How many of `targets` are not met yet.
     left: usize,
-    /// The level being handed out, in the order its ids were met, and the number `seen`
-    /// keeps for each: rising, since both are the order of meeting.
+    /// The level being handed out, in the order its ids were queued, and the rank of each.
+    /// An id first met as a file and then named to be followed has a rank below those met
+    /// before it was queued, so the ranks are not in order.
     level: Vec<ObjectId>,
     ranks: Vec<u32>,
-    /// How many of `level` have been handed out, and of those, a bit for each answered.
+    /// How many of `level` have been handed out.
     handed: usize,
-    answered: Vec<u64>,
     /// Handed out and not answered yet.
     out: usize,
     /// The level after this one, as the answers make it.
@@ -120,12 +128,12 @@ impl Reach {
             scope,
             phase: Phase::Tips,
             seen,
+            marks: Marks(Vec::new()),
             left: sorted.len(),
             targets: sorted,
             level: Vec::new(),
             ranks: Vec::new(),
             handed: 0,
-            answered: Vec::new(),
             out: 0,
             next: Vec::new(),
             next_ranks: Vec::new(),
@@ -235,6 +243,28 @@ impl Reach {
         }
     }
 
+    /// Every id the walk reached, in the order of the ids, each with whether it was handed
+    /// out to be looked up or only met. For gc, which pages through the stored objects in
+    /// the same order beside it: an id only met ([`Seen::Met`]) was never read, so where
+    /// one is stored as a commit, a tree or a tag (a tree that names it as a file, of an
+    /// object that is a tree, as only stored data a push would have refused can hold),
+    /// what is below it may not have been reached, and gc must delete nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
+    /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
+    pub fn ids(&self) -> Result<Ids<'_>, WalkError> {
+        match self.phase {
+            Phase::Done => Ok(Ids {
+                ids: self.seen.iter(),
+                marks: &self.marks,
+            }),
+            Phase::Broken => Err(WalkError::Broken),
+            Phase::Tips | Phase::Walking | Phase::Spent => Err(WalkError::Unfinished),
+        }
+    }
+
     /// The work done: ids taken from the refs, answers taken and names read. It grows with
     /// the objects and the names in the graph, not with the paths through it.
     pub fn work(&self) -> u64 {
@@ -259,6 +289,7 @@ impl Reach {
     fn take_tips(&mut self, page: &[ObjectId]) -> Result<(), WalkError> {
         meet(
             &mut self.seen,
+            &mut self.marks,
             &self.targets,
             &mut self.left,
             page,
@@ -304,7 +335,6 @@ impl Reach {
             std::mem::swap(&mut self.ranks, &mut self.next_ranks);
             self.next.clear();
             self.next_ranks.clear();
-            self.answered.clear();
             self.handed = 0;
         }
 
@@ -312,11 +342,14 @@ impl Reach {
         let count = rest.min(max_ids.max(1));
         let start = self.handed;
         let end = start.checked_add(count).ok_or(broken)?;
-        let words = end.div_ceil(64);
 
-        if let Some(more) = words.checked_sub(self.answered.len()) {
-            self.seen.budget().reserve(&mut self.answered, more)?;
-            self.answered.resize(words, 0);
+        for &rank in self.ranks.get(start..end).ok_or(broken)? {
+            match self.marks.get(rank)? {
+                Mark::Queued => self.marks.set(rank, Mark::Out)?,
+                Mark::Met | Mark::Out | Mark::Answered => {
+                    return Err(WalkError::Invariant("an id handed out that was not queued"));
+                }
+            }
         }
 
         self.handed = end;
@@ -372,27 +405,16 @@ impl Reach {
         }
     }
 
-    /// Records the answer for `id`, which must be handed out in this level and not answered.
+    /// Records the answer for `id`, which must be handed out and not answered.
     fn mark_answered(&mut self, id: ObjectId) -> Result<(), WalkError> {
         let unasked = WalkError::Unasked { id };
         let rank = self.seen.get(&id).ok_or(unasked)?;
-        let at = self.ranks.binary_search(&rank).map_err(|_| unasked)?;
 
-        if at >= self.handed {
-            return Err(unasked);
+        match self.marks.get(rank)? {
+            Mark::Out => self.marks.set(rank, Mark::Answered)?,
+            Mark::Met | Mark::Queued | Mark::Answered => return Err(unasked),
         }
 
-        let bit = 1u64 << (at % 64);
-        let word = self
-            .answered
-            .get_mut(at / 64)
-            .ok_or(WalkError::Invariant("an id handed out with no bit"))?;
-
-        if *word & bit != 0 {
-            return Err(unasked);
-        }
-
-        *word |= bit;
         self.out = self
             .out
             .checked_sub(1)
@@ -430,6 +452,7 @@ impl Reach {
 
         meet(
             &mut self.seen,
+            &mut self.marks,
             &self.targets,
             &mut self.left,
             &self.follow,
@@ -437,6 +460,7 @@ impl Reach {
         )?;
         meet(
             &mut self.seen,
+            &mut self.marks,
             &self.targets,
             &mut self.left,
             &self.meet,
@@ -455,16 +479,17 @@ impl Reach {
     }
 }
 
-/// Meets `ids`: adds those `seen` lacks to it, counts the targets among them, and puts them
-/// with their numbers on `queue`, if one is given, in the order met.
+/// Meets `ids`: adds those `seen` lacks to it and counts the targets among them. With a
+/// queue, the ids are to be followed: each not yet queued, whether new or so far only met (as
+/// a file), is put on it with its rank, in the order of `ids`, once.
 fn meet(
     seen: &mut IdMap,
+    marks: &mut Marks,
     targets: &[ObjectId],
     left: &mut usize,
     ids: &[ObjectId],
     queue: Option<(&mut Vec<ObjectId>, &mut Vec<u32>)>,
 ) -> Result<(), WalkError> {
-    let broken = WalkError::Invariant("a number past a u32");
     let mut queue = queue;
 
     // Room for all of them before any is added, so a refusal leaves the queue whole.
@@ -473,10 +498,7 @@ fn meet(
         seen.budget().reserve(ranks_out, ids.len())?;
     }
 
-    let first = u32::try_from(seen.len()).map_err(|_| broken)?;
-    let fresh = seen.insert(ids)?;
-
-    for id in fresh {
+    for id in seen.insert(ids)? {
         if targets.binary_search(id).is_ok() {
             *left = left
                 .checked_sub(1)
@@ -484,17 +506,146 @@ fn meet(
         }
     }
 
-    if let Some((ids_out, ranks_out)) = queue {
-        let mut rank = first;
+    let len = seen.len();
 
-        ids_out.extend_from_slice(fresh);
+    marks.grow(seen.budget(), len)?;
 
-        for _ in fresh {
-            ranks_out.push(rank);
-            // At most the map's length, which fits a u32.
-            rank = rank.checked_add(1).ok_or(broken)?;
+    let Some((ids_out, ranks_out)) = queue else {
+        return Ok(());
+    };
+
+    for id in ids {
+        let rank = seen
+            .get(id)
+            .ok_or(WalkError::Invariant("an id met and not held"))?;
+
+        match marks.get(rank)? {
+            Mark::Met => {
+                marks.set(rank, Mark::Queued)?;
+                ids_out.push(*id);
+                ranks_out.push(rank);
+            }
+            Mark::Queued | Mark::Out | Mark::Answered => {}
         }
     }
 
     Ok(())
+}
+
+/// How a walk reached an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Handed out to be looked up: named by a ref, or by an object as one to follow. In
+    /// [`Scope::History`], once the caller's budget ran out, perhaps not answered.
+    Asked,
+    /// Only met: named by a tree as a file or a link, and never as one to follow, so never
+    /// looked up or read. In [`Scope::History`], also an id queued and not handed out
+    /// before the walk stopped.
+    Met,
+}
+
+/// The ids a finished walk reached, in the order of the ids, each with how: a merge of the
+/// walk's runs, which borrows the walk (`'a`). It allocates nothing.
+pub struct Ids<'a> {
+    ids: idmap::Iter<'a>,
+    marks: &'a Marks,
+}
+
+impl Iterator for Ids<'_> {
+    type Item = (ObjectId, Seen);
+
+    fn next(&mut self) -> Option<(ObjectId, Seen)> {
+        let (id, rank) = self.ids.next()?;
+        // Every rank has its mark once the walk is done (a walk that could not hold one broke).
+        // Were one missing, `Met` is the side that makes gc delete nothing.
+        let seen = match self.marks.get(rank) {
+            Ok(Mark::Out | Mark::Answered) => Seen::Asked,
+            Ok(Mark::Met | Mark::Queued) | Err(_) => Seen::Met,
+        };
+
+        Some((id, seen))
+    }
+}
+
+/// Where an id met stands. Ids not handed out yet keep their place: an id first met as a file
+/// is queued when something names it to be followed, and handed out once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// Met, not queued: a file, so far.
+    Met,
+    /// On a level, not handed out yet.
+    Queued,
+    /// Handed out, not answered.
+    Out,
+    /// Handed out and answered.
+    Answered,
+}
+
+/// Two bits for each rank: what has been done with the id of that rank. Ranks are dense, so
+/// this takes a quarter of a byte an id.
+struct Marks(Vec<u64>);
+
+impl Marks {
+    const PER_WORD: usize = 32;
+
+    /// Room and a mark ([`Mark::Met`]) for every rank below `len`.
+    fn grow(&mut self, budget: &mut Budget, len: usize) -> Result<(), WalkError> {
+        let words = len.div_ceil(Self::PER_WORD);
+
+        if let Some(more) = words.checked_sub(self.0.len()).filter(|&m| m > 0) {
+            budget.reserve(&mut self.0, more)?;
+            self.0.resize(words, 0);
+        }
+
+        Ok(())
+    }
+
+    /// The word and the shift of `rank`'s mark.
+    fn place(rank: u32) -> Result<(usize, u32), WalkError> {
+        let broken = WalkError::Invariant("a rank past a usize");
+        let rank = usize::try_from(rank).map_err(|_| broken)?;
+        // Below 64, two bits a mark.
+        let shift = (rank % Self::PER_WORD)
+            .checked_mul(2)
+            .and_then(|s| u32::try_from(s).ok())
+            .ok_or(broken)?;
+
+        Ok((rank / Self::PER_WORD, shift))
+    }
+
+    fn get(&self, rank: u32) -> Result<Mark, WalkError> {
+        let (word, shift) = Self::place(rank)?;
+        let bits = self
+            .0
+            .get(word)
+            .ok_or(WalkError::Invariant("a rank with no mark"))?
+            .checked_shr(shift)
+            .unwrap_or(0)
+            & 0b11;
+
+        Ok(match bits {
+            0 => Mark::Met,
+            1 => Mark::Queued,
+            2 => Mark::Out,
+            _ => Mark::Answered,
+        })
+    }
+
+    fn set(&mut self, rank: u32, mark: Mark) -> Result<(), WalkError> {
+        let (word, shift) = Self::place(rank)?;
+        let bits: u64 = match mark {
+            Mark::Met => 0,
+            Mark::Queued => 1,
+            Mark::Out => 2,
+            Mark::Answered => 3,
+        };
+        let word = self
+            .0
+            .get_mut(word)
+            .ok_or(WalkError::Invariant("a rank with no mark"))?;
+
+        *word = (*word & !(0b11u64 << shift)) | (bits << shift);
+
+        Ok(())
+    }
 }

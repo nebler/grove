@@ -19,7 +19,7 @@
 
 use grove_format::CodedError;
 use grove_format::object::{Entry, ObjectError, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, WalkError};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Seen, WalkError};
 
 const NO_LIMIT: Limits = Limits {
     max_bytes: usize::MAX,
@@ -31,6 +31,7 @@ const C: ObjectId = ObjectId([0xc0; 20]);
 const D: ObjectId = ObjectId([0xd0; 20]);
 const E: ObjectId = ObjectId([0xe0; 20]);
 const T: ObjectId = ObjectId([0x70; 20]);
+const X: ObjectId = ObjectId([0x80; 20]);
 
 fn commit(tree: ObjectId, parents: &[ObjectId]) -> Vec<u8> {
     let mut text = format!("tree {tree}\n");
@@ -633,4 +634,163 @@ fn over_history_the_level_in_which_the_last_target_is_met_is_handed_out_to_its_e
 
     assert_eq!(asked, [vec![r], p(0..400), p(400..800)]);
     assert_eq!(reach.reached(&nth(0x52, 5)), Ok(true));
+}
+
+/// Drives a walk over everything from `tips`, 400 ids a step, answering each step's ids in
+/// the order handed out, or the reverse: an id in `bodies` with its body, any other missing.
+/// Returns the asks, and the walk once done.
+fn drive(
+    tips: &[ObjectId],
+    bodies: &[(ObjectId, Read, Vec<u8>)],
+    reverse: bool,
+) -> (Vec<Vec<ObjectId>>, Reach) {
+    let mut reach = Reach::new(&[], Scope::Everything, NO_LIMIT).unwrap();
+    let mut asked = Vec::new();
+
+    reach.tips(tips).unwrap();
+
+    while let Ask::Look(ids) = reach.step(400).unwrap() {
+        let mut ids = ids.to_vec();
+
+        asked.push(ids.clone());
+
+        if reverse {
+            ids.reverse();
+        }
+
+        for id in ids {
+            match bodies.iter().find(|(b, ..)| *b == id) {
+                Some((_, read, body)) => reach.answer(id, Found::Body(*read, body)).unwrap(),
+                None => reach.answer(id, Found::Missing).unwrap(),
+            }
+        }
+    }
+
+    (asked, reach)
+}
+
+/// X, a directory of the one file C.
+fn x_dir() -> (ObjectId, Read, Vec<u8>) {
+    (X, Read::Tree, tree(&[("100644", "f", C)]))
+}
+
+#[test]
+fn an_id_met_as_a_file_is_asked_for_when_another_tree_of_its_level_names_it_as_a_directory() {
+    // T names X as a file, E as a directory: X is asked for whichever answer comes first.
+    let bodies = [
+        (T, Read::Tree, tree(&[("100644", "x", X)])),
+        (E, Read::Tree, tree(&[("40000", "x", X)])),
+        x_dir(),
+    ];
+
+    for reverse in [false, true] {
+        let (asked, reach) = drive(&[T, E], &bodies, reverse);
+
+        assert_eq!(asked, [vec![T, E], vec![X]], "{reverse}");
+        assert_eq!(reached(&reach, &[X, C]), [true, true], "{reverse}");
+    }
+}
+
+#[test]
+fn an_id_met_as_a_file_is_asked_for_when_a_tree_of_a_later_level_names_it_as_a_directory() {
+    // T names X as a file; E names B, a directory, which names X as one.
+    let bodies = [
+        (T, Read::Tree, tree(&[("100644", "x", X)])),
+        (E, Read::Tree, tree(&[("40000", "b", B)])),
+        (B, Read::Tree, tree(&[("40000", "x", X)])),
+        x_dir(),
+    ];
+    let (asked, reach) = drive(&[T, E], &bodies, false);
+
+    assert_eq!(asked, [vec![T, E], vec![B], vec![X]]);
+    assert_eq!(reached(&reach, &[B, X, C]), [true, true, true]);
+
+    // And the other way: asked for as a directory first, then named as a file a level
+    // below, which changes nothing.
+    let bodies = [
+        (T, Read::Tree, tree(&[("40000", "x", X)])),
+        (E, Read::Tree, tree(&[("40000", "b", B)])),
+        (B, Read::Tree, tree(&[("100644", "x", X)])),
+        x_dir(),
+    ];
+    let (asked, reach) = drive(&[T, E], &bodies, false);
+
+    assert_eq!(asked, [vec![T, E], vec![X, B]]);
+    assert_eq!(reached(&reach, &[B, X, C]), [true, true, true]);
+}
+
+#[test]
+fn an_id_met_as_a_file_is_asked_for_when_a_commit_names_it_as_its_tree_or_a_parent() {
+    // T names X and B as files; the commit A names X as its tree and B as its parent.
+    let bodies = [
+        (
+            T,
+            Read::Tree,
+            tree(&[("100644", "b", B), ("100644", "x", X)]),
+        ),
+        (A, Read::Commit, commit(X, &[B])),
+        (B, Read::Commit, commit(E, &[])),
+        x_dir(),
+    ];
+    let (asked, reach) = drive(&[T, A], &bodies, false);
+
+    assert_eq!(asked, [vec![T, A], vec![X, B], vec![E]]);
+    assert_eq!(reached(&reach, &[X, B, C, E]), [true, true, true, true]);
+}
+
+#[test]
+fn an_id_met_as_a_file_is_asked_for_when_a_tag_names_it() {
+    let bodies = [
+        (T, Read::Tree, tree(&[("100644", "x", X)])),
+        (A, Read::Tag, tag(X, "blob")),
+        x_dir(),
+    ];
+    let (asked, reach) = drive(&[T, A], &bodies, false);
+
+    assert_eq!(asked, [vec![T, A], vec![X]]);
+    assert_eq!(reached(&reach, &[X, C]), [true, true]);
+}
+
+#[test]
+fn a_finished_walk_lists_what_it_reached_in_id_order_each_asked_for_or_only_met() {
+    // T names B and X as files; the tag A names X, which is then asked for and names C.
+    let bodies = [
+        (
+            T,
+            Read::Tree,
+            tree(&[("100644", "b", B), ("100644", "x", X)]),
+        ),
+        (A, Read::Tag, tag(X, "blob")),
+        x_dir(),
+    ];
+    let (_, reach) = drive(&[T, A], &bodies, false);
+    let ids: Vec<(ObjectId, Seen)> = reach.ids().unwrap().collect();
+
+    assert_eq!(
+        ids,
+        [
+            (T, Seen::Asked),
+            (X, Seen::Asked),
+            (A, Seen::Asked),
+            (B, Seen::Met),
+            (C, Seen::Met),
+        ]
+    );
+}
+
+#[test]
+fn a_walk_lists_what_it_reached_only_once_it_is_done_and_never_after_an_error() {
+    let mut reach = walk(Scope::Everything, &[], A);
+
+    assert_eq!(reach.ids().err(), Some(WalkError::Unfinished));
+    look(&mut reach, 400);
+    assert_eq!(reach.ids().err(), Some(WalkError::Unfinished));
+
+    let body = wide_tree();
+    let mut broken = Reach::new(&[], Scope::Everything, Limits { max_bytes: 20_000 }).unwrap();
+
+    broken.tips(&[T]).unwrap();
+    look(&mut broken, 400);
+    assert!(broken.answer(T, Found::Body(Read::Tree, &body)).is_err());
+    assert_eq!(broken.ids().err(), Some(WalkError::Broken));
 }
