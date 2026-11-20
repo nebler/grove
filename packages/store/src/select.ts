@@ -5,10 +5,13 @@
 //      blobs of those commits that aren't in the trees of the commits it has at the border.
 //   4. `followTags` (include-tag): annotated tags of what is sent.
 // send.ts then writes the pack. Every walk here reads commits, tags and trees a batch of ids at a
-// time through db.ts, never a blob, and each read is charged to the fetch's meter.
+// time through db.ts, never a blob, and each read is charged to the fetch's meter. The first two
+// ask `reached` (format/reached.ts) which ids the refs reach, through the implementation
+// GROVE_FORMAT chose (format/switch.ts).
 import type { Db, Sized } from "./db.js";
 import { MAX_PEEL } from "./files.js";
 import { SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
+import { reached } from "./format/switch.js";
 import { READ_BATCH, chunks } from "./sql.js";
 import { inflate } from "./storage.js";
 
@@ -46,66 +49,6 @@ export async function unreachable(d: Db, wants: string[]): Promise<string | unde
   const found = await reached(d, wants);
 
   return wants.find((w) => !found.has(w));
-}
-
-/**
- * Which of `targets` the refs reach: a ref's own object, what an annotated tag points at, or a
- * commit in their history. The refs are read a page at a time, stopping once every target is
- * among them. Then the walk reads commits and tags only, each charged to the meter's `reach`
- * before it is read, and stops when every target is found or `reach` is spent: past it, what is
- * left counts as unreachable. A deleted branch's commit would otherwise cost a walk of the whole
- * history. No statement here is in a transaction, so no write waits for the walk.
- */
-async function reached(d: Db, targets: string[]): Promise<Set<string>> {
-  const left = new Set(targets);
-
-  if (!left.size) return left;
-
-  const seen = new Set<string>();
-  let frontier: string[] = [];
-  let spent = false;
-
-  for await (const page of d.refPages()) {
-    for (const { oid } of page) {
-      if (seen.has(oid)) continue;
-
-      seen.add(oid);
-      left.delete(oid);
-      frontier.push(oid);
-    }
-
-    if (!left.size) break;
-  }
-
-  while (left.size && frontier.length && !spent) {
-    const next: string[] = [];
-
-    for (const part of chunks(frontier, READ_BATCH)) {
-      // A ref may name a tree or a blob: only commits and tags are read.
-      const found = await d.lookUpCommitsAndTags(part);
-      const i = found.findIndex((s) => !d.meter.take("reach", s.size));
-
-      spent = i >= 0;
-
-      for await (const o of d.objects(spent ? found.slice(0, i) : found)) {
-        const pointsAt = o.type === "commit" ? parseCommit(inflate(o)).parents : [tagTarget(inflate(o)) ?? ""];
-
-        for (const n of pointsAt) {
-          if (!n || seen.has(n)) continue;
-
-          seen.add(n);
-          left.delete(n);
-          next.push(n);
-        }
-      }
-
-      if (spent) break;
-    }
-
-    frontier = next;
-  }
-
-  return new Set(targets.filter((t) => !left.has(t)));
 }
 
 export interface Selection {

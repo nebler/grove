@@ -17,18 +17,22 @@
 // the walk that decides whether a ref may move checks the objects it reaches. Through it go too
 // what a client asks (a push's commands, `readPush`; a fetch's request, `readFetchV2` and
 // `readFetchV1`; a ref's name, `validRefName`), what the server says it can do (`advertisement`),
-// and every pkt-line the server writes (`pkt`, `sideband`, `FLUSH`, `DELIM`).
+// and every pkt-line the server writes (`pkt`, `sideband`, `FLUSH`, `DELIM`); and a fetch's walk
+// for which of its haves and wants the refs reach (`reached`, driven in reached.ts).
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import { InputError, LimitError } from "../errors.js";
-import { type Counter, Meter } from "../meter.js";
+import { type Allowance, type Counter, Meter } from "../meter.js";
 import { isDotGit as tsIsDotGit } from "./dotnames.js";
 import { fsckObject as tsFsckObject, specialFiles as tsSpecialFiles } from "./fsck.js";
 import { type SpecialFile, specialFileProblem as tsSpecialFileProblem } from "./gitmodules.js";
+import type { Db } from "../db.js";
+import type { Row, Sql, SqlValue } from "../sql.js";
 import { type ObjectType, ZERO, hashObject as tsHashObject } from "./objects.js";
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
+import { type NewWalk, type Reached, rustReached, tsReached } from "./reached.js";
 import { validRefName as tsValidRefName } from "./refname.js";
 import {
   type AdvertisedRef,
@@ -64,6 +68,7 @@ type Special = { oid: string; kind: SpecialFile };
 export type Call =
   | "hashObject"
   | "ingestPack"
+  | "reached"
   | "fsckObject"
   | "specialFiles"
   | "specialFileProblem"
@@ -579,6 +584,121 @@ function rustProblem(check: () => void): string | null {
   }
 }
 
+/**
+ * A binding's walks as reached.ts's driver takes them: each call's error made the store's
+ * (`translated`), so that a walk past its memory is a LimitError, and a stored commit or tag it
+ * cannot read an InputError with the core's code (`walk.bad_commit`, `walk.bad_tag`), which refuses
+ * that fetch with git's ERR line, as a limit does.
+ */
+export const walksOf =
+  (binding: Pick<Addon, "ReachWalk">): NewWalk =>
+  (limits, targets) => {
+    const walk = rustCall(() => new binding.ReachWalk(limits, targets));
+
+    return {
+      tips: (page) => rustCall(() => walk.tips(page)),
+      step: (maxIds) => rustCall(() => walk.step(maxIds)),
+      answer: (answers) => rustCall(() => walk.answer(answers)),
+      reached: (ids) => rustCall(() => walk.reached(ids)),
+      work: () => rustCall(() => walk.work()),
+      close: () => rustCall(() => walk.close()),
+    };
+  };
+
+/** What a meter has left of each counter. */
+const leftOf = (meter: Meter): Allowance => ({ bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") });
+
+/** What `reached` came to, as `both` compares it: the targets reached, sorted, and what the meter had left after. */
+interface Walked {
+  found: string[];
+  left: Allowance;
+}
+
+const walkedShown = (w: Walked) => `${w.found.join(" ") || "nothing"} reached, ${w.left.bytes} bytes, ${w.left.items} items and ${w.left.reach} of reach left`;
+
+/**
+ * Whether a statement reads objects' bodies. Those it reads by id, which cannot change while a
+ * request holds its share of the repository's lock: an object's bytes are its id's, and gc, the
+ * one that deletes, waits for the lock alone. So `both`'s second walk reads them again, rather than
+ * hold what the first read (up to the meter's `reach` of commits) until it is over.
+ */
+const readsBodies = (query: string) => query.includes("hex(z)");
+
+/** The answers a walk got from the database, by statement and parameters, in the order it got them. */
+type Answered = Map<string, Row[][]>;
+
+const statementKey = (query: string, params: SqlValue[]) => JSON.stringify([query, ...params.map(String)]);
+
+/** `sql`, keeping in `answered` every answer but those that read bodies. */
+const recording =
+  (answered: Answered) =>
+  (sql: Sql): Sql => ({
+    async execute<R extends Row = Row>(query: string, ...params: SqlValue[]): Promise<R[]> {
+      const rows = await sql.execute<R>(query, ...params);
+
+      if (!readsBodies(query)) {
+        const key = statementKey(query, params);
+
+        answered.set(key, [...(answered.get(key) ?? []), rows]);
+      }
+
+      return rows;
+    },
+    transaction: (fn) => sql.transaction(fn),
+  });
+
+/**
+ * `sql`, answering a statement the first walk made as the database answered it then, each answer
+ * once and in order: the refs and which commits and tags there were, as they were when the first
+ * walk read them, though a write landed since. A statement the first walk did not make, or one that
+ * reads bodies, goes to the database.
+ */
+const replaying =
+  (answered: Answered) =>
+  (sql: Sql): Sql => ({
+    execute<R extends Row = Row>(query: string, ...params: SqlValue[]): Promise<R[]> {
+      const rows = answered.get(statementKey(query, params))?.shift();
+
+      // SAFETY: these rows are the database's answer to this very statement, which `recording`
+      // kept as the rows it returned to a caller who named the same columns.
+      return rows === undefined ? sql.execute<R>(query, ...params) : Promise.resolve(rows as R[]);
+    },
+    transaction: (fn) => sql.transaction(fn),
+  });
+
+/**
+ * `reached` under `both`: the Rust walks on the request's meter, and its answer is used; then the
+ * TypeScript walks the same database, charged to a meter of its own with what the request's had
+ * left before the Rust's walk, so that the request is charged once, and answered what the Rust's
+ * walk was answered (`replaying`), so that a write that lands between the two walks is no
+ * difference. The two must reach the same targets and leave the same on each counter, or both
+ * refuse, for a limit or not alike.
+ */
+export function bothReached(ts: Reached, rust: Reached, differences: Differences): Reached {
+  return async (d, targets) => {
+    const own = new Meter(leftOf(d.meter));
+    const answered: Answered = new Map();
+
+    const outcomeOf = async (walk: Reached, on: Db): Promise<Outcome<Walked>> => {
+      const o = await settled(() => walk(on, targets));
+
+      return o.threw ? o : { threw: false, value: { found: [...o.value].toSorted(), left: leftOf(on.meter) } };
+    };
+
+    const r = await outcomeOf(rust, d.through(recording(answered), d.meter));
+    const t = await outcomeOf(ts, d.through(replaying(answered), own));
+    const limit = (o: Outcome<Walked>) => o.threw && o.error instanceof LimitError;
+    const differ = t.threw !== r.threw || limit(t) !== limit(r) || (!t.threw && !r.threw && walkedShown(t.value) !== walkedShown(r.value));
+
+    if (differ) differences.add({ call: "reached", kind: "targets", size: targets.length, ts: shown(t, walkedShown), rust: shown(r, walkedShown) });
+
+    if (r.threw) throw r.error;
+
+    // The Rust's answer, which it reached on the request's meter.
+    return new Set(r.value.found);
+  };
+}
+
 async function loadAddon(mode: Mode) {
   try {
     return await import("grove-format-napi");
@@ -605,6 +725,28 @@ export const hashObject: HashObject = addon === undefined ? tsHashObject : mode 
  */
 export const ingestPack: IngestPack =
   addon === undefined ? tsIngestPack : mode === "both" ? bothIngestPack(rustIngestPack(addon), differences) : rustIngestPack(addon);
+
+/** The work of every Rust walk of `reached` this process has finished: a test's count of what the Rust did, which V8 cannot see. */
+let walked = 0;
+
+/** What the Rust's walks of `reached` have done so far in this process (`walk::Reach::work`); 0 under `ts`. */
+export const walkWork = () => walked;
+
+/** Which of `targets` the refs reach (reached.ts), from the implementation GROVE_FORMAT chose. */
+export const reached: Reached =
+  addon === undefined
+    ? tsReached
+    : mode === "both"
+      ? bothReached(
+          tsReached,
+          rustReached(walksOf(addon), (work) => {
+            walked += work;
+          }),
+          differences,
+        )
+      : rustReached(walksOf(addon), (work) => {
+          walked += work;
+        });
 
 /** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
 export function fsckObject(type: ObjectType, data: Buffer): string | null {

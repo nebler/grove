@@ -92,6 +92,15 @@ export class Db {
     this.meter = meter;
   }
 
+  /**
+   * This database seen through `wrap`, charged to `meter`: for GROVE_FORMAT=both (format/switch.ts),
+   * whose second reading must neither charge the request again nor see a database that a write has
+   * changed since the first.
+   */
+  through(wrap: (sql: Sql) => Sql, meter: Meter): Db {
+    return new Db(wrap(this.#sql), meter);
+  }
+
   /** `fn` in one transaction (sql.ts), charged to the same meter. */
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
     return this.#sql.transaction((tx) => fn(new Tx(tx, this.meter)));
