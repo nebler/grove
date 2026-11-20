@@ -30,7 +30,9 @@ export interface PktLines {
 /**
  * Reads pkt-lines from `buf` up to the first flush. A delim-pkt appears as `DELIM`. Each line,
  * a flush or an empty one too, is charged (an item, and its bytes) before it is kept, and the
- * lines end within `max` bytes (a push's ref updates, all in one transaction) or LimitError.
+ * lines end within `max` bytes (a push's ref updates, all in one transaction) or LimitError. A
+ * line refused for `max` or the meter is charged nothing; one cut short is charged, as its length
+ * said, before it is refused.
  */
 export function readPktLines(buf: Buffer, start: number, meter: Meter, max = Infinity): PktLines {
   const lines: Buffer[] = [];
@@ -46,8 +48,12 @@ export function readPktLines(buf: Buffer, start: number, meter: Meter, max = Inf
 
     if (p - start + Math.max(4, len) > max) throw new LimitError(`ref updates over ${max / 1024} KiB`);
 
-    meter.charge("items", 1);
+    // A line refused for a bound is charged nothing, as the Rust counts it: its item is taken
+    // only once its bytes fit too.
+    if (meter.left("items") < 1) meter.charge("items", 1);
+
     meter.charge("bytes", Math.max(4, len));
+    meter.charge("items", 1);
 
     if (len === 0) return { lines, end: p + 4, flushed: true };
 

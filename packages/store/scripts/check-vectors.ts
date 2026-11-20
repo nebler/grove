@@ -15,7 +15,7 @@ import { isDotGit, isDotGitattributes, isDotGitmodules } from "../src/format/dot
 import { fsckObject, specialFiles } from "../src/format/fsck.js";
 import { specialFileProblem } from "../src/format/gitmodules.js";
 import { type ObjectType, hashObject } from "../src/format/objects.js";
-import { validRefName } from "../src/refs.js";
+import { validRefName } from "../src/format/refname.js";
 import { GIT_NAMES, MODULES_NAMES, ATTRIBUTES_NAMES, OBJECT_CASES, nameCases } from "../test/check-cases.js";
 import { type Base, raw, tree } from "../test/fsck-oracle.js";
 

@@ -4,7 +4,11 @@ import { Graph, type PushedObjects, checkConnected, publish } from "./connected.
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { ZERO } from "./format/objects.js";
+import { MAX_REF_NAME, overBytes } from "./format/refname.js";
+import { validRefName } from "./format/switch.js";
 import { markGcNeeded } from "./storage.js";
+
+export { MAX_REF_NAME, overBytes };
 
 /** Move `name` from `expect` to `to`; null is "doesn't exist" on either side. */
 export interface RefMove {
@@ -22,31 +26,9 @@ export interface RefChange {
 
 export type RefResult = { name: string; ok: true; change: RefChange } | { name: string; ok: false; reason: string };
 
-// git keeps a ref as a file, so its name is at most Linux's PATH_MAX. This also bounds the
-// lookups that check a new ref's place (one a directory).
-export const MAX_REF_NAME = 4096;
-
-/** Whether `s` is over `max` bytes as UTF-8. A string of more than `max` characters is, without being scanned. */
-export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
-
 const OID = /^[0-9a-f]{40}$/;
 
 export const isOid = (s: string) => s.length === 40 && OID.test(s);
-
-/**
- * git's check-ref-format, for a full ref name: under refs/; no component empty, starting with
- * "." or ending in ".lock"; no "..", "@{", control characters, space or any of ~ ^ : ? * [ \;
- * not ending in "/" or "."; and at most MAX_REF_NAME bytes.
- */
-export function validRefName(name: string): boolean {
-  if (overBytes(name, MAX_REF_NAME)) return false;
-
-  if (!name.startsWith("refs/") || name.endsWith(".") || name.includes("..") || name.includes("@{")) return false;
-
-  if (/[\0-\x20\x7f~^:?*[\\]/.test(name)) return false;
-
-  return name.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
-}
 
 /**
  * Refuses moves no push could carry, before any is looked at: an id that isn't one, or more than
@@ -67,7 +49,7 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
 
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
 async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Graph): Promise<{ reason: string } | { checked: string[]; reached: ReadonlySet<string> }> {
-  if (!validRefName(m.name)) return { reason: "invalid ref name" };
+  if (!validRefName(m.name, m.to === null)) return { reason: "invalid ref name" };
 
   if (current !== m.expect) return { reason: "stale info (ref moved)" };
 

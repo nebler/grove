@@ -20,6 +20,7 @@
     "bench": "tsx scripts/bench.ts",
     "bench:ingest": "tsx scripts/ingest-bench.ts",
     "bench:bindings": "tsx scripts/bindings-bench.ts",
+    "bench:requests": "tsx scripts/request-bench.ts",
     "memory:hostile": "tsx scripts/hostile-memory.ts"
   }
 }

@@ -10,7 +10,10 @@ import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
-import { type Difference, Differences, type Sink, both, bothIngestPack, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated, unmatched } from "../src/format/switch.js";
+import { type AdvertisedRef, type Head, advertisement as tsAdvertisement } from "../src/format/request.js";
+import * as switchReaders from "../src/format/switch.js";
+import { type Difference, Differences, FLUSH, type Requests, type Sink, both, bothIngestPack, bothRequests, coreLimits, ingestPack, modeOf, rustIngestPack, rustRequests, sameProblem, translated, unmatched } from "../src/format/switch.js";
+import { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
@@ -279,6 +282,124 @@ describe("a refused read", () => {
 
     await assert.rejects(ingestPack(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter), /bad pack entry type 5/);
     assert.equal(meter.left("bytes"), 98);
+  });
+});
+
+describe("a refused request", () => {
+  const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s) + 4).toString(16).padStart(4, "0")), Buffer.from(s)]);
+  const A = "a".repeat(40);
+  const meter = (items: number, bytes: number) => new Meter({ items, bytes, reach: 0 });
+  const left = (m: Meter) => ({ items: m.left("items"), bytes: m.left("bytes") });
+
+  // Each request, how it is read, the meter it is read within, and what that meter has left after
+  // the refusal: every line read before it charged, a line refused for a bound or its length not.
+  const cases: { what: string; read: (r: Requests, m: Meter) => void; items: number; bytes: number; left: { items: number; bytes: number } }[] = [
+    // "bogus\n", 10 bytes, and the flush.
+    { what: "a push of a line that is no command", read: (r, m) => void r.readPush(Buffer.concat([pkt("bogus\n"), FLUSH]), m, 1 << 20), items: 100, bytes: 1000, left: { items: 98, bytes: 986 } },
+    // command=ls-refs (20 bytes) and peel (9) fit two items; the flush is the third.
+    { what: "a v2 request past an allowance of two lines", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), pkt("peel\n"), FLUSH]), m), items: 2, bytes: 1000, left: { items: 0, bytes: 971 } },
+    // The same within 30 bytes: the 9 bytes of peel do not fit after the 20.
+    { what: "a v2 request past an allowance of 25 bytes", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), pkt("peel\n"), FLUSH]), m), items: 100, bytes: 25, left: { items: 99, bytes: 5 } },
+    // Two commands of 108 bytes within ref updates of 150 bytes: the second is not charged.
+    { what: "a push past its ref updates' bytes", read: (r, m) => void r.readPush(Buffer.concat([pkt(`${A} ${A} refs/heads/abcdefghij\n`), pkt(`${A} ${A} refs/heads/abcdefghij\n`), FLUSH]), m, 150), items: 100, bytes: 1000, left: { items: 99, bytes: 892 } },
+    // A line that says 9 bytes and has 2: charged as it said, then refused.
+    { what: "a v2 request whose last line is cut short", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 98, bytes: 971 } },
+    // A length that is not one is charged nothing.
+    { what: "a v2 request whose second length is not hex", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("00zz")]), m), items: 100, bytes: 1000, left: { items: 99, bytes: 980 } },
+    // A want (50 bytes) and its flush, a have (50), then a negotiation line cut short: the wants' charges and its. (Cut short
+    // as the negotiation's first line, git and the Rust take it for the input's end, and answer nothing.)
+    { what: "a v0 fetch whose negotiation is cut short", read: (r, m) => void r.readFetchV1(Buffer.concat([pkt(`want ${A}\n`), FLUSH, pkt(`have ${A}\n`), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 96, bytes: 887 } },
+  ];
+
+  for (const c of cases) {
+    test(`charges what was read before the refusal, in every mode: ${c.what}`, () => {
+      const m = meter(c.items, c.bytes);
+
+      assert.throws(() => c.read(switchReaders, m));
+      assert.deepEqual(left(m), c.left);
+    });
+  }
+
+  test("is charged what the core counted when making its result throws, as a completed read is: a setter on Object.prototype that throws, under rust", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const readers = rustRequests(addon);
+    const push = Buffer.concat([pkt(`${"0".repeat(40)} ${A} refs/heads/x\n`), FLUSH]);
+    const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${A}\n`), pkt("done\n"), FLUSH]);
+    const v1 = Buffer.concat([pkt(`want ${A}\n`), FLUSH, pkt("done\n")]);
+
+    // Code in the server's process: a setter for a key the addon gives its result.
+    const throwing = (key: string, read: (m: Meter) => void) => {
+      const m = meter(100, 1000);
+
+      Object.defineProperty(Object.prototype, key, { set: () => { throw new Error(`a setter for ${key}`); }, configurable: true });
+
+      try {
+        assert.throws(() => read(m), new RegExp(`a setter for ${key}`));
+      } finally {
+        Reflect.deleteProperty(Object.prototype, key);
+      }
+
+      return left(m);
+    };
+
+    const completed = (read: (m: Meter) => void) => {
+      const m = meter(100, 1000);
+
+      read(m);
+
+      return left(m);
+    };
+
+    const reads: [string, (m: Meter) => void][] = [
+      ["commands", (m) => void readers.readPush(push, m, 1 << 20)],
+      ["wants", (m) => void readers.readFetchV2(fetch, m)],
+      ["negotiation", (m) => void readers.readFetchV1(v1, m)],
+    ];
+
+    // The push's command, 99 bytes, and its flush; the fetch's 18, 4, 50, 9 and 4; the v0 fetch's 50, 4 and 9.
+    assert.deepEqual(
+      reads.map(([key, read]) => ({ thrown: throwing(key, read), completed: completed(read) })),
+      [
+        { thrown: { items: 98, bytes: 897 }, completed: { items: 98, bytes: 897 } },
+        { thrown: { items: 95, bytes: 915 }, completed: { items: 95, bytes: 915 } },
+        { thrown: { items: 97, bytes: 937 }, completed: { items: 97, bytes: 937 } },
+      ],
+    );
+  });
+
+  test("is charged the same by the TypeScript and the Rust: under both, read as the switch reads it, no difference", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const differences = new Differences(() => {});
+    const readers = bothRequests(addon, differences);
+
+    const seen = cases.map((c) => {
+      const m = meter(c.items, c.bytes);
+
+      assert.throws(() => c.read(readers, m));
+
+      return left(m);
+    });
+
+    assert.deepEqual({ seen, differences: differences.count }, { seen: cases.map((c) => c.left), differences: 0 });
+  });
+
+  test("under both, a reading the two agree on but charge differently is a difference", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const real = addon;
+    // The Rust's reading, but saying it counted nothing.
+    const uncounted = { ...real, readPush: (bound: { lines: number; bytes: number }, body: Uint8Array) => ({ ...real.readPush(bound, body), spent: { lines: 0, bytes: 0 } }) };
+    const differences = new Differences(() => {});
+
+    const push = Buffer.concat([pkt(`${"0".repeat(40)} ${A} refs/heads/a\n`), FLUSH]);
+
+    bothRequests(uncounted, differences).readPush(push, meter(100, 1000), 1 << 20);
+    assert.deepEqual(differences.last.map((d) => [d.ts, d.rust]), [[
+      `none ${A} refs/heads/a as "refs/heads/a", the pack at 103, charged 2 items and 103 bytes`,
+      `none ${A} refs/heads/a as "refs/heads/a", the pack at 103, charged 0 items and 0 bytes`,
+    ]]);
   });
 });
 
@@ -614,5 +735,44 @@ describe("ingestPack under both", () => {
     await bothIngestPack(rustIngestPack(addon), differences)(thin, lookup, async (o) => void rustObjects.push(o.oid), limits, rustMeter);
 
     assert.deepEqual({ objects: rustObjects.toSorted(), left: rustMeter.left("bytes"), differences: differences.count }, { objects: tsObjects.toSorted(), left: tsMeter.left("bytes"), differences: 0 });
+  });
+});
+
+describe("the advertisement", () => {
+  const [a, b, c] = ["a", "b", "c"].map((x) => x.repeat(40));
+  const head: Head = { target: "refs/heads/main", id: a ?? null };
+  const unborn: Head = { target: "refs/heads/main", id: null };
+  const one: AdvertisedRef[] = [{ name: "refs/heads/main", id: a ?? "", peeled: null }];
+  // A tag of a commit and a tag of that tag, each peeled to the commit, and a branch after them.
+  const tags: AdvertisedRef[] = [...one, { name: "refs/tags/v1", id: b ?? "", peeled: a ?? null }, { name: "refs/tags/v1-of-v1", id: c ?? "", peeled: a ?? null }, { name: "refs/heads/z", id: a ?? "", peeled: null }];
+  const cases: [string, AdvertisedRef[], Head][] = [["no ref", [], unborn], ["one ref", one, head], ["peeled tags", tags, head]];
+
+  test("of the core, packed as the switch packs it, is the TypeScript's byte for byte: a fetch's and a push's, under v0 and v2, of no ref, one and peeled tags", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const packed = (refs: AdvertisedRef[], h: Head) => [Buffer.from(`${h.id ?? "0".repeat(40)}${h.target}`), Buffer.from(refs.map((r) => `${r.id}${r.peeled ?? "0".repeat(40)}${r.name}\0`).join(""))] as const;
+    const seen: string[] = [];
+
+    for (const service of ["git-upload-pack", "git-receive-pack"] as const) {
+      for (const v2 of [false, true]) {
+        for (const [what, refs, h] of cases) {
+          const [packedHead, packedRefs] = packed(refs, h);
+          const rust = Buffer.from(addon.advertisement(service, v2, packedHead, packedRefs));
+
+          if (!rust.equals(tsAdvertisement(service, refs, h, v2))) seen.push(`${service}, v2 ${v2}, ${what}`);
+        }
+      }
+    }
+
+    assert.deepEqual(seen, []);
+  });
+
+  test("of the TypeScript, for a fetch of peeled tags, is written out", () => {
+    assert.equal(
+      tsAdvertisement("git-upload-pack", tags.slice(0, 2), head, false).toString("latin1"),
+      `001e# service=git-upload-pack\n0000` +
+        `0082${a} HEAD\0side-band-64k ofs-delta no-progress symref=HEAD:refs/heads/main agent=grove/0.1\n` +
+        `003d${a} refs/heads/main\n003a${b} refs/tags/v1\n003d${a} refs/tags/v1^{}\n0000`,
+    );
   });
 });

@@ -34,7 +34,10 @@ function refusal(call: () => void): string[] | "nothing thrown" {
 for (const { name, api } of bindings) {
   describe(`${name}: the interface`, () => {
     test("exports what index.d.ts declares, and nothing else", () => {
-      assert.deepEqual(Object.keys(api).toSorted(), ["MAX_SIZE", "PackIngest", "checkObject", "checkSpecial", "hashObject", "isDotGit", "specialFiles"]);
+      // The WebAssembly binding has no request functions yet.
+      const requests = name === "napi" ? ["DELIM", "FLUSH", "advertisement", "pkt", "readFetchV1", "readFetchV2", "readPush", "refsWanted", "sideband", "validRefName"] : [];
+
+      assert.deepEqual(Object.keys(api).toSorted(), [...requests, "MAX_SIZE", "PackIngest", "checkObject", "checkSpecial", "hashObject", "isDotGit", "specialFiles"].toSorted());
       // The addon's loader extends napi's class, whose prototype holds the methods it does not override.
       const methods = new Set<string>();
 
