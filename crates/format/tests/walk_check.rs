@@ -1368,3 +1368,31 @@ fn a_refusal_for_a_special_file_says_blob_and_the_problem_found_or_kept() {
         ]
     );
 }
+
+#[test]
+fn an_object_found_below_itself_counts_as_whole_there_and_the_walk_ends() {
+    // Ids that are not hashes: T names S, which names T; C is its own parent.
+    let mut store = Store::default();
+
+    store
+        .put(T, ObjectType::Tree, tree(&[("40000", "s", S)]), At::Pushed)
+        .put(S, ObjectType::Tree, tree(&[("40000", "t", T)]), At::Pushed)
+        .put(C, ObjectType::Commit, commit(T, &[C]), At::Pushed);
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
+    assert_eq!(
+        asked,
+        [
+            Asked::Look(vec![C]),
+            Asked::Look(vec![T]),
+            Asked::Look(vec![S])
+        ]
+    );
+    assert_eq!(verdict, Ok(()));
+    assert_eq!(check.checked().unwrap(), [C, T, S]);
+}
