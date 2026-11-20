@@ -10,15 +10,20 @@
 //! (`pointsAt` in `packages/store/src/gc.ts`) keeps it. A tag's object is always asked for,
 //! whatever type the tag says: a tag that says `blob` of a tree would otherwise leave the
 //! tree's contents unmet.
+//!
+//! Each name also says what it names the object as, which [`super::Check`] holds the object
+//! to: a commit's tree a tree and its parents commits, a tag's object what its `type` line
+//! says, a tree's directory a tree and any other entry a blob.
 
 use super::{Budget, Read, Scope, WalkError};
-use crate::object::{self, Link, ObjectId};
+use crate::object::{self, Link, ObjectId, ObjectType};
 
-/// An id an object names, and whether the walk asks for it.
+/// An id an object names, whether the walk asks for it, and the type the name says it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Name {
     pub(super) id: ObjectId,
     pub(super) how: How,
+    pub(super) named_as: ObjectType,
 }
 
 /// What the walk does with a name.
@@ -53,6 +58,7 @@ pub(super) fn names(
             out.push(Name {
                 id: tag.object,
                 how: How::Ask,
+                named_as: tag.kind,
             });
 
             Ok(())
@@ -75,19 +81,20 @@ fn commit(
 
     for link in object::links(body) {
         let link = link.map_err(|error| WalkError::BadCommit { id, error })?;
-        let named = match (link, scope) {
+        let (named, named_as) = match (link, scope) {
             (Link::Tree(_), Scope::History) => continue,
             (Link::Tree(t), Scope::Everything) => {
                 tree = true;
-                t
+                (t, ObjectType::Tree)
             }
-            (Link::Parent(p), Scope::History | Scope::Everything) => p,
+            (Link::Parent(p), Scope::History | Scope::Everything) => (p, ObjectType::Commit),
         };
 
         budget.reserve(out, 1)?;
         out.push(Name {
             id: named,
             how: How::Ask,
+            named_as,
         });
     }
 
@@ -110,8 +117,8 @@ fn tree(
 ) -> Result<(), WalkError> {
     for entry in object::entries(body) {
         let entry = entry.map_err(|error| WalkError::BadTree { id, error })?;
-        let how = if object::type_bits(entry.mode) == 0o040000 {
-            How::Ask
+        let (how, named_as) = if object::type_bits(entry.mode) == 0o040000 {
+            (How::Ask, ObjectType::Tree)
         } else if entry.mode == object::SUBMODULE_MODE {
             // A submodule's commit, of another repository.
             continue;
@@ -121,11 +128,15 @@ fn tree(
             // bytes than the six git writes ("160644", "0160000"). The TypeScript's `pointsAt`
             // passes over "160000" alone and keeps each of these as a file: push refuses
             // them, so only old stored data holds one, and kept it deletes less.
-            How::Meet
+            (How::Meet, ObjectType::Blob)
         };
 
         budget.reserve(out, 1)?;
-        out.push(Name { id: entry.id, how });
+        out.push(Name {
+            id: entry.id,
+            how,
+            named_as,
+        });
     }
 
     Ok(())

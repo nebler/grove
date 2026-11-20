@@ -28,4 +28,5 @@ export const {
   DELIM,
   PackIngest,
   ReachWalk,
+  CheckWalk,
 } = api;

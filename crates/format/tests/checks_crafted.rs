@@ -17,8 +17,8 @@
 )]
 
 use grove_format::fsck::{
-    FsckError, Special, SpecialFile, check, check_special, check_special_len, is_dot_git,
-    is_dot_gitattributes, is_dot_gitmodules, special_files,
+    FsckError, Special, SpecialFile, check, check_special, check_special_len, check_within,
+    is_dot_git, is_dot_gitattributes, is_dot_gitmodules, special_files,
 };
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::pktline::{self, Bound, FLUSH, Line, Lines, PktError, encode};
@@ -2051,4 +2051,38 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
             );
         }
     }
+}
+
+#[test]
+fn a_trees_check_within_a_room_refuses_names_past_it_before_it_holds_them() {
+    // The file `a`, then `a.0`, `a.1` and `a.2`: from `a.0` on, a name for each entry may be
+    // kept, three, 16 bytes each on 64 bits (8 on 32).
+    let room = 3 * size_of::<&[u8]>();
+    let names = tree(&[
+        ("100644", b"a", A),
+        ("100644", b"a.0", A),
+        ("100644", b"a.1", A),
+        ("100644", b"a.2", A),
+    ]);
+    // A problem before any name is kept comes first.
+    let bad = tree(&[("100645", b"a", A), ("100644", b"a.0", A)]);
+
+    assert_eq!(
+        [
+            check_within(ObjectType::Tree, &names, room),
+            check_within(ObjectType::Tree, &names, room - 1),
+            check(ObjectType::Tree, &names),
+            check_within(ObjectType::Tree, &bad, 0),
+            check_within(ObjectType::Tree, &tree(&[("100644", b"b", A)]), 0),
+            check_within(ObjectType::Commit, &dated("1"), 0),
+        ],
+        [
+            Ok(()),
+            Err(FsckError::ScratchTooLarge { max: room - 1 }),
+            Ok(()),
+            Err(FsckError::BadMode { offset: 0 }),
+            Ok(()),
+            Ok(()),
+        ]
+    );
 }

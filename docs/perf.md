@@ -240,6 +240,36 @@ its live set held). A release build of the addon on an Apple M4 Pro, Node v24.22
   walk above: the least `maxBytes` its gc finishes within, found by halving to 1 KiB, in a process
   of its own. About 31 bytes an id (its sorted runs, 24 bytes an id, and its levels and scratch
   space): against 15.7 MiB, 5.89 MiB. Under `both` the two are held at once, about 21.6 MiB here.
+## A push's check, the TypeScript's and the Rust's (2026-11-20)
+
+A push's check before its ref moves (`packages/store/src/format/checked.ts`), through each
+implementation, on a first push of 48,222 objects: 12,000 commits on main made by `git fast-import`
+after a first of 200 files in 20 directories, each changing one file (a commit, its tree, a
+directory's tree and a file each): the history `scripts/bench-gc.sh` makes, cut to what one push may
+bring (50,000 objects; express's history was not at hand offline). Pushed as one pack through
+`Repository.receive` with no ref to move, so that every object is stored in quarantine, and saved;
+each run reads it into a fresh process, holds every object as the push's own (`PushedObjects`, as a
+push holds what it read), and moves main to the tip through `moveRefs` with one check or the other.
+`scripts/bench-check.sh` runs it (`packages/store/scripts/check-bench.ts` says how): the release
+addon, the two in turn, three runs each. An Apple M4 Pro, Node v24.22.0.
+
+| | time of the check | held once settled | the Rust check's own bytes |
+|---|---|---|---|
+| TypeScript | 827 to 840 ms | 28.1 MiB | (none) |
+| Rust | 263 to 274 ms | 3.5 to 3.7 MiB | 6.29 MiB |
+
+- **time of the check**: `moveRefs` in its transaction: the walk in memory, each body's fsck, the
+  special files' verdicts, and publishing 48,222 ids. The Rust's driver crosses into the addon twice
+  an object (a step of one id, then its answer), so that it reads in the TypeScript's order; that
+  is in the 263 ms.
+- **held once settled**: the heap in use plus the external memory, after a forced collection,
+  when the move's check has settled and before the call closes it, above the same before: for the
+  TypeScript its `Graph` (about 610 bytes an object, its names in arrays of numbers), for the Rust
+  the driver's buffers (its answers' run).
+- **the Rust check's own bytes**: the least `maxBytes` its check settles within, found by halving to
+  1 KiB, in a process of its own: about 137 bytes an object here, with what each names (its node,
+  its place in the map of ids, four bytes a name). Node's `memoryUsage()` does not count it.
+
 ## The two modes in turn on the server (2026-11-20, `bd34fb1`)
 
 `scripts/perf.sh` on the server's separate instance (its own engine, 1,500 MiB), once in each mode a

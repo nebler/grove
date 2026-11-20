@@ -505,6 +505,20 @@ check "the same blob as .gitmodules and as sub/.gitattributes: git refuses the p
 OUT=$(api $NS/$GM commit '{"branch":"plain","changes":{"notes.txt":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"a plain file"}')
 OUT2=$(api $NS/$GM commit '{"branch":"plain","changes":{".gitmodules":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"the same blob as .gitmodules"}')
 check "a blob committed as a plain file, then as .gitmodules: the second commit is refused, the branch stays" '[ -n "$(echo "$OUT" | field commit)" ] && echo "$OUT2" | grep -q "disallowed submodule name" && [ "$(git ls-remote "$(url $GMT $GM)" refs/heads/plain | cut -f1)" = "$(echo "$OUT" | field commit)" ]'
+# A .gitmodules git refuses, pushed in two steps: the commit and its tree, then the blob alone.
+# The first is refused for the missing blob, and must keep no verdict on it, or the second would
+# find the blob judged and land it unread (bedd3fc). Each push is a request of one command and a
+# pack of the objects listed, which git pack-objects packs as they are, none of what they name.
+GM2=$R-gm2; GM2T=$(api $NS create $GM2 | field token)
+git init -q -b main gm2 && (cd gm2 && printf '[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n' > .gitmodules && git add -A && git commit -qm gm2)
+GM2C=$(git -C gm2 rev-parse HEAD); GM2B=$(git -C gm2 rev-parse HEAD:.gitmodules)
+pushreq() { local line="0000000000000000000000000000000000000000 $GM2C refs/heads/$1"; shift; printf '%04x%s\0report-status\n0000' $(( ${#line} + 19 )) "$line"; printf '%s\n' "$@" | git -C gm2 pack-objects --stdout -q; }
+pushreq step1 "$GM2C" "$(git -C gm2 rev-parse HEAD^{tree})" > gm2a.req; post $GM2T $GM2 receive-pack gm2a.req > gm2a.out
+pushreq step2 "$GM2B" > gm2b.req; post $GM2T $GM2 receive-pack gm2b.req > gm2b.out
+check "a .gitmodules pushed in two steps, its tree first: refused for the missing blob, no branch" 'grep -aq "ng refs/heads/step1 missing blob $GM2B" gm2a.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step1 absent-refs.txt'
+# The TypeScript names the submodule after the problem; the Rust (and both, which tells the Rust's) stops before it.
+case $FORMAT in ts) GM2WHY="disallowed submodule name: \.\./\.\./hooks" ;; *) GM2WHY="disallowed submodule name" ;; esac
+check "and its blob after, alone: read and refused ($FORMAT's words), no branch" 'grep -aq "ng refs/heads/step2 blob $GM2B: $GM2WHY$" gm2b.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step2 absent-refs.txt'
 # As [path, content] pairs: RivetKit's CBOR (cbor-x) loses an object key named __proto__ on the way.
 OUT=$(api $NS/$GM commit '{"branch":"proto","changes":[["__proto__","hello"]],"message":"a file named __proto__"}'); OUT2=$(api $NS/$GM read proto __proto__)
 check "a file named __proto__ through the file API, as a [path, content] pair, is written like any other" '[ -n "$(echo "$OUT" | field commit)" ] && [ "$OUT2" = hello ]'

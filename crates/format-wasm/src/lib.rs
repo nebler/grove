@@ -16,7 +16,9 @@
 //! ([`grove_format::pack::Ingest::new_filled`]). A base is copied into the vector the core keeps,
 //! which it reserves once the base's length alone has passed every check that needs no bytes (asked
 //! for, the total, the room: [`grove_format::pack::Ingest::give_base_filled`]). A special file is
-//! copied once its length is within what the core reads ([`grove_format::fsck::check_special_len`]).
+//! copied once its length is within what the core reads ([`grove_format::fsck::check_special_len`]),
+//! and so is a push check's (`CheckWalk`'s `judge`), which the core takes by its length alone where
+//! that refuses it ([`grove_format::walk::Check::special_by_len`]).
 //! A request's body is copied only as far as its bound lets the core read it
 //! ([`grove_format::pktline::Bound::reach`], which the loader asks first, `bodyReach`): of a
 //! push, its commands and no more of the pack after them than the bound's reach, not the whole
@@ -191,6 +193,7 @@
 // On the host, outside the unit tests, the crate is empty: there is nothing to build it for.
 #![cfg(any(target_arch = "wasm32", test))]
 
+mod check;
 #[cfg(target_arch = "wasm32")]
 pub mod exports;
 mod walk;
@@ -430,6 +433,14 @@ enum Fault {
     BadScope,
     /// Stored objects to mark not packed as `index.d.ts` says.
     BadStored,
+    /// A `CheckWalk` that lost the ids a step handed out.
+    CheckPoisoned,
+    /// A `CheckWalk` that was closed.
+    CheckClosed,
+    /// A `CheckWalk` called while a call on it was still running, from JavaScript that call ran.
+    CheckBusy,
+    /// A kept verdict's text that is not UTF-8.
+    BadText,
 }
 
 impl fmt::Display for Fault {
@@ -473,6 +484,16 @@ impl fmt::Display for Fault {
             Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
             Self::BadScope => write!(f, "a walk's scope is history or everything"),
             Self::BadStored => write!(f, "stored objects to mark are packed as index.d.ts says"),
+            Self::CheckPoisoned => write!(
+                f,
+                "this CheckWalk lost the ids it handed out before, and was thrown away"
+            ),
+            Self::CheckClosed => write!(f, "this CheckWalk was closed"),
+            Self::CheckBusy => write!(
+                f,
+                "this CheckWalk was called while a call on it was still running"
+            ),
+            Self::BadText => write!(f, "a kept verdict's text is UTF-8"),
         }
     }
 }
@@ -501,6 +522,10 @@ impl CodedError for Fault {
             Self::BadAnswers => "wasm.bad_answers",
             Self::BadScope => "wasm.bad_scope",
             Self::BadStored => "wasm.bad_stored",
+            Self::CheckPoisoned => "wasm.poisoned",
+            Self::CheckClosed => "wasm.closed",
+            Self::CheckBusy => "wasm.busy",
+            Self::BadText => "wasm.bad_text",
         }
     }
 
@@ -535,7 +560,11 @@ impl CodedError for Fault {
             | Self::BadIds
             | Self::BadAnswers
             | Self::BadScope
-            | Self::BadStored => Blame::Host,
+            | Self::BadStored
+            | Self::CheckPoisoned
+            | Self::CheckClosed
+            | Self::CheckBusy
+            | Self::BadText => Blame::Host,
         }
     }
 }
@@ -601,6 +630,10 @@ mod tests {
             Fault::BadAnswers,
             Fault::BadScope,
             Fault::BadStored,
+            Fault::CheckPoisoned,
+            Fault::CheckClosed,
+            Fault::CheckBusy,
+            Fault::BadText,
         ];
         let seen: Vec<_> = faults
             .iter()
@@ -630,6 +663,10 @@ mod tests {
                 ("wasm.bad_answers", Blame::Host, false),
                 ("wasm.bad_scope", Blame::Host, false),
                 ("wasm.bad_stored", Blame::Host, false),
+                ("wasm.poisoned", Blame::Host, false),
+                ("wasm.closed", Blame::Host, false),
+                ("wasm.busy", Blame::Host, false),
+                ("wasm.bad_text", Blame::Host, false),
             ]
         );
     }

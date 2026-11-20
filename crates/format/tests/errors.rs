@@ -328,6 +328,7 @@ fn fsck_errors() -> Vec<(FsckError, &'static str)> {
         FsckError::GitattributesTooLarge,
         FsckError::GitattributesLongLine { offset: 1 },
         FsckError::OutOfMemory,
+        FsckError::ScratchTooLarge { max: 1 },
         FsckError::Invariant("what"),
     ]
     .into_iter()
@@ -376,6 +377,7 @@ fn fsck_errors() -> Vec<(FsckError, &'static str)> {
             FsckError::GitattributesTooLarge => "fsck.gitattributes_too_large",
             FsckError::GitattributesLongLine { .. } => "fsck.gitattributes_long_line",
             FsckError::OutOfMemory => "fsck.out_of_memory",
+            FsckError::ScratchTooLarge { .. } => "fsck.scratch_too_large",
             FsckError::Invariant(_) => "fsck.invariant",
         };
 
@@ -450,6 +452,14 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             id: ObjectId::ZERO,
             kind: ObjectType::Tree,
         },
+        WalkError::RootOpen,
+        WalkError::NoRoot,
+        WalkError::Unsettled,
+        WalkError::Unchecked {
+            id: ObjectId::ZERO,
+            error: FsckError::OutOfMemory,
+        },
+        WalkError::Cycle { id: ObjectId::ZERO },
         WalkError::Invariant("x"),
     ]
     .into_iter()
@@ -467,6 +477,11 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             WalkError::Unfinished => "walk.unfinished",
             WalkError::NotEverything => "walk.not_everything",
             WalkError::Unfollowed { .. } => "walk.unfollowed",
+            WalkError::RootOpen => "walk.root_open",
+            WalkError::NoRoot => "walk.no_root",
+            WalkError::Unsettled => "walk.unsettled",
+            WalkError::Unchecked { .. } => "walk.unchecked",
+            WalkError::Cycle { .. } => "walk.cycle",
             WalkError::Invariant(_) => "walk.invariant",
         };
 
@@ -572,11 +587,9 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     );
     assert_no_source(fsck_errors());
     assert_no_source(request_errors());
-    assert_no_source(
-        walk_errors()
-            .into_iter()
-            .filter(|(_, code)| !["walk.bad_commit", "walk.bad_tree"].contains(code)),
-    );
+    assert_no_source(walk_errors().into_iter().filter(|(_, code)| {
+        !["walk.bad_commit", "walk.bad_tree", "walk.unchecked"].contains(code)
+    }));
 
     let commit = WalkError::BadCommit {
         id: ObjectId::ZERO,
@@ -596,6 +609,18 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     assert_eq!(
         tree.source().and_then(|s| s.downcast_ref::<ObjectError>()),
         Some(&ObjectError::EmptyName { offset: 3 })
+    );
+
+    let unchecked = WalkError::Unchecked {
+        id: ObjectId::ZERO,
+        error: FsckError::OutOfMemory,
+    };
+
+    assert_eq!(
+        unchecked
+            .source()
+            .and_then(|s| s.downcast_ref::<FsckError>()),
+        Some(&FsckError::OutOfMemory)
     );
 }
 
@@ -669,6 +694,7 @@ fn every_check_and_request_error_says_what_is_written_here() {
             FsckError::GitattributesTooLarge => ".gitattributes too large to parse",
             FsckError::GitattributesLongLine { .. } => ".gitattributes has too long lines to parse",
             FsckError::OutOfMemory => "no memory to check an object",
+            FsckError::ScratchTooLarge { .. } => "the check of a tree would hold over 1 bytes",
             FsckError::Invariant(_) => "the object check is broken: what",
         };
 
@@ -720,6 +746,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         "pack.object_too_large",
         "pack.total_too_large",
         "pack.bases_too_large",
+        "fsck.scratch_too_large",
         "walk.too_large",
     ];
     let causes = [
@@ -728,6 +755,7 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         ("ingest.deflate", "zlib.deflate"),
         ("walk.bad_commit", "object.bad_commit"),
         ("walk.bad_tree", "object.truncated_tree"),
+        ("walk.unchecked", "fsck.out_of_memory"),
     ];
     let all = [
         coded(delta_errors()),
@@ -840,6 +868,10 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "walk.broken",
         "walk.unfinished",
         "walk.not_everything",
+        "walk.root_open",
+        "walk.no_root",
+        "walk.unsettled",
+        "walk.unchecked",
         "walk.invariant",
     ];
     let limit = [
@@ -851,6 +883,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.object_too_large",
         "pack.total_too_large",
         "pack.bases_too_large",
+        "fsck.scratch_too_large",
         "walk.too_large",
     ];
     let blamed = |e: &dyn CodedError| (e.blame(), e.is_limit());

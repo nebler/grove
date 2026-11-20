@@ -1,6 +1,6 @@
 //! Git's formats as grove reads them, in Rust: pkt-lines, objects, zlib, deltas and packs; the
 //! checks `git fsck` makes of objects; what a client asks for in a push or a fetch; and the walks
-//! over a repository's objects that a fetch and gc make.
+//! over a repository's objects that a fetch, gc and a push's check of its refs make.
 //!
 //! Nothing here is async and nothing here does I/O: every function takes bytes and returns
 //! values or an error. The TypeScript store in `packages/store/src/format` is what grove runs

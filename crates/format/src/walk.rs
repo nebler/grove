@@ -6,23 +6,29 @@
 //!
 //! [`Reach`] finds which of some ids the refs reach, as a fetch asks of its wants and haves,
 //! or marks everything they reach, as gc does; [`Reach::mark`] then says of each stored object
-//! whether gc keeps it ([`Verdict`]). [`IdMap`] is the set of ids a walk has met.
+//! whether gc keeps it ([`Verdict`]). [`Check`] decides whether what a ref's new target
+//! reaches is there and well formed, before a push moves the ref. [`IdMap`] is the set of ids a
+//! walk has met.
 //!
 //! A walk is driven as [`crate::pack::Ingest`] is: the caller calls `step`, which hands out
-//! ids to look up ([`Ask::Look`]), says it must have an answer before it can go on
-//! ([`Ask::Wait`]) or that it is done ([`Ask::Done`]); and answers each id it was handed with
-//! what it found ([`Found`]), in any order and whenever it likes before the walk waits on it.
-//! Once a call fails, the walk is broken: every later call fails too.
+//! ids to look up ([`Ask::Look`], [`CheckStep::Look`]), says it must have an answer before it
+//! can go on ([`Ask::Wait`]) or that it is done ([`Ask::Done`], [`CheckStep::Settled`]); and
+//! answers each id it was handed with what it found ([`Found`]), in any order and whenever it
+//! likes before the walk waits on it. Once a call fails, the walk is broken: every later call
+//! fails too.
 
+mod check;
 mod idmap;
 mod mark;
 mod names;
 mod reach;
 
+pub use check::{Check, CheckStep, Keep, Problem, Refusal, SpecialFound};
 pub use idmap::{IdMap, Iter};
 pub use mark::Verdict;
 pub use reach::{Ids, Reach, Seen};
 
+use crate::fsck::FsckError;
 use crate::object::{ObjectError, ObjectId, ObjectType};
 use std::fmt;
 
@@ -61,17 +67,19 @@ pub enum Read {
 pub enum Found<'a> {
     /// The caller has no such object, or none it will let the walk see.
     Missing,
-    /// The object is there and known whole: the walk does not go below it. Only in
-    /// [`Scope::History`]: over everything it is refused.
+    /// The object is there and known whole: the walk does not go below it. A [`Reach`] over
+    /// [`Scope::History`] takes it; over everything it is refused ([`WalkError::Partial`]). A
+    /// [`Check`] takes it, for an object out of quarantine, which an earlier push found whole.
     Whole(ObjectType),
     /// The object is there; its body was not brought (a blob, or a type the walk does not
-    /// read). Over everything, only a blob.
+    /// read). A [`Reach`] over history takes any type; over everything, and a [`Check`], only a
+    /// blob.
     Unread(ObjectType),
     /// The object's body, inflated, of the type given.
     Body(Read, &'a [u8]),
     /// The caller's budget for the walk ran out before this object could be read: the walk
-    /// stops here, as if what it had not met were not there. Only in [`Scope::History`]:
-    /// over everything it is refused.
+    /// stops here, as if what it had not met were not there. Only a [`Reach`] over
+    /// [`Scope::History`] takes it: over everything, and in a [`Check`], it is refused.
     Spent,
 }
 
@@ -107,9 +115,10 @@ pub enum WalkError {
     Unasked { id: ObjectId },
     /// The caller handed in refs once the walk had started on them.
     LateTips,
-    /// The caller answered `id` with something a walk over everything cannot go on from: its
-    /// budget spent, or the object known whole or not read though it is no blob. The walk
-    /// would stop below `id`, and what is there would go unmet.
+    /// The caller answered `id` with something a walk over everything, or a [`Check`], cannot
+    /// go on from: its budget spent, or the object known whole or not read though it is no
+    /// blob (a check takes an object known whole, but not one unread). The walk would stop
+    /// below `id`, and what is there would go unmet.
     Partial { id: ObjectId },
     /// The walk was driven, or asked what it reached, after an error broke it.
     Broken,
@@ -121,6 +130,20 @@ pub enum WalkError {
     /// as a file: the walk never read it, so what is below it was not met, and gc must delete
     /// nothing. Only stored data a push would have refused holds one.
     Unfollowed { id: ObjectId, kind: ObjectType },
+    /// A root was handed to a [`Check`] before the last one was settled.
+    RootOpen,
+    /// A [`Check`] was stepped with no root to walk: before the first, or after it forgot.
+    NoRoot,
+    /// A [`Check`] was asked what a root reached before the root was settled whole: none was
+    /// settled, or the last was refused.
+    Unsettled,
+    /// A [`Check`] could not check the object `id`: git's check of it found no memory, or
+    /// broke. No verdict on the object.
+    Unchecked { id: ObjectId, error: FsckError },
+    /// A [`Check`] found the object `id` below itself: only ids that are not the hashes of
+    /// their bodies make a cycle, and a graph with one cannot be judged (the TypeScript counts
+    /// the object whole there). The input's fault.
+    Cycle { id: ObjectId },
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -142,6 +165,11 @@ impl WalkError {
             Self::Unfinished => "walk.unfinished",
             Self::NotEverything => "walk.not_everything",
             Self::Unfollowed { .. } => "walk.unfollowed",
+            Self::RootOpen => "walk.root_open",
+            Self::NoRoot => "walk.no_root",
+            Self::Unsettled => "walk.unsettled",
+            Self::Unchecked { .. } => "walk.unchecked",
+            Self::Cycle { .. } => "walk.cycle",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -157,10 +185,9 @@ impl fmt::Display for WalkError {
             Self::BadTag { id } => write!(f, "tag {id}: no object and type lines"),
             Self::Unasked { id } => write!(f, "an answer for {id}, which the walk did not ask for"),
             Self::LateTips => write!(f, "refs handed in after the walk started"),
-            Self::Partial { id } => write!(
-                f,
-                "an answer for {id} below which a walk over everything cannot go on"
-            ),
+            Self::Partial { id } => {
+                write!(f, "an answer for {id} below which the walk cannot go on")
+            }
             Self::Broken => write!(f, "the walk was driven on after an error"),
             Self::Unfinished => write!(f, "the walk was asked what it reached before it was done"),
             Self::NotEverything => write!(f, "a walk over history was asked what gc keeps"),
@@ -169,6 +196,14 @@ impl fmt::Display for WalkError {
                 "{} {id} is named only as a file: what is below it was not met",
                 kind.name()
             ),
+            Self::RootOpen => write!(f, "a root handed in before the last was settled"),
+            Self::NoRoot => write!(f, "the check was stepped with no root to walk"),
+            Self::Unsettled => write!(
+                f,
+                "the check was asked what a root reached before it was settled whole"
+            ),
+            Self::Unchecked { id, error } => write!(f, "{id} could not be checked: {error}"),
+            Self::Cycle { id } => write!(f, "{id} is below itself: the graph cannot be judged"),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
@@ -178,6 +213,7 @@ impl std::error::Error for WalkError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::BadCommit { error, .. } | Self::BadTree { error, .. } => Some(error),
+            Self::Unchecked { error, .. } => Some(error),
             Self::TooLarge { .. }
             | Self::OutOfMemory { .. }
             | Self::BadTag { .. }
@@ -188,6 +224,10 @@ impl std::error::Error for WalkError {
             | Self::Unfinished
             | Self::NotEverything
             | Self::Unfollowed { .. }
+            | Self::RootOpen
+            | Self::NoRoot
+            | Self::Unsettled
+            | Self::Cycle { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -201,6 +241,7 @@ impl crate::CodedError for WalkError {
     fn cause_code(&self) -> Option<&'static str> {
         match self {
             Self::BadCommit { error, .. } | Self::BadTree { error, .. } => Some(error.code()),
+            Self::Unchecked { error, .. } => Some(error.code()),
             Self::TooLarge { .. }
             | Self::OutOfMemory { .. }
             | Self::BadTag { .. }
@@ -211,6 +252,10 @@ impl crate::CodedError for WalkError {
             | Self::Unfinished
             | Self::NotEverything
             | Self::Unfollowed { .. }
+            | Self::RootOpen
+            | Self::NoRoot
+            | Self::Unsettled
+            | Self::Cycle { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -229,6 +274,11 @@ impl crate::CodedError for WalkError {
             | Self::Unfinished
             | Self::NotEverything
             | Self::Unfollowed { .. }
+            | Self::RootOpen
+            | Self::NoRoot
+            | Self::Unsettled
+            | Self::Unchecked { .. }
+            | Self::Cycle { .. }
             | Self::Invariant(_) => false,
         }
     }
@@ -240,7 +290,11 @@ impl crate::CodedError for WalkError {
             Self::BadCommit { error, .. } | Self::BadTree { error, .. } => {
                 crate::CodedError::blame(error)
             }
-            Self::BadTag { .. } | Self::Unfollowed { .. } => crate::Blame::Input,
+            // Only an object's check that could not be made: the host's.
+            Self::Unchecked { error, .. } => crate::CodedError::blame(error),
+            Self::BadTag { .. } | Self::Unfollowed { .. } | Self::Cycle { .. } => {
+                crate::Blame::Input
+            }
             Self::OutOfMemory { .. }
             | Self::Unasked { .. }
             | Self::LateTips
@@ -248,6 +302,9 @@ impl crate::CodedError for WalkError {
             | Self::Broken
             | Self::Unfinished
             | Self::NotEverything
+            | Self::RootOpen
+            | Self::NoRoot
+            | Self::Unsettled
             | Self::Invariant(_) => crate::Blame::Host,
         }
     }

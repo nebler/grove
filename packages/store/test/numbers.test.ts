@@ -124,7 +124,8 @@ describe("a commit's date the TypeScript reads otherwise than git", () => {
   it("2^63 - 1: git takes it (date_overflows allows up to it), as the Rust does; the TypeScript refuses it", async () => {
     const o = { type: "commit" as const, data: raw(`tree ${b.tree}\nauthor t <t@t> 9223372036854775807 +0000\ncommitter t <t@t> 0 +0000\n\nm\n`) };
 
-    assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: RUST });
+    // Under both a ref moves only where both say ok: the TypeScript refuses it.
+    assert.deepEqual({ git: await gitAccepts(template, o), grove: await pushAccepts(b, o) }, { git: true, grove: inForce.mode === "rust" });
   });
 });
 

@@ -9,7 +9,7 @@ import { RUN_BYTES } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { DELIM, FLUSH, pkt } from "../src/format/pktline.js";
-import { fsckObject, specialFileProblem } from "../src/format/switch.js";
+import { fsckObject, inForce, specialFileProblem } from "../src/format/switch.js";
 import { gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
@@ -80,10 +80,13 @@ describe("CPU bounds", () => {
       return { name: `refs/heads/${salt}${i}`, expect: null, to: await commitOf(sql, await stored(sql, "tree", tree)) };
     }));
 
+    // Under both each check reads each blob once, the TypeScript's keeping nothing.
+    const checks = inForce.mode === "both" ? 2 : 1;
+
     assert.ok((await repo.updateRefs(await moves("a"))).results.every((r) => r.ok));
-    assert.equal(blobsRead, 3);
+    assert.equal(blobsRead, 3 * checks);
     assert.ok((await repo.updateRefs(await moves("b"))).results.every((r) => r.ok));
-    assert.equal(blobsRead, 3, "each blob's verdict was kept");
+    assert.equal(blobsRead, 3 * checks, "each blob's verdict was kept");
   });
 
   it("a walk charges each object to its budget before it reads it: junk earlier pushes left behind one tree costs nothing to refuse", async () => {
