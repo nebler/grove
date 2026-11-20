@@ -251,7 +251,9 @@ impl Budget {
     }
 
     /// Room in `v` for `additional` more, at least doubling its capacity where the limit lets
-    /// it, so a vector pushed to one batch at a time is not copied each time.
+    /// it, so a vector pushed to one batch at a time is not copied each time. Where doubling
+    /// would pass the limit, it grows to the most the limit lets (if that is room enough), so
+    /// it is grown at most once more before it is refused, not once a push.
     pub(crate) fn reserve<T>(
         &mut self,
         v: &mut Vec<T>,
@@ -268,7 +270,7 @@ impl Budget {
         if self.fits(v, doubled) {
             self.grow(v, doubled)
         } else {
-            self.grow(v, want)
+            self.grow(v, self.most(v).min(doubled).max(want))
         }
     }
 
@@ -308,6 +310,23 @@ impl Budget {
     /// Whether growing `v` to `capacity` stays within the limit.
     fn fits<T>(&self, v: &Vec<T>, capacity: usize) -> bool {
         self.after(v, capacity).is_some_and(|held| held <= self.max)
+    }
+
+    /// The largest capacity of `v` within the limit, and within what one allocation may be
+    /// (`isize::MAX` bytes): what is left with `v`'s own room given back, in values of `T`. A
+    /// type of no size takes none, so any capacity fits.
+    fn most<T>(&self, v: &Vec<T>) -> usize {
+        let left = bytes_of::<T>(v.capacity())
+            .ok()
+            .and_then(|now| self.held.checked_sub(now))
+            .and_then(|others| self.max.checked_sub(others))
+            .map(|left| left.min(isize::MAX.unsigned_abs()));
+
+        match (left, size_of::<T>()) {
+            (_, 0) => usize::MAX,
+            (Some(left), size) => left.checked_div(size).unwrap_or(0),
+            (None, _) => 0,
+        }
     }
 
     /// What would be held with `v` at `capacity`; `None` past the address space.

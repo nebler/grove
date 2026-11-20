@@ -1271,6 +1271,29 @@ fn a_walk_reads_a_commits_parents_within_its_limit() {
     assert_eq!(reach.step(400), Err(WalkError::Broken));
 }
 
+// The reviewer's case: a commit of 10,000 parents under a limit of 64 KiB allocated 57.8 MB on
+// its way to being refused, since near the limit the list of names grew by one at a time, each
+// growth a copy. Grown to the most the limit lets once doubling does not fit, it is copied at
+// most once more: what is allocated is the doublings up to the limit (under twice the limit)
+// and that last growth, with the walk's other small vectors.
+#[test]
+fn a_walk_near_its_limit_grows_a_vector_at_most_once_more_before_it_is_refused() {
+    let max_bytes = 64 * 1024;
+    let parents = format!("parent {}\n", ObjectId([1; 20])).repeat(10_000);
+    let commit = format!("tree {}\n{parents}\n", ObjectId([2; 20]));
+    let tip = ObjectId([3; 20]);
+    let mut reach = Reach::new(&[], Scope::Everything, WalkLimits { max_bytes }).unwrap();
+
+    reach.tips(&[tip]).unwrap();
+    assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
+
+    let (answer, count) =
+        counting(|| reach.answer(tip, Found::Body(Read::Commit, commit.as_bytes())));
+
+    assert_eq!(answer, Err(WalkError::TooLarge { max: max_bytes }));
+    assert!(count.allocated <= 3 * max_bytes, "{count:?}");
+}
+
 /// The `n`th of a list of ids spread as SHA-1s are.
 fn spread(n: u64) -> ObjectId {
     hash(ObjectType::Blob, &n.to_le_bytes())
