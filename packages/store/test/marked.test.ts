@@ -380,17 +380,18 @@ async function handMade() {
 
 /**
  * What a gc by `run` came to: which of `ids` it kept; or, where it threw, its code, once the test
- * has checked that the database is as it was, row for row, and that the repository still needs a
- * gc.
+ * has checked that the database is as it was, row for row (the metadata table's too), and that
+ * needsGc says what it said before.
  */
 async function outcome(sql: Sql, repo: Repository, ids: string[], run: () => Promise<GcOutcome> = () => repo.gc()): Promise<boolean[] | string> {
   const before = await dump(sql);
+  const needed = await repo.needsGc();
 
   try {
     await run();
   } catch (e) {
     assert.deepEqual(await dump(sql), before, "a gc that throws leaves the database as it was");
-    assert.equal(await repo.needsGc(), true);
+    assert.equal(await repo.needsGc(), needed, "a gc that throws leaves needsGc as it was");
 
     return `refused: ${e instanceof Error && "code" in e ? String(e.code) : String(e)}`;
   }
@@ -629,14 +630,14 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
     assert.deepEqual({ ts, rust: refused, warned }, {
       ts: [false],
       rust: [true, "walk.too_large", "the walk would hold over 4096 bytes"],
-      warned: ['gc refused: it deletes nothing {"code":"walk.too_large","error":"the walk would hold over 4096 bytes"}'],
+      warned: [],
     });
     assert.equal(GC_WALK_BYTES, 256 << 20);
     counted();
   });
 });
 
-describe("a gc whose marking fails deletes nothing, takes nothing out of quarantine, says why, and still needs a gc", () => {
+describe("a gc whose marking fails writes nothing, as a gc did before the switch: no row deleted, none out of quarantine, the \"gc needed\" mark as it was, nothing logged, and the marking's error thrown as it is", () => {
   /** `handMade`'s repository, with in quarantine a reachable object and a dead one, and `bad`'s objects stored and a ref at the one it names. */
   async function failing_(bad?: (put: (type: ObjectType, data: Buffer) => Promise<string>) => Promise<string>) {
     const made = await handMade();
@@ -651,30 +652,62 @@ describe("a gc whose marking fails deletes nothing, takes nothing out of quarant
     return made;
   }
 
-  /** What a gc of `made` by `chosen`, through `wrap`, came to, and what it warned. */
-  async function refused(made: Awaited<ReturnType<typeof failing_>>, chosen: Mark, wrap: (sql: Sql) => Sql = (sql) => sql) {
-    const { log, warned } = kept();
-    const came = await outcome(made.sql, made.repo, [], () => collectGarbage(wrap(made.sql), log, chosen));
+  /**
+   * What a gc by `chosen`, through `wrap`, came to, and what it warned, of a store `make` makes:
+   * with the "gc needed" mark set; without it; and without it and with quarantine empty, so that
+   * needsGc says false before. All three must come to the same.
+   */
+  async function refused(make: () => Promise<Awaited<ReturnType<typeof failing_>>>, chosen: Mark, wrap: (sql: Sql) => Sql = (sql) => sql) {
+    const came = [];
 
-    return { came, warned: warned.map((w) => w.split(" {")[0]) };
+    for (const store of ["marked", "unmarked", "nothing needed"] as const) {
+      const made = await make();
+
+      if (store !== "marked") await made.sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
+
+      if (store === "nothing needed") await made.sql.execute("DELETE FROM quarantine");
+
+      assert.deepEqual(
+        [(await made.sql.execute("SELECT 1 FROM meta WHERE k = 'gcNeeded'")).length, await made.repo.needsGc()],
+        { marked: [1, true], unmarked: [0, true], "nothing needed": [0, false] }[store],
+      );
+
+      const { log, warned } = kept();
+
+      came.push({ came: await outcome(made.sql, made.repo, [], () => collectGarbage(wrap(made.sql), log, chosen)), warned });
+    }
+
+    assert.deepEqual([came[1], came[2]], [came[0], came[0]], "the same whatever needsGc said");
+
+    return came[0];
   }
 
-  const said = (code: string) => ({ came: `refused: ${code}`, warned: ["gc refused: it deletes nothing"] });
+  const said = (code: string) => ({ came: `refused: ${code}`, warned: [] });
 
   it("a tree cut short that a ref reaches, which neither marking can read", async () => {
     const cut = (put: (type: ObjectType, data: Buffer) => Promise<string>) => put("tree", Buffer.from("40000 d\0ab")).then((t) => put("commit", commitOf(`tree ${t}`)));
 
-    assert.deepEqual(await refused(await failing_(cut), tsMark), { came: "refused: Error: truncated tree entry", warned: ["gc refused: it deletes nothing"] });
+    assert.deepEqual(await refused(() => failing_(cut), tsMark), { came: "refused: Error: truncated tree entry", warned: [] });
 
-    if (addon) assert.deepEqual(await refused(await failing_(cut), rust()), said("walk.bad_tree"));
+    if (addon) assert.deepEqual(await refused(() => failing_(cut), rust()), said("walk.bad_tree"));
   });
 
   it("a database that fails as the walk reads it, as gc pages the objects, and as it pages the deltas", async () => {
     for (const bad of ["SELECT oid, type, size, length(z) AS stored, 0 AS q,", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
       for (const chosen of addon ? [tsMark, rust()] : [tsMark]) {
-        assert.deepEqual(await refused(await failing_(), chosen, (sql) => failing(sql, bad)), { came: "refused: Error: disk I/O error", warned: ["gc refused: it deletes nothing"] }, bad);
+        assert.deepEqual(await refused(() => failing_(), chosen, (sql) => failing(sql, bad)), { came: "refused: Error: disk I/O error", warned: [] }, bad);
       }
     }
+  });
+
+  it("a marking that throws a value that is not an Error: the gc throws that value, as it is", async () => {
+    const thrown = { not: "an Error" };
+    const throwing: Mark = () => Promise.reject(thrown);
+    const made = await failing_();
+    const before = await dump(made.sql);
+
+    await assert.rejects(collectGarbage(made.sql, kept().log, throwing), (e) => e === thrown);
+    assert.deepEqual(await dump(made.sql), before);
   });
 
   it("a walk that answers a page with verdicts of another number or value, which are never read as dead", async () => {
@@ -682,13 +715,13 @@ describe("a gc whose marking fails deletes nothing, takes nothing out of quarant
       (marks: (stored: Uint8Array) => Uint8Array): NewWalk =>
       () => ({ tips: () => false, step: () => "done", answer: () => {}, reached: (ids) => new Uint8Array(ids.length / 40).fill(1), mark: marks, work: () => 0, close: () => {} });
 
-    assert.deepEqual(await refused(await failing_(), rustMark(fake(() => new Uint8Array(0)), () => {})), { came: "refused: Error: the walk gave 0 verdicts for 7 objects", warned: ["gc refused: it deletes nothing"] });
-    assert.deepEqual(await refused(await failing_(), rustMark(fake((s) => new Uint8Array(s.length / 41).fill(2)), () => {})), { came: "refused: Error: the walk gave a verdict of 2", warned: ["gc refused: it deletes nothing"] });
+    assert.deepEqual(await refused(() => failing_(), rustMark(fake(() => new Uint8Array(0)), () => {})), { came: "refused: Error: the walk gave 0 verdicts for 7 objects", warned: [] });
+    assert.deepEqual(await refused(() => failing_(), rustMark(fake((s) => new Uint8Array(s.length / 41).fill(2)), () => {})), { came: "refused: Error: the walk gave a verdict of 2", warned: [] });
   });
 
   describe("the Rust's", { skip: needsAddon }, () => {
     it("past its memory: a limit of no bytes, standing for GC_WALK_BYTES", async () => {
-      assert.deepEqual(await refused(await failing_(), rust(0)), said("walk.too_large"));
+      assert.deepEqual(await refused(() => failing_(), rust(0)), said("walk.too_large"));
     });
 
     it("a tag it cannot read, a commit whose parent line is not hex, one with no tree line, a tree with an entry of no name, and a stored tree named only as a file", async () => {
@@ -700,14 +733,15 @@ describe("a gc whose marking fails deletes nothing, takes nothing out of quarant
         ["walk.unfollowed", async (put) => put("tree", treeOf([["100644", "x", await put("tree", treeOf([]))]])).then((t) => put("commit", commitOf(`tree ${t}`)))],
       ];
 
-      for (const [code, bad] of cases) assert.deepEqual(await refused(await failing_(bad), rust()), said(code), code);
+      for (const [code, bad] of cases) assert.deepEqual(await refused(() => failing_(bad), rust()), said(code), code);
     });
 
     it("under both, a Rust that refuses where the TypeScript marks: the gc refuses, and the difference is counted", async () => {
       const own = new Differences(() => {});
 
-      assert.deepEqual(await refused(await failing_(), bothMark(tsMark, rust(0), own)), said("walk.too_large"));
-      assert.equal(own.count, 1);
+      assert.deepEqual(await refused(() => failing_(), bothMark(tsMark, rust(0), own)), said("walk.too_large"));
+      // One for each of refused's three gcs.
+      assert.equal(own.count, 3);
     });
 
     it("refuses as the error the store makes: a limit a LimitError, a body the walk cannot read or a tree named as a file an InputError", async () => {

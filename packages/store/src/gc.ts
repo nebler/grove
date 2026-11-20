@@ -6,7 +6,7 @@
 //    choice (format/switch.ts's `mark`, driven in format/marked.ts); here the tables are paged and
 //    each row given its verdict. A marking that fails (a body it cannot read, the Rust's walk past
 //    its memory, a stored tree that trees name only as a file) stops gc before step 2: nothing is
-//    deleted or taken out of quarantine, and the repository still needs a gc.
+//    written, and the repository needs a gc as much as it did.
 // 2. Put every dead object back into quarantine, so a gc stopped half-way never leaves an object
 //    out of quarantine (known whole) without the objects it names.
 // 3. Take the live objects that are in quarantine out of it.
@@ -22,7 +22,7 @@ import { mark as chosenMark } from "./format/switch.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
-import { deleteMeta, markGcNeeded } from "./storage.js";
+import { deleteMeta } from "./storage.js";
 
 /**
  * Rows one transaction moves into or out of quarantine, and rows one query of the marking reads.
@@ -145,34 +145,15 @@ async function quarantine(d: Db, oids: string[]) {
 }
 
 /**
- * Runs gc's steps (above). The caller holds the lock alone. A marking that throws is logged and
- * thrown, before anything is deleted: the "gc needed" mark is set (it is already, but for a gc no
- * write asked for), so the host tries again. `chosen` is GROVE_FORMAT's marking unless a test hands
- * in its own.
+ * Runs gc's steps (above). The caller holds the lock alone. A marking that throws stops gc before
+ * its first write, and what it threw is thrown as it is: the database is as it was, the "gc
+ * needed" mark included, so the host tries again when it would have. `chosen` is GROVE_FORMAT's
+ * marking unless a test hands in its own.
  */
 export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  let marked: Awaited<ReturnType<typeof mark>>;
-
-  try {
-    marked = await mark(sql, d, chosen);
-  } catch (e) {
-    const error = e instanceof Error ? e : new Error(String(e));
-
-    log.warn("gc refused: it deletes nothing", { code: "code" in error ? String(error.code) : error.name, error: error.message });
-
-    try {
-      await d.transaction((tx) => markGcNeeded(tx));
-    } catch (marking) {
-      // The database's own failure, most likely the one that stopped the marking: what is thrown is the marking's.
-      log.warn("gc could not mark the repository as needing a gc", { error: marking instanceof Error ? marking.message : String(marking) });
-    }
-
-    throw error;
-  }
-
-  const { reachable, dead, toPublish } = marked;
+  const { reachable, dead, toPublish } = await mark(sql, d, chosen);
 
   const steps: ((tx: Db) => Promise<void>)[] = [
     ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Db) => quarantine(tx, part)),

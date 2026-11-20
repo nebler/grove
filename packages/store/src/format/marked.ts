@@ -41,8 +41,8 @@ export type Mark = (d: Db, roots: string[]) => Promise<Marking>;
 /**
  * The most memory the Rust's walk of one gc may hold of its own: its ids met, its levels and its
  * scratch space, 24 to 36 bytes an id (about 7 to 10 million objects). Past it gc refuses: it
- * deletes nothing and takes nothing out of quarantine, and the repository still needs a gc
- * (gc.ts). The TypeScript's walk has no bound of its own.
+ * writes nothing, and the repository needs a gc as much as it did (gc.ts). The TypeScript's walk
+ * has no bound of its own.
  */
 export const GC_WALK_BYTES = 256 << 20;
 
