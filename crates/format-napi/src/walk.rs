@@ -27,9 +27,9 @@
 //! once a walk, napi's box of it, the cell of its finalizer and its entry in napi's map of
 //! instances, as for a `PackIngest` (lib.rs says which).
 
+use super::bytes::{bytes, read};
 use super::errors::{Fault, thrown, unwound};
 use super::values::{js_number, key, size};
-use super::{bytes, read};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
