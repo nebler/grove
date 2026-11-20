@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { inForce, selectWork } from "../src/format/switch.js";
 import { Repository } from "../src/repository.js";
-import type { Log } from "../src/seams.js";
+import { type Log, silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { memorySql } from "./sqlite.js";
 
@@ -16,8 +16,8 @@ const RUST = inForce.mode !== "ts";
 
 const IDLE_MS = 20;
 
-async function filled(sql: Sql, log?: Log): Promise<{ repo: Repository; main: string }> {
-  const repo = new Repository(sql, { streamIdleMs: IDLE_MS, ...(log ? { log } : {}) });
+async function filled(sql: Sql, log: Log = silent): Promise<{ repo: Repository; main: string }> {
+  const repo = new Repository(sql, { streamIdleMs: IDLE_MS, log });
 
   await repo.init({ defaultBranch: "main" });
 
@@ -86,6 +86,7 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
       },
       warn: () => {},
     };
+
     const { repo, main } = await filled(memorySql(), throwing);
     const before = selectWork();
 
