@@ -253,7 +253,7 @@ function gitattributesProblem(blob: Buffer): string | null {
 
 /**
  * What a .gitmodules names, read as git reads it: each submodule's name (`name`), or each value
- * given to its `url`, `path` or `update`. switch.ts reads from it the input the TypeScript's words
+ * given to its `url`, `path` or `update`. switch/check.ts reads from it the input the TypeScript's words
  * for a problem name, where the Rust's stop before it.
  */
 export function submoduleInputs(blob: Buffer, of: "name" | "url" | "path" | "update"): string[] {

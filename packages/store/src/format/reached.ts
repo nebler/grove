@@ -1,6 +1,6 @@
 // Which of some ids the refs reach, through commits and tags: the walk a fetch makes for its haves
 // (`commonCommits`) and its wants (`unreachable`) in select.ts. Two implementations, which
-// switch.ts chooses between: the TypeScript's (`tsReached`, moved here from select.ts as it was),
+// switch/walk.ts chooses between: the TypeScript's (`tsReached`, moved here from select.ts as it was),
 // and a driver of the Rust's walk (`rustReached`, the core's `walk::Reach` through a binding's
 // `ReachWalk`), which issues the same queries in the same order and charges the same meter in the
 // same order, so that the two stop at the same row when the meter's `reach` runs out, and a fetch's

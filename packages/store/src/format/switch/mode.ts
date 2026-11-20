@@ -1,4 +1,4 @@
-// Which implementation of the format layer runs: the TypeScript beside this file, or the Rust
+// Which implementation of the format layer runs: the TypeScript in the directory above, or the Rust
 // crate (crates/format) through its Node addon (crates/format-napi). GROVE_FORMAT chooses, read
 // once when this module loads:
 //
@@ -9,17 +9,19 @@
 // - `ts`: the TypeScript. The addon is never loaded.
 // - `rust`: the addon. If it cannot be loaded, loading this module fails at once.
 // - `both`: both run and the Rust's answer is used, but for gc's marking, where only what both
-//   call dead is deleted (`bothMark`). Where the two differ (another value, or one
+//   call dead is deleted (`bothMark`), and a push's check, where a ref moves only if both say ok
+//   (`bothChecks`). Where the two differ (another value, or one
 //   throws and the other does not), the difference is counted, the last 100 are kept in
 //   `differences`, and each is logged once as a Node warning with the code
 //   GROVE_FORMAT_DIFFERENCE (the store's log seam is per repository and does not reach here; on
 //   the server the warning is in the container's log). A difference is never thrown.
 //
-// This is the only file that imports the addon. Through it go `hashObject`, a push's reading of
+// This is the only file that imports the addon. Through the switch, the modules beside this one,
+// go `hashObject`, a push's reading of
 // its pack (`ingestPack`) and the checks a ref move makes of what it reaches (`fsckObject`,
 // `specialFiles`, `specialFileProblem`) and of a path (`isDotGit`). When a push checks its
 // objects does not change with the mode: it stores them in quarantine as it reads the pack, and
-// the walk that decides whether a ref may move checks the objects it reaches. Through it go too
+// the walk that decides whether a ref may move checks the objects it reaches. Through them go too
 // what a client asks (a push's commands, `readPush`; a fetch's request, `readFetchV2` and
 // `readFetchV1`; a ref's name, `validRefName`), what the server says it can do (`advertisement`),
 // and every pkt-line the server writes (`pkt`, `sideband`, `FLUSH`, `DELIM`); and a fetch's walk

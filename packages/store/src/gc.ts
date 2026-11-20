@@ -3,7 +3,7 @@
 // ref moves, no push stores and no fetch reads: an object it finds dead stays dead until it is gone.
 //
 // 1. Mark: walk from every ref; what the walk doesn't reach is dead. Who walks is GROVE_FORMAT's
-//    choice (format/switch.ts's `mark`, driven in format/marked.ts); here the tables are paged and
+//    choice (format/switch/mark.ts's `mark`, driven in format/marked.ts); here the tables are paged and
 //    each row given its verdict. A marking that fails (a body it cannot read, the Rust's walk past
 //    its memory, a stored tree that trees name only as a file) stops gc before step 2: nothing is
 //    written, and the repository needs a gc as much as it did.
