@@ -323,8 +323,10 @@ describe("both's replay of the Rust's rows past its bound", { skip: needsAddon }
 
     const warned: string[] = [];
 
+    // Only this code: a difference an earlier test logged may arrive now, a turn late. That this
+    // logs none is the count of differences below.
     const onWarning = (w: Error) => {
-      if ("code" in w) warned.push(String(w.code));
+      if ("code" in w && w.code === "GROVE_FORMAT_UNCOMPARED") warned.push(w.code);
     };
 
     const before = differences.count;
