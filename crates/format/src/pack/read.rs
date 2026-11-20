@@ -37,12 +37,12 @@ use super::{OFS_DELTA, REF_DELTA, number_type};
 use crate::delta;
 use crate::object::{ObjectId, ObjectType, hash};
 use crate::zlib;
-use sha1::{Digest, Sha1};
 use std::fmt;
 use std::ops::Range;
 
 mod bases;
 mod errors;
+mod index;
 
 /// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
 pub const BASE_BYTES: usize = 256 << 20;
@@ -351,43 +351,6 @@ impl Reader {
         fill(&mut pack);
 
         Self::first_pass(pack, limits)
-    }
-
-    /// The first pass over `pack`, the reader's own copy: its header, checksum and entries.
-    fn first_pass(pack: Vec<u8>, limits: Limits) -> Result<Self, Refused> {
-        let mut budget = Budget {
-            charged: 0,
-            max: limits.max_total_bytes,
-        };
-        // An empty pack is a push with nothing to send: no entries.
-        let indexed = if pack.is_empty() {
-            Ok((0, Vec::new()))
-        } else {
-            check_header(&pack, &limits).and_then(|count| {
-                index(&pack, count, &limits, &mut budget).map(|entries| (count, entries))
-            })
-        };
-        let refused = |error| Refused {
-            error,
-            charged: budget.charged,
-        };
-        let (count, entries) = indexed.map_err(refused)?;
-        let bases = Bases::new(&entries, limits.max_base_bytes).map_err(refused)?;
-
-        Ok(Self {
-            pack,
-            max_object_bytes: limits.max_object_bytes,
-            count,
-            entries,
-            next_entry: 0,
-            next_outside: 0,
-            ready: Vec::new(),
-            bases,
-            budget,
-            asked: None,
-            lacked: Vec::new(),
-            failed: None,
-        })
     }
 
     /// The next step: an object, a base to ask the caller for, or the end.
@@ -839,139 +802,6 @@ fn copy(data: &[u8], at: Option<At>) -> Result<Vec<u8>, ReadError> {
     Ok(out)
 }
 
-/// Checks the signature, version, count and checksum; returns the count.
-fn check_header(pack: &[u8], limits: &Limits) -> Result<u32, ReadError> {
-    let [b'P', b'A', b'C', b'K', v0, v1, v2, v3, c0, c1, c2, c3, ..] = *pack else {
-        return Err(ReadError::NotAPack);
-    };
-
-    if pack.len() < HEADER + TRAILER {
-        return Err(ReadError::NotAPack);
-    }
-
-    // As git's index-pack: 2 is what git writes, 3 differs only in ways no entry here uses.
-    let version = u32::from_be_bytes([v0, v1, v2, v3]);
-
-    if version != 2 && version != 3 {
-        return Err(ReadError::UnsupportedVersion(version));
-    }
-
-    let count = u32::from_be_bytes([c0, c1, c2, c3]);
-
-    if count > limits.max_objects {
-        return Err(ReadError::TooManyObjects {
-            count,
-            max: limits.max_objects,
-        });
-    }
-
-    let (body, trailer) = pack
-        .split_last_chunk::<TRAILER>()
-        .ok_or(ReadError::NotAPack)?;
-
-    if Sha1::digest(body).as_slice() != trailer {
-        return Err(ReadError::BadChecksum);
-    }
-
-    Ok(count)
-}
-
-/// The first pass: every entry's place, each inflated within the size its header claims, and
-/// every size checked against the limits.
-fn index(
-    pack: &[u8],
-    count: u32,
-    limits: &Limits,
-    budget: &mut Budget,
-) -> Result<Vec<Indexed>, ReadError> {
-    // Entries end before the trailer: nothing of an entry is read from the checksum.
-    let (body, _) = pack
-        .split_last_chunk::<TRAILER>()
-        .ok_or(ReadError::Invariant("a pack shorter than its checksum"))?;
-    let mut entries = Vec::new();
-    // Room for the count the header claims, but no more than the pack's bytes can hold, so a
-    // pack of a few bytes that claims `max_objects` reserves little. A count that is the truth
-    // is reserved exactly, never doubled as a vector grows by itself.
-    let room = usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .min(body.len() / MIN_ENTRY);
-    let mut at = HEADER;
-
-    entries
-        .try_reserve_exact(room)
-        .map_err(|_| ReadError::OutOfMemory {
-            size: bytes_of::<Indexed>(room),
-            at: None,
-        })?;
-
-    let check_size = |offset: usize, size: u64| {
-        usize::try_from(size)
-            .ok()
-            .filter(|&size| size <= limits.max_object_bytes)
-            .ok_or(ReadError::ObjectTooLarge {
-                offset,
-                size,
-                max: limits.max_object_bytes,
-            })
-    };
-
-    for _ in 0..count {
-        let header = read_entry_header(body, at)?;
-        let size = check_size(at, header.size)?;
-
-        budget.charge(header.size, At::Entry(at))?;
-
-        let stream = body.get(header.start..).ok_or(ReadError::Invariant(
-            "an entry's stream starting past the pack",
-        ))?;
-        // A whole entry is measured, its object made through a small buffer and kept nowhere,
-        // so a pack of large objects costs this pass no more memory than a pack of small ones.
-        // A delta is inflated whole, within its own size, and the size it makes is read from the
-        // two sizes that lead it, which take at most 20 bytes (`delta.rs` refuses more).
-        let used = match header.kind {
-            Kind::Whole(_) => zlib::measure(stream, size).map_err(|error| zlib_error(at, error))?,
-            Kind::OfsDelta(_) | Kind::RefDelta(_) => {
-                let made = zlib::inflate(stream, size).map_err(|error| zlib_error(at, error))?;
-                let result =
-                    delta::result_size(&made.data).map_err(|error| delta_error(at, error))?;
-
-                check_size(at, result)?;
-                budget.charge(result, At::Entry(at))?;
-
-                made.used
-            }
-        };
-        let end = header
-            .start
-            .checked_add(used)
-            .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
-
-        // Past the room reserved, it grows as the entries are found.
-        entries.try_reserve(1).map_err(|_| ReadError::OutOfMemory {
-            size: entries
-                .len()
-                .checked_add(1)
-                .map_or(usize::MAX, bytes_of::<Indexed>),
-            at: Some(At::Entry(at)),
-        })?;
-        entries.push(Indexed {
-            offset: at,
-            kind: header.kind,
-            size,
-            start: header.start,
-            end,
-        });
-        at = end;
-    }
-
-    // As git's index-pack: nothing between the last entry and the trailer.
-    if at != body.len() {
-        return Err(ReadError::Junk { offset: at });
-    }
-
-    Ok(entries)
-}
-
 /// The running count of what a read has cost, against [`Limits::max_total_bytes`]: what the
 /// first pass inflates, what deltas make and the bases the caller gives.
 struct Budget {
@@ -990,115 +820,6 @@ impl Budget {
             .ok_or(ReadError::TotalTooLarge { at, max: self.max })?;
 
         Ok(())
-    }
-}
-
-/// An entry's header as read: what it is, the size its stream makes, and where that starts.
-struct EntryHeader {
-    kind: Kind,
-    size: u64,
-    start: usize,
-}
-
-/// Reads the header of the entry at `offset` of `body`.
-fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadError> {
-    let mut bytes = Bytes {
-        rest: body
-            .get(offset..)
-            .ok_or(ReadError::Invariant("an entry starting past the pack"))?,
-        offset,
-    };
-    let mut c = bytes.byte()?;
-    let number = (c >> 4) & 7;
-    let mut size = u64::from(c & 15);
-    // 4 bits from the first byte, then 7 from each byte after it: where each byte's bits go,
-    // for as many bytes as a size may take.
-    let mut shifts = (4..4 + 7 * (SIZE_BYTES - 1)).step_by(7);
-
-    while c & 0x80 != 0 {
-        let shift = shifts.next().ok_or(ReadError::NumberTooLong { offset })?;
-
-        c = bytes.byte()?;
-        size |= u64::from(c & 0x7f) << shift;
-    }
-
-    let kind = match number {
-        OFS_DELTA => {
-            let mut c = bytes.byte()?;
-            let mut distance = u64::from(c & 0x7f);
-            // The bytes after the first a distance may take.
-            let mut more = 1..DISTANCE_BYTES;
-
-            // Each byte after the first adds 1 first, so that no two encodings mean one
-            // distance. 8 bytes make under 2^57, so neither the sum nor the shift overflows.
-            while c & 0x80 != 0 {
-                more.next().ok_or(ReadError::NumberTooLong { offset })?;
-                c = bytes.byte()?;
-
-                let plus_one = distance
-                    .checked_add(1)
-                    .ok_or(ReadError::Invariant("a distance of 8 bytes past 64 bits"))?;
-
-                distance = (plus_one << 7) | u64::from(c & 0x7f);
-            }
-
-            // The base must come before the delta. git refuses a distance of 0 here too, as
-            // "delta base offset is out of bound"; let through, it would fail only at the end,
-            // as a delta never resolved.
-            if distance == 0 {
-                return Err(ReadError::DeltaOnItself { offset });
-            }
-
-            // A distance past the address space (on wasm32) is before the pack too.
-            let base = usize::try_from(distance)
-                .ok()
-                .and_then(|distance| offset.checked_sub(distance))
-                .filter(|&base| base >= HEADER)
-                .ok_or(ReadError::BaseBeforePack { offset })?;
-
-            Kind::OfsDelta(base)
-        }
-        REF_DELTA => Kind::RefDelta(ObjectId(bytes.take_id()?)),
-        _ => Kind::Whole(number_type(number).ok_or(ReadError::BadType { number, offset })?),
-    };
-
-    Ok(EntryHeader {
-        kind,
-        size,
-        start: body
-            .len()
-            .checked_sub(bytes.rest.len())
-            .ok_or(ReadError::Invariant("an entry header longer than the pack"))?,
-    })
-}
-
-/// The bytes of an entry's header not read yet; `offset` is the entry's, for errors. `rest`
-/// borrows from the pack's body (`'a`).
-struct Bytes<'a> {
-    rest: &'a [u8],
-    offset: usize,
-}
-
-impl Bytes<'_> {
-    fn byte(&mut self) -> Result<u8, ReadError> {
-        let (&first, rest) = self.rest.split_first().ok_or(ReadError::Truncated {
-            offset: self.offset,
-        })?;
-
-        self.rest = rest;
-
-        Ok(first)
-    }
-
-    /// The next 20 bytes: a ref-delta's base.
-    fn take_id(&mut self) -> Result<[u8; 20], ReadError> {
-        let (&id, rest) = self.rest.split_first_chunk().ok_or(ReadError::Truncated {
-            offset: self.offset,
-        })?;
-
-        self.rest = rest;
-
-        Ok(id)
     }
 }
 
