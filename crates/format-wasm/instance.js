@@ -7,8 +7,8 @@
 // memory may be in any state. So the
 // call that trapped throws an Error whose code is `wasm.trap`, and the instance is replaced as soon
 // as no call into it is running (a getter or a setter that a call ran can call again, and a call
-// whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned, and a
-// new call made meanwhile is refused, `wasm.dead` in words of its own): by
+// whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned or
+// thrown, and a new call made meanwhile is refused, `wasm.dead` in words of its own): by
 // the time the outermost call returns, the glue's `__wbg_reset_state` (scripts/build-wasm.sh asks
 // wasm-bindgen for it) has made a fresh instance from the same compiled module and moved the glue's
 // instance id on, so that nothing calls into the dead one again, not even the glue's
@@ -34,7 +34,9 @@
 // array's internal slot, in any realm, and runs nothing), reads its buffer, offset and length with
 // %TypedArray%.prototype's getters, tells a SharedArrayBuffer by ArrayBuffer.prototype's
 // byteLength getter (which throws for one, whatever its prototype), and hands the Rust a new
-// Uint8Array over the same bytes made with the Uint8Array constructor captured here. A
+// Uint8Array over the same bytes made with the Uint8Array constructor captured here (a Uint8Array
+// that a resize of its buffer left out of bounds has a length of 0 by those getters: it is told
+// from an empty one by %TypedArray%.prototype.keys, which throws for it, and refused). A
 // limits object's five fields are read once, in the addon's order, into an object of their values
 // alone. A kind or a special file's name longer than any the Rust takes is handed on as an empty
 // one, which the Rust refuses alike, since the glue copies a string into the module's memory
@@ -50,11 +52,19 @@ const bufferOf = getterOf(TypedArray, "buffer");
 const offsetOf = getterOf(TypedArray, "byteOffset");
 const lengthOf = getterOf(TypedArray, "length");
 const unsharedLength = getterOf(ArrayBuffer.prototype, "byteLength");
+const detachedOf = getterOf(ArrayBuffer.prototype, "detached");
+
+// Throws for a typed array that is detached or out of bounds, and runs nothing of a caller's: it
+// makes an iterator, which is never stepped.
+const inBounds = Function.prototype.call.bind(TypedArray.keys);
 const memoryBuffer = getterOf(WebAssembly.Memory.prototype, "buffer");
 const u32At = Function.prototype.call.bind(DataView.prototype.getUint32);
 const View = DataView;
 const Bytes = Uint8Array;
-const { RuntimeError } = WebAssembly;
+
+// Whether a value thrown is a WebAssembly.RuntimeError, by the prototype as it is now: `instanceof`
+// asks a Symbol.hasInstance that code in the process can define later, to hide a trap.
+const isRuntimeError = Function.prototype.call.bind(Object.prototype.isPrototypeOf, WebAssembly.RuntimeError.prototype);
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
 
 // The binding of each glue bound. The glue holds one instance, whoever binds it (its initSync
@@ -62,7 +72,9 @@ const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes",
 // returns the first's binding rather than a second record of the same instance, which would stay
 // live after a trap through the first, and replace the instance under a call the first has
 // running. Returned rather than refused, so that two callers that each bind the same glue (two
-// libraries in one bundle) both work, and none can get a binding of its own to misuse.
+// libraries in one bundle) both work, and none can get a binding of its own to misuse. Kept by this
+// module: two copies of this file (loaded from two URLs) that bind one glue are two records again,
+// so a bundle holds one copy of it, as it holds one of the glue.
 const bindings = new WeakMap();
 
 /** An Error of the binding's own, blamed on the host, not a limit. */
@@ -91,15 +103,27 @@ function typedArrayName(value) {
 /**
  * What the Rust is handed for bytes JavaScript passed: a new Uint8Array over the same bytes, made
  * here, whose length and elements no caller's code can redefine (an empty one for a detached or
- * empty view, over which a view cannot be made), or null for anything that is not a Uint8Array,
- * which the Rust refuses as an argument of the wrong type.
+ * empty view, over which a view cannot be made); null for anything that is not a Uint8Array, which
+ * the Rust refuses as an argument of the wrong type; or undefined for a Uint8Array that a resize of
+ * its buffer left out of bounds, whose length the engine gives as 0, and which the Rust refuses as
+ * the addon does, not reads as no bytes.
  */
 function plain(value) {
   if (typedArrayName(value) !== "Uint8Array") return null;
 
   const length = lengthOf(value);
 
-  return length === 0 ? new Bytes(0) : new Bytes(bufferOf(value), offsetOf(value), length);
+  if (length !== 0) return new Bytes(bufferOf(value), offsetOf(value), length);
+
+  if (!detachedOf(bufferOf(value))) {
+    try {
+      inBounds(value);
+    } catch {
+      return undefined;
+    }
+  }
+
+  return new Bytes(0);
 }
 
 /**
@@ -107,7 +131,7 @@ function plain(value) {
  * by this number, and never reads `length` through a getter code in the process may have redefined
  * since this module was imported (js-sys's copy_to reads it once more, and traps if it differs).
  */
-const sizeOf = (bytes) => (bytes === null ? 0 : lengthOf(bytes));
+const sizeOf = (bytes) => (bytes == null ? 0 : lengthOf(bytes));
 
 // The longest name the Rust takes for an object's type ("commit") and for a special file
 // ("gitattributes").
@@ -214,13 +238,15 @@ export function bind(glue, module) {
 
       return answer;
     } catch (e) {
-      if (e instanceof RuntimeError && !fromCaller()) {
+      // A nested call trapped: whatever this one threw, and whatever the dead instance's memory
+      // says of it (the trap left the Rust's count of open calls too high for the mark to be read).
+      if (dead) throw gone();
+
+      if (isRuntimeError(e) && !fromCaller()) {
         dead = true;
 
         throw fault("wasm.trap", `the WebAssembly instance trapped (${e.message}), and is thrown away`, { cause: e });
       }
-
-      if (dead) throw gone();
 
       throw e;
     } finally {
@@ -232,11 +258,15 @@ export function bind(glue, module) {
 
   /**
    * Runs `call` on the current instance, replacing it first if it trapped and replacing it failed;
-   * refused if it trapped in a call that is still running, which has to return before it is
-   * replaced.
+   * refused, in words of its own for each, if replacing it fails again, or if it trapped in a call
+   * that is still running, which has to return before it is replaced.
    */
   function fresh(call) {
-    if (dead && depth === 0) replace();
+    if (dead && depth === 0) {
+      replace();
+
+      if (dead) throw fault("wasm.dead", "the WebAssembly instance trapped, and a fresh one could not be made: the next call tries again");
+    }
 
     if (dead) throw fault("wasm.dead", "the WebAssembly instance trapped in a call that is still running, and is replaced when that call returns");
 

@@ -91,6 +91,13 @@ for (const { name, api } of bindings) {
         ],
         ["x in a Uint8Array of another realm", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array([120])")), X],
         ["a detached Uint8Array", () => api.hashObject("blob", detached()), EMPTY],
+        ["hi, in a Uint8Array that follows its buffer's length, the buffer shrunk to it", () => api.hashObject("blob", shrunk(0, undefined, 2)), HI],
+        ["a Uint8Array that follows its buffer's length from where the buffer now ends: no bytes", () => api.hashObject("blob", shrunk(2, undefined, 2)), EMPTY],
+        [
+          "a Uint8Array its buffer's resize left out of bounds: refused, not read as no bytes",
+          () => [answerOf(() => api.hashObject("blob", shrunk(4, 4, 2))), answerOf(() => api.hashObject("blob", shrunk(4, undefined, 2))), answerOf(() => new api.PackIngest(one, shrunk(4, 0, 2)).step(1))],
+          Array.from({ length: 3 }, () => ({ code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" })),
+        ],
         ["a Uint8Array of another realm over a SharedArrayBuffer", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array(new SharedArrayBuffer(1))")), sharedFault(name)],
         [
           "a SharedArrayBuffer made to look like an ArrayBuffer",
@@ -121,6 +128,22 @@ for (const { name, api } of bindings) {
       assert.deepEqual([api.hashObject("blob", Buffer.from("x")), kept.step(1)], [X, { objects: [], next: { done: 0 } }]);
     });
   });
+}
+
+/**
+ * A Uint8Array from `offset`, of `length` bytes or to the buffer's end, over a resizable buffer of
+ * 8 bytes that begins "hi" and was then resized to `to` bytes.
+ */
+function shrunk(offset: number, length: number | undefined, to: number): Uint8Array {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 8 });
+
+  new Uint8Array(buffer).set(Buffer.from("hi"));
+
+  const bytes = new Uint8Array(buffer, offset, length);
+
+  buffer.resize(to);
+
+  return bytes;
 }
 
 /** A Uint8Array whose buffer was transferred away: its length is 0. */

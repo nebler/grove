@@ -500,13 +500,14 @@ for (const { name, api: binding, code } of bindings) {
         Reflect.deleteProperty(Object.prototype, "done");
       }
 
-      const after = thrownBy(() => reader.step(1));
+      // A reader of the addon's is thrown away after a panic too, which its message names.
+      const message = name === "napi" ? "this PackIngest panicked or lost a batch before, and was thrown away" : "this PackIngest lost a batch before, and was thrown away";
+      const objects = repo.objects();
 
-      // Each binding words its poisoned reader in its own way.
       assert.equal(caughtOwn, true);
       assert.deepEqual(
-        [after === "nothing thrown" ? after : [after.code, after.blame], other.step(MAX).objects.length > 0, binding.hashObject("blob", Buffer.from("x"))],
-        [[code("poisoned"), "host"], true, "c1b0730e0133447badcfd47fd144e254807b06e1"],
+        [thrownBy(() => reader.step(1)), byId(other.step(MAX).objects.map(asRead)), binding.hashObject("blob", Buffer.from("x"))],
+        [{ code: code("poisoned"), blame: "host", isLimit: false, message }, byId([...objects].map(([id, o]) => asGit(id, o))), "c1b0730e0133447badcfd47fd144e254807b06e1"],
       );
     });
 

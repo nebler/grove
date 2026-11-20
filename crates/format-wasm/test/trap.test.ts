@@ -281,3 +281,85 @@ test("a new export called after a trap while a call into that instance still run
     [{ code: "wasm.dead", blame: "host", isLimit: false, message: "the WebAssembly instance trapped in a call that is still running, and is replaced when that call returns" }, blobId],
   );
 });
+
+// The trap left the Rust's count of open calls one too high, so the mark of a caller's error is not
+// read for an instance already dead: its memory says nothing the loader can use.
+test("a call whose nested call trapped throws wasm.dead even if its setter then throws a WebAssembly.RuntimeError of its own", { skip }, async () => {
+  if (!built) return;
+
+  const { api, trap } = await trapping();
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+  const reader = new api.PackIngest(limits, Buffer.alloc(0));
+  const kept = new api.PackIngest(limits, Buffer.alloc(0));
+  let nested: ReturnType<typeof thrown> | "not called" = "not called";
+
+  Object.defineProperty(Object.prototype, "done", {
+    configurable: true,
+    set() {
+      nested = thrown(trap);
+
+      throw new WebAssembly.RuntimeError("a setter's own");
+    },
+  });
+
+  try {
+    assert.deepEqual(thrown(() => reader.step(1)), dead);
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "done");
+  }
+
+  assert.deepEqual([nested, thrown(() => kept.step(1)), api.hashObject("blob", blob)], [trapped, dead, blobId]);
+});
+
+// The loader tells a WebAssembly.RuntimeError by the prototype it captured when it was imported,
+// not by `instanceof`, which asks a Symbol.hasInstance that code in the process can define.
+test("a trap is a trap whatever WebAssembly.RuntimeError's Symbol.hasInstance says by then", { skip }, async () => {
+  if (!built) return;
+
+  const { api, trap } = await trapping();
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+  const old = new api.PackIngest(limits, Buffer.alloc(0));
+  let seen: ReturnType<typeof thrown>;
+
+  Object.defineProperty(WebAssembly.RuntimeError, Symbol.hasInstance, { configurable: true, value: () => false });
+
+  try {
+    seen = thrown(trap);
+  } finally {
+    Reflect.deleteProperty(WebAssembly.RuntimeError, Symbol.hasInstance);
+  }
+
+  assert.deepEqual([seen, thrown(() => old.step(1)), api.hashObject("blob", blob)], [trapped, dead, blobId]);
+});
+
+// A glue whose reset throws while `failing` is set, as wasm-bindgen's does when no memory is left
+// for another instance.
+test("when a fresh instance cannot be made, the next export says so, not that a call is still running, and the one after gets a fresh instance", { skip }, async () => {
+  if (!built) return;
+
+  const real: Trapping = await import(`${new URL("grove_format_wasm.js", dir).href}?${Math.random()}`);
+  let failing = true;
+
+  const glue: Trapping = {
+    ...real,
+    __wbg_reset_state() {
+      if (failing) throw new RangeError("no memory for an instance");
+
+      real.__wbg_reset_state();
+    },
+  };
+
+  const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", dir)));
+
+  assert.deepEqual(thrown(() => fresh(() => glue.trap())), trapped);
+  assert.deepEqual(thrown(() => api.hashObject("blob", blob)), {
+    code: "wasm.dead",
+    blame: "host",
+    isLimit: false,
+    message: "the WebAssembly instance trapped, and a fresh one could not be made: the next call tries again",
+  });
+
+  failing = false;
+
+  assert.equal(api.hashObject("blob", blob), blobId);
+});

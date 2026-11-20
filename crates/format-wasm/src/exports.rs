@@ -420,13 +420,19 @@ fn kind_named(value: &JsValue) -> Result<grove_format::object::ObjectType, JsVal
 
 /// `value` as a `Uint8Array`, or the error of an argument of the wrong type. The loader hands the
 /// Rust a `Uint8Array` it made over the bytes of one JavaScript passed (a Node `Buffer` too, or one
-/// of another realm), and `null` for anything else, a typed array of another kind included, as
-/// the addon refuses one.
+/// of another realm), `null` for anything else, a typed array of another kind included, as the
+/// addon refuses one, and `undefined` for a `Uint8Array` that a resize of its buffer left out of
+/// bounds, which the addon refuses in these words.
 fn uint8_array(value: &JsValue) -> Result<Uint8Array, JsValue> {
-    value
-        .dyn_ref::<Uint8Array>()
-        .cloned()
-        .ok_or_else(|| bad_argument(INVALID_ARG, "expected a Uint8Array"))
+    value.dyn_ref::<Uint8Array>().cloned().ok_or_else(|| {
+        let message = if value.is_undefined() {
+            "a Uint8Array that ends past its buffer"
+        } else {
+            "expected a Uint8Array"
+        };
+
+        bad_argument(INVALID_ARG, message)
+    })
 }
 
 /// The length of a byte array, `len`, which the loader read with the engine's own getter, captured

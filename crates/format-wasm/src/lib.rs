@@ -114,7 +114,8 @@
 //!
 //! So the loader reads what a caller could redefine itself: a byte array's name, buffer, offset and
 //! length with the engine's own getters, and the limits' five fields. It hands the Rust a
-//! `Uint8Array` it made over those bytes (or `null` for anything else) and an object of those five
+//! `Uint8Array` it made over those bytes (or `null` for anything else, and `undefined` for one that
+//! a resize of its buffer left out of bounds, both refused) and an object of those five
 //! values alone. The Rust then reads a kind, a special file's name and a budget by `typeof` and the
 //! glue's copy of a string; the limits by `Reflect.get`, an import that catches; bytes by
 //! `instanceof Uint8Array` (inside the glue's `try`), the length the loader read and passes beside
