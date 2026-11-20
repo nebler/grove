@@ -97,12 +97,9 @@
 
 use crate::bytes::{bytes, copied, read, read_two, wrong};
 use crate::errors::{Fault, PANIC, coded, error, panic_message, thrown, unwound};
-use crate::values::{
-    index, js_number, js_size, key, kind_of, size, special_name, special_of, whole,
-};
+use crate::values::{index, js_number, js_size, key, kind_of, size, whole};
 use grove_format::Blame;
-use grove_format::fsck::{self, SpecialFile};
-use grove_format::object::{ObjectId, hash};
+use grove_format::object::ObjectId;
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use grove_format::pktline::{self, PktError};
 use grove_format::request::{
@@ -121,94 +118,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 pub mod bytes;
 pub mod check;
 pub mod errors;
+pub mod objects;
 pub mod values;
 pub mod walk;
 
 /// The standard library's `Result`. `Result` in this file is napi's, `Result<T, napi::Error>`,
 /// which every export returns; this is for the helpers whose errors are the addon's own.
 type StdResult<T, E> = std::result::Result<T, E>;
-
-/// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
-/// as 40 lowercase hex digits. `data` is borrowed for this call only: the core reads it where
-/// JavaScript holds it, and nothing keeps it.
-#[napi]
-pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsString> {
-    unwound(env, || {
-        let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-
-        let id = read(data, |data| hash(kind, data))?;
-
-        env.create_string_latin1(&id.hex())
-    })
-}
-
-/// Checks the object `data` of type `kind` as `git fsck --strict` does; throws the first
-/// problem. A blob is any bytes. `data` is read where it lies.
-#[napi]
-pub fn check_object(env: Env, kind: String, data: JsTypedArray) -> Result<()> {
-    unwound(env, || {
-        let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-
-        read(data, |data| fsck::check(kind, data))?.map_err(|e| thrown(env, &e))
-    })
-}
-
-/// The blobs the tree `tree` names `.gitmodules` or `.gitattributes`, in the tree's order: an
-/// array of `{ id, kind }`, each id written from the stack and each kind a static name.
-#[napi]
-pub fn special_files(env: Env, tree: JsTypedArray) -> Result<JsObject> {
-    unwound(env, || {
-        let list = read(tree, special_list)?.map_err(|e| thrown(env, &e))?;
-        let (id, kind) = (key(env, "id")?, key(env, "kind")?);
-        let mut files = env.create_empty_array()?;
-
-        for (at, f) in list.into_iter().enumerate() {
-            let at = index(env, at)?;
-            let mut file = env.create_object()?;
-
-            file.set_property(id, env.create_string_latin1(&f.id.hex())?)?;
-            file.set_property(kind, key(env, special_name(f.kind))?)?;
-            files.set_element(at, file)?;
-        }
-
-        Ok(files)
-    })
-}
-
-/// Every special file of `tree`, listed before any is made a JavaScript value: setting their
-/// properties may run JavaScript, which must not find `tree` still borrowed. The list grows one
-/// entry at a time, fallibly; the tree's entries bound it.
-fn special_list(tree: &[u8]) -> StdResult<Vec<SpecialFile>, Fault> {
-    let mut list = Vec::new();
-
-    for f in fsck::special_files(tree) {
-        list.try_reserve(1).map_err(|_| Fault::OutOfMemory)?;
-        list.push(f);
-    }
-
-    Ok(list)
-}
-
-/// Checks `blob` as the special file `kind` (`gitmodules` or `gitattributes`); throws the first
-/// problem.
-#[napi]
-pub fn check_special(env: Env, kind: String, blob: JsTypedArray) -> Result<()> {
-    unwound(env, || {
-        let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-
-        read(blob, |blob| fsck::check_special(kind, blob))?.map_err(|e| thrown(env, &e))
-    })
-}
-
-/// Whether a filesystem reads `name` as `.git`.
-#[napi]
-pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
-    unwound(env, || {
-        let is = read(name, fsck::is_dot_git)?;
-
-        env.get_boolean(is)
-    })
-}
 
 /// What bounds the reading of a request's body: [`pktline::Bound`], field for field, each a
 /// whole number from 0 to 2^53 - 1 that its field holds.
@@ -1315,6 +1231,7 @@ mod tests {
 
     use super::*;
     use crate::errors::Fault;
+    use crate::objects::special_list;
     use crate::values::{MAX_SAFE, js_number, whole};
     use grove_format::fsck::{Special, SpecialFile};
     use grove_format::object::{ObjectId, ObjectType};
