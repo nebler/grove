@@ -807,3 +807,99 @@ fn a_walk_lists_what_it_reached_only_once_it_is_done_and_never_after_an_error() 
     assert!(broken.answer(T, Found::Body(Read::Tree, &body)).is_err());
     assert_eq!(broken.ids().err(), Some(WalkError::Broken));
 }
+
+/// Drives a walk over history for `targets` from `refs` as select.ts's `reached` does, on the
+/// stored commits `store`, charging each body's length to `left`, the fetch's `reach` it
+/// shares with any walk before or after: each step's ids are looked up, the rows found come
+/// back sorted by id (as SQLite's search of `oid IN (...)` by its key gives them), are
+/// charged in that order up to the first that does not fit, and are answered with their
+/// bodies in that order; then the one that did not fit as `Spent`, or else the ids not found
+/// as missing. Returns the asks, and the walk once done.
+fn select_walk(
+    targets: &[ObjectId],
+    refs: &[ObjectId],
+    store: &[(ObjectId, Vec<u8>)],
+    left: &mut usize,
+) -> (Vec<Vec<ObjectId>>, Reach) {
+    let mut reach = Reach::new(targets, Scope::History, NO_LIMIT).unwrap();
+    let mut asked = Vec::new();
+
+    reach.tips(refs).unwrap();
+
+    while let Ask::Look(ids) = reach.step(400).unwrap() {
+        let ids = ids.to_vec();
+        let mut rows: Vec<&(ObjectId, Vec<u8>)> =
+            store.iter().filter(|(id, _)| ids.contains(id)).collect();
+
+        rows.sort_by_key(|(id, _)| *id);
+
+        // `findIndex` over `meter.take`: each taken in turn, up to the first that fails.
+        let fits = rows
+            .iter()
+            .position(|(_, body)| match left.checked_sub(body.len()) {
+                Some(rest) => {
+                    *left = rest;
+                    false
+                }
+                None => true,
+            })
+            .unwrap_or(rows.len());
+
+        for (id, body) in &rows[..fits] {
+            reach.answer(*id, Found::Body(Read::Commit, body)).unwrap();
+        }
+
+        match rows.get(fits) {
+            Some((id, _)) => reach.answer(*id, Found::Spent).unwrap(),
+            None => {
+                for &id in ids.iter().filter(|id| !rows.iter().any(|(r, _)| r == *id)) {
+                    reach.answer(id, Found::Missing).unwrap();
+                }
+            }
+        }
+
+        asked.push(ids);
+    }
+
+    (asked, reach)
+}
+
+#[test]
+fn a_fetchs_two_walks_over_history_share_one_reach_as_the_typescripts_have_and_send_do() {
+    let [r2, r1] = [nth(0x10, 0), nth(0x11, 0)];
+    let [pa, pb, pc, m] = [nth(0x20, 0), nth(0x21, 0), nth(0x22, 0), nth(0x23, 0)];
+    let [qa, qb, qc] = [nth(0x30, 0), nth(0x31, 0), nth(0x32, 0)];
+    // M is named and not stored.
+    let store = [
+        (r1, commit(T, &[pb, m, pa])),
+        (r2, commit(T, &[pc])),
+        (pa, commit(T, &[qa])),
+        (pb, commit(T, &[qb])),
+        (pc, commit(T, &[qc])),
+    ];
+    let size = |id: ObjectId| store.iter().find(|(s, _)| *s == id).unwrap().1.len();
+    let reach = 2 * (size(r1) + size(r2)) + size(pa) + size(pb) - 1;
+    let mut left = reach;
+
+    // `have`, for the target Pc. The refs page holds R1 and R2: frontier = [R1, R2], left =
+    // {Pc}. Its one chunk is looked up, the rows come as [R2, R1], both are taken from
+    // `reach`, and `d.objects` yields R2 then R1: R2 names Pc, so left is empty. The `while`
+    // then stops: `reach` has R1 and R2 taken.
+    let (asked, have) = select_walk(&[pc], &[r1, r2], &store, &mut left);
+
+    assert_eq!(asked, [vec![r1, r2]]);
+    assert_eq!(have.reached(&pc), Ok(true));
+    assert_eq!(left, reach - size(r1) - size(r2));
+
+    // `send`'s `unreachable`, for the target Qa, on what is left. Level 1 as before: R2 is
+    // read first, so the next frontier is [Pc, Pb, M, Pa], R2's parent then R1's, not the
+    // order the chunk was handed out in. Level 2's rows come as [Pa, Pb, Pc] (M is not
+    // stored): Pa is taken, Pb does not fit, so `findIndex` = 1 and `spent`. `d.objects` of
+    // [Pa] yields Pa, which names Qa: left is empty, and the `for` breaks. What is left of
+    // `reach` is one byte short of Pb.
+    let (asked, send) = select_walk(&[qa], &[r1, r2], &store, &mut left);
+
+    assert_eq!(asked, [vec![r1, r2], vec![pc, pb, m, pa]]);
+    assert_eq!(send.reached(&qa), Ok(true));
+    assert_eq!(left, size(pb) - 1);
+}
