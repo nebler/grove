@@ -50,6 +50,14 @@ export interface Spent {
   bytes: number;
 }
 
+/**
+ * Where a reading of a request writes what it counted, `[lines, bytes]`, as soon as the core
+ * returns, before the addon makes any JavaScript value: a `Float64Array` of two, read by the
+ * caller whatever the call then throws (a setter on `Object.prototype` may throw as the result is
+ * made, and the addon cannot put `spent` on what it throws). Optional: without it, `spent` alone.
+ */
+export type Counted = Float64Array;
+
 /** A push's command: move `name` from `old` to `new` (`null`: no ref). `text` is the name as a string if it is UTF-8, else `null`. */
 export interface PushCommand {
   old: string | null;
@@ -63,10 +71,10 @@ export interface PushCommand {
  * skipped), what follows the first command's NUL, where the pack begins and what was counted.
  * Errors: the core's `pktline.*` and `request.*`.
  */
-export function readPush(bound: Bound, body: Uint8Array): { commands: PushCommand[]; capabilities: Uint8Array; end: number; spent: Spent };
+export function readPush(bound: Bound, body: Uint8Array, counted?: Counted): { commands: PushCommand[]; capabilities: Uint8Array; end: number; spent: Spent };
 
 /** A protocol v2 request's body read. Ids are 40 lowercase hex digits, whatever case the client wrote. */
-export function readFetchV2(bound: Bound, body: Uint8Array):
+export function readFetchV2(bound: Bound, body: Uint8Array, counted?: Counted):
   | { command: "ls-refs"; peel: boolean; symrefs: boolean; unborn: boolean; spent: Spent }
   | { command: "fetch"; wants: string[]; haves: string[]; done: boolean; ofsDelta: boolean; thinPack: boolean; includeTag: boolean; spent: Spent }
   | { command: "end"; spent: Spent };
@@ -79,7 +87,7 @@ export function readFetchV2(bound: Bound, body: Uint8Array):
 export function refsWanted(bound: Bound, body: Uint8Array, names: Uint8Array): Uint8Array;
 
 /** A v0/v1 fetch's body read: its wants, how its negotiation ended (`done`; `pending`, answered with a NAK; `absent`, none, answered with nothing), and how it wants the pack. */
-export function readFetchV1(bound: Bound, body: Uint8Array): { wants: string[]; negotiation: "done" | "pending" | "absent"; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
+export function readFetchV1(bound: Bound, body: Uint8Array, counted?: Counted): { wants: string[]; negotiation: "done" | "pending" | "absent"; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
 
 /** git's check of a pushed ref's name, in a command that deletes the ref (`deleting`) or any other. */
 export function validRefName(name: Uint8Array, deleting: boolean): boolean;

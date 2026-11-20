@@ -32,10 +32,10 @@ export const checkObject = (kind, data) => addon.checkObject(kind, unshared(data
 export const specialFiles = (tree) => addon.specialFiles(unshared(tree));
 export const checkSpecial = (kind, blob) => addon.checkSpecial(kind, unshared(blob));
 export const isDotGit = (name) => addon.isDotGit(unshared(name));
-export const readPush = (bound, body) => addon.readPush(bound, unshared(body));
-export const readFetchV2 = (bound, body) => addon.readFetchV2(bound, unshared(body));
+export const readPush = (bound, body, counted) => addon.readPush(bound, unshared(body), unshared(counted));
+export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unshared(body), unshared(counted));
 export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unshared(body), unshared(names));
-export const readFetchV1 = (bound, body) => addon.readFetchV1(bound, unshared(body));
+export const readFetchV1 = (bound, body, counted) => addon.readFetchV1(bound, unshared(body), unshared(counted));
 export const validRefName = (name, deleting) => addon.validRefName(unshared(name), deleting);
 
 // The refs an advertisement lists cross as two buffers, packed so: `head` is HEAD's target's id in

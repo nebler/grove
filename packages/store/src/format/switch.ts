@@ -701,12 +701,13 @@ function requestError(thrown: Error, meter: Meter, max: number): Error {
 /** What a reading of a request counted, or charged: the core's `{ lines, bytes }`, items and bytes on the meter. */
 type Spent = { lines: number; bytes: number };
 
-/** What the core had counted of a request when it refused it: the `spent` the addon puts on its error, if it is there. */
-function spentOf(error: Error): Spent | undefined {
-  if (!("spent" in error) || !(error.spent instanceof Object) || !("lines" in error.spent) || !("bytes" in error.spent)) return undefined;
-
-  const lines = Number(error.spent.lines);
-  const bytes = Number(error.spent.bytes);
+/**
+ * What the core counted of a request, which the addon writes into `counted` (`[lines, bytes]`) as
+ * soon as the core returns, before it makes any JavaScript value; undefined if it did not (the
+ * core was never called: an argument the addon refused, a panic before it).
+ */
+function countedOf(counted: Float64Array): Spent | undefined {
+  const [lines = Number.NaN, bytes = Number.NaN] = counted;
 
   return Number.isSafeInteger(lines) && Number.isSafeInteger(bytes) ? { lines, bytes } : undefined;
 }
@@ -719,31 +720,39 @@ function charge(meter: Meter, spent: Spent) {
 
 /**
  * Runs a reading of a request in the addon within `meter` (and `max` bytes), then charges the
- * meter what the core counted, whether the reading returned or threw: a refused reading did the
- * work it counted before it refused, as the TypeScript's charges each line as it reads it. What
- * was charged is told to `charged` too. The refusal's words are chosen before the charge, from
- * what the meter had left when the reading began.
+ * meter what the core counted, whether the reading returned or threw, whatever threw: a refused
+ * reading did the work it counted before it refused, as the TypeScript's charges each line as it
+ * reads it, and so did one whose result JavaScript made fail to be made (a setter on
+ * `Object.prototype` that throws). The count is the one the addon wrote into `counted` before it
+ * made anything JavaScript can see. What was charged is told to `charged` too. The refusal's
+ * words are chosen before the charge, from what the meter had left when the reading began.
  */
-function rustRead<T extends { spent: Spent }>(meter: Meter, max: number, call: (bound: Spent) => T, charged: (spent: Spent) => void): T {
-  let read: T;
+function rustRead<T>(meter: Meter, max: number, call: (bound: Spent, counted: Float64Array) => T, charged: (spent: Spent) => void): T {
+  const counted = new Float64Array([Number.NaN, Number.NaN]);
 
-  try {
-    read = call(boundOf(meter, max));
-  } catch (e) {
-    const error = e instanceof Error ? e : new Error(String(e));
-    const refusal = requestError(error, meter, max);
-    const spent = spentOf(error);
+  const told = () => {
+    const spent = countedOf(counted);
 
     if (spent !== undefined) {
       charge(meter, spent);
       charged(spent);
     }
+  };
+
+  let read: T;
+
+  try {
+    read = call(boundOf(meter, max), counted);
+  } catch (e) {
+    const error = e instanceof Error ? e : new Error(String(e));
+    const refusal = requestError(error, meter, max);
+
+    told();
 
     throw refusal;
   }
 
-  charge(meter, read.spent);
-  charged(read.spent);
+  told();
 
   return read;
 }
@@ -810,7 +819,7 @@ const samePush = (a: Push, b: Push) =>
 const untold = () => {};
 
 function rustReadPush(addon: Addon, body: Buffer, meter: Meter, maxRefBytes: number, charged: (spent: Spent) => void = untold): Push {
-  const read = rustRead(meter, maxRefBytes, (bound) => addon.readPush(bound, body), charged);
+  const read = rustRead(meter, maxRefBytes, (bound, counted) => addon.readPush(bound, body, counted), charged);
 
   return { commands: read.commands, capabilities: read.capabilities, end: read.end };
 }
@@ -819,7 +828,7 @@ function rustReadPush(addon: Addon, body: Buffer, meter: Meter, maxRefBytes: num
 const namesBuffer = (names: string[]) => Buffer.from(names.map((n) => `${n}\0`).join(""));
 
 function rustReadFetchV2(addon: Addon, body: Buffer, meter: Meter, charged: (spent: Spent) => void = untold): FetchV2 {
-  const read = rustRead(meter, Infinity, (bound) => ({ ...addon.readFetchV2(bound, body), bound }), charged);
+  const read = rustRead(meter, Infinity, (bound, counted) => ({ ...addon.readFetchV2(bound, body, counted), bound }), charged);
 
   if (read.command === "end") return { command: "end" };
 
@@ -865,7 +874,7 @@ function bothPrefixes(ts: RefPrefixes, rust: RefPrefixes, differences: Differenc
 }
 
 function rustReadFetchV1(addon: Addon, body: Buffer, meter: Meter, charged: (spent: Spent) => void = untold): FetchV1 {
-  const { wants, negotiation, ofsDelta, framing } = rustRead(meter, Infinity, (bound) => addon.readFetchV1(bound, body), charged);
+  const { wants, negotiation, ofsDelta, framing } = rustRead(meter, Infinity, (bound, counted) => addon.readFetchV1(bound, body, counted), charged);
 
   return { wants, negotiation, ofsDelta, framing };
 }

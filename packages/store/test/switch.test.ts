@@ -12,7 +12,7 @@ import { hashObject as tsHashObject } from "../src/format/objects.js";
 import { type Lookup, ingestPack as tsIngestPack } from "../src/format/pack-read.js";
 import { type AdvertisedRef, type Head, advertisement as tsAdvertisement } from "../src/format/request.js";
 import * as switchReaders from "../src/format/switch.js";
-import { type Difference, Differences, FLUSH, type Requests, type Sink, both, bothIngestPack, bothRequests, coreLimits, ingestPack, modeOf, rustIngestPack, sameProblem, translated, unmatched } from "../src/format/switch.js";
+import { type Difference, Differences, FLUSH, type Requests, type Sink, both, bothIngestPack, bothRequests, coreLimits, ingestPack, modeOf, rustIngestPack, rustRequests, sameProblem, translated, unmatched } from "../src/format/switch.js";
 import { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
@@ -319,6 +319,54 @@ describe("a refused request", () => {
       assert.deepEqual(left(m), c.left);
     });
   }
+
+  test("is charged what the core counted when making its result throws, as a completed read is: a setter on Object.prototype that throws, under rust", { skip: needsAddon }, () => {
+    if (!addon) return;
+
+    const readers = rustRequests(addon);
+    const push = Buffer.concat([pkt(`${"0".repeat(40)} ${A} refs/heads/x\n`), FLUSH]);
+    const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${A}\n`), pkt("done\n"), FLUSH]);
+    const v1 = Buffer.concat([pkt(`want ${A}\n`), FLUSH, pkt("done\n")]);
+
+    // Code in the server's process: a setter for a key the addon gives its result.
+    const throwing = (key: string, read: (m: Meter) => void) => {
+      const m = meter(100, 1000);
+
+      Object.defineProperty(Object.prototype, key, { set: () => { throw new Error(`a setter for ${key}`); }, configurable: true });
+
+      try {
+        assert.throws(() => read(m), new RegExp(`a setter for ${key}`));
+      } finally {
+        Reflect.deleteProperty(Object.prototype, key);
+      }
+
+      return left(m);
+    };
+
+    const completed = (read: (m: Meter) => void) => {
+      const m = meter(100, 1000);
+
+      read(m);
+
+      return left(m);
+    };
+
+    const reads: [string, (m: Meter) => void][] = [
+      ["commands", (m) => void readers.readPush(push, m, 1 << 20)],
+      ["wants", (m) => void readers.readFetchV2(fetch, m)],
+      ["negotiation", (m) => void readers.readFetchV1(v1, m)],
+    ];
+
+    // The push's command, 99 bytes, and its flush; the fetch's 18, 4, 50, 9 and 4; the v0 fetch's 50, 4 and 9.
+    assert.deepEqual(
+      reads.map(([key, read]) => ({ thrown: throwing(key, read), completed: completed(read) })),
+      [
+        { thrown: { items: 98, bytes: 897 }, completed: { items: 98, bytes: 897 } },
+        { thrown: { items: 95, bytes: 915 }, completed: { items: 95, bytes: 915 } },
+        { thrown: { items: 97, bytes: 937 }, completed: { items: 97, bytes: 937 } },
+      ],
+    );
+  });
 
   test("is charged the same by the TypeScript and the Rust: under both, read as the switch reads it, no difference", { skip: needsAddon }, () => {
     if (!addon) return;

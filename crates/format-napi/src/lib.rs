@@ -350,6 +350,45 @@ impl Unread {
     }
 }
 
+/// Writes what reading a request counted, `[lines, bytes]`, into `counted`, a `Float64Array` of
+/// two the caller handed in, if it did: as soon as the core has returned, before the addon makes
+/// any JavaScript value of the reading. Making the result can run JavaScript (a setter on
+/// `Object.prototype` runs as the addon sets a property), and napi-rs 2 gives the addon no safe
+/// way to reach the exception such a setter throws, to put `spent` on it: so the count is where
+/// the caller reads it whatever the call then throws, as a `PackIngest` keeps what its reader
+/// charged beside the reader. The array's bytes are borrowed only while they are written, when
+/// no JavaScript runs.
+fn tell(env: Env, counted: Option<JsTypedArray>, spent: pktline::Bound) -> Result<()> {
+    let Some(counted) = counted else {
+        return Ok(());
+    };
+    let JsTypedArrayValue {
+        arraybuffer,
+        byte_offset,
+        length,
+        typedarray_type,
+        ..
+    } = counted.into_value()?;
+
+    if typedarray_type != TypedArrayType::Float64 || length != 2 {
+        return Err(wrong("expected a Float64Array of two"));
+    }
+
+    let lines = js_size(spent.lines, "lines").map_err(|e| thrown(env, &e))?;
+    let bytes = js_size(spent.bytes, "bytes").map_err(|e| thrown(env, &e))?;
+    let mut buffer = arraybuffer.into_value()?;
+    let slots = byte_offset
+        .checked_add(16)
+        .and_then(|end| buffer.get_mut(byte_offset..end))
+        .ok_or_else(|| wrong("a Float64Array that ends past its buffer"))?;
+    let (first, second) = slots.split_at_mut(8);
+
+    first.copy_from_slice(&lines.to_ne_bytes());
+    second.copy_from_slice(&bytes.to_ne_bytes());
+
+    Ok(())
+}
+
 /// `bytes` copied into a vector of their length, which may fail.
 fn copied(bytes: &[u8]) -> StdResult<Vec<u8>, Fault> {
     let mut out = Vec::new();
@@ -426,13 +465,28 @@ fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Unread> {
 /// each command `{ old, new, name, text }`, `old` and `new` an id or `null` (git's zero id),
 /// `name` its bytes, and `text` the name as a string where it is UTF-8 (the core's
 /// `ref_name_str`), else `null`. `capabilities` are what follows the first command's NUL;
-/// `end` is where the pack begins, and `spent` what the reading counted (`{ lines, bytes }`).
+/// `end` is where the pack begins, and `spent` what the reading counted (`{ lines, bytes }`),
+/// which is written into `counted` too, if it is given, whatever the call then throws ([`tell`]).
 /// The bound comes first: reading it may run a getter, which must not find the body borrowed.
 #[napi]
-pub fn read_push(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObject> {
+pub fn read_push(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    counted: Option<JsTypedArray>,
+) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let pushed = read(body, |body| pushed(body, bound))?.map_err(|u| u.thrown(env))?;
+        let read = read(body, |body| pushed(body, bound))?;
+
+        let spent = match &read {
+            Ok(pushed) => pushed.spent,
+            Err(unread) => unread.spent,
+        };
+
+        tell(env, counted, spent)?;
+
+        let pushed = read.map_err(|u| u.thrown(env))?;
         let keys = [
             key(env, "old")?,
             key(env, "new")?,
@@ -498,13 +552,27 @@ fn read_v2(body: &[u8], bound: pktline::Bound) -> StdResult<(OwnedV2, pktline::B
 /// A protocol v2 request's body, read by the core within `bound`: `{ command: "ls-refs", peel,
 /// symrefs, unborn }`, `{ command: "fetch", wants, haves, done, ofsDelta, thinPack, includeTag }`
 /// (each id 40 lowercase hex digits) or `{ command: "end" }`, each with `spent`, what the reading
-/// counted. Which refs an ls-refs wants is [`refs_wanted`]'s to say.
+/// counted, written into `counted` too, as [`read_push`] does. Which refs an ls-refs wants is
+/// [`refs_wanted`]'s to say.
 #[napi]
-pub fn read_fetch_v2(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObject> {
+pub fn read_fetch_v2(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    counted: Option<JsTypedArray>,
+) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let (request, spent) =
-            read(body, |body| read_v2(body, bound))?.map_err(|u| u.thrown(env))?;
+        let read = read(body, |body| read_v2(body, bound))?;
+
+        let spent = match &read {
+            Ok((_, spent)) => *spent,
+            Err(unread) => unread.spent,
+        };
+
+        tell(env, counted, spent)?;
+
+        let (request, spent) = read.map_err(|u| u.thrown(env))?;
         let mut out = env.create_object()?;
         let flag = |out: &mut JsObject, name, value| -> Result<()> {
             out.set_property(key(env, name)?, env.get_boolean(value)?)
@@ -610,12 +678,26 @@ fn read_v1(body: &[u8], bound: pktline::Bound) -> StdResult<OwnedV1, Unread> {
 /// A v0/v1 fetch's body, read by the core within `bound`: `{ wants, negotiation, ofsDelta,
 /// framing, spent }`, `negotiation` `"done"`, `"pending"` (answered with a NAK) or `"absent"`
 /// (answered with nothing), `framing` `"raw"` or `{ packet }`, side-band packets of at most that
-/// many bytes.
+/// many bytes. What the reading counted is written into `counted` too, as [`read_push`] does.
 #[napi]
-pub fn read_fetch_v1(env: Env, bound: Bound, body: JsTypedArray) -> Result<JsObject> {
+pub fn read_fetch_v1(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    counted: Option<JsTypedArray>,
+) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let fetch = read(body, |body| read_v1(body, bound))?.map_err(|u| u.thrown(env))?;
+        let read = read(body, |body| read_v1(body, bound))?;
+
+        let spent = match &read {
+            Ok(fetch) => fetch.spent,
+            Err(unread) => unread.spent,
+        };
+
+        tell(env, counted, spent)?;
+
+        let fetch = read.map_err(|u| u.thrown(env))?;
         let mut out = env.create_object()?;
         let framing = match fetch.framing {
             Framing::Raw => key(env, "raw")?.into_unknown(),
