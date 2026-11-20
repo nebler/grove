@@ -3,14 +3,12 @@
 // wiring through the switch, and its comparison under `both`, is in a module beside it named for
 // what it is about. Everything the store imports of them is exported here, where it always was.
 import { inflateSync } from "node:zlib";
-import { InputError, LimitError } from "../errors.js";
+import { LimitError } from "../errors.js";
 import { type Allowance, type Counter, Meter } from "../meter.js";
-import { isDotGit as tsIsDotGit } from "./dotnames.js";
-import { fsckObject as tsFsckObject, specialFiles as tsSpecialFiles } from "./fsck.js";
-import { type SpecialFile, specialFileProblem as tsSpecialFileProblem, submoduleInputs } from "./gitmodules.js";
+import { type SpecialFile, submoduleInputs } from "./gitmodules.js";
 import type { Db } from "../db.js";
 import type { Row, Sql, SqlValue } from "../sql.js";
-import { type ObjectType, type RawEntry, ZERO, rawEntries, hashObject as tsHashObject } from "./objects.js";
+import { type ObjectType, type RawEntry, ZERO, rawEntries } from "./objects.js";
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
@@ -32,20 +30,7 @@ import {
   readFetchV2 as tsReadFetchV2,
   readPush as tsReadPush,
 } from "./request.js";
-import {
-  type HashObject,
-  type Difference,
-  type Differences,
-  type Outcome,
-  outcome,
-  settled,
-  shown,
-  both,
-  type Comparison,
-  compared,
-  sha1,
-  differences,
-} from "./switch/both.js";
+import { type Difference, type Differences, type Outcome, outcome, settled, shown, type Comparison, compared, sha1, differences } from "./switch/both.js";
 import { type Addon, started, inForce } from "./switch/mode.js";
 import { NO_LIMIT_BYTES, bytesLimit, objectsLimit, translated, rustCall, asBuffer, walksOf, checksOf } from "./switch/rust.js";
 
@@ -59,6 +44,8 @@ export { modeOf, formatShown, inForce } from "./switch/mode.js";
 
 export { translated, walksOf, checksOf } from "./switch/rust.js";
 
+export { sameProblem, hashObject, fsckObject, specialFiles, specialFileProblem, isDotGit } from "./switch/objects.js";
+
 const mode = inForce.mode;
 const addon = started.addon;
 
@@ -70,21 +57,6 @@ const addon = started.addon;
 export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffer, whole?: boolean) => Promise<void>;
 
 type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<number>;
-
-type Special = { oid: string; kind: SpecialFile };
-
-/**
- * Whether two problems a check found agree: both none, or the same text. The TypeScript's text
- * may add the input at fault after the Rust's (`bad mode 100645`, `disallowed submodule url: -x`),
- * which the Rust leaves out: those agree on the text before it.
- */
-export function sameProblem(ts: string | null, rust: string | null): boolean {
-  if (ts === null || rust === null) return ts === rust;
-
-  return ts === rust || ts.startsWith(`${rust} `) || ts.startsWith(`${rust}: `);
-}
-
-const problemShown = (p: string | null) => p ?? "no problem";
 
 /**
  * What a step of the Rust's reading costs at most, its objects' bytes kept and inflated (or one
@@ -390,21 +362,6 @@ function firstDifference(t: Outcome<Read>, r: Outcome<Read>): Answers {
   const at = i < 0 ? t.value.lines.length : i;
 
   return { ts: `${readShown(t.value)}; ${t.value.lines[at] ?? "no more"}`, rust: `${readShown(r.value)}; ${r.value.lines[at] ?? "no more"}` };
-}
-
-/** A check through the addon: the problem's text, or null; memory or a panic is thrown, never a problem. */
-function rustProblem(check: () => void): string | null {
-  try {
-    check();
-
-    return null;
-  } catch (e) {
-    const error = translated(e instanceof Error ? e : new Error(String(e)));
-
-    if (error instanceof InputError) return error.message;
-
-    throw error;
-  }
 }
 
 /** What a move's check came to, as `both` compares it: the verdict, what leaves quarantine, whether the old target is still reached, and what the meter had left. */
@@ -825,9 +782,6 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
   };
 }
 
-/** The id of an object of type `kind` with content `data`, from the implementation GROVE_FORMAT chose. */
-export const hashObject: HashObject = addon === undefined ? tsHashObject : mode === "both" ? both(tsHashObject, addon.hashObject, differences) : addon.hashObject;
-
 /**
  * Reads a pushed pack and hands every object to `sink`, as pack-read.ts's `ingestPack` does,
  * from the implementation GROVE_FORMAT chose. The Rust hands a blob's data on empty: the store
@@ -884,54 +838,6 @@ const countCheck = (work: number) => {
 /** A push's checks before its refs move (checked.ts), from the implementation GROVE_FORMAT chose; under `both`, a ref moves only if both say ok. */
 export const checks: NewChecks =
   addon === undefined ? tsChecks : mode === "both" ? bothChecks(tsChecks, rustChecks(checksOf(addon), countCheck), differences) : rustChecks(checksOf(addon), countCheck);
-
-/** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
-export function fsckObject(type: ObjectType, data: Buffer): string | null {
-  if (addon === undefined) return tsFsckObject(type, data);
-
-  const rust = () => rustProblem(() => addon.checkObject(type, data));
-
-  if (mode !== "both") return rust();
-
-  return compared({ call: "fsckObject", kind: type, size: data.length, agree: sameProblem, show: problemShown }, () => tsFsckObject(type, data), rust, differences);
-}
-
-const specialShown = (files: Special[]) => (files.length ? files.map((f) => `${f.oid} ${f.kind}`).join(", ") : "none");
-
-/** The blobs a well-formed tree names .gitmodules or .gitattributes (as files), whose content git checks too. */
-export function specialFiles(tree: Buffer): Iterable<Special> {
-  if (addon === undefined) return tsSpecialFiles(tree);
-
-  const rust = () => rustCall(() => addon.specialFiles(tree)).map((f) => ({ oid: f.id, kind: f.kind }));
-
-  if (mode !== "both") return rust();
-
-  const agree = (a: Special[], b: Special[]) => specialShown(a) === specialShown(b);
-
-  return compared({ call: "specialFiles", kind: "tree", size: tree.length, agree, show: specialShown }, () => [...tsSpecialFiles(tree)], rust, differences);
-}
-
-/** What a .gitmodules or .gitattributes says that git refuses, or null. */
-export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | null {
-  if (addon === undefined) return tsSpecialFileProblem(kind, blob);
-
-  const rust = () => rustProblem(() => addon.checkSpecial(kind, blob));
-
-  if (mode !== "both") return rust();
-
-  return compared({ call: "specialFileProblem", kind, size: blob.length, agree: sameProblem, show: problemShown }, () => tsSpecialFileProblem(kind, blob), rust, differences);
-}
-
-/** Whether a filesystem reads `name` as `.git`. */
-export function isDotGit(name: Buffer): boolean {
-  if (addon === undefined) return tsIsDotGit(name);
-
-  const rust = () => rustCall(() => addon.isDotGit(name));
-
-  if (mode !== "both") return rust();
-
-  return compared({ call: "isDotGit", kind: "name", size: name.length, agree: (a, b) => a === b, show: String }, () => tsIsDotGit(name), rust, differences);
-}
 
 // What a client asks, and the lines the server writes.
 
