@@ -23,7 +23,7 @@ mod mark;
 mod names;
 mod reach;
 
-pub use check::{Check, CheckStep, Refusal};
+pub use check::{Check, CheckStep, Problem, Refusal, SpecialFound};
 pub use idmap::{IdMap, Iter};
 pub use mark::Verdict;
 pub use reach::{Ids, Reach, Seen};

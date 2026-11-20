@@ -18,9 +18,12 @@
 )]
 
 use grove_format::CodedError;
-use grove_format::fsck::FsckError;
+use grove_format::fsck::{FsckError, Special, SpecialFile};
 use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{Check, CheckStep, Found, Limits, Read, Refusal, WalkError};
+use grove_format::walk::{
+    Check, CheckStep, Found, Limits, Problem, Read, Refusal, SpecialFound, WalkError,
+};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 const NO_LIMIT: Limits = Limits {
@@ -95,8 +98,21 @@ struct Object {
     at: At,
 }
 
+/// The objects, and the verdicts the store keeps on blobs as special files: `None` for no
+/// problem, or the problem's text. The check's new verdicts are kept as they come.
 #[derive(Default)]
-struct Store(BTreeMap<ObjectId, Object>);
+struct Store(
+    BTreeMap<ObjectId, Object>,
+    RefCell<BTreeMap<(ObjectId, bool), Option<String>>>,
+);
+
+/// A special file's kind as a key: true for `.gitmodules`.
+fn modules(kind: Special) -> bool {
+    match kind {
+        Special::Gitmodules => true,
+        Special::Gitattributes => false,
+    }
+}
 
 impl Store {
     fn put(&mut self, id: ObjectId, kind: ObjectType, body: Vec<u8>, at: At) -> &mut Self {
@@ -129,6 +145,35 @@ impl Store {
     fn pushed(&self, id: ObjectId) -> bool {
         self.0.get(&id).is_some_and(|o| o.at == At::Pushed)
     }
+
+    fn keep(&self, id: ObjectId, kind: Special, problem: Option<&str>) {
+        self.1
+            .borrow_mut()
+            .insert((id, modules(kind)), problem.map(str::to_owned));
+    }
+
+    /// Answers each special file as `checkSpecial` does: the verdict kept, or the blob's bytes
+    /// (none for a blob it does not have), keeping the new verdict.
+    fn answer_specials(&self, check: &mut Check, files: &[SpecialFile]) {
+        for f in files {
+            let kept = self.1.borrow().get(&(f.id, modules(f.kind))).cloned();
+            let new = match &kept {
+                Some(problem) => {
+                    check.special(f.id, f.kind, SpecialFound::Kept(problem.as_deref()))
+                }
+                None => {
+                    let bytes = self.0.get(&f.id).map_or(&[][..], |o| &o.body);
+
+                    check.special(f.id, f.kind, SpecialFound::Body(bytes))
+                }
+            }
+            .unwrap();
+
+            if kept.is_none() {
+                self.keep(f.id, f.kind, new.map(|e| e.to_string()).as_deref());
+            }
+        }
+    }
 }
 
 /// What a step said, as the driver saw it.
@@ -136,12 +181,14 @@ impl Store {
 enum Asked {
     Look(Vec<ObjectId>),
     Wait,
+    Special(Vec<SpecialFile>),
 }
 
 /// Drives `check` to the verdict of the root it was handed, as the store's driver will: the
 /// push's own objects answered at once, the rest held back until the walk waits, then answered
-/// 400 at a time. Returns what each step asked and the verdict.
-fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Result<(), Refusal>) {
+/// 400 at a time, and its special files as `checkSpecial` does. Returns what each step asked
+/// and the verdict, in words.
+fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Result<(), String>) {
     let mut asked = Vec::new();
     let mut held: Vec<ObjectId> = Vec::new();
 
@@ -160,7 +207,14 @@ fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Resul
 
                 continue;
             }
-            CheckStep::Settled(verdict) => return (asked, verdict),
+            CheckStep::Special(files) => {
+                let files = files.to_vec();
+
+                asked.push(Asked::Special(files.clone()));
+                store.answer_specials(check, &files);
+                continue;
+            }
+            CheckStep::Settled(verdict) => return (asked, verdict.map_err(|r| r.to_string())),
         };
 
         asked.push(Asked::Look(ids.clone()));
@@ -181,10 +235,10 @@ fn verdict(store: &Store, root: ObjectId, must_be: Option<ObjectType>) -> String
 
     check.root(root, must_be).unwrap();
 
-    match drive(&mut check, store, 400).1 {
-        Ok(()) => "ok".to_owned(),
-        Err(refusal) => refusal.to_string(),
-    }
+    drive(&mut check, store, 400)
+        .1
+        .err()
+        .unwrap_or_else(|| "ok".to_owned())
 }
 
 /// The design's example: a push of C (tree T, parent P out of quarantine), T (B `a.txt`, S
@@ -484,10 +538,9 @@ fn roots(
         .map(|&(root, must_be)| {
             check.root(root, must_be).unwrap();
 
-            match drive(check, store, 400).1 {
-                Ok(()) => Ok(check.checked().unwrap().to_vec()),
-                Err(refusal) => Err(refusal.to_string()),
-            }
+            drive(check, store, 400)
+                .1
+                .map(|()| check.checked().unwrap().to_vec())
         })
         .collect()
 }
@@ -608,7 +661,7 @@ fn a_step_hands_out_at_most_max_ids_and_at_least_one() {
         .iter()
         .map(|&max| match check.step(max).unwrap() {
             CheckStep::Look(ids) => ids.len(),
-            CheckStep::Wait | CheckStep::Settled(_) => 0,
+            CheckStep::Wait | CheckStep::Special(_) | CheckStep::Settled(_) => 0,
         })
         .collect();
 
@@ -685,7 +738,7 @@ fn a_root_waits_for_the_last_to_be_settled_and_a_step_needs_a_root() {
     check.step(400).unwrap();
     check.answer(C, Found::Missing).unwrap();
 
-    let missing = Err(Refusal::Missing {
+    let missing: Result<(), Refusal<'_>> = Err(Refusal::Missing {
         id: C,
         named_as: None,
     });
@@ -721,10 +774,7 @@ fn what_a_root_checked_and_reached_is_said_only_once_it_is_settled_whole() {
     check.root(X, Some(ObjectType::Commit)).unwrap();
     assert_eq!(
         drive(&mut check, &store, 400).1,
-        Err(Refusal::Missing {
-            id: X,
-            named_as: Some(ObjectType::Commit),
-        })
+        Err(format!("missing commit {X}"))
     );
     assert_eq!(check.checked(), Err(WalkError::Unsettled));
     assert_eq!(check.reached(&C), Err(WalkError::Unsettled));
@@ -800,14 +850,16 @@ fn a_check_past_its_limit_is_refused_as_too_large_at_every_point_and_holds_withi
     for max_bytes in 0..=whole + 64 {
         let limits = Limits { max_bytes };
         let mut check = Check::new(limits);
-        let got = (|| -> Result<Result<(), Refusal>, WalkError> {
+        let got = (|| -> Result<Result<(), String>, WalkError> {
             check.root(C, None)?;
 
             loop {
                 let ids = match check.step(1)? {
                     CheckStep::Look(ids) => ids.to_vec(),
-                    CheckStep::Wait => panic!("a wait with every id answered"),
-                    CheckStep::Settled(verdict) => return Ok(verdict),
+                    CheckStep::Wait | CheckStep::Special(_) => {
+                        panic!("no wait or special file is due")
+                    }
+                    CheckStep::Settled(verdict) => return Ok(verdict.map_err(|r| r.to_string())),
                 };
 
                 for id in ids {
@@ -876,13 +928,19 @@ fn nth(f: u8, n: u32) -> ObjectId {
     ObjectId(id)
 }
 
-/// A walk of every id answered at once from `store`, to the root's verdict.
-fn at_once(check: &mut Check, store: &Store) -> Result<(), Refusal> {
+/// A walk of every id answered at once from `store`, to the root's verdict in words.
+fn at_once(check: &mut Check, store: &Store) -> Result<(), String> {
     loop {
         let ids = match check.step(400).unwrap() {
             CheckStep::Look(ids) => ids.to_vec(),
             CheckStep::Wait => panic!("a wait with every id answered"),
-            CheckStep::Settled(verdict) => return verdict,
+            CheckStep::Special(files) => {
+                let files = files.to_vec();
+
+                store.answer_specials(check, &files);
+                continue;
+            }
+            CheckStep::Settled(verdict) => return verdict.map_err(|r| r.to_string()),
         };
 
         for id in ids {
@@ -974,7 +1032,7 @@ fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
     }
 
     let mut check = Check::new(NO_LIMIT);
-    let verdicts: Vec<Result<(), Refusal>> = commits
+    let verdicts: Vec<Result<(), String>> = commits
         .iter()
         .map(|&c| {
             check.root(c, Some(ObjectType::Commit)).unwrap();
@@ -985,7 +1043,7 @@ fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
     assert!(
         verdicts
             .iter()
-            .all(|v| v.map_err(|r| r.to_string()) == Err(format!("missing commit {P}")))
+            .all(|v| *v == Err(format!("missing commit {P}")))
     );
 
     // The first: the root 1; popped 3 and the blob's 20,000 names; answered 4 (the commit,
@@ -995,4 +1053,318 @@ fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
     let first = 1 + 20_003 + 4 + 20_002 + (2 + 20_002 + 3);
 
     assert_eq!(check.work(), first + 999 * 8);
+}
+
+const GOOD_MODULES: &[u8] = b"[submodule \"lib\"]\n\tpath = lib\n\turl = https://example.com/lib\n";
+const BAD_MODULES: &[u8] = b"[submodule \"lib\"]\n\tpath = lib\n\turl = -x\n";
+
+/// The design's example with a `.gitmodules`, G, of `modules` in the top tree.
+fn with_modules(modules: &[u8]) -> Store {
+    let mut store = example();
+
+    store
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[
+                ("100644", ".gitmodules", G),
+                ("100644", "a.txt", B),
+                ("40000", "src", S),
+            ]),
+            At::Pushed,
+        )
+        .put(G, ObjectType::Blob, modules.to_vec(), At::Pushed);
+    store
+}
+
+#[test]
+fn a_special_file_is_handed_out_once_the_walk_is_over_and_its_new_verdict_kept() {
+    let store = with_modules(GOOD_MODULES);
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(C, Some(ObjectType::Commit)).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
+    assert_eq!(
+        asked,
+        [
+            Asked::Look(vec![C]),
+            Asked::Look(vec![P, T]),
+            Asked::Look(vec![S, B, G]),
+            Asked::Look(vec![B2]),
+            Asked::Wait,
+            Asked::Special(vec![SpecialFile {
+                id: G,
+                kind: Special::Gitmodules,
+            }]),
+        ]
+    );
+    assert_eq!(verdict, Ok(()));
+    assert_eq!(check.checked().unwrap(), [C, T, S, B2, B, G]);
+    assert_eq!(*store.1.borrow(), BTreeMap::from([((G, true), None)]));
+}
+
+#[test]
+fn a_special_file_git_refuses_refuses_its_tree_and_the_store_keeps_the_problem() {
+    let store = with_modules(BAD_MODULES);
+
+    assert_eq!(
+        verdict(&store, C, Some(ObjectType::Commit)),
+        format!("blob {G}: disallowed submodule url")
+    );
+    assert_eq!(
+        *store.1.borrow(),
+        BTreeMap::from([((G, true), Some("disallowed submodule url".to_owned()))])
+    );
+}
+
+#[test]
+fn a_verdict_the_store_kept_is_used_as_it_is_and_nothing_new_is_kept() {
+    let store = with_modules(BAD_MODULES);
+
+    // As the TypeScript kept it, with the url: the pusher is told that text.
+    store.keep(G, Special::Gitmodules, Some("disallowed submodule url: -x"));
+    assert_eq!(
+        verdict(&store, C, Some(ObjectType::Commit)),
+        format!("blob {G}: disallowed submodule url: -x")
+    );
+
+    // Kept as whole: whole, whatever the bytes say.
+    let store = with_modules(BAD_MODULES);
+
+    store.keep(G, Special::Gitmodules, None);
+    assert_eq!(verdict(&store, C, Some(ObjectType::Commit)), "ok");
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+    check.step(400).unwrap();
+    check.answer(T, store.found(T)).unwrap();
+    check.step(400).unwrap();
+
+    for id in [S, B, G] {
+        check.answer(id, store.found(id)).unwrap();
+    }
+
+    check.step(400).unwrap();
+    check.answer(B2, store.found(B2)).unwrap();
+    assert!(matches!(check.step(400), Ok(CheckStep::Special(_))));
+    assert_eq!(
+        check.special(G, Special::Gitmodules, SpecialFound::Kept(None)),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_trees_special_file_problem_comes_before_the_problems_below_it() {
+    let mut store = Store::default();
+
+    // "!a" sorts before ".gitmodules": its missing blob is the first name with a problem, but
+    // the tree's own special file comes first, as walkGraph sets it before it settles.
+    store
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", "!a", X), ("100644", ".gitmodules", G)]),
+            At::Pushed,
+        )
+        .put(G, ObjectType::Blob, BAD_MODULES.to_vec(), At::Pushed);
+
+    assert_eq!(
+        verdict(&store, T, None),
+        format!("blob {G}: disallowed submodule url")
+    );
+
+    // The tree's own check comes first of all: a .gitmodules that is a link is the tree's.
+    let mut store = Store::default();
+
+    store
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[("120000", ".gitmodules", G)]),
+            At::Pushed,
+        )
+        .put(G, ObjectType::Blob, BAD_MODULES.to_vec(), At::Pushed);
+    assert_eq!(
+        verdict(&store, T, None),
+        format!("tree {T}: .gitmodules is a symbolic link")
+    );
+}
+
+#[test]
+fn one_blob_with_both_special_names_is_handed_out_once_for_each() {
+    let mut store = Store::default();
+
+    store
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[
+                ("100644", ".gitattributes", G),
+                ("100644", ".gitmodules", G),
+                ("40000", "d", S),
+            ]),
+            At::Pushed,
+        )
+        .put(
+            S,
+            ObjectType::Tree,
+            tree(&[
+                ("100644", ".GITMODULES", G),
+                ("100644", ".gitattributes", B),
+            ]),
+            At::Pushed,
+        )
+        .put(G, ObjectType::Blob, GOOD_MODULES.to_vec(), At::Pushed)
+        .put(B, ObjectType::Blob, b"*.c text\n".to_vec(), At::Out);
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+    let special = |id, kind| SpecialFile { id, kind };
+
+    // Each blob once, with its names in the order first found; a blob out of quarantine too.
+    assert_eq!(
+        asked.last(),
+        Some(&Asked::Special(vec![
+            special(G, Special::Gitattributes),
+            special(G, Special::Gitmodules),
+            special(B, Special::Gitattributes),
+        ]))
+    );
+    assert_eq!(verdict, Ok(()));
+}
+
+#[test]
+fn a_special_file_that_is_missing_is_not_handed_out_and_one_of_another_type_is() {
+    let mut store = Store::default();
+
+    store.put(
+        T,
+        ObjectType::Tree,
+        tree(&[("100644", ".gitmodules", G)]),
+        At::Pushed,
+    );
+
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
+    assert_eq!(
+        asked,
+        [Asked::Look(vec![T]), Asked::Look(vec![G]), Asked::Wait]
+    );
+    assert_eq!(verdict, Err(format!("missing blob {G}")));
+    assert!(store.1.borrow().is_empty());
+
+    // A tree where a blob is named: its bytes are checked as the file, as the TypeScript reads
+    // them, and its problem is the tree's, ahead of the wrong type.
+    store.put(
+        G,
+        ObjectType::Tree,
+        tree(&[("100644", "a", B)]),
+        At::Quarantined,
+    );
+    assert_eq!(
+        self::verdict(&store, T, None),
+        format!("blob {G}: NUL in .gitmodules")
+    );
+}
+
+#[test]
+fn a_gitattributes_git_cannot_parse_refuses_its_tree() {
+    let mut store = Store::default();
+    let long = [b"a".repeat(2048), b" text\n".to_vec()].concat();
+
+    store
+        .put(
+            T,
+            ObjectType::Tree,
+            tree(&[("100644", ".gitattributes", G)]),
+            At::Pushed,
+        )
+        .put(G, ObjectType::Blob, long, At::Pushed);
+    assert_eq!(
+        verdict(&store, T, None),
+        format!("blob {G}: .gitattributes has too long lines to parse")
+    );
+}
+
+/// A check of `store`'s tree T, driven to the step that hands out its special files.
+fn at_specials(store: &Store) -> Check {
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+
+    loop {
+        let ids = match check.step(400).unwrap() {
+            CheckStep::Look(ids) => ids.to_vec(),
+            CheckStep::Special(_) => return check,
+            CheckStep::Wait | CheckStep::Settled(_) => panic!("no special file handed out"),
+        };
+
+        for id in ids {
+            check.answer(id, store.found(id)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn special_answers_not_asked_for_or_given_twice_are_refused_and_steps_wait_for_all() {
+    let store = with_modules(GOOD_MODULES);
+    let whole = |check: &mut Check, kind| check.special(G, kind, SpecialFound::Kept(None));
+    let unasked = Err(WalkError::Unasked { id: G });
+
+    // Before the walk is over.
+    let mut check = Check::new(NO_LIMIT);
+
+    check.root(T, None).unwrap();
+    check.step(400).unwrap();
+    assert_eq!(whole(&mut check, Special::Gitmodules), unasked);
+    assert_eq!(check.step(400), Err(WalkError::Broken));
+
+    // Steps wait for every answer; then the verdict.
+    let mut check = at_specials(&store);
+
+    assert_eq!(check.step(400), Ok(CheckStep::Wait));
+    assert_eq!(whole(&mut check, Special::Gitmodules), Ok(None));
+    assert_eq!(check.step(400), Ok(CheckStep::Settled(Ok(()))));
+    // Twice, and for a name it was not handed out as.
+    assert_eq!(whole(&mut check, Special::Gitmodules), unasked);
+    assert_eq!(
+        whole(&mut at_specials(&store), Special::Gitattributes),
+        unasked
+    );
+    assert_eq!(
+        at_specials(&store).special(B, Special::Gitmodules, SpecialFound::Kept(None)),
+        Err(WalkError::Unasked { id: B })
+    );
+}
+
+#[test]
+fn a_refusal_for_a_special_file_says_blob_and_the_problem_found_or_kept() {
+    let found = Refusal::Special {
+        blob: G,
+        kind: Special::Gitmodules,
+        problem: Problem::Found(FsckError::GitmodulesBom),
+    };
+    let kept = Refusal::Special {
+        blob: G,
+        kind: Special::Gitattributes,
+        problem: Problem::Kept("anything the store kept"),
+    };
+
+    assert_eq!(
+        [found.to_string(), kept.to_string()],
+        [
+            format!("blob {G}: .gitmodules starts with a BOM"),
+            format!("blob {G}: anything the store kept"),
+        ]
+    );
 }

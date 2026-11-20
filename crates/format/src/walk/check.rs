@@ -11,6 +11,16 @@
 //! at an object out of quarantine ([`Found::Whole`]): an earlier push found it whole, and
 //! nothing below it is read.
 //!
+//! A tree's entry named as git reads `.gitmodules` or `.gitattributes` ([`fsck::special_files`])
+//! makes its blob one to check as that file, whether or not it is new, as git's `fsck_finish`
+//! does: once the walk is over, before it settles, it hands out each such blob of the trees it
+//! read, with each name it has ([`CheckStep::Special`]); the driver answers each with the
+//! verdict the store keeps for it, or with its bytes, and keeps the new verdict
+//! ([`Check::special`]). A tree's special file with a problem is the tree's own problem, ahead of
+//! any problem below it in name order, as walkGraph sets it before it settles. Its text is
+//! `blob <id>: <problem>`, the problem as the store kept it or as [`fsck::check_special`] finds
+//! it.
+//!
 //! The roots of one call share one graph, as the TypeScript's `Graph` does: each object is
 //! walked and checked once, however many roots reach it, and its verdict is kept, so a thousand
 //! roots over one tree cost one walk of it. Roots come one at a time, each settled before the
@@ -44,7 +54,13 @@
 //!    is refused ([`WalkError::Partial`]). It charges each body to its meter before it hands
 //!    it in, as the TypeScript does; where the meter runs out it calls [`Check::forget`] and
 //!    refuses the move with the meter's text, as the TypeScript clears its graph.
-//! 5. Once settled, refuses the move with the [`Refusal`]'s text, or moves the ref, takes
+//! 5. When a step says [`CheckStep::Special`], answers each blob and name it lists with
+//!    [`Check::special`], as `checkSpecial` does: the verdict the store keeps for that blob and
+//!    name (`d.verdicts`), [`SpecialFound::Kept`]; or, where it keeps none, the blob's bytes
+//!    (`d.object`, charged), [`SpecialFound::Body`], whatever the object's type, and keeps the
+//!    verdict that returns. Steps wait until every one is answered. A blob the walk found
+//!    missing is not listed: no verdict on its bytes is kept, as there are none.
+//! 6. Once settled, refuses the move with the [`Refusal`]'s text, or moves the ref, takes
 //!    [`Check::checked`] out of quarantine and asks [`Check::reached`] whether the ref's old
 //!    target is still reached, to mark the repository as needing gc where it is not.
 //!
@@ -80,7 +96,7 @@
 
 use super::names::{self, Name};
 use super::{Found, IdMap, Limits, Read, Scope, WalkError};
-use crate::fsck::{self, FsckError};
+use crate::fsck::{self, FsckError, Special, SpecialFile};
 use crate::object::{ObjectId, ObjectType};
 use crate::{Blame, CodedError};
 use std::fmt;
@@ -113,6 +129,16 @@ pub struct Check {
     names: Vec<Name>,
     named: Vec<ObjectId>,
     frames: Vec<Frame>,
+    /// The blobs this root's walk found named as special files, each once with the names it
+    /// has, in the order first found: a node's `special` is its place here.
+    specials: Vec<SpecialBlob>,
+    /// Each special file of each tree this walk read, in the order read and named.
+    in_trees: Vec<InTree>,
+    /// The special files handed out, and how many of them are not answered.
+    asked: Vec<SpecialFile>,
+    asked_left: usize,
+    /// The text of each verdict the store kept and handed in.
+    texts: Vec<u8>,
     /// What the last root settled whole takes out of quarantine, in the order found.
     checked: Vec<ObjectId>,
     /// How many roots were settled whole: each marks what it reached with its number.
@@ -127,6 +153,8 @@ enum Phase {
     Idle,
     /// A root's walk: ids handed out and answers taken.
     Walking,
+    /// The walk is over, and its special files are handed out.
+    Specials,
     /// The root is settled.
     Settled(Outcome),
     /// A call failed: nothing more is done.
@@ -158,6 +186,8 @@ struct Node {
     count: u32,
     /// The number of the last root settled whole that reached it; 0 for none.
     reached: u32,
+    /// Its place among the walk's special files, where that place holds it.
+    special: u32,
 }
 
 /// What the walk knows of an object.
@@ -199,6 +229,40 @@ struct Frame {
     next: u32,
 }
 
+/// A blob named as a special file, and each name it has, in the order first found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpecialBlob {
+    node: u32,
+    names: [Option<SpecialName>; 2],
+}
+
+/// A blob's special name, and what is known of it as that file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpecialName {
+    kind: Special,
+    said: Said,
+}
+
+/// What is known of a blob as a special file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    /// Found, not handed out.
+    Met,
+    /// Handed out, not answered.
+    Out,
+    Whole,
+    Refused(u32),
+}
+
+/// A special file a tree names: the tree, the blob's place among the special files, and the
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InTree {
+    tree: u32,
+    blob: u32,
+    kind: Special,
+}
+
 /// A problem where it starts, as the walk keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stored {
@@ -216,6 +280,19 @@ enum Stored {
         kind: ObjectType,
         error: FsckError,
     },
+    Special {
+        blob: ObjectId,
+        kind: Special,
+        problem: StoredProblem,
+    },
+}
+
+/// A special file's problem: found here, or kept by the store, whose text is `len` bytes of
+/// `texts` from `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredProblem {
+    Found(FsckError),
+    Kept { start: usize, len: usize },
 }
 
 /// What a step needs next. It borrows from the check until it is next called.
@@ -226,15 +303,30 @@ pub enum CheckStep<'a> {
     /// Every id the walk can hand out now is out: it can go no further until more are
     /// answered.
     Wait,
+    /// The blobs the walk's trees name as special files, each with a name it has (a blob may
+    /// come twice, once for each), to be answered once each with [`Check::special`].
+    Special(&'a [SpecialFile]),
     /// The root is settled: whole, or refused for the first problem below it. Every step
     /// says the same until the next root.
-    Settled(Result<(), Refusal>),
+    Settled(Result<(), Refusal<'a>>),
+}
+
+/// The caller's answer for a special file handed out. It borrows the verdict or the bytes for
+/// the call alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialFound<'a> {
+    /// The verdict the store keeps for this blob as this file: `None` for no problem, or the
+    /// problem's text as it was kept.
+    Kept(Option<&'a str>),
+    /// The blob's bytes, to be checked as this file: the store keeps no verdict on it.
+    Body(&'a [u8]),
 }
 
 /// Why a root is refused: the first problem in name order below it, which a pusher is told in
-/// the TypeScript's words ([`fmt::Display`]).
+/// the TypeScript's words ([`fmt::Display`]). A verdict the store kept is borrowed from the
+/// check (`'a`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
+pub enum Refusal<'a> {
     /// The object `id`, named as `named_as` (as anything, for a root that may be any type), is
     /// not there: `missing commit <id>`, `missing object <id>`.
     Missing {
@@ -253,9 +345,34 @@ pub enum Refusal {
         kind: ObjectType,
         error: FsckError,
     },
+    /// The blob `blob`, which a tree names as the special file `kind`, says what git refuses:
+    /// `blob <id>: <problem>`.
+    Special {
+        blob: ObjectId,
+        kind: Special,
+        problem: Problem<'a>,
+    },
 }
 
-impl fmt::Display for Refusal {
+/// What is wrong with a special file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem<'a> {
+    /// Found now, by [`fsck::check_special`].
+    Found(FsckError),
+    /// Kept by the store from an earlier check, as its text.
+    Kept(&'a str),
+}
+
+impl fmt::Display for Problem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Found(error) => error.fmt(f),
+            Self::Kept(text) => f.write_str(text),
+        }
+    }
+}
+
+impl fmt::Display for Refusal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Missing { id, named_as } => write!(
@@ -267,6 +384,7 @@ impl fmt::Display for Refusal {
                 write!(f, "{id} is a {}, not a {}", is.name(), named_as.name())
             }
             Self::Malformed { id, kind, error } => write!(f, "{} {id}: {error}", kind.name()),
+            Self::Special { blob, problem, .. } => write!(f, "blob {blob}: {problem}"),
         }
     }
 }
@@ -275,6 +393,7 @@ impl fmt::Display for Refusal {
 enum Next {
     Look,
     Wait,
+    Special,
     Settled,
 }
 
@@ -350,6 +469,11 @@ impl Check {
             names: Vec::new(),
             named: Vec::new(),
             frames: Vec::new(),
+            specials: Vec::new(),
+            in_trees: Vec::new(),
+            asked: Vec::new(),
+            asked_left: 0,
+            texts: Vec::new(),
             checked: Vec::new(),
             wholes: 0,
             work: 0,
@@ -366,7 +490,7 @@ impl Check {
     pub fn root(&mut self, id: ObjectId, must_be: Option<ObjectType>) -> Result<(), WalkError> {
         let taken = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
-            Phase::Walking => Err(WalkError::RootOpen),
+            Phase::Walking | Phase::Specials => Err(WalkError::RootOpen),
             Phase::Idle | Phase::Settled(_) => self.take_root(id, must_be),
         };
 
@@ -384,16 +508,22 @@ impl Check {
     pub fn step(&mut self, max_ids: usize) -> Result<CheckStep<'_>, WalkError> {
         let next = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
-            Phase::Idle | Phase::Walking | Phase::Settled(_) => self.advance(max_ids),
+            Phase::Idle | Phase::Walking | Phase::Specials | Phase::Settled(_) => {
+                self.advance(max_ids)
+            }
         };
 
         match self.broken_by(next)? {
             Next::Look => Ok(CheckStep::Look(&self.handed)),
             Next::Wait => Ok(CheckStep::Wait),
+            Next::Special => Ok(CheckStep::Special(&self.asked)),
             Next::Settled => {
-                let verdict = self.verdict();
+                // Tried once to break the check on an error, then again to borrow the verdict
+                // for the caller: it gives the same both times.
+                let tried = self.verdict().map(|_| ());
 
-                self.broken_by(verdict).map(CheckStep::Settled)
+                self.broken_by(tried)?;
+                self.verdict().map(CheckStep::Settled)
             }
         }
     }
@@ -412,7 +542,35 @@ impl Check {
     pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         let taken = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
-            Phase::Idle | Phase::Walking | Phase::Settled(_) => self.take(id, found),
+            Phase::Idle | Phase::Walking | Phase::Specials | Phase::Settled(_) => {
+                self.take(id, found)
+            }
+        };
+
+        self.broken_by(taken)
+    }
+
+    /// Takes the caller's answer for the blob `id` as the special file `kind`, one the step
+    /// handed out: the verdict the store keeps, or the bytes to check. Returns the verdict to
+    /// keep for a blob checked now ([`SpecialFound::Body`]): `None` for no problem, or the
+    /// problem, whose text the store keeps. For a verdict kept, `None`: nothing new to keep.
+    ///
+    /// # Errors
+    ///
+    /// [`WalkError::Unasked`] for a blob and name not handed out, or answered already;
+    /// [`WalkError::Unchecked`] where the blob's check could not be made (no memory for it);
+    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if a kept verdict cannot be held.
+    /// A blob git's check refuses is no error. Any error breaks the check.
+    pub fn special(
+        &mut self,
+        id: ObjectId,
+        kind: Special,
+        found: SpecialFound<'_>,
+    ) -> Result<Option<FsckError>, WalkError> {
+        let taken = match self.phase {
+            Phase::Broken => return Err(WalkError::Broken),
+            Phase::Specials => self.take_special(id, kind, found),
+            Phase::Idle | Phase::Walking | Phase::Settled(_) => Err(WalkError::Unasked { id }),
         };
 
         self.broken_by(taken)
@@ -475,14 +633,15 @@ impl Check {
     pub fn check_unbroken(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Broken => Err(WalkError::Broken),
-            Phase::Idle | Phase::Walking | Phase::Settled(_) => Ok(()),
+            Phase::Idle | Phase::Walking | Phase::Specials | Phase::Settled(_) => Ok(()),
         }
     }
 
     /// The work done: one for each root taken, each object taken from the queue of those to
     /// hand out (handed out, or passed over as handed out already), each answer, each name
-    /// read, each object and each name settled, and each object listed or passed over while
-    /// [`Check::checked`] is found. It grows with the objects and names, not the paths.
+    /// read, each special file a tree names, each special answer, each object and each name
+    /// settled, and each object listed or passed over while [`Check::checked`] is found. It
+    /// grows with the objects and names, not the paths.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -498,9 +657,10 @@ impl Check {
         match self.phase {
             Phase::Settled(Outcome::Whole) => Ok(()),
             Phase::Broken => Err(WalkError::Broken),
-            Phase::Idle | Phase::Walking | Phase::Settled(Outcome::Refused(_)) => {
-                Err(WalkError::Unsettled)
-            }
+            Phase::Idle
+            | Phase::Walking
+            | Phase::Specials
+            | Phase::Settled(Outcome::Refused(_)) => Err(WalkError::Unsettled),
         }
     }
 
@@ -560,6 +720,7 @@ impl Check {
                 first: 0,
                 count: 0,
                 reached: 0,
+                special: 0,
             });
         }
 
@@ -587,6 +748,11 @@ impl Check {
             Phase::Idle => return Err(WalkError::NoRoot),
             Phase::Settled(_) => return Ok(Next::Settled),
             Phase::Broken => return Err(WalkError::Broken),
+            Phase::Specials if self.asked_left > 0 => return Ok(Next::Wait),
+            Phase::Specials => {
+                self.finish()?;
+                return Ok(Next::Settled);
+            }
             Phase::Walking => {}
         }
 
@@ -626,6 +792,10 @@ impl Check {
 
         if self.out > 0 {
             return Ok(Next::Wait);
+        }
+
+        if self.ask_specials()? {
+            return Ok(Next::Special);
         }
 
         self.finish()?;
@@ -753,7 +923,186 @@ impl Check {
         n.first = first;
         n.count = count;
 
+        match read {
+            Read::Tree => self.meet_specials(at, body),
+            Read::Commit | Read::Tag => Ok(()),
+        }
+    }
+
+    /// Notes the special files the tree at `at`, whose body is `body` and whose names are met,
+    /// names: each blob once among the walk's special files with each name it has, and each
+    /// file in the tree's list.
+    fn meet_specials(&mut self, at: u32, body: &[u8]) -> Result<(), WalkError> {
+        let max = self.limits.max_bytes;
+
+        for file in fsck::special_files(body) {
+            self.count(1)?;
+
+            let blob = self.ids.get(&file.id).ok_or(WalkError::Invariant(
+                "a special file not among the tree's names",
+            ))?;
+            let held = node(&self.nodes, blob)?.special;
+            let place_of = match self.specials.get(index(held)?) {
+                Some(s) if s.node == blob => held,
+                Some(_) | None => {
+                    let fresh = place(self.specials.len(), max)?;
+
+                    self.ids.budget().reserve(&mut self.specials, 1)?;
+                    self.specials.push(SpecialBlob {
+                        node: blob,
+                        names: [None, None],
+                    });
+                    node_mut(&mut self.nodes, blob)?.special = fresh;
+                    fresh
+                }
+            };
+            let names = &mut self
+                .specials
+                .get_mut(index(place_of)?)
+                .ok_or(WalkError::Invariant("a special file that is not there"))?
+                .names;
+
+            if !names.iter().flatten().any(|n| n.kind == file.kind) {
+                *names
+                    .iter_mut()
+                    .find(|n| n.is_none())
+                    .ok_or(WalkError::Invariant(
+                        "a blob of more than two special names",
+                    ))? = Some(SpecialName {
+                    kind: file.kind,
+                    said: Said::Met,
+                });
+            }
+
+            self.ids.budget().reserve(&mut self.in_trees, 1)?;
+            self.in_trees.push(InTree {
+                tree: at,
+                blob: place_of,
+                kind: file.kind,
+            });
+        }
+
         Ok(())
+    }
+
+    /// Hands out the walk's special files, but those of a blob found missing: whether there
+    /// are any to answer.
+    fn ask_specials(&mut self) -> Result<bool, WalkError> {
+        let slots = self
+            .specials
+            .len()
+            .checked_mul(2)
+            .ok_or(WalkError::Invariant("special files past the address space"))?;
+
+        self.asked.clear();
+        self.ids.budget().reserve(&mut self.asked, slots)?;
+
+        for blob in &mut self.specials {
+            let n = node(&self.nodes, blob.node)?;
+
+            match n.state {
+                State::Found { .. } => {}
+                State::Missing => continue,
+                State::Queued | State::Out => {
+                    return Err(WalkError::Invariant("a special file not answered"));
+                }
+            }
+
+            for name in blob.names.iter_mut().flatten() {
+                name.said = Said::Out;
+                self.asked.push(SpecialFile {
+                    id: n.id,
+                    kind: name.kind,
+                });
+            }
+        }
+
+        self.asked_left = self.asked.len();
+
+        if self.asked.is_empty() {
+            return Ok(false);
+        }
+
+        self.phase = Phase::Specials;
+
+        Ok(true)
+    }
+
+    /// The special answer's work.
+    fn take_special(
+        &mut self,
+        id: ObjectId,
+        kind: Special,
+        found: SpecialFound<'_>,
+    ) -> Result<Option<FsckError>, WalkError> {
+        let unasked = WalkError::Unasked { id };
+        let at = self.ids.get(&id).ok_or(unasked)?;
+        let blob = node(&self.nodes, at)?.special;
+        let names = self
+            .specials
+            .get(index(blob)?)
+            .filter(|s| s.node == at)
+            .ok_or(unasked)?
+            .names;
+        let slot = names
+            .iter()
+            .position(|n| n.is_some_and(|n| n.kind == kind && n.said == Said::Out))
+            .ok_or(unasked)?;
+        let (said, keep) = match found {
+            SpecialFound::Kept(None) => (Said::Whole, None),
+            SpecialFound::Kept(Some(text)) => {
+                let start = self.texts.len();
+
+                self.ids.budget().reserve(&mut self.texts, text.len())?;
+                self.texts.extend_from_slice(text.as_bytes());
+
+                let problem = StoredProblem::Kept {
+                    start,
+                    len: text.len(),
+                };
+
+                (
+                    Said::Refused(self.refuse(Stored::Special {
+                        blob: id,
+                        kind,
+                        problem,
+                    })?),
+                    None,
+                )
+            }
+            SpecialFound::Body(bytes) => match fsck::check_special(kind, bytes) {
+                Ok(()) => (Said::Whole, None),
+                Err(error) => match CodedError::blame(&error) {
+                    Blame::Input => (
+                        Said::Refused(self.refuse(Stored::Special {
+                            blob: id,
+                            kind,
+                            problem: StoredProblem::Found(error),
+                        })?),
+                        Some(error),
+                    ),
+                    Blame::Host | Blame::Limit => {
+                        return Err(WalkError::Unchecked { id, error });
+                    }
+                },
+            },
+        };
+
+        if let Some(Some(name)) = self
+            .specials
+            .get_mut(index(blob)?)
+            .and_then(|s| s.names.get_mut(slot))
+        {
+            name.said = said;
+        }
+
+        self.asked_left = self
+            .asked_left
+            .checked_sub(1)
+            .ok_or(WalkError::Invariant("more special answers than asked"))?;
+        self.count(1)?;
+
+        Ok(keep)
     }
 
     /// Keeps a problem found, and gives its place.
@@ -769,6 +1118,27 @@ impl Check {
     /// The walk is over: settles what it met, then the root, and lists what a root found whole
     /// takes out of quarantine.
     fn finish(&mut self) -> Result<(), WalkError> {
+        // A tree's special file with a problem is the tree's own, ahead of what is below it.
+        for named in &self.in_trees {
+            let said = self
+                .specials
+                .get(index(named.blob)?)
+                .and_then(|s| s.names.iter().flatten().find(|n| n.kind == named.kind))
+                .ok_or(WalkError::Invariant("a tree's special file not kept"))?
+                .said;
+            let tree = node_mut(&mut self.nodes, named.tree)?;
+
+            match (said, tree.judged) {
+                (Said::Refused(r), Judged::Unsettled) => tree.judged = Judged::Refused(r),
+                (Said::Refused(_), Judged::Open | Judged::Whole | Judged::Refused(_))
+                | (Said::Met | Said::Out | Said::Whole, _) => {}
+            }
+        }
+
+        self.in_trees.clear();
+        self.specials.clear();
+        self.asked.clear();
+
         let from = place(self.from, self.limits.max_bytes)?;
         let to = place(self.nodes.len(), self.limits.max_bytes)?;
 
@@ -933,7 +1303,7 @@ impl Check {
     }
 
     /// The settled root's verdict, as the caller is told it.
-    fn verdict(&self) -> Result<Result<(), Refusal>, WalkError> {
+    fn verdict(&self) -> Result<Result<(), Refusal<'_>>, WalkError> {
         match self.phase {
             Phase::Settled(Outcome::Whole) => Ok(Ok(())),
             Phase::Settled(Outcome::Refused(r)) => {
@@ -948,11 +1318,37 @@ impl Check {
                         Refusal::WrongType { id, is, named_as }
                     }
                     Stored::Malformed { id, kind, error } => Refusal::Malformed { id, kind, error },
+                    Stored::Special {
+                        blob,
+                        kind,
+                        problem,
+                    } => Refusal::Special {
+                        blob,
+                        kind,
+                        problem: self.problem(problem)?,
+                    },
                 }))
             }
-            Phase::Idle | Phase::Walking | Phase::Broken => Err(WalkError::Invariant(
-                "a verdict asked of a root not settled",
-            )),
+            Phase::Idle | Phase::Walking | Phase::Specials | Phase::Broken => Err(
+                WalkError::Invariant("a verdict asked of a root not settled"),
+            ),
+        }
+    }
+
+    /// A special file's problem as the caller is told it: a kept one's text borrowed.
+    fn problem(&self, problem: StoredProblem) -> Result<Problem<'_>, WalkError> {
+        match problem {
+            StoredProblem::Found(error) => Ok(Problem::Found(error)),
+            StoredProblem::Kept { start, len } => {
+                let broken = WalkError::Invariant("a kept verdict's text out of its place");
+                let end = start.checked_add(len).ok_or(broken)?;
+                let bytes = self.texts.get(start..end).ok_or(broken)?;
+
+                // Written from a `str`, whole.
+                std::str::from_utf8(bytes)
+                    .map(Problem::Kept)
+                    .map_err(|_| broken)
+            }
         }
     }
 }
