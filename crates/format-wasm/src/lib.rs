@@ -75,7 +75,7 @@
 //! both, since no limit here is that large. A pack of 2 GiB within its limit cannot be read.
 //!
 //! ERRORS. An error crosses as the addon's do: an `Error` with the core's `code`, `causeCode` when
-//! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::thrown`
+//! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::errors::thrown`
 //! from any [`CodedError`].
 //!
 //! The binding's own faults ([`Fault`]) keep the addon's meanings and blame, under codes of their
@@ -94,7 +94,7 @@
 //! caller charges it whatever then throws (a setter on `Object.prototype` as the answer is made).
 //! The loader makes a `Float64Array` of two over the caller's after the bound's getters ran, the
 //! last of a caller's code before the call, and the Rust writes it by index, which on a typed
-//! array runs nothing and cannot throw (`exports::tell`). A refusal says it too, as its `spent`.
+//! array runs nothing and cannot throw (`exports::requests::tell`). A refusal says it too, as its `spent`.
 //!
 //! A PANIC. A trap throws the instance away, and nothing calls into it again.
 //!
@@ -182,7 +182,7 @@
 //! another, read, refused or closed, still 38.4 MiB. A fresh instance, after a trap, starts again
 //! from a new one's.
 //!
-//! A [`exports::PackIngest`] frees its reader, and with it the copy of the pack, when it is closed
+//! A [`exports::pack::PackIngest`] frees its reader, and with it the copy of the pack, when it is closed
 //! or its read ends, as the addon's does. One that JavaScript forgets is freed when V8 collects it
 //! (wasm-bindgen's `FinalizationRegistry`), but V8 is not told what it holds (there is no
 //! `napi_adjust_external_memory` for a module's memory), so forgotten readers' copies wait for a

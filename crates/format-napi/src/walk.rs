@@ -2,7 +2,7 @@
 //! which a fetch's driver asks which of its wants and haves the refs reach, or over everything
 //! ([`Scope::Everything`]), which gc's driver asks what it keeps of each stored object
 //! ([`Reach::mark`]). It is kept between
-//! calls as [`super::PackIngest`] is, by the same rules: every method takes `&self` and borrows the
+//! calls as [`super::pack::PackIngest`] is, by the same rules: every method takes `&self` and borrows the
 //! walk's state for its whole length (a call made while one runs throws `napi.busy`), runs inside
 //! [`unwound`], and runs its call into the core inside a second catch, [`guarded`], that throws the
 //! walk away after a panic; V8 is told what the walk holds ([`Reach::bytes`]) after every call;
@@ -27,7 +27,9 @@
 //! once a walk, napi's box of it, the cell of its finalizer and its entry in napi's map of
 //! instances, as for a `PackIngest` (lib.rs says which).
 
-use super::{Fault, bytes, js_number, key, read, size, thrown, unwound};
+use super::bytes::{bytes, read};
+use super::errors::{Fault, thrown, unwound};
+use super::values::{js_number, key, size};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
@@ -303,9 +305,9 @@ impl ReachWalk {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
             Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::error(
+            Called::Panicked(message) => Err(super::errors::error(
                 env,
-                super::PANIC,
+                super::errors::PANIC,
                 None,
                 grove_format::Blame::Host,
                 false,
@@ -405,7 +407,7 @@ fn guarded<T, E>(
             return Called::Closed;
         }
     };
-    // Unwind safety: after a panic nothing sees the walk again, as `super::guarded` says.
+    // Unwind safety: after a panic nothing sees the walk again, as `super::pack::guarded` says.
     let ran = catch_unwind(AssertUnwindSafe(move || {
         let result = call(&mut reach);
 
@@ -420,7 +422,7 @@ fn guarded<T, E>(
 
             Called::Returned(result)
         }
-        Err(payload) => Called::Panicked(super::panic_message(payload.as_ref())),
+        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 

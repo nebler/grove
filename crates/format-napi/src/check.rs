@@ -26,10 +26,10 @@
 //! the core's `Display`, for a person to read; and, once a check, napi's box of it, the cell of its
 //! finalizer and its entry in napi's map of instances, as for a `PackIngest` (lib.rs says which).
 
+use super::bytes::{bytes, read, read_two};
+use super::errors::{Fault, thrown, unwound};
+use super::values::{js_number, key, kind_of, size, special_of};
 use super::walk::{ID_HEX, hex_of};
-use super::{
-    Fault, bytes, js_number, key, kind_of, read, read_two, size, special_of, thrown, unwound,
-};
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, WalkError};
@@ -385,9 +385,9 @@ impl CheckWalk {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
             Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::error(
+            Called::Panicked(message) => Err(super::errors::error(
                 env,
-                super::PANIC,
+                super::errors::PANIC,
                 None,
                 grove_format::Blame::Host,
                 false,
@@ -477,7 +477,7 @@ fn guarded<T, E>(
 
             Called::Returned(result)
         }
-        Err(payload) => Called::Panicked(super::panic_message(payload.as_ref())),
+        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 
