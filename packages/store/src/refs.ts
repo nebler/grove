@@ -65,7 +65,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
     if (clash !== null) return { ok: false, reason: `conflicts with ${clash}` };
   }
 
-  return graph.check(storeOf(tx, pushed), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
+  return graph.check(storeOf(tx, pushed, graph.mode), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
 }
 
 /**

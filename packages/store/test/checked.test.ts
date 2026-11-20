@@ -8,9 +8,11 @@
 // and issue the same reads in the same order, which `both` cannot see; what each move came to is
 // written out. Where they differ is stated: the Rust's words for a problem stop before the input
 // the TypeScript names after it (`wordedAlone`), it writes the verdicts it keeps once a root is
-// settled rather than as it judges each, and it does not read a special file's verdict or bytes
-// where its blob is missing. Then `both`'s rule, a ref moved only where both say ok, with one side
-// made to disagree; and every way the Rust's check can fail, each failing closed. Skipped, saying
+// settled rather than as it judges each, it does not read a special file's verdict or bytes
+// where its blob is missing, and each records its own mode as the one whose verdicts the store
+// keeps. Then `both`'s rule, a ref moved only where both say ok, with one side made to disagree; a
+// store that changes mode, whose kept verdicts the new mode does not trust; and every way the
+// Rust's check can fail, each failing closed. Skipped, saying
 // so, until scripts/build-addon.sh has built the addon.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -19,7 +21,7 @@ import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
 import { type Check, type Checks, type NewCheck, type NewChecks, rustChecks, tsChecks } from "../src/format/checked.js";
 import { type ObjectType, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { Differences, bothChecks, checksOf, differences, inForce, wordedAlone } from "../src/format/switch.js";
+import { Differences, type Mode, bothChecks, checks as checksInForce, checksOf, differences, inForce, wordedAlone } from "../src/format/switch.js";
 import { compress } from "../src/format/zlib.js";
 import type { Allowance } from "../src/meter.js";
 import { type RefMove, type RefResult, moveRefs } from "../src/refs.js";
@@ -40,10 +42,11 @@ type At = "pushed" | "quarantined" | "out";
 // Every object a test of this file made, by id: the input a refusal in other words names is read from it.
 const made = new Map<string, Buffer>();
 
-/** The objects of a database to check, each the push's own, stored in quarantine, or out of it; the verdicts kept; the refs there before. */
+/** The objects of a database to check, each the push's own, stored in quarantine, or out of it; the verdicts kept, and the mode whose checks kept them; the refs there before. */
 class Objects {
   readonly all = new Map<string, { type: ObjectType; data: Buffer; at: At }>();
   readonly kept: [string, "gitmodules" | "gitattributes", string | null][] = [];
+  keptBy: Mode | null = null;
   readonly refs: [string, string][] = [];
 
   put(type: ObjectType, data: Buffer, at: At = "pushed"): string {
@@ -93,6 +96,8 @@ async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: 
 
   for (const [oid, kind, problem] of o.kept) await d.run("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
 
+  if (o.keptBy !== null) await d.run(SET_META, BY, o.keptBy);
+
   for (const [name, oid] of o.refs) await d.run("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
 
   return { sql, pushed };
@@ -128,6 +133,20 @@ interface Run {
 
 const KEEP = "INSERT OR REPLACE INTO special";
 const KEEP_STATEMENT = `${KEEP} (oid, kind, problem) VALUES (?, ?, ?)`;
+
+// The store's record of the mode whose checks kept the verdicts on special files: read before a
+// check reads kept verdicts, and where it names another mode, the verdicts forgotten and the
+// mode in force written.
+const BY = "verdictsBy";
+const READ_BY = "SELECT v FROM meta WHERE k = ?";
+const FORGET = "DELETE FROM special";
+const SET_META = "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+
+/** The mode `sql`'s store says kept its verdicts, or null. */
+const keptByOf = async (sql: Sql) => (await sql.execute<{ v: string }>(READ_BY, BY))[0]?.v ?? null;
+
+/** Statements of `r` that read, forget or write the mode whose verdicts are kept. */
+const modeStatements = (r: Run) => r.reads.filter(([q, k]) => q === FORGET || ((q === READ_BY || q === SET_META) && k === BY));
 
 /** One push's `moves` on a copy of `base`, checked by `checks`, on a meter of `allowance`. */
 async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
@@ -185,8 +204,10 @@ function inWords(ts: Run, rust: Run): Run {
 
   const special = ts.special.map(([oid, kind, problem]): [string, string, string | null] => [oid, kind, keptInRustsWords(oid, problem, rust.special.find(([o, k]) => o === oid && k === kind)?.[2])]);
   const keeps = ts.keeps.map(([q, oid, kind, problem], i): Statement => [q, oid ?? null, kind ?? null, keptInRustsWords(String(oid), textOf(problem), textOf(rust.keeps[i]?.[3]))]);
+  // The one statement the two issue otherwise: each records its own mode as the one whose verdicts are kept.
+  const reads = ts.reads.map((s): Statement => (s[0] === SET_META && s[1] === BY && s[2] === "ts" ? [SET_META, BY, "rust"] : s));
 
-  return { ...ts, results, special, keeps };
+  return { ...ts, results, special, keeps, reads };
 }
 
 /** The Rust's checks, counting their work into `into`. */
@@ -204,9 +225,19 @@ async function bothWays(o: Objects, moves: RefMove[], options: { allowance?: Par
 
   let work = 0;
   const base = await database(o, options.most);
-  const ts = await run(base, moves, tsChecks, options.allowance);
 
-  const rust = await run(base, moves, rustChecks(checksOf(addon), (w) => {
+  /** A copy of the base whose kept verdicts, if any, are `mode`'s, so that its check reads them. */
+  const keptAs = async (mode: Mode) => {
+    const sql = await forkSql(base.sql);
+
+    if (o.kept.length > 0) await sql.execute(SET_META, BY, mode);
+
+    return sql;
+  };
+
+  const ts = await runOn(await keptAs("ts"), base.pushed, moves, tsChecks, options.allowance);
+
+  const rust = await runOn(await keptAs("rust"), base.pushed, moves, rustChecks(checksOf(addon), (w) => {
     work += w;
   }), options.allowance);
 
@@ -351,9 +382,10 @@ describe("a push's check, the TypeScript's and the Rust's", { skip: needsAddon }
 
     // The one read the two make otherwise: the TypeScript asks for the verdict and the bytes of a
     // special file whose blob the walk found missing, and the Rust hands out no such file.
-    const asks = (r: Run) => r.reads.filter(([q]) => q.includes("FROM special") || q.startsWith("SELECT type, size"));
+    // Asking for a verdict, the TypeScript first reads (and here writes) which mode's the kept verdicts are.
+    const asks = (r: Run) => r.reads.filter((s) => s[0].includes("FROM special") || s[0].startsWith("SELECT type, size") || modeStatements(r).includes(s));
 
-    assert.deepEqual([asks(first.ts).length, asks(first.rust).length], [2, 0]);
+    assert.deepEqual([asks(first.ts).length, asks(first.rust).length], [5, 0]);
     assert.deepEqual(first.rust, { ...inWords(first.ts, first.rust), reads: first.ts.reads.filter((q) => !asks(first.ts).includes(q)) });
 
     // The second push brings the blob, on what the first left: its tree and commit in quarantine.
@@ -364,8 +396,11 @@ describe("a push's check, the TypeScript's and the Rust's", { skip: needsAddon }
     for (const sql of [tsSql, rustSql]) await new Db(sql, meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
 
     const second = { ts: await runOn(tsSql, pushed, moves, tsChecks), rust: await runOn(rustSql, pushed, moves, rustOf(work)) };
+    // The Rust, which asked for no verdict at the first push, records its mode at the second; the TypeScript did at the first.
+    const recorded = second.rust.reads.filter(([q]) => q === FORGET || q === SET_META);
 
-    assert.deepEqual(second.rust, inWords(second.ts, second.rust));
+    assert.deepEqual(recorded, [[FORGET], [SET_META, BY, "rust"]]);
+    assert.deepEqual({ ...second.rust, reads: second.rust.reads.filter((s) => !recorded.includes(s)) }, inWords(second.ts, second.rust));
     assert.deepEqual(told(second.ts), ["refs/heads/main blob <id>: disallowed submodule name: ../../hooks"]);
   });
 
@@ -449,9 +484,10 @@ describe("where the two differ: the Rust's check past its memory", { skip: needs
   });
 });
 
-/** One side of `both` that always says `verdict`, closing nothing it did not open. */
-function saying(verdict: { ok: true } | { ok: false; reason: string }): NewChecks {
+/** One side of `both`, `mode`'s, that always says `verdict`, closing nothing it did not open. */
+function saying(mode: Mode, verdict: { ok: true } | { ok: false; reason: string }): NewChecks {
   return () => ({
+    mode,
     check: (_store, root) => Promise.resolve(verdict.ok ? { ok: true, checked: [root.oid], oldReached: true } : verdict),
     forget: () => {},
     close: () => {},
@@ -498,8 +534,8 @@ describe("wordedAlone: the TypeScript's text beyond the Rust's is the input at f
 
 describe("both: a ref moves only if both checks say ok", { skip: needsAddon }, () => {
   for (const [what, ts, rust, reason] of [
-    ["the TypeScript says ok, the Rust refuses", saying({ ok: true }), saying({ ok: false, reason: "the Rust refuses" }), "the Rust refuses"],
-    ["the Rust says ok, the TypeScript refuses", saying({ ok: false, reason: "the TypeScript refuses" }), saying({ ok: true }), "the TypeScript refuses"],
+    ["the TypeScript says ok, the Rust refuses", saying("ts", { ok: true }), saying("rust", { ok: false, reason: "the Rust refuses" }), "the Rust refuses"],
+    ["the Rust says ok, the TypeScript refuses", saying("ts", { ok: false, reason: "the TypeScript refuses" }), saying("rust", { ok: true }), "the TypeScript refuses"],
   ] as const) {
     it(`${what}: the ref does not move, nothing is published, and the difference is counted`, async () => {
       const o = new Objects();
@@ -518,17 +554,18 @@ describe("both: a move whose checks differ in anything but words does not move",
     const child = o.blob("child\n");
     const tip = o.commit(o.tree([["100644", "a", child]]));
 
-    /** A side that says ok and takes `also` out of quarantine with the root. */
+    /** A side, `mode`'s, that says ok and takes `also` out of quarantine with the root. */
     const okWith =
-      (also: string[]): NewChecks =>
+      (mode: Mode, also: string[]): NewChecks =>
       () => ({
+        mode,
         check: (_store, root) => Promise.resolve({ ok: true, checked: [root.oid, ...also], oldReached: true }),
         forget: () => {},
         close: () => {},
       });
 
     const differences = new Differences(() => {});
-    const r = await run(await database(o), [branch("main", tip)], bothChecks(okWith([child]), okWith([]), differences, () => {}));
+    const r = await run(await database(o), [branch("main", tip)], bothChecks(okWith("ts", [child]), okWith("rust", []), differences, () => {}));
 
     assert.deepEqual([told(r), r.refs, r.quarantine.length, differences.count], [["refs/heads/main the TypeScript's and the Rust's checks differ"], [], o.all.size, 1]);
   });
@@ -586,6 +623,7 @@ describe("both: a verdict on a special file is kept only where both judged it al
 
     // The Rust's side judges the blob a problem and refuses the move, as a stricter Rust would.
     const strict: NewChecks = () => ({
+      mode: "rust",
       async check(store) {
         await store.keep(blob, "gitmodules", "a problem the Rust alone sees");
 
@@ -605,19 +643,6 @@ describe("both: a verdict on a special file is kept only where both judged it al
     assert.deepEqual([again.refs, again.special, differences.count], [[], [], 3]);
   });
 
-  it("a store that changes mode trusts the verdicts the mode before kept: under ts after the Rust, a .gitmodules only the Rust takes passes unread", async () => {
-    const o = new Objects();
-    const [, modules] = TAKEN_BY_RUST[0];
-    const { blob, tip } = withModules(o, modules);
-    const next = withModules(o, modules, "next\n").tip;
-    const base = await database(o);
-    const sql = await forkSql(base.sql);
-    const first = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
-    const second = await runOn(sql, base.pushed, [branch("next", next)], tsChecks);
-
-    assert.deepEqual([told(first), first.special, told(second), second.reads.filter(([q]) => q.startsWith("SELECT type, size")).length], [["refs/heads/main ok"], [[blob, "gitmodules", null]], ["refs/heads/next ok"], 0]);
-  });
-
   it("a verdict both agree on is kept once, and the next check uses it without reading the blob", async () => {
     const o = new Objects();
     const { blob, tip } = withModules(o, GOOD_MODULES);
@@ -632,6 +657,117 @@ describe("both: a verdict on a special file is kept only where both judged it al
     assert.deepEqual([told(first), told(second), differences.count], [["refs/heads/main ok"], ["refs/heads/next ok"], 0]);
     assert.deepEqual([first.keeps, first.special, blobReads(first)], [[[KEEP_STATEMENT, blob, "gitmodules", null]], [[blob, "gitmodules", null]], 2]);
     assert.deepEqual([second.keeps, blobReads(second)], [[], 0]);
+  });
+});
+
+/** The checks of `mode`, `both`'s counting their differences into `differences`. */
+const checksIn = (mode: Mode, differences: Differences): NewChecks => (mode === "ts" ? tsChecks : mode === "rust" ? rustOf({ work: 0 }) : bothOf(differences));
+
+/** The reads of a special file's blob a run made. */
+const blobReads = (r: Run) => r.reads.filter(([q]) => q.startsWith("SELECT type, size")).length;
+
+describe("a store that changes mode judges its special files again", { skip: needsAddon }, () => {
+  it("the switch's checks are those of the mode in force", () => {
+    const c = checksInForce();
+
+    c.close();
+    assert.equal(c.mode, inForce.mode);
+  });
+
+  for (const [what, modules, problem] of TAKEN_BY_RUST) {
+    it(`under both after the Rust alone (${what}): the Rust's "no problem" is forgotten, the TypeScript judges the blob, the move is refused and one difference counted`, async () => {
+      const o = new Objects();
+      const { blob, tip } = withModules(o, modules);
+      const next = withModules(o, modules, "next\n").tip;
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const first = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+      const differences = new Differences(() => {});
+      const second = await runOn(sql, base.pushed, [branch("next", next)], bothOf(differences));
+
+      assert.deepEqual([told(first), first.special, await keptByOf(sql)], [["refs/heads/main ok"], [[blob, "gitmodules", null]], "both"]);
+      assert.deepEqual([told(second), second.refs, second.special, differences.count], [[`refs/heads/next blob <id>: ${problem}`], [["refs/heads/main", tip]], [], 1]);
+      assert.deepEqual([second.quarantine.length, second.quarantine.includes(next)], [3, true]);
+    });
+
+    it(`under ts after the Rust (${what}): a .gitmodules only the Rust takes is read again and refused, and the TypeScript's verdict kept`, async () => {
+      const o = new Objects();
+      const { blob, tip } = withModules(o, modules);
+      const next = withModules(o, modules, "next\n").tip;
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const first = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+      const second = await runOn(sql, base.pushed, [branch("next", next)], tsChecks);
+
+      assert.deepEqual([told(first), first.special], [["refs/heads/main ok"], [[blob, "gitmodules", null]]]);
+      assert.deepEqual([told(second), blobReads(second), second.special, await keptByOf(sql)], [[`refs/heads/next blob <id>: ${problem}`], 1, [[blob, "gitmodules", problem]], "ts"]);
+    });
+
+    it(`under the Rust after ts (${what}): a .gitmodules only the TypeScript refuses is read again and taken, and the Rust's verdict kept`, async () => {
+      const o = new Objects();
+      const { blob, tip } = withModules(o, modules);
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const first = await runOn(sql, base.pushed, [branch("main", tip)], tsChecks);
+      const second = await runOn(sql, base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+
+      assert.deepEqual([told(first), first.special], [[`refs/heads/main blob <id>: ${problem}`], [[blob, "gitmodules", problem]]]);
+      assert.deepEqual([told(second), blobReads(second), second.special, await keptByOf(sql)], [["refs/heads/main ok"], 1, [[blob, "gitmodules", null]], "rust"]);
+    });
+  }
+
+  for (const mode of ["ts", "rust", "both"] as const) {
+    it(`verdicts no mode is recorded for, as every store before the record kept them: the first check under ${mode} forgets them and judges again`, async () => {
+      const o = new Objects();
+      const { blob, tip } = withModules(o, GOOD_MODULES);
+
+      o.kept.push([blob, "gitmodules", "a problem kept before"]);
+
+      const differences = new Differences(() => {});
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const r = await runOn(sql, base.pushed, [branch("main", tip)], checksIn(mode, differences));
+
+      assert.deepEqual([told(r), r.special, modeStatements(r), await keptByOf(sql), differences.count], [["refs/heads/main ok"], [[blob, "gitmodules", null]], [[READ_BY, BY], [FORGET], [SET_META, BY, mode]], mode, 0]);
+    });
+
+    it(`no change of mode, under ${mode}: the kept verdicts are used, no blob is read again, and the mode is written once`, async () => {
+      const o = new Objects();
+      const { blob, tip } = withModules(o, GOOD_MODULES);
+      const next = withModules(o, GOOD_MODULES, "next\n").tip;
+      const differences = new Differences(() => {});
+      const base = await database(o);
+      const sql = await forkSql(base.sql);
+      const first = await runOn(sql, base.pushed, [branch("main", tip)], checksIn(mode, differences));
+      const second = await runOn(sql, base.pushed, [branch("next", next)], checksIn(mode, differences));
+
+      assert.deepEqual([told(first), told(second), second.special, differences.count], [["refs/heads/main ok"], ["refs/heads/next ok"], [[blob, "gitmodules", null]], 0]);
+      assert.deepEqual([modeStatements(first), first.keeps.length, blobReads(first)], [[[READ_BY, BY], [FORGET], [SET_META, BY, mode]], 1, mode === "both" ? 2 : 1]);
+      assert.deepEqual([modeStatements(second), second.keeps.length, blobReads(second)], [[[READ_BY, BY]], 0, 0]);
+    });
+  }
+
+  it("a push that fails after the kept verdicts were forgotten leaves them, and the mode that kept them, as they were", async () => {
+    const o = new Objects();
+    const { blob, tip } = withModules(o, GOOD_MODULES);
+
+    o.kept.push([blob, "gitmodules", null]);
+    o.keptBy = "ts";
+
+    const base = await database(o);
+    const sql = await forkSql(base.sql);
+    const before = await dump(sql);
+
+    const failing = (s: Sql): Sql => ({
+      execute: <R extends Row = Row>(q: string, ...p: SqlValue[]) => (q.startsWith("INSERT INTO refs") ? Promise.reject(new Error("disk I/O error")) : s.execute<R>(q, ...p)),
+      transaction: (fn) => s.transaction((tx) => fn(failing(tx))),
+    });
+
+    const r = await runOn(failing(sql), base.pushed, [branch("main", tip)], rustOf({ work: 0 }));
+
+    assert.deepEqual([r.threw, modeStatements(r), blobReads(r)], ["disk I/O error", [[READ_BY, BY], [FORGET], [SET_META, BY, "rust"]], 1]);
+    assert.deepEqual(before.filter((t) => t.startsWith("meta: ") || t.startsWith("special: ")), ['meta: [["k","verdictsBy"],["v","ts"]]', `special: [["oid","${blob}"],["kind","gitmodules"],["problem",null]]`]);
+    assert.deepEqual(await dump(sql), before);
   });
 });
 
@@ -706,7 +842,10 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
 
     if (old !== null) o.refs.push(["refs/heads/good", old]);
 
-    if (variant.kept) o.kept.push([modules, "gitmodules", null]);
+    if (variant.kept) {
+      o.kept.push([modules, "gitmodules", null]);
+      o.keptBy = "rust";
+    }
 
     return { o, moves: [branch("good", good, old), branch("bad", bad), branch("wide", wide)] };
   };
@@ -797,7 +936,7 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
     assert.deepEqual(counts, { made: 1, closed: 1 });
   });
 
-  for (const statement of ["SELECT o.oid", "SELECT oid, type, size, hex(z)", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
+  for (const statement of ["SELECT o.oid", "SELECT oid, type, size, hex(z)", READ_BY, FORGET, "INSERT INTO meta", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
     it(`a database error at ${statement}: the push fails, the database is as it was, and every check is closed`, async () => {
       if (!addon) return;
 
@@ -831,7 +970,8 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
 
     let closed = 0;
 
-    const side = (): Checks => ({
+    const side = (mode: Mode) => (): Checks => ({
+      mode,
       check: () => Promise.resolve({ ok: false, reason: "no" }),
       forget: () => {},
       close: () => {
@@ -841,7 +981,7 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
       },
     });
 
-    const a = await after(bothChecks(side, side, new Differences(() => {}), () => {}));
+    const a = await after(bothChecks(side("ts"), side("rust"), new Differences(() => {}), () => {}));
 
     assert.deepEqual([a.threw, a.after, closed], ["no close", a.before, 2]);
   });
@@ -854,6 +994,7 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
       let thrown = false;
 
       return {
+        mode: c.mode,
         async check(store, root, old) {
           if (when === "after") await c.check(store, root, old);
 

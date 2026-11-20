@@ -780,6 +780,7 @@ export function bothChecks(ts: NewChecks, rust: NewChecks, differences: Differen
     const [tc, rc] = [ts(), rust()];
 
     return {
+      mode: "both",
       async check(store: CheckStore, root, old) {
         // What each would keep, held until both have returned.
         const [tk, rk] = [new Map<string, KeptVerdict>(), new Map<string, KeptVerdict>()];

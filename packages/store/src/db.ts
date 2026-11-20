@@ -397,7 +397,7 @@ export class Db {
     });
   }
 
-  /** The verdicts kept on `oids` as special files, by `${oid} ${kind}` (connected.ts). */
+  /** The verdicts kept on `oids` as special files, by `${oid} ${kind}`: read only through connected.ts's `storeOf`, which first makes them its mode's. */
   async verdicts(oids: string[]): Promise<Map<string, string | null>> {
     const out = new Map<string, string | null>();
 

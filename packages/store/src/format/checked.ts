@@ -22,6 +22,7 @@ import { fsckObject, specialFiles } from "./fsck.js";
 import { type SpecialFile, specialFileProblem } from "./gitmodules.js";
 import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, parseTag, rawEntries } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
+import type { Mode } from "./switch.js";
 
 export interface Want {
   oid: string;
@@ -59,6 +60,8 @@ export interface CheckStore {
 
 /** The checks of one `moveRefs` call, one root after another on one graph. */
 export interface Checks {
+  /** Whose checks these are: the store keeps verdicts on special files for one mode's checks alone (connected.ts). */
+  readonly mode: Mode;
   /** Checks `root` on the call's graph, through `store`; `old`, the ref's current target, is asked whether the root still reaches it. */
   check(store: CheckStore, root: Want, old: string | null): Promise<Checked>;
   /** Forgets the graph: the next root starts from nothing. */
@@ -397,6 +400,7 @@ export function tsChecks(): Checks {
   const graph = new Graph();
 
   return {
+    mode: "ts",
     async check(store, root, old) {
       const r = await tsCheckConnected(store, [root], graph);
 
@@ -603,6 +607,7 @@ export function rustChecks(newCheck: NewCheck, counted: (work: number) => void, 
     };
 
     return {
+      mode: "rust",
       async check(store, root, old) {
         check ??= guarded(newCheck({ maxBytes }));
 

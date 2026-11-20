@@ -134,6 +134,7 @@ async function run(from: string, which: "ts" | "rust") {
     const inner = checks();
 
     return {
+      mode: inner.mode,
       check: async (store, root, old) => {
         const r = await inner.check(store, root, old);
 

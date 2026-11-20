@@ -27,7 +27,7 @@ import { Graph, PushedObjects, checkConnected, publish } from "../src/connected.
 import { type ObjectType, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
 import { inForce } from "../src/format/switch.js";
 import { compress } from "../src/format/zlib.js";
-import { migrate } from "../src/storage.js";
+import { migrate, setMeta } from "../src/storage.js";
 import { raw, tree as rawTree } from "../test/fsck-oracle.js";
 import { dbOf } from "../test/repos.js";
 import { memorySql } from "../test/sqlite.js";
@@ -592,6 +592,9 @@ for (const g of graphs) {
   }
 
   for (const [oid, kind, problem] of g.kept) await d.run("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
+
+  // The TypeScript's verdicts, as connected.ts records them, so that its check reads them.
+  if (g.kept.length > 0) await setMeta(d, "verdictsBy", "ts");
 
   out.push(text(g.what), count(g.objects.size));
 
