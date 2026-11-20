@@ -483,7 +483,7 @@ describe("a step of large commits", { skip: needsAddon }, () => {
 // Data a push refuses, written into the database by hand, as only old stored data could hold it:
 // the Rust's walk refuses the fetch, as git's rev-list refuses the repository; the TypeScript's
 // passes over the object.
-describe("stored data the two walks read otherwise", () => {
+describe("stored data the two walks read otherwise", { skip: needsAddon }, () => {
   /**
    * A repository of three commits on main, and `bad` stored (its type, its body) with a ref at it:
    * a walk for the first commit reads every object of the first level, `bad` among them, before it
