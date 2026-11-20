@@ -642,54 +642,84 @@ function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefine
   return { newCheck, counts };
 }
 
+/** Every row of every table of `sql`, sorted, a table a line: what a failure must leave as it was. */
+async function dump(sql: Sql): Promise<string[]> {
+  const tables = await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
+  const out: string[] = [];
+
+  for (const { name } of tables) {
+    const rows = await sql.execute(`SELECT * FROM ${name}`);
+    const lines = rows.map((r) => JSON.stringify(Object.entries(r).map(([k, v]) => [k, v instanceof Uint8Array ? Buffer.from(v).toString("hex") : v])));
+
+    out.push(`${name}: ${lines.toSorted().join(" ")}`);
+  }
+
+  return out;
+}
+
+/** What the push of `failClosed` asks besides its moves: `old`, the good branch already at a commit out of quarantine, which its move asks whether it still reaches; `kept`, a verdict kept on the good .gitmodules. */
+type Variant = { old?: boolean; kept?: boolean };
+
 describe("the Rust's check fails closed", { skip: needsAddon }, () => {
   /** A push of one branch whose tree names a bad .gitmodules and a file, and a second branch whole. */
   // And a third, whole, of a tree too large for a lookup to bring with its row, which is read by
   // a statement of its own. Nothing is kept in memory: each object is looked up.
-  const push = () => {
+  const push = (variant: Variant) => {
     const o = new Objects();
     const bad = o.commit(o.tree([["100644", ".gitmodules", o.blob(BAD_MODULES)], ["100644", "a", o.blob("a\n")]]), [], "pushed", "bad\n");
-    const good = o.commit(o.tree([["100644", ".gitmodules", o.blob(GOOD_MODULES)]]), [], "pushed", "good\n");
+    const modules = o.blob(GOOD_MODULES);
+    const good = o.commit(o.tree([["100644", ".gitmodules", modules]]), [], "pushed", "good\n");
     const wide = o.commit(o.tree(Array.from({ length: 1000 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(4, "0")}`, o.blob(`${i}\n`)])), [], "pushed", "wide\n");
+    const old = variant.old ? o.commit(o.tree([], "out"), [], "out", "old\n") : null;
 
-    return { o, moves: [branch("good", good), branch("bad", bad), branch("wide", wide)] };
+    if (old !== null) o.refs.push(["refs/heads/good", old]);
+
+    if (variant.kept) o.kept.push([modules, "gitmodules", null]);
+
+    return { o, moves: [branch("good", good, old), branch("bad", bad), branch("wide", wide)] };
   };
 
-  /** What is left of the push once it ran through `checks`: the refs, what is in quarantine, the verdicts kept. */
-  async function after(checks: NewChecks, sql?: (s: Sql) => Sql) {
-    const { o, moves } = push();
+  /** The database the push leaves before and after `checks` ran its moves (those `only` names, or all), on a meter of `allowance`, and what it came to. */
+  async function after(checks: NewChecks, options: { sql?: (s: Sql) => Sql; only?: string[]; variant?: Variant; allowance?: Partial<Allowance> } = {}) {
+    const { o, moves } = push(options.variant ?? {});
     const base = await database(o, 0);
     const fork = await forkSql(base.sql);
-    const d = new Db(sql ? sql(fork) : fork, meterOf());
+    const before = await dump(fork);
+    const d = new Db(options.sql ? options.sql(fork) : fork, meterOf(options.allowance));
+    const asked = moves.filter((m) => !options.only || options.only.includes(m.name.slice("refs/heads/".length)));
     let threw = "nothing";
     let results: RefResult[] = [];
 
     try {
-      results = await d.transaction((tx) => moveRefs(tx, moves, base.pushed, checks));
+      results = await d.transaction((tx) => moveRefs(tx, asked, base.pushed, checks));
     } catch (e) {
       threw = e instanceof Error ? e.message : String(e);
     }
 
-    const refs = await fork.execute("SELECT name FROM refs");
-    const quarantine = await fork.execute("SELECT oid FROM quarantine");
-    const special = await fork.execute("SELECT oid FROM special");
-
-    return { threw, results: results.map((r) => `${r.name} ${r.ok ? "ok" : r.reason.replace(/[0-9a-f]{40}/g, "<id>")}`), refs: refs.length, quarantine: quarantine.length, special: special.length, objects: o.all.size };
+    return { threw, results: results.map((r) => `${r.name} ${r.ok ? "ok" : r.reason.replace(/[0-9a-f]{40}/g, "<id>")}`), before, after: await dump(fork) };
   }
 
-  it("past its memory limit: the move is refused with the limit's text, nothing of it published or kept, and the check closed", async () => {
+  /** The Rust's checks, nothing made to fail. */
+  const plain = () => {
+    if (!addon) throw new Error("the addon is not built");
+
+    return rustChecks(checksOf(addon), () => {});
+  };
+
+  it("past its memory limit: every move is refused with the limit's text, the database as it was, and each check closed", async () => {
     if (!addon) return;
 
     const { newCheck, counts } = counting(checksOf(addon));
     const a = await after(rustChecks(newCheck, () => {}, 64));
 
-    assert.deepEqual(a, { threw: "nothing", results: ["good", "bad", "wide"].map((n) => `refs/heads/${n} the walk would hold over 64 bytes`), refs: 0, quarantine: a.objects, special: 0, objects: a.objects });
+    assert.deepEqual([a.threw, a.results, a.after], ["nothing", ["good", "bad", "wide"].map((n) => `refs/heads/${n} the walk would hold over 64 bytes`), a.before]);
     assert.deepEqual(counts, { made: 3, closed: 3 });
   });
 
-  // Each a call the first move makes; `reached` and `kept` it does not (a new ref, no verdict kept).
-  for (const call of ["root", "step", "answer", "specials", "judge", "refusal", "checked"] as const) {
-    it(`a walk error at ${call}: the move is refused with its code, the ref does not move, and the check is closed`, async () => {
+  // Each a call the first move makes: `kept` where its .gitmodules has a verdict kept, `reached`
+  // where its branch was there before.
+  for (const call of ["root", "step", "answer", "specials", "judge", "kept", "refusal", "checked", "reached"] as const) {
+    it(`a walk error at ${call}: the move is refused with its code, the database as if it had not been asked, and the check closed`, async () => {
       if (!addon) return;
 
       let thrown = false;
@@ -702,24 +732,41 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
         return Object.assign(new Error("on purpose"), { code: "walk.invariant", blame: "host" });
       });
 
-      const a = await after(rustChecks(newCheck, () => {}));
+      const variant = { kept: call === "kept", old: call === "reached" };
+      const a = await after(rustChecks(newCheck, () => {}), { variant });
+      const without = await after(plain(), { variant, only: ["bad", "wide"] });
 
-      // The first move is refused, with nothing of it published or kept; the next two have a
-      // check of their own: the bad one refused, and only its verdicts kept; the wide one moves.
-      assert.deepEqual({ ...a, quarantine: a.quarantine < a.objects }, {
-        threw: "nothing",
-        results: ["refs/heads/good the check could not finish (walk.invariant)", "refs/heads/bad blob <id>: disallowed submodule url", "refs/heads/wide ok"],
-        refs: 1,
-        quarantine: true,
-        special: 1,
-        objects: a.objects,
-      });
+      // The first move is refused; the next two have a check of their own: the bad one refused,
+      // and only its verdicts kept; the wide one moves.
+      assert.deepEqual([a.threw, a.results], ["nothing", ["refs/heads/good the check could not finish (walk.invariant)", "refs/heads/bad blob <id>: disallowed submodule url", "refs/heads/wide ok"]]);
+      assert.deepEqual(a.after, without.after);
+      assert.notDeepEqual(a.after, a.before);
       assert.deepEqual(counts, { made: 2, closed: 2 });
     });
   }
 
+  it("a walk error at forget, as a spent meter makes the check forget: the push fails, and the database is as it was", async () => {
+    if (!addon) return;
+
+    const { newCheck, counts } = counting(checksOf(addon), (c) => (c === "forget" ? Object.assign(new Error("no forget"), { code: "walk.invariant", blame: "host" }) : undefined));
+    const a = await after(rustChecks(newCheck, () => {}), { allowance: { bytes: 100 } });
+
+    assert.deepEqual([a.threw, a.results, a.after], ["no forget", [], a.before]);
+    assert.deepEqual(counts, { made: 1, closed: 1 });
+  });
+
+  it("a walk error at work, as the call's check is closed: the push fails, the check is closed still, and the database is as it was", async () => {
+    if (!addon) return;
+
+    const { newCheck, counts } = counting(checksOf(addon), (c) => (c === "work" ? Object.assign(new Error("no work"), { code: "walk.invariant", blame: "host" }) : undefined));
+    const a = await after(rustChecks(newCheck, () => {}));
+
+    assert.deepEqual([a.threw, a.results, a.after], ["no work", [], a.before]);
+    assert.deepEqual(counts, { made: 1, closed: 1 });
+  });
+
   for (const statement of ["SELECT o.oid", "SELECT oid, type, size, hex(z)", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
-    it(`a database error at ${statement}: the push fails, no ref moves, nothing is published or kept, and every check is closed`, async () => {
+    it(`a database error at ${statement}: the push fails, the database is as it was, and every check is closed`, async () => {
       if (!addon) return;
 
       const { newCheck, counts } = counting(checksOf(addon));
@@ -730,20 +777,20 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
       });
       // The objects not pushed in memory are read back, so each lookup is made.
 
-      const a = await after(rustChecks(newCheck, () => {}), failing);
+      const a = await after(rustChecks(newCheck, () => {}), { sql: failing });
 
-      assert.deepEqual({ ...a, results: [] }, { threw: "disk I/O error", results: [], refs: 0, quarantine: a.objects, special: 0, objects: a.objects });
+      assert.deepEqual([a.threw, a.results, a.after], ["disk I/O error", [], a.before]);
       assert.deepEqual(counts, { made: 1, closed: 1 });
     });
   }
 
-  it("a close that throws: the push fails, no ref moves, nothing is published or kept", async () => {
+  it("a close that throws: the push fails, and the database is as it was", async () => {
     if (!addon) return;
 
     const { newCheck, counts } = counting(checksOf(addon), (c) => (c === "close" ? Object.assign(new Error("no close"), { code: "napi.closed", blame: "host" }) : undefined));
     const a = await after(rustChecks(newCheck, () => {}));
 
-    assert.deepEqual({ ...a, results: [] }, { threw: "no close", results: [], refs: 0, quarantine: a.objects, special: 0, objects: a.objects });
+    assert.deepEqual([a.threw, a.results, a.after], ["no close", [], a.before]);
     assert.deepEqual(counts, { made: 1, closed: 1 });
   });
 
@@ -764,6 +811,44 @@ describe("the Rust's check fails closed", { skip: needsAddon }, () => {
 
     const a = await after(bothChecks(side, side, new Differences(() => {}), () => {}));
 
-    assert.deepEqual([a.threw, a.refs, a.special, closed], ["no close", 0, 0, 2]);
+    assert.deepEqual([a.threw, a.after, closed], ["no close", a.before, 2]);
   });
+
+  /** `checks` whose first check throws, before it runs or once it has (and kept what it would). */
+  const throwing =
+    (checks: NewChecks, when: "before" | "after"): NewChecks =>
+    () => {
+      const c = checks();
+      let thrown = false;
+
+      return {
+        async check(store, root, old) {
+          if (when === "after") await c.check(store, root, old);
+
+          if (!thrown) {
+            thrown = true;
+
+            throw new Error(`thrown ${when} its check`);
+          }
+
+          return c.check(store, root, old);
+        },
+        forget: () => c.forget(),
+        close: () => c.close(),
+      };
+    };
+
+  for (const side of ["TypeScript", "Rust"] as const) {
+    for (const when of ["before", "after"] as const) {
+      it(`under both, the ${side}'s check throwing alone ${when} it ran, the other's done: the push fails, and the database is as it was`, async () => {
+        if (!addon) return;
+
+        const ts = side === "TypeScript" ? throwing(tsChecks, when) : tsChecks;
+        const rust = side === "Rust" ? throwing(plain(), when) : plain();
+        const a = await after(bothChecks(ts, rust, new Differences(() => {}), () => {}), { variant: { old: true } });
+
+        assert.deepEqual([a.threw, a.results, a.after], [`thrown ${when} its check`, [], a.before]);
+      });
+    }
+  }
 });
