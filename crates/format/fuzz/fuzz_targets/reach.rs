@@ -15,11 +15,17 @@
 //!   a file;
 //! - the walk ends within the steps the input allows: a step that waits has ids out.
 //!
+//! Or, as the first byte chooses, a store of the pool's ids, each missing or an object of a
+//! type with a body naming ids of the pool, walked over everything as gc's driver walks it,
+//! and gc's verdict on each stored object judged by a traversal kept here, which follows what
+//! git follows: nothing it reaches is called dead, nothing it does not reach is kept, and a
+//! stored commit, tree or tag it reaches only as a file is refused, and nothing else.
+//!
 //! This file may panic: a panic here is the fuzzer's finding.
 #![no_main]
 
 use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Seen, WalkError};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Seen, Verdict, WalkError};
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeSet;
 
@@ -31,7 +37,10 @@ fn pool(n: u8) -> ObjectId {
 
 /// The ids of the pool whose bits are set in `mask`.
 fn picked(mask: u8) -> Vec<ObjectId> {
-    (0..POOL as u8).filter(|i| mask & (1 << i) != 0).map(pool).collect()
+    (0..POOL as u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(pool)
+        .collect()
 }
 
 /// The fuzzer's bytes, one at a time; zero once they run out.
@@ -83,7 +92,10 @@ fn body(kind: u8, mask: u8, raw: &[u8]) -> (Read, Vec<u8>) {
         1 => {
             let kind = ["commit", "tree", "blob", "tag"][usize::from(mask % 4)];
 
-            (Read::Tag, format!("object {}\ntype {kind}\n\n", pool(mask >> 2)).into_bytes())
+            (
+                Read::Tag,
+                format!("object {}\ntype {kind}\n\n", pool(mask >> 2)).into_bytes(),
+            )
         }
         2 => {
             let names: Vec<String> = (0..ids.len()).map(|i| format!("n{i}")).collect();
@@ -111,16 +123,31 @@ fn body(kind: u8, mask: u8, raw: &[u8]) -> (Read, Vec<u8>) {
 
             (Read::Tree, encode_tree(&entries).unwrap())
         }
-        _ => ([Read::Commit, Read::Tree, Read::Tag][usize::from(mask % 3)], raw.to_vec()),
+        _ => (
+            [Read::Commit, Read::Tree, Read::Tag][usize::from(mask % 3)],
+            raw.to_vec(),
+        ),
     }
 }
 
 fuzz_target!(|data: &[u8]| {
     let mut bytes = Bytes(data);
     let head = bytes.next();
-    let scope = if head & 1 == 0 { Scope::History } else { Scope::Everything };
+
+    if head & 4 != 0 {
+        return marked(&mut bytes);
+    }
+    let scope = if head & 1 == 0 {
+        Scope::History
+    } else {
+        Scope::Everything
+    };
     let targets = picked(bytes.next());
-    let max_bytes = if head & 2 == 0 { usize::MAX } else { usize::from(bytes.next()) * 64 };
+    let max_bytes = if head & 2 == 0 {
+        usize::MAX
+    } else {
+        usize::from(bytes.next()) * 64
+    };
     let Ok(mut reach) = Reach::new(&targets, scope, Limits { max_bytes }) else {
         return;
     };
@@ -235,7 +262,10 @@ fuzz_target!(|data: &[u8]| {
 
     if scope == Scope::Everything {
         for id in &follow {
-            assert!(handed.contains(id), "{id} named to be followed and never handed out");
+            assert!(
+                handed.contains(id),
+                "{id} named to be followed and never handed out"
+            );
         }
     }
 });
@@ -250,4 +280,128 @@ fn broken(reach: &mut Reach) {
     assert_eq!(reach.reached(&id), Err(WalkError::Broken));
     assert_eq!(reach.ids().err(), Some(WalkError::Broken));
     assert_eq!(reach.seen(&id), Err(WalkError::Broken));
+}
+
+/// The kinds a stored object of the pool may be, by a byte; `None` for an id not stored.
+fn stored(kind: u8) -> Option<ObjectType> {
+    match kind % 5 {
+        0 => None,
+        1 => Some(ObjectType::Blob),
+        2 => Some(ObjectType::Commit),
+        3 => Some(ObjectType::Tree),
+        _ => Some(ObjectType::Tag),
+    }
+}
+
+/// What an object `body` made of `kind` and `mask` names: (to follow, only met). A tree's
+/// entries are `picked(mask)`, the mode of the `i`th the `i % 8`th of `body`'s: 40000 and
+/// 040000 are directories, 160000 a submodule's commit (nothing), the rest files.
+fn names_of(kind: ObjectType, mask: u8) -> (Vec<ObjectId>, Vec<ObjectId>) {
+    match kind {
+        ObjectType::Blob => (Vec::new(), Vec::new()),
+        ObjectType::Commit => (followed(0, mask), Vec::new()),
+        ObjectType::Tag => (followed(1, mask), Vec::new()),
+        ObjectType::Tree => {
+            let ids = picked(mask);
+            let follow = ids.iter().step_by(4).copied().collect();
+            let meet = ids
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| ![0, 2, 4].contains(&(i % 8)))
+                .map(|(_, id)| *id)
+                .collect();
+
+            (follow, meet)
+        }
+    }
+}
+
+/// gc over a store the bytes choose, judged by a traversal of the same store kept here.
+fn marked(bytes: &mut Bytes<'_>) {
+    let mut store: Vec<Option<(ObjectType, u8, Read, Vec<u8>)>> = Vec::new();
+
+    for _ in 0..POOL {
+        let kind = bytes.next();
+        let mask = bytes.next();
+
+        store.push(stored(kind).map(|t| {
+            let made = match t {
+                ObjectType::Commit => body(0, mask, &[]),
+                ObjectType::Tag => body(1, mask, &[]),
+                ObjectType::Tree | ObjectType::Blob => body(2, mask, &[]),
+            };
+
+            (t, mask, made.0, made.1)
+        }));
+    }
+
+    let at = |id: &ObjectId| usize::from(id.0[0] - 1);
+    let refs = picked(bytes.next());
+    let mut reach = Reach::new(
+        &[],
+        Scope::Everything,
+        Limits {
+            max_bytes: usize::MAX,
+        },
+    )
+    .unwrap();
+
+    reach.tips(&refs).unwrap();
+
+    loop {
+        let max_ids = usize::from(bytes.next() % 4);
+        let ids = match reach.step(max_ids).unwrap() {
+            Ask::Look(ids) => ids.to_vec(),
+            Ask::Wait => panic!("a wait with every id answered"),
+            Ask::Done => break,
+        };
+
+        for id in ids {
+            let found = match &store[at(&id)] {
+                None => Found::Missing,
+                Some((ObjectType::Blob, ..)) => Found::Unread(ObjectType::Blob),
+                Some((_, _, read, made)) => Found::Body(*read, made),
+            };
+
+            reach.answer(id, found).unwrap();
+        }
+    }
+
+    // The traversal: every ref and every name to follow, read as what is stored under it.
+    let mut follow: BTreeSet<ObjectId> = refs.iter().copied().collect();
+    let mut met: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut queue = refs.clone();
+
+    while let Some(id) = queue.pop() {
+        let Some((kind, mask, ..)) = &store[at(&id)] else {
+            continue;
+        };
+        let (next, files) = names_of(*kind, *mask);
+
+        met.extend(files);
+
+        for n in next {
+            if follow.insert(n) {
+                queue.push(n);
+            }
+        }
+    }
+
+    for (i, object) in store.iter().enumerate() {
+        let Some((kind, ..)) = object else { continue };
+        let id = pool(i as u8);
+        let verdict = reach.mark(&id, *kind);
+
+        if follow.contains(&id) || (met.contains(&id) && *kind == ObjectType::Blob) {
+            assert_eq!(verdict, Ok(Verdict::Live), "{id}, a {kind:?}");
+        } else if met.contains(&id) {
+            assert_eq!(
+                verdict,
+                Err(WalkError::Unfollowed { id, kind: *kind }),
+                "{id}"
+            );
+        } else {
+            assert_eq!(verdict, Ok(Verdict::Dead), "{id}, a {kind:?}");
+        }
+    }
 }

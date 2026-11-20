@@ -59,7 +59,7 @@
 //! walk says which ids those are ([`Seen::Met`], from [`Reach::seen`] and [`Reach::ids`]),
 //! and gc, which pages through the stored objects with their types, must check each stored
 //! object that was only met before it deletes anything, and delete nothing if one is not a
-//! blob.
+//! blob: [`Reach::mark`] (in `mark.rs`) is that check, and the verdict on each object.
 //!
 //! Where it differs from gc.ts, it reaches more or refuses. An id first met as a file is
 //! asked for when something later names it to be followed, where `reachable` has it in
@@ -367,6 +367,11 @@ impl Reach {
     /// the objects and the names in the graph, not with the paths through it.
     pub fn work(&self) -> u64 {
         self.work
+    }
+
+    /// Which objects the walk goes through.
+    pub(super) fn scope(&self) -> Scope {
+        self.scope
     }
 
     /// The bytes the walk holds, as counted against its limit: its ids, its levels and its

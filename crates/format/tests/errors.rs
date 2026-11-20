@@ -445,6 +445,11 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
         WalkError::Partial { id: ObjectId::ZERO },
         WalkError::Broken,
         WalkError::Unfinished,
+        WalkError::NotEverything,
+        WalkError::Unfollowed {
+            id: ObjectId::ZERO,
+            kind: ObjectType::Tree,
+        },
         WalkError::Invariant("x"),
     ]
     .into_iter()
@@ -460,6 +465,8 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
             WalkError::Partial { .. } => "walk.partial",
             WalkError::Broken => "walk.broken",
             WalkError::Unfinished => "walk.unfinished",
+            WalkError::NotEverything => "walk.not_everything",
+            WalkError::Unfollowed { .. } => "walk.unfollowed",
             WalkError::Invariant(_) => "walk.invariant",
         };
 
@@ -832,6 +839,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "walk.partial",
         "walk.broken",
         "walk.unfinished",
+        "walk.not_everything",
         "walk.invariant",
     ];
     let limit = [

@@ -20,7 +20,7 @@ mod common;
 
 use common::{Git, Objects};
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict};
 use std::collections::BTreeSet;
 
 const NO_LIMIT: Limits = Limits {
@@ -557,4 +557,90 @@ fn over_everything_a_tag_that_says_blob_of_a_tree_is_followed_as_the_tree_it_is(
         .collect();
 
     assert_eq!(reached, want);
+}
+
+/// `rich`'s repository, and beside it what a gc meets: a branch deleted with the commit,
+/// the tree and the file only it had (in a subdirectory two deep), 40 commits on one tree,
+/// a file reachable only through a subdirectory, and 2,000 refs more, each a tag of `main`.
+fn for_gc() -> Git {
+    let git = rich();
+
+    git.write("deep/er/only", b"only here\n");
+    git.commit("deep");
+    git.run(&["checkout", "-q", "-b", "gone"]);
+    git.write("gone/x/y", b"gone\n");
+    git.commit("gone");
+    git.run(&["checkout", "-q", "main"]);
+    git.run(&["branch", "-q", "-D", "gone"]);
+
+    let tree = git.run(&["rev-parse", "main^{tree}"]);
+    let mut parent = git.run(&["rev-parse", "main"]);
+
+    for i in 0..40 {
+        let message = format!("same tree {i}");
+
+        parent = git.run(&["commit-tree", &tree, "-p", &parent, "-m", &message]);
+    }
+
+    git.run(&["update-ref", "refs/heads/shared", &parent]);
+
+    let main = git.run(&["rev-parse", "main"]);
+    let refs: String = (0..2000)
+        .map(|i| format!("create refs/tags/n{i} {main}\n"))
+        .collect();
+
+    git.run_with(refs.as_bytes(), &["update-ref", "--stdin"]);
+    git
+}
+
+/// The ids `git fsck --unreachable --no-reflogs` prints: every object no ref reaches.
+fn unreachable_by_git(git: &Git) -> BTreeSet<ObjectId> {
+    git.run(&["fsck", "--unreachable", "--no-reflogs", "--no-progress"])
+        .lines()
+        .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+            ["unreachable", _, id] => ObjectId::from_hex(id.as_bytes()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn gc_keeps_what_rev_list_objects_lists_and_calls_dead_what_fsck_finds_unreachable() {
+    let git = for_gc();
+    let objects = git.objects();
+    let refs = refs_of(&git);
+    let kept = listed(&git, &["rev-list", "--objects", "--all"]);
+    let dead = unreachable_by_git(&git);
+
+    // The repository holds what the test says: something of each kind for gc to delete.
+    for gone in ["gone", "gone/x", "gone/x/y"] {
+        let id = git.run(&["rev-parse", &format!("HEAD@{{1}}:{gone}")]);
+
+        assert!(
+            dead.contains(&ObjectId::from_hex(id.as_bytes()).unwrap()),
+            "{gone}"
+        );
+    }
+
+    assert!(kept.contains(&git.id("main:deep/er/only")) && refs.len() > 2000);
+    assert_eq!(kept.len() + dead.len(), objects.len());
+
+    for (max_ids, order) in [(400, Order::AsAsked), (1, Order::Reversed)] {
+        let caller = Caller {
+            max_ids,
+            order,
+            ..Caller::new(&objects, &refs, Scope::Everything)
+        };
+        let reach = caller.walk(&[]).reach;
+        let verdict = |want: Verdict| -> BTreeSet<ObjectId> {
+            objects
+                .iter()
+                .filter(|(id, (kind, _))| reach.mark(id, *kind).unwrap() == want)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+
+        assert_eq!(verdict(Verdict::Live), kept, "{max_ids} at a time");
+        assert_eq!(verdict(Verdict::Dead), dead, "{max_ids} at a time");
+    }
 }
