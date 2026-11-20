@@ -183,8 +183,8 @@ describe(`${name}: object checks`, () => {
      * What `call` gives of a fresh copy of `bytes`, and whether a setter ran, while Object.prototype
      * has a setter for each of `names` that, the first time any runs, transfers the copy's
      * ArrayBuffer and fills the memory it moved to with zeros (V8 moves a buffer of the same length
-     * without copying it: a slice the addon still held would read the zeros; the WebAssembly
-     * binding reads a copy of its own); then defines the property, as setting it would have.
+     * without copying it, so a slice the addon still held would read the zeros). The setter then
+     * defines the property as setting it normally would.
      * Object.prototype is restored whatever happens.
      */
     function moving(bytes: Uint8Array, call: (b: Uint8Array) => Answer | void): Moved {
@@ -242,9 +242,8 @@ describe(`${name}: object checks`, () => {
         ["checkObject, a commit without an author", commit(`tree ${baseTree}\ncommitter ${who}`), (b) => binding.checkObject("commit", b)],
         ["checkSpecial", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n'), (b) => binding.checkSpecial("gitmodules", b)],
         ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
-        // What the requests' readings hand back is made once the body is read (the addon's borrow
-        // of it ended, the WebAssembly binding's copy made); and the errors of those that hand
-        // back bytes alone (validRefName makes no value that runs any).
+        // The addon releases the borrowed body before creating a request result or error.
+        // A successful byte-only result does not invoke the setters.
         ["readPush", push, (b) => binding.readPush(bound, b)],
         ["readFetchV2, a fetch", fetch, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV2, an ls-refs", lsRefs, (b) => binding.readFetchV2(bound, b)],

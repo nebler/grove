@@ -431,7 +431,7 @@ const MAX = binding.MAX_SIZE;
       }
 
       // A reader of the addon's is thrown away after a panic too, which its message names.
-      const message = name === "napi" ? "this PackIngest panicked or lost a batch before, and was thrown away" : "this PackIngest lost a batch before, and was thrown away";
+      const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const poisoned = { code: code("poisoned"), blame: "host", isLimit: false, message };
 
       assert.deepEqual([thrownBy(() => reader.step(1)), reader.charged()], [poisoned, unbroken.charged()]);
@@ -455,13 +455,11 @@ const MAX = binding.MAX_SIZE;
       assert.deepEqual(reader.step(MAX), { objects: [], next: { done: 0 } });
     });
 
-    // A setter's error is the call's error in both bindings, whatever it is: in the WebAssembly
-    // binding a WebAssembly.RuntimeError a caller throws is not taken for a trap of the module.
-    test("a setter that throws a WebAssembly.RuntimeError of its own makes it the call's error, as any setter's: its reader loses the batch, and every other reader goes on", () => {
+    test("a setter's exception is returned unchanged, poisons its reader and leaves other readers usable", () => {
       const other = reading(repo.pack(["main", "v1"]));
       // An empty pack: its step sets `done` on the batch's `next`.
       const reader = reading(Buffer.alloc(0));
-      const own = new WebAssembly.RuntimeError("a setter's own");
+      const own = new Error("a setter's own");
       let caughtOwn = false;
 
       Object.defineProperty(Object.prototype, "done", {
@@ -480,7 +478,7 @@ const MAX = binding.MAX_SIZE;
       }
 
       // A reader of the addon's is thrown away after a panic too, which its message names.
-      const message = name === "napi" ? "this PackIngest panicked or lost a batch before, and was thrown away" : "this PackIngest lost a batch before, and was thrown away";
+      const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const objects = repo.objects();
 
       assert.equal(caughtOwn, true);
