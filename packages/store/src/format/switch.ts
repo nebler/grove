@@ -4,7 +4,8 @@
 //
 // - `ts`, or unset: the TypeScript. The addon is never loaded, so a clone without Rust runs.
 // - `rust`: the addon. If it cannot be loaded, loading this module fails at once.
-// - `both`: both run and the Rust's answer is used. Where the two differ (another value, or one
+// - `both`: both run and the Rust's answer is used, but for gc's marking, where only what both
+//   call dead is deleted (`bothMark`). Where the two differ (another value, or one
 //   throws and the other does not), the difference is counted, the last 100 are kept in
 //   `differences`, and each is logged once as a Node warning with the code
 //   GROVE_FORMAT_DIFFERENCE (the store's log seam is per repository and does not reach here; on

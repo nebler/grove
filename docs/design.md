@@ -64,7 +64,9 @@ failed make is destroyed at once, and a retry starts over on a new incarnation" 
 runner died is destroyed by the host's next recovery once its lease lapses, though nobody asks for
 its name" (`lifecycle.test.ts`); e2e "crash: the server is SIGKILLed in the middle of a push".
 
-**4. gc never deletes an object a ref reaches, or that a request under way needs.** `Repository`
+**4. gc never deletes an object a ref reaches, or that a request under way needs.** What a ref
+reaches is the marking's to say (gc below): a marking that cannot say, for any object, deletes
+nothing. `Repository`
 holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
 method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
@@ -72,7 +74,10 @@ nothing moves a ref, stores or reads. Waiters are served in order, so requests c
 that waits over 15 s answers "deferred" and the host tries again. *Tests:* "a fetch planned before
 its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
 and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); that gc isn't starved, e2e "a gc
-among 40 clones collects the deleted branch".
+among 40 clones collects the deleted branch". What gc keeps is what `git rev-list --objects --all`
+lists and what it deletes what `git fsck --unreachable` finds, through each marking, and a marking
+that fails leaves every table as it was (`marked.test.ts`; `walk_reach.rs` for the core); e2e "gc
+deletes the deleted branch's commit, tree and file, and nothing a tag reaches".
 
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
@@ -146,7 +151,13 @@ seals. A source over the clone cap fails with INVALID_INPUT and nothing is left 
 clone whose request fails starts over once, on a new incarnation.
 
 **gc** (`gc.ts`), holding the lock alone
-1. Mark: walk from every ref; every other object and delta is dead.
+1. Mark: walk from every ref; every other object and delta is dead. Who walks is `GROVE_FORMAT`'s
+   choice (`format/marked.ts`, through `format/switch.ts`): the TypeScript, the Rust's
+   `walk::Reach` over everything and its `mark`, or under `both` the two, of which only what both
+   call dead is deleted. A marking that fails (a commit, tree or tag it cannot read; the Rust's walk
+   past 256 MiB; a stored commit, tree or tag that trees name only as a file, which the Rust's walk
+   never reads) stops gc here: nothing is deleted or taken out of quarantine, and the `gcNeeded`
+   mark is set, so the host tries again ([development.md](development.md)).
 2. Put the dead back into quarantine.
 3. Take the live objects in quarantine out of it.
 4. Delete the dead, 500 or 32 MiB a transaction, from every table.
