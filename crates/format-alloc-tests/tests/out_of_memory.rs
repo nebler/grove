@@ -39,7 +39,7 @@ use grove_format::pack::{
     self, At, Batch, Ingest, IngestError, Limits, Next, ReadError, Reader, Step, Writer,
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
-use grove_format::request::{self, RequestError};
+use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
 
@@ -1242,4 +1242,110 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         );
         assert_eq!(ingest.pack_len(), 0);
     }
+}
+
+#[test]
+fn a_bodys_lines_and_what_they_ask_that_it_cannot_hold_are_out_of_memory() {
+    let any = Bound {
+        lines: usize::MAX,
+        bytes: usize::MAX,
+    };
+    let command = format!("{} {} refs/heads/a\n", ObjectId::ZERO, ObjectId([1; 20]));
+    let push = pkt_lines(&vec![command.into_bytes(); 4000]);
+    let want = format!("want {}\n", ObjectId([1; 20]));
+    let v1 = [
+        pkt_lines(&vec![want.clone().into_bytes(); 8192]),
+        pkt_lines(&[b"done\n".to_vec()]),
+    ]
+    .concat();
+    let mut v2 = pktline::encode(b"command=fetch\n").unwrap();
+
+    v2.extend_from_slice(pktline::DELIM);
+    v2.extend(pkt_lines(&vec![want.into_bytes(); 8192]));
+
+    assert!(request::read_push(&push, any).is_ok());
+    assert!(request::read_v1(&v1, any).is_ok());
+    assert!(request::read_v2(&v2, any).is_ok());
+
+    // The list of lines, grown past 64 KiB, comes first (4,096 lines of 24 bytes); then, with
+    // its growth let through (once, to 4,096, for the 4,000 commands; to 4,096 and 8,192 for the
+    // v1 fetch's 8,192 wants; to 16,384 too for the v2 fetch's, after its command and delim),
+    // the list of commands, reserved at once, or of the wants, grown to 4,096 of 20 bytes.
+    let lines = [
+        refusing(64 << 10, 0, || {
+            request::read_push(&push, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 0, || {
+            request::read_v1(&v1, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 0, || {
+            request::read_v2(&v2, any).err().map(|r| r.error)
+        }),
+    ];
+    let asked = [
+        refusing(64 << 10, 1, || {
+            request::read_push(&push, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 2, || {
+            request::read_v1(&v1, any).err().map(|r| r.error)
+        }),
+        refusing(64 << 10, 3, || {
+            request::read_v2(&v2, any).err().map(|r| r.error)
+        }),
+    ];
+
+    assert_eq!(lines, [Some(BodyError::Pkt(PktError::OutOfMemory)); 3]);
+    assert_eq!(
+        asked,
+        [Some(BodyError::Request(RequestError::OutOfMemory)); 3]
+    );
+}
+
+#[test]
+fn an_advertisement_it_cannot_hold_is_out_of_memory() {
+    let names: Vec<String> = (0..2000)
+        .map(|i| format!("refs/heads/branch-{i:04}"))
+        .collect();
+    let refs: Vec<AdvertisedRef<'_>> = names
+        .iter()
+        .map(|name| AdvertisedRef {
+            name: name.as_bytes(),
+            id: ObjectId([1; 20]),
+            peeled: None,
+        })
+        .collect();
+    let head = Head {
+        target: b"refs/heads/main",
+        id: None,
+    };
+    let written = request::advertisement(Service::UploadPack, &refs, head, false);
+
+    // 2,000 lines of 68 bytes, the first with the capabilities' 81 more, after the service's
+    // 34 and before a flush: the advertisement grows past 64 KiB.
+    assert_eq!(written.as_ref().map(Vec::len), Ok(136_118));
+    assert_eq!(
+        refusing(64 << 10, 0, || request::advertisement(
+            Service::UploadPack,
+            &refs,
+            head,
+            false
+        )
+        .err()),
+        Some(PktError::OutOfMemory)
+    );
+}
+
+#[test]
+fn side_band_packets_it_cannot_hold_are_out_of_memory() {
+    let data = vec![7; 1 << 20];
+
+    assert_eq!(
+        refusing(1 << 20, 0, || pktline::sideband_packets(
+            1,
+            &data,
+            pktline::MAX_PACKET
+        )
+        .err()),
+        Some(PktError::OutOfMemory)
+    );
 }

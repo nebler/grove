@@ -1,13 +1,14 @@
 // One meter a request, charged where bytes are read, and arguments checked at the door: each case
 // is input that made grove do work no limit bounded, now refused before the work.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { deflateSync, gzipSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { listDir, readFile } from "../src/files.js";
 import { type Commit, encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { ingestPack } from "../src/format/switch.js";
+import { ingestPack, modeOf } from "../src/format/switch.js";
 import { DELIM, FLUSH, pkt, readPktLines } from "../src/format/pktline.js";
 import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
@@ -19,6 +20,9 @@ import { counted, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 const ALL = { read: true, write: true };
+
+// Where the Rust follows git and the TypeScript does not, what a test expects depends on which runs.
+const RUST = modeOf(process.env.GROVE_FORMAT) !== "ts";
 
 const post = (service: string, body: Buffer, headers: Record<string, string> = {}) =>
   new Request(`http://x/r.git/${service}`, { method: "POST", body: new Uint8Array(body), headers });
@@ -388,15 +392,37 @@ describe("arguments checked at the door, before any work", () => {
     assert.ok(refReads > 0);
   });
 
-  it("pkt() refuses a payload over 65,516 bytes, and an ERR line echoes a short prefix of what the client sent", async () => {
+  it("pkt() refuses a payload over 65,516 bytes", () => {
     assert.equal(pkt(Buffer.alloc(65516)).length, 65520);
     assert.throws(() => pkt(Buffer.alloc(65517)), /over 65516/);
-
-    const repo = await newRepo();
-    const body = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${"a".repeat(60_000)}\n`), pkt("done\n"), FLUSH]);
-    const got = await answer(repo, post("git-upload-pack", body, { "git-protocol": "version=2" }));
-
-    assert.match(got, /^[0-9a-f]{4}ERR upload-pack: not an object id: a{100}\n$/);
-    assert.equal(Number.parseInt(got.slice(0, 4), 16), got.length);
   });
+
+  // Where the Rust follows git and the TypeScript does not: under GROVE_FORMAT=both this is one of
+  // the differences docs/development.md lists ("a want of more than 40 hex digits").
+  it("a want of 60,000 hex digits, a commit's id first: git and the Rust read its first 40 and send the commit; the TypeScript's ERR line echoes a short prefix of it", async () => {
+    const git = source();
+
+    try {
+      const repo = await newRepo();
+      const commit = git.run("rev-parse", "main");
+
+      await push(git, repo, ["main"]);
+
+      const body = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}${"a".repeat(59_960)}\n`), pkt("done\n"), FLUSH]);
+      const got = await answer(repo, post("git-upload-pack", body, { "git-protocol": "version=2" }));
+      const env = { ...process.env, GIT_PROTOCOL: "version=2", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+      const theirs = spawnSync("git", ["upload-pack", "--stateless-rpc", "."], { cwd: git.dir, env, input: body, maxBuffer: 64 << 20 });
+
+      assert.equal(theirs.status, 0);
+      assert.ok(theirs.stdout.includes("packfile\n"), "git sends the commit");
+
+      if (RUST) assert.ok(got.includes("packfile\n"), got.slice(0, 200));
+      else {
+        assert.match(got, new RegExp(`^[0-9a-f]{4}ERR upload-pack: not an object id: ${commit}a{60}\n$`));
+        assert.equal(Number.parseInt(got.slice(0, 4), 16), got.length);
+      }
+    } finally {
+      git.remove();
+    }
+});
 });

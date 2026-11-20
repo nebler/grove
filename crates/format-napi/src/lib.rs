@@ -35,6 +35,13 @@
 //! `&self`, and the reader's state is in a `RefCell` each method borrows for its whole length: a
 //! call made while one runs on the same reader throws [`Fault::Busy`]'s code and changes nothing.
 //!
+//! What a client asks is read in one call a request: [`read_push`], [`read_fetch_v2`] and
+//! [`read_fetch_v1`] each take the body and a [`Bound`] and hand back what the core read and what
+//! reading it counted, which the store charges to the request's meter; an ls-refs' prefixes are
+//! matched against every ref name in one more call, [`refs_wanted`], which reads the request
+//! again rather than keep a value that borrows from it. [`advertisement`] is the core's, and so
+//! is every pkt-line the server writes ([`pkt`], [`sideband`], [`flush`], [`delim`]).
+//!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given); the loader refuses bytes over a
 //! `SharedArrayBuffer` before they get here ([`read`] says why there).
@@ -62,25 +69,41 @@
 //! (`Env::create_arraybuffer_with_data`; up to three an object, so a batch's are bounded by its
 //! objects, which its budget bounds), freed with the vector when V8 collects its `ArrayBuffer`;
 //! for `specialFiles`, the list of a tree's special files, grown fallibly one entry a special
-//! file (so bounded by the tree's entries) and freed before the call returns;
+//! file (so bounded by the tree's entries) and freed before the call returns; for each reading
+//! of a request, a C string of each of the two names it reads of a [`Bound`]; for `readPush`, the
+//! list of its commands (reserved at once, fallibly: the core's list bounds it), each name and the
+//! capabilities copied into a vector of their own length, fallibly, and moved out; for
+//! `refsWanted`, a byte a name, reserved at once, fallibly, and moved out; for `advertisement`, a
+//! `String` napi's glue makes of its `service` (the store passes one of two names, at most 16
+//! bytes, and the `String` holds a NUL after it), and the list of the refs it is given, grown
+//! fallibly a ref at a time (the buffer the store packs them in bounds it); for `flush` and
+//! `delim`, their 4 bytes;
 //! and an error or a panic, its message. No id or type name is written to the heap: each is made
 //! a JavaScript string from the stack or a static name.
 //!
-//! A test holds a step to that: `test/allocations.test.ts` counts, in the counting build
-//! (feature `counting`, `scripts/build-addon.sh --counting`, whose global allocator is
-//! `crates/format-alloc-tests`'), every Rust allocation from JavaScript's call of `step` to its
-//! return but the core's own, napi's glue for the method included, and requires a box of 16
-//! bytes for each byte vector handed out and nothing else. The rest of the list rests on reading
-//! napi-rs 2.16.17's source, at the functions named.
+//! Tests hold a step and the readings of requests to that: `test/allocations.test.ts` counts, in
+//! the counting build (feature `counting`, `scripts/build-addon.sh --counting`, whose global
+//! allocator is `crates/format-alloc-tests`'), every Rust allocation from JavaScript's call of
+//! `step` to its return but the core's own, napi's glue for the method included, and requires a
+//! box of 16 bytes for each byte vector handed out and nothing else; and of `readPush`,
+//! `readFetchV2`, `refsWanted`, `readFetchV1` and `advertisement`, and requires what is listed
+//! above for each and nothing else. The unit tests refuse each reservation of what the addon
+//! copies or lists of a request (the commands, a name, the capabilities, the flags, the refs) and
+//! require `napi.out_of_memory` and every byte allocated freed.
+//! The rest of the list rests on reading napi-rs 2.16.17's source, at the functions named.
 
 use grove_format::fsck::{self, Special, SpecialFile};
-use grove_format::object::{ObjectType, hash};
+use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
+use grove_format::pktline::{self, PktError};
+use grove_format::request::{
+    self, AdvertisedRef, BodyError, Fetch, Framing, Head, Negotiation, Refused, Service, V2,
+};
 use grove_format::{Blame, CodedError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{
-    Env, Error, JsBoolean, JsError, JsNumber, JsObject, JsString, JsTypedArray, JsTypedArrayValue,
-    JsUnknown, Result, Status, TypedArrayType,
+    Env, Error, JsArrayBufferValue, JsBoolean, JsError, JsNumber, JsObject, JsString, JsTypedArray,
+    JsTypedArrayValue, JsUnknown, Result, Status, TypedArrayType,
 };
 use napi_derive::napi;
 use std::any::Any;
@@ -197,26 +220,659 @@ pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
 /// `ArrayBuffer` (Node 24's `napi_get_arraybuffer_info` reads either), so the loader, `index.js`,
 /// refuses it before the addon is called.
 fn read<T: Send>(array: JsTypedArray, call: impl FnOnce(&[u8]) -> T) -> Result<T> {
-    let wrong = |what| Error::new(Status::InvalidArg, what);
+    let view = View::of(array)?;
+
+    Ok(call(view.bytes()?))
+}
+
+/// Runs `call` on the bytes of two `Uint8Array`s at once, as [`read`] does one's: both are
+/// looked up (which runs no JavaScript) before either is borrowed.
+fn read_two<T: Send>(
+    first: JsTypedArray,
+    second: JsTypedArray,
+    call: impl FnOnce(&[u8], &[u8]) -> T,
+) -> Result<T> {
+    let (first, second) = (View::of(first)?, View::of(second)?);
+
+    Ok(call(first.bytes()?, second.bytes()?))
+}
+
+/// Where a `Uint8Array`'s bytes are: its buffer, and the part of it the array sees.
+struct View {
+    buffer: JsArrayBufferValue,
+    offset: usize,
+    length: usize,
+}
+
+impl View {
+    fn of(array: JsTypedArray) -> Result<Self> {
+        let JsTypedArrayValue {
+            arraybuffer,
+            byte_offset,
+            length,
+            typedarray_type,
+            ..
+        } = array.into_value()?;
+
+        if typedarray_type != TypedArrayType::Uint8 {
+            return Err(wrong("expected a Uint8Array"));
+        }
+
+        Ok(Self {
+            buffer: arraybuffer.into_value()?,
+            offset: byte_offset,
+            length,
+        })
+    }
+
+    /// The bytes, borrowed from the buffer for as long as this view lives.
+    fn bytes(&self) -> Result<&[u8]> {
+        self.offset
+            .checked_add(self.length)
+            .and_then(|end| self.buffer.get(self.offset..end))
+            .ok_or_else(|| wrong("a Uint8Array that ends past its buffer"))
+    }
+}
+
+/// An argument of the wrong type, refused as napi's own glue refuses one.
+fn wrong(what: &str) -> Error {
+    Error::new(Status::InvalidArg, what)
+}
+
+/// What bounds the reading of a request's body: [`pktline::Bound`], field for field, each a
+/// whole number from 0 to 2^53 - 1 that its field holds.
+#[napi(object)]
+pub struct Bound {
+    pub lines: f64,
+    pub bytes: f64,
+}
+
+fn core_bound(bound: &Bound) -> StdResult<pktline::Bound, Fault> {
+    Ok(pktline::Bound {
+        lines: size(bound.lines, "lines")?,
+        bytes: size(bound.bytes, "bytes")?,
+    })
+}
+
+/// `n` as a size: a whole number from 0 to 2^53 - 1 that a `usize` holds.
+fn size(n: f64, name: &'static str) -> StdResult<usize, Fault> {
+    whole(n, name).and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name }))
+}
+
+/// What went wrong inside a borrow of JavaScript's bytes, kept as a Rust value and made a
+/// JavaScript `Error` once the borrow has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Body(BodyError),
+    Pkt(PktError),
+    Addon(Fault),
+}
+
+impl From<Fault> for Failure {
+    fn from(fault: Fault) -> Self {
+        Self::Addon(fault)
+    }
+}
+
+impl Failure {
+    /// The `Error` this is, with `spent`, what reading a request had counted when it failed, if
+    /// it is a request's.
+    fn thrown(self, env: Env, spent: Option<pktline::Bound>) -> Error {
+        match self {
+            Self::Body(e) => coded(env, &e, spent),
+            Self::Pkt(e) => coded(env, &e, spent),
+            Self::Addon(e) => coded(env, &e, spent),
+        }
+    }
+}
+
+/// A reading of a request that failed: why, and what the core had counted of the body by then
+/// (the core's [`Refused`], or all it counted when what failed came after the core returned),
+/// which JavaScript gets as the error's `spent` and charges, as it charges a reading that
+/// returned.
+struct Unread {
+    failure: Failure,
+    spent: pktline::Bound,
+}
+
+impl From<Refused> for Unread {
+    fn from(refused: Refused) -> Self {
+        Self {
+            failure: Failure::Body(refused.error),
+            spent: refused.spent,
+        }
+    }
+}
+
+impl Unread {
+    fn thrown(self, env: Env) -> Error {
+        self.failure.thrown(env, Some(self.spent))
+    }
+}
+
+/// Writes what reading a request counted, `[lines, bytes]`, into `counted`, a `Float64Array` of
+/// two the caller handed in, if it did: as soon as the core has returned, before the addon makes
+/// any JavaScript value of the reading. Making the result can run JavaScript (a setter on
+/// `Object.prototype` runs as the addon sets a property), and napi-rs 2 gives the addon no safe
+/// way to reach the exception such a setter throws, to put `spent` on it: so the count is where
+/// the caller reads it whatever the call then throws, as a `PackIngest` keeps what its reader
+/// charged beside the reader. The array's bytes are borrowed only while they are written, when
+/// no JavaScript runs.
+fn tell(env: Env, counted: Option<JsTypedArray>, spent: pktline::Bound) -> Result<()> {
+    let Some(counted) = counted else {
+        return Ok(());
+    };
     let JsTypedArrayValue {
         arraybuffer,
         byte_offset,
         length,
         typedarray_type,
         ..
-    } = array.into_value()?;
+    } = counted.into_value()?;
 
-    if typedarray_type != TypedArrayType::Uint8 {
-        return Err(wrong("expected a Uint8Array"));
+    if typedarray_type != TypedArrayType::Float64 || length != 2 {
+        return Err(wrong("expected a Float64Array of two"));
     }
 
-    let buffer = arraybuffer.into_value()?;
-    let bytes = byte_offset
-        .checked_add(length)
-        .and_then(|end| buffer.get(byte_offset..end))
-        .ok_or_else(|| wrong("a Uint8Array that ends past its buffer"))?;
+    let lines = js_size(spent.lines, "lines").map_err(|e| thrown(env, &e))?;
+    let bytes = js_size(spent.bytes, "bytes").map_err(|e| thrown(env, &e))?;
+    let mut buffer = arraybuffer.into_value()?;
+    let slots = byte_offset
+        .checked_add(16)
+        .and_then(|end| buffer.get_mut(byte_offset..end))
+        .ok_or_else(|| wrong("a Float64Array that ends past its buffer"))?;
+    let (first, second) = slots.split_at_mut(8);
 
-    Ok(call(bytes))
+    first.copy_from_slice(&lines.to_ne_bytes());
+    second.copy_from_slice(&bytes.to_ne_bytes());
+
+    Ok(())
+}
+
+/// `bytes` copied into a vector of their length, which may fail.
+fn copied(bytes: &[u8]) -> StdResult<Vec<u8>, Fault> {
+    let mut out = Vec::new();
+
+    out.try_reserve_exact(bytes.len())
+        .map_err(|_| Fault::OutOfMemory)?;
+    out.extend_from_slice(bytes);
+
+    Ok(out)
+}
+
+/// A call into the core. The counting build leaves what it allocates out of the count, as
+/// [`core_step`] does.
+#[cfg(feature = "counting")]
+fn core<T>(call: impl FnOnce() -> T) -> T {
+    grove_format_alloc_tests::uncounted(call)
+}
+
+/// A call into the core.
+#[cfg(not(feature = "counting"))]
+fn core<T>(call: impl FnOnce() -> T) -> T {
+    call()
+}
+
+/// A push's command, its name copied out of the body.
+struct OwnedCommand {
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    name: Vec<u8>,
+}
+
+/// A push's commands as [`read_push`] hands them on: copied out of the body, so that JavaScript
+/// values are made of them once it is no longer borrowed.
+struct Pushed {
+    commands: Vec<OwnedCommand>,
+    capabilities: Vec<u8>,
+    end: usize,
+    spent: pktline::Bound,
+}
+
+/// The core's reading of a push's `body`, copied: the list of commands, reserved at once, and
+/// each name and the capabilities, each a vector of its own length. A copy that cannot be had
+/// fails with what the core counted, all of the body it read.
+fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Unread> {
+    let read = core(|| request::read_push(body, bound))?;
+    let no_room = || Unread {
+        failure: Failure::Addon(Fault::OutOfMemory),
+        spent: read.spent,
+    };
+    let mut commands = Vec::new();
+
+    commands
+        .try_reserve_exact(read.request.len())
+        .map_err(|_| no_room())?;
+
+    for c in &read.request {
+        commands.push(OwnedCommand {
+            old: c.old,
+            new: c.new,
+            name: copied(c.name).map_err(|_| no_room())?,
+        });
+    }
+
+    Ok(Pushed {
+        commands,
+        capabilities: copied(read.request.first().map_or(&[][..], |c| c.capabilities))
+            .map_err(|_| no_room())?,
+        end: read.end,
+        spent: read.spent,
+    })
+}
+
+/// A push's body, read by the core within `bound`: `{ commands, capabilities, end, spent }`,
+/// each command `{ old, new, name, text }`, `old` and `new` an id or `null` (git's zero id),
+/// `name` its bytes, and `text` the name as a string where it is UTF-8 (the core's
+/// `ref_name_str`), else `null`. `capabilities` are what follows the first command's NUL;
+/// `end` is where the pack begins, and `spent` what the reading counted (`{ lines, bytes }`),
+/// which is written into `counted` too, if it is given, whatever the call then throws ([`tell`]).
+/// The bound comes first: reading it may run a getter, which must not find the body borrowed.
+#[napi]
+pub fn read_push(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    counted: Option<JsTypedArray>,
+) -> Result<JsObject> {
+    unwound(env, || {
+        let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
+        let read = read(body, |body| pushed(body, bound))?;
+
+        let spent = match &read {
+            Ok(pushed) => pushed.spent,
+            Err(unread) => unread.spent,
+        };
+
+        tell(env, counted, spent)?;
+
+        let pushed = read.map_err(|u| u.thrown(env))?;
+        let keys = [
+            key(env, "old")?,
+            key(env, "new")?,
+            key(env, "text")?,
+            key(env, "name")?,
+        ];
+        let mut commands = env.create_empty_array()?;
+
+        for (at, c) in pushed.commands.into_iter().enumerate() {
+            let mut command = env.create_object()?;
+            let text = match request::ref_name_str(&c.name) {
+                Some(text) => env.create_string(text)?.into_unknown(),
+                None => env.get_null()?.into_unknown(),
+            };
+
+            command.set_property(keys[0], id_or_null(env, c.old)?)?;
+            command.set_property(keys[1], id_or_null(env, c.new)?)?;
+            command.set_property(keys[2], text)?;
+            command.set_property(keys[3], bytes(env, c.name)?)?;
+            commands.set_element(index(env, at)?, command)?;
+        }
+
+        let mut out = env.create_object()?;
+        let end = js_size(pushed.end, "end").map_err(|e| thrown(env, &e))?;
+
+        out.set_property(key(env, "commands")?, commands)?;
+        out.set_property(key(env, "capabilities")?, bytes(env, pushed.capabilities)?)?;
+        out.set_property(key(env, "end")?, env.create_double(end)?)?;
+        out.set_property(key(env, "spent")?, js_spent(env, pushed.spent)?)?;
+
+        Ok(out)
+    })
+}
+
+/// A protocol v2 request as [`read_fetch_v2`] hands it on: nothing borrowed from the body.
+enum OwnedV2 {
+    LsRefs {
+        peel: bool,
+        symrefs: bool,
+        unborn: bool,
+    },
+    Fetch(Fetch),
+    End,
+}
+
+/// The core's reading of a v2 `body`. An ls-refs' prefixes borrow from the body and are not
+/// kept: [`refs_wanted`] reads them again.
+fn read_v2(body: &[u8], bound: pktline::Bound) -> StdResult<(OwnedV2, pktline::Bound), Unread> {
+    let read = core(|| request::read_v2(body, bound))?;
+    let request = match read.request {
+        V2::LsRefs(ls) => OwnedV2::LsRefs {
+            peel: ls.peel,
+            symrefs: ls.symrefs,
+            unborn: ls.unborn,
+        },
+        V2::Fetch(fetch) => OwnedV2::Fetch(fetch),
+        V2::End => OwnedV2::End,
+    };
+
+    Ok((request, read.spent))
+}
+
+/// A protocol v2 request's body, read by the core within `bound`: `{ command: "ls-refs", peel,
+/// symrefs, unborn }`, `{ command: "fetch", wants, haves, done, ofsDelta, thinPack, includeTag }`
+/// (each id 40 lowercase hex digits) or `{ command: "end" }`, each with `spent`, what the reading
+/// counted, written into `counted` too, as [`read_push`] does. Which refs an ls-refs wants is
+/// [`refs_wanted`]'s to say.
+#[napi]
+pub fn read_fetch_v2(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    counted: Option<JsTypedArray>,
+) -> Result<JsObject> {
+    unwound(env, || {
+        let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
+        let read = read(body, |body| read_v2(body, bound))?;
+
+        let spent = match &read {
+            Ok((_, spent)) => *spent,
+            Err(unread) => unread.spent,
+        };
+
+        tell(env, counted, spent)?;
+
+        let (request, spent) = read.map_err(|u| u.thrown(env))?;
+        let mut out = env.create_object()?;
+        let flag = |out: &mut JsObject, name, value| -> Result<()> {
+            out.set_property(key(env, name)?, env.get_boolean(value)?)
+        };
+
+        match request {
+            OwnedV2::LsRefs {
+                peel,
+                symrefs,
+                unborn,
+            } => {
+                out.set_property(key(env, "command")?, key(env, "ls-refs")?)?;
+                flag(&mut out, "peel", peel)?;
+                flag(&mut out, "symrefs", symrefs)?;
+                flag(&mut out, "unborn", unborn)?;
+            }
+            OwnedV2::Fetch(fetch) => {
+                out.set_property(key(env, "command")?, key(env, "fetch")?)?;
+                out.set_property(key(env, "wants")?, ids(env, &fetch.wants)?)?;
+                out.set_property(key(env, "haves")?, ids(env, &fetch.haves)?)?;
+                flag(&mut out, "done", fetch.done)?;
+                flag(&mut out, "ofsDelta", fetch.ofs_delta)?;
+                flag(&mut out, "thinPack", fetch.thin_pack)?;
+                flag(&mut out, "includeTag", fetch.include_tag)?;
+            }
+            OwnedV2::End => out.set_property(key(env, "command")?, key(env, "end")?)?,
+        }
+
+        out.set_property(key(env, "spent")?, js_spent(env, spent)?)?;
+
+        Ok(out)
+    })
+}
+
+/// For each name of `names` (each followed by a NUL), whether the ls-refs `body` asks for it,
+/// as the core's `Prefixes` decides: 1 or 0, a byte each. The reading is not charged again, so
+/// what it counted is not said.
+fn wanted(body: &[u8], names: &[u8], bound: pktline::Bound) -> StdResult<Vec<u8>, Failure> {
+    let read = core(|| request::read_v2(body, bound)).map_err(|r| Failure::Body(r.error))?;
+    let V2::LsRefs(ls) = read.request else {
+        return Err(Fault::NotLsRefs.into());
+    };
+    let Some(all) = names.strip_suffix(b"\0") else {
+        return if names.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(Fault::BadNames.into())
+        };
+    };
+    let mut flags = Vec::new();
+
+    flags
+        .try_reserve_exact(names.iter().filter(|&&c| c == 0).count())
+        .map_err(|_| Fault::OutOfMemory)?;
+
+    for name in all.split(|&c| c == 0) {
+        flags.push(u8::from(core(|| ls.prefixes.matches(name))));
+    }
+
+    Ok(flags)
+}
+
+/// Which of `names`, each followed by a NUL, the ls-refs `body` (read again, within `bound`)
+/// asks for: a byte each, 1 or 0, as the core's `Prefixes` matches them. The names come in one
+/// buffer so that 30,000 of them are one argument, read where they lie, not 30,000.
+#[napi]
+pub fn refs_wanted(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    names: JsTypedArray,
+) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
+        let flags = read_two(body, names, |body, names| wanted(body, names, bound))?
+            .map_err(|f| f.thrown(env, None))?;
+
+        bytes(env, flags)
+    })
+}
+
+/// A v0/v1 fetch as [`read_fetch_v1`] hands it on: nothing borrowed from the body.
+struct OwnedV1 {
+    wants: Vec<ObjectId>,
+    negotiation: Negotiation,
+    ofs_delta: bool,
+    framing: Framing,
+    spent: pktline::Bound,
+}
+
+fn read_v1(body: &[u8], bound: pktline::Bound) -> StdResult<OwnedV1, Unread> {
+    let read = core(|| request::read_v1(body, bound))?;
+
+    Ok(OwnedV1 {
+        wants: read.request.wants,
+        negotiation: read.request.negotiation,
+        ofs_delta: read.request.ofs_delta,
+        framing: read.request.framing,
+        spent: read.spent,
+    })
+}
+
+/// A v0/v1 fetch's body, read by the core within `bound`: `{ wants, negotiation, ofsDelta,
+/// framing, spent }`, `negotiation` `"done"`, `"pending"` (answered with a NAK) or `"absent"`
+/// (answered with nothing), `framing` `"raw"` or `{ packet }`, side-band packets of at most that
+/// many bytes. What the reading counted is written into `counted` too, as [`read_push`] does.
+#[napi]
+pub fn read_fetch_v1(
+    env: Env,
+    bound: Bound,
+    body: JsTypedArray,
+    counted: Option<JsTypedArray>,
+) -> Result<JsObject> {
+    unwound(env, || {
+        let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
+        let read = read(body, |body| read_v1(body, bound))?;
+
+        let spent = match &read {
+            Ok(fetch) => fetch.spent,
+            Err(unread) => unread.spent,
+        };
+
+        tell(env, counted, spent)?;
+
+        let fetch = read.map_err(|u| u.thrown(env))?;
+        let mut out = env.create_object()?;
+        let framing = match fetch.framing {
+            Framing::Raw => key(env, "raw")?.into_unknown(),
+            Framing::SideBand { packet } => {
+                let mut framing = env.create_object()?;
+                let packet = js_size(packet, "packet").map_err(|e| thrown(env, &e))?;
+
+                framing.set_property(key(env, "packet")?, env.create_double(packet)?)?;
+                framing.into_unknown()
+            }
+        };
+
+        out.set_property(key(env, "wants")?, ids(env, &fetch.wants)?)?;
+        let negotiation = match fetch.negotiation {
+            Negotiation::Done => "done",
+            Negotiation::Pending => "pending",
+            Negotiation::Absent => "absent",
+        };
+
+        out.set_property(key(env, "negotiation")?, key(env, negotiation)?)?;
+        out.set_property(key(env, "ofsDelta")?, env.get_boolean(fetch.ofs_delta)?)?;
+        out.set_property(key(env, "framing")?, framing)?;
+        out.set_property(key(env, "spent")?, js_spent(env, fetch.spent)?)?;
+
+        Ok(out)
+    })
+}
+
+/// Whether a push may name the ref `name` in a command that deletes it (`deleting`) or in any
+/// other: the core's `valid_ref_name`, git's check.
+#[napi]
+pub fn valid_ref_name(env: Env, name: JsTypedArray, deleting: bool) -> Result<JsBoolean> {
+    unwound(env, || {
+        let valid = read(name, |name| request::valid_ref_name(name, deleting))?;
+
+        env.get_boolean(valid)
+    })
+}
+
+/// The ids, as an array of 40 lowercase hex digits each, written from the stack.
+fn ids(env: Env, ids: &[ObjectId]) -> Result<JsObject> {
+    let mut out = env.create_empty_array()?;
+
+    for (at, id) in ids.iter().enumerate() {
+        out.set_element(index(env, at)?, env.create_string_latin1(&id.hex())?)?;
+    }
+
+    Ok(out)
+}
+
+/// `id` in hex, or `null` for none.
+fn id_or_null(env: Env, id: Option<ObjectId>) -> Result<JsUnknown> {
+    match id {
+        Some(id) => Ok(env.create_string_latin1(&id.hex())?.into_unknown()),
+        None => Ok(env.get_null()?.into_unknown()),
+    }
+}
+
+/// What a reading counted, `{ lines, bytes }`.
+fn js_spent(env: Env, spent: pktline::Bound) -> Result<JsObject> {
+    let mut out = env.create_object()?;
+    let lines = js_size(spent.lines, "lines").map_err(|e| thrown(env, &e))?;
+    let counted = js_size(spent.bytes, "bytes").map_err(|e| thrown(env, &e))?;
+
+    out.set_property(key(env, "lines")?, env.create_double(lines)?)?;
+    out.set_property(key(env, "bytes")?, env.create_double(counted)?)?;
+
+    Ok(out)
+}
+
+/// The id in 40 hex digits at the start of `packed`, `None` for git's zero id, and what follows.
+fn packed_id(packed: &[u8]) -> StdResult<(Option<ObjectId>, &[u8]), Fault> {
+    let (hex, rest) = packed.split_at_checked(40).ok_or(Fault::BadRefs)?;
+    let id = ObjectId::from_hex(hex).ok_or(Fault::BadRefs)?;
+
+    Ok(((id != ObjectId::ZERO).then_some(id), rest))
+}
+
+/// The core's advertisement of `refs` and `head`, packed as the loader, `index.js`, says above its
+/// `advertisement`: the list of refs borrows their names from `refs`, and grows a ref at a time.
+fn advertised(service: Service, v2: bool, head: &[u8], refs: &[u8]) -> StdResult<Vec<u8>, Failure> {
+    let (id, target) = packed_id(head)?;
+    let mut list = Vec::new();
+    let mut rest = refs;
+
+    while !rest.is_empty() {
+        let (id, after) = packed_id(rest)?;
+        let (peeled, after) = packed_id(after)?;
+        let nul = after.iter().position(|&c| c == 0).ok_or(Fault::BadRefs)?;
+        let (name, tail) = after.split_at_checked(nul).ok_or(Fault::BadRefs)?;
+
+        list.try_reserve(1).map_err(|_| Fault::OutOfMemory)?;
+        list.push(AdvertisedRef {
+            name,
+            id: id.ok_or(Fault::BadRefs)?,
+            peeled,
+        });
+        rest = tail.get(1..).ok_or(Fault::BadRefs)?;
+    }
+
+    core(|| request::advertisement(service, &list, Head { target, id }, v2)).map_err(Failure::Pkt)
+}
+
+/// What grove's server answers `GET info/refs?service=<service>`, written by the core: under
+/// protocol v2 (`v2`, which a push ignores) the capabilities, otherwise every ref of `refs` in
+/// their order. `head` and `refs` are each one buffer, packed as the loader, `index.js`, says
+/// above its `advertisement`, and read where they lie.
+#[napi]
+pub fn advertisement(
+    env: Env,
+    service: String,
+    v2: bool,
+    head: JsTypedArray,
+    refs: JsTypedArray,
+) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let service = match service.as_str() {
+            "git-upload-pack" => Service::UploadPack,
+            "git-receive-pack" => Service::ReceivePack,
+            _ => return Err(thrown(env, &Fault::BadService)),
+        };
+        let written = read_two(head, refs, |head, refs| advertised(service, v2, head, refs))?
+            .map_err(|f| f.thrown(env, None))?;
+
+        bytes(env, written)
+    })
+}
+
+/// `data` as one pkt-line, written by the core.
+#[napi]
+pub fn pkt(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let line =
+            read(data, |data| core(|| pktline::encode(data)))?.map_err(|e| thrown(env, &e))?;
+
+        bytes(env, line)
+    })
+}
+
+/// `data` in side-band packets of at most `packet` bytes on `band`, one after another in one
+/// buffer, written by the core: one call for a chunk of a pack, not one a packet.
+#[napi]
+pub fn sideband(env: Env, band: f64, data: JsTypedArray, packet: f64) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let band = whole(band, "band")
+            .and_then(|n| u8::try_from(n).map_err(|_| Fault::BadNumber { name: "band" }))
+            .map_err(|e| thrown(env, &e))?;
+        let packet = size(packet, "packet").map_err(|e| thrown(env, &e))?;
+        let packets = read(data, |data| {
+            core(|| pktline::sideband_packets(band, data, packet))
+        })?
+        .map_err(|e| thrown(env, &e))?;
+
+        bytes(env, packets)
+    })
+}
+
+/// The flush-pkt, `0000`, a new copy each call: the loader makes one and exports it.
+#[napi]
+pub fn flush(env: Env) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let flush = copied(pktline::FLUSH).map_err(|e| thrown(env, &e))?;
+
+        bytes(env, flush)
+    })
+}
+
+/// The delim-pkt, `0001`, a new copy each call: the loader makes one and exports it.
+#[napi]
+pub fn delim(env: Env) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let delim = copied(pktline::DELIM).map_err(|e| thrown(env, &e))?;
+
+        bytes(env, delim)
+    })
 }
 
 /// The limits of a read, each a whole number from 0 to 2^53 - 1 that fits the core's field:
@@ -432,7 +1088,9 @@ impl PackIngest {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Core(e))) => Err(thrown(env, &e)),
             Called::Returned(Err(Failed::Handing(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(error(env, PANIC, None, Blame::Host, false, &message)),
+            Called::Panicked(message) => {
+                Err(error(env, PANIC, None, Blame::Host, false, &message, None))
+            }
             Called::Poisoned => Err(thrown(env, &Fault::Poisoned)),
             Called::Closed => Err(thrown(env, &Fault::Closed)),
         }
@@ -838,8 +1496,18 @@ enum Fault {
     Closed,
     /// A `PackIngest` called while a call on it was still running, from JavaScript that call ran.
     Busy,
-    /// No memory for the list of a tree's special files.
+    /// No memory for what the addon copies or lists beside the core: a tree's special files, a
+    /// push's commands and their names, an advertisement's refs, the flags of the refs an
+    /// ls-refs wants.
     OutOfMemory,
+    /// A service's name other than `git-upload-pack` and `git-receive-pack`.
+    BadService,
+    /// Refs or HEAD to advertise not packed as the loader packs them.
+    BadRefs,
+    /// Ref names to match that do not each end with a NUL.
+    BadNames,
+    /// Refs asked of a request that is not an ls-refs.
+    NotLsRefs,
 }
 
 impl fmt::Display for Fault {
@@ -860,7 +1528,11 @@ impl fmt::Display for Fault {
                 f,
                 "this PackIngest was called while a call on it was still running"
             ),
-            Self::OutOfMemory => write!(f, "no memory to list a tree's special files"),
+            Self::OutOfMemory => write!(f, "no memory for what the addon copies or lists"),
+            Self::BadService => write!(f, "a service is git-upload-pack or git-receive-pack"),
+            Self::BadRefs => write!(f, "refs to advertise are packed as index.d.ts says"),
+            Self::BadNames => write!(f, "ref names to match each end with a NUL"),
+            Self::NotLsRefs => write!(f, "only an ls-refs asks for refs"),
         }
     }
 }
@@ -877,6 +1549,10 @@ impl CodedError for Fault {
             Self::Closed => "napi.closed",
             Self::Busy => "napi.busy",
             Self::OutOfMemory => "napi.out_of_memory",
+            Self::BadService => "napi.bad_service",
+            Self::BadRefs => "napi.bad_refs",
+            Self::BadNames => "napi.bad_names",
+            Self::NotLsRefs => "napi.not_ls_refs",
         }
     }
 
@@ -898,7 +1574,11 @@ impl CodedError for Fault {
             | Self::Poisoned
             | Self::Closed
             | Self::Busy
-            | Self::OutOfMemory => Blame::Host,
+            | Self::OutOfMemory
+            | Self::BadService
+            | Self::BadRefs
+            | Self::BadNames
+            | Self::NotLsRefs => Blame::Host,
         }
     }
 }
@@ -919,7 +1599,7 @@ fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
         // (any other status it would make an Error of, with a `code`, and panic outside any
         // catch), so the setter's exception, which V8 holds, is what JavaScript gets.
         let made = catch_unwind(AssertUnwindSafe(|| {
-            error(env, PANIC, None, Blame::Host, false, &message)
+            error(env, PANIC, None, Blame::Host, false, &message, None)
         }));
 
         Err(made.unwrap_or_else(|_| Error::new(Status::PendingException, message)))
@@ -935,8 +1615,15 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| String::from("a panic with no message"))
 }
 
-/// The JavaScript `Error` a core error becomes. Every export sends its errors through here.
+/// The JavaScript `Error` a core error becomes. Every export sends its errors through here, or
+/// through [`coded`].
 fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
+    coded(env, e, None)
+}
+
+/// The JavaScript `Error` a core error becomes, with `spent` (`{ lines, bytes }`) where a
+/// reading of a request failed after counting it.
+fn coded<E: CodedError>(env: Env, e: &E, spent: Option<pktline::Bound>) -> Error {
     error(
         env,
         e.code(),
@@ -944,12 +1631,14 @@ fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
         e.blame(),
         e.is_limit(),
         &e.to_string(),
+        spent,
     )
 }
 
-/// An `Error` with `code`, `causeCode` (when there is one), `blame`, `isLimit` and `message`,
-/// which the generated glue throws as it is. If even making it fails, that failure is returned
-/// instead: napi then throws an `Error` whose code is napi's status.
+/// An `Error` with `code`, `causeCode` (when there is one), `blame`, `isLimit`, `message` and
+/// `spent` (when there is one), which the generated glue throws as it is. If even making it
+/// fails, that failure is returned instead: napi then throws an `Error` whose code is napi's
+/// status.
 fn error(
     env: Env,
     code: &str,
@@ -957,6 +1646,7 @@ fn error(
     blame: Blame,
     limit: bool,
     message: &str,
+    spent: Option<pktline::Bound>,
 ) -> Error {
     let made = (|| {
         let plain = JsError::from(Error::new(String::from(code), message));
@@ -968,6 +1658,10 @@ fn error(
 
         object.set_named_property("blame", env.create_string(blame.name())?)?;
         object.set_named_property("isLimit", env.get_boolean(limit)?)?;
+
+        if let Some(spent) = spent {
+            object.set_named_property("spent", js_spent(env, spent)?)?;
+        }
 
         Ok::<JsUnknown, Error>(object.into_unknown())
     })();
@@ -1222,6 +1916,94 @@ mod tests {
     }
 
     #[test]
+    fn what_the_addon_copies_or_lists_of_a_request_is_out_of_memory_when_it_cannot_be_had_and_nothing_leaks()
+     {
+        use grove_format_alloc_tests::{counting, refusing};
+
+        let any = pktline::Bound {
+            lines: usize::MAX,
+            bytes: usize::MAX,
+        };
+        let (zero, a) = (ObjectId::ZERO.hex(), ObjectId([0xaa; 20]).hex());
+        let (zero, a) = (
+            std::str::from_utf8(&zero).unwrap(),
+            std::str::from_utf8(&a).unwrap(),
+        );
+        let pkts = |lines: &[String]| {
+            let mut out: Vec<u8> = lines
+                .iter()
+                .flat_map(|l| pktline::encode(l.as_bytes()).unwrap())
+                .collect();
+
+            out.extend_from_slice(pktline::FLUSH);
+            out
+        };
+        // 100 commands: the core's list of them (80 bytes each) is had first, then the addon's
+        // (72 each); a name of 3,000 bytes; capabilities of 3,000 bytes.
+        let commands = pkts(
+            &(0..100)
+                .map(|i| format!("{zero} {a} refs/heads/b{i:04}\n"))
+                .collect::<Vec<_>>(),
+        );
+        let long_name = pkts(&[format!("{zero} {a} refs/heads/{}\n", "n".repeat(3000))]);
+        let long_caps = pkts(&[format!("{zero} {a} refs/heads/x\0{}\n", "c".repeat(3000))]);
+        // An ls-refs, and 5,000 names to match: a flag each.
+        let ls = pkts(&[String::from("command=ls-refs\n")]);
+        let names: Vec<u8> = (0..5000)
+            .flat_map(|i| format!("refs/heads/b{i}\0").into_bytes())
+            .collect();
+        // 200 refs to advertise: the list grows to 128 of 64 bytes, refused, before the core runs.
+        let refs: Vec<u8> = (0..200)
+            .flat_map(|i| format!("{a}{zero}refs/heads/b{i:04}\0").into_bytes())
+            .collect();
+        let head = format!("{a}refs/heads/main");
+        let list = 128 * std::mem::size_of::<AdvertisedRef<'_>>();
+        let spent = |body: &[u8], lines| pktline::Bound {
+            lines,
+            bytes: body.len(),
+        };
+        let push = |at_least, pass, body: &[u8]| {
+            counting(|| {
+                refusing(at_least, pass, || {
+                    pushed(body, any).err().map(|u| (u.failure, u.spent))
+                })
+            })
+        };
+        let flags = counting(|| refusing(5000, 0, || wanted(&ls, &names, any).err()));
+        let advertised_refs = counting(|| {
+            refusing(list, 0, || {
+                advertised(Service::UploadPack, false, head.as_bytes(), &refs).err()
+            })
+        });
+        let no_room = Failure::Addon(Fault::OutOfMemory);
+        let seen = [
+            push(7200, 1, &commands),
+            push(3000, 0, &long_name),
+            push(3000, 0, &long_caps),
+        ];
+
+        assert_eq!(std::mem::size_of::<AdvertisedRef<'_>>(), 64);
+        assert_eq!(
+            seen.iter().map(|(failed, _)| *failed).collect::<Vec<_>>(),
+            [
+                Some((no_room, spent(&commands, 101))),
+                Some((no_room, spent(&long_name, 2))),
+                Some((no_room, spent(&long_caps, 2))),
+            ]
+        );
+        assert_eq!((flags.0, advertised_refs.0), (Some(no_room), Some(no_room)));
+        assert_eq!(Fault::OutOfMemory.code(), "napi.out_of_memory");
+
+        for count in seen
+            .iter()
+            .map(|(_, c)| c)
+            .chain([&flags.1, &advertised_refs.1])
+        {
+            assert_eq!(count.allocated, count.freed, "{count:?}");
+        }
+    }
+
+    #[test]
     fn a_closed_reader_stays_closed() {
         let mut state = State::Closed;
         let mut charged = 0;
@@ -1242,6 +2024,10 @@ mod tests {
             Fault::Closed,
             Fault::Busy,
             Fault::OutOfMemory,
+            Fault::BadService,
+            Fault::BadRefs,
+            Fault::BadNames,
+            Fault::NotLsRefs,
         ];
 
         for f in faults {
