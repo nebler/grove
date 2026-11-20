@@ -690,7 +690,7 @@ export function bothReached(ts: Reached, rust: Reached, differences: Differences
     const limit = (o: Outcome<Walked>) => o.threw && o.error instanceof LimitError;
     const differ = t.threw !== r.threw || limit(t) !== limit(r) || (!t.threw && !r.threw && walkedShown(t.value) !== walkedShown(r.value));
 
-    if (differ) differences.add({ call: "reached", kind: "targets", size: targets.length, ts: shown(t, walkedShown), rust: shown(r, walkedShown) });
+    if (differ) differences.add({ call: "reached", kind: "ids", size: targets.length * 40, ts: shown(t, walkedShown), rust: shown(r, walkedShown) });
 
     if (r.threw) throw r.error;
 
