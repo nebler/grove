@@ -159,3 +159,38 @@ test("a forgotten reader is freed when V8 collects it, and its memory reused; wi
 
   assert.deepEqual([collected < 120, waiting > 300], [true, true], `${collected} MiB collected, ${waiting} MiB waiting`);
 });
+
+// The glue copies a string into the module before the Rust sees it, so the loader hands on a name
+// longer than any kind (or special file) the Rust takes as an empty one, which the Rust refuses the
+// same way: "Ā" is two bytes in UTF-8, and 2^26 of them grew a new instance by 256 MiB for good.
+test("a kind or a special file's name longer than any the binding takes is refused as one it does not know, and copies nothing in: the memory does not grow", { skip }, async () => {
+  if (!built) return;
+
+  const { api, memoryBytes } = await fresh();
+  const long = "Ā".repeat(2 ** 26);
+  const x = Buffer.from("x");
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+  const reader = new api.PackIngest(limits, Buffer.alloc(0));
+  const start = memoryBytes();
+  const codeOf = (call: () => unknown) => {
+    try {
+      call();
+
+      return "nothing thrown";
+    } catch (e) {
+      return e instanceof Error && "code" in e ? e.code : e;
+    }
+  };
+
+  assert.deepEqual(
+    [
+      // SAFETY: the types say what JavaScript may pass; these pass what they may not.
+      codeOf(() => api.hashObject(long as "blob", x)),
+      codeOf(() => api.checkObject(long as "blob", x)),
+      codeOf(() => reader.giveBase(long as "blob", x)),
+      codeOf(() => api.checkSpecial(long as "gitmodules", x)),
+      memoryBytes(),
+    ],
+    ["wasm.bad_kind", "wasm.bad_kind", "wasm.bad_kind", "wasm.bad_special", start],
+  );
+});

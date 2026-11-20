@@ -20,7 +20,10 @@
 //! An object to hash or check, a tree and a name are copied into a vector the call drops. Each
 //! vector is reserved with `try_reserve_exact`, so no room is an error blamed on the host, never a
 //! trap. Each byte vector of a batch is copied into a new `Uint8Array`, and freed once its object
-//! is made; ids and type names are made strings from the stack.
+//! is made; ids and type names are made strings from the stack. A kind and a special file's name
+//! are copied in by the glue before the Rust reads them, so the loader hands on a string longer
+//! than any name the Rust takes as an empty one, which the Rust refuses alike
+//! (`test/memory.test.ts`).
 //!
 //! Against the addon, which reads JavaScript's bytes where they lie and moves the core's vectors
 //! out, that is one more copy of each object hashed or checked, the same one copy of a pack and a

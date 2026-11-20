@@ -33,7 +33,9 @@
 // byteLength getter (which throws for one, whatever its prototype), and hands the Rust a new
 // Uint8Array over the same bytes made with the Uint8Array constructor captured here. A
 // limits object's five fields are read once, in the addon's order, into an object of their values
-// alone. What the Rust then calls on those values is listed in src/lib.rs.
+// alone. A kind or a special file's name longer than any the Rust takes is handed on as an empty
+// one, which the Rust refuses alike, since the glue copies a string into the module's memory
+// before the Rust reads it. What the Rust then calls on those values is listed in src/lib.rs.
 
 const TypedArray = Object.getPrototypeOf(Uint8Array.prototype);
 
@@ -100,6 +102,19 @@ function plain(value) {
  * since this module was imported (js-sys's copy_to reads it once more, and traps if it differs).
  */
 const sizeOf = (bytes) => (bytes === null ? 0 : lengthOf(bytes));
+
+// The longest name the Rust takes for an object's type ("commit") and for a special file
+// ("gitattributes").
+const LONGEST_KIND = 6;
+const LONGEST_SPECIAL = 13;
+
+/**
+ * `name`, or an empty string, which the Rust refuses as it refuses any name it does not know, if it
+ * is a string longer than `longest`: the glue copies a string into the module's memory before the
+ * Rust reads it, and that memory never shrinks, so a name is not copied in unless its length is
+ * bounded first. Anything else is handed on as it is, for the Rust to refuse as not a string.
+ */
+const named = (name, longest) => (typeof name === "string" && name.length > longest ? "" : name);
 
 /**
  * The fields of `limits`, read here as napi's glue reads them in the addon: in order, each once,
@@ -242,7 +257,7 @@ export function bind(glue, module) {
 
       const bytes = plain(data);
 
-      this.#call(() => this.#reader.giveBase(kind, bytes, sizeOf(bytes)), true);
+      this.#call(() => this.#reader.giveBase(named(kind, LONGEST_KIND), bytes, sizeOf(bytes)), true);
     }
 
     noBase() {
@@ -292,10 +307,10 @@ export function bind(glue, module) {
 
   const api = {
     MAX_SIZE: fresh(() => glue.maxSize()),
-    hashObject: (kind, data) => withBytes(data, (bytes, length) => glue.hashObject(kind, bytes, length)),
-    checkObject: (kind, data) => withBytes(data, (bytes, length) => glue.checkObject(kind, bytes, length)),
+    hashObject: (kind, data) => withBytes(data, (bytes, length) => glue.hashObject(named(kind, LONGEST_KIND), bytes, length)),
+    checkObject: (kind, data) => withBytes(data, (bytes, length) => glue.checkObject(named(kind, LONGEST_KIND), bytes, length)),
     specialFiles: (tree) => withBytes(tree, (bytes, length) => glue.specialFiles(bytes, length)),
-    checkSpecial: (kind, blob) => withBytes(blob, (bytes, length) => glue.checkSpecial(kind, bytes, length)),
+    checkSpecial: (kind, blob) => withBytes(blob, (bytes, length) => glue.checkSpecial(named(kind, LONGEST_SPECIAL), bytes, length)),
     isDotGit: (name) => withBytes(name, (bytes, length) => glue.isDotGit(bytes, length)),
     PackIngest,
   };
