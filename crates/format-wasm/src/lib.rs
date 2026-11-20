@@ -132,8 +132,12 @@
 //! which `scripts/build-wasm.sh` makes) uses as a call runs: its constructors, methods and getters,
 //! and `Symbol.hasInstance` (an own one on `Uint8Array` makes every call with bytes `InvalidArg`).
 //! The process's memory stays sound, as the addon keeps it against a redefined prototype, but not
-//! the instance, which the loader keeps (`test/globals.test.ts` shows a reader left busy so); a
-//! call may throw, or trap, but gives no wrong answer. And V8 finding no memory for a batch's
+//! the instance, which the loader keeps (`test/globals.test.ts` shows a reader left busy so). Nor
+//! does it hold the answers against them: a call may throw or trap, and where the glue makes the
+//! answer with one (a string from the module's memory by `TextDecoder.prototype.decode`), give
+//! whatever that built-in gives (`test/globals.test.ts`); the addon makes its values with napi and
+//! is unaffected. The one the binding does hold against is `%TypedArray%.prototype`'s `length`
+//! getter, which sizes the copy of bytes (above). And V8 finding no memory for a batch's
 //! `Uint8Array`, which throws a `RangeError`: the host is out of memory then.
 //!
 //! MEMORY. A module's linear memory grows and never shrinks: what the core frees is used again,

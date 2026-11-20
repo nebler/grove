@@ -1,9 +1,10 @@
-// What the WebAssembly binding does not hold against code that redefines a global the glue looks
-// up at each call (src/lib.rs, "what holds against redefined globals"): an exception that global
+// What the WebAssembly binding does, and does not, hold against code that redefines a global or a
+// built-in the glue uses as a call runs (src/lib.rs, "the JavaScript it calls"): an exception one
 // throws crosses the Rust frames without unwinding them, so a reader whose method it crossed stays
-// borrowed, and answers `wasm.busy` for good, though the process lives on. In a child Node, so
-// that the redefined global touches nothing else. Skipped, saying so, until scripts/build-wasm.sh
-// has built the binding.
+// borrowed, and answers `wasm.busy` for good, though the process lives on; a string the glue
+// makes with a redefined built-in is what the call answers; but a redefined `length` getter does
+// not size a copy. Each in a child Node, so that the redefined global touches nothing else.
+// Skipped, saying so, until scripts/build-wasm.sh has built the binding.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -95,4 +96,26 @@ test("a %TypedArray%.prototype length getter redefined after load that lies trap
   const hi = "32f95c0d1244a78b2be1bab8de17906fabb2c4a8";
 
   assert.deepEqual([child.status, child.stdout.trim()], [0, JSON.stringify(["wasm.trap", "wasm.trap", hi, hi])]);
+});
+
+// What the binding does not hold against: the glue makes each string it answers with from the
+// module's memory with TextDecoder.prototype.decode, looked up at each call, so a decode redefined
+// after load is the answer. The addon makes its strings with napi, and answers
+// c1b0730e0133447badcfd47fd144e254807b06e1 all the same (run on 2026-11-20).
+test("a TextDecoder.prototype.decode redefined after load is what hashObject answers: the binding does not hold its answers against a redefined built-in", { skip }, () => {
+  const script = `
+    const wasm = await import(${JSON.stringify(new URL("../index.js", import.meta.url).href)});
+    const real = TextDecoder.prototype.decode;
+
+    TextDecoder.prototype.decode = () => "0".repeat(40);
+
+    const forged = wasm.hashObject("blob", new TextEncoder().encode("x"));
+
+    TextDecoder.prototype.decode = real;
+    console.log(JSON.stringify([forged, wasm.hashObject("blob", new TextEncoder().encode("x"))]));
+  `;
+
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+
+  assert.deepEqual([child.status, child.stdout.trim()], [0, JSON.stringify(["0".repeat(40), "c1b0730e0133447badcfd47fd144e254807b06e1"])]);
 });
