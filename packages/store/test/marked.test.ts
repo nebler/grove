@@ -16,8 +16,8 @@ import { type ObjectType, hashObject } from "../src/format/objects.js";
 import type { NewWalk } from "../src/format/reached.js";
 import { Differences, bothMark, differences, fsckObject, modeOf, walksOf } from "../src/format/switch.js";
 import type { Log } from "../src/seams.js";
-import type { Sql } from "../src/sql.js";
-import type { GcOutcome, Repository } from "../src/repository.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
+import { type GcOutcome, Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
 import { fetchInto, newRepo, stored } from "./repos.js";
@@ -722,12 +722,12 @@ describe("a gc whose marking fails writes nothing, as a gc did before the switch
   /**
    * What a gc by `chosen`, through `wrap`, came to, and what it warned, of a store `make` makes:
    * with the "gc needed" mark set; without it; and without it and with quarantine empty, so that
-   * needsGc says false before. All three must come to the same.
+   * needsGc says false before; or those of `stores`. All must come to the same.
    */
-  async function refused(make: () => Promise<Awaited<ReturnType<typeof failing_>>>, chosen: Mark, wrap: (sql: Sql) => Sql = (sql) => sql) {
-    const came = [];
+  async function refused(make: () => Promise<{ sql: Sql; repo: Repository }>, chosen: Mark, wrap: (sql: Sql) => Sql = (sql) => sql, stores: readonly ("marked" | "unmarked" | "nothing needed")[] = ["marked", "unmarked", "nothing needed"]) {
+    const came: { came: boolean[] | string; warned: string[] }[] = [];
 
-    for (const store of ["marked", "unmarked", "nothing needed"] as const) {
+    for (const store of stores) {
       const made = await make();
 
       if (store !== "marked") await made.sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
@@ -744,7 +744,7 @@ describe("a gc whose marking fails writes nothing, as a gc did before the switch
       came.push({ came: await outcome(made.sql, made.repo, [], () => collectGarbage(wrap(made.sql), log, chosen)), warned });
     }
 
-    assert.deepEqual([came[1], came[2]], [came[0], came[0]], "the same whatever needsGc said");
+    assert.deepEqual(came.slice(1), came.slice(1).map(() => came[0]), "the same whatever needsGc said");
 
     return came[0];
   }
@@ -763,6 +763,119 @@ describe("a gc whose marking fails writes nothing, as a gc did before the switch
     for (const bad of ["SELECT oid, type, size, length(z) AS stored, 0 AS q,", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
       for (const chosen of addon ? [tsMark, rust()] : [tsMark]) {
         assert.deepEqual(await refused(() => failing_(), chosen, (sql) => failing(sql, bad)), { came: "refused: Error: disk I/O error", warned: [] }, bad);
+      }
+    }
+  });
+
+  describe("a database that fails on any of the marking's queries, on the first of its kind or a later one, under each marking: every walk closed", () => {
+    // The refs', the objects', the deltas' and the quarantine's pages; a lookup; and the read of
+    // a body too large to come with its lookup.
+    const QUERIES = {
+      refs: "SELECT name AS k, oid, 0 AS size FROM refs",
+      objects: "SELECT oid AS k, oid, size, type FROM objects",
+      deltas: "SELECT oid AS k, oid, size FROM deltas",
+      quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine",
+      lookup: "SELECT oid, type, size, length(z) AS stored, 0 AS q,",
+      body: "SELECT oid, type, size, hex(z) AS zh FROM objects",
+    };
+
+    /** `sql`, failing the `nth` statement that starts with `bad`, in a transaction or not. */
+    function failingAt(sql: Sql, bad: string, nth: number): Sql {
+      let met = 0;
+
+      const wrap = (s: Sql): Sql => ({
+        execute: <R extends Row>(q: string, ...p: SqlValue[]) => (q.startsWith(bad) && ++met === nth ? Promise.reject(new Error("disk I/O error")) : s.execute<R>(q, ...p)),
+        transaction: (fn) => s.transaction((tx) => fn(wrap(tx))),
+      });
+
+      return wrap(sql);
+    }
+
+    /** `sql`, counting in `counts` the statements of each of QUERIES. */
+    function spied(sql: Sql, counts: Record<string, number>): Sql {
+      const wrap = (s: Sql): Sql => ({
+        execute: <R extends Row>(q: string, ...p: SqlValue[]) => {
+          for (const [name, prefix] of Object.entries(QUERIES)) if (q.startsWith(prefix)) counts[name] = (counts[name] ?? 0) + 1;
+
+          return s.execute<R>(q, ...p);
+        },
+        transaction: (fn) => s.transaction((tx) => fn(wrap(tx))),
+      });
+
+      return wrap(sql);
+    }
+
+    /**
+     * `failing_`'s repository and, beside it, more than a page of each kind: 2,001 refs more at
+     * main, 2,001 files in quarantine, 2,001 deltas' rows; and a ref at a commit whose tree and
+     * its directory are each too large to come with their lookup, two levels apart.
+     */
+    async function large(): Promise<Sql> {
+      const made = await failing_();
+      const main = (await made.repo.refs()).get("refs/heads/main") ?? "";
+      const mainTree = (await made.repo.readCommit(main))?.tree ?? "";
+      const files = (tag: string) => Array.from({ length: 2000 }, (_, i): [string, string, string] => ["100644", `${tag}${String(i).padStart(4, "0")}`, hashObject("blob", Buffer.from(`${tag}${i}`))]);
+      const sub = await made.put("tree", treeOf(files("g")));
+      const root = await made.put("tree", treeOf([...files("f"), ["40000", "sub", sub]]));
+
+      await made.ref(await made.put("commit", commitOf(`tree ${root}`)));
+
+      for (let i = 0; i < 2001; i++) {
+        await made.sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", `refs/tags/n${String(i).padStart(4, "0")}`, main);
+        await stored(made.sql, "blob", Buffer.from(`quarantined ${i}\n`));
+        await made.sql.execute("INSERT INTO deltas (oid, base, size, z) VALUES (?, ?, 1, ?)", hashObject("blob", Buffer.from(`delta ${i}`)), mainTree, deflateSync(Buffer.from("x")));
+      }
+
+      return made.sql;
+    }
+
+    let base: Sql;
+
+    before(async () => {
+      base = await large();
+    });
+
+    const fork = async () => {
+      const sql = await forkSql(base);
+
+      return { sql, repo: new Repository(sql) };
+    };
+
+    it("which a gc that does not fail makes at least twice each", async () => {
+      const counts: Record<string, number> = {};
+      const { sql } = await fork();
+
+      await collectGarbage(spied(sql, counts), kept().log, tsMark);
+
+      assert.deepEqual(Object.keys(QUERIES).filter((q) => (counts[q] ?? 0) < 2), []);
+    });
+
+    for (const [query, prefix] of Object.entries(QUERIES)) {
+      for (const nth of [1, 2]) {
+        it(`the ${nth === 1 ? "first" : "second"} of the ${query} queries`, { skip: needsAddon }, async () => {
+          let open = 0;
+
+          const counting: NewWalk = (limits, targets, scope) => {
+            if (!addon) throw new Error("the addon is not built");
+
+            const walk = walksOf(addon)(limits, targets, scope);
+
+            open += 1;
+
+            return { ...walk, close: () => (walk.close(), (open -= 1)) };
+          };
+
+          const rustSide = rustMark(counting, () => {});
+          // A later page of the quarantine's is not there once quarantine is empty.
+          const stores = query === "quarantine" && nth === 2 ? (["marked", "unmarked"] as const) : undefined;
+          const came: (string | boolean[] | undefined)[] = [];
+
+          for (const chosen of [tsMark, rustSide, bothMark(tsMark, rustSide, new Differences(() => {}))]) {
+            came.push((await refused(fork, chosen, (sql) => failingAt(sql, prefix, nth), stores))?.came);
+          }
+
+          assert.deepEqual({ came, open }, { came: Array(3).fill("refused: Error: disk I/O error"), open: 0 });
+        });
       }
     }
   });
