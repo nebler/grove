@@ -7,8 +7,7 @@
 // second walk finds the same `reach` left after its first. Nothing here imports a binding: the
 // switch hands the driver its walks.
 import type { Db } from "../db.js";
-import { RUN_BYTES } from "../db.js";
-import { READ_BATCH, chunks } from "../sql.js";
+import { READ_BATCH, RUN_BYTES, chunks } from "../sql.js";
 import { parseCommit, tagTarget } from "./objects.js";
 import { decompress } from "./zlib.js";
 

@@ -10,6 +10,7 @@
 // hand holds (a push refuses each), and a walk past the Rust's memory: under GROVE_FORMAT=both
 // each test of them is one of the differences docs/development.md lists in its table.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -229,6 +230,17 @@ describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
 
     assert.deepEqual({ ts: await outcome(tsReached), rust: await outcome(walk) }, { ts: [], rust: [true, "walk.too_large"] });
     assert.equal(differences.count - before, modeOf(process.env.GROVE_FORMAT) === "both" ? 1 : 0);
+  });
+});
+
+describe("reached.ts", () => {
+  it("loads first, before any other module of the store's, under rust: it takes nothing from a module that loads the switch", { skip: needsAddon }, () => {
+    const loaded = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", 'const r = await import("./src/format/reached.ts"); console.log(typeof r.rustReached)'], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, GROVE_FORMAT: "rust" },
+    });
+
+    assert.equal(loaded.toString().trim(), "function");
   });
 });
 
