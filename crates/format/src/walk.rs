@@ -155,6 +155,10 @@ pub enum WalkError {
     Absent { id: ObjectId },
     /// A page of ids was handed to a [`Select`] that had asked for none, or had had its last.
     UnaskedPage,
+    /// A [`Select`] met `id` named by trees both as a file and as a directory: it does not
+    /// read a file's body, so what is below `id` would go unsent. No two objects of two types
+    /// share an id, so only stored data a push would have refused holds one.
+    FileAndTree { id: ObjectId },
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -183,6 +187,7 @@ impl WalkError {
             Self::Cycle { .. } => "walk.cycle",
             Self::Absent { .. } => "walk.absent",
             Self::UnaskedPage => "walk.unasked_page",
+            Self::FileAndTree { .. } => "walk.file_and_tree",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -219,6 +224,7 @@ impl fmt::Display for WalkError {
             Self::Cycle { id } => write!(f, "{id} is below itself: the graph cannot be judged"),
             Self::Absent { id } => write!(f, "{id} is to be sent and is not stored"),
             Self::UnaskedPage => write!(f, "a page of ids the walk did not ask for"),
+            Self::FileAndTree { id } => write!(f, "{id} is named as a file and as a directory"),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
@@ -245,6 +251,7 @@ impl std::error::Error for WalkError {
             | Self::Cycle { .. }
             | Self::Absent { .. }
             | Self::UnaskedPage
+            | Self::FileAndTree { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -275,6 +282,7 @@ impl crate::CodedError for WalkError {
             | Self::Cycle { .. }
             | Self::Absent { .. }
             | Self::UnaskedPage
+            | Self::FileAndTree { .. }
             | Self::Invariant(_) => None,
         }
     }
@@ -300,6 +308,7 @@ impl crate::CodedError for WalkError {
             | Self::Cycle { .. }
             | Self::Absent { .. }
             | Self::UnaskedPage
+            | Self::FileAndTree { .. }
             | Self::Invariant(_) => false,
         }
     }
@@ -316,7 +325,8 @@ impl crate::CodedError for WalkError {
             Self::BadTag { .. }
             | Self::Unfollowed { .. }
             | Self::Cycle { .. }
-            | Self::Absent { .. } => crate::Blame::Input,
+            | Self::Absent { .. }
+            | Self::FileAndTree { .. } => crate::Blame::Input,
             Self::OutOfMemory { .. }
             | Self::Unasked { .. }
             | Self::LateTips
@@ -396,6 +406,17 @@ impl Budget {
         }
 
         self.grow(v, want)
+    }
+
+    /// Counts `v`'s room as held: for a walk that keeps `v` after its count was cleared
+    /// ([`IdMap::recount`]).
+    pub(crate) fn count<T>(&mut self, v: &Vec<T>) -> Result<(), WalkError> {
+        self.held = self
+            .held
+            .checked_add(bytes_of::<T>(v.capacity())?)
+            .ok_or(WalkError::Invariant("a count past the address space"))?;
+
+        Ok(())
     }
 
     /// Frees `v` and what it held.

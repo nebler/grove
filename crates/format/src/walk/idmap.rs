@@ -490,6 +490,22 @@ impl IdMap {
         Ok(budget)
     }
 
+    /// Counts again only what the map itself holds, forgetting whatever else a walk grew
+    /// through its budget: for a walk that drops the rest and counts what it keeps
+    /// ([`Budget::count`]).
+    pub(crate) fn recount(&mut self) -> Result<(), WalkError> {
+        self.budget.held = 0;
+
+        for run in &self.runs {
+            self.budget.count(&run.slots)?;
+            self.budget.count(&run.fanout)?;
+        }
+
+        self.budget.count(&self.runs)?;
+        self.budget.count(&self.batch)?;
+        self.budget.count(&self.fresh)
+    }
+
     /// Every id it holds with its number, in the order of the ids.
     pub fn iter(&self) -> Iter<'_> {
         Iter {
