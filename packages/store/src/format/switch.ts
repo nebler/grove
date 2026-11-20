@@ -18,7 +18,8 @@
 // what a client asks (a push's commands, `readPush`; a fetch's request, `readFetchV2` and
 // `readFetchV1`; a ref's name, `validRefName`), what the server says it can do (`advertisement`),
 // and every pkt-line the server writes (`pkt`, `sideband`, `FLUSH`, `DELIM`); and a fetch's walk
-// for which of its haves and wants the refs reach (`reached`, driven in reached.ts).
+// for which of its haves and wants the refs reach (`reached`, driven in reached.ts); and gc's
+// marking of what it keeps (`mark`, driven in marked.ts).
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import { InputError, LimitError } from "../errors.js";
@@ -32,6 +33,7 @@ import { type ObjectType, ZERO, hashObject as tsHashObject } from "./objects.js"
 import { BASE_BYTES, type Lookup, type PackLimits, type Resolved, ingestPack as tsIngestPack } from "./pack-read.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 import { DELIM as TS_DELIM, FLUSH as TS_FLUSH, pkt as tsPkt, sideband as tsSideband } from "./pktline.js";
+import { type Mark, type Marking, type Verdict, rustMark, tsMark } from "./marked.js";
 import { type NewWalk, type Reached, rustReached, tsReached } from "./reached.js";
 import { validRefName as tsValidRefName } from "./refname.js";
 import {
@@ -69,6 +71,7 @@ export type Call =
   | "hashObject"
   | "ingestPack"
   | "reached"
+  | "mark"
   | "fsckObject"
   | "specialFiles"
   | "specialFileProblem"
@@ -592,14 +595,15 @@ function rustProblem(check: () => void): string | null {
  */
 export const walksOf =
   (binding: Pick<Addon, "ReachWalk">): NewWalk =>
-  (limits, targets) => {
-    const walk = rustCall(() => new binding.ReachWalk(limits, targets));
+  (limits, targets, scope) => {
+    const walk = rustCall(() => new binding.ReachWalk(limits, targets, scope));
 
     return {
       tips: (page) => rustCall(() => walk.tips(page)),
       step: (maxIds) => rustCall(() => walk.step(maxIds)),
       answer: (answers) => rustCall(() => walk.answer(answers)),
       reached: (ids) => rustCall(() => walk.reached(ids)),
+      mark: (stored) => rustCall(() => walk.mark(stored)),
       work: () => rustCall(() => walk.work()),
       close: () => rustCall(() => walk.close()),
     };
@@ -751,6 +755,80 @@ export function bothReached(ts: Reached, rust: Reached, differences: Differences
   };
 }
 
+/** The most ids of each side a difference of gc's marking lists. */
+const SHOWN_IDS = 20;
+
+/** Ids as a difference shows them: the first SHOWN_IDS, and how many more. */
+const idsShown = (ids: string[]) => (ids.length > SHOWN_IDS ? `${ids.slice(0, SHOWN_IDS).join(" ")} and ${ids.length - SHOWN_IDS} more` : ids.join(" ") || "none");
+
+/**
+ * gc's marking under `both`: the Rust marks, then the TypeScript, on the same database, which
+ * gc's lock keeps as it is (it holds the lock alone, so no write lands between the two walks and
+ * nothing is replayed); then each row's verdict is the two's where they agree, and `kept` where
+ * they do not, so that gc deletes only what both call dead and takes out of quarantine only what
+ * both call live: for this one call the stricter answer is used, not the Rust's, since it alone
+ * deletes. Every row the two disagree on is counted, and one difference for the gc lists them
+ * (what the TypeScript keeps that the Rust deletes, and the other way round), once the marking
+ * is closed. A marking that throws, as the walk or as a page is asked, is thrown: gc deletes
+ * nothing; where only one threw, that is a difference too. Both live sets are held at once until
+ * gc's pages are read: the TypeScript's `Set` (about 85 bytes an id) beside the Rust's walk (24
+ * to 36), about 120 MB for a million objects.
+ */
+export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
+  /** Throws what either side threw, the Rust's first, after counting a difference where only one threw. */
+  const unless = <T, U>(t: Outcome<T>, r: Outcome<U>, size: number): [T, U] => {
+    if (!t.threw && !r.threw) return [t.value, r.value];
+
+    if (t.threw !== r.threw) differences.add({ call: "mark", kind: "objects", size, ts: shown(t, () => "marks"), rust: shown(r, () => "marks") });
+
+    throw r.threw ? r.error : t.threw ? t.error : new Error("neither threw");
+  };
+
+  return async (d, roots) => {
+    const r = await settled(() => rust(d, roots));
+    const t = await settled(() => ts(d, roots));
+
+    if (t.threw !== r.threw) {
+      // The one that marked holds its walk: freed before the other's error is thrown.
+      if (!t.threw) t.value.close();
+
+      if (!r.threw) r.value.close();
+    }
+
+    const [tm, rm] = unless(t, r, roots.length * 40);
+    // The ids the TypeScript keeps and the Rust deletes, and the other way round.
+    const tsKeeps: string[] = [];
+    const rustKeeps: string[] = [];
+
+    const asked = (oids: string[], call: (m: Marking) => Verdict[]): Verdict[] => {
+      const [tv, rv] = unless(outcome(() => call(tm)), outcome(() => call(rm)), oids.length * 40);
+
+      return oids.map((oid, k) => {
+        const [a, b] = [tv[k], rv[k]];
+
+        if (a !== undefined && a === b) return a;
+
+        (a === "live" ? tsKeeps : rustKeeps).push(oid);
+
+        return "kept";
+      });
+    };
+
+    return {
+      objects: (page) => asked(page.map((o) => o.oid), (m) => m.objects(page)),
+      ids: (oids) => asked(oids, (m) => m.ids(oids)),
+      close: () => {
+        rm.close();
+        tm.close();
+
+        if (tsKeeps.length || rustKeeps.length) {
+          differences.add({ call: "mark", kind: "objects", size: tsKeeps.length + rustKeeps.length, ts: `keeps ${idsShown(tsKeeps)}`, rust: `keeps ${idsShown(rustKeeps)}` });
+        }
+      },
+    };
+  };
+}
+
 async function loadAddon(mode: Mode) {
   try {
     return await import("grove-format-napi");
@@ -799,6 +877,19 @@ export const reached: Reached =
       : rustReached(walksOf(addon), (work) => {
           walked += work;
         });
+
+/** The work of every Rust walk of gc's marking this process has finished, which V8 cannot see. */
+let marked = 0;
+
+/** What the Rust's walks of gc's marking have done so far in this process (`walk::Reach::work`); 0 under `ts`. */
+export const markWork = () => marked;
+
+const countMark = (work: number) => {
+  marked += work;
+};
+
+/** gc's marking (marked.ts), from the implementation GROVE_FORMAT chose; under `both`, the stricter of the two. */
+export const mark: Mark = addon === undefined ? tsMark : mode === "both" ? bothMark(tsMark, rustMark(walksOf(addon), countMark), differences) : rustMark(walksOf(addon), countMark);
 
 /** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
 export function fsckObject(type: ObjectType, data: Buffer): string | null {
