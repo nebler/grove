@@ -17,13 +17,22 @@
 //! which it reserves once the base's length alone has passed every check that needs no bytes (asked
 //! for, the total, the room: [`grove_format::pack::Ingest::give_base_filled`]). A special file is
 //! copied once its length is within what the core reads ([`grove_format::fsck::check_special_len`]).
-//! An object to hash or check, a tree and a name are copied into a vector the call drops. Each
+//! A request's body is copied only as far as its bound lets the core read it
+//! ([`grove_format::pktline::Bound::reach`], which the loader asks first, `bodyReach`): a push's
+//! commands, not the pack after them; the core reads that much as it reads the whole body (its
+//! tests say so). Data to frame as a pkt-line is copied once its length is within one
+//! ([`grove_format::pktline::check_encode_len`]), and data for side-band packets once their size
+//! has room (the core's `sideband` of no data). An object to hash or check, a tree, a name, ref
+//! names to match and the refs and HEAD to advertise are copied into a vector the call drops. Each
 //! vector is reserved with `try_reserve_exact`, so no room is an error blamed on the host, never a
 //! trap. Each byte vector of a batch is copied into a new `Uint8Array`, and freed once its object
-//! is made; ids and type names are made strings from the stack. A kind and a special file's name
-//! are copied in by the glue before the Rust reads them, so the loader hands on a string longer
-//! than any name the Rust takes as an empty one, which the Rust refuses alike
-//! (`test/memory.test.ts`).
+//! is made; ids and type names are made strings from the stack. A request's answer is made from the
+//! core's reading of the call's copy, its names and capabilities each copied into a new
+//! `Uint8Array`, with nothing listed first, as the addon must; the refs to advertise and the flags
+//! of the refs an ls-refs wants are listed fallibly ([`Fault::NoRoom`]), as the addon lists them.
+//! A kind, a special file's name and a service's name are copied in by the glue before the Rust
+//! reads them, so the loader hands on a string longer than any name the Rust takes as an empty
+//! one, which the Rust refuses alike (`test/memory.test.ts`).
 //!
 //! Against the addon, which reads JavaScript's bytes where they lie and moves the core's vectors
 //! out, that is one more copy of each object hashed or checked, the same one copy of a pack and a
@@ -39,7 +48,8 @@
 //! empty.
 //!
 //! SIZES. A size the binding takes (`maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's
-//! `budget`) is a whole number from 0 to [`max_size`], which is 2^32 - 1 here, where `usize` is 32
+//! `budget`, a request's bound's `lines` and `bytes`, a side-band's `packet`) is a whole number
+//! from 0 to [`max_size`], which is 2^32 - 1 here, where `usize` is 32
 //! bits (2^53 - 1 in the addon); `maxTotalBytes`, a `u64` in the core, takes up to 2^53 - 1, as in
 //! the addon.
 //!
@@ -64,10 +74,19 @@
 //! own, `wasm.*` rather than `napi.*`: a code names who made the error, and a host acts on `pack.*`
 //! codes and on `blame`, never on one binding's name.
 //!
-//! An argument of the wrong type (not a string, a number or a `Uint8Array`, or a limit that is
-//! missing) is refused as napi's own glue refuses one in the addon: napi's status as its code
-//! (`InvalidArg`, `StringExpected` or `NumberExpected`, the same in both bindings), no `blame`, and
-//! a message of this binding's own.
+//! An argument of the wrong type (not a string, a number, a boolean or a `Uint8Array`, a limit or
+//! a bound's field that is missing, a counter that is not a `Float64Array` of two) is refused as
+//! napi's own glue refuses one in the addon: napi's status as its code (`InvalidArg`,
+//! `StringExpected`, `NumberExpected` or `BooleanExpected`, the same in both bindings), no `blame`,
+//! and a message of this binding's own. A counter is refused once the core has run, as the addon
+//! refuses it.
+//!
+//! A reading of a request writes what the core counted into the caller's counter, if it gave one,
+//! as soon as the core returns and before any JavaScript value is made, as the addon does: so the
+//! caller charges it whatever then throws (a setter on `Object.prototype` as the answer is made).
+//! The loader makes a `Float64Array` of two over the caller's after the bound's getters ran, the
+//! last of a caller's code before the call, and the Rust writes it by index, which on a typed
+//! array runs nothing and cannot throw (`exports::tell`). A refusal says it too, as its `spent`.
 //!
 //! A PANIC. A trap throws the instance away, and nothing calls into it again.
 //!
@@ -113,11 +132,13 @@
 //! tell that exception from an error the binding returned.
 //!
 //! So the loader reads what a caller could redefine itself: a byte array's name, buffer, offset and
-//! length with the engine's own getters, and the limits' five fields. It hands the Rust a
-//! `Uint8Array` it made over those bytes (or `null` for anything else, and `undefined` for one that
-//! a resize of its buffer left out of bounds, both refused) and an object of those five
-//! values alone. The Rust then reads a kind, a special file's name and a budget by `typeof` and the
-//! glue's copy of a string; the limits by `Reflect.get`, an import that catches; bytes by
+//! length with the engine's own getters, the limits' five fields and a bound's two. It hands the
+//! Rust a `Uint8Array` it made over those bytes (or `null` for anything else, and `undefined` for
+//! one that a resize of its buffer left out of bounds, both refused), an object of those fields'
+//! values alone, and a reading's counter as a `Float64Array` it made (above). The Rust then reads a
+//! kind, a special file's name, a service's name, a budget and the other numbers and booleans by
+//! `typeof` and the glue's copy of a string; the limits and a bound by `Reflect.get`, an import
+//! that catches; a counter by `instanceof Float64Array` (inside the glue's `try`); bytes by
 //! `instanceof Uint8Array` (inside the glue's `try`), the length the loader read and passes beside
 //! them as a number, by which the copy is sized, and js-sys's `copy_to`, which reads `length`
 //! through `%TypedArray%.prototype`'s getter, panics if it is not the size of the copy, and calls

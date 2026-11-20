@@ -37,8 +37,11 @@
 // Uint8Array over the same bytes made with the Uint8Array constructor captured here (a Uint8Array
 // that a resize of its buffer left out of bounds has a length of 0 by those getters: it is told
 // from an empty one by %TypedArray%.prototype.keys, which throws for it, and refused). A
-// limits object's five fields are read once, in the addon's order, into an object of their values
-// alone. A kind or a special file's name longer than any the Rust takes is handed on as an empty
+// limits object's five fields, and a request's bound's two, are read once, in the addon's order,
+// into an object of their values alone; a reading's counter is handed on as a Float64Array of two
+// made here over the caller's, after the bound's getters ran, and a request's body only as far as
+// the Rust says its bound reaches (a push's pack is not copied to read its commands). A kind, a
+// special file's name or a service's name longer than any the Rust takes is handed on as an empty
 // one, which the Rust refuses alike, since the glue copies a string into the module's memory
 // before the Rust reads it. What the Rust then calls on those values is listed in src/lib.rs.
 
