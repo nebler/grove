@@ -759,7 +759,11 @@ export function bothReached(ts: Reached, rust: Reached, differences: Differences
 const SHOWN_IDS = 20;
 
 /** Ids as a difference shows them: the first SHOWN_IDS, and how many more. */
-const idsShown = (ids: string[]) => (ids.length > SHOWN_IDS ? `${ids.slice(0, SHOWN_IDS).join(" ")} and ${ids.length - SHOWN_IDS} more` : ids.join(" ") || "none");
+function idsShown(set: Set<string>): string {
+  const ids = [...set].toSorted();
+
+  return ids.length > SHOWN_IDS ? `${ids.slice(0, SHOWN_IDS).join(" ")} and ${ids.length - SHOWN_IDS} more` : ids.join(" ") || "none";
+}
 
 /**
  * gc's marking under `both`: the Rust marks, then the TypeScript, on the same database, which
@@ -796,9 +800,10 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
     }
 
     const [tm, rm] = unless(t, r, roots.length * 40);
-    // The ids the TypeScript keeps and the Rust deletes, and the other way round.
-    const tsKeeps: string[] = [];
-    const rustKeeps: string[] = [];
+    // The ids the TypeScript keeps and the Rust deletes, and the other way round: an object's
+    // row and its quarantine's are one id.
+    const tsKeeps = new Set<string>();
+    const rustKeeps = new Set<string>();
 
     const asked = (oids: string[], call: (m: Marking) => Verdict[]): Verdict[] => {
       const [tv, rv] = unless(outcome(() => call(tm)), outcome(() => call(rm)), oids.length * 40);
@@ -808,7 +813,7 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
 
         if (a !== undefined && a === b) return a;
 
-        (a === "live" ? tsKeeps : rustKeeps).push(oid);
+        (a === "live" ? tsKeeps : rustKeeps).add(oid);
 
         return "kept";
       });
@@ -821,8 +826,8 @@ export function bothMark(ts: Mark, rust: Mark, differences: Differences): Mark {
         rm.close();
         tm.close();
 
-        if (tsKeeps.length || rustKeeps.length) {
-          differences.add({ call: "mark", kind: "objects", size: tsKeeps.length + rustKeeps.length, ts: `keeps ${idsShown(tsKeeps)}`, rust: `keeps ${idsShown(rustKeeps)}` });
+        if (tsKeeps.size || rustKeeps.size) {
+          differences.add({ call: "mark", kind: "objects", size: (tsKeeps.size + rustKeeps.size) * 40, ts: `keeps ${idsShown(tsKeeps)}`, rust: `keeps ${idsShown(rustKeeps)}` });
         }
       },
     };
