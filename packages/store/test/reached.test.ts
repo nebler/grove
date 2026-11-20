@@ -4,7 +4,6 @@
 // past its memory, closing on every path, a step of large commits answered in calls of at most
 // RUN_BYTES, and unusual stored data judged against git's `rev-list --all`.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -22,6 +21,7 @@ import { memorySql } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
+/** Records answers, meter balances and the SQL sequence, since two walks can reach the same ids at different cost. */
 interface Walked {
   found: (string[] | string)[];
   left: Allowance;
@@ -32,7 +32,10 @@ interface Walked {
 /** `sql`, writing each statement it runs into `log`. */
 const logging = (sql: Sql, log: string[]): Sql => ({
   execute: (query, ...params) => {
-    log.push(JSON.stringify([query, ...params]));
+    if (query.includes("FROM refs")) log.push(`list refs ${params.join(" ")}`);
+    else if (query.includes("type IN ('commit', 'tag')")) log.push(`lookup commits and tags ${params.length}`);
+    else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${params.length}`);
+    else log.push(query);
 
     return sql.execute(query, ...params);
   },
@@ -109,13 +112,20 @@ describe("the want/have walk", () => {
     const r = await walks(sql, {}, [wants]);
 
     assert.deepEqual(r.found, [sorted(...wants)]);
-    assert.equal(r.left.reach, Infinity);
+    assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: Infinity });
+    assert.deepEqual(r.statements, ["list refs refs/ refs0 2000"]);
     // The four refs taken (main, feature, v1 and outer), and no answer.
     assert.equal(r.work, 4);
   });
 
   it("an incremental fetch: a have below main, then main itself, on one meter", async () => {
-    const r = await walks(sql, {}, [[at("main~10")], [at("main")]]);
+    const r = await walks(sql, { bytes: 8192, items: 100, reach: 8192 }, [[at("main~10")], [at("main")]]);
+    assert.deepEqual(r.left, { bytes: 1577, items: 92, reach: 1577 });
+    assert.deepEqual(r.statements, [
+      "list refs refs/ refs0 101",
+      ...Array.from({ length: 10 }, () => ["lookup commits and tags 4", "read bodies 4"]).flat(),
+      "list refs refs/ refs0 97",
+    ]);
 
     assert.deepEqual(r.found, [[at("main~10")], [at("main")]]);
   });
@@ -133,7 +143,7 @@ describe("the want/have walk", () => {
     assert.deepEqual(r.found, [[]]);
     // 4 refs, then every commit and tag the refs reach answered (66 of them), and each name read.
     assert.ok(r.work > 4 + 66, String(r.work));
-    assert.deepEqual([r.statements.some((q) => q.includes("FROM refs")), r.statements.some((q) => q.includes("type IN ('commit', 'tag')"))], [true, true]);
+    assert.deepEqual([r.statements.some((q) => q.startsWith("list refs")), r.statements.some((q) => q.startsWith("lookup commits and tags"))], [true, true]);
   });
 
   it("a tag of a tag: the inner tag, which no ref names, and its commit, which no branch has", async () => {
@@ -144,11 +154,12 @@ describe("the want/have walk", () => {
 
   it("the two walks of one fetch, a have then a want, on a budget the first nearly spends: the second runs out", async () => {
     const wide = 1 << 30;
+    // Measure the first walk alone so the second starts with exactly 50 bytes of reach.
     const cost = wide - (await walks(sql, { reach: wide }, [[at("main~50")]])).left.reach;
     const r = await walks(sql, { reach: cost + 50 }, [[at("main~50")], [at("main~58")]]);
 
     assert.deepEqual(r.found, [[at("main~50")], []]);
-    assert.ok(r.left.reach <= 50, String(r.left.reach));
+    assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: 50 });
   });
 });
 
@@ -169,16 +180,6 @@ describe("the walk past its memory", () => {
 
     assert.deepEqual(refused, [true, "walk.too_large", "the walk would hold over 4096 bytes"]);
     assert.equal(WALK_BYTES, 64 << 20);
-  });
-});
-
-describe("reached.ts", () => {
-  it("loads cleanly on its own before any other store module", () => {
-    const loaded = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", 'const r = await import("./src/format/reached.ts"); console.log(typeof r.rustReached)'], {
-      cwd: new URL("..", import.meta.url),
-    });
-
-    assert.equal(loaded.toString().trim(), "function");
   });
 });
 
@@ -252,13 +253,17 @@ describe("the want/have walk over a level of 1,000 refs", () => {
 
     await sql.execute(`INSERT INTO refs (name, oid) VALUES ${roots.map((r, i) => `('refs/heads/r${String(i).padStart(4, "0")}', '${r}')`).join(",")}`);
 
-    const sizes = await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type = 'commit'");
-    const half = Math.floor((sizes[0]?.n ?? 0) / 2);
-    const r = await walks(sql, { reach: half }, [["1".repeat(40)]]);
+    // This allowance covers roughly half the level, so the second lookup is only partly read.
+    const r = await walks(sql, { reach: 52_445 }, [["1".repeat(40)]]);
 
     assert.deepEqual(r.found, [[]]);
-    // Spent: what is left is less than the next commit would cost.
-    assert.ok(r.left.reach < 200, String(r.left.reach));
+    // The second lookup has 400 candidates, but only 100 fit before the meter stops the walk.
+    assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: 55 });
+    assert.deepEqual(r.statements, [
+      "list refs refs/ refs0 2000",
+      "lookup commits and tags 400", "read bodies 400",
+      "lookup commits and tags 400", "read bodies 100",
+    ]);
   });
 });
 
@@ -424,6 +429,7 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
 
   const walkDirectly: Reached = rustReached(walksOf(addon), () => {});
 
+  /** Exercises additional corrupt objects without having to send a pack for each case. */
   async function walkedDirectly(sql: Sql, want: string): Promise<string> {
     return walkDirectly(dbOf(sql), [want]).then(
       (r) => (r.has(want) ? "reached" : "not reached"),

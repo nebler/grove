@@ -16,12 +16,33 @@ import { memorySql } from "./sqlite.js";
 const fetchDb = (sql: Sql) => dbOf(sql, meterOf({ bytes: 64 << 20, items: 100_000 }));
 
 async function chosen(sql: Sql, select: Selected, wants: string[], common: string[], opts: { includeTag: boolean; thin: boolean }) {
-  const p = await select(fetchDb(sql), wants, common, opts);
+  const statements: string[] = [];
+
+  const recording: Sql = {
+    execute: (query, ...params) => {
+      const width = query.match(/WHERE oid IN \(([?, ]+)\)/)?.[1]?.split(",").length;
+
+      const operation = query.includes("AND type = ?") ? `lookup ${String(params.at(-1))}`
+        : query.startsWith("WITH RECURSIVE") ? "expand parents"
+        : query.includes("FROM refs") ? "list tags"
+        : query.includes("FROM deltas") ? "lookup bases"
+        : query.includes("hex(z) AS zh") ? "read bodies"
+        : query.includes("FROM objects") ? "lookup objects" : query;
+
+      statements.push(width === undefined ? operation : `${operation} ${width}`);
+
+      return sql.execute(query, ...params);
+    },
+    transaction: (fn) => sql.transaction(fn),
+  };
+
+  const d = fetchDb(recording);
+  const p = await select(d, wants, common, opts);
   const entries: Entry[] = [...p.parts()].flat();
 
   p.close();
 
-  return { objects: p.objects, deltas: p.deltas, entries };
+  return { objects: p.objects, deltas: p.deltas, entries, statements, left: { bytes: d.meter.left("bytes"), items: d.meter.left("items"), reach: d.meter.left("reach") } };
 }
 
 describe("the choice of what a fetch sends", () => {
@@ -49,22 +70,47 @@ describe("the choice of what a fetch sends", () => {
 
   after(() => git.remove());
 
-  const cases: [string, () => [string[], string[], { includeTag: boolean; thin: boolean }]][] = [
-    ["a clone with include-tag", () => [[tip("main")], [], { includeTag: true, thin: false }]],
-    ["an incremental fetch, thin", () => [[tip("main")], [tip("main~10")], { includeTag: false, thin: true }]],
-    ["an incremental fetch, not thin, with include-tag", () => [[tip("main")], [tip("main~10")], { includeTag: true, thin: false }]],
-    ["a fetch of what the client has", () => [[tip("main~12")], [tip("main~3")], { includeTag: false, thin: true }]],
+  const incremental = [...Array<string>(10).fill("lookup objects 2"), ...Array<string>(12).fill("lookup objects 1"), "lookup objects 10"];
+  const tags = ["list tags", "lookup tag 2", "lookup tag 1"];
+
+  const cases = [
+    { what: "a clone with include-tag", want: "main", have: [], includeTag: true, thin: false, objects: 94, deltas: 29, bytes: 67_098_364, items: 99_998,
+      statements: ["expand parents", "lookup objects 30", "lookup objects 30", "lookup objects 1", ...tags, "lookup bases"] },
+    { what: "a thin incremental fetch", want: "main", have: ["main~10"], includeTag: false, thin: true, objects: 30, deltas: 9, bytes: 67_102_970, items: 100_000,
+      statements: [...incremental, "lookup bases"] },
+    { what: "a non-thin incremental fetch with include-tag", want: "main", have: ["main~10"], includeTag: true, thin: false, objects: 32, deltas: 9, bytes: 67_102_758, items: 99_998,
+      statements: [...incremental, ...tags, "lookup bases"] },
+    { what: "a fetch of what the client has", want: "main~12", have: ["main~3"], includeTag: false, thin: true, objects: 0, deltas: 0, bytes: 67_105_805, items: 100_000,
+      statements: Array<string>(9).fill("lookup objects 2") },
   ];
 
-  for (const [what, make] of cases) {
-    it(`${what}: plans the expected objects and deltas`, async () => {
-      const [wants, common, opts] = make();
-      const got = await chosen(sql, rustSelected(selectsOf(addon), () => {}), wants, common, opts);
+  const ids = (output: string): string[] => output.match(/^[0-9a-f]{40}(?= |$)/gm) ?? [];
 
-      assert.equal(got.entries.length, got.objects);
-      assert.equal(got.entries.filter((e) => e.base !== undefined).length, got.deltas);
-      // git stored the grown file's older copies as deltas of the newer: each pack but the empty one sends some.
-      assert.deepEqual([got.objects > 0, got.deltas > 0], what.includes("client has") ? [false, false] : [true, true]);
+  for (const { what, want, have, includeTag, thin, objects, deltas, bytes, items, statements } of cases) {
+    it(`${what} plans the expected pack and charges the meter in SQL order`, async () => {
+      const wants = [tip(want)];
+      const common = have.map(tip);
+      const got = await chosen(sql, rustSelected(selectsOf(addon), () => {}), wants, common, { includeTag, thin });
+      const expected = ids(git.run("rev-list", "--objects", ...wants, "--not", ...common));
+
+      // Both annotated tags peel to main~5, which these two include-tag requests send.
+      if (includeTag) expected.push(tip("v1"), tip("v1-again"));
+
+      assert.deepEqual(
+        { objects: got.objects, deltas: got.deltas, left: got.left, statements: got.statements },
+        { objects, deltas, left: { bytes, items, reach: Infinity }, statements },
+      );
+      assert.equal(got.entries.length, objects);
+      assert.equal(got.entries.filter((e) => e.base !== undefined).length, deltas);
+      assert.deepEqual(new Set(got.entries.map((e) => e.oid)), new Set(expected));
+
+      const available = new Set(thin && common.length ? ids(git.run("rev-list", "--objects", ...common)) : []);
+
+      for (const { oid, base } of got.entries) {
+        if (base !== undefined) assert.ok(available.has(base), `${oid} needs base ${base} before it can be read`);
+
+        available.add(oid);
+      }
     });
   }
 });
@@ -133,6 +179,7 @@ describe("the driver frees its selection and its plan", () => {
       };
     };
 
+    /** A database that refuses the statement named by `match`. */
     const failingAt = (match: string): Sql => ({
       execute: (query, ...params) => (query.includes(match) ? Promise.reject(new Error("the database failed")) : sql.execute(query, ...params)),
       transaction: (fn) => sql.transaction(fn),
