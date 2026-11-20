@@ -83,7 +83,9 @@
 //! Memory: every id, object, name, verdict and queue the walk holds is counted against
 //! [`Limits::max_bytes`], and past it the walk is refused ([`WalkError::TooLarge`]). Not
 //! counted: the bodies handed in, and what [`crate::fsck::check`] holds while it checks one, which
-//! it frees before it returns.
+//! it frees before it returns. What it holds grows over the call's roots (every object met, each
+//! problem found, the text of each kept verdict handed in) until it forgets ([`Check::bytes`]
+//! says how much, for a binding to tell its host's collector).
 //!
 //! A root's verdict holds for a graph whose ids are the hashes of their bodies, which a driver
 //! that hashed what it stored gives: so no object reaches itself. Of ids that are not, no loop
