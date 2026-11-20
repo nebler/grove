@@ -2,7 +2,7 @@
 //! ([`thrown`], [`coded`], [`error`]), and the first catch, which keeps a panic from reaching
 //! Node ([`unwound`]).
 
-use super::js_spent;
+use super::requests::js_spent;
 use grove_format::pktline;
 use grove_format::{Blame, CodedError};
 use napi::{Env, Error, JsError, JsUnknown, Result, Status};
