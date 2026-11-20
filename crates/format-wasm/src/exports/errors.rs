@@ -1,6 +1,6 @@
-//! What the binding throws: every error made a JavaScript `Error` ([`thrown`], [`coded`],
-//! [`error`]), and an argument of the wrong type refused as napi's glue refuses one
-//! ([`bad_argument`]).
+//! What the binding throws: every error made a JavaScript `Error` (`thrown`, `coded`,
+//! `error`), and an argument of the wrong type refused as napi's glue refuses one
+//! (`bad_argument`).
 
 use super::requests::js_spent;
 use super::values::set;

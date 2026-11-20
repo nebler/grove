@@ -1,6 +1,6 @@
 // What garbage collection keeps: a walk from every ref over every commit, tree and tag, and then a
 // verdict on each stored object, a page at a time, as gc.ts pages through the tables. Two
-// implementations, which switch.ts chooses between: the TypeScript's (`tsMark`, `pointsAt` and
+// implementations, which switch/mark.ts chooses between: the TypeScript's (`tsMark`, `pointsAt` and
 // `reachable` moved here from gc.ts as they were), and a driver of the Rust's walk (`rustMark`, the
 // core's `walk::Reach` over everything through a binding's `ReachWalk`, whose `mark` is the core's
 // verdict), which reads what `reachable` reads, with the same queries. Nothing here imports a

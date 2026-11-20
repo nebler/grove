@@ -10,7 +10,7 @@ use std::fmt;
 /// Why a pack was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`]. A `u64`, so that a pack longer
+    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`](crate::pack::Limits::max_pack_bytes). A `u64`, so that a pack longer
     /// than a `usize` holds (4 GiB or more on wasm32, in a binding's caller's memory) is refused
     /// for its length as any other pack over its limit is.
     PackTooLarge { len: u64, max: usize },
@@ -18,7 +18,7 @@ pub enum ReadError {
     NotAPack,
     /// A version other than 2 or 3.
     UnsupportedVersion(u32),
-    /// It holds more entries than [`Limits::max_objects`].
+    /// It holds more entries than [`Limits::max_objects`](crate::pack::Limits::max_objects).
     TooManyObjects { count: u32, max: u32 },
     /// The trailing SHA-1 is not the SHA-1 of what comes before it.
     BadChecksum,
@@ -34,14 +34,14 @@ pub enum ReadError {
     /// An ofs-delta whose distance is 0: its base would be itself.
     DeltaOnItself { offset: usize },
     /// The entry at `offset`, or what it makes as a delta, is over
-    /// [`Limits::max_object_bytes`].
+    /// [`Limits::max_object_bytes`](crate::pack::Limits::max_object_bytes).
     ObjectTooLarge {
         offset: usize,
         size: u64,
         max: usize,
     },
     /// The entries, what the deltas make and the bases given come to more than
-    /// [`Limits::max_total_bytes`], `at` the entry or the base given that goes over.
+    /// [`Limits::max_total_bytes`](crate::pack::Limits::max_total_bytes), `at` the entry or the base given that goes over.
     TotalTooLarge { at: At, max: u64 },
     /// The zlib stream of the entry at `offset` cannot be read, or makes another size than its
     /// header says.
@@ -50,7 +50,7 @@ pub enum ReadError {
     Delta { offset: usize, error: DeltaError },
     /// Bytes between the last entry and the checksum, from `offset`.
     Junk { offset: usize },
-    /// The bases deltas still need are over [`Limits::max_base_bytes`], `at` the entry whose
+    /// The bases deltas still need are over [`Limits::max_base_bytes`](crate::pack::Limits::max_base_bytes), `at` the entry whose
     /// object, or the base given, would be held.
     BasesTooLarge { at: At, max: usize },
     /// No memory could be had for `size` bytes: the host's limit, not the pusher's fault, so
@@ -66,9 +66,9 @@ pub enum ReadError {
     /// `deltas` deltas whose bases never appeared, the first of them at `offset`: an ofs-delta
     /// pointing at no entry, or deltas in a cycle.
     Unresolved { offset: usize, deltas: usize },
-    /// [`Reader::give_base`] or [`Reader::no_base`] was called when no base was asked for.
+    /// [`Reader::give_base`](crate::pack::Reader::give_base) or [`Reader::no_base`](crate::pack::Reader::no_base) was called when no base was asked for.
     UnaskedBase,
-    /// [`Reader::give_base`] was given another object than the one asked for.
+    /// [`Reader::give_base`](crate::pack::Reader::give_base) was given another object than the one asked for.
     WrongBase { asked: ObjectId, given: ObjectId },
 }
 

@@ -131,7 +131,7 @@ impl PackIngest {
     }
 
     /// Frees the reader and its copy of the pack now. Every later call but `charged`, `close`
-    /// too, throws [`Fault::Closed`]'s code. A reader thrown away is closed without complaint.
+    /// too, throws `Fault::Closed`'s code. A reader thrown away is closed without complaint.
     pub fn close(&self) -> Result<(), JsValue> {
         let _call = Call::enter()?;
 

@@ -402,7 +402,7 @@ impl Reader {
     /// ([`Limits::max_base_bytes`]), and then it is hashed: a base that is another object than
     /// the one asked for fails the read ([`ReadError::WrongBase`]), since it would otherwise be
     /// recorded as a stored delta's base and corrupt the packs sent later. The checks that need
-    /// only its length come before the hash, so that [`Reader::give_base_filled`], which has no
+    /// only its length come before the hash, so that `Reader::give_base_filled`, which has no
     /// bytes until it has made room for them, answers as this does.
     ///
     /// # Errors

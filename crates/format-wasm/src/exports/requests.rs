@@ -31,7 +31,7 @@ pub fn body_reach(bound: &JsValue) -> Result<f64, JsValue> {
 /// command `{ old, new, text, name }`, as the addon makes it, each value made from the core's
 /// reading of this call's copy of the body, with nothing kept between. What the reading counted
 /// is written into `counted` as soon as the core returns, before any JavaScript value is made
-/// ([`tell`]).
+/// (`tell`).
 #[wasm_bindgen(js_name = readPush)]
 pub fn read_push(
     bound: &JsValue,

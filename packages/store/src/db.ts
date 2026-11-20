@@ -92,7 +92,7 @@ export class Db {
   }
 
   /**
-   * This database seen through `wrap`, charged to `meter`: for GROVE_FORMAT=both (format/switch.ts),
+   * This database seen through `wrap`, charged to `meter`: for GROVE_FORMAT=both (format/switch/walk.ts, switch/check.ts),
    * whose second reading must neither charge the request again nor see a database that a write has
    * changed since the first.
    */

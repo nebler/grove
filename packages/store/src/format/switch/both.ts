@@ -1,5 +1,5 @@
 // What `both` compares with: the differences it counts, what a call answered, and how one
-// synchronous call is run twice and compared (switch.ts's head says when).
+// synchronous call is run twice and compared (switch/mode.ts's head says when).
 import { createHash } from "node:crypto";
 import type { ObjectType } from "../objects.js";
 

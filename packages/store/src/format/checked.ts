@@ -1,6 +1,6 @@
 // The check before a ref moves: whether everything its new target reaches is there, of the type
 // whatever names it says, and well formed by git's strict checks, its .gitmodules and
-// .gitattributes too. Two implementations, which switch.ts chooses between: the TypeScript's
+// .gitattributes too. Two implementations, which switch/check.ts chooses between: the TypeScript's
 // (`tsChecks`, moved here from connected.ts as it was: `walkGraph`, `visit`, `settle`,
 // `nameProblem` and `checkSpecial`), and a driver of the Rust's (`rustChecks`, the core's
 // `walk::Check` through a binding's `CheckWalk`), which issues the same reads in the same order

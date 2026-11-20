@@ -71,7 +71,7 @@ fn callers(e: JsValue) -> JsValue {
     e
 }
 
-/// The address of [`CALLER_ERROR_AT`] in the module's memory, where the loader reads it as a
+/// The address of `CALLER_ERROR_AT` in the module's memory, where the loader reads it as a
 /// little-endian `u32`: the same in every instance of the module.
 #[wasm_bindgen(js_name = callerErrorMark)]
 pub fn caller_error_mark() -> Result<u32, JsValue> {

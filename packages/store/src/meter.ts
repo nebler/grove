@@ -49,7 +49,7 @@ export class Meter {
 
   /**
    * A meter of its own with this one's limits and what this one has left now: for a second
-   * reading under GROVE_FORMAT=both (format/switch.ts), which must not charge the request again,
+   * reading under GROVE_FORMAT=both (format/switch/check.ts), which must not charge the request again,
    * and whose refusal must say the request's limit in the request's words.
    */
   copy(): Meter {

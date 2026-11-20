@@ -1,6 +1,6 @@
-//! What the addon throws: its own errors ([`Fault`]), every error made a JavaScript `Error`
-//! ([`thrown`], [`coded`], [`error`]), and the first catch, which keeps a panic from reaching
-//! Node ([`unwound`]).
+//! What the addon throws: its own errors (`Fault`), every error made a JavaScript `Error`
+//! (`thrown`, `coded`, `error`), and the first catch, which keeps a panic from reaching
+//! Node (`unwound`).
 
 use super::requests::js_spent;
 use grove_format::pktline;

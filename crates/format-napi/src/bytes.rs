@@ -1,5 +1,5 @@
-//! Bytes in and out: JavaScript's read where they lie for one call ([`read`]), and the core's
-//! moved into a JavaScript `Uint8Array` ([`bytes`]).
+//! Bytes in and out: JavaScript's read where they lie for one call (`read`), and the core's
+//! moved into a JavaScript `Uint8Array` (`bytes`).
 
 use super::StdResult;
 use super::errors::Fault;

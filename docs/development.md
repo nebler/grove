@@ -24,18 +24,298 @@ npx tsx scripts/api.ts demo/hello artifactsLog '{"limit":5}'   # Cloudflare's re
 
 ## The Rust format layer in the server
 
-`packages/store/src/format/switch/mode.ts` chooses, by `GROVE_FORMAT` read once at start (and, unset, by whether the addon loads), which implementation of the format layer the store runs. Through it go `hashObject`; a push's reading of its pack, `ingestPack`; the checks a ref move makes of what it reaches and a path's name, `fsckObject`, `specialFiles`, `specialFileProblem` and `isDotGit`; what a client asks, a push's commands (`readPush`), a fetch's request under protocol v2 (`readFetchV2`, an ls-refs' prefixes matched against every ref at once through what it returns) and v0/v1 (`readFetchV1`), and a ref's name (`validRefName`, for every ref move, a push's or the file API's); what the server says it can do, `advertisement`; and every pkt-line the server writes, `pkt`, `sideband`, `FLUSH` and `DELIM`, a push's report among them; and a fetch's walk for which of its haves and wants the refs reach, `reached` (`format/reached.ts`: the TypeScript's, moved there from `select.ts` as it was, and the driver of the Rust's walk, `rustReached`), which `select.ts`'s `commonCommits` and `unreachable` call with their queries and their filters as before. And gc's marking of what it keeps, `mark` (`format/marked.ts`: the TypeScript's, `pointsAt` and `reachable` moved there from `gc.ts` as they were, and the driver of the Rust's walk over everything, `rustMark`), which `gc.ts`'s `collectGarbage` asks the verdict on each page of the objects, the deltas and the quarantine as it pages them. And a push's check before its refs move, `checks` (`format/checked.ts`: the TypeScript's, `walkGraph`, `visit`, `settle`, `nameProblem` and `checkSpecial` moved there from `connected.ts` as they were, and the driver of the Rust's check, `rustChecks`), which `refs.ts`'s `moveRefs` makes once a call and asks of each move in turn; `connected.ts` keeps the storage both read and keep (`storeOf`: the push's own objects, `PushedObjects`; the lookups; the verdicts kept on special files, their `INSERT` and the record of the mode whose they are) and `publish`. Every caller in `packages/store/src` imports these from the switch: outside `src/format/`, nothing imports `pktline.ts`; `git-http.ts` imports only types from `request.ts` (the TypeScript's reading of requests and its advertisement, moved there from `git-http.ts` as they were), and `refs.ts` only `MAX_REF_NAME` and `overBytes` from `refname.ts` (the TypeScript's ref name check, moved there from `refs.ts`, which imports the switch). The mode changes who reads and checks, not when: a push stores its objects in quarantine as it reads the pack, and the walk that decides whether a ref may move checks the objects it reaches.
+The store's format layer exists twice:
 
-- unset, or empty (the default): the Rust, as under `rust`, if the addon (`crates/format-napi`, built by `scripts/build-addon.sh`) loads. If it is not there at all, as in a clone where nobody built it or on a machine with no Rust (Node's `MODULE_NOT_FOUND` for the addon's file), the TypeScript, as under `ts`, and grove says so once at start (below). If it is there and does not load (built for another machine, or cut short), starting fails at once, as under `rust`: a broken deployment does not go on as the other implementation, which answers 87 inputs otherwise, with a warning for its only sign. A checkout runs whatever addon is beside it, with no check that it was built from the crates as they are: after a change under `crates/`, build it again (`scripts/dev.sh` always does, on the server). Where the addon is not there, grove says so once at start: a Node warning with the code `GROVE_FORMAT_FALLBACK` (`GROVE_FORMAT is unset and the addon is not built: the format layer is the TypeScript. …`), and its start line ends `format ts: the addon is not built` where it would end `format rust (the default)`. The mode in force and why is switch/mode.ts's `inForce` (`{ mode, why }`, `why` being `chosen`, `default` or `fallback` with its `cause`), which the store exports with `formatShown`, the start line's words for it; code and tests ask it, never `GROVE_FORMAT`.
-- `ts`: the TypeScript. The addon is never loaded. gc does what it did before its marking went through the switch, but for two things: `GcResult.reachable` (and the "gc done" log) counts the stored objects kept, not the ids the walk met, since a marking hands back verdicts on stored rows and no set of ids; and the page of objects gc reads also reads each row's `type`, which the Rust's `mark` needs and the TypeScript's ignores.
-- `rust`: the Rust crate through its Node addon, `crates/format-napi`. If the addon does not load, starting fails at once and says to run the build script, where unset would fall back.
-- `both`: both run and the Rust's answer is used. Each difference (another value, or one throws and the other does not) is counted, the last 100 are kept in `differences` (exported by switch.ts), and each is logged once as a Node warning with the code `GROVE_FORMAT_DIFFERENCE`. A difference is never thrown. A pack is read by the Rust, whose objects are stored, then by the TypeScript, which stores nothing, is charged to a meter of its own, and is given as bases only those the Rust's reading was given (the store's lookup, which charges the request, is never called for it); the two must agree, object by object and as often as each comes (a pack may hold one object twice), on its id, type and size, its delta's base, size and bytes, the object its body inflates to and the inflated bytes handed on for the push's graph check (a commit's, a tree's or a tag's; none from the Rust for a blob), and on the count, or both refuse the pack, for a limit or not alike; and the objects each says came whole (`whole`: the Rust's from the core's `Arrival::Whole`, the TypeScript's an entry that was not a delta) must be the same, by id and body byte for byte, as often as each came, a body either hands on more often than the other being a difference. A resolved delta's body is compared by what it inflates to, not by its bytes (two deflaters), and its stream must take the whole body (zlib alone ignores bytes after it, which the store would keep and send on); a refusal's wording is not compared, and nothing is compared when the store's own sink or lookup throws. A check must agree on the verdict and on the text, where the TypeScript's adds no input after the Rust's (`bad mode 100645` and `bad mode` agree). A request is read by both, the TypeScript charging a copy of what the request's meter had left; the two must charge the same items and bytes, whether they read it or refuse it, and agree field by field (a push's commands, their ids, the bytes of their names and their text, and where the pack begins; a fetch's command, wants, haves and flags, which refs an ls-refs wants, as each asks; a v0/v1 fetch's wants, its negotiation (done, pending or absent), `ofs-delta` and framing), or both refuse it, for a limit or not alike; a refusal's wording is not compared. The advertisement, each pkt-line, each chunk's side-band packets and the flush and delim must be the same bytes. A fetch's want/have walk is walked by the Rust, on the request's meter, then by the TypeScript, on a meter of its own with what the request's had left before the Rust's walk, so that the request is charged once; the TypeScript's is answered by the database as the Rust's was (the switch keeps each statement's rows as the Rust's walk got them, and gives them again for the same statement and parameters), so that a write that lands between the two walks (a commit, a ref moved) is no difference, but for the statements that read bodies by id, which run again: an object's bytes are its id's, and gc, the one that deletes, waits for the lock a request holds a share of. What it keeps of those rows is bounded by `REPLAY_BYTES` in switch/walk.ts, 32 MiB (64 bytes a row, and 8 bytes and the length of its text a value), so that a walk of a large history (a want on a deleted branch: of the order of a million rows) does not hold 100 to 200 MiB outside every limit on a server that runs `both`: past it the rows are dropped, the TypeScript's walk is not run for that request, and one Node warning with a code of its own, `GROVE_FORMAT_UNCOMPARED`, says the walk was too large to compare; it is not a difference, and is not counted with them. The two must reach the same targets and leave the same on every counter of the meter (`bytes`, `items`, `reach`), or both refuse, for a limit or not alike.
-  gc's marking is the one call whose answer under `both` is not the Rust's: both mark the same database, one after the other (gc holds the repository's lock alone, so no write lands between the two and nothing is replayed), and each row's verdict is the two's where they agree; where they do not, the row is kept as it is, neither deleted nor taken out of quarantine (`bothMark` in switch/mark.ts; a row left in quarantine leaves the repository needing a gc, so the next gc compares again). So gc deletes only what both call dead and takes out of quarantine only what both call live. It is the stricter answer, not the Rust's, because gc is the one call that deletes: a wrong answer anywhere else refuses a request or sends what was asked, and the next request asks again, but an object gc deletes is gone. Each live set is closed under what its own walk reads an object to name, so their union is: no object kept loses what either reading says is below it. Every row the two disagree on is counted, and one gc is one difference at most: when the marking is closed, how many rows each keeps that the other deletes and the first 20 ids of each (only those are held, not the whole set, which can be a subtree); a marking that throws, as its walk runs or as a page is asked, is thrown, and gc deletes nothing; where only one side threw, the gc's difference says so, and, if it threw as a page was asked, carries the rows each kept until then. Both live sets are held at once until gc has paged the three tables: the TypeScript's `Set` (about 82 bytes an id, measured) beside the Rust's walk (about 31), so about 108 MiB for a million objects, a quarter of it the Rust's, beside the rows a page reads.
-  A push's check is the second call whose answer under `both` is not the Rust's (`bothChecks` in switch/check.ts): for each move the TypeScript checks first, on a copy of the request's meter (its limits and what it has left, `Meter.copy`), then the Rust on the request's meter, each on its own graph of the call; so the request is charged once. Neither writes a verdict on a special file as it checks: each says what it would keep, and once both have returned, a verdict is kept, in the Rust's words, only where both judged that file alike (both no problem, or both a problem); where they judged it otherwise, or only one judged it (a meter spent between), nothing is kept, so both judge it again at the next check and neither reads the other's verdict in place of the blob. A ref moves only if both say ok and agree on what the move came to: the verdict, the text, what leaves quarantine, whether the old target is reached, and what each meter has left. It is the stricter answer for the reason gc's is: the check's ok is what lets a ref name a graph, which a fetch then serves. Any difference in that is counted, refuses the move (with the Rust's text where it refused, the TypeScript's where it alone did, and `the TypeScript's and the Rust's checks differ` where both said ok: nothing leaves quarantine, so no object is published without what it names), and both graphs are forgotten, so that a later move of the call reads again what one met and the other did not. Where both refuse alike, the pusher is told the Rust's text. A refusal that differs only in the input the TypeScript names after the problem (the table of words below) is not a difference: it is logged with a code of its own, `GROVE_FORMAT_WORDING`, not counted, and the graphs are kept. A check that throws (the storage's error) is thrown, and fails the call.
-  A verdict kept on a special file is the judgement of one mode's checks, and the store records which: one row of `meta`, `verdictsBy`, names the mode (`ts`, `rust` or `both`) whose checks kept the verdicts in `special`. A check reads kept verdicts only through `connected.ts`'s `storeOf`, made for the mode of the call's checks (`Checks.mode`; the switch's checks are those of `inForce.mode`), and before the first read of a move's check that has special files to judge it reads that row: where the row names that mode, nothing more; where it names another, or is absent (every store written before the row), it deletes every kept verdict (`DELETE FROM special`) and writes the mode, in the push's transaction, so a push that fails leaves both as they were. The new mode then judges each special file again as it meets it, charged to that push, and keeps its own verdicts as before (under `both`, only where both agree). So a store that changes mode trusts nothing the mode before kept, in every order: under `ts` after the Rust, a `.gitmodules` the Rust took and the TypeScript refuses (the `.gitmodules` rows of the table above) is read again and refused; under the Rust after `ts`, the reverse is read again and taken; under `both` after either, the TypeScript and the Rust both judge it, and where they differ the move is refused and counted; and any mode after `both` judges again too, although `both` kept only what both agreed on, since those verdicts are in the Rust's words and one rule is simpler to hold (`checked.test.ts`, "a store that changes mode judges its special files again"). Its cost: one read of the row a move whose check has special files to judge (none for a move without), and once a change of mode, a delete and a write. Nothing for an operator to do.
-- Any other value: starting fails, naming the three.
+- **The Rust**: the crate `crates/format` (the core), which the store calls through its Node addon, `crates/format-napi`. It is the default.
+- **The TypeScript**: the store's own implementation, in `packages/store/src/format/`.
 
-Through the addon, a pack is read by the core's `pack::Ingest` (the addon's `PackIngest`), in steps whose objects cost at most 8 MiB, a store transaction's worth (receive.ts's `BATCH_BYTES`), counting each object's bytes kept and its size inflated, for a commit, a tree or a tag that came whole the copy of its bytes handed on, and for a delta's result the buffer it is deflated into (`deflate_bound` of its size), but not a delta's instructions inflated, held while it is applied, which the per-file limit bounds and the meter is charged; the reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one of them at a time. The first pass, in the constructor, is one uninterrupted stretch that grows with the pack: 567 to 571 ms for a pack of 35.0 MiB and 25,915 objects (fern's history, a release build on an Apple M4 Pro, 2026-11-19, three runs), against 601 to 702 ms for the TypeScript's longest. The core deflates a resolved delta's result at level 2, where the TypeScript uses zlib's level 1: `flate2`'s pure-Rust backend at level 1 stored 9 to 12 percent more than zlib (fern's history and grove's, all of it in those bodies), at level 2 0.7 and 1.3 percent less, for about 0.2 s more on that 2.3 s read (2026-11-19). The reading closes its `PackIngest` on every path, and the core drops its copy of the pack as soon as the read ends. Its limits are the store's:
+The core has a second binding, the WebAssembly binding, which nothing imports yet and `GROVE_FORMAT` does not choose ([below](#the-webassembly-binding)).
+
+`packages/store/src/format/switch/mode.ts` chooses which implementation the store runs. It reads `GROVE_FORMAT` once, at start. When `GROVE_FORMAT` is unset, it chooses by whether the addon loads. The value it settles on is the mode in force. Every caller in `packages/store/src` imports the format layer's calls from the switch, `packages/store/src/format/switch.ts` ([what goes through it](#what-goes-through-the-switch)).
+
+The mode changes who reads and checks, not when. A push stores its objects in quarantine as it reads the pack. Quarantine is where a pushed object waits, unpublished, until a check lets a ref name it; garbage collection (gc) also takes out of quarantine what it finds live. The walk that decides whether a ref may move checks the objects it reaches.
+
+### Choosing one: `GROVE_FORMAT`
+
+- **Unset, or empty (the default):** the Rust, as under `rust`, if the addon loads. The addon is `crates/format-napi`, built by `scripts/build-addon.sh`.
+  - If the addon is not there at all, the store runs the TypeScript, as under `ts`, and grove says so once at start. This is the case in a clone where nobody built it, or on a machine with no Rust (Node's `MODULE_NOT_FOUND` for the addon's file).
+  - If the addon is there and does not load (built for another machine, or cut short), starting fails at once, as under `rust`. Falling back there would leave a broken deployment running as the other implementation, which answers 87 inputs otherwise, with a warning for its only sign.
+- **`ts`:** the TypeScript. The addon is never loaded. gc does what it did before its marking went through the switch, but for two things:
+  - `GcResult.reachable` (and the "gc done" log) counts the stored objects kept, not the ids the walk met. A marking hands back verdicts on stored rows, and no set of ids.
+  - The page of objects gc reads also reads each row's `type`. The Rust's `mark` needs it; the TypeScript's ignores it.
+- **`rust`:** the Rust crate through its Node addon, `crates/format-napi`. If the addon does not load, starting fails at once and says to run the build script. (Unset would fall back here.)
+- **`both`:** both run, and the Rust's answer is used, with two exceptions (gc's marking and a push's check). Each difference between the two is counted and logged. [How `both` compares the two](#how-both-compares-the-two) says what it compares.
+- **Any other value:** starting fails, naming the three.
+
+Where the addon is not there, grove says so once at start:
+
+- a Node warning with the code `GROVE_FORMAT_FALLBACK` (`GROVE_FORMAT is unset and the addon is not built: the format layer is the TypeScript. …`);
+- its start line ends `format ts: the addon is not built`, where it would end `format rust (the default)`.
+
+The mode in force and why is `inForce` in `switch/mode.ts`: `{ mode, why }`, where `why` is `chosen`, `default` or `fallback` with its `cause`. The store exports it with `formatShown`, the start line's words for it. Code and tests ask `inForce`, never `GROVE_FORMAT`.
+
+### Building the addon
+
+A checkout runs whatever addon is beside it. Nothing checks that it was built from the crates as they are. After a change under `crates/`, build it again (`scripts/dev.sh` always does, on the server).
+
+- `scripts/build-addon.sh [--release]` builds the addon with cargo alone (no Node needed). It copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it.
+- `scripts/build-addon.sh --counting` builds a debug addon with feature `counting`, whose Rust allocations are counted, to `crates/format-napi/grove-format-counting.node`. It is for one test (`crates/format-napi/test/allocations.test.ts`). It leaves the ordinary addon as it is. `cargo clippy -p grove-format-napi --all-targets --features counting` lints it.
+- The `.node` files are not committed.
+- On the server, `GROVE_FORMAT=rust` or `both` given to `scripts/dev.sh` builds the addon there, in a Rust container, before grove starts. It passes the mode into grove's container.
+
+The benchmarks are listed [below](#benchmarks).
+
+## Checks
+
+- **`pnpm check`:** strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests.
+  - `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions.
+  - Real git is the oracle for hostile objects, names and trees.
+  - The unit tests include the bindings' shared suite (`test/bindings`). Each of its files runs once for each binding that is built: the addon (`scripts/build-addon.sh`) and the WebAssembly binding (`scripts/build-wasm.sh`). `test/bindings/interface.test.ts` says which it skipped and why.
+  - `GROVE_BINDING=napi` or `wasm` runs the shared suite against that one binding alone, which must then be built. `pnpm --filter grove-format-napi test` and `pnpm --filter grove-format-wasm test` do so.
+  - Each binding's own tests (`crates/format-napi/test`, `crates/format-wasm/test`) skip, saying so, until it is built. The count of what a step allocates skips until `scripts/build-addon.sh --counting` has built its addon. The trap skips until `scripts/build-wasm.sh --trapping` has built its module.
+- **The three modes:** with the addon built, run all three.
+  - `pnpm check` runs the suite through the Rust (the default).
+  - `GROVE_FORMAT=ts pnpm test` runs the whole suite through the TypeScript.
+  - `GROVE_FORMAT=both pnpm test 2>&1 | tee /dev/stderr | grep -ac GROVE_FORMAT_DIFFERENCE` runs it through both (`-a`: the output of the tests of hostile input holds bytes that make `grep` take it for binary and count nothing). The count of differences printed last must be 87: one for each row of the [tables of differences](#where-the-rust-and-the-typescript-differ), and nothing else. (The [table of words](#where-only-the-words-differ) is logged as `GROVE_FORMAT_WORDING`, not counted.)
+  - Without the addon, `pnpm check` runs through the TypeScript (the fallback), and the tests that need the addon skip, saying so.
+- **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Three of them read a file that a script writes:
+  - the test of git's deltas reads one that `pnpm tsx packages/store/scripts/delta-vectors.ts` writes;
+  - the test of the TypeScript's verdicts, one that `pnpm tsx packages/store/scripts/check-vectors.ts` writes;
+  - the test of the TypeScript's verdicts on pushes' graphs, one that `GROVE_FORMAT=ts pnpm tsx packages/store/scripts/connect-vectors.ts` writes. That script refuses to run under the Rust, whose checks it would then record.
+- **32 bits and the lints:**
+  - `cargo check --target wasm32-unknown-unknown -p grove-format` checks that the core builds for wasm32, where `usize` is 32 bits.
+  - `cargo build --tests --target wasm32-unknown-unknown -p grove-format` checks that its tests build there. It is a build because `cargo check` does not report a constant that overflows there.
+  - `cargo clippy --all-targets` holds the core to the lints in its `Cargo.toml`.
+  - `cargo clippy --target wasm32-unknown-unknown -p grove-format-wasm` lints the WebAssembly binding, whose exports are built for wasm32 alone.
+- **`cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors`:** the Rust tests that need no git, run under [wasmtime](https://wasmtime.dev), where a `usize` is 32 bits.
+- **`crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
+  - `pack` feeds the pack reader packs real git made, choosing the caller's answers too. It checks each object's encoding against the pack.
+  - `ingest` reads the same packs with the reader alone, and with `Ingest` at a budget it chooses, lent the pack and its bases and filled in by the caller (`new_filled`, `give_base_filled`). It checks that they hand on the same objects and end alike, and that the two `Ingest`s charge alike.
+  - `roundtrip` writes objects with the writer and reads them back.
+  - `parsers` feeds deltas, pkt-lines, commits, tags, trees and zlib raw bytes.
+  - `checks` feeds the object checks and the request parsers raw bytes. It checks that an accepted tree is sorted and an accepted ref name clean.
+  - `reach` does one of two things. It drives the walk with answers it chooses, and checks what the walk hands out, refuses and reaches against a record of its own. Or it drives gc over a store it makes, as gc's driver drives it, and checks every verdict against a traversal of that store kept beside it: nothing it reaches is called dead, nothing else is kept, and a stored commit, tree or tag it reaches only as a file is refused.
+- **`cargo deny check advisories`:** the crates in `Cargo.lock` against the RustSec advisory database (`deny.toml`). Run it when the lock file changes and before a release.
+- **`scripts/e2e.sh`:** real git and curl against a running instance, including a push stopped at a hook and a server killed during it.
+  - Its first line names the commit and the format layer in force, from grove's start line (`format rust (the default)`, `format ts: the addon is not built`). Its memory bound follows that mode.
+  - Under `both`, its last check fails if grove logged any difference but the two the run sends on purpose: a push from a shallow clone and a ref name that is not UTF-8, two rows of the [tables of differences](#where-the-rust-and-the-typescript-differ). They are counted from the run's start.
+  - The recorded result is [e2e-result.txt](../e2e-result.txt).
+- **On a server, with Podman:** set `GROVE_HOST` for SSH and run `scripts/selfhost.sh` once.
+  - Then `SELFHOST=1 scripts/dev.sh` builds the addon on the server and runs the Rust, the default. `GROVE_FORMAT=ts` runs the TypeScript; `GROVE_FORMAT=both` runs the Rust beside it. Its last line says the format layer in force.
+  - Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server. `BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once.
+- **`scripts/perf.sh`:** compares an isolated instance with plain git. See [the method and rerun instructions](perf.md).
+
+### What the core holds
+
+- git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading and writing packs;
+- the checks `git fsck --strict` makes of objects and special files;
+- the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
+- the walk that finds what the refs reach (`walk::Reach`). It is a state machine the caller answers with the objects it looks up. A fetch's want/have walk calls it through the bindings ([below](#a-fetchs-walk));
+- gc's verdict on each stored object once the walk over everything is done (`Reach::mark`, [gc's marking](#gcs-marking));
+- the check a push makes before a ref moves: that everything its new target reaches is there and well formed (`walk::Check`, [a push's check](#a-pushs-check), driven the same way).
+
+The server runs the core unless `GROVE_FORMAT` is `ts` or the addon is not built ([above](#choosing-one-grove_format)).
+
+## How `both` compares the two
+
+Under `both`, both implementations run and the Rust's answer is used. The two exceptions are gc's marking and a push's check, below. This section says only what `both` adds; what each call does in the ordinary modes is in [Each call's path through the switch](#each-calls-path-through-the-switch).
+
+A difference is another value, or one side throwing where the other does not.
+
+- Each difference is counted.
+- The last 100 are kept in `differences` (in `switch/both.ts`, exported by `switch.ts`).
+- Each is logged once, as a Node warning with the code `GROVE_FORMAT_DIFFERENCE`.
+- A difference is never thrown.
+
+A request's meter (`meter.ts`) counts what the request has spent against its limits, on three counters: `bytes`, `items` and `reach`.
+
+### The pack
+
+The Rust reads the pack first, and its objects are stored. Then the TypeScript reads it. The TypeScript's reading:
+
+- stores nothing;
+- is charged to a meter of its own;
+- is given as bases only those the Rust's reading was given. The store's lookup, which charges the request, is never called for it.
+
+The two must agree object by object, and as often as each comes (a pack may hold one object twice), on:
+
+- its id, type and size;
+- its delta's base, size and bytes;
+- the object its body inflates to;
+- the inflated bytes handed on for the push's graph check (a commit's, a tree's or a tag's; none from the Rust for a blob);
+- and the count.
+
+Or both must refuse the pack, for a limit or not alike.
+
+The objects each says came whole (`whole`) must be the same, by id and body byte for byte, as often as each came. The Rust's are those of the core's `Arrival::Whole`; the TypeScript's, each entry that was not a delta. A body that either hands on more often than the other is a difference.
+
+- A resolved delta's body is compared by what it inflates to, not by its bytes, because there are two deflaters.
+- Its stream must take the whole body. zlib alone ignores bytes after it, which the store would keep and send on.
+- A refusal's wording is not compared.
+- Nothing is compared when the store's own sink or lookup throws.
+
+### The object checks
+
+A check must agree on the verdict and on the text. The comparison ignores input that the TypeScript's text adds after the Rust's: `bad mode 100645` and `bad mode` agree.
+
+### Requests and the lines the server writes
+
+Both read each request. The TypeScript charges a copy of what the request's meter had left. The two must charge the same items and bytes, whether they read the request or refuse it. They must agree field by field, as each asks:
+
+- a push's commands, their ids, the bytes of their names and their text, and where the pack begins;
+- a fetch's command, wants, haves and flags, and which refs an ls-refs wants;
+- a v0/v1 fetch's wants, its negotiation (done, pending or absent), `ofs-delta` and framing.
+
+Or both must refuse it, for a limit or not alike. A refusal's wording is not compared.
+
+The advertisement, each pkt-line, each chunk's side-band packets, and the flush and delim must be the same bytes.
+
+### The fetch's walk, replayed
+
+A fetch's walk is its want/have walk: what of its haves and wants the refs reach.
+
+1. The Rust walks it, on the request's meter.
+2. The TypeScript walks it, on a meter of its own, given what the request's meter had left before the Rust's walk. So the request is charged once.
+
+The database answers the TypeScript's walk as it answered the Rust's. The switch keeps each statement's rows as the Rust's walk got them, and gives them again for the same statement and parameters. So a write that lands between the two walks (a commit, a ref moved) is no difference. The exception is the statements that read bodies by id, which run again. That is safe: an object's bytes are its id's, and gc, the one that deletes, waits for the lock a request holds a share of.
+
+What the switch keeps of those rows is bounded by `REPLAY_BYTES` in `switch/walk.ts`: 32 MiB, counting 64 bytes a row, and 8 bytes and the length of its text a value. Without it, a walk of a large history (a want on a deleted branch: of the order of a million rows) would hold 100 to 200 MiB outside every limit on a server that runs `both`. Past the bound:
+
+- the rows are dropped;
+- the TypeScript's walk is not run for that request;
+- one Node warning with a code of its own, `GROVE_FORMAT_UNCOMPARED`, says the walk was too large to compare. It is not a difference, and is not counted with them.
+
+The two must reach the same targets and leave the same on every counter of the meter (`bytes`, `items`, `reach`). Or both must refuse, for a limit or not alike.
+
+### gc's marking: deleted only where both agree
+
+gc's marking is the one call whose answer under `both` is not the Rust's. Both mark the same database, one after the other. gc holds the repository's lock alone, so no write lands between the two, and nothing is replayed.
+
+Each row's verdict is the two's where they agree. Where they do not, the row is kept as it is: neither deleted nor taken out of quarantine (`bothMark` in `switch/mark.ts`). A row left in quarantine leaves the repository needing a gc, so the next gc compares again. So gc deletes only what both call dead, and takes out of quarantine only what both call live.
+
+It is the stricter answer, not the Rust's, because gc is the one call that deletes. A wrong answer anywhere else refuses a request or sends what was asked, and the next request asks again. An object gc deletes is gone.
+
+Each live set is closed under what its own walk reads an object to name, so their union is too. No object kept loses what either reading says is below it.
+
+Every row the two disagree on is counted, and one gc is one difference at most. When the marking is closed, the difference gives how many rows each keeps that the other deletes, and the first 20 ids of each. Only those ids are held, not the whole set, which can be a subtree.
+
+A marking that throws, as its walk runs or as a page is asked, is thrown, and gc deletes nothing. Where only one side threw, the gc's difference says so. If it threw as a page was asked, the difference carries the rows each kept until then.
+
+Both live sets are held at once until gc has paged the three tables. The TypeScript's `Set` takes about 82 bytes an id (measured), beside the Rust's walk at about 31. That is about 108 MiB for a million objects, a quarter of it the Rust's, beside the rows a page reads.
+
+### A push's check: a ref moves only where both agree
+
+A push's check is the second call whose answer under `both` is not the Rust's (`bothChecks` in `switch/check.ts`). For each move:
+
+1. The TypeScript checks first, on a copy of the request's meter (its limits and what it has left, `Meter.copy`).
+2. Then the Rust checks, on the request's meter.
+
+Each checks on its own graph of the call. So the request is charged once.
+
+A kept verdict is a verdict on a special file that the store keeps (in the table `special`), so that a later check reads it in place of the blob. Neither check writes a verdict on a special file as it checks; each says what it would keep. Once both have returned, a verdict is kept, in the Rust's words, only where both judged that file alike (both no problem, or both a problem). Where they judged it otherwise, or only one judged it (a meter spent between), nothing is kept. Both then judge it again at the next check, and neither reads the other's verdict in place of the blob.
+
+A ref moves only if both say ok and agree on what the move came to:
+
+- the verdict;
+- the text;
+- what leaves quarantine;
+- whether the old target is reached;
+- what each meter has left.
+
+It is the stricter answer for the reason gc's is: the check's ok is what lets a ref name a graph, which a fetch then serves.
+
+Any difference in those is counted and refuses the move. The pusher is told:
+
+- the Rust's text, where the Rust refused;
+- the TypeScript's text, where it alone refused;
+- `the TypeScript's and the Rust's checks differ`, where both said ok. Nothing leaves quarantine, so no object is published without what it names.
+
+Both graphs are then forgotten, so that a later move of the call reads again what one met and the other did not.
+
+- Where both refuse alike, the pusher is told the Rust's text.
+- A refusal that differs only in the input the TypeScript names after the problem ([the table of words](#where-only-the-words-differ)) is not a difference. It is logged with a code of its own, `GROVE_FORMAT_WORDING`, and not counted, and the graphs are kept.
+- A check that throws (the storage's error) is thrown, and fails the call.
+
+### Kept verdicts when the mode changes
+
+A kept verdict is the judgement of one mode's checks, and the store records which. One row of `meta`, `verdictsBy`, names the mode (`ts`, `rust` or `both`) whose checks kept the verdicts in `special`.
+
+A check reads kept verdicts only through `connected.ts`'s `storeOf`. It is made for the mode of the call's checks (`Checks.mode`; the switch's checks are those of `inForce.mode`). Before the first read of a move's check that has special files to judge, it reads that row:
+
+- Where the row names that mode, nothing more happens.
+- Where it names another, or is absent (every store written before the row), it deletes every kept verdict (`DELETE FROM special`) and writes the mode. It does both in the push's transaction, so a push that fails leaves both as they were.
+
+The new mode then judges each special file again as it meets it, charged to that push. It keeps its own verdicts as before (under `both`, only where both agree).
+
+So a store that changes mode trusts nothing the mode before kept, in every order:
+
+- Under `ts` after the Rust, a `.gitmodules` the Rust took and the TypeScript refuses (the rows of [special files](#differences-special-files)) is read again and refused.
+- Under the Rust after `ts`, the reverse is read again and taken.
+- Under `both` after either, the TypeScript and the Rust both judge it. Where they differ, the move is refused and counted.
+- Any mode after `both` judges again too, although `both` kept only what both agreed on. Those verdicts are in the Rust's words, and one rule is simpler to hold (`checked.test.ts`, "a store that changes mode judges its special files again").
+
+Its cost: one read of the row for a move whose check has special files to judge (none for a move without), and once a change of mode, a delete and a write. There is nothing for an operator to do.
+
+## Each call's path through the switch
+
+### What goes through the switch
+
+Every caller in `packages/store/src` imports these from the switch, `switch.ts`. Each call's wiring is a module of `switch/`. Three of them are walks: each goes from the refs, or from a move's target, through the objects they name.
+
+| What | Through the switch | Wired in |
+| --- | --- | --- |
+| Hashing | `hashObject` | `switch/objects.ts` |
+| A push's reading of its pack | `ingestPack` | `switch/ingest.ts` |
+| The checks a ref move makes of what it reaches, and of a path's name | `fsckObject`, `specialFiles`, `specialFileProblem`, `isDotGit` | `switch/objects.ts` |
+| What a client asks: a push's commands | `readPush` | `switch/requests.ts` |
+| A fetch's request under protocol v2 (an ls-refs' prefixes are matched against every ref at once through what it returns) | `readFetchV2` | `switch/requests.ts` |
+| A fetch's request under v0/v1 | `readFetchV1` | `switch/requests.ts` |
+| A ref's name, for every ref move, a push's or the file API's | `validRefName` | `switch/requests.ts` |
+| What the server says it can do | `advertisement` | `switch/requests.ts` |
+| Every pkt-line the server writes, a push's report among them | `pkt`, `sideband`, `FLUSH`, `DELIM` | `switch/requests.ts` |
+| A fetch's walk: which of its haves and wants the refs reach | `reached` | `switch/walk.ts` |
+| gc's marking of what it keeps | `mark` | `switch/mark.ts` |
+| A push's check before its refs move | `checks` | `switch/check.ts` |
+
+The three walks each have a module of their own, which holds the TypeScript's walk and the driver of the Rust's:
+
+- **`reached`:** `format/reached.ts` holds the TypeScript's walk, moved there from `select.ts` as it was, and the driver of the Rust's walk, `rustReached`. `select.ts`'s `commonCommits` and `unreachable` call it with their queries and their filters, as before.
+- **`mark`:** `format/marked.ts` holds the TypeScript's marking (`pointsAt` and `reachable`, moved there from `gc.ts` as they were) and the driver of the Rust's walk over everything, `rustMark`. `gc.ts`'s `collectGarbage` asks it the verdict on each page of the objects, the deltas and the quarantine, as it pages them.
+- **`checks`:** `format/checked.ts` holds the TypeScript's check (`walkGraph`, `visit`, `settle`, `nameProblem` and `checkSpecial`, moved there from `connected.ts` as they were) and the driver of the Rust's check, `rustChecks`. `refs.ts`'s `moveRefs` makes it once a call, and asks it of each move in turn.
+
+`connected.ts` keeps `publish`, and the storage both checks read and keep, `storeOf`:
+
+- the push's own objects, `PushedObjects`;
+- the lookups;
+- the verdicts kept on special files, their `INSERT`, and the record of the mode whose they are.
+
+Outside `src/format/`, nothing imports `pktline.ts`. Two files import a little from the TypeScript's own modules:
+
+- `git-http.ts` imports only types from `request.ts`. `request.ts` is the TypeScript's reading of requests and its advertisement, moved there from `git-http.ts` as they were.
+- `refs.ts` imports only `MAX_REF_NAME` and `overBytes` from `refname.ts`. `refname.ts` is the TypeScript's ref name check, moved there from `refs.ts`, which imports the switch.
+
+### A push's pack
+
+Through the addon, the core's `pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (receive.ts's `BATCH_BYTES`). A step's cost counts:
+
+- each object's bytes kept, and its size inflated;
+- for a commit, a tree or a tag that came whole, the copy of its bytes handed on;
+- for a delta's result, the buffer it is deflated into (`deflate_bound` of its size).
+
+It does not count a delta's instructions inflated, held while it is applied. The per-file limit bounds those, and the meter is charged for them.
+
+The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one of them at a time. The first pass, in the constructor, is one uninterrupted stretch that grows with the pack. For a pack of 35.0 MiB and 25,915 objects (fern's history, a release build on an Apple M4 Pro, 2026-11-19, three runs), it took 567 to 571 ms, against 601 to 702 ms for the TypeScript's longest.
+
+The core deflates a resolved delta's result at level 2, where the TypeScript uses zlib's level 1. On fern's history and grove's (all of it in those bodies, 2026-11-19), `flate2`'s pure-Rust backend:
+
+- at level 1 stored 9 to 12 percent more than zlib;
+- at level 2 stored 0.7 and 1.3 percent less, for about 0.2 s more on that 2.3 s read.
+
+The reading closes its `PackIngest` on every path. The core drops its copy of the pack as soon as the read ends.
+
+#### Its limits
+
+Its limits are the store's:
 
 | Core (`Limits`) | Store |
 | --- | --- |
@@ -45,35 +325,394 @@ Through the addon, a pack is read by the core's `pack::Ingest` (the addon's `Pac
 | `max_total_bytes` | what the request's meter (meter.ts) has left of `bytes`; Infinity, or anything over 2^53 - 1, is 2^53 - 1 |
 | `max_base_bytes` | pack-read.ts's `BASE_BYTES`, 256 MiB |
 
-A store's setting that is a fraction is floored first (every size and count it is compared with is a whole number, so 2.5 bytes allows what 2 does); a negative or NaN one is left for the addon to refuse (`napi.bad_number`).
+A store's setting that is a fraction is floored first. Every size and count it is compared with is a whole number, so 2.5 bytes allows what 2 does. A negative or NaN setting is left for the addon to refuse (`napi.bad_number`).
 
-What the reader charges goes on the meter after each call on it, whether the call returned or threw (a refused read did the work it charged before refusing), but for the bases it was given, which `lookup` charged as it read them. The addon's constructor refuses no pack: a refusal in the first pass is the first step's error, and the first pass's charges up to it (each entry's size, and a delta's result, charged before it is inflated) are charged then. The addon keeps what the reader had charged when a call into it last returned beside the reader, and says it (`charged`) after the reader is thrown away (a panic, a batch it could not make JavaScript values, V8 not told of what it holds) or closed. So work goes uncharged in three cases only, each a failure of the host that fails the push: a call into the reader that panicked, whose own charges are lost (what the reader charged before it is charged); a constructor that throws once its first pass has run, by a panic or by V8 refusing to be told of the copy of the pack, whose first pass's charges are lost, since no reader is returned to ask; and a call after which `charged` itself throws, whose charges are not put on the meter: the push fails with what `charged` threw if the call returned (before the call's objects reach the store), or with the call's own error if it threw. What went uncharged was within `max_total_bytes`, which is what the meter had left, so no request does more work than its meter allows. Its refusal of `max_total_bytes` is the meter running out, and is reported in the meter's words ("the request inflates to over 1024 MiB", a `LimitError` that keeps the code `pack.total_too_large`), not the core's, which would name what the meter had left when the read began (1023.99... MiB, once the push's commands were charged). A Rust error says whose fault it is (`blame`, which every error enum of the core gives through `CodedError`, beside `isLimit`): a limit's becomes a `LimitError` and the input's an `InputError`, with the Rust's message and its `code`; the host's own (memory the host could not give, a panic, a reader thrown away after one or closed, a broken invariant, zlib failing to compress, a base given that was not asked for, a value the addon cannot take), whatever code it travels under, stays the addon's `Error`, which a push reports as a pack that could not be stored, and logs; so does an error napi's own glue throws for an argument of the wrong type (`InvalidArg`, `StringExpected`), which has no `blame` and is never taken for the pusher's input. The Rust follows git where the TypeScript does not, in the corners the table below lists (the differences a push or a commit can reach), and a test whose expectation depends on that says so and states git's verdict. In two corners both are stricter than `git index-pack`, because git could not read back what index-pack took, and grove sends a pushed object on as it arrived: an entry's header of 10 bytes or more (git's object reader stops at 9, "bad object header"), and a delta's size of more than 10 bytes, the most a 64-bit number needs (git reads an object's size back, for `git cat-file -s` and before streaming a blob, from only the first 20 bytes of its delta, `get_size_from_delta` in packfile.c). That limit is conservative: no git writes a padded size, and git reads some longer encodings rightly, by the look of it every time (sizes of 11 and 1 bytes, 1 and 11, 19 and 1), since the bytes it cuts off add nothing. What is known to break is narrower: a result's size that crosses byte 20 (git keeps the bits before it, and reads 300 as 44), and a base's size of 20 bytes or more (git reads past its buffer, a different size on each run). A delta whose size takes 9 or 10 bytes, stored under `rust`, is served as it arrived; a client that reuses it and pushes that history to a server set back to `ts` is refused ("over 8 bytes").
+#### What it charges
 
-A request costs one crossing, two for an ls-refs. The addon's `readPush`, `readFetchV2` and `readFetchV1` take the body and a bound (`{ lines, bytes }`, the core's `pktline::Bound`) and hand back what the core read (`request::read_push`, `read_v2`, `read_v1`) and what it counted (`spent`; a refusal says what had been counted by then, the core's `request::Refused`, on the error). The addon also writes that count, as soon as the core returns and before it makes any JavaScript value, into a `Float64Array` of two that the switch hands it (`counted`), and the switch charges what is written there to the request's meter after the call, whether the call returned or threw, and whatever threw: a refusal, which is charged before it is thrown, as a refused read of a pack is, or JavaScript that the making of the result ran (a setter on `Object.prototype` that throws), whose exception napi-rs 2 gives the addon no safe way to reach and put `spent` on. So a reading of a request goes uncharged in two cases only, each a failure of the host: a panic in the core, after which nothing was written (`napi.panic`), and a `counted` the addon cannot write (one that is not a `Float64Array` of two, which the switch never passes, refused as napi refuses an argument of the wrong type); what either did was within the bound, which is what the meter had left. This is as the TypeScript charges each line as it reads it. A line refused for its length or for a bound is counted in neither (the TypeScript takes a line's item only once its bytes fit too); a line cut short is counted in both, as its length said; a request refused for what it asks counts every line read, its flush too. The bound is what the meter has left of `items` and `bytes`, and for a push's commands no more bytes than `Limits.maxRefBytes`. A bound crossed is refused in the TypeScript's words, chosen by the core's code: past the bytes (`pktline.too_much`), "ref updates over 1024 KiB" where `maxRefBytes` was the smaller, else the meter's; past the lines (`pktline.too_many_lines`, a code of its own so that the store can tell the two apart), the meter's "over 1048576 pkt-lines, refs, tree entries or commits". Where a line crosses both, the core counts its bytes first, and the TypeScript its ref updates', then its items, then its bytes: the words differ only where the meter's bytes are the smaller bound and both are crossed at one line, which no request reaches (a fetch's 8 MiB body is far within its 4 GiB). An error is otherwise what `translated` makes it, by the core's `blame`: the client's request an `InputError` (a 400 for a push's commands, git's `ERR upload-pack:` line for a fetch), a bound a `LimitError` (a push's unpack line, the `ERR` line), the host's own the addon's `Error`. A command grove does not serve, or none (capabilities and no command), is a 400, as the TypeScript has always answered both: its reading throws an `InputError` with the code `request.unknown_command` for either, the Rust's code for the first, and the Rust's `request.no_command` is answered the same. An ls-refs' prefixes borrow from the request, so the addon keeps no value for them: `refsWanted` reads the request again, within the same bound, and matches every ref name the store holds, handed in as one buffer (each name and a NUL), with the core's `Prefixes`, a byte back for each. The advertisement is the core's (`request::advertisement`), beside the parsers, its capabilities constants of `request.rs`; the switch hands it the refs in one buffer too. `sideband` writes a chunk's packets in one buffer (`pktline::sideband_packets`): a pack streams through it a 1 MiB chunk at a time, one crossing a chunk. Measured with `bench:requests` (a release build on an Apple M4 Pro, 2026-11-19, three runs): a v2 fetch with 256 haves, read 10,000 times, took 931 to 947 ms through the TypeScript and 339 to 347 ms through the addon; an ls-refs with 30,000 prefixes, read and matched against 30,000 refs 20 times, 717 to 736 ms and 261 to 263 ms (the addon reading each request twice); 100 MiB written as side-band packets a 1 MiB chunk at a time, 22 to 38 ms and 7 to 12 ms.
+What the reader charges goes on the meter after each call on it, whether the call returned or threw: a refused read did the work it charged before refusing. The exception is the bases it was given, which `lookup` charged as it read them.
 
-A fetch's want/have walk goes through the Rust's `walk::Reach` (`Scope::History`), the addon's `ReachWalk`, driven by `format/reached.ts` as the core's module doc says, so that it asks the database what the TypeScript asks, in the same order, and charges the meter in the same order: no walk for no targets; pages of refs (2,000 a query) until the walk says every target is among them; then a step of 400 ids (`READ_BATCH`), looked up by `lookUpCommitsAndTags`, the rows charged to `reach` in the query's order up to the first that does not fit, the bodies of those charged read by `d.objects` and inflated in JavaScript (Node's zlib), and answered in the order it yields them, then `Spent` for the row that did not fit, or `Missing` for every id the query did not return. Ids cross packed, 40 hex digits each in one buffer, and a step's answers in buffers of records, read where they lie (`index.d.ts` says how), handed over as the bodies come: the driver writes each record into one buffer and gives it to the walk before a record would take it past `RUN_BYTES` (8 MiB) and at the end of the step, so that it holds at most about 8 MiB of inflated bodies beside the run of compressed rows it reads, as the TypeScript holds one body beside that run; a body larger than that goes in a call of its own, and is then held twice, as inflated and as its record, beside the buffer, which holds up to 8 MiB and is kept for the walk (about 28 MiB for an object of the server's 10 MiB, beside the run; and while the buffer grows, its old and its new room for a moment). A walk crosses once to be made, once a page of refs, twice a query of 400 ids (its step, its answers) and once more for each 8 MiB of bodies, and three times to end (`reached`, `work`, `close`), so it crosses about as often as it queries the database. Its memory is bounded by `WALK_BYTES` in `format/reached.ts`, 64 MiB, which holds, measured with the addon, 2.51 million ids met for a line of commits, 1.27 million where each commit names 8 parents, and 1.02 million where the ids all come as refs; a walk past it is refused as a limit (`walk.too_large`, a `LimitError`, git's `ERR` line for a fetch; a row of the table below), where the TypeScript's walk has no bound but the meter's `reach`, which a history of commits that each name many parents can pass this before (a fetch that walks 5 million ids, which no test here reaches). A commit or a tag the walk cannot read (`walk.bad_commit`, `walk.bad_tag`) is an `InputError` with its code, which refuses that fetch with git's `ERR` line: only stored data a push would have refused holds one (the first two of the walk's rows in the table below; the third is stored data the Rust reads as git does and the TypeScript does not, and the fourth the limit). Measured on a store of 51,000 commits (a merge every 50) by `scripts/bench-walk.sh`, a release build on an Apple M4 Pro, 2026-11-20, three runs each, a walk of the whole history for an id no ref reaches: 1,455 to 1,459 ms through the TypeScript and 1,494 to 1,514 ms through the Rust (both are the database's queries and Node's zlib, which the two share); when the walk ends, the TypeScript holds 4.1 MiB of heap and the Rust about 1.6 MiB (0.2 MiB of heap and 1.37 MiB of its own, which Node's `process.memoryUsage()` does not show); `docs/perf.md` says what each number is. A debug build of the addon makes the Rust's walk about 69% slower.
+The addon's constructor refuses no pack. A refusal in the first pass is the first step's error. The first pass's charges up to it (each entry's size, and a delta's result, charged before it is inflated) are charged then.
 
-gc's marking goes through the Rust's `walk::Reach` (`Scope::Everything`) and its verdict on each stored object, `Reach::mark` (the addon's `ReachWalk`, made with the scope `everything`, and its `mark`), driven by `format/marked.ts`'s `rustMark`, which reads what the TypeScript's `reachable` reads, with the same queries, unmetered as gc has always been: the refs' ids, which gc.ts pages as before, handed to the walk 2,000 a call; then a step of 400 ids (`READ_BATCH`), looked up by `lookUp` (every type), the blobs answered as there and not read (`b`), the bodies of the commits, trees and tags read by `d.objects` and inflated in JavaScript (Node's zlib), and answered as they come, at most `RUN_BYTES` of records a call as the fetch's driver does (`Answers`), and every id the query did not return answered missing. A tree of 10 MiB goes in a call of its own; a level of thousands of trees is never held at once. Then gc pages the objects (2,000 a query, `MOVE_ROWS`, each with its type), the deltas and the quarantine as before, and asks the walk of each page in one call: `mark` for the objects (a byte each, 1 to keep, 0 to delete, which the core decides), `reached` for the deltas and the quarantine, which have no type. A verdict of another number or value is thrown, never read as dead. Its memory is bounded by `GC_WALK_BYTES` in `format/marked.ts`, 256 MiB, about 31 bytes an id as measured (8 million objects; `docs/perf.md`): past it the walk is refused as a limit (`walk.too_large`, a `LimitError`). The TypeScript's marking has no bound of its own. gc must fail closed, so every error of a marking stops it before its second step, and so does the core's refusal of a stored commit, tree or tag that trees name only as a file (`walk.unfollowed`: the walk meets a tree's files without reading them, so what is below such an object was not met and would be called dead; only stored data a push refuses holds one): gc throws the marking's error as it is, before its first write, and logs nothing, as before the switch: every table is as it was, the `gcNeeded` mark and the quarantine included, so `needsGc` says what it said before (a gc a write asked for is scheduled again on the host's next start or write, and refused again until the stored data or the limit changes); a seal whose gc throws fails its make, whose repository is destroyed. So under `rust` (and `both`, where either side's refusal refuses) a fork or a clone that keeps only the default branch (`seal` with `defaultBranchOnly`, which runs a gc once it has dropped the other refs) now fails where the Rust's marking refuses: on stored data a push would have refused (the rows of the table below that refuse the gc), or on a repository past the walk's limit, which, scaled by four from what the fetch's 64 MiB holds, is about 10 million ids met for a line of commits, 5.1 million where each commit names 8 parents, and 4.1 million where the ids all come as refs (8 million at the 31 bytes an id gc's own store measured). The TypeScript would have marked such a repository and gone on, and the fork or clone been made. A body that cannot be read (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`) and the refusal of a tree named as a file are `InputError`s; the limit a `LimitError`; the host's own errors stay the addon's. `marked.test.ts` checks each path leaves every table as it was, row for row. Measured by `scripts/bench-gc.sh` on a store of 200,225 objects, a release build on an Apple M4 Pro, 2026-11-20, three runs each: a gc took 3,433 to 3,455 ms through the TypeScript and 2,926 to 2,939 ms through the Rust; as gc pages the objects the TypeScript's `Set` holds 15.7 MiB of heap, the Rust's walk 5.89 MiB of its own (`docs/perf.md`).
+The addon keeps beside the reader what the reader had charged when a call into it last returned. It says it (`charged`) after the reader is closed, or thrown away (a panic, a batch it could not make JavaScript values, V8 not told of what it holds).
 
-A push's check goes through the Rust's `walk::Check` (the addon's `CheckWalk`), driven by `format/checked.ts`'s `rustChecks` as the core's module doc says, so that it reads what the TypeScript reads, in the same order, and charges the meter in the same order: one `CheckWalk` a call of `moveRefs`, made at its first root; for each move its target handed in (a branch's must be a commit); then a step of one id at a time, which hands out the ids in `walkGraph`'s order exactly, the push's own objects answered at once (a body charged to the meter first, as the TypeScript charges it), the rest held back until the step says `wait`, then looked up 400 at a time (`lookUpForCheck`) and answered: missing, out of quarantine as whole of its type, a blob in quarantine as there and not read, and a commit, tree or tag in quarantine with its body, read as the TypeScript reads it and handed over in runs of at most `RUN_BYTES` (`Answers`, as the fetch's driver does). When the step says `special`, the verdicts kept on its special files are read once (`d.verdicts`, through the store, which has made them the mode's first, above), each file answered with its kept verdict (`kept`, which keeps nothing new) or with its blob's bytes (`judge`, which says what to keep: no problem or the problem), and what is to be kept is written once every call into the check has returned (`INSERT OR REPLACE INTO special`), so a check that failed keeps nothing. Settled, the move is refused with the core's text (`refusal`), or moves, and `checked` leaves quarantine. The check's memory is bounded by `CHECK_BYTES` in `format/checked.ts`, 64 MiB (a push of 100,001 objects and 1,001,000 names settles within 15.6 MiB, `crates/format/src/walk/check.rs`): past it the move is refused with the limit's text (`walk.too_large`) and the graph forgotten, as past the meter, a row of the table below. Any other error of the check refuses the move with its code (`the check could not finish (walk.cycle)`) and closes the check, a new one made for the next move; an error of the storage is thrown, and the call's transaction rolls back; `moveRefs` closes its checks on every path, and a close that throws fails the call (`checked.test.ts` holds each path: no ref moved, nothing published, no verdict kept, every check closed). Measured by `scripts/bench-check.sh` on a first push of 48,222 objects (`bench-gc.sh`'s history cut to 12,000 commits, the most one push may bring), a release build on an Apple M4 Pro, 2026-11-20, three runs each: the check took 827 to 840 ms through the TypeScript and 263 to 274 ms through the Rust; once settled, the TypeScript's graph held 28.1 MiB of heap, the Rust's check 6.29 MiB of its own beside 3.5 to 3.7 MiB of heap (`docs/perf.md`).
+So work goes uncharged in three cases only, each a failure of the host that fails the push:
 
-Three decisions follow git where it can be followed and say where it is not. A pushed ref name that is not UTF-8 is refused for that ref (`ng <name> ref name is not UTF-8`), under `rust` and `both`: git takes any bytes its check allows, but the store keys refs by string, and the TypeScript decodes such a name with replacement characters, moving another ref than the one named. The check is the core's `request::ref_name_str`, which the addon applies to each command's name (`text`, null for a name that is not UTF-8); here grove is stricter than git. The same bug by the file API's door, a name given as a string that is not well-formed (a lone surrogate, which has no UTF-8 and which SQLite would store as U+FFFD), is refused in every mode where every ref move's name is checked (the switch's `validRefName`, before either implementation), for a move ("invalid ref name") and for a commit's branch; a read that takes a ref (`resolve`, `read`, `stat`, `list`, `log`, `diff`) finds nothing at such a name, as at a ref that does not exist (files.ts's `resolve`); a create's default branch must be a branch name (`init`); and `unbundle` refuses a bundle whose ref name is not UTF-8, which it decoded with replacement characters before. The other doors hand on names the store already holds, which SQLite gives back as well-formed strings and the store writes as their UTF-8, unchanged: the refs listed, the advertisement and an ls-refs' answer, a bundle's head, a fork (a copy of its source's database), and the names in a move's results and a hook's changes, which are the moves' own, checked. A push from a shallow clone is read under `rust` and `both`, its `shallow <id>` lines checked and skipped, as git's receive-pack does; whether the pack and what the store holds reach every commit is the store's walk's to say. Under `ts` it is refused, as before (a 400). And the advertisement says only what the parsers take: a test of the core (`checks_crafted.rs`) sends, for each capability advertised and for each feature a v2 capability's value lists (`ls-refs=unborn`'s `unborn`; a `fetch=shallow` would be tested as `shallow`), what a client sends for it, and fails if one is refused, or if one the parsers refuse on purpose, as a capability or as a feature of one, (`deepen`, `wait-for-done`, `server-option`, `shallow`, `push-cert`) or one they would ignore (`atomic`, `push-options`) is ever advertised; its bytes equal the TypeScript's (`switch.test.ts`), and git's own `ls-remote` and `push --dry-run` read them as they read git's server's (`requests_git.rs`).
+1. A call into the reader that panicked. Its own charges are lost; what the reader charged before it is charged.
+2. A constructor that throws once its first pass has run, by a panic or by V8 refusing to be told of the copy of the pack. Its first pass's charges are lost, since no reader is returned to ask.
+3. A call after which `charged` itself throws. Its charges are not put on the meter. The push fails with what `charged` threw if the call returned (before the call's objects reach the store), or with the call's own error if it threw.
 
-`scripts/build-addon.sh [--release]` builds the addon with cargo alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it; `pnpm --filter grove-format-napi build` runs it. `scripts/build-addon.sh --counting` builds, for one test (`crates/format-napi/test/allocations.test.ts`), a debug addon with feature `counting`, whose Rust allocations are counted, to `crates/format-napi/grove-format-counting.node`, leaving the ordinary one as it is (`cargo clippy -p grove-format-napi --all-targets --features counting` lints it). The `.node` files are not committed. On the server, `GROVE_FORMAT=rust` or `both` given to `scripts/dev.sh` builds it there in a Rust container before grove starts, and passes the mode into grove's container. `pnpm --filter grove-format-napi bench` times hashing through the TypeScript and through the addon, `pnpm --filter grove-format-napi bench:ingest [repository...]` reading a repository's whole history as one pack through each, with the addon's first pass and longest step, and the longest stretch each blocks the event loop when read as a push reads, `pnpm --filter grove-format-napi bench:requests` reading a v2 fetch with 256 haves, an ls-refs with 30,000 prefixes over 30,000 refs, and writing 100 MiB of side-band packets a 1 MiB chunk at a time, through each, and `pnpm --filter grove-format-napi memory:hostile [ts|rust|both...]` the peak memory of a fresh process that is sent `scripts/e2e.sh`'s hostile requests in each mode, three runs each (build with `--release` first).
+What went uncharged was within `max_total_bytes`, which is what the meter had left. So no request does more work than its meter allows.
 
-### The WebAssembly binding
+The reader's refusal of `max_total_bytes` is the meter running out. It is reported in the meter's words ("the request inflates to over 1024 MiB", a `LimitError` that keeps the code `pack.total_too_large`), not the core's. The core's would name what the meter had left when the read began (1023.99... MiB, once the push's commands were charged).
 
-`crates/format-wasm` is the same core as a WebAssembly module, with the addon's interface: both packages hold one `index.d.ts` byte for byte, and one test suite, `test/bindings`, runs against each. It is for a runtime that cannot load a Node addon; nothing imports it yet, and `GROVE_FORMAT` does not choose it. `scripts/build-wasm.sh [--release]` builds it: cargo for `wasm32-unknown-unknown`, then the `wasm-bindgen` command writes the JavaScript glue (target `web`, an ES module that instantiates the module it is handed, so that Node loads it from a file and a bundler or an edge runtime can hand it a compiled module; and with the function that resets its state, which the loader uses after a trap) beside the module into `crates/format-wasm/pkg/`, where its loader, `index.js`, finds it; `pnpm --filter grove-format-wasm build` runs it. `index.js` reads the module's file with `node:fs`, so it is for Node; for a runtime without a file system (a bundler's output, an edge runtime) the package exports what `index.js` binds, none of which imports anything: `grove-format-wasm/instance` (the loader's `bind`), `grove-format-wasm/glue` and `grove-format-wasm/module.wasm`, and such a runtime calls `bind(glue, module)` with the module it compiled and uses its `api` (the glue holds one instance, so the binding is kept with it: a second `bind` of one glue returns the first's binding, `crates/format-wasm/test/trap.test.ts`) (`crates/format-wasm/test/package.test.ts` does so in Node, from a compiled `WebAssembly.Module`; no bundler or edge runtime is run here). The command's version must be the `wasm-bindgen` crate's that `Cargo.lock` pins, 0.2.129: `cargo install wasm-bindgen-cli --version 0.2.129 --locked` (the script says so when it is not). `scripts/build-wasm.sh --trapping` builds, for one test (`crates/format-wasm/test/trap.test.ts`), a debug module with feature `trapping`, whose one more export panics, into `crates/format-wasm/pkg-trapping/`. Neither directory is committed.
+#### Its errors
 
-What it does differently, each stated and tested in `crates/format-wasm/src/lib.rs`: `maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's budget, a request's bound's `lines` and `bytes`, a side-band's packet size, and a walk's `maxBytes` and a step's `maxIds` (`ReachWalk`; `test/bindings/reach-walk.test.ts` gives each 2^32, which the addon takes) are at most `MAX_SIZE`, 2^32 - 1 (the addon's is 2^53 - 1; both export theirs, and refuse more, `Infinity` too), so the switch's "no limit" (2^53 - 1) would be refused for them, while `maxTotalBytes`, which counts what a whole read costs, takes up to 2^53 - 1 in both; bytes of 2 GiB or more cannot be copied into the module (no allocation on wasm32 is larger) and are out of memory, blamed on the host, unless the core refuses them by their length before any copy is made, as it refuses them in the addon (a pack over its limit, a base not asked for or over the total or the room, a special file too large to read, data too long for a pkt-line, and data to put in side-band packets of a size with no room); a request's body is copied only as far as its bound lets the core read it (`pktline::Bound::reach`, so a push's pack is not copied to read its commands, `crates/format-wasm/test/memory.test.ts`), and answers as in the addon whatever its length; where no limit bounds them (an object to hash or check, a tree whose special files are listed, a name, ref names to match, HEAD and the refs to advertise, data for side-band packets), the addon reads them where they lie and the WebAssembly binding says out of memory (`test/bindings/checks.test.ts`, `test/bindings/requests.test.ts`); every buffer is copied in once and every byte vector of a batch out once, where the addon reads in place and moves vectors out; a panic is a trap, after which the loader throws the instance away (the call throws `wasm.trap`, every object that instance made `wasm.dead`, but `charged`, which says what its reader had charged when its last call before the trap returned, as the addon's does after a panic, so that the accounting above holds with a trap for a panic) and replaces it as soon as no call into it runs; and the module's memory never shrinks: it keeps what its largest pack took (38.4 MiB after a pack of 32 MiB, measured), and V8 is not told what a reader holds, so a reader that is forgotten rather than closed waits for an ordinary collection. And one difference only a caller that changes its own arguments during the call can see: a `Uint8Array` that a resize of its buffer left out of bounds is refused by both (`InvalidArg`, "a Uint8Array that ends past its buffer"), but if a getter of the same call's bound is what resizes the buffer, the addon, whose loader looked at the bytes before napi read the bound, reads them as no bytes, and the WebAssembly binding, whose loader reads the bound first, refuses them.
+A Rust error says whose fault it is: `blame`, which every error enum of the core gives through `CodedError`, beside `isLimit`.
 
-`pnpm --filter grove-format-napi bench:bindings [repository...]` times hashing and reading a repository's whole history as one pack through the TypeScript, the addon and the WebAssembly binding, three runs each, and prints the module's size (build both with `--release` first). On an Apple M4 Pro, 2026-11-19, release builds, the fastest of three runs: hashing 100,000 blobs of 1 KiB takes 114 ms through the TypeScript, 77 ms through the addon and 288 ms through the WebAssembly binding (its copies in and out, and the crossings to read each argument); 1,000 of 1 MiB, 528, 564 and 1,842 ms (SHA-1 in WebAssembly has none of the processor's SHA instructions, which Node's and the addon's use); reading fern's history, a pack of 35.2 MiB and 26,313 objects, 2.11 s, 2.55 s (first pass 567 ms, longest step 115 ms) and 3.42 s (first pass 733 ms, longest step 117 ms); grove's, 1.6 MiB, 271, 291 and 354 ms. The module is 269,934 bytes (92,133 gzipped at level 9), and its glue 19,146, built without `wasm-opt` (2026-11-20). The loader's own reading of each byte array (the engine's getters and a new `Uint8Array` over the bytes) costs about 2 percent in hashing 100,000 blobs of 1 KiB: 192 and 193 ms before it, 195 and 196 ms after, run in turn in one session, the fastest of seven runs each (2026-11-20; another session, busier, gave 290 and 295).
+- A limit's error becomes a `LimitError`, with the Rust's message and its `code`.
+- The input's becomes an `InputError`, with the Rust's message and its `code`.
+- The host's own stays the addon's `Error`, whatever code it travels under. A push reports it as a pack that could not be stored, and logs it. The host's own errors are: memory the host could not give, a panic, a reader thrown away after one or closed, a broken invariant, zlib failing to compress, a base given that was not asked for, and a value the addon cannot take.
+- So does an error napi's own glue throws for an argument of the wrong type (`InvalidArg`, `StringExpected`). It has no `blame`, and is never taken for the pusher's input.
 
-### Where the Rust and the TypeScript differ
+#### Where it follows git
+
+The Rust follows git where the TypeScript does not, in the corners the [tables of differences](#where-the-rust-and-the-typescript-differ) list (the differences a push or a commit can reach). A test whose expectation depends on that says so and states git's verdict.
+
+In two corners both implementations are stricter than `git index-pack`. git could not read back what index-pack took, and grove sends a pushed object on as it arrived:
+
+- An entry's header of 10 bytes or more. git's object reader stops at 9 ("bad object header").
+- A delta's size of more than 10 bytes, the most a 64-bit number needs. git reads an object's size back from only the first 20 bytes of its delta (`get_size_from_delta` in packfile.c), for `git cat-file -s` and before streaming a blob.
+
+That limit is conservative. No git writes a padded size, and git reads some longer encodings rightly, by the look of it every time (sizes of 11 and 1 bytes, 1 and 11, 19 and 1), since the bytes it cuts off add nothing. What is known to break is narrower:
+
+- a result's size that crosses byte 20: git keeps the bits before it, and reads 300 as 44;
+- a base's size of 20 bytes or more: git reads past its buffer, a different size on each run.
+
+A delta whose size takes 9 or 10 bytes, stored under `rust`, is served as it arrived. A client that reuses it, and pushes that history to a server set back to `ts`, is refused ("over 8 bytes").
+
+### A client's requests
+
+A request costs one crossing, two for an ls-refs.
+
+The addon's `readPush`, `readFetchV2` and `readFetchV1` take the body and a bound (`{ lines, bytes }`, the core's `pktline::Bound`). They hand back:
+
+- what the core read (`request::read_push`, `read_v2`, `read_v1`);
+- what it counted (`spent`). A refusal says on the error what had been counted by then (the core's `request::Refused`).
+
+#### What a reading charges
+
+The addon also writes that count into a `Float64Array` of two that the switch hands it (`counted`). It writes it as soon as the core returns, before it makes any JavaScript value. The switch charges what is written there to the request's meter after the call, whether the call returned or threw, and whatever threw:
+
+- a refusal, which is charged before it is thrown, as a refused read of a pack is;
+- or JavaScript that the making of the result ran (a setter on `Object.prototype` that throws). napi-rs 2 gives the addon no safe way to reach that exception and put `spent` on it.
+
+So a reading of a request goes uncharged in two cases only, each a failure of the host:
+
+- a panic in the core, after which nothing was written (`napi.panic`);
+- a `counted` the addon cannot write: one that is not a `Float64Array` of two. The switch never passes one. It is refused as napi refuses an argument of the wrong type.
+
+What either did was within the bound, which is what the meter had left. This is as the TypeScript charges each line as it reads it:
+
+- A line refused for its length or for a bound is counted in neither. (The TypeScript takes a line's item only once its bytes fit too.)
+- A line cut short is counted in both, as its length said.
+- A request refused for what it asks counts every line read, its flush too.
+
+#### Its bound
+
+The bound is what the meter has left of `items` and `bytes`. For a push's commands, it is also no more bytes than `Limits.maxRefBytes`.
+
+A bound crossed is refused in the TypeScript's words, chosen by the core's code:
+
+- Past the bytes (`pktline.too_much`): "ref updates over 1024 KiB" where `maxRefBytes` was the smaller, else the meter's words.
+- Past the lines (`pktline.too_many_lines`, a code of its own so that the store can tell the two apart): the meter's "over 1048576 pkt-lines, refs, tree entries or commits".
+
+Where a line crosses both, the core counts its bytes first. The TypeScript counts its ref updates' first, then its items, then its bytes. So the words differ only where the meter's bytes are the smaller bound and both are crossed at one line. No request reaches that: a fetch's 8 MiB body is far within its 4 GiB.
+
+#### Its errors
+
+An error is otherwise what `translated` makes it, by the core's `blame`:
+
+- the client's request: an `InputError` (a 400 for a push's commands, git's `ERR upload-pack:` line for a fetch);
+- a bound: a `LimitError` (a push's unpack line, the `ERR` line);
+- the host's own: the addon's `Error`.
+
+A command grove does not serve, or none (capabilities and no command), is a 400, as the TypeScript has always answered both. The TypeScript's reading throws an `InputError` with the code `request.unknown_command` for either. That is the Rust's code for the first, and the Rust's `request.no_command` is answered the same.
+
+#### ls-refs, the advertisement and side-band
+
+- An ls-refs' prefixes borrow from the request, so the addon keeps no value for them. `refsWanted` reads the request again, within the same bound. It matches every ref name the store holds, handed in as one buffer (each name and a NUL), with the core's `Prefixes`, and hands back a byte for each.
+- The advertisement is the core's (`request::advertisement`), beside the parsers, with its capabilities constants of `request.rs`. The switch hands it the refs in one buffer too.
+- `sideband` writes a chunk's packets in one buffer (`pktline::sideband_packets`). A pack streams through it a 1 MiB chunk at a time, one crossing a chunk.
+
+#### Measured: reading requests
+
+Measured with `bench:requests` (a release build on an Apple M4 Pro, 2026-11-19, three runs):
+
+| Work | TypeScript | Addon |
+| --- | --- | --- |
+| A v2 fetch with 256 haves, read 10,000 times | 931 to 947 ms | 339 to 347 ms |
+| An ls-refs with 30,000 prefixes, read and matched against 30,000 refs 20 times (the addon reading each request twice) | 717 to 736 ms | 261 to 263 ms |
+| 100 MiB written as side-band packets, a 1 MiB chunk at a time | 22 to 38 ms | 7 to 12 ms |
+
+### A fetch's walk
+
+A fetch's want/have walk goes through the Rust's `walk::Reach` (`Scope::History`), the addon's `ReachWalk`. `format/reached.ts` drives it as the core's module doc says. So it asks the database what the TypeScript asks, in the same order, and charges the meter in the same order:
+
+1. No walk for no targets.
+2. Pages of refs (2,000 a query), until the walk says every target is among them.
+3. Then a step of 400 ids (`READ_BATCH`), looked up by `lookUpCommitsAndTags`. The rows are charged to `reach` in the query's order, up to the first that does not fit. The bodies of those charged are read by `d.objects` and inflated in JavaScript (Node's zlib), and answered in the order it yields them.
+4. Then `Spent` for the row that did not fit, or `Missing` for every id the query did not return.
+
+#### How ids and answers cross
+
+Ids cross packed, 40 hex digits each, in one buffer. A step's answers cross in buffers of records, read where they lie (`index.d.ts` says how), handed over as the bodies come.
+
+The driver writes each record into one buffer. It gives the buffer to the walk before a record would take it past `RUN_BYTES` (8 MiB), and at the end of the step. So it holds at most about 8 MiB of inflated bodies beside the run of compressed rows it reads, as the TypeScript holds one body beside that run.
+
+A body larger than that goes in a call of its own. It is then held twice, as inflated and as its record, beside the buffer. The buffer holds up to 8 MiB and is kept for the walk. That is about 28 MiB for an object of the server's 10 MiB, beside the run, and, while the buffer grows, its old and its new room for a moment.
+
+A walk crosses:
+
+- once to be made;
+- once a page of refs;
+- twice a query of 400 ids (its step, its answers), and once more for each 8 MiB of bodies;
+- three times to end (`reached`, `work`, `close`).
+
+So it crosses about as often as it queries the database.
+
+#### Its memory
+
+Its memory is bounded by `WALK_BYTES` in `format/reached.ts`, 64 MiB. Measured with the addon, that holds:
+
+- 2.51 million ids met for a line of commits;
+- 1.27 million where each commit names 8 parents;
+- 1.02 million where the ids all come as refs.
+
+A walk past it is refused as a limit (`walk.too_large`, a `LimitError`, git's `ERR` line for a fetch). This is a row of the [fetch's walk table](#differences-the-fetchs-walk). The TypeScript's walk has no bound but the meter's `reach`. A history of commits that each name many parents can pass this bound before `reach` (a fetch that walks 5 million ids, which no test here reaches).
+
+#### Its errors
+
+A commit or a tag the walk cannot read (`walk.bad_commit`, `walk.bad_tag`) is an `InputError` with its code, which refuses that fetch with git's `ERR` line. Only stored data a push would have refused holds one. These are the first two rows of the [fetch's walk table](#differences-the-fetchs-walk). The third is stored data the Rust reads as git does and the TypeScript does not, and the fourth is the limit.
+
+#### Measured: the walk
+
+Measured by `scripts/bench-walk.sh` on a store of 51,000 commits (a merge every 50): a release build on an Apple M4 Pro, 2026-11-20, three runs each, a walk of the whole history for an id no ref reaches. `docs/perf.md` says what each number is.
+
+| | TypeScript | Rust |
+| --- | --- | --- |
+| Time (both are the database's queries and Node's zlib, which the two share) | 1,455 to 1,459 ms | 1,494 to 1,514 ms |
+| Held when the walk ends | 4.1 MiB of heap | about 1.6 MiB: 0.2 MiB of heap and 1.37 MiB of its own, which Node's `process.memoryUsage()` does not show |
+
+A debug build of the addon makes the Rust's walk about 69% slower.
+
+### gc's marking
+
+gc's marking goes through the Rust's `walk::Reach` (`Scope::Everything`) and its verdict on each stored object, `Reach::mark`. In the addon these are `ReachWalk`, made with the scope `everything`, and its `mark`. `format/marked.ts`'s `rustMark` drives it. It reads what the TypeScript's `reachable` reads, with the same queries, unmetered as gc has always been:
+
+1. The refs' ids, which gc.ts pages as before, handed to the walk 2,000 a call.
+2. Then a step of 400 ids (`READ_BATCH`), looked up by `lookUp` (every type):
+   - The blobs are answered as there, and not read (`b`).
+   - The bodies of the commits, trees and tags are read by `d.objects` and inflated in JavaScript (Node's zlib).
+   - They are answered as they come: at most `RUN_BYTES` of records a call, as the fetch's driver does (`Answers`). A tree of 10 MiB goes in a call of its own. A level of thousands of trees is never held at once.
+   - Every id the query did not return is answered missing.
+3. Then gc pages the objects (2,000 a query, `MOVE_ROWS`, each with its type), the deltas and the quarantine, as before. It asks the walk of each page in one call:
+   - `mark` for the objects: a byte each, 1 to keep, 0 to delete, which the core decides;
+   - `reached` for the deltas and the quarantine, which have no type.
+
+A verdict of another number or value is thrown, never read as dead.
+
+#### Its memory
+
+Its memory is bounded by `GC_WALK_BYTES` in `format/marked.ts`, 256 MiB, about 31 bytes an id as measured (8 million objects; `docs/perf.md`). Past it, the walk is refused as a limit (`walk.too_large`, a `LimitError`). The TypeScript's marking has no bound of its own.
+
+#### It fails closed
+
+gc must fail closed. So every error of a marking stops gc before it writes or deletes anything. So does the core's refusal of a stored commit, tree or tag that trees name only as a file (`walk.unfollowed`). The walk meets a tree's files without reading them, so what is below such an object was not met, and would be called dead. Only stored data a push refuses holds one.
+
+gc throws the marking's error as it is, before its first write, and logs nothing, as before the switch:
+
+- Every table is as it was, the `gcNeeded` mark and the quarantine included, so `needsGc` says what it said before.
+- A gc a write asked for is scheduled again on the host's next start or write. It is refused again until the stored data or the limit changes.
+- A seal whose gc throws fails its make, whose repository is destroyed.
+
+So under `rust` (and `both`, where either side's refusal refuses), a fork or a clone that keeps only the default branch now fails where the Rust's marking refuses. Such a fork or clone is a `seal` with `defaultBranchOnly`, which runs a gc once it has dropped the other refs. It fails:
+
+- on stored data a push would have refused (the rows of the [gc table](#differences-gcs-marking) that refuse the gc);
+- or on a repository past the walk's limit. Scaled by four from what the fetch's 64 MiB holds, that is about 10 million ids met for a line of commits, 5.1 million where each commit names 8 parents, and 4.1 million where the ids all come as refs (8 million at the 31 bytes an id gc's own store measured).
+
+The TypeScript would have marked such a repository and gone on, and the fork or clone been made.
+
+Its errors:
+
+- A body that cannot be read (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`) and the refusal of a tree named as a file are `InputError`s.
+- The limit is a `LimitError`.
+- The host's own errors stay the addon's.
+
+`marked.test.ts` checks that each path leaves every table as it was, row for row.
+
+#### Measured: gc
+
+Measured by `scripts/bench-gc.sh` on a store of 200,225 objects: a release build on an Apple M4 Pro, 2026-11-20, three runs each (`docs/perf.md`).
+
+| | TypeScript | Rust |
+| --- | --- | --- |
+| A gc took | 3,433 to 3,455 ms | 2,926 to 2,939 ms |
+| Held as gc pages the objects | the `Set`: 15.7 MiB of heap | the walk: 5.89 MiB of its own |
+
+### A push's check
+
+A push's check goes through the Rust's `walk::Check`, the addon's `CheckWalk`. `format/checked.ts`'s `rustChecks` drives it as the core's module doc says. So it reads what the TypeScript reads, in the same order, and charges the meter in the same order. A root is a move's target, handed to the check to walk from.
+
+1. One `CheckWalk` a call of `moveRefs`, made at its first root.
+2. For each move, its target is handed in (a branch's must be a commit).
+3. Then a step of one id at a time, which hands out the ids in `walkGraph`'s order exactly:
+   - The push's own objects are answered at once. A body is charged to the meter first, as the TypeScript charges it.
+   - The rest are held back until the step says `wait`. Then they are looked up 400 at a time (`lookUpForCheck`) and answered: missing; out of quarantine, as whole of its type; a blob in quarantine, as there and not read; a commit, tree or tag in quarantine, with its body. A body is read as the TypeScript reads it, and handed over in runs of at most `RUN_BYTES` (`Answers`, as the fetch's driver does).
+4. When the step says `special`, the verdicts kept on its special files are read once (`d.verdicts`, through the store, which has made them the mode's first, [above](#kept-verdicts-when-the-mode-changes)). Each file is answered with its kept verdict (`kept`, which keeps nothing new), or with its blob's bytes (`judge`, which says what to keep: no problem or the problem). What is to be kept is written once every call into the check has returned (`INSERT OR REPLACE INTO special`), so a check that failed keeps nothing.
+5. Settled, the move is refused with the core's text (`refusal`), or moves, and `checked` leaves quarantine.
+
+#### Its memory
+
+The check's memory is bounded by `CHECK_BYTES` in `format/checked.ts`, 64 MiB. A push of 100,001 objects and 1,001,000 names settles within 15.6 MiB (`crates/format/src/walk/check.rs`). Past the bound, the move is refused with the limit's text (`walk.too_large`), and the graph is forgotten, as past the meter. This is the row of the [push check table](#differences-the-push-check).
+
+#### Its errors
+
+- Any other error of the check refuses the move with its code (`the check could not finish (walk.cycle)`), and closes the check. A new one is made for the next move.
+- An error of the storage is thrown, and the call's transaction rolls back.
+- `moveRefs` closes its checks on every path. A close that throws fails the call.
+
+`checked.test.ts` holds each path: no ref moved, nothing published, no verdict kept, every check closed.
+
+#### Measured: the check
+
+Measured by `scripts/bench-check.sh` on a first push of 48,222 objects (`bench-gc.sh`'s history cut to 12,000 commits, the most one push may bring): a release build on an Apple M4 Pro, 2026-11-20, three runs each (`docs/perf.md`).
+
+| | TypeScript | Rust |
+| --- | --- | --- |
+| The check took | 827 to 840 ms | 263 to 274 ms |
+| Held once settled | the graph: 28.1 MiB of heap | the check: 6.29 MiB of its own, beside 3.5 to 3.7 MiB of heap |
+
+### Three decisions that follow git as far as it can be followed
+
+Three decisions follow git where it can be followed, and say where it is not.
+
+#### A ref name that is not UTF-8
+
+A pushed ref name that is not UTF-8 is refused for that ref (`ng <name> ref name is not UTF-8`), under `rust` and `both`. git takes any bytes its check allows. But the store keys refs by string, and the TypeScript decodes such a name with replacement characters, moving another ref than the one named. The check is the core's `request::ref_name_str`, which the addon applies to each command's name (`text`, null for a name that is not UTF-8). Here grove is stricter than git.
+
+The same bug can come by the file API's door: a name given as a string that is not well-formed (a lone surrogate, which has no UTF-8, and which SQLite would store as U+FFFD). It is refused in every mode where every ref move's name is checked: the switch's `validRefName`, before either implementation.
+
+- It is refused for a move ("invalid ref name") and for a commit's branch.
+- A read that takes a ref (`resolve`, `read`, `stat`, `list`, `log`, `diff`) finds nothing at such a name, as at a ref that does not exist (files.ts's `resolve`).
+- A create's default branch must be a branch name (`init`).
+- `unbundle` refuses a bundle whose ref name is not UTF-8. It decoded such a name with replacement characters before.
+
+The other doors hand on names the store already holds, which SQLite gives back as well-formed strings and the store writes as their UTF-8, unchanged: the refs listed, the advertisement and an ls-refs' answer, a bundle's head, a fork (a copy of its source's database), and the names in a move's results and a hook's changes, which are the moves' own, checked.
+
+#### A push from a shallow clone
+
+A push from a shallow clone is read under `rust` and `both`: its `shallow <id>` lines are checked and skipped, as git's receive-pack does. Whether the pack and what the store holds reach every commit is the store's walk's to say. Under `ts` it is refused, as before (a 400).
+
+#### The advertisement says only what the parsers take
+
+A test of the core (`checks_crafted.rs`) sends what a client sends for each capability advertised, and for each feature a v2 capability's value lists (`ls-refs=unborn`'s `unborn`; a `fetch=shallow` would be tested as `shallow`). It fails:
+
+- if one is refused;
+- or if one of these is ever advertised: one the parsers refuse on purpose, as a capability or as a feature of one (`deepen`, `wait-for-done`, `server-option`, `shallow`, `push-cert`), or one they would ignore (`atomic`, `push-options`).
+
+The advertisement's bytes equal the TypeScript's (`switch.test.ts`). git's own `ls-remote` and `push --dry-run` read them as they read git's server's (`requests_git.rs`).
+
+### Benchmarks
+
+Build with `--release` first.
+
+- `pnpm --filter grove-format-napi bench` times hashing through the TypeScript and through the addon.
+- `pnpm --filter grove-format-napi bench:ingest [repository...]` times reading a repository's whole history as one pack through each, with the addon's first pass and longest step, and the longest stretch each blocks the event loop when read as a push reads.
+- `pnpm --filter grove-format-napi bench:requests` times, through each, reading a v2 fetch with 256 haves and an ls-refs with 30,000 prefixes over 30,000 refs, and writing 100 MiB of side-band packets a 1 MiB chunk at a time.
+- `pnpm --filter grove-format-napi memory:hostile [ts|rust|both...]` measures the peak memory of a fresh process that is sent `scripts/e2e.sh`'s hostile requests in each mode, three runs each.
+- `pnpm --filter grove-format-napi bench:bindings [repository...]` covers the WebAssembly binding too ([below](#measured-the-three-implementations)).
+
+## The WebAssembly binding
+
+`crates/format-wasm` is the same core as a WebAssembly module, with the addon's interface. Both packages hold one `index.d.ts`, byte for byte, and one test suite, `test/bindings`, runs against each. It is for a runtime that cannot load a Node addon. Nothing imports it yet, and `GROVE_FORMAT` does not choose it.
+
+### Building it
+
+`scripts/build-wasm.sh [--release]` builds it; `pnpm --filter grove-format-wasm build` runs the script.
+
+1. cargo builds for `wasm32-unknown-unknown`.
+2. The `wasm-bindgen` command writes the JavaScript glue beside the module into `crates/format-wasm/pkg/`, where its loader, `index.js`, finds it. The glue is target `web`: an ES module that instantiates the module it is handed, so that Node loads it from a file, and a bundler or an edge runtime can hand it a compiled module. It is built with the function that resets its state, which the loader uses after a trap.
+
+The command's version must be the `wasm-bindgen` crate's that `Cargo.lock` pins, 0.2.129: `cargo install wasm-bindgen-cli --version 0.2.129 --locked`. The script says so when it is not.
+
+`scripts/build-wasm.sh --trapping` builds a debug module with feature `trapping`, whose one more export panics, into `crates/format-wasm/pkg-trapping/`. It is for one test (`crates/format-wasm/test/trap.test.ts`). Neither directory is committed.
+
+### Loading it without a file system
+
+`index.js` reads the module's file with `node:fs`, so it is for Node. For a runtime without a file system (a bundler's output, an edge runtime), the package exports what `index.js` binds, none of which imports anything:
+
+- `grove-format-wasm/instance` (the loader's `bind`);
+- `grove-format-wasm/glue`;
+- `grove-format-wasm/module.wasm`.
+
+Such a runtime calls `bind(glue, module)` with the module it compiled, and uses its `api`. The glue holds one instance, so the binding is kept with it: a second `bind` of one glue returns the first's binding (`crates/format-wasm/test/trap.test.ts`). `crates/format-wasm/test/package.test.ts` does so in Node, from a compiled `WebAssembly.Module`. No bundler or edge runtime is run here.
+
+### What it does differently from the addon
+
+Each is stated and tested in `crates/format-wasm/src/lib.rs`.
+
+- **Sizes are at most `MAX_SIZE`, 2^32 - 1.** This holds for `maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's budget, a request's bound's `lines` and `bytes`, a side-band's packet size, and a walk's `maxBytes` and a step's `maxIds` (`ReachWalk`; `test/bindings/reach-walk.test.ts` gives each 2^32, which the addon takes). The addon's `MAX_SIZE` is 2^53 - 1. Both export theirs, and refuse more, `Infinity` too. So the switch's "no limit" (2^53 - 1) would be refused for them. `maxTotalBytes`, which counts what a whole read costs, takes up to 2^53 - 1 in both.
+- **Bytes of 2 GiB or more cannot be copied into the module.** No allocation on wasm32 is larger. They are out of memory, blamed on the host, unless the core refuses them by their length before any copy is made, as it refuses them in the addon: a pack over its limit, a base not asked for or over the total or the room, a special file too large to read, data too long for a pkt-line, and data to put in side-band packets of a size with no room.
+- **A request's body is copied only as far as its bound lets the core read it** (`pktline::Bound::reach`), so a push's pack is not copied to read its commands (`crates/format-wasm/test/memory.test.ts`). It answers as in the addon, whatever its length.
+- **Bytes of 2 GiB or more that no limit bounds are out of memory.** They cannot be copied into the module (no allocation on wasm32 is larger), unless the core refuses them by their length before any copy, as above. Where no limit bounds them, that is an object to hash or check, a tree whose special files are listed, a name, ref names to match, HEAD and the refs to advertise, and data for side-band packets. The addon reads these where they lie; the WebAssembly binding says out of memory (`test/bindings/checks.test.ts`, `test/bindings/requests.test.ts`).
+- **Every buffer is copied in once, and every byte vector of a batch out once.** The addon reads in place and moves vectors out.
+- **A panic is a trap.** After it, the loader throws the instance away, and replaces it as soon as no call into it runs. The call throws `wasm.trap`. Every object that instance made throws `wasm.dead`, but `charged`, which says what its reader had charged when its last call before the trap returned, as the addon's does after a panic. So the [accounting](#what-it-charges) holds, with a trap for a panic.
+- **The module's memory never shrinks.** It keeps what its largest pack took (38.4 MiB after a pack of 32 MiB, measured).
+- **V8 is not told what a reader holds.** So a reader that is forgotten rather than closed waits for an ordinary collection.
+- **A buffer resized by the call's own getters.** Only a caller that changes its own arguments during the call can see this one. A `Uint8Array` that a resize of its buffer left out of bounds is refused by both (`InvalidArg`, "a Uint8Array that ends past its buffer"). But if a getter of the same call's bound is what resizes the buffer, the two differ. The addon, whose loader looked at the bytes before napi read the bound, reads them as no bytes. The WebAssembly binding, whose loader reads the bound first, refuses them.
+
+### Measured: the three implementations
+
+`pnpm --filter grove-format-napi bench:bindings [repository...]` times hashing, and reading a repository's whole history as one pack, through the TypeScript, the addon and the WebAssembly binding, three runs each. It prints the module's size. Build both with `--release` first.
+
+On an Apple M4 Pro, 2026-11-19, release builds, the fastest of three runs:
+
+| Work | TypeScript | Addon | WebAssembly |
+| --- | --- | --- | --- |
+| Hashing 100,000 blobs of 1 KiB | 114 ms | 77 ms | 288 ms (its copies in and out, and the crossings to read each argument) |
+| Hashing 1,000 of 1 MiB | 528 ms | 564 ms | 1,842 ms (SHA-1 in WebAssembly has none of the processor's SHA instructions, which Node's and the addon's use) |
+| Reading fern's history, a pack of 35.2 MiB and 26,313 objects | 2.11 s | 2.55 s (first pass 567 ms, longest step 115 ms) | 3.42 s (first pass 733 ms, longest step 117 ms) |
+| Reading grove's, 1.6 MiB | 271 ms | 291 ms | 354 ms |
+
+The module is 269,934 bytes (92,133 gzipped at level 9), and its glue 19,146, built without `wasm-opt` (2026-11-20).
+
+The loader's own reading of each byte array (the engine's getters, and a new `Uint8Array` over the bytes) costs about 2 percent in hashing 100,000 blobs of 1 KiB: 192 and 193 ms before it, 195 and 196 ms after. These were run in turn in one session, the fastest of seven runs each (2026-11-20; another session, busier, gave 290 and 295).
+
+## Where the Rust and the TypeScript differ
 
 The Rust is the default; `ts` keeps the TypeScript's answers. So each row below is a change a server sees when it moves from `ts` to the default, and `both` logs each.
 
-Every input that a push, a fetch or a commit through the file API can reach on which the two implementations give different answers, as far as the evidence below reaches. For requests, `request-differences.test.ts` holds that evidence, which is coverage, not a proof. A grammar of what a client sends (`packages/store/test/request-grammar.ts`: ten requests git sends, three pushes, a v2 ls-refs, two fetches and a flush alone, a v0 clone, fetch and negotiation, and every change to one of their lines, its framing or its ids: spaces of each kind before, after and inside it, a NUL, 0xff, case, bytes after an id, a line of another section or of none, a line deleted, repeated, swapped, a flush or a delim put before it, each capability) makes 7,166 requests. Each is read by both, and compared field by field: the outcome (read, refused for the input, refused for a limit), each field both read (a push's commands and where its pack begins; a v2 command, its wants, haves and flags, which of six refs an ls-refs lists; a v0 fetch's wants, how its negotiation ended, `ofs-delta` and framing), and what each charged. Each row says which of these it lets differ (`ROWS` in the grammar), and a change is named by a row from the change alone (`rowOf`, never from the answers) exactly when it is read differently, and then differs in nothing its row does not let differ: 4,758 are. The 325 changes to the shallow push that leave its shallow line first are judged otherwise: the TypeScript refuses each (the shallow line), and the Rust must read each as it reads the same push without that line, one line and 53 bytes more charged. Then 4,000 pairs of changes drawn with a fixed seed: 202 judged without the shallow line in the same way, and of the rest each of the 2,420 read differently differs only in what the rows of its two changes let differ, counting a change's row only where a change of its kind is read differently alone; two pairs that make a difference neither change makes alone are named for it in the test. And a sample is judged by git: every 23rd of the 7,166 requests, 312, with a real repository's ids in place of the grammar's, are sent to `git upload-pack --stateless-rpc` (protocol v2 or v0) or `git receive-pack --stateless-rpc` and through `gitHttp` under `rust` (the test runs under `rust` alone, which `pnpm test` with the addon built is, in about 15 seconds), and must be answered alike (a push's refs each `ok` or `ng`, a fetch's nothing, NAK, a pack or the refs listed; git's v0 ACK of a have it holds counts as grove's NAK, since grove does not negotiate under v0), but for ten that the sample names, each where grove refuses what it does not advertise or cannot key (`server-option`, `wait-for-done`, `deepen-since`, a v2 `shallow`, a v0 `deepen` and `shallow`, a ref name that is not UTF-8) or ignores what it does not advertise (an atomic push, which git advertises; a push asking for no `report-status`, which git answers with no report and grove, in every mode, reports). The rest of the 7,166 git did not see with real ids, and what the grammar does not make no test reaches. Each pack and object is pushed through `Repository.receive`, and each request sent through `gitHttp`, in a test that states git's verdict, checked with real git (a request: the same bytes to `git upload-pack --stateless-rpc`, under protocol v2 or v0, or `git receive-pack --stateless-rpc`); for a `.gitmodules` with 0xff, which git reads through a C `char` (signed on x86 and Apple's arm64, unsigned on Linux's arm64), the test states both verdicts and checks this platform's with real git (the other came from git 2.50.1 built with `-funsigned-char`). Under `both`, each is one difference, and the suite has no other. The pack's rows are in `packages/store/test/numbers.test.ts`, the checks' in `packages/store/test/differences.test.ts` but for the date, in `numbers.test.ts`, the requests' in `packages/store/test/request-differences.test.ts` but for a want of more than 40 hex digits, in `limits.test.ts`; and the fetch walk's four, in `packages/store/test/reached.test.ts`: three that only stored data no push makes reaches (a test writes it into the database), and the limit on the Rust's walk's memory, which a history a push can make reaches; and gc's marking's eleven, in `packages/store/test/marked.test.ts`: ten that only stored data no push makes reaches (a test writes it into the database out of quarantine, as old stored data would be, checks that a push of it is refused, by `fsckObject` or by `Repository.receive`, and states what `git rev-list --objects --all` says of a repository of the same objects), in each of which the Rust keeps at least what the TypeScript keeps or refuses the gc, and the limit on the Rust's walk's memory. A gc's row gives what grove keeps: "refuses the gc" deletes nothing and takes nothing out of quarantine. A request's row gives grove's answer: "refused" is a 400, a push's unpack line or git's `ERR` line, and git's "refused" its server dying (exit status 128) or hitting a `BUG`, which aborts it.
+The tables list every input that a push, a fetch or a commit through the file API can reach on which the two implementations give different answers, as far as the evidence below reaches. There are 87 rows. Under `both`, each is one difference, and the suite has no other.
+
+### The evidence
+
+**Requests.** `request-differences.test.ts` holds the evidence for requests, which is coverage, not a proof.
+
+- A grammar of what a client sends (`packages/store/test/request-grammar.ts`) makes 7,166 requests. It starts from ten requests git sends: three pushes, a v2 ls-refs, two fetches and a flush alone, and a v0 clone, fetch and negotiation. It makes every change to one of their lines, its framing or its ids: spaces of each kind before, after and inside it, a NUL, 0xff, case, bytes after an id, a line of another section or of none, a line deleted, repeated, swapped, a flush or a delim put before it, and each capability.
+- Each request is read by both and compared field by field:
+  - the outcome (read, refused for the input, refused for a limit);
+  - each field both read (a push's commands and where its pack begins; a v2 command, its wants, haves and flags, which of six refs an ls-refs lists; a v0 fetch's wants, how its negotiation ended, `ofs-delta` and framing);
+  - and what each charged.
+- Each row says which of these it lets differ (`ROWS` in the grammar). A change is named by a row from the change alone (`rowOf`, never from the answers) exactly when it is read differently, and then it differs in nothing its row does not let differ. 4,758 changes are.
+- The 325 changes to the shallow push that leave its shallow line first are judged otherwise. The TypeScript refuses each (the shallow line). The Rust must read each as it reads the same push without that line, with one line and 53 bytes more charged.
+- Then 4,000 pairs of changes, drawn with a fixed seed. 202 are judged without the shallow line in the same way. Of the rest, each of the 2,420 read differently differs only in what the rows of its two changes let differ. A change's row counts only where a change of its kind is read differently alone. Two pairs make a difference neither change makes alone, and the test names them for it.
+- A sample is judged by git: every 23rd of the 7,166 requests, 312, with a real repository's ids in place of the grammar's. Each is sent to `git upload-pack --stateless-rpc` (protocol v2 or v0) or `git receive-pack --stateless-rpc`, and through `gitHttp` under `rust`. The test runs under `rust` alone, which `pnpm test` with the addon built is, in about 15 seconds. The two must answer alike: a push's refs each `ok` or `ng`; a fetch's nothing, NAK, a pack or the refs listed. git's v0 ACK of a have it holds counts as grove's NAK, since grove does not negotiate under v0.
+- The exceptions are ten that the sample names:
+  - each where grove refuses what it does not advertise or cannot key: `server-option`, `wait-for-done`, `deepen-since`, a v2 `shallow`, a v0 `deepen` and `shallow`, a ref name that is not UTF-8;
+  - or where it ignores what it does not advertise: an atomic push, which git advertises; a push asking for no `report-status`, which git answers with no report and grove, in every mode, reports.
+- The rest of the 7,166 git did not see with real ids. What the grammar does not make, no test reaches.
+
+**Packs and objects.** Each pack and object is pushed through `Repository.receive`, and each request is sent through `gitHttp`, in a test that states git's verdict, checked with real git. For a request, the same bytes go to `git upload-pack --stateless-rpc`, under protocol v2 or v0, or `git receive-pack --stateless-rpc`.
+
+git reads a `.gitmodules` through a C `char`, which is signed on x86 and Apple's arm64 and unsigned on Linux's arm64. For a `.gitmodules` with 0xff, the test states both verdicts and checks this platform's with real git. The other came from git 2.50.1 built with `-funsigned-char`.
+
+**Where each table's tests are:**
+
+- the pack's rows: `packages/store/test/numbers.test.ts`;
+- the checks' rows: `packages/store/test/differences.test.ts`, but for the date, in `numbers.test.ts`;
+- the requests' rows: `packages/store/test/request-differences.test.ts`, but for a want of more than 40 hex digits, in `limits.test.ts`;
+- the fetch walk's four: `packages/store/test/reached.test.ts`. Three are reached only by stored data no push makes (a test writes it into the database). The fourth is the limit on the Rust's walk's memory, which a history a push can make reaches;
+- gc's marking's eleven: `packages/store/test/marked.test.ts`. Ten are reached only by stored data no push makes. A test writes it into the database out of quarantine, as old stored data would be, checks that a push of it is refused (by `fsckObject` or by `Repository.receive`), and states what `git rev-list --objects --all` says of a repository of the same objects. In each of the ten, the Rust keeps at least what the TypeScript keeps, or refuses the gc. The eleventh is the limit on the Rust's walk's memory.
+
+### How to read a row
+
+- The Test column gives the test's name (its start, where it ends in "...").
+- A gc's row gives what grove keeps. "refuses the gc" deletes nothing and takes nothing out of quarantine.
+- A request's row gives grove's answer. "refused" is a 400, a push's unpack line or git's `ERR` line. git's "refused" is its server dying (exit status 128) or hitting a `BUG`, which aborts it.
+
+### Differences: pack format
+
+Seven rows.
 
 | Input | git | Rust (the default) | TypeScript | Test |
 | --- | --- | --- | --- | --- |
@@ -84,7 +723,21 @@ Every input that a push, a fetch or a commit through the file API can reach on w
 | A pack whose header counts one more entry than it holds, its checksum's bytes read as an entry's size over the per-file limit (the test: 49 bytes, `maxFileBytes` 100) | refuses it (index-pack: "pack has bad object at offset 29: inflate returned -3") | refuses it as the pusher's input ("pack entry at 29 is cut short") | refuses it as a limit ("an object of 0.0 MiB, over the limit of ... per file"): it reads the 20-byte checksum as an entry | "one more entry than it holds, the checksum a size over the per-file limit: ..." |
 | The same pack, the size over what the request's meter has left | refuses it, as above | refuses it as the pusher's input, as above | refuses it as a limit ("the request inflates to over ... MiB") | "one more entry than it holds, the checksum a size over what the request's meter has left: ..." |
 | A pack with a right count whose one entry is a ref-delta with its base's id cut short, its size over the per-file limit (the test: 35 bytes, `maxFileBytes` 100) | refuses it | refuses it as the pusher's input ("pack entry at 12 is cut short") | refuses it as a limit ("an object of 0.0 MiB, over the limit of ... per file"): it takes the id from the checksum's bytes | "a ref-delta whose base id the pack cuts short ..." |
+
+### Differences: object checks
+
+One row.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | A commit dated 2^63 - 1 | takes it (`date_overflows`) | takes it | refuses it ("date out of range") | "2^63 - 1: git takes it ..." |
+
+### Differences: special files
+
+Eleven rows, each a `.gitmodules`.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | `.gitmodules`: a vertical tab before a `path` of `-x` | takes it (its `isspace` is not ASCII's) | takes it | refuses it | ".gitmodules, a vertical tab before a path that is an option: ..." |
 | `.gitmodules`: a form feed before a section (`[submodule ".."]`) | takes it, as above | takes it | refuses it | ".gitmodules, a form feed before a section header: ..." |
 | `.gitmodules`: `url = ../x%0a:evil`, an escaped newline before a relative URL's first colon | takes it (`url_decode` leaves what is before the colon) | takes it | refuses it | ".gitmodules, an escaped newline before a relative url's colon: ..." |
@@ -96,6 +749,13 @@ Every input that a push, a fetch or a commit through the file API can reach on w
 | `.gitmodules`: `path = \\\xff-x`, a backslash and 0xff | refuses it where `char` is signed (the 0xff after the backslash reads as a newline, a line continuation, and the path goes on to `-x`); takes it where unsigned (an escape git does not know) | refuses it ("disallowed submodule path") | takes it | ".gitmodules, 0xff after a backslash, then a path that is an option: ..." |
 | `.gitmodules`: a line of `\r\xff`, then `[submodule ".."]` | refuses it where `char` is signed (reading past a CR for a LF, git drops the 0xff and reads on to the bad name); takes it where unsigned (0xff starts a line git cannot parse) | refuses it ("disallowed submodule name") | takes it | ".gitmodules, 0xff after a CR, then a bad name: ..." |
 | `.gitmodules`: `[submodule ".."]`, then a line of `\tpath\xff` (the same verdicts for `\tx \xff`, 0xff after the spaces that follow a key, and for `\tx = \\\xff`, under the same name; the test: the first) | refuses it where `char` is signed (0xff ends the key's name, so `path` is a bare key and the bad name is checked, `gitmodulesName`); takes it where unsigned (a line it cannot parse, only noted) | refuses it ("disallowed submodule name") | takes it | ".gitmodules, 0xff after a bare key, under a bad name: ..." |
+
+### Differences: pushes and pkt-lines
+
+Ten rows.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | A push from a shallow clone: a `shallow <id>` line before its command | reads it (`ok`) | reads it, the line checked and skipped (`ok`) | refuses the push ("protocol error: expected old/new/ref", a 400) | "a push from a shallow clone, its shallow line first: ..." |
 | A push whose ids are in uppercase | reads them (`ok`) | reads them | refuses the push (a 400) | "a push whose ids are in uppercase: ..." |
 | A push naming a ref with a space (the same for a tab, a CR, a newline, a vertical tab or a form feed in the name or after it, and for an empty name, which `requests_git.rs` finds git and the Rust read alike) | refuses that ref ("funny refname") | refuses that ref ("invalid ref name") | refuses the push (a 400) | "a push naming a ref with a space: ..." |
@@ -106,6 +766,13 @@ Every input that a push, a fetch or a commit through the file API can reach on w
 | A push naming a ref that is not UTF-8 (`refs/heads/\xff`) | takes it (in a reftable repository; a Mac's filesystem refuses the file name) | refuses that ref ("ref name is not UTF-8"): stricter than git | makes `refs/heads/` U+FFFD instead | "a push naming a ref that is not UTF-8: ..." |
 | A push making a ref of one part under `refs/` (`refs/x`; `refs/@` too) | refuses that ref ("funny refname"), and takes deleting `refs/x` | refuses it ("invalid ref name"), and takes deleting `refs/x`, as git | makes it | "a push making a ref of one part under refs/: ..." |
 | A pkt-line of 65,524 to 65,535 bytes (the test: 65,530, a v2 ref prefix; the same in a push's command or a v0 request) | refuses it ("bad line length") | refuses it | reads it | "a pkt-line of 65,530 bytes, over the 65,523 git reads: ..." |
+
+### Differences: protocol v2
+
+Twenty-four rows.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | v2: a capability grove does not advertise (`bogus`; `server-option`, which git advertises and takes; the same for an empty line, a capability with a space before it, and an argument before the delim or with no delim) | refuses it | refuses it ("unknown capability") | ignores it | "a capability grove does not advertise: ..." |
 | v2: a command with a space at its start or end (`command=ls-refs `; the same for a tab, a CR, a second newline or U+00A0 there, and for one before it) | refuses it | refuses it | trims it, and reads the command | "a command with a space at its start or end: ..." |
 | v2: a command with a NUL in it (`command=ls-refs\0y`) | reads what is before the NUL (`ls-refs`) | reads what is before the NUL | refuses it ("unknown command", a 400) | "a command with a NUL in it: ..." |
@@ -130,6 +797,13 @@ Every input that a push, a fetch or a commit through the file API can reach on w
 | v2: a have in uppercase (without `done`; the same with it) | reads it, and sends the pack | reads it | refuses it as it looks for it ("not an object id") | "a have in uppercase: ..." |
 | v2: a have with bytes after its 40 hex digits (`have <id>0`; the same for a NUL after it) | reads its first 40 | reads its first 40 | refuses it as it looks for it | "a have with bytes after its id: ..." |
 | v2: a have that is not an id (`have x`) | refuses it | refuses it as it reads it ("expected SHA1 object") | refuses it as it looks for it ("not an object id") | "a have that is not an id: ..." |
+
+### Differences: protocol v0
+
+Eighteen rows.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | v0: a line among the wants that is not a want (`shallow <id>`, which git advertises and takes; `bogus`, which git refuses) | takes `shallow` | refuses it ("protocol error, expected to get object ID") | ignores it | "v0: a shallow line among the wants: ..." |
 | v0: a capability on a later want (`side-band-64k` on the second) | reads it, and sends side-band | reads it | reads the first want's alone, and sends the pack raw | "v0: side-band asked for on a later want: ..." |
 | v0: no want, then `done` | answers nothing | answers nothing | sends a pack of nothing | "v0: no want: ..." |
@@ -148,10 +822,24 @@ Every input that a push, a fetch or a commit through the file API can reach on w
 | v0: a have that is not an id (`have x`, then `done`) | refuses it ("expected SHA1 object") | refuses it | ignores it, and sends the pack | "v0: a have that is not an id: ..." |
 | v0: a delim where the wants' flush is (the same for a response end, `0002`, and in the negotiation, where git answers NAK) | reads it as a flush, and sends the pack (`receive_needs` and `get_common_commits` stop at any packet that is not a line) | as git | reads no flush and no `done`, and answers NAK | "v0: a delim, which git reads as a flush: ..." |
 | v0: lines after `done` (the test: a length of 3; the same for bytes that are no pkt-line, a flush or a have after it) | reads nothing after `done`, and sends the pack | as git | reads on to the next flush, charging what it reads, and refuses what is no pkt-line ("truncated pkt-line") | "v0: lines after done: ..." |
+
+### Differences: the fetch's walk
+
+Four rows.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | A fetch's want below a ref, beside a ref at a tag with a line git cannot read: here one without `object` and `type` lines (only stored data a push would have refused: the test writes it into the database, and checks that `fsckObject`, the check a push makes of each object, refuses it); the same for a tag whose `type` is not a type (`commitx`), one with a space after its type, and one whose lines end in CR LF | `rev-list --all` refuses the repository ("bad object"), each of them; a v2 fetch sends the pack, checking no want's reachability | refuses the fetch (`walk.bad_tag`, git's `ERR` line) | passes over the tag, or follows its `object` line, and sends the pack | "a ref at a tag without object and type lines, ..." (`reached.test.ts`) |
 | A fetch's want below a ref, beside a ref at a commit with a line git cannot read: here a parent line that is not hex (only stored data a push would have refused, as above); the same for a `tree` line that is not hex, a parent line with bytes after its id, and lines that end in CR LF | `rev-list --all` refuses the repository ("bad object"), each of them; a v2 fetch sends the pack | refuses the fetch (`walk.bad_commit`) | takes the line's text for an id no object has, or passes over the line, and sends the pack | "a ref at a commit whose parent line is not hex, ..." (`reached.test.ts`) |
 | A fetch's want that only a ref at a commit whose parent line is in uppercase reaches, the want its parent (only stored data a push would have refused, as above); the same for a tag whose `object` line is in uppercase | `rev-list --all` lists the parent (git reads hex in either case); a v2 fetch sends the pack | reaches the want, and sends the pack | takes the line's text for an id no object has, and refuses the want ("not our ref") | "a ref at a commit whose parent line is in uppercase, ..." (`reached.test.ts`) |
 | A fetch whose walk would hold more than `WALK_BYTES` (64 MiB) of ids: 2.51 million commits in a line, 1.27 million of 8 parents each, 1.02 million refs (the test: a limit of 4 KiB in place of 64 MiB, over 300 commits) | walks it | refuses the fetch as a limit (`walk.too_large`, git's `ERR` line) | walks it within the meter's `reach`, and answers | "where the TypeScript's walk answers: the same walk, the Rust's past its memory, ..." (`reached.test.ts`) |
+
+### Differences: gc's marking
+
+Eleven rows.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
 | gc of a tree that names an id as a file, and a tree a level down that names it as a directory (only stored data a push would have refused: the test writes it into the database, and a push of it is refused) | `rev-list --objects --all` refuses the repository | reads it when it is named as a directory, and keeps what is below it | never reads it (it is in `seen` already, as a file), and deletes what is below it | "a tree that names an id as a file and, a level down, as a directory: ..." (`marked.test.ts`) |
 | gc of a directory of mode `040000` (only stored data a push would have refused, "zero-padded mode"; the same for `40755` and `1040000`, "bad mode") | `rev-list --objects --all` lists what is below it (`canon_mode` reads it as a directory) | follows it by its mode's type bits, and keeps what is below it | keeps it as a file, and deletes what is below it | "a directory of mode 040000: ..." (`marked.test.ts`) |
 | gc of a directory whose tree is missing, with a delta's row under its id (only stored data a push would have refused) | `rev-list --objects --all` refuses the repository | counts the id reached, and keeps the row | finds no object, and deletes the row | "a directory whose tree is missing, its id a delta's row: ..." (`marked.test.ts`) |
@@ -162,10 +850,31 @@ Every input that a push, a fetch or a commit through the file API can reach on w
 | gc of a ref whose id is in uppercase, at a commit no other ref reaches (no push and no call of the file API stores one: a ref's id is stored in lowercase; the same for a stored object's row whose id is in uppercase) | reads a ref's id in either case, and lists the commit | refuses the ids as not packed so (`napi.bad_ids`; a stored row's, `napi.bad_stored`), and gc deletes nothing | finds no object of that id, and deletes the commit and what is below it | "a ref whose id is in uppercase, at a commit no other ref reaches: ..." (`marked.test.ts`) |
 | gc of a tree that names a stored tree only as a file (only stored data a push would have refused) | `rev-list --objects --all` lists the tree as a file and nothing below it | refuses the gc (`walk.unfollowed`): what is below the tree was not met, and would be called dead | keeps the tree, and deletes what is below it | "a tree that names a stored tree only as a file: ..." (`marked.test.ts`) |
 | gc of a tree with an entry of an empty name (only stored data a push would have refused) | `rev-list --objects --all` refuses the repository | refuses the gc (`walk.bad_tree`) | reads the entry, and collects | "a tree with an entry of an empty name: ..." (`marked.test.ts`) |
-| A push whose Rust check would hold more than `CHECK_BYTES` (64 MiB): of the order of four million names (the test: a limit of 4 KiB, over a tree of 300 files) | takes it | refuses the move as a limit ("the walk would hold over 67108864 bytes"), and closes the check, its graph with it: the next move starts a new one | checks it within the meter's bytes, and moves the ref | "where the TypeScript's check answers: the same push, the Rust's past its memory, ..." (`checked.test.ts`) |
 | gc whose Rust walk would hold more than `GC_WALK_BYTES` (256 MiB): about 8 million objects, at the 31 bytes an id measured (the test: a limit of 4 KiB, over 300 commits) | collects | refuses the gc as a limit (`walk.too_large`): it writes nothing | marks it, and collects | "where the TypeScript's marking answers: the Rust's past its memory refuses the gc as a limit ..." (`marked.test.ts`) |
 
-Where only the words differ. For a problem whose TypeScript words name the input at fault after them, the Rust's (the core's `FsckError`, the pusher is told under the default and `rust`, and under `both` where both refuse) stop before it. The verdict is the same; under `both` each such refusal is logged as `GROVE_FORMAT_WORDING` and not counted (switch/check.ts's `WORDED` and `wordedAlone`): the two must name the same object and problem, leave the meters alike, and what the TypeScript's text has beyond the Rust's must be one of the inputs of that kind the object holds (a tree's entries' modes or names; a `.gitmodules`' submodule names or values as git reads them, `submoduleInputs`), which the switch reads from the object, the push's own in memory or the stored one; where it cannot, the texts differ and the difference is counted. No offset crosses the binding, so any input of the kind matches; `connect_vectors.rs` holds the exact relation, the input read from the object at the problem's offset. The kept verdict on a special file is the words of whichever wrote it (under `both`, the Rust's, where both judged it alike). One row for each, since each is reached by a different input:
+### Differences: the push check
+
+One row.
+
+| Input | git | Rust (the default) | TypeScript | Test |
+| --- | --- | --- | --- | --- |
+| A push whose Rust check would hold more than `CHECK_BYTES` (64 MiB): of the order of four million names (the test: a limit of 4 KiB, over a tree of 300 files) | takes it | refuses the move as a limit ("the walk would hold over 67108864 bytes"), and closes the check, its graph with it: the next move starts a new one | checks it within the meter's bytes, and moves the ref | "where the TypeScript's check answers: the same push, the Rust's past its memory, ..." (`checked.test.ts`) |
+
+### Where only the words differ
+
+Some problems have TypeScript words that name the input at fault after them. For these, the Rust's words stop before it. The Rust's words are the core's `FsckError`, which the pusher is told under the default and `rust`, and under `both` where both refuse. The verdict is the same.
+
+Under `both`, each such refusal is logged as `GROVE_FORMAT_WORDING` and not counted (`WORDED` and `wordedAlone` in `switch/check.ts`). For that:
+
+- the two must name the same object and problem;
+- they must leave the meters alike;
+- what the TypeScript's text has beyond the Rust's must be one of the inputs of that kind the object holds: a tree's entries' modes or names, or a `.gitmodules`' submodule names or values as git reads them (`submoduleInputs`). The switch reads these from the object, the push's own in memory or the stored one. Where it cannot, the texts differ and the difference is counted.
+
+No offset crosses the binding, so any input of the kind matches. `connect_vectors.rs` holds the exact relation: the input read from the object at the problem's offset.
+
+The kept verdict on a special file is in the words of whichever wrote it (under `both`, the Rust's, where both judged it alike).
+
+One row for each problem, since each is reached by a different input:
 
 | Problem | Rust (the default) | TypeScript | Test |
 | --- | --- | --- | --- |
@@ -177,18 +886,26 @@ Where only the words differ. For a problem whose TypeScript words name the input
 | A submodule's path that is an option | `blob <id>: disallowed submodule path` | `blob <id>: disallowed submodule path: -x` | "agrees with git on every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`) |
 | A submodule's update setting that is a command | `blob <id>: disallowed submodule update setting` | `blob <id>: disallowed submodule update setting: !rm -rf /` | "agrees with git on every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`) |
 
-A push's check reads otherwise in three ways no answer shows, which `checked.test.ts` states: the Rust writes the verdicts it keeps on special files once its root is settled, the TypeScript as it judges each (so past a meter spent among them the TypeScript has kept some and the Rust none: "a meter spent among special files: ..."; under `both` none, a verdict being kept only where both reached it alike, as before the rule, when the TypeScript kept nothing there); the TypeScript asks the store for the verdict and the bytes of a special file whose blob the walk found missing, the Rust hands out no such file; and an object found below itself, which only ids that are not hashes make, fails the Rust's check (`walk.cycle`), where the TypeScript counts it whole there (no push reaches it: a push's ids are its objects' hashes). Under `both`, where the Rust takes what the TypeScript refuses (the `.gitmodules` rows and the date above), the push is refused, and so is its retry and a second move onto the same commit in one push: a ref moves only where both say ok, and the Rust's "no problem" on such a file is not kept ("both: a verdict on a special file is kept only where both judged it alike").
+### Internal differences in a push's check, which no answer shows
 
-The other cases the Rust's tests name are not differences a push reaches, or not between the two. A ref of one part under `refs/` (`refs/x`, which `check_vectors.rs` names) is the row above: the store now checks every ref move's name through the switch. Where the Rust is stricter than git for a request, but for the name that is not UTF-8, it is because grove does not advertise what git takes (`requests_git.rs`'s `GROVE_REFUSES`: a v2 fetch's `deepen` and `wait-for-done`, a v2 `server-option`, a v0 `shallow` line), and a client sends none of them to grove. Where both are stricter than git (`fsck_git.rs`'s `STRICTER` and the rest of `BY_PLATFORM`), grove refuses in every mode what git accepts, and a push of each is tested beside git's verdict: modes 100645 (`fsck.test.ts`), 1100644 and 140000, an uppercase tree, parent or tag object id, a date after two spaces or a tab, a `.gitattributes` link, and a `.gitmodules` with a NUL in a value or of 1 MiB and a byte (`differences.test.ts`), one with a BOM (`names.test.ts`), and one with a 0xff that git refuses only where `char` is unsigned, a bad name after it or a quoted path that is an option around it (`differences.test.ts`). A `.gitmodules` with 0xff that every git takes (in a comment, at the end of a value, in a section's name, as the first byte) grove takes in every mode. The two cases git refuses for what an object names (`NOT_ONE_OBJECT`: a tree id that is a blob, a tag whose type is not its object's) are refused by the store's walk, as git does (`fsck.test.ts`).
+A push's check reads otherwise in three ways no answer shows, which `checked.test.ts` states:
 
-## Checks
+- **When verdicts are written.** The Rust writes the verdicts it keeps on special files once its root is settled; the TypeScript, as it judges each. So past a meter spent among them, the TypeScript has kept some and the Rust none ("a meter spent among special files: ..."). Under `both`, none is kept, a verdict being kept only where both reached it alike. That is as it was before the rule, when the TypeScript kept nothing there.
+- **A special file whose blob is missing.** The TypeScript asks the store for the verdict and the bytes of a special file whose blob the walk found missing. The Rust hands out no such file.
+- **An object found below itself.** Only ids that are not hashes make one. It fails the Rust's check (`walk.cycle`), where the TypeScript counts it whole there. No push reaches it: a push's ids are its objects' hashes.
 
-- `pnpm check`: strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests. `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions. Real git is the oracle for hostile objects, names and trees. The unit tests include the bindings' shared suite (`test/bindings`), each of whose files runs once for each binding that is built, the addon (`scripts/build-addon.sh`) and the WebAssembly binding (`scripts/build-wasm.sh`); `test/bindings/interface.test.ts` says which it skipped and why, and `GROVE_BINDING=napi` or `wasm` runs it against that one alone, which must then be built (`pnpm --filter grove-format-napi test` and `pnpm --filter grove-format-wasm test` do). Beside it, each binding's own tests (`crates/format-napi/test`, `crates/format-wasm/test`) skip, saying so, until it is built: the count of what a step allocates until `scripts/build-addon.sh --counting` has built its addon, and the trap until `scripts/build-wasm.sh --trapping` has built its module.
-- With the addon built, `pnpm check` runs the suite through the Rust (the default); then `GROVE_FORMAT=ts pnpm test`, the whole suite through the TypeScript, and `GROVE_FORMAT=both pnpm test 2>&1 | tee /dev/stderr | grep -c GROVE_FORMAT_DIFFERENCE`, through both, where the count of differences printed last must be 87, one for each row of the table above and nothing else (the table of words is logged as `GROVE_FORMAT_WORDING`, not counted). Without the addon, `pnpm check` runs through the TypeScript (the fallback), and the tests that need the addon skip, saying so.
-- `cargo test`: the Rust crates. `crates/format` holds git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading and writing packs; and the checks `git fsck --strict` makes of objects and special files, and the parsing of what a client asks for (a push's commands, a fetch's wants, ref names) and the advertisement of what the server takes; and the walk that finds what the refs reach (`walk::Reach`, a state machine the caller answers with the objects it looks up; a fetch's want/have walk calls it through the bindings, as above), and gc's verdict on each stored object once the walk over everything is done (`Reach::mark`, gc's marking, as above). And the check a push makes before a ref moves, that everything its new target reaches is there and well formed (`walk::Check`, a push's check, driven the same way, as above). The server runs it unless `GROVE_FORMAT` is `ts` or the addon is not built (above). Its tests run real git as the oracle; the test of git's deltas reads a file that `pnpm tsx packages/store/scripts/delta-vectors.ts` writes, the test of the TypeScript's verdicts one that `pnpm tsx packages/store/scripts/check-vectors.ts` writes, and the test of the TypeScript's verdicts on pushes' graphs one that `GROVE_FORMAT=ts pnpm tsx packages/store/scripts/connect-vectors.ts` writes (it refuses to run under the Rust, whose checks it would then record). `cargo check --target wasm32-unknown-unknown -p grove-format` checks that it builds for wasm32, where `usize` is 32 bits, and `cargo build --tests --target wasm32-unknown-unknown -p grove-format` that its tests do (a build, because `cargo check` does not report a constant that overflows there); `cargo clippy --all-targets` holds it to the lints in its `Cargo.toml`, and `cargo clippy --target wasm32-unknown-unknown -p grove-format-wasm` the WebAssembly binding, whose exports are built for wasm32 alone.
-- `cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors`: the Rust tests that need no git, run under [wasmtime](https://wasmtime.dev), where a `usize` is 32 bits.
-- `crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|all] [seconds]`: fuzzes each target in turn for 30 seconds, or the one named for the seconds given. `pack` feeds the pack reader packs real git made, choosing the caller's answers too, and checks each object's encoding against the pack; `ingest` reads the same packs with the reader alone and with `Ingest` at a budget it chooses, lent the pack and its bases and filled in by the caller (`new_filled`, `give_base_filled`), and checks they hand on the same objects and end alike, and the two `Ingest`s charge alike; `roundtrip` writes objects with the writer and reads them back; `parsers` feeds deltas, pkt-lines, commits, tags, trees and zlib raw bytes; `checks` feeds the object checks and the request parsers raw bytes, and checks that an accepted tree is sorted and an accepted ref name clean. `reach` drives the walk with answers it chooses, and checks what the walk hands out, refuses and reaches against a record of its own; or drives gc over a store it makes, as gc's driver drives it, and checks every verdict against a traversal of that store kept beside it: nothing it reaches is called dead, nothing else kept, and a stored commit, tree or tag it reaches only as a file refused. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed.
-- `cargo deny check advisories`: the crates in `Cargo.lock` against the RustSec advisory database (`deny.toml`), when the lock file changes and before a release.
-- `scripts/e2e.sh`: real git and curl against a running instance, including a push stopped at a hook and a server killed during it. Its first line names the commit and the format layer in force, from grove's start line (`format rust (the default)`, `format ts: the addon is not built`), and its memory bound follows that mode; under `both`, its last check fails if grove logged any difference but the two the run sends on purpose (a push from a shallow clone, a ref name that is not UTF-8, two rows of the table above), counted from the run's start. The recorded result is [e2e-result.txt](../e2e-result.txt).
-- With Podman on a server, set `GROVE_HOST` for SSH, run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh`, which builds the addon on the server and runs the Rust, the default (`GROVE_FORMAT=ts` for the TypeScript, `GROVE_FORMAT=both` to run the Rust beside it); its last line says the format layer in force. Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server. `BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once.
-- `scripts/perf.sh`: compares an isolated instance with plain git. See [the method and rerun instructions](perf.md).
+Under `both`, where the Rust takes what the TypeScript refuses (the [special files](#differences-special-files) rows and the date, in [object checks](#differences-object-checks)), the push is refused. So is its retry, and a second move onto the same commit in one push. A ref moves only where both say ok, and the Rust's "no problem" on such a file is not kept ("both: a verdict on a special file is kept only where both judged it alike").
+
+### Cases that are not differences
+
+The other cases the Rust's tests name are not differences a push reaches, or not between the two.
+
+- **A ref of one part under `refs/`** (`refs/x`, which `check_vectors.rs` names) is a row of [pushes and pkt-lines](#differences-pushes-and-pkt-lines). The store now checks every ref move's name through the switch.
+- **Where the Rust is stricter than git for a request**, but for the name that is not UTF-8, it is because grove does not advertise what git takes. These are `requests_git.rs`'s `GROVE_REFUSES`: a v2 fetch's `deepen` and `wait-for-done`, a v2 `server-option`, a v0 `shallow` line. A client sends none of them to grove.
+- **Where both are stricter than git** (`fsck_git.rs`'s `STRICTER` and the rest of `BY_PLATFORM`), grove refuses in every mode what git accepts. A push of each is tested beside git's verdict:
+  - modes 100645 (`fsck.test.ts`);
+  - modes 1100644 and 140000, an uppercase tree, parent or tag object id, a date after two spaces or a tab, a `.gitattributes` link, and a `.gitmodules` with a NUL in a value or of 1 MiB and a byte (`differences.test.ts`);
+  - a `.gitmodules` with a BOM (`names.test.ts`);
+  - a `.gitmodules` with a 0xff that git refuses only where `char` is unsigned, a bad name after it or a quoted path that is an option around it (`differences.test.ts`).
+- **A `.gitmodules` with 0xff that every git takes** (in a comment, at the end of a value, in a section's name, as the first byte) grove takes in every mode.
+- **The two cases git refuses for what an object names** (`NOT_ONE_OBJECT`: a tree id that is a blob, a tag whose type is not its object's) are refused by the store's walk, as git does (`fsck.test.ts`).

@@ -267,11 +267,11 @@ pub(crate) fn deflate_bound(len: usize) -> Option<usize> {
         .checked_add(13)
 }
 
-/// Compresses `data` at level 2 ([`LEVEL`]) into one allocation of [`deflate_bound`] of its
+/// Compresses `data` at level 2 (`LEVEL`) into one allocation of `deflate_bound` of its
 /// length, reserved at once and written once: the stream is never moved to a larger allocation
 /// as it grows, so what it costs is that bound, not twice the output. Should the encoder ever
 /// need more, which no known input makes it, the output grows by the bound of what is left of
-/// `data`; a test reaches that growth by reserving less at first ([`deflate_into`]).
+/// `data`; a test reaches that growth by reserving less at first (`deflate_into`).
 ///
 /// # Errors
 ///

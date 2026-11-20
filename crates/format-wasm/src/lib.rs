@@ -31,12 +31,12 @@
 //! is made; ids and type names are made strings from the stack. A request's answer is made from the
 //! core's reading of the call's copy, its names and capabilities each copied into a new
 //! `Uint8Array`, with nothing listed first, as the addon must; the refs to advertise and the flags
-//! of the refs an ls-refs wants are listed fallibly ([`Fault::NoRoom`]), as the addon lists them.
+//! of the refs an ls-refs wants are listed fallibly (`Fault::NoRoom`), as the addon lists them.
 //! A walk's targets are refused by their length, when they are no whole number of ids or more than
 //! the walk can hold, before they are copied in ([`grove_format::walk::Reach::check_targets`]);
 //! a page of refs, the ids asked whether they were reached and a batch of answers, which no limit
 //! bounds, are copied into a vector the call drops, and the answers' bodies read from that copy;
-//! the ids a step hands out are copied into a new `Uint8Array` ([`walk`] says how they are packed).
+//! the ids a step hands out are copied into a new `Uint8Array` (`walk` says how they are packed).
 //! A kind, a special file's name and a service's name are copied in by the glue before the Rust
 //! reads them, so the loader hands on a string longer than any name the Rust takes as an empty
 //! one, which the Rust refuses alike (`test/memory.test.ts`).
@@ -57,12 +57,12 @@
 //! SIZES. A size the binding takes (`maxPackBytes`, `maxObjectBytes`, `maxBaseBytes`, a step's
 //! `budget`, a request's bound's `lines` and `bytes`, a side-band's `packet`, a walk's `maxBytes`
 //! and a walk's step's `maxIds`) is a whole number
-//! from 0 to [`max_size`], which is 2^32 - 1 here, where `usize` is 32
+//! from 0 to `max_size`, which is 2^32 - 1 here, where `usize` is 32
 //! bits (2^53 - 1 in the addon); `maxTotalBytes`, a `u64` in the core, takes up to 2^53 - 1, as in
 //! the addon.
 //!
 //! The largest is exported as `MAX_SIZE`, so that a caller can clamp to it knowingly; anything over
-//! it, `Infinity` included, is refused ([`Fault::BadNumber`]), never taken as the largest.
+//! it, `Infinity` included, is refused (`Fault::BadNumber`), never taken as the largest.
 //!
 //! The bytes themselves are bounded lower: no allocation on wasm32 may be larger than `isize::MAX`,
 //! 2^31 - 1 bytes, and a module's memory is at most 4 GiB. So bytes of 2 GiB or more that the core
@@ -78,7 +78,7 @@
 //! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::errors::thrown`
 //! from any [`CodedError`].
 //!
-//! The binding's own faults ([`Fault`]) keep the addon's meanings and blame, under codes of their
+//! The binding's own faults (`Fault`) keep the addon's meanings and blame, under codes of their
 //! own, `wasm.*` rather than `napi.*`: a code names who made the error, and a host acts on `pack.*`
 //! codes and on `blame`, never on one binding's name.
 //!
@@ -123,7 +123,7 @@
 //!
 //! CALLS THAT OVERLAP. A call made on a reader while a call on it runs (from JavaScript the first
 //! ran: a setter on `Object.prototype` for a name a batch's objects get, or for an `Error`'s
-//! `code`) throws [`Fault::Busy`]'s code and changes nothing, as in the addon.
+//! `code`) throws `Fault::Busy`'s code and changes nothing, as in the addon.
 //!
 //! wasm-bindgen 0.2.129 keeps each object in an `Rc` of a `WasmRefCell` and borrows it for each
 //! call (`src/rt/mod.rs`): mutably for a method that takes `&mut self`, where a second call would

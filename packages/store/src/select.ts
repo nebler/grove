@@ -7,7 +7,7 @@
 // send.ts then writes the pack. Every walk here reads commits, tags and trees a batch of ids at a
 // time through db.ts, never a blob, and each read is charged to the fetch's meter. The first two
 // ask `reached` (format/reached.ts) which ids the refs reach, through the implementation
-// GROVE_FORMAT chose (format/switch.ts).
+// GROVE_FORMAT chose (format/switch/walk.ts).
 import type { Db, Sized } from "./db.js";
 import { MAX_PEEL } from "./files.js";
 import { SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
