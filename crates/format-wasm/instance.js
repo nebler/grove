@@ -2,7 +2,9 @@
 // the module at a time, and makes the binding's interface of it, the Node addon's.
 //
 // A panic in the Rust is a trap here (wasm32-unknown-unknown cannot unwind), which JavaScript sees
-// as a WebAssembly.RuntimeError, and after one the instance's memory may be in any state. So the
+// as a WebAssembly.RuntimeError (told from one a caller's setter or getter threw, which is the
+// call's error, by a mark the Rust leaves in its memory: src/lib.rs), and after one the instance's
+// memory may be in any state. So the
 // call that trapped throws an Error whose code is `wasm.trap`, and the instance is replaced as soon
 // as no call into it is running (a getter or a setter that a call ran can call again, and a call
 // whose nested call trapped throws `wasm.dead` when it ends, whatever it would have returned): by
@@ -47,6 +49,9 @@ const bufferOf = getterOf(TypedArray, "buffer");
 const offsetOf = getterOf(TypedArray, "byteOffset");
 const lengthOf = getterOf(TypedArray, "length");
 const unsharedLength = getterOf(ArrayBuffer.prototype, "byteLength");
+const memoryBuffer = getterOf(WebAssembly.Memory.prototype, "buffer");
+const u32At = Function.prototype.call.bind(DataView.prototype.getUint32);
+const View = DataView;
 const Bytes = Uint8Array;
 const { RuntimeError } = WebAssembly;
 const LIMITS = ["maxPackBytes", "maxObjectBytes", "maxObjects", "maxTotalBytes", "maxBaseBytes"];
@@ -151,6 +156,18 @@ export function bind(glue, module) {
 
   glue.initSync({ module });
 
+  // Where the Rust's mark of a caller's error lies in the module's memory, the same in every
+  // instance of it: the count of calls running when the error the last call returned came from a
+  // caller's code, or 0 (src/exports.rs, CALLER_ERROR_AT).
+  const markAt = glue.callerErrorMark();
+
+  /**
+   * Whether a WebAssembly.RuntimeError that a call just threw is a caller's own (thrown by a setter
+   * or a getter and returned by the Rust as that call's error) rather than a trap of the module:
+   * read in the memory, not asked of an instance that may have trapped.
+   */
+  const fromCaller = () => u32At(new View(memoryBuffer(glue.initSync().memory)), markAt, true) === depth;
+
   // Which instance is current: one more each time one is replaced.
   let generation = 0;
   // Whether the current one trapped, and is not replaced yet: a call into it still runs, or making
@@ -196,7 +213,7 @@ export function bind(glue, module) {
 
       return answer;
     } catch (e) {
-      if (e instanceof RuntimeError) {
+      if (e instanceof RuntimeError && !fromCaller()) {
         dead = true;
 
         throw fault("wasm.trap", `the WebAssembly instance trapped (${e.message}), and is thrown away`, { cause: e });

@@ -13,13 +13,76 @@ use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested,
 use grove_format::{Blame, CodedError, fsck};
 use js_sys::{Array, Error, Object, Reflect, Uint8Array};
 use std::cell::{Cell, RefCell, RefMut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
+
+/// How many calls into this instance's exports are running: one more as each is entered, one less
+/// as it returns. A call that traps, or that a JavaScript exception crosses, never returns, and
+/// leaves it higher.
+static OPEN: AtomicU32 = AtomicU32::new(0);
+
+/// [`OPEN`] as it was when the call returning an error took that error from a caller's code (a
+/// setter or a getter, through `Reflect.set` or `Reflect.get`), or 0: every export sets it to 0 as
+/// it is entered. The loader reads it in the module's memory, without calling into the instance,
+/// when a call throws a `WebAssembly.RuntimeError`: one thrown while it is the loader's own count
+/// of the calls running is a caller's, returned as any error is, and any other a trap. Between
+/// taking a caller's error and returning it, a call allocates nothing, so cannot trap.
+static CALLER_ERROR_AT: AtomicU32 = AtomicU32::new(0);
+
+/// A call into an export, from [`Call::enter`] until it is dropped, as the export returns.
+struct Call;
+
+impl Call {
+    /// Counts a call in [`OPEN`], and clears [`CALLER_ERROR_AT`]. Every export makes one first.
+    fn enter() -> Result<Self, JsValue> {
+        let open = OPEN
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(|| thrown(&Fault::Invariant("2^32 calls running at once")))?;
+
+        OPEN.store(open, Ordering::Relaxed);
+        CALLER_ERROR_AT.store(0, Ordering::Relaxed);
+
+        Ok(Self)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        // `enter` counted this call, so there is one to take back. Were there none, the count would
+        // be left as it is, higher than the calls running, and the loader would take a caller's
+        // error for a trap: an instance thrown away, never a trap kept.
+        if let Some(open) = OPEN.load(Ordering::Relaxed).checked_sub(1) {
+            OPEN.store(open, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `e`, an exception a caller's code threw, marked as the caller's for the loader
+/// ([`CALLER_ERROR_AT`]): it is what the call returns.
+fn callers(e: JsValue) -> JsValue {
+    CALLER_ERROR_AT.store(OPEN.load(Ordering::Relaxed), Ordering::Relaxed);
+
+    e
+}
+
+/// The address of [`CALLER_ERROR_AT`] in the module's memory, where the loader reads it as a
+/// little-endian `u32`: the same in every instance of the module.
+#[wasm_bindgen(js_name = callerErrorMark)]
+pub fn caller_error_mark() -> Result<u32, JsValue> {
+    let _call = Call::enter()?;
+
+    u32::try_from(CALLER_ERROR_AT.as_ptr().addr())
+        .map_err(|_| thrown(&Fault::Invariant("an address past 4 GiB")))
+}
 
 /// The largest size the binding takes ([`crate::max_size`]), which the loader exports as
 /// `MAX_SIZE`: 2^32 - 1.
 #[wasm_bindgen(js_name = maxSize)]
 pub fn max_size_js() -> Result<f64, JsValue> {
+    let _call = Call::enter()?;
+
     js_number(max_size(), "MAX_SIZE").map_err(|e| thrown(&e))
 }
 
@@ -27,6 +90,8 @@ pub fn max_size_js() -> Result<f64, JsValue> {
 /// as 40 lowercase hex digits. `data` is copied in for the call and freed when it returns.
 #[wasm_bindgen(js_name = hashObject)]
 pub fn hash_object(kind: &JsValue, data: &JsValue, len: f64) -> Result<JsValue, JsValue> {
+    let _call = Call::enter()?;
+
     let kind = kind_named(kind)?;
     let data = bytes(data, len)?;
 
@@ -37,6 +102,8 @@ pub fn hash_object(kind: &JsValue, data: &JsValue, len: f64) -> Result<JsValue, 
 /// problem. A blob is any bytes.
 #[wasm_bindgen(js_name = checkObject)]
 pub fn check_object(kind: &JsValue, data: &JsValue, len: f64) -> Result<(), JsValue> {
+    let _call = Call::enter()?;
+
     let kind = kind_named(kind)?;
     let data = bytes(data, len)?;
 
@@ -49,6 +116,8 @@ pub fn check_object(kind: &JsValue, data: &JsValue, len: f64) -> Result<(), JsVa
 /// made first, as the addon must.
 #[wasm_bindgen(js_name = specialFiles)]
 pub fn special_files(tree: &JsValue, len: f64) -> Result<JsValue, JsValue> {
+    let _call = Call::enter()?;
+
     let tree = bytes(tree, len)?;
     let (id, kind) = (JsValue::from_str("id"), JsValue::from_str("kind"));
     let files = Array::new();
@@ -69,6 +138,8 @@ pub fn special_files(tree: &JsValue, len: f64) -> Result<JsValue, JsValue> {
 /// copied in.
 #[wasm_bindgen(js_name = checkSpecial)]
 pub fn check_special(kind: &JsValue, blob: &JsValue, len: f64) -> Result<(), JsValue> {
+    let _call = Call::enter()?;
+
     let kind = kind
         .as_string()
         .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))
@@ -86,6 +157,8 @@ pub fn check_special(kind: &JsValue, blob: &JsValue, len: f64) -> Result<(), JsV
 /// Whether a filesystem reads `name` as `.git`.
 #[wasm_bindgen(js_name = isDotGit)]
 pub fn is_dot_git(name: &JsValue, len: f64) -> Result<bool, JsValue> {
+    let _call = Call::enter()?;
+
     Ok(fsck::is_dot_git(&bytes(name, len)?))
 }
 
@@ -96,7 +169,9 @@ pub fn is_dot_git(name: &JsValue, len: f64) -> Result<bool, JsValue> {
     clippy::panic,
     reason = "the one export of the test build, which panics on purpose so that a test sees the loader throw the instance away"
 )]
-pub fn trap() {
+pub fn trap() -> Result<(), JsValue> {
+    let _call = Call::enter()?;
+
     panic!("a panic on purpose, in the trapping build");
 }
 
@@ -147,6 +222,8 @@ impl PackIngest {
     /// the first step throws its error.
     #[wasm_bindgen(constructor)]
     pub fn new(limits: &JsValue, pack: &JsValue, len: f64) -> Result<PackIngest, JsValue> {
+        let _call = Call::enter()?;
+
         let limits = core_limits(limits)?;
         let pack = uint8_array(pack)?;
         let len = length(len)?;
@@ -160,6 +237,8 @@ impl PackIngest {
 
     /// The next batch: its objects cost at most `budget` bytes, unless it is one object.
     pub fn step(&self, budget: &JsValue) -> Result<JsValue, JsValue> {
+        let _call = Call::enter()?;
+
         let budget = number(budget).and_then(|n| size(n, "budget").map_err(|e| thrown(&e)))?;
 
         self.call(|ingest| {
@@ -177,6 +256,8 @@ impl PackIngest {
     /// keeps, so that it can say it once the instance is gone; the interface returns nothing.
     #[wasm_bindgen(js_name = giveBase)]
     pub fn give_base(&self, kind: &JsValue, data: &JsValue, len: f64) -> Result<f64, JsValue> {
+        let _call = Call::enter()?;
+
         let kind = kind_named(kind)?;
         // Taken before the bytes are, as in the addon.
         let mut state = self.entered()?;
@@ -196,6 +277,8 @@ impl PackIngest {
     /// `give_base` does.
     #[wasm_bindgen(js_name = noBase)]
     pub fn no_base(&self) -> Result<f64, JsValue> {
+        let _call = Call::enter()?;
+
         self.call(|ingest| ingest.no_base().map_err(Failed::Core))?;
 
         self.charged_now()
@@ -204,6 +287,8 @@ impl PackIngest {
     /// The bytes the read has cost so far, as the core's `Limits::max_total_bytes` counts them,
     /// when a call into the reader last returned. A reader thrown away or closed says it too.
     pub fn charged(&self) -> Result<f64, JsValue> {
+        let _call = Call::enter()?;
+
         let _entered = self.state.try_borrow().map_err(|_| thrown(&Fault::Busy))?;
 
         self.charged_now()
@@ -212,6 +297,8 @@ impl PackIngest {
     /// Frees the reader and its copy of the pack now. Every later call but `charged`, `close`
     /// too, throws [`Fault::Closed`]'s code. A reader thrown away is closed without complaint.
     pub fn close(&self) -> Result<(), JsValue> {
+        let _call = Call::enter()?;
+
         let mut state = self.entered()?;
 
         match std::mem::replace(&mut *state, State::Closed) {
@@ -281,17 +368,19 @@ fn core_limits(limits: &JsValue) -> Result<grove_format::pack::Limits, JsValue> 
     }
 
     let read = |name| {
-        Reflect::get(limits, &JsValue::from_str(name)).and_then(|value| {
-            value.as_f64().ok_or_else(|| {
-                // napi's glue calls a field that is not there missing, and one of another type
-                // not a number.
-                if value.is_undefined() {
-                    bad_argument(INVALID_ARG, &format!("{name} is missing"))
-                } else {
-                    bad_argument(NUMBER_EXPECTED, &format!("{name} must be a number"))
-                }
+        Reflect::get(limits, &JsValue::from_str(name))
+            .map_err(callers)
+            .and_then(|value| {
+                value.as_f64().ok_or_else(|| {
+                    // napi's glue calls a field that is not there missing, and one of another type
+                    // not a number.
+                    if value.is_undefined() {
+                        bad_argument(INVALID_ARG, &format!("{name} is missing"))
+                    } else {
+                        bad_argument(NUMBER_EXPECTED, &format!("{name} must be a number"))
+                    }
+                })
             })
-        })
     };
     let pack = read("maxPackBytes")?;
     let object = read("maxObjectBytes")?;
@@ -416,7 +505,7 @@ fn index(at: usize) -> Result<JsValue, JsValue> {
 /// makes this its error; a property that cannot be set (a read-only one on the prototype) an
 /// `Error` of its own.
 fn set(target: &JsValue, key: &JsValue, value: &JsValue) -> Result<(), JsValue> {
-    if Reflect::set(target, key, value)? {
+    if Reflect::set(target, key, value).map_err(callers)? {
         Ok(())
     } else {
         Err(Error::new("a property of the answer could not be set").into())

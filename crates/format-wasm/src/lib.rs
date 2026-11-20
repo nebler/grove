@@ -79,6 +79,14 @@
 //! calls into the dead one. A call that a nested call (from a getter or a setter) trapped under
 //! throws `wasm.dead` when it ends.
 //!
+//! A trap is told from a `WebAssembly.RuntimeError` that a caller's setter or getter threw, which
+//! is that call's error as in the addon: every export counts itself in a static as it runs, and
+//! marks in another the count at which it took a caller's error to return it, clearing the mark as
+//! it is entered (`exports::CALLER_ERROR_AT`). The loader reads the mark in the module's memory
+//! (where `callerErrorMark` says it lies) when a call throws a `RuntimeError`: at the loader's own
+//! count of the calls running, the error is the caller's; otherwise, a trap. Between taking a
+//! caller's error and returning it a call allocates nothing, so nothing traps there.
+//!
 //! Every object made from the dead instance throws `wasm.dead` from then on, whatever it is given,
 //! but `charged`, which the loader answers with what the reader said when a call into it last
 //! returned (`give_base` and `no_base` return it; the loader asks after the others). The core has

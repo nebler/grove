@@ -476,6 +476,40 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(reader.step(MAX), { objects: [], next: { done: 0 } });
     });
 
+    // A setter's error is the call's error in both bindings, whatever it is: in the WebAssembly
+    // binding a WebAssembly.RuntimeError a caller throws is not taken for a trap of the module.
+    test("a setter that throws a WebAssembly.RuntimeError of its own makes it the call's error, as any setter's: its reader loses the batch, and every other reader goes on", () => {
+      const other = reading(repo.pack(["main", "v1"]));
+      // An empty pack: its step sets `done` on the batch's `next`.
+      const reader = reading(Buffer.alloc(0));
+      const own = new WebAssembly.RuntimeError("a setter's own");
+      let caught: unknown = "nothing thrown";
+
+      Object.defineProperty(Object.prototype, "done", {
+        configurable: true,
+        set() {
+          throw own;
+        },
+      });
+
+      try {
+        reader.step(1);
+      } catch (e) {
+        caught = e;
+      } finally {
+        Reflect.deleteProperty(Object.prototype, "done");
+      }
+
+      const after = thrownBy(() => reader.step(1));
+
+      // Each binding words its poisoned reader in its own way.
+      assert.equal(caught, own);
+      assert.deepEqual(
+        [after === "nothing thrown" ? after : [after.code, after.blame], other.step(MAX).objects.length > 0, binding.hashObject("blob", Buffer.from("x"))],
+        [[code("poisoned"), "host"], true, "c1b0730e0133447badcfd47fd144e254807b06e1"],
+      );
+    });
+
     test("a call made while a call on the same reader runs, from a setter on Object.prototype, throws the binding's busy, and the outer call's answer is right", () => {
       const pack = repo.pack(["main", "v1"]);
       // The first entry's stream, its first byte past the header changed, and the pack signed again.

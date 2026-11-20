@@ -221,3 +221,33 @@ test("binding one glue twice gives one binding: a trap through either makes the 
 
   assert.deepEqual([nested, a === b, a.api.hashObject("blob", blob), b.api.hashObject("blob", blob)], [trapped, true, blobId, blobId]);
 });
+
+// The Rust marks a call's error as a caller's (src/exports.rs, CALLER_ERROR_AT) and every export
+// clears the mark as it is entered, so a mark left by one call does not make the next call's trap
+// a caller's error.
+test("a trap right after a call returned a setter's own WebAssembly.RuntimeError is still a trap", { skip }, async () => {
+  if (!built) return;
+
+  const { api, trap } = await trapping();
+  const limits = { maxPackBytes: 64, maxObjectBytes: 64, maxObjects: 1, maxTotalBytes: 64, maxBaseBytes: 64 };
+  const reader = new api.PackIngest(limits, Buffer.alloc(0));
+  const own = new WebAssembly.RuntimeError("a setter's own");
+  let caught: unknown = "nothing thrown";
+
+  Object.defineProperty(Object.prototype, "done", {
+    configurable: true,
+    set() {
+      throw own;
+    },
+  });
+
+  try {
+    reader.step(1);
+  } catch (e) {
+    caught = e;
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "done");
+  }
+
+  assert.deepEqual([caught === own, thrown(trap), thrown(() => reader.step(1))], [true, trapped, dead]);
+});

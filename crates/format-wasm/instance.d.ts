@@ -16,6 +16,7 @@ export interface Bound {
 export interface Glue {
   initSync(options?: { module: Uint8Array | WebAssembly.Module }): { memory: WebAssembly.Memory };
   __wbg_reset_state(): void;
+  callerErrorMark(): number;
 }
 
 /** The binding over `glue`, instantiated from `module`; a glue already bound returns the binding it has, whatever `module` is. */
