@@ -13,17 +13,12 @@
 //! answered at once, the stored ones when the walk waits, 400 at a time, and the special files
 //! from the verdicts kept, or their bytes; at one id a step and at 400. Each root must get the
 //! TypeScript's verdict, `checked` and `reached`, and the verdicts kept after the call must be
-//! the TypeScript's, but where the crate follows git:
+//! the TypeScript's, but in one thing:
 //!
 //! - A problem git's check finds is told in the crate's words, which stop before the input at
 //!   fault (`bad mode`, where the TypeScript says `bad mode 100645`; `fsck::FsckError`'s
 //!   `Display`): the two agree on the text before it, as `sameProblem` in
 //!   `packages/store/src/format/switch.ts` compares them.
-//! - The TypeScript keeps a verdict of no problem on a `.gitmodules` or `.gitattributes` whose
-//!   blob is missing, having checked empty bytes in its place. A later push of that blob with
-//!   any bytes would then pass unchecked. The crate hands out no such blob, and no verdict on it
-//!   is kept: git reads the blob, and fsck fails without it (`gitmodulesMissing`). The verdict on
-//!   the root is the same: the blob is missing.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -351,34 +346,19 @@ fn every_root_of_every_graph_gets_the_typescripts_verdict_in_its_words() {
 }
 
 #[test]
-fn the_verdicts_kept_are_the_typescripts_but_none_on_a_blob_that_is_not_there() {
-    let mut missing = 0;
-
+fn the_verdicts_kept_are_the_typescripts() {
     for g in &graphs() {
         let (_, kept) = checked(g, 400);
-        let mut ts = g.after.clone();
-
-        // The TypeScript's verdicts on empty bytes, for a blob it does not have.
-        ts.retain(|(id, _), problem| {
-            let there = g.objects.contains_key(id);
-
-            if !there {
-                assert_eq!(*problem, None, "{}: {id}", g.what);
-                missing += 1;
-            }
-
-            there
-        });
 
         assert_eq!(
             kept.keys().collect::<Vec<_>>(),
-            ts.keys().collect::<Vec<_>>(),
+            g.after.keys().collect::<Vec<_>>(),
             "{}",
             g.what
         );
 
         for (key, problem) in &kept {
-            match (&ts[key], problem) {
+            match (&g.after[key], problem) {
                 (Some(ts), Some(rust)) => {
                     assert!(same_problem(ts, rust), "{}: {ts} {rust}", g.what)
                 }
@@ -386,6 +366,4 @@ fn the_verdicts_kept_are_the_typescripts_but_none_on_a_blob_that_is_not_there() 
             }
         }
     }
-
-    assert_eq!(missing, 17, "verdicts kept on blobs that are not there");
 }
