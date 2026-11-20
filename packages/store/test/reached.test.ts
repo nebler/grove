@@ -10,9 +10,9 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { InputError } from "../src/errors.js";
+import { InputError, LimitError } from "../src/errors.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
-import { type Reached, rustReached, tsReached } from "../src/format/reached.js";
+import { type Reached, WALK_BYTES, rustReached, tsReached } from "../src/format/reached.js";
 import { modeOf, walksOf } from "../src/format/switch.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
@@ -161,6 +161,28 @@ describe("the want/have walk, the TypeScript's and the Rust's", { skip: needsAdd
     assert.deepEqual(rust, ts);
     assert.deepEqual(ts.found, [[at("main~50")], []]);
     assert.ok(ts.left.reach <= 50, String(ts.left.reach));
+  });
+});
+
+describe("the Rust's walk past its memory", { skip: needsAddon }, () => {
+  it("is refused as a limit, as the meter refuses a request, its code kept: a LimitError that git-http answers with its ERR line", async () => {
+    if (!addon) return;
+
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    for (let i = 0; i < 300; i++) await repo.commit({ changes: { a: String(i) }, message: String(i) });
+
+    // 4 KiB holds a few dozen ids met, not 300 commits'.
+    const small = rustReached(walksOf(addon), () => {}, 4096);
+
+    const refused = await small(dbOf(sql), ["1".repeat(40)]).then(
+      () => "reached",
+      (e: Error) => [e instanceof LimitError, "code" in e ? e.code : "no code", e.message],
+    );
+
+    assert.deepEqual(refused, [true, "walk.too_large", "the walk would hold over 4096 bytes"]);
+    assert.equal(WALK_BYTES, 64 << 20);
   });
 });
 
