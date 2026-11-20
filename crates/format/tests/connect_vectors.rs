@@ -3,22 +3,25 @@
 //!
 //! `connect-vectors.bin` is written by `packages/store/scripts/connect-vectors.ts`: graphs made
 //! for each kind of problem (a missing commit, tree, blob and tag target; each wrong type; an
-//! object git's fsck refuses at each depth; shared subtrees; several roots, good and bad, in each
-//! order; objects out of quarantine at each depth; special files good and bad, with and without
-//! a kept verdict; a root missing or of the wrong type) and seeded random ones, each checked by
-//! `checkConnected` as `moveRefs` checks a call's moves, one root after another on one graph.
-//! The script's head says how each graph is written. It needs no git, so it runs on 32 bits too.
+//! object git's fsck refuses at each depth; shared subtrees; tags of tags; several roots, good
+//! and bad, in each order, and the same root twice; objects out of quarantine at each depth;
+//! special files good and bad, with and without a kept verdict; a root missing or of the wrong
+//! type; histories deeper, and a tree wider, than one step of 400) and seeded random ones, each
+//! checked by `checkConnected` as `moveRefs` checks a call's moves, one root after another on
+//! one graph. The script's head says how each graph is written. It needs no git, so it runs on
+//! 32 bits too.
 //!
 //! Each graph is driven here as the store's driver will drive it: the push's own objects
 //! answered at once, the stored ones when the walk waits, 400 at a time, and the special files
 //! from the verdicts kept, or their bytes; at one id a step and at 400. Each root must get the
-//! TypeScript's verdict, `checked` and `reached`, and the verdicts kept after the call must be
-//! the TypeScript's, but in one thing:
-//!
-//! - A problem git's check finds is told in the crate's words, which stop before the input at
-//!   fault (`bad mode`, where the TypeScript says `bad mode 100645`; `fsck::FsckError`'s
-//!   `Display`): the two agree on the text before it, as `sameProblem` in
-//!   `packages/store/src/format/switch.ts` compares them.
+//! TypeScript's verdict, `checked` and `reached` (asked of every id of the graph, every root and
+//! every id handed out for any root of the call), and the verdicts kept after the call must be
+//! the TypeScript's, in the same words, but for one difference, which `added_input`'s table
+//! states code by code: where the TypeScript names the input at fault after a problem git's
+//! check finds (`bad mode 100645`, `disallowed submodule url: -x`), the crate stops before it
+//! (`bad mode`; `fsck::FsckError`'s `Display`). Its text must then be the TypeScript's without
+//! exactly that input, read from the object at the problem's offset. A missing object, a wrong
+//! type and a verdict the store kept are told in the same words.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -33,9 +36,11 @@
     clippy::disallowed_methods
 )]
 
-use grove_format::fsck::{Special, SpecialFile};
+use grove_format::fsck::{FsckError, Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, SpecialFound};
+use grove_format::walk::{
+    Check, CheckStep, Found, Keep, Limits, Problem, Read, Refusal, SpecialFound,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const GRAPHS: &[u8] = include_bytes!("connect-vectors.bin");
@@ -210,9 +215,106 @@ fn found(g: &Graph, id: ObjectId) -> Found<'_> {
     }
 }
 
+/// The input the TypeScript adds after the words of a problem the crate tells without it, for
+/// the problems whose TypeScript words name the input at fault, read from the object `body`
+/// at the problem's offset; `None` for every other problem, whose words are the same. The
+/// table of the allowed difference, code by code:
+///
+/// | code | the crate | the TypeScript |
+/// | --- | --- | --- |
+/// | `fsck.bad_mode` | `bad mode` | `bad mode <mode>` |
+/// | `fsck.bad_entry_name` | `bad name` | `bad name "<name>"` |
+/// | `fsck.duplicate_entry` | `duplicate entry` | `duplicate entry "<name>"` |
+/// | `fsck.submodule_name` | `disallowed submodule name` | `…: <name>` |
+/// | `fsck.submodule_url` | `disallowed submodule url` | `…: <url>` |
+/// | `fsck.submodule_path` | `disallowed submodule path` | `…: <path>` |
+/// | `fsck.submodule_update` | `disallowed submodule update setting` | `…: <setting>` |
+fn added_input(error: FsckError, body: &[u8]) -> Option<String> {
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let from = |offset: usize| &body[offset..];
+    // A tree entry's mode, and its name, at the entry's offset.
+    let mode = |offset: usize| text(from(offset).split(|&c| c == b' ').next().unwrap());
+    let name = |offset: usize| {
+        let after = from(offset).splitn(2, |&c| c == b' ').nth(1).unwrap();
+
+        format!("\"{}\"", text(after.split(|&c| c == 0).next().unwrap()))
+    };
+    // A .gitmodules value: what follows the line's `=`, to its end, trimmed.
+    let value = |offset: usize| {
+        let line = from(offset).split(|&c| c == b'\n').next().unwrap();
+        let after = line.splitn(2, |&c| c == b'=').nth(1).unwrap();
+
+        format!(": {}", text(after).trim())
+    };
+
+    match error {
+        FsckError::BadMode { offset } => Some(format!(" {}", mode(offset))),
+        FsckError::BadEntryName { offset } | FsckError::DuplicateEntry { offset } => {
+            Some(format!(" {}", name(offset)))
+        }
+        FsckError::SubmoduleName { offset } => {
+            let header = text(from(offset).split(|&c| c == b'\n').next().unwrap());
+            let quoted = header.split('"').nth(1).unwrap().to_owned();
+
+            Some(format!(": {quoted}"))
+        }
+        FsckError::SubmoduleUrl { offset }
+        | FsckError::SubmodulePath { offset }
+        | FsckError::SubmoduleUpdate { offset } => Some(value(offset)),
+        FsckError::NulInHeader { .. }
+        | FsckError::UnterminatedHeader
+        | FsckError::MissingTree
+        | FsckError::BadTree { .. }
+        | FsckError::BadParent { .. }
+        | FsckError::MissingAuthor { .. }
+        | FsckError::MultipleAuthors { .. }
+        | FsckError::MissingCommitter { .. }
+        | FsckError::MissingName { .. }
+        | FsckError::BadName { .. }
+        | FsckError::MissingSpaceBeforeEmail { .. }
+        | FsckError::BadEmail { .. }
+        | FsckError::BadDate { .. }
+        | FsckError::ZeroPaddedDate { .. }
+        | FsckError::DateOutOfRange { .. }
+        | FsckError::NulInCommit { .. }
+        | FsckError::BadObject
+        | FsckError::BadType { .. }
+        | FsckError::MissingTag { .. }
+        | FsckError::TruncatedTree { .. }
+        | FsckError::MalformedMode { .. }
+        | FsckError::ZeroPaddedMode { .. }
+        | FsckError::NameTooLong { .. }
+        | FsckError::DotGit { .. }
+        | FsckError::NullId { .. }
+        | FsckError::GitmodulesSymlink { .. }
+        | FsckError::GitattributesSymlink { .. }
+        | FsckError::GitmodulesNotFile { .. }
+        | FsckError::GitattributesNotFile { .. }
+        | FsckError::NotSorted { .. }
+        | FsckError::GitmodulesTooLarge
+        | FsckError::GitmodulesNul { .. }
+        | FsckError::GitmodulesBom
+        | FsckError::GitattributesTooLarge
+        | FsckError::GitattributesLongLine { .. }
+        | FsckError::OutOfMemory
+        | FsckError::ScratchTooLarge { .. }
+        | FsckError::Invariant(_) => None,
+    }
+}
+
+/// The verdicts the crate kept in this call, with the problem each was for: a later root that
+/// is answered with one of them is told its text, which the TypeScript tells with the input.
+type Written = BTreeMap<(ObjectId, bool), FsckError>;
+
 /// Answers the special files as `checkSpecial` does: a kept verdict, or the object's bytes,
 /// writing into `kept` what the check says to keep.
-fn specials(check: &mut Check, g: &Graph, files: &[SpecialFile], kept: &mut Kept) {
+fn specials(
+    check: &mut Check,
+    g: &Graph,
+    files: &[SpecialFile],
+    kept: &mut Kept,
+    written: &mut Written,
+) {
     for f in files {
         let key = (f.id, kind_key(f.kind));
         let held = kept.get(&key).cloned();
@@ -221,21 +323,62 @@ fn specials(check: &mut Check, g: &Graph, files: &[SpecialFile], kept: &mut Kept
             // The crate hands out no blob it found missing.
             None => SpecialFound::Body(&g.objects[&f.id].body),
         };
+
         match check.special(f.id, f.kind, answer).unwrap() {
             Keep::Nothing => assert!(held.is_some(), "nothing to keep for bytes checked"),
             Keep::NoProblem => drop(kept.insert(key, None)),
-            Keep::Problem(e) => drop(kept.insert(key, Some(e.to_string()))),
+            Keep::Problem(e) => {
+                kept.insert(key, Some(e.to_string()));
+                written.insert(key, e);
+            }
         }
     }
 }
 
-/// What the crate says of each root of `g`, driven `max_ids` at a time, and the verdicts kept.
-fn checked(g: &Graph, max_ids: usize) -> (Vec<Said>, Kept) {
+/// The TypeScript's words for `refusal`, by the table of [`added_input`]: the crate's, and the
+/// input the TypeScript adds after them.
+fn in_typescripts_words(g: &Graph, refusal: &Refusal<'_>, written: &Written) -> String {
+    let rust = refusal.to_string();
+    let added = match *refusal {
+        Refusal::Missing { .. } | Refusal::WrongType { .. } => None,
+        Refusal::Malformed { id, error, .. } => added_input(error, &g.objects[&id].body),
+        Refusal::Special {
+            blob,
+            problem: Problem::Found(error),
+            ..
+        } => added_input(error, &g.objects[&blob].body),
+        // A verdict the store kept is told as it was kept, unless the crate kept it in this
+        // call, without the input.
+        Refusal::Special {
+            blob,
+            kind,
+            problem: Problem::Kept(_),
+        } => written
+            .get(&(blob, kind_key(kind)))
+            .and_then(|&error| added_input(error, &g.objects[&blob].body)),
+    };
+
+    rust + added.as_deref().unwrap_or_default()
+}
+
+/// A root's verdict: the TypeScript's words for a refusal, and whether the crate's differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Words {
+    said: Said,
+    shorter: bool,
+}
+
+/// What the crate says of each root of `g`, driven `max_ids` at a time, and the verdicts kept,
+/// with the problem each one the crate kept was for.
+fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
     let mut check = Check::new(Limits {
         max_bytes: usize::MAX,
     });
     let mut kept = g.before.clone();
+    let mut written = Written::new();
     let mut said = Vec::new();
+    // Every id handed out for any root of the call.
+    let mut handed = BTreeSet::new();
 
     for &(root, must_be, ref ts) in &g.roots {
         let mut held = Vec::new();
@@ -257,11 +400,16 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Said>, Kept) {
                 CheckStep::Special(files) => {
                     let files = files.to_vec();
 
-                    specials(&mut check, g, &files, &mut kept);
+                    specials(&mut check, g, &files, &mut kept, &mut written);
                     continue;
                 }
-                CheckStep::Settled(verdict) => break verdict.map_err(|r| r.to_string()),
+                CheckStep::Settled(verdict) => {
+                    break verdict
+                        .map_err(|r| (in_typescripts_words(g, &r, &written), r.to_string()));
+                }
             };
+
+            handed.extend(ids.iter().copied());
 
             for id in ids {
                 if g.objects.get(&id).is_some_and(|o| o.at == At::Pushed) {
@@ -274,38 +422,39 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Said>, Kept) {
 
         said.push(match verdict {
             Ok(()) => {
-                // What the TypeScript reached, and every other id of the graph, asked of the
-                // crate: so it reaches no more, and no less.
+                // What the TypeScript reached, every other id of the graph and every id handed
+                // out for any root, asked of the crate: so it reaches no more, and no less.
                 let ids: BTreeSet<ObjectId> = g
                     .objects
                     .keys()
                     .copied()
                     .chain(g.roots.iter().map(|r| r.0))
+                    .chain(handed.iter().copied())
                     .chain(match ts {
                         Said::Whole { reached, .. } => reached.clone(),
                         Said::Refused(_) => BTreeSet::new(),
                     })
                     .collect();
 
-                Said::Whole {
-                    checked: check.checked().unwrap().to_vec(),
-                    reached: ids
-                        .into_iter()
-                        .filter(|id| check.reached(id).unwrap())
-                        .collect(),
+                Words {
+                    said: Said::Whole {
+                        checked: check.checked().unwrap().to_vec(),
+                        reached: ids
+                            .into_iter()
+                            .filter(|id| check.reached(id).unwrap())
+                            .collect(),
+                    },
+                    shorter: false,
                 }
             }
-            Err(text) => Said::Refused(text),
+            Err((words, rust)) => Words {
+                shorter: words != rust,
+                said: Said::Refused(words),
+            },
         });
     }
 
-    (said, kept)
-}
-
-/// Whether the crate's problem is the TypeScript's: the same text, or the text before the input
-/// the TypeScript adds (`sameProblem` in switch.ts).
-fn same_problem(ts: &str, rust: &str) -> bool {
-    ts == rust || ts.starts_with(&format!("{rust} ")) || ts.starts_with(&format!("{rust}: "))
+    (said, kept, written)
 }
 
 #[test]
@@ -317,38 +466,28 @@ fn every_root_of_every_graph_gets_the_typescripts_verdict_in_its_words() {
 
     for g in &graphs {
         for max_ids in [1, 400] {
-            let (said, _) = checked(g, max_ids);
+            let (said, _, _) = checked(g, max_ids);
 
             for ((root, _, ts), rust) in g.roots.iter().zip(&said) {
-                match (ts, rust) {
-                    (Said::Refused(ts), Said::Refused(rust)) => {
-                        assert!(
-                            same_problem(ts, rust),
-                            "{}: {root}: the TypeScript says {ts:?}, the crate {rust:?}",
-                            g.what
-                        );
-                        shorter += usize::from(ts != rust);
-                    }
-                    (ts, rust) => assert_eq!(rust, ts, "{}: {root}", g.what),
-                }
-
+                assert_eq!(&rust.said, ts, "{}: {root}", g.what);
                 roots += 1;
                 refused += usize::from(matches!(ts, Said::Refused(_)));
+                shorter += usize::from(rust.shorter);
             }
         }
     }
 
     // Each graph twice, at one id a step and at 400.
-    assert_eq!((graphs.len(), roots / 2, refused / 2), (554, 1209, 726));
+    assert_eq!((graphs.len(), roots / 2, refused / 2), (562, 1341, 802));
     // Where the TypeScript names the input at fault after the problem: a bad mode, a name, a
     // submodule's url, path or update setting, found now or kept by an earlier root.
-    assert_eq!(shorter / 2, 54, "verdicts in shorter words");
+    assert_eq!(shorter / 2, 62, "verdicts in shorter words");
 }
 
 #[test]
 fn the_verdicts_kept_are_the_typescripts() {
     for g in &graphs() {
-        let (_, kept) = checked(g, 400);
+        let (_, kept, written) = checked(g, 400);
 
         assert_eq!(
             kept.keys().collect::<Vec<_>>(),
@@ -358,12 +497,18 @@ fn the_verdicts_kept_are_the_typescripts() {
         );
 
         for (key, problem) in &kept {
-            match (&g.after[key], problem) {
-                (Some(ts), Some(rust)) => {
-                    assert!(same_problem(ts, rust), "{}: {ts} {rust}", g.what)
+            // A problem the crate kept is the TypeScript's words but for the input they add.
+            let words = problem.as_ref().map(|p| match written.get(key) {
+                Some(&error) => {
+                    p.clone()
+                        + added_input(error, &g.objects[&key.0].body)
+                            .as_deref()
+                            .unwrap_or_default()
                 }
-                (ts, rust) => assert_eq!(rust, ts, "{}: {key:?}", g.what),
-            }
+                None => p.clone(),
+            });
+
+            assert_eq!(words, g.after[key], "{}: {key:?}", g.what);
         }
     }
 }

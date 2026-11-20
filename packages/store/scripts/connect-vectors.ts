@@ -149,6 +149,46 @@ graph("roots that may be anything: a tree, a blob", (g) => {
   g.root(g.tree([["100644", "x", blob]]), null).root(blob, null);
 });
 
+graph("tags of tags: three deep, of a missing commit, and one whose type says commit", (g) => {
+  const commit = g.commit(g.tree([]));
+  const once = g.tag(commit, "commit");
+  const twice = g.tag(once, "tag");
+
+  g.root(g.tag(twice, "tag"), null).root(g.tag(g.tag(nothing(0x41), "commit"), "tag"), null).root(g.tag(once, "commit"), null);
+});
+
+graph("the same root twice: whole, refused, missing, a tag", (g) => {
+  const tree = g.tree([["100644", "x", g.blob("x\n")]]);
+  const good = g.commit(tree, [], "pushed", "good\n");
+  const bad = g.commit(tree, [nothing(0x42)], "pushed", "bad\n");
+  const tag = g.tag(good, "commit");
+
+  g.root(good).root(good).root(bad).root(bad).root(nothing(0x43)).root(nothing(0x43)).root(tag, null).root(tag, null);
+});
+
+// Deeper and wider than one step of 400.
+for (const at of ["pushed", "quarantined"] as const) {
+  graph(`a line of 450 commits, ${at}`, (g) => {
+    let tip = g.commit(g.tree([["100644", "f", g.blob("0\n", at)]], at), [], at, "0\n");
+
+    for (let i = 1; i < 450; i++) tip = g.commit(g.tree([["100644", "f", g.blob(`${i}\n`, at)]], at), [tip], at, `${i}\n`);
+
+    g.root(tip);
+  });
+  graph(`a line of 450 commits, ${at}, the first one's blob missing`, (g) => {
+    let tip = g.commit(g.tree([["100644", "f", nothing(0x44)]], at), [], at, "0\n");
+
+    for (let i = 1; i < 450; i++) tip = g.commit(g.tree([], at), [tip], at, `${i}\n`);
+
+    g.root(tip).root(tip);
+  });
+  graph(`a tree of 1,000 blobs and a subtree, ${at}, the subtree's blob missing`, (g) => {
+    const entries: [string, string, string][] = Array.from({ length: 1000 }, (_, i) => ["100644", `f${String(i).padStart(4, "0")}`, g.blob(`${i}\n`, at)]);
+
+    g.root(g.commit(g.tree(entries, at), [], at)).root(g.commit(g.tree([...entries, ["40000", "z", g.tree([["100644", "y", nothing(0x45)]], at)]], at), [], at));
+  });
+}
+
 // Missing objects, at each place a name can be.
 graph("a missing tree", (g) => g.root(g.commit(nothing(1))));
 
@@ -476,17 +516,24 @@ for (let seed = 1; seed <= 400; seed++) {
       commits.push(chance(0.05) ? g.put("commit", raw(`tree ${tree}\ncommitter ${WHO}\n\n${seed} ${i}\n`), where) : g.commit(tree, parents, where, `${seed} ${i}\n`));
     }
 
-    const tags = Array.from({ length: Math.floor(r() * 3) }, () => {
-      const [object, type] = pick<[string, string]>([
+    const tags: string[] = [];
+
+    for (let i = 0, n = Math.floor(r() * 3); i < n; i++) {
+      const targets: [string, string][] = [
         [pick(commits), "commit"],
         [pick(trees), "tree"],
         [pick(blobs), "blob"],
         [pick(commits), chance(0.5) ? "tree" : "blob"],
         [absent(), "commit"],
-      ]);
+      ];
 
-      return g.tag(object, type, at());
-    });
+      // A tag of a tag, named as one or as a commit.
+      if (tags.length) targets.push([pick(tags), chance(0.8) ? "tag" : "commit"]);
+
+      const [object, type] = pick(targets);
+
+      tags.push(g.tag(object, type, at()));
+    }
 
     for (const b of blobs) if (chance(0.15)) g.keep(b, pick<Kind>(["gitmodules", "gitattributes"]), chance(0.5) ? null : "a problem kept");
 
@@ -494,7 +541,12 @@ for (let seed = 1; seed <= 400; seed++) {
       const root = pick([...commits, ...commits, ...tags, ...trees, absent()]);
 
       // Mostly as a push names them: a branch at a commit, another ref at anything.
-      g.root(root, chance(commits.includes(root) ? 0.9 : 0.15) ? "commit" : null);
+      const type = chance(commits.includes(root) ? 0.9 : 0.15) ? "commit" : null;
+
+      g.root(root, type);
+
+      // The same root again, as a push of two refs at one commit names it.
+      if (chance(0.1)) g.root(root, type);
     }
   });
 }
