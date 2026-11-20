@@ -14,7 +14,7 @@ import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } f
 import type { ObjectType, TreeEntry } from "./format/objects.js";
 import { validRefName } from "./format/switch.js";
 import { type GcResult, collectGarbage } from "./gc.js";
-import { Lock, heldUntilRead } from "./lock.js";
+import { Lock, endsOnReturn, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
@@ -42,6 +42,8 @@ export interface RepositoryOptions {
   log?: Log;
   hooks?: Hooks;
   limits?: Limits;
+  /** How long a pack stream nobody reads holds its share of the lock: STREAM_IDLE_MS, unless a test shortens it. */
+  streamIdleMs?: number;
 }
 
 /** ReadOnlyError once the repository was emptied (`clear`, a host's delete): every write checks it. */
@@ -93,10 +95,12 @@ export class Repository {
   readonly #hooks: Hooks;
   readonly limits: Limits;
   readonly #lock = new Lock();
+  readonly #idleMs: number;
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
     this.#sql = sql;
     this.#log = opts.log ?? silent;
+    this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
     this.#hooks = opts.hooks ?? {};
     this.limits = opts.limits ?? unlimited;
   }
@@ -323,7 +327,7 @@ export class Repository {
     try {
       const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
 
-      return { ...pack, chunks: heldUntilRead(pack.chunks, release, STREAM_IDLE_MS) };
+      return { ...pack, chunks: heldUntilRead(pack.chunks, release, this.#idleMs) };
     } catch (e) {
       release();
       throw e;
@@ -342,7 +346,7 @@ export class Repository {
       const refs = await d.refs();
       const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
 
-      return heldUntilRead(withHead(bundleHead(refs), pack.chunks), release, STREAM_IDLE_MS);
+      return heldUntilRead(withHead(bundleHead(refs), pack.chunks), release, this.#idleMs);
     } catch (e) {
       release();
       throw e;
@@ -408,7 +412,13 @@ export class Repository {
   }
 }
 
-async function* withHead(head: Buffer, rest: AsyncGenerator<Buffer>): AsyncGenerator<Buffer> {
-  yield head;
-  yield* rest;
+/** `head`, then `rest`, which is ended however this one ends: returned before it reaches `rest` too. */
+function withHead(head: Buffer, rest: AsyncGenerator<Buffer>): AsyncGenerator<Buffer> {
+  return endsOnReturn(
+    async function* () {
+      yield head;
+      yield* rest;
+    },
+    async () => void (await rest.return(undefined)),
+  );
 }
