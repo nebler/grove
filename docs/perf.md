@@ -161,6 +161,27 @@ tables, the first version measured 7.3 s, 3.6 s and 1.7 s for the 3M lookups: 6.
 times Node's as measured here, so past the gate of 5 times the walk's design set at a batch of
 1. With them, the ground ids cost 1.3 times Node's lookups at a batch of 400.
 
+## A fetch's want/have walk, the TypeScript's and the Rust's (2026-11-20)
+
+`reached` (`packages/store/src/format/reached.ts`) for an id no ref reaches, so that the walk
+reads the whole history: a store of 51,000 commits (50,000 on main made by `git fast-import`, a
+side commit merged every 50th), pushed through `Repository.receive` into the tests' in-memory
+SQLite and saved, then read into a fresh process for each run. Each run walks once to warm the
+pages and the code, forces a GC, and times a second walk on a meter with no bound, sampling
+`process.memoryUsage()` every millisecond. A release build of the addon on an Apple M4 Pro, Node
+v24.22.0, the two modes run in turn, three runs each.
+
+| | time | heap and external at the peak, above the start | RSS at the peak, above the start |
+|---|---|---|---|
+| TypeScript | 1,443 to 1,465 ms | 27.6 to 28.1 MiB | 2.8 to 14.3 MiB |
+| Rust | 1,497 to 1,540 ms | 7.3 to 7.7 MiB (the walk's own memory, which the addon tells V8 of, included) | 12.6 MiB |
+
+The time is the database's: both make the same lookups, about 50,000 of a commit or two a level
+(the history is nearly a line), and inflate each body with Node's zlib; the Rust's driver adds 3
+to 5 percent, its two crossings a lookup and the packing of each step's answers into one buffer,
+which this did not tell apart. What the Rust saves is the TypeScript's `Set` of
+hex strings. RSS moves with when V8 collects, and says less than the heap here.
+
 ## Earlier runs
 
 The runs that decided the fixes, kept with their numbers.
