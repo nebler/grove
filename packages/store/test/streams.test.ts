@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { inForce, selectWork } from "../src/format/switch.js";
+import { endsOnReturn } from "../src/lock.js";
 import { Repository } from "../src/repository.js";
 import { type Log, silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -132,5 +133,63 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
     await assert.rejects(repo.send([main], [], { ofs: true, thin: false }), /the log failed/);
     failing = false;
     assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+  });
+});
+
+describe("endsOnReturn", () => {
+  async function* two(): AsyncGenerator<number> {
+    yield 1;
+    yield 2;
+  }
+
+  it("ended unread twice at once: neither ending is over before the one end is", async () => {
+    let [ends, release] = [0, () => {}];
+
+    const stream = endsOnReturn(two, async () => {
+      await new Promise<void>((resolve) => (release = resolve));
+      ends += 1;
+    });
+
+    const over: string[] = [];
+    const first = stream.return(undefined).then(() => over.push("first"));
+    const second = stream.return(undefined).then(() => over.push("second"));
+    const third = stream.throw(new Error("thrown")).then(undefined, () => over.push("third"));
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual([over, ends], [[], 0], "all three wait for the end");
+    release();
+    await Promise.all([first, second, third]);
+    assert.deepEqual([over.toSorted(), ends], [["first", "second", "third"], 1]);
+  });
+
+  it("where the stream fails and its end fails too, the stream's error stands; an end that fails alone is thrown", async () => {
+    const failingEnd = () => Promise.reject(new Error("the end failed"));
+    const caller = new Error("the caller's");
+
+    async function* failing(): AsyncGenerator<number> {
+      yield 1;
+
+      throw new Error("the stream failed");
+    }
+
+    // Thrown into unread, and after a read; failing as it is read; then the end alone, on a return and at the stream's own end.
+    await assert.rejects(endsOnReturn(two, failingEnd).throw(caller), caller);
+
+    const read = endsOnReturn(two, failingEnd);
+
+    await read.next();
+    await assert.rejects(read.throw(caller), caller);
+
+    const broken = endsOnReturn(failing, failingEnd);
+
+    await broken.next();
+    await assert.rejects(broken.next(), /the stream failed/);
+    await assert.rejects(endsOnReturn(two, failingEnd).return(undefined), /the end failed/);
+
+    const whole = endsOnReturn(two, failingEnd);
+
+    await whole.next();
+    await whole.next();
+    await assert.rejects(whole.next(), /the end failed/);
   });
 });

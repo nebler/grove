@@ -89,33 +89,54 @@ export class Lock {
  * A stream of what `make` yields, which runs `end` once as it ends, fails or is returned or thrown
  * into: before its first read too, when a generator ends without running its body, `finally`
  * included. `make` is not called for a stream ended unread, and a read after it finds it over.
+ * Where the stream fails and `end` fails too, the stream's error stands.
  */
 export function endsOnReturn<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
   let ended: Promise<void> | undefined;
-  const once = () => (ended ??= Promise.resolve().then(end));
+
+  /** `end`, once however often it is asked; its error is thrown unless another is already on its way. */
+  const finish = async (failing: boolean) => {
+    try {
+      await (ended ??= Promise.resolve().then(end));
+    } catch (e) {
+      if (!failing) throw e;
+    }
+  };
 
   async function* reading(): AsyncGenerator<T> {
+    let failing = false;
+
     try {
       yield* make();
+    } catch (e) {
+      failing = true;
+      throw e;
     } finally {
-      await once();
+      await finish(failing);
     }
   }
 
   const stream = reading();
   const [next, returned, thrown] = [stream.next.bind(stream), stream.return.bind(stream), stream.throw.bind(stream)];
   let begun = false;
+  // Ended before its first read: the body never runs, so `end` is run by the calls that end it.
+  let unread = false;
 
-  /** `finish`, the generator's own ending, asked before anything is awaited, so that no later read starts the stream; then `end`, if the body never ran to do it. */
-  const ending = async (finish: () => Promise<IteratorResult<T>>) => {
-    const unread = !begun;
+  /** The generator's own ending, asked before anything is awaited so that no later read starts the stream; then `end`, awaited by every call that ends a stream ended unread. */
+  const ending = async (own: () => Promise<IteratorResult<T>>) => {
+    if (!begun) unread = true;
 
     begun = true;
 
+    let failing = false;
+
     try {
-      return await finish();
+      return await own();
+    } catch (e) {
+      failing = true;
+      throw e;
     } finally {
-      if (unread) await once();
+      if (unread) await finish(failing);
     }
   };
 
