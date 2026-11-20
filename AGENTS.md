@@ -14,7 +14,7 @@ A pack, an object, a delta, a ref name and a pkt-line come from whoever pushes. 
 
 ## TypeScript
 
-`pnpm check` must pass: strict TypeScript, Oxlint with the anti-slop rules, and the unit tests, which run through the Rust format layer, the default, where the addon is built. So must `GROVE_FORMAT=ts pnpm test` and `GROVE_FORMAT=both pnpm test` (with its 87 differences, [docs/development.md](docs/development.md#checks)). A lint rule that fights an honest need is turned off in `oxlint.config.ts` with its reason, never inline.
+`pnpm check` must pass: strict TypeScript, Oxlint with the anti-slop rules, and the unit tests, which run through the Rust format layer, the default, where the addon is built. So must `GROVE_FORMAT=ts pnpm test` and `GROVE_FORMAT=both pnpm test` (with its 96 differences, [docs/development.md](docs/development.md#checks)). A lint rule that fights an honest need is turned off in `oxlint.config.ts` with its reason, never inline.
 
 ## Rust
 
