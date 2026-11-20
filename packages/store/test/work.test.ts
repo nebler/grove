@@ -3,13 +3,14 @@
 // body counts once a turn, so work that grows faster than its input shows here at any load. What
 // the Rust does V8 cannot count: where a walk runs in the Rust (GROVE_FORMAT=rust or both), its own
 // count of its work (`walkWork` for a fetch's, `markWork` for gc's, the core's `Reach::work`;
-// `checkWork` for a push's check, the core's `Check::work`) is held to the same bound.
+// `checkWork` for a push's check, the core's `Check::work`; `selectWork` for a fetch's selection
+// and plan, the core's `Plan::work`) is held to the same bound.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
 import { deflateSync } from "node:zlib";
 import { encodeCommit, encodeTree, hashObject } from "../src/format/objects.js";
-import { checkWork, inForce, markWork, walkWork } from "../src/format/switch.js";
+import { checkWork, inForce, markWork, selectWork, walkWork } from "../src/format/switch.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
 import { fetchInto, newRepo } from "./repos.js";
@@ -129,6 +130,60 @@ describe("work per byte of hostile input", () => {
 
     const half = await push(15);
     const whole = await push(30);
+
+    assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
+
+    if (RUST) assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
+    else assert.deepEqual([half.work, whole.work], [0, 0]);
+  });
+
+  it("a fetch's selection over many paths to the same commits and trees reads each once: 2^30 paths cost twice what 2^15 do", { timeout: 120_000 }, async () => {
+    /** Blocks run, and the Rust's work, by a clone and an incremental fetch of a history of `levels` levels of two commits, each naming both of the level below, all of one tree that names one subtree twice at every level. */
+    const fetched = async (levels: 15 | 30) => {
+      const blob = Buffer.from("x\n");
+      let tree = encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: hashObject("blob", blob) }]);
+      const objects: [keyof typeof PACK_KIND, Buffer][] = [["blob", blob], ["tree", tree]];
+
+      for (let i = 0; i < levels; i++) {
+        const oid = hashObject("tree", tree);
+
+        tree = encodeTree([{ mode: "40000", name: Buffer.from("a"), oid }, { mode: "40000", name: Buffer.from("b"), oid }]);
+        objects.push(["tree", tree]);
+      }
+
+      const root = hashObject("tree", tree);
+      const commits: string[] = [];
+      let below: string[] = [];
+
+      for (let i = 0; i < levels; i++) {
+        below = ["a", "b"].map((side) => {
+          const c = encodeCommit({ tree: root, parents: below, author: WHO, committer: WHO, message: `${side} ${i}\n` });
+
+          objects.push(["commit", c]);
+          commits.push(hashObject("commit", c));
+
+          return hashObject("commit", c);
+        });
+      }
+
+      const repo = await newRepo();
+      const [top = "", half = ""] = [below[0], commits[levels]];
+      const pushed = await repo.receive(packOf(objects), [{ name: "refs/heads/main", expect: null, to: top }]);
+
+      assert.ok(pushed.results.every((r) => r.ok));
+
+      const before = selectWork();
+      const { value, blocks } = await counted(async () => [(await fetchInto(repo, [top])).objects, (await fetchInto(repo, [top], [half])).objects]);
+
+      // The clone: every commit but the other top, each tree and the blob. The fetch, from the
+      // commit pushed after the first half: what is above it and beside it, and no tree.
+      assert.deepEqual(value, { 15: [46, 14], 30: [91, 28] }[levels]);
+
+      return { blocks, work: selectWork() - before };
+    };
+
+    const half = await fetched(15);
+    const whole = await fetched(30);
 
     assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
 
