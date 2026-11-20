@@ -239,11 +239,13 @@ const CASES: Case[] = [
 ];
 
 describe("requests the TypeScript and the Rust read differently, through gitHttp beside git's verdict", () => {
-  const git = new Git();
+  // Each with its refs kept in a table: a Mac's filesystem refuses a file name that is not UTF-8,
+  // which git's own check takes (requests_git.rs).
+  const git = new Git("reftable");
   // The same commit, for the pushes git is sent: they make refs, which would be listed to the fetches.
-  const pushed = new Git();
+  const pushed = new Git("reftable");
   // A repository with a branch named U+FFFD too, for the one case that needs it.
-  const odd = new Git();
+  const odd = new Git("reftable");
   // The pushes' refs in a repository of their own, so that a fetch's ls-refs lists main alone.
   let fetching: Repository;
   let pushing: Repository;
@@ -252,17 +254,12 @@ describe("requests the TypeScript and the Rust read differently, through gitHttp
 
   before(async () => {
     commit = git.commit("one");
-    // Refs kept in a table: a Mac's filesystem refuses a file name that is not UTF-8, which git's
-    // own check takes (requests_git.rs).
-    git.run("refs", "migrate", "--ref-format=reftable");
     assert.equal(pushed.commit("one"), commit);
-    pushed.run("refs", "migrate", "--ref-format=reftable");
     fetching = await newRepo();
     pushing = await newRepo();
     await push(git, fetching, ["main"]);
     await push(git, pushing, ["main"]);
     odd.commit("one");
-    odd.run("refs", "migrate", "--ref-format=reftable");
     odd.run("branch", "\ufffd");
     oddRepo = await newRepo();
     await push(odd, oddRepo, ["main", "\ufffd=main"]);
@@ -577,15 +574,14 @@ function groveIgnores(c: Changed): string | undefined {
 const refuses = (verdict: string) => verdict === "refused" || verdict.includes("ng ");
 
 describe("a sample of the grammar's requests, a real repository's ids in them, judged by git and answered by the store under rust", { skip: needsAddon || (inForce.mode === "rust" ? false : "run under rust (GROVE_FORMAT=rust, or unset with the addon built): under both, its requests would be differences") }, () => {
-  const git = new Git();
+  // Refs kept in a table: a Mac's filesystem refuses a file name that is not UTF-8 (requests_git.rs).
+  const git = new Git("reftable");
   let fetching: Repository;
   let [first, tip] = ["", ""];
 
   before(async () => {
     first = git.commit("one");
     tip = git.commit("two");
-    // Refs kept in a table: a Mac's filesystem refuses a file name that is not UTF-8 (requests_git.rs).
-    git.run("refs", "migrate", "--ref-format=reftable");
     fetching = await newRepo();
     await push(git, fetching, ["main"]);
   });
@@ -606,12 +602,11 @@ describe("a sample of the grammar's requests, a real repository's ids in them, j
 
       if (service === "push") {
         // Each push to a repository of its own, git's and grove's, as the last left it: the same commits, main alone.
-        const own = new Git();
+        const own = new Git("reftable");
         const repo = await newRepo();
 
         try {
           own.run("fetch", "-q", "--update-head-ok", git.dir, "main:main");
-          own.run("refs", "migrate", "--ref-format=reftable");
           await push(own, repo, ["main"]);
 
           const sent = Buffer.concat([ids, pack]);

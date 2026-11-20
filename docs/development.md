@@ -69,7 +69,7 @@ The benchmarks are listed [below](#benchmarks).
 
 - **`pnpm check`:** strict TypeScript, Oxlint with the vendored [anti-slop](https://github.com/dmmulroy/anti-slop) rules, and unit tests.
   - `tools/oxlint/` and `oxlint.config.ts` record the rules and exceptions.
-  - Real git is the oracle for hostile objects, names and trees.
+  - Real git is the oracle for hostile objects, names and trees. The `git` on the path must be recent: the suite passes with git 2.47.3 (Debian trixie) and 2.50.1 (macOS), and fails with 2.39 (Debian bookworm), whose fsck lacks rules the checks follow and which cannot keep refs in a table.
   - The unit tests include the bindings' shared suite (`test/bindings`). Each of its files runs once for each binding that is built: the addon (`scripts/build-addon.sh`) and the WebAssembly binding (`scripts/build-wasm.sh`). `test/bindings/interface.test.ts` says which it skipped and why.
   - `GROVE_BINDING=napi` or `wasm` runs the shared suite against that one binding alone, which must then be built. `pnpm --filter grove-format-napi test` and `pnpm --filter grove-format-wasm test` do so.
   - Each binding's own tests (`crates/format-napi/test`, `crates/format-wasm/test`) skip, saying so, until it is built. The count of what a step allocates skips until `scripts/build-addon.sh --counting` has built its addon. The trap skips until `scripts/build-wasm.sh --trapping` has built its module.

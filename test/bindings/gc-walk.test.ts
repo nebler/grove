@@ -54,7 +54,8 @@ class Repo {
     this.commit("gone");
     this.git("checkout", "-q", "main");
     this.git("branch", "-q", "-D", "gone");
-    this.git("hash-object", "-w", "--stdin");
+    // An object no ref reaches, written from stdin.
+    execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: this.dir, env, input: "alone\n" });
   }
 
   write(path: string, text: string) {
@@ -63,7 +64,8 @@ class Repo {
   }
 
   git(...args: string[]): string {
-    return execFileSync("git", args, { cwd: this.dir, env, input: "alone\n", maxBuffer: 1 << 28 }).toString();
+    // No input: a git that ends without reading its stdin fails the write on Linux (EPIPE).
+    return execFileSync("git", args, { cwd: this.dir, env, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 }).toString();
   }
 
   commit(message: string) {

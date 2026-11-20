@@ -23,9 +23,14 @@ export interface GitObject {
 export class Git {
   readonly dir: string;
 
-  constructor() {
+  /**
+   * `reftable`: its refs kept in a table from the start, for a ref whose name is not UTF-8, which a
+   * Mac's filesystem refuses as a file name. Asked at init, as git has taken since 2.45; `git refs
+   * migrate` moves reflogs only since 2.48.
+   */
+  constructor(refs: "files" | "reftable" = "files") {
     this.dir = mkdtempSync(join(tmpdir(), "grove-oracle-"));
-    this.run("init", "-q", "-b", "main");
+    this.run("init", "-q", "-b", "main", `--ref-format=${refs}`);
   }
 
   run(...args: string[]): string {
