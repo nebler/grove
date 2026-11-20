@@ -193,7 +193,7 @@ impl IdMap {
     }
 
     /// The bytes it holds, as counted against its limit: its runs, their tables and its
-    /// scratch space.
+    /// scratch space (and, in a walk, the walk's own vectors).
     pub fn bytes(&self) -> usize {
         self.budget.held()
     }
@@ -361,6 +361,12 @@ impl IdMap {
         }
 
         Ok(())
+    }
+
+    /// What the map counts its bytes in, for a walk to count its other vectors in too: so
+    /// one limit holds for all a walk holds.
+    pub(crate) fn budget(&mut self) -> &mut Budget {
+        &mut self.budget
     }
 
     /// Every id it holds with its number, in the order of the ids.

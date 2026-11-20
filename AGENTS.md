@@ -20,7 +20,7 @@ A pack, an object, a delta, a ref name and a pkt-line come from whoever pushes. 
 
 `crates/` holds grove's Rust. From the repository root these must be clean: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, `cargo check --target wasm32-unknown-unknown`, and `cargo build --tests --target wasm32-unknown-unknown -p grove-format` (the tests must build for 32 bits too; `cargo check` misses a constant that overflows a 32-bit `usize`, which only a build reports).
 
-Before handing back a change to a parser, also run the tests on 32 bits (`cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids`, under wasmtime) and the fuzzer, half a minute for each of its targets (`crates/format/fuzz/fuzz.sh`). A crash the fuzzer finds becomes a test before it is fixed.
+Before handing back a change to a parser, also run the tests on 32 bits (`cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted`, under wasmtime) and the fuzzer, half a minute for each of its targets (`crates/format/fuzz/fuzz.sh`). A crash the fuzzer finds becomes a test before it is fixed.
 
 Follow, in this order: this file; the [Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines) (its file for agents is [all.txt](https://microsoft.github.io/rust-guidelines/agents/all.txt)); the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/). Where they disagree with this file, this file wins.
 

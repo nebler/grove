@@ -427,6 +427,17 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
     [
         WalkError::TooLarge { max: 1 },
         WalkError::OutOfMemory { size: 1 },
+        WalkError::BadCommit {
+            id: ObjectId::ZERO,
+            error: ObjectError::BadCommit { offset: 0 },
+        },
+        WalkError::BadTree {
+            id: ObjectId::ZERO,
+            error: ObjectError::TruncatedTree { offset: 0 },
+        },
+        WalkError::BadTag { id: ObjectId::ZERO },
+        WalkError::Unasked { id: ObjectId::ZERO },
+        WalkError::LateTips,
         WalkError::Invariant("x"),
     ]
     .into_iter()
@@ -434,6 +445,11 @@ fn walk_errors() -> Vec<(WalkError, &'static str)> {
         let code = match e {
             WalkError::TooLarge { .. } => "walk.too_large",
             WalkError::OutOfMemory { .. } => "walk.out_of_memory",
+            WalkError::BadCommit { .. } => "walk.bad_commit",
+            WalkError::BadTree { .. } => "walk.bad_tree",
+            WalkError::BadTag { .. } => "walk.bad_tag",
+            WalkError::Unasked { .. } => "walk.unasked",
+            WalkError::LateTips => "walk.late_tips",
             WalkError::Invariant(_) => "walk.invariant",
         };
 
@@ -539,7 +555,31 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     );
     assert_no_source(fsck_errors());
     assert_no_source(request_errors());
-    assert_no_source(walk_errors());
+    assert_no_source(
+        walk_errors()
+            .into_iter()
+            .filter(|(_, code)| !["walk.bad_commit", "walk.bad_tree"].contains(code)),
+    );
+
+    let commit = WalkError::BadCommit {
+        id: ObjectId::ZERO,
+        error: ObjectError::BadCommit { offset: 3 },
+    };
+    let tree = WalkError::BadTree {
+        id: ObjectId::ZERO,
+        error: ObjectError::EmptyName { offset: 3 },
+    };
+
+    assert_eq!(
+        commit
+            .source()
+            .and_then(|s| s.downcast_ref::<ObjectError>()),
+        Some(&ObjectError::BadCommit { offset: 3 })
+    );
+    assert_eq!(
+        tree.source().and_then(|s| s.downcast_ref::<ObjectError>()),
+        Some(&ObjectError::EmptyName { offset: 3 })
+    );
 }
 
 fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)>) {
@@ -667,6 +707,8 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         ("pack.zlib", "zlib.corrupt"),
         ("pack.delta", "delta.reserved_op"),
         ("ingest.deflate", "zlib.deflate"),
+        ("walk.bad_commit", "object.bad_commit"),
+        ("walk.bad_tree", "object.truncated_tree"),
     ];
     let all = [
         coded(delta_errors()),
@@ -751,6 +793,8 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "fsck.invariant",
         "request.out_of_memory",
         "walk.out_of_memory",
+        "walk.unasked",
+        "walk.late_tips",
         "walk.invariant",
     ];
     let limit = [
@@ -836,6 +880,16 @@ fn a_wrapper_whose_cause_is_the_hosts_is_the_hosts_and_otherwise_the_inputs() {
         .blame(),
         IngestError::Read(zlib(ZlibError::Invariant)).blame(),
         IngestError::Read(zlib(ZlibError::Corrupt)).blame(),
+        WalkError::BadCommit {
+            id: ObjectId::ZERO,
+            error: ObjectError::OutOfMemory,
+        }
+        .blame(),
+        WalkError::BadCommit {
+            id: ObjectId::ZERO,
+            error: ObjectError::BadCommit { offset: 0 },
+        }
+        .blame(),
     ];
 
     assert_eq!(
@@ -844,6 +898,8 @@ fn a_wrapper_whose_cause_is_the_hosts_is_the_hosts_and_otherwise_the_inputs() {
             Blame::Host,
             Blame::Host,
             Blame::Input,
+            Blame::Input,
+            Blame::Host,
             Blame::Input,
             Blame::Host,
             Blame::Input

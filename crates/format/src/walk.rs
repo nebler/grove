@@ -4,18 +4,76 @@
 //! kept; a walk keeps ids and its own small records, every byte of them counted against the
 //! caller's [`Limits`].
 //!
-//! [`IdMap`] is the set of ids a walk has met.
+//! [`Reach`] finds which of some ids the refs reach, as a fetch asks of its wants and haves,
+//! or marks everything they reach, as gc does. [`IdMap`] is the set of ids a walk has met.
+//!
+//! A walk is driven as [`crate::pack::Ingest`] is: the caller calls `step`, which hands out
+//! ids to look up ([`Ask::Look`]), says it must have an answer before it can go on
+//! ([`Ask::Wait`]) or that it is done ([`Ask::Done`]); and answers each id it was handed with
+//! what it found ([`Found`]), in any order and whenever it likes before the walk waits on it.
 
 mod idmap;
+mod names;
+mod reach;
 
 pub use idmap::{IdMap, Iter};
+pub use reach::Reach;
 
+use crate::object::{ObjectError, ObjectId, ObjectType};
 use std::fmt;
 
 /// The most memory a walk may hold of its own: its ids, its lists and its scratch space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_bytes: usize,
+}
+
+/// Which objects a walk goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Commits and tags: a commit's parents and a tag's object, never a commit's tree. What a
+    /// fetch looks through for its wants and haves.
+    History,
+    /// Every commit, tree and tag, and the blobs trees and tags name, which it does not ask
+    /// for. What gc keeps.
+    Everything,
+}
+
+/// A type of object whose body a walk reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    Commit,
+    Tree,
+    Tag,
+}
+
+/// The caller's answer for an id a walk handed out. A body is borrowed for the call alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found<'a> {
+    /// The caller has no such object, or none it will let the walk see.
+    Missing,
+    /// The object is there and known whole: the walk does not go below it.
+    Whole(ObjectType),
+    /// The object is there; its body was not brought (a blob, or a type the walk does not
+    /// read).
+    Unread(ObjectType),
+    /// The object's body, inflated, of the type given.
+    Body(Read, &'a [u8]),
+    /// The caller's budget for the walk ran out before this object could be read: the walk
+    /// stops here, as if what it had not met were not there.
+    Spent,
+}
+
+/// What a walk needs next. `Look` borrows from the walk until it is next called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask<'a> {
+    /// Ids to look up, each to be answered once.
+    Look(&'a [ObjectId]),
+    /// Every id the walk can hand out now is out: it can go no further until more are
+    /// answered.
+    Wait,
+    /// The walk is over.
+    Done,
 }
 
 /// Why a walk stopped.
@@ -25,6 +83,19 @@ pub enum WalkError {
     TooLarge { max: usize },
     /// No memory could be had for `size` more bytes, within the limit.
     OutOfMemory { size: usize },
+    /// The commit `id` could not be read: a tree or parent line without an id, or no tree
+    /// line where the walk needs the commit's tree.
+    BadCommit { id: ObjectId, error: ObjectError },
+    /// The tree `id` could not be read: an entry cut short, or one git's tree walker refuses.
+    BadTree { id: ObjectId, error: ObjectError },
+    /// The tag `id` does not start with an `object` line and a `type` line naming one of the
+    /// four types.
+    BadTag { id: ObjectId },
+    /// The caller answered `id`, which the walk had not handed out, or had handed out and
+    /// been answered for already.
+    Unasked { id: ObjectId },
+    /// The caller handed in refs once the walk had started on them.
+    LateTips,
     /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
@@ -36,6 +107,11 @@ impl WalkError {
         match self {
             Self::TooLarge { .. } => "walk.too_large",
             Self::OutOfMemory { .. } => "walk.out_of_memory",
+            Self::BadCommit { .. } => "walk.bad_commit",
+            Self::BadTree { .. } => "walk.bad_tree",
+            Self::BadTag { .. } => "walk.bad_tag",
+            Self::Unasked { .. } => "walk.unasked",
+            Self::LateTips => "walk.late_tips",
             Self::Invariant(_) => "walk.invariant",
         }
     }
@@ -46,34 +122,72 @@ impl fmt::Display for WalkError {
         match self {
             Self::TooLarge { max } => write!(f, "the walk would hold over {max} bytes"),
             Self::OutOfMemory { size } => write!(f, "no memory for {size} bytes for the walk"),
+            Self::BadCommit { id, error } => write!(f, "commit {id}: {error}"),
+            Self::BadTree { id, error } => write!(f, "tree {id}: {error}"),
+            Self::BadTag { id } => write!(f, "tag {id}: no object and type lines"),
+            Self::Unasked { id } => write!(f, "an answer for {id}, which the walk did not ask for"),
+            Self::LateTips => write!(f, "refs handed in after the walk started"),
             Self::Invariant(what) => write!(f, "the walk is broken: {what}"),
         }
     }
 }
 
-impl std::error::Error for WalkError {}
+impl std::error::Error for WalkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BadCommit { error, .. } | Self::BadTree { error, .. } => Some(error),
+            Self::TooLarge { .. }
+            | Self::OutOfMemory { .. }
+            | Self::BadTag { .. }
+            | Self::Unasked { .. }
+            | Self::LateTips
+            | Self::Invariant(_) => None,
+        }
+    }
+}
 
-// None of these wraps another error.
 impl crate::CodedError for WalkError {
     fn code(&self) -> &'static str {
         WalkError::code(self)
     }
 
     fn cause_code(&self) -> Option<&'static str> {
-        None
+        match self {
+            Self::BadCommit { error, .. } | Self::BadTree { error, .. } => Some(error.code()),
+            Self::TooLarge { .. }
+            | Self::OutOfMemory { .. }
+            | Self::BadTag { .. }
+            | Self::Unasked { .. }
+            | Self::LateTips
+            | Self::Invariant(_) => None,
+        }
     }
 
     fn is_limit(&self) -> bool {
         match self {
             Self::TooLarge { .. } => true,
-            Self::OutOfMemory { .. } | Self::Invariant(_) => false,
+            Self::OutOfMemory { .. }
+            | Self::BadCommit { .. }
+            | Self::BadTree { .. }
+            | Self::BadTag { .. }
+            | Self::Unasked { .. }
+            | Self::LateTips
+            | Self::Invariant(_) => false,
         }
     }
 
     fn blame(&self) -> crate::Blame {
         match self {
             Self::TooLarge { .. } => crate::Blame::Limit,
-            Self::OutOfMemory { .. } | Self::Invariant(_) => crate::Blame::Host,
+            // A body is the input's to blame, unless reading it wanted memory the host lacked.
+            Self::BadCommit { error, .. } | Self::BadTree { error, .. } => {
+                crate::CodedError::blame(error)
+            }
+            Self::BadTag { .. } => crate::Blame::Input,
+            Self::OutOfMemory { .. }
+            | Self::Unasked { .. }
+            | Self::LateTips
+            | Self::Invariant(_) => crate::Blame::Host,
         }
     }
 }

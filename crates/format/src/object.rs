@@ -432,13 +432,19 @@ fn tree_order(a: &Entry<'_>, b: &Entry<'_>) -> Ordering {
 /// falling off, and a directory is one whose type bits are 040000: so "40000" as git writes it, but also "040000" or "40644", which fsck
 /// warns of and git still sorts as directories.
 fn is_directory(mode: &[u8]) -> bool {
+    type_bits(mode) == 0o040000
+}
+
+/// The type bits of a tree entry's `mode` (`S_IFMT`), as git's tree walker reads them: 040000
+/// a directory, 100000 a file, 120000 a link, 160000 a submodule's commit.
+pub(crate) fn type_bits(mode: &[u8]) -> u32 {
     // An octal digit's value is its low 3 bits ('0' is 0x30); a mode the caller made with
     // other bytes is no directory git would see, and reads as some file's mode here.
     let value = mode
         .iter()
         .fold(0u32, |value, &digit| (value << 3) | u32::from(digit & 7));
 
-    value & 0o170000 == 0o040000
+    value & 0o170000
 }
 
 /// Encodes a tree with `entries` in git's order, whatever order they are given in.
