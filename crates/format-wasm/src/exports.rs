@@ -7,13 +7,12 @@
 //! loader read with the engine's own getter and passes beside it as an `f64`; every answer is a
 //! `JsValue` built here, or a `Result` whose error the glue throws.
 
-use self::errors::{
-    BOOLEAN_EXPECTED, INVALID_ARG, NUMBER_EXPECTED, STRING_EXPECTED, bad_argument, coded, thrown,
-};
+use self::errors::{INVALID_ARG, NUMBER_EXPECTED, STRING_EXPECTED, bad_argument, coded, thrown};
+use self::values::{boolean, field, hex, index, kind_named, number, set, special_named};
 use crate::walk::{self, Refusal};
 use crate::{
-    Failure, Fault, advertised, band_of, bound_of, check, js_number, js_size, kind_of, max_size,
-    service_of, size, special_name, special_of, wanted, whole,
+    Failure, Fault, advertised, band_of, bound_of, check, js_number, js_size, kind_of, service_of,
+    size, special_name, special_of, wanted, whole,
 };
 use grove_format::fsck;
 use grove_format::object::{ObjectId, hash};
@@ -21,13 +20,14 @@ use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested,
 use grove_format::pktline::{self, Bound};
 use grove_format::request::{self, Framing, Negotiation, Refused, V2};
 use grove_format::walk::{Ask, Check, CheckStep, Keep, Limits, Reach, SpecialFound, WalkError};
-use js_sys::{Array, Error, Float64Array, Object, Reflect, Uint8Array};
+use js_sys::{Array, Float64Array, Object, Reflect, Uint8Array};
 use std::cell::{Cell, RefCell, RefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 pub mod errors;
+pub mod values;
 
 /// How many calls into this instance's exports are running: one more as each is entered, one less
 /// as it returns. A call that traps, or that a JavaScript exception crosses, never returns, and
@@ -87,15 +87,6 @@ pub fn caller_error_mark() -> Result<u32, JsValue> {
 
     u32::try_from(CALLER_ERROR_AT.as_ptr().addr())
         .map_err(|_| thrown(&Fault::Invariant("an address past 4 GiB")))
-}
-
-/// The largest size the binding takes ([`crate::max_size`]), which the loader exports as
-/// `MAX_SIZE`: 2^32 - 1.
-#[wasm_bindgen(js_name = maxSize)]
-pub fn max_size_js() -> Result<f64, JsValue> {
-    let _call = Call::enter()?;
-
-    js_number(max_size(), "MAX_SIZE").map_err(|e| thrown(&e))
 }
 
 /// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
@@ -1231,13 +1222,6 @@ fn check_run<T>(
     }
 }
 
-/// The special file a name the loader bounded names, or an `Error` as `checkSpecial`'s.
-fn special_named(kind: &JsValue) -> Result<grove_format::fsck::Special, JsValue> {
-    kind.as_string()
-        .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))
-        .and_then(|name| special_of(&name).map_err(|e| thrown(&e)))
-}
-
 /// The core's limits from JavaScript's: all five read first, each a number, then each a whole
 /// number from 0 to 2^53 - 1 that fits its field (a `u32` for the count, a `usize`, 32 bits, for
 /// the byte limits), as the addon converts its `PackLimits` and then checks them. `limits` is the
@@ -1294,20 +1278,6 @@ fn core_bound(bound: &JsValue) -> Result<Bound, JsValue> {
     let bytes = field(bound, "bytes")?;
 
     bound_of(lines, bytes).map_err(|e| thrown(&e))
-}
-
-/// The field `name` of `object`, the loader's object of the values it read, as a number: missing,
-/// or of another type, as napi's glue refuses one.
-fn field(object: &JsValue, name: &str) -> Result<f64, JsValue> {
-    let value = Reflect::get(object, &JsValue::from_str(name)).map_err(callers)?;
-
-    value.as_f64().ok_or_else(|| {
-        if value.is_undefined() {
-            bad_argument(INVALID_ARG, &format!("{name} is missing"))
-        } else {
-            bad_argument(NUMBER_EXPECTED, &format!("{name} must be a number"))
-        }
-    })
 }
 
 /// Where a reading of a request writes what it counted: the loader's `Float64Array` of two over
@@ -1395,29 +1365,6 @@ fn id_or_null(id: Option<ObjectId>) -> Result<JsValue, JsValue> {
     id.map_or(Ok(JsValue::NULL), hex)
 }
 
-/// `value` as a boolean, or the error of an argument of the wrong type.
-fn boolean(value: &JsValue) -> Result<bool, JsValue> {
-    value
-        .as_bool()
-        .ok_or_else(|| bad_argument(BOOLEAN_EXPECTED, "expected a boolean"))
-}
-
-/// `value` as a number, or the error of an argument of the wrong type.
-fn number(value: &JsValue) -> Result<f64, JsValue> {
-    value
-        .as_f64()
-        .ok_or_else(|| bad_argument(NUMBER_EXPECTED, "expected a number"))
-}
-
-/// The object type named by `value`, a string.
-fn kind_named(value: &JsValue) -> Result<grove_format::object::ObjectType, JsValue> {
-    let name = value
-        .as_string()
-        .ok_or_else(|| bad_argument(STRING_EXPECTED, "expected a string"))?;
-
-    kind_of(&name).map_err(|e| thrown(&e))
-}
-
 /// `value` as a `Uint8Array`, or the error of an argument of the wrong type. The loader hands the
 /// Rust a `Uint8Array` it made over the bytes of one JavaScript passed (a Node `Buffer` too, or one
 /// of another realm), `null` for anything else, a typed array of another kind included, as the
@@ -1487,34 +1434,6 @@ fn copied(array: &Uint8Array, len: u64) -> Result<Vec<u8>, JsValue> {
 fn copy_from(array: &Uint8Array, out: &mut [u8]) {
     if !out.is_empty() {
         array.copy_to(out);
-    }
-}
-
-/// `id` in hex as a JavaScript string, made from the stack.
-fn hex(id: ObjectId) -> Result<JsValue, JsValue> {
-    let hex = id.hex();
-
-    std::str::from_utf8(&hex)
-        .map(JsValue::from_str)
-        .map_err(|_| thrown(&Fault::Invariant("an id's hex is not ASCII")))
-}
-
-/// `at` as an index of a JavaScript array, which counts its elements in 32 bits.
-fn index(at: usize) -> Result<JsValue, JsValue> {
-    u32::try_from(at)
-        .map(JsValue::from)
-        .map_err(|_| thrown(&Fault::BadNumber { name: "an index" }))
-}
-
-/// Sets `key` of `target` to `value` as an assignment does (`Reflect.set`, which runs a setter
-/// on the prototype for `key`, as the addon's `napi_set_property` does). A setter that throws
-/// makes this its error; a property that cannot be set (a read-only one on the prototype) an
-/// `Error` of its own.
-fn set(target: &JsValue, key: &JsValue, value: &JsValue) -> Result<(), JsValue> {
-    if Reflect::set(target, key, value).map_err(callers)? {
-        Ok(())
-    } else {
-        Err(Error::new("a property of the answer could not be set").into())
     }
 }
 

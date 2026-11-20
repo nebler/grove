@@ -2,7 +2,8 @@
 //! [`error`]), and an argument of the wrong type refused as napi's glue refuses one
 //! ([`bad_argument`]).
 
-use super::{js_spent, set};
+use super::js_spent;
+use super::values::set;
 use grove_format::pktline::Bound;
 use grove_format::{Blame, CodedError};
 use js_sys::Error;
