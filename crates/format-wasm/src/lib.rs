@@ -75,7 +75,7 @@
 //! both, since no limit here is that large. A pack of 2 GiB within its limit cannot be read.
 //!
 //! ERRORS. An error crosses as the addon's do: an `Error` with the core's `code`, `causeCode` when
-//! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::thrown`
+//! it wraps another error, `blame`, `isLimit`, and the core's message, made by `exports::errors::thrown`
 //! from any [`CodedError`].
 //!
 //! The binding's own faults ([`Fault`]) keep the addon's meanings and blame, under codes of their

@@ -7,23 +7,27 @@
 //! loader read with the engine's own getter and passes beside it as an `f64`; every answer is a
 //! `JsValue` built here, or a `Result` whose error the glue throws.
 
-use crate::check;
+use self::errors::{
+    BOOLEAN_EXPECTED, INVALID_ARG, NUMBER_EXPECTED, STRING_EXPECTED, bad_argument, coded, thrown,
+};
 use crate::walk::{self, Refusal};
 use crate::{
-    Failure, Fault, advertised, band_of, bound_of, js_number, js_size, kind_of, max_size,
+    Failure, Fault, advertised, band_of, bound_of, check, js_number, js_size, kind_of, max_size,
     service_of, size, special_name, special_of, wanted, whole,
 };
+use grove_format::fsck;
 use grove_format::object::{ObjectId, hash};
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Next};
 use grove_format::pktline::{self, Bound};
 use grove_format::request::{self, Framing, Negotiation, Refused, V2};
 use grove_format::walk::{Ask, Check, CheckStep, Keep, Limits, Reach, SpecialFound, WalkError};
-use grove_format::{Blame, CodedError, fsck};
 use js_sys::{Array, Error, Float64Array, Object, Reflect, Uint8Array};
 use std::cell::{Cell, RefCell, RefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
+
+pub mod errors;
 
 /// How many calls into this instance's exports are running: one more as each is entered, one less
 /// as it returns. A call that traps, or that a JavaScript exception crosses, never returns, and
@@ -1605,89 +1609,4 @@ fn js_ingested(keys: &Keys, o: Ingested) -> Result<JsValue, JsValue> {
     }
 
     Ok(out.into())
-}
-
-/// The JavaScript `Error` a core error, or a fault of the binding's, becomes. Every export sends
-/// its errors through here, or through [`coded`].
-fn thrown<E: CodedError>(e: &E) -> JsValue {
-    coded(e, None)
-}
-
-/// The JavaScript `Error` a core error becomes, with `spent` (`{ lines, bytes }`) where a reading
-/// of a request failed after counting it.
-fn coded<E: CodedError>(e: &E, spent: Option<Bound>) -> JsValue {
-    error(
-        e.code(),
-        e.cause_code(),
-        Some((e.blame(), e.is_limit())),
-        &e.to_string(),
-        spent,
-    )
-}
-
-/// The code of an argument of the wrong type where napi's glue would find it invalid: bytes that
-/// are not a `Uint8Array`, a limit that is missing. The three codes are napi's statuses, as napi's
-/// glue gives them in the addon, so that both bindings give the same code for each argument.
-const INVALID_ARG: &str = "InvalidArg";
-/// The code of an argument that is not a string where one is taken: a kind, a special file.
-const STRING_EXPECTED: &str = "StringExpected";
-/// The code of an argument that is not a number where one is taken: a budget, a limit.
-const NUMBER_EXPECTED: &str = "NumberExpected";
-/// The code of an argument that is not a boolean where one is taken: `deleting`, `v2`.
-const BOOLEAN_EXPECTED: &str = "BooleanExpected";
-
-/// The `Error` of an argument of the wrong type, as napi's glue makes one: `code`, one of the
-/// three above, and no `blame` or `isLimit`, so that it is never taken for the pusher's input.
-/// The message is this binding's own.
-fn bad_argument(code: &str, message: &str) -> JsValue {
-    error(code, None, None, message, None)
-}
-
-/// An `Error` with `message`, then `code`, `causeCode` (when there is one), `blame` and
-/// `isLimit` (when given), and `spent` (when there is one) set in that order, as the addon sets
-/// them. A setter on `Object.prototype` that throws as one is set makes its error what is thrown
-/// instead.
-fn error(
-    code: &str,
-    cause: Option<&str>,
-    blamed: Option<(Blame, bool)>,
-    message: &str,
-    spent: Option<Bound>,
-) -> JsValue {
-    let e: JsValue = Error::new(message).into();
-    let made = (|| {
-        set(&e, &JsValue::from_str("code"), &JsValue::from_str(code))?;
-
-        if let Some(cause) = cause {
-            set(
-                &e,
-                &JsValue::from_str("causeCode"),
-                &JsValue::from_str(cause),
-            )?;
-        }
-
-        if let Some((blame, limit)) = blamed {
-            set(
-                &e,
-                &JsValue::from_str("blame"),
-                &JsValue::from_str(blame.name()),
-            )?;
-            set(
-                &e,
-                &JsValue::from_str("isLimit"),
-                &JsValue::from_bool(limit),
-            )?;
-        }
-
-        if let Some(spent) = spent {
-            set(&e, &JsValue::from_str("spent"), &js_spent(spent)?)?;
-        }
-
-        Ok::<(), JsValue>(())
-    })();
-
-    match made {
-        Ok(()) => e,
-        Err(thrown) => thrown,
-    }
 }
