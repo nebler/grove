@@ -71,9 +71,13 @@ export class Git {
     return stdout;
   }
 
-  /** Runs git with `input` on stdin and returns stdout as bytes. */
+  /**
+   * Runs git with `input` on stdin and returns stdout as bytes. Within ten minutes, or it throws:
+   * a git that stays blocked reading its stdin (seen once in thousands of runs) would otherwise
+   * block this process for good, where no test's timeout can fire.
+   */
   bytes(input: Buffer, ...args: string[]): Buffer {
-    return execFileSync("git", args, { cwd: this.dir, env: ENV, input, maxBuffer: 256 << 20 });
+    return execFileSync("git", args, { cwd: this.dir, env: ENV, input, maxBuffer: 256 << 20, timeout: 600_000 });
   }
 
   write(path: string, content: string | Buffer) {

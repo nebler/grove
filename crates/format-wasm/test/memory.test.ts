@@ -165,18 +165,19 @@ function forgetting(collect: boolean): number {
 // Measured: 33.2 to 97.3 MiB with collections after each reader (one copy to three: the newest
 // reader's, made before the finalizers of the ones before it have run, beside those reused; 65.3
 // in twelve runs four at a time, 2026-11-20, debug build; the most under the load of the whole
-// suite), 354 to 386 MiB without. The bound of 120 MiB, 1.2 times the most measured, misses a
+// suite), 322 to 386 MiB without. The bound of 120 MiB, 1.2 times the most measured, misses a
 // regression that leaves up to three forgotten readers' copies more alive than now, and catches
-// readers never freed (40 copies, 1.25 GiB) or freed only after several more are made; the bound of
-// 300, 1.2 times under the least, holds the statement that forgotten readers wait, and would miss
-// nothing a regression could do (V8 collecting them sooner is no regression).
-test("a forgotten reader is freed when V8 collects it, and its memory reused; without collections forgotten readers wait and grow the instance", { skip }, () => {
+// readers never freed (40 copies, 1.25 GiB) or freed only after several more are made. What the
+// instance grows to without collections is printed, not asserted: how long forgotten readers wait
+// is V8's to decide, and it collecting them sooner is no regression (a bound of 300 MiB under it
+// failed once in ten runs under load, at 321.8).
+test("a forgotten reader is freed when V8 collects it, and its memory reused", { skip }, (t) => {
   if (!built) return;
 
   const collected = forgetting(true);
-  const waiting = forgetting(false);
 
-  assert.deepEqual([collected < 120, waiting > 300], [true, true], `${collected} MiB collected, ${waiting} MiB waiting`);
+  t.diagnostic(`without collections the instance grew to ${forgetting(false)} MiB`);
+  assert.ok(collected < 120, `${collected} MiB collected`);
 });
 
 // The glue copies a string into the module before the Rust sees it, so the loader hands on a name

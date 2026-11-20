@@ -321,7 +321,7 @@ for (const { name, api: binding, code } of bindings) {
       );
     });
 
-    test("a refusal to mark leaves the walk as it was: objects not packed so, and a stored tree named as a file, and then it marks what it can", () => {
+    test("a refusal to mark leaves what the walk reached as it was, and the walk usable: objects not packed so, and a stored tree named as a file, and then it marks what it can", () => {
       const walk = done([["100644", "t", ID("2")], ["100644", "u", ID("3")]]);
 
       const codes = [() => walk.mark(Buffer.from("x")), () => walk.mark(stored([[ID("3"), "blob"], [ID("2"), "tree"]]))].map((call) => {

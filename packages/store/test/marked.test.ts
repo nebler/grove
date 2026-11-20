@@ -699,6 +699,38 @@ describe("where the TypeScript's marking and the Rust's differ", () => {
     }
   });
 
+  it("a ref whose id is in uppercase, at a commit no other ref reaches: no push and no call of the file API stores one; the Rust refuses the ids as not packed so, and gc deletes nothing; the TypeScript finds no object of that id, and deletes the commit and its tree; the same for a stored object's row whose id is in uppercase", async () => {
+    const { sql, repo, put, ref } = await handMade();
+    const tree = await put("tree", treeOf([]));
+    const tip = await put("commit", commitOf(`tree ${tree}`));
+
+    // The file API takes an id in lowercase alone, and a push's ids are stored in lowercase
+    // (request-differences.test.ts, "a push whose ids are in uppercase").
+    await assert.rejects(repo.updateRefs([{ name: "refs/heads/upper", expect: null, to: tip.toUpperCase() }]));
+    await ref(tip.toUpperCase());
+    before = differences.count;
+    assert.deepEqual(await outcome(sql, repo, [tip, tree]), byMode([false, false], "refused: napi.bad_ids"));
+    counted();
+
+    // A stored object's row, through the markings themselves, which the switch does not compare:
+    // a copy of the main branch's commit's row under its id in uppercase, which nothing names.
+    const rowed = async (chosen: Mark) => {
+      const other = await handMade();
+      const [{ oid: main } = { oid: "" }] = await other.sql.execute<{ oid: string }>("SELECT oid FROM refs WHERE name = 'refs/heads/main'");
+
+      await other.sql.execute("CREATE TEMP TABLE upper AS SELECT * FROM objects WHERE oid = ?", main);
+      await other.sql.execute("UPDATE upper SET oid = upper(oid)");
+      await other.sql.execute("INSERT INTO objects SELECT * FROM upper");
+      await other.sql.execute("DROP TABLE upper");
+
+      return outcome(other.sql, other.repo, [main, main.toUpperCase()], () => collectGarbage(other.sql, kept().log, chosen));
+    };
+
+    assert.deepEqual(await rowed(tsMark), [true, false]);
+
+    if (addon) assert.deepEqual(await rowed(rust()), "refused: napi.bad_stored");
+  });
+
   it("a tree that names a stored tree only as a file: git lists the tree as a file and not what is below it, and a push is refused; the Rust refuses the gc (walk.unfollowed), as it would delete what is below; the TypeScript keeps the tree and deletes what is below it", async () => {
     const { sql, repo, put, ref, objects } = await handMade();
     const e = await put("blob", Buffer.from("below\n"));
