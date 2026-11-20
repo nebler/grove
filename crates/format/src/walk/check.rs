@@ -87,7 +87,12 @@
 //! has left and freed before it returns, so the walk's peak inside a call (at most twice the
 //! limit) holds for a body's check too. Not counted: the bodies handed in, and the value a
 //! `.gitmodules` check reads ([`crate::fsck::check_special`]), at most 1 MiB, the most git
-//! reads of that file, which it frees before it returns. What it holds grows over the call's roots (every object met, each
+//! reads of that file, which it frees before it returns. An object met costs its node (44
+//! bytes) and its place in the map of ids; a name read, four bytes (the object named and the
+//! type the name says, packed); a name pushed to hand out, four more while it waits. A push of
+//! 100,001 objects and 1,001,000 names (a tree of 1,000 trees, each naming 1,000 of 99,000
+//! blobs) settles under a limit of 15.6 MiB and not 15.5 (16,321,792 bytes measured; 19.96 MiB
+//! before names and verdicts were packed). What it holds grows over the call's roots (every object met, each
 //! problem found, the text of each kept verdict handed in) until it forgets ([`Check::bytes`]
 //! says how much, for a binding to tell its host's collector).
 //!
@@ -184,12 +189,12 @@ struct Root {
     must_be: Option<ObjectType>,
 }
 
-/// An object met.
+/// An object met: 44 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Node {
     id: ObjectId,
     state: State,
-    judged: Judged,
+    judged: PackedJudged,
     /// Its names: `count` of them in `edges` from `first`.
     first: u32,
     count: u32,
@@ -224,11 +229,81 @@ enum Judged {
     Refused(u32),
 }
 
-/// A name: the object named, and the type the name says it is.
+/// [`Judged`] in four bytes, where the enum takes eight: 0 to 2 for the verdicts with no place,
+/// and a refusal's place plus 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Edge {
-    node: u32,
-    named_as: ObjectType,
+struct PackedJudged(u32);
+
+impl PackedJudged {
+    const UNSETTLED: Self = Self(0);
+
+    fn get(self) -> Judged {
+        match self.0 {
+            0 => Judged::Unsettled,
+            1 => Judged::Open,
+            2 => Judged::Whole,
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "every value under 3 is matched above"
+            )]
+            r => Judged::Refused(r - 3),
+        }
+    }
+
+    /// Packs `judged`; a refusal's place too large to pack is past the walk's limit (`max`).
+    fn new(judged: Judged, max: usize) -> Result<Self, WalkError> {
+        match judged {
+            Judged::Unsettled => Ok(Self(0)),
+            Judged::Open => Ok(Self(1)),
+            Judged::Whole => Ok(Self(2)),
+            Judged::Refused(r) => r
+                .checked_add(3)
+                .map(Self)
+                .ok_or(WalkError::TooLarge { max }),
+        }
+    }
+}
+
+/// A name: the object named, and the type the name says it is, in four bytes: the node's place
+/// in the low 30 bits, the type in the top two. A push names an object once for each name, so
+/// this is most of what a check holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Edge(u32);
+
+/// The most nodes an edge can name: 2^30, at 44 bytes a node 44 GiB, past any limit a host sets.
+const EDGE_NODES: u32 = 1 << 30;
+
+impl Edge {
+    /// The name of the node `node` as `named_as`; a node past [`EDGE_NODES`] is past the walk's
+    /// limit (`max`).
+    fn new(node: u32, named_as: ObjectType, max: usize) -> Result<Self, WalkError> {
+        if node >= EDGE_NODES {
+            return Err(WalkError::TooLarge { max });
+        }
+
+        let kind: u32 = match named_as {
+            ObjectType::Commit => 0,
+            ObjectType::Tree => 1,
+            ObjectType::Blob => 2,
+            ObjectType::Tag => 3,
+        };
+
+        Ok(Self(node | kind << 30))
+    }
+
+    fn node(self) -> u32 {
+        self.0 & (EDGE_NODES - 1)
+    }
+
+    fn named_as(self) -> ObjectType {
+        match self.0 >> 30 {
+            0 => ObjectType::Commit,
+            1 => ObjectType::Tree,
+            2 => ObjectType::Blob,
+            // Two bits: 3.
+            _ => ObjectType::Tag,
+        }
+    }
 }
 
 /// An object being settled, and how far through its names.
@@ -740,7 +815,7 @@ impl Check {
             self.nodes.push(Node {
                 id,
                 state: State::Queued,
-                judged: Judged::Unsettled,
+                judged: PackedJudged::UNSETTLED,
                 first: 0,
                 count: 0,
                 reached: 0,
@@ -867,7 +942,7 @@ impl Check {
         };
 
         n.state = state;
-        n.judged = judged;
+        n.judged = PackedJudged::new(judged, self.limits.max_bytes)?;
         self.out = self
             .out
             .checked_sub(1)
@@ -896,7 +971,8 @@ impl Check {
                 Blame::Input => {
                     let r = self.refuse(Stored::Malformed { id, kind, error })?;
 
-                    node_mut(&mut self.nodes, at)?.judged = Judged::Refused(r);
+                    node_mut(&mut self.nodes, at)?.judged =
+                        PackedJudged::new(Judged::Refused(r), self.limits.max_bytes)?;
 
                     Ok(())
                 }
@@ -946,10 +1022,7 @@ impl Check {
                 .get(&name.id)
                 .ok_or(WalkError::Invariant("a name met and not held"))?;
 
-            self.edges.push(Edge {
-                node: named,
-                named_as: name.named_as,
-            });
+            self.edges.push(Edge::new(named, name.named_as, max)?);
             self.queue(named)?;
         }
 
@@ -1163,8 +1236,10 @@ impl Check {
                 .said;
             let tree = node_mut(&mut self.nodes, named.tree)?;
 
-            match (said, tree.judged) {
-                (Said::Refused(r), Judged::Unsettled) => tree.judged = Judged::Refused(r),
+            match (said, tree.judged.get()) {
+                (Said::Refused(r), Judged::Unsettled) => {
+                    tree.judged = PackedJudged::new(Judged::Refused(r), self.limits.max_bytes)?;
+                }
                 (Said::Refused(_), Judged::Open | Judged::Whole | Judged::Refused(_))
                 | (Said::Met | Said::Out | Said::Whole, _) => {}
             }
@@ -1184,7 +1259,7 @@ impl Check {
         let root = *node(&self.nodes, self.root.node)?;
         let outcome = match name_problem(&root, self.root.must_be)? {
             Some(problem) => Outcome::Refused(self.refuse(problem)?),
-            None => match root.judged {
+            None => match root.judged.get() {
                 Judged::Whole => Outcome::Whole,
                 Judged::Refused(r) => Outcome::Refused(r),
                 Judged::Unsettled | Judged::Open => {
@@ -1207,6 +1282,7 @@ impl Check {
     /// order, stopping at the first with a problem, which is the node's verdict.
     fn settle(&mut self, start: u32) -> Result<(), WalkError> {
         let broken = WalkError::Invariant("a name past the names");
+        let max = self.limits.max_bytes;
 
         self.frames.clear();
         self.ids.budget().reserve(&mut self.frames, 1)?;
@@ -1217,7 +1293,7 @@ impl Check {
 
         while let Some(&frame) = self.frames.last() {
             let n = *node(&self.nodes, frame.node)?;
-            let done = match (n.state, n.judged) {
+            let done = match (n.state, n.judged.get()) {
                 (State::Found { .. }, Judged::Unsettled | Judged::Open) => false,
                 (State::Found { .. }, Judged::Whole | Judged::Refused(_))
                 | (State::Queued | State::Out | State::Missing, _) => true,
@@ -1230,17 +1306,18 @@ impl Check {
             }
 
             if frame.next == n.count {
-                node_mut(&mut self.nodes, frame.node)?.judged = Judged::Whole;
+                node_mut(&mut self.nodes, frame.node)?.judged =
+                    PackedJudged::new(Judged::Whole, max)?;
                 continue;
             }
 
-            node_mut(&mut self.nodes, frame.node)?.judged = Judged::Open;
+            node_mut(&mut self.nodes, frame.node)?.judged = PackedJudged::new(Judged::Open, max)?;
 
             let at = n.first.checked_add(frame.next).ok_or(broken)?;
             let edge = *self.edges.get(index(at)?).ok_or(broken)?;
-            let child = *node(&self.nodes, edge.node)?;
-            let problem = name_problem(&child, Some(edge.named_as))?;
-            let below = match (problem, child.state, child.judged) {
+            let child = *node(&self.nodes, edge.node())?;
+            let problem = name_problem(&child, Some(edge.named_as()))?;
+            let below = match (problem, child.state, child.judged.get()) {
                 (None, State::Found { .. }, Judged::Unsettled) => true,
                 (Some(_), _, _)
                 | (None, State::Queued | State::Out | State::Missing, _)
@@ -1252,7 +1329,7 @@ impl Check {
             if below {
                 self.ids.budget().reserve(&mut self.frames, 1)?;
                 self.frames.push(Frame {
-                    node: edge.node,
+                    node: edge.node(),
                     next: 0,
                 });
                 continue;
@@ -1268,7 +1345,7 @@ impl Check {
             // below itself, which ids that are hashes rule out. The TypeScript counts it whole
             // there, which can settle a root ok that reaches a problem; by the rule (in doubt,
             // no ok) the walk fails.
-            let verdict = match (problem, child.judged) {
+            let verdict = match (problem, child.judged.get()) {
                 (Some(problem), _) => Some(self.refuse(problem)?),
                 (None, Judged::Refused(r)) => Some(r),
                 (None, Judged::Open) => return Err(WalkError::Cycle { id: child.id }),
@@ -1276,7 +1353,8 @@ impl Check {
             };
 
             if let Some(r) = verdict {
-                node_mut(&mut self.nodes, frame.node)?.judged = Judged::Refused(r);
+                node_mut(&mut self.nodes, frame.node)?.judged =
+                    PackedJudged::new(Judged::Refused(r), max)?;
             }
         }
 
@@ -1334,7 +1412,7 @@ impl Check {
             self.ids.budget().reserve(&mut self.checked, 1)?;
             self.checked.push(id);
             self.ids.budget().reserve(&mut self.stack, names.len())?;
-            self.stack.extend(names.iter().map(|e| e.node));
+            self.stack.extend(names.iter().map(|e| e.node()));
         }
 
         Ok(())

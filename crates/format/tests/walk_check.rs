@@ -1585,3 +1585,103 @@ fn objects_reached_again_through_a_second_parent_before_they_settle_are_no_cycle
         }
     }
 }
+
+/// An id for the `n`th object of `kind`, its first bytes spread as SHA-1s are.
+fn spread_id(kind: u8, n: u32) -> ObjectId {
+    let mut id = [0; 20];
+
+    id[..8].copy_from_slice(
+        &u64::from(n)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .to_be_bytes(),
+    );
+    id[8] = kind;
+    id[9..13].copy_from_slice(&n.to_be_bytes());
+    ObjectId(id)
+}
+
+/// Whether a push of 100,001 objects and 1,001,000 names settles under `max_bytes`: a root
+/// tree of 1,000 trees, each naming 1,000 of 99,000 blobs, every tree the push's own and every
+/// blob stored.
+fn wide_push_settles(max_bytes: usize) -> bool {
+    let names: Vec<String> = (0..1000).map(|n| format!("f{n:04}")).collect();
+    let mut store = Store::default();
+    let root = spread_id(0, 0);
+    let mut subtrees = Vec::new();
+
+    for i in 0..1000u32 {
+        let blobs: Vec<ObjectId> = (0..1000u32)
+            .map(|j| spread_id(2, (i * 99 + j * 7) % 99_000))
+            .collect();
+        let entries: Vec<(&str, &str, ObjectId)> = names
+            .iter()
+            .zip(&blobs)
+            .map(|(name, &id)| ("100644", name.as_str(), id))
+            .collect();
+
+        for &b in &blobs {
+            store.blob(b, At::Quarantined);
+        }
+
+        store.put(
+            spread_id(1, i),
+            ObjectType::Tree,
+            tree(&entries),
+            At::Pushed,
+        );
+        subtrees.push((names[i as usize].as_str(), spread_id(1, i)));
+    }
+
+    let entries: Vec<(&str, &str, ObjectId)> = subtrees
+        .iter()
+        .map(|&(name, id)| ("40000", name, id))
+        .collect();
+
+    store.put(root, ObjectType::Tree, tree(&entries), At::Pushed);
+
+    let mut check = Check::new(Limits { max_bytes });
+    let mut held = Vec::new();
+
+    check.root(root, None).unwrap();
+
+    loop {
+        match check.step(400) {
+            Ok(CheckStep::Look(ids)) => {
+                let ids = ids.to_vec();
+
+                for id in ids {
+                    if store.pushed(id) {
+                        if check.answer(id, store.found(id)).is_err() {
+                            return false;
+                        }
+                    } else {
+                        held.push(id);
+                    }
+                }
+            }
+            Ok(CheckStep::Wait) => {
+                for id in std::mem::take(&mut held) {
+                    if check.answer(id, store.found(id)).is_err() {
+                        return false;
+                    }
+                }
+            }
+            Ok(CheckStep::Settled(verdict)) => return verdict.is_ok(),
+            Ok(CheckStep::Special(_)) => panic!("no special files here"),
+            Err(WalkError::TooLarge { .. }) => return false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn a_push_of_100001_objects_and_1001000_names_settles_within_15_6_mib_and_not_15_5() {
+    // The figure the module doc gives (16,321,792 bytes measured, 2026-11-20): 15.6 and 15.5 MiB.
+    assert_eq!(
+        [
+            wide_push_settles(16_357_786),
+            wide_push_settles(16_252_928)
+        ],
+        [true, false]
+    );
+}
