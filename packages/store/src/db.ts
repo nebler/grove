@@ -305,11 +305,12 @@ export class Db {
   /**
    * A ref that a new ref `name` would clash with, since git keeps refs as files: one at a directory
    * of `name` (`dirs`), or one under `name` itself. Names under `x/` sort between `x/` and `x0`,
-   * as '0' is the byte after '/', so both are lookups in the primary key.
+   * as '0' is the byte after '/', so both are lookups in the primary key. The directories go as
+   * one parameter: a name of MAX_REF_NAME bytes has some 2,000 of them.
    */
   async clashingRef(dirs: string[], name: string): Promise<string | null> {
     const [r] = await this.#sql.execute<{ name: string }>(
-      `SELECT name FROM refs WHERE name IN (${marks(dirs.length)}) OR (name > ? AND name < ?) LIMIT 1`, ...dirs, `${name}/`, `${name}0`);
+      "SELECT name FROM refs WHERE name IN (SELECT value FROM json_each(?)) OR (name > ? AND name < ?) LIMIT 1", JSON.stringify(dirs), `${name}/`, `${name}0`);
 
     return r?.name ?? null;
   }

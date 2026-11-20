@@ -625,8 +625,14 @@ export function rustChecks(newCheck: NewCheck, counted: (work: number) => void, 
 
           if (!(e instanceof CheckFailed)) throw e;
 
-          // A check that threw is broken: closed, and the next root has a new one.
-          closed();
+          // A check that threw is broken: closed, and the next root has a new one. One that
+          // panicked throws at its closing too: the error that came first stands, and refuses
+          // this move alone.
+          try {
+            closed();
+          } catch {
+            // Nothing more to do with it.
+          }
 
           return e.error instanceof LimitError ? { ok: false, reason: e.error.message } : { ok: false, reason: `the check could not finish (${codeOf(e.error)})` };
         }

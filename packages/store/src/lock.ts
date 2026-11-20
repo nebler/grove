@@ -129,5 +129,33 @@ export function heldUntilRead(chunks: AsyncGenerator<Buffer>, release: Release, 
     }
   }
 
-  return reading();
+  const stream = reading();
+  const end = stream.return.bind(stream);
+  let begun = false;
+  const next = stream.next.bind(stream);
+
+  stream.next = (...args) => {
+    begun = true;
+
+    return next(...args);
+  };
+
+  // A generator returned before its first read ends without running its body, `finally`
+  // included: the share would be held until the idle limit. So that return frees it here.
+  stream.return = async (value) => {
+    if (!begun) {
+      begun = true;
+      clearTimeout(timer);
+
+      try {
+        await chunks.return(undefined);
+      } finally {
+        release();
+      }
+    }
+
+    return end(value);
+  };
+
+  return stream;
 }

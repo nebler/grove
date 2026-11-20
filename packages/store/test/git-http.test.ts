@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
+import { randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { type Access, type GitHttpResult, gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -173,6 +175,27 @@ describe("gitHttp, with git as the client", () => {
     work.commit("big");
     await assert.rejects(work.runAsync("push", "-q", url("w"), "main"), /per file/);
     assert.equal(await repo.needsGc(), false);
+  });
+
+  it("refuses a push over the limit by naming its refs, gzipped or not", async () => {
+    const line = `${"0".repeat(40)} ${"1".repeat(40)} refs/heads/big\0report-status\n`;
+    // Random bytes, so that gzip leaves the body over the limit of 1 MiB on the wire too.
+    const body = Buffer.concat([Buffer.from((line.length + 4).toString(16).padStart(4, "0") + line + "0000"), randomBytes(2 << 20)]);
+
+    const push = (bytes: Buffer, headers: Record<string, string>) =>
+      gitHttp(repo, new Request("http://x/ns/repo.git/git-receive-pack", { method: "POST", body: new Uint8Array(bytes), headers }), { read: true, write: true });
+
+    const said = async (r: GitHttpResult) => [r.response.status, Buffer.from(await r.response.arrayBuffer()).toString()];
+
+    const plain = await said(await push(body, {}));
+    const zipped = await said(await push(gzipSync(body), { "content-encoding": "gzip" }));
+    // A gzip stream that makes more than the limit from little on the wire.
+    const bomb = await said(await push(gzipSync(Buffer.concat([body.subarray(0, line.length + 8), Buffer.alloc(4 << 20)])), { "content-encoding": "gzip" }));
+
+    assert.equal(plain[0], 200);
+    assert.match(String(plain[1]), /unpack push is over the limit of 1 MiB\n[0-9a-f]{4}ng refs\/heads\/big push is over the limit of 1 MiB\n/);
+    assert.deepEqual(zipped, plain);
+    assert.deepEqual(bomb, plain);
   });
 
   it("refuses a read-only repository's push with 403", async () => {

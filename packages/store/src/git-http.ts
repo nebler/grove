@@ -157,39 +157,52 @@ async function gunzipBody(req: Request, max: number): Promise<Body> {
   const parts: Buffer[] = [];
   let wire = 0;
   let out = 0;
+  let tooLarge = false;
 
   if (!req.body) throw new InputError("the body isn't gzip: it is empty");
 
   try {
     await pipeline(
       req.body,
+      // Past the limit on the wire the stream is ended, not failed: gunzip then hands on what
+      // the bytes within the limit make before it fails for being cut short.
       async function* (src: AsyncIterable<Uint8Array>) {
         for await (const c of src) {
+          const fit = Math.min(c.length, max - wire);
+
           wire += c.length;
 
-          if (wire > max) throw new LimitError("compressed body over the limit");
+          if (fit) yield c.subarray(0, fit);
 
-          yield c;
+          if (fit < c.length) {
+            tooLarge = true;
+
+            return;
+          }
         }
       },
       createGunzip(),
       async (gunzipped: AsyncIterable<Buffer>) => {
         for await (const c of gunzipped) {
+          const fit = Math.min(c.length, max - out);
+
           out += c.length;
 
-          if (out > max) throw new LimitError("body over the limit");
+          if (fit) parts.push(c.subarray(0, fit));
 
-          parts.push(c);
+          if (fit < c.length) throw new LimitError("body over the limit");
         }
       },
     );
   } catch (e) {
-    if (e instanceof LimitError) return { body: Buffer.alloc(0), tooLarge: true };
+    // What was gunzipped within the limit is kept, as a plain body's is: a push's commands come
+    // first, so the refusal can still name its refs.
+    if (tooLarge || e instanceof LimitError) return { body: Buffer.concat(parts), tooLarge: true };
 
     throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  return { body: Buffer.concat(parts), tooLarge: false };
+  return { body: Buffer.concat(parts), tooLarge };
 }
 
 // Fetch.
@@ -337,6 +350,9 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
     },
     async cancel() {
       await parts.return(undefined);
+      // A generator that was never started ends without running, so the side-band's would leave
+      // the pack's open, and with it its share of the lock.
+      await pack.chunks.return(undefined);
     },
   });
 
@@ -353,10 +369,14 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
   try {
     pushed = readPush(body, meter, repo.limits.maxRefBytes);
   } catch (e) {
-    if (!(e instanceof LimitError)) throw e;
+    // Of a body over the limit, what was kept may end before its commands do: refused as too
+    // large, naming no ref, not as a request git would not send.
+    const push = e instanceof LimitError ? refused([], e.message, e.message) : tooLarge && e instanceof InputError ? tooLargePush([], repo.limits.maxPushBytes) : undefined;
+
+    if (!push) throw e;
 
     // Refused with git's unpack line alone: the commands past the limit were never read, so no ref is named.
-    return { response: report(refused([], e.message, e.message), []), push: refused([], e.message, e.message) };
+    return { response: report(push, []), push };
   }
 
   // A ref whose name is not UTF-8 cannot be keyed by the store: it is refused on its own, and
