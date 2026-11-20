@@ -204,7 +204,8 @@ pub struct IdMap {
 }
 
 impl IdMap {
-    /// An empty map, which may hold at most `limits.max_bytes` bytes.
+    /// An empty map, which may hold at most `limits.max_bytes` bytes between calls (see
+    /// [`Limits`]).
     pub fn new(limits: Limits) -> Self {
         Self {
             runs: Vec::new(),

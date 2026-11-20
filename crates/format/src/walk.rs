@@ -2,7 +2,7 @@
 //! walk names the ids it needs, the caller looks each one up and answers it, and the walk goes
 //! on from the answers. The bodies the caller hands in are borrowed for one call and never
 //! kept; a walk keeps ids and its own small records, every byte of them counted against the
-//! caller's [`Limits`].
+//! caller's [`Limits`] (which say what that bounds, between calls and within one).
 //!
 //! [`Reach`] finds which of some ids the refs reach, as a fetch asks of its wants and haves,
 //! or marks everything they reach, as gc does. [`IdMap`] is the set of ids a walk has met.
@@ -23,7 +23,11 @@ pub use reach::{Ids, Reach, Seen};
 use crate::object::{ObjectError, ObjectId, ObjectType};
 use std::fmt;
 
-/// The most memory a walk may hold of its own: its ids, its lists and its scratch space.
+/// The most memory a walk may hold of its own between calls: its ids, its lists and its
+/// scratch space, each vector counted by its capacity. Inside a call, a vector being grown
+/// holds its old room and its new for a moment, so the most held at once is up to twice the
+/// limit. Not counted: the bodies the caller hands in, and the walk's own struct, of a fixed
+/// size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_bytes: usize,
@@ -35,8 +39,9 @@ pub enum Scope {
     /// Commits and tags: a commit's parents and a tag's object, never a commit's tree. What a
     /// fetch looks through for its wants and haves.
     History,
-    /// Every commit, tree and tag, and the blobs trees and tags name, which it does not ask
-    /// for. What gc keeps.
+    /// Every commit, tree and tag, and the blobs trees and tags name: a tree's files it only
+    /// meets, without asking for them; a tag's object it asks for whatever its type. What gc
+    /// keeps.
     Everything,
 }
 

@@ -18,18 +18,34 @@
 //! - With no targets it reads no ref (the TypeScript returns before it reads one):
 //!   `tips(&[])` returns true, and [`Reach::step`] is then done.
 //! - It reads pages of refs until [`Reach::tips`] says every target is among them.
-//! - It calls `step` with `max_ids` = 400 (`READ_BATCH`), looks the ids up, and answers them
-//!   in the order its query returned the rows, each id it found as a commit or a tag charged
-//!   to the meter's `reach` before it is answered, then the ids the query did not return.
-//! - Where a charge fails it answers that id [`Found::Spent`], charges nothing more and need
-//!   answer nothing more: the next `step` is [`Ask::Done`], and what was not met is not
-//!   reached, as the TypeScript counts it.
+//! - It calls `step` with `max_ids` = 400 (`READ_BATCH`): what one step hands out is one of
+//!   the TypeScript's `chunks(frontier, READ_BATCH)`. It looks the ids up as
+//!   `lookUpCommitsAndTags` does (commits and tags only), and charges the rows found to the
+//!   meter's `reach` in the order the query returned them, as `findIndex` does, up to the
+//!   first that does not fit.
+//! - It answers the rows charged with their bodies, in the order `d.objects` yields them,
+//!   which is the order the next level is made in. That is the query's order: `#objects`
+//!   (`packages/store/src/db.ts`) yields first the rows that came with their compressed body,
+//!   but `lookUpCommitsAndTags` brings none (`NULL AS zh`), so it yields the rows as given, a
+//!   run at a time, and leaves out one gone since the lookup (answered [`Found::Missing`]).
+//! - Where a charge failed, it answers that row [`Found::Spent`] after the last body, since
+//!   an answer after it is taken and not read; it charges nothing more and need answer
+//!   nothing more: the next `step` is [`Ask::Done`], and what was not met is not reached, as
+//!   the TypeScript counts it. Otherwise it answers the ids the query did not return (a tree,
+//!   a blob, or nothing) [`Found::Missing`]; as they name nothing, where they go among the
+//!   answers changes nothing, so long as all come before the next `step`.
 //!
 //! Once every target is met the level being handed out is still handed out to its end, as
 //! the TypeScript's loop over a level's batches goes on to its end before it looks at what is
 //! left: the meter is shared by a fetch's two walks (`have`, then `send`), so the second walk
 //! must find the same `reach` left as it does in the TypeScript. Its answers are taken and
 //! not read. Then the walk is done.
+//!
+//! Where it differs from select.ts, it refuses: a tag whose `object` and `type` lines cannot
+//! be read is [`WalkError::BadTag`], where the TypeScript's `tagTarget` gives nothing and it
+//! passes over the tag; and a parent line that is not an id in hex is
+//! [`WalkError::BadCommit`], where `parseCommit` takes its text for an id no object has. Both
+//! in [`Scope::History`] too, and both only on stored data a push would have refused.
 //!
 //! In [`Scope::Everything`] it replaces `reachable` in `packages/store/src/gc.ts`, which
 //! decides what garbage collection deletes: so it never ends [`Ask::Done`] having met less
@@ -109,8 +125,8 @@ enum Next {
 }
 
 impl Reach {
-    /// A walk that looks for `targets` (any number of times each) in `scope`, holding at
-    /// most `limits.max_bytes` bytes.
+    /// A walk that looks for `targets` (any number of times each) in `scope`, holding
+    /// between calls at most `limits.max_bytes` bytes of its own (see [`Limits`]).
     ///
     /// # Errors
     ///

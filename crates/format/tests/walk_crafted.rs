@@ -258,7 +258,7 @@ fn over_everything_an_answer_that_would_stop_below_an_object_breaks_the_walk() {
 
 #[test]
 fn a_body_that_cannot_be_read_is_an_error_saying_which_object_and_where() {
-    let cases: [(Scope, Read, &[u8], WalkError); 5] = [
+    let cases: [(Scope, Read, &[u8], WalkError); 6] = [
         (
             Scope::History,
             Read::Commit,
@@ -268,7 +268,17 @@ fn a_body_that_cannot_be_read_is_an_error_saying_which_object_and_where() {
                 error: ObjectError::BadCommit { offset: 0 },
             },
         ),
-        // A parent line's offset, after a tree line of 46 bytes.
+        // A parent line's offset, after a tree line of 46 bytes: in history too, where the
+        // TypeScript takes the line's text for an id and passes over it.
+        (
+            Scope::History,
+            Read::Commit,
+            format!("tree {T}\nparent x\n\n").leak().as_bytes(),
+            WalkError::BadCommit {
+                id: A,
+                error: ObjectError::BadCommit { offset: 46 },
+            },
+        ),
         (
             Scope::Everything,
             Read::Commit,
