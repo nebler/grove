@@ -32,6 +32,7 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 | What | Module | Addon entry |
 | --- | --- | --- |
 | Hashing and `.git` name checks | `format/addon.ts` | `hashObject`, `isDotGit` |
+| A published tag's target (`db.ts`'s `publishedTagTargets`) | `format/addon.ts` | `tagTarget` |
 | A push's reading of its pack | `format/ingest.ts` | `PackIngest` |
 | Push commands, v2 and v0/v1 fetches, ref names, advertisement, pkt-lines, side-band | `format/requests.ts` | `readPush`, `readFetchV2`, `readFetchV1`, `refsWanted`, `validRefName`, `advertisement`, `pkt`, `sideband`, `FLUSH`, `DELIM` |
 | A fetch's want/have walk | `format/reached.ts` | `ReachWalk` (`history`) |
@@ -41,7 +42,7 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 
 A small set of TypeScript helpers remains under `packages/store/src/format/` for work the addon does not expose:
 
-- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit`, `tagTarget` (used by the file API).
+- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit` (used by the file API; its commit reader reads commits the core's strict one refuses).
 - `pack.ts` and `pack-write.ts`: pack entry constants/types and `packStream` (streaming packs out on fetch).
 - `zlib.ts`: `compress` and `decompress` (used by storage and walk drivers).
 - `bundle.ts`: `bundleHead` and `parseBundle` (used for clone-based forks past Rivet's fork depth).
@@ -98,7 +99,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 
 `pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
 
-The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` closes its `PackIngest` on every path so its copy of the pack is freed immediately.
+The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
 
 #### Its limits
 
@@ -108,7 +109,7 @@ The reading yields to Node's event loop after the constructor and after each ste
 | `max_object_bytes` | `PackLimits.maxObjectBytes` (`Limits.maxFileBytes`), clamped to `2^53 - 1` |
 | `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`), clamped to `2^32 - 1` |
 | `max_total_bytes` | what the request's meter (`meter.ts`) has left of `bytes`, clamped to `2^53 - 1` |
-| `max_base_bytes` | `BASE_BYTES`, 256 MiB |
+| `max_base_bytes` | `BASE_BYTES`, 128 MiB |
 
 A fractional setting is floored first; a negative or NaN setting is left for the addon to refuse (`napi.bad_number`).
 

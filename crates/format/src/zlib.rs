@@ -292,6 +292,37 @@ pub(crate) fn measure_chunks(
     }
 }
 
+/// Inflates the start of the zlib stream `input` into `out` until `out` is full, the stream
+/// ends, or the input runs out. Returns how many bytes it made, and whether the input ran out
+/// first. It allocates nothing but `flate2`'s fixed working memory.
+pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<(usize, bool), ZlibError> {
+    let mut z = Decompress::new(true);
+
+    loop {
+        let before = (z.total_in(), z.total_out());
+        let rest = usize::try_from(before.0)
+            .ok()
+            .and_then(|used| input.get(used..))
+            .ok_or(ZlibError::Invariant)?;
+        let room = usize::try_from(before.1)
+            .ok()
+            .and_then(|made| out.get_mut(made..))
+            .ok_or(ZlibError::Invariant)?;
+        let status = z
+            .decompress(rest, room, FlushDecompress::None)
+            .map_err(|_| ZlibError::Corrupt)?;
+        let made = usize::try_from(z.total_out()).map_err(|_| ZlibError::Invariant)?;
+
+        if status == Status::StreamEnd || made == out.len() {
+            return Ok((made, false));
+        }
+
+        if (z.total_in(), z.total_out()) == before {
+            return Ok((made, true));
+        }
+    }
+}
+
 /// Gives `out` room for `len` bytes in all. The room is reserved exactly, not doubled as a
 /// `Vec` grows by itself, so an object of 1.5 MiB is not handed on in 2 MiB; and an allocation
 /// that fails is an error, not an abort.

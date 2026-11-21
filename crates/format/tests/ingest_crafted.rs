@@ -317,14 +317,45 @@ fn after_an_error_every_call_returns_it_again() {
     let missing = IngestError::Read(ReadError::MissingBase(base));
 
     assert_eq!(
-        ingest.step(usize::MAX).map(|b| b.next),
+        ingest.step(&pack, usize::MAX).map(|b| b.next),
         Ok(Next::NeedBase(base))
     );
     assert_eq!(ingest.no_base(), Ok(()));
-    assert_eq!(ingest.step(usize::MAX), Err(missing));
-    assert_eq!(ingest.step(usize::MAX), Err(missing));
+    assert_eq!(ingest.step(&pack, usize::MAX), Err(missing));
+    assert_eq!(ingest.step(&pack, usize::MAX), Err(missing));
     assert_eq!(ingest.no_base(), Err(missing));
     assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Err(missing));
+}
+
+#[test]
+fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends() {
+    // Two thin deltas on "hello", which the caller gives, then a blob.
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let z = stored(&delta);
+    let base = hash(ObjectType::Blob, b"hello");
+    let on_hello = Entry::Delta {
+        id: hash(ObjectType::Blob, b"hello, world"),
+        base,
+        size: delta.len(),
+        z: &z,
+    };
+    let pack = write_pack(&[on_hello, on_hello], false);
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+    let mut peaks = vec![ingest.peak_base_bytes()];
+
+    assert_eq!(
+        ingest.step(&pack, usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(base))
+    );
+    assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Ok(()));
+    peaks.push(ingest.peak_base_bytes());
+    assert_eq!(
+        ingest.step(&pack, usize::MAX).map(|b| b.next),
+        Ok(Next::Done(2))
+    );
+    peaks.push(ingest.peak_base_bytes());
+
+    assert_eq!(peaks, [0, 5, 5]);
 }
 
 #[test]
@@ -345,7 +376,7 @@ fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it
     });
 
     assert_eq!(ingest.charged(), 2);
-    assert_eq!(ingest.step(usize::MAX), Err(bad));
+    assert_eq!(ingest.step(&common::signed(&body), usize::MAX), Err(bad));
     assert_eq!(ingest.charged(), 2);
 }
 
@@ -369,11 +400,14 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
         next: Next::Done(1),
     };
 
-    assert_eq!(ingest.step(usize::MAX).map(|b| b.objects.len()), Ok(1));
+    assert_eq!(
+        ingest.step(&pack, usize::MAX).map(|b| b.objects.len()),
+        Ok(1)
+    );
     assert_eq!(ingest.charged(), 1);
-    assert_eq!(ingest.step(usize::MAX), Ok(done(Vec::new())));
+    assert_eq!(ingest.step(&pack, usize::MAX), Ok(done(Vec::new())));
     assert_eq!(ingest.no_base(), Err(unasked));
-    assert_eq!(ingest.step(usize::MAX), Err(unasked));
+    assert_eq!(ingest.step(&pack, usize::MAX), Err(unasked));
     assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(unasked));
 }
 
@@ -399,7 +433,7 @@ fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<
 
     // A read of two objects ends within four steps and their answers.
     while out.len() < 8 {
-        let step = ingest.step(usize::MAX);
+        let step = ingest.step(pack, usize::MAX);
         let next = step.as_ref().map(|b| b.next).map_err(|e| *e);
 
         out.push((Answer::Step(step), ingest.charged()));

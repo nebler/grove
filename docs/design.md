@@ -124,7 +124,11 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    calls `repo.receive` (`repository.ts`): a share of the lock, a push's meter.
 2. `receive` (`receive.ts`) reads the pack in two passes (`format/ingest.ts`, through the Rust
    addon): index every entry, then resolve each object as soon as its base is. Objects are stored in
-   transactions of about 8 MiB, 200 rows a statement, each new one in quarantine.
+   transactions of about 8 MiB, 200 rows a statement, each new one in quarantine. The reader keeps
+   no copy of the pack: the store hands it the body it already holds at every step, so a push holds
+   its pack once. Handing over the same, unchanged bytes is the caller's duty. The reader compares
+   only their length and last 20 bytes with the pack it checked, which catches a wrong buffer, not
+   a changed one: it does not hash the pack again at each step.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
    (`format/checked.ts`) walks the push's own commits and trees in memory and reads the rest back,
    on one graph that all the moves share, so each object is walked once; the objects a landing move
@@ -175,6 +179,14 @@ then the host destroys the actor; a crash between leaves the tombstone, which th
 binding call. OpenOrange can't destroy an object, so it empties the database (`Repository.clear`),
 which then refuses every write.
 
+Which format work is in Rust: everything that reads bytes a client sends (requests, packs, the
+push's check), the walks, and a published tag's target, read from the start of its stored stream.
+The file API's tree and commit helpers stay in TypeScript (`format/objects.ts`): they read only
+stored objects, and their commit reader is lenient on purpose, because older pushes stored commits
+the strict one refuses (a parent line that is no id), which `log`, `read` and `stat` still read.
+The walks' drivers inflate bodies in Node's zlib: `flate2`'s pure-Rust inflate takes about twice as
+long for a small object (4 µs against 2), which made a fetch's walk 12% slower (docs/perf.md).
+
 **Reads** (Cloudflare's `log`, `readCommit`, `readTree`, `readBlob`, `readFile`): the host checks
 the arguments (`logOpts`, `checkHash`, `fileArgs` in grove-artifacts `input.ts`), then `reads.ts`
 calls the store's `log`, `readCommit`, `readTree`, `readBlob` or `read` and turns the result into
@@ -211,7 +223,9 @@ The store's own (`meter.ts` and beside the code that uses them):
 | commits and tags searched below the refs for a want or have | | 256 MiB | |
 | body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
 
-Also: delta bases held at once 256 MiB; a push's own bodies kept for its check 64 MiB; haves looked
+Also: delta bases held at once 128 MiB, twice the most a first push of a real repository held (55 MiB,
+docs/perf.md), a push over it refused in git's report as `unpack the pack's delta bases need over 128 MiB
+held at once`; a push's own bodies kept for its check 64 MiB; haves looked
 at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a read
 that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`) 64 MiB, refused from the
 stored size before it is inflated, and the commits one `log` returns 64 MiB of characters together, so up to three times that as

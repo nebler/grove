@@ -258,7 +258,7 @@ const MAX = binding.MAX_SIZE;
     const needs: string[] = [];
 
     for (;;) {
-      const { objects: batch, next }: Batch = reader.step(budget);
+      const { objects: batch, next }: Batch = reader.step(pack, budget);
 
       objects.push(...batch);
 
@@ -346,11 +346,11 @@ const MAX = binding.MAX_SIZE;
       const reader = reading(pack);
       const sizes: number[] = [];
 
-      for (let b = reader.step(1); !("done" in b.next); b = reader.step(1)) sizes.push(b.objects.length);
+      for (let b = reader.step(pack, 1); !("done" in b.next); b = reader.step(pack, 1)) sizes.push(b.objects.length);
 
       assert.deepEqual(new Set(sizes), new Set([1]));
       assert.equal(sizes.length, repo.objects().size);
-      assert.deepEqual(reading(pack).step(MAX).next, { done: repo.objects().size });
+      assert.deepEqual(reading(pack).step(pack, MAX).next, { done: repo.objects().size });
     });
 
     test("charges what the first pass inflates: every object of a pack of whole objects", () => {
@@ -363,32 +363,32 @@ const MAX = binding.MAX_SIZE;
 
     const rss = () => process.memoryUsage().rss;
 
-    // Every reader stays reachable, as V8 may leave any it has not collected yet: without the fix
-    // each holds its copy, 40 copies, 1.25 GiB (1,178 MiB measured). With it, one reading's copy
-    // and batches are alive at a time, and the batches JavaScript dropped wait for a collection
-    // and their finalizers, which Node runs when the loop yields, as a push does between steps
-    // (145 to 181 MiB measured). The bound is 2.3 times under the one and 2.8 times over the other.
-    test("frees its copy of the pack when its read ends or it is closed, though JavaScript still holds it: 40 readers of a 32 MiB pack grow memory by less than 512 MiB", async () => {
+    // Every reader stays reachable, as V8 may leave any it has not collected yet. A reader that
+    // kept a copy of its pack would hold 40 copies, 1.25 GiB (1,178 MiB measured). This one keeps
+    // none: one reading's batches are alive at a time, and the batches JavaScript dropped wait for
+    // a collection and their finalizers, which Node runs when the loop yields, as a push does
+    // between steps.
+    test("keeps no copy of the pack and frees what it holds when its read ends or it is closed, though JavaScript still holds it: 40 readers of a 32 MiB pack grow memory by less than 512 MiB", async () => {
       const pack = bigPack(true);
       const held: PackIngestType[] = [];
       const start = rss();
 
       for (let i = 0; i < 40; i++) {
         const reader = reading(pack);
-        let next = reader.step(8 << 20).next;
+        let next = reader.step(pack, 8 << 20).next;
 
         held.push(reader);
 
-        while ("more" in next) next = reader.step(8 << 20).next;
+        while ("more" in next) next = reader.step(pack, 8 << 20).next;
 
         // Ended in turn: refused for want of the base, read to its end with it, closed at the question.
         if (i % 3 === 0) {
           reader.noBase();
-          assert.notEqual(thrownBy(() => reader.step(8 << 20)), "nothing thrown");
+          assert.notEqual(thrownBy(() => reader.step(pack, 8 << 20)), "nothing thrown");
         } else if (i % 3 === 1) {
           reader.giveBase("blob", Buffer.from("hello"));
 
-          while (!("done" in reader.step(8 << 20).next));
+          while (!("done" in reader.step(pack, 8 << 20).next));
         } else reader.close();
 
         await new Promise(setImmediate);
@@ -398,13 +398,14 @@ const MAX = binding.MAX_SIZE;
     });
 
     test("close frees the reader, and every later call but charged, close too, throws the binding's closed; charged still says what the read cost", () => {
-      const reader = reading(repo.pack(["main", "v1"]));
+      const pack = repo.pack(["main", "v1"]);
+      const reader = reading(pack);
       const closed = { code: code("closed"), blame: "host", isLimit: false, message: "this PackIngest was closed" };
       const before = reader.charged();
 
       reader.close();
 
-      for (const call of [() => reader.step(MAX), () => reader.noBase(), () => reader.giveBase("blob", Buffer.alloc(0)), () => reader.close()]) {
+      for (const call of [() => reader.step(pack, MAX), () => reader.noBase(), () => reader.giveBase("blob", Buffer.alloc(0)), () => reader.close()]) {
         assert.deepEqual(thrownBy(call), closed);
       }
 
@@ -416,16 +417,16 @@ const MAX = binding.MAX_SIZE;
       const pack = repo.pack(["main", "v1"], "--window=0");
       const unbroken = reading(pack);
 
-      unbroken.step(1);
-      unbroken.step(1);
+      unbroken.step(pack, 1);
+      unbroken.step(pack, 1);
 
       const reader = reading(pack);
       const lost = new Error("from the setter");
 
-      reader.step(1);
+      reader.step(pack, 1);
 
       try {
-        settingCalls(["id"], () => { throw lost; }, () => reader.step(1));
+        settingCalls(["id"], () => { throw lost; }, () => reader.step(pack, 1));
       } catch (e) {
         assert.equal(e, lost);
       }
@@ -434,7 +435,7 @@ const MAX = binding.MAX_SIZE;
       const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const poisoned = { code: code("poisoned"), blame: "host", isLimit: false, message };
 
-      assert.deepEqual([thrownBy(() => reader.step(1)), reader.charged()], [poisoned, unbroken.charged()]);
+      assert.deepEqual([thrownBy(() => reader.step(pack, 1)), reader.charged()], [poisoned, unbroken.charged()]);
     });
 
     test("reads the limits before it takes the pack: a getter that transfers the pack's buffer leaves an empty pack", () => {
@@ -452,13 +453,15 @@ const MAX = binding.MAX_SIZE;
       const reader = new binding.PackIngest(limits, bytes);
 
       assert.equal(bytes.length, 0);
-      assert.deepEqual(reader.step(MAX), { objects: [], next: { done: 0 } });
+      assert.deepEqual(reader.step(bytes, MAX), { objects: [], next: { done: 0 } });
     });
 
     test("a setter's exception is returned unchanged, poisons its reader and leaves other readers usable", () => {
-      const other = reading(repo.pack(["main", "v1"]));
+      const otherPack = repo.pack(["main", "v1"]);
+      const other = reading(otherPack);
       // An empty pack: its step sets `done` on the batch's `next`.
-      const reader = reading(Buffer.alloc(0));
+      const empty = Buffer.alloc(0);
+      const reader = reading(empty);
       const own = new Error("a setter's own");
       let caughtOwn = false;
 
@@ -470,7 +473,7 @@ const MAX = binding.MAX_SIZE;
       });
 
       try {
-        reader.step(1);
+        reader.step(empty, 1);
       } catch (e) {
         caughtOwn = e === own;
       } finally {
@@ -483,7 +486,7 @@ const MAX = binding.MAX_SIZE;
 
       assert.equal(caughtOwn, true);
       assert.deepEqual(
-        [thrownBy(() => reader.step(1)), byId(other.step(MAX).objects.map(asRead)), binding.hashObject("blob", Buffer.from("x"))],
+        [thrownBy(() => reader.step(empty, 1)), byId(other.step(otherPack, MAX).objects.map(asRead)), binding.hashObject("blob", Buffer.from("x"))],
         [{ code: code("poisoned"), blame: "host", isLimit: false, message }, byId([...objects].map(([id, o]) => asGit(id, o))), "c1b0730e0133447badcfd47fd144e254807b06e1"],
       );
     });
@@ -497,14 +500,14 @@ const MAX = binding.MAX_SIZE;
 
       // A batch, a refusal of the pack, a zlib error with its cause's code, and a refusal made in a
       // call on the reader: each answer without setters, then with them.
-      const cases: [Uint8Array, (r: PackIngestType) => Batch | void][] = [
-        [pack, (r) => r.step(MAX)],
-        [Buffer.from("not a pack at all, not at all, no"), (r) => r.step(MAX)],
-        [Buffer.concat([bad, createHash("sha1").update(bad).digest()]), (r) => r.step(MAX)],
+      const cases: [Uint8Array, (r: PackIngestType, bytes: Uint8Array) => Batch | void][] = [
+        [pack, (r, bytes) => r.step(bytes, MAX)],
+        [Buffer.from("not a pack at all, not at all, no"), (r, bytes) => r.step(bytes, MAX)],
+        [Buffer.concat([bad, createHash("sha1").update(bad).digest()]), (r, bytes) => r.step(bytes, MAX)],
         [pack, (r) => r.noBase()],
       ];
 
-      const plain = cases.map(([bytes, call]) => answerOf(() => call(reading(bytes))));
+      const plain = cases.map(([bytes, call]) => answerOf(() => call(reading(bytes), bytes)));
       const inner: string[] = [];
 
       // Not again while it runs: an inner call's own Error sets `code`, which would call it again.
@@ -512,7 +515,7 @@ const MAX = binding.MAX_SIZE;
 
       const withSetters = cases.map(([bytes, call]) => {
         const r = reading(bytes);
-        const everyMethod = [() => r.step(1), () => r.noBase(), () => r.giveBase("blob", Buffer.alloc(0)), () => r.charged(), () => r.close()];
+        const everyMethod = [() => r.step(bytes, 1), () => r.noBase(), () => r.giveBase("blob", Buffer.alloc(0)), () => r.charged(), () => r.close()];
 
         const callEveryMethod = () => {
           if (calling) return;
@@ -523,7 +526,7 @@ const MAX = binding.MAX_SIZE;
         };
 
         // An error is made plain (answerOf) once the setters are gone.
-        return answerOf(() => settingCalls(SET_BY_THE_BINDING, callEveryMethod, () => call(r)));
+        return answerOf(() => settingCalls(SET_BY_THE_BINDING, callEveryMethod, () => call(r, bytes)));
       });
 
       assert.deepEqual(withSetters, plain);
@@ -535,6 +538,8 @@ const MAX = binding.MAX_SIZE;
   describe(`${name}: PackIngest's errors`, () => {
     const limited = (limits: Partial<PackLimits>) => ({ ...WIDE, ...limits });
     const ingest = reading;
+    /** The first step of a new reader of `bytes`. */
+    const firstStep = (bytes: Uint8Array, limits = WIDE) => ingest(bytes, limits).step(bytes, MAX);
     let repo: Repo;
     let pack: Buffer;
 
@@ -548,12 +553,12 @@ const MAX = binding.MAX_SIZE;
     test("of the first pass are the first step's, which the constructor does not throw, and what it charged by then is charged", () => {
       const reader = ingest(pack, limited({ maxObjectBytes: 100 }));
 
-      assert.deepEqual(thrownBy(() => reader.step(MAX)), thrownBy(() => reader.step(MAX)));
+      assert.deepEqual(thrownBy(() => reader.step(pack, MAX)), thrownBy(() => reader.step(pack, MAX)));
       assert.equal(reader.charged(), 0);
 
       // Refused at the entry that would go over 300: the entries before it are charged, it is not.
       const total = ingest(pack, limited({ maxTotalBytes: 300 }));
-      const refused = thrownBy(() => total.step(MAX));
+      const refused = thrownBy(() => total.step(pack, MAX));
 
       assert.ok(refused !== "nothing thrown" && refused.code === "pack.total_too_large");
       assert.ok(total.charged() > 0 && total.charged() <= 300, String(total.charged()));
@@ -565,18 +570,25 @@ const MAX = binding.MAX_SIZE;
       flipped[40] = (flipped[40] ?? 0) ^ 1;
 
       const cases: [string, () => void, Thrown][] = [
-        ["not a pack", () => ingest(Buffer.from("not a pack at all, not at all, no")).step(MAX), { code: "pack.not_a_pack", blame: "input", isLimit: false, message: "not a packfile" }],
-        ["a bad checksum", () => ingest(flipped).step(MAX), { code: "pack.bad_checksum", blame: "input", isLimit: false, message: "pack checksum mismatch" }],
-        ["a pack over its limit", () => ingest(pack, limited({ maxPackBytes: 1024 })).step(MAX), { code: "pack.too_large", blame: "limit", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
-        ["too many objects", () => ingest(pack, limited({ maxObjects: 3 })).step(MAX), { code: "pack.too_many_objects", blame: "limit", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
-        ["an object over its limit", () => ingest(pack, limited({ maxObjectBytes: 100 })).step(MAX), { code: "pack.object_too_large", blame: "limit", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
-        ["too much to inflate", () => ingest(pack, limited({ maxTotalBytes: 100 })).step(MAX), { code: "pack.total_too_large", blame: "limit", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
+        ["not a pack", () => firstStep(Buffer.from("not a pack at all, not at all, no")), { code: "pack.not_a_pack", blame: "input", isLimit: false, message: "not a packfile" }],
+        ["a bad checksum", () => firstStep(flipped), { code: "pack.bad_checksum", blame: "input", isLimit: false, message: "pack checksum mismatch" }],
+        ["a pack over its limit", () => firstStep(pack, limited({ maxPackBytes: 1024 })), { code: "pack.too_large", blame: "limit", isLimit: true, message: `a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, over the limit of 0.0009765625 MiB` }],
+        ["too many objects", () => firstStep(pack, limited({ maxObjects: 3 })), { code: "pack.too_many_objects", blame: "limit", isLimit: true, message: `${pack.readUInt32BE(8)} objects, over the limit of 3 in one push` }],
+        ["an object over its limit", () => firstStep(pack, limited({ maxObjectBytes: 100 })), { code: "pack.object_too_large", blame: "limit", isLimit: true, message: "pack entry at 12: an object of 0.0 MiB, over the limit of 0.000095367431640625 MiB per file" }],
+        ["too much to inflate", () => firstStep(pack, limited({ maxTotalBytes: 100 })), { code: "pack.total_too_large", blame: "limit", isLimit: true, message: "the pack costs over 0.000095367431640625 MiB to read, at the entry at 12" }],
         // SAFETY: the type says what JavaScript may pass; this case passes what it may not.
         ["an unknown kind of base", () => ingest(pack).giveBase("bloby" as Kind, Buffer.alloc(0)), { code: code("bad_kind"), blame: "host", isLimit: false, message: "an object's type is blob, tree, commit or tag" }],
         ["a base nobody asked for", () => ingest(pack).noBase(), { code: "pack.unasked_base", blame: "host", isLimit: false, message: "a base was given when none was asked for" }],
       ];
 
       for (const [what, fn, want] of cases) assert.deepEqual(thrownBy(fn), want, what);
+    });
+
+    test("a step handed other bytes than the pack it was made with throws pack.other_pack, blamed on the host, and the read stays refused", () => {
+      const reader = ingest(pack);
+      const other = { code: "pack.other_pack", blame: "host", isLimit: false, message: "a step was handed other bytes than the pack it reads" };
+
+      assert.deepEqual([thrownBy(() => reader.step(pack.subarray(0, pack.length - 1), MAX)), thrownBy(() => reader.step(pack, MAX))], [other, other]);
     });
 
     test("a zlib error carries its cause's code", () => {
@@ -586,7 +598,7 @@ const MAX = binding.MAX_SIZE;
       bad[14] = 0xff;
 
       const resigned = Buffer.concat([bad, createHash("sha1").update(bad).digest()]);
-      const error = thrownBy(() => ingest(resigned).step(MAX));
+      const error = thrownBy(() => firstStep(resigned));
 
       assert.deepEqual(error, { code: "pack.zlib", causeCode: "zlib.corrupt", blame: "input", isLimit: false, message: "pack entry at 12: not a zlib stream, or a corrupt one" });
     });
@@ -594,9 +606,9 @@ const MAX = binding.MAX_SIZE;
     test("a base that is not the one asked for is refused, and the read stays refused", () => {
       const thin = repo.pack(["main", "^main~1"], "--thin");
       const reader = ingest(thin);
-      let next = reader.step(MAX).next;
+      let next = reader.step(thin, MAX).next;
 
-      while ("more" in next) next = reader.step(MAX).next;
+      while ("more" in next) next = reader.step(thin, MAX).next;
 
       assert.ok("need" in next);
 
@@ -604,7 +616,7 @@ const MAX = binding.MAX_SIZE;
       const id = createHash("sha1").update("blob 7\0not it\n").digest("hex");
 
       assert.deepEqual(wrong, { code: "pack.wrong_base", blame: "host", isLimit: false, message: `base ${next.need} was asked for and ${id} given` });
-      assert.deepEqual(thrownBy(() => reader.step(MAX)), wrong);
+      assert.deepEqual(thrownBy(() => reader.step(thin, MAX)), wrong);
     });
 
     // Zeroed pages are not touched until they are written: the 2 GiB costs no real memory.
@@ -614,9 +626,9 @@ const MAX = binding.MAX_SIZE;
 
       const asking = (limits: Partial<PackLimits>) => {
         const reader = ingest(thin, limited(limits));
-        let next = reader.step(MAX).next;
+        let next = reader.step(thin, MAX).next;
 
-        while ("more" in next) next = reader.step(MAX).next;
+        while ("more" in next) next = reader.step(thin, MAX).next;
 
         return { reader, need: "need" in next ? next.need : "nothing" };
       };
@@ -645,9 +657,10 @@ const MAX = binding.MAX_SIZE;
       const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
 
       const refusals = [2 ** 32, 2 ** 32 + 4].map((size) => {
-        const reader = new binding.PackIngest(one, new Uint8Array(size));
+        const bytes = new Uint8Array(size);
+        const reader = new binding.PackIngest(one, bytes);
 
-        return [thrownBy(() => reader.step(1)), reader.charged()];
+        return [thrownBy(() => reader.step(bytes, 1)), reader.charged()];
       });
 
       assert.deepEqual(refusals, [
@@ -661,7 +674,7 @@ const MAX = binding.MAX_SIZE;
 
       for (const n of [-1, 0.5, Number.NaN, Infinity, 2 ** 53]) {
         assert.deepEqual(thrownBy(() => ingest(pack, limited({ maxTotalBytes: n }))), refused("maxTotalBytes"), String(n));
-        assert.deepEqual(thrownBy(() => ingest(pack).step(n)), refused("budget"), String(n));
+        assert.deepEqual(thrownBy(() => ingest(pack).step(pack, n)), refused("budget"), String(n));
       }
 
       // A pack's header counts at most 2^32 - 1 entries, the most this field holds.
@@ -677,11 +690,11 @@ const MAX = binding.MAX_SIZE;
       assert.equal(max, 2 ** 53 - 1);
 
       for (const field of sizes) {
-        assert.deepEqual(ingest(pack, limited({ [field]: max })).step(max).next, { done: pack.readUInt32BE(8) }, field);
+        assert.deepEqual(ingest(pack, limited({ [field]: max })).step(pack, max).next, { done: pack.readUInt32BE(8) }, field);
         assert.deepEqual(thrownBy(() => ingest(pack, limited({ [field]: max + 1 }))), over(field), field);
       }
 
-      assert.deepEqual(thrownBy(() => ingest(pack).step(max + 1)), over("budget"));
+      assert.deepEqual(thrownBy(() => ingest(pack).step(pack, max + 1)), over("budget"));
       assert.equal(ingest(pack, limited({ maxTotalBytes: 2 ** 53 - 1 })).charged() > 0, true);
     });
   });

@@ -18,9 +18,10 @@ mod common;
 
 use common::Git;
 use grove_format::object::{
-    Entry, ObjectError, ObjectId, ObjectType, encode_commit, encode_tree, hash, parse_commit,
-    parse_tree, tag_target,
+    Entry, ObjectError, ObjectId, ObjectType, TagHead, encode_commit, encode_tree, hash,
+    parse_commit, parse_tree, tag_head, tag_target,
 };
+use grove_format::zlib::{ZlibError, deflate};
 
 /// Two branches merged, a nested tree, an executable, a symlink and an annotated tag.
 fn small_history() -> Git {
@@ -115,6 +116,65 @@ fn finds_an_annotated_tags_target() {
     let (_, data) = &git.objects()[&tag];
 
     assert_eq!(tag_target(data), Some(git.id("main")));
+}
+
+#[test]
+fn finds_an_annotated_tags_target_in_the_start_of_its_stream_or_asks_for_more() {
+    let git = small_history();
+    let (_, data) = &git.objects()[&git.id("v1")];
+    let z = deflate(data).unwrap();
+    let target = TagHead::Target(git.id("main"));
+
+    assert_eq!(tag_head(&z, false), Ok(target));
+
+    let heads: Vec<_> = (0..=z.len()).map(|cut| tag_head(&z[..cut], true)).collect();
+    let first = heads.iter().position(|h| *h == Ok(target)).unwrap();
+
+    assert!(heads[..first].iter().all(|h| *h == Ok(TagHead::More)));
+    assert!(heads[first..].iter().all(|h| *h == Ok(target)));
+}
+
+#[test]
+fn asks_for_more_of_a_tag_whose_stream_spends_its_start_on_empty_blocks() {
+    let git = small_history();
+    let main = git.id("main");
+    let z = deflate(format!("object {main}\ntype commit\ntag v1\n").as_bytes()).unwrap();
+    // Empty stored blocks, each 5 bytes, leave the checksum and the output as they were.
+    let padded = [&z[..2], &b"\0\0\0\xff\xff".repeat(52), &z[2..]].concat();
+
+    assert_eq!(tag_head(&padded[..256], true), Ok(TagHead::More));
+    assert_eq!(tag_head(&padded, false), Ok(TagHead::Target(main)));
+}
+
+#[test]
+fn a_stored_tag_without_two_whole_lines_naming_an_object_and_a_type_has_no_target() {
+    let git = small_history();
+    let main = git.id("main").to_hex();
+    let head = |data: &str, cut| tag_head(&deflate(data.as_bytes()).unwrap(), cut);
+
+    assert_eq!(
+        [
+            head(&format!("object {main}\ntype commit\n"), false),
+            head(&format!("object {main}\ntype commit"), false),
+            head(&format!("object {main}\ntype commits\n"), false),
+            head(&format!("type commit\nobject {main}\n"), false),
+            head("", false),
+            head(&format!("object {main}\ntype commit"), true),
+        ],
+        [
+            Ok(TagHead::Target(git.id("main"))),
+            Ok(TagHead::NoTarget),
+            Ok(TagHead::NoTarget),
+            Ok(TagHead::NoTarget),
+            Ok(TagHead::NoTarget),
+            Ok(TagHead::NoTarget),
+        ]
+    );
+
+    let z = deflate(format!("object {main}\ntype commit\n").as_bytes()).unwrap();
+
+    assert_eq!(tag_head(&z[..20], false), Err(ZlibError::Truncated));
+    assert_eq!(tag_head(b"not zlib at all", true), Err(ZlibError::Corrupt));
 }
 
 #[test]

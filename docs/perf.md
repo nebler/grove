@@ -41,6 +41,42 @@ Against the table before (below, `15223ed`, a load about as high): push 11.4 →
 4.2 → 3.3 s, asleep clone 11.6 → 9.3 s, ten clones 28.7 → 22.2 s. Memory did not move: the
 process after a push 422 → 428 MiB, ten clones 1,378 → 1,322 MiB. Why is the next section.
 
+## A push's memory, its delta bases, and inflating walk bodies in Rust (2026-11-21)
+
+On a Mac laptop shared with other builds, Node 24.22, the release addon; three runs each.
+
+**A push of a 64 MiB pack** (64 blobs of 1 MiB of random bytes, read through `ingestPack` with a
+sink that keeps nothing; the process holds 150 MiB with the pack loaded). Peak RSS of the process:
+270.0, 270.5, 269.9 MiB before; 200.9, 205.0, 200.2 MiB once the reader keeps no copy of the pack.
+
+**Delta bases held at once** (`bench:ingest`, a repository's whole history as `git push` sends it
+to grove, with ofs-deltas), against `BASE_BYTES`, now 128 MiB:
+
+| repository | pack | objects | bases held at most |
+|---|---|---|---|
+| grove | 3.3 MiB | 7,475 | 5.8 MiB |
+| lawful | 43.4 MiB | 14,526 | 55.1 MiB |
+| next-scriptc | 167.9 MiB | 9,317 | 5.4 MiB |
+| agentos | 595.1 MiB | 246,781 | 12.5 MiB |
+
+Reading times did not move without the copy (before → after, ms): grove 623–630 → 631–635, lawful
+1,463–1,542 → 1,469–1,492, next-scriptc 2,225–2,368 → 2,189–2,249, agentos 20,853–27,425 →
+20,124–21,902.
+
+**Walk bodies inflated in Rust, tried and not kept.** The drivers handed the stored stream to the
+addon, which inflated it (`flate2`, the pure-Rust backend):
+
+| bench | Node's zlib (kept) | Rust, a decoder a body | Rust, one decoder a batch |
+|---|---|---|---|
+| `bench-walk.sh`, ms (peak RSS MiB) | 1,477–1,514 (211–268) | 1,636–1,673 (180) | 1,659–1,687 (180–182) |
+| `bench-select.sh` clone, ms (peak RSS MiB) | 1,014–1,028 (399–420) | 1,296–1,318 (277–306) | 1,109–1,212 (280–287) |
+| `bench-gc.sh`, ms | 3,180–3,224 | 3,641–3,697 | |
+| `bench-check.sh`, ms | 229–231 | 230–232 | |
+
+It held less, and was slower: 51,000 commit-sized streams inflate in 205 ms in `flate2` against
+95–98 ms in Node's zlib (a scratch benchmark of the two alone). The check's bench pushes its
+history, whose bodies the check walks in memory, so it did not change.
+
 ## Dynamic Apps demo (2026-11-18)
 
 [demo-result.txt](../demo/dynamic-apps/demo-result.txt) records one timed run on the VPS,

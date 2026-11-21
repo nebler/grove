@@ -40,6 +40,7 @@ describe("napi: the interface", () => {
       "readPush",
       "refsWanted",
       "sideband",
+      "tagTarget",
       "validRefName",
     ]);
 
@@ -54,7 +55,7 @@ describe("napi: the interface", () => {
       return [...out].toSorted();
     };
 
-    assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "step"]);
+    assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "peakBaseBytes", "step"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
     assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
     assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "page", "plan", "step", "work"]);
@@ -95,7 +96,7 @@ describe("napi: the interface", () => {
       // SAFETY: as above.
       ["a limit that is a string", () => new api.PackIngest({ ...limits, maxObjects: "1" as never }, Buffer.alloc(0)), "NumberExpected", "Failed to convert napi value String into rust type `f64` on PackLimits.maxObjects"],
       // SAFETY: as above.
-      ["a budget that is a string", () => reader().step("1" as never), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
+      ["a budget that is a string", () => reader().step(Buffer.alloc(0), "1" as never), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
       // SAFETY: as above.
       ["a base's kind that is a number", () => reader().giveBase(7 as never, Buffer.alloc(0)), "StringExpected", toString("Number 7 ")],
       // SAFETY: as above.

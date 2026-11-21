@@ -363,7 +363,7 @@ STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
 hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out; WHY=$(logline "push refused")
 check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unread, the pusher told only that, the reason in the log" 'grep -aq "unpack the pack could not be stored" bomb.out && echo "$WHY" | grep -q "zlib stream makes more than the 1 bytes" && git ls-remote "$(url $LT $LR)" > absent-refs.txt && ! grep -q refs/heads/bomb absent-refs.txt'
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
-check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 256 MiB" 'grep -aq "unpack the pack.s delta bases need over 256 MiB held at once" bases.out'
+check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 128 MiB" 'grep -aq "unpack the pack.s delta bases need over 128 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 # In the meter's words: the pack reader counts against what the meter has left.
 check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the request inflates to over 1024 MiB" bases.out'

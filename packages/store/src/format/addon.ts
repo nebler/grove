@@ -76,6 +76,11 @@ export function hashObject(kind: ObjectType, data: Uint8Array): string {
   return rustCall(() => addon.hashObject(kind, data));
 }
 
+/** The object a stored tag points at, from the start of its zlib stream `z` (cut short if `cut`); `"more"` if `z` ends before the tag's first two lines. */
+export function tagTarget(z: Uint8Array, cut: boolean): string | null | "more" {
+  return rustCall(() => addon.tagTarget(z, cut));
+}
+
 /** Whether a filesystem reads `name` as `.git`. */
 export function isDotGit(name: Buffer): boolean {
   return rustCall(() => addon.isDotGit(name));

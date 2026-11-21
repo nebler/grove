@@ -9,9 +9,10 @@
 // object's sizes, and the body too when it is small (INLINE_BYTES), which most commits and trees
 // are; a fetch reads what it sends the same way (`lookUpToSend`). Larger bodies are read RUN_BYTES
 // a query (`objects`, `objectsToSend`, `deltas`). No query returns more than about RUN_BYTES of bodies.
-import { type ObjectType, tagTarget } from "./format/objects.js";
+import { tagTarget } from "./format/addon.js";
+import type { ObjectType } from "./format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
-import { decompress, inflatePrefix } from "./format/zlib.js";
+import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { READ_BATCH, RUN_BYTES, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
@@ -116,7 +117,7 @@ export class Db {
 
   /** Direct targets of published tags. Absent keys are not published tags. */
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
-    const outputBytes = 64; // Both header lines of any valid tag fit in one zlib chunk.
+    const outputBytes = 64; // What the core inflates of a tag: both header lines of any valid tag fit.
     const inputBytes = 256;
 
     // The inline prefixes together must fit before SQLite returns their bodies.
@@ -129,7 +130,7 @@ export class Db {
     const targets = new Map<string, string | null>();
     const later: typeof items = [];
 
-    // A complete small tag can use the sync inflater, whose entire output fits this charge.
+    // Each tag is charged what is read of it and what may be inflated of it, a small one whole.
     const small = (item: { size: number; stored: number }) => item.size <= inputBytes && item.stored <= inputBytes;
 
     for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));
@@ -149,19 +150,20 @@ export class Db {
         continue;
       }
 
-      const partial = item.stored > inputBytes;
-      const data = Buffer.from(head, "hex");
-      const prefix = small(item) ? decompress(data, item.size).subarray(0, outputBytes) : await inflatePrefix(data, outputBytes, partial);
-      const target = tagTarget(prefix);
+      const target = tagTarget(Buffer.from(head, "hex"), item.stored > inputBytes);
 
-      targets.set(item.oid, target);
+      targets.set(item.oid, target === "more" ? null : target);
 
       // Deflate can spend more input than usual on its headers or on empty blocks.
-      if (target === null && partial && prefix.length < outputBytes) later.push(item);
+      if (target === "more") later.push(item);
     }
 
     for await (const item of this.#objects(later, (i) => i.stored)) {
-      targets.set(item.oid, tagTarget(await inflatePrefix(item.z, outputBytes, false)));
+      const target = tagTarget(item.z, false);
+
+      if (target === "more") throw new Error(`${item.oid}: the core asked for more of a whole stream`);
+
+      targets.set(item.oid, target);
     }
 
     return targets;

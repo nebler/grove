@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { describe, test } from "node:test";
+import { deflateSync } from "node:zlib";
 import { api as binding, code } from "./binding.js";
 
 /** The id git gives an object of type `kind` with content `data`. */
@@ -54,5 +55,24 @@ describe("napi: hashObject", () => {
       { ...thrown, message: thrown.message },
       { message: "an object's type is blob, tree, commit or tag", code: code("bad_kind"), blame: "host", isLimit: false },
     );
+  });
+});
+
+describe("napi: tagTarget", () => {
+  const z = deflateSync(tag);
+  const target = gitHash("commit", commit);
+
+  test("reads a stored tag's target from its zlib stream, or from its start, and asks for more where the start is short", () => {
+    const answers = Array.from({ length: z.length + 1 }, (_, cut) => binding.tagTarget(z.subarray(0, cut), true));
+    const first = answers.indexOf(target);
+
+    assert.deepEqual([binding.tagTarget(z, false), first > 0], [target, true]);
+    assert.deepEqual(new Set(answers.slice(0, first)), new Set(["more"]));
+    assert.deepEqual(new Set(answers.slice(first)), new Set([target]));
+  });
+
+  test("names no target for a stream whose first two lines are no object and type, and throws the core's zlib error for bytes that are no stream", () => {
+    assert.equal(binding.tagTarget(deflateSync(commit), false), null);
+    assert.throws(() => binding.tagTarget(Buffer.from("not zlib at all"), true), { code: "zlib.corrupt", blame: "input", isLimit: false });
   });
 });

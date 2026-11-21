@@ -148,8 +148,8 @@ fn a_delta_chain_releases_the_parent_before_copying_the_child() {
     );
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
 
-    assert!(matches!(reader.next(), Ok(Step::Object(_))));
-    let (step, count) = counting(|| reader.next());
+    assert!(matches!(reader.next(&pack), Ok(Step::Object(_))));
+    let (step, count) = counting(|| reader.next(&pack));
     assert!(matches!(step, Ok(Step::Object(o)) if o.data == child));
     assert!(count.peak < (1 << 20) + (128 << 10), "{count:?}");
 
@@ -163,8 +163,10 @@ fn a_delta_chain_releases_the_parent_before_copying_the_child() {
     )
     .unwrap();
 
-    assert!(matches!(reader.next(), Ok(Step::Object(_))));
-    assert!(matches!(reader.next(), Err(ReadError::BasesTooLarge { max: got, .. }) if got == max));
+    assert!(matches!(reader.next(&pack), Ok(Step::Object(_))));
+    assert!(
+        matches!(reader.next(&pack), Err(ReadError::BasesTooLarge { max: got, .. }) if got == max)
+    );
 }
 
 /// A git varint, 7 bits a byte, lowest first.
@@ -266,9 +268,9 @@ fn ref_deltas(count: u32, distinct: bool) -> (ObjectId, Vec<u8>) {
 #[test]
 fn deltas_filed_by_base_it_cannot_hold_are_out_of_memory() {
     let (_, pack) = ref_deltas(5000, true);
-    // The copy of the pack and the index of 56 bytes an entry are let through; the deltas filed
-    // by base, 32 bytes each, are not.
-    let read = refusing(128 << 10, 2, || Reader::new(&pack, NO_LIMITS).err());
+    // The index of 56 bytes an entry is let through; the deltas filed by base, 32 bytes each,
+    // are not.
+    let read = refusing(128 << 10, 1, || Reader::new(&pack, NO_LIMITS).err());
 
     assert_eq!(
         read,
@@ -285,7 +287,7 @@ fn deltas_ready_it_cannot_hold_are_out_of_memory() {
     let (id, pack) = ref_deltas(40_000, false);
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
 
-    assert_eq!(reader.next(), Ok(Step::NeedBase(id)));
+    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(id)));
 
     let given = refusing(128 << 10, 0, || {
         reader.give_base(ObjectType::Blob, b"hello")
@@ -307,7 +309,7 @@ fn ids_lacked_it_cannot_hold_are_out_of_memory() {
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
     let answered = refusing(128 << 10, 0, || {
         loop {
-            match reader.next() {
+            match reader.next(&pack) {
                 Ok(Step::NeedBase(_)) => {
                     if let Err(error) = reader.no_base() {
                         return Some(error);
@@ -332,68 +334,12 @@ fn ids_lacked_it_cannot_hold_are_out_of_memory() {
 }
 
 #[test]
-fn a_copy_of_the_pack_it_cannot_hold_is_out_of_memory() {
-    let data = incompressible(256 << 10);
-    let z = deflate(&data).unwrap();
-    let pack = write_pack(
-        &[PackEntry::Whole {
-            id: hash(ObjectType::Blob, &data),
-            kind: ObjectType::Blob,
-            size: data.len(),
-            z: &z,
-        }],
-        true,
-    );
-    // The copy of the pack is the first allocation this large, before the blob is inflated.
-    let read = refusing(data.len(), 0, || Reader::new(&pack, NO_LIMITS).err());
-
-    assert_eq!(
-        read,
-        Some(ReadError::OutOfMemory {
-            size: pack.len(),
-            at: None
-        })
-    );
-}
-
-// The copy is made before anything of the pack is read, so the reader checks and keeps the same
-// bytes: a pack whose checksum is wrong is out of memory, not refused, when the copy cannot be had.
-#[test]
-fn the_copy_of_the_pack_is_made_before_anything_of_it_is_checked() {
-    let z = deflate(b"").unwrap();
-    let mut pack = write_pack(
-        &[PackEntry::Whole {
-            id: hash(ObjectType::Blob, b""),
-            kind: ObjectType::Blob,
-            size: 0,
-            z: &z,
-        }],
-        true,
-    );
-    let last = pack.len() - 1;
-
-    pack[last] ^= 1;
-
-    assert_eq!(
-        Reader::new(&pack, NO_LIMITS).err(),
-        Some(ReadError::BadChecksum)
-    );
-    assert_eq!(
-        refusing(pack.len(), 0, || Reader::new(&pack, NO_LIMITS).err()),
-        Some(ReadError::OutOfMemory {
-            size: pack.len(),
-            at: None
-        })
-    );
-}
-
-#[test]
 fn a_copy_of_a_base_the_pack_makes_it_cannot_hold_is_out_of_memory() {
     let size = 256 << 10;
     let (_, pack) = delta_on_zeros(size, true);
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
     // The blob is inflated, then copied to be held for the delta: the copy is refused.
-    let step = refusing(size, 1, || reader.next());
+    let step = refusing(size, 1, || reader.next(&pack));
 
     // The blob is the pack's first entry.
     assert_eq!(
@@ -412,7 +358,7 @@ fn a_copy_of_a_base_given_it_cannot_hold_is_out_of_memory() {
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
     let base = vec![0; size];
 
-    assert_eq!(reader.next(), Ok(Step::NeedBase(id)));
+    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(id)));
 
     let given = refusing(size, 0, || reader.give_base(ObjectType::Blob, &base));
 
@@ -523,14 +469,12 @@ fn a_pkt_lines_length_is_written_without_an_allocation() {
 // The figures are for a 64-bit host, as `Limits::max_objects` says.
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_new_reader_keeps_at_most_88_bytes_an_entry_beside_the_pack() {
+fn a_new_reader_keeps_at_most_88_bytes_an_entry_and_no_copy_of_the_pack() {
     const ENTRIES: u32 = 100_000;
 
     let (_, pack) = ref_deltas(ENTRIES, true);
-    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
-    let held = count.allocated - count.freed;
-    // What the reader keeps beside its copy of the pack.
-    let bookkeeping = held - reader.pack().len();
+    let (_reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+    let bookkeeping = count.allocated - count.freed;
 
     assert!(
         bookkeeping <= 88 * ENTRIES as usize,
@@ -572,13 +516,13 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
     entries.push(delta(absent, &z_absent[..]));
 
     let pack = write_pack(&entries, false);
-    let ((reader, objects, asked), count) = counting(|| {
+    let ((_reader, objects, asked), count) = counting(|| {
         let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
         let mut objects = 0;
 
         // Each object is dropped as it comes, as a caller that has stored it would.
         let asked = loop {
-            match reader.next().unwrap() {
+            match reader.next(&pack).unwrap() {
                 Step::Object(_) => objects += 1,
                 Step::NeedBase(id) => break Some(id),
                 Step::Done(_) => break None,
@@ -587,8 +531,7 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
 
         (reader, objects, asked)
     });
-    let held = count.allocated - count.freed;
-    let bookkeeping = held - reader.pack().len();
+    let bookkeeping = count.allocated - count.freed;
 
     assert_eq!((objects, asked), (DELTAS + 1, Some(absent)));
     // 88 for the index and the filing, and 8 for a place in the list of the ready, which has
@@ -602,18 +545,18 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
 }
 
 // The first pass learns where a whole entry ends without holding the object: a blob of
-// 32 MiB of zeros, its stream 32 KiB, costs the reader its copy of the pack, its bookkeeping
-// and zlib's fixed working memory (under 64 KiB), never the 32 MiB.
+// 32 MiB of zeros, its stream 32 KiB, costs the reader its bookkeeping and zlib's fixed working
+// memory (under 64 KiB), never the 32 MiB.
 #[test]
 fn the_first_pass_allocates_nothing_the_size_of_a_whole_entrys_object() {
     let (_, pack) = delta_on_zeros(32 << 20, true);
-    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+    let (_reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
 
     assert!(
-        count.allocated - reader.pack().len() < 128 << 10,
-        "{} bytes allocated beside the copy of a pack of {}",
-        count.allocated - reader.pack().len(),
-        reader.pack().len()
+        count.allocated < 128 << 10,
+        "{} bytes allocated for a pack of {}",
+        count.allocated,
+        pack.len()
     );
 }
 
@@ -621,12 +564,9 @@ fn the_first_pass_allocates_nothing_the_size_of_a_whole_entrys_object() {
 #[test]
 fn the_first_pass_does_not_hold_the_deltas_instructions() {
     let (_, pack, _) = delta_inserting(b"", 0, &vec![b'x'; 3 << 20]);
-    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+    let (_reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
 
-    assert!(
-        count.peak - reader.pack().len() < 128 << 10,
-        "allocated beside the pack: {count:?}"
-    );
+    assert!(count.peak < 128 << 10, "allocated: {count:?}");
 }
 
 #[test]
@@ -635,13 +575,13 @@ fn ingest_reports_the_body_of_a_base_it_keeps_until_its_delta_is_read() {
     let (id, pack) = delta_on_zeros(base.len(), false);
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    assert_eq!(ingest.step(0).unwrap().next, Next::NeedBase(id));
+    assert_eq!(ingest.step(&pack, 0).unwrap().next, Next::NeedBase(id));
     let before = ingest.bytes().unwrap();
     ingest.give_base(ObjectType::Blob, &base).unwrap();
     let with_base = ingest.bytes().unwrap();
 
     assert!(with_base >= before + base.len(), "{before} to {with_base}");
-    assert_eq!(ingest.step(usize::MAX).unwrap().next, Next::Done(1));
+    assert_eq!(ingest.step(&pack, usize::MAX).unwrap().next, Next::Done(1));
     assert_eq!(ingest.bytes(), Some(0));
 }
 
@@ -652,8 +592,8 @@ fn a_reader_of_one_delta_keeps_88_bytes_and_80_more_to_note_the_base_it_lacks() 
     let (base, pack) = ref_deltas(1, true);
     let (mut reader, new) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
 
-    assert_eq!(new.allocated - new.freed - reader.pack().len(), 88);
-    assert_eq!(reader.next(), Ok(Step::NeedBase(base)));
+    assert_eq!(new.allocated - new.freed, 88);
+    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(base)));
 
     let (answer, noted) = counting(|| reader.no_base());
 
@@ -952,11 +892,11 @@ fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so(
     // The inflated blob takes 1 MiB and a byte; only the copy of its stream is larger.
     assert!(z.len() > (1 << 20) + 1);
 
-    let step = refusing(z.len(), 0, || ingest.step(usize::MAX));
+    let step = refusing(z.len(), 0, || ingest.step(&pack, usize::MAX));
     let error = IngestError::OutOfMemory { size: z.len(), id };
 
     assert_eq!(step, Err(error));
-    assert_eq!(ingest.step(usize::MAX), Err(error));
+    assert_eq!(ingest.step(&pack, usize::MAX), Err(error));
 }
 
 #[test]
@@ -974,7 +914,7 @@ fn an_ingested_blob_without_deltas_does_not_hold_its_inflated_body() {
         true,
     );
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
-    let (batch, count) = counting(|| ingest.step(usize::MAX).unwrap());
+    let (batch, count) = counting(|| ingest.step(&pack, usize::MAX).unwrap());
     let [object] = &batch.objects[..] else {
         panic!("expected one blob")
     };
@@ -992,11 +932,11 @@ fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
     let (made, pack, delta_z) = delta_inserting(b"", 0, &incompressible(1 << 20));
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
 
     // Inflating the delta takes its size, and its result 1 MiB: the stream, a
     // little larger than the delta, is the first allocation this large.
-    let step = refusing(delta_z, 0, || ingest.step(0));
+    let step = refusing(delta_z, 0, || ingest.step(&pack, 0));
 
     assert_eq!(
         step,
@@ -1014,13 +954,13 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
         delta_inserting(&incompressible(1 << 20), 0xffff, &incompressible(1 << 20));
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
 
     let made_len = 0xffff + (1 << 20);
     // Let through the delta's inflating (one allocation of its size: the first pass found it),
     // its result and the copy of its stream; refuse the room deflate asks for, zlib's
     // compressBound of the result: 1,114,111 bytes, 271, 67 and 13.
-    let step = refusing(made_len / 2, 3, || ingest.step(0));
+    let step = refusing(made_len / 2, 3, || ingest.step(&pack, 0));
 
     assert_eq!(
         step,
@@ -1049,7 +989,7 @@ fn a_whole_commits_body_is_allocated_once() {
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
     // Only the body and the stored stream need allocations of 1 MiB or more.
-    let step = refusing(data.len(), 2, || ingest.step(usize::MAX)).unwrap();
+    let step = refusing(data.len(), 2, || ingest.step(&pack, usize::MAX)).unwrap();
 
     assert_eq!(step.objects[0].content, pack::Content::Commit(data));
 }
@@ -1066,7 +1006,7 @@ fn a_batch_it_cannot_hold_is_out_of_memory() {
     };
     let pack = write_pack(&vec![blob; 20_000], true);
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
-    let step = refusing(128 << 10, 0, || ingest.step(usize::MAX));
+    let step = refusing(128 << 10, 0, || ingest.step(&pack, usize::MAX));
 
     assert!(
         matches!(step, Err(IngestError::OutOfMemory { id, .. }) if id == hash(ObjectType::Blob, b"")),
@@ -1106,10 +1046,10 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
     let mut batches = 0;
 
     loop {
-        let (batch, count) = counting(|| ingest.step(budget).unwrap());
+        let (batch, count) = counting(|| ingest.step(&pack, budget).unwrap());
         let Batch { objects, next } = batch;
         let bytes: usize = objects.iter().map(|o| o.bytes().unwrap()).sum();
-        // The step that ends the read frees the reader's copy of the pack: more than it made.
+        // The step that ends the read frees the reader: more than it made.
         let held = count.allocated.saturating_sub(count.freed);
 
         batches += 1;
@@ -1169,9 +1109,9 @@ fn a_deltas_result_costs_a_step_no_more_than_its_bytes_say_while_it_is_deflated(
     );
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
 
-    let (batch, count) = counting(|| ingest.step(0).unwrap());
+    let (batch, count) = counting(|| ingest.step(&pack, 0).unwrap());
     let [o] = &batch.objects[..] else {
         panic!("{} objects", batch.objects.len())
     };
@@ -1227,9 +1167,9 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
     );
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
+    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
 
-    let (batch, count) = counting(|| ingest.step(0).unwrap());
+    let (batch, count) = counting(|| ingest.step(&pack, 0).unwrap());
     let [o] = &batch.objects[..] else {
         panic!("{} objects", batch.objects.len())
     };
@@ -1251,10 +1191,10 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
     );
 }
 
-// The pack's copy is freed by the step that ends the read, not when the `Ingest` is dropped: a
+// The reader is freed by the step that ends the read, not when the `Ingest` is dropped: a
 // binding's host may drop it much later.
 #[test]
-fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() {
+fn a_read_frees_its_reader_on_the_step_that_ends_it_done_or_refused() {
     let data = incompressible(256 << 10);
     let z = deflate(&data).unwrap();
     let blob = PackEntry::Whole {
@@ -1282,11 +1222,12 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         let pack = write_pack(&entries, false);
         let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-        assert_eq!(ingest.step(0).map(|b| b.next), Ok(Next::More));
+        assert_eq!(ingest.step(&pack, 0).map(|b| b.next), Ok(Next::More));
 
+        let held = ingest.bytes().unwrap();
         let (last, count) = counting(|| {
             loop {
-                match ingest.step(0) {
+                match ingest.step(&pack, 0) {
                     Ok(Batch {
                         next: Next::Done(n),
                         ..
@@ -1302,11 +1243,8 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
         });
 
         assert_eq!(last, end);
-        assert!(
-            count.freed >= pack.len(),
-            "{count:?}, a pack of {}",
-            pack.len()
-        );
+        assert!(held > 0 && count.freed >= held, "{count:?}, {held} held");
+        assert_eq!(ingest.bytes(), Some(0));
     }
 }
 

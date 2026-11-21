@@ -203,6 +203,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             asked: id,
             given: id,
         },
+        ReadError::OtherPack,
     ]
     .into_iter()
     .map(|e| {
@@ -229,6 +230,7 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             ReadError::Unresolved { .. } => "pack.unresolved",
             ReadError::UnaskedBase => "pack.unasked_base",
             ReadError::WrongBase { .. } => "pack.wrong_base",
+            ReadError::OtherPack => "pack.other_pack",
         };
 
         (e, code)
@@ -831,6 +833,7 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.invariant",
         "pack.unasked_base",
         "pack.wrong_base",
+        "pack.other_pack",
         "ingest.deflate",
         "ingest.out_of_memory",
         "fsck.out_of_memory",

@@ -21,14 +21,9 @@
 //! step is an object to store, a question (the base of a thin pack's delta, which only the
 //! caller can find), or the end.
 //!
-//! The reader keeps a copy of the pack, which it makes itself, and the steps hold nothing
-//! borrowed: where an object's compressed bytes are is a range of [`Reader::pack`], not a slice
-//! of it. The Node addon keeps the reader between calls, and a
-//! value kept between calls can neither borrow from a buffer JavaScript handed in nor from bytes
-//! it owns itself. So the binding hands JavaScript the range, and copies that range out of
-//! [`Reader::pack`] when JavaScript asks for the bytes; a Rust caller indexes it. The reader
-//! copies the pack, and each base it is given, inside: memory the host cannot give for them is
-//! [`ReadError::OutOfMemory`], as for every other allocation here, not an abort in a binding.
+//! The reader keeps no copy of the pack: the caller hands the same bytes to every step, and
+//! where an object's compressed bytes are is a range of them. A step handed other bytes (of
+//! another length or checksum) fails with [`ReadError::OtherPack`].
 
 use self::bases::{Base, Bases};
 pub use self::errors::ReadError;
@@ -45,7 +40,7 @@ mod index;
 mod resolve;
 
 /// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
-pub const BASE_BYTES: usize = 256 << 20;
+pub const BASE_BYTES: usize = 128 << 20;
 
 /// The most bytes an entry's type and size may take, as git reads them back: 4 bits, then 7 in
 /// each of 8 more bytes, 60 bits in all, so a size cannot overflow a `u64`. git 2.50's
@@ -80,16 +75,14 @@ const MIN_ENTRY: usize = 9;
 /// nothing), nor its length what it makes (32 MiB of zeros compresses to 32 KiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The most bytes the pack itself may be, checked first, before anything of it is hashed,
-    /// inflated or copied: the work of the first pass, and the reader's copy of the pack, grow
-    /// with its length.
+    /// The most bytes the pack itself may be, checked first, before anything of it is hashed or
+    /// inflated: the work of the first pass grows with its length.
     pub max_pack_bytes: usize,
     /// The most one object, or one delta, may be: the per-file limit.
     pub max_object_bytes: usize,
     /// The most entries a pack may hold.
     ///
-    /// It also bounds the reader's bookkeeping, beside its copy of the pack and the bases it
-    /// holds (whose bytes [`Limits::max_base_bytes`] bounds), all of it reserved fallibly but
+    /// It also bounds the reader's bookkeeping, beside the bases it holds (whose bytes [`Limits::max_base_bytes`] bounds), all of it reserved fallibly but
     /// the map of bases held. On a 64-bit host, when [`Reader::new`] returns an entry has
     /// cost at most 88 bytes of it: 56 for its place in the index and, for a delta, 32 to file
     /// it under its base. The steps after add, for a delta, 4 bytes while it is ready to
@@ -165,7 +158,7 @@ pub struct Object {
     pub encoding: Option<Encoding>,
 }
 
-/// How an object arrived in the pack. The compressed bytes are a range of [`Reader::pack`].
+/// How an object arrived in the pack. The compressed bytes are a range of the pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Encoding {
     /// A whole object: where its zlib stream is in the pack, which a store can keep without
@@ -176,7 +169,7 @@ pub enum Encoding {
 }
 
 /// A delta an object arrived as: its base, the delta's own size and where its zlib stream is in
-/// [`Reader::pack`]. Kept so packs sent later can reuse it, as git does.
+/// the pack. Kept so packs sent later can reuse it, as git does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delta {
     pub base: ObjectId,
@@ -226,8 +219,7 @@ impl Indexed {
     }
 }
 
-/// Reads one pack, one [`Step`] at a time. It owns a copy of the pack, so that a binding can
-/// keep it between calls (see the module's doc); [`Reader::pack`] lends it back.
+/// Reads one pack, one [`Step`] at a time, from the same bytes handed to each step.
 ///
 /// After an error, every call to [`Reader::next`], [`Reader::give_base`] and
 /// [`Reader::no_base`] returns that error again.
@@ -261,11 +253,11 @@ impl Indexed {
 /// };
 /// // The caller's store: what earlier pushes left, and where this pack's objects go.
 /// let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
-/// // The reader takes the pack; the objects it hands on are the caller's.
+/// // The objects the reader hands on are the caller's.
 /// let mut reader = Reader::new(&pack, limits)?;
 ///
 /// loop {
-///     match reader.next()? {
+///     match reader.next(&pack)? {
 ///         Step::Object(object) => {
 ///             store.insert(object.id, (object.kind, object.data));
 ///         }
@@ -286,7 +278,7 @@ impl Indexed {
 /// # }
 /// ```
 pub struct Reader {
-    pack: Vec<u8>,
+    pack: Checked,
     max_object_bytes: usize,
     count: u32,
     /// Every entry, as the first pass found it: it grows with the pack, so it is reserved
@@ -314,18 +306,13 @@ pub struct Reader {
 
 impl Reader {
     /// Checks `pack`'s header, checksum and limits, and finds every entry (the first pass). An
-    /// empty pack is a push with nothing to send: it reads as no objects. The reader keeps a copy
-    /// of the pack for as long as it lives. The copy is made first, once the pack's length is
-    /// within its limit, and the first pass reads the copy: what the reader keeps is what it
-    /// checked, whatever becomes of the caller's bytes (a binding's buffer that its host may
-    /// change) while it reads.
+    /// empty pack is a push with nothing to send: it reads as no objects.
     ///
     /// # Errors
     ///
     /// A [`ReadError`] for a pack that is malformed or over `limits`, found before any object is
-    /// handed on, and [`ReadError::OutOfMemory`] if the copy of the pack, or the reader's index
-    /// of it, cannot be had. A pack over [`Limits::max_pack_bytes`] is refused before anything
-    /// else is looked at, its copy included.
+    /// handed on, and [`ReadError::OutOfMemory`] if the reader's index of it cannot be had. A
+    /// pack over [`Limits::max_pack_bytes`] is refused before anything else is looked at.
     pub fn new(pack: &[u8], limits: Limits) -> Result<Self, ReadError> {
         Self::new_charged(pack, limits, false).map_err(|refused| refused.error)
     }
@@ -340,24 +327,18 @@ impl Reader {
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
         within_pack_limit(pack.len() as u64, &limits)?;
 
-        // Copied first, and only the copy read from here on: what is checked is what is kept.
-        let pack = copy(pack, None).map_err(|error| Refused { error, charged: 0 })?;
-
         Self::first_pass(pack, limits, hash_blobs)
     }
 
-    /// The next step: an object, a base to ask the caller for, or the end.
+    /// The next step of reading `pack`, the bytes [`Reader::new`] checked: an object, a base to
+    /// ask the caller for, or the end.
     ///
     /// # Errors
     ///
-    /// A [`ReadError`] for an entry that cannot be resolved, or bases over
-    /// [`Limits::max_base_bytes`].
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "not an iterator: a step may be a question the caller answers before the next"
-    )]
-    pub fn next(&mut self) -> Result<Step, ReadError> {
-        self.sticky(|reader| match reader.step(&mut None)? {
+    /// A [`ReadError`] for an entry that cannot be resolved, bases over
+    /// [`Limits::max_base_bytes`], or [`ReadError::OtherPack`] for other bytes than the pack.
+    pub fn next(&mut self, pack: &[u8]) -> Result<Step, ReadError> {
+        self.sticky(|reader| match reader.step(pack, &mut None)? {
             ReadStep::Full(step) => Ok(step),
             ReadStep::WholeBlob { .. } => {
                 Err(ReadError::Invariant("a reader step omitted a blob body"))
@@ -367,9 +348,10 @@ impl Reader {
 
     pub(super) fn next_ingest(
         &mut self,
+        pack: &[u8],
         decoder: &mut Option<Decompress>,
     ) -> Result<ReadStep, ReadError> {
-        self.sticky(|reader| reader.step(decoder))
+        self.sticky(|reader| reader.step(pack, decoder))
     }
 
     /// Runs `call` unless the read has failed, and keeps the error it fails with, so that each
@@ -392,20 +374,11 @@ impl Reader {
         result
     }
 
-    /// The pack being read, which the ranges in an [`Encoding`] index.
-    pub fn pack(&self) -> &[u8] {
-        &self.pack
-    }
-
-    /// The capacities of the pack, index, queues and base bodies, for the host's collector.
+    /// The capacities of the index, queues and base bodies, for the host's collector.
     pub(crate) fn bytes(&self) -> Option<usize> {
-        self.pack
+        self.entries
             .capacity()
-            .checked_add(
-                self.entries
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<Indexed>())?,
-            )?
+            .checked_mul(std::mem::size_of::<Indexed>())?
             .checked_add(
                 self.ready
                     .capacity()
@@ -423,6 +396,12 @@ impl Reader {
     /// with a wider budget (the store's request meter) debits it.
     pub fn charged(&self) -> u64 {
         self.budget.charged
+    }
+
+    /// The most bytes of delta bases held at once so far, as [`Limits::max_base_bytes`] counts
+    /// them.
+    pub fn peak_base_bytes(&self) -> usize {
+        self.bases.peak
     }
 
     /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`,
@@ -517,6 +496,31 @@ impl Reader {
 
             Ok(())
         })
+    }
+}
+
+/// What the reader knows the pack by: its length and its checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Checked {
+    len: usize,
+    checksum: Option<[u8; TRAILER]>,
+}
+
+impl Checked {
+    fn of(pack: &[u8]) -> Self {
+        Self {
+            len: pack.len(),
+            checksum: pack.last_chunk::<TRAILER>().copied(),
+        }
+    }
+
+    /// `pack`, if it is the pack checked; [`ReadError::OtherPack`] if not.
+    fn same<'a>(&self, pack: &'a [u8]) -> Result<&'a [u8], ReadError> {
+        if Self::of(pack) == *self {
+            Ok(pack)
+        } else {
+            Err(ReadError::OtherPack)
+        }
     }
 }
 

@@ -94,11 +94,11 @@ fuzz_target!(|input: &[u8]| {
     for _ in 0..=2 * LIMITS.max_objects {
         assert!(reader.charged() <= LIMITS.max_total_bytes);
 
-        match reader.next() {
+        match reader.next(&pack) {
             Ok(Step::Object(object)) => {
                 assert_eq!(object.id, hash(object.kind, &object.data));
                 assert!(object.data.len() <= LIMITS.max_object_bytes);
-                check_encoding(&reader, &object.data, object.encoding.as_ref(), &known);
+                check_encoding(&pack, &object.data, object.encoding.as_ref(), &known);
                 known.insert(object.id, object.data);
                 objects += 1;
 
@@ -110,7 +110,7 @@ fuzz_target!(|input: &[u8]| {
                     };
 
                     assert!(answered.is_err(), "an answer nobody asked for was taken");
-                    assert_eq!(reader.next().err(), answered.err());
+                    assert_eq!(reader.next(&pack).err(), answered.err());
 
                     return;
                 }
@@ -142,19 +142,19 @@ fuzz_target!(|input: &[u8]| {
 
                 // A failed answer fails the read: the next step says so again.
                 if let Err(error) = answered {
-                    assert_eq!(reader.next(), Err(error));
+                    assert_eq!(reader.next(&pack), Err(error));
 
                     return;
                 }
             }
             Ok(Step::Done(count)) => {
                 assert_eq!(objects, count);
-                assert_eq!(reader.next(), Ok(Step::Done(count)));
+                assert_eq!(reader.next(&pack), Ok(Step::Done(count)));
 
                 return;
             }
             Err(error) => {
-                assert_eq!(reader.next(), Err(error));
+                assert_eq!(reader.next(&pack), Err(error));
 
                 return;
             }
@@ -170,7 +170,7 @@ fuzz_target!(|input: &[u8]| {
 /// What a store keeps and sends again must make the object: a whole object's stream inflates to
 /// its data, and a delta's stream inflates to a delta that makes its data from the base it names.
 fn check_encoding(
-    reader: &Reader,
+    pack: &[u8],
     data: &[u8],
     encoding: Option<&Encoding>,
     known: &BTreeMap<ObjectId, Vec<u8>>,
@@ -178,13 +178,13 @@ fn check_encoding(
     match encoding {
         None => {}
         Some(Encoding::Whole(z)) => {
-            let inflated = zlib::inflate(&reader.pack()[z.clone()], data.len()).unwrap();
+            let inflated = zlib::inflate(&pack[z.clone()], data.len()).unwrap();
 
             assert_eq!(inflated.data, data);
             assert_eq!(inflated.used, z.len(), "the range is not the whole stream");
         }
         Some(Encoding::Delta(d)) => {
-            let inflated = zlib::inflate(&reader.pack()[d.z.clone()], d.size).unwrap();
+            let inflated = zlib::inflate(&pack[d.z.clone()], d.size).unwrap();
             let base = known
                 .get(&d.base)
                 .unwrap_or_else(|| panic!("a delta on {}, which was never seen", d.base));
