@@ -569,6 +569,7 @@ fn a_wide_tree_only_reserves_a_follow_slot_for_each_directory() {
 
     assert_eq!(look(&mut reach, 400), [T]);
     reach.answer(T, Found::Body(Read::Tree, &body)).unwrap();
+    // The unbounded walk held 438,176 bytes with a follow slot for each file.
     assert!(reach.bytes() < 400_000, "{}", reach.bytes());
     assert_eq!(look(&mut reach, 400), [A, B, C]);
 }
