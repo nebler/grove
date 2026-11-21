@@ -367,7 +367,7 @@ export class Db {
 
     const rows = await this.#sql.execute<{ oid: string }>(
       `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
-       SELECT oid FROM walk WHERE oid <> ''`, JSON.stringify(oids), most);
+       SELECT oid FROM walk WHERE oid <> ?`, JSON.stringify(oids), most, ROOT_COMMIT_PARENT);
 
     this.meter.charge("bytes", rows.length * PARENT_INDEX_ID_COST_BYTES);
 

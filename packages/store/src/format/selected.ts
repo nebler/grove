@@ -1,6 +1,6 @@
 import { inflateWalkBody } from "../storage.js";
 import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
-import { type Db, ROOT_COMMIT_PARENT } from "../db.js";
+import type { Db } from "../db.js";
 import { chunks } from "../sql.js";
 import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
 import { type ObjectType, ZERO, isOid } from "./objects.js";
@@ -30,15 +30,13 @@ export type PlanWalk = ReturnType<FullSelect["plan"]>;
 
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
 
-function isIndexedAncestor(row: string): boolean {
-  return row !== ROOT_COMMIT_PARENT && isOid(row);
-}
-
 function* ancestorPages(rows: Iterable<string>): Generator<{ ids: string[]; last: boolean }> {
   let page: string[] = [];
 
   for (const row of rows) {
-    if (!isIndexedAncestor(row)) continue;
+    const isParentTextAnOlderStoreKept = !isOid(row);
+
+    if (isParentTextAnOlderStoreKept) continue;
 
     if (page.length === ANCESTOR_PAGE_IDS) {
       yield { ids: page, last: false };
