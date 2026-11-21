@@ -92,50 +92,84 @@ export async function readBody(req: Request, { maxBytes, plainOverflow, deadline
   return { body: parts.bytes(), tooLarge };
 }
 
-async function gunzipBody(req: Request, maxBytes: number, deadline?: BodyDeadline): Promise<Body> {
-  if (!req.body) throw new InputError("the body isn't gzip: it is empty");
+class CompressedInput {
+  readonly #cancel = new AbortController();
+  readonly #chunks: AsyncGenerator<Uint8Array>;
+  #remainingBytes: number;
+  #pending: Promise<Uint8Array | undefined> | undefined;
 
-  const parts = new BodyBytes(maxBytes);
-  const cancelInput = new AbortController();
-  const chunks = readRequestChunks(req.body, deadline, cancelInput.signal);
-  let compressedBytes = 0;
-  let inflatedBytes = 0;
-  let inflatedOverLimit = false;
-  let timedOut: BodyTimeoutError | undefined;
+  constructor(body: ReadableStream<Uint8Array>, maxBytes: number, deadline?: BodyDeadline) {
+    this.#chunks = readRequestChunks(body, deadline, this.#cancel.signal);
+    this.#remainingBytes = maxBytes;
+  }
 
-  const readCompressed = async () => {
+  get overLimit(): boolean {
+    return this.#remainingBytes < 0;
+  }
+
+  read(): Promise<Uint8Array | undefined> {
+    this.#pending = this.#readNext();
+
+    return this.#pending;
+  }
+
+  async #readNext(): Promise<Uint8Array | undefined> {
+    const next = await this.#chunks.next();
+
+    if (next.done) return undefined;
+
+    const fit = Math.min(next.value.length, this.#remainingBytes);
+
+    this.#remainingBytes -= next.value.length;
+
+    return next.value.subarray(0, fit);
+  }
+
+  async drainAfterRefusal(): Promise<void> {
     try {
-      const next = await chunks.next();
+      await this.#pending;
 
-      if (next.done) return undefined;
-
-      const fit = Math.min(next.value.length, maxBytes - compressedBytes);
-
-      compressedBytes += next.value.length;
-
-      return next.value.subarray(0, fit);
-    } catch (error) {
-      if (error instanceof BodyTimeoutError) timedOut = error;
-
-      throw error;
+      while (!this.overLimit && await this.read() !== undefined) {}
+    } catch {
+      return;
     }
-  };
+  }
 
-  let reading: ReturnType<typeof readCompressed> | undefined;
+  async rethrowReadTimeout(): Promise<void> {
+    try {
+      await this.#pending;
+    } catch (error) {
+      if (error instanceof BodyTimeoutError) throw error;
+    }
+  }
+
+  cancel(): void {
+    this.#cancel.abort();
+  }
+
+  async close(): Promise<void> {
+    this.cancel();
+    await this.#chunks.return(undefined);
+  }
+}
+
+type GzipEnding = "complete" | "inflatedLimit" | "wireLimit";
+
+async function inflateWithinLimit(input: CompressedInput, output: BodyBytes, maxBytes: number, drainAllowed: boolean): Promise<GzipEnding> {
+  let ending: GzipEnding = "complete";
+  let remainingBytes = maxBytes;
 
   try {
     await pipeline(
       async function* (options?: { signal: AbortSignal }) {
         options?.signal.addEventListener("abort", () => {
-          if (!inflatedOverLimit) cancelInput.abort();
+          if (ending !== "inflatedLimit" || !drainAllowed) input.cancel();
         }, { once: true });
 
-        while (!inflatedOverLimit && compressedBytes <= maxBytes) {
-          reading = readCompressed();
+        while (ending === "complete" && !input.overLimit) {
+          const chunk = await input.read();
 
-          const chunk = await reading;
-
-          if (chunk === undefined || inflatedOverLimit) return;
+          if (chunk === undefined || ending !== "complete") return;
 
           if (chunk.length) yield chunk;
         }
@@ -143,35 +177,50 @@ async function gunzipBody(req: Request, maxBytes: number, deadline?: BodyDeadlin
       createGunzip(),
       async (gunzipped: AsyncIterable<Buffer>) => {
         for await (const chunk of gunzipped) {
-          const fit = Math.min(chunk.length, maxBytes - inflatedBytes);
+          const fit = Math.min(chunk.length, remainingBytes);
 
-          inflatedBytes += chunk.length;
+          remainingBytes -= fit;
 
-          if (fit) parts.append(chunk.subarray(0, fit));
+          if (fit) output.append(chunk.subarray(0, fit));
 
           if (fit < chunk.length) {
-            inflatedOverLimit = true;
+            ending = "inflatedLimit";
             throw new LimitError("body over the limit");
           }
         }
       },
     );
   } catch (error) {
-    if (timedOut) throw timedOut;
+    if (ending !== "complete") return ending;
 
-    if (inflatedOverLimit) {
-      await reading;
+    if (!input.overLimit) {
+      input.cancel();
+      await input.rethrowReadTimeout();
 
-      while (compressedBytes <= maxBytes && await readCompressed() !== undefined) {}
-    } else if (compressedBytes <= maxBytes) {
+      if (error instanceof BodyTimeoutError) throw error;
+
       throw new InputError(`the body isn't gzip: ${error instanceof Error ? error.message : String(error)}`);
     }
-  } finally {
-    cancelInput.abort();
-    await chunks.return(undefined);
   }
 
-  return { body: parts.bytes(), tooLarge: inflatedOverLimit || compressedBytes > maxBytes };
+  return input.overLimit ? "wireLimit" : ending;
+}
+
+async function gunzipBody(req: Request, maxBytes: number, deadline?: BodyDeadline): Promise<Body> {
+  if (!req.body) throw new InputError("the body isn't gzip: it is empty");
+
+  const input = new CompressedInput(req.body, maxBytes, deadline);
+  const output = new BodyBytes(maxBytes);
+
+  try {
+    const ending = await inflateWithinLimit(input, output, maxBytes, deadline !== undefined);
+
+    if (ending === "inflatedLimit" && deadline !== undefined) await input.drainAfterRefusal();
+
+    return { body: output.bytes(), tooLarge: ending !== "complete" };
+  } finally {
+    await input.close();
+  }
 }
 
 export async function discardBody(req: Request, cap: number, deadlineMs: number): Promise<void> {

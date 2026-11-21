@@ -11,6 +11,7 @@ import { Admission, minBudget, worstCase } from "../src/admission.js";
 import { BusyError, LimitError } from "../src/errors.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { type GitHttpResult, gitHttp } from "../src/git-http.js";
+import { readBody } from "../src/http-body.js";
 import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
 import { type Sql } from "../src/sql.js";
@@ -691,7 +692,7 @@ describe("store admission across shared repositories", () => {
 
       await repo.init({ defaultBranch: "main" });
 
-      const oversized = encoding === "gzip" ? gzipSync(randomBytes(NEGOTIATION_BYTES + 1)) : Buffer.alloc(NEGOTIATION_BYTES + 1);
+      const oversized = encoding === "gzip" ? gzipSync(randomBytes(NEGOTIATION_BYTES + 1), { level: 1 }) : Buffer.alloc(NEGOTIATION_BYTES + 1);
       let cancelled = false;
 
       const body = new ReadableStream<Uint8Array>({
@@ -754,6 +755,46 @@ describe("store admission across shared repositories", () => {
 
     assert.deepEqual([response.status, events, admission.used], [413, ["body ended"], 0]);
   });
+
+  for (const tail of ["stall", "error", "wire limit", "no deadline"] as const) {
+    it(`keeps the gzip refusal when the compressed tail hits ${tail}`, { timeout: 5000 }, async () => {
+      const maxBytes = 32 << 10;
+      const kept = Buffer.alloc(maxBytes, 0x61);
+      const compressed = gzipSync(Buffer.concat([kept, Buffer.from("extra")]));
+      const events: string[] = [];
+
+      const body = new ReadableStream<Uint8Array>({
+        start(ctl) {
+          ctl.enqueue(compressed);
+        },
+        async pull(ctl) {
+          if (tail === "stall" || tail === "no deadline") return new Promise<void>(() => {});
+
+          await pause(100);
+          events.push(tail);
+
+          if (tail === "error") ctl.error(new Error("client disconnected"));
+          else ctl.enqueue(Buffer.alloc(maxBytes));
+        },
+        cancel() {
+          events.push("cancelled");
+        },
+      }, { highWaterMark: 0 });
+
+      // SAFETY: Node requires duplex: "half" for a streaming Request body.
+      const request = new Request("http://x", {
+        method: "POST", body, duplex: "half", headers: { "content-encoding": "gzip" },
+      } as RequestInit);
+
+      const result = await readBody(request, {
+        maxBytes, plainOverflow: "cancel", deadline: tail === "no deadline" ? undefined : { totalMs: 500 },
+      });
+
+      const expectedEvents = tail === "wire limit" ? [tail, "cancelled"] : tail === "error" ? [tail] : ["cancelled"];
+
+      assert.deepEqual({ ...result, events }, { body: kept, tooLarge: true, events: expectedEvents });
+    });
+  }
 
   it("times out an admitted push whose total body time exceeds the deadline while chunks keep arriving", { timeout: 2000 }, async () => {
     const admission = new Admission(worstCase("push", TEST_LIMITS), { pushBodyMs: 45, pushIdleMs: 500 });
