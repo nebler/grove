@@ -466,7 +466,7 @@ describe("a sample of the grammar's requests, a real repository's ids in them, j
 
   after(() => git.remove());
 
-  it("answers as git does, but where grove refuses what it does not advertise or cannot key, or ignores what it does not advertise: every 23rd of the 7,166 changes, 312 requests, 10 of them so", async () => {
+  it("matches git for every 23rd request except the 11 recorded differences", async () => {
     const sample = BASES.flatMap((base) => [...changes(base)]).filter((_, i) => i % 23 === 0);
     const pack = git.bytes(Buffer.alloc(0), "pack-objects", "--stdout", "-q");
     const wrong: string[] = [];
@@ -500,7 +500,9 @@ describe("a sample of the grammar's requests, a real repository's ids in them, j
       const row = rowOf(c) ?? "";
 
       const ignored = groveIgnores(c);
-      const why = GROVE_REFUSES.has(row) && refuses(ours) && !refuses(theirs) ? row : ignored;
+      // Git's report echoes the newline. Grove replaces it so each ref has one line.
+      const escaped = theirs === "ng refs/heads/a; ng refs/heads/y" && ours === "ng refs/heads/a?b; ng refs/heads/y";
+      const why = escaped ? "a newline replaced in the reported ref name" : GROVE_REFUSES.has(row) && refuses(ours) && !refuses(theirs) ? row : ignored;
 
       if (why === undefined) wrong.push(`${keyOf(c)}: git ${theirs}, grove ${ours}`);
       else seen.push(`${why}: ${c.base}, ${c.line}, ${c.change}`);
@@ -513,6 +515,7 @@ describe("a sample of the grammar's requests, a real repository's ids in them, j
         wrong: [],
         seen: [
           "a push naming a ref that is not UTF-8: a create, command, named with 0xff",
+          'a newline replaced in the reported ref name: a create and a delete, command, named "refs/heads/a\\nb"',
           'an atomic push: a create and a delete, next command, capabilities "atomic"',
           'no report-status asked: a shallow push, command, capabilities "push-options"',
           'a capability grove does not advertise: an ls-refs, command, "server-option=x\\n" before it',
