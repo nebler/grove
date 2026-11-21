@@ -40,6 +40,7 @@ describe("napi: the interface", () => {
       "readPush",
       "refsWanted",
       "sideband",
+      "tagTarget",
       "validRefName",
     ]);
 

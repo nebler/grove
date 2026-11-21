@@ -1,5 +1,5 @@
-// Git's object encodings for the file API and parents index: parsing and encoding trees, commits
-// and annotated tags. Object hashing and strict fsck live in the Rust addon (`addon.ts`).
+// Git's object encodings for the file API: parsing and encoding trees and commits. Object
+// hashing, a tag's target and strict fsck live in the Rust addon (`addon.ts`).
 
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 
@@ -113,20 +113,4 @@ export function encodeCommit(c: Commit): Buffer {
   const lines = [`tree ${c.tree}`, ...c.parents.map((p) => `parent ${p}`), `author ${c.author}`, `committer ${c.committer}`];
 
   return Buffer.from(`${lines.join("\n")}\n\n${c.message}`);
-}
-
-const OBJECT_TYPES = new Set<string>(["commit", "tree", "blob", "tag"]);
-
-const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined && OBJECT_TYPES.has(s);
-
-/** The object an annotated tag points at, from its first two lines as git reads them; null if they aren't there. */
-export function tagTarget(data: Uint8Array): string | null {
-  const lines = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1").split("\n", 3);
-
-  if (lines.length < 3) return null;
-
-  const object = /^object ([0-9a-f]{40})$/.exec(lines[0] ?? "")?.[1];
-  const type = /^type (.*)$/.exec(lines[1] ?? "")?.[1];
-
-  return object !== undefined && isObjectType(type) ? object : null;
 }

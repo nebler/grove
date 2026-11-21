@@ -60,6 +60,7 @@ export const MAX_SIZE = addon.MAX_SIZE;
 export const hashObject = (kind, data) => addon.hashObject(kind, unshared(data));
 export const commitParents = (data) => addon.commitParents(unshared(data));
 export const isDotGit = (name) => addon.isDotGit(unshared(name));
+export const tagTarget = (z, cut) => addon.tagTarget(unshared(z), cut);
 export const readPush = (bound, body, counted) => addon.readPush(bound, unshared(body), unshared(counted));
 export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unshared(body), unshared(counted));
 export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unshared(body), unshared(names));

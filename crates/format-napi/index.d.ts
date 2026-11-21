@@ -34,6 +34,14 @@ export function commitParents(data: Uint8Array): Uint8Array;
 
 
 
+/**
+ * The object a stored tag points at, from the first 64 bytes its zlib stream `z` makes (or the
+ * stream starts with `z`, if `cut`): 40 lowercase hex digits; `null` if its first two lines are no
+ * object and type; `"more"` if `z` is cut before they end. Throws `zlib.corrupt` for bytes that are
+ * no zlib stream, and `zlib.truncated` for a whole stream that ends before its first two lines.
+ */
+export function tagTarget(z: Uint8Array, cut: boolean): string | null | "more";
+
 /** Whether a filesystem reads `name` as `.git`. */
 export function isDotGit(name: Uint8Array): boolean;
 
