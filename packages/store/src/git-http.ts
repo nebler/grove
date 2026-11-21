@@ -19,7 +19,8 @@
 //      and moves the refs (receive.ts); the answer is git's report-status.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { BodyBytes } from "./body.js";
+import { worstCase } from "./admission.js";
+import { BodyBytes, MAX_RESERVATION } from "./body.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
@@ -248,9 +249,10 @@ async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: strin
   // Nothing in common yet: the client sends more haves in its next request.
   if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
 
+  const before = Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]);
   const pack = await repo.send(wants, common, sendOptions(request), meter);
 
-  return streamResponse(Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]), pack, SIDE_BAND_64K);
+  return streamResponse(before, pack, SIDE_BAND_64K);
 }
 
 type Fetch = Extract<FetchV2, { command: "fetch" }>;
@@ -363,30 +365,71 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
 
 // Push.
 
-async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
-  const meter = pushMeter();
-  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
-  let pushed;
+const BUSY_PUSH = "server busy, try again";
+
+async function discardBody(req: Request, max: number): Promise<void> {
+  if (!req.body) return;
+
+  const cap = Number.isFinite(max) ? 2 * max : 2 * MAX_RESERVATION;
+  let seen = 0;
+  const reader = req.body.getReader();
 
   try {
-    pushed = readPush(body, meter, repo.limits.maxRefBytes);
-  } catch (e) {
-    // Of a body over the limit, what was kept may end before its commands do: refused as too
-    // large, naming no ref, not as a request git would not send.
-    const push = e instanceof LimitError ? refused([], e.message, e.message) : tooLarge && e instanceof InputError ? tooLargePush([], repo.limits.maxPushBytes) : undefined;
+    for (;;) {
+      const { done, value } = await reader.read();
 
-    if (!push) throw e;
+      if (done) return;
 
-    // Refused with git's unpack line alone: the commands past the limit were never read, so no ref is named.
+      seen += value.byteLength;
+
+      if (seen > cap) {
+        await reader.cancel();
+
+        return;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
+  const admit = repo.admission ? await repo.admission.enter(worstCase("push", repo.limits), repo.admission.requestWaitMs) : () => {};
+
+  if (admit === null) {
+    await discardBody(request, repo.limits.maxPushBytes);
+    const push = refused([], BUSY_PUSH, BUSY_PUSH);
+
     return { response: report(push, []), push };
   }
 
-  // A ref whose name is not UTF-8 cannot be keyed by the store: it is refused on its own, and
-  // not decoded into another ref's name.
-  const moves: RefMove[] = pushed.commands.flatMap((c) => (c.text === null ? [] : [{ name: c.text, expect: c.old, to: c.new }]));
-  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(pushed.end), moves, meter);
+  try {
+    const meter = pushMeter();
+    const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
+    let pushed;
 
-  return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
+    try {
+      pushed = readPush(body, meter, repo.limits.maxRefBytes);
+    } catch (e) {
+      // Of a body over the limit, what was kept may end before its commands do: refused as too
+      // large, naming no ref, not as a request git would not send.
+      const push = e instanceof LimitError ? refused([], e.message, e.message) : tooLarge && e instanceof InputError ? tooLargePush([], repo.limits.maxPushBytes) : undefined;
+
+      if (!push) throw e;
+
+      // Refused with git's unpack line alone: the commands past the limit were never read, so no ref is named.
+      return { response: report(push, []), push };
+    }
+
+    // A ref whose name is not UTF-8 cannot be keyed by the store: it is refused on its own, and
+    // not decoded into another ref's name.
+    const moves: RefMove[] = pushed.commands.flatMap((c) => (c.text === null ? [] : [{ name: c.text, expect: c.old, to: c.new }]));
+    const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(pushed.end), moves, meter);
+
+    return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
+  } finally {
+    admit();
+  }
 }
 
 /** The reason a ref whose name is not UTF-8 is refused for. */
