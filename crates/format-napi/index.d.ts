@@ -336,7 +336,7 @@ export class CheckWalk {
   reached(ids: Uint8Array): Uint8Array;
   /** Forgets everything the check met, as the store forgets its graph once a meter runs out: the next root starts from nothing. */
   forget(): void;
-  /** The work done: each root, each id handed out or passed over, each answer, name, special file and verdict, each object listed as checked; it grows with the objects and names, not the paths. */
+  /** The work done: each root, each id handed out or passed over, each answer, name, special file and verdict, each object listed as checked and parent row resolved; it grows with the objects and names, not the paths. */
   work(): number;
   /** Frees the check now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;

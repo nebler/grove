@@ -319,7 +319,7 @@ impl CheckWalk {
         unwound(env, || {
             let mut state = self.entered(env)?;
             let called = refusing(&mut state, |check| {
-                let len = check.parents().map_err(Refusal::Walk)?.len();
+                let len = check.parent_count().map_err(Refusal::Walk)?;
 
                 u32::try_from(len).map_err(|_| Refusal::Addon(Fault::OutOfMemory))
             });
@@ -336,9 +336,9 @@ impl CheckWalk {
             let limit = size(limit, "limit").map_err(|e| thrown(env, &e))?;
             let mut state = self.entered(env)?;
             let called = refusing(&mut state, |check| {
-                let parents = check.parents().map_err(Refusal::Walk)?;
-                let len = parents.len().saturating_sub(start).min(limit);
-                let bytes = len
+                let parents = check.parents(start, limit).map_err(Refusal::Walk)?;
+                let bytes = parents
+                    .len()
                     .checked_mul(2 * ID_HEX)
                     .ok_or(Refusal::Addon(Fault::OutOfMemory))?;
                 let mut packed = Vec::new();
@@ -346,7 +346,7 @@ impl CheckWalk {
                 packed
                     .try_reserve_exact(bytes)
                     .map_err(|_| Refusal::Addon(Fault::OutOfMemory))?;
-                for pair in parents.skip(start).take(len) {
+                for pair in parents {
                     let (commit, parent) = pair.map_err(Refusal::Walk)?;
 
                     packed.extend_from_slice(&commit.hex());

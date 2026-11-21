@@ -651,22 +651,47 @@ impl Check {
         Ok(&self.checked)
     }
 
-    /// The parent rows for commits the last root takes out of quarantine. A root commit pairs
-    /// with itself so it still gets an index row. The iterator borrows the check.
+    /// The number of parent rows for commits the last root takes out of quarantine.
+    ///
+    /// # Errors
+    ///
+    /// As [`Check::checked`].
+    pub fn parent_count(&self) -> Result<usize, WalkError> {
+        self.check_whole()?;
+
+        Ok(self.parents.len())
+    }
+
+    /// A page of the parent rows the last root takes out of quarantine. A root commit pairs
+    /// with itself so it still gets an index row. The iterator borrows the check and counts
+    /// each row it resolves as work.
     ///
     /// # Errors
     ///
     /// As [`Check::checked`].
     pub fn parents(
-        &self,
+        &mut self,
+        start: usize,
+        limit: usize,
     ) -> Result<
         impl ExactSizeIterator<Item = Result<(ObjectId, ObjectId), WalkError>> + '_,
         WalkError,
     > {
-        self.check_whole()?;
+        let total = self.parent_count()?;
+        let start = start.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let rows = self
+            .parents
+            .get(start..end)
+            .ok_or(WalkError::Invariant("parent page past the end"))?;
+        let (nodes, work) = (&self.nodes, &mut self.work);
 
-        Ok(self.parents.iter().map(|&(commit, parent)| {
-            Ok((node(&self.nodes, commit)?.id, node(&self.nodes, parent)?.id))
+        Ok(rows.iter().map(move |&(commit, parent)| {
+            *work = work
+                .checked_add(1)
+                .ok_or(WalkError::Invariant("work past a u64"))?;
+
+            Ok((node(nodes, commit)?.id, node(nodes, parent)?.id))
         }))
     }
 
@@ -719,7 +744,8 @@ impl Check {
     /// The work done: one for each root taken, each object taken from the queue of those to
     /// hand out (handed out, or passed over as handed out already), each answer, each name
     /// read, each special file a tree names, each special answer, each object and each name
-    /// settled, and each object listed or passed over while [`Check::checked`] is found. It
+    /// settled, each object listed or passed over while [`Check::checked`] is found, and each
+    /// parent row resolved. It
     /// grows with the objects and names, not the paths.
     pub fn work(&self) -> u64 {
         self.work

@@ -256,6 +256,30 @@ const name = "napi";
       for (const r of broken.values()) r.remove();
     });
 
+    test("resolves only the parent rows in the requested page", () => {
+      const check = new binding.CheckWalk(WIDE);
+
+      try {
+        check.root(packed([good]), "commit");
+        assert.ok("checked" in settle(check, repo.objects()));
+        assert.equal(check.parentCount(), 2);
+        const before = check.work();
+
+        const first = unpacked(check.parents(0, 1));
+        assert.equal(check.work() - before, 1);
+        const last = unpacked(check.parents(1, 1));
+
+        assert.equal(check.work() - before, 2);
+        assert.deepEqual(unpacked(check.parents(2, 400)), []);
+        assert.equal(check.work() - before, 2);
+        const parent = repo.git("rev-parse", "HEAD^").trim();
+
+        assert.deepEqual([first, last], [[good, parent], [parent, parent]]);
+      } finally {
+        check.close();
+      }
+    });
+
     test("refuses exactly the branches whose history git fsck --strict finds broken, each in its words", () => {
       const said = (r: Repo, ref: string) => {
         const v = verdictOn(r, r.git("rev-parse", ref).trim());
