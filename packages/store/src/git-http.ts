@@ -23,7 +23,7 @@ import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
-import { MAX_REF_NAME, type RefMove } from "./refs.js";
+import type { RefMove } from "./refs.js";
 import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
@@ -392,24 +392,22 @@ const MAX_STATUS_BYTES = 65516;
 
 const statusReason = (text: string) => text.slice(0, 4096).replace(/[\r\n]/g, " ");
 
-/** An invalid name can be longer than a ref the store accepts. Keep its echo within one pkt-line. */
+/** Git matches a status by its ref name, so only the reason can be shortened. */
 function refStatus(name: Uint8Array, reason?: string): Buffer {
-  const head = Buffer.from(reason === undefined ? "ok " : "ng ");
-  const tail = Buffer.from(reason === undefined ? "\n" : ` ${statusReason(reason)}\n`);
   const safe = Buffer.from(name);
 
   for (const [i, byte] of safe.entries()) if (byte === 13 || byte === 10) safe[i] = 63;
 
-  let end = safe.length;
+  if (reason === undefined) return pkt(Buffer.concat([Buffer.from("ok "), safe, Buffer.from("\n")]));
 
-  if (head.length + end + tail.length > MAX_STATUS_BYTES) {
-    end = MAX_REF_NAME;
+  // The largest command leaves 65,437 bytes for the name after its length and two ids with
+  // spaces. A 65,516-byte status with "ng ", a space and a newline still has 74 reason bytes.
+  const detail = Buffer.from(statusReason(reason));
+  let end = Math.min(detail.length, MAX_STATUS_BYTES - safe.length - 5);
 
-    // Keep any UTF-8 character at the truncation boundary whole.
-    while (end > 0 && ((safe[end] ?? 0) & 0xc0) === 0x80) end--;
-  }
+  while (end > 0 && ((detail[end] ?? 0) & 0xc0) === 0x80) end--;
 
-  return pkt(Buffer.concat([head, safe.subarray(0, end), tail]));
+  return pkt(Buffer.concat([Buffer.from("ng "), safe, Buffer.from(" "), detail.subarray(0, end), Buffer.from("\n")]));
 }
 
 /** Git's report-status uses one pkt-line for the unpack result and one for each ref. */

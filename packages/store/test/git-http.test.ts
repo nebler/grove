@@ -199,6 +199,43 @@ describe("gitHttp, with git as the client", () => {
     assert.deepEqual(bomb, plain);
   });
 
+  it("reports a long ref's refusal to a real git client", async () => {
+    const git = new Git("reftable");
+    const fake = new class extends Repository {
+      override async receive(_pack: Buffer, moves: Parameters<Repository["receive"]>[1]) {
+        return {
+          unpack: "ok",
+          results: moves.map(({ name }) => ({ name, ok: false as const, reason: "ref denied " + "é".repeat(100) })),
+          moved: [],
+        };
+      }
+    }(memorySql());
+    const front = createServer((req, res) => {
+      void requestOf(req, `http://${req.headers.host}`)
+        .then((request) => gitHttp(fake, request, { read: true, write: true }))
+        .then((result) => answer(res, result))
+        .catch(() => res.writeHead(500).end());
+    });
+
+    try {
+      git.commit("root");
+      await fake.init({ defaultBranch: "main" });
+      await new Promise<void>((listen) => front.listen(0, "127.0.0.1", listen));
+
+      // SAFETY: the server listens on a TCP port.
+      const { port } = front.address() as AddressInfo;
+      const long = "refs/heads/" + "x".repeat(65_395);
+      const output = await git.runAsync("push", `http://127.0.0.1:${port}/repo.git`, "HEAD:refs/heads/first", `HEAD:${long}`)
+        .then(() => "", (e: Error) => e.message.split("\n").slice(1).join("\n"));
+
+      assert.equal(output.split("\n").filter((line) => line.includes("(ref denied ")).length, 2, output.slice(-250));
+      assert.equal(output.includes("remote failed to report status"), false);
+    } finally {
+      await new Promise((closed) => front.close(closed));
+      git.remove();
+    }
+  });
+
   it("fits a refused ref and reason in a single well-formed report pkt-line", async () => {
     const fake = new class extends Repository {
       override async receive(_pack: Buffer, moves: Parameters<Repository["receive"]>[1]) {
@@ -212,9 +249,9 @@ describe("gitHttp, with git as the client", () => {
 
     await fake.init({ defaultBranch: "main" });
 
-    const name = "refs/heads/" + "x".repeat(65_400) + "\r\nend";
+    const name = "refs/heads/" + "x".repeat(65_421) + "\r\nend";
 
-    const command = pkt(`${"0".repeat(40)} ${"1".repeat(40)} ${name}`);
+    const command = Buffer.from(`fff3${"0".repeat(40)} ${"1".repeat(40)} ${name}`);
 
     const request = new Request("http://x/ns/repo.git/git-receive-pack", {
       method: "POST", body: new Uint8Array(Buffer.concat([command, pkt(`${"0".repeat(40)} ${"1".repeat(40)} refs/heads/line\r\nbreak`), FLUSH])),
@@ -227,7 +264,9 @@ describe("gitHttp, with git as the client", () => {
 
     assert.equal(response.status, 200);
     assert.equal(body.toString("utf8", 4, unpackEnd), "unpack refused  pack\n");
-    assert.match(body.toString("utf8", unpackEnd + 4, statusEnd), /^ng refs\/heads\/x+ bad  é+\n$/);
+    const safeName = name.replace(/[\r\n]/g, "?");
+
+    assert.equal(body.toString("utf8", unpackEnd + 4, statusEnd), `ng ${safeName} bad  ${"é".repeat(34)}\n`);
     const lastEnd = statusEnd + Number.parseInt(body.toString("ascii", statusEnd, statusEnd + 4), 16);
 
     assert.equal(body.toString("utf8", statusEnd + 4, lastEnd), `ng refs/heads/line??break bad  ${"é".repeat(100)}\n`);
