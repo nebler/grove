@@ -9,7 +9,7 @@
 // object's sizes, and the body too when it is small (INLINE_OBJECT_BYTES), which most commits and trees
 // are; a fetch reads what it sends the same way (`lookUpToSend`). Larger bodies are read RUN_BYTES
 // a query (`objects`, `objectsToSend`, `deltas`). No query returns more than about RUN_BYTES of bodies.
-import { DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
+import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
 import { tagTarget } from "./format/addon.js";
 import type { ObjectType } from "./format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
@@ -81,6 +81,15 @@ const ID_BYTES = 100;
 // Reading an object costs what it inflates to, or what it takes stored if that is more.
 const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
 
+type TagPrefixRow = { oid: string; size: number; stored: number; zh: string | null };
+
+function tagPrefixReadCost({ size, stored }: TagPrefixRow): number {
+  const wholeTag = size <= TAG_COMPRESSED_PREFIX_BYTES && stored <= TAG_COMPRESSED_PREFIX_BYTES;
+  const inspectedBytes = wholeTag ? size : Math.min(size, TAG_INFLATED_HEADER_BYTES);
+
+  return Math.max(Math.min(stored, TAG_COMPRESSED_PREFIX_BYTES), inspectedBytes);
+}
+
 export class Db {
   readonly #sql: Sql;
   readonly meter: Meter;
@@ -113,56 +122,58 @@ export class Db {
 
   /** Direct targets of published tags. Absent keys are not published tags. */
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
-    const outputBytes = 64; // What the core inflates of a tag: both header lines of any valid tag fit.
-    const inputBytes = 256;
+    const tags = await this.#publishedTagPrefixes(oids);
 
-    // The inline prefixes together must fit before SQLite returns their bodies.
-    const inline = this.meter.left("bytes") >= inputBytes * oids.length;
+    for (const tag of tags) this.meter.charge("bytes", tagPrefixReadCost(tag));
 
-    const items = await this.#sql.execute<{ oid: string; size: number; stored: number; zh: string | null }>(`SELECT oid, size, length(z) AS stored,
-      CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS zh FROM objects
-      WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`, Number(inline), inputBytes, ...oids);
-
+    const deferredIds = tags.flatMap(({ oid, zh }) => zh === null ? [oid] : []);
+    const deferredPrefixes = await this.#readTagPrefixes(deferredIds);
     const targets = new Map<string, string | null>();
-    const later: typeof items = [];
+    const needWholeTag: TagPrefixRow[] = [];
 
-    // Each tag is charged what is read of it and what may be inflated of it.
-    const small = (item: { size: number; stored: number }) => item.size <= inputBytes && item.stored <= inputBytes;
+    for (const tag of tags) {
+      const prefix = tag.zh ?? deferredPrefixes.get(tag.oid);
 
-    for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));
-
-    const deferred = items.filter((item) => item.zh === null);
-
-    const heads = deferred.length ? await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
-      FROM objects WHERE oid IN (${marks(deferred.length)})`, inputBytes, ...deferred.map((item) => item.oid)) : [];
-
-    const byId = new Map(heads.map((head) => [head.oid, head.zh]));
-
-    for (const item of items) {
-      const head = item.zh ?? byId.get(item.oid);
-
-      if (head === undefined) {
-        targets.set(item.oid, null);
+      if (prefix === undefined) {
+        targets.set(tag.oid, null);
         continue;
       }
 
-      const target = tagTarget(Buffer.from(head, "hex"), item.stored > inputBytes);
+      const truncated = tag.stored > TAG_COMPRESSED_PREFIX_BYTES;
+      const target = tagTarget(Buffer.from(prefix, "hex"), truncated);
 
-      targets.set(item.oid, target === "more" ? null : target);
+      targets.set(tag.oid, target === "more" ? null : target);
 
-      // Deflate can spend more input than usual on its headers or on empty blocks.
-      if (target === "more") later.push(item);
+      if (target === "more") needWholeTag.push(tag);
     }
 
-    for await (const item of this.#objects(later, (i) => i.stored)) {
-      const target = tagTarget(item.z, false);
+    for await (const tag of this.#objects(needWholeTag, (item) => item.stored)) {
+      const target = tagTarget(tag.z, false);
 
-      if (target === "more") throw new Error(`${item.oid}: the core asked for more of a whole stream`);
+      if (target === "more") throw new Error(`${tag.oid}: the core asked for more of a whole stream`);
 
-      targets.set(item.oid, target);
+      targets.set(tag.oid, target);
     }
 
     return targets;
+  }
+
+  #publishedTagPrefixes(oids: string[]): Promise<TagPrefixRow[]> {
+    const prefixesFit = this.meter.left("bytes") >= TAG_COMPRESSED_PREFIX_BYTES * oids.length;
+
+    return this.#sql.execute<TagPrefixRow>(`SELECT oid, size, length(z) AS stored,
+      CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS zh FROM objects
+      WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`,
+    Number(prefixesFit), TAG_COMPRESSED_PREFIX_BYTES, ...oids);
+  }
+
+  async #readTagPrefixes(oids: string[]): Promise<Map<string, string>> {
+    if (oids.length === 0) return new Map();
+
+    const rows = await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
+      FROM objects WHERE oid IN (${marks(oids.length)})`, TAG_COMPRESSED_PREFIX_BYTES, ...oids);
+
+    return new Map(rows.map(({ oid, zh }) => [oid, zh]));
   }
 
   async #one(query: string, oid: string): Promise<GitObject | null> {

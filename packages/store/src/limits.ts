@@ -46,3 +46,5 @@ export const OBJECT_INSERT_ROWS = 200;
 export const INLINE_OBJECT_BYTES = Math.floor(RUN_BYTES / READ_BATCH_IDS);
 export const MAX_STATUS_BYTES = 65516;
 export const ZLIB_CHUNK_BYTES = 1 << 20;
+export const TAG_COMPRESSED_PREFIX_BYTES = 256;
+export const TAG_INFLATED_HEADER_BYTES = 64;
