@@ -31,6 +31,9 @@ export function hashObject(kind: Kind, data: Uint8Array): string;
 /** Checks a commit, tree or tag as `git fsck --strict` does; throws the first problem (codes `fsck.*`). A blob passes. */
 export function checkObject(kind: Kind, data: Uint8Array): void;
 
+/** The packed parent ids of a legacy stored commit. */
+export function commitParents(data: Uint8Array): Uint8Array;
+
 /** The blobs a tree names `.gitmodules` or `.gitattributes` (as any filesystem reads those names), and not as links. The addon throws `napi.out_of_memory`, blamed on the host, if their list cannot be held. */
 export function specialFiles(tree: Uint8Array): { id: string; kind: "gitmodules" | "gitattributes" }[];
 
@@ -325,6 +328,10 @@ export class CheckWalk {
   refusal(): string | null;
   /** What the settled root takes out of quarantine, packed, in the order found; from then on the check counts them out of quarantine. `walk.unsettled` unless it was settled whole. */
   checked(): Uint8Array;
+  /** How many distinct parent rows the checked commits need. */
+  parentCount(): number;
+  /** A page of rows, each a packed commit id and parent id. A root commit pairs with itself. */
+  parents(start: number, limit: number): Uint8Array;
   /** One byte (1 or 0) per packed id. The settled root reaches itself, each id returned by `checked`, and any id those objects name. Throws `walk.unsettled` unless the root settled whole. */
   reached(ids: Uint8Array): Uint8Array;
   /** Forgets everything the check met, as the store forgets its graph once a meter runs out: the next root starts from nothing. */

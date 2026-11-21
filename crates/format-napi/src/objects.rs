@@ -1,11 +1,12 @@
 //! An object's id, and the checks of an object, of a special file and of a path's name.
 
 use super::StdResult;
-use super::bytes::read;
+use super::bytes::{bytes, read};
 use super::errors::{Fault, thrown, unwound};
 use super::values::{index, key, kind_of, special_name, special_of};
+use super::walk::hex_of;
 use grove_format::fsck::{self, SpecialFile};
-use grove_format::object::hash;
+use grove_format::object::{hash, parse_commit};
 use napi::{Env, JsBoolean, JsObject, JsString, JsTypedArray, Result};
 use napi_derive::napi;
 
@@ -31,6 +32,18 @@ pub fn check_object(env: Env, kind: String, data: JsTypedArray) -> Result<()> {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
 
         read(data, |data| fsck::check(kind, data))?.map_err(|e| thrown(env, &e))
+    })
+}
+
+/// The commit's packed parent ids, for rebuilding the index of a legacy store.
+#[napi]
+pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
+    unwound(env, || {
+        let parsed = read(data, |data| parse_commit(data).map(|commit| commit.parents))?;
+        let parents = parsed.map_err(|e| thrown(env, &e))?;
+        let packed = hex_of(&parents).map_err(|e| thrown(env, &e))?;
+
+        bytes(env, packed)
     })
 }
 

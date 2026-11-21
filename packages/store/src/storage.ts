@@ -4,9 +4,9 @@
 import { type Db, type Tx, putParents } from "./db.js";
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
-import { hashObject } from "./format/addon.js";
+import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress, decompress } from "./format/zlib.js";
-import type { Sql } from "./sql.js";
+import { READ_BATCH, type Sql } from "./sql.js";
 
 const SCHEMA = [
   // z: the zlib-compressed content, which is also the object's body in a packfile.
@@ -20,7 +20,7 @@ const SCHEMA = [
   // transaction that stores it (Tx.putObjects).
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
   // Each commit's parents, so a clone names its whole history in one query (Db.ancestors).
-  // Tx.putObjects writes a commit's rows with it; gc deletes them with it.
+  // Publication indexes checked commits, and gc deletes the rows with the commit.
   "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
   // What checking a blob as .gitmodules or .gitattributes found (problem null: nothing wrong). A
   // verdict depends on the bytes alone, so each blob is parsed as each kind once in its life.
@@ -54,15 +54,20 @@ export async function migrate(d: Db) {
 async function indexParents(d: Db) {
   if (!(await d.hasTrigger("quarantine_new"))) return;
 
-  let after = "";
+  for await (const commit of d.commitsAfter("")) {
+    const data = inflate(commit);
+    const ids = asBuffer(rustCall(() => addon.commitParents(data))).toString("latin1");
 
-  for (;;) {
-    const page = await d.commitsAfter(after);
+    if (ids.length === 0) await putParents(d, [[commit.oid, ""]]);
 
-    if (!page.length) break;
+    for (let start = 0; start < ids.length; start += 40 * READ_BATCH) {
+      const rows: [string, string][] = [];
+      const end = Math.min(ids.length, start + 40 * READ_BATCH);
 
-    await putParents(d, page);
-    after = page.at(-1)?.oid ?? after;
+      for (let i = start; i < end; i += 40) rows.push([commit.oid, ids.slice(i, i + 40)]);
+
+      await putParents(d, rows);
+    }
   }
 
   await d.run("DROP TRIGGER quarantine_new");

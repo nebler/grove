@@ -155,6 +155,8 @@ pub struct Check {
     texts: Vec<u8>,
     /// What the last root settled whole takes out of quarantine, in the order found.
     checked: Vec<ObjectId>,
+    /// Commit and parent node pairs for the last whole root. A root commit pairs with itself.
+    parents: Vec<(u32, u32)>,
     /// How many roots were settled whole: each marks what it reached with its number.
     wholes: u32,
     work: u64,
@@ -581,6 +583,7 @@ impl Check {
             asked_left: 0,
             texts: Vec::new(),
             checked: Vec::new(),
+            parents: Vec::new(),
             wholes: 0,
             work: 0,
         }
@@ -723,6 +726,25 @@ impl Check {
         self.check_whole()?;
 
         Ok(&self.checked)
+    }
+
+    /// The parent rows for commits the last root takes out of quarantine. A root commit pairs
+    /// with itself so it still gets an index row. The iterator borrows the check.
+    ///
+    /// # Errors
+    ///
+    /// As [`Check::checked`].
+    pub fn parents(
+        &self,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<(ObjectId, ObjectId), WalkError>> + '_,
+        WalkError,
+    > {
+        self.check_whole()?;
+
+        Ok(self.parents.iter().map(|&(commit, parent)| {
+            Ok((node(&self.nodes, commit)?.id, node(&self.nodes, parent)?.id))
+        }))
     }
 
     /// Whether the last root reached `id`, in the TypeScript's sense: `id` is the root or among
@@ -1434,6 +1456,7 @@ impl Check {
 
         self.wholes = number;
         self.checked.clear();
+        self.parents.clear();
         self.stack.clear();
         self.ids.budget().reserve(&mut self.stack, 1)?;
         self.stack.push(self.root.node);
@@ -1475,7 +1498,27 @@ impl Check {
             self.checked.push(id);
             self.ids.budget().reserve(&mut self.stack, names.len())?;
             self.stack.extend(names.iter().map(|e| e.node()));
+
+            if kind == ObjectType::Commit {
+                // The first edge names the tree. The rest are parents validated by fsck.
+                let parents = names
+                    .get(1..)
+                    .ok_or(WalkError::Invariant("commit without tree"))?;
+
+                self.ids
+                    .budget()
+                    .reserve(&mut self.parents, parents.len().max(1))?;
+                if parents.is_empty() {
+                    self.parents.push((at, at));
+                } else {
+                    self.parents
+                        .extend(parents.iter().map(|parent| (at, parent.node())));
+                }
+            }
         }
+
+        self.parents.sort_unstable();
+        self.parents.dedup();
 
         Ok(())
     }

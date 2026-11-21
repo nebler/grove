@@ -11,10 +11,58 @@ import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
+import { Git } from "./oracle.js";
 import { newRepo, push, source, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 describe("writes", () => {
+  it("leaves the parents index empty when a 32 MiB commit has an invalid parent", async () => {
+    const git = new Git();
+
+    try {
+      git.commit("root");
+      const tree = git.run("rev-parse", "HEAD^{tree}");
+      const header = Buffer.from(`tree ${tree}\nparent invalid\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\n`);
+      const body = Buffer.alloc(32 << 20, "x");
+
+      header.copy(body);
+      const oid = git.bytes(body, "hash-object", "-w", "--literally", "-t", "commit", "--stdin").toString().trim();
+      const pack = git.bytes(Buffer.from(`${oid}\n`), "pack-objects", "--stdout", "-q");
+      const sql = memorySql();
+      const repo = await newRepo(sql);
+      const r = await repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]);
+
+      assert.equal(r.unpack, "ok");
+      assert.match(JSON.stringify(r.results), /bad parent/);
+      assert.deepEqual(await sql.execute("SELECT oid, parent FROM parents"), []);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("indexes a large signed commit within a small JavaScript heap budget", async () => {
+    const git = new Git();
+
+    try {
+      git.commit("root");
+      const tree = git.run("rev-parse", "HEAD^{tree}");
+      const body = Buffer.from(`tree ${tree}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\ngpgsig signature\n${" signature line\n".repeat(500_000)}\nmessage\n`);
+      const oid = git.bytes(body, "hash-object", "-w", "-t", "commit", "--stdin").toString().trim();
+      const pack = git.pack([oid]);
+      const initial = process.memoryUsage().heapUsed;
+      let peak = initial;
+      const sql = spied(memorySql(), () => { peak = Math.max(peak, process.memoryUsage().heapUsed); });
+      const repo = await newRepo(sql);
+      const r = await repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]);
+
+      assert.equal(r.results[0]?.ok, true);
+      assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row })), [{ oid, parent: "" }]);
+      assert.ok(peak - initial < 8 << 20, `heap grew by ${peak - initial} bytes`);
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a clear asked for during a write waits for it, empties what it wrote, and every write after it is refused", async () => {
     const inner = memorySql();
     let before: (() => void) | null = null;
@@ -108,9 +156,17 @@ describe("writes", () => {
       assert.equal(r.results[0]?.ok, false);
       assert.ok((await sql.execute("SELECT 1 FROM objects")).length > 5);
       assert.deepEqual(await outside(sql), []);
+      assert.deepEqual(await sql.execute("SELECT oid FROM parents"), []);
 
-      // The same pack again, after a push that published it: what was published stays out.
-      await push(git, repo, ["main"]);
+      // Another push can publish the commits and their parents without sending their bodies again.
+      const tip = git.run("rev-parse", "main");
+      const emptyPack = git.bytes(Buffer.alloc(0), "pack-objects", "--stdout");
+      const later = await repo.receive(emptyPack, [{ name: "refs/heads/main", expect: null, to: tip }]);
+
+      assert.equal(later.results[0]?.ok, true);
+      assert.ok((await sql.execute("SELECT parent FROM parents WHERE oid = ?", tip)).length > 0);
+
+      // The same pack again, after publication: what was published stays out.
       await repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: tree }]);
       assert.deepEqual(await sql.execute("SELECT oid FROM quarantine"), []);
 

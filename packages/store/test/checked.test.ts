@@ -154,7 +154,7 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
     special: (await column("SELECT oid, kind, problem FROM special ORDER BY oid, kind")).map(([oid, kind, problem]): [string, string, string | null] => [oid ?? "", kind ?? "", problem ?? null]),
     refs: (await column("SELECT name, oid FROM refs ORDER BY name")).map(([name, oid]): [string, string] => [name ?? "", oid ?? ""]),
     left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") },
-    reads: log.filter(([q]) => !q.startsWith(KEEP)),
+    reads: log.filter(([q]) => !q.startsWith(KEEP) && !q.startsWith("INSERT OR IGNORE INTO parents")),
     keeps: log.filter(([q]) => q.startsWith(KEEP)),
   };
 }
@@ -373,7 +373,7 @@ describe("a push's check", () => {
 
     const { r: whole } = await checked(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 9600 } });
 
-    assert.deepEqual([r.left, partial.left, whole.left], [2, 275, 2975].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
+    assert.deepEqual([r.left, partial.left, whole.left], [2, 125, 2675].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
     assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [4, 6, 8]);
     assert.deepEqual(told(whole), ["refs/heads/a ok", "refs/heads/b ok"]);
   });
@@ -528,6 +528,8 @@ function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefine
       judge: (id, kind, blob) => (at("judge"), check.judge(id, kind, blob)),
       refusal: () => (at("refusal"), check.refusal()),
       checked: () => (at("checked"), check.checked()),
+      parentCount: () => (at("parentCount"), check.parentCount()),
+      parents: (start, limit) => (at("parents"), check.parents(start, limit)),
       reached: (ids) => (at("reached"), check.reached(ids)),
       forget: () => (at("forget"), check.forget()),
       work: () => (at("work"), check.work()),

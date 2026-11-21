@@ -11,7 +11,7 @@
 // New objects wait in quarantine until a ref move checks them. An object out of quarantine was
 // found whole by an earlier move, so the walk stops there, as git's stops at what the refs reach.
 // Every body the check walks is charged to the request's meter.
-import type { Db } from "./db.js";
+import { type Db, putParents } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
@@ -98,6 +98,8 @@ export function storeOf(d: Db, pushed?: PushedObjects): CheckStore {
 }
 
 /** Takes objects a ref move found whole out of quarantine: from now on fetches and reads by id may name them. */
-export async function publish(d: Db, oids: string[]) {
+export async function publish(d: Db, oids: string[], parents: Iterable<[string, string][]>) {
+  for (const rows of parents) await putParents(d, rows);
+
   for (const part of chunks(oids, READ_BATCH)) await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
 }

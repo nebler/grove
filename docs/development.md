@@ -41,12 +41,12 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 
 A small set of TypeScript helpers remains under `packages/store/src/format/` for work the addon does not expose:
 
-- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit`, `tagTarget` (used by the file API and parents index).
+- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit`, `tagTarget` (used by the file API).
 - `pack.ts` and `pack-write.ts`: pack entry constants/types and `packStream` (streaming packs out on fetch).
 - `zlib.ts`: `compress` and `decompress` (used by storage and walk drivers).
 - `bundle.ts`: `bundleHead` and `parseBundle` (used for clone-based forks past Rivet's fork depth).
 
-In `db.ts`, `putParents` uses TypeScript's `parseCommit` to fill the parents index that selection pages through, which is safe because Rust reads the commits and follows the parents named in their bodies.
+The push check supplies validated parent IDs when a commit leaves quarantine. The store charges for the index rows before it publishes the commit. Selection uses the index to page through history. A legacy backfill reads published commits in bounded runs and parses their parent IDs in Rust.
 
 ### Building the addon
 

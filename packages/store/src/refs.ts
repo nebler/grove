@@ -58,7 +58,7 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
 
   if (current !== m.expect) return { ok: false, reason: "stale info (ref moved)" };
 
-  if (m.to === null) return { ok: true, checked: [], oldReached: false };
+  if (m.to === null) return { ok: true, checked: [], parents: [], oldReached: false };
 
   if (current === null) {
     // git keeps refs as files: a new ref can't be where another ref's directory is, or under another ref.
@@ -94,7 +94,7 @@ export async function moveRefs(tx: Db, moves: RefMove[], pushed?: PushedObjects,
         continue;
       }
 
-      await publish(tx, r.checked);
+      await publish(tx, r.checked, r.parents);
 
       if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
       else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);
