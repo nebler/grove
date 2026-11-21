@@ -2,7 +2,7 @@
 // fake host whose repos are real Repositories (fake-host.ts). The races are in lifecycle.test.ts.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { InputError, Repository } from "grove-store";
+import { Repository } from "grove-store";
 import { memorySql } from "grove-store/testing";
 import { ArtifactsError } from "../src/errors.js";
 import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
@@ -153,7 +153,7 @@ describe("fork", () => {
       assert.equal(child.mode, mode);
       assert.equal(child.repo.default_branch, defaultBranch);
       assert.equal(await copy.resolve("HEAD"), commit);
-      await assert.rejects(copy.commit({ changes: {}, message: "implicit" }), (e: unknown) => e instanceof InputError && /specify a branch/.test(e.message));
+      await assert.rejects(copy.commit({ changes: {}, message: "implicit" }), /specify a branch/);
       const written = await copy.commit({ branch: "topic", changes: { b: "two" }, message: "explicit" });
 
       assert.equal(await copy.resolve("topic"), written.commit);

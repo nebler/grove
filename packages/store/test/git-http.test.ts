@@ -201,6 +201,7 @@ describe("gitHttp, with git as the client", () => {
 
   it("reports a long ref's refusal to a real git client", async () => {
     const git = new Git("reftable");
+
     const fake = new class extends Repository {
       override async receive(_pack: Buffer, moves: Parameters<Repository["receive"]>[1]) {
         return {
@@ -210,6 +211,7 @@ describe("gitHttp, with git as the client", () => {
         };
       }
     }(memorySql());
+
     const front = createServer((req, res) => {
       void requestOf(req, `http://${req.headers.host}`)
         .then((request) => gitHttp(fake, request, { read: true, write: true }))
@@ -225,6 +227,7 @@ describe("gitHttp, with git as the client", () => {
       // SAFETY: the server listens on a TCP port.
       const { port } = front.address() as AddressInfo;
       const long = "refs/heads/" + "x".repeat(65_395);
+
       const output = await git.runAsync("push", `http://127.0.0.1:${port}/repo.git`, "HEAD:refs/heads/first", `HEAD:${long}`)
         .then(() => "", (e: Error) => e.message.split("\n").slice(1).join("\n"));
 
