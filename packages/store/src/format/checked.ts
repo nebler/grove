@@ -16,7 +16,7 @@ import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import { Answers, packed, unpacked } from "./reached.js";
+import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
 export interface Want {
   oid: string;
@@ -122,7 +122,7 @@ function specialsOf(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }
 /** Reads the settled root's parent rows a SQL statement at a time while the check is still open. */
 function* parentPages(check: Check, count: number): Generator<[string, string][]> {
   for (let start = 0; start < count; start += READ_BATCH_IDS) {
-    const ids = unpacked(check.parents(start, READ_BATCH_IDS));
+    const ids = unpackIds(check.parents(start, READ_BATCH_IDS));
     const rows: [string, string][] = [];
 
     for (let i = 0; i < ids.length; i += 2) {
@@ -145,7 +145,7 @@ function* parentPages(check: Check, count: number): Generator<[string, string][]
  * root is settled, and not for a check that failed.
  */
 async function rustCheck(check: Check, store: CheckStore, root: Want, old: string | null): Promise<Checked> {
-  check.root(packed([root.oid]), root.type ?? undefined);
+  check.root(packIds([root.oid]), root.type ?? undefined);
 
   // One per root: its buffer grows to what a step's records need, up to RUN_BYTES.
   const answers = new Answers(check);
@@ -154,7 +154,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
 
   for (let ask = check.step(READ_BATCH_IDS); ask !== "settled"; ask = check.step(READ_BATCH_IDS)) {
     if (ask instanceof Uint8Array) {
-      for (const oid of unpacked(ask)) {
+      for (const oid of unpackIds(ask)) {
         const p = store.pushed(oid);
 
         // Not pushed, or pushed but its body didn't fit in memory: looked up when the walk waits.
@@ -166,7 +166,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
         }
       }
 
-      answers.end();
+      answers.flush();
       continue;
     }
 
@@ -194,7 +194,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
         // One gone between the lookup and its reading: nothing below it was read, so it is missing.
         for (const s of bodies) if (!read.has(s.oid)) answers.missing(s.oid);
 
-        answers.end();
+        answers.flush();
       }
 
       continue;
@@ -207,7 +207,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
 
     for (const f of files) {
       const verdict = kept.get(`${f.oid} ${f.kind}`);
-      const id = packed([f.oid]);
+      const id = packIds([f.oid]);
 
       if (verdict !== undefined) {
         check.kept(id, f.kind, verdict === null ? undefined : Buffer.from(verdict, "utf8"));
@@ -233,9 +233,9 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
     store.charge(count * PARENT_ROW_BYTES);
     checked = {
       ok: true,
-      checked: unpacked(check.checked()),
+      checked: unpackIds(check.checked()),
       parents: parentPages(check, count),
-      oldReached: old === null || check.reached(packed([old]))[0] === 1,
+      oldReached: old === null || check.reached(packIds([old]))[0] === 1,
     };
   } else {
     checked = { ok: false, reason: refusal };

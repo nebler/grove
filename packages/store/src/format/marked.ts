@@ -6,7 +6,8 @@ import { GC_WALK_BYTES, READ_BATCH_IDS } from "../limits.js";
 import type { Db } from "../db.js";
 import { addon, walksOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
+import { type NewWalk } from "./reached.js";
+import { Answers, OBJECT_TYPE_CODE, packIds, unpackIds } from "./walk-wire.js";
 import { decompress } from "./zlib.js";
 
 /** What gc does with a stored row: keeps it (`live`, and takes it out of quarantine if it is there) or deletes it (`dead`). */
@@ -56,7 +57,6 @@ export function closeAll(closes: (() => void)[]): void {
 }
 
 /** A stored object to mark, as index.d.ts packs it: its id and its type's byte. */
-const BYTE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
 
 /**
  * The verdicts `mark` and `reached` give, a byte an object: 1 to keep it, 0 to delete it. Any
@@ -77,10 +77,10 @@ function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
 /** Drives the walk over all refs. A read or verdict that fails prevents gc from writing. */
 export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = GC_WALK_BYTES): Mark {
   return async (d) => {
-    const walk = newWalk({ maxBytes }, packed([]), "everything");
+    const walk = newWalk({ maxBytes }, packIds([]), "everything");
 
     return withHandle(() => walk.close(), async (keepOpen) => {
-      for await (const page of d.refPages()) walk.tips(packed(page.map((r) => r.oid)));
+      for await (const page of d.refPages()) walk.tips(packIds(page.map((r) => r.oid)));
 
       const answers = new Answers(walk);
 
@@ -88,7 +88,7 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
         // Every id handed out is answered before the next step, so the walk never waits.
         if (ask === "wait") throw new Error("the walk waits for an answer, though every id it handed out was answered");
 
-        const ids = unpacked(ask);
+        const ids = unpackIds(ask);
         const found = await d.lookUp(ids);
         const answered = new Set<string>();
 
@@ -106,14 +106,14 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
 
         for (const id of ids) if (!answered.has(id)) answers.missing(id);
 
-        answers.end();
+        answers.flush();
       }
 
       keepOpen();
 
       return {
-        objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${BYTE[o.type]}`).join(""), "latin1")), page.length),
-        ids: (oids) => verdictsOf(walk.reached(packed(oids)), oids.length),
+        objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${OBJECT_TYPE_CODE[o.type]}`).join(""), "latin1")), page.length),
+        ids: (oids) => verdictsOf(walk.reached(packIds(oids)), oids.length),
         // The work read last, once gc has asked every page: the core counts each verdict too.
         close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
       };

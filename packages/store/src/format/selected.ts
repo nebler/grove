@@ -6,7 +6,7 @@ import { type Db } from "../db.js";
 import { chunks } from "../sql.js";
 import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import { Answers, packed, unpacked } from "./reached.js";
+import { Answers, packIds, unpackIds } from "./walk-wire.js";
 import { decompress } from "./zlib.js";
 
 /**
@@ -56,14 +56,14 @@ const ID = /^[0-9a-f]{40}$/;
  */
 async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags", answers: Answers) {
   if (ask === "tagRefs") {
-    for await (const page of d.refPages("refs/tags/")) walk.page(packed(page.map((r) => r.oid)), false);
+    for await (const page of d.refPages("refs/tags/")) walk.page(packIds(page.map((r) => r.oid)), false);
 
-    walk.page(packed([]), true);
+    walk.page(packIds([]), true);
 
     return;
   }
 
-  const ids = unpacked(walk.ids());
+  const ids = unpackIds(walk.ids());
 
   if (ask === "expand") {
     // Older stores may still hold invalid parent rows. The walk reads each commit's parents
@@ -78,14 +78,14 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
 
       if (page.length < ANCESTOR_PAGE_IDS) continue;
 
-      if (held.length) walk.page(packed(held), false);
+      if (held.length) walk.page(packIds(held), false);
 
       [held, page] = [page, []];
     }
 
-    if (page.length && held.length) walk.page(packed(held), false);
+    if (page.length && held.length) walk.page(packIds(held), false);
 
-    walk.page(packed(page.length ? page : held), true);
+    walk.page(packIds(page.length ? page : held), true);
 
     return;
   }
@@ -108,14 +108,14 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
 
   for (const id of ids) if (!answered.has(id)) answers.missing(id);
 
-  answers.end();
+  answers.flush();
 }
 
 /** The entries a plan's step handed out: an id and its base, or zeros for none, each. */
 function entriesOf(packedEntries: Uint8Array): Entry[] {
   const out: Entry[] = [];
 
-  for (const [oid = "", base = ""] of chunks(unpacked(packedEntries), 2)) out.push({ oid, base: base === NO_BASE ? undefined : base });
+  for (const [oid = "", base = ""] of chunks(unpackIds(packedEntries), 2)) out.push({ oid, base: base === NO_BASE ? undefined : base });
 
   return out;
 }
@@ -123,7 +123,7 @@ function entriesOf(packedEntries: Uint8Array): Entry[] {
 /** Plans the fetch before writing its header. The pack stream owns the plan after handoff. */
 export function rustSelected(newSelect: NewSelect, counted?: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
-    const walk = newSelect({ maxBytes }, packed(wants), packed(common), includeTag);
+    const walk = newSelect({ maxBytes }, packIds(wants), packIds(common), includeTag);
     // What is to be freed: the selection, then the plan made of it (which takes it), or nothing
     // once closed.
     let open: SelectWalk | PlanWalk | undefined = walk;
@@ -167,7 +167,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
 
         if (ask === "wait") throw new Error("the plan waits, though every base it asked was answered");
 
-        const ids = unpacked(plan.ids());
+        const ids = unpackIds(plan.ids());
         const bases = await d.deltaBases(ids);
 
         plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? NO_BASE)).join(""), "latin1"));

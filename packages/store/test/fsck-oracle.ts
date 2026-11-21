@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { type SpecialFile, addon, hashObject } from "../src/format/addon.js";
 import type { ObjectType } from "../src/format/objects.js";
-import { Answers, packed } from "../src/format/reached.js";
+import { Answers, packIds } from "../src/format/walk-wire.js";
 import { TYPE_NUM } from "../src/format/pack.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -143,13 +143,13 @@ export function objectProblem(type: ObjectType, data: Buffer): string | null {
   const walk = new addon.CheckWalk({ maxBytes: 64 << 20 });
 
   try {
-    walk.root(packed([oid]), type);
+    walk.root(packIds([oid]), type);
     walk.step(1);
 
     const answers = new Answers(walk);
 
     answers.body(oid, type, data);
-    answers.end();
+    answers.flush();
 
     if (walk.step(1) !== "settled") return null;
 
@@ -167,19 +167,19 @@ export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | nu
   const walk = new addon.CheckWalk({ maxBytes: 64 << 20 });
 
   try {
-    walk.root(packed([root]));
+    walk.root(packIds([root]));
     walk.step(1);
 
     const answers = new Answers(walk);
 
     answers.body(root, "tree", body);
-    answers.end();
+    answers.flush();
     walk.step(1);
     answers.blob(oid);
-    answers.end();
+    answers.flush();
     walk.step(1);
 
-    return walk.judge(packed([oid]), kind, blob);
+    return walk.judge(packIds([oid]), kind, blob);
   } finally {
     walk.close();
   }
