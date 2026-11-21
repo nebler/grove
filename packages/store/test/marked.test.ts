@@ -11,7 +11,7 @@ import { addon, hashObject, walksOf } from "../src/format/addon.js";
 import { GC_WALK_BYTES, type Mark, mark, rustMark } from "../src/format/marked.js";
 import type { ObjectType } from "../src/format/objects.js";
 import type { NewWalk } from "../src/format/reached.js";
-import { collectGarbage } from "../src/gc.js";
+import { MOVE_ROWS, collectGarbage } from "../src/gc.js";
 import type { Log } from "../src/seams.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { type GcOutcome, Repository } from "../src/repository.js";
@@ -530,6 +530,40 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     assert.deepEqual({ refused, warned }, { refused: [true, "walk.too_large", "the walk would hold over 4096 bytes"], warned: [] });
     assert.equal(GC_WALK_BYTES, 256 << 20);
   });
+});
+
+it("refuses a plan past its cap after paging, and a retry with room collects", async () => {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+
+  await repo.commit({ changes: { live: "keep this" }, message: "initial" });
+
+  for (let i = 0; i <= MOVE_ROWS; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
+
+  await sql.execute("INSERT INTO meta (k, v) VALUES ('gcNeeded', '1')");
+
+  const before = await dump(sql);
+  const pageLengths: number[] = [];
+  const measured: Sql = {
+    execute: async <R extends Row>(query: string, ...params: SqlValue[]): Promise<R[]> => {
+      const rows = await sql.execute<R>(query, ...params);
+
+      if (query.startsWith("SELECT oid AS k, oid, size, type FROM objects")) pageLengths.push(rows.length);
+
+      return rows;
+    },
+    transaction: (fn) => sql.transaction(fn),
+  };
+
+  const { log } = kept();
+
+  await assert.rejects(collectGarbage(measured, log, rust(), MOVE_ROWS * 28 + 256), LimitError);
+  assert.deepEqual(pageLengths, [MOVE_ROWS, 4]);
+  assert.deepEqual(await dump(sql), before);
+
+  const { deleted, reachable } = await collectGarbage(sql, log, rust());
+
+  assert.deepEqual({ deleted, reachable, needsGc: await repo.needsGc() }, { deleted: MOVE_ROWS + 1, reachable: 3, needsGc: false });
 });
 
 describe("a gc whose marking fails writes nothing: no row deleted, none out of quarantine, the \"gc needed\" mark as it was, nothing logged, and the marking's error thrown as it is", () => {

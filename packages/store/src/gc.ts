@@ -68,6 +68,8 @@ class GcPlan {
   deleted = 0;
   #bytes = 0;
 
+  constructor(readonly maxBytes: number) {}
+
   add(side: "dead" | "live", rows: Row[]) {
     if (!rows.length) return;
 
@@ -75,7 +77,7 @@ class GcPlan {
 
     this.#bytes += rows.length * (ID_BYTES + (dead ? 8 : 0)) + 256;
 
-    if (this.#bytes > PLAN_BYTES) throw new LimitError(`gc's pending changes are over ${PLAN_BYTES / 2 ** 20} MiB`);
+    if (this.#bytes > this.maxBytes) throw new LimitError(`gc's pending changes are over ${this.maxBytes / 2 ** 20} MiB`);
 
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
@@ -96,9 +98,9 @@ function ids(packed: Buffer): string[] {
   return out;
 }
 
-async function mark(sql: Sql, d: Db, chosen: Mark): Promise<GcPlan> {
+async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
   const marking: Marking = await chosen(d);
-  const plan = new GcPlan();
+  const plan = new GcPlan(maxPlanBytes);
 
   try {
     for await (const page of pages(sql, PAGES.objects)) {
@@ -170,10 +172,10 @@ async function quarantine(d: Db, oids: string[]) {
 }
 
 /** Collects unreachable objects while the caller holds the repository lock alone. */
-export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark): Promise<GcResult> {
+export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark, maxPlanBytes = PLAN_BYTES): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  const { reachable, deleted, dead, live } = await mark(sql, d, chosen);
+  const { reachable, deleted, dead, live } = await mark(sql, d, chosen, maxPlanBytes);
 
   for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 

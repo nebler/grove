@@ -163,7 +163,8 @@ clone whose request fails starts over once, on a new incarnation.
    Rust core's `walk::Reach` over everything and its `mark`). A marking that fails (a commit, tree
    or tag it cannot read; the walk past 256 MiB; a stored commit, tree or tag that trees name only
    as a file, which the walk never reads) stops gc here, before its first write: the database is as
-   it was, the `gcNeeded` mark included ([development.md](development.md)).
+   it was, the `gcNeeded` mark included ([development.md](development.md)). GC also refuses
+   before writing if its separate plan of pending changes exceeds 256 MiB.
 2. Put the dead back into quarantine.
 3. Take the live objects in quarantine out of it.
 4. Delete the dead, 500 or 32 MiB a transaction, from every table.
