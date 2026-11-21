@@ -355,6 +355,8 @@ into 15 separate file-backed `node:sqlite` repositories in a fresh child process
 | `3072` (default 3 GiB) | 5 | 91 MiB | 1,307 MiB | 15 / 0 | 3,862 ms |
 | `1056` (2 × push) | 2 | 91 MiB | 824 MiB | 15 / 0 | 3,669 ms |
 
+The `1056` MiB budget is for measurement only. The server requires at least 1,072 MiB.
+
 ## Earlier runs
 
 The runs that decided the fixes, kept with their numbers.
