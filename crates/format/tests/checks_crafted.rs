@@ -1896,3 +1896,22 @@ fn a_gitattributes_after_a_backslash_is_not_one_though_a_gitmodules_or_git_there
     assert!(is_dot_gitmodules(b"a\\.gitmodules"));
     assert!(is_dot_git(b"a\\.git"));
 }
+
+#[test]
+fn a_v1_negotiation_whose_first_packet_is_cut_short_is_the_end_of_the_input_as_git_reads_it() {
+    let want = format!("want {A}\n");
+    let cut = [&body(&[&want, "F"])[..], b"0009do"].concat();
+    let read = read_v1(&cut, ANY).unwrap();
+
+    assert_eq!(
+        (read.request.negotiation, read.end, read.spent),
+        (
+            Negotiation::Absent,
+            60,
+            Bound {
+                lines: 3,
+                bytes: 63
+            }
+        )
+    );
+}

@@ -699,7 +699,7 @@ fn lines_of(
     Ok((lines, counted))
 }
 
-fn ends_input(refused: &Refused, body: &[u8], start: usize) -> bool {
+fn a_first_packet_cut_short_ends_the_input(refused: &Refused, body: &[u8], start: usize) -> bool {
     if let BodyError::Pkt(PktError::Truncated { at }) = refused.error {
         at == start && pktline::cut_short(body, start)
     } else {
@@ -723,7 +723,7 @@ pub fn read_push(body: &[u8], bound: Bound) -> Result<Body<Vec<Command<'_>>>, Re
 pub fn read_v2(body: &[u8], bound: Bound) -> Result<Body<V2<'_>>, Refused> {
     let (lines, spent) = match lines_of(body, 0, bound, Until::Flush) {
         Ok(read) => read,
-        Err(refused) if ends_input(&refused, body, 0) => {
+        Err(refused) if a_first_packet_cut_short_ends_the_input(&refused, body, 0) => {
             return Ok(Body {
                 request: V2::End,
                 end: body.len(),
@@ -759,7 +759,7 @@ pub fn read_v1(body: &[u8], bound: Bound) -> Result<Body<V1<'_>>, Refused> {
 
         match lines_of(body, wants.end, left, Until::PacketOr(is_done)) {
             Ok(read) => read,
-            Err(r) if ends_input(&r, body, wants.end) => (
+            Err(r) if a_first_packet_cut_short_ends_the_input(&r, body, wants.end) => (
                 Lines {
                     end: body.len(),
                     ..none()
