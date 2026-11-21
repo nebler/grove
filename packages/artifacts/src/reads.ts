@@ -4,7 +4,7 @@
 // no ref has reached (a refused push's objects in quarantine, a fork's dropped branches), so
 // these do too.
 import { isUtf8 } from "node:buffer";
-import { type CommitInfo, LimitError, type Repository, type TreeEntry } from "grove-store";
+import { BusyError, type CommitInfo, LimitError, type Repository, type TreeEntry } from "grove-store";
 import { fail } from "./errors.js";
 import type { CheckedLog, FileArgs } from "./input.js";
 
@@ -127,6 +127,8 @@ async function reading<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (e) {
+    if (e instanceof BusyError) fail("UPSTREAM_UNAVAILABLE", e.message);
+
     if (e instanceof LimitError) fail("MEMORY_LIMIT", `cannot be buffered safely: ${e.message.slice(0, 200)}`);
 
     throw e;

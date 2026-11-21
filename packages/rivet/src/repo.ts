@@ -6,10 +6,11 @@ import {
   readFile, readLog, readTree, refMoves,
 } from "grove-artifacts";
 import {
-  type Access, type CommitInput, LimitError, type RefMove, Repository, type Sql, gitHttp,
+  type Access, BusyError, type CommitInput, LimitError, type RefMove, Repository, type Sql, gitHttp,
 } from "grove-store";
 import { actor } from "rivetkit";
 import { db } from "rivetkit/db";
+import { admission } from "./admission.js";
 import { action } from "./errors.js";
 import { actorLog } from "./log.js";
 import type { registry } from "./registry.js";
@@ -40,7 +41,7 @@ function repoOf(c: Ctx): Repository {
   if (!c.vars.repo) {
     const log = actorLog(c.key);
 
-    c.vars.repo = new Repository(c.db, { log, limits: LIMITS, hooks: pauseHooks(c.vars, log) });
+    c.vars.repo = new Repository(c.db, { log, limits: LIMITS, hooks: pauseHooks(c.vars, log), admission });
   }
 
   return c.vars.repo;
@@ -75,7 +76,7 @@ export const repo = actor({
     checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
     await gcIfNeeded(c, repoOf(c), GC_SOON_MS);
   },
-  onRequest: async (c, req) => {
+  onRequest: async (c, req): Promise<Response> => {
     const url = new URL(req.url);
 
     const [ns = "", id = ""] = c.key;
@@ -83,11 +84,21 @@ export const repo = actor({
     // A fork past Rivet's depth is a clone: the new repo (/clone) pulls the source's bundle
     // (/bundle). Only Rivet's gateway, which takes the engine's token, reaches these paths: the
     // front door forwards git's paths alone.
-    if (url.pathname.endsWith("/bundle")) return new Response(streamOf(await repoOf(c).bundle()));
+    if (url.pathname.endsWith("/bundle")) {
+      try {
+        return new Response(streamOf(await repoOf(c).bundle()));
+      } catch (e) {
+        if (e instanceof BusyError) return new Response(e.message, { status: 503 });
+
+        throw e;
+      }
+    }
 
     if (url.pathname.endsWith("/clone")) {
       const from = url.searchParams.get("from") ?? "";
       const res = await c.client<typeof registry>().repo.get([ns, from]).fetch("/bundle");
+
+      if (res.status === 503) return new Response(await res.text(), { status: 503 });
 
       if (!res.ok || !res.body) throw new Error(`bundle of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
 
@@ -95,6 +106,10 @@ export const repo = actor({
         // Reading it stops at the cap, which cancels the source's stream and frees its share.
         await repoOf(c).unbundle(res.body);
       } catch (e) {
+        await res.body.cancel().catch(() => undefined);
+
+        if (e instanceof BusyError) return new Response(e.message, { status: 503 });
+
         if (e instanceof LimitError) return new Response(e.message, { status: 413 });
 
         throw e;

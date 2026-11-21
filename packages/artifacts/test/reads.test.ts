@@ -2,10 +2,12 @@
 // commit fsck would refuse, the edges of log's options). The rest is in scripts/e2e.sh, against git.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { LimitError } from "grove-store";
-import { checkHash, fileArgs, logOpts } from "../src/input.js";
+import { BusyError, LimitError } from "grove-store";
+import { toArtifactsError } from "../src/errors.js";
+import { forkRepo } from "../src/flows.js";
+import { checkHash, fileArgs, forkOpts, logOpts } from "../src/input.js";
 import { BINARY, TEXT, commitMetadata, contentType, readBlob, readCommit, readTree, treeEntry } from "../src/reads.js";
-import { code } from "./fake-host.js";
+import { code, withSource } from "./fake-host.js";
 
 const commit = (author: string, message = "m\n") => ({ oid: "a".repeat(40), tree: "b".repeat(40), parents: [], author, committer: author, message });
 
@@ -56,6 +58,28 @@ describe("reads", () => {
 
     await assert.rejects(readBlob(tooLarge, "a".repeat(40)), { ...code("MEMORY_LIMIT"), numericCode: 10402 });
     await assert.rejects(readBlob({ ...none, readBlob: () => Promise.reject(broken) }, "a".repeat(40)), (e) => e === broken);
+  });
+
+  it("maps admission overload (BusyError) to UPSTREAM_UNAVAILABLE (10401) across errors, reads, and clone forks", async () => {
+    const busy = new BusyError();
+    const mapped = toArtifactsError(busy);
+
+    assert.deepEqual({ code: mapped.code, numericCode: mapped.numericCode, message: mapped.message }, {
+      code: "UPSTREAM_UNAVAILABLE",
+      numericCode: 10401,
+      message: "server busy, try again",
+    });
+
+    const busyReader = { ...none, readBlob: () => Promise.reject(busy) };
+
+    await assert.rejects(readBlob(busyReader, "a".repeat(40)), { ...code("UPSTREAM_UNAVAILABLE"), numericCode: 10401 });
+
+    const { ns, host, src } = await withSource();
+
+    host.depth.set((await ns.get("src")).id, host.maxDepth);
+    host.clone = () => Promise.reject(busy);
+    void src;
+    await assert.rejects(forkRepo(ns, host, "default", "src", "busy-fork", forkOpts({})), { ...code("UPSTREAM_UNAVAILABLE"), numericCode: 10401 });
   });
 
   it("readCommit and readTree: null for a missing object, INTERNAL_ERROR for one of another type, and the object itself is not read then", async () => {

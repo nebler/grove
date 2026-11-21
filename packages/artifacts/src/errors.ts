@@ -1,6 +1,6 @@
 // Cloudflare Artifacts' errors: a string code and its number, in one table.
 // https://developers.cloudflare.com/artifacts/api/errors/
-import { InputError, LimitError, NotFoundError } from "grove-store";
+import { BusyError, InputError, LimitError, NotFoundError } from "grove-store";
 
 const NUMERIC = {
   INVALID_INPUT: 10100,
@@ -49,6 +49,8 @@ export function toArtifactsError(e: Error): ArtifactsError {
   if (e instanceof ArtifactsError) return e;
 
   const message = e.message.slice(0, 300);
+
+  if (e instanceof BusyError) return new ArtifactsError("UPSTREAM_UNAVAILABLE", message);
 
   if (e instanceof LimitError || e instanceof InputError) return new ArtifactsError("INVALID_INPUT", message);
 

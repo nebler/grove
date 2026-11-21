@@ -4,7 +4,7 @@ import {
   type CreateOpts, type ForkOpts, type ForkPolicy, type ListOpts, Namespace, type RepoHost, checkName, checkScope, checkText, checkTtl,
   createOpts, createRepo, createResult, deleteRepo, finishDeletes, forkOpts, forkRepo, listOpts, listResult, repoInfo,
 } from "grove-artifacts";
-import { LimitError, type Sql } from "grove-store";
+import { BusyError, LimitError, type Sql } from "grove-store";
 import { RivetError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
@@ -45,7 +45,14 @@ interface RepoHandle {
  * "overloaded" to one of the clone's writes and closed the actor. The make then failed whole: its
  * repo was destroyed and its name freed, so it is safe to start over on a new incarnation.
  */
-class CloneFailed extends Error {}
+class CloneFailed extends Error {
+  constructor(
+    message: string,
+    readonly busy = false,
+  ) {
+    super(message);
+  }
+}
 
 /** Rivet as the host: repo actors keyed [namespace, incarnation id]. */
 function rivetHost(repos: RepoActors, ns: string): RepoHost {
@@ -85,6 +92,8 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
       });
 
       if (res.status === 413) throw new LimitError(await res.text());
+
+      if (res.status === 503) throw new CloneFailed(`clone of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`, true);
 
       if (!res.ok) throw new CloneFailed(`clone of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
 
@@ -148,8 +157,14 @@ export const namespace = actor({
       } catch (e) {
         if (!(e instanceof CloneFailed)) throw e;
 
-        // Started over once, on a new incarnation.
-        f = await fork();
+        try {
+          // Started over once, on a new incarnation.
+          f = await fork();
+        } catch (retry) {
+          if (retry instanceof CloneFailed && retry.busy) throw new BusyError(retry.message);
+
+          throw retry;
+        }
       }
 
       return { ...createResult(f.repo, f.token, remote(c, f.repo.name)), forkedFrom: source, mode: f.mode, forkMs: f.forkMs };

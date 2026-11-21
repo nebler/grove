@@ -12,6 +12,7 @@ import {
 import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
+import { admission } from "./admission.js";
 import { actorLog } from "./log.js";
 import { GC_SOON_MS, announce, gcIfNeeded, runGc } from "./upkeep.js";
 
@@ -70,7 +71,7 @@ interface Vars {
 }
 
 function repoOf(c: { db: Sql; vars: Vars; key: string[] }): Repository {
-  c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: LIMITS });
+  c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: LIMITS, admission });
 
   return c.vars.repo;
 }
