@@ -100,8 +100,8 @@ export function parseCommit(data: Uint8Array): Commit {
   while (lines[lineIndex]?.startsWith("parent ") === true) c.parents.push(copyObjectIdFromBytes("parent ".length));
 
   for (const line of lines.slice(lineIndex)) {
-    if (!c.author && line.startsWith("author ")) c.author = text(line.slice(7));
-    else if (!c.committer && line.startsWith("committer ")) c.committer = text(line.slice(10));
+    if (!c.author && line.startsWith("author ")) c.author = text(line.slice("author ".length));
+    else if (!c.committer && line.startsWith("committer ")) c.committer = text(line.slice("committer ".length));
   }
 
   return c;

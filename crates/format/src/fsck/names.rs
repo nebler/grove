@@ -133,7 +133,7 @@ fn strip_folded<'a>(name: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
 const SHORT_NAME_LEN: usize = 8;
 const SHORT_NAME_PREFIX_LEN: usize = 6;
 const FIRST_SHORT_NAMES_OF_A_PREFIX: std::ops::RangeInclusive<u8> = b'1'..=b'4';
-const HASHED_SHORT_NAMES: std::ops::RangeInclusive<u8> = b'1'..=b'9';
+const FIRST_DIGIT_AFTER_THE_TILDE: std::ops::RangeInclusive<u8> = b'1'..=b'9';
 
 fn is_ntfs_dot(name: &[u8], word: &[u8], hash: &[u8; SHORT_NAME_PREFIX_LEN]) -> bool {
     if let [b'.', rest @ ..] = name
@@ -175,7 +175,7 @@ fn is_hashed_short_name(name: &[u8], hash: &[u8; SHORT_NAME_PREFIX_LEN]) -> bool
             #[expect(clippy::arithmetic_side_effects, reason = "i is under 8")]
             let digit = i + 1;
 
-            if !HASHED_SHORT_NAMES.contains(&at(name, digit)) {
+            if !FIRST_DIGIT_AFTER_THE_TILDE.contains(&at(name, digit)) {
                 return false;
             }
 

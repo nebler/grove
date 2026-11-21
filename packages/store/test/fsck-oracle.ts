@@ -1,9 +1,8 @@
-import type { WalkBodyType } from "../src/format/objects.js";
 import { cpSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { type SpecialFile, addon, hashObject } from "../src/format/addon.js";
-import type { ObjectType } from "../src/format/objects.js";
+import type { ObjectType, WalkBodyType } from "../src/format/objects.js";
 import { Answers, packIds } from "../src/format/walk-wire.js";
 import { TYPE_NUM } from "../src/format/pack.js";
 import { Repository } from "../src/repository.js";

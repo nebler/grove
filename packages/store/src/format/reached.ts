@@ -42,7 +42,7 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
           answered.add(oid);
         }
 
-        const overBudget = found[firstOverBudget];
+        const overBudget = firstOverBudget === -1 ? undefined : found[firstOverBudget];
 
         if (overBudget) answers.spent(overBudget.oid);
         else for (const id of ids) if (!answered.has(id)) answers.missing(id);
