@@ -93,7 +93,7 @@ returns a body only if it fits what the meter has left and the method charges it
 and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Checks`, `format/checked.ts`), and a fetch reads each commit once and bounds its
-negotiation once (`walkCommits`, `select.ts`). Public methods check their arguments (lengths, counts,
+negotiation once (`format/reached.ts`). Public methods check their arguments (lengths, counts,
 safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
 (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
 (`limits.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"
@@ -108,7 +108,7 @@ memory, refused before it is trusted".
 | `deltas` | oid, base, delta, compressed | the delta an object was pushed as, so a fetch can send it as one; apart from `objects` so walks don't page through deltas |
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | objects no ref move has checked (invariant 1) |
-| `parents` | commit, parent | a clone names its whole history in one recursive query instead of a query per level |
+| `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query |
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy` |
 
@@ -134,7 +134,7 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
 2. `fetch`: `repo.have` (`select.ts`, `commonCommits`) finds which haves a ref reaches.
 3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`), choose the objects
-   (`selectObjects`: the commits the client lacks, walked down to where they meet its history, then
+   (`format/selected.ts`: the commits the client lacks, walked down to where they meet its history, then
    the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
    each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query for the
    objects and one for the deltas bring the small ones' bytes, the larger are read 8 MiB a query.

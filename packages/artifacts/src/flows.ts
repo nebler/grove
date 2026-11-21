@@ -15,7 +15,7 @@ export type ForkOutcome = "forked" | "too-deep";
 /** The work only a host can do on a repo's database, addressed by its incarnation's id. Each id is made once, by one runner. */
 export interface RepoHost {
   /** Makes the empty database of `id`, with its settings. */
-  init(id: string, opts: { defaultBranch: string; readOnly: boolean }): Promise<void>;
+  init(id: string, opts: { defaultBranch: string; readOnly: boolean; inheritedDefault?: boolean }): Promise<void>;
   /**
    * Forks `from`'s database into `to`'s, then applies `policy` (`applyForkPolicy`) before it
    * resolves. "too-deep": the host refuses to fork this one, and nothing was made; it gets cloned.
@@ -113,7 +113,7 @@ export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: st
 
     if ((await host.fork(src.id, o.id, policy)) === "forked") return { mode: "fork" as const, forkMs: Math.round(performance.now() - started) };
 
-    await host.init(o.id, { defaultBranch: src.default_branch, readOnly: false });
+    await host.init(o.id, { defaultBranch: src.default_branch, readOnly: false, inheritedDefault: true });
 
     try {
       await host.clone(src.id, o.id, policy);

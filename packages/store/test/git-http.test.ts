@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import { FLUSH, pkt } from "../src/format/requests.js";
 import { type Access, type GitHttpResult, gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -196,6 +197,83 @@ describe("gitHttp, with git as the client", () => {
     assert.match(String(plain[1]), /unpack push is over the limit of 1 MiB\n[0-9a-f]{4}ng refs\/heads\/big push is over the limit of 1 MiB\n/);
     assert.deepEqual(zipped, plain);
     assert.deepEqual(bomb, plain);
+  });
+
+  it("reports a long ref's refusal to a real git client", async () => {
+    const git = new Git("reftable");
+
+    const fake = new class extends Repository {
+      override async receive(_pack: Buffer, moves: Parameters<Repository["receive"]>[1]) {
+        return {
+          unpack: "ok",
+          results: moves.map(({ name }) => ({ name, ok: false as const, reason: "ref denied " + "é".repeat(100) })),
+          moved: [],
+        };
+      }
+    }(memorySql());
+
+    const front = createServer((req, res) => {
+      void requestOf(req, `http://${req.headers.host}`)
+        .then((request) => gitHttp(fake, request, { read: true, write: true }))
+        .then((result) => answer(res, result))
+        .catch(() => res.writeHead(500).end());
+    });
+
+    try {
+      git.commit("root");
+      await fake.init({ defaultBranch: "main" });
+      await new Promise<void>((listen) => front.listen(0, "127.0.0.1", listen));
+
+      // SAFETY: the server listens on a TCP port.
+      const { port } = front.address() as AddressInfo;
+      const long = "refs/heads/" + "x".repeat(65_395);
+
+      const output = await git.runAsync("push", `http://127.0.0.1:${port}/repo.git`, "HEAD:refs/heads/first", `HEAD:${long}`)
+        .then(() => "", (e: Error) => e.message.split("\n").slice(1).join("\n"));
+
+      assert.equal(output.split("\n").filter((line) => line.includes("(ref denied ")).length, 2, output.slice(-250));
+      assert.equal(output.includes("remote failed to report status"), false);
+    } finally {
+      await new Promise((closed) => front.close(closed));
+      git.remove();
+    }
+  });
+
+  it("fits a refused ref and reason in a single well-formed report pkt-line", async () => {
+    const fake = new class extends Repository {
+      override async receive(_pack: Buffer, moves: Parameters<Repository["receive"]>[1]) {
+        return {
+          unpack: "refused\r\npack",
+          results: moves.map(({ name }) => ({ name, ok: false as const, reason: "bad\r\n" + "é".repeat(100) })),
+          moved: [],
+        };
+      }
+    }(memorySql());
+
+    await fake.init({ defaultBranch: "main" });
+
+    const name = "refs/heads/" + "x".repeat(65_421) + "\r\nend";
+
+    const command = Buffer.from(`fff3${"0".repeat(40)} ${"1".repeat(40)} ${name}`);
+
+    const request = new Request("http://x/ns/repo.git/git-receive-pack", {
+      method: "POST", body: new Uint8Array(Buffer.concat([command, pkt(`${"0".repeat(40)} ${"1".repeat(40)} refs/heads/line\r\nbreak`), FLUSH])),
+    });
+
+    const { response } = await gitHttp(fake, request, { read: true, write: true });
+    const body = Buffer.from(await response.arrayBuffer());
+    const unpackEnd = Number.parseInt(body.toString("ascii", 0, 4), 16);
+    const statusEnd = unpackEnd + Number.parseInt(body.toString("ascii", unpackEnd, unpackEnd + 4), 16);
+
+    assert.equal(response.status, 200);
+    assert.equal(body.toString("utf8", 4, unpackEnd), "unpack refused  pack\n");
+    const safeName = name.replace(/[\r\n]/g, "?");
+
+    assert.equal(body.toString("utf8", unpackEnd + 4, statusEnd), `ng ${safeName} bad  ${"é".repeat(34)}\n`);
+    const lastEnd = statusEnd + Number.parseInt(body.toString("ascii", statusEnd, statusEnd + 4), 16);
+
+    assert.equal(body.toString("utf8", statusEnd + 4, lastEnd), `ng refs/heads/line??break bad  ${"é".repeat(100)}\n`);
+    assert.deepEqual(body.subarray(lastEnd), FLUSH);
   });
 
   it("refuses a read-only repository's push with 403", async () => {

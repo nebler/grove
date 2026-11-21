@@ -313,6 +313,54 @@ impl CheckWalk {
         })
     }
 
+    /// The number of parent rows the store must budget before publishing a whole root.
+    #[napi]
+    pub fn parent_count(&self, env: Env) -> Result<JsNumber> {
+        unwound(env, || {
+            let mut state = self.entered(env)?;
+            let called = refusing(&mut state, |check| {
+                let len = check.parent_count().map_err(Refusal::Walk)?;
+
+                u32::try_from(len).map_err(|_| Refusal::Addon(Fault::OutOfMemory))
+            });
+
+            env.create_uint32(self.answer_of(env, &mut state, called)?)
+        })
+    }
+
+    /// A page of parent rows, two packed ids each.
+    #[napi]
+    pub fn parents(&self, env: Env, start: f64, limit: f64) -> Result<JsTypedArray> {
+        unwound(env, || {
+            let start = size(start, "start").map_err(|e| thrown(env, &e))?;
+            let limit = size(limit, "limit").map_err(|e| thrown(env, &e))?;
+            let mut state = self.entered(env)?;
+            let called = refusing(&mut state, |check| {
+                let parents = check.parents(start, limit).map_err(Refusal::Walk)?;
+                let bytes = parents
+                    .len()
+                    .checked_mul(2 * ID_HEX)
+                    .ok_or(Refusal::Addon(Fault::OutOfMemory))?;
+                let mut packed = Vec::new();
+
+                packed
+                    .try_reserve_exact(bytes)
+                    .map_err(|_| Refusal::Addon(Fault::OutOfMemory))?;
+                for pair in parents {
+                    let (commit, parent) = pair.map_err(Refusal::Walk)?;
+
+                    packed.extend_from_slice(&commit.hex());
+                    packed.extend_from_slice(&parent.hex());
+                }
+
+                Ok(packed)
+            });
+            let packed = self.answer_of(env, &mut state, called)?;
+
+            bytes(env, packed)
+        })
+    }
+
     /// For each of `ids` (packed), whether the settled root reached it: a byte each, 1 or 0.
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {

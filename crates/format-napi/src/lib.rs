@@ -180,24 +180,10 @@ mod tests {
 
     #[test]
     fn what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked() {
-        use grove_format::object::hash;
-        use grove_format::pack::{Entry, Writer};
-
-        // A pack of one blob, "x\n".
-        let z = grove_format::zlib::deflate(b"x\n").unwrap();
-        let (mut writer, header) = Writer::new(1, false);
-        let entry = Entry::Whole {
-            id: hash(ObjectType::Blob, b"x\n"),
-            kind: ObjectType::Blob,
-            size: 2,
-            z: &z,
-        };
-        let pack = [
-            &header[..],
-            &writer.entry(&entry).unwrap().parts().concat(),
-            &writer.finish().unwrap(),
-        ]
-        .concat();
+        // git pack-objects --stdout, given the id of the blob "x\n".
+        let pack = b"PACK\x00\x00\x00\x02\x00\x00\x00\x01\x32\x78\x9c\xab\xe0\x02\
+                     \x00\x00\xfc\x00\x83\xa8\xf3\xdc\xb1\xb2\xe0\x2a\x06\x2d\x2d\
+                     \x2c\x13\xb4\x28\xae\x78\x9e\x23\x79\x5c";
         let wide = Limits {
             max_pack_bytes: usize::MAX,
             max_object_bytes: usize::MAX,
@@ -211,14 +197,14 @@ mod tests {
             |_: &mut Ingest| -> StdResult<(), Failed<&str>> { Err(Failed::Handing("no room")) },
             |_: &mut Ingest| -> StdResult<(), Failed<&str>> { panic!("on purpose") },
         ] {
-            let mut state = State::Open(Ingest::new(&pack, wide));
+            let mut state = State::Open(Ingest::new(pack, wide));
             let mut charged = 0;
             let first: Called<(), &str> = guarded(&mut state, &mut charged, lose);
 
             seen.push((charged, matches!(state, State::Poisoned)));
 
             // Reopened, the first call reads the blob and the second loses or panics.
-            state = State::Open(Ingest::new(&pack, wide));
+            state = State::Open(Ingest::new(pack, wide));
             charged = 0;
 
             let read: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
@@ -247,60 +233,48 @@ mod tests {
     #[test]
     fn what_javascript_is_told_of_a_batchs_objects_is_made_without_an_allocation() {
         use grove_format::object::hash;
-        use grove_format::pack::{Entry, Writer};
-        use grove_format::zlib::deflate;
+        use grove_format::pack::{Arrival, Content, Ingested, StoredDelta};
         use grove_format_alloc_tests::counting;
 
-        // 200 blobs, a commit, and a delta that makes "hello, world" of the blob "hello".
-        let blobs: Vec<Vec<u8>> = (0..200).map(|i| format!("{i}\n").into_bytes()).collect();
-        let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n".to_vec();
-        let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
-        let mut wholes: Vec<(ObjectType, &[u8])> = vec![(ObjectType::Commit, &commit)];
+        // Only the object metadata reaches told. Packed bytes are moved separately.
+        let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n";
+        let mut objects = vec![Ingested {
+            id: hash(ObjectType::Commit, commit),
+            size: commit.len(),
+            z: Vec::new(),
+            arrival: Arrival::Whole,
+            content: Content::Commit(commit.to_vec()),
+        }];
 
-        wholes.extend(blobs.iter().map(|b| (ObjectType::Blob, b.as_slice())));
-        wholes.push((ObjectType::Blob, b"hello"));
-
-        let zs: Vec<Vec<u8>> = wholes.iter().map(|(_, d)| deflate(d).unwrap()).collect();
-        let delta_z = deflate(&delta).unwrap();
-        let mut entries: Vec<Entry<'_>> = wholes
-            .iter()
-            .zip(&zs)
-            .map(|((kind, d), z)| Entry::Whole {
-                id: hash(*kind, d),
-                kind: *kind,
-                size: d.len(),
-                z,
-            })
-            .collect();
-
-        entries.push(Entry::Delta {
-            id: hash(ObjectType::Blob, b"hello, world"),
-            base: hash(ObjectType::Blob, b"hello"),
-            size: delta.len(),
-            z: &delta_z,
-        });
-
-        let (mut writer, header) = Writer::new(203, false);
-        let mut pack = header.to_vec();
-
-        for e in &entries {
-            pack.extend(writer.entry(e).unwrap().parts().concat());
+        for body in (0..200)
+            .map(|i| format!("{i}\n"))
+            .chain([String::from("hello")])
+        {
+            objects.push(Ingested {
+                id: hash(ObjectType::Blob, body.as_bytes()),
+                size: body.len(),
+                z: Vec::new(),
+                arrival: Arrival::Whole,
+                content: Content::Blob,
+            });
         }
 
-        pack.extend(writer.finish().unwrap());
+        objects.push(Ingested {
+            id: hash(ObjectType::Blob, b"hello, world"),
+            size: 12,
+            z: Vec::new(),
+            arrival: Arrival::Delta(StoredDelta {
+                base: hash(ObjectType::Blob, b"hello"),
+                size: 12,
+                z: Vec::new(),
+            }),
+            content: Content::Blob,
+        });
 
-        let wide = Limits {
-            max_pack_bytes: usize::MAX,
-            max_object_bytes: usize::MAX,
-            max_objects: u32::MAX,
-            max_total_bytes: u64::MAX,
-            max_base_bytes: usize::MAX,
-        };
-        let batch = Ingest::new(&pack, wide).step(usize::MAX).unwrap();
         let (seen, count) = counting(|| {
             let mut seen = (0, 0, 0);
 
-            for o in &batch.objects {
+            for o in &objects {
                 let t = told(o).unwrap();
 
                 seen.0 += 1;
@@ -314,7 +288,7 @@ mod tests {
         // Every object told, the commit and the delta among them, and not a byte allocated.
         assert_eq!((seen, count.allocated), ((203, 1, 1), 0));
         assert_eq!(
-            told(&batch.objects[202]).unwrap(),
+            told(&objects[202]).unwrap(),
             Told {
                 id: *b"8c01d89ae06311834ee4b1fab2f0414d35f01102",
                 kind: "blob",

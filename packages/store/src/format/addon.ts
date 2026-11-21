@@ -142,6 +142,8 @@ export const checksOf =
       judge: (id, kind, blob) => rustCall(() => check.judge(id, kind, blob)),
       refusal: () => rustCall(() => check.refusal()),
       checked: () => rustCall(() => check.checked()),
+      parentCount: () => rustCall(() => check.parentCount()),
+      parents: (start, limit) => rustCall(() => check.parents(start, limit)),
       reached: (ids) => rustCall(() => check.reached(ids)),
       forget: () => rustCall(() => check.forget()),
       work: () => rustCall(() => check.work()),

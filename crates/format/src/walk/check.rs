@@ -1,112 +1,41 @@
-//! Whether everything a ref's new target reaches is there and well formed, before the ref moves:
-//! grove's first invariant (`docs/design.md`). It replaces the decision of `checkConnected` in
-//! `packages/store/src/connected.ts` (`walkGraph`, `visit`, `settle` and `nameProblem`), and
-//! gives each root the verdict that gives, in the same words.
+//! Checks that a ref's new target reaches a complete, well-formed graph before the ref moves
+//! (grove's first invariant in `docs/design.md`).
 //!
-//! Each object a root reaches is checked as a push checks it ([`crate::fsck::check`]), and each
-//! name in it is followed with the type the name says ([`names`](super::names)): a commit's tree
-//! is a tree and its parents commits, a tag's object what its `type` line says, a tree's
-//! directory a tree and its other entries blobs; a submodule's entry names nothing. An object
-//! that is missing, or of another type than its name says, refuses what names it. The walk stops
-//! at an object out of quarantine ([`Found::Whole`]): an earlier push found it whole, and
-//! nothing below it is read.
+//! The roots of one call share a graph so each object only needs one check. The walk follows
+//! each object's names with their required types. It stops at published objects because an
+//! earlier ref move proved them whole. It checks each blob named `.gitmodules` or
+//! `.gitattributes` once per name, even if that blob is already published. A tree's special
+//! file problem takes precedence over problems below the tree.
 //!
-//! A tree's entry named as git reads `.gitmodules` or `.gitattributes` ([`fsck::special_files`])
-//! makes its blob one to check as that file, whether or not it is new, as git's `fsck_finish`
-//! does: once the walk is over, before it settles, it hands out each such blob of the trees it
-//! read, with each name it has ([`CheckStep::Special`]); the driver answers each with the
-//! verdict the store keeps for it, or with its bytes, and keeps what [`Check::special`] says to
-//! keep ([`Keep`]: nothing for a verdict kept, no problem, or the problem found). A tree's
-//! special file with a problem is the tree's own problem, ahead of any problem below it in name
-//! order, as walkGraph sets it before it settles. Its text is `blob <id>: <problem>`, the
-//! problem as the store kept it or as [`fsck::check_special`] finds it.
+//! The driver calls [`Check::root`] for each proposed move. It gives a required type of
+//! [`ObjectType::Commit`] for branches. With a step size of one it can answer cached push
+//! objects at once, depth first and last name first. At [`CheckStep::Wait`] it looks up
+//! the remaining ids in batches. It charges each body before handing it in. When the meter
+//! runs out, [`Check::forget`] drops the graph so the next root starts fresh.
 //!
-//! The roots of one call share one graph, as the TypeScript's `Graph` does: each object is
-//! walked and checked once, however many roots reach it, and its verdict is kept, so a thousand
-//! roots over one tree cost one walk of it. Roots come one at a time, each settled before the
-//! next ([`Check::root`]), as `moveRefs` checks one move after another.
+//! The driver answers published objects with [`Found::Whole`], quarantined blobs with
+//! [`Found::Unread`], other quarantined objects with an inflated [`Found::Body`], and absent
+//! objects with [`Found::Missing`]. An unread commit, tree or tag or a [`Found::Spent`] answer
+//! fails the check with [`WalkError::Partial`].
 //!
-//! A root's verdict is the first problem in name order: an object's own (it fails its check),
-//! then each name's in the order the object holds them (the object named is missing, of another
-//! type, or has a problem of its own, found the same way). The root's own name comes first of
-//! all: a root missing, or other than a commit where a branch must name one. Its text
-//! ([`Refusal`]'s `Display`) is the TypeScript's: `missing commit <id>` (`missing object <id>`
-//! for a root that may be any type), `<id> is a tree, not a commit`, `tree <id>: <problem>`.
+//! At [`CheckStep::Special`] the driver answers each requested file with its cached verdict
+//! or the blob's bytes. Missing or wrongly typed objects are refused by the graph check.
+//! At [`CheckStep::Settled`] a refusal names the first problem in order, starting with the
+//! root's required type, then each object's own checks and the names it holds.
 //!
-//! A driver, for one call's ref moves:
+//! A whole root publishes [`Check::checked`] and indexes [`Check::parents`] in the ref
+//! transaction. Those objects are listed depth first, last name first, once across all roots.
+//! [`Check::reached`] also includes the root and named boundary objects, which lets the
+//! driver tell whether a ref moved away from its old target and may need garbage collection.
 //!
-//! 1. Makes one [`Check`] for the call, with the limit on its memory ([`Limits`]).
-//! 2. For each move, in the order `moveRefs` takes them, hands in its target as a root
-//!    ([`Check::root`]), with the type a branch must name (`Some(ObjectType::Commit)` under
-//!    `refs/heads/`, otherwise `None`).
-//! 3. Calls [`Check::step`] until it says [`CheckStep::Settled`]. A step hands out ids to look
-//!    up ([`CheckStep::Look`]), or says that every id it can hand out is out
-//!    ([`CheckStep::Wait`]). The driver answers each id handed out once ([`Check::answer`]),
-//!    whenever it likes before the next step that would wait on it: a push's own objects,
-//!    which it holds in memory (`PushedObjects`), at once; the others it holds back, and when a
-//!    step says `Wait` it looks them up 400 at a time (`lookUpForCheck`) and answers each
-//!    before it steps again. That is walkGraph's order: the push's own objects as deep as they
-//!    go, then a query for each 400 of what they name beyond them.
-//! 4. Answers each id with what it found ([`Found`]): [`Found::Missing`] where it has no such
-//!    object; [`Found::Whole`] for one out of quarantine; [`Found::Unread`] for a blob in
-//!    quarantine; and [`Found::Body`], the body inflated, for a commit, a tree or a tag in
-//!    quarantine. Any other answer would stop the walk below an object that may be broken, and
-//!    is refused ([`WalkError::Partial`]). It charges each body to its meter before it hands
-//!    it in, as the TypeScript does; where the meter runs out it calls [`Check::forget`] and
-//!    refuses the move with the meter's text, as the TypeScript clears its graph.
-//! 5. When a step says [`CheckStep::Special`], answers each blob and name it lists with
-//!    [`Check::special`], as `checkSpecial` does: the verdict the store keeps for that blob and
-//!    name (`d.verdicts`), [`SpecialFound::Kept`]; or, where it keeps none, the blob's bytes
-//!    (`d.object`, charged), [`SpecialFound::Body`], whatever the object's type, and writes
-//!    what it returns to keep ([`Keep::NoProblem`] or [`Keep::Problem`]; never a row for
-//!    [`Keep::Nothing`]). Steps wait until every one is answered. A blob the walk found
-//!    missing is not listed: no verdict on its bytes is kept, as there are none.
-//! 6. Once settled, refuses the move with the [`Refusal`]'s text, or moves the ref, takes
-//!    [`Check::checked`] out of quarantine and asks [`Check::reached`] whether the ref's old
-//!    target is still reached, to mark the repository as needing gc where it is not.
+//! The walk charges ids, nodes, edges, queues, index rows and verdicts to
+//! [`Limits::max_bytes`]. The object check uses the remaining room for its scratch space.
+//! The caller owns the bytes it hands in. Checking a special file needs at most 1 MiB of
+//! additional scratch for a config value. The graph's retained size is [`Check::bytes`].
 //!
-//! With `max_ids` of 1 and a driver that answers its own objects at once, the ids are handed
-//! out in walkGraph's order exactly: depth first through the push's own objects, the last name
-//! first, as its stack pops them. With more, one step hands out the top of that stack at once,
-//! so the order differs, and the verdicts do not.
-//!
-//! What [`Check::checked`] lists, and what [`Check::reached`] says, are the TypeScript's: the
-//! objects in quarantine the root reaches without passing through one out of it, depth first
-//! from the root, the last name first, each once. Each leaves quarantine with the move, so a
-//! later root of the same call lists none of them again, and does not go below them either:
-//! [`Check::reached`] of a later root that passes through an object an earlier root took out
-//! does not say what is below it.
-//!
-//! Work is linear in the objects and the names, never in the paths through them
-//! ([`Check::work`]): each object is handed out and read once, each name read and settled once,
-//! and each object listed as checked or reached once for each root.
-//!
-//! Memory: every id, object, name, verdict and queue the walk holds is counted against
-//! [`Limits::max_bytes`], and past it the walk is refused ([`WalkError::TooLarge`]). So is the
-//! scratch the object check of a tree holds ([`crate::fsck::check_within`]), given what the walk
-//! has left and freed before it returns, so the walk's peak inside a call (at most twice the
-//! limit) holds for a body's check too. Not counted: the bodies handed in, and the value a
-//! `.gitmodules` check reads ([`crate::fsck::check_special`]), at most 1 MiB, the most git
-//! reads of that file, which it frees before it returns. An object met costs its node (44
-//! bytes) and its place in the map of ids; a name read, four bytes (the object named and the
-//! type the name says, packed); a name pushed to hand out, four more while it waits. A push of
-//! 100,001 objects and 1,001,000 names (a tree of 1,000 trees, each naming 1,000 of 99,000
-//! blobs) settles under a limit of 15.6 MiB and not 15.5 (16,321,792 bytes measured; 19.96 MiB
-//! before names and verdicts were packed). What it holds grows over the call's roots (every object met, each
-//! problem found, the text of each kept verdict handed in) until it forgets ([`Check::bytes`]
-//! says how much, for a binding to tell its host's collector).
-//!
-//! A root's verdict holds for a graph whose ids are the hashes of their bodies, which a driver
-//! that hashed what it stored gives: so no object reaches itself. Of ids that are not, no loop
-//! makes the walk go on for ever, and an object found below itself as the walk settles fails it
-//! ([`WalkError::Cycle`], the input's fault), where the TypeScript counts it whole there: a
-//! graph with a cycle cannot be judged, and counting it whole could settle ok a root that
-//! reaches a missing object. An object met again through a second parent is no cycle: only an
-//! object below itself is.
-//!
-//! Any error breaks the walk for good: every later call is refused with
-//! [`WalkError::Broken`], and nothing is said of what a root reached. A driver makes a new one
-//! for the moves left.
+//! Shared ancestors are safe. A cycle means an object was found below itself while settling,
+//! so the check fails with [`WalkError::Cycle`]. An error that breaks the check leaves no
+//! usable verdict. The driver makes a fresh check for the remaining roots.
 
 use super::names::{self, Name};
 use super::{Found, IdMap, Limits, Read, Scope, WalkError};
@@ -128,7 +57,7 @@ pub struct Check {
     /// Each problem found where it starts; a verdict is a place here.
     refusals: Vec<Stored>,
     /// The nodes to hand out, the last pushed first; a node pushed again is handed out from
-    /// its later place, and its earlier is passed over, as walkGraph's stack pops it.
+    /// its later place so a repeat cannot cause another lookup.
     stack: Vec<u32>,
     /// What the last step handed out.
     handed: Vec<ObjectId>,
@@ -137,7 +66,7 @@ pub struct Check {
     /// The root being walked, or the last settled.
     root: Root,
     /// The first node met by this root's walk: it and those after it are settled when the walk
-    /// is over, as walkGraph settles the nodes it made.
+    /// ends. Earlier nodes already have verdicts.
     from: usize,
     /// What the last body named, and their ids.
     names: Vec<Name>,
@@ -155,6 +84,8 @@ pub struct Check {
     texts: Vec<u8>,
     /// What the last root settled whole takes out of quarantine, in the order found.
     checked: Vec<ObjectId>,
+    /// Commit and parent node pairs for the last whole root. A root commit pairs with itself.
+    parents: Vec<(u32, u32)>,
     /// How many roots were settled whole: each marks what it reached with its number.
     wholes: u32,
     work: u64,
@@ -428,9 +359,8 @@ pub enum Keep {
     Problem(FsckError),
 }
 
-/// Why a root is refused: the first problem in name order below it, which a pusher is told in
-/// the TypeScript's words ([`fmt::Display`]). A verdict the store kept is borrowed from the
-/// check (`'a`).
+/// The first problem in name order, displayed to the pusher. A cached verdict borrows its
+/// text from the check (`'a`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal<'a> {
     /// The object `id`, named as `named_as` (as anything, for a root that may be any type), is
@@ -581,6 +511,7 @@ impl Check {
             asked_left: 0,
             texts: Vec::new(),
             checked: Vec::new(),
+            parents: Vec::new(),
             wholes: 0,
             work: 0,
         }
@@ -725,8 +656,52 @@ impl Check {
         Ok(&self.checked)
     }
 
-    /// Whether the last root reached `id`, in the TypeScript's sense: `id` is the root or among
-    /// [`Check::checked`], or one of those names it.
+    /// The number of parent rows for commits the last root takes out of quarantine.
+    ///
+    /// # Errors
+    ///
+    /// As [`Check::checked`].
+    pub fn parent_count(&self) -> Result<usize, WalkError> {
+        self.check_whole()?;
+
+        Ok(self.parents.len())
+    }
+
+    /// A page of the parent rows the last root takes out of quarantine. A root commit pairs
+    /// with itself so it still gets an index row. The iterator borrows the check and counts
+    /// each row it resolves as work.
+    ///
+    /// # Errors
+    ///
+    /// As [`Check::checked`].
+    pub fn parents(
+        &mut self,
+        start: usize,
+        limit: usize,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<(ObjectId, ObjectId), WalkError>> + '_,
+        WalkError,
+    > {
+        let total = self.parent_count()?;
+        let start = start.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let rows = self
+            .parents
+            .get(start..end)
+            .ok_or(WalkError::Invariant("parent page past the end"))?;
+        let (nodes, work) = (&self.nodes, &mut self.work);
+
+        Ok(rows.iter().map(move |&(commit, parent)| {
+            *work = work
+                .checked_add(1)
+                .ok_or(WalkError::Invariant("work past a u64"))?;
+
+            Ok((node(nodes, commit)?.id, node(nodes, parent)?.id))
+        }))
+    }
+
+    /// Whether `id` is the root, a newly checked object, or a named boundary object. The
+    /// walk stopped at objects that were already published.
     ///
     /// # Errors
     ///
@@ -741,9 +716,8 @@ impl Check {
         Ok(node(&self.nodes, i)?.reached == self.wholes)
     }
 
-    /// Forgets everything the check met, as the TypeScript's `Graph.clear` does once a meter
-    /// runs out: the next root starts from nothing. The ids out need no answer, and an answer
-    /// for one is refused as unasked. What it held is freed; its work is kept.
+    /// Frees the graph after the meter runs out so the next root starts afresh. Previously
+    /// requested ids need no answers. The work counter is kept.
     ///
     /// # Errors
     ///
@@ -775,8 +749,8 @@ impl Check {
     /// The work done: one for each root taken, each object taken from the queue of those to
     /// hand out (handed out, or passed over as handed out already), each answer, each name
     /// read, each special file a tree names, each special answer, each object and each name
-    /// settled, and each object listed or passed over while [`Check::checked`] is found. It
-    /// grows with the objects and names, not the paths.
+    /// settled, each object listed or passed over while [`Check::checked`] is found, and each
+    /// parent row resolved. It grows with the objects and names, not the paths.
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -1129,8 +1103,7 @@ impl Check {
         Ok(())
     }
 
-    /// Hands out the walk's special files, but those of a blob found missing: whether there
-    /// are any to answer.
+    /// Hands out only blobs. The graph check handles missing objects and wrong types.
     fn ask_specials(&mut self) -> Result<bool, WalkError> {
         let slots = self
             .specials
@@ -1145,8 +1118,11 @@ impl Check {
             let n = node(&self.nodes, blob.node)?;
 
             match n.state {
-                State::Found { .. } => {}
-                State::Missing => continue,
+                State::Found {
+                    kind: ObjectType::Blob,
+                    ..
+                } => {}
+                State::Missing | State::Found { .. } => continue,
                 State::Queued | State::Out => {
                     return Err(WalkError::Invariant("a special file not answered"));
                 }
@@ -1339,9 +1315,8 @@ impl Check {
         Ok(())
     }
 
-    /// Settles whether the node `start` and what is below it are whole, as walkGraph's `settle`
-    /// does: depth first without recursion (a history can be deep), each node's names in
-    /// order, stopping at the first with a problem, which is the node's verdict.
+    /// Finds the first problem below `start` in name order. An explicit stack keeps deep
+    /// history off the call stack.
     fn settle(&mut self, start: u32) -> Result<(), WalkError> {
         let broken = WalkError::Invariant("a name past the names");
         let max = self.limits.max_bytes;
@@ -1403,10 +1378,8 @@ impl Check {
                 top.next = top.next.checked_add(1).ok_or(broken)?;
             }
 
-            // A node is open only while it is on the frames above, so a child still open is
-            // below itself, which ids that are hashes rule out. The TypeScript counts it whole
-            // there, which can settle a root ok that reaches a problem; by the rule (in doubt,
-            // no ok) the walk fails.
+            // An open child is on the current path. Refuse the cycle since declaring it
+            // whole could hide a problem beyond it.
             let verdict = match (problem, child.judged.get()) {
                 (Some(problem), _) => Some(self.refuse(problem)?),
                 (None, Judged::Refused(r)) => Some(r),
@@ -1423,9 +1396,8 @@ impl Check {
         Ok(())
     }
 
-    /// Lists what the root takes out of quarantine and marks what it reaches, as
-    /// `checkConnected` does: depth first, the last name first, through the objects in
-    /// quarantine, each once.
+    /// Lists each quarantined object once, depth first and last name first. Marks the
+    /// published boundary too, so the driver can tell whether the old ref is still reached.
     fn list_checked(&mut self) -> Result<(), WalkError> {
         let number = self
             .wholes
@@ -1434,6 +1406,7 @@ impl Check {
 
         self.wholes = number;
         self.checked.clear();
+        self.parents.clear();
         self.stack.clear();
         self.ids.budget().reserve(&mut self.stack, 1)?;
         self.stack.push(self.root.node);
@@ -1475,7 +1448,27 @@ impl Check {
             self.checked.push(id);
             self.ids.budget().reserve(&mut self.stack, names.len())?;
             self.stack.extend(names.iter().map(|e| e.node()));
+
+            if kind == ObjectType::Commit {
+                // The first edge names the tree. The rest are parents validated by fsck.
+                let parents = names
+                    .get(1..)
+                    .ok_or(WalkError::Invariant("commit without tree"))?;
+
+                self.ids
+                    .budget()
+                    .reserve(&mut self.parents, parents.len().max(1))?;
+                if parents.is_empty() {
+                    self.parents.push((at, at));
+                } else {
+                    self.parents
+                        .extend(parents.iter().map(|parent| (at, parent.node())));
+                }
+            }
         }
+
+        self.parents.sort_unstable();
+        self.parents.dedup();
 
         Ok(())
     }

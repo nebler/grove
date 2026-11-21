@@ -1,6 +1,5 @@
-//! include-tag, as `followTags` chooses: the annotated tags the tag refs reach through tags of
-//! tags, a level at a time and at most `MAX_PEEL` levels, whose chains end at an object sent.
-//! A tag whose `object` line cannot be read ends no chain, as `followTags` passes over it.
+//! For include-tag, follow annotated tag chains up to `MAX_PEEL` levels. Send tags whose
+//! chains end at a sent object. Skip unreadable target lines because they prove no chain.
 //! Its levels and its tags are ids, not ranks: what they name is handed out next, and the ids
 //! of a rank are not kept once history is walked.
 

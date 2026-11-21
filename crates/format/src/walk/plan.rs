@@ -1,10 +1,9 @@
-//! Which objects of a selection go as the delta they were stored as, and in what order, as
-//! `planPack` and `cutChains` in `packages/store/src/send.ts` choose. A delta is kept when its
+//! Which stored deltas a fetch can reuse and the order of its pack. A delta is kept when its
 //! base is sent too or, in a thin pack, the client has it; a chain past 50 links (git's
 //! `pack.depth`) is cut by sending its 51st link whole, counted from the bottom, a base the
 //! client has the first link; a loop of deltas by sending one link whole. Each object then
-//! comes after the bases in the pack below it, deepest first: for the same selection, the
-//! TypeScript's order. The plan is made once the last base is answered, so its counts are
+//! follows all its bases in the pack so the reader can resolve it at once. The plan is made
+//! once the last base is answered, so its counts are
 //! ready before the first entry ([`PlanStep`] says what each ask is).
 //!
 //! The plan borrows nothing. Once made it keeps 28 bytes an object (its id, its base's place,
@@ -333,8 +332,7 @@ impl Plan {
             .ok_or(WalkError::Invariant("more answers than ids"))?;
         count_work(&mut self.work, 1)?;
 
-        // A delta is kept on a base sent too, or in a thin pack on one the client has, as
-        // planPack keeps it; on any other it goes whole.
+        // Reuse a delta only when its base is in the pack or already on the thin-pack client.
         if let Some(b) = base {
             let held = a.ids.get(&b).and_then(|rank| {
                 usize::try_from(rank)
@@ -470,9 +468,8 @@ impl Made {
     }
 }
 
-/// Cuts chains longer than `MAX_DEPTH`, and loops, by sending one link of each whole, as
-/// `cutChains` does. Each place is followed until one whose depth is known: each is a link
-/// of `chain` once at most, so the work is the places, whatever the chains.
+/// Cuts long chains and cycles by sending a link whole. A known depth ends the walk so
+/// each place is visited at most once, even if several deltas share a base.
 fn cut_chains(
     budget: &mut Budget,
     bases: &mut [u32],
@@ -544,9 +541,8 @@ fn cut_chains(
     Ok(())
 }
 
-/// Puts each place in `order` after the in-pack bases below it, as planPack does. `placed`
-/// (the depths, no longer needed) is set to 1 for a place put. The chains are cut, so each
-/// ends; were one a loop, it would pass the places' count, which is refused.
+/// Puts each entry after its bases so the pack can be resolved in order. The depth buffer
+/// doubles as the placed flags. A chain left over after cutting must end within the entry count.
 fn place_all(
     budget: &mut Budget,
     bases: &[u32],

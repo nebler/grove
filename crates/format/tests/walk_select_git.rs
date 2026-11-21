@@ -27,12 +27,12 @@
 
 mod common;
 
+use common::Entry as PackEntry;
 use common::select::Store;
 use common::{
     Git, NO_LIMITS, append_delta, blob_chain, history_with_deltas, read, read_all, write_pack,
 };
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::pack::Entry as PackEntry;
 use grove_format::walk::Entry;
 use grove_format::zlib::deflate;
 use std::collections::{BTreeMap, BTreeSet};

@@ -69,7 +69,7 @@ export async function diff(d: Db, from: string, to: string): Promise<Change[]> {
   const [a, b] = [await commitAt(d, from), await commitAt(d, to)];
   const changes = await diffTrees(d, a.commit.tree, b.commit.tree);
 
-  return changes.map((c) => ({ path: pathOf(c.path), status: c.status })).toSorted((x, y) => (x.path < y.path ? -1 : 1));
+  return changes.map((c) => ({ path: pathOf(c.path), status: c.status })).toSorted((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
 }
 
 /** The commit `oid`; null if there is none a ref has reached (out of quarantine). */

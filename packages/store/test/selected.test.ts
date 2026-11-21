@@ -115,6 +115,24 @@ describe("the choice of what a fetch sends", () => {
   }
 });
 
+it("splits the first fetch plan into parts of at most 400 entries", async () => {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+
+  const { commit } = await repo.commit({
+    changes: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`f${i}`, String(i)])),
+    message: "500 files",
+  });
+
+  const plan = await rustSelected(selectsOf(addon), () => {})(fetchDb(sql), [commit], [], { includeTag: false, thin: false });
+
+  try {
+    assert.deepEqual([...plan.parts()].map((part) => part.length), [400, 102]);
+  } finally {
+    plan.close();
+  }
+});
+
 describe("the choice past its memory", () => {
   it("is refused as a limit, its code kept: a LimitError, which git-http answers with its ERR line", async () => {
     const sql = memorySql();

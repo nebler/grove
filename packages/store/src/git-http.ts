@@ -388,12 +388,35 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
 /** The reason a ref whose name is not UTF-8 is refused for. */
 const NOT_UTF8 = "ref name is not UTF-8";
 
-/** git's report-status: the unpack line, then `ok` or `ng` for each ref, and `ng` for each ref of `unnamed`, whose name the store cannot key. */
-function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
-  const status = [`unpack ${r.unpack}\n`, ...r.results.map((x) => (x.ok ? `ok ${x.name}\n` : `ng ${x.name} ${x.reason}\n`))];
-  const refused = unnamed.map((c) => Buffer.concat([Buffer.from("ng "), c.name, Buffer.from(` ${NOT_UTF8}\n`)]));
+const MAX_STATUS_BYTES = 65516;
 
-  return bytes(Buffer.concat([...status.map((s) => pkt(s)), ...refused.map((s) => pkt(s)), FLUSH]), RECEIVE_RESULT);
+const statusReason = (text: string) => text.slice(0, 4096).replace(/[\r\n]/g, " ");
+
+/** Git matches a status by its ref name, so only the reason can be shortened. */
+function refStatus(name: Uint8Array, reason?: string): Buffer {
+  const safe = Buffer.from(name);
+
+  for (const [i, byte] of safe.entries()) if (byte === 13 || byte === 10) safe[i] = 63;
+
+  if (reason === undefined) return pkt(Buffer.concat([Buffer.from("ok "), safe, Buffer.from("\n")]));
+
+  // The largest command leaves 65,437 bytes for the name after its length and two ids with
+  // spaces. A 65,516-byte status with "ng ", a space and a newline still has 74 reason bytes.
+  // Never below zero: a negative end would cut the reason from its other side.
+  const detail = Buffer.from(statusReason(reason));
+  let end = Math.max(0, Math.min(detail.length, MAX_STATUS_BYTES - safe.length - 5));
+
+  while (end > 0 && ((detail[end] ?? 0) & 0xc0) === 0x80) end--;
+
+  return pkt(Buffer.concat([Buffer.from("ng "), safe, Buffer.from(" "), detail.subarray(0, end), Buffer.from("\n")]));
+}
+
+/** Git's report-status uses one pkt-line for the unpack result and one for each ref. */
+function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
+  const status = [pkt(`unpack ${statusReason(r.unpack)}\n`), ...r.results.map((x) => refStatus(Buffer.from(x.name), x.ok ? undefined : x.reason))];
+  const refused = unnamed.map((c) => refStatus(c.name, NOT_UTF8));
+
+  return bytes(Buffer.concat([...status, ...refused, FLUSH]), RECEIVE_RESULT);
 }
 
 // Responses.

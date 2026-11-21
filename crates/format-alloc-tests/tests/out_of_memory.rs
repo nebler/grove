@@ -7,15 +7,13 @@
 //! own thread only (see `refusing`), letting through those before the one it means to refuse.
 //! The sizes are chosen to refuse that one and nothing else.
 //!
-//! AGENTS.md states three allocations that still abort, and these tests leave them be:
+//! AGENTS.md lists two allocations that still abort, and these tests leave them be:
 //!
 //! - the fixed working memory flate2 allocates for itself, infallibly (32 to 64 KiB to inflate,
 //!   64 to 128 KiB to deflate, as measured with this allocator), so a test that inflates or
 //!   deflates refuses only from 128 KiB up;
-//! - the reader's map of the bases it holds, and
-//! - the writer's map of the offsets of the entries it wrote: both `BTreeMap`s, which the
-//!   standard library cannot grow fallibly, and both bounded by the caller's count of objects
-//!   ([`Limits::max_objects`] for the reader, the count promised for the writer).
+//! - the reader's map of held bases. The standard library cannot grow a B-tree fallibly,
+//!   and [`Limits::max_objects`] bounds the number of bases.
 //!
 //! A function that returns a `String` for a person to read (`ObjectId::to_hex`, `Display`)
 //! allocates plainly, as AGENTS.md allows, and is not tested here.
@@ -29,6 +27,9 @@
     clippy::cast_possible_truncation
 )]
 
+#[path = "../../format/tests/common/pack.rs"]
+mod test_pack;
+
 use grove_format::delta::{self, DeltaError};
 use grove_format::fsck::{self, FsckError, Special};
 use grove_format::object::{
@@ -36,7 +37,7 @@ use grove_format::object::{
     parse_commit, parse_tree,
 };
 use grove_format::pack::{
-    self, At, Batch, Ingest, IngestError, Limits, Next, ReadError, Reader, Step, Writer,
+    self, At, Batch, Ingest, IngestError, Limits, Next, ReadError, Reader, Step,
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
@@ -46,6 +47,7 @@ use grove_format::walk::{
 };
 use grove_format::zlib::{self, ZlibError, deflate};
 use grove_format_alloc_tests::{Count, counting, refusing};
+use test_pack::{Entry as PackEntry, write_pack};
 
 /// No limit worth the name.
 const NO_LIMITS: Limits = Limits {
@@ -70,21 +72,6 @@ fn incompressible(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A pack of `entries`, written with the crate's writer.
-fn write_pack(entries: &[pack::Entry<'_>], ofs: bool) -> Vec<u8> {
-    let (mut writer, header) = Writer::new(entries.len() as u32, ofs);
-    let mut out = header.to_vec();
-
-    for e in entries {
-        for part in writer.entry(e).unwrap().parts() {
-            out.extend_from_slice(part);
-        }
-    }
-
-    out.extend(writer.finish().unwrap());
-    out
-}
-
 /// A pack of a blob of `size` zeros and an ofs-delta on it that makes "x", if `with_blob`;
 /// otherwise a thin pack of that delta alone, naming the blob by its id.
 fn delta_on_zeros(size: usize, with_blob: bool) -> (ObjectId, Vec<u8>) {
@@ -92,13 +79,13 @@ fn delta_on_zeros(size: usize, with_blob: bool) -> (ObjectId, Vec<u8>) {
     let id = hash(ObjectType::Blob, &zeros);
     let delta = [&varint(size)[..], &[1, 1, b'x']].concat();
     let (blob_z, delta_z) = (deflate(&zeros).unwrap(), deflate(&delta).unwrap());
-    let blob = pack::Entry::Whole {
+    let blob = PackEntry::Whole {
         id,
         kind: ObjectType::Blob,
         size,
         z: &blob_z,
     };
-    let on_it = pack::Entry::Delta {
+    let on_it = PackEntry::Delta {
         id: hash(ObjectType::Blob, b"x"),
         base: id,
         size: delta.len(),
@@ -162,7 +149,7 @@ fn a_deflated_stream_it_cannot_hold_is_out_of_memory() {
 fn an_index_of_entries_it_cannot_hold_is_out_of_memory() {
     // 4,000 empty blobs: a pack of about 36 KB, an index of 56 bytes an entry.
     let z = deflate(b"").unwrap();
-    let blob = pack::Entry::Whole {
+    let blob = PackEntry::Whole {
         id: hash(ObjectType::Blob, b""),
         kind: ObjectType::Blob,
         size: 0,
@@ -197,8 +184,8 @@ fn ref_deltas(count: u32, distinct: bool) -> (ObjectId, Vec<u8>) {
             hash(ObjectType::Blob, b"hello")
         }
     };
-    let entries: Vec<pack::Entry<'_>> = (0..count)
-        .map(|i| pack::Entry::Delta {
+    let entries: Vec<PackEntry<'_>> = (0..count)
+        .map(|i| PackEntry::Delta {
             id: hash(ObjectType::Blob, b"x"),
             base: base(i),
             size: delta.len(),
@@ -282,7 +269,7 @@ fn a_copy_of_the_pack_it_cannot_hold_is_out_of_memory() {
     let data = incompressible(256 << 10);
     let z = deflate(&data).unwrap();
     let pack = write_pack(
-        &[pack::Entry::Whole {
+        &[PackEntry::Whole {
             id: hash(ObjectType::Blob, &data),
             kind: ObjectType::Blob,
             size: data.len(),
@@ -308,7 +295,7 @@ fn a_copy_of_the_pack_it_cannot_hold_is_out_of_memory() {
 fn the_copy_of_the_pack_is_made_before_anything_of_it_is_checked() {
     let z = deflate(b"").unwrap();
     let mut pack = write_pack(
-        &[pack::Entry::Whole {
+        &[PackEntry::Whole {
             id: hash(ObjectType::Blob, b""),
             kind: ObjectType::Blob,
             size: 0,
@@ -467,37 +454,6 @@ fn a_pkt_lines_length_is_written_without_an_allocation() {
 }
 
 #[test]
-fn an_entrys_header_is_written_without_an_allocation() {
-    let z = deflate(b"").unwrap();
-    let base = hash(ObjectType::Blob, b"");
-    let blob = pack::Entry::Whole {
-        id: base,
-        kind: ObjectType::Blob,
-        size: 0,
-        z: &z,
-    };
-    let delta = pack::Entry::Delta {
-        id: hash(ObjectType::Blob, b"x"),
-        base,
-        size: 4,
-        z: &z,
-    };
-    // Without ofs-deltas the writer keeps no map of offsets: a whole object and a ref-delta.
-    let (mut writer, _) = Writer::new(2, false);
-    let [whole, by_id] = refusing(1, 0, || [writer.entry(&blob), writer.entry(&delta)]);
-    // With them, the map's first node is made for the blob; the ofs-delta after it fits in it.
-    let (mut writer, _) = Writer::new(2, true);
-    let _blob = writer.entry(&blob).unwrap();
-    let by_offset = refusing(1, 0, || writer.entry(&delta));
-
-    // Type 3 and size 0; type 7 and size 4, then the base's id; type 6 and size 4, then the
-    // distance back to the blob: its 1-byte header and its 8-byte stream.
-    assert_eq!(whole.unwrap().parts()[0], [0x30]);
-    assert_eq!(by_id.unwrap().parts()[0], [&[0x74][..], &base.0].concat());
-    assert_eq!(by_offset.unwrap().parts()[0], [0x64, 9]);
-}
-
-#[test]
 fn a_side_band_packet_it_cannot_hold_is_out_of_memory() {
     let mut packets = pktline::sideband(1, b"x", pktline::MAX_PACKET).unwrap();
     let packet = refusing(1, 0, || packets.next());
@@ -540,7 +496,7 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
     );
     let empty = hash(ObjectType::Blob, b"");
     let absent = ObjectId([1; 20]);
-    let delta = |base, z| pack::Entry::Delta {
+    let delta = |base, z| PackEntry::Delta {
         id: hash(ObjectType::Blob, b"x"),
         base,
         size: 4,
@@ -548,7 +504,7 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
     };
     let mut entries = vec![delta(empty, &z_empty[..]); DELTAS];
 
-    entries.push(pack::Entry::Whole {
+    entries.push(PackEntry::Whole {
         id: empty,
         kind: ObjectType::Blob,
         size: 0,
@@ -871,13 +827,13 @@ fn delta_inserting(base: &[u8], copied: usize, insert: &[u8]) -> (ObjectId, Vec<
     let made = [&base[..copied], insert].concat();
     let (base_z, delta_z) = (deflate(base).unwrap(), deflate(&delta).unwrap());
     let entries = [
-        pack::Entry::Whole {
+        PackEntry::Whole {
             id,
             kind: ObjectType::Blob,
             size: base.len(),
             z: &base_z,
         },
-        pack::Entry::Delta {
+        PackEntry::Delta {
             id: hash(ObjectType::Blob, &made),
             base: id,
             size: delta.len(),
@@ -896,7 +852,7 @@ fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so(
     let z = deflate(&data).unwrap();
     let id = hash(ObjectType::Blob, &data);
     let pack = write_pack(
-        &[pack::Entry::Whole {
+        &[PackEntry::Whole {
             id,
             kind: ObjectType::Blob,
             size: data.len(),
@@ -968,7 +924,7 @@ fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
     let z = deflate(&data).unwrap();
     let id = hash(ObjectType::Commit, &data);
     let pack = write_pack(
-        &[pack::Entry::Whole {
+        &[PackEntry::Whole {
             id,
             kind: ObjectType::Commit,
             size: data.len(),
@@ -995,7 +951,7 @@ fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
 fn a_batch_it_cannot_hold_is_out_of_memory() {
     // 20,000 empty blobs in one batch: room for them grows past 128 KiB.
     let z = deflate(b"").unwrap();
-    let blob = pack::Entry::Whole {
+    let blob = PackEntry::Whole {
         id: hash(ObjectType::Blob, b""),
         kind: ObjectType::Blob,
         size: 0,
@@ -1025,10 +981,10 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
         })
         .collect();
     let streams: Vec<Vec<u8>> = blobs.iter().map(|b| deflate(b).unwrap()).collect();
-    let entries: Vec<pack::Entry<'_>> = blobs
+    let entries: Vec<PackEntry<'_>> = blobs
         .iter()
         .zip(&streams)
-        .map(|(b, z)| pack::Entry::Whole {
+        .map(|(b, z)| PackEntry::Whole {
             id: hash(ObjectType::Blob, b),
             kind: ObjectType::Blob,
             size: b.len(),
@@ -1089,13 +1045,13 @@ fn a_deltas_result_costs_a_step_no_more_than_its_bytes_say_while_it_is_deflated(
     let (base_z, delta_z) = (deflate(&base).unwrap(), deflate(&delta).unwrap());
     let pack = write_pack(
         &[
-            pack::Entry::Whole {
+            PackEntry::Whole {
                 id: hash(ObjectType::Blob, &base),
                 kind: ObjectType::Blob,
                 size: base.len(),
                 z: &base_z,
             },
-            pack::Entry::Delta {
+            PackEntry::Delta {
                 id: hash(ObjectType::Blob, &made),
                 base: hash(ObjectType::Blob, &base),
                 size: delta.len(),
@@ -1147,13 +1103,13 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
     let (base_z, delta_z) = (deflate(&base).unwrap(), deflate(&delta).unwrap());
     let pack = write_pack(
         &[
-            pack::Entry::Whole {
+            PackEntry::Whole {
                 id: hash(ObjectType::Blob, &base),
                 kind: ObjectType::Blob,
                 size: base.len(),
                 z: &base_z,
             },
-            pack::Entry::Delta {
+            PackEntry::Delta {
                 id: hash(ObjectType::Blob, &made),
                 base: hash(ObjectType::Blob, &base),
                 size: delta.len(),
@@ -1194,7 +1150,7 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
 fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() {
     let data = incompressible(256 << 10);
     let z = deflate(&data).unwrap();
-    let blob = pack::Entry::Whole {
+    let blob = PackEntry::Whole {
         id: hash(ObjectType::Blob, &data),
         kind: ObjectType::Blob,
         size: data.len(),
@@ -1202,7 +1158,7 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
     };
     let delta = [5, 1, 1, b'x'];
     let delta_z = deflate(&delta).unwrap();
-    let absent = pack::Entry::Delta {
+    let absent = PackEntry::Delta {
         id: hash(ObjectType::Blob, b"x"),
         base: ObjectId([1; 20]),
         size: delta.len(),

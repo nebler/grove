@@ -118,6 +118,7 @@ name = "grove-format-alloc-tests"
 version = "0.0.0"
 dependencies = [
  "grove-format",
+ "sha1",
 ]
 
 [[package]]

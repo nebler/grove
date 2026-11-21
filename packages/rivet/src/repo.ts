@@ -20,6 +20,7 @@ import { GC_SOON_MS, type UpkeepCtx, announce, gcIfNeeded, runGc } from "./upkee
 export interface RepoInput {
   defaultBranch: string;
   readOnly: boolean;
+  inheritedDefault?: boolean;
 }
 
 interface Vars {

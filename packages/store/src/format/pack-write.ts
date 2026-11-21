@@ -59,18 +59,19 @@ export async function* packStream(count: number, entries: AsyncIterable<PackEntr
   yield header;
 
   // Where each entry starts, for ofs-deltas: an oid string and a number per object.
-  const offsets = new Map<string, number>();
+  const offsets = ofs ? new Map<string, number>() : undefined;
   let pos = 12;
   let n = 0;
 
   for await (const o of entries) {
-    const h = packEntryHeader(o, ofs ? offsets : undefined, pos);
+    const h = packEntryHeader(o, offsets, pos);
 
-    offsets.set(o.oid, pos);
+    offsets?.set(o.oid, pos);
     sha.update(h);
     sha.update(o.z);
     pos += h.length + o.z.length;
-    yield Buffer.concat([h, o.z]);
+    yield h;
+    yield o.z;
     n++;
   }
 

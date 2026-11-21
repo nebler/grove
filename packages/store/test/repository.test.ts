@@ -12,6 +12,24 @@ import { memorySql } from "./sqlite.js";
 import { author, fetchInto, newRepo, push, source, text } from "./repos.js";
 
 describe("Repository: files", () => {
+  it("accepts branch names and refuses other full refs for init and commit", async () => {
+    const repo = new Repository(memorySql());
+
+    for (const branch of ["refs/tags/v1", "refs/notes/commits"]) {
+      await assert.rejects(repo.init({ defaultBranch: branch }), InputError);
+    }
+
+    await repo.init({ defaultBranch: "refs/heads/main" });
+
+    for (const branch of ["refs/tags/v1", "refs/notes/commits"]) {
+      await assert.rejects(repo.commit({ branch, changes: { a: "a" }, message: "m" }), InputError);
+    }
+
+    const first = await repo.commit({ branch: "refs/heads/main", changes: { a: "a" }, message: "m" });
+
+    assert.equal(await repo.resolve("HEAD"), first.commit);
+  });
+
   it("commits files and reads them back", async () => {
     const repo = await newRepo();
     const first = await repo.commit({ changes: { "README.md": "hi\n", "src/a.ts": "a", "src/b/c.ts": new Uint8Array([1, 2]) }, message: "first", author });

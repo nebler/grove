@@ -22,7 +22,11 @@ export interface BranchMoved {
 /** The part of an actor's context these helpers use. */
 export interface UpkeepCtx {
   state: { gcAt: number };
-  schedule: { after(ms: number, action: string): Promise<string> };
+  schedule: {
+    after(ms: number, action: string): Promise<string>;
+    cancel(id: string): Promise<boolean>;
+    list(): Promise<{ id: string; action: string }[]>;
+  };
   broadcast(name: "branchMoved", event: BranchMoved): void;
 }
 
@@ -32,10 +36,18 @@ export function announce(c: UpkeepCtx, moved: RefChange[]) {
 
 /** Schedules a gc unless one is due by then; `gcAt` is actor state, which survives restarts as the schedule does. */
 async function scheduleGc(c: UpkeepCtx, ms: number) {
-  if (c.state.gcAt > Date.now() && c.state.gcAt <= Date.now() + ms) return;
+  const now = Date.now();
+  const pending = c.state.gcAt > now;
 
+  if (pending && c.state.gcAt <= now + ms) return;
+
+  const alarms = pending ? await c.schedule.list() : [];
+
+  // Keep the previous alarm until scheduling its replacement succeeds.
   await c.schedule.after(ms, "gc");
   c.state.gcAt = Date.now() + ms;
+
+  for (const { id, action } of alarms) if (action === "gc") await c.schedule.cancel(id);
 }
 
 /** After a write, and on wake: a gc if the repository says one is needed (Repository.needsGc). Safe to repeat. */

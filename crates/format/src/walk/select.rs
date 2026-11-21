@@ -1,6 +1,5 @@
 //! Which objects a fetch sends: what the wants reach that the client's common commits do not,
-//! as `selectObjects` and `followTags` in `packages/store/src/select.ts` choose it. Each ask
-//! is one of select.ts's lookups ([`SelectStep`]), so a driver makes its queries in its order.
+//! Each [`SelectStep`] tells the driver which store lookup to make next.
 //!
 //! Two histories are walked at once, a round of each at a time: down from the wants (`met`)
 //! and down from the common commits (`had`), each commit read once; a clone's rounds are first
@@ -21,8 +20,8 @@
 //! ([`WalkError::Partial`]). What stays unseen: an id trees name only as files that is stored
 //! as a tree. A file's body is never read; the push check refuses such a tree.
 //!
-//! Where it differs from select.ts: `docs/development.md`, "Differences: a fetch's selection and
-//! plan". Any error breaks the selection: every later call is [`WalkError::Broken`].
+//! See "A fetch's selection and plan" in `docs/development.md` for the driver. Any error
+//! breaks the selection, so every later call returns [`WalkError::Broken`].
 
 mod table;
 mod tags;
@@ -135,8 +134,8 @@ pub enum SelectStep<'a> {
     /// `d.lookUp(ids)`, then `d.objects` of the commits and tags found: each id answered with
     /// its body, [`Found::Unread`] of its type for a tree or a blob, or [`Found::Missing`].
     Look(&'a [ObjectId]),
-    /// A clone: `d.ancestors(ids)`, the whole list in one ask as the TypeScript sends it in
-    /// one query, its rows handed in with [`Select::page`].
+    /// A clone asks `d.ancestors(ids)` for an entire history and feeds it back in pages
+    /// with [`Select::page`].
     Expand(&'a [ObjectId]),
     /// The border's commits not read: `d.eachOfType(ids, "commit")`, each id answered with
     /// the body yielded or [`Found::Missing`].
@@ -517,9 +516,8 @@ impl Select {
         }
     }
 
-    /// The start of a round, as `walkCommits`'s loop starts one: the wants' ranks not had nor
-    /// met, each once; the client's, unless the wants' walk has ended with nothing to send;
-    /// and the round reads what neither has read (expanded first, in a clone).
+    /// Starts a round for each remaining history. A clone expands commit IDs first so it
+    /// can read heads and ancestors in batches.
     fn begin_round(&mut self) -> Result<(), WalkError> {
         let (g, h) = (&mut self.graph, &mut self.history);
 
@@ -570,9 +568,8 @@ impl Select {
     }
 
     /// The history walk is over. A missing object the wants met that no common commit reaches
-    /// is [`WalkError::Absent`]. What the wants met and the client lacks is sent, as
-    /// `selectObjects` sends it, with the trees to send from; the border's trees are known, and
-    /// its commits not read are asked for theirs.
+    /// is [`WalkError::Absent`]. Walk the trees of commits the client lacks. Read any remaining
+    /// border commits to learn which trees the client already has.
     fn end_history(&mut self) -> Result<(), WalkError> {
         let (g, h) = (&mut self.graph, &mut self.history);
 
@@ -918,8 +915,8 @@ impl History {
         Ok(())
     }
 
-    /// The end of a round, as `walkCommits` ends one: true where the cutoff ends the walk;
-    /// else the client's commits' parents are marked had, then the wants' ranks met.
+    /// Applies the time cutoff. If the walk continues, it marks the client's parents before
+    /// the wants so shared history stays out of the pack.
     fn finish_round(&mut self, g: &mut Graph) -> Result<bool, WalkError> {
         // Only the client's walk is left, and it is older than anything to be sent: an older
         // commit cannot reach a newer one unless the times lie, and stopping only leaves fewer

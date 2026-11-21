@@ -8,17 +8,11 @@
 //! wrong type; histories deeper, and a tree wider, than one step of 400) and seeded random ones,
 //! each checked one root after another on one graph. It needs no git, so it runs on 32 bits too.
 //!
-//! Each graph is driven here as the store's driver will drive it: the push's own objects
-//! answered at once, the stored ones when the walk waits, 400 at a time, and the special files
-//! from the verdicts kept, or their bytes; at one id a step and at 400. Each root must get the
-//! TypeScript's verdict, `checked` and `reached` (asked of every id of the graph, every root and
-//! every id handed out for any root of the call), and the verdicts kept after the call must be
-//! the TypeScript's, in the same words, but for one difference, which `added_input`'s table
-//! states code by code: where the TypeScript names the input at fault after a problem git's
-//! check finds (`bad mode 100645`, `disallowed submodule url: -x`), the crate stops before it
-//! (`bad mode`; `fsck::FsckError`'s `Display`). Its text must then be the TypeScript's without
-//! exactly that input, read from the object at the problem's offset. A missing object, a wrong
-//! type and a verdict the store kept are told in the same words.
+//! The driver answers cached objects immediately and batches lookups for stored objects.
+//! Both step sizes must match the fixture's verdict, checked objects, and reachability.
+//! The fixture records two historical behaviors. It includes attacker-supplied bytes in
+//! some refusal messages, which [`added_input`] restores for comparison. It also judges
+//! non-blobs as special files. The check now refuses their type and caches no verdict.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -121,7 +115,7 @@ struct Object {
     body: Vec<u8>,
 }
 
-/// What the TypeScript said of a root.
+/// The fixture's recorded verdict for a root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
     Whole {
@@ -212,12 +206,10 @@ fn found(g: &Graph, id: ObjectId) -> Found<'_> {
     }
 }
 
-/// The input the TypeScript adds after the words of a problem the crate tells without it, for
-/// the problems whose TypeScript words name the input at fault, read from the object `body`
-/// at the problem's offset; `None` for every other problem, whose words are the same. The
-/// table of the allowed difference, code by code:
+/// The bytes appended to some recorded problem descriptions, read at the problem's offset.
+/// Other descriptions matched the crate's wording. The table lists the allowed differences:
 ///
-/// | code | the crate | the TypeScript |
+/// | code | the crate | recorded wording |
 /// | --- | --- | --- |
 /// | `fsck.bad_mode` | `bad mode` | `bad mode <mode>` |
 /// | `fsck.bad_entry_name` | `bad name` | `bad name "<name>"` |
@@ -300,7 +292,7 @@ fn added_input(error: FsckError, body: &[u8]) -> Option<String> {
 }
 
 /// The verdicts the crate kept in this call, with the problem each was for: a later root that
-/// is answered with one of them is told its text, which the TypeScript tells with the input.
+/// receives one of these verdicts gets the problem text. The fixture also recorded the input.
 type Written = BTreeMap<(ObjectId, bool), FsckError>;
 
 /// Answers the special files as `checkSpecial` does: a kept verdict, or the object's bytes,
@@ -332,8 +324,7 @@ fn specials(
     }
 }
 
-/// The TypeScript's words for `refusal`, by the table of [`added_input`]: the crate's, and the
-/// input the TypeScript adds after them.
+/// Reconstructs the recorded wording from the refusal and its input, as in `added_input`.
 fn in_typescripts_words(g: &Graph, refusal: &Refusal<'_>, written: &Written) -> String {
     let rust = refusal.to_string();
     let added = match *refusal {
@@ -358,7 +349,7 @@ fn in_typescripts_words(g: &Graph, refusal: &Refusal<'_>, written: &Written) -> 
     rust + added.as_deref().unwrap_or_default()
 }
 
-/// A root's verdict: the TypeScript's words for a refusal, and whether the crate's differ.
+/// A root's verdict in the recorded wording, and whether the crate's wording differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Words {
     said: Said,
@@ -419,8 +410,7 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
 
         said.push(match verdict {
             Ok(()) => {
-                // What the TypeScript reached, every other id of the graph and every id handed
-                // out for any root, asked of the crate: so it reaches no more, and no less.
+                // Ask about every recorded and encountered id to verify exact reachability.
                 let ids: BTreeSet<ObjectId> = g
                     .objects
                     .keys()
@@ -454,8 +444,17 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
     (said, kept, written)
 }
 
+/// A fixture's old special-file refusal gives way to a type error for a non-blob.
+fn wrong_special_type(g: &Graph, text: &str) -> Option<Said> {
+    let (id, _) = text.strip_prefix("blob ")?.split_once(':')?;
+    let kind = g.objects.get(&ObjectId::from_hex(id.as_bytes())?)?.kind;
+
+    (kind != ObjectType::Blob)
+        .then(|| Said::Refused(format!("{id} is a {}, not a blob", kind.name())))
+}
+
 #[test]
-fn every_root_of_every_graph_gets_the_typescripts_verdict_in_its_words() {
+fn each_root_matches_the_recorded_verdict_or_refuses_the_special_file_type() {
     let graphs = graphs();
     let mut roots = 0;
     let mut refused = 0;
@@ -466,7 +465,17 @@ fn every_root_of_every_graph_gets_the_typescripts_verdict_in_its_words() {
             let (said, _, _) = checked(g, max_ids);
 
             for ((root, _, ts), rust) in g.roots.iter().zip(&said) {
-                assert_eq!(&rust.said, ts, "{}: {root}", g.what);
+                let replacement = match ts {
+                    Said::Refused(text) => wrong_special_type(g, text),
+                    Said::Whole { .. } => None,
+                };
+
+                assert_eq!(
+                    &rust.said,
+                    replacement.as_ref().unwrap_or(ts),
+                    "{}: {root}",
+                    g.what
+                );
                 roots += 1;
                 refused += usize::from(matches!(ts, Said::Refused(_)));
                 shorter += usize::from(rust.shorter);
@@ -476,25 +485,34 @@ fn every_root_of_every_graph_gets_the_typescripts_verdict_in_its_words() {
 
     // Each graph twice, at one id a step and at 400.
     assert_eq!((graphs.len(), roots / 2, refused / 2), (562, 1341, 802));
-    // Where the TypeScript names the input at fault after the problem: a bad mode, a name, a
-    // submodule's url, path or update setting, found now or kept by an earlier root.
+    // The recorded verdicts that appended the bad mode, name or submodule setting.
     assert_eq!(shorter / 2, 62, "verdicts in shorter words");
 }
 
 #[test]
-fn the_verdicts_kept_are_the_typescripts() {
+fn the_cached_verdicts_match_the_fixture_for_blobs() {
     for g in &graphs() {
         let (_, kept, written) = checked(g, 400);
 
+        // The old check cached verdicts on any object the tree named as a special file.
+        let after: Kept = g
+            .after
+            .iter()
+            .filter(|(key, _)| {
+                g.before.contains_key(key) || g.objects[&key.0].kind == ObjectType::Blob
+            })
+            .map(|(key, problem)| (*key, problem.clone()))
+            .collect();
+
         assert_eq!(
             kept.keys().collect::<Vec<_>>(),
-            g.after.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>(),
             "{}",
             g.what
         );
 
         for (key, problem) in &kept {
-            // A problem the crate kept is the TypeScript's words but for the input they add.
+            // Append the input to verdicts written in this run to match the recorded text.
             let words = problem.as_ref().map(|p| match written.get(key) {
                 Some(&error) => {
                     p.clone()
@@ -505,7 +523,7 @@ fn the_verdicts_kept_are_the_typescripts() {
                 None => p.clone(),
             });
 
-            assert_eq!(words, g.after[key], "{}: {key:?}", g.what);
+            assert_eq!(words, after[key], "{}: {key:?}", g.what);
         }
     }
 }

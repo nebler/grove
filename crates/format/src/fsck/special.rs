@@ -18,8 +18,8 @@
 //!
 //! git reads these bytes through a C `char`, which is signed on x86 and Apple's arm64 and
 //! unsigned on Linux's arm64, and two bytes read differently. A BOM (EF BB BF) at the start
-//! git skips only where `char` is unsigned; grove refuses it outright, as the TypeScript does,
-//! because read both ways a BOM before a good config would pass where the TypeScript refuses it.
+//! git skips only where `char` is unsigned. Grove refuses it for a consistent verdict on
+//! both architectures.
 //! (Only one at the start is a BOM: the same three bytes inside a value are text.) The byte 0xff,
 //! where `char` is signed, is -1, which is `EOF`: `config_buf_fgetc` returns it having stepped
 //! past it, and `get_next_char` then sets the source's `eof`, which nothing clears, and returns a
@@ -31,8 +31,8 @@
 //! `char` is unsigned, 0xff is a byte like any other. A `.gitmodules` with a 0xff is read both
 //! ways ([`Char`]), by the one parser, and refused exactly when either reading refuses it: that
 //! refuses nothing every git accepts and accepts nothing some git refuses. The reading of 0xff
-//! as a byte goes first, so where both refuse, the error is the one the TypeScript, which reads
-//! 0xff as a byte, gives too; an error's offset means the same in both. A `.gitmodules` with a
+//! as a byte goes first, so a refusal on both architectures has a fixed error and offset. A
+//! `.gitmodules` with a
 //! NUL, which cuts git's strings short, is refused too, and so is one over 1 MiB: git refuses
 //! only one too large to load, real ones are a few KiB, and this bounds what one costs to read
 //! (two passes over at most 1 MiB where it holds a 0xff).

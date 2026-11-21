@@ -18,7 +18,7 @@ import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { migrate } from "../src/storage.js";
 import { Git } from "./oracle.js";
 import { meterOf } from "./repos.js";
-import { forkSql, memorySql } from "./sqlite.js";
+import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
@@ -154,7 +154,7 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
     special: (await column("SELECT oid, kind, problem FROM special ORDER BY oid, kind")).map(([oid, kind, problem]): [string, string, string | null] => [oid ?? "", kind ?? "", problem ?? null]),
     refs: (await column("SELECT name, oid FROM refs ORDER BY name")).map(([name, oid]): [string, string] => [name ?? "", oid ?? ""]),
     left: { bytes: meter.left("bytes"), items: meter.left("items"), reach: meter.left("reach") },
-    reads: log.filter(([q]) => !q.startsWith(KEEP)),
+    reads: log.filter(([q]) => !q.startsWith(KEEP) && !q.startsWith("INSERT OR IGNORE INTO parents")),
     keeps: log.filter(([q]) => q.startsWith(KEEP)),
   };
 }
@@ -185,6 +185,19 @@ const GOOD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = https://example.c
 const BAD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = -x\n';
 
 const branch = (name: string, to: string, expect: string | null = null): RefMove => ({ name: `refs/heads/${name}`, expect, to });
+
+it("keeps each pushed body once without copying it", () => {
+  const first = Buffer.from("first");
+  const second = Buffer.from("second");
+  const pushed = new PushedObjects(first.length + second.length);
+
+  pushed.add(nothing(1), "commit", first);
+  pushed.add(nothing(1), "commit", first);
+  pushed.add(nothing(2), "tree", second);
+
+  assert.equal(pushed.get(nothing(1))?.data, first);
+  assert.equal(pushed.get(nothing(2))?.data, second);
+});
 
 describe("a push's check", () => {
   it("a clone-sized first push, from git: every move whole, every object reached out of quarantine", { timeout: 60_000 }, async () => {
@@ -255,6 +268,15 @@ describe("a push's check", () => {
 
     assert.deepEqual(told(r), ["refs/heads/dir <id> is a blob, not a tree", "refs/heads/mode tree <id>: bad mode", "refs/heads/twice tree <id>: duplicate entry"]);
     assert.equal(r.reads.length, 6);
+  });
+
+  it("refuses non-blob special files for their type and caches no verdict", async () => {
+    const o = new Objects();
+    const wrong = o.tree([["100644", "a", o.blob("a")]]);
+    const tip = o.commit(o.tree([["100644", ".gitattributes", wrong], ["100644", ".gitmodules", wrong]]));
+    const { r } = await checked(o, [branch("main", tip)]);
+
+    assert.deepEqual([told(r), r.special, r.keeps], [["refs/heads/main <id> is a tree, not a blob"], [], []]);
   });
 
   for (const { order, reads } of [
@@ -373,7 +395,7 @@ describe("a push's check", () => {
 
     const { r: whole } = await checked(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 9600 } });
 
-    assert.deepEqual([r.left, partial.left, whole.left], [2, 275, 2975].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
+    assert.deepEqual([r.left, partial.left, whole.left], [2, 125, 2675].map((bytes) => ({ bytes, items: Infinity, reach: Infinity })));
     assert.deepEqual([r.reads.length, partial.reads.length, whole.reads.length], [4, 6, 8]);
     assert.deepEqual(told(whole), ["refs/heads/a ok", "refs/heads/b ok"]);
   });
@@ -403,6 +425,47 @@ describe("a push's check", () => {
 });
 
 describe("the check past its memory", () => {
+  for (const example of [
+    { name: "malformed parents are refused before indexing", parents: "malformed", budget: 4096, reason: "commit <id>: bad parent line" },
+    { name: "repeated parents over the walk budget are refused before indexing", parents: "repeated", budget: 1024, reason: "the walk would hold over 1024 bytes" },
+    { name: "distinct parents over the walk budget are refused before indexing", parents: "distinct", budget: 1024, reason: "the walk would hold over 1024 bytes" },
+    { name: "repeated parents within the walk budget produce one row", parents: "repeated", budget: 16_384, reason: null },
+  ]) {
+    it(example.name, async () => {
+      const o = new Objects();
+      const tree = o.tree([], "out");
+      const parent = o.commit(tree, [], "out");
+
+      const parents = Array.from({ length: 64 }, (_, i) => {
+        if (example.parents === "distinct") return o.commit(tree, [], "out", `parent ${i}\n`);
+
+        return example.parents === "malformed" ? "invalid" : parent;
+      });
+
+      const tip = o.commit(tree, parents);
+      const { sql, pushed } = await database(o);
+      let inserts = 0;
+
+      const watched = spied(sql, (q) => {
+        if (q.startsWith("INSERT OR IGNORE INTO parents")) inserts++;
+      });
+
+      const check = rustChecks(checksOf(addon), () => {}, example.budget);
+      const result = await runOn(watched, pushed, [branch("main", tip)], check);
+      const rows = (await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row }));
+
+      assert.equal(result.threw, null);
+
+      if (example.reason === null) {
+        assert.deepEqual(told(result), ["refs/heads/main ok"]);
+        assert.deepEqual([rows, inserts], [[{ oid: tip, parent }], 1]);
+      } else {
+        assert.deepEqual(told(result), [`refs/heads/main ${example.reason}`]);
+        assert.deepEqual([rows, inserts], [[], 0]);
+      }
+    });
+  }
+
   it("refuses as a limit and publishes nothing", async () => {
     const o = new Objects();
     const tree = o.tree(Array.from({ length: 300 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
@@ -528,6 +591,8 @@ function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefine
       judge: (id, kind, blob) => (at("judge"), check.judge(id, kind, blob)),
       refusal: () => (at("refusal"), check.refusal()),
       checked: () => (at("checked"), check.checked()),
+      parentCount: () => (at("parentCount"), check.parentCount()),
+      parents: (start, limit) => (at("parents"), check.parents(start, limit)),
       reached: (ids) => (at("reached"), check.reached(ids)),
       forget: () => (at("forget"), check.forget()),
       work: () => (at("work"), check.work()),

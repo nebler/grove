@@ -33,6 +33,7 @@ describe("napi: the interface", () => {
       "advertisement",
       "checkObject",
       "checkSpecial",
+      "commitParents",
       "hashObject",
       "isDotGit",
       "pkt",
@@ -58,7 +59,7 @@ describe("napi: the interface", () => {
 
     assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "step"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
-    assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "reached", "refusal", "root", "specials", "step", "work"]);
+    assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
     assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "counts", "ids", "known", "page", "plan", "selected", "step", "work"]);
 
     // A plan is made by a selection alone: its class is the one its prototype names.

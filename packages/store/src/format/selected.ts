@@ -61,7 +61,7 @@ const PAGE_IDS = 4096;
 /** No base, as a plan's records say it. */
 const NO_BASE = "0".repeat(40);
 
-/** An id as the parents index may hold it: one a push stored names its parents as its text says. */
+/** A parent id in the index, whose older rows may also contain unvalidated parent text. */
 const ID = /^[0-9a-f]{40}$/;
 
 /**
@@ -80,8 +80,8 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const ids = unpacked(walk.ids());
 
   if (ask === "expand") {
-    // A row that is not an id (a parent line's text a push stored) names no object: the walk
-    // reads each commit's parents itself. One page is held back, so that the last is marked so.
+    // Older stores may still hold invalid parent rows. The walk reads each commit's parents
+    // itself. One page is held back so the last can be marked when it is sent.
     let held: string[] = [];
     let page: string[] = [];
 
@@ -196,20 +196,13 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         objects: plan.objects(),
         deltas: plan.deltas(),
         *parts() {
-          let held = first;
+          yield* chunks(first, READ_BATCH);
 
           for (let ask = plan.step(READ_BATCH); ask !== "done"; ask = plan.step(READ_BATCH)) {
             if (ask !== "send") throw new Error(`the plan asks for ${ask} once made`);
 
-            held.push(...entriesOf(plan.entries()));
-
-            while (held.length >= READ_BATCH) {
-              yield held.slice(0, READ_BATCH);
-              held = held.slice(READ_BATCH);
-            }
+            yield entriesOf(plan.entries());
           }
-
-          if (held.length) yield held;
 
           close();
         },

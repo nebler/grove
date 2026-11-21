@@ -11,69 +11,25 @@
 //! be followed (a directory of another tree, a commit's tree, a tag's object) is queued then,
 //! and handed out: whatever it is, what is below it is reached.
 //!
-//! In [`Scope::History`] it replaces `reached` in `packages/store/src/select.ts`, and asks for
-//! what that asks for, in the same batches and order, and stops where it stops, if the driver
-//! does as the TypeScript does:
+//! [`Scope::History`] reads only commits and tags. With no targets it skips the refs. The
+//! driver pages refs until it finds all targets, then reads missing targets' history in
+//! batches. It charges each batch's stored objects to the reach meter in query order and
+//! answers with the bodies in the same order. After the first object that does not fit, it
+//! answers [`Found::Spent`] and stops charging. When all targets are found, the walk
+//! finishes handing out its current level. It takes those answers without following their
+//! links so the next walk sees the remaining reach budget after the same level.
 //!
-//! - With no targets it reads no ref (the TypeScript returns before it reads one):
-//!   `tips(&[])` returns true, and [`Reach::step`] is then done.
-//! - It reads pages of refs until [`Reach::tips`] says every target is among them.
-//! - It calls `step` with `max_ids` = 400 (`READ_BATCH`): what one step hands out is one of
-//!   the TypeScript's `chunks(frontier, READ_BATCH)`. It looks the ids up as
-//!   `lookUpCommitsAndTags` does (commits and tags only), and charges the rows found to the
-//!   meter's `reach` in the order the query returned them, as `findIndex` does, up to the
-//!   first that does not fit.
-//! - It answers the rows charged with their bodies, in the order `d.objects` yields them,
-//!   which is the order the next level is made in. That is the query's order: `#objects`
-//!   (`packages/store/src/db.ts`) yields first the rows that came with their compressed body,
-//!   but `lookUpCommitsAndTags` brings none (`NULL AS zh`), so it yields the rows as given, a
-//!   run at a time, and leaves out one gone since the lookup (answered [`Found::Missing`]).
-//! - Where a charge failed, it answers that row [`Found::Spent`] after the last body, since
-//!   an answer after it is taken and not read; it charges nothing more and need answer
-//!   nothing more: the next `step` is [`Ask::Done`], and what was not met is not reached, as
-//!   the TypeScript counts it. Otherwise it answers the ids the query did not return (a tree,
-//!   a blob, or nothing) [`Found::Missing`]; as they name nothing, where they go among the
-//!   answers changes nothing, so long as all come before the next `step`.
+//! [`Scope::Everything`] walks every reachable link for garbage collection. It follows
+//! directories by their mode bits and follows a tag's target regardless of the declared
+//! type. Files and links are kept without reading their bodies. If an object is named only
+//! as a file but has another stored type, [`Reach::mark`] refuses the marking rather than
+//! risk deleting its contents. A later directory reference still queues an id that was
+//! first met as a file.
 //!
-//! Once every target is met the level being handed out is still handed out to its end, as
-//! the TypeScript's loop over a level's batches goes on to its end before it looks at what is
-//! left: the meter is shared by a fetch's two walks (`have`, then `send`), so the second walk
-//! must find the same `reach` left as it does in the TypeScript. Its answers are taken and
-//! not read. Then the walk is done.
-//!
-//! Where it differs from select.ts, it refuses: a tag whose `object` and `type` lines cannot
-//! be read is [`WalkError::BadTag`], where the TypeScript's `tagTarget` gives nothing and it
-//! passes over the tag; and a parent line that is not an id in hex is
-//! [`WalkError::BadCommit`], where `parseCommit` takes its text for an id no object has. Both
-//! in [`Scope::History`] too, and both only on stored data a push would have refused. And it
-//! reads a parent or a tag's object in uppercase hex, as git does, where the TypeScript takes
-//! the text for an id no object has: also only on stored data a push would have refused.
-//!
-//! In [`Scope::Everything`] it replaces `reachable` in `packages/store/src/gc.ts`, which
-//! decides what garbage collection deletes: so it never ends [`Ask::Done`] having met less
-//! than is reachable, with one case left to gc itself. It goes on to the end whatever the
-//! targets, asks for no blob a tree names (it meets it without a lookup) and asks for a
-//! tag's object whatever type the tag says. The case left: an id that trees name only as a
-//! file is never read, so if the object stored under it is a tree, a commit or a tag (which
-//! a push refuses, so only old stored data can hold it), what is below it is not met. The
-//! walk says which ids those are ([`Seen::Met`], from [`Reach::seen`] and [`Reach::ids`]),
-//! and gc, which pages through the stored objects with their types, must check each stored
-//! object that was only met before it deletes anything, and delete nothing if one is not a
-//! blob: [`Reach::mark`] (in `mark.rs`) is that check, and the verdict on each object.
-//!
-//! Where it differs from gc.ts, it reaches more or refuses. An id first met as a file is
-//! asked for when something later names it to be followed, where `reachable` has it in
-//! `seen` already and never reads it. A directory is told by its mode's type bits
-//! (`040000`, `40755`), where `pointsAt` follows the string `40000` alone and keeps the
-//! others as files. A missing object a ref or a body names counts as reached. And a tag
-//! that cannot be read, a parent line that is not hex and a commit with no tree line are
-//! errors, where `pointsAt` passes over them: a walk that fails deletes nothing.
-//!
-//! Its answers over everything are a body, [`Found::Unread`] of a blob, or
-//! [`Found::Missing`]: an object the caller does not have, which is reached and names nothing, as the TypeScript
-//! passes over an id its lookup does not return (a store missing an object a ref reaches is
-//! broken already, and deleting less is the safe side). Any other answer would stop the walk
-//! below an object that is there, and is refused.
+//! Malformed tag headers or parent ids fail the walk. A missing tree line also fails
+//! garbage collection, which deletes nothing unless the marking completes. Object ids
+//! are read as hex in either case, as git reads them. Missing objects are considered
+//! reached and have no links to follow.
 //!
 //! An id counts as reached once something names it, whether or not the caller has it: a ref
 //! at a missing object reaches it, and nothing below it.
@@ -416,8 +372,7 @@ impl Reach {
 
         loop {
             if self.handed < self.level.len() {
-                // A level is begun only while a target is left to find, as the TypeScript's
-                // `while` looks at what is left only between levels.
+                // Finish handing out the current level before stopping at a found target.
                 if self.handed == 0 && self.all_met() {
                     self.phase = Phase::Done;
                     return Ok(Next::Done);

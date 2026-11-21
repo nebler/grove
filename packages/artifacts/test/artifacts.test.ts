@@ -31,6 +31,16 @@ describe("names and options", () => {
     assert.equal(forkOpts({ defaultBranchOnly: false }).defaultBranchOnly, false);
   });
 
+  it("refuses non-branch refs in create and commit input", () => {
+    for (const branch of ["refs/tags/v1", "refs/notes/commits"]) {
+      assert.throws(() => createOpts({ setDefaultBranch: branch }), code("INVALID_INPUT"));
+      assert.throws(() => commitInput({ branch, changes: {}, message: "m" }), code("INVALID_INPUT"));
+    }
+
+    assert.equal(createOpts({ setDefaultBranch: "refs/heads/main" }).defaultBranch, "refs/heads/main");
+    assert.equal(commitInput({ branch: "topic/one", changes: {}, message: "m" }).branch, "topic/one");
+  });
+
   it("takes integers only as safe ones: a limit past 2^53, NaN or Infinity is INVALID_INPUT", () => {
     for (const n of [2 ** 60, 1e300, Number.NaN, Infinity, -Infinity, 1.5]) assert.throws(() => listOpts({ limit: n }), code("INVALID_INPUT"), String(n));
   });
@@ -119,6 +129,38 @@ describe("create, get, list, delete", () => {
 });
 
 describe("fork", () => {
+  it("keeps a legacy HEAD in forks and clones while file writes require a branch", async () => {
+    const { ns, host } = await setup();
+    const defaultBranch = "refs/tags/v1";
+    const source = await ns.begin("src", "create", { description: null, defaultBranch, readOnly: false, fork: null });
+    const sql = memorySql();
+    const repo = new Repository(sql);
+
+    await repo.init({ defaultBranch: "main" });
+    const { commit } = await repo.commit({ changes: { a: "one" }, message: "initial" });
+
+    await repo.updateRefs([{ name: defaultBranch, expect: null, to: commit }]);
+    await sql.execute("UPDATE meta SET v = ? WHERE k = 'defaultBranch'", defaultBranch);
+    host.repos.set(source.id, repo);
+    await ns.finish(source);
+
+    for (const mode of ["fork", "clone"]) {
+      if (mode === "clone") host.depth.set(source.id, host.maxDepth);
+
+      const child = await forkRepo(ns, host, "ns", "src", mode, forkOpts({}));
+      const copy = host.repo(child.repo.id);
+
+      assert.equal(child.mode, mode);
+      assert.equal(child.repo.default_branch, defaultBranch);
+      assert.equal(await copy.resolve("HEAD"), commit);
+      await assert.rejects(copy.commit({ changes: {}, message: "implicit" }), /specify a branch/);
+      const written = await copy.commit({ branch: "topic", changes: { b: "two" }, message: "explicit" });
+
+      assert.equal(await copy.resolve("topic"), written.commit);
+      assert.equal(await copy.resolve("HEAD"), commit);
+    }
+  });
+
   it("forks with the source's refs; defaultBranchOnly and readOnly apply to the fork only", async () => {
     const s = await withSource();
     const f = await forkRepo(s.ns, s.host, "default", "src", "f", forkOpts({ defaultBranchOnly: true, readOnly: true }));

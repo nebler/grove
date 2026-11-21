@@ -221,10 +221,8 @@ impl FsckError {
     }
 }
 
-// The text is the TypeScript's for the same problem, so that what a client is told does not
-// change when the store calls this instead. Where the TypeScript adds the name, mode or value
-// at fault (`bad mode 100645`, `disallowed submodule name: ..`), this stops before it: those
-// are the pusher's bytes, of any size; the offset says where they are.
+// Report the problem and its offset. Echoing the pusher's name, mode or value could make an
+// error as large as the object.
 impl fmt::Display for FsckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match *self {
@@ -359,7 +357,7 @@ impl crate::CodedError for FsckError {
 ///
 /// # Errors
 ///
-/// The [`FsckError`] for the first problem found, in the order the TypeScript looks for them,
+/// The [`FsckError`] for the first problem in check order.
 /// [`FsckError::OutOfMemory`] if a tree's check cannot hold the names it keeps.
 pub fn check(kind: ObjectType, data: &[u8]) -> Result<(), FsckError> {
     check_within(kind, data, usize::MAX)
@@ -664,7 +662,7 @@ fn special_of(name: &[u8]) -> Option<Special> {
     }
 }
 
-/// What is wrong with one entry on its own, in the order the TypeScript looks.
+/// The entry's own checks come before the checks that compare it with other entries.
 fn check_entry(e: &RawEntry<'_>) -> Result<(), FsckError> {
     let offset = e.offset;
 
@@ -817,8 +815,7 @@ fn push_candidate<'a>(candidates: &mut Vec<&'a [u8]>, name: &'a [u8]) -> Result<
 }
 
 /// Whether an entry of the tree `data` before `entry` has its name. Only asked once, of the
-/// first entry out of order: the TypeScript calls that entry a duplicate if its name came
-/// before, whatever the order says.
+/// first entry out of order. A repeated name takes precedence over the sort error.
 fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
     raw_entries(data)
         .map_while(Result::ok)

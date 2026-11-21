@@ -41,12 +41,12 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 
 A small set of TypeScript helpers remains under `packages/store/src/format/` for work the addon does not expose:
 
-- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit`, `tagTarget` (used by the file API and parents index).
+- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit`, `tagTarget` (used by the file API).
 - `pack.ts` and `pack-write.ts`: pack entry constants/types and `packStream` (streaming packs out on fetch).
 - `zlib.ts`: `compress` and `decompress` (used by storage and walk drivers).
 - `bundle.ts`: `bundleHead` and `parseBundle` (used for clone-based forks past Rivet's fork depth).
 
-In `db.ts`, `putParents` uses TypeScript's `parseCommit` to fill the parents index that selection pages through, which is safe because Rust reads the commits and follows the parents named in their bodies.
+The push check supplies validated parent IDs when a commit leaves quarantine. The store charges for the index rows before it publishes the commit. Selection uses the index to page through history. A legacy backfill reads published commits in bounded runs and parses their parent IDs in Rust.
 
 ### Building the addon
 
@@ -70,10 +70,9 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
   - `cargo clippy --all-targets` holds the crates to the lints in `Cargo.toml`.
   - `cargo check --target wasm32-wasip1 -p grove-format` and `cargo build --tests --target wasm32-wasip1 -p grove-format` check that the core and its tests build on 32-bit `usize` (`cargo check` alone misses constants that overflow a 32-bit `usize`).
   - `cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors --test walk_select --test walk_plan --test select_vectors`: runs the Rust tests that need no git under [wasmtime](https://wasmtime.dev) on 32-bit `usize`.
-- **`crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
+- **`crates/format/fuzz/fuzz.sh [pack|ingest|parsers|checks|reach|check|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
   - `pack` feeds the pack reader packs real git made, choosing the caller's answers too. It checks each object's encoding against the pack.
   - `ingest` reads the same packs with `Reader` and with `Ingest` at a budget it chooses, checking that they hand on the same objects and end alike.
-  - `roundtrip` writes objects with the writer and reads them back.
   - `parsers` feeds deltas, pkt-lines, commits, tags, trees and zlib raw bytes.
   - `checks` feeds the object checks and the request parsers raw bytes. It checks that an accepted tree is sorted and an accepted ref name clean.
   - `reach` drives `walk::Reach` with chosen answers or drives gc over a synthetic store, checking verdicts against a reference traversal.
@@ -85,7 +84,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 
 ### What the core holds
 
-- git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading and writing packs;
+- git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading packs;
 - the checks `git fsck --strict` makes of objects and special files;
 - the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
 - the walk that finds what the refs reach (`walk::Reach`, `Scope::History`), driven by `format/reached.ts`;
@@ -166,7 +165,7 @@ Every core error carries `blame` (`CodedError`):
 
 1. One `CheckWalk` per `moveRefs` call, created at the first root and closed on every path.
 2. Steps one id at a time: pushed objects in memory are charged and answered immediately; others wait until `step` returns `wait` and are looked up 400 at a time (`lookUpForCheck`), with quarantined commits/trees/tags read into `Answers`.
-3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written only once the root settles cleanly.
+3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written once the check completes, even when it returns a refusal.
 4. **Compatibility with older stores (`verdictsBy`):** `connected.ts` keeps a `meta` key `verdictsBy` set to `"rust"`. Before the first special-file verdict lookup of a push on a store whose `verdictsBy` is absent or not `"rust"` (written by older versions that ran the former TypeScript format layer), it clears `special` and writes `verdictsBy = "rust"` inside the push's transaction so old verdicts are never trusted and a failed push leaves the store untouched.
 5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). Past the meter, the graph is forgotten and the move refused; past `CHECK_BYTES` or on a walk error, the move is refused, the check closed, and a fresh check made for the next move.
 
@@ -177,7 +176,7 @@ The tests compare grove with `git fsck --strict`, `git index-pack --strict`, `gi
 - **Non-UTF-8 ref names:** git accepts arbitrary valid ref-name bytes in reftable repos; grove keys refs by string, so `readPush` refuses a non-UTF-8 ref name per ref (`ref name is not UTF-8`), `validRefName` refuses lone surrogates on the file API, and `unbundle` refuses non-UTF-8 ref names.
 - **Unadvertised protocol features:** grove refuses capabilities and arguments it does not advertise (`deepen`, `deepen-since`, `wait-for-done`, `server-option`, v2 `shallow`, v0 `shallow`/`deepen`, `push-cert`) and ignores `atomic`. It still sends a status report when a push omits `report-status`. `checks_crafted.rs` verifies that `advertisement` only advertises what the parsers accept.
 - **Protocol v0/v1 negotiation.** Git acknowledges haves it holds, while grove replies with NAK during negotiation and sends the history reachable from the wants when the client finishes.
-- **Refusal text.** Both report invalid ref names per ref, but Git says `funny refname` and grove says `invalid ref name`.
+- **Refusal text.** Both report invalid ref names per ref, but Git says `funny refname` and grove says `invalid ref name`. Grove replaces line breaks in push reports and keeps the ref name whole and shortens the reason if the status would exceed one pkt-line.
 - **Pack header and delta size varint bounds:** entry headers of 10+ bytes and delta size varints over 10 bytes are refused even where `git index-pack` accepts padded encodings, because git's own `get_size_from_delta` misreads or overreads beyond 20 bytes.
 - **Stricter object and special-file fsck (`fsck_git.rs`):** grove refuses modes git does not write (such as `100645`, `1100644`, `140000`), uppercase hex object ids in commits or tags, dates after more than one space or a tab, a `.gitattributes` symlink, and a `.gitmodules` with a BOM, a NUL in a value, or over 1 MiB. For `.gitmodules` containing `0xff`, git's behavior depends on whether C `char` is signed (x86, Apple arm64) or unsigned (Linux arm64); grove refuses the union of what either platform's git refuses.
 - **Bounded walk memory:** fetch walks (`WALK_BYTES`, 64 MiB), push checks (`CHECK_BYTES`, 64 MiB), fetch selections (`SELECT_BYTES`, 256 MiB), and gc markings (`GC_WALK_BYTES`, 256 MiB) fail with `walk.too_large` past their caps instead of growing without bound.

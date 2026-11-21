@@ -16,12 +16,14 @@
     clippy::disallowed_methods
 )]
 
+mod pack;
 pub(crate) mod select;
+
+pub(crate) use pack::{Entry, write_pack};
 
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Batch, Encoding, Entry, Ingest, IngestError, Ingested, Limits, Next, ReadError, Reader, Step,
-    Writer,
+    Batch, Encoding, Ingest, IngestError, Ingested, Limits, Next, ReadError, Reader, Step,
 };
 use grove_format::zlib::deflate;
 use sha1::{Digest, Sha1};
@@ -469,22 +471,6 @@ pub(crate) fn read_all(
             Step::Done(_) => return Ok(all),
         }
     }
-}
-
-/// A whole pack from `entries`, written with [`Writer`].
-pub(crate) fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
-    let (mut writer, header) = Writer::new(entries.len() as u32, ofs);
-    let mut pack = header.to_vec();
-
-    for e in entries {
-        for part in writer.entry(e).unwrap().parts() {
-            pack.extend_from_slice(part);
-        }
-    }
-
-    pack.extend(writer.finish().unwrap());
-
-    pack
 }
 
 /// Objects by id, as git has them or a caller holds them.

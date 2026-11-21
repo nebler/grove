@@ -244,8 +244,7 @@ describe("reading packs git made", () => {
   });
 
   it("refuses a thin pack whose bases it can't find", async () => {
-    // The TypeScript says "unresolvable deltas: bases of n never resolved", the Rust
-    // "unresolvable delta: no base <id>", naming the first base it lacked.
+    // A thin pack is refused at the first base the repository lacks.
     await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable delta/);
   });
 
@@ -353,6 +352,21 @@ describe("entries that lie about their size", () => {
   it("refuses a header over the per-file limit before inflating anything", async () => {
     await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits, meterOf()), LimitError);
   });
+});
+
+it("streams the compressed body as the original buffer", async () => {
+  const z = deflateSync(Buffer.from("hello"));
+
+  async function* entries(): AsyncGenerator<PackEntry> {
+    yield { oid: hashObject("blob", Buffer.from("hello")), type: "blob", size: 5, z };
+  }
+
+  const sections: Buffer[] = [];
+
+  for await (const chunk of packStream(1, entries(), false)) sections.push(chunk);
+
+  assert.equal(sections.length, 4);
+  assert.equal(sections[2], z);
 });
 
 describe("writing packs git accepts", () => {

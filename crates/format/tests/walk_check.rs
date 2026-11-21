@@ -270,7 +270,7 @@ fn example() -> Store {
 }
 
 #[test]
-fn a_whole_push_is_settled_whole_with_its_asks_in_walkgraphs_order() {
+fn a_whole_push_asks_for_the_last_named_object_first() {
     let store = example();
     let mut check = Check::new(NO_LIMIT);
 
@@ -278,8 +278,8 @@ fn a_whole_push_is_settled_whole_with_its_asks_in_walkgraphs_order() {
 
     let (asked, verdict) = drive(&mut check, &store, 400);
 
-    // The last name first, as walkGraph's stack pops them: P before T, S before B. P is not
-    // the push's: held back until the walk waits. Nothing below P is asked for.
+    // P comes before T and S before B. The driver holds P back until the walk waits. An
+    // earlier push published P, so the walk asks for nothing below it.
     assert_eq!(
         asked,
         [
@@ -299,7 +299,7 @@ fn a_whole_push_is_settled_whole_with_its_asks_in_walkgraphs_order() {
 }
 
 #[test]
-fn with_one_id_a_step_the_asks_are_walkgraphs_one_by_one() {
+fn with_one_id_a_step_the_walk_reads_cached_objects_depth_first() {
     let store = example();
     let mut check = Check::new(NO_LIMIT);
 
@@ -583,8 +583,7 @@ fn roots_share_one_graph_each_judged_on_its_own_and_none_lists_what_an_earlier_o
             Err(format!("missing commit {P}")),
         ]
     );
-    // The last whole root, C again, took nothing out: it reached C alone, as the TypeScript
-    // goes no further than an object out of quarantine.
+    // The last root reaches C alone because the earlier move already published it.
     let mut again = Check::new(NO_LIMIT);
 
     roots(&mut again, &store, &[(C, commit_), (X, None)]);
@@ -821,7 +820,7 @@ fn a_check_forgets_everything_it_met_and_refuses_answers_for_what_was_out() {
     assert!(check.bytes() < held, "{} then {held}", check.bytes());
     assert_eq!(check.step(400), Err(WalkError::NoRoot));
 
-    // C is walked again from nothing: checked again, as the TypeScript's cleared graph does.
+    // A fresh check of C starts with no cached verdict.
     let mut check = Check::new(NO_LIMIT);
 
     check.root(C, None).unwrap();
@@ -1126,7 +1125,7 @@ fn a_special_file_git_refuses_refuses_its_tree_and_the_store_keeps_the_problem()
 fn a_verdict_the_store_kept_is_used_as_it_is_and_nothing_new_is_kept() {
     let store = with_modules(BAD_MODULES);
 
-    // As the TypeScript kept it, with the url: the pusher is told that text.
+    // A cached verdict with detail is sent to the pusher verbatim.
     store.keep(G, Special::Gitmodules, Some("disallowed submodule url: -x"));
     assert_eq!(
         verdict(&store, C, Some(ObjectType::Commit)),
@@ -1211,7 +1210,7 @@ fn a_trees_special_file_problem_comes_before_the_problems_below_it() {
     let mut store = Store::default();
 
     // "!a" sorts before ".gitmodules": its missing blob is the first name with a problem, but
-    // the tree's own special file comes first, as walkGraph sets it before it settles.
+    // the tree's own special file takes precedence over missing descendants.
     store
         .put(
             T,
@@ -1290,7 +1289,7 @@ fn one_blob_with_both_special_names_is_handed_out_once_for_each() {
 }
 
 #[test]
-fn a_special_file_that_is_missing_is_not_handed_out_and_one_of_another_type_is() {
+fn a_special_file_is_handed_out_only_when_it_is_a_blob() {
     let mut store = Store::default();
 
     store.put(
@@ -1313,18 +1312,28 @@ fn a_special_file_that_is_missing_is_not_handed_out_and_one_of_another_type_is()
     assert_eq!(verdict, Err(format!("missing blob {G}")));
     assert!(store.1.borrow().is_empty());
 
-    // A tree where a blob is named: its bytes are checked as the file, as the TypeScript reads
-    // them, and its problem is the tree's, ahead of the wrong type.
     store.put(
         G,
         ObjectType::Tree,
         tree(&[("100644", "a", B)]),
         At::Quarantined,
     );
+    let mut check = Check::new(NO_LIMIT);
+    check.root(T, None).unwrap();
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
     assert_eq!(
-        self::verdict(&store, T, None),
-        format!("blob {G}: NUL in .gitmodules")
+        asked,
+        [
+            Asked::Look(vec![T]),
+            Asked::Look(vec![G]),
+            Asked::Wait,
+            Asked::Look(vec![B]),
+            Asked::Wait
+        ]
     );
+    assert_eq!(verdict, Err(format!("{G} is a tree, not a blob")));
+    assert!(store.1.borrow().is_empty());
 }
 
 #[test]

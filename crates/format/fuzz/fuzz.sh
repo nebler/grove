@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Fuzzes the crate's parsers, each target for a number of seconds (30 unless given).
 #
-#   crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|check|select|all] [seconds]
+#   crates/format/fuzz/fuzz.sh [pack|ingest|parsers|checks|reach|check|select|all] [seconds]
 #
 # pack feeds the pack reader packs real git made, changed, and the caller's answers; ingest
 # reads the same packs with the reader alone and with Ingest over it, lent and filled in, and
-# compares; roundtrip
-# writes objects with the writer and reads them back; parsers feeds the other parsers (deltas,
+# compares; parsers feeds the other parsers (deltas,
 # pkt-lines, commits, tags, trees, zlib) raw bytes, from objects real git made; checks feeds the
 # object checks and the request parsers raw bytes, from objects, special files and requests;
 # reach drives the walk with answers the bytes choose, from nothing, or gc over a store the bytes
@@ -123,7 +122,7 @@ run() {
       pack | ingest) seed_pack "$corpus" ;;
       parsers) seed_parsers ;;
       checks) seed_checks ;;
-      roundtrip | reach | check | select) mkdir -p "$corpus" ;;
+      reach | check | select) mkdir -p "$corpus" ;;
     esac
   fi
 
@@ -132,7 +131,7 @@ run() {
 }
 
 case $TARGET in
-  all) for t in pack ingest roundtrip parsers checks reach check select; do run "$t"; done ;;
-  pack | ingest | roundtrip | parsers | checks | reach | check | select) run "$TARGET" ;;
-  *) echo "fuzz.sh: no target $TARGET (pack, ingest, roundtrip, parsers, checks, reach, check, select or all)" >&2; exit 2 ;;
+  all) for t in pack ingest parsers checks reach check select; do run "$t"; done ;;
+  pack | ingest | parsers | checks | reach | check | select) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (pack, ingest, parsers, checks, reach, check, select or all)" >&2; exit 2 ;;
 esac

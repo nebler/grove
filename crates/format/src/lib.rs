@@ -2,9 +2,8 @@
 //! checks `git fsck` makes of objects; what a client asks for in a push or a fetch; and the walks
 //! over a repository's objects that a fetch, gc and a push's check of its refs make.
 //!
-//! Nothing here is async and nothing here does I/O: every function takes bytes and returns
-//! values or an error. The TypeScript store in `packages/store/src/format` is what grove runs
-//! today.
+//! The core does no I/O. The Node addon exposes its parsers and lets the store drive its
+//! walks with bytes from the pack or database.
 
 pub mod delta;
 pub mod fsck;

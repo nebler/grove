@@ -251,7 +251,7 @@ fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
 }
 
 /// The level [`deflate`] compresses at. `flate2`'s pure-Rust backend at level 1 stores about a
-/// tenth more than zlib's level 1 (which grove's TypeScript uses) for the same objects; at level
+/// tenth more than zlib's level 1 for the same objects; at level
 /// 2 slightly less, for about a third more time deflating. A store keeps these bodies and sends
 /// them on in every fetch, so the smaller is worth the time.
 const LEVEL: u32 = 2;

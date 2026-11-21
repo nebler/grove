@@ -10,14 +10,12 @@
 //!
 //! Each case is driven here as the store's driver will drive it, each ask answered with the
 //! lookup it names, and a step's ids in the order of the ids, as SQLite returns the rows of an
-//! `IN` over the objects' key, which is the order `d.objects` yields them. What is sent and what
-//! the client has must be the TypeScript's as sets; and, so answered, what is sent is in the
-//! TypeScript's order too, and so is the plan, entry for entry, with its count of deltas. And
-//! the lookups the asks name are the TypeScript's, in its order, each of the same ids: `lookUp`
-//! for a look or a level of trees, `lookUpOfType` for the border's commits and a level of tags,
+//! `IN` over the objects' key, which is the order `d.objects` yields them. The fixture records the sent and
+//! known sets, sent order, plan entries, delta count and lookup sequence with their ids. It
+//! recorded `lookUp` for a look or a level of trees, `lookUpOfType` for the border's commits and a level of tags,
 //! `ancestors`, `refPages` and `deltaBases` (one call there, which it makes 4096 ids a query, as
 //! the plan hands them out). The one difference: a level of include-tag's tags holds each id
-//! once, where two tags naming one object put it in the TypeScript's twice.
+//! once, where the fixture recorded two visits for two tags naming one object.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -82,7 +80,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One case: its store, the fetch, and what the TypeScript made of it.
+/// One case with its store, fetch and recorded results.
 struct Case {
     what: String,
     store: Store,
@@ -238,9 +236,8 @@ fn the_one_difference_in_the_lookups_is_a_level_of_tags_that_names_an_id_twice()
     assert_eq!(differ, ["seeded 22", "seeded 23"]);
 }
 
-/// The TypeScript's lookups with each level of include-tag's tags holding each id once, the
-/// first time it comes: where two tags name one object, `followTags` puts it in the next level
-/// twice, and the crate once. The same rows are read, each charged once.
+/// Deduplicates a fixture's include-tag lookups in first-seen order. Each object's row is
+/// read and charged once even if two tags name it.
 fn once_a_tag_level(lookups: &[(u8, Vec<ObjectId>)]) -> Vec<(u8, Vec<ObjectId>)> {
     lookups
         .iter()

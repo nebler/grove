@@ -10,7 +10,7 @@
 // .gitmodules or .gitattributes is checked as that file, new or not, as git's fsck_finish does
 // (one blob can have both names), and its verdict is kept, so each blob is parsed as each kind
 // once in its life.
-import type { Sized } from "../db.js";
+import { PARENT_ROW_BYTES, type Sized } from "../db.js";
 import { LimitError } from "../errors.js";
 import { READ_BATCH, chunks } from "../sql.js";
 import { type SpecialFile, addon, checksOf } from "./addon.js";
@@ -24,7 +24,7 @@ export interface Want {
 }
 
 /** What a move's check found: whole, with what leaves quarantine with the move and whether the ref's old target is still reached; or the reason it is refused. */
-export type Checked = { ok: true; checked: string[]; oldReached: boolean } | { ok: false; reason: string };
+export type Checked = { ok: true; checked: string[]; parents: Iterable<[string, string][]>; oldReached: boolean } | { ok: false; reason: string };
 
 /**
  * What a check reads and keeps, as connected.ts holds it: the push's own objects in memory, the
@@ -82,6 +82,8 @@ export interface Check {
   judge(id: Uint8Array, kind: SpecialFile, blob: Uint8Array): string | null;
   refusal(): string | null;
   checked(): Uint8Array;
+  parentCount(): number;
+  parents(start: number, limit: number): Uint8Array;
   reached(ids: Uint8Array): Uint8Array;
   forget(): void;
   work(): number;
@@ -117,6 +119,8 @@ function guarded(check: Check): Check {
     judge: (id, kind, blob) => call(() => check.judge(id, kind, blob)),
     refusal: () => call(() => check.refusal()),
     checked: () => call(() => check.checked()),
+    parentCount: () => call(() => check.parentCount()),
+    parents: (start, limit) => call(() => check.parents(start, limit)),
     reached: (ids) => call(() => check.reached(ids)),
     forget: () => call(() => check.forget()),
     work: () => call(() => check.work()),
@@ -132,6 +136,23 @@ function specialsOf(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }
   for (let at = 0; at < text.length; at += 41) out.push({ oid: text.slice(at, at + 40), kind: text[at + 40] === "m" ? "gitmodules" : "gitattributes" });
 
   return out;
+}
+
+/** Reads the settled root's parent rows a SQL statement at a time while the check is still open. */
+function* parentPages(check: Check, count: number): Generator<[string, string][]> {
+  for (let start = 0; start < count; start += READ_BATCH) {
+    const ids = unpacked(check.parents(start, READ_BATCH));
+    const rows: [string, string][] = [];
+
+    for (let i = 0; i < ids.length; i += 2) {
+      const oid = ids[i]!;
+      const parent = ids[i + 1]!;
+
+      rows.push([oid, oid === parent ? "" : parent]);
+    }
+
+    yield rows;
+  }
 }
 
 /**
@@ -223,8 +244,21 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
 
   const refusal = check.refusal();
 
-  const checked: Checked =
-    refusal === null ? { ok: true, checked: unpacked(check.checked()), oldReached: old === null || check.reached(packed([old]))[0] === 1 } : { ok: false, reason: refusal };
+  let checked: Checked;
+
+  if (refusal === null) {
+    const count = check.parentCount();
+
+    store.charge(count * PARENT_ROW_BYTES);
+    checked = {
+      ok: true,
+      checked: unpacked(check.checked()),
+      parents: parentPages(check, count),
+      oldReached: old === null || check.reached(packed([old]))[0] === 1,
+    };
+  } else {
+    checked = { ok: false, reason: refusal };
+  }
 
   // Only once every call into the check has returned: a check that failed keeps nothing.
   for (const [oid, kind, problem] of keep) await store.keep(oid, kind, problem);

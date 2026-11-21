@@ -196,7 +196,7 @@ impl<'a> Reader<'a> {
     /// A size, 7 bits a byte, lowest first, as git's `get_delta_hdr_size` reads it, in at most
     /// ten bytes ([`DeltaError::PaddedSize`] past them; the module's doc says why). Of a set bit
     /// past the 64th, which only the tenth byte can hold, git refuses one ("size_t overflow"),
-    /// and so does this. (The TypeScript reader refuses a size of more than 8 bytes.)
+    /// so the bound matches what git's own delta reader can serve.
     fn varint(&mut self) -> Result<u64, DeltaError> {
         let mut value = 0u64;
 

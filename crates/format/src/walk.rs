@@ -146,8 +146,7 @@ pub enum WalkError {
     /// broke. No verdict on the object.
     Unchecked { id: ObjectId, error: FsckError },
     /// A [`Check`] found the object `id` below itself: only ids that are not the hashes of
-    /// their bodies make a cycle, and a graph with one cannot be judged (the TypeScript counts
-    /// the object whole there). The input's fault.
+    /// their bodies make a cycle. The check cannot establish that the graph is whole.
     Cycle { id: ObjectId },
     /// A [`Select`] found the object `id` missing, which the wants reach and the client
     /// lacks: it cannot be sent, nor what is below it. Only stored data a push would have

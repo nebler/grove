@@ -1,8 +1,6 @@
 //! What a client asks for: a push's ref commands, a fetch's wants and haves under protocol v2
 //! and v0/v1, and the ref names those name. Each reads the pkt-lines [`crate::pktline::read`]
-//! produced, and calls nothing back. A port of the parsing in grove's TypeScript
-//! (`packages/store/src/git-http.ts` and `refs.ts`), decided by what git v2.50.0's server does
-//! with the same bytes: `builtin/receive-pack.c` (`read_head_info`, `queue_command`),
+//! produced. Git v2.50.0's server defines the accepted syntax: `builtin/receive-pack.c` (`read_head_info`, `queue_command`),
 //! `serve.c` (`process_request`), `ls-refs.c` (`ls_refs`), `upload-pack.c` (`process_args`,
 //! `receive_needs`, `get_common_commits`) and `refs.c` (`check_refname_format`).
 //!
@@ -37,16 +35,12 @@
 //! that is not a line. In a v2 request a delim parts the head from the arguments, and git's
 //! server refuses a response end anywhere.
 //!
-//! git reads each line with one trailing newline taken off, and nothing else: a line with a
-//! space at its end is another line. grove's TypeScript trims every line, Unicode spaces
-//! included; this reads them as git does. git also reads an id's hex digits in either case,
-//! and reads only the 40 digits of a want or a have, ignoring what follows; so does this.
-//! And git holds a line as a C string, so what follows a NUL in a fetch's line, or a second
-//! NUL in a push's first command, is not read; nor is it here.
+//! Git removes one trailing newline and preserves any spaces. It reads the first 40 hex
+//! digits of a want or have in either case. A fetch line ends at the first NUL, and the
+//! first NUL after push capabilities ends that field.
 //!
-//! Where else the TypeScript differs, this follows git too: it reads a push's `shallow` lines,
-//! which the TypeScript refuses, and does not let a push make a ref of one part under `refs/`
-//! (`refs/foo`), which the TypeScript allows.
+//! A push may declare shallow commits. Creating a ref needs two components after `refs/`,
+//! such as `heads/main`; deleting a ref can name a single component.
 //!
 //! Everything a parse returns borrows from the lines (`'a`), but for the ids, which are
 //! parsed out, and the lists of them, which the caller owns.
@@ -140,9 +134,7 @@ impl RequestError {
     }
 }
 
-// git's messages, without the line itself: those are the client's bytes. Two are the
-// TypeScript's, whose texts a client may have seen: "protocol error: expected old/new/ref" and
-// "unknown command".
+// Report the error without echoing the client's line, which may be large.
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match *self {
@@ -339,9 +331,8 @@ pub struct Command<'a> {
 /// at, whatever the server advertises, and git takes them anywhere among the commands. These
 /// are read and checked as git does (an id after `shallow `, anything after the id ignored), and
 /// are not commands: whether the pack and the objects already held reach every commit a new id
-/// needs is for the store's check of what the push connects. git also takes a signed push's
-/// certificate here; grove does not advertise one, and reads it as a bad command, as the
-/// TypeScript does.
+/// needs is checked by the store. Grove does not advertise signed pushes and refuses a
+/// certificate as a bad command.
 ///
 /// # Errors
 ///

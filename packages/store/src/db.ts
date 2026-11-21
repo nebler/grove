@@ -11,7 +11,6 @@
 // a query (`objects`, `objectsToSend`, `deltas`). No query returns more than about RUN_BYTES of bodies.
 import type { ObjectType } from "./format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
-import { parseCommit } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { READ_BATCH, RUN_BYTES, type Sql, type SqlValue, chunks, marks } from "./sql.js";
@@ -75,6 +74,9 @@ export const BASES_BATCH = 4096;
 
 // What an id read from the parents index is charged: about its row.
 const ID_BYTES = 100;
+
+/** Approximate cost of indexing a commit and parent id. */
+export const PARENT_ROW_BYTES = 150;
 
 // Refs one query reads.
 const REF_PAGE = 2000;
@@ -375,18 +377,21 @@ export class Db {
     return (await this.#sql.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)).length > 0;
   }
 
-  /** The commits after `after` in id order, READ_BATCH of them, charged as they come. */
-  async commitsAfter(after: string): Promise<StoredObject[]> {
-    const rows = await this.#sql.execute<ObjectRow>(
-      `SELECT oid, type, size, hex(z) AS zh FROM objects WHERE oid > ? AND type = 'commit' ORDER BY oid LIMIT ${READ_BATCH}`, after);
+  /** Published commits in id order. Size lookups are paged, and bodies are read in bounded runs. */
+  async *commitsAfter(after: string): AsyncGenerator<StoredObject> {
+    for (;;) {
+      const items = await this.#sized(
+        `SELECT oid, type, size, length(z) AS stored, 0 AS q, NULL AS zh FROM objects
+         WHERE oid > ? AND type = 'commit' AND oid NOT IN (SELECT oid FROM quarantine)
+         ORDER BY oid LIMIT ${READ_BATCH}`, after);
 
-    return rows.map((r) => {
-      const o = storedObject(r);
+      const last = items.at(-1);
 
-      this.meter.charge("bytes", inflatedCost({ stored: o.z.length, size: o.size }));
+      if (!last) return;
 
-      return o;
-    });
+      yield* this.objects(items);
+      after = last.oid;
+    }
   }
 
   /** The verdicts kept on `oids` as special files, by `${oid} ${kind}`: read only through connected.ts's `storeOf`. */
@@ -412,19 +417,13 @@ export class Db {
 
 /**
  * Indexes each commit's parents, so a history is walked in one query (`ancestors`). A root
- * commit's one row names '', so every commit has a row. The index only says which commits to
- * read: a walk still reads each commit it sends and follows the parents the commit names.
+ * commit's one row names '', so every commit a move publishes has a row. Commits published
+ * another way have none (gc.ts, and an old commit the fill in storage.ts skips), which is safe:
+ * the index only says which commits to read, and a walk still reads each commit it sends and
+ * follows the parents the commit names.
  */
-export async function putParents(d: Db, commits: StoredObject[]): Promise<void> {
-  const links = commits.flatMap((o) => {
-    const ps = parseCommit(decompress(o.z, o.size)).parents;
-
-    return (ps.length ? ps : [""]).map((p) => [o.oid, p]);
-  });
-
-  for (const rows of chunks(links, 2 * INSERT_ROWS)) {
-    await d.run(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
-  }
+export async function putParents(d: Db, rows: [string, string][]): Promise<void> {
+  if (rows.length) await d.run(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
 }
 
 /** A row of `objects`, and the delta it came as in a pushed pack, if it did. */
@@ -450,8 +449,6 @@ export class Tx extends Db {
         WHERE column1 NOT IN (SELECT oid FROM objects)`, ...oids);
       await this.run(`INSERT OR IGNORE INTO objects (oid, type, size, z) VALUES ${part.map(() => "(?, ?, ?, ?)").join(",")}`,
         ...part.flatMap(({ o }) => [o.oid, o.type, o.size, o.z]));
-
-      await putParents(this, part.flatMap(({ o }) => (o.type === "commit" ? [o] : [])));
 
       const deltas = part.flatMap(({ o, delta }) => (delta ? [[o.oid, delta.base, delta.size, delta.z]] : []));
 
