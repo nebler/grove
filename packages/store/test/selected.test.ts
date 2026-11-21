@@ -1,11 +1,12 @@
 // What a fetch sends and its plan (format/selected.ts): clones with include-tag and incremental
 // fetches (thin and not), the choice past its memory, closing on every path, and parents-index
 // paging.
+import { SELECT_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { addon, selectsOf } from "../src/format/addon.js";
-import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
+import { type Entry, type NewSelect, type Selected, rustSelected } from "../src/format/selected.js";
 import type { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";

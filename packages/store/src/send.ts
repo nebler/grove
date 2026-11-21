@@ -55,7 +55,7 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
 }
 
 /**
- * The pack's entries in plan order, a part (READ_BATCH) at a time: one query each for the objects
+ * The pack's entries in plan order, a part (READ_BATCH_IDS) at a time: one query each for the objects
  * and the deltas brings their sizes and the small ones' bytes; the larger ones are read a run at a
  * time.
  */

@@ -1,13 +1,13 @@
 // zlib as git uses it: every object is compressed on its own.
+import { ZLIB_CHUNK_BYTES } from "../limits.js";
 import { type ZlibOptions, deflateSync, inflateSync } from "node:zlib";
 
 // zlib's sync calls allocate output in chunks of 16 KiB by default, so inflating 30,000 small
 // objects makes ~500 MB of garbage faster than the collector frees it. An object's size is known,
 // so the first chunk is sized to fit; capped, so a size a pack claims allocates no more than this
 // before the stream proves it.
-const MAX_CHUNK = 1 << 20;
 
-const chunk = (size: number) => Math.min(MAX_CHUNK, Math.max(64, size + 1));
+const chunk = (size: number) => Math.min(ZLIB_CHUNK_BYTES, Math.max(64, size + 1));
 
 /**
  * Options to inflate a stream that should make `size` bytes. `maxOutputLength` is what bounds

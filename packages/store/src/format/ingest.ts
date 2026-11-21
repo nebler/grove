@@ -1,9 +1,10 @@
 // Reading a pushed packfile through the Rust addon (`PackIngest`): the store's limits as the core
 // takes them, event-loop yields between steps, meter accounting on every call, and guaranteed
 // closing of the reader on every path.
+import { BASE_BYTES, NO_LIMIT_BYTES, STEP_BYTES } from "../limits.js";
 import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
-import { type Addon, NO_LIMIT_BYTES, addon, asBuffer, bytesLimit, closeAfterError, objectsLimit, rustCall } from "./addon.js";
+import { type Addon, addon, asBuffer, bytesLimit, closeAfterError, objectsLimit, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 
@@ -28,13 +29,11 @@ export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffe
 type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<number>;
 
 /** The most delta base bytes a push's pack reading may hold in memory at once. */
-export const BASE_BYTES = 128 << 20;
 
 /**
  * What a step of the reading costs at most, its objects' bytes kept and inflated (or one object):
- * 8 MiB, the size at which receive.ts cuts its transactions (BATCH_BYTES).
+ * 8 MiB, the size at which receive.ts cuts its transactions (PUSH_BATCH_BYTES).
  */
-export const STEP_BYTES = 8 << 20;
 
 /**
  * The core's limits for a read with the store's `limits` and `meter`: the per-file limit and the

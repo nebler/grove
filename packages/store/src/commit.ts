@@ -1,9 +1,10 @@
 // The file API's writes: a commit of changed paths on top of a branch, in one transaction that
 // moves the branch only if it is still where it was read.
+import { MAX_PATH_BYTES } from "./limits.js";
 import { types } from "node:util";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
-import { MAX_PATH, type PathKey, commitAt, keyOf, validPath } from "./files.js";
+import { type PathKey, commitAt, keyOf, validPath } from "./files.js";
 import { type Commit, encodeCommit } from "./format/objects.js";
 import { type RefChange, isOid, moveRefs, overBytes } from "./refs.js";
 import type { Limits } from "./seams.js";
@@ -40,7 +41,7 @@ const bytesOf = (s: string | Uint8Array, max: number) => (s instanceof Uint8Arra
 
 /**
  * Refuses a commit before anything is read: a bad expect, path, author or message, a path
- * over MAX_PATH bytes, a file over the limit, a path both deleted and written under, or more in
+ * over MAX_PATH_BYTES bytes, a file over the limit, a path both deleted and written under, or more in
  * all (its message, its author twice, as author and committer, its paths and contents) than a
  * push may carry. Each string's length is checked before it is scanned.
  */
@@ -64,7 +65,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
   if (c.message.includes("\0")) throw new InputError("a commit message can't hold NUL");
 
   for (const [path, content] of Object.entries(c.changes)) {
-    if (overBytes(path, MAX_PATH)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+    if (overBytes(path, MAX_PATH_BYTES)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 
     if (!validPath(path)) throw new InputError(`not a path a commit can write: ${path.slice(0, 100)}`);
 

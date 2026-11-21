@@ -10,9 +10,10 @@
 // .gitmodules or .gitattributes is checked as that file, new or not, as git's fsck_finish does
 // (one blob can have both names), and its verdict is kept, so each blob is parsed as each kind
 // once in its life.
-import { PARENT_ROW_BYTES, type Sized } from "../db.js";
+import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
+import { type Sized } from "../db.js";
 import { LimitError } from "../errors.js";
-import { READ_BATCH, chunks } from "../sql.js";
+import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
@@ -35,7 +36,7 @@ export interface CheckStore {
   pushed(oid: string): { type: ObjectType; data?: Buffer } | undefined;
   /** Charges the request's meter for a body walked in memory: LimitError past it. */
   charge(bytes: number): void;
-  /** The stored objects among `oids` (at most READ_BATCH), each with whether it is in quarantine. */
+  /** The stored objects among `oids` (at most READ_BATCH_IDS), each with whether it is in quarantine. */
   lookUp(oids: string[]): Promise<Sized[]>;
   /** The bodies of `items`, inflated, as they are read (charged); one gone meanwhile is left out. */
   bodies(items: Sized[]): AsyncIterable<{ oid: string; type: ObjectType; data: Buffer }>;
@@ -67,7 +68,6 @@ export type NewChecks = () => Checks;
  * the move with the limit's text and is closed, its graph with it, where a spent meter forgets the
  * graph of a check that goes on.
  */
-export const CHECK_BYTES = 64 << 20;
 
 export type Check = InstanceType<Addon["CheckWalk"]>;
 
@@ -121,8 +121,8 @@ function specialsOf(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }
 
 /** Reads the settled root's parent rows a SQL statement at a time while the check is still open. */
 function* parentPages(check: Check, count: number): Generator<[string, string][]> {
-  for (let start = 0; start < count; start += READ_BATCH) {
-    const ids = unpacked(check.parents(start, READ_BATCH));
+  for (let start = 0; start < count; start += READ_BATCH_IDS) {
+    const ids = unpacked(check.parents(start, READ_BATCH_IDS));
     const rows: [string, string][] = [];
 
     for (let i = 0; i < ids.length; i += 2) {
@@ -138,8 +138,8 @@ function* parentPages(check: Check, count: number): Generator<[string, string][]
 
 /**
  * One root through the Rust's check, driven as `walk::Check`'s module doc says: a step of up to
- * READ_BATCH ids; the push's own objects answered at once (a body charged first); the rest held back
- * until the step says `wait`, then looked up READ_BATCH at a time and answered, the bodies
+ * READ_BATCH_IDS ids; the push's own objects answered at once (a body charged first); the rest held back
+ * until the step says `wait`, then looked up READ_BATCH_IDS at a time and answered, the bodies
  * answered as they come, at most RUN_BYTES of records a call (`Answers`); the special files
  * answered from the verdicts kept, or their bytes. What the check says to keep is written once the
  * root is settled, and not for a check that failed.
@@ -152,7 +152,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
   const held: string[] = [];
   const keep: [string, SpecialFile, string | null][] = [];
 
-  for (let ask = check.step(READ_BATCH); ask !== "settled"; ask = check.step(READ_BATCH)) {
+  for (let ask = check.step(READ_BATCH_IDS); ask !== "settled"; ask = check.step(READ_BATCH_IDS)) {
     if (ask instanceof Uint8Array) {
       for (const oid of unpacked(ask)) {
         const p = store.pushed(oid);
@@ -171,7 +171,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
     }
 
     if (ask === "wait") {
-      for (const part of chunks(held.splice(0), READ_BATCH)) {
+      for (const part of chunks(held.splice(0), READ_BATCH_IDS)) {
         const found = new Map((await store.lookUp(part)).map((s) => [s.oid, s]));
         const bodies: Sized[] = [];
 

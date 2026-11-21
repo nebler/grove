@@ -1,11 +1,12 @@
 // What a request makes grove do is bounded by the request (design.md, invariant 5). The cases
 // that are pure CPU have a test timeout far above their run time: only a regression to quadratic
 // work reaches it, so a loaded machine doesn't.
+import { RUN_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { PushedObjects, storeOf } from "../src/connected.js";
-import { type Db, RUN_BYTES } from "../src/db.js";
+import { type Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { type Want, checks } from "../src/format/checked.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";

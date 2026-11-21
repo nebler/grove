@@ -7,13 +7,12 @@
 // Each public method is a door. It checks its arguments before any work, then makes the request's
 // Db (db.ts) with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp
 // passes one meter to every method a git request calls.
-import {
-  type Admission, type AdmissionKind, GC_WAIT_MS, type Release, checkAdmissionLimits, worstCase,
-} from "./admission.js";
+import { GC_WAIT_MS, MAX_HAVE_IDS, MAX_LOG_COMMITS, MAX_PATH_BYTES, MAX_REF_NAME_BYTES, STREAM_IDLE_MS } from "./limits.js";
+import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, worstCase } from "./admission.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
-import { MAX_PATH, type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
+import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
 import type { ObjectType, TreeEntry } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
@@ -21,10 +20,10 @@ import { Lock, endsOnReturn, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
-import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
-import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes } from "./refs.js";
+import { type Change, type CommitInfo, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
+import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
-import { MAX_HAVES, commonCommits } from "./select.js";
+import { commonCommits } from "./select.js";
 import { type SealOptions, seal } from "./seal.js";
 import { type PackStream, type SendOptions, send } from "./send.js";
 import type { Sql } from "./sql.js";
@@ -33,7 +32,6 @@ import {
 } from "./storage.js";
 
 // A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
-const STREAM_IDLE_MS = 30_000;
 
 export type GcOutcome = GcResult | { deferred: string };
 
@@ -63,11 +61,11 @@ async function checkWritable(d: Db): Promise<Settings> {
 }
 
 function checkRef(ref: string) {
-  if (overBytes(ref, MAX_REF_NAME)) throw new InputError(`${ref.slice(0, 100)}…: a ref is at most ${MAX_REF_NAME} bytes`);
+  if (overBytes(ref, MAX_REF_NAME_BYTES)) throw new InputError(`${ref.slice(0, 100)}…: a ref is at most ${MAX_REF_NAME_BYTES} bytes`);
 }
 
 function checkPath(path: string) {
-  if (overBytes(path, MAX_PATH)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+  if (overBytes(path, MAX_PATH_BYTES)) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 }
 
 function checkOid(oid: string) {
@@ -313,7 +311,7 @@ export class Repository {
   async log(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<CommitInfo[]> {
     checkRef(ref);
 
-    const limit = wholeNumber(opts.limit ?? 20, "limit", 1, MAX_LOG);
+    const limit = wholeNumber(opts.limit ?? 20, "limit", 1, MAX_LOG_COMMITS);
     const skip = wholeNumber(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
 
     return this.#request(callMeter(), (d) => log(d, ref, limit, skip));
@@ -378,12 +376,12 @@ export class Repository {
     return this.#request(meter, (d) => peelMany(d, oids));
   }
 
-  /** Of the commits a fetching client says it has (the first MAX_HAVES distinct ones), those a ref here reaches. */
+  /** Of the commits a fetching client says it has (the first MAX_HAVE_IDS distinct ones), those a ref here reaches. */
   async have(oids: string[], meter: Meter = fetchMeter()): Promise<string[]> {
     const asked = new Set<string>();
 
     for (const oid of oids) {
-      if (asked.size === MAX_HAVES) break;
+      if (asked.size === MAX_HAVE_IDS) break;
 
       checkOids([oid], meter);
       asked.add(oid);

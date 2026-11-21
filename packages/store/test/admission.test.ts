@@ -1,3 +1,4 @@
+import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -6,20 +7,12 @@ import v8 from "node:v8";
 import vm from "node:vm";
 import { gzipSync } from "node:zlib";
 import { Admission, minBudget, worstCase } from "../src/admission.js";
-import { PUSHED_BODY_BYTES } from "../src/connected.js";
 import { BusyError, LimitError } from "../src/errors.js";
-import { CHECK_BYTES } from "../src/format/checked.js";
-import { BASE_BYTES, STEP_BYTES } from "../src/format/ingest.js";
-import { GC_WALK_BYTES } from "../src/format/marked.js";
-import { WALK_BYTES } from "../src/format/reached.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
-import { SELECT_BYTES } from "../src/format/selected.js";
-import { PLAN_BYTES } from "../src/gc.js";
-import { type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
-import { BATCH_BYTES } from "../src/receive.js";
+import { type GitHttpResult, gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
-import { RUN_BYTES, type Sql } from "../src/sql.js";
+import { type Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
 
@@ -93,10 +86,10 @@ describe("Admission", () => {
   it("computes each operation's worst case from the store's limit constants and rejects non-finite limits", () => {
     assert.equal(
       worstCase("push", PROD_LIMITS),
-      PROD_LIMITS.maxPushBytes + PROD_LIMITS.maxObjects * 96 + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES,
+      PROD_LIMITS.maxPushBytes + PROD_LIMITS.maxObjects * 96 + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + PUSH_BATCH_BYTES,
     );
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
-    assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + PLAN_BYTES);
+    assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
     assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("push", PROD_LIMITS));
@@ -115,6 +108,26 @@ describe("Admission", () => {
     assert.equal(defaults.pushIdleMs, 30_000);
     assert.equal(defaults.cloneWaitMs, 25_000);
     assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs);
+  });
+
+  it("reserves the documented byte totals under the Artifacts limits", () => {
+    assert.deepEqual({
+      push: worstCase("push", PROD_LIMITS),
+      fetch: worstCase("fetch", PROD_LIMITS),
+      gc: worstCase("gc", PROD_LIMITS),
+      commit: worstCase("commit", PROD_LIMITS),
+      updateRefs: worstCase("updateRefs", PROD_LIMITS),
+      clone: worstCase("clone", PROD_LIMITS),
+      minimum: minBudget(PROD_LIMITS),
+    }, {
+      push: 357_121_536,
+      fetch: 285_212_672,
+      gc: 536_870_912,
+      commit: 134_217_728,
+      updateRefs: 68_157_440,
+      clone: 642_334_208,
+      minimum: 927_546_880,
+    });
   });
 
   it("refuses to construct a Repository with an Admission and non-finite limits", () => {

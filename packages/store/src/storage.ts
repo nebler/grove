@@ -1,13 +1,14 @@
 // A repository's tables, migrate, and its settings. Every object is stored zlib-compressed, which
 // is also its body in a packfile; the delta it was pushed as is kept beside it, so the packs we
 // send can reuse it.
+import { READ_BATCH_IDS } from "./limits.js";
 import { type Db, type Tx, putParents } from "./db.js";
 import { InputError } from "./errors.js";
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress, decompress } from "./format/zlib.js";
-import { READ_BATCH, type Sql } from "./sql.js";
+import { type Sql } from "./sql.js";
 
 const SCHEMA = [
   // z: the zlib-compressed content, which is also the object's body in a packfile.
@@ -71,9 +72,9 @@ async function indexParents(d: Db) {
 
     if (ids.length === 0) await putParents(d, [[commit.oid, ""]]);
 
-    for (let start = 0; start < ids.length; start += 40 * READ_BATCH) {
+    for (let start = 0; start < ids.length; start += 40 * READ_BATCH_IDS) {
       const rows: [string, string][] = [];
-      const end = Math.min(ids.length, start + 40 * READ_BATCH);
+      const end = Math.min(ids.length, start + 40 * READ_BATCH_IDS);
 
       for (let i = start; i < end; i += 40) rows.push([commit.oid, ids.slice(i, i + 40)]);
 

@@ -1,10 +1,11 @@
 // A push, and a clone's bundle, which lands the same way:
 //   1. Read the pack (format/ingest.ts) and store its objects in transactions of about
-//      BATCH_BYTES, each new object in quarantine.
+//      PUSH_BATCH_BYTES, each new object in quarantine.
 //   2. Move the refs in one transaction, each by compare-and-set, and each only once the graph it
 //      names is whole (refs.ts, connected.ts). The objects a move checked leave quarantine.
 // What the push stored that no ref reached stays in quarantine, which nothing reads, until gc
 // deletes it. A crash between the steps leaves the same: Repository.needsGc sees it on start.
+import { PUSH_BATCH_BYTES, PUSH_OBJECT_ROW_BYTES } from "./limits.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
 import type { Db, NewObject } from "./db.js";
@@ -15,10 +16,8 @@ import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, mo
 import type { Hooks, Limits, Log } from "./seams.js";
 
 // A batch's size: well under Rivet's 128 MiB of changed pages per transaction.
-export const BATCH_BYTES = 8 << 20;
 
 // What a row costs beyond its compressed bytes, roughly: the oid, the type and the index entry.
-const ROW_BYTES = 150;
 
 export interface ReceiveResult {
   /** "ok", or why the pack was refused: git's unpack status. */
@@ -33,7 +32,7 @@ interface Context {
   limits: Limits;
 }
 
-/** Stores the pack's objects in transactions of about BATCH_BYTES; returns them, for the check of the ref moves to walk in memory. */
+/** Stores the pack's objects in transactions of about PUSH_BATCH_BYTES; returns them, for the check of the ref moves to walk in memory. */
 async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): Promise<PushedObjects> {
   const pushed = new PushedObjects();
   const t = performance.now();
@@ -57,9 +56,9 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): 
   const n = await ingestPack(pack, (oid) => d.publishedObject(oid), async (o, delta, data) => {
     pushed.add(o.oid, o.type, data);
     batch.push({ o, delta });
-    size += o.z.length + (delta?.z.length ?? 0) + ROW_BYTES;
+    size += o.z.length + (delta?.z.length ?? 0) + PUSH_OBJECT_ROW_BYTES;
 
-    if (size >= BATCH_BYTES) await flush();
+    if (size >= PUSH_BATCH_BYTES) await flush();
   }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
 
   await flush();

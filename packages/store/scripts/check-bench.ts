@@ -17,11 +17,12 @@
 //
 // Node 24's `process.memoryUsage()` does not count what the addon tells V8 of, so the Rust's own
 // bytes are found apart. Run with node --expose-gc.
+import { CHECK_BYTES } from "../src/limits.js";
 import { existsSync } from "node:fs";
 import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
 import { addon, checksOf } from "../src/format/addon.js";
-import { CHECK_BYTES, type NewChecks, checks, rustChecks } from "../src/format/checked.js";
+import { type NewChecks, checks, rustChecks } from "../src/format/checked.js";
 import type { ObjectType } from "../src/format/objects.js";
 import { decompress } from "../src/format/zlib.js";
 import { unmetered } from "../src/meter.js";

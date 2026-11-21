@@ -17,9 +17,10 @@
 //   1. GET info/refs?service=git-receive-pack: every ref, and our capabilities.
 //   2. POST git-receive-pack: the ref commands, then the pack. `repo.receive` stores the pack
 //      and moves the refs (receive.ts); the answer is git's report-status.
+import { MAX_STATUS_BYTES, NEGOTIATION_BYTES } from "./limits.js";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { NEGOTIATION_BYTES, type Release, worstCase } from "./admission.js";
+import { type Release, worstCase } from "./admission.js";
 import { BodyBytes } from "./body.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
@@ -30,7 +31,6 @@ import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
 
-export { NEGOTIATION_BYTES } from "./admission.js";
 
 /** What the caller's token allows; the host checked it. */
 export interface Access {
@@ -572,7 +572,6 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
 /** The reason a ref whose name is not UTF-8 is refused for. */
 const NOT_UTF8 = "ref name is not UTF-8";
 
-const MAX_STATUS_BYTES = 65516;
 
 const statusReason = (text: string) => text.slice(0, 4096).replace(/[\r\n]/g, " ");
 

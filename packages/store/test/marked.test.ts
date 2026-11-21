@@ -1,6 +1,7 @@
 // gc's marking (format/marked.ts): judged by git on repositories git made, unusual stored data
 // judged by git, every path on which gc must delete nothing (the database left as it was, row for
 // row), and the driver's answer batching.
+import { GC_PAGE_ROWS, GC_WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,10 +9,10 @@ import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import { InputError, LimitError } from "../src/errors.js";
 import { addon, hashObject, walksOf } from "../src/format/addon.js";
-import { GC_WALK_BYTES, type Mark, mark, rustMark } from "../src/format/marked.js";
+import { type Mark, mark, rustMark } from "../src/format/marked.js";
 import type { ObjectType } from "../src/format/objects.js";
 import type { NewWalk } from "../src/format/reached.js";
-import { MOVE_ROWS, collectGarbage } from "../src/gc.js";
+import { collectGarbage } from "../src/gc.js";
 import type { Log } from "../src/seams.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { type GcOutcome, Repository } from "../src/repository.js";
@@ -538,7 +539,7 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
 
   await repo.commit({ changes: { live: "keep this" }, message: "initial" });
 
-  for (let i = 0; i <= MOVE_ROWS; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
+  for (let i = 0; i <= GC_PAGE_ROWS; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
 
   await sql.execute("INSERT INTO meta (k, v) VALUES ('gcNeeded', '1')");
 
@@ -558,13 +559,13 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
 
   const { log } = kept();
 
-  await assert.rejects(collectGarbage(measured, log, rust(), MOVE_ROWS * 28 + 256), LimitError);
-  assert.deepEqual(pageLengths, [MOVE_ROWS, 4]);
+  await assert.rejects(collectGarbage(measured, log, rust(), GC_PAGE_ROWS * 28 + 256), LimitError);
+  assert.deepEqual(pageLengths, [GC_PAGE_ROWS, 4]);
   assert.deepEqual(await dump(sql), before);
 
   const { deleted, reachable } = await collectGarbage(sql, log, rust());
 
-  assert.deepEqual({ deleted, reachable, needsGc: await repo.needsGc() }, { deleted: MOVE_ROWS + 1, reachable: 3, needsGc: false });
+  assert.deepEqual({ deleted, reachable, needsGc: await repo.needsGc() }, { deleted: GC_PAGE_ROWS + 1, reachable: 3, needsGc: false });
 });
 
 describe("a gc whose marking fails writes nothing: no row deleted, none out of quarantine, the \"gc needed\" mark as it was, nothing logged, and the marking's error thrown as it is", () => {

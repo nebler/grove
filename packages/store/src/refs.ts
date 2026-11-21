@@ -1,5 +1,6 @@
 // Ref moves. Every move is compare-and-set, all the moves of one call run in one transaction, and
 // a move lands only on a whole graph (format/checked.ts; connected.ts reads and keeps what it needs).
+import { MAX_REF_NAME_BYTES } from "./limits.js";
 import { type PushedObjects, publish, storeOf } from "./connected.js";
 import type { Db } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
@@ -10,7 +11,6 @@ import { markGcNeeded } from "./storage.js";
 
 // git keeps a ref as a file, so its name is at most Linux's PATH_MAX. This also bounds the
 // lookups that check a new ref's place (one a directory).
-export const MAX_REF_NAME = 4096;
 
 /** Whether `s` is over `max` bytes as UTF-8. A string of more than `max` characters is, without being scanned. */
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
@@ -38,7 +38,7 @@ export const isOid = (s: string) => s.length === 40 && OID.test(s);
 /**
  * Refuses moves no push could carry, before any is looked at: an id that isn't one, or more than
  * `maxBytes` in all of git's ref update lines (`old new name`: 82 bytes and the name). A name over
- * MAX_REF_NAME counts as MAX_REF_NAME + 1 bytes without being scanned; `moveRefs` refuses it.
+ * MAX_REF_NAME_BYTES counts as MAX_REF_NAME_BYTES + 1 bytes without being scanned; `moveRefs` refuses it.
  */
 export function checkMoves(moves: RefMove[], maxBytes: number) {
   let n = 0;
@@ -46,7 +46,7 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
   for (const m of moves) {
     for (const oid of [m.expect, m.to]) if (oid !== null && !isOid(oid)) throw new InputError(`not an object id: ${oid.slice(0, 100)}`);
 
-    n += 82 + (m.name.length > MAX_REF_NAME ? MAX_REF_NAME + 1 : Buffer.byteLength(m.name));
+    n += 82 + (m.name.length > MAX_REF_NAME_BYTES ? MAX_REF_NAME_BYTES + 1 : Buffer.byteLength(m.name));
 
     if (n > maxBytes) throw new LimitError(`ref updates over ${maxBytes / 1024} KiB`);
   }

@@ -3,15 +3,16 @@
 // the middle of a level, and the two walks of one fetch sharing a nearly spent budget), the walk
 // past its memory, closing on every path, a step of large commits answered in calls of at most
 // RUN_BYTES, and unusual stored data judged against git's `rev-list --all`.
+import { RUN_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { Db, RUN_BYTES } from "../src/db.js";
+import { Db } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
 import { addon, walksOf } from "../src/format/addon.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
-import { type Reached, WALK_BYTES, rustReached } from "../src/format/reached.js";
+import { type Reached, rustReached } from "../src/format/reached.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";

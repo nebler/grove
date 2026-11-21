@@ -15,11 +15,12 @@
 //
 // The walk's own bytes are found apart (`ownBytes`), as the heap does not hold them. Run with
 // node --expose-gc.
+import { GC_WALK_BYTES } from "../src/limits.js";
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
 import { collectGarbage } from "../src/gc.js";
 import { addon, walksOf } from "../src/format/addon.js";
-import { GC_WALK_BYTES, rustMark } from "../src/format/marked.js";
+import { rustMark } from "../src/format/marked.js";
 import { silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "../test/oracle.js";

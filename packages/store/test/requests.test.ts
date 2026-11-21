@@ -1,12 +1,12 @@
 // What a request reads is bounded by the request, whatever the repository holds (design.md,
 // invariant 5): its body, its negotiation, a fetch's planning and pack, and a diff.
+import { NEGOTIATION_BYTES, RUN_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { type Commit, TREE_MODE, encodeCommit, encodeTree } from "../src/format/objects.js";
-import { NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
-import { RUN_BYTES } from "../src/db.js";
+import { gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import { unreachable } from "../src/select.js";
 import type { Sql } from "../src/sql.js";

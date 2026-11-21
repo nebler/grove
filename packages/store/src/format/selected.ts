@@ -1,8 +1,9 @@
 // What a fetch sends, and in what order: the Rust core's selection and plan (`walk::Select`,
 // `walk::Plan`, through `addon.ts`), returning the pack's counts before its first entry and its
 // entries a part at a time as `send.ts` streams the pack.
-import { BASES_BATCH, type Db } from "../db.js";
-import { READ_BATCH, chunks } from "../sql.js";
+import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
+import { type Db } from "../db.js";
+import { chunks } from "../sql.js";
 import { type Addon, addon, closeAfterError, selectsOf } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
@@ -13,7 +14,6 @@ import { decompress } from "./zlib.js";
  * one's flags and slots, what is sent, and the plan's records. A fetch past it is refused as a
  * limit, as a fetch's walk past WALK_BYTES is (docs/development.md says what it holds).
  */
-export const SELECT_BYTES = 256 << 20;
 
 /** One entry of a fetch's pack: the object, and the base it goes as a delta of, if it does. */
 export interface Entry {
@@ -21,7 +21,7 @@ export interface Entry {
   base: string | undefined;
 }
 
-/** A fetch's pack as chosen: its counts, its entries in pack order READ_BATCH at a time, and what frees what holds them, which may be called more than once. */
+/** A fetch's pack as chosen: its counts, its entries in pack order READ_BATCH_IDS at a time, and what frees what holds them, which may be called more than once. */
 export interface Planned {
   objects: number;
   deltas: number;
@@ -43,7 +43,6 @@ export type PlanWalk = ReturnType<FullSelect["plan"]>;
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
 
 /** The ids of an expansion handed in one page. */
-const PAGE_IDS = 4096;
 
 /** No base, as a plan's records say it. */
 const NO_BASE = "0".repeat(40);
@@ -77,7 +76,7 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
 
       page.push(row);
 
-      if (page.length < PAGE_IDS) continue;
+      if (page.length < ANCESTOR_PAGE_IDS) continue;
 
       if (held.length) walk.page(packed(held), false);
 
@@ -146,7 +145,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
     try {
       const answers = new Answers(walk);
 
-      for (let ask = walk.step(READ_BATCH); ask !== "done"; ask = walk.step(READ_BATCH)) {
+      for (let ask = walk.step(READ_BATCH_IDS); ask !== "done"; ask = walk.step(READ_BATCH_IDS)) {
         // Every id handed out is answered, and every page given, before the next step.
         if (ask === "wait") throw new Error("the selection waits, though everything it asked was answered");
 
@@ -160,7 +159,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
 
       let first: Entry[] = [];
 
-      for (let ask = plan.step(BASES_BATCH); ask !== "done"; ask = plan.step(BASES_BATCH)) {
+      for (let ask = plan.step(DELTA_BASE_BATCH_IDS); ask !== "done"; ask = plan.step(DELTA_BASE_BATCH_IDS)) {
         if (ask === "send") {
           first = entriesOf(plan.entries());
           break;
@@ -178,9 +177,9 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         objects: plan.objects(),
         deltas: plan.deltas(),
         *parts() {
-          yield* chunks(first, READ_BATCH);
+          yield* chunks(first, READ_BATCH_IDS);
 
-          for (let ask = plan.step(READ_BATCH); ask !== "done"; ask = plan.step(READ_BATCH)) {
+          for (let ask = plan.step(READ_BATCH_IDS); ask !== "done"; ask = plan.step(READ_BATCH_IDS)) {
             if (ask !== "send") throw new Error(`the plan asks for ${ask} once made`);
 
             yield entriesOf(plan.entries());

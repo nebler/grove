@@ -2,9 +2,9 @@
 // changed pages. Measured in rows changed per transaction (each changes at most a page of a table
 // and one of its index), on a repository of 12,000 objects, so a step that touched them all at
 // once would show.
+import { GC_PAGE_ROWS } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MOVE_ROWS } from "../src/gc.js";
 import { Git } from "./oracle.js";
 import { newRepo, push } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -49,7 +49,7 @@ async function measured() {
 }
 
 describe("transactions stay small whatever the repository holds", () => {
-  it(`a seal that drops a branch of ${FILES} files, and the gc of one: at most MOVE_ROWS rows a transaction`, async () => {
+  it(`a seal that drops a branch of ${FILES} files, and the gc of one: at most GC_PAGE_ROWS rows a transaction`, async () => {
     const git = bigBranch();
     const fork = await measured();
     const third = await measured();
@@ -65,8 +65,8 @@ describe("transactions stay small whatever the repository holds", () => {
       const gc = await third.measure(() => third.repo.gc());
 
       for (const [what, m] of Object.entries({ seal: sealed, gc })) {
-        assert.ok(m.total > 3 * MOVE_ROWS, `${what} changed ${m.total} rows: enough to need batches`);
-        assert.ok(m.max <= MOVE_ROWS + 10, `${what}: a transaction changed ${m.max} rows`);
+        assert.ok(m.total > 3 * GC_PAGE_ROWS, `${what} changed ${m.total} rows: enough to need batches`);
+        assert.ok(m.max <= GC_PAGE_ROWS + 10, `${what}: a transaction changed ${m.max} rows`);
       }
 
       assert.equal((await fork.repo.metrics()).objects, 3);

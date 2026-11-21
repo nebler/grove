@@ -1,10 +1,10 @@
 // The file API's reads of history: commits along a branch, the paths two commits differ in,
 // and single objects by id.
+import { READ_BYTES } from "./limits.js";
 import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
 import { type Commit, type TreeEntry, parseCommit } from "./format/objects.js";
-import { READ_BYTES } from "./meter.js";
 import { diffTrees } from "./trees.js";
 
 export interface CommitInfo {
@@ -26,7 +26,6 @@ function commitInfo(oid: string, c: Commit): CommitInfo {
 }
 
 // The most commits one `log` call returns.
-export const MAX_LOG = 1000;
 
 /** About what a commit takes in the caller's memory, in characters: its text, and its parents' ids. A character is one to three bytes there. */
 function weight(c: Commit): number {

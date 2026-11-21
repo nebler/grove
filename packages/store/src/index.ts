@@ -10,9 +10,9 @@ export type { CommitInput, Person } from "./commit.js";
 
 export type { Change, CommitInfo } from "./history.js";
 
-export { MAX_PATH, type PathStat } from "./files.js";
+export { type PathStat } from "./files.js";
 
-export { type Access, type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "./git-http.js";
+export { type Access, type GitHttpResult, gitHttp } from "./git-http.js";
 
 export type { SealOptions } from "./seal.js";
 
@@ -37,3 +37,5 @@ export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js
 export { type Row, type Sql, type SqlValue } from "./sql.js";
 
 export { fullRef } from "./storage.js";
+
+export { MAX_PATH_BYTES as MAX_PATH, NEGOTIATION_BYTES } from "./limits.js";

@@ -1,6 +1,7 @@
 // The store's one link to the Rust format layer's Node addon (`grove-format-napi`): every
 // wrapper and walk driver calls through here, and nothing else in the store imports the addon.
 // The server reports an AddonLoadError before it starts listening.
+import { NO_LIMIT_BYTES, NO_LIMIT_OBJECTS } from "../limits.js";
 import { AddonLoadError, InputError, LimitError } from "../errors.js";
 import type { NewCheck } from "./checked.js";
 import type { ObjectType } from "./objects.js";
@@ -24,10 +25,8 @@ async function loaded(): Promise<Addon> {
 export const addon: Addon = await loaded();
 
 /** The most a JavaScript number counts exactly: what the store's "no limit" (Infinity) becomes for the core, which takes no infinity. */
-export const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
 
 /** The most entries a pack's header can count: the store's "no limit" on objects. */
-const NO_LIMIT_OBJECTS = 2 ** 32 - 1;
 
 /**
  * A store's setting as the core takes it. The addon refuses a limit that is not a whole number,

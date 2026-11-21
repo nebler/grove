@@ -1,5 +1,5 @@
+import { SINGLE_BODY_BUFFER_BYTES } from "./limits.js";
 // Holds streamed request bytes until the pack reader can take them as one buffer.
-export const MAX_RESERVATION = 64 << 20;
 
 export class BodyBytes {
   readonly #buffer: ArrayBuffer | undefined;
@@ -7,7 +7,7 @@ export class BodyBytes {
 
   constructor(max: number) {
     // Keep the usual push in one allocation without counting its full limit as resident memory.
-    if (max >= 0 && max <= MAX_RESERVATION) this.#buffer = new ArrayBuffer(0, { maxByteLength: Math.floor(max) });
+    if (max >= 0 && max <= SINGLE_BODY_BUFFER_BYTES) this.#buffer = new ArrayBuffer(0, { maxByteLength: Math.floor(max) });
   }
 
   append(bytes: Uint8Array): void {

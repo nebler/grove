@@ -12,10 +12,9 @@ import { reached } from "./format/reached.js";
  * hadn't sent them, which costs it only a larger pack. git's client sends 32 a round over a
  * connection it keeps and more over stateless HTTP; 256 holds a client's usual recent commits.
  */
-export const MAX_HAVES = 256;
 
 /**
- * Of a fetch's `haves` (the first MAX_HAVES), the commits a ref reaches: what we have in common
+ * Of a fetch's `haves` (the first MAX_HAVE_IDS), the commits a ref reaches: what we have in common
  * with the client. Only an object a ref reaches is acknowledged, so a client learns nothing of a
  * refused push or a deleted branch.
  */

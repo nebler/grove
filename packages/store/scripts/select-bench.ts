@@ -14,10 +14,11 @@
 //                               which the heap does not hold.
 //
 // Run with node --expose-gc.
+import { SELECT_BYTES } from "../src/limits.js";
 import { LimitError } from "../src/errors.js";
 import { addon, selectsOf } from "../src/format/addon.js";
 import { parseCommit } from "../src/format/objects.js";
-import { SELECT_BYTES, rustSelected, selected } from "../src/format/selected.js";
+import { rustSelected, selected } from "../src/format/selected.js";
 import type { Sql } from "../src/sql.js";
 import { dbOf, meterOf } from "../test/repos.js";
 import { memorySql } from "../test/sqlite.js";

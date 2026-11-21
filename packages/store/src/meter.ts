@@ -6,6 +6,7 @@
 //   entries, commits of a log);
 // - reach: how far below the refs a fetch looks for a want or a have. Running out of reach is
 //   not an error: what wasn't found counts as not reached.
+import { FETCH_BYTES, FETCH_ITEMS, PUSH_AND_CALL_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -58,29 +59,24 @@ export class Meter {
 }
 
 /** A push: its pack inflated (each entry twice, and each delta's result), its thin-pack bases and the bodies its graph check walks. */
-const PUSH_BYTES = 1 << 30;
 
 /** A fetch: its planning and its pack, a clone of a repository up to this. */
-const FETCH_BYTES = 2 ** 32;
 
 /**
  * How far below the refs a want or have is looked for: about a million commits. One no ref
  * reaches (a deleted branch's commit, until gc) would otherwise cost a walk of the whole history.
  */
-const REACH_BYTES = 256 << 20;
 
 /** A push's pkt-lines, and a host call's items: a diff of a tree of 100,000 files against an empty one fits. */
-const ITEMS = 1 << 18;
 
 /** A fetch's refs (each name at most 4 KiB) and pkt-lines (150,000 haves fit). */
-const FETCH_ITEMS = 1 << 20;
 
-export const pushMeter = () => new Meter({ bytes: PUSH_BYTES, items: ITEMS, reach: 0 });
+export const pushMeter = () => new Meter({ bytes: PUSH_BYTES, items: PUSH_AND_CALL_ITEMS, reach: 0 });
 
 export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITEMS, reach: REACH_BYTES });
 
 /** A host's call (the file API, ref moves): its input may be a user's. */
-export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: ITEMS, reach: 0 });
+export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: PUSH_AND_CALL_ITEMS, reach: 0 });
 
 /**
  * A host's read that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`): the
@@ -88,9 +84,8 @@ export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: ITEMS, reac
  * it is inflated. A `log`'s returned commits are held to the same size together (history.ts). Twice
  * Cloudflare's file limit, so the trees on a path's way fit beside the largest file a push stores.
  */
-export const READ_BYTES = 64 << 20;
 
-export const readMeter = () => new Meter({ bytes: READ_BYTES, items: ITEMS, reach: 0 });
+export const readMeter = () => new Meter({ bytes: READ_BYTES, items: PUSH_AND_CALL_ITEMS, reach: 0 });
 
 /** The store's own jobs over the whole repository (gc, a fork's seal), never a request's. */
 export const unmetered = () => new Meter({ bytes: Infinity, items: Infinity, reach: Infinity });

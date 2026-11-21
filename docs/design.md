@@ -232,7 +232,8 @@ Cloudflare Artifacts' (grove-artifacts `LIMITS`): a push of 64 MiB, 50,000 objec
 commands; a file of 32 MiB (also every tree and commit the file API makes). A repository name: a
 letter or digit, then letters, digits, `.`, `_`, `-`, at most 63. Token lifetimes: 60 s to a year.
 
-The store's own (`meter.ts` and beside the code that uses them):
+The store defines its limits in `packages/store/src/limits.ts`. Each request's meter applies
+the following work allowances.
 
 | | push | fetch | host call |
 |---|---|---|---|
@@ -253,6 +254,16 @@ MEMORY_LIMIT in grove-artifacts); a
 until 60 deferrals since the last successful gc. A pack goes unread for at most 30 s before it is
 aborted.
 
+| Store memory limit | Value |
+|---|---|
+| Pack delta bases held at once (`BASE_BYTES`) | 128 MiB |
+| Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
+| Push bodies kept for the check (`PUSHED_BODY_BYTES`) and push check state (`CHECK_BYTES`) | 64 MiB each |
+| Fetch reach walk state (`WALK_BYTES`) | 64 MiB |
+| Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
+| Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |
+| GC walk state (`GC_WALK_BYTES`) and pending changes (`GC_PLAN_BYTES`) | 256 MiB each |
+
 ### Process admission budget
 
 One `Admission` (`packages/store/src/admission.ts`) per process bounds concurrent memory-heavy work
@@ -262,7 +273,7 @@ identical execution order). Constructing a `Repository` with an `Admission` requ
 bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
-`maxPushBytes + 96 × maxObjects + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
+`maxPushBytes + 96 × maxObjects + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + PUSH_BATCH_BYTES`
 (about 341 MiB under Cloudflare's 64 MiB push limit: the pack is held once, plain or gunzipped, since
 the reader keeps no copy of it; a limit over 64 MiB counts the body twice, because such a body is
 gathered in parts and then joined; the 96 bytes an object are the reader's index, 4.6 MiB at
@@ -270,7 +281,7 @@ gathered in parts and then joined; the 96 bytes an object are the reader's index
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
-`GC_WALK_BYTES + PLAN_BYTES` (512 MiB); file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
+`GC_WALK_BYTES + GC_PLAN_BYTES` (512 MiB); file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
 (128 MiB); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
 `Admission` before taking the repository lock for the reserved work and releases the lock first.
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents

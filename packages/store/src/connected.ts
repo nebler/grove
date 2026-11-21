@@ -11,18 +11,18 @@
 // New objects wait in quarantine until a ref move checks them. An object out of quarantine was
 // found whole by an earlier move, so the walk stops there, as git's stops at what the refs reach.
 // Every body the check walks is charged to the request's meter.
+import { PUSHED_BODY_BYTES, READ_BATCH_IDS } from "./limits.js";
 import { type Db, putParents } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
-import { READ_BATCH, chunks, marks } from "./sql.js";
+import { chunks, marks } from "./sql.js";
 import { inflate, setMeta } from "./storage.js";
 
 export type { Want };
 
 // The most a push keeps in memory of its own commits', trees' and tags' bodies for its check.
 // expressjs/express's are about 15 MiB.
-export const PUSHED_BODY_BYTES = 64 << 20;
 
 /**
  * A push's own objects, as its pack was read: each one's type, and the body of each commit, tree
@@ -102,5 +102,5 @@ export function storeOf(d: Db, pushed?: PushedObjects): CheckStore {
 export async function publish(d: Db, oids: string[], parents: Iterable<[string, string][]>) {
   for (const rows of parents) await putParents(d, rows);
 
-  for (const part of chunks(oids, READ_BATCH)) await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
+  for (const part of chunks(oids, READ_BATCH_IDS)) await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
 }

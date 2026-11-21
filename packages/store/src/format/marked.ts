@@ -2,8 +2,8 @@
 // verdict on each stored object, a page at a time, as gc.ts pages through the tables. Driven over
 // the Rust core's `walk::Reach` over everything through `addon.ts`. gc holds the repository's lock
 // alone while it marks, so the database the walk read is the one the verdicts are asked of.
+import { GC_WALK_BYTES, READ_BATCH_IDS } from "../limits.js";
 import type { Db } from "../db.js";
-import { READ_BATCH } from "../sql.js";
 import { addon, closeAfterError, walksOf } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
@@ -36,7 +36,6 @@ export type Mark = (d: Db) => Promise<Marking>;
  * space, 24 to 36 bytes an id (about 7 to 10 million objects). Past it gc refuses: it writes
  * nothing, and the repository needs a gc as much as it did (gc.ts).
  */
-export const GC_WALK_BYTES = 256 << 20;
 
 /**
  * Runs every one of `closes`, whatever each throws, then throws the first error one threw: a
@@ -85,7 +84,7 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
 
       const answers = new Answers(walk);
 
-      for (let ask = walk.step(READ_BATCH); ask !== "done"; ask = walk.step(READ_BATCH)) {
+      for (let ask = walk.step(READ_BATCH_IDS); ask !== "done"; ask = walk.step(READ_BATCH_IDS)) {
         // Every id handed out is answered before the next step, so the walk never waits.
         if (ask === "wait") throw new Error("the walk waits for an answer, though every id it handed out was answered");
 

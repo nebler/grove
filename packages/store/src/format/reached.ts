@@ -1,8 +1,8 @@
 // Which of some ids the refs reach, through commits and tags: the walk a fetch makes for its haves
 // (`commonCommits`) and its wants (`unreachable`) in select.ts, driven over the Rust core's
 // `walk::Reach` through `addon.ts`.
+import { FIRST_ANSWER_BUFFER_BYTES, READ_BATCH_IDS, RUN_BYTES, WALK_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
-import { READ_BATCH, RUN_BYTES } from "../sql.js";
 import { type Addon, addon, closeAfterError, walksOf } from "./addon.js";
 import { decompress } from "./zlib.js";
 
@@ -16,7 +16,6 @@ export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
  * million where the ids all come as refs. A walk past it is refused as a limit, as the meter
  * refuses a request past its own.
  */
-export const WALK_BYTES = 64 << 20;
 
 type BindingWalk = InstanceType<Addon["ReachWalk"]>;
 
@@ -42,7 +41,6 @@ export function unpacked(ids: Uint8Array): string[] {
 const HEAD = 49;
 
 /** The room an `Answers` starts with; it doubles as records need, up to RUN_BYTES. */
-const FIRST_ROOM = 64 << 10;
 
 /**
  * A walk's answers, packed as index.d.ts says, given to the walk as they come: each record is
@@ -119,7 +117,7 @@ export class Answers {
     const need = this.#at + length;
 
     if (need > this.#buffer.length) {
-      let room = Math.max(this.#buffer.length, FIRST_ROOM);
+      let room = Math.max(this.#buffer.length, FIRST_ANSWER_BUFFER_BYTES);
 
       while (room < need) room *= 2;
 
@@ -164,7 +162,7 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
       // used again by every step.
       const answers = new Answers(walk);
 
-      for (let ask = walk.step(READ_BATCH); ask !== "done"; ask = walk.step(READ_BATCH)) {
+      for (let ask = walk.step(READ_BATCH_IDS); ask !== "done"; ask = walk.step(READ_BATCH_IDS)) {
         // Every id handed out is answered before the next step, so the walk never waits.
         if (ask === "wait") throw new Error("the walk waits for an answer, though every id it handed out was answered");
 

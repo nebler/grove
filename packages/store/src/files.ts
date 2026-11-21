@@ -3,12 +3,13 @@
 // A git name is bytes, not necessarily UTF-8. Paths here are kept as those bytes, one character
 // per byte (latin1 strings, `PathKey`), so a commit rewrites the names it doesn't touch exactly
 // as they were; callers' paths (UTF-8 text) become keys with `keyOf`.
+import { MAX_PATH_BYTES, MAX_TAG_CHAIN_IDS, READ_BATCH_IDS } from "./limits.js";
 import type { Db } from "./db.js";
 import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
 import { isOid } from "./refs.js";
-import { READ_BATCH, chunks } from "./sql.js";
+import { chunks } from "./sql.js";
 import { fullRef } from "./storage.js";
 
 /** A path as its bytes, one character per byte. */
@@ -49,7 +50,6 @@ export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry>
 }
 
 /** A chain of tags deeper than this isn't peeled or followed: each level is a read. */
-export const MAX_PEEL = 100;
 
 /** Peels each distinct tag through its chain, sharing lookups across refs and levels. */
 export async function peelMany(d: Db, oids: Iterable<string>): Promise<Map<string, string>> {
@@ -59,10 +59,10 @@ export async function peelMany(d: Db, oids: Iterable<string>): Promise<Map<strin
 
   for (const oid of oids) pending.set(oid, oid);
 
-  for (let depth = 0; pending.size && depth <= MAX_PEEL; depth++) {
+  for (let depth = 0; pending.size && depth <= MAX_TAG_CHAIN_IDS; depth++) {
     const needed = [...new Set(pending.values())].filter((id) => !links.has(id));
 
-    for (const ids of chunks(needed, READ_BATCH)) {
+    for (const ids of chunks(needed, READ_BATCH_IDS)) {
       const targets = await d.publishedTagTargets(ids);
 
       for (const id of ids) links.set(id, targets.get(id));
@@ -83,7 +83,7 @@ export async function peelMany(d: Db, oids: Iterable<string>): Promise<Map<strin
   return peeled;
 }
 
-/** What an annotated tag peels to, if it reaches a non-tag within MAX_PEEL links. */
+/** What an annotated tag peels to, if it reaches a non-tag within MAX_TAG_CHAIN_IDS links. */
 export async function peel(d: Db, oid: string): Promise<string | null> {
   return (await peelMany(d, [oid])).get(oid) ?? null;
 }
@@ -116,7 +116,6 @@ export async function commitAt(d: Db, ref: string): Promise<{ oid: string; commi
 }
 
 /** The longest path a caller may name: Linux's PATH_MAX, as for a ref. It bounds a path's depth too. */
-export const MAX_PATH = 4096;
 
 /** The entry named `name` in tree `oid`, read up to it. */
 async function entryNamed(d: Db, oid: string, name: Buffer): Promise<RawEntry | null> {
@@ -192,7 +191,7 @@ export async function filePaths(d: Db, ref: string, dir: string): Promise<string
         continue;
       }
 
-      if (Buffer.byteLength(path) > MAX_PATH) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+      if (Buffer.byteLength(path) > MAX_PATH_BYTES) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 
       // The public file API addresses a directory by its UTF-8 name.
       const child = Buffer.from(name).equals(entry.name) ? entry : await entryNamed(d, tree, Buffer.from(name));
