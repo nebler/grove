@@ -17,12 +17,12 @@
 mod common;
 
 use common::{
-    Git, NO_LIMITS, Objects, ReadAll, blob_chain, history_with_deltas, lying_pack, read, read_all,
-    signed, thin_pack, write_pack,
+    Entry, Git, NO_LIMITS, Objects, ReadAll, blob_chain, history_with_deltas, lying_pack, read,
+    read_all, signed, thin_pack, write_pack,
 };
 use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{At, BASE_BYTES, Encoding, Entry, Limits, ReadError, Reader, Step};
+use grove_format::pack::{At, BASE_BYTES, Encoding, Limits, ReadError, Reader, Step};
 use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
 

@@ -16,3 +16,6 @@ unsafe_code = "deny"
 unknown_lints = "deny"
 unfulfilled_lint_expectations = "deny"
 unused_must_use = "deny"
+
+[dev-dependencies]
+sha1 = { version = "0.11", default-features = false }

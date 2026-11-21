@@ -70,10 +70,9 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
   - `cargo clippy --all-targets` holds the crates to the lints in `Cargo.toml`.
   - `cargo check --target wasm32-wasip1 -p grove-format` and `cargo build --tests --target wasm32-wasip1 -p grove-format` check that the core and its tests build on 32-bit `usize` (`cargo check` alone misses constants that overflow a 32-bit `usize`).
   - `cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors --test walk_select --test walk_plan --test select_vectors`: runs the Rust tests that need no git under [wasmtime](https://wasmtime.dev) on 32-bit `usize`.
-- **`crates/format/fuzz/fuzz.sh [pack|ingest|roundtrip|parsers|checks|reach|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
+- **`crates/format/fuzz/fuzz.sh [pack|ingest|parsers|checks|reach|check|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
   - `pack` feeds the pack reader packs real git made, choosing the caller's answers too. It checks each object's encoding against the pack.
   - `ingest` reads the same packs with `Reader` and with `Ingest` at a budget it chooses, checking that they hand on the same objects and end alike.
-  - `roundtrip` writes objects with the writer and reads them back.
   - `parsers` feeds deltas, pkt-lines, commits, tags, trees and zlib raw bytes.
   - `checks` feeds the object checks and the request parsers raw bytes. It checks that an accepted tree is sorted and an accepted ref name clean.
   - `reach` drives `walk::Reach` with chosen answers or drives gc over a synthetic store, checking verdicts against a reference traversal.
@@ -85,7 +84,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 
 ### What the core holds
 
-- git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading and writing packs;
+- git's pack path: pkt-lines, objects (ids, trees, commits, tags), zlib, deltas, and reading packs;
 - the checks `git fsck --strict` makes of objects and special files;
 - the parsing of what a client asks for (a push's commands, a fetch's wants, ref names), and the advertisement of what the server takes;
 - the walk that finds what the refs reach (`walk::Reach`, `Scope::History`), driven by `format/reached.ts`;

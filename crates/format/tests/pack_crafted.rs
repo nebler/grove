@@ -1,5 +1,4 @@
-//! Reads packs built with the crate's own writer, including malformed packs a pusher could
-//! send. The tests need no git and also run with a 32-bit `usize`.
+//! Reads hand-built pack fixtures, including malformed entries git would never write. The tests need no git and also run with a 32-bit `usize`.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -17,12 +16,12 @@
 mod common;
 
 use common::{
-    NO_LIMITS, Objects, append_delta, blob_chain, lying_pack, read, read_all, signed, thin_pack,
-    varint, write_pack,
+    Entry, NO_LIMITS, Objects, append_delta, blob_chain, lying_pack, read, read_all, signed,
+    thin_pack, varint, write_pack,
 };
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    At, BASE_BYTES, Delta, Encoding, Entry, Limits, Object, ReadError, Reader, Step,
+    At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step,
 };
 use grove_format::zlib::deflate;
 use std::collections::BTreeMap;

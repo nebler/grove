@@ -118,6 +118,7 @@ name = "grove-format-alloc-tests"
 version = "0.0.0"
 dependencies = [
  "grove-format",
+ "sha1",
 ]
 
 [[package]]
@@ -129,6 +130,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "sha1",
 ]
 
 [[package]]

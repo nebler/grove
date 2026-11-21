@@ -112,6 +112,10 @@ pub mod walk;
 type StdResult<T, E> = std::result::Result<T, E>;
 
 #[cfg(test)]
+#[path = "../../format/tests/common/pack.rs"]
+mod test_pack;
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
@@ -180,24 +184,18 @@ mod tests {
 
     #[test]
     fn what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked() {
+        use crate::test_pack::{Entry, write_pack};
         use grove_format::object::hash;
-        use grove_format::pack::{Entry, Writer};
 
         // A pack of one blob, "x\n".
         let z = grove_format::zlib::deflate(b"x\n").unwrap();
-        let (mut writer, header) = Writer::new(1, false);
         let entry = Entry::Whole {
             id: hash(ObjectType::Blob, b"x\n"),
             kind: ObjectType::Blob,
             size: 2,
             z: &z,
         };
-        let pack = [
-            &header[..],
-            &writer.entry(&entry).unwrap().parts().concat(),
-            &writer.finish().unwrap(),
-        ]
-        .concat();
+        let pack = write_pack(&[entry], false);
         let wide = Limits {
             max_pack_bytes: usize::MAX,
             max_object_bytes: usize::MAX,
@@ -246,8 +244,8 @@ mod tests {
 
     #[test]
     fn what_javascript_is_told_of_a_batchs_objects_is_made_without_an_allocation() {
+        use crate::test_pack::{Entry, write_pack};
         use grove_format::object::hash;
-        use grove_format::pack::{Entry, Writer};
         use grove_format::zlib::deflate;
         use grove_format_alloc_tests::counting;
 
@@ -280,14 +278,7 @@ mod tests {
             z: &delta_z,
         });
 
-        let (mut writer, header) = Writer::new(203, false);
-        let mut pack = header.to_vec();
-
-        for e in &entries {
-            pack.extend(writer.entry(e).unwrap().parts().concat());
-        }
-
-        pack.extend(writer.finish().unwrap());
+        let pack = write_pack(&entries, false);
 
         let wide = Limits {
             max_pack_bytes: usize::MAX,

@@ -56,3 +56,4 @@ disallowed_types = "deny"
 # object. A crate of this repository's tests, never published.
 [dev-dependencies]
 grove-format-alloc-tests = { path = "../format-alloc-tests" }
+sha1 = { version = "0.11", default-features = false }

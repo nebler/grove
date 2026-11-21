@@ -50,7 +50,7 @@ pub const BASE_BYTES: usize = 256 << 20;
 /// `index-pack` takes a header of any length, but its object reader (`unpack_object_header_buffer`)
 /// stops at 9 bytes: `git cat-file` cannot read an object whose header is 10 bytes or more
 /// ("bad object header"), even one padded with bytes that add no bits. So this refuses those,
-/// as an object git could not serve. (The TypeScript reader stops at 8.)
+/// as an object git could not serve.
 const SIZE_BYTES: u32 = 9;
 
 /// The most bytes an ofs-delta's distance may take. Each byte after the first adds 1 before
@@ -231,14 +231,15 @@ impl Indexed {
 /// use grove_format::pack::{BASE_BYTES, Limits, Reader, Step};
 /// use std::collections::BTreeMap;
 ///
-/// # use grove_format::pack::{Entry, Writer};
+/// # use sha1::{Digest, Sha1};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let hello = hash(ObjectType::Blob, b"hello");
 /// # let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
 /// # let z = grove_format::zlib::deflate(&delta)?;
-/// # let (mut writer, header) = Writer::new(1, false);
-/// # let entry = Entry::Delta { id: hash(ObjectType::Blob, b"hello, world"), base: hello, size: delta.len(), z: &z };
-/// # let pack = [&header[..], &writer.entry(&entry)?.parts().concat(), &writer.finish()?].concat();
+/// # let mut pack = b"PACK\0\0\0\x02\0\0\0\x01\x7c".to_vec();
+/// # pack.extend(hello.0);
+/// # pack.extend(z);
+/// # pack.extend(Sha1::digest(&pack));
 /// let limits = Limits {
 ///     max_pack_bytes: 1 << 30,
 ///     max_object_bytes: 32 << 20,

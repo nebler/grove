@@ -18,7 +18,7 @@
 use grove_format::delta::DeltaError;
 use grove_format::fsck::FsckError;
 use grove_format::object::{ObjectError, ObjectId, ObjectType};
-use grove_format::pack::{At, IngestError, ReadError, WriteError};
+use grove_format::pack::{At, IngestError, ReadError};
 use grove_format::pktline::PktError;
 use grove_format::request::{BodyError, RequestError};
 use grove_format::walk::WalkError;
@@ -229,28 +229,6 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             ReadError::Unresolved { .. } => "pack.unresolved",
             ReadError::UnaskedBase => "pack.unasked_base",
             ReadError::WrongBase { .. } => "pack.wrong_base",
-        };
-
-        (e, code)
-    })
-    .collect()
-}
-
-fn write_errors() -> Vec<(WriteError, &'static str)> {
-    [
-        WriteError::WrongCount {
-            promised: 2,
-            written: 1,
-        },
-        WriteError::TooManyEntries { promised: 0 },
-        WriteError::Invariant("what"),
-    ]
-    .into_iter()
-    .map(|e| {
-        let code = match e {
-            WriteError::WrongCount { .. } => "pack.wrong_count",
-            WriteError::TooManyEntries { .. } => "pack.too_many_entries",
-            WriteError::Invariant(_) => "pack.write_invariant",
         };
 
         (e, code)
@@ -516,10 +494,6 @@ fn every_error_has_the_code_written_here_and_no_two_share_one() {
             .map(|(e, w)| (e.code(), w))
             .collect(),
         read_errors().iter().map(|(e, w)| (e.code(), *w)).collect(),
-        write_errors()
-            .into_iter()
-            .map(|(e, w)| (e.code(), w))
-            .collect(),
         ingest_errors()
             .into_iter()
             .map(|(e, w)| (e.code(), w))
@@ -585,7 +559,6 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     assert_no_source(object_errors());
     assert_no_source(zlib_errors());
     assert_no_source(reads.filter(|(_, code)| !wrappers.contains(code)));
-    assert_no_source(write_errors());
     assert_no_source(
         ingest_errors()
             .into_iter()
@@ -769,7 +742,6 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         coded(object_errors()),
         coded(zlib_errors()),
         coded(read_errors()),
-        coded(write_errors()),
         coded(ingest_errors()),
         coded(fsck_errors()),
         coded(request_errors()),
@@ -859,9 +831,6 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.invariant",
         "pack.unasked_base",
         "pack.wrong_base",
-        "pack.wrong_count",
-        "pack.too_many_entries",
-        "pack.write_invariant",
         "ingest.deflate",
         "ingest.out_of_memory",
         "fsck.out_of_memory",
@@ -912,10 +881,6 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
             .map(|(e, c)| (c, blamed(&e)))
             .collect(),
         read_errors()
-            .into_iter()
-            .map(|(e, c)| (c, blamed(&e)))
-            .collect(),
-        write_errors()
             .into_iter()
             .map(|(e, c)| (c, blamed(&e)))
             .collect(),

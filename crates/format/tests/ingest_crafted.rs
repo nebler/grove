@@ -17,13 +17,13 @@
 
 mod common;
 
-use common::{ingest_all, write_pack};
+use common::{Entry, ingest_all, write_pack};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Arrival, At, Batch, Content, Entry, Ingest, IngestError, Ingested, Limits, Next, ReadError,
+    Arrival, At, Batch, Content, Ingest, IngestError, Ingested, Limits, Next, ReadError,
     StoredDelta,
 };
 use std::collections::BTreeMap;

@@ -20,16 +20,13 @@
 //! A delta's base may be another delta. A ref-delta's base need not be in the pack at all: git
 //! sends "thin" packs, whose bases the receiver already has.
 //!
-//! Reading is [`Reader`]'s job, writing [`Writer`]'s; [`Ingest`] reads a push's pack into what a
-//! store keeps, in batches.
+//! [`Reader`] resolves entries. [`Ingest`] batches them in the form the store keeps.
 
 mod ingest;
 mod read;
-mod write;
 
 pub use ingest::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Next, StoredDelta};
 pub use read::{At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step};
-pub use write::{Entry, EntryBytes, WriteError, Writer};
 
 use crate::object::ObjectType;
 
@@ -38,16 +35,6 @@ const OFS_DELTA: u8 = 6;
 
 /// The entry type of a ref-delta: its base is named by its id.
 const REF_DELTA: u8 = 7;
-
-/// The entry type of a whole object of `kind`.
-fn type_number(kind: ObjectType) -> u8 {
-    match kind {
-        ObjectType::Commit => 1,
-        ObjectType::Tree => 2,
-        ObjectType::Blob => 3,
-        ObjectType::Tag => 4,
-    }
-}
 
 /// The object type an entry type stands for: `None` for a delta and for 0 and 5, which git
 /// reserves.
