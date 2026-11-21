@@ -768,7 +768,8 @@ fn order<'a>(
     let (c1, c2) = (after(a), after(b));
 
     if c1 == 0 && less_than_slash(c2) {
-        let slots = max_scratch / size_of::<&[u8]>();
+        const NAME_BYTES: usize = size_of::<&[u8]>();
+        let slots = max_scratch / NAME_BYTES;
         if candidates.capacity() == 0 {
             let from_b = tree
                 .get(b.offset..)
