@@ -10,7 +10,7 @@ import { ingestPack } from "../src/format/ingest.js";
 import { encodeCommit, encodeTree, parseCommit, rawEntries, tagTarget } from "../src/format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
 import { packStream } from "../src/format/pack-write.js";
-import { pkt, sideband } from "../src/format/requests.js";
+import { pkt, sideband, sidebandChunks } from "../src/format/requests.js";
 import { LimitError } from "../src/errors.js";
 import { Git, type GitObject } from "./oracle.js";
 import { meterOf } from "./repos.js";
@@ -41,6 +41,16 @@ describe("pkt-line", () => {
     assert.equal(packets.length, 3);
     assert.deepEqual(Buffer.concat(payloads), data);
   });
+
+  for (const packet of [1000, 65520]) {
+    it(`frames gathered chunks into the same ${packet}-byte packets as the addon`, () => {
+      const data = Buffer.from(Array.from({ length: 150_000 }, (_, i) => i % 251));
+      const chunks = [data.subarray(0, 12), Buffer.alloc(0), data.subarray(12, 66_000), data.subarray(66_000)];
+
+      assert.deepEqual(sidebandChunks(chunks, data.length, packet), Buffer.concat([...sideband(1, data, packet)]));
+    });
+  }
+
 });
 
 describe("objects", () => {

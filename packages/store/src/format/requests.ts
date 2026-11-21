@@ -226,6 +226,40 @@ export function sideband(band: number, data: Buffer, packet = 65520): Iterable<B
   return [asBuffer(rustCall(() => addon.sideband(band, data, packet)))];
 }
 
+/**
+ * Frames a gathered pack group in one buffer. Its chunk lengths sum to `size`, and `packet`
+ * is the side-band packet size agreed with the client.
+ */
+export function sidebandChunks(chunks: readonly Buffer[], size: number, packet: number): Buffer {
+  const room = packet - 5;
+  const out = Buffer.allocUnsafe(size + Math.ceil(size / room) * 5);
+  let at = 0;
+  let left = 0;
+
+  for (const chunk of chunks) {
+    let start = 0;
+
+    while (start < chunk.length) {
+      if (left === 0) {
+        left = Math.min(room, size);
+        out.write((left + 5).toString(16).padStart(4, "0"), at, 4, "ascii");
+        out[at + 4] = 1;
+        at += 5;
+        size -= left;
+      }
+
+      const take = Math.min(left, chunk.length - start);
+
+      chunk.copy(out, at, start, start + take);
+      at += take;
+      start += take;
+      left -= take;
+    }
+  }
+
+  return out;
+}
+
 /** The flush-pkt, which ends a section. */
 export const FLUSH: Buffer = asBuffer(addon.FLUSH);
 

@@ -96,7 +96,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 
 ### A push's pack (`format/ingest.ts`)
 
-`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated, the copy of a whole commit/tree/tag handed on, and for a delta's result the buffer it is deflated into (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
+`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated. It also counts the buffer used to deflate a delta's result (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
 
 The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` closes its `PackIngest` on every path so its copy of the pack is freed immediately.
 
@@ -130,7 +130,7 @@ Every core error carries `blame` (`CodedError`):
 - Past `pktline.too_many_lines`: the meter's items refusal.
 - Unknown or missing v2 command (`request.unknown_command`, `request.no_command`): 400.
 - An ls-refs' prefixes borrow from the request: `refsWanted` reads the request again within the same bound against all stored ref names packed with NUL separators and returns a flag byte per ref.
-- `advertisement` takes HEAD and the refs packed as `crates/format-napi/index.js` specifies; `sideband` writes a chunk's packets in one buffer.
+- `advertisement` takes HEAD and the refs packed as `crates/format-napi/index.js` specifies. The store's `sidebandChunks` collects pack chunks and copies them directly into the packet buffer. The addon exposes `sideband` for contiguous input.
 
 ### A fetch's walk (`format/reached.ts`)
 

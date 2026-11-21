@@ -7,7 +7,7 @@
 // Usage: pnpm --filter grove-format-napi bench:requests
 import { randomBytes } from "node:crypto";
 import { readFetchV2, refsWanted, sideband } from "../index.js";
-import { DELIM, FLUSH, pkt } from "../../../packages/store/src/format/requests.js";
+import { DELIM, FLUSH, pkt, sidebandChunks } from "../../../packages/store/src/format/requests.js";
 
 const RUNS = 3;
 const BOUND = { lines: 1 << 20, bytes: 2 ** 32 };
@@ -62,6 +62,24 @@ timed("100 MiB in side-band, 1 MiB chunks", () => {
   let n = 0;
 
   for (const c of chunks) n += sideband(1, c, 65520).length;
+
+  return n;
+});
+
+const groups = chunks.map((chunk) => Array.from({ length: 64 }, (_, i) => chunk.subarray(i << 14, (i + 1) << 14)));
+
+timed("gathered side-band, concat then frame", () => {
+  let n = 0;
+
+  for (const group of groups) n += sideband(1, Buffer.concat(group), 65520).length;
+
+  return n;
+});
+
+timed("gathered side-band, one copy", () => {
+  let n = 0;
+
+  for (const group of groups) n += sidebandChunks(group, 1 << 20, 65520).length;
 
   return n;
 });
