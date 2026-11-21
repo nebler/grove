@@ -1,6 +1,3 @@
-// Loaded with --import in a child process by addon.test.ts: the addon is not built there, as in
-// a fresh clone. The addon's loader requires its binary beside it; that require is sent to a
-// file that does not exist, so Node itself throws what it throws for a missing addon.
 import { registerHooks } from "node:module";
 
 registerHooks({

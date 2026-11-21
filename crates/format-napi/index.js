@@ -1,38 +1,22 @@
-// Loads the addon that scripts/build-addon.sh builds beside this file. ES modules cannot import a
-// .node file, so it is required; a missing one throws here, when this module is first imported.
-//
-// It makes one check of its own, before the addon reads bytes: a typed array over a
-// SharedArrayBuffer is refused, since another thread may write it while the core reads it.
-// napi-rs 2 cannot tell that buffer from an ArrayBuffer (Node 24's napi_get_arraybuffer_info
-// reads either), so the check is here, as the core's errors are made: an Error with a code of its
-// own, blamed on the host, which passes the bytes.
-//
-// It also rejects views left out of bounds by a resize. Node 26 reports those to N-API
-// with the same offset and length as an empty view.
 import { createRequire } from "node:module";
 import { types } from "node:util";
 
 const addon = createRequire(import.meta.url)("./grove-format.node");
 
-// The typed arrays' own getters, which a subclass cannot override, each as a function of its
-// receiver, captured when this module is first imported.
-const TypedArray = Object.getPrototypeOf(Uint8Array.prototype);
-const getterOf = (prototype, key) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(prototype, key).get);
-const bufferOf = getterOf(TypedArray, "buffer");
-const lengthOf = getterOf(TypedArray, "length");
-const nameOf = getterOf(TypedArray, Symbol.toStringTag);
-const detachedOf = getterOf(ArrayBuffer.prototype, "detached");
+const TypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const intrinsicGetterOf = (prototype, key) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(prototype, key).get);
+const typedArrayBufferOf = intrinsicGetterOf(TypedArrayPrototype, "buffer");
+const typedArrayLengthOf = intrinsicGetterOf(TypedArrayPrototype, "length");
+const typedArrayTagOf = intrinsicGetterOf(TypedArrayPrototype, Symbol.toStringTag);
+const isArrayBufferDetached = intrinsicGetterOf(ArrayBuffer.prototype, "detached");
 
-// Throws for a typed array that is detached or out of bounds, and runs nothing of a caller's: it
-// makes an iterator, which is never stepped.
-const inBounds = Function.prototype.call.bind(TypedArray.keys);
+const checkInBoundsWithoutUserCode = Function.prototype.call.bind(TypedArrayPrototype.keys);
 
-/** Whether `bytes`, a typed array not over a SharedArrayBuffer, is a Uint8Array that a resize of its buffer left out of bounds. */
-function outOfBounds(bytes) {
-  if (nameOf(bytes) !== "Uint8Array" || lengthOf(bytes) !== 0 || detachedOf(bufferOf(bytes))) return false;
+function isResizedOutOfBoundsUint8Array(bytes) {
+  if (typedArrayTagOf(bytes) !== "Uint8Array" || typedArrayLengthOf(bytes) !== 0 || isArrayBufferDetached(typedArrayBufferOf(bytes))) return false;
 
   try {
-    inBounds(bytes);
+    checkInBoundsWithoutUserCode(bytes);
   } catch {
     return true;
   }
@@ -40,10 +24,10 @@ function outOfBounds(bytes) {
   return false;
 }
 
-function unshared(bytes) {
+function unsharedInBounds(bytes) {
   if (!types.isTypedArray(bytes)) return bytes;
 
-  if (types.isSharedArrayBuffer(bufferOf(bytes))) {
+  if (types.isSharedArrayBuffer(typedArrayBufferOf(bytes))) {
     throw Object.assign(new Error("bytes over a SharedArrayBuffer, which another thread may write, are not read"), {
       code: "napi.shared_buffer",
       blame: "host",
@@ -51,113 +35,105 @@ function unshared(bytes) {
     });
   }
 
-  if (outOfBounds(bytes)) throw Object.assign(new Error("a Uint8Array that ends past its buffer"), { code: "InvalidArg" });
+  if (isResizedOutOfBoundsUint8Array(bytes)) throw Object.assign(new Error("a Uint8Array that ends past its buffer"), { code: "InvalidArg" });
 
   return bytes;
 }
 
 export const MAX_SIZE = addon.MAX_SIZE;
-export const hashObject = (kind, data) => addon.hashObject(kind, unshared(data));
-export const commitParents = (data) => addon.commitParents(unshared(data));
-export const isDotGit = (name) => addon.isDotGit(unshared(name));
-export const tagTarget = (z, cut) => addon.tagTarget(unshared(z), cut);
-export const readPush = (bound, body, counted) => addon.readPush(bound, unshared(body), unshared(counted));
-export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unshared(body), unshared(counted));
-export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unshared(body), unshared(names));
-export const readFetchV1 = (bound, body, counted) => addon.readFetchV1(bound, unshared(body), unshared(counted));
-export const validRefName = (name, deleting) => addon.validRefName(unshared(name), deleting);
+export const hashObject = (kind, data) => addon.hashObject(kind, unsharedInBounds(data));
+export const commitParents = (data) => addon.commitParents(unsharedInBounds(data));
+export const isDotGit = (name) => addon.isDotGit(unsharedInBounds(name));
+export const tagTarget = (z, cut) => addon.tagTarget(unsharedInBounds(z), cut);
+export const readPush = (bound, body, counted) => addon.readPush(bound, unsharedInBounds(body), unsharedInBounds(counted));
+export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unsharedInBounds(body), unsharedInBounds(counted));
+export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unsharedInBounds(body), unsharedInBounds(names));
+export const readFetchV1 = (bound, body, counted) => addon.readFetchV1(bound, unsharedInBounds(body), unsharedInBounds(counted));
+export const validRefName = (name, deleting) => addon.validRefName(unsharedInBounds(name), deleting);
 
-// The refs an advertisement lists cross as two buffers, packed so: `head` is HEAD's target's id in
-// 40 hex digits (40 zeros if it does not exist), then the target's full name; `refs` is, for each
-// ref in the order to list them, its id in 40 hex digits, its peeled object's in 40 hex digits (40
-// zeros for none), then its name and a NUL. This is the one place that says so: the addon, its
-// types and format/requests.ts point here.
-export const advertisement = (service, v2, head, refs) => addon.advertisement(service, v2, unshared(head), unshared(refs));
+export const advertisement = (service, v2, head, refs) => addon.advertisement(service, v2, unsharedInBounds(head), unsharedInBounds(refs));
 
-export const pkt = (data) => addon.pkt(unshared(data));
-export const sideband = (band, data, packet) => addon.sideband(band, unshared(data), packet);
+export const pkt = (data) => addon.pkt(unsharedInBounds(data));
+export const sideband = (band, data, packet) => addon.sideband(band, unsharedInBounds(data), packet);
 
-// The flush-pkt and the delim-pkt, made once by the core.
 export const FLUSH = addon.flush();
 export const DELIM = addon.delim();
 
 export class PackIngest extends addon.PackIngest {
   constructor(limits, pack) {
-    super(limits, unshared(pack));
+    super(limits, unsharedInBounds(pack));
   }
 
   step(pack, budget) {
-    return super.step(unshared(pack), budget);
+    return super.step(unsharedInBounds(pack), budget);
   }
 
   giveBase(kind, data) {
-    return super.giveBase(kind, unshared(data));
+    return super.giveBase(kind, unsharedInBounds(data));
   }
 }
 
 export class ReachWalk extends addon.ReachWalk {
   constructor(limits, targets, scope) {
-    super(limits, unshared(targets), scope);
+    super(limits, unsharedInBounds(targets), scope);
   }
 
   tips(page) {
-    return super.tips(unshared(page));
+    return super.tips(unsharedInBounds(page));
   }
 
   answer(answers) {
-    return super.answer(unshared(answers));
+    return super.answer(unsharedInBounds(answers));
   }
 
   reached(ids) {
-    return super.reached(unshared(ids));
+    return super.reached(unsharedInBounds(ids));
   }
 
   mark(stored) {
-    return super.mark(unshared(stored));
+    return super.mark(unsharedInBounds(stored));
   }
 }
 
 export class CheckWalk extends addon.CheckWalk {
   root(id, mustBe) {
-    return super.root(unshared(id), mustBe);
+    return super.root(unsharedInBounds(id), mustBe);
   }
 
   answer(answers) {
-    return super.answer(unshared(answers));
+    return super.answer(unsharedInBounds(answers));
   }
 
   kept(id, kind, problem) {
-    return super.kept(unshared(id), kind, unshared(problem));
+    return super.kept(unsharedInBounds(id), kind, unsharedInBounds(problem));
   }
 
   judge(id, kind, blob) {
-    return super.judge(unshared(id), kind, unshared(blob));
+    return super.judge(unsharedInBounds(id), kind, unsharedInBounds(blob));
   }
 
   reached(ids) {
-    return super.reached(unshared(ids));
+    return super.reached(unsharedInBounds(ids));
   }
 }
 
-// A plan, which only a selection's `plan` makes: its class is not exported, and napi's has no
-// constructor. The loader's methods are put on the one the addon returns.
 class PlanWalk extends addon.PlanWalk {
   answer(bases) {
-    return super.answer(unshared(bases));
+    return super.answer(unsharedInBounds(bases));
   }
 }
 
 export class SelectWalk extends addon.SelectWalk {
   constructor(limits, wants, common, includeTag) {
-    super(limits, unshared(wants), unshared(common), includeTag);
+    super(limits, unsharedInBounds(wants), unsharedInBounds(common), includeTag);
   }
 
   answer(answers) {
-    return super.answer(unshared(answers));
+    return super.answer(unsharedInBounds(answers));
   }
 
   page(ids, last) {
-    return super.page(unshared(ids), last);
+    return super.page(unsharedInBounds(ids), last);
   }
 
   plan(thin) {

@@ -1,0 +1,62 @@
+export const PUSH_BYTES = 1 << 30;
+export const FETCH_BYTES = 2 ** 32;
+export const READ_BYTES = 64 << 20;
+export const REACH_BYTES = 256 << 20;
+export const DEFAULT_METER_ITEMS = 1 << 18;
+export const FETCH_ITEMS = 1 << 20;
+
+export const BASE_BYTES = 128 << 20;
+export const STEP_BYTES = 8 << 20;
+export const CHECK_BYTES = 64 << 20;
+export const WALK_BYTES = 64 << 20;
+export const SELECT_BYTES = 256 << 20;
+export const GC_WALK_BYTES = 256 << 20;
+export const GC_PLAN_BYTES = 256 << 20;
+export const PUSHED_BODY_BYTES = 64 << 20;
+export const FIRST_ANSWER_BUFFER_BYTES = 64 << 10;
+export const SINGLE_BODY_BUFFER_BYTES = 64 << 20;
+
+export const REQUEST_WAIT_MS = 10_000;
+export const CLONE_WAIT_MS = 25_000;
+export const GC_WAIT_MS = 15_000;
+export const DRAIN_DEADLINE_MS = 5_000;
+export const FETCH_BODY_TIMEOUT_MS = 10_000;
+export const PUSH_BODY_TIMEOUT_MS = 8 * 60_000;
+export const PUSH_IDLE_TIMEOUT_MS = 30_000;
+export const STREAM_IDLE_MS = 30_000;
+
+export const PUSH_BATCH_BYTES = 8 << 20;
+export const PUSH_OBJECT_ROW_BYTES = 150;
+export const PACK_INDEX_ENTRY_BYTES = 96;
+export const OBJECT_INSERT_ROWS = 200;
+
+export const READ_BATCH_IDS = 400;
+export const RUN_BYTES = 8 << 20;
+export const INLINE_OBJECT_BYTES = Math.floor(RUN_BYTES / READ_BATCH_IDS);
+export const REF_PAGE_ROWS = 2000;
+export const PARENT_ROW_BYTES = 150;
+export const DELTA_BASE_BATCH_IDS = 4096;
+export const ANCESTOR_PAGE_IDS = 4096;
+
+export const GC_PAGE_ROWS = 2000;
+export const GC_DELETE_BATCH_BYTES = 32 << 20;
+export const GC_DELETE_BATCH_ROWS = 500;
+
+export const TAG_COMPRESSED_PREFIX_BYTES = 256;
+export const TAG_INFLATED_HEADER_BYTES = 64;
+export const ZLIB_CHUNK_BYTES = 1 << 20;
+
+export const MAX_LOG_COMMITS = 1000;
+export const MAX_TAG_CHAIN_DEPTH = 100;
+export const MAX_PATH_BYTES = 4096;
+export const MAX_REF_NAME_BYTES = 4096;
+
+export const NEGOTIATION_BYTES = 8 << 20;
+export const MAX_HAVE_IDS = 256;
+export const MAX_PKT_LINE_PAYLOAD_BYTES = 65516;
+export const SIDEBAND_BATCH_BYTES = 1 << 20;
+export const STATUS_REASON_CHARS = 4096;
+export const UPLOAD_ERROR_CHARS = 1000;
+
+export const NO_LIMIT_BYTES = Number.MAX_SAFE_INTEGER;
+export const NO_LIMIT_OBJECTS = 2 ** 32 - 1;

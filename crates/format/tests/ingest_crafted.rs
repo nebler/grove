@@ -1,9 +1,3 @@
-//! Reading a pack for a store (`pack::Ingest`) on packs the tests build by hand, which need no
-//! git: the batches a budget makes, what a whole entry and a delta keep, and an error that stays.
-//! The packs git makes are read in `pack_ingest.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -29,7 +23,6 @@ use grove_format::pack::{
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-/// `z` inflated by flate2 directly, not by the crate.
 fn inflated(z: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -37,7 +30,6 @@ fn inflated(z: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A zlib stream of `data` in stored blocks: `data.len() + 11` bytes, whatever `data` is.
 fn stored(data: &[u8]) -> Vec<u8> {
     let mut z = ZlibEncoder::new(Vec::new(), Compression::none());
 
@@ -46,10 +38,7 @@ fn stored(data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn a_budget_makes_the_batches_written_here() {
-    // Blobs a, b and c cost 189, 389 and 589: their 100, 200 and 300 bytes of stream, which a
-    // blob keeps, and their 89, 189 and 289 inflated, which it does not. The tree costs 98: its
-    // 40-byte stream, its 29 bytes inflated, and the copy of them it hands on.
+fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     let blob = |len: usize| vec![b'a' + (len % 26) as u8; len];
     let (a, b, c) = (blob(89), blob(189), blob(289));
     let tree = [&b"100644 a\0"[..], &hash(ObjectType::Blob, &a).0].concat();
@@ -73,11 +62,21 @@ fn a_budget_makes_the_batches_written_here() {
     let pack = write_pack(&entries, false);
     let [a, b, t, c] = made.map(|(kind, data)| hash(kind, data));
     let batches = |budget| ingest_all(&pack, &BTreeMap::new(), budget).unwrap().batches;
+    let whole_cost = |stream: usize, inflated: usize| stream + inflated;
+    let (cost_a, cost_b, cost_c) = (
+        whole_cost(100, 89),
+        whole_cost(200, 189),
+        whole_cost(300, 289),
+    );
+    let cost_t = whole_cost(40, 29);
+    let over_b_alone_under_b_and_t = 400;
+    let over_b_and_t_under_a_and_b = 487;
 
     assert_eq!(
         streams.iter().map(Vec::len).collect::<Vec<_>>(),
         [100, 200, 40, 300]
     );
+    assert_eq!((cost_a, cost_b, cost_t, cost_c), (189, 389, 69, 589));
     assert_eq!(
         batches(1),
         [
@@ -89,9 +88,8 @@ fn a_budget_makes_the_batches_written_here() {
         ]
     );
     assert_eq!(batches(usize::MAX), [(vec![a, b, t, c], Next::Done(4))]);
-    // The costliest object's: a and b fill it; the tree, then c, would go over.
     assert_eq!(
-        batches(589),
+        batches(cost_c),
         [
             (vec![a, b], Next::More),
             (vec![t], Next::More),
@@ -99,9 +97,8 @@ fn a_budget_makes_the_batches_written_here() {
             (vec![], Next::Done(4)),
         ]
     );
-    // Under the costliest: b and the tree come to 487, over it, and c comes alone.
     assert_eq!(
-        batches(400),
+        batches(over_b_alone_under_b_and_t),
         [
             (vec![a], Next::More),
             (vec![b], Next::More),
@@ -111,7 +108,7 @@ fn a_budget_makes_the_batches_written_here() {
         ]
     );
     assert_eq!(
-        batches(487),
+        batches(over_b_and_t_under_a_and_b),
         [
             (vec![a], Next::More),
             (vec![b, t], Next::More),
@@ -123,8 +120,6 @@ fn a_budget_makes_the_batches_written_here() {
 
 #[test]
 fn a_blob_that_inflates_far_beyond_its_stream_costs_a_batch_its_inflated_size() {
-    // 1 MiB of zeros deflates to about 1 KiB: four of them fill no batch of 64 KiB by their
-    // streams, but each costs a batch of its own by what it inflates to.
     let zeros = vec![0; 1 << 20];
     let z = grove_format::zlib::deflate(&zeros).unwrap();
     let blob = Entry::Whole {
@@ -154,7 +149,6 @@ fn a_blob_that_inflates_far_beyond_its_stream_costs_a_batch_its_inflated_size() 
 fn a_delta_that_makes_its_own_base_says_so_and_keeps_its_object_deflated() {
     let base = b"hello".to_vec();
     let id = hash(ObjectType::Blob, &base);
-    // Copy all 5 bytes of the base: the same object again.
     let delta = [5, 5, 0x90, 5];
     let (zb, zd) = (stored(&base), stored(&delta));
     let pack = write_pack(
@@ -237,7 +231,6 @@ fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
         .flatten()
         .collect();
 
-    // The tree's body and bytes; the blob's body; the delta's result's body and its delta.
     assert_eq!(spare, [0, 0, 0, 0, 0]);
 }
 
@@ -319,7 +312,6 @@ fn a_step_that_only_hands_out_the_object_held_back_still_refuses_other_bytes() {
 
     let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
 
-    // The budget of 1 hands out the first blob and holds the second back.
     assert_eq!(
         ingest.step(&pack, 1).map(|batch| batch.objects.len()),
         Ok(1)
@@ -332,7 +324,6 @@ fn a_step_that_only_hands_out_the_object_held_back_still_refuses_other_bytes() {
 
 #[test]
 fn after_an_error_every_call_returns_it_again() {
-    // A thin pack of one delta on "hello", which nobody has.
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
     let z = stored(&delta);
     let base = hash(ObjectType::Blob, b"hello");
@@ -361,7 +352,6 @@ fn after_an_error_every_call_returns_it_again() {
 
 #[test]
 fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends() {
-    // Two thin deltas on "hello", which the caller gives, then a blob.
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
     let z = stored(&delta);
     let base = hash(ObjectType::Blob, b"hello");
@@ -392,7 +382,6 @@ fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends(
 
 #[test]
 fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it_read() {
-    // A blob of 2 bytes, charged and inflated, then an entry of type 5, which no object has.
     let body = [
         &b"PACK\0\0\0\x02\0\0\0\x02"[..],
         &[0x32],
@@ -443,16 +432,12 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
     assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(unasked));
 }
 
-/// A call on a read, and what it answered.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
     Step(Result<Batch, IngestError>),
     Base(Result<(), IngestError>),
 }
 
-/// Every call of a read of `pack` under `limits`, with its answer and what the read had charged
-/// after it: `early` given as a blob before the first step, if any, then steps with no budget,
-/// each need answered with the blob `base`, until the read ends.
 fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<(Answer, u64)> {
     let mut ingest = Ingest::new(pack, limits);
     let mut out = Vec::new();
@@ -463,7 +448,6 @@ fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<
         out.push((Answer::Base(given), ingest.charged()));
     }
 
-    // A read of two objects ends within four steps and their answers.
     while out.len() < 8 {
         let step = ingest.step(pack, usize::MAX);
         let next = step.as_ref().map(|b| b.next).map_err(|e| *e);
@@ -484,7 +468,6 @@ fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<
     out
 }
 
-/// What a call answered, by the ids of the objects a step handed on.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
     Step(Vec<ObjectId>, Next),
@@ -502,12 +485,10 @@ fn seen((answer, charged): &(Answer, u64)) -> (Seen, u64) {
     (seen, *charged)
 }
 
-/// An id written out, as git gives it.
 fn id(hex: &str) -> ObjectId {
     ObjectId::from_hex(hex.as_bytes()).unwrap()
 }
 
-// git hash-object of "x\n", "hello", "hello, world", "", "x", "h" and "hallo".
 const X_NL: &str = "587be6b4c3f93f93c489c0111bba5596147a26cb";
 const HELLO: &str = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0";
 const HELLO_WORLD: &str = "8c01d89ae06311834ee4b1fab2f0414d35f01102";
@@ -516,8 +497,6 @@ const X: &str = "c1b0730e0133447badcfd47fd144e254807b06e1";
 const H: &str = "be54354a9433a1e798cf17a5cddffbf581e3afa2";
 const HALLO: &str = "9033296159b99df844df0d5740fc8ea1d2572a84";
 
-/// A thin pack: the blob "x\n", then "hello, world" as a delta on "hello", which only the caller
-/// has. Its first pass charges the blob's 2 bytes, the delta's 12 and its result's 12: 26.
 fn thin() -> Vec<u8> {
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
     let (zx, zd) = (stored(b"x\n"), stored(&delta));
@@ -537,8 +516,6 @@ fn thin() -> Vec<u8> {
     write_pack(&[whole, delta], false)
 }
 
-/// A case of [`both_read`]: its name, the pack, the limits, a base given before the first step,
-/// the base given when asked, and what each call answers and what the read had charged after it.
 type Case<'a> = (
     &'a str,
     &'a [u8],
@@ -548,7 +525,6 @@ type Case<'a> = (
     Vec<(Seen, u64)>,
 );
 
-/// Runs each case and checks what every call answers and charges against what is written out.
 fn read_cases(cases: Vec<Case<'_>>) {
     for (what, pack, limits, early, base, want) in cases {
         let got = calls(pack, limits, early, base);
@@ -557,8 +533,6 @@ fn read_cases(cases: Vec<Case<'_>>) {
     }
 }
 
-/// The calls of a read of [`thin`] whose base is refused with `e`, after which it had charged
-/// `charged`: the refusal stays.
 fn refused_base(e: ReadError, charged: u64) -> Vec<(Seen, u64)> {
     let e = IngestError::Read(e);
 
@@ -569,7 +543,6 @@ fn refused_base(e: ReadError, charged: u64) -> Vec<(Seen, u64)> {
     ]
 }
 
-/// The calls of a read of [`thin`] given its base, which then charged 31.
 fn read_thin() -> Vec<(Seen, u64)> {
     vec![
         (Seen::Step(vec![id(X_NL)], Next::NeedBase(id(HELLO))), 26),
@@ -643,7 +616,6 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
         given: id(given),
     };
     let unasked = || (Seen::Refused(IngestError::Read(ReadError::UnaskedBase)), 26);
-    // "x" as a delta on the empty blob, a base of no bytes: charged 4 and 1.
     let ze = stored(&[0, 1, 1, b'x']);
     let on_empty = write_pack(
         &[Entry::Delta {
@@ -711,7 +683,6 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
             b"hello",
             refused_base(ReadError::BasesTooLarge { at, max: 4 }, 31),
         ),
-        // The room is checked before the hash: a base that is both is refused for the room.
         (
             "over the room, not the one",
             &thin,

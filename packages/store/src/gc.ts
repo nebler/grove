@@ -1,32 +1,16 @@
-// GC holds the repository lock alone so the refs and objects stay fixed while it collects.
-//
-// 1. Mark from the refs, page the verdicts and close the marking before the first write.
-// 2. Quarantine all dead objects before deleting any, so an interrupted gc leaves no
-//    published dead object whose dependencies may have been deleted.
-// 3. Publish live objects that a previous operation left in quarantine.
-// 4. Delete dead rows in bounded transactions.
-// 5. Clear gcNeeded.
-// A crash between steps leaves gcNeeded or quarantine for the next gc, which starts over.
+import { GC_DELETE_BATCH_BYTES, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, GC_PLAN_BYTES, READ_BATCH_IDS } from "./limits.js";
 import { publish } from "./connected.js";
-import { Db } from "./db.js";
+import { Db, type Tx } from "./db.js";
 import { LimitError } from "./errors.js";
-import { closeAfterError } from "./format/addon.js";
+import { withHandle } from "./format/addon.js";
 import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
-import type { ObjectType } from "./format/objects.js";
+import { OID_RAW_BYTES, type ObjectType } from "./format/objects.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
-import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
+import { type Sql, chunks, marks } from "./sql.js";
 import { deleteMeta } from "./storage.js";
 
-/** A quarantine batch fits under Rivet's 128 MiB limit even when every row changes two pages. */
-export const MOVE_ROWS = 2000;
-
-// What one delete transaction removes, at most: well under Rivet's 128 MiB of changed pages.
-const DELETE_BYTES = 32 << 20;
-const DELETE_ROWS = 500;
-
 export interface GcResult {
-  /** The stored objects kept. */
   reachable: number;
   deleted: number;
   ms: number;
@@ -45,19 +29,17 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   let after = "";
 
   for (;;) {
-    const rows = await sql.execute<Row & { k: string }>(query, after, MOVE_ROWS);
+    const rows = await sql.execute<Row & { k: string }>(query, after, GC_PAGE_ROWS);
 
     yield rows;
 
-    if (rows.length < MOVE_ROWS) return;
+    if (rows.length < GC_PAGE_ROWS) return;
 
     after = rows.at(-1)?.k ?? after;
   }
 }
 
-// The plan keeps verdicts until the walk closes so a failed mark writes nothing.
-const ID_BYTES = 20;
-export const PLAN_BYTES = 256 << 20;
+const PLAN_PAGE_OVERHEAD_BYTES = 256;
 
 type DeadPage = { oids: Buffer; sizes: Float64Array };
 
@@ -75,13 +57,13 @@ class GcPlan {
 
     const dead = side === "dead";
 
-    this.#bytes += rows.length * (ID_BYTES + (dead ? 8 : 0)) + 256;
+    this.#bytes += rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES;
 
     if (this.#bytes > this.maxBytes) throw new LimitError(`gc's pending changes are over ${this.maxBytes / 2 ** 20} MiB`);
 
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
-    if (oids.length !== rows.length * ID_BYTES) throw new Error("the gc plan contains an invalid object id");
+    if (oids.length !== rows.length * OID_RAW_BYTES) throw new Error("the gc plan contains an invalid object id");
 
     if (dead) {
       this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) });
@@ -93,16 +75,16 @@ class GcPlan {
 function ids(packed: Buffer): string[] {
   const out: string[] = [];
 
-  for (let at = 0; at < packed.length; at += ID_BYTES) out.push(packed.toString("hex", at, at + ID_BYTES));
+  for (let at = 0; at < packed.length; at += OID_RAW_BYTES) out.push(packed.toString("hex", at, at + OID_RAW_BYTES));
 
   return out;
 }
 
-async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
+async function planCollection(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
   const marking: Marking = await chosen(d);
   const plan = new GcPlan(maxPlanBytes);
 
-  try {
+  return withHandle(() => marking.close(), async () => {
     for await (const page of pages(sql, PAGES.objects)) {
       const verdicts = marking.objects(page.map((r): Stored => ({ oid: r.oid, type: r.type })));
 
@@ -122,7 +104,6 @@ async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promis
       plan.add("live", page.filter((_, i) => verdicts[i] === "live"));
     }
 
-    // Only dangling quarantine rows need a separate deletion record.
     const orphans = `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ?
       AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.oid = quarantine.oid)
       AND NOT EXISTS (SELECT 1 FROM deltas WHERE deltas.oid = quarantine.oid) ORDER BY oid LIMIT ?`;
@@ -132,14 +113,9 @@ async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promis
 
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
-  } catch (e) {
-    closeAfterError(() => marking.close());
-    throw e;
-  }
 
-  marking.close();
-
-  return plan;
+    return plan;
+  });
 }
 
 function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
@@ -148,16 +124,16 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
 
   for (const { oids, sizes } of dead) {
     for (const [i, n] of sizes.entries()) {
-      const at = i * ID_BYTES;
+      const at = i * OID_RAW_BYTES;
 
-      if (batch.length && (size + n > DELETE_BYTES || batch.length >= DELETE_ROWS)) {
+      if (batch.length && (size + n > GC_DELETE_BATCH_BYTES || batch.length >= GC_DELETE_BATCH_ROWS)) {
         yield batch;
 
         batch = [];
         size = 0;
       }
 
-      batch.push(oids.toString("hex", at, at + ID_BYTES));
+      batch.push(oids.toString("hex", at, at + OID_RAW_BYTES));
       size += n;
     }
   }
@@ -165,21 +141,19 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
   if (batch.length) yield batch;
 }
 
-async function quarantine(d: Db, oids: string[]) {
-  for (const part of chunks(oids, READ_BATCH)) {
+async function quarantine(d: Tx, oids: string[]) {
+  for (const part of chunks(oids, READ_BATCH_IDS)) {
     await d.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
   }
 }
 
-/** Collects unreachable objects while the caller holds the repository lock alone. */
-export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark, maxPlanBytes = PLAN_BYTES): Promise<GcResult> {
+export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  const { reachable, deleted, dead, live } = await mark(sql, d, chosen, maxPlanBytes);
+  const { reachable, deleted, dead, live } = await planCollection(sql, d, chosen, maxPlanBytes);
 
   for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 
-  // Selection reads parents from commit bodies even when the index has no rows for them.
   for (const page of live) await d.transaction((tx) => publish(tx, ids(page), []));
 
   for (const batch of deleteBatches(dead)) {

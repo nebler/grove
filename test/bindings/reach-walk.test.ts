@@ -1,7 +1,3 @@
-// ReachWalk against real git, through each built binding (binding.ts): the walk driven over a
-// repository git made, as a fetch's driver drives it, reaching what `git rev-list --all` lists and
-// nothing else; every error with its code, whose fault it is and whether it is a limit, written
-// out; a walk that is busy, closed, or dead after a trap; what the loader reads of its arguments.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -23,11 +19,6 @@ const env = {
   GIT_COMMITTER_DATE: "1700000000 +0000",
 };
 
-/**
- * A repository of a file and 30 commits on main, a branch merged into it and one that is not, a lightweight
- * tag of a tree, an annotated tag, a tag of that tag at a commit no branch has, and a commit no ref
- * reaches.
- */
 class Repo {
   readonly dir = mkdtempSync(join(tmpdir(), "grove-walk-"));
 
@@ -65,12 +56,10 @@ class Repo {
     this.git("commit", "-q", "--allow-empty", "-m", message);
   }
 
-  /** The refs' ids, in the order git lists the refs. */
   tips(): string[] {
     return this.git("for-each-ref", "--format=%(objectname)").trim().split("\n");
   }
 
-  /** Every object, by id: its type and body, as `git cat-file --batch-all-objects --batch` prints it. */
   objects(): Map<string, { kind: string; data: Buffer }> {
     const out = execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: this.dir, env, maxBuffer: 1 << 28 });
     const objects = new Map<string, { kind: string; data: Buffer }>();
@@ -91,17 +80,14 @@ class Repo {
   }
 }
 
-/** Ids as a walk takes them: 40 hex digits each, one after another. */
 const packed = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
 
-/** The ids a step handed out. */
 const unpacked = (ids: Uint8Array) => Buffer.from(ids).toString("latin1").match(/.{40}/g) ?? [];
 
 const missing = (id: string) => Buffer.from(`${id}m`, "latin1");
 
 const spent = (id: string) => Buffer.from(`${id}s`, "latin1");
 
-/** A body's answer: its id, `c` or `t`, its length in 8 bytes, little-endian, and the body. */
 function body(id: string, what: "c" | "t", data: Uint8Array): Buffer {
   const length = Buffer.alloc(8);
 
@@ -110,13 +96,11 @@ function body(id: string, what: "c" | "t", data: Uint8Array): Buffer {
   return Buffer.concat([Buffer.from(`${id}${what}`, "latin1"), length, data]);
 }
 
-/** A walk, and the first ids it handed out. */
 interface Asking {
   walk: ReachWalkType;
   ids: string[];
 }
 
-/** What a binding throws: the core's code or its own, its cause's code if any, whose fault it is, whether it is a limit, and the message. */
 interface Thrown {
   code: string;
   causeCode?: string;
@@ -125,7 +109,6 @@ interface Thrown {
   message: string;
 }
 
-/** What `fn` throws, read off the Error the binding makes; "nothing thrown" if it returns. */
 function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   try {
     fn();
@@ -142,20 +125,17 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   return "nothing thrown";
 }
 
-/** The ids a step handed out, or what else it said. */
 function asked(ask: Uint8Array | "wait" | "done"): string[] | "wait" | "done" {
   return ask instanceof Uint8Array ? unpacked(ask) : ask;
 }
 
 const ID = (c: string) => c.repeat(40);
 
-/** A commit's body naming `parents`. */
 const commitBody = (...parents: string[]) => Buffer.from(`tree ${ID("0")}\n${parents.map((p) => `parent ${p}\n`).join("")}author t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\nm\n`);
 
 const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
-  /** A walk for `targets`, its tips taken, and the first ids it hands out. */
   function asking(targets: string[], tips: string[], limits = WIDE): Asking {
     const walk = new binding.ReachWalk(limits, packed(targets));
 
@@ -175,7 +155,6 @@ const name = "napi";
 
     after(() => repo?.remove());
 
-    /** Drives a walk for `targets` over the repository as a fetch's driver does, `maxIds` at a time, each step's answers in one call; what it reached of them. */
     function walked(targets: string[], maxIds = 400): string[] {
       const objects = repo.objects();
       const walk = new binding.ReachWalk(WIDE, packed(targets));
@@ -208,7 +187,6 @@ const name = "napi";
       const commits = repo.git("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").trim().split("\n").flatMap((l) => (l.endsWith(" commit") ? [l.slice(0, 40)] : []));
       const targets = [...commits, ID("1"), ID("2")];
 
-      // The commit no ref reaches is among those stored, and git lists the tag's commit.
       assert.equal(commits.length, listed.length + 1);
       assert.deepEqual(walked(targets), listed);
       assert.deepEqual(walked(targets, 1), listed);
@@ -218,7 +196,6 @@ const name = "napi";
     test("reaches a ref's own object, a tag's, and what a tag of a tag points at, but nothing inside a tree", () => {
       const tree = repo.git("rev-parse", "a-tree").trim();
       const file = repo.git("rev-parse", "main:f.txt").trim();
-      // outer's object line names inner, which no ref names.
       const inner = repo.git("cat-file", "-p", "outer").split("\n")[0]?.slice("object ".length) ?? "";
       const tagged = repo.git("rev-parse", "outer^{commit}").trim();
 
@@ -248,7 +225,6 @@ const name = "napi";
 
       walk.answer(body(ID("a"), "c", commitBody(ID("b"), ID("c"))));
 
-      // One tip, one answer, two parents.
       assert.deepEqual([walk.step(400), walk.work()], ["done", 4]);
     });
 
@@ -271,7 +247,6 @@ const name = "napi";
         ["refs after the walk started", () => asking([ID("c")], [ID("a")]).walk.tips(packed([ID("b")])), { code: "walk.late_tips", blame: "host", isLimit: false, message: "refs handed in after the walk started" }],
         ["what it reached, before it is done", () => asking([ID("c")], [ID("a")]).walk.reached(packed([ID("c")])), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" }],
         ["a step after an error", () => broken().step(400), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
-        // An argument that is no size is refused as that, before the walk is asked, broken or not.
         ["a step of no size, after an error", () => broken().step(-1), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" }],
         ["what it reached, after an error", () => broken().reached(packed([ID("c")])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
         ["refs after an error", () => broken().tips(packed([])), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" }],
@@ -285,8 +260,8 @@ const name = "napi";
         ["targets that are no whole number of ids", () => void new binding.ReachWalk(WIDE, Buffer.from(`${ID("a")}b`)), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["a ref's id in uppercase", () => new binding.ReachWalk(WIDE, packed([])).tips(packed([ID("A")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["an id asked of that is not hex", () => new binding.ReachWalk(WIDE, packed([])).reached(packed([ID("x")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
-        ["an answer of another kind", () => asking([ID("c")], [ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
-        ["a body shorter than its length", () => asking([ID("c")], [ID("a")]).walk.answer(body(ID("a"), "c", commitBody()).subarray(0, 60)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
+        ["an answer of another kind", () => asking([ID("c")], [ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
+        ["a body shorter than its length", () => asking([ID("c")], [ID("a")]).walk.answer(body(ID("a"), "c", commitBody()).subarray(0, 60)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
         ["a limit that is negative", () => void new binding.ReachWalk({ maxBytes: -1 }, packed([])), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
         ["a limit past MAX_SIZE", () => void new binding.ReachWalk({ maxBytes: binding.MAX_SIZE + 1 }, packed([])), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
         ["a step of NaN ids", () => asking([ID("c")], [ID("a")]).walk.step(Number.NaN), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" }],
@@ -348,8 +323,6 @@ const name = "napi";
 
       const broken = { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" };
 
-      // Two tips, a's answer and its two parents: 5; and b's answer where it was taken, a body
-      // the walk then could not read or hold, but not an answer it would not take.
       assert.deepEqual(after, [
         ["an id not handed out", "walk.unasked", 5, broken],
         ["an id twice", "walk.unasked", 5, broken],
@@ -358,7 +331,7 @@ const name = "napi";
       ]);
     });
 
-    test("a batch not packed as index.d.ts says gives no answer: the ids in it are still out, and answer after", () => {
+    test("a malformed answer batch gives no answer: the ids in it are still out, and answer after", () => {
       const { walk, ids } = asking([ID("c")], [ID("a"), ID("b")]);
 
       assert.deepEqual(ids, [ID("a"), ID("b")]);
@@ -412,7 +385,6 @@ const name = "napi";
       assert.deepEqual(outer, { code: "walk.unasked", blame: "host", isLimit: false, message: `an answer for ${ID("e")}, which the walk did not ask for` });
       assert.ok(inner.length > 0, "no setter ran");
       assert.deepEqual(new Set(inner.map((t) => (t === "nothing thrown" ? t : t.code))), new Set([code("busy")]));
-      // No call made while it was busy closed it: it is broken by the outer call's error, as any walk is.
       assert.deepEqual(thrownBy(() => walk.step(1)), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" });
     });
 
@@ -470,7 +442,6 @@ const name = "napi";
       assert.deepEqual(asked(walk.step(binding.MAX_SIZE)), [ID("a")]);
       assert.deepEqual(thrownBy(() => walk.step(binding.MAX_SIZE + 1)), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" });
 
-      // 2^32, past a 32-bit usize: the addon takes it on 64-bit platforms.
       const other = new binding.ReachWalk(WIDE, packed([ID("c")]));
 
       other.tips(packed([ID("a")]));

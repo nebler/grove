@@ -1,4 +1,3 @@
-// gitHttp with the real git CLI as its client: a local HTTP server in front of one Repository.
 import assert from "node:assert/strict";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -14,7 +13,6 @@ import { Git } from "./oracle.js";
 import { stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-// The token says what the caller may do; any other token, or none, is no access.
 const TOKENS = new Map<string, Access>([["w", { read: true, write: true }], ["r", { read: true, write: false }]]);
 
 function accessOf(req: IncomingMessage): Access {
@@ -155,7 +153,6 @@ describe("gitHttp, with git as the client", () => {
       assert.equal(tagQueries, 3, "one object query per depth, including the peeled target");
       assert.ok(meter.left("bytes") > 31 << 10);
 
-      // A batch of possible tags can be bigger than the remaining meter, while the actual tags fit.
       const candidates = [nested, ...Array.from({ length: 16 }, (_, i) => i.toString(16).padStart(40, "0"))];
       const small = new Meter({ bytes: 1024, items: 100, reach: 0 });
 
@@ -184,7 +181,6 @@ describe("gitHttp, with git as the client", () => {
     const pkt = (s: string) => `${(s.length + 4).toString(16).padStart(4, "0")}${s}`;
     const statuses: number[] = [];
 
-    // Capabilities and no command; and an unknown command, for comparison.
     for (const body of [`${pkt("agent=git/2.50.1\n")}0000`, `${pkt("command=bogus\n")}0000`]) {
       const res = await fetch(`${url("w").replace("x:w@", "")}/git-upload-pack`, {
         method: "POST",
@@ -243,7 +239,6 @@ describe("gitHttp, with git as the client", () => {
 
   it("refuses a push over the limit by naming its refs, gzipped or not", async () => {
     const line = `${"0".repeat(40)} ${"1".repeat(40)} refs/heads/big\0report-status\n`;
-    // Random bytes, so that gzip leaves the body over the limit of 1 MiB on the wire too.
     const body = Buffer.concat([Buffer.from((line.length + 4).toString(16).padStart(4, "0") + line + "0000"), randomBytes(2 << 20)]);
 
     const push = (bytes: Buffer, headers: Record<string, string>) =>
@@ -253,7 +248,6 @@ describe("gitHttp, with git as the client", () => {
 
     const plain = await said(await push(body, {}));
     const zipped = await said(await push(gzipSync(body), { "content-encoding": "GZIP" }));
-    // A gzip stream that makes more than the limit from little on the wire.
     const bomb = await said(await push(gzipSync(Buffer.concat([body.subarray(0, line.length + 8), Buffer.alloc(4 << 20)])), { "content-encoding": "gzip" }));
 
     assert.equal(plain[0], 200);
@@ -340,7 +334,6 @@ describe("gitHttp, with git as the client", () => {
   });
 
   it("refuses a read-only repository's push with 403", async () => {
-    // Sealed read-only, then writable again for the tests after this one.
     await repo.seal({ readOnly: true, defaultBranchOnly: false });
 
     try {

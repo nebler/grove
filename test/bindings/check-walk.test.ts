@@ -1,9 +1,3 @@
-// CheckWalk against real git, through each built binding (binding.ts): the check driven over the
-// objects of repositories git made, as a push's driver drives it, refusing exactly the refs whose
-// history `git fsck --strict` finds broken, in the words a pusher is told; every error with its
-// code, whose fault it is and whether it is a limit, written out; the three answers a special
-// file's check can give the store, which two calls keep apart; a check that is busy, closed, broken
-// or dead after a trap; its limit; what the loader reads of its arguments.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -25,7 +19,6 @@ const env = {
   GIT_COMMITTER_DATE: "1700000000 +0000",
 };
 
-/** A repository git made, whose objects the check is answered from. */
 class Repo {
   readonly dir = mkdtempSync(join(tmpdir(), "grove-check-"));
 
@@ -37,7 +30,6 @@ class Repo {
     return execFileSync("git", args, { cwd: this.dir, env, maxBuffer: 1 << 28 }).toString();
   }
 
-  /** Writes `bytes` as an object of `kind` as they are, which git's own commands would refuse to make. */
   literally(kind: string, bytes: Buffer): string {
     return execFileSync("git", ["hash-object", "-w", "--literally", "-t", kind, "--stdin"], { cwd: this.dir, env, input: bytes }).toString().trim();
   }
@@ -53,7 +45,6 @@ class Repo {
     return this.git("rev-parse", "HEAD").trim();
   }
 
-  /** Every object, by id: its type and body. */
   objects(): Map<string, { kind: string; data: Buffer }> {
     const out = execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: this.dir, env, maxBuffer: 1 << 28 });
     const objects = new Map<string, { kind: string; data: Buffer }>();
@@ -69,7 +60,6 @@ class Repo {
     return objects;
   }
 
-  /** Whether `git fsck --strict` finds the repository whole: every object there, of its type, and well formed. */
   fsckWhole(): boolean {
     return spawnSync("git", ["fsck", "--strict", "--no-dangling"], { cwd: this.dir, env }).status === 0;
   }
@@ -79,10 +69,8 @@ class Repo {
   }
 }
 
-/** Ids as a check takes them: 40 hex digits each, one after another. */
 const packed = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
 
-/** The ids a step handed out. */
 const unpacked = (ids: Uint8Array) => Buffer.from(ids).toString("latin1").match(/.{40}/g) ?? [];
 
 const missing = (id: string) => Buffer.from(`${id}m`, "latin1");
@@ -91,7 +79,6 @@ const blobThere = (id: string) => Buffer.from(`${id}b`, "latin1");
 
 const whole = (id: string, kind: "c" | "r" | "t" | "b") => Buffer.from(`${id}w${kind}`, "latin1");
 
-/** A body's answer: its id, `c`, `r` or `t`, its length in 8 bytes, little-endian, and the body. */
 function body(id: string, what: "c" | "r" | "t", data: Uint8Array): Buffer {
   const length = Buffer.alloc(8);
 
@@ -100,7 +87,6 @@ function body(id: string, what: "c" | "r" | "t", data: Uint8Array): Buffer {
   return Buffer.concat([Buffer.from(`${id}${what}`, "latin1"), length, data]);
 }
 
-/** What a binding throws: the core's code or its own, its cause's code if any, whose fault it is, whether it is a limit, and the message. */
 interface Thrown {
   code: string;
   causeCode?: string;
@@ -109,7 +95,6 @@ interface Thrown {
   message: string;
 }
 
-/** What `fn` throws, read off the Error the binding makes; "nothing thrown" if it returns. */
 function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   try {
     fn();
@@ -130,13 +115,10 @@ const ID = (c: string) => c.repeat(40);
 
 const WHO = "t <t@t> 1 +0000";
 
-/** A commit's body of `tree` and `parents`. */
 const commitBody = (tree: string, ...parents: string[]) => Buffer.from(`tree ${tree}\n${parents.map((p) => `parent ${p}\n`).join("")}author ${WHO}\ncommitter ${WHO}\n\nm\n`);
 
-/** A tree's body of `entries`, in the order given. */
 const treeBody = (...entries: [string, string, string][]) => Buffer.concat(entries.map(([mode, name, id]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")])));
 
-/** What a step asked, or what else it said. */
 function asked(ask: Uint8Array | "wait" | "special" | "settled"): string[] | "wait" | "special" | "settled" {
   return ask instanceof Uint8Array ? unpacked(ask) : ask;
 }
@@ -144,11 +126,6 @@ function asked(ask: Uint8Array | "wait" | "special" | "settled"): string[] | "wa
 const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
-  /**
-   * Drives `check` to the verdict of the root it was handed, every object of `objects` in
-   * quarantine (`out`, those out of it) and answered at once, the special files from their bytes;
-   * the refusal's text, or what the root took out of quarantine.
-   */
   function settle(check: CheckWalkType, objects: Map<string, { kind: string; data: Buffer }>, out = new Set<string>()): { refused: string } | { checked: string[] } {
     for (let ask = asked(check.step(400)); ask !== "settled"; ask = asked(check.step(400))) {
       assert.notEqual(ask, "wait", "every id handed out was answered");
@@ -180,7 +157,6 @@ const name = "napi";
     return refused === null ? { checked: unpacked(check.checked()) } : { refused };
   }
 
-  /** The verdict on `root` of a new check, as `settle` drives it. */
   function verdictOn(repo: Repo, root: string, mustBe: "commit" | undefined = "commit"): { refused: string } | { checked: string[] } {
     const check = new binding.CheckWalk(WIDE);
 
@@ -197,12 +173,8 @@ const name = "napi";
     let repo: Repo;
     let good: string;
     let blobs: string;
-    // A repository of main's history and one branch, `broken`, of one thing git's fsck --strict
-    // refuses, written past git's own checks, for each such thing: fsck reads every object a
-    // repository holds, so each is a repository of its own.
     const broken = new Map<string, Repo>();
 
-    /** main: a history of two commits, a good .gitmodules and .gitattributes, an executable and an annotated tag. */
     const history = (r: Repo) => {
       r.file("a.txt", "a\n");
       r.commit("one");
@@ -337,7 +309,6 @@ const name = "napi";
       objects.delete(blobs);
       check.root(packed([good]), "commit");
 
-      // a.txt's blob is gone, but the parent and the tree that names it are out of quarantine.
       const v = settle(check, objects, new Set([parent, repo.git("rev-parse", "main~1^{tree}").trim(), repo.git("rev-parse", "HEAD^{tree}").trim()]));
 
       assert.deepEqual(v, { checked: [good] });
@@ -373,7 +344,6 @@ const name = "napi";
 
       assert.deepEqual(answers, [undefined, undefined, null, "disallowed submodule url", ".gitmodules over 1 MiB"]);
 
-      // A kept problem refuses with its text as kept.
       const kept = at();
 
       kept.kept(id, "gitmodules", Buffer.from("disallowed submodule url: -x"));
@@ -409,7 +379,6 @@ const name = "napi";
 
       const isBroken = { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" };
 
-      // Ids that are not hashes: the commit A names an empty tree and A itself as its parent.
       const cycle = () => {
         const check = new binding.CheckWalk(WIDE);
 
@@ -447,8 +416,8 @@ const name = "napi";
         ["a root in uppercase", () => new binding.CheckWalk(WIDE).root(packed([ID("A")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         // SAFETY: the type says what JavaScript may pass; this passes what it may not.
         ["a root of a type that is none", () => new binding.CheckWalk(WIDE).root(packed([ID("a")]), "branch" as never), { code: code("bad_kind"), blame: "host", isLimit: false, message: "an object's type is blob, tree, commit or tag" }],
-        ["an answer of another kind", () => stepped().answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
-        ["a budget spent, which a check does not take", () => stepped().answer(Buffer.from(`${ID("a")}s`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
+        ["an answer of another kind", () => stepped().answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
+        ["a budget spent, which a check does not take", () => stepped().answer(Buffer.from(`${ID("a")}s`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
         // SAFETY: the type says what JavaScript may pass; this passes what it may not.
         ["a special file of no kind", () => stepped().kept(packed([ID("a")]), "readme" as never), { code: code("bad_special"), blame: "host", isLimit: false, message: "a special file is gitmodules or gitattributes" }],
         ["a limit that is negative", () => new binding.CheckWalk({ maxBytes: -1 }), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
@@ -467,7 +436,6 @@ const name = "napi";
       check.root(packed([ID("a")]), "commit");
       check.step(400);
 
-      // `b` says a blob in quarantine, unread: there is no other way to answer an object unread.
       check.answer(blobThere(ID("a")));
       assert.deepEqual([check.step(400), check.refusal()], ["settled", `${ID("a")} is a blob, not a commit`]);
     });

@@ -1,8 +1,6 @@
-// Packs made by hand, for the tests of what a hostile one costs: git would never write these.
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
 
-/** A pack of `entries` (each its header and body), with its count and trailer. */
 export function pack(entries: Buffer[][]): Buffer {
   const head = Buffer.alloc(12);
 
@@ -15,7 +13,6 @@ export function pack(entries: Buffer[][]): Buffer {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-/** A pack entry's header: its kind and size, 4 bits then 7 a byte. */
 export function entryHead(kind: number, size: number): Buffer {
   const out = [(kind << 4) | (size & 15)];
 
@@ -27,7 +24,6 @@ export function entryHead(kind: number, size: number): Buffer {
   return Buffer.from(out);
 }
 
-/** A git varint, 7 bits a byte. */
 export function varint(n: number): number[] {
   const out: number[] = [];
 
@@ -38,7 +34,6 @@ export function varint(n: number): number[] {
   }
 }
 
-/** An ofs-delta's distance back to its base, as git encodes it. */
 export function ofsBytes(distance: number): Buffer {
   const out = [distance & 0x7f];
 
@@ -47,10 +42,8 @@ export function ofsBytes(distance: number): Buffer {
   return Buffer.from(out);
 }
 
-/** A whole blob entry. */
 export const blobEntry = (data: Buffer) => [entryHead(3, data.length), deflateSync(data)];
 
-/** A delta that copies all of a base of `baseSize` (at most 64 KiB) and adds `extra`. */
 export function appendDelta(baseSize: number, extra: Buffer): Buffer {
   const copy = baseSize ? [0x80 | 0x10 | 0x20, baseSize & 0xff, baseSize >> 8] : [];
 

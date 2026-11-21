@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# End-to-end proof, with the real git CLI against grove. Runs on the server where grove runs.
-# Usage: scripts/e2e.sh        (BIG=1 also pushes and clones expressjs/express)
-# The instance: GROVE_CONTAINER (grove), GROVE_PORT (8787, the front door).
 set -uo pipefail
+case "${1:-}" in
+  -h|--help)
+    echo "usage: scripts/e2e.sh"
+    echo "env: GROVE_CONTAINER=grove GROVE_PORT=8787 BIG=0"
+    exit 0 ;;
+esac
 C=${GROVE_CONTAINER:-grove}
 P=${GROVE_PORT:-8787}
 W=$(mktemp -d /tmp/grove-e2e.XXXX)
-# The work dir holds clones of express (hundreds of MB): removed however the run ends.
 trap 'cd / && rm -rf "$W"' EXIT
 R=r$RANDOM
-# A namespace per run, so listing it shows only this run's repos.
 NS=e2e-$R
 PASS=0; FAIL=0
 export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 api() { podman exec -e TIMES=${TIMES:-1} -e B64=${B64:-0} -w /w/packages/rivet $C npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
-# grove's log lines (logfmt): the last one with msg="$1" in the last 30 s, and a field of it.
 logline() { podman logs --since 30s $C 2>&1 | grep "msg=\"$1\"" | tail -1; }
 logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
@@ -23,9 +23,7 @@ ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 hostile() { podman exec -w /w/packages/rivet $C npx tsx scripts/hostile.ts "$@"; }
-# post <token> <repo> <service> <body file> [curl args]: one git request, sent as curl sends it.
 post() { curl -s --max-time 300 -H "content-type: application/x-git-$3-request" "${@:5}" --data-binary @"$4" "$(url $1 $2)/git-$3"; }
-# Up: the front door answers and the engine inside the container is healthy (its port may not be on the host).
 wait_up() {
   for _ in $(seq 1 90); do
     curl -s -o /dev/null "http://127.0.0.1:$P/" && podman exec $C node -e 'fetch("http://127.0.0.1:6420/health").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break
@@ -33,7 +31,6 @@ wait_up() {
   done
   sleep 2
 }
-# What ran where: dev.sh writes the synced commit to .revision.
 podman inspect "$C" >/dev/null 2>&1 || { echo "no container $C: start grove with scripts/dev.sh" >&2; exit 2; }
 echo "grove $(cat "$(dirname "$0")/../.revision" 2>/dev/null || echo "(unknown commit)"), on $(uname -srm), $(date -u +%Y-%m-%dT%H:%MZ)"
 cd "$W"
@@ -78,21 +75,14 @@ check "a v0 client that asks for no side-band gets the raw pack after NAK, and i
 echo "== a push from a shallow clone, and a ref name that isn't UTF-8"
 SH=$R-shallow; SHT=$(api $NS create $SH | field token)
 (cd src && git push -q "$(url $SHT $SH)" main 2>&1 | tail -1)
-# grove serves no shallow clone: the clone is made from the local source, and pushed to grove.
 git clone -q --depth 1 "file://$PWD/src" shallow 2>&1 | tail -1
 (cd shallow && echo s > shallow.txt && git add -A && git commit -qm "from a shallow clone")
 git -C shallow push "$(url $SHT $SH)" HEAD:refs/heads/from-shallow > shallow.log 2>&1
-# Sent: git names the remote it pushed to ("To ..."), or the HTTP status it was refused with.
 SHALLOW_SENT=no; [ -s shallow/.git/shallow ] && grep -q "^To \|RPC failed" shallow.log && SHALLOW_SENT=yes
 check "a shallow clone of the source, a commit on it, and its push sent to grove" '[ $SHALLOW_SENT = yes ]'
-# The client names the commit its history is cut at in a shallow line before its command; grove
-# reads it as git's receive-pack does, and the store's walk finds the history whole.
 git clone -q "$(url $SHT $SH)" shallow-full 2>&1 | tail -1; git -C shallow-full fetch -q origin from-shallow 2>/dev/null
 check "a push from a shallow clone: taken, and a full clone of it passes git fsck --strict" '[ "$(git ls-remote "$(url $SHT $SH)" refs/heads/from-shallow | cut -f1)" = "$(git -C shallow rev-parse HEAD)" ] && git -C shallow-full fsck --full --strict >/dev/null 2>&1 && [ "$(git -C shallow-full rev-parse FETCH_HEAD)" = "$(git -C shallow rev-parse HEAD)" ]'
-# git takes a ref name of any bytes git's check allows; the store keys refs by string and refuses
-# a name that is not UTF-8 with a reason for that ref.
 (cd src && git push "$(url $SHT $SH)" "main:refs/heads/$(printf '\377')" > ../ff.log 2>&1)
-# Bytes, not characters: in a UTF-8 locale grep's . matches no byte ff.
 FF=$(printf '\377'); FFFD=$(printf '\357\277\275')
 check "a push of a ref named with the byte ff: refused for that ref, as a name that is not UTF-8, and no ref holds ff or U+FFFD" 'LC_ALL=C grep -aq "remote rejected.*ref name is not UTF-8" ff.log && git ls-remote "$(url $SHT $SH)" > ff-refs.txt && ! LC_ALL=C grep -aq "$FF\|$FFFD" ff-refs.txt'
 
@@ -118,7 +108,6 @@ check "pull negotiated: no \"no common commits\" warning" '! grep -q "no common 
 SENT=$(logline "fetch planned")
 echo "   server: $SENT"
 check "pull sent only the new commit's objects (<= 6)" '[ "$(echo "$SENT" | logfield objects)" -le 6 ]'
-# After the v2 pull's line is read: a v0 pull has no negotiation, and plans the whole history.
 git -C c0 -c protocol.version=0 pull -q --ff-only > pull0.log 2>&1
 check "an old client's pull (protocol v0) gets it too, and fscks" '[ "$(git -C c0 rev-parse HEAD)" = "$AC" ] && git -C c0 fsck --full --strict >/dev/null 2>&1'
 check "API commit: new file there, deleted file gone, others kept" '[ "$(cat c1/notes/agent.md)" = "written by an agent" ] && [ ! -e c1/README.md ] && [ -L c1/link ] && [ -x c1/run.sh ] && cmp -s c1/blob.bin src/blob.bin'
@@ -198,9 +187,6 @@ ROC=$R-rocreate; ROT=$(api $NS create $ROC '{"readOnly":true}' | field token); O
 check "a repo created read-only refuses the file API's commit and a push (403)" 'echo "$OUT" | grep -q read_only && [ $RC -ne 0 ] && grep -q 403 roc.log'
 
 echo "== a fetch's want/have walk: an incremental fetch, and a want no ref reaches"
-# Each check makes its own repository. The first fetch's have is the clone's tip, now 30 commits
-# below main and a merge: the walk reads down from the refs to find it (the acknowledgment), and
-# then finds the want among the refs.
 WK=$R-walk; WKT=$(api $NS create $WK | field token)
 git init -q -b main wsrc && (cd wsrc && for i in $(seq 1 20); do echo "$i" > n.txt; git add n.txt; git commit -qm "c$i"; done)
 git -C wsrc push -q "$(url $WKT $WK)" main 2>&1 | tail -1
@@ -218,12 +204,10 @@ hostile v2-fetch $GONE > gone.req; post $GNT $GN upload-pack gone.req -H "git-pr
 check "a fetch whose want is a deleted branch's commit: the walk goes through the whole history and refuses it, not our ref" 'grep -aq "ERR upload-pack: not our ref $GONE" gone.out && git ls-remote "$(url $GNT $GN)" > gone-refs.txt && grep -q refs/heads/main gone-refs.txt && ! grep -q refs/heads/gone gone-refs.txt'
 
 echo "== fork past Rivet's depth of 16: a clone"
-# forks16 <repo> <prefix>: Rivet forks <prefix>1 .. <prefix>16, each of the one before.
 forks16() { local i; api $NS fork $1 ${2}1 >/dev/null; for i in $(seq 2 16); do api $NS fork $2$((i-1)) $2$i >/dev/null; done; }
 CH=$R-ch; OUT=$(api $NS create ${CH}0); CHT=$(echo "$OUT" | field token)
 git init -q -b main chain && (cd chain && seq 1 5000 > f && git add f && git commit -qm c1 && echo x >> f && git commit -qam c2 && git tag -a v1 -m v1 && git checkout -qb side && echo s > s && git add s && git commit -qm side \
   && git checkout -q main && git push -q "$(url $CHT ${CH}0)" main side v1 2>&1 | tail -1)
-# The tip is the file API's commit, so the clone carries objects grove made as well as git's.
 CHEAD=$(api $NS/${CH}0 commit '{"changes":{"api.txt":"made by the file API\n"},"message":"api"}' | field commit)
 MODES=""; CLONED=0
 for i in $(seq 1 18); do
@@ -279,7 +263,6 @@ echo "== crash: the server is SIGKILLed in the middle of a push"
 CR=$R-crash; OUT=$(api $NS create $CR); CT=$(echo "$OUT" | field token)
 git init -q -b main crash && (cd crash && echo base > base && git add -A && git commit -qm base && git push -q "$(url $CT $CR)" main)
 BASE=$(git -C crash rev-parse HEAD)
-# 60 MB: under the 64 MiB push limit, over several 8 MiB object batches.
 (cd crash && for i in $(seq 1 300); do head -c 200000 /dev/urandom > f$i; done && git add -A && git commit -qm big)
 api $NS/$CR armPause >/dev/null
 (cd crash && git push -q "$(url $CT $CR)" main >../crash.log 2>&1) & PP=$!
@@ -302,7 +285,6 @@ check "after gc the repo clones and passes git fsck --strict" 'git -C crash-gc f
 (cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
 check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
 
-# The clones fetch main, which gc keeps. A short lock wait can defer the first attempt.
 echo "== gc during 40 clones"
 GR=$R-busy; OUT=$(api $NS create $GR); GT=$(echo "$OUT" | field token)
 git init -q -b main busy && (cd busy && echo a > a && git add -A && git commit -qm a && git checkout -qb gone && echo g > g && git add -A && git commit -qm gone \
@@ -318,8 +300,6 @@ wait $BP; echo "   gc, attempt $attempt: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
-# gc's marking (format/marked.ts): what only a tag reaches, or only a subdirectory, survives a gc
-# that deletes a branch.
 echo "== gc keeps what only a tag or a subdirectory reaches"
 KR=$R-keep; OUT=$(api $NS create $KR); KT=$(echo "$OUT" | field token)
 git init -q -b main keep && (cd keep && mkdir -p deep/er && echo only > deep/er/only && echo a > a && git add -A && git commit -qm a \
@@ -361,7 +341,6 @@ OUT=$(TIMES=2 api $NS fork $R $R-twice)
 check "two forks onto one name at once: one wins, the other FORK_IN_PROGRESS (10303)" '[ "$(echo "$OUT" | grep -c "\"token\"")" = 1 ] && echo "$OUT" | grep -q "FORK_IN_PROGRESS.*10303"'
 
 echo "== hostile input: bounded in memory, refused before it is trusted"
-# The grove process's peak memory (VmHWM) in MiB: a high-water mark, so it shows what a request cost at its worst.
 hwm() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) awk "/VmHWM/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
 STARTED=$(podman inspect -f '{{.State.StartedAt}}' $C); H0=$(hwm)
 hostile bomb 3 > bomb.req; post $LT $LR receive-pack bomb.req > bomb.out; WHY=$(logline "push refused")
@@ -369,7 +348,6 @@ check "a blob whose header says 1 byte and whose stream makes 3 GiB: refused unr
 hostile bases 10 > bases.req; post $LT $LR receive-pack bases.req > bases.out
 check "10 delta bases of 30 MiB (300 MiB to hold at once) from a 300 KiB pack: refused at 128 MiB" 'grep -aq "unpack the pack.s delta bases need over 128 MiB held at once" bases.out'
 hostile bases 100 > bases.req; post $LT $LR receive-pack bases.req > bases.out
-# In the meter's words: the pack reader counts against what the meter has left.
 check "100 of them (3 GB of objects from a 3 MiB pack): refused before resolving, at 1 GiB inflated in all" 'grep -aq "unpack the request inflates to over 1024 MiB" bases.out'
 ZR=$R-thin; ZT=$(api $NS create $ZR | field token)
 hostile zeros 20 0 > z0.req; post $ZT $ZR receive-pack z0.req > z0.out; hostile zeros 20 20 > z1.req; post $ZT $ZR receive-pack z1.req > z1.out; rm -f z?.req
@@ -384,7 +362,6 @@ hostile gzip-fetch 3 > gz.req
 check "a fetch body that gunzips to 3 GiB, sent with a read token: 413" '[ "$(post $RQ $LR upload-pack gz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip" -H "git-protocol: version=2")" = 413 ]'
 echo "not gzip" > nogz.req
 check "a body that isn't gzip: 400, for a fetch and a push" '[ "$(post $RQ $LR upload-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ] && [ "$(post $LT $LR receive-pack nogz.req -o /dev/null -w "%{http_code}" -H "content-encoding: gzip")" = 400 ]'
-# 700 MiB leaves room above the server's runs (153 to 252 MiB growth recorded in e2e-result.txt).
 BOUND=700
 H1=$(hwm); echo "   grove's peak memory: $H0 MiB before, $H1 MiB after, bound $BOUND MiB"
 check "the server stayed up, and its peak memory grew by under $BOUND MiB" '[ "$(podman inspect -f "{{.State.StartedAt}}" $C)" = "$STARTED" ] && [ $(( H1 - H0 )) -lt $BOUND ]'
@@ -416,13 +393,11 @@ check "after the hostile pushes the repo still clones and fscks" 'rm -rf lim-clo
 rm -f bomb.req bases.req gz.req rv.req fw8.req
 
 echo "== fetch negotiation: bounded, and acknowledging only what refs reach"
-# grove's VmRSS now, and its peak since the last reset_peak (clear_refs 5 resets VmHWM).
 grove_pid() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *preflight.cjs*) echo ${p#/proc/}; break;; esac; done'; }
 reset_peak() { podman exec $C sh -c "echo 5 > /proc/$(grove_pid)/clear_refs"; podman exec $C awk '/VmRSS/{print int($2/1024)}' /proc/$(grove_pid)/status; }
 NG=$R-neg; NGT=$(api $NS create $NG | field token); NGR=$(api $NS createToken $NG read 3600 | field plaintext)
 git init -q -b main neg && (cd neg && echo base > base && git add -A && git commit -qm base && git push -q "$(url $NGT $NG)" main && for b in 1 2; do for i in $(seq 1 50); do head -c 1048576 /dev/urandom > big$b-$i; done; git add -A && git commit -qm "big $b" && git push -q "$(url $NGT $NG)" main 2>&1 | tail -1; done)
 NMAIN=$(git -C neg rev-parse main); NFIRST=$(git -C neg rev-parse main~2); BLOBS=$(git -C neg ls-tree main | awk '/big/{print $3}' | paste -sd, -)
-# 400 distinct ids: the 100 blobs, then 300 ids of nothing; a real commit of main last, past the first 256.
 FAKE=$(for i in $(seq 1 300); do printf '%040x\n' $i; done | paste -sd, -)
 hostile haves $NMAIN 150000 "$BLOBS,$FAKE" $NFIRST > hv.req
 R0=$(reset_peak); NEG0=$R0; post $NGR $NG upload-pack hv.req -H "git-protocol: version=2" > hv.out; P1=$(hwm)
@@ -431,11 +406,6 @@ check "a read token's fetch whose haves name 100 MiB of blobs: nothing acknowled
 check "a have past the first 256 is ignored (a real commit of main, sent last: NAK)" 'grep -aq "0008NAK" hv.out'
 hostile haves $NMAIN 0 x $NFIRST > hv1.req; R0=$(reset_peak); post $NGR $NG upload-pack hv1.req -H "git-protocol: version=2" -o hv1.out; P1=$(hwm)
 echo "   a fetch sending 100 MiB of blobs: grove $R0 MiB before ($NEG0 before the request ahead of it), peak $P1 MiB during (RivetKit holds what it hasn't sent yet)"
-# grove reads the pack's objects 8 MiB at a time (it read up to 400 at once before, here all 100 MiB);
-# RivetKit 3.1.1's response stream holds what hasn't been sent on yet, up to the whole pack.
-# The growth is over the larger of the two readings before: between the two requests the process
-# sometimes hands memory back (293 MiB before, where sixteen runs had 361 to 476, with the same
-# peak, 482 in a range of 471 to 511), and a peak that only takes that back is no growth.
 BASE=$(( R0 > NEG0 ? R0 : NEG0 ))
 check "the same commit as the only have: acknowledged, and the 100 MiB pack it gets grows grove's peak by under 160 MiB" 'grep -aq "ACK $NFIRST" hv1.out && [ $(( P1 - BASE )) -lt 160 ]'
 GONE=$(api $NS/$NG commit '{"branch":"gone","changes":{"g":"g"},"message":"soon unreachable"}' | field commit); api $NS/$NG updateRefs "[{\"name\":\"refs/heads/gone\",\"expect\":\"$GONE\",\"to\":null}]" >/dev/null
@@ -474,10 +444,6 @@ check "the same blob as .gitmodules and as sub/.gitattributes: git refuses the p
 OUT=$(api $NS/$GM commit '{"branch":"plain","changes":{"notes.txt":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"a plain file"}')
 OUT2=$(api $NS/$GM commit '{"branch":"plain","changes":{".gitmodules":"[submodule \"../../hooks\"]\n\tpath = x\n"},"message":"the same blob as .gitmodules"}')
 check "a blob committed as a plain file, then as .gitmodules: the second commit is refused, the branch stays" '[ -n "$(echo "$OUT" | field commit)" ] && echo "$OUT2" | grep -q "disallowed submodule name" && [ "$(git ls-remote "$(url $GMT $GM)" refs/heads/plain | cut -f1)" = "$(echo "$OUT" | field commit)" ]'
-# A .gitmodules git refuses, pushed in two steps: the commit and its tree, then the blob alone.
-# The first is refused for the missing blob, and must keep no verdict on it, or the second would
-# find the blob judged and land it unread (bedd3fc). Each push is a request of one command and a
-# pack of the objects listed, which git pack-objects packs as they are, none of what they name.
 GM2=$R-gm2; GM2T=$(api $NS create $GM2 | field token)
 git init -q -b main gm2 && (cd gm2 && printf '[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n' > .gitmodules && git add -A && git commit -qm gm2)
 GM2C=$(git -C gm2 rev-parse HEAD); GM2B=$(git -C gm2 rev-parse HEAD:.gitmodules)
@@ -486,12 +452,10 @@ pushreq step1 "$GM2C" "$(git -C gm2 rev-parse HEAD^{tree})" > gm2a.req; post $GM
 pushreq step2 "$GM2B" > gm2b.req; post $GM2T $GM2 receive-pack gm2b.req > gm2b.out
 check "a .gitmodules pushed in two steps, its tree first: refused for the missing blob, no branch" 'grep -aq "ng refs/heads/step1 missing blob $GM2B" gm2a.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step1 absent-refs.txt'
 check "and its blob after, alone: read and refused, no branch" 'grep -aq "ng refs/heads/step2 blob $GM2B: disallowed submodule name$" gm2b.out && git ls-remote "$(url $GM2T $GM2)" > absent-refs.txt && ! grep -q refs/heads/step2 absent-refs.txt'
-# As [path, content] pairs: RivetKit's CBOR (cbor-x) loses an object key named __proto__ on the way.
 OUT=$(api $NS/$GM commit '{"branch":"proto","changes":[["__proto__","hello"]],"message":"a file named __proto__"}'); OUT2=$(api $NS/$GM read proto __proto__)
 check "a file named __proto__ through the file API, as a [path, content] pair, is written like any other" '[ -n "$(echo "$OUT" | field commit)" ] && [ "$OUT2" = hello ]'
 
 echo "== Cloudflare's reads (log, readCommit, readTree, readBlob, readFile, info), each against git"
-# cfread.py <what> <result.json> <git args>: a read's result against git's own answer, in the repo here.
 cat > "$W/cfread.py" <<'PY'
 import json, subprocess, sys
 what, path, *rest = sys.argv[1:]
@@ -520,12 +484,10 @@ if got != want:
     sys.exit(1)
 PY
 cfread() { (cd "$W/cfr" && python3 "$W/cfread.py" "$@"); }
-# has <text> <pattern>...: every pattern is in the text.
 has() { local t=$1 p; shift; for p in "$@"; do echo "$t" | grep -q "$p" || return 1; done; }
 RR=$R-reads; OUT=$(api $NS create $RR); RRT=$(echo "$OUT" | field token)
 check "create's result is Cloudflare's: no tokenExpiresAt" '[ -n "$RRT" ] && ! echo "$OUT" | grep -q tokenExpiresAt'
 git init -q -b main cfr && cd cfr
-# 1,100 commits of history at once, then the rest by hand.
 awk 'BEGIN { for (i = 1; i <= 1100; i++) printf "commit refs/heads/main\ncommitter t <t@t> %d +0000\ndata 2\nc\nM 100644 inline n\ndata %d\n%d\n\n", 1700000000 + i, length(i "") + 1, i }' | git fast-import --quiet && git checkout -q -f main
 mkdir -p dir/sub && echo inner > dir/sub/f && head -c 5000 /dev/urandom > blob.bin && printf '#!/bin/sh\n' > run.sh && chmod +x run.sh && ln -s dir/sub/f link
 printf '<!doctype html><script>alert(1)</script>\n' > page.html && printf '' > empty
@@ -611,7 +573,6 @@ if [ "${BIG:-0}" = 1 ]; then
   echo "   clone of express: $(echo "$OUT" | field forkMs) ms"
   git clone -q "$(url $XT $R-exd17)" exd 2>&1 | tail -1
   check "express, 17 forks deep: a clone with the same history, and git fsck --strict passes" '[ "$(echo "$OUT" | field mode)" = clone ] && [ "$(git -C exd rev-parse HEAD)" = "$(git -C ex rev-parse HEAD)" ] && [ "$(git -C exd rev-list --count HEAD)" = "$(git -C ex rev-list --count HEAD)" ] && git -C exd fsck --full --strict >/dev/null 2>&1'
-  # cap <repo> <MB>: a repository of two pushes of <MB>/2 MB of random files, which no delta shrinks.
   cap() { local t; t=$(api $NS create $1 | field token); git init -q -b main $1 && (cd $1 && for half in a b; do for i in $(seq 1 $(( $2 * 5 / 2 ))); do head -c 200000 /dev/urandom > $half$i; done; git add -A && git commit -qm $half && git push -q "$(url $t $1)" main 2>&1 | tail -1; done); }
   cap $R-cap60 66; forks16 $R-cap60 $R-c60-; OUT=$(api $NS fork $R-c60-16 $R-c60-17); CT60=$(echo "$OUT" | field token)
   echo "   clone of 66 MB: $(echo "$OUT" | field forkMs) ms; container memory peak since start $(( $(cat /sys/fs/cgroup$(podman inspect -f "{{.State.CgroupPath}}" $C)/memory.peak) >> 20 )) MiB"
@@ -627,7 +588,6 @@ if [ "${MANY:-0}" = 1 ]; then
   echo "== memory: $N repos awake at once, pushed to and cloned in parallel"
   E=/root/grove-work/express
   CG=/sys/fs/cgroup$(podman inspect -f "{{.State.CgroupPath}}" $C)
-  # RSS in MiB of the container's process whose command line matches $1 (not this shell's own).
   rss() { podman exec $C sh -c 'for p in /proc/[0-9]*; do [ "$p" = /proc/$$ ] && continue; case "$(tr "\0" " " < $p/cmdline 2>/dev/null)" in *'"$1"'*) awk "/VmRSS/{print int(\$2/1024)}" $p/status; break;; esac; done'; }
   mem() { echo "container anon $(( $(awk '/^anon /{print $2}' $CG/memory.stat) >> 20 )) MiB, grove $(rss preflight.cjs) MiB, engine $(rss rivet-engine) MiB"; }
   echo "   before: $(mem)"
@@ -648,10 +608,8 @@ if [ "${MANY:-0}" = 1 ]; then
 fi
 
 echo "== releases (grove-releases): an app actor per app, its fork for a remix"
-# rel <command> <app> [args]: scripts/releases.ts, one JSON line; jf <field> reads a field of it.
 rel() { podman exec -w /w/packages/rivet $C npx tsx scripts/releases.ts "$@" 2>/dev/null | grep -v '^level='; }
 jf() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -1; }
-# The release history marks active, and how many releases it has.
 active() { rel history $1 | grep -o '"release":"[0-9a-f]*"[^}]*"active":true' | jf release; }
 count() { rel history $1 | grep -o '"release":' | wc -l; }
 A=rel-$R
@@ -717,8 +675,6 @@ if [ "${SELFHOST:-0}" = 1 ]; then
   for i in $(seq 1 120); do git ls-remote "$(url $FT $R-fork)" refs/heads/main >/dev/null 2>&1 && break; sleep 1; done
   echo "   git answered again ${i} s after the control plane restarted"
   check "after a control plane restart the fork's branch is unchanged" '[ -n "$BEFORE" ] && [ "$(git ls-remote "$(url $FT $R-fork)" refs/heads/main | cut -f1)" = "$BEFORE" ]'
-  # Traced: this clone has failed when the store stalled for seconds after the restart, and what
-  # the server sent in the pack's place is the only clue. The trace holds no token (git redacts).
   GIT_TRACE_PACKET="$W/after-cp.trace" git clone -q "$(url $FT $R-fork)" after-cp 2>&1 | tail -1
   check "after a control plane restart a clone passes git fsck --strict" 'git -C after-cp fsck --full --strict >/dev/null 2>&1 && [ "$(git -C after-cp rev-parse HEAD)" = "$BEFORE" ]'
   if ! git -C after-cp rev-parse HEAD >/dev/null 2>&1; then

@@ -1,6 +1,3 @@
-// Git as the oracle for tree entry names and what .gitmodules and .gitattributes say: each tree
-// below is judged by `git fsck --strict` (git 2.50 checks the special files' contents as
-// `receive.fsckObjects` does) and by grove's quarantine check, and the verdicts must agree.
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { NAME_STRICTER as STRICTER, nameCases } from "./check-cases.js";
@@ -23,7 +20,6 @@ describe("names and special files a tree may hold, judged by git fsck --strict",
   });
 });
 
-// One blob can be both a .gitmodules and a .gitattributes; git checks it as each name it has.
 const BAD_MODULES = '[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n';
 
 const ALIASES: [string, Record<string, string>][] = [
@@ -32,7 +28,6 @@ const ALIASES: [string, Record<string, string>][] = [
   [".gitattributes at the root, .gitmodules below", { ".gitattributes": BAD_MODULES, "sub/.gitmodules": BAD_MODULES }],
 ];
 
-/** Git's verdict on everything `git` holds. */
 const gitAccepts = async (git: Git) => (await git.exitAsync(Buffer.alloc(0), "fsck", "--strict", "--no-dangling")).status === 0;
 
 describe("a blob named .gitmodules in a new tree is checked as one, whatever else names it, judged by git fsck --strict", () => {
@@ -82,9 +77,6 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
     }
   });
 
-  // The check of a special file keeps its verdict by the blob's id. A blob that is not there has
-  // no content to judge: were "no problem" kept for it (as it was, the missing blob read as an
-  // empty one), the same blob brought by a later push would pass unread.
   it("a bad .gitmodules pushed without its blob, then with it: refused for the missing blob, then for what the blob says", async () => {
     const git = new Git();
     const repo = await newRepo();
@@ -97,7 +89,6 @@ describe("a blob named .gitmodules in a new tree is checked as one, whatever els
       const [main, tree] = [git.run("rev-parse", "main"), git.run("rev-parse", "main^{tree}")];
       const move = [{ name: "refs/heads/main", expect: null, to: main }];
       const reason = (r: Awaited<ReturnType<typeof repo.receive>>) => (r.results[0]?.ok === false ? r.results[0].reason : "landed");
-      // The commit and its tree alone: the tree names the blob, which the pack leaves out.
       const withoutBlob = git.bytes(Buffer.from(`${main}\n${tree}\n`), "pack-objects", "--stdout", "-q");
 
       assert.match(reason(await repo.receive(withoutBlob, move)), /missing blob/);

@@ -9,8 +9,6 @@ description = "Tests that make allocation fail, to check grove-format reports it
 [dependencies]
 grove-format = { path = "../format" }
 
-# `unsafe` is denied here as grove-format forbids it, but for the one item that needs it, which
-# says why with an #[expect].
 [lints.rust]
 unsafe_code = "deny"
 unknown_lints = "deny"

@@ -1,5 +1,3 @@
-// Fetch selection on malformed or unusual stored data written by hand (a push refuses all but the
-// committer time), compared against git's `git rev-list --objects` on the same objects.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { hashObject } from "../src/format/addon.js";
@@ -26,7 +24,6 @@ const raw = (type: ObjectType, text: string): Planted => ({ type, data: Buffer.f
 
 const idOf = (o: Planted) => hashObject(o.type, o.data);
 
-/** A repository holding `objects` as they are, out of quarantine, with `refs`. */
 async function planted(objects: Planted[], refs: [string, string][]): Promise<Repository> {
   const sql = memorySql();
   const repo = await newRepo(sql);
@@ -40,7 +37,6 @@ async function planted(objects: Planted[], refs: [string, string][]): Promise<Re
   return repo;
 }
 
-/** What grove does with a fetch of `wants` beyond `common`: how many objects it sends, or what it refuses, or that the pack fails as it is written. */
 async function grove(repo: Repository, wants: string[], common: string[] = []): Promise<string> {
   let objects: number;
   let chunks: AsyncGenerator<Buffer>;
@@ -62,7 +58,6 @@ async function grove(repo: Repository, wants: string[], common: string[] = []): 
   return `sends ${objects}`;
 }
 
-/** git's verdict: what `git rev-list --objects` lists of `wants` beyond `common`, the objects written as they are into a repository of their own. */
 async function git(objects: Planted[], wants: string[], common: string[] = []): Promise<string> {
   const g = new Git();
 

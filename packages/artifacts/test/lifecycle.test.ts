@@ -1,4 +1,3 @@
-// The lifecycle's races, each one schedule forced with the paused host.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
@@ -8,8 +7,6 @@ import { LEASE_MS } from "../src/namespace.js";
 import { code, repoOf, setup, withSource, withTwoSources } from "./fake-host.js";
 import { unlimited } from "grove-store";
 
-// Each race below is one schedule forced with the paused host. A make is never resumed: a retry
-// starts over on a new incarnation, and the old one is destroyed.
 describe("lifecycle races", () => {
   it("a delete paused in the host can't destroy a repo made later under the same name", async () => {
     const { ns, host } = await setup();
@@ -150,13 +147,31 @@ describe("lifecycle races", () => {
 
     for (let i = 0; i < 4; i++) {
       t.mock.timers.tick(LEASE_MS / 3);
-      // The renewal's statements run on real promises: let them land.
       await new Promise((r) => setImmediate(r));
     }
 
     await assert.rejects(deleteRepo(s.ns, s.host, "f"), code("FORK_IN_PROGRESS"));
     paused.release();
     assert.equal((await making).repo.state, "ready");
+  });
+
+  it("abandon returns destroy for an unfinished or missing make and already-ready for a finished one", async () => {
+    const { ns } = await setup();
+    const intent = { description: null, defaultBranch: "main", readOnly: false, fork: null };
+    const unfinished = await ns.begin("unfinished", "create", intent);
+
+    assert.equal(await ns.abandon(unfinished), "destroy");
+    assert.deepEqual(await ns.doomed(), [unfinished.id]);
+    await ns.finishDelete(unfinished.id);
+    assert.equal(await ns.abandon(unfinished), "destroy");
+    assert.deepEqual(await ns.doomed(), [unfinished.id]);
+    await ns.finishDelete(unfinished.id);
+
+    const finished = await ns.begin("ready-repo", "create", intent);
+
+    await ns.finish(finished);
+    assert.equal(await ns.abandon(finished), "already-ready");
+    assert.deepEqual(await ns.doomed(), []);
   });
 });
 
@@ -167,7 +182,6 @@ describe("lifecycle: a lapsed make is replaced, never resumed", () => {
     const s = await withTwoSources();
     const a = await s.ns.get("a");
 
-    // A runner (a Worker, in OpenOrange) began the fork, made its database, and died.
     const dead = await s.ns.begin("x", "fork", { description: null, defaultBranch: "main", readOnly: false, fork: { source: "artifacts:default/a", sourceId: a.id, defaultBranchOnly: true } });
 
     await s.host.init(dead.id, { defaultBranch: "main", readOnly: false });
@@ -213,7 +227,6 @@ describe("lifecycle: a lapsed make is replaced, never resumed", () => {
     const fork = await repoOf(s, "f");
 
     paused.release();
-    // Its seal (keep only main) ran on its own incarnation, then its finish matched no row.
     await assert.rejects(stale, code("INTERNAL_ERROR"));
     assert.equal((await s.ns.get("f")).id, retry.repo.id);
     assert.deepEqual([...(await fork.refs()).keys()], ["refs/heads/feature", "refs/heads/main"]);

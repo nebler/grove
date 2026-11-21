@@ -1,10 +1,3 @@
-// What the hostile requests of scripts/e2e.sh's section "hostile input" cost in memory: three
-// runs in fresh processes, the requests sent in e2e.sh's order through gitHttp (a push's through
-// Repository.receive, as the server does), built by packages/rivet/scripts/hostile.ts's own code.
-// For each run the process's peak resident memory (maxRSS, a high-water mark) before the first
-// request, after each, and the growth. Build the addon with `scripts/build-addon.sh --release`
-// first: the server runs a release build.
-// Usage: pnpm --filter grove-format-napi memory:hostile
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +7,6 @@ import { fileURLToPath } from "node:url";
 const RUNS = 3;
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 
-/** One request of e2e.sh's section: hostile.ts's arguments, the repository and service it goes to, and its headers. */
 interface Sent {
   args: string[];
   repo: "lim" | "thin";
@@ -39,13 +31,11 @@ const SENT: Sent[] = [
 
 const mib = (kib: number) => Math.round(kib / 1024);
 
-/** What a child prints: its peak before the first request, and after each, with the answer's start. */
 interface Peaks {
   before: number;
   after: { request: string; peak: number; answer: string }[];
 }
 
-/** In the child: sends every request in `dir` to two fresh repositories and prints the peak after each, as JSON. */
 async function child(dir: string) {
   const { Repository } = await import("../../../packages/store/src/repository.js");
   const { gitHttp } = await import("../../../packages/store/src/git-http.js");
@@ -71,7 +61,6 @@ async function child(dir: string) {
   console.log(JSON.stringify({ before, after }));
 }
 
-/** In the parent: builds the requests once, then runs three times, each in a fresh process. */
 function parent() {
   const dir = mkdtempSync(join(tmpdir(), "grove-hostile-"));
 

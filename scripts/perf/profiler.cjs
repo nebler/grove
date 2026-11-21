@@ -1,7 +1,3 @@
-// Preloaded into grove's node processes for `scripts/perf.sh profile`
-// (GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/profiler.cjs"). It does nothing until
-// SIGUSR2: the first starts V8's CPU profiler, the next stops it and writes the profile to
-// $GROVE_PROF_DIR (/tmp) as grove-<pid>-<time>.cpuprofile.
 const fs = require("node:fs");
 const inspector = require("node:inspector");
 

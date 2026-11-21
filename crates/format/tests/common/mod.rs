@@ -1,9 +1,3 @@
-//! Real git, for tests: builds repositories and packs and reads objects back, so the crate is
-//! checked against git's own formats rather than against our idea of them. As
-//! `packages/store/test/oracle.ts`.
-
-// Each test file uses its own share of these. The rest as at the top of every test file:
-// a failure here is a test failing.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -33,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// No limit worth the name, for packs git made.
 pub(crate) const NO_LIMITS: Limits = Limits {
     max_pack_bytes: usize::MAX,
     max_object_bytes: usize::MAX,
@@ -42,15 +35,11 @@ pub(crate) const NO_LIMITS: Limits = Limits {
     max_base_bytes: usize::MAX,
 };
 
-/// A repository in a directory of its own, removed when it is dropped.
 pub(crate) struct Git {
     pub(crate) dir: PathBuf,
 }
 
 impl Git {
-    /// A repository in a new directory no other test has: `create_dir` makes a directory only
-    /// where none is, atomically, so a name another test (in this binary or another, or a
-    /// directory a failed run kept) holds already is passed over for the next.
     pub(crate) fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = loop {
@@ -74,17 +63,12 @@ impl Git {
         git
     }
 
-    /// Runs git with `input` on stdin and `env` beside the fixed environment, and waits for it.
-    /// A git that could not start, or that a signal stopped, fails the test: it never counts as
-    /// a refusal.
     pub(crate) fn output(
         &self,
         input: &[u8],
         args: &[&str],
         env: &[(&str, &str)],
     ) -> std::process::Output {
-        // What git was given, kept beside the repository, so that a test that fails leaves it
-        // there with the repository (see `Drop`): a pack git was asked to index, for one.
         if !input.is_empty() {
             std::fs::write(self.dir.join("last-input"), input).unwrap();
         }
@@ -103,9 +87,6 @@ impl Git {
                 ("GIT_COMMITTER_DATE", "1700000000 +0000"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                // One thread for the delta search: with more, which object becomes a delta of
-                // which depends on how the threads run, and one repository packs differently
-                // from one run to the next. A test that mutates a pack needs the same pack.
                 ("GIT_CONFIG_COUNT", "1"),
                 ("GIT_CONFIG_KEY_0", "pack.threads"),
                 ("GIT_CONFIG_VALUE_0", "1"),
@@ -118,8 +99,6 @@ impl Git {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let input = input.to_vec();
-        // A thread writes stdin while this one reads stdout, so that neither pipe fills and
-        // stops git.
         #[expect(
             clippy::disallowed_methods,
             reason = "a test running git, not the crate"
@@ -127,14 +106,10 @@ impl Git {
         let writer = std::thread::spawn(move || stdin.write_all(&input));
         let out = child.wait_with_output().unwrap();
 
-        // git may stop reading stdin before the end (refusing what it read): the write then
-        // fails with a broken pipe, and the exit status is the answer.
         if let Err(e) = writer.join().unwrap() {
             assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
         }
 
-        // A BUG aborts git, which is a verdict of its own (serve.c's on a response end in a
-        // request); any other signal is not.
         assert!(
             out.status.code().is_some() || out.stderr.starts_with(b"BUG: "),
             "git {args:?} was stopped by a signal: {}",
@@ -144,8 +119,6 @@ impl Git {
         out
     }
 
-    /// Runs git with `input` on stdin; its stdout, or `Err` with its exit status, its stderr
-    /// and where the repository is (kept if the test fails), if it fails.
     pub(crate) fn try_bytes(&self, input: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
         let out = self.output(input, args, &[]);
 
@@ -161,7 +134,6 @@ impl Git {
         }
     }
 
-    /// A repository of its own holding everything this one does: a copy of its `.git`.
     pub(crate) fn copy(&self) -> Self {
         let other = Self::new();
 
@@ -179,7 +151,6 @@ impl Git {
         self.run_with(b"", args)
     }
 
-    /// Runs git with `input` on stdin; its stdout, trimmed.
     pub(crate) fn run_with(&self, input: &[u8], args: &[&str]) -> String {
         String::from_utf8(self.bytes(input, args))
             .unwrap()
@@ -204,7 +175,6 @@ impl Git {
         ObjectId::from_hex(self.run(&["rev-parse", rev]).as_bytes()).unwrap()
     }
 
-    /// Every object in the repository, as `git cat-file --batch-all-objects --batch` prints it.
     pub(crate) fn objects(&self) -> BTreeMap<ObjectId, (ObjectType, Vec<u8>)> {
         let out = self.bytes(b"", &["cat-file", "--batch-all-objects", "--batch"]);
         let mut rest = &out[..];
@@ -227,7 +197,6 @@ impl Git {
         objects
     }
 
-    /// A pack of what `revs` reach, made by `git pack-objects`.
     pub(crate) fn pack(&self, revs: &[&str], flags: &[&str]) -> Vec<u8> {
         let input = revs.join("\n") + "\n";
         let args = [&["pack-objects", "--stdout", "--revs", "-q"][..], flags].concat();
@@ -235,8 +204,6 @@ impl Git {
         self.bytes(input.as_bytes(), &args)
     }
 
-    /// Checks a pack with `git index-pack --strict` in a fresh repository, then
-    /// `git fsck --strict` of everything `tip` reaches.
     pub(crate) fn verify_pack(pack: &[u8], tip: ObjectId) {
         let other = Git::new();
 
@@ -245,7 +212,6 @@ impl Git {
         other.run(&["fsck", "--full", "--strict", "--no-dangling"]);
     }
 
-    /// What `git verify-pack -v` prints of `pack`.
     fn verify_pack_v(pack: &[u8]) -> String {
         let other = Git::new();
         let file = other.dir.join("test.pack");
@@ -255,8 +221,6 @@ impl Git {
         other.run(&["verify-pack", "-v", path(&file.with_extension("idx"))])
     }
 
-    /// Where each object's entry starts in `pack`, from `git verify-pack -v`: its lines are
-    /// "id type size size-in-pack offset", and a delta's go on with its depth and base.
     pub(crate) fn offsets_in(pack: &[u8]) -> BTreeMap<ObjectId, usize> {
         Self::verify_pack_v(pack)
             .lines()
@@ -269,7 +233,6 @@ impl Git {
             .collect()
     }
 
-    /// How many objects of `pack` are deltas, from `git verify-pack -v`'s chain lengths.
     pub(crate) fn deltas_in(pack: &[u8]) -> usize {
         Self::verify_pack_v(pack)
             .lines()
@@ -279,7 +242,6 @@ impl Git {
     }
 }
 
-/// Copies the directory `from` to `to`, everything in it.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
 
@@ -295,19 +257,15 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The objects every case of the fsck tests may name, as `packages/store/test/fsck-oracle.ts`
-/// makes them: a blob "x\n", a tree holding it as `a`, a commit of that tree.
 pub(crate) struct Base {
     pub(crate) blob: ObjectId,
     pub(crate) tree: ObjectId,
     pub(crate) commit: ObjectId,
 }
 
-/// The blob every case may name.
 pub(crate) const BASE_BLOB: &[u8] = b"x\n";
 
 impl Base {
-    /// Writes the base into `git`.
     pub(crate) fn write(git: &Git) -> Self {
         let id = |kind: &str, data: &[u8]| {
             ObjectId::from_hex(
@@ -328,10 +286,6 @@ impl Base {
     }
 }
 
-/// git's verdict on an object of type `kind`, as `fsck-oracle.ts` asks for it: in a copy of
-/// `template`, which holds the base, with `blobs` written too, does a ref at the object pass
-/// `update-ref` (which reads what it names) and `git fsck --strict`? `Err` holds the command
-/// that refused it, its exit status and its stderr.
 pub(crate) fn git_accepts(
     template: &Git,
     kind: ObjectType,
@@ -365,8 +319,6 @@ fn path(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-// A repository is removed with its value, unless the test is failing: then it is kept, with
-// the last input git was given, and its place printed, so what git did can be looked at.
 impl Drop for Git {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -377,8 +329,6 @@ impl Drop for Git {
     }
 }
 
-/// A repository whose packs have deltas: one large file edited in place, commit after commit,
-/// and an annotated tag.
 pub(crate) fn history_with_deltas() -> Git {
     let git = Git::new();
     let mut lines: Vec<String> = (0..4000).map(|i| format!("line {i}")).collect();
@@ -395,23 +345,18 @@ pub(crate) fn history_with_deltas() -> Git {
     git
 }
 
-/// An object read from a pack, owned, with how it arrived.
 pub(crate) struct Read {
     pub(crate) kind: ObjectType,
     pub(crate) data: Vec<u8>,
     pub(crate) arrived: Option<Arrived>,
 }
 
-/// An [`Encoding`], owned.
 pub(crate) enum Arrived {
-    /// The pack's zlib stream of a whole object.
     Whole(Vec<u8>),
-    /// The base, size and zlib stream of the delta it came as.
     Delta(ObjectId, usize, Vec<u8>),
 }
 
 impl Read {
-    /// The base, size and zlib stream of the delta it came as, if it came as one.
     pub(crate) fn delta(&self) -> Option<(ObjectId, usize, &[u8])> {
         match &self.arrived {
             Some(Arrived::Delta(base, size, z)) => Some((*base, *size, z)),
@@ -420,16 +365,12 @@ impl Read {
     }
 }
 
-/// What reading a pack handed on.
 pub(crate) struct ReadAll {
     pub(crate) objects: BTreeMap<ObjectId, Read>,
-    /// Ids in the order they were handed on.
     pub(crate) order: Vec<ObjectId>,
-    /// The bases asked for, in order.
     pub(crate) asked: Vec<ObjectId>,
 }
 
-/// Reads `pack` to the end, answering each base asked for from `outside`.
 pub(crate) fn read_all(
     pack: &[u8],
     outside: &BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
@@ -473,15 +414,12 @@ pub(crate) fn read_all(
     }
 }
 
-/// Objects by id, as git has them or a caller holds them.
 pub(crate) type Objects = BTreeMap<ObjectId, (ObjectType, Vec<u8>)>;
 
-/// A pack read with no base outside it and no limits.
 pub(crate) fn read(pack: &[u8]) -> Result<ReadAll, ReadError> {
     read_all(pack, &BTreeMap::new(), NO_LIMITS)
 }
 
-/// A pack whose one blob entry says `size` and holds `content`.
 pub(crate) fn lying_pack(size: usize, content: &[u8]) -> Vec<u8> {
     let z = deflate(content).unwrap();
     let blob = Entry::Whole {
@@ -494,8 +432,6 @@ pub(crate) fn lying_pack(size: usize, content: &[u8]) -> Vec<u8> {
     write_pack(&[blob], true)
 }
 
-/// A git varint, 7 bits a byte, lowest first. A `u64`, as a pack's sizes are: what one claims
-/// need not fit a 32-bit `usize`.
 pub(crate) fn varint(mut n: u64) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -508,7 +444,6 @@ pub(crate) fn varint(mut n: u64) -> Vec<u8> {
     out
 }
 
-/// A delta that copies all of a base of `base` bytes (at most 64 KiB) and adds `extra`.
 pub(crate) fn append_delta(base: usize, extra: &[u8]) -> Vec<u8> {
     let copy: &[u8] = &[0x80 | 0x10 | 0x20, base as u8, (base >> 8) as u8];
     let copy = if base > 0 { copy } else { &[] };
@@ -523,12 +458,10 @@ pub(crate) fn append_delta(base: usize, extra: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// `body` with the SHA-1 of it after it, as a pack ends.
 pub(crate) fn signed(body: &[u8]) -> Vec<u8> {
     [body, &Sha1::digest(body)].concat()
 }
 
-/// Blobs "x", "xy", "xyy" and so on: each the one before it and a "y".
 pub(crate) fn blob_chain(n: usize) -> Vec<(ObjectId, Vec<u8>)> {
     (1..=n)
         .map(|len| {
@@ -539,7 +472,6 @@ pub(crate) fn blob_chain(n: usize) -> Vec<(ObjectId, Vec<u8>)> {
         .collect()
 }
 
-/// A thin pack of ref-deltas, entry `i` making `blobs[made[i]]` from the blob before it.
 pub(crate) fn thin_pack(blobs: &[(ObjectId, Vec<u8>)], made: &[usize]) -> Vec<u8> {
     let deltas: Vec<Vec<u8>> = made
         .iter()
@@ -560,13 +492,11 @@ pub(crate) fn thin_pack(blobs: &[(ObjectId, Vec<u8>)], made: &[usize]) -> Vec<u8
     write_pack(&entries, false)
 }
 
-/// What a read handed on: each batch's ids and what came next, and every object.
 pub(crate) struct IngestAll {
     pub(crate) batches: Vec<(Vec<ObjectId>, Next)>,
     pub(crate) objects: Vec<Ingested>,
 }
 
-/// Reads `pack` to the end in steps of `budget`, answering each base asked for from `outside`.
 pub(crate) fn ingest_all(
     pack: &[u8],
     outside: &Objects,

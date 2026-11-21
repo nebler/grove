@@ -1,6 +1,3 @@
-// grove's log lines, in logfmt on stdout. Not through RivetKit's actor logger: RivetKit 3.1.1
-// gives its JS logger and its native layer one level, so grove's info lines would come with
-// ~90 of RivetKit's per git request.
 import type { Log } from "grove-store";
 
 type Fields = Record<string, string | number | boolean>;
@@ -19,7 +16,6 @@ function line(level: "info" | "warn", key: string[], msg: string, fields: Fields
   process.stdout.write(`${parts.join(" ")}\n`);
 }
 
-/** The Log of the actor with `key`. */
 export function actorLog(key: string[]): Log {
   return {
     info: (msg, fields = {}) => {

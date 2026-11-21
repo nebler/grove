@@ -1,24 +1,8 @@
-// A fetch's want/have walk (`reached`, format/reached.ts) over a store of 51,000 commits, for an
-// id no ref reaches, so that it reads the whole history. scripts/bench-walk.sh runs it; each run
-// is a fresh process.
-//
-//   walk-bench.ts make <file>   writes the store: 50,000 commits on main made by git fast-import,
-//                               every 50th a merge of a side commit, pushed through
-//                               Repository.receive into the tests' SQLite, saved to <file>
-//   walk-bench.ts run <file>    reads <file> into memory and walks three times: once to warm the
-//                               pages and the code and count its statements; once timed; and once
-//                               to measure what it holds when its last statement runs, after a
-//                               forced collection, above the same before the walk. Prints one
-//                               line of JSON.
-//   walk-bench.ts own <file>    the walk's own bytes at their largest (`ownBytes`), in a process
-//                               of its own, since it walks some twenty times.
-//
-// The walk's own bytes are found apart (`ownBytes`), as the heap does not hold them. Run with
-// node --expose-gc.
+import { WALK_BYTES } from "../src/limits.js";
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
 import { addon, walksOf } from "../src/format/addon.js";
-import { WALK_BYTES, reached, rustReached } from "../src/format/reached.js";
+import { reached, rustReached } from "../src/format/reached.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "../test/oracle.js";
 import { dbOf, newRepo } from "../test/repos.js";
@@ -32,7 +16,6 @@ const gc = globalThis.gc;
 
 if (gc === undefined) throw new Error("run with node --expose-gc");
 
-/** The fast-import stream of 50,000 commits on main, every 50th merging a side commit made from the one before. */
 function history(): Buffer {
   const out: string[] = [];
   const blob = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
@@ -64,7 +47,6 @@ async function make(to: string) {
     const repo = await newRepo(sql);
     let had: string | null = null;
 
-    // A push takes at most 50,000 objects: 5,000 commits a push, each a commit, a tree and a blob.
     for (let back = 45_000; back >= 0; back -= 5_000) {
       const to = git.run("rev-parse", `main~${back}`);
       const pack = git.pack(had === null ? [to] : [to, `^${had}`], "--delta-base-offset");
@@ -81,11 +63,6 @@ async function make(to: string) {
   }
 }
 
-/**
- * What the process holds after a forced collection: the heap in use and the external memory V8 is
- * told of. A buffer the addon made is freed by a finalizer the collection queues for a later turn,
- * so it collects, lets that turn come, and collects again.
- */
 async function held(): Promise<number> {
   gc?.();
   await new Promise((resolve) => setImmediate(resolve));
@@ -96,13 +73,11 @@ async function held(): Promise<number> {
   return m.heapUsed + m.external;
 }
 
-/** A database that counts its statements. */
 interface Counting {
   sql: Sql;
   count(): number;
 }
 
-/** `sql`, counting its statements, and awaiting `at` before the one numbered `last`. */
 function counting(sql: Sql, last: number, at: () => Promise<void>): Counting {
   let n = 0;
 
@@ -150,11 +125,6 @@ async function run(from: string) {
   console.log(JSON.stringify({ ms: Math.round(ms), statements, heldMiB: Number(((atLast - before) / MIB).toFixed(1)) }));
 }
 
-/**
- * The Rust's walk's own bytes at its largest, as counted against its limit: the least `maxBytes`
- * it finishes within, found by halving. Node 24's `process.memoryUsage()` does not count what the
- * addon tells V8 of (napi_adjust_external_memory), so the heap and external memory leave it out.
- */
 async function ownBytes(sql: Sql, target: string[]): Promise<number> {
   const walks = walksOf(addon);
 

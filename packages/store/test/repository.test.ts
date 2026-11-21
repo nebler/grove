@@ -1,5 +1,3 @@
-// Repository on an in-memory SQLite, with real git making the packs pushed to it and checking
-// the packs it sends.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
@@ -87,7 +85,6 @@ describe("Repository: files", () => {
     const startsWith = String.prototype.startsWith;
     let compared = 0;
 
-    // Pairwise, as before, this was 2 * 10^10 comparisons: minutes.
     String.prototype.startsWith = function (this: string, ...args: Parameters<string["startsWith"]>) {
       compared++;
 
@@ -160,7 +157,6 @@ describe("Repository: bundle and unbundle (a clone)", () => {
     await assert.rejects(to.unbundle(await from.bundle()), (e) => e instanceof LimitError && /over the limit of 0.0625 MiB/.test(e.message));
     assert.equal((await to.metrics()).objects, 0);
     assert.deepEqual(await to.refs(), new Map());
-    // The source's share went with its stream: a gc takes the lock alone at once.
     assert.ok("deleted" in (await from.gc()));
   });
 });
@@ -178,7 +174,6 @@ describe("Repository: ref names that are not text", () => {
 
     const bytes = Buffer.concat(parts);
     const head = bytes.indexOf("\n\n");
-    // refs/heads/main as refs/heads/ and 0xff, then the pack as it was.
     const odd = Buffer.concat([Buffer.from(bytes.subarray(0, head).toString("latin1").replace("refs/heads/main", "refs/heads/\xff"), "latin1"), bytes.subarray(head)]);
 
     await assert.rejects(to.unbundle((async function* () {
@@ -193,9 +188,7 @@ describe("Repository: ref names that are not text", () => {
 
     await repo.updateRefs([{ name: "refs/heads/\ufffd", expect: null, to: commit }]);
 
-    // A lone surrogate, which SQLite, as Buffer.from, would store as U+FFFD.
     const reads = async (ref: string) => {
-      // What a read gave, as JSON, or which error it threw.
       const settled = async <T>(read: () => Promise<T>): Promise<string> => {
         try {
           return `gave ${JSON.stringify(await read())}`;
@@ -255,7 +248,6 @@ describe("Repository: clear", () => {
       assert.deepEqual(await repo.refs(), new Map());
       assert.equal((await repo.metrics()).objects, 0);
 
-      // Every way a write begins, a late runner's included, is refused: nothing lands again.
       const other = await newRepo();
 
       await other.commit({ changes: { b: "2" }, message: "2" });
@@ -387,7 +379,6 @@ describe("Repository: packs", () => {
 
       const fetch = await fetchInto(repo, [main], common);
 
-      // The new commit, its root tree and the changed README.
       assert.equal(fetch.objects, 3);
     } finally {
       git.remove();

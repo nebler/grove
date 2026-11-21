@@ -1,5 +1,3 @@
-// Cloudflare's reads: the cases e2e can't make happen with real git (a mode git doesn't write, a
-// commit fsck would refuse, the edges of log's options). The rest is in scripts/e2e.sh, against git.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BusyError, LimitError } from "grove-store";

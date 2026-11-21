@@ -55,10 +55,35 @@ The push check supplies validated parent IDs when a commit leaves quarantine. Th
 
 A checkout runs whatever addon is beside it. Nothing checks that it was built from the crates as they are. After a change under `crates/`, build it again (`scripts/dev.sh` always does, on the server).
 
-- `scripts/build-addon.sh [--release]` builds the addon with `cargo` alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it.
+- `scripts/build-addon.sh [--release]` builds the addon with `cargo` alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it. It removes the previous `.node` file before copying because macOS kills a process that loads a signed dynamic library overwritten in place.
 - `scripts/build-addon.sh --counting` builds a debug addon with feature `counting`, whose Rust allocations are counted, to `crates/format-napi/grove-format-counting.node`. It is for one test (`crates/format-napi/test/allocations.test.ts`). It leaves the ordinary addon as it is. `cargo clippy -p grove-format-napi --all-targets --features counting` lints it.
 - The `.node` files are not committed.
-- On the server, `scripts/dev.sh` builds the release addon in a `rust:1.99.1-slim-bookworm` container before restarting grove.
+- On the server, `scripts/dev.sh` builds the release addon in a `rust:1.99.1-slim-bookworm` container (matching `node:22-bookworm-slim`'s glibc, with `RUSTUP_TOOLCHAIN=1.99.1` so rustup skips extra targets) before restarting grove, and excludes `target` and `*.node` from `rsync` so local builds never overwrite the server's cache.
+
+### Addon wire formats and safety contracts
+
+Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust never iterates JavaScript arrays of strings:
+
+- **Packed IDs:** 40 lowercase ASCII hex digits per object ID, concatenated with no separator.
+- **Walk answers (`ReachWalk`, `CheckWalk`, `SelectWalk`):** each record starts with a 40-byte hex ID and a 1-byte tag: `m` (missing), `s` (budget spent; `ReachWalk` only), `b` (unread blob; `ReachWalk` and `CheckWalk`), `u` + 1-byte type (`c`/`r`/`t`/`b`, unread typed object; `SelectWalk`), `w` + 1-byte type (known whole out of quarantine; `CheckWalk`), or `c`/`r`/`t` followed by an 8-byte little-endian body length and raw inflated body bytes. The entire buffer is validated before any answer is delivered to the core.
+- **Stored objects (`ReachWalk.mark`) and special files (`CheckWalk.specials`):** 41-byte records — 40-byte hex ID plus 1-byte object type (`c`/`r`/`t`/`b`) or special-file kind (`m` for `.gitmodules`, `a` for `.gitattributes`).
+- **Pairs (`CheckWalk.parents`, `PlanWalk.answer`, `PlanWalk.entries`):** 80-byte records — two 40-byte hex IDs, with 40 ASCII `0` bytes for no base in `PlanWalk`. In `CheckWalk.parents`, a root commit (with no parents) pairs with itself.
+- **Advertisements and ref matching (`advertisement`, `refsWanted`):** `head` is a 40-byte hex ID (40 zeros if unborn) followed by the UTF-8 symref target; `refs` is a sequence of `oid` (40 hex) + `peeled` (40 hex, zeros if none) + ref name + NUL; `names` for `refsWanted` is NUL-terminated ref names, returning 1 byte (`1`/`0`) per name.
+- **Tag targets (`tagTarget`):** reads the first 64 inflated bytes of a stored tag stream; returns the 40-hex target OID, `null` if the tag's first two lines name no object and type, or `"more"` if `isPrefixOnly` is true and the prefix ended before those two lines.
+- **Safety and N-API invariants:**
+  - Options objects (`limits`, `bound`) precede byte buffers in exported signatures because napi-rs converts arguments left to right and a hostile getter on an options object can detach an `ArrayBuffer`; taking the buffer after options ensures no JavaScript runs between borrowing the slice and completing the Rust call.
+  - `with_borrowed_bytes` and `with_two_borrowed_bytes` bound their return value by `T: Send` to exclude V8 handles (`JsObject`, `JsString`), but `napi::Error` is itself `Send`, so keeping JavaScript from running while bytes are borrowed is enforced by code review rather than that bound alone. Both helpers read through `JsTypedArray` rather than napi-rs's `Uint8Array` wrapper because `Uint8Array` allocates an `Arc` per argument.
+  - `PlanWalk` has no constructor and is returned only by `SelectWalk.plan(thin)` because napi-rs 2 unwraps class arguments without verifying their runtime class.
+  - `crates/format-napi/index.js` guards every byte-taking export with `types.isSharedArrayBuffer` (rejecting shared buffers with `napi.shared_buffer`) and `TypedArray.prototype.keys` (bound directly as an intrinsic so the bounds check runs none of the caller's code) on `Uint8Array` views (rejecting views left out of bounds by a buffer resize, which Node 26 reports to N-API with the same offset and length as an empty view so their bytes would otherwise be read as empty).
+  - `catching_panics` wraps `build_js_error` in a second `catch_unwind` and falls back to `Status::PendingException`: in a debug build, if a hostile `Object.prototype.code` setter throws while constructing the panic error, napi-rs's `debug_assert!` on `napi_create_error` panics; returning `PendingException` lets V8 preserve the setter's exception without asking napi-rs's generated glue to build another error (which would panic again outside any catch). If such a setter throws during argument conversion before `catching_panics` runs, napi-rs's debug assertion aborts a debug build (release returns `PendingException`).
+  - Every `Vec<u8>` allocated by the addon and moved to JavaScript via `into_js_uint8_array` is reserved with `try_reserve_exact` (or replaced with `Vec::new()` when cleared) so its capacity equals its length and V8's external-memory accounting leaves no spare bytes unaccounted.
+  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): each transferred non-empty `Vec<u8>` allocates a 16-byte napi box; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
+
+### Addon handles
+
+Each retained handle (`PackIngest`, `ReachWalk`, `CheckWalk`, `SelectWalk`, `PlanWalk`) is in one of three states: open, poisoned, or closed (`close()` frees it immediately; a later call throws `napi.closed`, except `PackIngest.charged()`). Methods hold a `RefCell` borrow for their full duration so re-entrant calls (e.g. from a getter or setter) throw `napi.busy` without changing state. A panic inside a core call poisons the handle, and so does a step's output that the core has already given up and that could not be handed to JavaScript, so subsequent calls throw `napi.poisoned` (closing a poisoned handle still succeeds). A batch that could not be packed for JavaScript (`SelectWalk.ids()`, `PlanWalk.ids()` and `entries()`) is refused as a limit and leaves the handle open.
+
+Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed IDs to look up (`answer()`), `"wait"` (until outstanding IDs are answered), or `"done"` (`reached()`/`mark()`); `CheckWalk` takes `root()` and steps through packed IDs, `"wait"`, `"special"` (`specials()`, then `kept()` or `judge()` for each special file), and `"settled"` (`refusal()`, `checked()`, `parentCount()`, `parents()`, `reached()`); `SelectWalk` returns a lookup name (`"look"`, `"expand"`, `"commits"`, `"trees"`, `"tags"` with `ids()`, or `"tagRefs"` with `page()`), `"wait"`, or `"done"` (transferring ownership to `plan(thin)`); `PlanWalk` returns `"bases"` (`ids()` + `answer()`), `"wait"`, `"send"` (`entries()`), or `"done"`. Calling result queries out of order throws `walk.unsettled` (`CheckWalk`) or `walk.unfinished` (`ReachWalk`/`SelectWalk`), and driving any walk after a fatal walk error throws `walk.broken`. A step's batch (`ids()`, `entries()`) lasts until the next step: read without an argument it is copied and can be read again; read with `true` it is handed over without a copy and the handle keeps none.
 
 ## Checks
 
@@ -68,12 +93,13 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
   - The unit tests include the addon interface suite (`test/bindings`) and `crates/format-napi/test`. The allocation count test (`crates/format-napi/test/allocations.test.ts`) skips until `scripts/build-addon.sh --counting` has built its addon.
   - `pnpm --filter grove-format-napi test` runs `test/bindings` and `crates/format-napi/test` alone.
 - **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests.
+  - `crates/format-alloc-tests` refuses allocations on request, through the one `unsafe` in grove's Rust, its `GlobalAlloc`. It is sound because every allocation it makes is the system allocator's, with the layout it was asked for, or none (a null pointer, which `alloc` may return to say it failed), and every deallocation goes back to the system allocator with the layout it was made with; the default `realloc` and `alloc_zeroed` call `alloc`, so they are refused alike. Its counts add with `wrapping_add`: an allocator must not panic, and a count that wrapped would fail its test, not the process.
 - **32 bits and the lints:**
   - `cargo fmt --check` checks formatting across all crates.
-  - `cargo clippy --all-targets` holds the crates to the lints in `Cargo.toml`.
+  - `cargo clippy --all-targets` holds the crates to the lints in `Cargo.toml`. `crates/format/clippy.toml` bans `to_vec` and `to_owned` but not `Clone::clone`, which clippy would report inside every `#[derive(Clone)]`; tests may unwrap, panic and index, and each test file allows arithmetic, casts, asserts and printing at its top.
   - `cargo check --target wasm32-wasip1 -p grove-format` and `cargo build --tests --target wasm32-wasip1 -p grove-format` check that the core and its tests build on 32-bit `usize` (`cargo check` alone misses constants that overflow a 32-bit `usize`).
   - `cargo test --target wasm32-wasip1 -p grove-format --lib --test git_deltas --test errors --test pack_crafted --test checks_crafted --test check_vectors --test ingest_crafted --test walk_ids --test walk_crafted --test walk_check --test connect_vectors --test walk_select --test walk_plan --test select_vectors`: runs the Rust tests that need no git under [wasmtime](https://wasmtime.dev) on 32-bit `usize`.
-- **`crates/format/fuzz/fuzz.sh [pack|ingest|parsers|checks|reach|check|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
+- **`crates/format/fuzz/fuzz.sh [pack|ingest|parsers|checks|reach|check|select|all] [seconds]`:** fuzzes each target in turn for 30 seconds, or the one named for the seconds given. The fuzz crate is its own workspace, outside `cargo test`, and builds its release profile with overflow checks, so a wrapped sum is a panic the fuzzer finds. It needs `cargo-fuzz` and the nightly toolchain the script names. A crash it saves becomes a test before it is fixed. The targets:
   - `pack` feeds the pack reader packs real git made, choosing the caller's answers too. It checks each object's encoding against the pack.
   - `ingest` reads the same packs with `Reader` and with `Ingest` at a budget it chooses, checking that they hand on the same objects and end alike.
   - `parsers` feeds deltas, pkt-lines, commits, tags, trees and zlib raw bytes.
@@ -95,13 +121,21 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 - the check a push makes before a ref moves (`walk::Check`), driven by `format/checked.ts`;
 - which objects a fetch sends (`walk::Select`) and the plan of its pack (`walk::Plan`), driven by `format/selected.ts`.
 
+### The formats it reads
+
+- **pkt-line:** four hex digits of length, which counts them too, then the payload; `0000` is a flush and `0001` a delim. A side-band packet is a pkt-line whose payload starts with its band byte.
+- **Pack:** `PACK`, a version (2 or 3) and a count of entries, each four bytes big-endian; the entries; the SHA-1 of every byte before it. An entry's header holds its type in bits 4 to 6 of its first byte and its size in the low four bits, then seven bits a byte, lowest first, while a byte's high bit is set. Types 1 to 4 are a whole commit, tree, blob or tag; 6 (ofs-delta) is followed by how far back its base's entry starts, seven bits a byte, highest first, each byte after the first adding 1 first; 7 (ref-delta) by its base's id. Then a zlib stream. A thin pack's ref-deltas name bases the receiver already has.
+- **Delta:** the base's size and the result's, each seven bits a byte, lowest first; then instructions. One with its high bit set copies from the base: its low four bits say which bytes of the offset follow, the next three which bytes of the length (a length of 0 is 65,536). One with the high bit clear inserts the next that many bytes; 0 is reserved.
+- **Tree:** entries of a mode in octal digits, a space, a name, a NUL and the 20 bytes of an id. git sorts a directory's name as if it ended in `/`, so a file and a directory of one name need not be neighbours (`a`, `a.b`, `a/`: the end of a name sorts before `.`, and `.` before `/`); to find such a duplicate, fsck keeps each file that may still come back as a directory's name, which is at most one for each entry left in the tree, so that many is the room it reserves. **Commit, tag:** header lines (`tree`, `parent`, `object`, `type` with 40 hex digits or a type name), a blank line, the message.
+- A walk keeps ids in `walk::IdMap`: sorted runs of (id, number), each over four times the next, merged from the back into the larger one's spare room so a merge needs room for the smaller run only; a run of 64 ids or more has git's fan-out table by its ids' first bits. Its lookups cost a binary search a run whatever the ids, with no hash a pusher could flood, and its growth is fallible, which the standard B-tree's is not ([perf.md](perf.md) has the benchmark).
+
 ## How each path calls the addon
 
 ### A push's pack (`format/ingest.ts`)
 
-`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
+`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB or one larger object. The store's `STEP_BYTES` and `PUSH_BATCH_BYTES` are both 8 MiB. A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`, zlib's `compressBound`: the length plus its 4096th, 16384th and 2^25th parts and 13 bytes). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
 
-The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
+The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). It hands each deflated body over with no spare capacity, copied fallibly into a buffer of its length where the encoder left room: the addon's hand-over to V8 (`into_js_uint8_array`) would otherwise shrink the vector itself, with an allocation that aborts the process when memory is short. `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
 
 #### Its limits
 
@@ -133,7 +167,7 @@ Every core error carries `blame` (`CodedError`):
 - Past `pktline.too_many_lines`: the meter's items refusal.
 - Unknown or missing v2 command (`request.unknown_command`, `request.no_command`): 400.
 - An ls-refs' prefixes borrow from the request: `refsWanted` reads the request again within the same bound against all stored ref names packed with NUL separators and returns a flag byte per ref.
-- `advertisement` takes HEAD and the refs packed as `crates/format-napi/index.js` specifies; `sideband` writes a chunk's packets in one buffer.
+- `advertisement` takes HEAD and the refs packed as "Addon wire formats and safety contracts" above gives them; `sideband` writes a chunk's packets in one buffer.
 
 ### A fetch's walk (`format/reached.ts`)
 
@@ -141,16 +175,16 @@ Every core error carries `blame` (`CodedError`):
 
 1. No walk and no ref read for no targets.
 2. Pages of refs (2,000 a query), until the walk reports every target reached.
-3. Steps of 400 ids (`READ_BATCH`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
+3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
 4. Bounded by `WALK_BYTES` (64 MiB: 2.51M ids in a line, 1.27M with 8 parents each, 1.02M refs). Past it, `walk.too_large` refuses the fetch as a `LimitError`.
 
 ### A fetch's selection and plan (`format/selected.ts`)
 
 `selected` drives `SelectWalk` and `PlanWalk` (`walk.plan(thin)` takes the finished selection):
 
-1. Steps of 400 ids (`READ_BATCH`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
-2. `PlanWalk` asks delta bases 4,096 ids at a query (`BASES_BATCH`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH`) as `send.ts` streams the pack.
-3. `send` wraps the stream in `endsOnReturn` (`lock.ts`) so the plan is closed on completion, error, early return, or idle abort.
+1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
+2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack.
+3. `send` wraps the stream in `closeOnStreamEnd` (`stream.ts`) so the plan is closed on completion, error, early return, or idle abort.
 4. Bounded by `SELECT_BYTES` (256 MiB). Corrupt or inconsistent stored data refuses the fetch (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`, `walk.absent`, `walk.file_and_tree`, `walk.partial`).
 
 ### gc's marking (`format/marked.ts`)
@@ -162,15 +196,21 @@ Every core error carries `blame` (`CodedError`):
 3. The Rust walk has a 256 MiB cap (`GC_WALK_BYTES`, about 8 million objects). The pending changes keep packed IDs and sizes in JavaScript under a separate 256 MiB cap.
 4. Fails closed before any write: corrupt objects (`walk.bad_*`), a stored commit/tree/tag named only as a file (`walk.unfollowed`), or hitting `GC_WALK_BYTES` (`walk.too_large`) abort gc leaving every table and `gcNeeded` unchanged. A `defaultBranchOnly` fork or clone runs gc during `seal` and fails its make if gc refuses.
 
+### Packed walk answers
+
+The store packs its answers as "Addon wire formats and safety contracts" above gives them. A
+check's parent rows name a root commit as its own parent; the store writes that as an empty
+parent in the SQL index.
+
 ### A push's check (`format/checked.ts`)
 
 `checks` drives `CheckWalk` for `refs.ts`'s `moveRefs`:
 
 1. One `CheckWalk` per `moveRefs` call, created at the first root and closed on every path.
 2. Steps up to 400 ids at a time: pushed objects in memory are charged and answered immediately; others wait until `step` returns `wait` and are looked up 400 at a time (`lookUpForCheck`), with quarantined commits/trees/tags read into `Answers`.
-3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written once the check completes, even when it returns a refusal.
+3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); the store writes new verdicts after the core settles the root and the driver reads its decision. A refusal can still keep its verdicts. A later error while reading parent rows rolls back those writes with the ref transaction.
 4. **Compatibility with older stores (`verdictsBy`):** `connected.ts` keeps a `meta` key `verdictsBy` set to `"rust"`. Before the first special-file verdict lookup of a push on a store whose `verdictsBy` is absent or not `"rust"` (written by older versions that ran the former TypeScript format layer), it clears `special` and writes `verdictsBy = "rust"` inside the push's transaction so old verdicts are never trusted and a failed push leaves the store untouched.
-5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). Past the meter, the graph is forgotten and the move refused; past `CHECK_BYTES` or on a walk error, the move is refused, the check closed, and a fresh check made for the next move.
+5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). When the store meter runs out, the core handle remains valid and forgets the graph. A core error can leave the handle unusable, so the driver closes it and opens a fresh check for the next move. Both failures refuse the current move.
 
 ## Where grove differs from git
 
@@ -181,7 +221,7 @@ The tests compare grove with `git fsck --strict`, `git index-pack --strict`, `gi
 - **Protocol v0/v1 negotiation.** Git acknowledges haves it holds, while grove replies with NAK during negotiation and sends the history reachable from the wants when the client finishes.
 - **Refusal text.** Both report invalid ref names per ref, but Git says `funny refname` and grove says `invalid ref name`. Grove replaces line breaks in push reports and keeps the ref name whole and shortens the reason if the status would exceed one pkt-line.
 - **Pack header and delta size varint bounds:** entry headers of 10+ bytes and delta size varints over 10 bytes are refused even where `git index-pack` accepts padded encodings, because git's own `get_size_from_delta` misreads or overreads beyond 20 bytes.
-- **Stricter object and special-file fsck (`fsck_git.rs`):** grove refuses modes git does not write (such as `100645`, `1100644`, `140000`), uppercase hex object ids in commits or tags, dates after more than one space or a tab, a `.gitattributes` symlink, and a `.gitmodules` with a BOM, a NUL in a value, or over 1 MiB. For `.gitmodules` containing `0xff`, git's behavior depends on whether C `char` is signed (x86, Apple arm64) or unsigned (Linux arm64); grove refuses the union of what either platform's git refuses.
+- **Stricter object and special-file fsck (`fsck_git.rs`):** grove reads `.git`, `.gitmodules` and `.gitattributes` under the names NTFS gives them as git does. `.git` has its own short name, `git~1`. For `.gitmodules` and `.gitattributes`, the 8.3 short name is the name's first six letters and `~1` to `~4` (the first four files that share them), and after that a six-character fallback prefix made from a hash and `~1` to `~9`, which is why git checks `gi7eba` and `gi7d29`. It refuses modes git does not write (such as `100645`, `1100644`, `140000`), uppercase hex object ids in commits or tags, dates after more than one space or a tab, a `.gitattributes` symlink, and a `.gitmodules` with a BOM, a NUL in a value, or over 1 MiB. For `.gitmodules` containing `0xff`, git's behavior depends on whether C `char` is signed (x86, Apple arm64) or unsigned (Linux arm64); grove refuses the union of what either platform's git refuses. Where `char` is signed, git's config reader takes a `0xff` byte for its end of file and sets its `eof` flag though bytes remain, and a `0xff` just after a CR is consumed as the byte it peeks for a LF, without setting the flag; grove's reader of the signed reading does the same (`returned_eof`).
 - **Bounded walk memory:** fetch walks (`WALK_BYTES`, 64 MiB), push checks (`CHECK_BYTES`, 64 MiB), fetch selections (`SELECT_BYTES`, 256 MiB), and gc markings (`GC_WALK_BYTES`, 256 MiB) fail with `walk.too_large` past their caps instead of growing without bound.
 - **Unusual stored graphs.** GC keeps descendants of a tree named both as a file and as a directory, and keeps a reached delta row even if its tree is missing. Git's `rev-list` rejects both graphs. If a stored tree is named only as a file, `rev-list` lists the tree and stops there, while GC refuses with `walk.unfollowed` to avoid deleting descendants. GC also refuses malformed stored objects. Fetch selection refuses missing or inconsistent stored objects (`walk.absent`, `walk.file_and_tree`, `walk.partial`).
 - **Commit-time cutoff during fetch.** Selection can stop walking the client's history at its commit-time cutoff. The pack always includes every object listed by `git rev-list --objects W --not H` for wants `W` and haves `H`, and can include objects the client already has. Selection reads a non-decimal committer time such as `1e3` as zero. In that regression test, the cutoff leads grove to send four objects while Git lists one.

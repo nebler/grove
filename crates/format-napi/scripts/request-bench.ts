@@ -1,10 +1,3 @@
-// What reading a request and writing a pack's side-band packets cost through the addon, three runs
-// each: a v2 fetch with 256 haves (10,000 times), an ls-refs with 30,000 prefixes matched against
-// 30,000 refs (20 times, the reading and the matching, as git-http.ts asks: the addon reads the
-// request twice, once for what it asks and once for its prefixes), and 100 MiB through `sideband`
-// in 1 MiB chunks, as git-http.ts gathers a pack. Build the addon with
-// `scripts/build-addon.sh --release` first: a debug build measures unoptimised Rust.
-// Usage: pnpm --filter grove-format-napi bench:requests
 import { randomBytes } from "node:crypto";
 import { readFetchV2, refsWanted, sideband } from "../index.js";
 import { DELIM, FLUSH, pkt } from "../../../packages/store/src/format/requests.js";
@@ -16,7 +9,6 @@ const hex = () => randomBytes(20).toString("hex");
 const fetch = Buffer.concat([pkt("command=fetch\n"), pkt("agent=git/2.50.1\n"), DELIM, pkt(`want ${hex()}\n`), ...Array.from({ length: 256 }, () => pkt(`have ${hex()}\n`)), pkt("ofs-delta\n"), FLUSH]);
 const names = Array.from({ length: 30_000 }, (_, i) => `refs/heads/branch-${String(i).padStart(5, "0")}`);
 
-// Every other ref's own name, and as many others no ref starts.
 const prefixes = names.map((n, i) => (i % 2 === 0 ? n : `refs/tags/t${i}`));
 const lsRefs = Buffer.concat([pkt("command=ls-refs\n"), DELIM, pkt("peel\n"), ...prefixes.map((p) => pkt(`ref-prefix ${p}\n`)), FLUSH]);
 const pack = randomBytes(100 << 20);

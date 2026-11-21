@@ -1,24 +1,3 @@
-//! Frozen regression vectors for `walk::Select` and `walk::Plan`.
-//!
-//! `select-vectors.bin` is a frozen fixture originally recorded from the former TypeScript
-//! selection and plan: stores made for each shape a selection must get right (an incremental fetch,
-//! a clone, include-tag with tags of tags and of what is not sent, wanted tags of a tree, a blob
-//! and a tag, a gitlink, a shared subtree, a criss-cross merge, commit times honest and lying,
-//! chains of 49, 50, 51 and 120 deltas, a loop of deltas) and 60 seeded random ones (merges,
-//! shared subtrees, tags of everything, times that lie, deltas on anything). It needs no git, so
-//! it runs on 32 bits too.
-//!
-//! Each case is driven here as the store's driver will drive it, each ask answered with the
-//! lookup it names, and a step's ids in the order of the ids, as SQLite returns the rows of an
-//! `IN` over the objects' key, which is the order `d.objects` yields them. The fixture records the sent and
-//! known sets, sent order, plan entries, delta count and lookup sequence with their ids. It
-//! recorded `lookUp` for a look or a level of trees, `lookUpOfType` for the border's commits and a level of tags,
-//! `ancestors`, `refPages` and `deltaBases` (one call there, which it makes 4096 ids a query, as
-//! the plan hands them out). The one difference: a level of include-tag's tags holds each id
-//! once, where the fixture recorded two visits for two tags naming one object.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -39,7 +18,6 @@ use std::collections::BTreeSet;
 
 const CASES: &[u8] = include_bytes!("select-vectors.bin");
 
-/// The file, a field at a time.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -80,7 +58,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One case with its store, fetch and recorded results.
 struct Case {
     what: String,
     store: Store,
@@ -158,7 +135,7 @@ fn cases() -> Vec<Case> {
 }
 
 #[test]
-fn the_file_holds_every_case_the_script_writes() {
+fn the_fixture_holds_all_74_cases() {
     assert_eq!(cases().len(), 74);
 }
 
@@ -188,7 +165,7 @@ fn each_selection_sends_what_the_typescript_sends_and_finds_what_it_finds_the_cl
 }
 
 #[test]
-fn each_plan_is_the_typescripts_entry_for_entry() {
+fn each_plan_has_the_entries_and_counts_the_typescript_plan_had() {
     for c in cases() {
         let s = c.store.select(&c.wants, &c.common, c.include_tag).unwrap();
         let plan = c.store.plan(s.select, c.thin).unwrap();
@@ -236,8 +213,6 @@ fn the_one_difference_in_the_lookups_is_a_level_of_tags_that_names_an_id_twice()
     assert_eq!(differ, ["seeded 22", "seeded 23"]);
 }
 
-/// Deduplicates a fixture's include-tag lookups in first-seen order. Each object's row is
-/// read and charged once even if two tags name it.
 fn once_a_tag_level(lookups: &[(u8, Vec<ObjectId>)]) -> Vec<(u8, Vec<ObjectId>)> {
     lookups
         .iter()

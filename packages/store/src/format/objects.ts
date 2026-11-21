@@ -1,21 +1,23 @@
-// Git's object encodings for the file API: parsing and encoding trees and commits. Object
-// hashing, a tag's target and strict fsck live in the Rust addon (`addon.ts`).
-
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 
-/** The id git uses for "no object": a ref being created or deleted. */
-export const ZERO = "0".repeat(40);
+export type WalkBodyType = Exclude<ObjectType, "blob">;
+
+export const OID_HEX_BYTES = 40;
+export const OID_RAW_BYTES = OID_HEX_BYTES / 2;
+export const ZERO = "0".repeat(OID_HEX_BYTES);
+
+const NON_OID_DIGIT = /[^0-9a-f]/;
+
+export const isOid = (id: string) => id.length === OID_HEX_BYTES && !NON_OID_DIGIT.test(id);
 
 const dec = new TextDecoder();
 
-/** A tree entry as callers see it: its name as text (UTF-8; other bytes become U+FFFD). */
 export interface TreeEntry {
   mode: string;
   name: string;
   oid: string;
 }
 
-/** A tree entry with its name as the bytes git stores, which need not be UTF-8. */
 export interface RawEntry {
   mode: string;
   name: Buffer;
@@ -25,26 +27,29 @@ export interface RawEntry {
 export const TREE_MODE = "40000";
 export const SUBMODULE_MODE = "160000";
 
-/** A tree's entries one at a time, so a walk holds one entry of a large tree, not all of them. */
 export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
-  const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  let p = 0;
+  const tree = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  let entryStart = 0;
 
-  while (p < b.length) {
-    const sp = b.indexOf(0x20, p);
-    const nul = b.indexOf(0, sp);
+  while (entryStart < tree.length) {
+    const modeEnd = tree.indexOf(0x20, entryStart);
+    const nameEnd = tree.indexOf(0, modeEnd);
+    const oidStart = nameEnd + 1;
+    const entryEnd = oidStart + OID_RAW_BYTES;
 
-    if (sp < 0 || nul < 0 || nul + 21 > b.length) throw new Error("truncated tree entry");
+    if (modeEnd < 0 || nameEnd < 0 || entryEnd > tree.length) throw new Error("truncated tree entry");
 
-    yield { mode: b.subarray(p, sp).toString("latin1"), name: b.subarray(sp + 1, nul), oid: b.subarray(nul + 1, nul + 21).toString("hex") };
-    p = nul + 21;
+    yield {
+      mode: tree.subarray(entryStart, modeEnd).toString("latin1"),
+      name: tree.subarray(modeEnd + 1, nameEnd),
+      oid: tree.toString("hex", oidStart, entryEnd),
+    };
+    entryStart = entryEnd;
   }
 }
 
-/** The key git sorts a tree's entries by: the name, with a directory's compared as if it ended in "/". */
 const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, Buffer.from("/")]) : e.name);
 
-/** Encodes a tree in git's order. */
 export function encodeTree(entries: RawEntry[]): Buffer {
   const sorted = entries.toSorted((a, b) => Buffer.compare(sortKey(a), sortKey(b)));
 
@@ -59,7 +64,6 @@ export interface Commit {
   message: string;
 }
 
-/** A commit's or tag's header lines (before the first blank line, one character per byte), and what follows. */
 interface Header {
   lines: string[];
   body: string;
@@ -75,35 +79,29 @@ function headerOf(data: Uint8Array): Header {
 
 const text = (latin1: string) => dec.decode(Buffer.from(latin1, "latin1"));
 
-/**
- * Reads a commit as git does (commit.c's parse_commit_buffer): the tree on the first line, the
- * parents on the lines right after it, then the first author and committer lines.
- */
 export function parseCommit(data: Uint8Array): Commit {
   const { lines, body } = headerOf(data);
   const c: Commit = { tree: "", parents: [], author: "", committer: "", message: text(body) };
   const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  let i = 0;
-  let at = 0;
+  let lineIndex = 0;
+  let lineStartBytes = 0;
 
-  // The ids are copied out of the bytes: a slice of the header would keep the whole commit's text
-  // alive as long as the id, and walks keep ids of every commit (a clone's, a push's check).
-  const id = (key: number) => {
-    const line = lines[i++] ?? "";
-    const v = b.toString("latin1", at + key, at + line.length);
+  const copyObjectIdFromBytes = (fieldBytes: number) => {
+    const line = lines[lineIndex++] ?? "";
+    const id = b.toString("latin1", lineStartBytes + fieldBytes, lineStartBytes + line.length);
 
-    at += line.length + 1;
+    lineStartBytes += line.length + 1;
 
-    return v;
+    return id;
   };
 
-  if (lines[0]?.startsWith("tree ")) c.tree = id(5);
+  if (lines[0]?.startsWith("tree ")) c.tree = copyObjectIdFromBytes("tree ".length);
 
-  while (lines[i]?.startsWith("parent ") === true) c.parents.push(id(7));
+  while (lines[lineIndex]?.startsWith("parent ") === true) c.parents.push(copyObjectIdFromBytes("parent ".length));
 
-  for (const line of lines.slice(i)) {
-    if (!c.author && line.startsWith("author ")) c.author = text(line.slice(7));
-    else if (!c.committer && line.startsWith("committer ")) c.committer = text(line.slice(10));
+  for (const line of lines.slice(lineIndex)) {
+    if (!c.author && line.startsWith("author ")) c.author = text(line.slice("author ".length));
+    else if (!c.committer && line.startsWith("committer ")) c.committer = text(line.slice("committer ".length));
   }
 
   return c;

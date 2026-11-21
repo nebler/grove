@@ -319,7 +319,6 @@ describe("repo actor request handler clone admission", () => {
     const dstACtx = makeRepoCtx("dst-a", dstASql);
     const dstBCtx = makeRepoCtx("dst-b", dstBSql);
 
-    // Barrier guarantees both clones hold their reservations before either calls the other process's /bundle.
     let arrived = 0;
     const bothInFlight = Promise.withResolvers<void>();
 
@@ -357,7 +356,6 @@ describe("repo actor request handler clone admission", () => {
     assert.equal(admissionA.used, 0);
     assert.equal(admissionB.used, 0);
 
-    // The target still holds its push share while it reads the remote bundle.
     const dstA2Sql = memorySql();
 
     await emptyRepo(dstA2Sql);

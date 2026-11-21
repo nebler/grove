@@ -1,8 +1,3 @@
-// SelectWalk and PlanWalk against real git, through each built binding (binding.ts): a clone's and
-// an incremental fetch's selection driven over a repository git made, as the store's driver drives
-// it, sending what `git rev-list --objects` lists; a plan's entries and counts; every error with
-// its code, whose fault it is and whether it is a limit, written out; a selection that is busy,
-// closed, taken by its plan, or dead after a trap.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -22,7 +17,6 @@ const env = {
   GIT_COMMITTER_EMAIL: "t@t",
 };
 
-/** A repository of 12 commits on main, each changing one of three files and keeping a shared directory, a branch merged in, and two annotated tags, one of the other. */
 class Repo {
   readonly dir = mkdtempSync(join(tmpdir(), "grove-select-"));
 
@@ -54,12 +48,10 @@ class Repo {
     return this.git("rev-parse", rev).trim();
   }
 
-  /** What `git rev-list --objects` lists of `args`, sorted. */
   listed(...args: string[]): string[] {
     return this.git("rev-list", "--objects", ...args).trim().split("\n").map((l) => l.slice(0, 40)).toSorted();
   }
 
-  /** Every object, by id: its type and body. */
   objects(): Map<string, { kind: string; data: Buffer }> {
     const out = execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: this.dir, env, maxBuffer: 1 << 28 });
     const objects = new Map<string, { kind: string; data: Buffer }>();
@@ -86,10 +78,8 @@ const unpacked = (ids: Uint8Array) => Buffer.from(ids).toString("latin1").match(
 
 const ID = (c: string) => c.repeat(40);
 
-/** A type's letter as answers carry it. */
 const letter = (kind: string) => (kind === "commit" ? "c" : kind === "tree" ? "r" : kind === "tag" ? "t" : "b");
 
-/** A body's record: its id, its type's letter, its length in 8 bytes, little-endian, and the body. */
 function body(id: string, kind: string, data: Uint8Array): Buffer {
   const length = Buffer.alloc(8);
 
@@ -109,7 +99,6 @@ interface Thrown {
   message: string;
 }
 
-/** What `fn` throws, read off the Error the binding makes; "nothing thrown" if it returns. */
 function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   try {
     fn();
@@ -136,10 +125,8 @@ const name = "napi";
 
     after(() => repo?.remove());
 
-    /** The parents a commit's body names. */
     const parents = (id: string) => [...(objects.get(id)?.data.toString("latin1") ?? "").matchAll(/^parent ([0-9a-f]{40})$/gm)].map((m) => m[1] ?? "");
 
-    /** `ids` and their ancestors, breadth first, each once, as the parents index gives them. */
     function ancestors(ids: string[]): string[] {
       const seen = new Set<string>();
 
@@ -155,7 +142,6 @@ const name = "napi";
       return [...seen];
     }
 
-    /** One answer of a lookup of `kinds` (bodies) for `id`, the rest there and not read; missing where it is none of `only`. */
     function answerOf(id: string, kinds: string[], only?: string): Buffer {
       const o = objects.get(id);
 
@@ -164,7 +150,6 @@ const name = "napi";
       return kinds.includes(o.kind) ? body(id, o.kind, o.data) : unread(id, o.kind);
     }
 
-    /** Drives `walk` to its end as the store's driver does, two ids a page; the asks it made, by name. */
     function driven(walk: SelectWalkType, maxIds = 400): string[] {
       const asks: string[] = [];
 
@@ -194,12 +179,9 @@ const name = "napi";
 
     test("a plan asks each selected id's base, counts before the first entry, sends a delta after its base in the pack, and one on a base the client has only in a thin pack", () => {
       const common = repo.id("main~3");
-      // What is sent, by name: the four commits above the client's, their trees, and three blobs.
       const revs = ["main", "main~1", "main~2", "side", "main^{tree}", "main~1^{tree}", "main~2^{tree}", "side^{tree}", "main:f1.txt", "main:f2.txt", "main:side.txt"];
       const named = new Map(revs.map((r) => [repo.id(r), r]));
       const nameOf = (id: string) => (id === ID("0") ? "-" : (named.get(id) ?? "main~3:same.txt"));
-      // f1.txt is stored as a delta of f2.txt, which is sent after it in the selection; side.txt as
-      // one of same.txt, which the client has.
       const bases = new Map([[repo.id("main:f1.txt"), repo.id("main:f2.txt")], [repo.id("main:side.txt"), repo.id(`${common}:same.txt`)]]);
 
       const planned = (thin: boolean) => {
@@ -237,7 +219,6 @@ const name = "napi";
         return { counts, entries };
       };
 
-      // The selection's order, but f2.txt moved before f1.txt, its delta.
       const order = (side: string) => [
         "main on -",
         "main~1 on -",
@@ -283,9 +264,9 @@ const name = "napi";
       assert.deepEqual(thrownBy(() => walk.step(400)), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" });
     });
 
-    test("ids, answers and bases not packed as index.d.ts says are refused as the binding's, and change nothing", () => {
+    test("malformed ids, answers and bases are refused as the binding's, and change nothing", () => {
       const badIds = { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" };
-      const badAnswers = { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" };
+      const badAnswers = { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" };
       const walk = new binding.SelectWalk(WIDE, packed([repo.id("main")]), packed([repo.id("main~1")]), false);
 
       assert.deepEqual([thrownBy(() => new binding.SelectWalk(WIDE, Buffer.from(ID("A")), packed([]), false)), thrownBy(() => new binding.SelectWalk(WIDE, packed([]), Buffer.from("ab"), false))], [badIds, badIds]);
@@ -294,7 +275,6 @@ const name = "napi";
       const [first = "", second = ""] = unpacked(walk.ids());
 
       assert.deepEqual([thrownBy(() => walk.answer(Buffer.concat([missing(first), Buffer.from(`${second}x`)]))), thrownBy(() => walk.answer(Buffer.from(`${first}uz`)))], [badAnswers, badAnswers]);
-      // Neither was answered: both are still out.
       walk.answer(Buffer.concat([first, second].map((id) => answerOf(id, ["commit", "tag"]))));
       driven(walk);
 
@@ -340,7 +320,6 @@ const name = "napi";
     });
 
     test("a plan is made by its selection alone: no class of the binding is an argument, and nothing JavaScript passes makes a plan's class", () => {
-      // In a child, since taking another class's object for a selection could abort the process.
       const script = `
         const api = await import(${JSON.stringify(index.href)});
         const limits = { maxBytes: 1 << 20 };
@@ -362,7 +341,6 @@ const name = "napi";
 
       const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
 
-      // napi's words for a class with no constructor.
       const refused = [null, "Class contains no `constructor`, can not new it!"];
 
       assert.deepEqual(out, { exported: [], made: Array.from({ length: 7 }, () => refused) });

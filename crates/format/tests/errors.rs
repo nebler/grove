@@ -1,9 +1,3 @@
-//! Every error of the crate has a stable code of its own, which a binding hands to JavaScript
-//! unchanged, and a wrapper returns the error it wraps from `source()`. Every error answers
-//! [`CodedError`] too: its code, its cause's code and whether it is a limit.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,9 +20,6 @@ use grove_format::zlib::ZlibError;
 use grove_format::{Blame, CodedError};
 use std::collections::BTreeSet;
 use std::error::Error;
-
-// Each function below constructs every variant of one enum and writes out its code. The match
-// in each has no catch-all arm, so a new variant does not compile until it is listed here.
 
 fn delta_errors() -> Vec<(DeltaError, &'static str)> {
     [
@@ -238,7 +229,6 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
     .collect()
 }
 
-/// The errors of `Ingest`'s own; its `Read` variant is the reader's error, as it is (below).
 fn ingest_errors() -> Vec<(IngestError, &'static str)> {
     let id = ObjectId::ZERO;
 
@@ -626,8 +616,6 @@ fn only_the_five_limits_are_limits() {
     }
 }
 
-// The messages of the object checks and the request parsers, written out: a client sees them,
-// so a changed one fails here. The matches have no catch-all arm, as above.
 #[test]
 fn every_check_and_request_error_says_what_is_written_here() {
     for (e, _) in fsck_errors() {
@@ -705,8 +693,6 @@ fn every_check_and_request_error_says_what_is_written_here() {
     }
 }
 
-/// What a binding reads of an error, through the trait alone: its code, its cause's code and
-/// whether it is a limit.
 fn coded<E: CodedError>(
     errors: impl IntoIterator<Item = (E, &'static str)>,
 ) -> Vec<(&'static str, &'static str, Option<&'static str>, bool)> {

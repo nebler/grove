@@ -1,10 +1,3 @@
-//! `walk::Plan` over selections built by hand, its bases answered as `d.deltaBases` answers
-//! them: which objects go as deltas, where chains and loops are cut, the order, the counts and
-//! every refusal. A plan written out as a pack that `git index-pack --strict` takes is in
-//! `walk_select_git.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,8 +16,6 @@ use grove_format::object::ObjectId;
 use grove_format::walk::{Entry, Limits, PlanStep, WalkError};
 use std::collections::BTreeMap;
 
-/// A commit of one tree that holds `n` blobs, `f000` and on, in that order: what a clone of it
-/// sends is the commit, the tree, then the blobs.
 fn blobs(n: usize) -> (Store, ObjectId, ObjectId, Vec<ObjectId>) {
     let mut store = Store::default();
     let ids: Vec<ObjectId> = (0..n).map(|i| store.blob(&format!("blob {i}"))).collect();
@@ -40,15 +31,12 @@ fn blobs(n: usize) -> (Store, ObjectId, ObjectId, Vec<ObjectId>) {
     (store, commit, tree, ids)
 }
 
-/// The plan of a clone of `commit`.
 fn clone_plan(store: &Store, commit: ObjectId, thin: bool) -> Planned {
     let selected = store.select(&[commit], &[], false).unwrap();
 
     store.plan(selected.select, thin).unwrap()
 }
 
-/// How deep each entry is in its chain: 0 for one sent whole, one more than its base in the
-/// pack, and 1 on a base the client has. Each base in the pack must come before its delta.
 fn depths(entries: &[Entry]) -> BTreeMap<ObjectId, usize> {
     let mut depth = BTreeMap::new();
 
@@ -140,7 +128,6 @@ fn a_loop_of_deltas_goes_with_one_link_whole_and_a_delta_on_itself_goes_whole() 
 fn each_object_comes_after_the_bases_below_it_deepest_first() {
     let (mut store, commit, tree, ids) = blobs(3);
 
-    // f000 on f002, f002 on f001.
     store.bases.insert(ids[0], ids[2]);
     store.bases.insert(ids[2], ids[1]);
 
@@ -150,8 +137,6 @@ fn each_object_comes_after_the_bases_below_it_deepest_first() {
     assert_eq!(order, [commit, tree, ids[1], ids[2], ids[0]]);
 }
 
-/// `main` is C2 on C1; the client has C1. Each commit's tree holds one blob, B2 and B1; B2 is
-/// stored as a delta of B1 and the commit C2 as one of `elsewhere`, stored nowhere.
 fn on_the_client(elsewhere: ObjectId) -> (Store, [ObjectId; 2], [ObjectId; 2], [ObjectId; 2]) {
     let mut store = Store::default();
     let b = ["1", "2"].map(|d| store.blob(d));
@@ -199,7 +184,6 @@ fn a_base_the_client_has_is_kept_in_a_thin_pack_alone_and_any_other_not_sent_nev
 
 #[test]
 fn a_delta_on_a_base_the_client_has_is_the_first_link_of_its_chain() {
-    // The known base, then 51 deltas each on the one before: the 51st is cut.
     let mut store = Store::default();
     let known = store.blob("known");
     let t1 = store.tree(&[("100644", "k", known)]);
@@ -360,7 +344,6 @@ fn chains_of_any_length_cost_work_linear_in_the_objects() {
 
 #[test]
 fn this_delta_chain_fits_a_plan_at_every_limit_that_fits_its_selection() {
-    // The client has C1 and its blob K; C2 sends 60 blobs, a chain of deltas on K.
     let mut store = Store::default();
     let known = store.blob("known");
     let t1 = store.tree(&[("100644", "k", known)]);

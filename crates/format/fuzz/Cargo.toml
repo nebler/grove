@@ -61,11 +61,8 @@ test = false
 doc = false
 bench = false
 
-# Its own workspace: it builds with a nightly toolchain and the address sanitizer, and is not
-# part of `cargo test`. Run it with ./fuzz.sh.
 [workspace]
 
-# A wrapped sum in the reader is a bug the fuzzer should see as a panic.
 [profile.release]
 overflow-checks = true
 debug = true

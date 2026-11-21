@@ -56,6 +56,27 @@ it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", asy
   assert.deepEqual([...alarms], [["2", { ms: GC_SOON_MS, action: "gc" }]]);
 });
 
+it("keeps the existing GC alarm when scheduling a sooner replacement fails", async () => {
+  const { repo } = await repoNeedingGc();
+  const { context, alarms } = upkeep();
+
+  await gcIfNeeded(context, repo, 600_000);
+
+  const scheduledAt = context.state.gcAt;
+
+  const failingContext: UpkeepCtx = {
+    ...context,
+    schedule: {
+      ...context.schedule,
+      after: () => Promise.reject(new Error("scheduler unavailable")),
+    },
+  };
+
+  await assert.rejects(gcIfNeeded(failingContext, repo, GC_SOON_MS), /scheduler unavailable/);
+  assert.equal(context.state.gcAt, scheduledAt);
+  assert.deepEqual([...alarms], [["1", { ms: 600_000, action: "gc" }]]);
+});
+
 it("Rivet's brief retries hold reads for at most one second during a ten-minute fetch", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   const { repo, tip } = await repoNeedingGc(new Repository(memorySql(), { streamIdleMs: 600_001 }));

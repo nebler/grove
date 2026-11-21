@@ -13,12 +13,8 @@ crate-type = ["cdylib"]
 grove-format = { path = "../format" }
 napi = { version = "=2.16.17", default-features = false, features = ["napi1"] }
 napi-derive = "=2.16.13"
-# Only in the counting build (the feature below).
 grove-format-alloc-tests = { path = "../format-alloc-tests", optional = true }
 
-# A build for one test, never shipped: the counting allocator of crates/format-alloc-tests as the
-# global allocator, and an export, `recount`, that reads what it counted
-# (`scripts/build-addon.sh --counting`; crates/format-napi/test/allocations.test.ts).
 [features]
 counting = ["dep:grove-format-alloc-tests"]
 
@@ -52,7 +48,5 @@ disallowed_methods = "deny"
 disallowed_macros = "deny"
 disallowed_types = "deny"
 
-# The counting allocator, for the test that a batch's conversion allocates nothing in Rust per
-# object. A crate of this repository's tests, never published.
 [dev-dependencies]
 grove-format-alloc-tests = { path = "../format-alloc-tests" }
