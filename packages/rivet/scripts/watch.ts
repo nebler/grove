@@ -1,4 +1,3 @@
-// Prints the next N branchMoved events of a repo: tsx scripts/watch.ts <namespace>/<repo> [N]
 import { createClient } from "rivetkit/client";
 import type { Registry } from "../src/registry.js";
 

@@ -1,5 +1,3 @@
-// The releases of apps on a host whose repositories are real Repositories on in-memory SQLite. A
-// fork copies the database, as Rivet's actor fork does.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
@@ -10,12 +8,9 @@ import { type Artifact, type Host, LocalWatch, type PublishInput, type ReleaseRe
 const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 const SERVE = { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 };
 
-/** Repositories by app id. Each is handed out through a plain object of the calls a ReleaseRepository has, as an actor's handle would be. */
 class FakeHost implements Host {
   readonly repos = new Map<string, { sql: Sql; repo: Repository; ready: Promise<void> }>();
-  /** The next activation (ref move) fails, as a crash between storing and activating would. */
   failNextMove = false;
-  /** Set, the next commit on `releases` waits for it after storing: a publish paused between storing and activating. */
   pauseAfterStore: Promise<void> | null = null;
   limits = LIMITS;
 
@@ -30,7 +25,6 @@ class FakeHost implements Host {
       const sql = memorySql();
       const repo = new Repository(sql, { limits: this.limits });
 
-      // In the map before its init is awaited: two first opens at once get one repository.
       r = { sql, repo, ready: repo.init({ defaultBranch: "main" }) };
       this.repos.set(appId, r);
     }
@@ -143,7 +137,6 @@ describe("releases", () => {
 
     assert.ok(loaded);
 
-    // The store hands back a Buffer, a Uint8Array whose deepEqual differs from the one sent.
     assert.deepEqual({ ...loaded, artifact: { ...loaded.artifact, bytes: new Uint8Array(loaded.artifact.bytes) } }, { appId: "app", release, artifact: a.artifact, ...SERVE });
     assert.equal(await releases.loadActiveRelease("other"), undefined);
   });
@@ -170,7 +163,6 @@ describe("releases", () => {
     assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v1");
     assert.deepEqual(seen, ["moved", `after ${first.release}`, "moved", `after ${second.release}`, "moved", "after rollback"]);
 
-    // A rollback that expected the release no longer active is refused; one to a commit not in history too.
     await assert.rejects(releases.rollback("app", second.release, second.release), ConflictError);
     await assert.rejects(releases.rollback("app", "0".repeat(40)), /no release 0{40} in the newest 10000 \(older ones aren't searched\)/);
 
@@ -266,7 +258,6 @@ describe("releases", () => {
     // Names that sort between a file and what is written under it don't hide that it became a directory.
     const s4 = await releases.saveSource("app", { "a-b": "1", "a.b": "2", "a/c": "3" });
 
-    // In git's tree order, where a directory sorts as its name with a slash.
     assert.deepEqual((await host.repo("app").list(s4, "")).map((e) => e.name), ["a-b", "a.b", "a"]);
     assert.equal(text((await host.repo("app").read(s4, "a/c")) ?? undefined), "3");
   });
@@ -275,7 +266,6 @@ describe("releases", () => {
     const { host, releases } = setup();
     const started = performance.now();
 
-    // 200 KB of name; listing its directories would be ten billion characters.
     await assert.rejects(releases.saveSource("app", { [`${"a/".repeat(100_000)}b`]: "x" }), InputError);
     await assert.rejects(releases.saveSource("app", { [`${"é".repeat(2049)}`]: "x" }), InputError);
     await assert.rejects(releases.saveSource("app", Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`f${i}`, ""]))), LimitError);
@@ -297,7 +287,6 @@ describe("releases", () => {
     assert.deepEqual(await host.repo("app").metrics(), stored);
     assert.equal(await releases.loadActiveRelease("app"), undefined);
 
-    // Each an artifact Dynamic Apps' loader would refuse.
     const good = input("app", "v1");
 
     const refused = [
@@ -311,7 +300,6 @@ describe("releases", () => {
 
     assert.deepEqual(await host.repo("app").metrics(), stored);
 
-    // Dynamic Apps' rule: lowercase letters, digits and -, a letter or digit first, at most 63.
     for (const id of ["", "../x", "-x", "App", "a.b", "a_b", "a/b", "a b", "a".repeat(64), "ü"]) {
       await assert.rejects(releases.publishRelease(input(id, "v1")), InputError, id);
       await assert.rejects(releases.saveSource(id, { "a.ts": "1" }), InputError, id);
@@ -321,7 +309,6 @@ describe("releases", () => {
 
   it("history names each release's source, and what changed between two releases is the diff of their sources", async () => {
     const { releases } = setup();
-    // JSON.parse makes `__proto__` an own key, as a file name from the network would be.
     const s1 = await releases.saveSource("app", { "src/main.ts": "1", "src/old.ts": "x", "README.md": "hi", ...JSON.parse('{"__proto__":"p"}') });
     const r1 = await releases.publishRelease(input("app", "v1"));
     const s2 = await releases.saveSource("app", { "src/main.ts": "2", "src/new.ts": "y", "README.md": "hi" });
@@ -347,7 +334,6 @@ describe("releases", () => {
     assert.deepEqual((await releases.history("app")).map((r) => [r.release, r.source]), [[rb.release, b], [ra.release, a]]);
     assert.deepEqual(await releases.changes("app", ra.release, rb.release), [{ path: "main.ts", status: "modified" }]);
 
-    // Told a commit that isn't on `source` (here a release's), the publish stores nothing; a first publish creates no app.
     await assert.rejects(releases.publishRelease(input("app", "c"), { source: ra.release }), NotFoundError);
     assert.equal((await releases.history("app")).length, 2);
     await assert.rejects(releases.publishRelease(input("new", "c"), { source: a }), NotFoundError);
@@ -372,11 +358,9 @@ describe("releases", () => {
     assert.equal((await releases.history("app")).length, 1);
     assert.equal((await releases.history("fork")).length, 2);
 
-    // Onto an app that exists, or from one that doesn't: refused.
     await assert.rejects(releases.remix("app", "fork"), /exists/);
     await assert.rejects(releases.remix("none", "other"), NotFoundError);
 
-    // From an app with a source and no release: refused, nothing made.
     await releases.saveSource("unpublished", { "a.ts": "1" });
     await assert.rejects(releases.remix("unpublished", "copy"), /no release to remix/);
     assert.equal(host.repos.has("copy"), false);

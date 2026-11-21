@@ -1,10 +1,8 @@
-// Streams HTTP between the front door and Rivet's gateway.
 import { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse, request } from "node:http";
 import { pipeline } from "node:stream";
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set(["content-length", "transfer-encoding", "connection"]);
 
-/** Opens the gateway request, using the front door's error response if the gateway fails. */
 export function proxyHttp(req: IncomingMessage, res: ServerResponse, target: string, headers: OutgoingHttpHeaders, onError: (error: Error) => void) {
   if (res.destroyed) return;
 
@@ -19,7 +17,6 @@ export function proxyHttp(req: IncomingMessage, res: ServerResponse, target: str
     pipeline(up, res, () => {});
   });
 
-  // A closed downstream socket cannot receive the rest of the gateway's response.
   res.once("close", () => {
     if (!res.writableFinished) upstream.destroy();
   });

@@ -1,5 +1,3 @@
-// Cloudflare Artifacts' errors: a string code and its number, in one table.
-// https://developers.cloudflare.com/artifacts/api/errors/
 import { BusyError, InputError, LimitError, NotFoundError } from "grove-store";
 
 const ARTIFACTS_NUMERIC_CODE = {
@@ -10,8 +8,6 @@ const ARTIFACTS_NUMERIC_CODE = {
   REMOTE_AUTH_REQUIRED: 10106,
   NOT_FOUND: 10200,
   ALREADY_EXISTS: 10201,
-  // In Cloudflare's declarations (get() of a repo still being made), but its errors page gives it
-  // no number: 0 until Cloudflare publishes one.
   CREATE_IN_PROGRESS: 0,
   IMPORT_IN_PROGRESS: 10302,
   FORK_IN_PROGRESS: 10303,
@@ -42,11 +38,6 @@ export function fail(code: ArtifactsErrorCode, message: string): never {
   throw new ArtifactsError(code, message);
 }
 
-/**
- * The Artifacts error for anything a call threw: ours as they are, the store's by what they
- * mean, and anything else as INTERNAL_ERROR, so callers always get a code. An unexpected error's
- * text stays out of the message (it may name SQL or storage); it is the cause, for the host's log.
- */
 export function toArtifactsError(e: Error): ArtifactsError {
   if (e instanceof ArtifactsError) return e;
 

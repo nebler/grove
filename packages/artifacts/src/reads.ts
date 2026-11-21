@@ -1,8 +1,3 @@
-// Cloudflare's reads of a repo (`log`, `readCommit`, `readTree`, `readBlob`, `readFile`), over
-// the store's own: results in Cloudflare's shapes, and the store's errors as Artifacts codes.
-// Hosts check the arguments first (input.ts: logOpts, checkHash, fileArgs). The store hides what
-// no ref has reached (a refused push's objects in quarantine, a fork's dropped branches), so
-// these do too.
 import { isUtf8 } from "node:buffer";
 import { type CommitInfo, LimitError, type Repository, type TreeEntry } from "grove-store";
 import { fail } from "./errors.js";
@@ -35,7 +30,6 @@ export interface ArtifactsTreeEntry {
   type: TreeEntryType;
 }
 
-/** A file's bytes and the content type `readFile` gives its Blob; the host makes the Blob, in its own realm. */
 export interface FileRead {
   bytes: Uint8Array;
   type: string;
@@ -52,11 +46,6 @@ interface Signature {
 const GIT_TIMESTAMP_RE = /^ (\d+) [+-]\d{4}$/;
 const GIT_TRAILING_SPACE_RE = /[ \t\n\r]+$/;
 
-/**
- * "Name <email> 1700000000 +0100", as `git fsck --strict` lets it be stored, into its parts. fsck
- * lets a date reach 2^63, so one past 2^53 is the nearest number; the name loses the spaces git
- * strips (space, tab, newline, return), not every character JavaScript calls a space.
- */
 function parseGitSignature(line: string, what: string): Signature {
   const emailStart = line.indexOf("<");
   const emailEnd = line.indexOf(">", emailStart);
@@ -88,7 +77,6 @@ interface Mode {
   type: TreeEntryType;
 }
 
-/** A stored mode's canonical spelling and type. Git reads 100664 as 100644 (tree-walk.c's canon_mode); fsck lets no other mode in. */
 function canonicalTreeMode(stored: string): Mode {
   switch (stored) {
     case "40000":
@@ -113,19 +101,10 @@ export function treeEntry(e: TreeEntry): ArtifactsTreeEntry {
   return { name: e.name, mode: mode.mode, hash: e.oid, type: mode.type };
 }
 
-/**
- * Text or bytes, never a type a browser would run (HTML, SVG, JavaScript): UTF-8 without a NUL
- * is text/plain, anything else application/octet-stream. The name's extension is never read.
- */
 export function contentType(bytes: Uint8Array): string {
   return !bytes.includes(0) && isUtf8(bytes) ? TEXT : BINARY;
 }
 
-/**
- * Runs a read. The arguments were checked first, so a LimitError is the stored data's size (a
- * blob over the store's READ_BYTES, a tree or history too large to walk): MEMORY_LIMIT. Any
- * other error goes to the host as it is, which logs an unexpected one and keeps its text.
- */
 async function translateReadLimitError<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
@@ -136,12 +115,6 @@ async function translateReadLimitError<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * Whether `hash` is a `type` to read: false if no ref has reached an object of that id, and
- * INTERNAL_ERROR if one has and it is of another type. Cloudflare's declarations say null "if
- * the object is missing" and INTERNAL_ERROR "if the object is not a valid" commit or tree, where
- * readBlob's say null for both.
- */
 async function assertPublishedObjectType(repo: Reader, hash: string, type: "commit" | "tree"): Promise<boolean> {
   const stored = await repo.typeOf(hash);
 
@@ -150,12 +123,10 @@ async function assertPublishedObjectType(repo: Reader, hash: string, type: "comm
   return stored !== null;
 }
 
-/** First parents from `ref`, newest first; [] if the ref doesn't resolve. */
 export function readLog(repo: Reader, o: CheckedLog): Promise<CommitMetadata[]> {
   return translateReadLimitError(async () => (await repo.log(o.ref, { limit: o.limit, offset: o.offset })).map(commitMetadata));
 }
 
-/** null if no ref has reached an object of that id; INTERNAL_ERROR if one has and it isn't a commit. */
 export function readCommit(repo: Reader, hash: string): Promise<CommitMetadata | null> {
   return translateReadLimitError(async () => {
     const commit = (await assertPublishedObjectType(repo, hash, "commit")) ? await repo.readCommit(hash) : null;
@@ -164,7 +135,6 @@ export function readCommit(repo: Reader, hash: string): Promise<CommitMetadata |
   });
 }
 
-/** null if no ref has reached an object of that id; INTERNAL_ERROR if one has and it isn't a tree. */
 export function readTree(repo: Reader, hash: string): Promise<ArtifactsTreeEntry[] | null> {
   return translateReadLimitError(async () => {
     const entries = (await assertPublishedObjectType(repo, hash, "tree")) ? await repo.readTree(hash) : null;
@@ -173,12 +143,10 @@ export function readTree(repo: Reader, hash: string): Promise<ArtifactsTreeEntry
   });
 }
 
-/** null if no ref has reached a blob of that id (another object's id included). */
 export function readBlob(repo: Reader, hash: string): Promise<Uint8Array | null> {
   return translateReadLimitError(() => repo.readBlob(hash));
 }
 
-/** null if the ref or the path doesn't resolve to a file (a directory or a submodule isn't one). */
 export function readFile(repo: Reader, args: FileArgs): Promise<FileRead | null> {
   return translateReadLimitError(async () => {
     const bytes = await repo.read(args.ref, args.path);

@@ -1,6 +1,3 @@
-// RivetHost's remix and RivetWatch over app actors that answer as Rivet's do. A fork's duplicate_key
-// means success only after an overloaded try, and only if the target is a copy of the source; the
-// watch is driven through fake connections whose status and events each test sets, on fake timers.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LocalWatch, Releases } from "grove-releases";
@@ -11,7 +8,6 @@ import type { BranchMoved } from "../src/upkeep.js";
 
 type Status = "idle" | "connecting" | "connected" | "disconnected";
 
-/** A connection whose status and events the test sets. It goes on sending after dispose, as a late event would. */
 class FakeConn {
   disposed = false;
   readonly #moved = new Set<(e: BranchMoved) => void>();
@@ -40,7 +36,6 @@ class FakeConn {
     this.disposed = true;
   }
 
-  /** As RivetKit opens: the status, then the open handlers. */
   open() {
     this.status("connected");
 
@@ -60,7 +55,6 @@ const unused = (): never => {
   throw new Error("not called here");
 };
 
-/** App actors by key, each with its refs (source, releases, active); `fork` runs the next of `forks`, which answers as Rivet did. */
 function host(forks: ((refs: Map<string, (string | null)[]>, unreadable: Set<string>, to: string) => void)[]) {
   const refs = new Map<string, (string | null)[]>([["app", ["s1", "r1", "r1"]]]);
   const unreadable = new Set<string>();
@@ -174,7 +168,6 @@ describe("remix on Rivet", () => {
   });
 });
 
-// RivetWatch's waits: a retry after RivetKit gives up, and a first attempt that says nothing.
 const RETRY_MS = 2000;
 const FIRST_TRY_MS = 20_000;
 
@@ -197,7 +190,6 @@ describe("RivetWatch", () => {
     first.moved("refs/heads/source");
     assert.equal(changed, 2);
 
-    // The actor was destroyed: RivetKit stops trying, the watch disposes the connection and waits.
     first.status("disconnected");
     first.status("idle");
     assert.equal(first.disposed, true);
@@ -218,7 +210,6 @@ describe("RivetWatch", () => {
     let changed = 0;
     const watching = watch.watch("app", () => changed++);
 
-    // A refused connection: RivetKit says "disconnected" and keeps trying on the same connection.
     conns[0]?.status("disconnected");
 
     const unsubscribe = await watching;
@@ -258,7 +249,6 @@ describe("RivetWatch", () => {
 
     assert.ok(first);
 
-    // No actor for the app yet: RivetKit gives up, and the watch will try again.
     first.status("disconnected");
     first.status("idle");
 

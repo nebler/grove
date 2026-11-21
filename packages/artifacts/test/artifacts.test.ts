@@ -1,5 +1,3 @@
-// Cloudflare Artifacts' rules: a Namespace on an in-memory SQLite, and the flows run against a
-// fake host whose repos are real Repositories (fake-host.ts). The races are in lifecycle.test.ts.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Repository } from "grove-store";
@@ -42,7 +40,6 @@ describe("names and options", () => {
     assert.throws(() => listOpts({ limit: 0 }), code("INVALID_INPUT"));
     assert.throws(() => createOpts([1]), code("INVALID_INPUT"));
     assert.deepEqual(createOpts(undefined), { description: null, readOnly: false, defaultBranch: "main" });
-    // Cloudflare's declaration: defaultBranchOnly defaults to true.
     assert.deepEqual(forkOpts(undefined), { description: null, readOnly: false, defaultBranchOnly: true });
     assert.equal(forkOpts({ defaultBranchOnly: false }).defaultBranchOnly, false);
   });
@@ -63,7 +60,6 @@ describe("names and options", () => {
 
   it("a file named __proto__ is a path like any other: written as text or bytes, and deleted, in an object or as pairs; prototype names aren't options", async () => {
     const repo = new Repository(memorySql());
-    // As a host gets it: JSON.parse makes `__proto__` an own key.
     const as = (json: string) => commitInput(JSON.parse(json));
 
     await repo.init({ defaultBranch: "main" });
@@ -74,7 +70,6 @@ describe("names and options", () => {
     await repo.commit(as('{"changes":{"__proto__":null},"message":"gone"}'));
     assert.equal(await repo.read("main", "__proto__"), null);
     assert.equal(Buffer.from((await repo.read("main", "constructor")) ?? "").toString(), "c");
-    // As pairs, which no transport can lose.
     await repo.commit(as('{"changes":[["__proto__","again"]],"message":"pairs"}'));
     assert.equal(Buffer.from((await repo.read("main", "__proto__")) ?? "").toString(), "again");
     assert.throws(() => commitInput({ changes: [["a"]], message: "m" }), code("INVALID_INPUT"));

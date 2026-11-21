@@ -1,4 +1,3 @@
-// grove-artifacts: Cloudflare Artifacts' rules, for any host of grove-store repositories.
 export { ArtifactsError, type ArtifactsErrorCode, fail, toArtifactsError } from "./errors.js";
 
 export { type Forked, type ForkOutcome, type Made, type NamespaceState, type RepoHost, applyForkPolicy, createRepo, deleteRepo, finishDeletes, forkRepo } from "./flows.js";

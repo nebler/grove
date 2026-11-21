@@ -1,6 +1,3 @@
-// One repository = one Rivet actor: a grove-store Repository on the actor's SQLite. Git's smart
-// HTTP is served from onRequest; the file API, Cloudflare's reads, refs and upkeep are actions;
-// every ref change is broadcast as `branchMoved`.
 import {
   type FileArgs, LIMITS, type ForkPolicy, type LogOpts, applyForkPolicy, checkHash, commitInput, fileArgs, forkPolicy, logOpts, readBlob, readCommit,
   readFile, readLog, readTree, refMoves,
@@ -28,7 +25,6 @@ interface Vars {
   pauseArmed: boolean;
 }
 
-/** The part of the actor's context the helpers below use (inferring it from `repo` is circular). */
 export interface RepoCtx extends UpkeepCtx {
   db: Sql;
   vars: Vars;
@@ -47,7 +43,6 @@ export interface RepoRequestClient {
   };
 }
 
-/** This actor's Repository: one for the actor's life, since its lock keeps gc apart from every request. */
 function repoOf(c: RepoCtx, admission: Admission): Repository {
   if (!c.vars.repo) {
     const log = actorLog(c.key);
@@ -118,7 +113,6 @@ async function handleCloneRequest(
       if (!res.ok || !res.body) throw new Error(`bundle of ${from}: ${res.status} ${(await res.text()).slice(0, ERROR_TEXT_LIMIT)}`);
 
       try {
-        // Reading it stops at the cap, which cancels the source's stream and frees its share.
         await repo.unbundle(res.body, releasePush);
       } catch (e) {
         if (e instanceof LimitError) return new Response(e.message, { status: 413 });
@@ -154,15 +148,12 @@ async function handleGitHttpRequest(
 
     if (push?.moved.length) {
       announce(c, push.moved);
-      // The namespace shows it as lastPushAt, so listing repos wakes none of them. The push
-      // landed whatever this does: a failure costs only a stale lastPushAt.
       await client.namespace.get([ns]).pushed(id, new Date().toISOString())
         .catch((e: Error) => actorLog(c.key).warn("lastPushAt not recorded", { error: e.message }));
     }
 
     return response;
   } finally {
-    // A push that threw, too: what it stored waits in quarantine.
     if (pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c, repo);
   }
 }
@@ -179,9 +170,6 @@ export function repoRequestHandler(admission: Admission) {
     const url = new URL(req.url);
     const [ns = "", id = ""] = c.key;
 
-    // A fork past Rivet's depth is a clone: the new repo (/clone) pulls the source's bundle
-    // (/bundle). Only Rivet's gateway, which takes the engine's token, reaches these paths: the
-    // front door forwards git's paths alone.
     if (url.pathname.endsWith("/bundle")) return handleBundleRequest(repoFor(c));
 
     if (url.pathname.endsWith("/clone")) {
@@ -197,16 +185,11 @@ export function repoActor(admission: Admission) {
   const handleRequest = repoRequestHandler(admission);
 
   return actor({
-    // RivetKit's action timeout (60 s by default) bounds onRequest too. A clone's first read of a
-    // source 16 forks deep goes through the fork chain: planning express's pack took 59 s on the
-    // VPS. Ten minutes, as the namespace's fork action that waits for it.
     options: { actionTimeout: REPO_ACTION_TIMEOUT_MS },
     state: { gcAt: 0, gcDeferrals: 0 },
     createVars: (): Vars => ({ repo: null, pauseArmed: false }),
     db: db({ onMigrate: (d) => new Repository(d).migrate() }),
     onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),
-    // A push or a gc that a crash stopped half-way left objects in quarantine: collected soon, since
-    // a ref move meanwhile may reach some of them, which reads by id miss until gc takes them out of quarantine.
     onWake: async (c) => {
       checkPageCache((await c.db.nativeMetrics?.()) ?? null, actorLog(c.key));
       await gcIfNeeded(c, repoFor(c), GC_SOON_MS);
@@ -229,7 +212,6 @@ export function repoActor(admission: Admission) {
       commit: (c, input: CommitInput) => action(async () => {
         const result = await repoFor(c).commit(commitInput(input));
 
-        // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
         announce(c, [result.moved]);
         await gcIfNeeded(c, repoFor(c));
 
@@ -251,22 +233,16 @@ export function repoActor(admission: Admission) {
       readCommit: (c, oid: string) => action(() => repoFor(c).readCommit(oid)),
       readTree: (c, oid: string) => action(() => repoFor(c).readTree(oid)),
       readBlob: (c, oid: string) => action(() => repoFor(c).readBlob(oid)),
-      // Cloudflare's reads, in its shapes (grove-artifacts reads.ts). This actor is keyed by its
-      // incarnation, so a handle to it never reaches a repo made later under the same name. A
-      // Blob doesn't travel: a blob is its bytes, a file its bytes and their content type.
       artifactsLog: (c, opts?: LogOpts) => action(async () => readLog(repoFor(c), logOpts(opts))),
       artifactsReadCommit: (c, hash: string) => action(async () => readCommit(repoFor(c), checkHash(hash))),
       artifactsReadTree: (c, hash: string) => action(async () => readTree(repoFor(c), checkHash(hash))),
       artifactsReadBlob: (c, hash: string) => action(async () => readBlob(repoFor(c), checkHash(hash))),
       artifactsReadFile: (c, args: FileArgs) => action(async () => readFile(repoFor(c), fileArgs(args))),
-      /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
       gc: (c) => action(() => runGc(c, repoFor(c))),
-      /** A new fork's or clone's last write: its policy (Repository.seal); a gc soon for what a fork holds of its source's dead objects. */
       seal: (c, policy: ForkPolicy) => action(async () => {
         await applyForkPolicy(repoFor(c), forkPolicy(policy));
         await gcIfNeeded(c, repoFor(c), GC_SOON_MS);
       }),
-      /** Test runs only (GROVE_TEST_HOOKS=1): this repo's next push pauses after its first object batch. */
       armPause: (c) => action(async () => {
         if (!testHooksOn) throw new Error("test hooks are off");
 
