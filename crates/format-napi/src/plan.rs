@@ -287,14 +287,38 @@ mod tests {
 
     #[test]
     fn a_plan_wait_step_drops_previous_handed_buffer_capacity() {
-        use grove_format::object::ObjectType;
-        use grove_format::walk::{Found, Limits, Select, SelectStep};
+        use grove_format::walk::{Found, Limits, Page, Read, Select, SelectStep};
 
+        let commit = format!(
+            "tree {}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nm\n",
+            std::str::from_utf8(&B.hex()).unwrap()
+        );
         let mut select = Select::new(&[A], &[], false, Limits { max_bytes: 1 << 20 }).unwrap();
 
-        assert!(matches!(select.step(400), Ok(SelectStep::Look(_))));
-        select.answer(A, Found::Unread(ObjectType::Blob)).unwrap();
-        assert!(matches!(select.step(400), Ok(SelectStep::Done)));
+        loop {
+            match select.step(400).unwrap() {
+                SelectStep::Expand(_) => select.page(Page::Last(&[A])).unwrap(),
+                SelectStep::TagRefs => select.page(Page::Last(&[])).unwrap(),
+                SelectStep::Look(ids)
+                | SelectStep::Commits(ids)
+                | SelectStep::Trees(ids)
+                | SelectStep::Tags(ids) => {
+                    for id in ids.to_vec() {
+                        let found = if id == A {
+                            Found::Body(Read::Commit, commit.as_bytes())
+                        } else if id == B {
+                            Found::Body(Read::Tree, b"")
+                        } else {
+                            Found::Missing
+                        };
+
+                        select.answer(id, found).unwrap();
+                    }
+                }
+                SelectStep::Wait => panic!("unexpected wait"),
+                SelectStep::Done => break,
+            }
+        }
 
         let mut w = Planning {
             plan: select.plan(false).unwrap(),
@@ -303,7 +327,7 @@ mod tests {
 
         assert_eq!(plan_step(&mut w, 400), Ok("bases"));
         assert!(
-            matches!(&w.handed, Handed::Ids(v) if v.len() == ID_HEX_LEN && v.capacity() == ID_HEX_LEN)
+            matches!(&w.handed, Handed::Ids(v) if v.len() == 2 * ID_HEX_LEN && v.capacity() == 2 * ID_HEX_LEN)
         );
         assert_eq!(plan_step(&mut w, 400), Ok("wait"));
         assert!(matches!(&w.handed, Handed::Nothing));

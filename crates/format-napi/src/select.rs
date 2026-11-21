@@ -333,7 +333,7 @@ mod tests {
             handed: Vec::new(),
         };
 
-        assert_eq!(select_step(&mut w, 400), Ok("look"));
+        assert_eq!(select_step(&mut w, 400), Ok("expand"));
         assert_eq!(
             (w.handed.len(), w.handed.capacity()),
             (ID_HEX_LEN, ID_HEX_LEN)
