@@ -159,7 +159,7 @@ export const selectsOf =
 
     return {
       step: (maxIds) => rustCall(() => walk.step(maxIds)),
-      ids: () => rustCall(() => walk.ids()),
+      ids: () => rustCall(() => walk.ids(true)),
       answer: (answers) => rustCall(() => walk.answer(answers)),
       page: (ids, last) => rustCall(() => walk.page(ids, last)),
       work: () => rustCall(() => walk.work()),
@@ -169,8 +169,8 @@ export const selectsOf =
 
         return {
           step: (maxIds) => rustCall(() => plan.step(maxIds)),
-          ids: () => rustCall(() => plan.ids()),
-          entries: () => rustCall(() => plan.entries()),
+          ids: () => rustCall(() => plan.ids(true)),
+          entries: () => rustCall(() => plan.entries(true)),
           answer: (bases) => rustCall(() => plan.answer(bases)),
           objects: () => rustCall(() => plan.objects()),
           deltas: () => rustCall(() => plan.deltas()),

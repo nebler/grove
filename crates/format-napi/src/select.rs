@@ -6,7 +6,7 @@
 //! bases and entries cross is in `index.d.ts`. Beside the core it allocates, fallibly, the ids
 //! decoded for a call, the ids a step hands out, and what it copies out.
 
-use super::bytes::{bytes, copied, read, read_two};
+use super::bytes::{bytes, read, read_two};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Held, Kept, Refusal, refusing};
 use super::plan::PlanWalk;
@@ -89,16 +89,12 @@ impl SelectWalk {
         })
     }
 
-    /// The ids the last step handed out, packed; none after `tagRefs`, `wait` or `done`.
+    /// The ids the last step handed out, packed. Pass `take` to consume the batch.
     #[napi]
-    pub fn ids(&self, env: Env) -> Result<JsTypedArray> {
+    pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let ids = self
-                .kept
-                .call(env, &mut state, |w| Ok(copied(&w.handed)?))?;
-
-            bytes(env, ids)
+            self.kept
+                .packed(env, take.unwrap_or(false), |w| Some(&mut w.handed))
         })
     }
 

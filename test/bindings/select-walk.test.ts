@@ -235,6 +235,8 @@ const name = "napi";
 
         assert.equal(plan.step(4096), "bases");
         assert.deepEqual(unpacked(plan.ids()), selected);
+        assert.deepEqual(unpacked(plan.ids(true)), selected);
+        assert.equal(plan.ids().length, 0);
         assert.deepEqual(thrownBy(() => plan.objects()), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" });
         plan.answer(Buffer.from(selected.map((id) => `${id}${bases.get(id) ?? ID("0")}`).join(""), "latin1"));
 
@@ -244,7 +246,12 @@ const name = "napi";
         for (let ask = plan.step(400); ask !== "done"; ask = plan.step(400)) {
           assert.equal(ask, "send");
 
-          for (const e of Buffer.from(plan.entries()).toString("latin1").match(/.{80}/g) ?? []) entries.push(`${nameOf(e.slice(0, 40))} on ${nameOf(e.slice(40))}`);
+          const batch = plan.entries();
+
+          assert.deepEqual(plan.entries(true), batch);
+          assert.equal(plan.entries().length, 0);
+
+          for (const e of Buffer.from(batch).toString("latin1").match(/.{80}/g) ?? []) entries.push(`${nameOf(e.slice(0, 40))} on ${nameOf(e.slice(40))}`);
         }
 
         plan.close();

@@ -1,10 +1,11 @@
 //! The lifetime of a core reader or walk kept by the addon between calls.
 
 use super::StdResult;
+use super::bytes::{bytes, copied};
 use super::errors::{Fault, thrown};
 use grove_format::pack::IngestError;
 use grove_format::walk::WalkError;
-use napi::{Env, Error, Result};
+use napi::{Env, Error, JsTypedArray, Result};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -125,6 +126,31 @@ impl<W: Held> Kept<W> {
         let called = refusing(state, call);
 
         self.answer_of(env, state, called)
+    }
+
+    /// Gives a batch to a caller that reads it once, or copies it for repeatable reads.
+    pub(super) fn packed(
+        &self,
+        env: Env,
+        take: bool,
+        batch: impl FnOnce(&mut W) -> Option<&mut Vec<u8>>,
+    ) -> Result<JsTypedArray> {
+        let mut state = self.entered(env)?;
+
+        if take {
+            let called = guarded(&mut state, |walk| {
+                let out = batch(walk).map(std::mem::take).unwrap_or_default();
+                bytes(env, out).map_err(Failed::Lost)
+            });
+            return self.answer_of(env, &mut state, called);
+        }
+
+        let out = self.call(env, &mut state, |walk| match batch(walk) {
+            Some(data) => Ok(copied(data)?),
+            None => Ok(Vec::new()),
+        })?;
+
+        bytes(env, out)
     }
 
     pub(super) fn answer_of<T, E: Into<Error>>(

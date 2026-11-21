@@ -4,7 +4,7 @@
 //! it allocates). It is made only by a finished selection's `plan`, which it takes: it has no
 //! constructor, and `new` of its class throws.
 
-use super::bytes::{bytes, copied, read};
+use super::bytes::read;
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Called, Held, Kept, Refusal, State, refusing};
 use super::select::{SelectWalk, Selecting};
@@ -91,32 +91,27 @@ impl PlanWalk {
         })
     }
 
-    /// The ids the last step said `bases` for, packed; none at any other time.
+    /// The ids the last step said `bases` for, packed. Pass `take` to consume the batch.
     #[napi]
-    pub fn ids(&self, env: Env) -> Result<JsTypedArray> {
+    pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let ids = self.kept.call(env, &mut state, |w| match &w.handed {
-                Handed::Ids(ids) => Ok(copied(ids)?),
-                Handed::Nothing | Handed::Entries(_) => Ok(Vec::new()),
-            })?;
-
-            bytes(env, ids)
+            self.kept
+                .packed(env, take.unwrap_or(false), |w| match &mut w.handed {
+                    Handed::Ids(ids) => Some(ids),
+                    Handed::Nothing | Handed::Entries(_) => None,
+                })
         })
     }
 
-    /// The entries the last step said `send` for, packed as the module says; none at any
-    /// other time.
+    /// The entries the last step said `send` for, packed. Pass `take` to consume the batch.
     #[napi]
-    pub fn entries(&self, env: Env) -> Result<JsTypedArray> {
+    pub fn entries(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let entries = self.kept.call(env, &mut state, |w| match &w.handed {
-                Handed::Entries(entries) => Ok(copied(entries)?),
-                Handed::Nothing | Handed::Ids(_) => Ok(Vec::new()),
-            })?;
-
-            bytes(env, entries)
+            self.kept
+                .packed(env, take.unwrap_or(false), |w| match &mut w.handed {
+                    Handed::Entries(entries) => Some(entries),
+                    Handed::Nothing | Handed::Ids(_) => None,
+                })
         })
     }
 
