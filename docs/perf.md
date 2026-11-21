@@ -380,7 +380,7 @@ two modes within a round, which do not differ in one direction. The runs are in
 ## Process admission under 15 concurrent max-size pushes (2026-11-21)
 
 `npx tsx packages/store/scripts/admission-memory.ts` on macOS (`darwin` `arm64`), Node `v26.13.1`,
-streaming 15 concurrent 63.01 MiB pushes (336 MiB push worst case under Cloudflare's 64 MiB limit)
+streaming 15 concurrent 63.01 MiB pushes (about 341 MiB push worst case under Cloudflare's 64 MiB limit)
 into 15 separate file-backed `node:sqlite` repositories in a fresh child process per mode.
 `process.resourceUsage().maxRSS` is reported by Node in **KiB** on macOS and Linux (divided by
 1,024 for MiB; verified against `process.memoryUsage().rss` at 49,312 KiB = 48 MiB).

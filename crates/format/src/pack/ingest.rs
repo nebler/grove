@@ -427,6 +427,10 @@ impl Ingest {
     ) -> Result<Batch, IngestError> {
         let mut objects: Vec<Ingested> = Vec::new();
         let mut bytes = 0usize;
+
+        // A step may hand out only the object held back from the last one, and read nothing.
+        reader.check_pack(pack)?;
+
         // The codecs are scratch for this step. An idle reader holds neither.
         let mut decoder = None;
         let mut encoder = None;

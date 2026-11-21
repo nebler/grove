@@ -61,12 +61,15 @@ export function checkAdmissionLimits(limits: Limits): void {
 // A body within MAX_RESERVATION is held in one buffer; a larger one is gathered in parts and then joined, so it is held twice.
 const bodyBytes = (max: number) => (max <= MAX_RESERVATION ? max : 2 * max);
 
+// What the pack reader keeps for each entry of a pack: its place, and the base it is filed under.
+const INDEX_ENTRY_BYTES = 96;
+
 export function worstCase(kind: AdmissionKind, limits: Limits): number {
   checkAdmissionLimits(limits);
 
   switch (kind) {
     case "push":
-      return bodyBytes(limits.maxPushBytes) + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
+      return bodyBytes(limits.maxPushBytes) + limits.maxObjects * INDEX_ENTRY_BYTES + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
     case "fetch":
       return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":

@@ -78,7 +78,14 @@ export function hashObject(kind: ObjectType, data: Uint8Array): string {
 
 /** The object a stored tag points at, from the start of its zlib stream `z` (cut short if `cut`); `"more"` if `z` ends before the tag's first two lines. */
 export function tagTarget(z: Uint8Array, cut: boolean): string | null | "more" {
-  return rustCall(() => addon.tagTarget(z, cut));
+  try {
+    return rustCall(() => addon.tagTarget(z, cut));
+  } catch (e) {
+    // The bytes are the store's own, so a stream that cannot be read is not the client's doing.
+    if (e instanceof InputError) throw new Error(`a stored tag cannot be read: ${e.message}`, { cause: e });
+
+    throw e;
+  }
 }
 
 /** Whether a filesystem reads `name` as `.git`. */

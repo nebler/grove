@@ -130,7 +130,7 @@ export class Db {
     const targets = new Map<string, string | null>();
     const later: typeof items = [];
 
-    // Each tag is charged what is read of it and what may be inflated of it, a small one whole.
+    // Each tag is charged what is read of it and what may be inflated of it.
     const small = (item: { size: number; stored: number }) => item.size <= inputBytes && item.stored <= inputBytes;
 
     for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));

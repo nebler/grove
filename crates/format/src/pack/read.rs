@@ -346,6 +346,11 @@ impl Reader {
         })
     }
 
+    /// [`ReadError::OtherPack`] if `pack` is not the pack checked, for a step that reads none of it.
+    pub(super) fn check_pack(&mut self, pack: &[u8]) -> Result<(), ReadError> {
+        self.sticky(|reader| reader.pack.same(pack).map(|_| ()))
+    }
+
     pub(super) fn next_ingest(
         &mut self,
         pack: &[u8],

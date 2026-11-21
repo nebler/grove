@@ -299,6 +299,38 @@ fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
 }
 
 #[test]
+fn a_step_that_only_hands_out_the_object_held_back_still_refuses_other_bytes() {
+    let (a, b) = (vec![b'a'; 89], vec![b'b'; 189]);
+    let streams = [stored(&a), stored(&b)];
+    let entries: Vec<Entry<'_>> = [&a, &b]
+        .iter()
+        .zip(&streams)
+        .map(|(data, z)| Entry::Whole {
+            id: hash(ObjectType::Blob, data),
+            kind: ObjectType::Blob,
+            size: data.len(),
+            z,
+        })
+        .collect();
+    let pack = write_pack(&entries, false);
+    let mut other = pack.clone();
+
+    other.pop();
+
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+
+    // The budget of 1 hands out the first blob and holds the second back.
+    assert_eq!(
+        ingest.step(&pack, 1).map(|batch| batch.objects.len()),
+        Ok(1)
+    );
+    assert_eq!(
+        ingest.step(&other, 1),
+        Err(IngestError::Read(ReadError::OtherPack))
+    );
+}
+
+#[test]
 fn after_an_error_every_call_returns_it_again() {
     // A thin pack of one delta on "hello", which nobody has.
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];

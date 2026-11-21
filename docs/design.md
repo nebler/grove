@@ -259,14 +259,14 @@ One `Admission` (`packages/store/src/admission.ts`) per process bounds concurren
 across all repositories (`RepositoryOptions.admission`; omitted means no admission control and
 identical execution order). Constructing a `Repository` with an `Admission` requires finite
 `limits.maxPushBytes`, `limits.maxRefBytes` and `limits.maxObjects` so every reservation is an upper
-bound (the pack reader's index, some 60 bytes an object, fits the step and batch share at 50,000
-objects). Each
+bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
-`maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
-(336 MiB under Cloudflare's 64 MiB push limit: the pack is held once, plain or gunzipped, since
+`maxPushBytes + 96 × maxObjects + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
+(about 341 MiB under Cloudflare's 64 MiB push limit: the pack is held once, plain or gunzipped, since
 the reader keeps no copy of it; a limit over 64 MiB counts the body twice, because such a body is
-gathered in parts and then joined); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+gathered in parts and then joined; the 96 bytes an object are the reader's index, 4.6 MiB at
+50,000 objects); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -331,7 +331,7 @@ native memory per recently-pushed actor until it sleeps, outgoing response strea
 decoded 32 MiB RPC messages), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below 880 MiB so one clone fits in the gate and leaves a fetch share free,
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 885 MiB so one clone fits in the gate and leaves a fetch share free,
 or values whose byte count overflows safe integers).
 
 ## Known limits

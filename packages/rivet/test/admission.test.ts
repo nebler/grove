@@ -104,7 +104,7 @@ describe("rivet process admission", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);
 
     assert.equal(DEFAULT_REQUEST_MEMORY_MIB, 3072);
-    assert.equal(minMiB, 880);
+    assert.equal(minMiB, 885);
     assert.equal(requestMemoryBytes(undefined), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes("   "), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes(String(minMiB)), minMiB * 2 ** 20);

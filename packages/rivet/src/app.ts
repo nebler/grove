@@ -7,7 +7,7 @@
 // are the trusted calls of the threat model (docs/design.md). App ids, which users choose, are
 // checked by grove-releases before they name an actor.
 import {
-  type Admission, type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
+  type Admission, BusyError, type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
 } from "grove-store";
 import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
@@ -23,9 +23,10 @@ import { GC_SOON_MS, announce, gcIfNeeded, runGc } from "./upkeep.js";
 export const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
 
 /** The store's errors a caller acts on, by the code they travel under; releases.ts makes them again. */
-export const STORE_ERRORS = { conflict: ConflictError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
+export const STORE_ERRORS = { conflict: ConflictError, busy: BusyError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
 
-export const STORE_CODES = ["conflict", "limit", "invalid_input", "not_found", "read_only"] as const;
+// `busy` before `limit`: a BusyError is a LimitError too, and the first match names it.
+export const STORE_CODES = ["conflict", "busy", "limit", "invalid_input", "not_found", "read_only"] as const;
 
 const codeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
 
