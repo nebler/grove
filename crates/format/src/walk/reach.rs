@@ -495,17 +495,23 @@ impl Reach {
         self.count(self.names.len())?;
         self.follow.clear();
         self.meet.clear();
-        self.seen
-            .budget()
-            .reserve(&mut self.follow, self.names.len())?;
+        let follow = self
+            .names
+            .iter()
+            .filter(|name| name.how == How::Ask)
+            .count();
+        let met = self
+            .names
+            .len()
+            .checked_sub(follow)
+            .ok_or(WalkError::Invariant("more links to follow than names"))?;
+        self.seen.budget().reserve(&mut self.follow, follow)?;
+        self.seen.budget().reserve(&mut self.meet, met)?;
 
         for name in &self.names {
             match name.how {
                 How::Ask => self.follow.push(name.id),
-                How::Meet => {
-                    self.seen.budget().reserve(&mut self.meet, 1)?;
-                    self.meet.push(name.id);
-                }
+                How::Meet => self.meet.push(name.id),
             }
         }
 

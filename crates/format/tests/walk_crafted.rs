@@ -563,6 +563,17 @@ fn wide_tree() -> Vec<u8> {
 }
 
 #[test]
+fn a_wide_tree_only_reserves_a_follow_slot_for_each_directory() {
+    let mut reach = walk(Scope::Everything, &[], T);
+    let body = wide_tree();
+
+    assert_eq!(look(&mut reach, 400), [T]);
+    reach.answer(T, Found::Body(Read::Tree, &body)).unwrap();
+    assert!(reach.bytes() < 400_000, "{}", reach.bytes());
+    assert_eq!(look(&mut reach, 400), [A, B, C]);
+}
+
+#[test]
 fn after_an_error_the_walk_is_broken_and_says_nothing_of_what_it_reached() {
     // The reviewer's case: the tree's names do not fit, and its 3 directories would be lost
     // if the walk then said it was done.
