@@ -8,19 +8,35 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ByteCountOverflow;
+
 pub(super) trait ManagedHandle {
     const CLASS: &'static str;
     const BUSY: Fault = Fault::Busy(Self::CLASS);
     const CLOSED: Fault = Fault::Closed(Self::CLASS);
     const BYTES_NAME: &'static str = "the walk's bytes";
     const POISONED: Fault;
-    fn bytes(&self) -> Option<usize>;
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow>;
 }
 
 pub(super) enum HandleState<W> {
     Open(W),
     Poisoned,
     Closed,
+}
+
+impl<W> HandleState<W> {
+    pub(super) fn take_open_or_poison<T, E>(&mut self) -> StdResult<W, CallOutcome<T, E>> {
+        match std::mem::replace(self, Self::Poisoned) {
+            Self::Open(inner) => Ok(inner),
+            Self::Poisoned => Err(CallOutcome::Poisoned),
+            Self::Closed => {
+                *self = Self::Closed;
+                Err(CallOutcome::Closed)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +94,9 @@ pub(super) struct HandleCell<W> {
 }
 
 impl<W: ManagedHandle> HandleCell<W> {
-    pub(super) fn new(env: Env, walk: W) -> Result<Self> {
+    pub(super) fn new(env: Env, inner: W) -> Result<Self> {
         let cell = Self {
-            state: RefCell::new(HandleState::Open(walk)),
+            state: RefCell::new(HandleState::Open(inner)),
             reported_external_bytes: Cell::new(0),
         };
 
@@ -119,14 +135,14 @@ impl<W: ManagedHandle> HandleCell<W> {
         let mut state = self.borrow_mut_or_busy(env)?;
 
         if take {
-            let outcome = run_or_poison(&mut state, |walk| {
-                let out = batch(walk).map(std::mem::take).unwrap_or_default();
+            let outcome = run_or_poison(&mut state, |inner| {
+                let out = batch(inner).map(std::mem::take).unwrap_or_default();
                 into_js_uint8_array(env, out).map_err(CallError::OutputLost)
             });
             return self.finish_call(env, &mut state, outcome);
         }
 
-        let out = self.call(env, &mut state, |walk| match batch(walk) {
+        let out = self.call(env, &mut state, |inner| match batch(inner) {
             Some(data) => Ok(try_copy_bytes(data)?),
             None => Ok(Vec::new()),
         })?;
@@ -190,8 +206,8 @@ impl<W: ManagedHandle> HandleCell<W> {
 
     fn report_external_memory(&self, env: Env, state: &HandleState<W>) -> Result<()> {
         let held = match state {
-            HandleState::Open(walk) => walk.bytes(),
-            HandleState::Poisoned | HandleState::Closed => Some(0),
+            HandleState::Open(inner) => inner.held_bytes(),
+            HandleState::Poisoned | HandleState::Closed => Ok(0),
         };
         let bad = || {
             thrown(
@@ -201,7 +217,10 @@ impl<W: ManagedHandle> HandleCell<W> {
                 },
             )
         };
-        let held = held.and_then(|h| i64::try_from(h).ok()).ok_or_else(bad)?;
+        let held = held
+            .ok()
+            .and_then(|h| i64::try_from(h).ok())
+            .ok_or_else(bad)?;
         let change = held
             .checked_sub(self.reported_external_bytes.get())
             .ok_or_else(bad)?;
@@ -235,24 +254,20 @@ pub(super) fn run_or_poison<W, T, E>(
     state: &mut HandleState<W>,
     call: impl FnOnce(&mut W) -> StdResult<T, CallError<E>>,
 ) -> CallOutcome<T, E> {
-    let mut walk = match std::mem::replace(state, HandleState::Poisoned) {
-        HandleState::Open(walk) => walk,
-        HandleState::Poisoned => return CallOutcome::Poisoned,
-        HandleState::Closed => {
-            *state = HandleState::Closed;
-            return CallOutcome::Closed;
-        }
+    let mut inner = match state.take_open_or_poison() {
+        Ok(inner) => inner,
+        Err(outcome) => return outcome,
     };
     let ran = catch_unwind(AssertUnwindSafe(move || {
-        let result = call(&mut walk);
+        let result = call(&mut inner);
 
-        (walk, result)
+        (inner, result)
     }));
 
     match ran {
-        Ok((walk, result)) => {
+        Ok((inner, result)) => {
             if !matches!(result, Err(CallError::OutputLost(_))) {
-                *state = HandleState::Open(walk);
+                *state = HandleState::Open(inner);
             }
 
             CallOutcome::Returned(result)
@@ -265,5 +280,5 @@ pub(super) fn run_refusable<W, T>(
     state: &mut HandleState<W>,
     call: impl FnOnce(&mut W) -> StdResult<T, Refusal>,
 ) -> CallOutcome<T> {
-    run_or_poison(state, |walk| call(walk).map_err(CallError::Refused))
+    run_or_poison(state, |inner| call(inner).map_err(CallError::Refused))
 }

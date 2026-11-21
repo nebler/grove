@@ -1,7 +1,7 @@
 pub mod bytes;
 pub mod check;
 pub mod errors;
-mod kept;
+mod handle;
 pub mod objects;
 pub mod pack;
 pub mod plan;
@@ -18,7 +18,7 @@ mod tests {
 
     use super::*;
     use crate::errors::Fault;
-    use crate::kept::{CallError, CallOutcome, HandleState, Refusal};
+    use crate::handle::{CallError, CallOutcome, HandleState, Refusal};
     use crate::pack::{ObjectMetadata, object_metadata, run_and_record_charge};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};

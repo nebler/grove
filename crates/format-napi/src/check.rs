@@ -1,6 +1,8 @@
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{Fault, catching_panics, thrown};
-use super::kept::{CallError, HandleCell, ManagedHandle, Refusal, run_or_poison, run_refusable};
+use super::handle::{
+    ByteCountOverflow, CallError, HandleCell, ManagedHandle, Refusal, run_or_poison, run_refusable,
+};
 use super::values::{js_number, key, kind_of, size, special_of};
 use super::walk::{
     Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, object_type_from_byte,
@@ -30,8 +32,8 @@ impl ManagedHandle for Check {
     const BYTES_NAME: &'static str = "the check's bytes";
     const POISONED: Fault = Fault::Poisoned("this CheckWalk panicked before, and was thrown away");
 
-    fn bytes(&self) -> Option<usize> {
-        Some(Check::bytes(self))
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
+        Ok(Check::bytes(self))
     }
 }
 
@@ -468,7 +470,7 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
-    use crate::kept::{CallOutcome, HandleState};
+    use crate::handle::{CallOutcome, HandleState};
     use crate::walk::Answers;
 
     const A: ObjectId = ObjectId([0xa0; 20]);

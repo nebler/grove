@@ -1,6 +1,6 @@
 use super::bytes::{with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{Fault, catching_panics, thrown};
-use super::kept::{HandleCell, ManagedHandle, Refusal, run_refusable};
+use super::handle::{ByteCountOverflow, HandleCell, ManagedHandle, Refusal, run_refusable};
 use super::plan::PlanWalk;
 use super::values::{js_number, key, size};
 use super::walk::{
@@ -29,8 +29,11 @@ impl ManagedHandle for Selecting {
     const POISONED: Fault = Fault::Poisoned("this SelectWalk panicked before, and was thrown away");
     const CLOSED: Fault = Fault::SelectionTaken;
 
-    fn bytes(&self) -> Option<usize> {
-        self.select.bytes().checked_add(self.handed.capacity())
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
+        self.select
+            .bytes()
+            .checked_add(self.handed.capacity())
+            .ok_or(ByteCountOverflow)
     }
 }
 
@@ -252,7 +255,7 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
-    use crate::kept::{CallError, CallOutcome, HandleState};
+    use crate::handle::{CallError, CallOutcome, HandleState};
     use crate::walk::Answers;
     use grove_format::object::{ObjectId, ObjectType};
 
@@ -339,7 +342,7 @@ mod tests {
         let core = w.select.bytes();
 
         w.handed = Vec::with_capacity(400 * ID_HEX_LEN);
-        assert_eq!(w.bytes(), Some(core + 400 * ID_HEX_LEN));
+        assert_eq!(w.held_bytes(), Ok(core + 400 * ID_HEX_LEN));
     }
 
     #[test]

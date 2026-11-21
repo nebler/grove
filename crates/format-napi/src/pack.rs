@@ -1,7 +1,9 @@
 use super::StdResult;
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
 use super::errors::{Fault, catching_panics, thrown};
-use super::kept::{CallError, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal};
+use super::handle::{
+    ByteCountOverflow, CallError, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal,
+};
 use super::values::{index, js_number, js_size, key, kind_of, whole};
 use super::walk::ID_HEX_LEN;
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
@@ -32,8 +34,8 @@ impl ManagedHandle for Ingest {
     const POISONED: Fault =
         Fault::Poisoned("this PackIngest panicked or lost a batch before, and was thrown away");
 
-    fn bytes(&self) -> Option<usize> {
-        Ingest::bytes(self)
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
+        Ingest::bytes(self).ok_or(ByteCountOverflow)
     }
 }
 
@@ -204,7 +206,7 @@ pub(super) fn run_and_record_charge<T, E>(
     charged: &mut u64,
     call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<E>>,
 ) -> CallOutcome<T, E> {
-    super::kept::run_or_poison(state, |ingest| {
+    super::handle::run_or_poison(state, |ingest| {
         let result = call(ingest);
 
         *charged = ingest.charged();

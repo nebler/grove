@@ -1,6 +1,8 @@
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
 use super::errors::{Fault, catching_panics, thrown};
-use super::kept::{CallError, HandleCell, ManagedHandle, Refusal, run_or_poison};
+use super::handle::{
+    ByteCountOverflow, CallError, HandleCell, ManagedHandle, Refusal, run_or_poison,
+};
 use super::values::{js_number, key, size};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
@@ -61,8 +63,8 @@ impl ManagedHandle for Reach {
         "this ReachWalk panicked or lost the ids it handed out before, and was thrown away",
     );
 
-    fn bytes(&self) -> Option<usize> {
-        Some(Reach::bytes(self))
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
+        Ok(Reach::bytes(self))
     }
 }
 
@@ -482,7 +484,7 @@ mod tests {
 
     use super::*;
     use crate::bytes::try_copy_bytes;
-    use crate::kept::{CallOutcome, HandleState};
+    use crate::handle::{CallOutcome, HandleState};
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);

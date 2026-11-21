@@ -1,6 +1,8 @@
 use super::bytes::with_borrowed_bytes;
 use super::errors::{Fault, catching_panics, thrown};
-use super::kept::{CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal, run_refusable};
+use super::handle::{
+    ByteCountOverflow, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal, run_refusable,
+};
 use super::select::{SelectWalk, Selecting};
 use super::values::{js_number, js_size, key, size};
 use super::walk::{ID_HEX_LEN, hex_of, valid_hex};
@@ -37,13 +39,16 @@ impl ManagedHandle for Planning {
     const CLASS: &'static str = "PlanWalk";
     const POISONED: Fault = Fault::Poisoned("this PlanWalk panicked before, and was thrown away");
 
-    fn bytes(&self) -> Option<usize> {
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
         let handed = match &self.handed {
             Handed::Nothing => 0,
             Handed::Ids(v) | Handed::Entries(v) => v.capacity(),
         };
 
-        self.plan.bytes().checked_add(handed)
+        self.plan
+            .bytes()
+            .checked_add(handed)
+            .ok_or(ByteCountOverflow)
     }
 }
 
@@ -159,13 +164,9 @@ impl ObjectFinalize for PlanWalk {
 }
 
 fn planned(state: &mut HandleState<Selecting>, thin: bool) -> CallOutcome<Plan> {
-    let walk = match std::mem::replace(state, HandleState::Poisoned) {
-        HandleState::Open(walk) => walk,
-        HandleState::Poisoned => return CallOutcome::Poisoned,
-        HandleState::Closed => {
-            *state = HandleState::Closed;
-            return CallOutcome::Closed;
-        }
+    let walk = match state.take_open_or_poison() {
+        Ok(walk) => walk,
+        Err(outcome) => return outcome,
     };
 
     if let Err(e) = walk.select.selected() {
