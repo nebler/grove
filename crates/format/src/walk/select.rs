@@ -21,7 +21,7 @@ pub struct Select {
     handed: usize,
     unanswered: usize,
     next: Vec<ObjectId>,
-    roots: Vec<ObjectId>,
+    trees_to_send_from: Vec<ObjectId>,
     send_order: Vec<ObjectId>,
     tagged: Vec<ObjectId>,
     tag_levels: usize,
@@ -124,7 +124,7 @@ impl Select {
             handed: 0,
             unanswered: 0,
             next: Vec::new(),
-            roots: Vec::new(),
+            trees_to_send_from: Vec::new(),
             send_order: Vec::new(),
             tagged: Vec::new(),
             tag_levels: 0,
@@ -433,8 +433,10 @@ impl Select {
             g.unset(r, LISTED)?;
         }
 
+        let no_common_commit_yet = !h.any_had;
+
         self.next.clear();
-        self.phase = if !h.any_had && !self.level.is_empty() {
+        self.phase = if no_common_commit_yet && !self.level.is_empty() {
             Phase::Expand { asked: false }
         } else {
             Phase::Round
@@ -444,7 +446,22 @@ impl Select {
     }
 
     fn end_history(&mut self) -> Result<(), WalkError> {
+        self.refuse_an_absent_want_the_client_lacks()?;
+        self.send_what_the_wants_met_and_gather_the_border()?;
+        self.queue_the_border_commits_and_their_trees()?;
+
         let (g, h) = (&mut self.graph, &mut self.history);
+
+        g.count(h.met.len())?;
+        std::mem::replace(h, History::new()).free(g.budget())?;
+        g.forget_ids()?;
+        self.phase = Phase::Border;
+
+        Ok(())
+    }
+
+    fn refuse_an_absent_want_the_client_lacks(&self) -> Result<(), WalkError> {
+        let (g, h) = (&self.graph, &self.history);
 
         for &a in &h.absent {
             if !g.flags(a)?.has(HAD) {
@@ -452,8 +469,15 @@ impl Select {
             }
         }
 
-        h.stack.clear();
-        self.roots.clear();
+        Ok(())
+    }
+
+    fn send_what_the_wants_met_and_gather_the_border(&mut self) -> Result<(), WalkError> {
+        let (g, h) = (&mut self.graph, &mut self.history);
+        let border = &mut h.stack;
+
+        border.clear();
+        self.trees_to_send_from.clear();
 
         for &o in &h.met {
             let flags = g.flags(o)?;
@@ -462,9 +486,12 @@ impl Select {
                 continue;
             }
 
-            if !flags.has(COMMIT_READ) && flags.kind() == Some(ObjectType::Tree) {
-                g.budget().reserve(&mut self.roots, 1)?;
-                self.roots.push(g.id(o)?);
+            let a_tree_a_want_names =
+                !flags.has(COMMIT_READ) && flags.kind() == Some(ObjectType::Tree);
+
+            if a_tree_a_want_names {
+                g.budget().reserve(&mut self.trees_to_send_from, 1)?;
+                self.trees_to_send_from.push(g.id(o)?);
                 continue;
             }
 
@@ -478,39 +505,41 @@ impl Select {
 
             let record = record(&h.commits, g, o)?;
 
-            g.budget().reserve(&mut self.roots, 1)?;
-            self.roots.push(record.tree);
+            g.budget().reserve(&mut self.trees_to_send_from, 1)?;
+            self.trees_to_send_from.push(record.tree);
 
             for &p in parents(&h.parents, record)? {
                 let flags = g.flags(p)?;
 
                 if flags.has(HAD) && !flags.has(BORDER) {
                     g.set(p, BORDER)?;
-                    g.budget().reserve(&mut h.stack, 1)?;
-                    h.stack.push(p);
+                    g.budget().reserve(border, 1)?;
+                    border.push(p);
                 }
             }
         }
 
+        Ok(())
+    }
+
+    fn queue_the_border_commits_and_their_trees(&mut self) -> Result<(), WalkError> {
+        let (g, h) = (&mut self.graph, &self.history);
+        let border = &h.stack;
+
         self.level.clear();
         self.next.clear();
 
-        for &c in &h.stack {
-            if !g.flags(c)?.has(COMMIT_READ) {
-                g.budget().reserve(&mut self.level, 1)?;
-                self.level.push(g.id(c)?);
-            } else {
+        for &c in border {
+            if g.flags(c)?.has(COMMIT_READ) {
                 let tree = record(&h.commits, g, c)?.tree;
 
                 g.budget().reserve(&mut self.next, 1)?;
                 self.next.push(tree);
+            } else {
+                g.budget().reserve(&mut self.level, 1)?;
+                self.level.push(g.id(c)?);
             }
         }
-
-        g.count(h.met.len())?;
-        std::mem::replace(h, History::new()).free(g.budget())?;
-        g.forget_ids()?;
-        self.phase = Phase::Border;
 
         Ok(())
     }
@@ -542,10 +571,10 @@ impl Select {
     fn begin_trees_to_send(&mut self) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
-        g.meet(&self.roots)?;
+        g.meet(&self.trees_to_send_from)?;
         self.level.clear();
 
-        for t in &self.roots {
+        for t in &self.trees_to_send_from {
             let rank = g.rank(t)?;
 
             g.named(*t, rank, NamedAs::Tree)?;
@@ -557,7 +586,8 @@ impl Select {
             }
         }
 
-        g.budget().free(std::mem::take(&mut self.roots))?;
+        g.budget()
+            .free(std::mem::take(&mut self.trees_to_send_from))?;
         self.next.clear();
         self.phase = Phase::Trees(TreeWalk::ToSend);
 
