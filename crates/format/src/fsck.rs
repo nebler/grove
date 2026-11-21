@@ -292,10 +292,6 @@ impl crate::CodedError for FsckError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        matches!(self, Self::ScratchTooLarge { .. })
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::NulInHeader { .. }

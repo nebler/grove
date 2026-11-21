@@ -261,12 +261,6 @@ impl crate::CodedError for IngestError {
         }
     }
 
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::Read(error) => error.is_limit(),
-            Self::Deflate { .. } | Self::OutOfMemory { .. } => false,
-        }
-    }
     fn blame(&self) -> crate::Blame {
         match self {
             Self::Read(error) => crate::CodedError::blame(error),

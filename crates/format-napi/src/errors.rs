@@ -116,10 +116,6 @@ impl CodedError for Fault {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        false
-    }
-
     // A value the store should not have passed (a number, a type's or a special file's name), a
     // reader it should not call, or memory it could not give: its own.
     fn blame(&self) -> Blame {

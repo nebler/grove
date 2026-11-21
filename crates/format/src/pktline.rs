@@ -117,19 +117,6 @@ impl crate::CodedError for PktError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::TooMuch { .. } | Self::TooManyLines { .. } => true,
-            Self::TooLong { .. }
-            | Self::BadPacketSize { .. }
-            | Self::BadLength { .. }
-            | Self::Truncated { .. }
-            | Self::LineTooLong { .. }
-            | Self::OutOfMemory
-            | Self::Invariant(_) => false,
-        }
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::BadLength { .. } | Self::Truncated { .. } | Self::LineTooLong { .. } => {
