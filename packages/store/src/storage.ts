@@ -2,6 +2,7 @@
 // is also its body in a packfile; the delta it was pushed as is kept beside it, so the packs we
 // send can reuse it.
 import { type Db, type Tx, putParents } from "./db.js";
+import { InputError } from "./errors.js";
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
@@ -56,7 +57,16 @@ async function indexParents(d: Db) {
 
   for await (const commit of d.commitsAfter("")) {
     const data = inflate(commit);
-    const ids = asBuffer(rustCall(() => addon.commitParents(data))).toString("latin1");
+    let ids: string;
+
+    try {
+      ids = asBuffer(rustCall(() => addon.commitParents(data))).toString("latin1");
+    } catch (e) {
+      // Older pushes could publish commits whose parent lines the strict reader refuses.
+      if (e instanceof InputError) continue;
+
+      throw e;
+    }
 
     if (ids.length === 0) await putParents(d, [[commit.oid, ""]]);
 

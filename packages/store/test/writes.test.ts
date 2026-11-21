@@ -12,7 +12,7 @@ import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { newRepo, push, source, text } from "./repos.js";
+import { newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 describe("writes", () => {
@@ -268,6 +268,29 @@ describe("writes", () => {
     for (const changes of [{ a: null, "a/c": "y" }, { "a/c": "y", a: null }, { 1: null, "1/c": "y" }]) {
       await assert.rejects(repo.commit({ changes, message: "both" }), /deleted and .* written under it/);
     }
+  });
+
+  it("opens an older store and indexes its valid commits even if one published commit has an invalid parent", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "valid" });
+    const tree = (await repo.readCommit(commit))?.tree;
+
+    assert.ok(tree);
+    const invalid = await stored(sql, "commit", Buffer.from(`tree ${tree}\nparent invalid\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nold\n`));
+
+    await sql.execute("DELETE FROM quarantine WHERE oid = ?", invalid);
+    await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/legacy', ?)", invalid);
+    await sql.execute("DELETE FROM parents");
+    await sql.execute("CREATE TRIGGER quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END");
+
+    const reopened = new Repository(sql);
+
+    await reopened.migrate();
+    await reopened.migrate();
+    assert.equal(await reopened.resolve("legacy"), invalid);
+    assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row })), [{ oid: commit, parent: "" }]);
+    assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
   });
 
   it("migrate drops the tables older code kept (read pins), and the repository still fetches", async () => {
