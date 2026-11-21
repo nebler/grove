@@ -1,11 +1,11 @@
 type Release = () => void;
 
 export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
-  let ended: Promise<void> | undefined;
+  let cleanupPromise: Promise<void> | undefined;
 
   const finish = async (failing: boolean) => {
     try {
-      await (ended ??= Promise.resolve().then(end));
+      await (cleanupPromise ??= Promise.resolve().then(end));
     } catch (e) {
       if (!failing) throw e;
     }
@@ -28,13 +28,13 @@ export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => vo
   const [next, returned, thrown] = [stream.next.bind(stream), stream.return.bind(stream), stream.throw.bind(stream)];
   let state: "unread" | "reading" | "closedUnread" = "unread";
 
-  const ending = async (own: () => Promise<IteratorResult<T>>) => {
+  const ending = async (finishGenerator: () => Promise<IteratorResult<T>>) => {
     if (state === "unread") state = "closedUnread";
 
     let result: IteratorResult<T>;
 
     try {
-      result = await own();
+      result = await finishGenerator();
     } catch (error) {
       if (state === "closedUnread") await finish(true);
 

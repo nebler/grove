@@ -149,6 +149,12 @@ export async function listDir(d: Db, ref: string, path: string): Promise<TreeEnt
   return e?.mode === TREE_MODE ? listTree(d, e.oid) : [];
 }
 
+async function entryReachableByDecodedName(d: Db, tree: string, entry: RawEntry, name: string): Promise<RawEntry | null> {
+  const decodedKey = Buffer.from(name);
+
+  return decodedKey.equals(entry.name) ? entry : entryNamed(d, tree, decodedKey);
+}
+
 export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {
   const out: string[] = [];
   const root = await entryAt(d, ref, dir);
@@ -166,7 +172,7 @@ export async function filePaths(d: Db, ref: string, dir: string): Promise<string
 
       if (Buffer.byteLength(path) > MAX_PATH_BYTES) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH_BYTES} bytes`);
 
-      const child = Buffer.from(name).equals(entry.name) ? entry : await entryNamed(d, tree, Buffer.from(name));
+      const child = await entryReachableByDecodedName(d, tree, entry, name);
 
       if (child?.mode === TREE_MODE) await visit(child.oid, path);
     }

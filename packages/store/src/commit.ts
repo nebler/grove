@@ -32,6 +32,36 @@ const plain = (s: string) => !/[<>\n\0]/.test(s);
 
 const bytesOf = (s: string | Uint8Array, max: number) => (s instanceof Uint8Array || s.length > max ? s.length : Buffer.byteLength(s));
 
+function chargeAuthorAndCommitter(author: Person, charge: (value: string) => void): void {
+  const signers = { author, committer: author };
+
+  for (const signer of [signers.author, signers.committer]) {
+    charge(signer.name);
+    charge(signer.email);
+  }
+}
+
+const parentFirstPathKey = (path: string) => path.replaceAll("/", "\0");
+
+function checkWritesDoNotOverlapChanges(changes: CommitInput["changes"]): void {
+  const paths = Object.entries(changes).map(([path, content]) => ({ key: parentFirstPathKey(path), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+  const above: typeof paths = [];
+
+  for (const p of paths) {
+    while (above.length && !p.key.startsWith(`${above.at(-1)?.key}\0`)) above.pop();
+
+    const a = above.at(-1);
+
+    if (a && p.written) {
+      const [x, y] = [a.key.replaceAll("\0", "/"), p.key.replaceAll("\0", "/")];
+
+      throw new InputError(a.written ? `${x} and ${y}: a path can't be a file and a directory at once` : `${x} is deleted and ${y} written under it: a path can't be both`);
+    }
+
+    above.push(p);
+  }
+}
+
 export function checkCommit(c: CommitInput, limits: Limits) {
   if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
 
@@ -43,7 +73,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
     if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes / 2 ** 20} MiB of a push`);
   };
 
-  for (const s of c.author ? [c.author.name, c.author.email, c.author.name, c.author.email] : []) hold(s);
+  if (c.author) chargeAuthorAndCommitter(c.author, hold);
 
   hold(c.message);
 
@@ -65,22 +95,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
     if (content !== null) hold(content);
   }
 
-  const paths = Object.entries(c.changes).map(([path, content]) => ({ key: path.replaceAll("/", "\0"), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
-  const above: typeof paths = [];
-
-  for (const p of paths) {
-    while (above.length && !p.key.startsWith(`${above.at(-1)?.key}\0`)) above.pop();
-
-    const a = above.at(-1);
-
-    if (a && p.written) {
-      const [x, y] = [a.key.replaceAll("\0", "/"), p.key.replaceAll("\0", "/")];
-
-      throw new InputError(a.written ? `${x} and ${y}: a path can't be a file and a directory at once` : `${x} is deleted and ${y} written under it: a path can't be both`);
-    }
-
-    above.push(p);
-  }
+  checkWritesDoNotOverlapChanges(c.changes);
 }
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };

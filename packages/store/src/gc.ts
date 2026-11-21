@@ -41,7 +41,8 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   }
 }
 
-const ID_BYTES = 20;
+const PACKED_SHA1_BYTES = 20;
+const PLAN_PAGE_OVERHEAD_BYTES = 256;
 
 type DeadPage = { oids: Buffer; sizes: Float64Array };
 
@@ -59,13 +60,13 @@ class GcPlan {
 
     const dead = side === "dead";
 
-    this.#bytes += rows.length * (ID_BYTES + (dead ? 8 : 0)) + 256;
+    this.#bytes += rows.length * (PACKED_SHA1_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES;
 
     if (this.#bytes > this.maxBytes) throw new LimitError(`gc's pending changes are over ${this.maxBytes / 2 ** 20} MiB`);
 
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
-    if (oids.length !== rows.length * ID_BYTES) throw new Error("the gc plan contains an invalid object id");
+    if (oids.length !== rows.length * PACKED_SHA1_BYTES) throw new Error("the gc plan contains an invalid object id");
 
     if (dead) {
       this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) });
@@ -77,7 +78,7 @@ class GcPlan {
 function ids(packed: Buffer): string[] {
   const out: string[] = [];
 
-  for (let at = 0; at < packed.length; at += ID_BYTES) out.push(packed.toString("hex", at, at + ID_BYTES));
+  for (let at = 0; at < packed.length; at += PACKED_SHA1_BYTES) out.push(packed.toString("hex", at, at + PACKED_SHA1_BYTES));
 
   return out;
 }
@@ -126,7 +127,7 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
 
   for (const { oids, sizes } of dead) {
     for (const [i, n] of sizes.entries()) {
-      const at = i * ID_BYTES;
+      const at = i * PACKED_SHA1_BYTES;
 
       if (batch.length && (size + n > GC_DELETE_BATCH_BYTES || batch.length >= GC_DELETE_BATCH_ROWS)) {
         yield batch;
@@ -135,7 +136,7 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
         size = 0;
       }
 
-      batch.push(oids.toString("hex", at, at + ID_BYTES));
+      batch.push(oids.toString("hex", at, at + PACKED_SHA1_BYTES));
       size += n;
     }
   }

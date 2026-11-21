@@ -1,3 +1,4 @@
+import { OID_HEX_BYTES } from "./format/walk-wire.js";
 import { MAX_REF_NAME_BYTES } from "./limits.js";
 import { type PushedObjects, publish, storeOf } from "./connected.js";
 import type { Tx } from "./db.js";
@@ -25,6 +26,7 @@ export interface RefChange {
 
 export type RefResult = { name: string; ok: true; change: RefChange } | { name: string; ok: false; reason: string };
 
+const REF_UPDATE_FIXED_BYTES = 2 * OID_HEX_BYTES + "  ".length;
 const OID = /^[0-9a-f]{40}$/;
 
 export const isOid = (s: string) => s.length === 40 && OID.test(s);
@@ -35,7 +37,7 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
   for (const m of moves) {
     for (const oid of [m.expect, m.to]) if (oid !== null && !isOid(oid)) throw new InputError(`not an object id: ${oid.slice(0, 100)}`);
 
-    n += 82 + (m.name.length > MAX_REF_NAME_BYTES ? MAX_REF_NAME_BYTES + 1 : Buffer.byteLength(m.name));
+    n += REF_UPDATE_FIXED_BYTES + (m.name.length > MAX_REF_NAME_BYTES ? MAX_REF_NAME_BYTES + 1 : Buffer.byteLength(m.name));
 
     if (n > maxBytes) throw new LimitError(`ref updates over ${maxBytes / 1024} KiB`);
   }
