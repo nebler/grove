@@ -171,8 +171,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
    commit or tag of the wants' history, an object the wants reach that is missing, an id trees
    name both as a file and as a directory) refuses the fetch; what it only uses to send less
-   (a commit at the border of what the client has that is missing or is no commit, a tag
-   include-tag might add whose header does not parse) makes it send more instead.
+   (a commit at the border of what the client has, or a tree of the client's, that is missing or
+   is not what its name says) makes it send more instead. A tag include-tag might add whose
+   header does not parse is left out, and the fetch goes on.
 
 **Fork**
 1. `forkRepo` (grove-artifacts `flows.ts`) records the make in the namespace: a new incarnation id
