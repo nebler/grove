@@ -171,3 +171,5 @@ export interface PlanWalk {
   work(): number;
   close(): void;
 }
+
+export {};

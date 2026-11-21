@@ -83,7 +83,7 @@ Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust neve
 
 Each retained handle (`PackIngest`, `ReachWalk`, `CheckWalk`, `SelectWalk`, `PlanWalk`) is in one of three states: open, poisoned, or closed (`close()` frees it immediately; a later call throws `napi.closed`, except `PackIngest.charged()`). Methods hold a `RefCell` borrow for their full duration so re-entrant calls (e.g. from a getter or setter) throw `napi.busy` without changing state. A panic inside a core call or an output that could not be handed back to JavaScript (lost batch or step IDs) poisons the handle so subsequent calls throw `napi.poisoned` (closing a poisoned handle still succeeds).
 
-Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed IDs to look up (`answer()`), `"wait"` (until outstanding IDs are answered), or `"done"` (`reached()`/`mark()`); `CheckWalk` takes `root()` and steps through packed IDs, `"wait"`, `"special"` (`specials()`, then `kept()` or `judge()` for each special file), and `"settled"` (`refusal()`, `checked()`, `parentCount()`, `parents()`, `reached()`); `SelectWalk` returns a lookup name (`"look"`, `"expand"`, `"commits"`, `"trees"`, `"tags"` with `ids()`, or `"tagRefs"` with `page()`), `"wait"`, or `"done"` (transferring ownership to `plan(thin)`); `PlanWalk` returns `"bases"` (`ids()` + `answer()`), `"wait"`, `"send"` (`entries()`), or `"done"`. Calling result queries out of order throws `walk.unsettled` (`CheckWalk`) or `walk.unfinished` (`ReachWalk`/`SelectWalk`), and driving any walk after a fatal walk error throws `walk.broken`.
+Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed IDs to look up (`answer()`), `"wait"` (until outstanding IDs are answered), or `"done"` (`reached()`/`mark()`); `CheckWalk` takes `root()` and steps through packed IDs, `"wait"`, `"special"` (`specials()`, then `kept()` or `judge()` for each special file), and `"settled"` (`refusal()`, `checked()`, `parentCount()`, `parents()`, `reached()`); `SelectWalk` returns a lookup name (`"look"`, `"expand"`, `"commits"`, `"trees"`, `"tags"` with `ids()`, or `"tagRefs"` with `page()`), `"wait"`, or `"done"` (transferring ownership to `plan(thin)`); `PlanWalk` returns `"bases"` (`ids()` + `answer()`), `"wait"`, `"send"` (`entries()`), or `"done"`. Calling result queries out of order throws `walk.unsettled` (`CheckWalk`) or `walk.unfinished` (`ReachWalk`/`SelectWalk`), and driving any walk after a fatal walk error throws `walk.broken`. A step's batch (`ids()`, `entries()`) lasts until the next step: read without an argument it is copied and can be read again; read with `true` it is handed over without a copy and the handle keeps none.
 
 ## Checks
 
@@ -158,7 +158,7 @@ Every core error carries `blame` (`CodedError`):
 - Past `pktline.too_many_lines`: the meter's items refusal.
 - Unknown or missing v2 command (`request.unknown_command`, `request.no_command`): 400.
 - An ls-refs' prefixes borrow from the request: `refsWanted` reads the request again within the same bound against all stored ref names packed with NUL separators and returns a flag byte per ref.
-- `advertisement` takes HEAD and the refs packed as `crates/format-napi/index.js` specifies; `sideband` writes a chunk's packets in one buffer.
+- `advertisement` takes HEAD and the refs packed as "Addon wire formats and safety contracts" above gives them; `sideband` writes a chunk's packets in one buffer.
 
 ### A fetch's walk (`format/reached.ts`)
 
