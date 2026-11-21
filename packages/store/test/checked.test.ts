@@ -18,7 +18,7 @@ import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { migrate } from "../src/storage.js";
 import { Git } from "./oracle.js";
 import { meterOf } from "./repos.js";
-import { forkSql, memorySql } from "./sqlite.js";
+import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
@@ -425,6 +425,53 @@ describe("a push's check", () => {
 });
 
 describe("the check past its memory", () => {
+  for (const example of [
+    { name: "malformed parents are refused before indexing", parents: "malformed", budget: 4096, reason: "commit <id>: bad parent line" },
+    { name: "repeated parents over the walk budget are refused before indexing", parents: "repeated", budget: 1024, reason: "the walk would hold over 1024 bytes" },
+    { name: "distinct parents over the walk budget are refused before indexing", parents: "distinct", budget: 1024, reason: "the walk would hold over 1024 bytes" },
+    { name: "repeated parents within the walk budget produce one row", parents: "repeated", budget: 16_384, reason: null },
+  ]) {
+    it(example.name, async () => {
+      const o = new Objects();
+      const tree = o.tree([], "out");
+      const parent = o.commit(tree, [], "out");
+
+      const parents = Array.from({ length: 64 }, (_, i) => {
+        if (example.parents === "distinct") return o.commit(tree, [], "out", `parent ${i}\n`);
+
+        return example.parents === "malformed" ? "invalid" : parent;
+      });
+
+      const tip = o.commit(tree, parents);
+      const { sql, pushed } = await database(o);
+      const initial = process.memoryUsage().heapUsed;
+      let peak = initial;
+      let inserts = 0;
+
+      const watched = spied(sql, (q) => {
+        peak = Math.max(peak, process.memoryUsage().heapUsed);
+
+        if (q.startsWith("INSERT OR IGNORE INTO parents")) inserts++;
+      });
+
+      const check = rustChecks(checksOf(addon), () => {}, example.budget);
+      const result = await runOn(watched, pushed, [branch("main", tip)], check);
+      const rows = (await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row }));
+
+      assert.equal(result.threw, null);
+
+      if (example.reason === null) {
+        assert.deepEqual(told(result), ["refs/heads/main ok"]);
+        assert.deepEqual([rows, inserts], [[{ oid: tip, parent }], 1]);
+      } else {
+        assert.deepEqual(told(result), [`refs/heads/main ${example.reason}`]);
+        assert.deepEqual([rows, inserts], [[], 0]);
+      }
+
+      assert.ok(peak - initial < 8 << 20, `heap grew by ${peak - initial} bytes`);
+    });
+  }
+
   it("refuses as a limit and publishes nothing", async () => {
     const o = new Objects();
     const tree = o.tree(Array.from({ length: 300 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
