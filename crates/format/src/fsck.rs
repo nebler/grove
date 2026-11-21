@@ -571,7 +571,7 @@ fn order<'a>(
     tree: &[u8],
     a: &RawEntry<'a>,
     b: &RawEntry<'a>,
-    candidates: &mut Vec<&'a [u8]>,
+    files: &mut FilesThatMayComeBackAsDirectories<'a>,
     max_scratch: usize,
 ) -> Result<Order, FsckError> {
     let common = a.name.len().min(b.name.len());
@@ -598,38 +598,9 @@ fn order<'a>(
     let (c1, c2) = (after(a), after(b));
 
     if c1 == 0 && less_than_slash(c2) {
-        if candidates.capacity() == 0 {
-            let from_b = tree
-                .get(b.offset..)
-                .ok_or(FsckError::Invariant("an entry past its tree"))?;
-
-            let room = raw_entries(from_b).count();
-            let too_large = FsckError::ScratchTooLarge { max: max_scratch };
-
-            if room
-                .checked_mul(size_of::<&[u8]>())
-                .is_none_or(|bytes| bytes > max_scratch)
-            {
-                return Err(too_large);
-            }
-
-            candidates
-                .try_reserve_exact(room)
-                .map_err(|_| FsckError::OutOfMemory)?;
-        }
-
-        push_candidate(candidates, a.name)?;
-    } else if c2 == b'/' && less_than_slash(c1) {
-        while let Some(file) = candidates.pop() {
-            match b.name.strip_prefix(file) {
-                Some([]) => return Ok(Order::Duplicate),
-                Some([c, ..]) if less_than_slash(*c) => {
-                    push_candidate(candidates, file)?;
-                    break;
-                }
-                Some(_) | None => {}
-            }
-        }
+        files.keep(tree, b, a.name, max_scratch)?;
+    } else if c2 == b'/' && less_than_slash(c1) && files.one_is_named_as(b.name)? {
+        return Ok(Order::Duplicate);
     }
 
     Ok(if c1 < c2 {
@@ -639,13 +610,75 @@ fn order<'a>(
     })
 }
 
-fn push_candidate<'a>(candidates: &mut Vec<&'a [u8]>, name: &'a [u8]) -> Result<(), FsckError> {
-    candidates
-        .try_reserve(1)
-        .map_err(|_| FsckError::OutOfMemory)?;
-    candidates.push(name);
+struct FilesThatMayComeBackAsDirectories<'a> {
+    names: Vec<&'a [u8]>,
+}
 
-    Ok(())
+impl<'a> FilesThatMayComeBackAsDirectories<'a> {
+    fn new() -> Self {
+        Self { names: Vec::new() }
+    }
+
+    fn keep(
+        &mut self,
+        tree: &[u8],
+        next: &RawEntry<'_>,
+        name: &'a [u8],
+        max_scratch: usize,
+    ) -> Result<(), FsckError> {
+        if self.names.capacity() == 0 {
+            self.reserve_one_for_each_entry_left(tree, next, max_scratch)?;
+        }
+
+        self.push(name)
+    }
+
+    fn reserve_one_for_each_entry_left(
+        &mut self,
+        tree: &[u8],
+        next: &RawEntry<'_>,
+        max_scratch: usize,
+    ) -> Result<(), FsckError> {
+        let left = tree
+            .get(next.offset..)
+            .ok_or(FsckError::Invariant("an entry past its tree"))?;
+        let room = raw_entries(left).count();
+
+        if room
+            .checked_mul(size_of::<&[u8]>())
+            .is_none_or(|bytes| bytes > max_scratch)
+        {
+            return Err(FsckError::ScratchTooLarge { max: max_scratch });
+        }
+
+        self.names
+            .try_reserve_exact(room)
+            .map_err(|_| FsckError::OutOfMemory)
+    }
+
+    fn one_is_named_as(&mut self, directory: &'a [u8]) -> Result<bool, FsckError> {
+        while let Some(file) = self.names.pop() {
+            match directory.strip_prefix(file) {
+                Some([]) => return Ok(true),
+                Some([c, ..]) if less_than_slash(*c) => {
+                    self.push(file)?;
+                    break;
+                }
+                Some(_) | None => {}
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn push(&mut self, name: &'a [u8]) -> Result<(), FsckError> {
+        self.names
+            .try_reserve(1)
+            .map_err(|_| FsckError::OutOfMemory)?;
+        self.names.push(name);
+
+        Ok(())
+    }
 }
 
 fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
@@ -657,7 +690,7 @@ fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
 
 fn check_tree(data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     let mut previous: Option<RawEntry<'_>> = None;
-    let mut candidates = Vec::new();
+    let mut files = FilesThatMayComeBackAsDirectories::new();
 
     for entry in raw_entries(data) {
         let entry = entry?;
@@ -666,7 +699,7 @@ fn check_tree(data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
         check_entry(&entry)?;
 
         if let Some(before) = &previous {
-            match order(data, before, &entry, &mut candidates, max_scratch)? {
+            match order(data, before, &entry, &mut files, max_scratch)? {
                 Order::Sorted => {}
                 Order::Duplicate => return Err(FsckError::DuplicateEntry { offset }),
                 Order::Unsorted if named_before(data, &entry) => {
