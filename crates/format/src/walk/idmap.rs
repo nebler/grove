@@ -36,6 +36,10 @@ const RATIO: usize = 4;
 /// fewer than 64 ids has none.
 const MAX_FANOUT_BITS: u32 = 16;
 
+/// A run's fan-out table has a place for each eight ids, and so at least eight places.
+const IDS_PER_PLACE_BITS: u32 = 3;
+const MIN_FANOUT_BITS: u32 = 3;
+
 /// An id and the number the map keeps with it: 24 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slot {
@@ -116,10 +120,9 @@ impl Run {
 
 /// How many first bits a run of `len` ids is indexed by: 0 for no table.
 fn fanout_bits(len: usize) -> u32 {
-    // 64 ids or more: at least 3 bits.
     len.checked_ilog2()
-        .and_then(|log| log.checked_sub(3))
-        .filter(|&bits| bits >= 3)
+        .and_then(|log| log.checked_sub(IDS_PER_PLACE_BITS))
+        .filter(|&bits| bits >= MIN_FANOUT_BITS)
         .map_or(0, |bits| bits.min(MAX_FANOUT_BITS))
 }
 

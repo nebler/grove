@@ -43,6 +43,9 @@ use super::{FsckError, Special};
 /// The largest `.gitmodules` grove reads.
 const GITMODULES_BYTES: usize = 1 << 20;
 
+/// The longest key of a submodule's that is checked: a longer one is some other key.
+const LONGEST_KEY: usize = b"update".len();
+
 /// git's `ATTR_MAX_LINE_LENGTH`: an attribute line must be shorter.
 const ATTR_LINE: usize = 2048;
 
@@ -280,8 +283,7 @@ fn key_value(
     keep: bool,
     value: &mut Vec<u8>,
 ) -> Result<KeyLine, FsckError> {
-    // The longest key checked is 6 bytes: a longer one is some other key, and is not kept.
-    let mut name = [0u8; 6];
+    let mut name = [0u8; LONGEST_KEY];
     let mut len = 0usize;
     let mut longer = false;
     let mut c = first;
@@ -292,7 +294,7 @@ fn key_value(
                 *slot = c.to_ascii_lowercase();
                 len = len
                     .checked_add(1)
-                    .ok_or(FsckError::Invariant("a key of 6 bytes"))?;
+                    .ok_or(FsckError::Invariant("a key past the longest"))?;
             }
             None => longer = true,
         }

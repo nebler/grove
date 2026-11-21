@@ -45,6 +45,9 @@ pub use names::{is_dot_git, is_dot_gitattributes, is_dot_gitmodules};
 use crate::object::{ObjectId, ObjectType, SUBMODULE_MODE, TREE_MODE};
 use std::fmt;
 
+/// The most digits a date may have: without a leading zero, 20 are at least 10^19, past
+/// the 2^63 git allows.
+const MAX_DATE_DIGITS: usize = 19;
 /// The mode of a symbolic link.
 const LINK_MODE: &[u8] = b"120000";
 
@@ -573,8 +576,7 @@ fn check_date(when: &[u8], offset: usize) -> Result<(), FsckError> {
         return Err(FsckError::ZeroPaddedDate { offset });
     }
 
-    // Without a leading zero, 20 digits or more are at least 10^19, past 2^63.
-    let seconds = (digits.len() <= 19)
+    let seconds = (digits.len() <= MAX_DATE_DIGITS)
         .then(|| {
             digits.iter().try_fold(0u64, |n, &d| {
                 n.checked_mul(10)?
