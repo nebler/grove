@@ -14,6 +14,7 @@ import { code, repoOf, setup, withSource } from "./fake-host.js";
 it("migrates existing and new token stores to an ordered repository lookup", async () => {
   const sql = memorySql();
   const ns = new Namespace(sql);
+
   const plan = () => sql.execute<{ detail: string }>(
     "EXPLAIN QUERY PLAN SELECT id, scope FROM tokens WHERE repo_id = ? ORDER BY created_at, id", "repo");
 

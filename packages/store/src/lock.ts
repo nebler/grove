@@ -35,6 +35,7 @@ export class Lock {
       const grace = graceMs > 0 ? setTimeout(() => {
         w.yielding = false;
       }, graceMs) : undefined;
+
       const timer = ms === Infinity ? undefined : setTimeout(() => {
         const i = this.#queue.indexOf(w);
 

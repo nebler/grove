@@ -191,8 +191,7 @@ it("preserves a limit refusal when making the plan consumes the selection", asyn
   const { commit } = await repo.commit({ changes, message: "a deep tree" });
   const select = rustSelected(selectsOf(addon), () => {}, { maxBytes: 310_000 });
 
-  await assert.rejects(select(fetchDb(sql), [commit], [], { includeTag: false, thin: false }), (error: unknown) =>
-    error instanceof LimitError && "code" in error && error.code === "walk.too_large");
+  await assert.rejects(select(fetchDb(sql), [commit], [], { includeTag: false, thin: false }), Object.assign(new LimitError("the walk would hold over 310000 bytes"), { code: "walk.too_large" }));
 });
 
 describe("the driver frees its selection and its plan", () => {

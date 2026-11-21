@@ -108,6 +108,7 @@ const text = (b: Uint8Array | undefined) => (b === undefined ? undefined : Buffe
 it("walks release history and nested files with one read of each body", async () => {
   const sql = memorySql();
   let objects = 0;
+
   const repo = new Repository({
     execute: (query, ...params) => {
       if (query.includes("FROM objects")) objects++;
