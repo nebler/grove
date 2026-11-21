@@ -1,6 +1,13 @@
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 
-export const ZERO = "0".repeat(40);
+export type WalkBodyType = Exclude<ObjectType, "blob">;
+
+export const OID_HEX_BYTES = 40;
+export const ZERO = "0".repeat(OID_HEX_BYTES);
+
+const NON_OID_DIGIT = /[^0-9a-f]/;
+
+export const isOid = (id: string) => id.length === OID_HEX_BYTES && !NON_OID_DIGIT.test(id);
 
 const dec = new TextDecoder();
 

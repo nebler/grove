@@ -1,11 +1,10 @@
-import { OID_HEX_BYTES } from "./format/walk-wire.js";
 import { MAX_REF_NAME_BYTES } from "./limits.js";
 import { type PushedObjects, publish, storeOf } from "./connected.js";
 import type { Tx } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
-import { ZERO } from "./format/objects.js";
+import { OID_HEX_BYTES, ZERO, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { markGcNeeded } from "./storage.js";
 
@@ -26,9 +25,6 @@ export interface RefChange {
 export type RefResult = { name: string; ok: true; change: RefChange } | { name: string; ok: false; reason: string };
 
 const REF_UPDATE_FIXED_BYTES = 2 * OID_HEX_BYTES + "  ".length;
-const OID = /^[0-9a-f]{40}$/;
-
-export const isOid = (s: string) => s.length === 40 && OID.test(s);
 
 export function checkMoves(moves: RefMove[], maxBytes: number) {
   let n = 0;

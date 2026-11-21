@@ -7,6 +7,8 @@ import type { Meter } from "./meter.js";
 import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
 
+export const ROOT_COMMIT_PARENT = "";
+
 export interface GitObject {
   type: ObjectType;
   data: Buffer;

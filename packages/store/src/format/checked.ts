@@ -1,10 +1,10 @@
 import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
-import { type Sized, type SizedForCheck } from "../db.js";
+import { ROOT_COMMIT_PARENT, type Sized, type SizedForCheck } from "../db.js";
 import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
-import type { ObjectType } from "./objects.js";
-import { Answers, OID_HEX_BYTES, type WalkBodyType, packIds, unpackIds } from "./walk-wire.js";
+import { OID_HEX_BYTES, type ObjectType, type WalkBodyType } from "./objects.js";
+import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
 export interface Want {
   oid: string;
@@ -70,7 +70,6 @@ function guarded(check: Check): Check {
 
 const SPECIAL_FILE_RECORD_BYTES = OID_HEX_BYTES + 1;
 const GITMODULES_CODE = "m";
-const ROOT_COMMIT_PARENT = "";
 
 interface SpecialVerdict {
   oid: string;

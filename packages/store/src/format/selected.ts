@@ -1,8 +1,9 @@
+import { inflateWalkBody } from "../storage.js";
 import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
-import { type Db } from "../db.js";
+import { type Db, ROOT_COMMIT_PARENT } from "../db.js";
 import { chunks } from "../sql.js";
 import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
-import type { ObjectType } from "./objects.js";
+import { type ObjectType, ZERO, isOid } from "./objects.js";
 import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
 export interface Entry {
@@ -29,9 +30,26 @@ export type PlanWalk = ReturnType<FullSelect["plan"]>;
 
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
 
-const NO_BASE = "0".repeat(40);
+function isIndexedAncestor(row: string): boolean {
+  return row !== ROOT_COMMIT_PARENT && isOid(row);
+}
 
-const ID = /^[0-9a-f]{40}$/;
+function* ancestorPages(rows: Iterable<string>): Generator<{ ids: string[]; last: boolean }> {
+  let page: string[] = [];
+
+  for (const row of rows) {
+    if (!isIndexedAncestor(row)) continue;
+
+    if (page.length === ANCESTOR_PAGE_IDS) {
+      yield { ids: page, last: false };
+      page = [];
+    }
+
+    page.push(row);
+  }
+
+  yield { ids: page, last: true };
+}
 
 async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags", answers: Answers) {
   if (ask === "tagRefs") {
@@ -45,24 +63,7 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const ids = unpackIds(walk.ids());
 
   if (ask === "expand") {
-    let held: string[] = [];
-    let page: string[] = [];
-
-    for (const row of await d.ancestors(ids)) {
-      if (!ID.test(row)) continue;
-
-      page.push(row);
-
-      if (page.length < ANCESTOR_PAGE_IDS) continue;
-
-      if (held.length) walk.page(packIds(held), false);
-
-      [held, page] = [page, []];
-    }
-
-    if (page.length && held.length) walk.page(packIds(held), false);
-
-    walk.page(packIds(page.length ? page : held), true);
+    for (const page of ancestorPages(await d.ancestors(ids))) walk.page(packIds(page.ids), page.last);
 
     return;
   }
@@ -72,8 +73,10 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const answered = new Set<string>();
 
   for await (const o of d.objects(found.filter((s) => read(s.type)))) {
-    answers.storedBody(o);
-    answered.add(o.oid);
+    const { oid, type, data } = inflateWalkBody(o);
+
+    answers.body(oid, type, data);
+    answered.add(oid);
   }
 
   for (const s of found) {
@@ -91,7 +94,7 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
 function entriesOf(packedEntries: Uint8Array): Entry[] {
   const out: Entry[] = [];
 
-  for (const [oid = "", base = ""] of chunks(unpackIds(packedEntries), 2)) out.push({ oid, base: base === NO_BASE ? undefined : base });
+  for (const [oid = "", base = ""] of chunks(unpackIds(packedEntries), 2)) out.push({ oid, base: base === ZERO ? undefined : base });
 
   return out;
 }
@@ -141,7 +144,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         const ids = unpackIds(plan.ids());
         const bases = await d.deltaBases(ids);
 
-        plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? NO_BASE)).join(""), "latin1"));
+        plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? ZERO)).join(""), "latin1"));
       }
 
       const planned: Planned = {

@@ -2,7 +2,7 @@ import { READ_BYTES } from "./limits.js";
 import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
-import { type Commit, type TreeEntry, parseCommit } from "./format/objects.js";
+import { type Commit, OID_HEX_BYTES, type TreeEntry, parseCommit } from "./format/objects.js";
 import { diffTrees } from "./trees.js";
 
 export interface CommitInfo {
@@ -24,7 +24,7 @@ function commitInfo(oid: string, c: Commit): CommitInfo {
 }
 
 function weight(c: Commit): number {
-  return c.message.length + c.author.length + c.committer.length + 40 * (c.parents.length + 1);
+  return c.message.length + c.author.length + c.committer.length + OID_HEX_BYTES * (c.parents.length + 1);
 }
 
 export async function log(d: Db, ref: string, limit: number, skip: number): Promise<CommitInfo[]> {

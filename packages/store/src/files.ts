@@ -1,9 +1,8 @@
 import { MAX_PATH_BYTES, MAX_TAG_CHAIN_DEPTH, READ_BATCH_IDS } from "./limits.js";
 import type { Db } from "./db.js";
 import { InputError, MissingObject, NotFoundError } from "./errors.js";
-import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries } from "./format/objects.js";
+import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, isOid, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
-import { isOid } from "./refs.js";
 import { chunks } from "./sql.js";
 import { fullRef } from "./storage.js";
 

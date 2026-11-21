@@ -1,9 +1,5 @@
 import { FIRST_ANSWER_BUFFER_BYTES, RUN_BYTES } from "../limits.js";
-import type { ObjectType } from "./objects.js";
-import type { StoredObject } from "./pack.js";
-import { decompress } from "./zlib.js";
-
-export const OID_HEX_BYTES = 40;
+import { OID_HEX_BYTES, type ObjectType, type WalkBodyType } from "./objects.js";
 
 export const packIds = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
 
@@ -24,14 +20,6 @@ const HIGH_LENGTH_WORD_OFFSET = ID_AND_CODE_BYTES + 4;
 const UINT32_RANGE = 2 ** 32;
 
 export const OBJECT_TYPE_CODE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
-
-export type WalkBodyType = Exclude<ObjectType, "blob">;
-
-export function inflateWalkBody(object: StoredObject) {
-  if (object.type === "blob") throw new Error(`the walk did not ask for blob body ${object.oid}`);
-
-  return { type: object.type, data: decompress(object.z, object.size) };
-}
 
 export class Answers {
   readonly #walk: { answer(bytes: Uint8Array): void };
@@ -67,12 +55,6 @@ export class Answers {
     const recordStart = this.#reserve(recordBytes);
 
     this.#buffer.write(oid + code + (type === undefined ? "" : OBJECT_TYPE_CODE[type]), recordStart, recordBytes, "latin1");
-  }
-
-  storedBody(object: StoredObject) {
-    const { type, data } = inflateWalkBody(object);
-
-    this.body(object.oid, type, data);
   }
 
   body(oid: string, type: WalkBodyType, data: Buffer) {

@@ -1,7 +1,7 @@
 import { READ_BATCH_IDS } from "./limits.js";
-import { Db, type Tx, insertParentRows } from "./db.js";
+import { Db, ROOT_COMMIT_PARENT, type Tx, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
-import type { ObjectType } from "./format/objects.js";
+import { OID_HEX_BYTES, type ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress, decompress } from "./format/zlib.js";
@@ -35,27 +35,30 @@ async function indexParents(sql: Sql) {
 
   if (!(await d.hasTrigger("quarantine_new"))) return;
 
+  const write = sql.execute.bind(sql);
+  const parentPageBytes = OID_HEX_BYTES * READ_BATCH_IDS;
+
   for await (const commit of d.commitsAfter("")) {
     const data = inflate(commit);
-    let ids: string;
+    let packedParents: string;
 
     try {
-      ids = asBuffer(rustCall(() => addon.commitParents(data))).toString("latin1");
+      packedParents = asBuffer(rustCall(() => addon.commitParents(data))).toString("latin1");
     } catch (e) {
       if (e instanceof InputError) continue;
 
       throw e;
     }
 
-    if (ids.length === 0) await insertParentRows(sql.execute.bind(sql), [[commit.oid, ""]]);
+    if (packedParents.length === 0) await insertParentRows(write, [[commit.oid, ROOT_COMMIT_PARENT]]);
 
-    for (let start = 0; start < ids.length; start += 40 * READ_BATCH_IDS) {
+    for (let start = 0; start < packedParents.length; start += parentPageBytes) {
       const rows: [string, string][] = [];
-      const end = Math.min(ids.length, start + 40 * READ_BATCH_IDS);
+      const end = Math.min(packedParents.length, start + parentPageBytes);
 
-      for (let i = start; i < end; i += 40) rows.push([commit.oid, ids.slice(i, i + 40)]);
+      for (let offset = start; offset < end; offset += OID_HEX_BYTES) rows.push([commit.oid, packedParents.slice(offset, offset + OID_HEX_BYTES)]);
 
-      await insertParentRows(sql.execute.bind(sql), rows);
+      await insertParentRows(write, rows);
     }
   }
 
@@ -78,6 +81,12 @@ export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Pro
 }
 
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);
+
+export function inflateWalkBody(object: StoredObject) {
+  if (object.type === "blob") throw new Error(`the walk did not ask for blob body ${object.oid}`);
+
+  return { oid: object.oid, type: object.type, data: inflate(object) };
+}
 
 export async function setMeta(d: Tx, k: string, v: string) {
   await d.run("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);

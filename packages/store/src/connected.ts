@@ -4,8 +4,7 @@ import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
 import { chunks, marks } from "./sql.js";
-import { inflateWalkBody } from "./format/walk-wire.js";
-import { setMeta } from "./storage.js";
+import { inflateWalkBody, setMeta } from "./storage.js";
 
 export type { Want };
 
@@ -51,7 +50,7 @@ export function storeOf(d: Tx, pushed?: PushedObjects): CheckStore {
     charge: (bytes) => d.meter.charge("bytes", bytes),
     lookUp: (oids) => d.lookUpForCheck(oids),
     async *bodies(items) {
-      for await (const o of d.objects(items)) yield { oid: o.oid, ...inflateWalkBody(o) };
+      for await (const o of d.objects(items)) yield inflateWalkBody(o);
     },
     async verdicts(oids) {
       if (oids.length === 0) return new Map();
