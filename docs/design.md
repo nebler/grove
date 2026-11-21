@@ -232,30 +232,52 @@ in strict FIFO order before reading its body or planning work: push and `unbundl
 (528 MiB under Cloudflare's 64 MiB push limit); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
-the reservation to the pack stream when `send` runs; clone (`/clone` in `grove-rivet`) reserves
-`fetch + push` (800 MiB) all at once before opening the source `/bundle` stream so concurrent
-clones cannot starve each other; `gc` and `defaultBranchOnly` `seal` reserve
+the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
 `GC_WALK_BYTES + PLAN_BYTES` (512 MiB); file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
 (128 MiB); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Every operation acquires
 `Admission` before the repository lock and releases the lock first, never calling `Admission` while
 holding a repository lock, which prevents lock/admission deadlocks. Strict FIFO prevents a steady
 stream of foreground requests from starving `gc`.
 
+**Clones in one process and across two processes:** `/clone` in `grove-rivet` first enters a
+per-process clone gate capped at `budget − fetch` (leaving at least one 272 MiB incoming `/bundle`
+outside active clones), then atomically reserves `fetch + push` (800 MiB) via `Admission.enterSplit`
+as two independent releases, registers a fresh single-use nonce (`x-grove-clone-permit`) mapped to
+the fetch release, and requests `/bundle` from the source. In one process, `/bundle` consumes the
+nonce once and transfers the 272 MiB fetch release to the bundle stream (`heldUntilRead`, freed on
+any stream ending or idle abort), while `/clone` keeps only the 528 MiB push release for `unbundle`;
+unknown, already-used, or post-failure nonces get no free pass and `/bundle` reserves 272 MiB from
+its own `Admission` like any fetch. Across two processes, the remote `/bundle` does not recognize
+the nonce and reserves 272 MiB from the source process's `Admission`; as soon as the `/bundle`
+request settles or fails, the target deletes the nonce and immediately frees its unused 272 MiB
+fetch share, holding only 528 MiB during `unbundle`. Because the clone gate caps local clones at
+`budget − fetch` and `minBudget` requires `clone + fetch` (1,072 MiB under Cloudflare's 64 MiB
+limit), at least one incoming cross-process `/bundle` fits alongside active clones, so two
+processes cloning from each other simultaneously finish cleanly without deadlocking (and any larger
+local waiter queued ahead of an incoming `/bundle`, such as a 10 s push or 15 s gc, leaves the FIFO
+head before the 25 s clone wait expires).
+
 **Guarantee:** the sum of the worst cases of admitted requests never exceeds the process budget,
 every reservation is released once on every ending (success, error, unread return, stream
-cancellation, or idle timeout), and a waiting request is answered within its wait bound: 10 s for
-pushes, fetches, and file-API writes (`REQUEST_WAIT_MS`, plus at most 5 s `DRAIN_DEADLINE_MS` to
-discard a refused body before cancelling it), 25 s for clones (`bundle`, `unbundle`, and
-`defaultBranchOnly` `seal`, derived as 5 s below the 30 s `STREAM_IDLE_MS` idle abort), and for
-`gc` up to 15 s (`GC_WAIT_MS`) for admission followed by up to 15 s (`GC_WAIT_MS`) for the
-repository lock (30 s in all before returning `{ deferred }`). When refused: a push discards its
-body without holding it in memory (bounded by `2 × maxPushBytes` and `DRAIN_DEADLINE_MS`) and
-answers git's report-status `unpack server busy, try again` with no ref moved; a fetch discards its
-body under the same deadline and answers git's `ERR upload-pack: server busy, try again` pkt-line;
-file-API and clone calls throw `BusyError` (a `LimitError` subclass), which `grove-artifacts` maps
-to `UPSTREAM_UNAVAILABLE` (10401) and Rivet's `/bundle` and `/clone` return as HTTP 503 without
-restarting on a new incarnation; `gc` returns `{ deferred: "memory budget" }` so upkeep retries
-later.
+cancellation, body timeout, or idle timeout), and the wait bounds bound the **admission decision**
+(not the whole request, which reads its body, takes the repository lock, and streams its answer
+after admission): 10 s for pushes, fetches, and file-API writes (plus at most 5 s to drain a
+refused body before cancelling it), 25 s for clones (`bundle`, `unbundle`, and `defaultBranchOnly`
+`seal`, 5 s below the 30 s `STREAM_IDLE_MS` idle abort), and for `gc` up to 15 s (`GC_WAIT_MS`) for
+admission followed by up to 15 s (`GC_WAIT_MS`) for the repository lock (30 s before returning
+`{ deferred }`). Once admitted, body reading is also bounded under an `Admission`: a fetch body
+must finish within 10 s total (at most 8 MiB) and a push body allows at most 30 s idle between
+chunks; passing either deadline cancels the reader, releases the reservation, moves no ref, and
+answers HTTP 408 (without an `Admission`, body reads have no added deadline). When refused: a push
+drains its body without holding it in memory up to `2 × maxPushBytes` and at most 5 s, then answers
+git's report-status `unpack server busy, try again` with no ref moved — if the drain is cut short
+by the size cap or the 5 s deadline on a slow link before git finishes uploading its pack, closing
+the connection mid-upload can make git print a transport error instead of that reason; a fetch
+drains its body under the same deadline and answers git's `ERR upload-pack: server busy, try again`
+pkt-line; file-API and clone calls throw `BusyError` (a `LimitError` subclass), which
+`grove-artifacts` maps to `UPSTREAM_UNAVAILABLE` (10401) and Rivet's `/bundle` and `/clone` return
+as HTTP 503 without restarting on a new incarnation; `gc` returns `{ deferred: "memory budget" }`
+so upkeep retries later.
 
 **Outside the budget:** HTTP `GET /info/refs` (the advertisement, including v0/v1 tag peeling),
 direct `Repository` read/lookup calls (`refs`, `resolve`, `peel`, `peelMany`, `have`, `typeOf`,
@@ -267,8 +289,8 @@ native memory per recently-pushed actor until it sleeps, outgoing response strea
 decoded 32 MiB RPC messages), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below the largest single request,
-800 MiB for a clone).
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 1,072 MiB for a clone plus an
+incoming bundle, or values whose byte count overflows safe integers).
 
 ## Known limits
 
