@@ -178,8 +178,8 @@ export class PackIngest {
    */
   constructor(limits: PackLimits, pack: Uint8Array);
   /**
-   * The next objects, until their cost (each one's bytes kept and its size inflated, the copy of a whole commit's, tree's or tag's
-   * bytes handed on, and for a delta's result the buffer it is deflated into) reaches `budget`; an object costing more comes alone.
+   * The next objects, until their cost (each one's bytes kept and its size inflated, and for a delta's result the buffer it is
+   * deflated into) reaches `budget`; an object costing more comes alone.
    * A delta's instructions, held while it is applied, are not in the cost: the per-file limit bounds them.
    */
   step(budget: number): Batch;
