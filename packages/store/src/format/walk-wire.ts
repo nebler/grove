@@ -28,7 +28,7 @@ export const OBJECT_TYPE_CODE: Record<ObjectType, string> = { commit: "c", tree:
 
 export type WalkBodyType = Exclude<ObjectType, "blob">;
 
-export function inflateWalkBody(object: StoredObject): { type: WalkBodyType; data: Buffer } {
+export function inflateWalkBody(object: StoredObject) {
   if (object.type === "blob") throw new Error(`the walk did not ask for blob body ${object.oid}`);
 
   return { type: object.type, data: decompress(object.z, object.size) };

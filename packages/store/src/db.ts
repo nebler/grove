@@ -4,7 +4,7 @@ import type { ObjectType } from "./format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
 import { decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
-import { type Sql, type SqlValue, chunks, marks } from "./sql.js";
+import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
 
 export interface GitObject {
@@ -418,7 +418,7 @@ export class Db {
   }
 }
 
-export async function insertParentRows(execute: (query: string, ...params: SqlValue[]) => Promise<unknown>, rows: [string, string][]): Promise<void> {
+export async function insertParentRows(execute: (query: string, ...params: SqlValue[]) => Promise<Row[] | void>, rows: [string, string][]): Promise<void> {
   if (rows.length) await execute(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());
 }
 
