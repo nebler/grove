@@ -12,19 +12,20 @@ it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", asy
 
   await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }]);
 
-  const alarms = new Map<string, number>();
+  const alarms = new Map<string, { ms: number; action: string }>();
   let next = 0;
 
   const context = {
     state: { gcAt: 0 },
     schedule: {
-      after: async (ms: number) => {
+      after: async (ms: number, action: string) => {
         const id = String(++next);
 
-        alarms.set(id, ms);
+        alarms.set(id, { ms, action });
 
         return id;
       },
+      list: async () => [...alarms].map(([id, { action }]) => ({ id, action })),
       cancel: async (id: string) => alarms.delete(id),
     },
     broadcast: () => {},
@@ -32,5 +33,5 @@ it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", asy
 
   await gcIfNeeded(context, repo, 600_000);
   await gcIfNeeded({ ...context, state: { ...context.state } }, repo, GC_SOON_MS);
-  assert.deepEqual([...alarms], [["2", GC_SOON_MS]]);
+  assert.deepEqual([...alarms], [["2", { ms: GC_SOON_MS, action: "gc" }]]);
 });
