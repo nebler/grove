@@ -366,9 +366,9 @@ or values whose byte count overflows safe integers).
   (docs/perf.md, "Where the memory is");
   RivetKit's response stream holds what the client hasn't read yet, so a 100 MiB pack to a fast client
   grew grove's process by 73 to 109 MiB.
-- **An early refusal can race the upload.** grove answers 413 to an oversized gzipped fetch without
-  reading the rest of its body; through the front door that answer once failed to arrive (one check
-  in two e2e runs).
+- **An early refusal can race the upload.** When a gzipped fetch expands past the limit, grove
+  stops inflating and discards the remaining compressed bytes before answering 413. It still
+  cancels a fetch that exceeds the wire limit or reaches its body deadline.
 - **Deltas** are only the ones pushes brought: grove computes none, so objects that arrived whole (or
   through the file API) are sent whole.
 - **Stricter than git** in a few corners (an uppercase oid, a zero-padded date, file modes other than

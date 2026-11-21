@@ -1,5 +1,6 @@
 import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
@@ -691,18 +692,18 @@ describe("store admission across shared repositories", () => {
   });
 
   for (const encoding of ["plain", "gzip"]) {
-    it(`cancels an oversized admitted ${encoding} fetch without waiting for cancellation`, { timeout: 2000 }, async () => {
+    it(`cancels an admitted ${encoding} fetch over the wire limit without waiting for cancellation`, { timeout: 2000 }, async () => {
       const admission = new Admission(worstCase("fetch", TEST_LIMITS));
       const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
 
       await repo.init({ defaultBranch: "main" });
 
-      const oversized = Buffer.alloc(NEGOTIATION_BYTES + 1);
+      const oversized = encoding === "gzip" ? gzipSync(randomBytes(NEGOTIATION_BYTES + 1)) : Buffer.alloc(NEGOTIATION_BYTES + 1);
       let cancelled = false;
 
       const body = new ReadableStream<Uint8Array>({
         start(ctl) {
-          ctl.enqueue(encoding === "gzip" ? gzipSync(oversized) : oversized);
+          ctl.enqueue(oversized);
         },
         cancel() {
           cancelled = true;
@@ -726,6 +727,40 @@ describe("store admission across shared repositories", () => {
       assert.equal(admission.used, 0);
     });
   }
+
+  it("drains a bounded gzip upload before refusing a fetch that inflates over the limit", { timeout: 2000 }, async () => {
+    const admission = new Admission(worstCase("fetch", TEST_LIMITS));
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const oversized = gzipSync(Buffer.alloc(NEGOTIATION_BYTES + 1));
+    const events: string[] = [];
+
+    const body = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(oversized);
+      },
+      async pull(ctl) {
+        await pause(100);
+        ctl.enqueue(Buffer.from("a tail gunzip would reject"));
+        ctl.close();
+        events.push("body ended");
+      },
+      cancel() {
+        events.push("body cancelled");
+      },
+    });
+
+    // SAFETY: Node supports duplex: "half" for streaming request bodies.
+    const request = new Request("http://x/r.git/git-upload-pack", {
+      method: "POST", headers: { "content-encoding": "gzip" }, body, duplex: "half",
+    } as RequestInit);
+
+    const { response } = await gitHttp(repo, request, RW);
+
+    assert.deepEqual([response.status, events, admission.used], [413, ["body ended"], 0]);
+  });
 
   it("times out an admitted push whose total body time exceeds the deadline while chunks keep arriving", { timeout: 2000 }, async () => {
     const admission = new Admission(worstCase("push", TEST_LIMITS), { pushBodyMs: 45, pushIdleMs: 500 });

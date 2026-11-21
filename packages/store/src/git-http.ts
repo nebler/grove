@@ -136,10 +136,10 @@ interface BodyDeadline {
 }
 
 async function* timedBody(
-  body: ReadableStream<Uint8Array>, deadline: BodyDeadline, signal?: AbortSignal,
+  body: ReadableStream<Uint8Array>, deadline: BodyDeadline | undefined, signal?: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
   const reader = body.getReader();
-  const endAt = performance.now() + deadline.totalMs;
+  const endAt = deadline ? performance.now() + deadline.totalMs : Infinity;
 
   const cancel = () => {
     void reader.cancel().catch(() => undefined);
@@ -151,17 +151,7 @@ async function* timedBody(
 
   try {
     while (true) {
-      const waitMs = Math.min(endAt - performance.now(), deadline.idleMs ?? Infinity);
-
-      if (waitMs <= 0) throw new BodyTimeoutError("request body timed out");
-
-      let timer: NodeJS.Timeout | undefined;
-      const pending = reader.read();
-
-      const chunk = await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
-        timer = setTimeout(() => reject(new BodyTimeoutError("request body timed out")), waitMs);
-        pending.then(resolve, reject);
-      }).finally(() => clearTimeout(timer));
+      const chunk = deadline ? await readBefore(reader, Math.min(endAt - performance.now(), deadline.idleMs ?? Infinity)) : await reader.read();
 
       if (chunk.done) {
         ended = true;
@@ -178,6 +168,18 @@ async function* timedBody(
 
     reader.releaseLock();
   }
+}
+
+async function readBefore(reader: ReadableStreamDefaultReader<Uint8Array>, waitMs: number): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (waitMs <= 0) throw new BodyTimeoutError("request body timed out");
+
+  let timer: NodeJS.Timeout | undefined;
+  const pending = reader.read();
+
+  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    timer = setTimeout(() => reject(new BodyTimeoutError("request body timed out")), waitMs);
+    pending.then(resolve, reject);
+  }).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -214,60 +216,85 @@ async function readBody(req: Request, max: number, drain: boolean, deadline?: Bo
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
 async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): Promise<Body> {
+  if (!req.body) throw new InputError("the body isn't gzip: it is empty");
+
   const parts = new BodyBytes(max);
-  let wire = 0;
-  let out = 0;
-  let tooLarge = false;
+  const cancelInput = new AbortController();
+  const chunks = timedBody(req.body, deadline, cancelInput.signal);
+  let compressedBytes = 0;
+  let inflatedBytes = 0;
+  let inflatedOverLimit = false;
+  let timedOut: BodyTimeoutError | undefined;
 
-  const body = req.body;
+  const readCompressed = async () => {
+    try {
+      const next = await chunks.next();
 
-  if (!body) throw new InputError("the body isn't gzip: it is empty");
+      if (next.done) return undefined;
+
+      const fit = Math.min(next.value.length, max - compressedBytes);
+
+      compressedBytes += next.value.length;
+
+      return next.value.subarray(0, fit);
+    } catch (error) {
+      if (error instanceof BodyTimeoutError) timedOut = error;
+
+      throw error;
+    }
+  };
+
+  let reading: ReturnType<typeof readCompressed> | undefined;
 
   try {
     await pipeline(
-      // The pipeline can stop while a read is pending, before the iterator can reach its finally.
-      deadline ? (options?: { signal: AbortSignal }) => timedBody(body, deadline, options?.signal) : body,
-      // Past the limit on the wire the stream is ended, not failed: gunzip then hands on what
-      // the bytes within the limit make before it fails for being cut short.
-      async function* (src: AsyncIterable<Uint8Array>) {
-        for await (const c of src) {
-          const fit = Math.min(c.length, max - wire);
+      async function* (options?: { signal: AbortSignal }) {
+        options?.signal.addEventListener("abort", () => {
+          if (!inflatedOverLimit) cancelInput.abort();
+        }, { once: true });
 
-          wire += c.length;
+        while (!inflatedOverLimit && compressedBytes <= max) {
+          reading = readCompressed();
 
-          if (fit) yield c.subarray(0, fit);
+          const chunk = await reading;
 
-          if (fit < c.length) {
-            tooLarge = true;
+          if (chunk === undefined || inflatedOverLimit) return;
 
-            return;
-          }
+          if (chunk.length) yield chunk;
         }
       },
       createGunzip(),
       async (gunzipped: AsyncIterable<Buffer>) => {
-        for await (const c of gunzipped) {
-          const fit = Math.min(c.length, max - out);
+        for await (const chunk of gunzipped) {
+          const fit = Math.min(chunk.length, max - inflatedBytes);
 
-          out += c.length;
+          inflatedBytes += chunk.length;
 
-          if (fit) parts.append(c.subarray(0, fit));
+          if (fit) parts.append(chunk.subarray(0, fit));
 
-          if (fit < c.length) throw new LimitError("body over the limit");
+          if (fit < chunk.length) {
+            inflatedOverLimit = true;
+            throw new LimitError("body over the limit");
+          }
         }
       },
     );
-  } catch (e) {
-    if (e instanceof BodyTimeoutError) throw e;
+  } catch (error) {
+    if (timedOut) throw timedOut;
 
-    // What was gunzipped within the limit is kept, as a plain body's is: a push's commands come
-    // first, so the refusal can still name its refs.
-    if (tooLarge || e instanceof LimitError) return { body: parts.bytes(), tooLarge: true };
+    if (inflatedOverLimit) {
+      await reading;
 
-    throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
+      while (compressedBytes <= max && await readCompressed() !== undefined) {}
+    } else if (compressedBytes <= max) {
+      throw new InputError(`the body isn't gzip: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } finally {
+    cancelInput.abort();
+    await chunks.return(undefined);
   }
 
-  return { body: parts.bytes(), tooLarge };
+  return { body: parts.bytes(), tooLarge: inflatedOverLimit || compressedBytes > max };
 }
 
 // Fetch.
