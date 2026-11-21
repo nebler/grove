@@ -544,6 +544,7 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
 
   const before = await dump(sql);
   const pageLengths: number[] = [];
+
   const measured: Sql = {
     execute: async <R extends Row>(query: string, ...params: SqlValue[]): Promise<R[]> => {
       const rows = await sql.execute<R>(query, ...params);

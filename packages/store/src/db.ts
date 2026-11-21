@@ -121,6 +121,7 @@ export class Db {
 
     // The inline prefixes together must fit before SQLite returns their bodies.
     const inline = this.meter.left("bytes") >= inputBytes * oids.length;
+
     const items = await this.#sql.execute<{ oid: string; size: number; stored: number; zh: string | null }>(`SELECT oid, size, length(z) AS stored,
       CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS zh FROM objects
       WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`, Number(inline), inputBytes, ...oids);
@@ -134,6 +135,7 @@ export class Db {
     for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));
 
     const deferred = items.filter((item) => item.zh === null);
+
     const heads = deferred.length ? await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
       FROM objects WHERE oid IN (${marks(deferred.length)})`, inputBytes, ...deferred.map((item) => item.oid)) : [];
 
@@ -141,17 +143,21 @@ export class Db {
 
     for (const item of items) {
       const head = item.zh ?? byId.get(item.oid);
+
+      if (head === undefined) {
+        targets.set(item.oid, null);
+        continue;
+      }
+
       const partial = item.stored > inputBytes;
-      const data = head === undefined ? undefined : Buffer.from(head, "hex");
-      const prefix = !data ? Buffer.alloc(0)
-        : small(item) ? decompress(data, item.size).subarray(0, outputBytes)
-        : await inflatePrefix(data, outputBytes, partial);
+      const data = Buffer.from(head, "hex");
+      const prefix = small(item) ? decompress(data, item.size).subarray(0, outputBytes) : await inflatePrefix(data, outputBytes, partial);
       const target = tagTarget(prefix);
 
       targets.set(item.oid, target);
 
       // Deflate can spend more input than usual on its headers or on empty blocks.
-      if (target === null && head !== undefined && partial && prefix.length < outputBytes) later.push(item);
+      if (target === null && partial && prefix.length < outputBytes) later.push(item);
     }
 
     for await (const item of this.#objects(later, (i) => i.stored)) {

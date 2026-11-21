@@ -69,6 +69,7 @@ async function checkedMoves(objects: [keyof typeof PACK_KIND, Buffer][], moves: 
   const checks = rustChecks(checksOf(addon), (n) => {
     work += n;
   });
+
   const measured = await counted(() => dbOf(sql, meter).transaction((tx) => moveRefs(tx, moves, pushed, checks)));
 
   return { ...measured, work };
@@ -241,6 +242,7 @@ describe("work per byte of hostile input", () => {
         const reach = rustReached(walksOf(addon), (n) => {
           work += n;
         });
+
         const db = dbOf(sql, fetchMeter());
 
         // The have and the want are the refs themselves, so each walk reads just the two refs.
@@ -345,6 +347,7 @@ describe("work per byte of hostile input", () => {
         const mark = rustMark(walksOf(addon), (n) => {
           work += n;
         });
+
         const { value, blocks } = await counted(() => collectGarbage(sql, silent, mark));
 
         // The deleted branch's commit, its tree and its file.
