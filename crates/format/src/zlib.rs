@@ -116,12 +116,12 @@ pub struct Inflated {
 /// [`ZlibError::WrongSize`] for a stream that ends short of `size`, and
 /// [`ZlibError::Corrupt`] or [`ZlibError::Truncated`] for one that cannot be read to its end.
 pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
-    inflate_from(input, size, FIRST_CHUNK)
+    inflate_from(input, size, FIRST_CHUNK, size.saturating_add(1))
 }
 
 /// Inflates, as [`inflate`] does, a stream that [`measure`] or [`inflate`] has already found to
 /// make exactly `size` bytes, a size the caller has checked against its limit: its output is
-/// allocated at once, `size + 1` bytes, rather than grown from 1 MiB. Grown, an object of 32
+/// allocated at once, exactly `size` bytes, rather than grown from 1 MiB. Grown, an object of 32
 /// MiB costs 63 MiB of allocations of six sizes, which an allocator may keep resident after they
 /// are freed; at once, one of the object's own size, which the next object of that size reuses.
 ///
@@ -129,14 +129,16 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
 ///
 /// As [`inflate`]'s: a stream that does not make `size` bytes is refused all the same.
 pub fn inflate_sized(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
-    inflate_from(input, size, usize::MAX)
+    inflate_from(input, size, size, size)
 }
 
-/// [`inflate`], with the output allocated `first` bytes at first, at most `size + 1`.
-fn inflate_from(input: &[u8], size: usize, first: usize) -> Result<Inflated, ZlibError> {
-    // One byte more than `size`, so that a stream that makes too much is caught by having made
-    // that byte, not by guessing from what is left of the input.
-    let room = size.saturating_add(1);
+/// [`inflate`], with the output allocated at most `first` bytes at first and `room` in all.
+fn inflate_from(
+    input: &[u8],
+    size: usize,
+    first: usize,
+    room: usize,
+) -> Result<Inflated, ZlibError> {
     let mut out = Vec::new();
     let mut z = Decompress::new(true);
 
@@ -150,12 +152,16 @@ fn inflate_from(input: &[u8], size: usize, first: usize) -> Result<Inflated, Zli
             .ok_or(ZlibError::Invariant)?;
         // It writes into `out`'s spare room and lengthens it by what it made: nothing is
         // zeroed first.
-        let status = z
-            .decompress_vec(rest, &mut out, FlushDecompress::None)
-            .map_err(|_| ZlibError::Corrupt)?;
+        let status = if out.len() == size {
+            // The trailer may still be unread. Catch an excess byte without growing the output.
+            z.decompress(rest, &mut [0], FlushDecompress::None)
+        } else {
+            z.decompress_vec(rest, &mut out, FlushDecompress::None)
+        }
+        .map_err(|_| ZlibError::Corrupt)?;
         let made = out.len();
 
-        if made > size {
+        if made > size || z.total_out() > u64::try_from(size).map_err(|_| ZlibError::Invariant)? {
             return Err(ZlibError::TooLarge { size });
         }
 
@@ -169,7 +175,7 @@ fn inflate_from(input: &[u8], size: usize, first: usize) -> Result<Inflated, Zli
             return Ok(Inflated { data: out, used });
         }
 
-        if made == out.capacity() {
+        if made == out.capacity() && made < size {
             // The output is full and the stream goes on: give it twice the room, up to `room`.
             reserve(&mut out, room.min(made.saturating_mul(2)))?;
         } else if (z.total_in(), z.total_out()) == before {
@@ -466,14 +472,14 @@ mod tests {
     }
 
     #[test]
-    fn inflates_a_stream_of_a_known_size_into_one_allocation_of_that_size_and_one_byte() {
+    fn inflates_a_stream_of_a_known_size_into_one_allocation_of_that_size() {
         let data = vec![5u8; 3 << 20];
         let z = deflated(&data);
         let inflated = inflate_sized(&z, data.len()).unwrap();
 
         assert_eq!(
             (inflated.data.capacity(), inflated.used),
-            ((3 << 20) + 1, z.len())
+            (3 << 20, z.len())
         );
         assert_eq!(inflated.data, data);
         assert_eq!(inflate_sized(&z, 10), Err(ZlibError::TooLarge { size: 10 }));

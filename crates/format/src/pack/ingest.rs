@@ -24,9 +24,8 @@
 //! objects of the batch it returns, whose cost ([`Ingested::bytes`]) comes to at most the budget
 //! unless the batch is one object alone; and it holds at most one object back for the next
 //! step, when it did not fit the batch. An object's cost is what making it held: its bytes kept
-//! and its size inflated, which the step made whether it keeps it or not; for a commit, a tree
-//! or a tag that came whole, its size once more, the copy of its bytes it hands on; and for a
-//! delta's result, the buffer [`zlib::deflate`] writes it into, of `zlib::deflate_bound` of
+//! and its size inflated, including bodies the step drops. For a delta's result it also counts
+//! the buffer [`zlib::deflate`] writes it into, of `zlib::deflate_bound` of
 //! its size, held while the step copies the stream out of it and then freed. One thing a step
 //! holds is not charged to it: while a delta is applied, its instructions inflated, the entry's
 //! size, are held beside the base and the result, and freed once the result is made. A valid
@@ -173,31 +172,22 @@ impl Content {
 }
 
 impl Ingested {
-    /// What it costs a batch: its compressed bytes, its delta's, and its size inflated, twice
-    /// for a commit, a tree or a tag that came whole, and for a delta's result the buffer it was
-    /// deflated into. The step made the inflated bytes of every object, a blob's too, which it
-    /// then dropped, so a blob that inflates far beyond its stream costs what inflating it did.
-    /// A whole entry inflates into an allocation one byte larger than the object
-    /// (`zlib::inflate_sized`), so a commit's, a tree's or a tag's bytes, which are handed on,
-    /// are copied once more to one of their own size. A delta's result is deflated into one
-    /// allocation of `zlib::deflate_bound` of its size, from which its stream is copied to one of
-    /// its own length: while it is copied, the step holds the object, that buffer and the copy
-    /// at once. Not counted: a delta's instructions inflated, held while the delta is applied and
-    /// freed once its result is made, which the first pass bounded by the per-file limit and
-    /// charged to the read's total (the module doc says why). `None` past the address space,
-    /// which no object reaches.
+    /// What it costs a batch: its compressed bytes, its delta's, and its inflated size.
+    /// Even a blob whose body is dropped costs what inflating it did. A delta's result also
+    /// costs the buffer it was deflated into, held while its stream is copied to exact size.
+    /// The delta's instructions are freed once applied and are charged to the read's total.
+    /// Returns `None` if the sum exceeds the address space.
     pub fn bytes(&self) -> Option<usize> {
         let delta = self.arrival.kept().map_or(0, |d| d.z.len());
-        let (copied, deflating) = match self.arrival {
-            Arrival::Whole => (self.content.data().map_or(0, <[u8]>::len), 0),
-            Arrival::Delta(_) | Arrival::OwnBase => (0, zlib::deflate_bound(self.size)?),
+        let deflating = match self.arrival {
+            Arrival::Whole => 0,
+            Arrival::Delta(_) | Arrival::OwnBase => zlib::deflate_bound(self.size)?,
         };
 
         self.z
             .len()
             .checked_add(delta)?
             .checked_add(self.size)?
-            .checked_add(copied)?
             .checked_add(deflating)
     }
 }
@@ -494,9 +484,9 @@ impl Ingest {
         };
         let content = match kind {
             ObjectType::Blob => Content::Blob,
-            ObjectType::Commit => Content::Commit(exact(data, id)?),
-            ObjectType::Tree => Content::Tree(exact(data, id)?),
-            ObjectType::Tag => Content::Tag(exact(data, id)?),
+            ObjectType::Commit => Content::Commit(data),
+            ObjectType::Tree => Content::Tree(data),
+            ObjectType::Tag => Content::Tag(data),
         };
 
         Ok(Ingested {

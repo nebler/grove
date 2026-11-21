@@ -892,7 +892,7 @@ fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
 
     assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
 
-    // Inflating the delta takes its size and a byte, and its result 1 MiB: the stream, a
+    // Inflating the delta takes its size, and its result 1 MiB: the stream, a
     // little larger than the delta, is the first allocation this large.
     let step = refusing(delta_z, 0, || ingest.step(0));
 
@@ -930,7 +930,7 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
 }
 
 #[test]
-fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
+fn a_whole_commits_body_is_allocated_once() {
     // A commit of 1 MiB of noise: its stream is larger still.
     let data = incompressible(1 << 20);
     let z = deflate(&data).unwrap();
@@ -946,17 +946,10 @@ fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
     );
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    // Let through the commit's inflating (its size and a byte) and the copy of its stream;
-    // refuse the copy of its bytes to an allocation of their own size.
-    let step = refusing(data.len(), 2, || ingest.step(usize::MAX));
+    // Only the body and the stored stream need allocations of 1 MiB or more.
+    let step = refusing(data.len(), 2, || ingest.step(usize::MAX)).unwrap();
 
-    assert_eq!(
-        step,
-        Err(IngestError::OutOfMemory {
-            size: data.len(),
-            id
-        })
-    );
+    assert_eq!(step.objects[0].content, pack::Content::Commit(data));
 }
 
 #[test]
