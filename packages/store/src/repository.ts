@@ -34,7 +34,6 @@ export type GcOutcome = GcResult | { deferred: string };
 // How long gc waits for the requests under way before it answers "deferred": well inside a host's
 // action timeout (RivetKit's default is 60 s), so gc itself has the rest.
 const GC_WAIT_MS = 15_000;
-const GC_GRACE_MS = 14_000;
 
 // A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
 const STREAM_IDLE_MS = 30_000;
@@ -425,11 +424,11 @@ export class Repository {
   }
 
   /**
-   * Collects with exclusive access. New readers can join active requests during the grace
-   * period. In the final second they queue, giving gc a chance to acquire the lock.
+   * Deletes the objects no ref reaches (gc.ts), holding the lock alone: it waits for the requests
+   * under way, and requests that come after wait for it. "Deferred" if the wait passes GC_WAIT_MS.
    */
   async gc(): Promise<GcOutcome> {
-    const release = await this.#lock.alone(GC_WAIT_MS, GC_GRACE_MS);
+    const release = await this.#lock.alone(GC_WAIT_MS);
 
     if (release === null) return { deferred: "requests under way" };
 

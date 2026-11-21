@@ -67,7 +67,7 @@ describe("Repository: crashes and gc", () => {
     }
   });
 
-  it("gc waits for a fetch under way while another request can read", async () => {
+  it("gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed", async () => {
     const repo = await newRepo();
     const { commit: a } = await repo.commit({ changes: { a: "1" }, message: "1" });
     const { commit: gone } = await repo.commit({ branch: "gone", expect: null, changes: { g: "1" }, message: "gone" });
@@ -81,7 +81,7 @@ describe("Repository: crashes and gc", () => {
     const read = repo.read(a, "a").then((r) => (order.push("read"), r));
 
     await new Promise((r) => setImmediate(r));
-    const during = [...order];
+    assert.deepEqual(order, [], "the gc waits for the fetch, the read for the gc");
 
     let objects = 0;
 
@@ -93,58 +93,7 @@ describe("Repository: crashes and gc", () => {
 
     assert.ok("deleted" in done && done.deleted > 0, JSON.stringify(done));
     assert.equal(text(await read), "1");
-    assert.deepEqual([during, order], [["read"], ["read", "gc"]]);
-  });
-
-  it("readers can pass a waiting gc during its grace period and queue when it ends", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const lock = new Lock();
-    const fetch = await lock.share();
-    const order: string[] = [];
-    const gc = lock.alone(1000, 900).then((release) => (order.push("gc"), release));
-    const early = lock.share().then((release) => (order.push("early"), release));
-
-    await Promise.resolve();
-    const during = [...order];
-    assert.deepEqual(during, ["early"]);
-    (await early)();
-
-    t.mock.timers.tick(900);
-    const late = lock.share().then((release) => (order.push("late"), release));
-
-    await Promise.resolve();
-    assert.deepEqual(order, ["early"]);
-    fetch();
-
-    const collect = await gc;
-    assert.ok(collect);
-    collect();
-    (await late)();
-    assert.deepEqual(order, ["early", "gc", "late"]);
-  });
-
-  it("a writer waiting behind gc still queues later reads", async () => {
-    const lock = new Lock();
-    const fetch = await lock.share();
-    const gc = lock.alone(1000, 900);
-    const writer = lock.alone();
-    const order: string[] = [];
-    const read = lock.share().then((release) => (order.push("read"), release));
-
-    await Promise.resolve();
-    assert.deepEqual(order, []);
-    fetch();
-
-    const collect = await gc;
-    assert.ok(collect);
-    collect();
-
-    const write = await writer;
-    assert.ok(write);
-    assert.deepEqual(order, []);
-    write();
-    (await read)();
-    assert.deepEqual(order, ["read"]);
+    assert.deepEqual(order, ["gc", "read"]);
   });
 
   it("a gc that waits longer than its limit for the requests under way gives up and holds nothing", async () => {

@@ -2,14 +2,15 @@
 // take it alone. A lock in memory is enough because a host keeps one Repository per database at
 // a time (an actor, a Durable Object), so every request on the database passes through it.
 //
-// Exclusive operations get the lock in arrival order. During gc's grace period, shares can
-// join the requests already under way unless another exclusive operation is queued.
+// Waiters are served in the order they came: a request that arrives after a waiting gc waits
+// behind it, so a steady stream of requests can't starve gc. A request holds its share from the
+// start of the public method to its end, and never asks for a second one: a second share asked
+// for behind a waiting gc would wait for the gc, which waits for the first share.
 
 type Release = () => void;
 
 interface Waiter {
   alone: boolean;
-  yielding?: boolean;
   grant: (release: Release) => void;
 }
 
@@ -23,25 +24,19 @@ export class Lock {
     return new Promise((grant) => this.#enqueue({ alone: false, grant }));
   }
 
-  /** Waits up to `ms` for exclusive access. During `graceMs`, readers may join active shares. */
-  alone(ms = Infinity, graceMs = 0): Promise<Release | null> {
+  /** Waits up to `ms` to hold the lock alone; resolves with its release, or with null (holding nothing) if it waited longer. */
+  alone(ms = Infinity): Promise<Release | null> {
     return new Promise((resolve) => {
-      const w: Waiter = { alone: true, yielding: graceMs > 0, grant: (release) => {
-        clearTimeout(grace);
+      const w: Waiter = { alone: true, grant: (release) => {
         clearTimeout(timer);
         resolve(release);
       } };
-
-      const grace = graceMs > 0 ? setTimeout(() => {
-        w.yielding = false;
-      }, graceMs) : undefined;
 
       const timer = ms === Infinity ? undefined : setTimeout(() => {
         const i = this.#queue.indexOf(w);
 
         if (i < 0) return;
 
-        clearTimeout(grace);
         this.#queue.splice(i, 1);
         resolve(null);
         // Shares queued behind it may run now.
@@ -57,22 +52,14 @@ export class Lock {
     this.#serve();
   }
 
+  /** Grants the waiters at the head of the queue that can run now. */
   #serve() {
-    while (!this.#alone && this.#queue.length) {
-      let i = 0;
+    while (this.#queue.length) {
+      const w = this.#queue[0];
 
-      if (this.#shares > 0 && this.#queue[0]?.alone) {
-        // A regular writer must never be overtaken by a reader passing gc.
-        if (this.#queue.some((w) => w.alone && !w.yielding)) return;
+      if (w === undefined || this.#alone || (w.alone && this.#shares > 0)) return;
 
-        i = this.#queue.findIndex((w) => !w.alone);
-      }
-
-      const w = this.#queue[i];
-
-      if (w === undefined) return;
-
-      this.#queue.splice(i, 1);
+      this.#queue.shift();
 
       if (w.alone) this.#alone = true;
       else this.#shares++;
