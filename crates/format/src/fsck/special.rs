@@ -24,6 +24,8 @@ pub(super) fn check_len(kind: Special, len: u64) -> Result<(), FsckError> {
 
 const EOF_AS_SIGNED_CHAR: u8 = 0xff;
 
+const BACKSPACE: u8 = 0x08;
+
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn is_space(c: u8) -> bool {
@@ -269,7 +271,7 @@ fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bo
     let mut quote = false;
     let mut comment = false;
     let mut len = 0;
-    let mut trim = 0;
+    let mut trailing_spaces_from: Option<usize> = None;
 
     loop {
         let c = s.next();
@@ -280,9 +282,9 @@ fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bo
             }
 
             if let Some(value) = value
-                && trim != 0
+                && let Some(end) = trailing_spaces_from
             {
-                value.truncate(trim);
+                value.truncate(end);
             }
 
             return Ok(true);
@@ -293,8 +295,8 @@ fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bo
         }
 
         if is_space(c) && !quote {
-            if trim == 0 {
-                trim = len;
+            if trailing_spaces_from.is_none() && len != 0 {
+                trailing_spaces_from = Some(len);
             }
 
             if len != 0 {
@@ -309,14 +311,14 @@ fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bo
             continue;
         }
 
-        trim = 0;
+        trailing_spaces_from = None;
 
         match c {
             b'\\' => {
                 let escaped = match s.next() {
                     b'\n' => continue,
                     b't' => b'\t',
-                    b'b' => 8,
+                    b'b' => BACKSPACE,
                     b'n' => b'\n',
                     c @ (b'\\' | b'"') => c,
                     _ => return Ok(false),
