@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import vm from "node:vm";
 import type { Batch } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api } from "./binding.js";
 
 // git hash-object of "hi", "x" and "".
 const HI = "32f95c0d1244a78b2be1bab8de17906fabb2c4a8";
@@ -48,10 +48,9 @@ function answerOf(call: () => Answer): Answer {
 
 const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
 const wide = { maxPackBytes: 1 << 20, maxObjectBytes: 1 << 20, maxObjects: 1, maxTotalBytes: 1 << 20, maxBaseBytes: 1 << 20 };
-const sharedFault = (name: string) => ({ code: `${name}.shared_buffer`, blame: "host", message: "bytes over a SharedArrayBuffer, which another thread may write, are not read" });
+const sharedFault = { code: "napi.shared_buffer", blame: "host", message: "bytes over a SharedArrayBuffer, which another thread may write, are not read" };
 
-for (const { name, api } of bindings) {
-  describe(`${name}: the bytes of a Uint8Array`, () => {
+describe("napi: the bytes of a Uint8Array", () => {
     /** Every row: [case, the call, the addon's answer]. Each call makes its arguments afresh. */
     const rows = (): [string, () => Answer, Answer][] => {
       let asked = 0;
@@ -87,7 +86,7 @@ for (const { name, api } of bindings) {
         [
           "an object made with Uint8Array.prototype: refused, its elements never read",
           () => [answerOf(() => api.hashObject("blob", made)), elementsRead],
-          [{ code: "InvalidArg", blame: undefined, message: name === "napi" ? "" : "expected a Uint8Array" }, []],
+          [{ code: "InvalidArg", blame: undefined, message: "" }, []],
         ],
         ["x in a Uint8Array of another realm", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array([120])")), X],
         ["a detached Uint8Array", () => api.hashObject("blob", detached()), EMPTY],
@@ -108,11 +107,11 @@ for (const { name, api } of bindings) {
           ],
           Array.from({ length: 7 }, () => ({ code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" })),
         ],
-        ["a Uint8Array of another realm over a SharedArrayBuffer", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array(new SharedArrayBuffer(1))")), sharedFault(name)],
+        ["a Uint8Array of another realm over a SharedArrayBuffer", () => api.hashObject("blob", vm.runInNewContext("new Uint8Array(new SharedArrayBuffer(1))")), sharedFault],
         [
           "a SharedArrayBuffer made to look like an ArrayBuffer",
           () => api.hashObject("blob", new Uint8Array(Object.setPrototypeOf(new SharedArrayBuffer(1), ArrayBuffer.prototype))),
-          sharedFault(name),
+          sharedFault,
         ],
       ];
     };
@@ -126,10 +125,6 @@ for (const { name, api } of bindings) {
       );
     });
 
-    // Before the loader read them, an exception thrown in the WebAssembly binding's glue crossed
-    // the Rust's frames: each such call left the instance's table of JavaScript values a few slots
-    // fuller, until it trapped in another call after about 512, and one row trapped at once; a
-    // trap throws away every reader of the instance.
     test("a thousand rounds of them leave the binding as it was: a reader made before reads its pack after", () => {
       const kept = new api.PackIngest(one, Buffer.alloc(0));
 
@@ -138,7 +133,6 @@ for (const { name, api } of bindings) {
       assert.deepEqual([api.hashObject("blob", Buffer.from("x")), kept.step(1)], [X, { objects: [], next: { done: 0 } }]);
     });
   });
-}
 
 /**
  * A Uint8Array from `offset`, of `length` bytes or to the buffer's end, over a resizable buffer of

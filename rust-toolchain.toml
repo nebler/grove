@@ -1,5 +1,6 @@
 # The toolchain every check runs on, so a lint or a format means the same on every machine.
+# wasm32-wasip1 runs the core crate's 32-bit tests under wasmtime.
 [toolchain]
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]
-targets = ["wasm32-unknown-unknown", "wasm32-wasip1"]
+targets = ["wasm32-wasip1"]

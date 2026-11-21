@@ -1,6 +1,5 @@
 // The cases git judges in fsck.test.ts and names.test.ts: commits, tags and trees, well formed
-// and not, and tree entry names and special files. Shared with scripts/check-vectors.ts, which
-// writes the TypeScript's verdict on each for the Rust crate's test.
+// and not, and tree entry names and special files.
 import { createHash } from "node:crypto";
 import type { ObjectType } from "../src/format/objects.js";
 import { type Base, type Judged, raw, tree } from "./fsck-oracle.js";

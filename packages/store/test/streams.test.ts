@@ -6,16 +6,12 @@
 // The idle limit is long in every case but its own, so that no ending passes by waiting for it.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { inForce, selectWork } from "../src/format/switch.js";
+import { selectWork } from "../src/format/selected.js";
 import { endsOnReturn } from "../src/lock.js";
 import { Repository } from "../src/repository.js";
 import { type Log, silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { memorySql } from "./sqlite.js";
-
-// The Rust's plan's work is counted when it is closed. Under ts there is none to count, and under
-// both the comparison counts work while it plans, which says nothing of the stream's plan.
-const RUST = inForce.mode === "rust";
 
 const IDLE_MS = 20;
 
@@ -80,7 +76,7 @@ const uses: [string, (chunks: AsyncGenerator<Buffer>, sql: Sql) => Promise<void>
  * share would wait GC_WAIT_MS and come back deferred, far past this test's patience for it.
  */
 async function freed(repo: Repository, before: number) {
-  const plan = RUST ? selectWork() > before : true;
+  const plan = selectWork() > before;
   const gc = await Promise.race([repo.gc(), new Promise<{ deferred: string }>((resolve) => setTimeout(() => resolve({ deferred: "still waiting after a second" }), 1000).unref())]);
 
   return { lock: !("deferred" in gc), plan };
@@ -108,7 +104,7 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
       const before = selectWork();
       const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
 
-      assert.deepEqual(RUST ? selectWork() > before : false, false, "held while the stream may still be read");
+      assert.deepEqual(selectWork() > before, false, "held while the stream may still be read");
       await new Promise((resolve) => setTimeout(resolve, 10 * IDLE_MS));
       assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
       await assert.rejects(chunks.next(), /was not read/);

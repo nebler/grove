@@ -682,37 +682,6 @@ impl Check {
         self.broken_by(taken)
     }
 
-    /// For a binding whose blob is not in this program's memory (a WebAssembly binding's lies in
-    /// JavaScript's), before it copies the blob in: takes the answer for the blob `id` as `kind`
-    /// by its length alone, `len` bytes, where that refuses it ([`fsck::check_special_len`]: a
-    /// file too large to read), as [`Check::special`] would take those bytes, and says what to
-    /// keep; otherwise takes nothing (`None`), and the caller hands in the bytes.
-    ///
-    /// # Errors
-    ///
-    /// As [`Check::special`]. Any error breaks the check.
-    pub fn special_by_len(
-        &mut self,
-        id: ObjectId,
-        kind: Special,
-        len: u64,
-    ) -> Result<Option<Keep>, WalkError> {
-        let taken = match self.phase {
-            Phase::Broken => return Err(WalkError::Broken),
-            Phase::Specials => self.asked_slot(id, kind).and_then(|(blob, slot)| {
-                match fsck::check_special_len(kind, len) {
-                    Ok(()) => Ok(None),
-                    Err(e) => self
-                        .settle_special(id, kind, blob, slot, Answer::Checked(Err(e)))
-                        .map(Some),
-                }
-            }),
-            Phase::Idle | Phase::Walking | Phase::Settled(_) => Err(WalkError::Unasked { id }),
-        };
-
-        self.broken_by(taken)
-    }
-
     /// The special files the last step that said [`CheckStep::Special`] handed out, for a
     /// binding to hand on, while the walk waits for their answers; none at any other time.
     ///

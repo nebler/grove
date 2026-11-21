@@ -1,15 +1,12 @@
-//! The TypeScript's verdicts on pushes' graphs, which `walk::Check` must give too, in the same
-//! words, so the store can call the crate instead without a pusher seeing a change.
+//! Frozen regression vectors for `walk::Check` on pushes' graphs.
 //!
-//! `connect-vectors.bin` is written by `packages/store/scripts/connect-vectors.ts`: graphs made
-//! for each kind of problem (a missing commit, tree, blob and tag target; each wrong type; an
-//! object git's fsck refuses at each depth; shared subtrees; tags of tags; several roots, good
-//! and bad, in each order, and the same root twice; objects out of quarantine at each depth;
-//! special files good and bad, with and without a kept verdict; a root missing or of the wrong
-//! type; histories deeper, and a tree wider, than one step of 400) and seeded random ones, each
-//! checked by `checkConnected` as `moveRefs` checks a call's moves, one root after another on
-//! one graph. The script's head says how each graph is written. It needs no git, so it runs on
-//! 32 bits too.
+//! `connect-vectors.bin` is a frozen fixture originally recorded from the former TypeScript push
+//! check: graphs made for each kind of problem (a missing commit, tree, blob and tag target; each
+//! wrong type; an object git's fsck refuses at each depth; shared subtrees; tags of tags; several
+//! roots, good and bad, in each order, and the same root twice; objects out of quarantine at each
+//! depth; special files good and bad, with and without a kept verdict; a root missing or of the
+//! wrong type; histories deeper, and a tree wider, than one step of 400) and seeded random ones,
+//! each checked one root after another on one graph. It needs no git, so it runs on 32 bits too.
 //!
 //! Each graph is driven here as the store's driver will drive it: the push's own objects
 //! answered at once, the stored ones when the walk waits, 400 at a time, and the special files

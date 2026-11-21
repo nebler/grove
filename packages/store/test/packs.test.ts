@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { LimitError } from "../src/errors.js";
-import { hashObject } from "../src/format/objects.js";
-import { ingestPack } from "../src/format/switch.js";
+import { hashObject } from "../src/format/addon.js";
+import { ingestPack } from "../src/format/ingest.js";
 import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
 import { pushMeter } from "../src/meter.js";
 

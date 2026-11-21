@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { describe, test } from "node:test";
 import type { Kind, PushCommand, Spent } from "../../crates/format-napi/index.js";
-import { type Api, bindings } from "./binding.js";
+import { type Api, api as binding, code, index } from "./binding.js";
 
 const raw = (s: string) => Buffer.from(s, "latin1");
 const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s, "latin1") + 4).toString(16).padStart(4, "0")), raw(s)]);
@@ -74,8 +74,9 @@ interface Ended {
   signal: string | null;
 }
 
-for (const { name, api: binding, code, index } of bindings) {
-  describe(`${name}: object checks`, () => {
+const name = "napi";
+
+describe(`${name}: object checks`, () => {
     // [case, kind, object, git's verdict, what the binding throws]
     const cases: [string, Kind, Buffer, "accepts" | "refuses", { code: string; message: string } | null][] = [
       ["a commit", "commit", aCommit, "accepts", null],
@@ -139,17 +140,12 @@ for (const { name, api: binding, code, index } of bindings) {
       );
     });
 
-    // No limit of the core's bounds these: the addon reads the bytes where they lie, and the
-    // WebAssembly binding must copy them into a module whose allocations are under 2 GiB.
-    test("bytes of 2 GiB at a check no length bounds are read by the addon; the WebAssembly binding cannot copy them in, and says out of memory, blamed on the host", () => {
+    // No limit of the core's bounds these: the addon reads the bytes where they lie.
+    test("bytes of 2 GiB at a check no length bounds are read by the addon", () => {
       const big = new Uint8Array(2 ** 31);
-      const memory = { code: "wasm.out_of_memory", message: "no room in the WebAssembly instance for a copy of 2147483648 bytes" };
 
       // The addon reads the 2 GiB of zeros, which are not `.git`.
-      assert.deepEqual(
-        [verdict(() => binding.checkObject("blob", big)), verdict(() => assert.equal(binding.isDotGit(big), false))],
-        name === "napi" ? [null, null] : [memory, memory],
-      );
+      assert.deepEqual([verdict(() => binding.checkObject("blob", big)), verdict(() => assert.equal(binding.isDotGit(big), false))], [null, null]);
     });
 
     test("an unknown kind and an unknown special file are refused with the binding's codes", () => {
@@ -187,8 +183,8 @@ for (const { name, api: binding, code, index } of bindings) {
      * What `call` gives of a fresh copy of `bytes`, and whether a setter ran, while Object.prototype
      * has a setter for each of `names` that, the first time any runs, transfers the copy's
      * ArrayBuffer and fills the memory it moved to with zeros (V8 moves a buffer of the same length
-     * without copying it: a slice the addon still held would read the zeros; the WebAssembly
-     * binding reads a copy of its own); then defines the property, as setting it would have.
+     * without copying it, so a slice the addon still held would read the zeros). The setter then
+     * defines the property as setting it normally would.
      * Object.prototype is restored whatever happens.
      */
     function moving(bytes: Uint8Array, call: (b: Uint8Array) => Answer | void): Moved {
@@ -246,14 +242,13 @@ for (const { name, api: binding, code, index } of bindings) {
         ["checkObject, a commit without an author", commit(`tree ${baseTree}\ncommitter ${who}`), (b) => binding.checkObject("commit", b)],
         ["checkSpecial", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n'), (b) => binding.checkSpecial("gitmodules", b)],
         ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
-        // What the requests' readings hand back is made once the body is read (the addon's borrow
-        // of it ended, the WebAssembly binding's copy made); and the errors of those that hand
-        // back bytes alone (validRefName makes no value that runs any).
+        // The addon releases the borrowed body before creating a request result or error.
         ["readPush", push, (b) => binding.readPush(bound, b)],
         ["readFetchV2, a fetch", fetch, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV2, an ls-refs", lsRefs, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV1", v1, (b) => binding.readFetchV1(bound, b)],
         ["readFetchV1, refused", Buffer.concat([pkt("bogus\n"), Buffer.from("0000")]), (b) => binding.readFetchV1(bound, b)],
+        // These functions normally return bytes. Use failures so their error objects run the setters.
         ["refsWanted, of a fetch", fetch, (b) => binding.refsWanted(bound, b, Buffer.from("HEAD\0"))],
         ["advertisement, refs not packed", Buffer.from("refs/heads/main\0"), (b) => binding.advertisement("git-upload-pack", false, Buffer.from(`${"0".repeat(40)}refs/heads/main`), b)],
         ["pkt, too long", Buffer.alloc(65_517), (b) => binding.pkt(b)],
@@ -369,4 +364,3 @@ for (const { name, api: binding, code, index } of bindings) {
       );
     });
   });
-}

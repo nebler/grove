@@ -3,10 +3,9 @@
 //   2. `unreachable`: a want no ref reaches is refused, as git's "not our ref".
 // send.ts then chooses what to send and writes the pack. Every walk here reads commits and tags a
 // batch of ids at a time through db.ts, and each read is charged to the fetch's meter. Both ask
-// `reached` (format/reached.ts) which ids the refs reach, through the implementation GROVE_FORMAT
-// chose (format/switch/walk.ts).
+// `reached` (format/reached.ts) which ids the refs reach.
 import type { Db } from "./db.js";
-import { reached } from "./format/switch.js";
+import { reached } from "./format/reached.js";
 
 /**
  * How many of a request's `have` lines are looked at. The rest are ignored, as if the client

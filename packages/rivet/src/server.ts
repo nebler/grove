@@ -2,11 +2,19 @@
 // git URL, http://host:8787/<namespace>/<repo>.git, and streams requests to its actor.
 // With RIVET_ENDPOINT (http://<namespace>:<token>@host:6420) the node joins that control plane,
 // such as a self-hosted rivetdev/engine; without it RivetKit starts a local engine for development.
+import { writeSync } from "node:fs";
 import { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse, createServer, request } from "node:http";
-import { formatShown, inForce } from "grove-store";
+import { AddonLoadError } from "grove-store/errors";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import { registry } from "./registry.js";
+
+// The registry loads the addon before either listener starts.
+const { registry } = await import("./registry.js").catch((e) => {
+  if (!(e instanceof AddonLoadError)) throw e;
+
+  writeSync(process.stderr.fd, `${e.message}\n`);
+  process.exit(1);
+});
 
 const endpoint = new URL(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 
@@ -104,6 +112,4 @@ const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGIN
 createServer((req, res) => {
   proxy(client, req, res).catch((e: Error) => fail(res, e));
 })
-  // The format layer in force is on the start line, since with GROVE_FORMAT unset it depends on
-  // whether the addon loaded: scripts/dev.sh, e2e.sh and quickstart.sh read it from the log.
-  .listen(PORT, LISTEN, () => console.log(`grove: git on http://${LISTEN}:${PORT}/<namespace>/<repo>.git, ${formatShown(inForce)}`));
+  .listen(PORT, LISTEN, () => console.log(`grove: git on http://${LISTEN}:${PORT}/<namespace>/<repo>.git`));

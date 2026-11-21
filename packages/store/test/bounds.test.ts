@@ -4,12 +4,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
-import { PushedObjects, checkConnected } from "../src/connected.js";
-import { RUN_BYTES } from "../src/db.js";
+import { PushedObjects, storeOf } from "../src/connected.js";
+import { type Db, RUN_BYTES } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
+import { fsckObject, specialFileProblem } from "../src/format/addon.js";
+import { type Want, checks } from "../src/format/checked.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
-import { DELIM, FLUSH, pkt } from "../src/format/pktline.js";
-import { fsckObject, inForce, specialFileProblem } from "../src/format/switch.js";
+import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
@@ -19,6 +20,16 @@ import { dbOf, fetchInto, meterOf, newRepo, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
+
+async function checkRoot(d: Db, root: Want, pushed?: PushedObjects) {
+  const c = checks();
+
+  try {
+    return await c.check(storeOf(d, pushed), root, null);
+  } finally {
+    c.close();
+  }
+}
 
 /** A commit of `tree`, stored, not yet named by a ref. */
 async function commitOf(sql: Sql, tree: string): Promise<string> {
@@ -80,13 +91,10 @@ describe("CPU bounds", () => {
       return { name: `refs/heads/${salt}${i}`, expect: null, to: await commitOf(sql, await stored(sql, "tree", tree)) };
     }));
 
-    // Under both each check reads each blob once, the TypeScript's keeping nothing.
-    const checks = inForce.mode === "both" ? 2 : 1;
-
     assert.ok((await repo.updateRefs(await moves("a"))).results.every((r) => r.ok));
-    assert.equal(blobsRead, 3 * checks);
+    assert.equal(blobsRead, 3);
     assert.ok((await repo.updateRefs(await moves("b"))).results.every((r) => r.ok));
-    assert.equal(blobsRead, 3 * checks, "each blob's verdict was kept");
+    assert.equal(blobsRead, 3, "each blob's verdict was kept");
   });
 
   it("a walk charges each object to its budget before it reads it: junk earlier pushes left behind one tree costs nothing to refuse", async () => {
@@ -101,7 +109,7 @@ describe("CPU bounds", () => {
 
     const root = await stored(sql, "tree", encodeTree(junk.map((oid, i) => ({ mode: TREE_MODE, name: Buffer.from(`d${i}`), oid }))));
     const tip = await commitOf(sql, root);
-    const walk = (bytes: number) => checkConnected(dbOf(sql, meterOf({ bytes })), [{ oid: tip, type: "commit" }]);
+    const walk = (bytes: number) => checkRoot(dbOf(sql, meterOf({ bytes })), { oid: tip, type: "commit" });
 
     reads.most = reads.total = 0;
 
@@ -229,7 +237,7 @@ describe("CPU bounds", () => {
         for (const [oid, o] of objects) pushed.add(oid, o.type, o.data);
 
         let read = 0;
-        const c = await checkConnected(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), [{ oid: tip, type: "commit" }], pushed);
+        const c = await checkRoot(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), { oid: tip, type: "commit" }, pushed);
 
         assert.ok(c.ok);
         assert.equal(read > 0, most !== Infinity, `${read} bodies read back, holding ${most} bytes`);

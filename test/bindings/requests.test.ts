@@ -9,7 +9,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
+
+const name = "napi";
 
 // Within the MAX_SIZE of both bindings.
 const ANY = { lines: 1 << 20, bytes: 2 ** 32 - 1 };
@@ -94,8 +96,7 @@ describe("what real git sends", () => {
 
   after(() => rmSync(dir, { recursive: true, force: true }));
 
-  for (const { name, api: binding } of bindings) {
-    test(`${name}: a v2 clone's ls-refs and fetch, an ls-remote's ls-refs, and a fetch's negotiation`, () => {
+  test(`${name}: a v2 clone's ls-refs and fetch, an ls-remote's ls-refs, and a fetch's negotiation`, () => {
       // What each request asks, beside what reading it counted, which grows with git's agent string.
       const without = <T extends { spent: { lines: number; bytes: number } }>({ spent, ...rest }: T) => {
         assert.ok(spent.lines > 0 && spent.bytes >= 4 * spent.lines);
@@ -157,7 +158,6 @@ describe("what real git sends", () => {
       // git writes a space after the NUL.
       assert.match(Buffer.from(binding.readPush(ANY, sent.get("push") ?? Buffer.alloc(0)).capabilities).toString(), /^ report-status/);
     });
-  }
 });
 
 /** What a call threw, as written out: its code, whose fault, and whether a limit. */
@@ -173,8 +173,7 @@ function thrown(call: () => void): string {
   }
 }
 
-for (const { name, api: binding, code } of bindings) {
-  describe(`${name}: errors for requests`, () => {
+describe(`${name}: errors for requests`, () => {
     test("each says its code, whose fault it is, and whether it is a limit", () => {
       const fetch = Buffer.concat([pkt("command=fetch\n"), D, pkt(`want ${"a".repeat(40)}\n`), F]);
       const ls = Buffer.concat([pkt("command=ls-refs\n"), F]);
@@ -531,12 +530,10 @@ for (const { name, api: binding, code } of bindings) {
       );
     });
 
-    // No limit of the core's bounds these: the addon reads the bytes where they lie, and the
-    // WebAssembly binding must copy them into a module whose allocations are under 2 GiB.
-    test("bytes of 2 GiB that no length bounds (names to match, a ref's name, HEAD or refs to advertise) are read by the addon; the WebAssembly binding cannot copy them in, and says out of memory", () => {
+    // No limit of the core's bounds these: the addon reads the bytes where they lie.
+    test("bytes of 2 GiB that no length bounds (names to match, a ref's name, HEAD or refs to advertise) are read by the addon", () => {
       const big = new Uint8Array(2 ** 31);
       const head = Buffer.from(`${ZERO}refs/heads/main`);
-      const memory = `${code("out_of_memory")}, host`;
 
       assert.deepEqual(
         [
@@ -547,7 +544,7 @@ for (const { name, api: binding, code } of bindings) {
         ],
         // The addon finds a flush alone no ls-refs, 2 GiB of zeros a valid name's bytes, and
         // zeros no id.
-        name === "napi" ? [`${code("not_ls_refs")}, host`, "nothing thrown", `${code("bad_refs")}, host`, `${code("bad_refs")}, host`] : [memory, memory, memory, memory],
+        [`${code("not_ls_refs")}, host`, "nothing thrown", `${code("bad_refs")}, host`, `${code("bad_refs")}, host`],
       );
     });
 
@@ -560,4 +557,3 @@ for (const { name, api: binding, code } of bindings) {
       );
     });
   });
-}

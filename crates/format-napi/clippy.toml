@@ -1,5 +1,5 @@
 # grove-format's bans (crates/format/clippy.toml), the same here: the addon is held to the core's rules.
-# Keep the three files the same (crates/format-wasm/clippy.toml too).
+# Keep both files the same.
 
 # Tests may unwrap, expect, panic and index: a failure there is the test failing. Lints with no
 # such option (arithmetic, casts) are allowed at the top of each test file and test module.

@@ -1,0 +1,414 @@
+{
+  "single changes": {
+    "a clone / negotiation": {
+      "digest": "285cfdadaaaa7fd148e6c914d7a795e2f2d551e3c868ce93a2b67c4e8265dea8",
+      "outcomes": {
+        "read": 12,
+        "refused": 118,
+        "limit": 0
+      }
+    },
+    "a clone / pkt": {
+      "digest": "a94a42e59178469223c6f48279099ba5bbb9f7db168d9f6abe1f16779c1384bf",
+      "outcomes": {
+        "read": 14,
+        "refused": 3,
+        "limit": 0
+      }
+    },
+    "a clone / wants": {
+      "digest": "31e26c41563cb1b16d9bcd98da8f00c04cdb9e132ae8848b6a3f16d0bdddbc9f",
+      "outcomes": {
+        "read": 120,
+        "refused": 356,
+        "limit": 0
+      }
+    },
+    "a create / pkt": {
+      "digest": "391d5381aa5b56fd39ed1369aac6816f304e9728a5a3c6d8bd4c09a45f10996b",
+      "outcomes": {
+        "read": 7,
+        "refused": 8,
+        "limit": 0
+      }
+    },
+    "a create / push": {
+      "digest": "fe6bc2e937e69f1c1c6df1df3940896c7c0bb07508460511e1460cb2e69dd9e4",
+      "outcomes": {
+        "read": 81,
+        "refused": 228,
+        "limit": 0
+      }
+    },
+    "a create and a delete / pkt": {
+      "digest": "8b7d9aec57d0be59c6ced24a04c30d6cdeab0bfeec0280477937d8511cbf0584",
+      "outcomes": {
+        "read": 8,
+        "refused": 9,
+        "limit": 0
+      }
+    },
+    "a create and a delete / push": {
+      "digest": "5dc564e149f1607a31bc42ed8ddc36ea0350ff73bed8eb1f65241026c332e6a2",
+      "outcomes": {
+        "read": 129,
+        "refused": 361,
+        "limit": 0
+      }
+    },
+    "a fetch / negotiation": {
+      "digest": "3c5f1a03426be728148720afc3a9a4687a899ffdd8e148ccbea8e9d76bb53c2d",
+      "outcomes": {
+        "read": 207,
+        "refused": 338,
+        "limit": 0
+      }
+    },
+    "a fetch / pkt": {
+      "digest": "ae6855d9046eaea1e0e1cc6771e6257ebcda8b2de16ffc14c830a08e88a65987",
+      "outcomes": {
+        "read": 16,
+        "refused": 3,
+        "limit": 0
+      }
+    },
+    "a fetch / wants": {
+      "digest": "ead19cb8621fe814530ba00b306ffa196906ee60f486364c7e7171a3de9e6754",
+      "outcomes": {
+        "read": 57,
+        "refused": 226,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / fetch": {
+      "digest": "33541fe187fbb2ab572f41bb33ac89eae4431d3d09900db14f6d86f26ad52bb1",
+      "outcomes": {
+        "read": 118,
+        "refused": 320,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / head": {
+      "digest": "ab225be1229ffcf8b5ff0c02ba2cd3cb7d1f01728038857908a6202dcbdd2740",
+      "outcomes": {
+        "read": 12,
+        "refused": 235,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / pkt": {
+      "digest": "4391c871a6c6233a963966cc5c15c78796fdc7bf75ffabf3917a1dcfc44902a1",
+      "outcomes": {
+        "read": 6,
+        "refused": 12,
+        "limit": 0
+      }
+    },
+    "a fetch that is done / fetch": {
+      "digest": "14ebd96bc82f49acd076ed5ae997c12b81bed1bb7a8a1ddc264e7be655479bf8",
+      "outcomes": {
+        "read": 233,
+        "refused": 860,
+        "limit": 0
+      }
+    },
+    "a fetch that is done / head": {
+      "digest": "52bc7c9ac862d0d1525ddcb97514dc8a0b5e757fe07db50fabcbbeb8a8a34abf",
+      "outcomes": {
+        "read": 66,
+        "refused": 469,
+        "limit": 0
+      }
+    },
+    "a fetch that is done / pkt": {
+      "digest": "909dd72f9f72ecf51ca237303ed93c3ce0fc48055526721ace5f7aff57ebb587",
+      "outcomes": {
+        "read": 8,
+        "refused": 19,
+        "limit": 0
+      }
+    },
+    "a negotiation / negotiation": {
+      "digest": "e881660d40afd9af88f5ab2190b1d8c49e8de855572173cafd0d0e461e65429b",
+      "outcomes": {
+        "read": 41,
+        "refused": 217,
+        "limit": 0
+      }
+    },
+    "a negotiation / pkt": {
+      "digest": "c939b3e6b5922692c8e82ab50a4c0570599cc973b33e08bb719a8cfe442daac3",
+      "outcomes": {
+        "read": 10,
+        "refused": 7,
+        "limit": 0
+      }
+    },
+    "a negotiation / wants": {
+      "digest": "cf5f00a802d1d8b529768356ee59423818a5ba1eb031f4123e21b0cb999dfeea",
+      "outcomes": {
+        "read": 57,
+        "refused": 226,
+        "limit": 0
+      }
+    },
+    "a shallow push / pkt": {
+      "digest": "ebec13a86df00dc497d035e3af047bd356878cfbda1ab07acd7fcde24750cc25",
+      "outcomes": {
+        "read": 7,
+        "refused": 9,
+        "limit": 0
+      }
+    },
+    "a shallow push / push": {
+      "digest": "904b74d8051fc9405e79ef5aaed22d892657b4f6643a9ca390d81c8ea262cf00",
+      "outcomes": {
+        "read": 116,
+        "refused": 349,
+        "limit": 0
+      }
+    },
+    "an ls-refs / head": {
+      "digest": "71e98d5891812f4eff97e6777d1d3e271a5a03eb00c2da879a54164d38deb70e",
+      "outcomes": {
+        "read": 66,
+        "refused": 469,
+        "limit": 0
+      }
+    },
+    "an ls-refs / ls-refs": {
+      "digest": "a044d863eeecaaa01e6d8a84b2e52413c9bc03a9bd7302e1fe17ffcb16da961b",
+      "outcomes": {
+        "read": 148,
+        "refused": 643,
+        "limit": 0
+      }
+    },
+    "an ls-refs / pkt": {
+      "digest": "69299abc89e5ef63d9081e215da10bedc39769180ce1b17d3ce12d99b82a2e52",
+      "outcomes": {
+        "read": 9,
+        "refused": 17,
+        "limit": 0
+      }
+    },
+    "the end / head": {
+      "digest": "7f187c5296666848754d40c4fdab97a607700ee55e74455867379a2d42073513",
+      "outcomes": {
+        "read": 5,
+        "refused": 97,
+        "limit": 0
+      }
+    },
+    "the end / pkt": {
+      "digest": "aaaa15ada0f32ae5f6f284183ac1c36cb2eb26fe57ecd08519ecc5412d8a6caa",
+      "outcomes": {
+        "read": 13,
+        "refused": 1,
+        "limit": 0
+      }
+    }
+  },
+  "pairs of changes": {
+    "a clone / negotiation": {
+      "digest": "27ddcb23dbac5772cf2be4fc2c9e0b7b37a779bfe5ffb932afe8f6b0c9a1ac0a",
+      "outcomes": {
+        "read": 2,
+        "refused": 89,
+        "limit": 0
+      }
+    },
+    "a clone / pkt": {
+      "digest": "ed1b6774cfd65405ad5f344f61d00bf42460510530c758e25d7ef208ccd504cb",
+      "outcomes": {
+        "read": 4,
+        "refused": 13,
+        "limit": 0
+      }
+    },
+    "a clone / wants": {
+      "digest": "7b165d0db2505ace4f27190a28d58b90ab0e31732becbcbe1c195500c9f72894",
+      "outcomes": {
+        "read": 21,
+        "refused": 330,
+        "limit": 0
+      }
+    },
+    "a create / pkt": {
+      "digest": "a085044ce24120fa22b4443ef8b7e56f87d562b46751d52d0bd1cf6ef804d6bb",
+      "outcomes": {
+        "read": 3,
+        "refused": 17,
+        "limit": 0
+      }
+    },
+    "a create / push": {
+      "digest": "9b9de243ac36a6dcd84f2a58c37e5a969ed0aed2ef7f4a16a19e6c4781c71bae",
+      "outcomes": {
+        "read": 33,
+        "refused": 366,
+        "limit": 0
+      }
+    },
+    "a create and a delete / pkt": {
+      "digest": "8f23e401a10f4cd37382ddf0b172888ccdaae98f04a475bec6a6b73f4f0f6dab",
+      "outcomes": {
+        "read": 2,
+        "refused": 13,
+        "limit": 0
+      }
+    },
+    "a create and a delete / push": {
+      "digest": "370a6e74b1f5bc7b530d723df2c8138c720fb76b713f9dc213bdf6442dc9de5f",
+      "outcomes": {
+        "read": 32,
+        "refused": 434,
+        "limit": 0
+      }
+    },
+    "a fetch / negotiation": {
+      "digest": "5a874cf655b7031e57906f544134ed84fd55445ec1ac8754d10fab54aca0e584",
+      "outcomes": {
+        "read": 36,
+        "refused": 218,
+        "limit": 0
+      }
+    },
+    "a fetch / pkt": {
+      "digest": "e98b1925cf0d007d65df133ec048dce76acfc73a72222424e351f0d4a704945d",
+      "outcomes": {
+        "read": 2,
+        "refused": 9,
+        "limit": 0
+      }
+    },
+    "a fetch / wants": {
+      "digest": "0e91c94943356bef42314faebe181bbc2be477f9de14d07e20f7212272482abc",
+      "outcomes": {
+        "read": 14,
+        "refused": 137,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / fetch": {
+      "digest": "01356fdf3aaac5ec2af2acb1ebb0ea5d00d70284fe7722a8ea0d198e5d8adf56",
+      "outcomes": {
+        "read": 24,
+        "refused": 234,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / head": {
+      "digest": "50d1315dd08a55c1fb040a8e39374a04a0fc323e100405031cc10f4bb171c392",
+      "outcomes": {
+        "read": 1,
+        "refused": 156,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / negotiation": {
+      "digest": "9c63ebf9bde97cf095da9b992283a337c5ace1fe24c943c4418c4462fb75053e",
+      "outcomes": {
+        "read": 1,
+        "refused": 0,
+        "limit": 0
+      }
+    },
+    "a fetch negotiating / pkt": {
+      "digest": "72886103318de411c313d343cb16d21e7079ce8e5fc35867ac6f9df9bc0ffcfe",
+      "outcomes": {
+        "read": 1,
+        "refused": 5,
+        "limit": 0
+      }
+    },
+    "a fetch that is done / fetch": {
+      "digest": "914925e969d1ed823c5a1f3270a544819c1228d49aac3059b81fd477ee106c9c",
+      "outcomes": {
+        "read": 15,
+        "refused": 280,
+        "limit": 0
+      }
+    },
+    "a fetch that is done / head": {
+      "digest": "b25b442243eb875313741dc82a8f3592d88668370c527db22406de7d593af287",
+      "outcomes": {
+        "read": 8,
+        "refused": 139,
+        "limit": 0
+      }
+    },
+    "a fetch that is done / pkt": {
+      "digest": "a7883c4b20a30a3a592197660f152ed676ec5381bd12fb3d385d8f5fc9db0acb",
+      "outcomes": {
+        "read": 0,
+        "refused": 5,
+        "limit": 0
+      }
+    },
+    "a negotiation / negotiation": {
+      "digest": "d8490a5aaf507684cbde346691c33dcdaff082e1855557ba4c317c2933e8ddd3",
+      "outcomes": {
+        "read": 16,
+        "refused": 187,
+        "limit": 0
+      }
+    },
+    "a negotiation / pkt": {
+      "digest": "53f78f7027615e2fdfa0277560f772438077084b70e1252877aa592bb5abb9c3",
+      "outcomes": {
+        "read": 2,
+        "refused": 10,
+        "limit": 0
+      }
+    },
+    "a negotiation / wants": {
+      "digest": "8cbab530ca35e98a7716a001a2bfb110dc3780e9c6cfca9cd08312bedfe952e3",
+      "outcomes": {
+        "read": 10,
+        "refused": 227,
+        "limit": 0
+      }
+    },
+    "a shallow push / pkt": {
+      "digest": "abfca8a1fa7abc79698b02e2817dc4bfa52655e25c8e73919618119dd216e33e",
+      "outcomes": {
+        "read": 1,
+        "refused": 15,
+        "limit": 0
+      }
+    },
+    "a shallow push / push": {
+      "digest": "c9cddd16661fe83138bfb4af150903beca849cbc81bb97d982ce3e4dd4f1b043",
+      "outcomes": {
+        "read": 45,
+        "refused": 406,
+        "limit": 0
+      }
+    },
+    "an ls-refs / head": {
+      "digest": "ecae46ebfcdb25ddc7fe1f98065085d255cb249908b42e00e26f673133dc0fce",
+      "outcomes": {
+        "read": 3,
+        "refused": 167,
+        "limit": 0
+      }
+    },
+    "an ls-refs / ls-refs": {
+      "digest": "0f4fb7324e5a531fe8c3f90635d635f7976cfa9db9a82aa0a8c905f4eb2c7bcd",
+      "outcomes": {
+        "read": 12,
+        "refused": 246,
+        "limit": 0
+      }
+    },
+    "an ls-refs / pkt": {
+      "digest": "dd9000d20ce8398ca1c3df160cebb279ee7b14b64404ce7494d8612bcf1ea89c",
+      "outcomes": {
+        "read": 1,
+        "refused": 8,
+        "limit": 0
+      }
+    }
+  }
+}

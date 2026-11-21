@@ -2,11 +2,10 @@
 // branch's. It holds the repository's lock alone (Repository.gc), so while it marks and deletes no
 // ref moves, no push stores and no fetch reads: an object it finds dead stays dead until it is gone.
 //
-// 1. Mark: walk from every ref; what the walk doesn't reach is dead. Who walks is GROVE_FORMAT's
-//    choice (format/switch/mark.ts's `mark`, driven in format/marked.ts); here the tables are paged and
-//    each row given its verdict. A marking that fails (a body it cannot read, the Rust's walk past
-//    its memory, a stored tree that trees name only as a file) stops gc before step 2: nothing is
-//    written, and the repository needs a gc as much as it did.
+// 1. Mark: walk from every ref (format/marked.ts); here the tables are paged and each row given
+//    its verdict. A marking that fails (a body it cannot read, the walk past its memory, a stored
+//    tree that trees name only as a file) stops gc before step 2: nothing is written, and the
+//    repository needs a gc as much as it did.
 // 2. Put every dead object back into quarantine, so a gc stopped half-way never leaves an object
 //    out of quarantine (known whole) without the objects it names.
 // 3. Take the live objects that are in quarantine out of it.
@@ -16,9 +15,8 @@
 // mark or the quarantine for the next gc, which starts over.
 import { publish } from "./connected.js";
 import { Db } from "./db.js";
-import { type Mark, type Marking, type Stored, closeAfterError } from "./format/marked.js";
+import { type Mark, type Marking, type Stored, closeAfterError, mark as chosenMark } from "./format/marked.js";
 import type { ObjectType } from "./format/objects.js";
-import { mark as chosenMark } from "./format/switch.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
@@ -112,8 +110,7 @@ async function mark(sql: Sql, d: Db, chosen: Mark): Promise<Marked> {
 
     const toPublish: string[] = [];
 
-    // Quarantine ends empty: what a ref reaches leaves it, the rest is deleted with it; under
-    // GROVE_FORMAT=both, a row the two markings disagree on stays.
+    // Quarantine ends empty: what a ref reaches leaves it, and the rest is deleted with it.
     for await (const page of pages(sql, PAGES.quarantine)) {
       const verdicts = marking.ids(page.map((r) => r.oid));
 
@@ -163,8 +160,8 @@ async function quarantine(d: Db, oids: string[]) {
 /**
  * Runs gc's steps (above). The caller holds the lock alone. A marking that throws stops gc before
  * its first write, and what it threw is thrown as it is: the database is as it was, the "gc
- * needed" mark included, so the host tries again when it would have. `chosen` is GROVE_FORMAT's
- * marking unless a test hands in its own.
+ * needed" mark included, so the host tries again when it would have. `chosen` defaults to
+ * format/marked.ts's marking unless a test hands in its own.
  */
 export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark): Promise<GcResult> {
   const t = performance.now();

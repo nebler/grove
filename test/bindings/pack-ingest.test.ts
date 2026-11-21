@@ -1,17 +1,17 @@
-// PackIngest against real git, through each built binding (binding.ts): packs git made read into
+// PackIngest against real git, through the addon (binding.ts): packs git made read into
 // what a store keeps, a need answered with a base and with none, and every error with its code,
-// whose fault it is and whether it is a limit, written out. The binding's own errors are told by
-// their blame and by their code, the binding's name and the fault (`napi.busy`, `wasm.busy`).
+// whose fault it is and whether it is a limit, written out. The addon's own errors are told by
+// their blame and by their code (`napi.busy`).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { after, before, describe, test } from "node:test";
 import type { Batch, Ingested, Kind, PackIngest as PackIngestType, PackLimits } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
 import { bigPack } from "./packs.js";
 
 
@@ -240,9 +240,10 @@ function settingCalls<T>(names: string[], onSet: () => void, fn: () => T): T {
   }
 }
 
-for (const { name, api: binding, code } of bindings) {
-  // The widest sizes the binding takes, and the widest total: a JavaScript number's largest whole number.
-  const MAX = binding.MAX_SIZE;
+const name = "napi";
+
+// The widest sizes the binding takes, and the widest total: a JavaScript number's largest whole number.
+const MAX = binding.MAX_SIZE;
   const WIDE: PackLimits = { maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2 ** 32 - 1, maxTotalBytes: Number.MAX_SAFE_INTEGER, maxBaseBytes: MAX };
 
   /** A new reader of `pack`. */
@@ -430,32 +431,10 @@ for (const { name, api: binding, code } of bindings) {
       }
 
       // A reader of the addon's is thrown away after a panic too, which its message names.
-      const message = name === "napi" ? "this PackIngest panicked or lost a batch before, and was thrown away" : "this PackIngest lost a batch before, and was thrown away";
+      const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const poisoned = { code: code("poisoned"), blame: "host", isLimit: false, message };
 
       assert.deepEqual([thrownBy(() => reader.step(1)), reader.charged()], [poisoned, unbroken.charged()]);
-    });
-
-    // The addon's counterpart is a panic, which no input reaches and no export of its makes: its
-    // reader keeps what it had charged before the call that panicked (crates/format-napi/src/lib.rs,
-    // `what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked`).
-    const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
-    const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
-
-    test("charged still answers once its instance trapped, as the addon's does after a panic: what it had charged when its last call returned", { skip: trapSkip }, async () => {
-      const glue = await import(`${new URL("grove_format_wasm.js", trapping).href}?${Math.random()}`);
-      const { bind } = await import("../../crates/format-wasm/instance.js");
-      const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", trapping)));
-      const pack = repo.pack(["main", "v1"], "--window=0");
-      const reader = new api.PackIngest(WIDE, pack);
-
-      reader.step(1);
-
-      const before = reader.charged();
-
-      assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
-      assert.throws(() => reader.step(1), { code: "wasm.dead" });
-      assert.deepEqual([before > 0, reader.charged()], [true, before]);
     });
 
     test("reads the limits before it takes the pack: a getter that transfers the pack's buffer leaves an empty pack", () => {
@@ -476,13 +455,11 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(reader.step(MAX), { objects: [], next: { done: 0 } });
     });
 
-    // A setter's error is the call's error in both bindings, whatever it is: in the WebAssembly
-    // binding a WebAssembly.RuntimeError a caller throws is not taken for a trap of the module.
-    test("a setter that throws a WebAssembly.RuntimeError of its own makes it the call's error, as any setter's: its reader loses the batch, and every other reader goes on", () => {
+    test("a setter's exception is returned unchanged, poisons its reader and leaves other readers usable", () => {
       const other = reading(repo.pack(["main", "v1"]));
       // An empty pack: its step sets `done` on the batch's `next`.
       const reader = reading(Buffer.alloc(0));
-      const own = new WebAssembly.RuntimeError("a setter's own");
+      const own = new Error("a setter's own");
       let caughtOwn = false;
 
       Object.defineProperty(Object.prototype, "done", {
@@ -501,7 +478,7 @@ for (const { name, api: binding, code } of bindings) {
       }
 
       // A reader of the addon's is thrown away after a panic too, which its message names.
-      const message = name === "napi" ? "this PackIngest panicked or lost a batch before, and was thrown away" : "this PackIngest lost a batch before, and was thrown away";
+      const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const objects = repo.objects();
 
       assert.equal(caughtOwn, true);
@@ -692,12 +669,12 @@ for (const { name, api: binding, code } of bindings) {
       assert.deepEqual(ingest(pack, limited({ maxObjects: 2 ** 32 - 1 })).charged() > 0, true);
     });
 
-    test("a size is taken up to the binding's MAX_SIZE, 2^53 - 1 for the addon and 2^32 - 1 for WebAssembly, and refused past it; maxTotalBytes up to 2^53 - 1 in both", () => {
+    test("a size is taken up to MAX_SIZE (2^53 - 1) and refused past it; maxTotalBytes up to 2^53 - 1", () => {
       const max = binding.MAX_SIZE;
       const over = (field: string) => ({ code: code("bad_number"), blame: "host", isLimit: false, message: `${field} must be a whole number from 0 to 2^53 - 1 that its field holds` });
       const sizes = ["maxPackBytes", "maxObjectBytes", "maxBaseBytes"] as const;
 
-      assert.equal(max, name === "napi" ? 2 ** 53 - 1 : 2 ** 32 - 1);
+      assert.equal(max, 2 ** 53 - 1);
 
       for (const field of sizes) {
         assert.deepEqual(ingest(pack, limited({ [field]: max })).step(max).next, { done: pack.readUInt32BE(8) }, field);
@@ -708,4 +685,3 @@ for (const { name, api: binding, code } of bindings) {
       assert.equal(ingest(pack, limited({ maxTotalBytes: 2 ** 53 - 1 })).charged() > 0, true);
     });
   });
-}

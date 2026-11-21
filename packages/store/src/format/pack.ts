@@ -1,9 +1,8 @@
 // Packfiles: the shapes of what goes in and out of them, and git's numbers for entry kinds.
-// Reading a pushed pack is in pack-read.ts, streaming the packs we send in pack-write.ts.
+// Reading a pushed pack is in ingest.ts, streaming the packs we send in pack-write.ts.
 import type { ObjectType } from "./objects.js";
 
 export const TYPE_NUM = { commit: 1, tree: 2, blob: 3, tag: 4 } as const satisfies Record<ObjectType, number>;
-export const NUM_TYPE = new Map<number, ObjectType>([[1, "commit"], [2, "tree"], [3, "blob"], [4, "tag"]]);
 export const OFS_DELTA = 6;
 export const REF_DELTA = 7;
 

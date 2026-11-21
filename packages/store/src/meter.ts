@@ -48,19 +48,6 @@ export class Meter {
   }
 
   /**
-   * A meter of its own with this one's limits and what this one has left now: for a second
-   * reading under GROVE_FORMAT=both (format/switch/check.ts), which must not charge the request again,
-   * and whose refusal must say the request's limit in the request's words.
-   */
-  copy(): Meter {
-    const m = new Meter(this.#limit);
-
-    for (const c of ["bytes", "items", "reach"] as const) m.#left[c] = this.#left[c];
-
-    return m;
-  }
-
-  /**
    * The LimitError `charge` throws when `c` runs out, for work that was counted against what this
    * meter had left by a reader that refused it itself (the Rust's, given `left("bytes")` as its
    * total): the request is told the same words whoever counted.

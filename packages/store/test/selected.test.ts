@@ -1,57 +1,51 @@
-// What a fetch sends, the TypeScript's choice (format/selection.ts) against the Rust's driver
-// (format/selected.ts), on one database: for a clone with include-tag and for incremental fetches,
-// thin and not, the two make the same statements with the same arguments in the same order, leave
-// the same on every counter of the meter, and plan the same entries, which `both` sees only in
-// part. The Rust's past its memory is a limit. The driver frees its selection and its plan on
-// every path, and the store's pack stream frees the plan where it ends, fails or is returned,
-// read or not. Skipped, saying so, until scripts/build-addon.sh has built the addon.
+// What a fetch sends and its plan (format/selected.ts): clones with include-tag and incremental
+// fetches (thin and not), the choice past its memory, closing on every path, and parents-index
+// paging.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
-import { Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
-import { tsSelected } from "../src/format/selection.js";
+import { addon, selectsOf } from "../src/format/addon.js";
 import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
-import { Differences, bothSelected, selectsOf } from "../src/format/switch.js";
-import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
-import type { Row, Sql, SqlValue } from "../src/sql.js";
+import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-const addonBuilt = existsSync(new URL("../../../crates/format-napi/grove-format.node", import.meta.url));
-const addon = addonBuilt ? await import("grove-format-napi") : undefined;
-const needsAddon = addonBuilt ? false : "the addon is not built: run scripts/build-addon.sh";
-
 /** `sql` as a fetch's Db, on a meter of a fetch's size (SQLite binds no infinity). */
 const fetchDb = (sql: Sql) => dbOf(sql, meterOf({ bytes: 64 << 20, items: 100_000 }));
 
-const leftOf = (d: Db): Allowance => ({ bytes: d.meter.left("bytes"), items: d.meter.left("items"), reach: d.meter.left("reach") });
-
-/** `sql`, writing down each statement and its arguments. */
-const recording = (sql: Sql, into: string[]): Sql => ({
-  execute<R extends Row = Row>(query: string, ...params: SqlValue[]): Promise<R[]> {
-    into.push(JSON.stringify([query, ...params.map(String)]));
-
-    return sql.execute<R>(query, ...params);
-  },
-  transaction: (fn) => sql.transaction(fn),
-});
-
-/** What a choice came to: its statements, what the meter had left, its counts and its entries. */
 async function chosen(sql: Sql, select: Selected, wants: string[], common: string[], opts: { includeTag: boolean; thin: boolean }) {
   const statements: string[] = [];
-  const d = fetchDb(recording(sql, statements));
+
+  const recording: Sql = {
+    execute: (query, ...params) => {
+      const width = query.match(/WHERE oid IN \(([?, ]+)\)/)?.[1]?.split(",").length;
+
+      const operation = query.includes("AND type = ?") ? `lookup ${String(params.at(-1))}`
+        : query.startsWith("WITH RECURSIVE") ? "expand parents"
+        : query.includes("FROM refs") ? "list tags"
+        : query.includes("FROM deltas") ? "lookup bases"
+        : query.includes("hex(z) AS zh") ? "read bodies"
+        : query.includes("FROM objects") ? "lookup objects" : query;
+
+      statements.push(width === undefined ? operation : `${operation} ${width}`);
+
+      return sql.execute(query, ...params);
+    },
+    transaction: (fn) => sql.transaction(fn),
+  };
+
+  const d = fetchDb(recording);
   const p = await select(d, wants, common, opts);
   const entries: Entry[] = [...p.parts()].flat();
 
   p.close();
 
-  return { statements, left: leftOf(d), objects: p.objects, deltas: p.deltas, entries };
+  return { objects: p.objects, deltas: p.deltas, entries, statements, left: { bytes: d.meter.left("bytes"), items: d.meter.left("items"), reach: d.meter.left("reach") } };
 }
 
-describe("the choice of what a fetch sends, the TypeScript's and the Rust's", { skip: needsAddon }, () => {
+describe("the choice of what a fetch sends", () => {
   let git: Git;
   let repo: Repository;
   let sql: Sql;
@@ -76,32 +70,53 @@ describe("the choice of what a fetch sends, the TypeScript's and the Rust's", { 
 
   after(() => git.remove());
 
-  const cases: [string, () => [string[], string[], { includeTag: boolean; thin: boolean }]][] = [
-    ["a clone with include-tag", () => [[tip("main")], [], { includeTag: true, thin: false }]],
-    ["an incremental fetch, thin", () => [[tip("main")], [tip("main~10")], { includeTag: false, thin: true }]],
-    ["an incremental fetch, not thin, with include-tag", () => [[tip("main")], [tip("main~10")], { includeTag: true, thin: false }]],
-    ["a fetch of what the client has", () => [[tip("main~12")], [tip("main~3")], { includeTag: false, thin: true }]],
+  const incremental = [...Array<string>(10).fill("lookup objects 2"), ...Array<string>(12).fill("lookup objects 1"), "lookup objects 10"];
+  const tags = ["list tags", "lookup tag 2", "lookup tag 1"];
+
+  const cases = [
+    { what: "a clone with include-tag", want: "main", have: [], includeTag: true, thin: false, objects: 94, deltas: 29, bytes: 67_098_364, items: 99_998,
+      statements: ["expand parents", "lookup objects 30", "lookup objects 30", "lookup objects 1", ...tags, "lookup bases"] },
+    { what: "a thin incremental fetch", want: "main", have: ["main~10"], includeTag: false, thin: true, objects: 30, deltas: 9, bytes: 67_102_970, items: 100_000,
+      statements: [...incremental, "lookup bases"] },
+    { what: "a non-thin incremental fetch with include-tag", want: "main", have: ["main~10"], includeTag: true, thin: false, objects: 32, deltas: 9, bytes: 67_102_758, items: 99_998,
+      statements: [...incremental, ...tags, "lookup bases"] },
+    { what: "a fetch of what the client has", want: "main~12", have: ["main~3"], includeTag: false, thin: true, objects: 0, deltas: 0, bytes: 67_105_805, items: 100_000,
+      statements: Array<string>(9).fill("lookup objects 2") },
   ];
 
-  for (const [what, make] of cases) {
-    it(`${what}: the same statements in the same order, the same left on the meter, the same entries`, async () => {
-      if (!addon) return;
+  const ids = (output: string): string[] => output.match(/^[0-9a-f]{40}(?= |$)/gm) ?? [];
 
-      const [wants, common, opts] = make();
-      const ts = await chosen(sql, tsSelected, wants, common, opts);
-      const rust = await chosen(sql, rustSelected(selectsOf(addon), () => {}), wants, common, opts);
+  for (const { what, want, have, includeTag, thin, objects, deltas, bytes, items, statements } of cases) {
+    it(`${what} plans the expected pack and charges the meter in SQL order`, async () => {
+      const wants = [tip(want)];
+      const common = have.map(tip);
+      const got = await chosen(sql, rustSelected(selectsOf(addon), () => {}), wants, common, { includeTag, thin });
+      const expected = ids(git.run("rev-list", "--objects", ...wants, "--not", ...common));
 
-      assert.deepEqual(rust, ts);
-      // git stored the grown file's older copies as deltas of the newer: each pack but the empty one sends some.
-      assert.deepEqual([ts.objects > 0, ts.deltas > 0], what.includes("client has") ? [false, false] : [true, true]);
+      // Both annotated tags peel to main~5, which these two include-tag requests send.
+      if (includeTag) expected.push(tip("v1"), tip("v1-again"));
+
+      assert.deepEqual(
+        { objects: got.objects, deltas: got.deltas, left: got.left, statements: got.statements },
+        { objects, deltas, left: { bytes, items, reach: Infinity }, statements },
+      );
+      assert.equal(got.entries.length, objects);
+      assert.equal(got.entries.filter((e) => e.base !== undefined).length, deltas);
+      assert.deepEqual(new Set(got.entries.map((e) => e.oid)), new Set(expected));
+
+      const available = new Set(thin && common.length ? ids(git.run("rev-list", "--objects", ...common)) : []);
+
+      for (const { oid, base } of got.entries) {
+        if (base !== undefined) assert.ok(available.has(base), `${oid} needs base ${base} before it can be read`);
+
+        available.add(oid);
+      }
     });
   }
 });
 
-describe("the Rust's choice past its memory", { skip: needsAddon }, () => {
+describe("the choice past its memory", () => {
   it("is refused as a limit, its code kept: a LimitError, which git-http answers with its ERR line", async () => {
-    if (!addon) return;
-
     const sql = memorySql();
     const small = rustSelected(selectsOf(addon), () => {}, { maxBytes: 4096 });
     const big = await newRepo(sql);
@@ -120,10 +135,8 @@ describe("the Rust's choice past its memory", { skip: needsAddon }, () => {
   });
 });
 
-describe("the driver frees its selection and its plan", { skip: needsAddon }, () => {
+describe("the driver frees its selection and its plan", () => {
   it("on every path: read to the end, closed unread or part read, a commit it cannot read, a database error in the selection or in the bases, and a plan that cannot be made", async () => {
-    if (!addon) return;
-
     const sql = memorySql();
     const repo = await newRepo(sql);
 
@@ -166,7 +179,7 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
       };
     };
 
-    /** A database that fails on the first statement `match` names. */
+    /** A database that refuses the statement named by `match`. */
     const failingAt = (match: string): Sql => ({
       execute: (query, ...params) => (query.includes(match) ? Promise.reject(new Error("the database failed")) : sql.execute(query, ...params)),
       transaction: (fn) => sql.transaction(fn),
@@ -214,69 +227,8 @@ describe("the driver frees its selection and its plan", { skip: needsAddon }, ()
   });
 });
 
-describe("both's comparison of a selection past its bound", { skip: needsAddon }, () => {
-  it("counts what it would keep, the entries too, before any id is copied out: one id past it, no TypeScript choice, one warning of its own code, no difference, and the Rust's answer", async () => {
-    if (!addon) return;
-
-    const sql = memorySql();
-    const repo = await newRepo(sql);
-
-    for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
-
-    const main = (await repo.refs()).get("refs/heads/main") ?? "";
-    const newSelect = selectsOf(addon);
-
-    /** What `both` did with a bound of `keepIds`: the entries it answered, whether the TypeScript chose, the differences, the warnings, and the ids copied out of the selection. */
-    const compared = async (keepIds: number) => {
-      const warnings: string[] = [];
-      const listen = (w: Error) => warnings.push("code" in w ? String(w.code) : w.name);
-      let [tsRan, copied] = [false, 0];
-
-      const ts: Selected = (...args) => {
-        tsRan = true;
-
-        return tsSelected(...args);
-      };
-
-      const copying: NewSelect = (...args) => {
-        const walk = newSelect(...args);
-
-        return { ...walk, selected: () => (copied += 1, walk.selected()), known: () => (copied += 1, walk.known()) };
-      };
-
-      const differences = new Differences(() => {});
-      const both = bothSelected(ts, rustSelected(copying, () => {}, { keep: true, keepIds }), differences);
-
-      process.on("warning", listen);
-
-      try {
-        const p = await both(fetchDb(sql), [main], [], { includeTag: false, thin: false });
-        const entries = [...p.parts()].flat().length;
-
-        p.close();
-        await new Promise((resolve) => setImmediate(resolve));
-
-        return { entries, tsRan, differences: differences.count, warnings, copied };
-      } finally {
-        process.off("warning", listen);
-      }
-    };
-
-    // Five commits, each with a tree of its own and a new blob: 15 selected, none known, 15 entries.
-    assert.deepEqual(
-      [await compared(29), await compared(30)],
-      [
-        { entries: 15, tsRan: false, differences: 0, warnings: ["GROVE_FORMAT_UNCOMPARED"], copied: 0 },
-        { entries: 15, tsRan: true, differences: 0, warnings: [], copied: 2 },
-      ],
-    );
-  });
-});
-
-describe("a clone's rows of the parents index", { skip: needsAddon }, () => {
+describe("a clone's rows of the parents index", () => {
   it("are handed in pages of 4,096, the last marked, at a page's end and one past it", { timeout: 120_000 }, async () => {
-    if (!addon) return;
-
     const git = new Git();
 
     try {

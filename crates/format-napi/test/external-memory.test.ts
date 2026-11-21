@@ -1,7 +1,5 @@
-// What only the addon can do of what a reader holds: tell V8 of its copy of the pack
-// (napi_adjust_external_memory), so that a reader JavaScript forgets is collected under the
-// pressure of what it holds. The WebAssembly binding has no such call (its memory test,
-// crates/format-wasm/test/memory.test.ts, says what holds there). Skipped, saying so, until
+// What the addon tells V8 of what a reader holds (napi_adjust_external_memory), so that a reader
+// JavaScript forgets is collected under the pressure of what it holds. Skipped, saying so, until
 // scripts/build-addon.sh has built the addon.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";

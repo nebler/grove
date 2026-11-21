@@ -14,13 +14,13 @@ const chunk = (size: number) => Math.min(MAX_CHUNK, Math.max(64, size + 1));
  * the output (`chunkSize` only sizes allocations): a stream that makes more throws
  * ERR_BUFFER_TOO_LARGE before it is held.
  */
-export const inflateOptions = (size: number): ZlibOptions => ({ chunkSize: chunk(size), maxOutputLength: Math.max(1, size) });
+const inflateOptions = (size: number): ZlibOptions => ({ chunkSize: chunk(size), maxOutputLength: Math.max(1, size) });
 
 /** Compresses an object's content as we store it: fast, since storage is cheap and pushes are not. */
 export const compress = (data: Uint8Array) => deflateSync(data, { level: 1, chunkSize: chunk(data.length) });
 
 /** Runs an inflate bounded by `inflateOptions(size)`, naming what an overflow means. */
-export function bounded<T>(size: number, inflate: () => T): T {
+function bounded<T>(size: number, inflate: () => T): T {
   try {
     return inflate();
   } catch (e) {

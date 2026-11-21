@@ -6,8 +6,8 @@
 //! The two must agree, but for the cases named in [`STRICTER`], [`BY_PLATFORM`] and
 //! [`NOT_ONE_OBJECT`].
 //!
-//! The cases are those of `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, and the
-//! corners where the crate follows git and the TypeScript does not.
+//! Cases include the objects exercised by the store's `fsck.test.ts`, `names.test.ts`, and
+//! `numbers.test.ts`, plus additional edge cases.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.
@@ -28,7 +28,7 @@ use common::{BASE_BLOB, Base, Git, git_accepts};
 use grove_format::fsck::{check, check_special, special_files};
 use grove_format::object::{ObjectId, ObjectType, hash};
 
-/// Cases git accepts and the crate refuses on purpose, as the TypeScript does: modes git only
+/// Cases git accepts and the crate refuses on purpose: modes git only
 /// notes or reads past, uppercase hex, a date after extra space, a `.gitattributes` link, and a
 /// `.gitmodules` git accepts on every platform but that holds a BOM or a NUL, or that git
 /// would have to cut short.
@@ -370,7 +370,7 @@ fn object_cases(b: &Base) -> Vec<Case> {
             Tree,
             one("100644", b"a", x)[..20].to_vec(),
         ),
-        // The corners the TypeScript, and so the crate, are stricter in.
+        // The crate refuses modes that git reads or only warns about.
         case(
             "mode 1100644, which git keeps in 16 bits as 100644",
             Tree,
@@ -418,8 +418,7 @@ fn object_cases(b: &Base) -> Vec<Case> {
             Tree,
             one("120000", b".gitattributes", x),
         ),
-        // numbers.test.ts: the dates at the edge of 2^63. git takes 2^63 - 1, which the
-        // TypeScript refuses; the crate follows git.
+        // Git accepts 2^63 - 1, which numbers.test.ts also checks through the store.
         case(
             "a date of 2^63 - 1",
             Commit,
@@ -609,7 +608,7 @@ const MODULES: &[(&str, &[u8])] = &[
     ("no subsection", b"[submodule]\n\turl = -x\n"),
     ("a bad name after a line git can't parse", b"[submodule \"a\"]\n\tpath = \"unterminated\n[submodule \"..\"]\n\turl = x\n"),
     ("another section", b"[core]\n\teditor = -x\n"),
-    // Where git and the TypeScript differ, and the crate follows git.
+    // Whitespace, a colon after an escaped newline, and 0xff matter to git's config parser.
     ("a vertical tab before a path that is an option", b"[submodule \"x\"]\n\tpath =\x0b-x\n"),
     ("a form feed before a section header", b"\x0c[submodule \"..\"]\n\tpath = x\n"),
     ("an escaped newline before a relative url's colon", b"[submodule \"x\"]\n\turl = ../x%0a:evil\n"),

@@ -3,11 +3,13 @@
 grove on your own machine in about five minutes. You need git and Docker (or Podman). Nothing
 else: Node, pnpm and the Rivet engine run inside one container.
 
-What `scripts/quickstart.sh up` does: it starts a container from `node:22-bookworm-slim`, copies
-the repository's committed files into it, installs them with pnpm and starts grove's server
-(`packages/rivet/src/server.ts`). With no `RIVET_ENDPOINT` set, RivetKit starts its own Rivet
-engine (3.1.1) in the same container. Only git's port is published, on 127.0.0.1. Nothing is
-written to your checkout. `scripts/quickstart.sh down` removes the container and everything in it.
+What `scripts/quickstart.sh up` does: it builds grove's Rust Node addon with `cargo` inside a
+temporary `rust:1.99.1-slim-bookworm` container, then starts a container from
+`node:22-bookworm-slim`, copies the repository's committed files and the built addon into it,
+installs with pnpm and starts grove's server (`packages/rivet/src/server.ts`). With no
+`RIVET_ENDPOINT` set, RivetKit starts its own Rivet engine (3.1.1) in the same container. Only
+git's port is published, on 127.0.0.1. Nothing is written to your checkout.
+`scripts/quickstart.sh down` removes the container and everything in it.
 
 The script uses `docker` if it finds it, and `podman` otherwise.
 
@@ -19,20 +21,15 @@ From the root of your clone:
 scripts/quickstart.sh up
 ```
 
-It installs the packages and starts grove: about 10 seconds on a 4-CPU server with a fast network.
-The first time, Docker also pulls the node image (about 250 MB on disk). You should see:
+It builds the Rust Node addon, installs the packages and starts grove. The first time, Docker also
+pulls the Rust and Node images. You should see:
 
 ```
+building the Node addon with cargo...
+built crates/format-napi/grove-format.node (release)
 installing and starting...
 grove is up: git on http://127.0.0.1:8787/<namespace>/<repo>.git
-format ts: the addon is not built
-(the quickstart runs the TypeScript format layer; for the Rust, run grove from a checkout after scripts/build-addon.sh: docs/development.md)
 ```
-
-grove's format layer (git's objects, packs and protocol) is the Rust by default, through a Node
-addon that `scripts/build-addon.sh` builds with cargo. The container has no Rust and the
-committed files no addon, so the quickstart runs the TypeScript one, which grove falls back to
-and says so. Every step below works the same under either.
 
 ## 2. Create a repository
 

@@ -6,12 +6,12 @@
 // or dead after a trap; its limit; what the loader reads of its arguments.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { CheckWalk as CheckWalkType } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api as binding, code } from "./binding.js";
 
 const env = {
   ...process.env,
@@ -141,7 +141,7 @@ function asked(ask: Uint8Array | "wait" | "special" | "settled"): string[] | "wa
   return ask instanceof Uint8Array ? unpacked(ask) : ask;
 }
 
-for (const { name, api: binding, code } of bindings) {
+const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
   /**
@@ -594,29 +594,4 @@ for (const { name, api: binding, code } of bindings) {
 
       assert.throws(() => new binding.CheckWalk(limits), (e) => e === own);
     });
-
-    const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
-    const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
-
-    test("once its instance trapped, every call throws wasm.dead, whatever it is given", { skip: trapSkip }, async () => {
-      const glue = await import(`${new URL("grove_format_wasm.js", trapping).href}?${Math.random()}`);
-      const { bind } = await import("../../crates/format-wasm/instance.js");
-      const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", trapping)));
-      const check = new api.CheckWalk(WIDE);
-
-      check.root(packed([ID("a")]));
-      assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
-
-      const dead = { code: "wasm.dead", blame: "host", isLimit: false, message: "this was made by a WebAssembly instance that trapped, which was thrown away" };
-      // SAFETY: the type says what JavaScript may pass; the last passes what it may not, which a dead check does not look at.
-      const calls = [() => check.root(packed([])), () => check.step(1), () => check.answer(missing(ID("a"))), () => check.specials(), () => check.kept(packed([ID("a")]), "gitmodules"), () => check.judge(packed([ID("a")]), "gitmodules", Buffer.alloc(0)), () => check.refusal(), () => check.checked(), () => check.reached(packed([])), () => check.forget(), () => check.work(), () => check.close(), () => check.answer(5 as never)];
-
-      assert.deepEqual(calls.map(thrownBy), calls.map(() => dead));
-
-      const anew = new api.CheckWalk(WIDE);
-
-      anew.root(packed([ID("a")]));
-      assert.deepEqual(asked(anew.step(400)), [ID("a")]);
-    });
   });
-}

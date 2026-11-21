@@ -43,11 +43,5 @@ export default defineConfig({
         "anti-slop/no-known-value-widening": "off",
       },
     },
-    {
-      // The WebAssembly binding's loader is where a caller's values enter it: it reads the limits
-      // as napi's glue does in the addon, stopping at the first field that is not a number.
-      files: ["crates/format-wasm/instance.js"],
-      rules: { "anti-slop/no-runtime-typeof": "off" },
-    },
   ],
 });

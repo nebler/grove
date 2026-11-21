@@ -1,7 +1,6 @@
-// Loaded with --import in a child process by switch.test.ts: the addon is there and cannot be
+// Loaded with --import in a child process by addon.test.ts: the addon is there and cannot be
 // loaded, as one built for another machine. Any import of grove-format-napi throws an error that
-// is not Node's for a missing module, so a mode that never loads the addon runs as it would
-// anyway, and one that does sees the failure.
+// is not Node's for a missing module.
 import { registerHooks } from "node:module";
 
 registerHooks({

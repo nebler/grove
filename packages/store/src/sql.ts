@@ -28,7 +28,7 @@ export const READ_BATCH = 400;
 /**
  * What one query returns of objects' stored bytes: a run, or one object larger than this. Here
  * beside READ_BATCH, not in db.ts, which re-exports it, so that format/reached.ts can take it
- * without loading db.ts, which loads the switch, which loads reached.ts.
+ * without a cycle through db.ts.
  */
 export const RUN_BYTES = 8 << 20;
 

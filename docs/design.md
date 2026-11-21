@@ -33,23 +33,22 @@ grove-store  <──  grove-artifacts  <──  grove-rivet (repo actor, namespa
 
 **1. A ref only ever points at a complete, well-formed graph.** Every new object is stored in
 quarantine, in the transaction that stores it (`Tx.putObjects`, `db.ts`). Before a ref moves, in the
-same transaction, the check `moveRefs` asks of the switch (`format/checked.ts`: the Rust's
-`walk::Check` by default, the TypeScript's under `GROVE_FORMAT=ts`, and under `both` a ref moves only
-if both say ok and agree, and a verdict on a special file is kept only where both judged it alike) walks what the target reaches through quarantined objects, reading through
-`connected.ts`'s storage: each must exist, have the type that names it, and pass `git fsck --strict`'s
-checks (`crates/format/src/fsck.rs`; `format/fsck.ts`, `format/dotnames.ts`, `format/gitmodules.ts`),
-its `.gitmodules` and `.gitattributes` too. A check that cannot finish (a limit, an error of its own)
-refuses the move, and keeps no verdict; but under `ts`, where a verdict is written as each special
-file is judged, one judged before the request's meter ran out among them stays (`docs/development.md`). Only then do the checked objects
-leave quarantine (`publish`). An object out of quarantine was found whole before, so the walk stops
-there. Every ref move goes through `moveRefs` (`refs.ts`): pushes, `updateRefs`, the file API's
-`commit`, a clone's refs and a seal. Reads by id see only objects out of quarantine. A fetch refuses
-a want that is in quarantine and sends what the want reaches; after a gc that crashed, that can
-include an object still in quarantine (Known limits).
-*Tests:* "refuses exactly the branches whose history git fsck --strict finds broken" (`test/bindings/check-walk.test.ts`), the two checks compared on one database (`checked.test.ts`), "agrees with git on 50 commits, tags and trees" (`fsck.test.ts`) and "agrees with git on
-every spelling of .git, .gitmodules and .gitattributes" (`names.test.ts`), git the judge; "no object
-is ever stored outside quarantine" (`writes.test.ts`); e2e "a branch at a commit whose tree is
-missing: refused" and "a whole commit whose parent is that refused one: refused too".
+same transaction, `moveRefs` runs the push check (`format/checked.ts`, driving the Rust core's
+`walk::Check`), walking what the target reaches through quarantined objects via `connected.ts`'s
+storage: each must exist, have the type that names it, and pass `git fsck --strict`'s checks
+(`crates/format/src/fsck.rs`), its `.gitmodules` and `.gitattributes` too. A check that cannot
+finish (a limit, an error of its own) refuses the move and keeps no verdict. Only then do the
+checked objects leave quarantine (`publish`). An object out of quarantine was found whole before, so
+the walk stops there. Every ref move goes through `moveRefs` (`refs.ts`): pushes, `updateRefs`, the
+file API's `commit`, a clone's refs and a seal. Reads by id see only objects out of quarantine. A
+fetch refuses a want that is in quarantine and sends what the want reaches; after a gc that crashed,
+that can include an object still in quarantine (Known limits).
+*Tests:* "refuses exactly the branches whose history git fsck --strict finds broken"
+(`test/bindings/check-walk.test.ts`), `checked.test.ts`, "agrees with git on 50 commits, tags and
+trees" (`fsck.test.ts`) and "agrees with git on every spelling of .git, .gitmodules and
+.gitattributes" (`names.test.ts`), git the judge; "no object is ever stored outside quarantine"
+(`writes.test.ts`); e2e "a branch at a commit whose tree is missing: refused" and "a whole commit
+whose parent is that refused one: refused too".
 
 **2. Every ref move is compare-and-set.** A move names where the ref must be (`expect`, null for
 none) and lands only if it is still there, read in the transaction that moves it (`moveRefs`). Each
@@ -110,7 +109,7 @@ memory, refused before it is trusted".
 | `refs` | name, oid | the refs |
 | `quarantine` | oid | objects no ref move has checked (invariant 1) |
 | `parents` | commit, parent | a clone names its whole history in one recursive query instead of a query per level |
-| `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once by the checks of one mode (`verdictsBy` in `meta` names it; under another mode they are deleted and judged again) |
+| `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy` |
 
 Bodies are read back as `hex(z)`: RivetKit 3.1.1 returns a BLOB as a JS array of numbers.
@@ -123,14 +122,13 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 **Push** (`git push`)
 1. `gitHttp` (`git-http.ts`) reads the body within 64 MiB and the ref commands within 1 MiB, then
    calls `repo.receive` (`repository.ts`): a share of the lock, a push's meter.
-2. `receive` (`receive.ts`) reads the pack in two passes (`format/pack-read.ts`): index every entry,
-   then resolve each object as soon as its base is. Objects are stored in transactions of about
-   8 MiB, 200 rows a statement, each new one in quarantine.
+2. `receive` (`receive.ts`) reads the pack in two passes (`format/ingest.ts`, through the Rust
+   addon): index every entry, then resolve each object as soon as its base is. Objects are stored in
+   transactions of about 8 MiB, 200 rows a statement, each new one in quarantine.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
-   (`format/checked.ts`, through the switch) walks the push's own commits and trees in memory and
-   reads the rest back, on one graph that all
-   the moves share, so each object is walked once; the objects a landing move found whole leave
-   quarantine. The answer is git's report-status; the host broadcasts what moved.
+   (`format/checked.ts`) walks the push's own commits and trees in memory and reads the rest back,
+   on one graph that all the moves share, so each object is walked once; the objects a landing move
+   found whole leave quarantine. The answer is git's report-status; the host broadcasts what moved.
 
 **Fetch** (`git clone`, `git fetch`)
 1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
@@ -157,14 +155,11 @@ seals. A source over the clone cap fails with INVALID_INPUT and nothing is left 
 clone whose request fails starts over once, on a new incarnation.
 
 **gc** (`gc.ts`), holding the lock alone
-1. Mark: walk from every ref; every other object and delta is dead. Who walks is the mode in
-   force (`format/marked.ts`, through `format/switch.ts`; `GROVE_FORMAT` chooses, and unset is the
-   Rust where its addon is built, the TypeScript where it is not): the TypeScript, the Rust's
-   `walk::Reach` over everything and its `mark`, or under `both` the two, of which only what both
-   call dead is deleted. A marking that fails (a commit, tree or tag it cannot read; the Rust's walk
-   past 256 MiB; a stored commit, tree or tag that trees name only as a file, which the Rust's walk
-   never reads) stops gc here, before its first write: the database is as it was, the `gcNeeded`
-   mark included ([development.md](development.md)).
+1. Mark: walk from every ref; every other object and delta is dead (`format/marked.ts`, driving the
+   Rust core's `walk::Reach` over everything and its `mark`). A marking that fails (a commit, tree
+   or tag it cannot read; the walk past 256 MiB; a stored commit, tree or tag that trees name only
+   as a file, which the walk never reads) stops gc here, before its first write: the database is as
+   it was, the `gcNeeded` mark included ([development.md](development.md)).
 2. Put the dead back into quarantine.
 3. Take the live objects in quarantine out of it.
 4. Delete the dead, 500 or 32 MiB a transaction, from every table.
@@ -252,7 +247,8 @@ aborted after 30 s.
 - **Deltas** are only the ones pushes brought: grove computes none, so objects that arrived whole (or
   through the file API) are sent whole.
 - **Stricter than git** in a few corners (an uppercase oid, a zero-padded date, file modes other than
-  git's and `100664`, a `.gitattributes` that is a symlink, a `.gitmodules` over 1 MiB): refused here.
+  git's and `100664`, a `.gitattributes` that is a symlink, a `.gitmodules` over 1 MiB, non-UTF-8
+  ref names): refused here ([development.md](development.md#where-grove-differs-from-git)).
 - **Not built:** `import()` from another git server, the REST API, durable events (`branchMoved` is a
   broadcast, not a delivery), shallow clones, protocol v2 for push (git doesn't use it), Cloudflare's
   100,000 entries per folder and per-repo quotas.

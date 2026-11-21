@@ -5,12 +5,12 @@
 // closed, taken by its plan, or dead after a trap.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { SelectWalk as SelectWalkType } from "../../crates/format-napi/index.js";
-import { bindings } from "./binding.js";
+import { api as binding, code, index } from "./binding.js";
 
 const env = {
   ...process.env,
@@ -122,7 +122,7 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   return "nothing thrown";
 }
 
-for (const { name, api: binding, code, index } of bindings) {
+const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
   describe(`${name}: SelectWalk and PlanWalk`, () => {
@@ -377,32 +377,9 @@ for (const { name, api: binding, code, index } of bindings) {
 
       const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
 
-      // napi's words for a class with no constructor, which the WebAssembly binding's loader throws alike.
+      // napi's words for a class with no constructor.
       const refused = [null, "Class contains no `constructor`, can not new it!"];
 
       assert.deepEqual(out, { exported: [], made: Array.from({ length: 7 }, () => refused) });
     });
-
-    const trapping = new URL("../../crates/format-wasm/pkg-trapping/", import.meta.url);
-    const trapSkip = name === "napi" ? "the addon has no export that panics" : existsSync(new URL("grove_format_wasm_bg.wasm", trapping)) ? false : "the trapping build is absent: run scripts/build-wasm.sh --trapping";
-
-    test("once its instance trapped, every call of a selection and of a plan throws wasm.dead", { skip: trapSkip }, async () => {
-      const glue = await import(`${new URL("grove_format_wasm.js", trapping).href}?${Math.random()}`);
-      const { bind } = await import("../../crates/format-wasm/instance.js");
-      const { api, fresh } = bind(glue, readFileSync(new URL("grove_format_wasm_bg.wasm", trapping)));
-      const walk = new api.SelectWalk(WIDE, packed([]), packed([]), false);
-      const done = new api.SelectWalk(WIDE, packed([]), packed([]), false);
-
-      assert.equal(done.step(1), "done");
-
-      const plan = done.plan(false);
-
-      assert.throws(() => fresh(() => glue.trap()), { code: "wasm.trap" });
-
-      const dead = { code: "wasm.dead", blame: "host", isLimit: false, message: "this was made by a WebAssembly instance that trapped, which was thrown away" };
-      const calls = [() => walk.step(1), () => walk.ids(), () => walk.selected(), () => walk.work(), () => walk.close(), () => plan.step(1), () => plan.objects(), () => plan.close()];
-
-      assert.deepEqual(calls.map(thrownBy), calls.map(() => dead));
-    });
   });
-}

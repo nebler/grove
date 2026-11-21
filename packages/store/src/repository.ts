@@ -12,7 +12,7 @@ import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
 import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
 import type { ObjectType, TreeEntry } from "./format/objects.js";
-import { validRefName } from "./format/switch.js";
+import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock, endsOnReturn, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";

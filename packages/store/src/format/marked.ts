@@ -1,23 +1,16 @@
 // What garbage collection keeps: a walk from every ref over every commit, tree and tag, and then a
-// verdict on each stored object, a page at a time, as gc.ts pages through the tables. Two
-// implementations, which switch/mark.ts chooses between: the TypeScript's (`tsMark`, `pointsAt` and
-// `reachable` moved here from gc.ts as they were), and a driver of the Rust's walk (`rustMark`, the
-// core's `walk::Reach` over everything through a binding's `ReachWalk`, whose `mark` is the core's
-// verdict), which reads what `reachable` reads, with the same queries. Nothing here imports a
-// binding: the switch hands the driver its walks. gc holds the repository's lock alone while it
-// marks, so the database the walk read is the one the verdicts are asked of.
+// verdict on each stored object, a page at a time, as gc.ts pages through the tables. Driven over
+// the Rust core's `walk::Reach` over everything through `addon.ts`. gc holds the repository's lock
+// alone while it marks, so the database the walk read is the one the verdicts are asked of.
 import type { Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
-import { type ObjectType, SUBMODULE_MODE, TREE_MODE, parseCommit, rawEntries, tagTarget } from "./objects.js";
+import { addon, walksOf } from "./addon.js";
+import type { ObjectType } from "./objects.js";
 import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
 
-/**
- * What gc does with a stored row: keeps it (`live`, and takes it out of quarantine if it is
- * there), deletes it (`dead`), or, where two markings disagree under GROVE_FORMAT=both, leaves it
- * as it is (`kept`): neither deleted nor taken out of quarantine.
- */
-export type Verdict = "live" | "dead" | "kept";
+/** What gc does with a stored row: keeps it (`live`, and takes it out of quarantine if it is there) or deletes it (`dead`). */
+export type Verdict = "live" | "dead";
 
 /** A stored object, as gc pages through the objects table. */
 export interface Stored {
@@ -39,78 +32,14 @@ export interface Marking {
 export type Mark = (d: Db, roots: string[]) => Promise<Marking>;
 
 /**
- * The most memory the Rust's walk of one gc may hold of its own: its ids met, its levels and its
- * scratch space, 24 to 36 bytes an id (about 7 to 10 million objects). Past it gc refuses: it
- * writes nothing, and the repository needs a gc as much as it did (gc.ts). The TypeScript's walk
- * has no bound of its own.
+ * The most memory the walk of one gc may hold of its own: its ids met, its levels and its scratch
+ * space, 24 to 36 bytes an id (about 7 to 10 million objects). Past it gc refuses: it writes
+ * nothing, and the repository needs a gc as much as it did (gc.ts).
  */
 export const GC_WALK_BYTES = 256 << 20;
 
 /** Refs one call of the walk takes: a page of gc's refs. */
 const REF_PAGE = 2000;
-
-/** The objects a commit, tag or tree names. A tree's blobs go straight into `seen`: they are never read. */
-function pointsAt(type: ObjectType, data: Buffer, seen: Set<string>): string[] {
-  if (type === "commit") {
-    const c = parseCommit(data);
-
-    return [c.tree, ...c.parents];
-  }
-
-  if (type === "tag") {
-    const target = tagTarget(data);
-
-    return target ? [target] : [];
-  }
-
-  if (type !== "tree") return [];
-
-  const next: string[] = [];
-
-  for (const e of rawEntries(data)) {
-    if (e.mode === TREE_MODE) next.push(e.oid);
-    else if (e.mode !== SUBMODULE_MODE) seen.add(e.oid);
-  }
-
-  return next;
-}
-
-/** Every object `roots` reach: commits, tags, trees, and the blobs the trees name (never read). */
-async function reachable(d: Db, roots: string[]): Promise<Set<string>> {
-  const seen = new Set<string>();
-  let frontier = roots;
-
-  while (frontier.length) {
-    const next: string[] = [];
-
-    for (const part of chunks([...new Set(frontier)].filter((o) => !seen.has(o)), READ_BATCH)) {
-      const found = await d.lookUp(part);
-
-      for (const s of found) seen.add(s.oid);
-
-      for await (const o of d.objects(found.filter((s) => s.type !== "blob"))) {
-        // A loop, not push(...): a tree's entries can outnumber what a call takes as arguments.
-        for (const n of pointsAt(o.type, decompress(o.z, o.size), seen)) next.push(n);
-      }
-    }
-
-    frontier = next;
-  }
-
-  return seen;
-}
-
-/** The TypeScript's marking: what `reachable` reaches is live, every other row dead. */
-export const tsMark: Mark = async (d, roots) => {
-  const live = await reachable(d, roots);
-  const of = (oid: string): Verdict => (live.has(oid) ? "live" : "dead");
-
-  return {
-    objects: (page) => page.map((o) => of(o.oid)),
-    ids: (oids) => oids.map(of),
-    close: () => live.clear(),
-  };
-};
 
 /**
  * Runs every one of `closes`, whatever each throws, then throws the first error one threw: a
@@ -219,3 +148,14 @@ export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxB
     };
   };
 }
+
+/** The work of every gc marking walk this process has finished, which V8 cannot see. */
+let marked = 0;
+
+/** What gc's marking walks have done so far in this process (`walk::Reach::work`). */
+export const markWork = () => marked;
+
+/** gc's marking. */
+export const mark: Mark = rustMark(walksOf(addon), (work) => {
+  marked += work;
+});

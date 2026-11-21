@@ -1,11 +1,10 @@
-// What the hostile requests of scripts/e2e.sh's section "hostile input" cost in memory, read by the
-// TypeScript (GROVE_FORMAT=ts) and by the addon (rust): each mode in a fresh process, three runs
-// each, the requests sent in e2e.sh's order through gitHttp (a push's through Repository.receive,
-// as the server does), built by packages/rivet/scripts/hostile.ts's own code. For each run the
-// process's peak resident memory (maxRSS, a high-water mark) before the first request, after each,
-// and the growth. Build the addon with `scripts/build-addon.sh --release` first: the server runs a
-// release build.
-// Usage: pnpm --filter grove-format-napi memory:hostile [ts|rust|both ...]   (default: ts rust)
+// What the hostile requests of scripts/e2e.sh's section "hostile input" cost in memory: three
+// runs in fresh processes, the requests sent in e2e.sh's order through gitHttp (a push's through
+// Repository.receive, as the server does), built by packages/rivet/scripts/hostile.ts's own code.
+// For each run the process's peak resident memory (maxRSS, a high-water mark) before the first
+// request, after each, and the growth. Build the addon with `scripts/build-addon.sh --release`
+// first: the server runs a release build.
+// Usage: pnpm --filter grove-format-napi memory:hostile
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -72,8 +71,8 @@ async function child(dir: string) {
   console.log(JSON.stringify({ before, after }));
 }
 
-/** In the parent: builds the requests once, then runs each mode three times, each in a fresh process. */
-function parent(modes: string[]) {
+/** In the parent: builds the requests once, then runs three times, each in a fresh process. */
+function parent() {
   const dir = mkdtempSync(join(tmpdir(), "grove-hostile-"));
 
   try {
@@ -81,17 +80,15 @@ function parent(modes: string[]) {
       writeFileSync(join(dir, `${i}.req`), execFileSync("npx", ["tsx", "packages/rivet/scripts/hostile.ts", ...s.args], { cwd: ROOT, maxBuffer: 2 ** 30 }));
     }
 
-    for (const mode of modes) {
-      for (let run = 0; run < RUNS; run++) {
-        const out = execFileSync("npx", ["tsx", fileURLToPath(import.meta.url), "--child", dir], { cwd: ROOT, env: { ...process.env, GROVE_FORMAT: mode }, maxBuffer: 2 ** 24 });
-        // SAFETY: the child is this script, whose last line is `child`'s JSON of this shape.
-        const { before, after } = JSON.parse(out.toString().trim().split("\n").at(-1) ?? "{}") as Peaks;
-        const last = after.at(-1)?.peak ?? before;
+    for (let run = 0; run < RUNS; run++) {
+      const out = execFileSync("npx", ["tsx", fileURLToPath(import.meta.url), "--child", dir], { cwd: ROOT, maxBuffer: 2 ** 24 });
+      // SAFETY: the child is this script, whose last line is `child`'s JSON of this shape.
+      const { before, after } = JSON.parse(out.toString().trim().split("\n").at(-1) ?? "{}") as Peaks;
+      const last = after.at(-1)?.peak ?? before;
 
-        console.log(`${mode} run ${run + 1}: peak ${before} MiB before, ${last} MiB after, grew by ${last - before} MiB`);
+      console.log(`run ${run + 1}: peak ${before} MiB before, ${last} MiB after, grew by ${last - before} MiB`);
 
-        if (run === 0) for (const a of after) console.log(`    ${a.request.padEnd(16)} peak ${String(a.peak).padStart(5)} MiB   ${a.answer}`);
-      }
+      if (run === 0) for (const a of after) console.log(`    ${a.request.padEnd(16)} peak ${String(a.peak).padStart(5)} MiB   ${a.answer}`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -101,4 +98,4 @@ function parent(modes: string[]) {
 const args = process.argv.slice(2);
 
 if (args[0] === "--child" && args[1] !== undefined) await child(args[1]);
-else parent(args.length ? args : ["ts", "rust"]);
+else parent();

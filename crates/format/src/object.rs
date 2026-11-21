@@ -545,7 +545,7 @@ fn header_lines(data: &[u8]) -> HeaderLines<'_> {
 ///
 /// git reads an id's hex digits in either case, and so does this. The id is kept as 20 bytes, so
 /// its case is not: a commit with uppercase digits does not re-encode to its own bytes. grove's
-/// fsck (TypeScript, `fsck.ts`) refuses such a commit before it is stored.
+/// fsck ([`crate::fsck::check`]) refuses such a commit before it is stored.
 ///
 /// # Errors
 ///

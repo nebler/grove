@@ -2,8 +2,7 @@
 // napi's own glue makes, for an argument of the wrong type before the addon runs, makes a debug
 // build abort (napi-rs's `debug_assert` that `napi_create_error` succeeded panics outside any
 // catch); a release build throws the setter's error. An Error the addon makes throws the setter's
-// error in every build, as the WebAssembly binding's does (test/bindings/checks.test.ts). Skipped,
-// saying so, until scripts/build-addon.sh has built the addon.
+// error in every build (test/bindings/checks.test.ts). The test skips until the addon is built.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";

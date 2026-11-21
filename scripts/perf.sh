@@ -327,8 +327,6 @@ case $MODE in
     if [ "$MODE" = memory ]; then memory; exit; fi
     git_up
     note "baseline: $(podman exec "$GC" git --version), $(podman exec "$GC" lighttpd -v 2>&1 | head -1)"
-    # Which format layer was measured: grove's start line says the one in force.
-    note "grove: format $(podman logs "$C" 2>/dev/null | sed -n 's/^grove: git on .*\.git, format //p' | tail -1)"
     for s in ${SERVERS:-git grove}; do measure_server "$s"; done
     podman rm -f "$GC" >/dev/null
     note "load at end: $(load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"

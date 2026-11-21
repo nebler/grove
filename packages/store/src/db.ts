@@ -91,15 +91,6 @@ export class Db {
     this.meter = meter;
   }
 
-  /**
-   * This database seen through `wrap`, charged to `meter`: for GROVE_FORMAT=both (format/switch/walk.ts, switch/check.ts),
-   * whose second reading must neither charge the request again nor see a database that a write has
-   * changed since the first.
-   */
-  through(wrap: (sql: Sql) => Sql, meter: Meter): Db {
-    return new Db(wrap(this.#sql), meter);
-  }
-
   /** `fn` in one transaction (sql.ts), charged to the same meter. */
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
     return this.#sql.transaction((tx) => fn(new Tx(tx, this.meter)));
@@ -398,7 +389,7 @@ export class Db {
     });
   }
 
-  /** The verdicts kept on `oids` as special files, by `${oid} ${kind}`: read only through connected.ts's `storeOf`, which first makes them its mode's. */
+  /** The verdicts kept on `oids` as special files, by `${oid} ${kind}`: read only through connected.ts's `storeOf`. */
   async verdicts(oids: string[]): Promise<Map<string, string | null>> {
     const out = new Map<string, string | null>();
 
