@@ -292,9 +292,8 @@ it (`packages/store/scripts/check-bench.ts`), three runs each. An Apple M4 Pro, 
 | Rust | 263 to 274 ms | 3.5 to 3.7 MiB | 6.29 MiB |
 
 - **time of the check**: `moveRefs` in its transaction: the walk in memory, each body's fsck, the
-  special files' verdicts, and publishing 48,222 ids. The Rust's driver crosses into the addon twice
-  an object (a step of one id, then its answer), so that it reads in the TypeScript's order; that
-  is in the 263 ms.
+  special files' verdicts, and publishing 48,222 ids. At the time of the comparison the driver
+  called the addon once to ask for each id and again to answer it.
 - **held once settled**: the heap in use plus the external memory, after a forced collection,
   when the move's check has settled and before the call closes it, above the same before: for the
   TypeScript its `Graph` (about 610 bytes an object, its names in arrays of numbers), for the Rust
@@ -302,6 +301,11 @@ it (`packages/store/scripts/check-bench.ts`), three runs each. An Apple M4 Pro, 
 - **the Rust check's own bytes**: the least `maxBytes` its check settles within, found by halving to
   1 KiB, in a process of its own: about 137 bytes an object here, with what each names (its node,
   its place in the map of ids, four bytes a name). Node's `memoryUsage()` does not count it.
+
+The driver now asks for up to 400 ids per call. On the same 48,222-object workload,
+`scripts/bench-check.sh` on Node v23.10.0 measured 191–218 ms with single-id calls and
+156–169 ms with batching. Both held 3.7 MiB after settling. The minimum Rust check budget fell
+from 6.42 MiB to 6.03 MiB.
 
 ## The two format layers in turn on the server (2026-11-20, `bd34fb1`, historical)
 

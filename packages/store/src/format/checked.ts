@@ -171,7 +171,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
   const held: string[] = [];
   const keep: [string, SpecialFile, string | null][] = [];
 
-  for (let ask = check.step(1); ask !== "settled"; ask = check.step(1)) {
+  for (let ask = check.step(READ_BATCH); ask !== "settled"; ask = check.step(READ_BATCH)) {
     if (ask instanceof Uint8Array) {
       for (const oid of unpacked(ask)) {
         const p = store.pushed(oid);
