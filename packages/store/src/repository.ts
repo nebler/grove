@@ -31,9 +31,9 @@ import {
 
 export type GcOutcome = GcResult | { deferred: string };
 
-// How long gc waits for the requests under way before it answers "deferred": well inside a host's
-// action timeout (RivetKit's default is 60 s), so gc itself has the rest.
-const GC_WAIT_MS = 15_000;
+const GC_SHORT_WAIT_MS = 1_000;
+const GC_FULL_WAIT_MS = 15_000;
+const GC_SHORT_DEFERRALS = 60;
 
 // A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
 const STREAM_IDLE_MS = 30_000;
@@ -104,6 +104,7 @@ export class Repository {
   readonly limits: Limits;
   readonly #lock = new Lock();
   readonly #idleMs: number;
+  #gcDeferrals = 0;
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
     this.#sql = sql;
@@ -424,16 +425,25 @@ export class Repository {
   }
 
   /**
-   * Deletes the objects no ref reaches (gc.ts), holding the lock alone: it waits for the requests
-   * under way, and requests that come after wait for it. "Deferred" if the wait passes GC_WAIT_MS.
+   * Deletes the objects no ref reaches (gc.ts), holding the lock alone. Returns "deferred" if it
+   * cannot get the lock before its wait expires.
    */
   async gc(): Promise<GcOutcome> {
-    const release = await this.#lock.alone(GC_WAIT_MS);
+    const wait = this.#gcDeferrals < GC_SHORT_DEFERRALS ? GC_SHORT_WAIT_MS : GC_FULL_WAIT_MS;
+    const release = await this.#lock.alone(wait);
 
-    if (release === null) return { deferred: "requests under way" };
+    if (release === null) {
+      this.#gcDeferrals = Math.min(this.#gcDeferrals + 1, GC_SHORT_DEFERRALS);
+
+      return { deferred: "requests under way" };
+    }
 
     try {
-      return await collectGarbage(this.#sql, this.#log);
+      const result = await collectGarbage(this.#sql, this.#log);
+
+      this.#gcDeferrals = 0;
+
+      return result;
     } finally {
       release();
     }

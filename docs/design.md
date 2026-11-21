@@ -74,9 +74,19 @@ nothing. `Repository`
 holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
 method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
-nothing moves a ref, stores or reads. Waiters are served in order, so requests can't starve gc; a gc
-that waits over 15 s answers "deferred" and the host tries again. *Tests:* "a fetch planned before
-its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
+nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
+
+At first, gc waits up to 1 s for the lock. A request queued behind a waiting gc spends at most 1 s
+behind that attempt. On timeout, gc leaves the queue and returns "deferred" with the database as it
+was. After 60 consecutive deferrals, about an hour at Rivet's 60 s retry interval, each attempt
+gets the previous 15 s wait in the same queue. A successful gc resets the count. A collection
+error preserves it. Restarting or sleeping also resets the in-memory count. The durable `gcNeeded`
+mark and quarantine still tell the host when to retry. A gc that could have got the lock after
+1 to 15 s may now be put off for about an hour before it gets the full wait again. Collecting those
+objects can wait.
+
+*Tests:* `gc.test.ts` covers both waits, the reset on success, and concurrent reads and pushes.
+"A fetch planned before its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
 and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); that gc isn't starved, e2e "a gc
 among 40 clones collects the deleted branch". What gc keeps is what `git rev-list --objects --all`
 lists and what it deletes what `git fsck --unreachable` finds, through each marking, and a marking
@@ -217,8 +227,8 @@ that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`) 64 MiB,
 stored size before it is inflated, and the commits one `log` returns 64 MiB of characters together, so up to three times that as
 bytes (both
 MEMORY_LIMIT in grove-artifacts); a
-`.gitmodules` 1 MiB; sent delta chains 50 deep; a gc waits 15 s for requests; an unread pack is
-aborted after 30 s.
+`.gitmodules` 1 MiB and sent delta chains 50 deep. A gc waits 1 s for the lock, or 15 s after 60
+deferrals. A pack goes unread for at most 30 s before it is aborted.
 
 ## Known limits
 
