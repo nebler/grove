@@ -14,6 +14,7 @@
 // Each step is its own transaction, within Rivet's limit on one. A crash between two leaves the
 // mark or the quarantine for the next gc, which starts over.
 import { publish } from "./connected.js";
+import { LimitError } from "./errors.js";
 import { Db } from "./db.js";
 import { closeAfterError } from "./format/addon.js";
 import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
@@ -45,15 +46,14 @@ export interface GcResult {
 // query returns a whole table. gc reads them unmetered: it is the store's own job, and these are
 // ids and sizes, not bodies.
 const PAGES = {
-  refs: "SELECT name AS k, oid, 0 AS size FROM refs WHERE name > ? ORDER BY name LIMIT ?",
   objects: "SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ?",
-  deltas: "SELECT oid AS k, oid, size FROM deltas WHERE oid > ? ORDER BY oid LIMIT ?",
-  quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ? ORDER BY oid LIMIT ?",
+  deltas: `SELECT oid AS k, oid, size FROM deltas WHERE oid > ? AND NOT EXISTS
+    (SELECT 1 FROM objects WHERE objects.oid = deltas.oid) ORDER BY oid LIMIT ?`,
+  quarantine: `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ? ORDER BY oid LIMIT ?`,
 };
 
 type Row = { oid: string; size: number; type: ObjectType };
 
-/** The rows of `query`, a page of at most MOVE_ROWS at a time. */
 async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   let after = "";
 
@@ -68,60 +68,79 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   }
 }
 
-/** What gc's marking came to. */
-interface Marked {
-  /** The stored objects kept. */
-  reachable: number;
-  /** Every other object and delta, with its size. */
-  dead: Map<string, number>;
-  /** The live ones still in quarantine. */
-  toPublish: string[];
+// The plan keeps verdicts until the walk closes so a failed mark writes nothing.
+const ID_BYTES = 20;
+const PLAN_BYTES = 256 << 20;
+
+type DeadPage = { oids: Buffer; sizes: Float64Array };
+
+class GcPlan {
+  readonly dead: DeadPage[] = [];
+  readonly live: Buffer[] = [];
+  reachable = 0;
+  deleted = 0;
+  #bytes = 0;
+
+  add(side: "dead" | "live", rows: Row[]) {
+    if (!rows.length) return;
+
+    const dead = side === "dead";
+
+    this.#bytes += rows.length * (ID_BYTES + (dead ? 8 : 0)) + 256;
+
+    if (this.#bytes > PLAN_BYTES) throw new LimitError(`gc's pending changes are over ${PLAN_BYTES / 2 ** 20} MiB`);
+
+    const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
+
+    if (dead) {
+      this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) });
+      this.deleted += rows.length;
+    } else this.live.push(oids);
+  }
 }
 
-/** What `chosen` marks of the database, its marking closed whatever happens. */
-async function mark(sql: Sql, d: Db, chosen: Mark): Promise<Marked> {
-  const roots: string[] = [];
+function ids(packed: Buffer): string[] {
+  const out: string[] = [];
 
-  for await (const page of pages(sql, PAGES.refs)) for (const r of page) roots.push(r.oid);
+  for (let at = 0; at < packed.length; at += ID_BYTES) out.push(packed.toString("hex", at, at + ID_BYTES));
 
-  const marking: Marking = await chosen(d, roots);
-  let marked: Marked;
+  return out;
+}
+
+async function mark(sql: Sql, d: Db, chosen: Mark): Promise<GcPlan> {
+  const marking: Marking = await chosen(d);
+  const plan = new GcPlan();
 
   try {
-    let reachable = 0;
-    const dead = new Map<string, number>();
-
     for await (const page of pages(sql, PAGES.objects)) {
       const verdicts = marking.objects(page.map((r): Stored => ({ oid: r.oid, type: r.type })));
 
-      page.forEach((r, k) => {
-        if (verdicts[k] === "dead") dead.set(r.oid, r.size);
-        else reachable += 1;
-      });
+      plan.reachable += verdicts.filter((verdict) => verdict === "live").length;
+      plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
 
-    // A delta row of a dead object, or of one already gone, goes too.
     for await (const page of pages(sql, PAGES.deltas)) {
       const verdicts = marking.ids(page.map((r) => r.oid));
 
-      page.forEach((r, k) => {
-        if (verdicts[k] === "dead" && !dead.has(r.oid)) dead.set(r.oid, r.size);
-      });
+      plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
 
-    const toPublish: string[] = [];
-
-    // Quarantine ends empty: what a ref reaches leaves it, and the rest is deleted with it.
     for await (const page of pages(sql, PAGES.quarantine)) {
       const verdicts = marking.ids(page.map((r) => r.oid));
 
-      page.forEach((r, k) => {
-        if (verdicts[k] === "live") toPublish.push(r.oid);
-        else if (verdicts[k] === "dead" && !dead.has(r.oid)) dead.set(r.oid, 0);
-      });
+      plan.add("live", page.filter((_, i) => verdicts[i] === "live"));
     }
 
-    marked = { reachable, dead, toPublish };
+    // Only dangling quarantine rows need a separate deletion record.
+    const orphans = `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ?
+      AND NOT EXISTS (SELECT 1 FROM objects WHERE objects.oid = quarantine.oid)
+      AND NOT EXISTS (SELECT 1 FROM deltas WHERE deltas.oid = quarantine.oid) ORDER BY oid LIMIT ?`;
+
+    for await (const page of pages(sql, orphans)) {
+      const verdicts = marking.ids(page.map((r) => r.oid));
+
+      plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
+    }
   } catch (e) {
     closeAfterError(() => marking.close());
     throw e;
@@ -129,27 +148,30 @@ async function mark(sql: Sql, d: Db, chosen: Mark): Promise<Marked> {
 
   marking.close();
 
-  return marked;
+  return plan;
 }
 
-/** The dead in delete batches of at most DELETE_BYTES and DELETE_ROWS. */
-function deleteBatches(dead: Map<string, number>): string[][] {
-  const out: string[][] = [];
+function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
+  let batch: string[] = [];
   let size = 0;
 
-  for (const [oid, n] of dead) {
-    const last = out.at(-1);
+  for (const { oids, sizes } of dead) {
+    for (const [i, n] of sizes.entries()) {
+      const at = i * ID_BYTES;
 
-    if (!last || size + n > DELETE_BYTES || last.length >= DELETE_ROWS) {
-      out.push([oid]);
-      size = n;
-    } else {
-      last.push(oid);
+      if (batch.length && (size + n > DELETE_BYTES || batch.length >= DELETE_ROWS)) {
+        yield batch;
+
+        batch = [];
+        size = 0;
+      }
+
+      batch.push(oids.toString("hex", at, at + ID_BYTES));
       size += n;
     }
   }
 
-  return out;
+  if (batch.length) yield batch;
 }
 
 async function quarantine(d: Db, oids: string[]) {
@@ -167,23 +189,23 @@ async function quarantine(d: Db, oids: string[]) {
 export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  const { reachable, dead, toPublish } = await mark(sql, d, chosen);
+  const { reachable, deleted, dead, live } = await mark(sql, d, chosen);
 
-  const steps: ((tx: Db) => Promise<void>)[] = [
-    ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Db) => quarantine(tx, part)),
-    // Selection follows the parents in each commit's body even when the index has no rows for it.
-    ...chunks(toPublish, MOVE_ROWS).map((part) => (tx: Db) => publish(tx, part, [])),
-    ...deleteBatches(dead).map((b) => async (tx: Db) => {
-      for (const table of ["objects", "deltas", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
-    }),
-    (tx) => deleteMeta(tx, "gcNeeded"),
-  ];
+  for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 
-  for (const step of steps) await d.transaction(step);
+  for (const page of live) await d.transaction((tx) => publish(tx, ids(page), []));
+
+  for (const batch of deleteBatches(dead)) {
+    await d.transaction(async (tx) => {
+      for (const table of ["objects", "deltas", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(batch.length)})`, ...batch);
+    });
+  }
+
+  await d.transaction((tx) => deleteMeta(tx, "gcNeeded"));
 
   const ms = Math.round(performance.now() - t);
 
-  log.info("gc done", { reachable, deleted: dead.size, ms });
+  log.info("gc done", { reachable, deleted, ms });
 
-  return { reachable, deleted: dead.size, ms };
+  return { reachable, deleted, ms };
 }

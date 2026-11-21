@@ -589,7 +589,7 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
   describe("a database that fails on any of the marking's queries, on the first of its kind or a later one: every walk closed", () => {
     // Cover ref, object, delta and quarantine pages, plus lookups and bodies too large to come inline.
     const QUERIES = {
-      refs: "SELECT name AS k, oid, 0 AS size FROM refs",
+      refs: "SELECT name, oid FROM refs WHERE name > ?",
       objects: "SELECT oid AS k, oid, size, type FROM objects",
       deltas: "SELECT oid AS k, oid, size FROM deltas",
       quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine",

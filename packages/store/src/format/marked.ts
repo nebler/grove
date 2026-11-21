@@ -3,7 +3,7 @@
 // the Rust core's `walk::Reach` over everything through `addon.ts`. gc holds the repository's lock
 // alone while it marks, so the database the walk read is the one the verdicts are asked of.
 import type { Db } from "../db.js";
-import { READ_BATCH, chunks } from "../sql.js";
+import { READ_BATCH } from "../sql.js";
 import { addon, closeAfterError, walksOf } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
@@ -28,8 +28,8 @@ export interface Marking {
   close(): void;
 }
 
-/** A marking of what `roots`, the refs' ids, reach in the database. */
-export type Mark = (d: Db, roots: string[]) => Promise<Marking>;
+/** A marking of what the refs reach in the database. */
+export type Mark = (d: Db) => Promise<Marking>;
 
 /**
  * The most memory the walk of one gc may hold of its own: its ids met, its levels and its scratch
@@ -37,9 +37,6 @@ export type Mark = (d: Db, roots: string[]) => Promise<Marking>;
  * nothing, and the repository needs a gc as much as it did (gc.ts).
  */
 export const GC_WALK_BYTES = 256 << 20;
-
-/** Refs one call of the walk takes: a page of gc's refs. */
-const REF_PAGE = 2000;
 
 /**
  * Runs every one of `closes`, whatever each throws, then throws the first error one threw: a
@@ -90,12 +87,12 @@ function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
  * (`walk.unfollowed`), which `mark` refuses: gc then deletes nothing. `counted` is told the walk's
  * work, its verdicts included, as the marking is closed.
  */
-export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxBytes = GC_WALK_BYTES): Mark {
-  return async (d, roots) => {
+export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = GC_WALK_BYTES): Mark {
+  return async (d) => {
     const walk = newWalk({ maxBytes }, packed([]), "everything");
 
     try {
-      for (const page of chunks(roots, REF_PAGE)) walk.tips(packed(page));
+      for await (const page of d.refPages()) walk.tips(packed(page.map((r) => r.oid)));
 
       const answers = new Answers(walk);
 
@@ -132,18 +129,9 @@ export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxB
       objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${BYTE[o.type]}`).join(""), "latin1")), page.length),
       ids: (oids) => verdictsOf(walk.reached(packed(oids)), oids.length),
       // The work read last, once gc has asked every page: the core counts each verdict too.
-      close: () => closeAll([() => counted(walk.work()), () => walk.close()]),
+      close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
     };
   };
 }
 
-/** The work of every gc marking walk this process has finished, which V8 cannot see. */
-let marked = 0;
-
-/** What gc's marking walks have done so far in this process (`walk::Reach::work`). */
-export const markWork = () => marked;
-
-/** gc's marking. */
-export const mark: Mark = rustMark(walksOf(addon), (work) => {
-  marked += work;
-});
+export const mark: Mark = rustMark(walksOf(addon));
