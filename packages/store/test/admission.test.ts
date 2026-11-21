@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
+import { gzipSync } from "node:zlib";
 import { Admission, minBudget, worstCase } from "../src/admission.js";
 import { PUSHED_BODY_BYTES } from "../src/connected.js";
 import { BusyError, LimitError } from "../src/errors.js";
@@ -110,6 +111,7 @@ describe("Admission", () => {
     assert.equal(defaults.gcWaitMs, 15_000);
     assert.equal(defaults.drainMs, 5_000);
     assert.equal(defaults.fetchBodyMs, 10_000);
+    assert.equal(defaults.pushBodyMs, 480_000);
     assert.equal(defaults.pushIdleMs, 30_000);
     assert.equal(defaults.cloneWaitMs, 25_000);
     assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs && defaults.cloneWaitMs < STREAM_IDLE_MS);
@@ -631,6 +633,83 @@ describe("store admission across shared repositories", () => {
     assert.match(Buffer.from(await brokenRes.response.arrayBuffer()).toString(), /unpack server busy, try again\n0000$/);
 
     held();
+    assert.equal(admission.used, 0);
+  });
+
+  for (const encoding of ["plain", "gzip"]) {
+    it(`cancels an oversized admitted ${encoding} fetch without waiting for cancellation`, { timeout: 2000 }, async () => {
+      const admission = new Admission(worstCase("fetch", TEST_LIMITS));
+      const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+      await repo.init({ defaultBranch: "main" });
+
+      const oversized = Buffer.alloc(NEGOTIATION_BYTES + 1);
+      let cancelled = false;
+
+      const body = new ReadableStream<Uint8Array>({
+        start(ctl) {
+          ctl.enqueue(encoding === "gzip" ? gzipSync(oversized) : oversized);
+        },
+        cancel() {
+          cancelled = true;
+
+          return new Promise<void>(() => {});
+        },
+      });
+
+      // SAFETY: Node supports duplex: "half" for streaming request bodies.
+      const request = new Request("http://x/r.git/git-upload-pack", {
+        method: "POST",
+        headers: encoding === "gzip" ? { "content-encoding": "gzip" } : {},
+        body,
+        duplex: "half",
+      } as RequestInit);
+
+      const { response } = await gitHttp(repo, request, RW);
+
+      assert.equal(response.status, 413);
+      assert.equal(cancelled, true);
+      assert.equal(admission.used, 0);
+    });
+  }
+
+  it("times out an admitted push whose total body time exceeds the deadline while chunks keep arriving", { timeout: 2000 }, async () => {
+    const admission = new Admission(worstCase("push", TEST_LIMITS), { pushBodyMs: 45, pushIdleMs: 500 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    let cancelled = false;
+    let sent = 0;
+
+    const body = new ReadableStream<Uint8Array>({
+      async pull(ctl) {
+        await pause(15);
+
+        if (cancelled) return;
+
+        ctl.enqueue(new Uint8Array([0x30]));
+
+        if (++sent === 8) ctl.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    // SAFETY: Node supports duplex: "half" for streaming request bodies.
+    const request = new Request("http://x/r.git/git-receive-pack", {
+      method: "POST",
+      body,
+      duplex: "half",
+    } as RequestInit);
+
+    const { response, push } = await gitHttp(repo, request, RW);
+
+    assert.equal(response.status, 408);
+    assert.equal(cancelled, true);
+    assert.equal(push, undefined);
+    assert.deepEqual(await repo.refs(), new Map());
     assert.equal(admission.used, 0);
   });
 
