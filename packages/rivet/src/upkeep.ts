@@ -12,8 +12,8 @@ export const GC_SOON_MS = 1000;
 
 // A gc that waited too long for the requests under way (Repository.gc) tries again this soon.
 const GC_RETRY_MS = 60_000;
-const GC_SHORT_WAIT_MS = 1_000;
-const GC_SHORT_DEFERRALS = Math.ceil(60 * 60_000 / GC_RETRY_MS);
+const GC_BRIEF_WAIT_MS = 1_000;
+const GC_BRIEF_ATTEMPTS = Math.ceil(60 * 60_000 / GC_RETRY_MS);
 
 export interface BranchMoved {
   branch: string;
@@ -61,13 +61,15 @@ export async function gcIfNeeded(c: UpkeepCtx, repo: Repository, ms = GC_DELAY_M
 export async function runGc(c: UpkeepCtx, repo: Repository): Promise<GcOutcome> {
   c.state.gcAt = 0;
 
-  const wait = (c.state.gcDeferrals ?? 0) < GC_SHORT_DEFERRALS ? GC_SHORT_WAIT_MS : undefined;
-  const result = await repo.gc(wait);
+  const deferrals = c.state.gcDeferrals ?? 0;
+  const result = await repo.gc(deferrals < GC_BRIEF_ATTEMPTS ? GC_BRIEF_WAIT_MS : undefined);
 
   if ("deferred" in result) {
-    c.state.gcDeferrals = Math.min((c.state.gcDeferrals ?? 0) + 1, GC_SHORT_DEFERRALS);
+    c.state.gcDeferrals = Math.min(deferrals + 1, GC_BRIEF_ATTEMPTS);
     await scheduleGc(c, GC_RETRY_MS);
-  } else c.state.gcDeferrals = 0;
+  } else {
+    c.state.gcDeferrals = 0;
+  }
 
   return result;
 }

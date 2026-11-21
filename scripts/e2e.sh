@@ -314,7 +314,7 @@ for attempt in $(seq 1 10); do
   echo "$OUT" | grep -q '"deferred":' || break
   if (( attempt < 10 )); then sleep 1; fi
 done
-wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
+wait $BP; echo "   gc, attempt $attempt: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 
