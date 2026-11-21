@@ -57,6 +57,8 @@ seed_pack() {
   make_repo
 
   # seed <name> <second byte, in octal> <git pack-objects arguments>, revisions on stdin.
+  local give_every_base=125 no_base=000 another_object=252
+
   seed() {
     local name=$1 answers=$2
     shift 2
@@ -64,14 +66,14 @@ seed_pack() {
   }
 
   # Whole history: ofs-deltas, then ref-deltas.
-  echo main | seed whole-ofs 000 --revs --delta-base-offset
-  echo main | seed whole-ref 000 --revs
+  echo main | seed whole-ofs "$no_base" --revs --delta-base-offset
+  echo main | seed whole-ref "$no_base" --revs
   # Thin packs, whose bases are in no pack: answered with the base (125 is 01 four times),
   # with "there is none" (000), and with another object (252 is 10 four times).
-  printf 'main\n^main~1\n' | seed thin-given 125 --revs --thin
-  printf 'main\n^main~1\n' | seed thin-none 000 --revs --thin
-  printf 'main\n^main~1\n' | seed thin-wrong 252 --revs --thin
-  printf 'main~1\n^main~2\n' | seed thin-earlier 125 --revs --thin
+  printf 'main\n^main~1\n' | seed thin-given "$give_every_base" --revs --thin
+  printf 'main\n^main~1\n' | seed thin-none "$no_base" --revs --thin
+  printf 'main\n^main~1\n' | seed thin-wrong "$another_object" --revs --thin
+  printf 'main~1\n^main~2\n' | seed thin-earlier "$give_every_base" --revs --thin
 }
 
 seed_parsers() {
