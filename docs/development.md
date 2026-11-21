@@ -55,10 +55,35 @@ The push check supplies validated parent IDs when a commit leaves quarantine. Th
 
 A checkout runs whatever addon is beside it. Nothing checks that it was built from the crates as they are. After a change under `crates/`, build it again (`scripts/dev.sh` always does, on the server).
 
-- `scripts/build-addon.sh [--release]` builds the addon with `cargo` alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it.
+- `scripts/build-addon.sh [--release]` builds the addon with `cargo` alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it. It removes the previous `.node` file before copying because macOS kills a process that loads a signed dynamic library overwritten in place.
 - `scripts/build-addon.sh --counting` builds a debug addon with feature `counting`, whose Rust allocations are counted, to `crates/format-napi/grove-format-counting.node`. It is for one test (`crates/format-napi/test/allocations.test.ts`). It leaves the ordinary addon as it is. `cargo clippy -p grove-format-napi --all-targets --features counting` lints it.
 - The `.node` files are not committed.
-- On the server, `scripts/dev.sh` builds the release addon in a `rust:1.99.1-slim-bookworm` container before restarting grove.
+- On the server, `scripts/dev.sh` builds the release addon in a `rust:1.99.1-slim-bookworm` container (matching `node:22-bookworm-slim`'s glibc, with `RUSTUP_TOOLCHAIN=1.99.1` so rustup skips extra targets) before restarting grove, and excludes `target` and `*.node` from `rsync` so local builds never overwrite the server's cache.
+
+### Addon wire formats and safety contracts
+
+Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust never iterates JavaScript arrays of strings:
+
+- **Packed IDs:** 40 lowercase ASCII hex digits per object ID, concatenated with no separator.
+- **Walk answers (`ReachWalk`, `CheckWalk`, `SelectWalk`):** each record starts with a 40-byte hex ID and a 1-byte tag: `m` (missing), `s` (budget spent; `ReachWalk` only), `b` (unread blob; `ReachWalk` and `CheckWalk`), `u` + 1-byte type (`c`/`r`/`t`/`b`, unread typed object; `SelectWalk`), `w` + 1-byte type (known whole out of quarantine; `CheckWalk`), or `c`/`r`/`t` followed by an 8-byte little-endian body length and raw inflated body bytes. The entire buffer is validated before any answer is delivered to the core.
+- **Stored objects (`ReachWalk.mark`) and special files (`CheckWalk.specials`):** 41-byte records — 40-byte hex ID plus 1-byte object type (`c`/`r`/`t`/`b`) or special-file kind (`m` for `.gitmodules`, `a` for `.gitattributes`).
+- **Pairs (`CheckWalk.parents`, `PlanWalk.answer`, `PlanWalk.entries`):** 80-byte records — two 40-byte hex IDs, with 40 ASCII `0` bytes for no base in `PlanWalk`. In `CheckWalk.parents`, a root commit (with no parents) pairs with itself.
+- **Advertisements and ref matching (`advertisement`, `refsWanted`):** `head` is a 40-byte hex ID (40 zeros if unborn) followed by the UTF-8 symref target; `refs` is a sequence of `oid` (40 hex) + `peeled` (40 hex, zeros if none) + ref name + NUL; `names` for `refsWanted` is NUL-terminated ref names, returning 1 byte (`1`/`0`) per name.
+- **Tag targets (`tagTarget`):** reads the first 64 inflated bytes of a stored tag stream; returns the 40-hex target OID, `null` if the tag's first two lines name no object and type, or `"more"` if `isPrefixOnly` is true and the prefix ended before those two lines.
+- **Safety and N-API invariants:**
+  - Options objects (`limits`, `bound`) precede byte buffers in exported signatures because napi-rs converts arguments left to right and a hostile getter on an options object can detach an `ArrayBuffer`; taking the buffer after options ensures no JavaScript runs between borrowing the slice and completing the Rust call.
+  - `with_borrowed_bytes` and `with_two_borrowed_bytes` bound their return value by `T: Send` to exclude V8 handles (`JsObject`, `JsString`), but `napi::Error` is itself `Send`, so keeping JavaScript from running while bytes are borrowed is enforced by code review rather than that bound alone. Both helpers read through `JsTypedArray` rather than napi-rs's `Uint8Array` wrapper because `Uint8Array` allocates an `Arc` per argument.
+  - `PlanWalk` has no constructor and is returned only by `SelectWalk.plan(thin)` because napi-rs 2 unwraps class arguments without verifying their runtime class.
+  - `crates/format-napi/index.js` guards every byte-taking export with `types.isSharedArrayBuffer` (rejecting shared buffers with `napi.shared_buffer`) and `TypedArray.prototype.keys` (bound directly as an intrinsic so the bounds check runs none of the caller's code) on `Uint8Array` views (rejecting views left out of bounds by a buffer resize, which Node 26 reports to N-API with the same offset and length as an empty view so their bytes would otherwise be read as empty).
+  - `catching_panics` wraps `build_js_error` in a second `catch_unwind` and falls back to `Status::PendingException`: in a debug build, if a hostile `Object.prototype.code` setter throws while constructing the panic error, napi-rs's `debug_assert!` on `napi_create_error` panics; returning `PendingException` lets V8 preserve the setter's exception without asking napi-rs's generated glue to build another error (which would panic again outside any catch). If such a setter throws during argument conversion before `catching_panics` runs, napi-rs's debug assertion aborts a debug build (release returns `PendingException`).
+  - Every `Vec<u8>` allocated by the addon and moved to JavaScript via `into_js_uint8_array` is reserved with `try_reserve_exact` (or replaced with `Vec::new()` when cleared) so its capacity equals its length and V8's external-memory accounting leaves no spare bytes unaccounted.
+  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): each transferred non-empty `Vec<u8>` allocates a 16-byte napi box; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
+
+### Addon handles
+
+Each retained handle (`PackIngest`, `ReachWalk`, `CheckWalk`, `SelectWalk`, `PlanWalk`) is in one of three states: open, poisoned, or closed (`close()` frees it immediately; a later call throws `napi.closed`, except `PackIngest.charged()`). Methods hold a `RefCell` borrow for their full duration so re-entrant calls (e.g. from a getter or setter) throw `napi.busy` without changing state. A panic inside a core call or an output that could not be handed back to JavaScript (lost batch or step IDs) poisons the handle so subsequent calls throw `napi.poisoned` (closing a poisoned handle still succeeds).
+
+Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed IDs to look up (`answer()`), `"wait"` (until outstanding IDs are answered), or `"done"` (`reached()`/`mark()`); `CheckWalk` takes `root()` and steps through packed IDs, `"wait"`, `"special"` (`specials()`, then `kept()` or `judge()` for each special file), and `"settled"` (`refusal()`, `checked()`, `parentCount()`, `parents()`, `reached()`); `SelectWalk` returns a lookup name (`"look"`, `"expand"`, `"commits"`, `"trees"`, `"tags"` with `ids()`, or `"tagRefs"` with `page()`), `"wait"`, or `"done"` (transferring ownership to `plan(thin)`); `PlanWalk` returns `"bases"` (`ids()` + `answer()`), `"wait"`, `"send"` (`entries()`), or `"done"`. Calling result queries out of order throws `walk.unsettled` (`CheckWalk`) or `walk.unfinished` (`ReachWalk`/`SelectWalk`), and driving any walk after a fatal walk error throws `walk.broken`. A step's batch (`ids()`, `entries()`) lasts until the next step: read without an argument it is copied and can be read again; read with `true` it is handed over without a copy and the handle keeps none.
 
 ## Checks
 
@@ -142,7 +167,7 @@ Every core error carries `blame` (`CodedError`):
 - Past `pktline.too_many_lines`: the meter's items refusal.
 - Unknown or missing v2 command (`request.unknown_command`, `request.no_command`): 400.
 - An ls-refs' prefixes borrow from the request: `refsWanted` reads the request again within the same bound against all stored ref names packed with NUL separators and returns a flag byte per ref.
-- `advertisement` takes HEAD and the refs packed as `crates/format-napi/index.js` specifies; `sideband` writes a chunk's packets in one buffer.
+- `advertisement` takes HEAD and the refs packed as "Addon wire formats and safety contracts" above gives them; `sideband` writes a chunk's packets in one buffer.
 
 ### A fetch's walk (`format/reached.ts`)
 

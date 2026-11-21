@@ -1,8 +1,3 @@
-// What a step allocates in Rust beside the core, measured in the addon's counting build
-// (scripts/build-addon.sh --counting), whose global allocator is crates/format-alloc-tests' and
-// whose `recount` export reads what it counted, leaving out the core's own steps. The count runs
-// from JavaScript's call of `step` to its return: napi's glue for the method, the reader's
-// bookkeeping, and the batch made JavaScript values. Skipped, saying so, until that build exists.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -38,7 +33,6 @@ const WIDE: PackLimits = { maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2
 
 const id = (kind: string, data: Buffer) => createHash("sha1").update(`${kind} ${data.length}\0`).update(data).digest();
 
-/** A pack entry's header: its type and size, 4 bits then 7 a byte. */
 function head(type: number, size: number): Buffer {
   const out = [(type << 4) | (size & 15)];
 
@@ -50,17 +44,11 @@ function head(type: number, size: number): Buffer {
   return Buffer.from(out);
 }
 
-/**
- * 300 blobs, a tree naming them, a commit of the tree, and an ofs-delta on the first blob that
- * makes another: 303 objects, handing on 306 byte vectors, none empty (each object's body, the
- * tree's and the commit's bytes, and the delta's own body).
- */
 function pack(): Buffer {
   const blobs = Array.from({ length: 300 }, (_, i) => Buffer.from(`blob number ${i}, a line long enough to copy\n`));
   const tree = Buffer.concat(blobs.map((b, i) => Buffer.concat([Buffer.from(`100644 f${String(i).padStart(3, "0")}\0`), id("blob", b)])));
   const commit = Buffer.from(`tree ${id("tree", tree).toString("hex")}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nm\n`);
   const first = blobs[0] ?? Buffer.alloc(0);
-  // The first blob's size, the result's, copy its bytes, then insert "!".
   const delta = Buffer.from([first.length, first.length + 1, 0x90, first.length, 1, 0x21]);
   const entries: Buffer[] = [];
   let firstAt = 0;
@@ -73,7 +61,6 @@ function pack(): Buffer {
 
   const deltaAt = 12 + entries.reduce((n, e) => n + e.length, 0);
   const distance = deltaAt - firstAt;
-  // An ofs-delta's distance back, as git writes it: 7 bits a byte, highest first, each but the last less one.
   const back = [distance & 0x7f];
 
   for (let rest = Math.floor(distance / 128); rest > 0; rest = Math.floor(rest / 128)) back.unshift(((rest - 1) & 0x7f) | 0x80);
@@ -118,7 +105,6 @@ test("a reader of a pack of 303 objects holds its index and no copy of the pack"
   const held = count.allocated - count.freed;
 
   reader.close();
-  // A copy of the pack alone would hold its length; the index is 56 bytes an entry.
   assert.ok(held >= 303 * 56 && held < bytes.length, `${held} bytes held, a pack of ${bytes.length}`);
 });
 
@@ -153,12 +139,10 @@ const A = "a".repeat(40);
 test("reading requests and writing the advertisement allocate in Rust, beside the core, what they copy or list, the bound's two names and the service's, and nothing else", { skip }, () => {
   if (!addon) return;
 
-  // 100 commands, each name 16 bytes, the first with 13 bytes of capabilities.
   const push = Buffer.concat([...Array.from({ length: 100 }, (_, i) => pkt(`${ZERO} ${A} refs/heads/b${String(i).padStart(4, "0")}${i === 0 ? "\0report-status" : ""}\n`)), Buffer.from("0000")]);
   const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${A}\n`), ...Array.from({ length: 256 }, () => pkt(`have ${A}\n`)), pkt("done\n"), Buffer.from("0000")]);
   const lsRefs = Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0000")]);
   const v1 = Buffer.concat([pkt(`want ${A} side-band-64k ofs-delta\n`), ...Array.from({ length: 100 }, () => pkt(`want ${A}\n`)), Buffer.from("0000"), pkt("done\n")]);
-  // 100 refs, packed as the switch packs them, and HEAD.
   const refs = Buffer.from(Array.from({ length: 100 }, (_, i) => `${A}${ZERO}refs/heads/b${String(i).padStart(4, "0")}\0`).join(""));
   const head = Buffer.from(`${A}refs/heads/main`);
 
@@ -169,15 +153,6 @@ test("reading requests and writing the advertisement allocate in Rust, beside th
     return addon.recount().allocated;
   };
 
-  // Every call: the C strings napi's glue makes of the bound's names, "lines" and "bytes", 6
-  // bytes each. A push: its list of commands, 72 bytes each (two optional ids of 21 bytes and a
-  // vector's 24, aligned to 8), each name and the capabilities in a vector of their length, and
-  // napi's box of 16 bytes for each of those 101 vectors handed out. A fetch's wants and haves
-  // are the core's, moved out: none of them. An ls-refs' flags, a byte for each of 3 names, and
-  // their box. A v0 fetch's 101 wants are the core's, moved out: none. An advertisement: the
-  // String napi's glue makes of the service, its 15 bytes and a NUL; the list of the refs, grown a
-  // ref at a time to 4, 8, ... 128 of 64 bytes (each growth a new allocation); and the box of the
-  // advertisement's bytes. The core's own allocations are left out of each count.
   assert.deepEqual(
     {
       push: counted(() => void addon.readPush(BOUND, push)),

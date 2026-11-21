@@ -1,4 +1,3 @@
-// Verifies buffer borrowing, error setters, and the loader's SharedArrayBuffer check.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
@@ -8,7 +7,6 @@ import { type Api, api as binding, code, index } from "./binding.js";
 const raw = (s: string) => Buffer.from(s, "latin1");
 const pkt = (s: string) => Buffer.concat([Buffer.from((Buffer.byteLength(s, "latin1") + 4).toString(16).padStart(4, "0")), raw(s)]);
 
-/** An Error's fields as answerOf reads them, each "absent" if the Error lacks it. */
 interface Thrown {
   code: string;
   causeCode: string;
@@ -17,22 +15,17 @@ interface Thrown {
   message: string;
 }
 
-/** What a request's reading hands back. */
 type Request = ReturnType<Api["readPush"]> | ReturnType<Api["readFetchV2"]> | ReturnType<Api["readFetchV1"]>;
 
-/** A value a binding makes, or sets as a property of one. */
 type Made = string | number | boolean | null | Uint8Array | string[] | Request | Spent | PushCommand | PushCommand[] | { packet: number } | Error;
 
-/** What a call gave: the special files, a request read, nothing, or what it threw. */
 type Answer = Made | "nothing thrown" | Thrown;
 
-/** What a call gave while a setter could move its bytes, and whether one ran. */
 interface Moved {
   answer: Answer;
   moved: boolean;
 }
 
-/** What a child Node printed and how it ended. */
 interface Ended {
   printed: string;
   status: number | null;
@@ -51,12 +44,9 @@ describe(`${name}: names`, () => {
 });
 
   describe(`${name}: a buffer moved away by JavaScript the binding runs`, () => {
-    // Every name a binding sets a property of on the way out (a special file's, a request's, an
-    // Error's, and what napi_create_error sets with a code), and the indices of an array it fills.
     const requestNames = ["commands", "capabilities", "end", "spent", "old", "new", "text", "name", "lines", "bytes", "command", "peel", "symrefs", "unborn", "wants", "haves", "done", "ofsDelta", "thinPack", "includeTag", "framing", "packet"];
     const names = ["id", "kind", "code", "causeCode", "blame", "isLimit", ...requestNames, ...Array.from({ length: 8 }, (_, i) => String(i))];
 
-    /** What `call` gives: the special files, nothing (a check that passed), or the Error it threw, every field the binding sets on one (its own, not a setter's on Object.prototype). */
     function answerOf(call: () => Answer | void): Answer {
       try {
         return call() ?? "nothing thrown";
@@ -73,14 +63,6 @@ describe(`${name}: names`, () => {
       }
     }
 
-    /**
-     * What `call` gives of a fresh copy of `bytes`, and whether a setter ran, while Object.prototype
-     * has a setter for each of `names` that, the first time any runs, transfers the copy's
-     * ArrayBuffer and fills the memory it moved to with zeros (V8 moves a buffer of the same length
-     * without copying it, so a slice the addon still held would read the zeros). The setter then
-     * defines the property as setting it normally would.
-     * Object.prototype is restored whatever happens.
-     */
     function moving(bytes: Uint8Array, call: (b: Uint8Array) => Answer | void): Moved {
       const copy = new Uint8Array(bytes);
       let moved = false;
@@ -121,13 +103,11 @@ describe(`${name}: names`, () => {
 
       const calls: [string, Uint8Array, (b: Uint8Array) => Answer | void][] = [
         ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
-        // The addon releases the borrowed body before creating a request result or error.
         ["readPush", push, (b) => binding.readPush(bound, b)],
         ["readFetchV2, a fetch", fetch, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV2, an ls-refs", lsRefs, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV1", v1, (b) => binding.readFetchV1(bound, b)],
         ["readFetchV1, refused", Buffer.concat([pkt("bogus\n"), Buffer.from("0000")]), (b) => binding.readFetchV1(bound, b)],
-        // These functions normally return bytes. Use failures so their error objects run the setters.
         ["refsWanted, of a fetch", fetch, (b) => binding.refsWanted(bound, b, Buffer.from("HEAD\0"))],
         ["advertisement, refs not packed", Buffer.from("refs/heads/main\0"), (b) => binding.advertisement("git-upload-pack", false, Buffer.from(`${"0".repeat(40)}refs/heads/main`), b)],
         ["pkt, too long", Buffer.alloc(65_517), (b) => binding.pkt(b)],
@@ -148,11 +128,6 @@ describe(`${name}: names`, () => {
   });
 
   describe(`${name}: a setter on Object.prototype for \`code\` that throws`, () => {
-    /**
-     * What a child Node prints and how it ends, after it calls `call` (JavaScript calling `binding`)
-     * with such a setter: "the setter's error" if that is what the call throws. A child, so that an
-     * abort is a failed test and not the end of the run.
-     */
     function withThrowingCode(call: string): Ended {
       const script = `
         const binding = await import(${JSON.stringify(index.href)});
@@ -214,8 +189,6 @@ describe(`${name}: names`, () => {
         } catch (e) {
           if (!(e instanceof Error)) throw e;
 
-          // giveBase on a reader that asked for nothing, a request the bytes do not make, HEAD
-          // packed wrong: the core's or the binding's own refusal, past the bytes.
           if ("code" in e && e.code !== code("shared_buffer")) return "read";
 
           return `${"code" in e ? String(e.code) : "no code"}, blamed on ${"blame" in e ? String(e.blame) : "nobody"}, ${"isLimit" in e && e.isLimit === false ? "not " : ""}a limit`;

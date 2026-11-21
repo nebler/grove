@@ -1,16 +1,3 @@
-// Preloaded into grove's node processes for `scripts/perf.sh memory`
-// (GROVE_ENV="-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs"). Every 25 ms it reads
-// process.memoryUsage() and keeps each field's peak. RivetKit runs actors in worker threads, each
-// with a V8 heap of its own, and the preload runs in each: every thread answers for its own heap
-// (rss is the whole process's). It takes commands from the file $GROVE_MEM_DIR/grove-mem-<pid>.cmd
-// (/tmp), `<n> <word>` with n counting up, and each thread appends a JSON line per command to
-// grove-mem-<pid>.out there:
-//   now     the current numbers
-//   peak    each field's peak since the last reset, then a reset
-//   gc      a full garbage collection, then the current numbers
-//   snapshot  a full garbage collection, then a heap snapshot to grove-mem-<pid>-<thread>.heapsnapshot
-//   sample  starts V8's sampling heap profiler; `sampled` stops it and writes what is live by
-//           allocation site to grove-mem-<pid>-<thread>.heapprofile
 const fs = require("node:fs");
 const inspector = require("node:inspector");
 const v8 = require("node:v8");

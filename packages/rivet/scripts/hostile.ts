@@ -1,28 +1,3 @@
-// Writes a hostile or unusual git request body to stdout, for scripts/e2e.sh to send with curl.
-// It builds the bytes itself (node:crypto, node:zlib), not with grove's code under test.
-//   bomb <GiB>         push: one blob whose header says 1 byte, its stream inflates to <GiB> of zeros
-//   bases <n>          push: n blobs of 30 MiB of zeros, then a delta of each: all held at once
-//   dangling           push: refs/heads/dangling at a commit whose tree is missing
-//   on-dangling        push: refs/heads/on-dangling at a whole commit whose parent is that commit
-//   blob-branch        push: refs/heads/blobby at a blob
-//   double-tree <tree> push: refs/heads/double at a commit with two tree lines, a missing one then <tree>
-//   reversed <n>       push: refs/tags/reversed at the last of n blobs, each a ref-delta on the one
-//                      before, sent last delta first with the whole blob at the end
-//   forward <n>        the same objects in the usual order: the whole blob, then each delta after its base
-//   refname <ref> <oid> push: <ref> created at <oid>, which the server has (an empty pack)
-//   extra-blob <commit> push: refs/heads/extra at <commit> (the server has it), with an unrelated blob
-//   gzip-fetch <GiB>   fetch: a gzip body that inflates to <GiB> of zeros
-//   v0-fetch <oid>     fetch: protocol v0, want <oid> with no side-band capability
-//   v2-fetch <oid>     fetch: protocol v2, want <oid>, done
-//   haves <want> <n> <oid,oid,…> [last]  fetch: protocol v2, want <want>, then n have lines cycling through
-//                      the oids, then a have of [last], and no done
-//   dag <n>            push: refs/heads/dag at a commit whose tree has a/ and b/ naming one tree, n levels
-//                      deep over one file: n+1 small trees that a path walk expands to 2^n files
-//   junk <commit>      push: refs/heads/junk at <commit> (the server has it), with bytes after the pack's last entry
-//   bad-pkt            fetch: a pkt-line whose length is "00zz"
-//   empty-lines <MiB>  any request: <MiB> of empty pkt-lines (0004), gzipped
-//   zeros <n> <from>   push: refs/heads/zeros<from> at a commit of n blobs of 32 MiB - i zeros, i from <from>
-//   thin <n>           push: n ref-deltas making 2 bytes each, on the first n of those blobs: a thin pack
 import { createHash } from "node:crypto";
 import { createDeflate, createGzip, deflateSync, gzipSync } from "node:zlib";
 
@@ -40,7 +15,6 @@ const FLUSH = Buffer.from("0000");
 
 const oidOf = (type: string, data: Buffer) => createHash("sha1").update(`${type} ${data.length}\0`).update(data).digest("hex");
 
-/** A pack entry's header: its type number and size, 7 bits a byte after the first 4. */
 function entryHeader(kind: number, size: number): Buffer {
   const out = [(kind << 4) | (size & 15)];
 
@@ -68,7 +42,6 @@ const whole = (kind: number, data: Buffer) => Buffer.concat([entryHeader(kind, d
 
 const pushBody = (ref: string, to: string, p: Buffer) => Buffer.concat([pkt(`${ZERO} ${to} ${ref}\0report-status\n`), FLUSH, p]);
 
-/** The zlib stream of `bytes` zero bytes, made 64 MiB at a time. */
 async function zeros(bytes: number, gzip: boolean): Promise<Buffer> {
   const z = gzip ? createGzip({ level: 9 }) : createDeflate({ level: 9 });
   const out: Buffer[] = [];
@@ -93,10 +66,8 @@ const commit = (tree: string, parents: string[]) =>
 
 const dangling = commit("1".repeat(40), []);
 
-/** A tree of [mode, name, oid] entries, given in git's order. */
 const tree = (entries: [string, string, string][]) => Buffer.concat(entries.flatMap(([mode, name, oid]) => [Buffer.from(`${mode} ${name}\0`), Buffer.from(oid, "hex")]));
 
-/** A delta's size, in git's base-128 varint. */
 function varint(n: number): number[] {
   const out: number[] = [];
 
@@ -107,14 +78,11 @@ function varint(n: number): number[] {
   }
 }
 
-/** A delta that makes `base` plus one byte: copy all of the base, then insert "y". */
 function appendDelta(baseSize: number): Buffer {
   return Buffer.from([...varint(baseSize), ...varint(baseSize + 1), 0x80 | 0x10 | 0x20, baseSize & 0xff, (baseSize >> 8) & 0xff, 1, 0x79]);
 }
 
-/** n ref-deltas, each on the one before, and the whole blob they all rest on: last delta first and the blob at the end, or in order. */
 function chain(n: number, last: boolean): Buffer {
-  // Each order has its own objects, so neither push finds the other's already stored.
   let data = Buffer.from((last ? "r" : "f").repeat(100));
   const blob = whole(3, data);
   const deltas: Buffer[] = [];
@@ -140,14 +108,12 @@ async function body(kind: string, arg: string, extra: string): Promise<Buffer> {
     const size = 30 * MIB;
     const z = await zeros(size, false);
     const bases = Array.from({ length: Number(arg) }, () => Buffer.concat([entryHeader(3, size), z]));
-    // A delta: the base's size and the result's (git varints), then one inserted byte.
     const delta = Buffer.from([0x80, 0x80, 0x80, 0x0f, 1, 1, 0x78]);
     const deltas: Buffer[] = [];
     let at = 12 + bases.reduce((n, b) => n + b.length, 0);
     let base = 12;
 
     for (const b of bases) {
-      // An ofs-delta names its base by the distance back, in git's base-128 with +1 per byte.
       const distance = at - base;
       const ofs = [distance & 127];
 

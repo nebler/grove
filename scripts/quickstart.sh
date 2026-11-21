@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# grove on your own machine, with Docker or Podman and nothing else: docs/quickstart.md.
-# Usage: scripts/quickstart.sh up | api <target> <action> [JSON args...] | logs | down
-# Builds the Rust Node addon with cargo inside rust:1.99.1-slim-bookworm (matching the container's
-# Debian bookworm glibc and architecture), copies it into a node:22-bookworm-slim container with
-# the repository's committed files (git archive HEAD), installs with pnpm and runs
-# packages/rivet/src/server.ts. Without RIVET_ENDPOINT, RivetKit starts its own Rivet engine
-# (3.1.1, from npm) inside the container. Nothing is written to the checkout and no port but git's
-# is published; `down` removes it all.
-# GROVE_QS_PORT (default 8787) is the port on 127.0.0.1; CONTAINER_CLI picks docker or podman.
 set -euo pipefail
 NAME=grove-qs
 BUILDER=$NAME-build
@@ -18,6 +9,10 @@ CLI=${CONTAINER_CLI:-$(command -v docker >/dev/null && echo docker || echo podma
 cd "$(dirname "$0")/.."
 
 case "${1:-}" in
+  -h|--help)
+    echo "usage: scripts/quickstart.sh up | api <target> <action> [args...] | logs | down"
+    echo "env: GROVE_QS_PORT=8787 GROVE_QS_RUST_IMAGE CONTAINER_CLI"
+    exit 0 ;;
   up)
     if "$CLI" container inspect "$NAME" >/dev/null 2>&1; then
       echo "$NAME already exists; run scripts/quickstart.sh down first" >&2
@@ -39,7 +34,6 @@ case "${1:-}" in
     trap - EXIT
     "$CLI" start "$NAME" >/dev/null
     echo "installing and starting..."
-    # Up when the front door answers and the engine is healthy.
     for _ in $(seq 1 300); do
       if "$CLI" exec "$NAME" node -e 'Promise.all([fetch("http://127.0.0.1:8787/"), fetch("http://127.0.0.1:6420/health")]).then(([, e]) => process.exit(e.ok ? 0 : 1), () => process.exit(1))' 2>/dev/null; then
         echo "grove is up: git on http://127.0.0.1:$PORT/<namespace>/<repo>.git"

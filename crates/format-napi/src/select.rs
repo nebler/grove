@@ -1,18 +1,12 @@
-//! The addon's [`SelectWalk`], the core's [`Select`], kept between calls by `ReachWalk`'s rules
-//! (`walk.rs`): `&self` and a `RefCell` (`napi.busy`), two catches (`napi.panic`, then
-//! `napi.poisoned`), V8 told what it holds after every call, `close`. Its `plan` makes the
-//! [`PlanWalk`](super::plan::PlanWalk) that takes it. A step's ids are kept beside the walk
-//! until the next step, so `ids()` can be called again and nothing is lost. How ids, answers,
-//! bases and entries cross is in `index.d.ts`. Beside the core it allocates, fallibly, the ids
-//! decoded for a call, the ids a step hands out, and what it copies out.
-
-use super::bytes::{read, read_two};
-use super::errors::{Fault, thrown, unwound};
-use super::kept::{Held, Kept, Refusal, refusing};
+use super::bytes::{with_borrowed_bytes, with_two_borrowed_bytes};
+use super::errors::{Fault, catching_panics, thrown};
+use super::handle::{ByteCountOverflow, HandleCell, ManagedHandle, Refusal, run_refusable};
 use super::plan::PlanWalk;
 use super::values::{js_number, key, size};
-use super::walk::{ID_HEX, Record, WalkLimits, hex_of, ids_of, read_answers};
-use grove_format::object::ObjectType;
+use super::walk::{
+    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, ids_of, read_answers,
+    read_body_answer, read_object_type,
+};
 use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, JsNumber, JsString, JsTypedArray, Result};
@@ -20,33 +14,31 @@ use napi_derive::napi;
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
-/// Which objects a fetch sends: the core's [`Select`], kept between calls.
 #[napi(custom_finalize)]
 pub struct SelectWalk {
-    pub(super) kept: Kept<Selecting>,
+    pub(super) handle: HandleCell<Selecting>,
 }
 
-/// A selection, and the ids its last step handed out, packed.
 pub(super) struct Selecting {
     pub(super) select: Select,
     handed: Vec<u8>,
 }
 
-impl Held for Selecting {
+impl ManagedHandle for Selecting {
     const CLASS: &'static str = "SelectWalk";
     const POISONED: Fault = Fault::Poisoned("this SelectWalk panicked before, and was thrown away");
     const CLOSED: Fault = Fault::SelectionTaken;
 
-    fn bytes(&self) -> Option<usize> {
-        self.select.bytes().checked_add(self.handed.capacity())
+    fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
+        self.select
+            .bytes()
+            .checked_add(self.handed.capacity())
+            .ok_or(ByteCountOverflow)
     }
 }
 
 #[napi]
 impl SelectWalk {
-    /// A selection of what `wants` reach beyond the `common` commits (each packed), with
-    /// include-tag's tags where `include_tag`, holding at most `limits.max_bytes` of its own.
-    /// The limits are read first, then the ids, as a `ReachWalk`'s are.
     #[napi(constructor)]
     pub fn new(
         env: Env,
@@ -55,11 +47,11 @@ impl SelectWalk {
         common: JsTypedArray,
         include_tag: bool,
     ) -> Result<Self> {
-        unwound(env, || {
+        catching_panics(env, || {
             let limits = Limits {
                 max_bytes: size(limits.max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?,
             };
-            let made = read_two(wants, common, |wants, common| {
+            let made = with_two_borrowed_bytes(wants, common, |wants, common| {
                 selection(wants, common, include_tag, limits)
             })?;
             let select = made.map_err(|e| e.thrown(env))?;
@@ -69,55 +61,50 @@ impl SelectWalk {
             };
 
             Ok(Self {
-                kept: Kept::new(env, walk)?,
+                handle: HandleCell::new(env, walk)?,
             })
         })
     }
 
-    /// What the selection needs next, by name: `look`, `expand`, `commits`, `trees` or `tags`
-    /// (at most `max_ids` ids, which `ids` gives), `tagRefs`, `wait` or `done`.
     #[napi]
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
-        unwound(env, || {
+        catching_panics(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
             let name = self
-                .kept
+                .handle
                 .call(env, &mut state, |w| select_step(w, max_ids))?;
 
             key(env, name)
         })
     }
 
-    /// The ids the last step handed out, packed. Pass `take` to consume the batch.
     #[napi]
     pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
-        unwound(env, || {
-            self.kept
+        catching_panics(env, || {
+            self.handle
                 .packed(env, take.unwrap_or(false), |w| Some(&mut w.handed))
         })
     }
 
-    /// Answers a batch of ids the selection handed out, packed as the module says.
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
-        unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(answers, |answers| {
-                refusing(&mut state, |w| answer_all(&mut w.select, answers))
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(answers, |answers| {
+                run_refusable(&mut state, |w| answer_all(&mut w.select, answers))
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.handle.finish_call(env, &mut state, outcome)
         })
     }
 
-    /// A page of the rows of an `expand` or of the tag refs (packed ids), `last` for the last.
     #[napi]
     pub fn page(&self, env: Env, ids: JsTypedArray, last: bool) -> Result<()> {
-        unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(ids, |ids| {
-                refusing(&mut state, |w| {
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(ids, |ids| {
+                run_refusable(&mut state, |w| {
                     w.select.check_unbroken()?;
 
                     let ids = ids_of(ids)?;
@@ -131,45 +118,37 @@ impl SelectWalk {
                 })
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.handle.finish_call(env, &mut state, outcome)
         })
     }
 
-    /// The plan of the pack of what was selected, a thin pack's where `thin`, which takes the
-    /// selection once a step has said `done`: from then on it is closed, and V8 is told so.
     #[napi]
     pub fn plan(&self, env: Env, thin: bool) -> Result<PlanWalk> {
-        unwound(env, || PlanWalk::of(env, self, thin))
+        catching_panics(env, || PlanWalk::of(env, self, thin))
     }
 
-    /// The work the selection has done ([`Select::work`]).
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let work = self.kept.call(env, &mut state, |w| Ok(w.select.work()))?;
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let work = self.handle.call(env, &mut state, |w| Ok(w.select.work()))?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
     }
 
-    /// Frees the selection now. Every later call, `close` too, throws `napi.closed`.
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
-        unwound(env, || self.kept.close(env))
+        catching_panics(env, || self.handle.close(env))
     }
 }
 
 impl ObjectFinalize for SelectWalk {
     fn finalize(self, env: Env) -> Result<()> {
-        self.kept.finalize(env)
+        self.handle.finalize(env)
     }
 }
 
-/// The selection of `wants` and `common`, packed. Their count is checked against the limit
-/// before they are decoded (each is 20 bytes, which the selection holds at least), so that
-/// nothing is allocated for more than it could hold: a length that is no whole number of ids,
-/// then too many ids, then ids that are not hex.
 fn selection(
     wants: &[u8],
     common: &[u8],
@@ -194,17 +173,15 @@ fn selection(
     )?)
 }
 
-/// How many ids `packed` holds, if it is a whole number of them.
 fn whole_ids(packed: &[u8]) -> StdResult<usize, Fault> {
-    match packed.as_chunks::<ID_HEX>() {
+    match packed.as_chunks::<ID_HEX_LEN>() {
         (ids, []) => Ok(ids.len()),
         _ => Err(Fault::BadIds),
     }
 }
 
-/// A selection's next step, its ids kept packed beside it, and the step's name.
 fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Refusal> {
-    w.handed.clear();
+    w.handed = Vec::new();
 
     let (name, ids) = match w.select.step(max_ids)? {
         SelectStep::Look(ids) => ("look", ids),
@@ -222,48 +199,36 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Ref
     Ok(name)
 }
 
-/// Gives the selection every answer packed in `packed`, once the whole buffer has been read and
-/// found packed as the module says: one that is not is [`Fault::BadAnswers`], and gives none.
-/// A broken selection refuses any buffer, an empty one too.
 fn answer_all(select: &mut Select, packed: &[u8]) -> StdResult<(), Refusal> {
     select.check_unbroken()?;
 
-    read_answers(packed, record, |id, found| select.answer(id, found))
+    read_answers(packed, parse_answer, |id, found| select.answer(id, found))
 }
 
-/// The first record of `packed`, and what follows it.
-fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
-    let (id, rest) = packed
-        .split_first_chunk::<ID_HEX>()
+fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
+    let (id_hex, rest) = packed
+        .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
-    let (&what, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let read = match what {
-        b'm' => return Ok(((id, Found::Missing), rest)),
-        b'u' => {
-            let (&kind, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
+    let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
+    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
+        AnswerTag::Missing => (Found::Missing, rest),
+        AnswerTag::UnreadTyped => {
+            let (kind, remaining) = read_object_type(rest)?;
 
-            return Ok(((id, Found::Unread(kind_byte(kind)?)), rest));
+            (Found::Unread(kind), remaining)
         }
-        b'c' => Read::Commit,
-        b'r' => Read::Tree,
-        b't' => Read::Tag,
-        _ => return Err(Fault::BadAnswers),
+        AnswerTag::Spent | AnswerTag::UnreadBlob | AnswerTag::WholeTyped => {
+            return Err(Fault::BadAnswers);
+        }
+        AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
+        AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
+        AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
     };
-    let (len, rest) = rest.split_first_chunk::<8>().ok_or(Fault::BadAnswers)?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| Fault::BadAnswers)?;
-    let (body, rest) = rest.split_at_checked(len).ok_or(Fault::BadAnswers)?;
 
-    Ok(((id, Found::Body(read, body)), rest))
-}
-
-fn kind_byte(byte: u8) -> StdResult<ObjectType, Fault> {
-    match byte {
-        b'c' => Ok(ObjectType::Commit),
-        b'r' => Ok(ObjectType::Tree),
-        b't' => Ok(ObjectType::Tag),
-        b'b' => Ok(ObjectType::Blob),
-        _ => Err(Fault::BadAnswers),
-    }
+    Ok(ParsedAnswer {
+        answer: Answer { id_hex, found },
+        remaining,
+    })
 }
 
 #[cfg(test)]
@@ -271,9 +236,9 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
-    use crate::kept::{Called, Failed, State};
+    use crate::handle::{CallError, CallOutcome, HandleState};
     use crate::walk::Answers;
-    use grove_format::object::ObjectId;
+    use grove_format::object::{ObjectId, ObjectType};
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -300,8 +265,10 @@ mod tests {
             body,
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, record)
-            .map(|answer| answer.map(|(id, found)| (ObjectId::from_hex(id).unwrap(), found)))
+        let read: Vec<_> = Answers::new(&packed, parse_answer)
+            .map(|answer| {
+                answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
+            })
             .collect();
 
         assert_eq!(
@@ -321,7 +288,7 @@ mod tests {
             [hex(A), vec![b'u']].concat(),
         ] {
             assert_eq!(
-                Answers::new(&bad, record).last(),
+                Answers::new(&bad, parse_answer).last(),
                 Some(Err(Fault::BadAnswers)),
                 "{bad:?}"
             );
@@ -355,26 +322,43 @@ mod tests {
         };
         let core = w.select.bytes();
 
-        w.handed = Vec::with_capacity(400 * ID_HEX);
-        assert_eq!(w.bytes(), Some(core + 400 * ID_HEX));
+        w.handed = Vec::with_capacity(400 * ID_HEX_LEN);
+        assert_eq!(w.held_bytes(), Ok(core + 400 * ID_HEX_LEN));
+    }
+
+    #[test]
+    fn a_non_id_step_replaces_the_handed_vector_so_no_spare_capacity_remains() {
+        let mut w = Selecting {
+            select: selection(&hex(A), b"", false, Limits { max_bytes: 1 << 20 }).unwrap(),
+            handed: Vec::new(),
+        };
+
+        assert_eq!(select_step(&mut w, 400), Ok("expand"));
+        assert_eq!(
+            (w.handed.len(), w.handed.capacity()),
+            (ID_HEX_LEN, ID_HEX_LEN)
+        );
+        assert_eq!(select_step(&mut w, 400), Ok("wait"));
+        assert_eq!((w.handed.len(), w.handed.capacity()), (0, 0));
+        assert_eq!(w.held_bytes(), Ok(w.select.bytes()));
     }
 
     #[test]
     fn a_walk_whose_call_panicked_is_thrown_away_and_a_refusal_keeps_it() {
-        let mut state = State::Open(0u8);
-        let refused: Called<()> = refusing(&mut state, |_| Err(Fault::BadIds.into()));
-        let kept: Called<u8> = refusing(&mut state, |w| Ok(*w));
+        let mut state = HandleState::Open(0u8);
+        let refused: CallOutcome<()> = run_refusable(&mut state, |_| Err(Fault::BadIds.into()));
+        let kept: CallOutcome<u8> = run_refusable(&mut state, |w| Ok(*w));
 
         assert_eq!(
             refused,
-            Called::Returned(Err(Failed::Refused(Refusal::Addon(Fault::BadIds))))
+            CallOutcome::Returned(Err(CallError::Refused(Refusal::Addon(Fault::BadIds))))
         );
-        assert_eq!(kept, Called::Returned(Ok(0)));
+        assert_eq!(kept, CallOutcome::Returned(Ok(0)));
 
-        let panicked: Called<()> = refusing(&mut state, |_| panic!("on purpose"));
-        let after: Called<u8> = refusing(&mut state, |w| Ok(*w));
+        let panicked: CallOutcome<()> = run_refusable(&mut state, |_| panic!("on purpose"));
+        let after: CallOutcome<u8> = run_refusable(&mut state, |w| Ok(*w));
 
-        assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
-        assert_eq!(after, Called::Poisoned);
+        assert_eq!(panicked, CallOutcome::Panicked(String::from("on purpose")));
+        assert_eq!(after, CallOutcome::Poisoned);
     }
 }

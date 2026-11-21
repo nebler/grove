@@ -1,8 +1,3 @@
-// ReachWalk over everything, as gc drives it, through each built binding (binding.ts): walked over a
-// repository git made, the objects it keeps are what `git rev-list --objects --all` lists and those it
-// calls dead what `git fsck --unreachable --no-reflogs` finds; every error of the scope, the answers
-// over everything and `mark`, with its code, whose fault it is and whether it is a limit, written
-// out; a walk that is busy, closed or broken; what the loader reads of `mark`'s argument.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -24,11 +19,6 @@ const env = {
   GIT_COMMITTER_DATE: "1700000000 +0000",
 };
 
-/**
- * A repository of what gc meets: a merge, a file two directories down, a submodule's entry, tags
- * of a commit, of a tag, of a tree and of a blob, a branch deleted with the commit, tree and file
- * only it had, and a blob written alone.
- */
 class Repo {
   readonly dir = mkdtempSync(join(tmpdir(), "grove-gc-walk-"));
 
@@ -54,7 +44,6 @@ class Repo {
     this.commit("gone");
     this.git("checkout", "-q", "main");
     this.git("branch", "-q", "-D", "gone");
-    // An object no ref reaches, written from stdin.
     execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: this.dir, env, input: "alone\n" });
   }
 
@@ -64,7 +53,6 @@ class Repo {
   }
 
   git(...args: string[]): string {
-    // No input: a git that ends without reading its stdin fails the write on Linux (EPIPE).
     return execFileSync("git", args, { cwd: this.dir, env, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 }).toString();
   }
 
@@ -73,12 +61,10 @@ class Repo {
     this.git("commit", "-q", "-m", message);
   }
 
-  /** The refs' ids, in the order git lists the refs. */
   tips(): string[] {
     return this.git("for-each-ref", "--format=%(objectname)").trim().split("\n");
   }
 
-  /** Every object, by id: its type and body, as `git cat-file --batch-all-objects --batch` prints it. */
   objects(): Map<string, { kind: string; data: Buffer }> {
     const out = execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: this.dir, env, maxBuffer: 1 << 28 });
     const objects = new Map<string, { kind: string; data: Buffer }>();
@@ -99,12 +85,10 @@ class Repo {
   }
 }
 
-/** Ids as a walk takes them: 40 hex digits each, one after another. */
 const packed = (ids: string[]) => Buffer.from(ids.join(""), "latin1");
 
 const unpacked = (ids: Uint8Array) => Buffer.from(ids).toString("latin1").match(/.{40}/g) ?? [];
 
-/** The byte a type crosses as, in an answer and in a stored object to mark. */
 const BYTE = new Map([
   ["commit", "c"],
   ["tree", "r"],
@@ -116,7 +100,6 @@ const missing = (id: string) => Buffer.from(`${id}m`, "latin1");
 
 const blob = (id: string) => Buffer.from(`${id}b`, "latin1");
 
-/** A body's answer: its id, its type's byte, its length in 8 bytes, little-endian, and the body. */
 function body(id: string, what: string, data: Uint8Array): Buffer {
   const length = Buffer.alloc(8);
 
@@ -125,7 +108,6 @@ function body(id: string, what: string, data: Uint8Array): Buffer {
   return Buffer.concat([Buffer.from(`${id}${what}`, "latin1"), length, data]);
 }
 
-/** Stored objects to mark: each id and its type's byte. */
 const stored = (objects: [string, string][]) => Buffer.from(objects.map(([id, kind]) => `${id}${BYTE.get(kind) ?? "?"}`).join(""), "latin1");
 
 interface Thrown {
@@ -154,18 +136,15 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
 
 const ID = (c: string) => c.repeat(40);
 
-/** A tree's body of `entries`, each its mode, its name and its id, in the order given. */
 const treeBody = (...entries: [string, string, string][]) => Buffer.concat(entries.map(([mode, name, id]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")])));
 
 const commitOf = (tree: string) => Buffer.from(`tree ${tree}\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\nm\n`);
 
-/** A walk, and the ids its first step handed out. */
 interface Walking {
   walk: ReachWalkType;
   ids: string[];
 }
 
-/** The stored objects a walk keeps, and those it deletes, each sorted. */
 interface Marked {
   live: string[];
   dead: string[];
@@ -174,7 +153,6 @@ interface Marked {
 const name = "napi";
   const WIDE = { maxBytes: binding.MAX_SIZE };
 
-  /** A walk over everything from `tips`, and the ids its first step hands out. */
   function everything(tips: string[], limits = WIDE): Walking {
     const walk = new binding.ReachWalk(limits, packed([]), "everything");
 
@@ -185,7 +163,6 @@ const name = "napi";
     return { walk, ids: ask instanceof Uint8Array ? unpacked(ask) : [] };
   }
 
-  /** A walk over everything from `A`, a commit of the tree `T` that names `entries`, driven to its end: T's entries' own answers missing. */
   function done(entries: [string, string, string][]): ReachWalkType {
     const { walk } = everything([ID("a")]);
 
@@ -211,7 +188,6 @@ const name = "napi";
 
     after(() => repo?.remove());
 
-    /** Drives a walk over everything over the repository as gc's driver does, `maxIds` at a time; the stored objects it keeps and those it deletes. */
     function marked(maxIds: number): Marked {
       const objects = repo.objects();
       const walk = new binding.ReachWalk(WIDE, packed([]), "everything");
@@ -244,7 +220,6 @@ const name = "napi";
       const listed = repo.git("rev-list", "--objects", "--all").trim().split("\n").map((l) => l.slice(0, 40)).toSorted();
       const unreachable = repo.git("fsck", "--unreachable", "--no-reflogs", "--no-progress").trim().split("\n").map((l) => l.split(" ")[2] ?? "").toSorted();
 
-      // Something of each type is dead: the deleted branch's commit, its trees and its file, and the blob alone.
       assert.equal(unreachable.length, 5);
 
       for (const maxIds of [400, 1, 7]) assert.deepEqual(marked(maxIds), { live: listed, dead: unreachable }, `${maxIds} at a time`);
@@ -259,10 +234,7 @@ const name = "napi";
         ["40000", "y", ID("4")],
       ]);
 
-      // Each directory among them answered missing.
       assert.deepEqual([...walk.mark(stored([[ID("1"), "blob"], [ID("2"), "tree"], [ID("3"), "commit"], [ID("4"), "tree"], [ID("5"), "blob"]]))], [1, 1, 0, 1, 0]);
-      // One tip; four answers (A, T and the two directories); the commit's one name and the tree's
-      // four, the submodule's not among them; and the five verdicts.
       assert.equal(walk.work(), 1 + 4 + 5 + 5);
     });
 
@@ -279,19 +251,18 @@ const name = "napi";
 
       const unread = { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" };
       const isBroken = { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" };
-      const badStored = { code: code("bad_stored"), blame: "host", isLimit: false, message: "stored objects to mark are packed as index.d.ts says" };
+      const badStored = { code: code("bad_stored"), blame: "host", isLimit: false, message: "stored objects to mark are packed as docs/development.md says" };
       const badScope = { code: code("bad_scope"), blame: "host", isLimit: false, message: "a walk's scope is history or everything" };
       const wide = Array.from({ length: 1000 }, (_, i): [string, string, string] => ["40000", `d${String(i).padStart(4, "0")}`, (i + 1).toString(16).padStart(40, "0")]);
 
-      // SAFETY, for every `as never` below: the type says which scopes JavaScript may pass; each passes one it may not.
       const cases: [string, () => void, Thrown][] = [
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope of no name", () => void new binding.ReachWalk(WIDE, packed([]), "all" as never), badScope],
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope in capitals", () => void new binding.ReachWalk(WIDE, packed([]), "Everything" as never), badScope],
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope far too long, after the limits", () => void new binding.ReachWalk({ maxBytes: -1 }, packed([]), "everything".repeat(1000) as never), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope far too long", () => void new binding.ReachWalk(WIDE, packed([]), "everything".repeat(1000) as never), badScope],
         ["a tree past the limit", () => everything([ID("7")], { maxBytes: 4096 }).walk.answer(body(ID("7"), "r", treeBody(...wide))), { code: "walk.too_large", blame: "limit", isLimit: true, message: "the walk would hold over 4096 bytes" }],
         ["a tree cut short", () => everything([ID("7")]).walk.answer(body(ID("7"), "r", Buffer.from("40000 d\0ab"))), { code: "walk.bad_tree", causeCode: "object.truncated_tree", blame: "input", isLimit: false, message: `tree ${ID("7")}: truncated tree entry at 0` }],
@@ -314,7 +285,7 @@ const name = "napi";
         ["an object of no type", () => filed().mark(Buffer.from(`${ID("1")}x`)), badStored],
         ["an object cut short", () => filed().mark(Buffer.from(ID("1"))), badStored],
         ["an object whose id is in capitals", () => filed().mark(Buffer.from(`${ID("A")}b`)), badStored],
-        ["an answer of another kind, over everything", () => everything([ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
+        ["an answer of another kind, over everything", () => everything([ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
       ];
 
       assert.deepEqual(

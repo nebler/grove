@@ -1,14 +1,3 @@
-// grove-releases on this instance, from the command line (scripts/e2e.sh): tsx scripts/releases.ts <command> <app> [args...]
-//   source <app> <path>=<text>...   saves the app's source; prints the commit
-//   publish <app> <text|N MiB> [source]   publishes an artifact of that text, or of N MiB of random bytes
-//   load <app>                       the active release: its id, size and SHA-256
-//   history <app> | rollback <app> <release> | changes <app> <from> <to> | remix <from> <to>
-//   watch <app> <n>                  prints "ready" once subscribed, then "changed" n times after it, and exits
-//   drop <app>                       a watcher whose connection (through a proxy here) is cut while a publish
-//                                    moves `active`: how often it was told while away, and after it reconnected
-//   gc <app>                         the app actor's gc
-//   verify <app>                     reads every release's artifact: how many there are, and whether each is whole
-// Each prints one JSON line with the step's time in ms; an error prints {"error"} and exits 1.
 import { createHash, randomBytes } from "node:crypto";
 import { type AddressInfo, type Socket, connect, createServer } from "node:net";
 import { type Artifact, Releases } from "grove-releases";
@@ -78,7 +67,6 @@ async function run(): Promise<object> {
 
       await new Promise<void>((done) => {
         void releases.watchActiveRelease(app, () => {
-          // A watch calls `changed` when it connects; only the moves after "ready" are counted.
           console.log(JSON.stringify({ changed: true, ready, at: Date.now() }));
 
           if (ready && --left === 0) done();
@@ -109,7 +97,6 @@ async function run(): Promise<object> {
     }
 
     case "gc":
-      // The gc action isn't one the host uses, so it isn't on AppActors' handle.
       return { gc: await createClient<Registry>(ENDPOINT).app.get([app]).gc() };
 
     default:
@@ -119,7 +106,6 @@ async function run(): Promise<object> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** A watcher connected through a proxy of the engine's port; the proxy closes, a publish lands, the proxy opens again. */
 async function drop() {
   const engine = new URL(ENDPOINT);
   const sockets = new Set<Socket>();
