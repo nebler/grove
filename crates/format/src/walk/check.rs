@@ -58,19 +58,19 @@ pub struct Check {
     refusals: Vec<Stored>,
     /// The nodes to hand out, the last pushed first; a node pushed again is handed out from
     /// its later place so a repeat cannot cause another lookup.
-    stack: Vec<u32>,
+    stack: Vec<NodeIndex>,
     /// What the last step handed out.
     handed: Vec<ObjectId>,
     /// Handed out and not answered.
-    out: usize,
+    unanswered: usize,
     /// The root being walked, or the last settled.
     root: Root,
     /// The first node met by this root's walk: it and those after it are settled when the walk
     /// ends. Earlier nodes already have verdicts.
-    from: usize,
+    first_node_of_root: usize,
     /// What the last body named, and their ids.
     names: Vec<Name>,
-    named: Vec<ObjectId>,
+    named_ids: Vec<ObjectId>,
     frames: Vec<Frame>,
     /// The blobs this root's walk found named as special files, each once with the names it
     /// has, in the order first found: a node's `special` is its place here.
@@ -78,16 +78,16 @@ pub struct Check {
     /// Each special file of each tree this walk read, in the order read and named.
     in_trees: Vec<InTree>,
     /// The special files handed out, and how many of them are not answered.
-    asked: Vec<SpecialFile>,
-    asked_left: usize,
+    specials_asked: Vec<SpecialFile>,
+    specials_unanswered: usize,
     /// The text of each verdict the store kept and handed in.
-    texts: Vec<u8>,
+    kept_texts: Vec<u8>,
     /// What the last root settled whole takes out of quarantine, in the order found.
     checked: Vec<ObjectId>,
     /// Commit and parent node pairs for the last whole root. A root commit pairs with itself.
-    parents: Vec<(u32, u32)>,
+    parents: Vec<ParentRow>,
     /// How many roots were settled whole: each marks what it reached with its number.
-    wholes: u32,
+    whole_roots: u32,
     work: u64,
 }
 
@@ -110,13 +110,13 @@ enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Whole,
-    Refused(u32),
+    Refused(RefusalIndex),
 }
 
 /// The root being walked: its node, and the type its ref must name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Root {
-    node: u32,
+    node: NodeIndex,
     must_be: Option<ObjectType>,
 }
 
@@ -130,9 +130,29 @@ struct Node {
     first: u32,
     count: u32,
     /// The number of the last root settled whole that reached it; 0 for none.
-    reached: u32,
+    reached_by: u32,
     /// Its place among the walk's special files, where that place holds it.
-    special: u32,
+    special: SpecialIndex,
+}
+
+/// A node's place in `nodes`, which is also its id's place in the walk's [`IdMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct NodeIndex(u32);
+
+/// A problem's place in `refusals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefusalIndex(u32);
+
+/// A blob's place in `specials`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpecialIndex(u32);
+
+/// A row of the parents index: a commit and one of its parents, or for a root commit the
+/// commit twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ParentRow {
+    commit: NodeIndex,
+    parent: NodeIndex,
 }
 
 /// What the walk knows of an object.
@@ -156,8 +176,7 @@ enum Judged {
     /// Being settled: what is below it is being looked at.
     Open,
     Whole,
-    /// The problem at that place of `refusals`.
-    Refused(u32),
+    Refused(RefusalIndex),
 }
 
 /// [`Judged`] in four bytes, where the enum takes eight: 0 to 2 for the verdicts with no place,
@@ -167,28 +186,31 @@ struct PackedJudged(u32);
 
 impl PackedJudged {
     const UNSETTLED: Self = Self(0);
+    const OPEN: Self = Self(1);
+    const WHOLE: Self = Self(2);
+    const FIRST_REFUSAL: u32 = 3;
 
     fn get(self) -> Judged {
-        match self.0 {
-            0 => Judged::Unsettled,
-            1 => Judged::Open,
-            2 => Judged::Whole,
+        match self {
+            Self::UNSETTLED => Judged::Unsettled,
+            Self::OPEN => Judged::Open,
+            Self::WHOLE => Judged::Whole,
             #[expect(
                 clippy::arithmetic_side_effects,
-                reason = "every value under 3 is matched above"
+                reason = "every value under FIRST_REFUSAL is matched above"
             )]
-            r => Judged::Refused(r - 3),
+            Self(r) => Judged::Refused(RefusalIndex(r - Self::FIRST_REFUSAL)),
         }
     }
 
     /// Packs `judged`; a refusal's place too large to pack is past the walk's limit (`max`).
     fn new(judged: Judged, max: usize) -> Result<Self, WalkError> {
         match judged {
-            Judged::Unsettled => Ok(Self(0)),
-            Judged::Open => Ok(Self(1)),
-            Judged::Whole => Ok(Self(2)),
-            Judged::Refused(r) => r
-                .checked_add(3)
+            Judged::Unsettled => Ok(Self::UNSETTLED),
+            Judged::Open => Ok(Self::OPEN),
+            Judged::Whole => Ok(Self::WHOLE),
+            Judged::Refused(RefusalIndex(r)) => r
+                .checked_add(Self::FIRST_REFUSAL)
                 .map(Self)
                 .ok_or(WalkError::TooLarge { max }),
         }
@@ -201,13 +223,20 @@ impl PackedJudged {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Edge(u32);
 
+/// Where an edge's type starts: the bits below it hold the node.
+const EDGE_KIND_SHIFT: u32 = 30;
+
 /// The most nodes an edge can name: 2^30, at 44 bytes a node 44 GiB, past any limit a host sets.
-const EDGE_NODES: u32 = 1 << 30;
+const EDGE_NODES: u32 = 1 << EDGE_KIND_SHIFT;
 
 impl Edge {
     /// The name of the node `node` as `named_as`; a node past [`EDGE_NODES`] is past the walk's
     /// limit (`max`).
-    fn new(node: u32, named_as: ObjectType, max: usize) -> Result<Self, WalkError> {
+    fn new(
+        NodeIndex(node): NodeIndex,
+        named_as: ObjectType,
+        max: usize,
+    ) -> Result<Self, WalkError> {
         if node >= EDGE_NODES {
             return Err(WalkError::TooLarge { max });
         }
@@ -219,19 +248,18 @@ impl Edge {
             ObjectType::Tag => 3,
         };
 
-        Ok(Self(node | kind << 30))
+        Ok(Self(node | kind << EDGE_KIND_SHIFT))
     }
 
-    fn node(self) -> u32 {
-        self.0 & (EDGE_NODES - 1)
+    fn node(self) -> NodeIndex {
+        NodeIndex(self.0 & (EDGE_NODES - 1))
     }
 
     fn named_as(self) -> ObjectType {
-        match self.0 >> 30 {
+        match self.0 >> EDGE_KIND_SHIFT {
             0 => ObjectType::Commit,
             1 => ObjectType::Tree,
             2 => ObjectType::Blob,
-            // Two bits: 3.
             _ => ObjectType::Tag,
         }
     }
@@ -240,14 +268,14 @@ impl Edge {
 /// An object being settled, and how far through its names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Frame {
-    node: u32,
-    next: u32,
+    node: NodeIndex,
+    next_name: u32,
 }
 
 /// A blob named as a special file, and each name it has, in the order first found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SpecialBlob {
-    node: u32,
+    node: NodeIndex,
     names: [Option<SpecialName>; 2],
 }
 
@@ -266,15 +294,15 @@ enum Said {
     /// Handed out, not answered.
     Out,
     Whole,
-    Refused(u32),
+    Refused(RefusalIndex),
 }
 
 /// A special file a tree names: the tree, the blob's place among the special files, and the
 /// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InTree {
-    tree: u32,
-    blob: u32,
+    tree: NodeIndex,
+    blob: SpecialIndex,
     kind: Special,
 }
 
@@ -451,16 +479,27 @@ fn index(n: u32) -> Result<usize, WalkError> {
     usize::try_from(n).map_err(|_| WalkError::Invariant("a place past a usize"))
 }
 
-fn node(nodes: &[Node], i: u32) -> Result<&Node, WalkError> {
+fn node(nodes: &[Node], NodeIndex(i): NodeIndex) -> Result<&Node, WalkError> {
     nodes
         .get(index(i)?)
         .ok_or(WalkError::Invariant("a node that is not there"))
 }
 
-fn node_mut(nodes: &mut [Node], i: u32) -> Result<&mut Node, WalkError> {
+fn node_mut(nodes: &mut [Node], NodeIndex(i): NodeIndex) -> Result<&mut Node, WalkError> {
     nodes
         .get_mut(index(i)?)
         .ok_or(WalkError::Invariant("a node that is not there"))
+}
+
+fn special(specials: &[SpecialBlob], SpecialIndex(i): SpecialIndex) -> Option<&SpecialBlob> {
+    specials.get(usize::try_from(i).ok()?)
+}
+
+fn special_mut(
+    specials: &mut [SpecialBlob],
+    SpecialIndex(i): SpecialIndex,
+) -> Option<&mut SpecialBlob> {
+    specials.get_mut(usize::try_from(i).ok()?)
 }
 
 /// What is wrong with naming `named` as `named_as` (as anything, where `None`): it is missing,
@@ -496,23 +535,23 @@ impl Check {
             refusals: Vec::new(),
             stack: Vec::new(),
             handed: Vec::new(),
-            out: 0,
+            unanswered: 0,
             root: Root {
-                node: 0,
+                node: NodeIndex(0),
                 must_be: None,
             },
-            from: 0,
+            first_node_of_root: 0,
             names: Vec::new(),
-            named: Vec::new(),
+            named_ids: Vec::new(),
             frames: Vec::new(),
             specials: Vec::new(),
             in_trees: Vec::new(),
-            asked: Vec::new(),
-            asked_left: 0,
-            texts: Vec::new(),
+            specials_asked: Vec::new(),
+            specials_unanswered: 0,
+            kept_texts: Vec::new(),
             checked: Vec::new(),
             parents: Vec::new(),
-            wholes: 0,
+            whole_roots: 0,
             work: 0,
         }
     }
@@ -553,13 +592,13 @@ impl Check {
         match self.broken_by(next)? {
             Next::Look => Ok(CheckStep::Look(&self.handed)),
             Next::Wait => Ok(CheckStep::Wait),
-            Next::Special => Ok(CheckStep::Special(&self.asked)),
+            Next::Special => Ok(CheckStep::Special(&self.specials_asked)),
             Next::Settled => {
                 // Tried once to break the check on an error, then again to borrow the verdict
                 // for the caller: it gives the same both times.
-                let tried = self.verdict().map(|_| ());
+                let readable = self.verdict().map(|_| ());
 
-                self.broken_by(tried)?;
+                self.broken_by(readable)?;
                 self.verdict().map(CheckStep::Settled)
             }
         }
@@ -621,7 +660,7 @@ impl Check {
     /// [`WalkError::Broken`] after an error. It does not break the check.
     pub fn special_files(&self) -> Result<&[SpecialFile], WalkError> {
         match self.phase {
-            Phase::Specials => Ok(&self.asked),
+            Phase::Specials => Ok(&self.specials_asked),
             Phase::Idle | Phase::Walking | Phase::Settled(_) => Ok(&[]),
             Phase::Broken => Err(WalkError::Broken),
         }
@@ -691,7 +730,7 @@ impl Check {
             .ok_or(WalkError::Invariant("parent page past the end"))?;
         let (nodes, work) = (&self.nodes, &mut self.work);
 
-        Ok(rows.iter().map(move |&(commit, parent)| {
+        Ok(rows.iter().map(move |&ParentRow { commit, parent }| {
             *work = work
                 .checked_add(1)
                 .ok_or(WalkError::Invariant("work past a u64"))?;
@@ -709,11 +748,11 @@ impl Check {
     pub fn reached(&self, id: &ObjectId) -> Result<bool, WalkError> {
         self.check_whole()?;
 
-        let Some(i) = self.ids.get(id) else {
+        let Some(i) = self.node_of(id) else {
             return Ok(false);
         };
 
-        Ok(node(&self.nodes, i)?.reached == self.wholes)
+        Ok(node(&self.nodes, i)?.reached_by == self.whole_roots)
     }
 
     /// Frees the graph after the meter runs out so the next root starts afresh. Previously
@@ -761,6 +800,10 @@ impl Check {
         self.ids.bytes()
     }
 
+    fn node_of(&self, id: &ObjectId) -> Option<NodeIndex> {
+        self.ids.get(id).map(NodeIndex)
+    }
+
     /// That the last root was settled whole, and the check never broke.
     fn check_whole(&self) -> Result<(), WalkError> {
         match self.phase {
@@ -794,16 +837,15 @@ impl Check {
 
     fn take_root(&mut self, id: ObjectId, must_be: Option<ObjectType>) -> Result<(), WalkError> {
         self.count(1)?;
-        self.from = self.nodes.len();
+        self.first_node_of_root = self.nodes.len();
         self.checked.clear();
-        self.named.clear();
-        self.ids.budget().reserve(&mut self.named, 1)?;
-        self.named.push(id);
+        self.named_ids.clear();
+        self.ids.budget().reserve(&mut self.named_ids, 1)?;
+        self.named_ids.push(id);
         self.meet_named()?;
 
         let at = self
-            .ids
-            .get(&id)
+            .node_of(&id)
             .ok_or(WalkError::Invariant("a root met and not held"))?;
 
         self.ids.budget().reserve(&mut self.stack, 1)?;
@@ -818,18 +860,18 @@ impl Check {
     fn meet_named(&mut self) -> Result<(), WalkError> {
         let budget = self.ids.budget();
 
-        budget.reserve(&mut self.nodes, self.named.len())?;
+        budget.reserve(&mut self.nodes, self.named_ids.len())?;
 
         // Room for each was had above, so the pushes do not allocate.
-        for &id in self.ids.insert(&self.named)? {
+        for &id in self.ids.insert(&self.named_ids)? {
             self.nodes.push(Node {
                 id,
                 state: State::Queued,
                 judged: PackedJudged::UNSETTLED,
                 first: 0,
                 count: 0,
-                reached: 0,
-                special: 0,
+                reached_by: 0,
+                special: SpecialIndex(0),
             });
         }
 
@@ -842,7 +884,7 @@ impl Check {
 
     /// Puts the node `at` on the stack if it is still to be handed out, in the room the caller
     /// reserved.
-    fn queue(&mut self, at: u32) -> Result<(), WalkError> {
+    fn queue(&mut self, at: NodeIndex) -> Result<(), WalkError> {
         match node(&self.nodes, at)?.state {
             State::Queued => self.stack.push(at),
             State::Out | State::Missing | State::Found { .. } => {}
@@ -857,7 +899,7 @@ impl Check {
             Phase::Idle => return Err(WalkError::NoRoot),
             Phase::Settled(_) => return Ok(Next::Settled),
             Phase::Broken => return Err(WalkError::Broken),
-            Phase::Specials if self.asked_left > 0 => return Ok(Next::Wait),
+            Phase::Specials if self.specials_unanswered > 0 => return Ok(Next::Wait),
             Phase::Specials => {
                 self.finish()?;
                 return Ok(Next::Settled);
@@ -891,15 +933,15 @@ impl Check {
         }
 
         if !self.handed.is_empty() {
-            self.out = self
-                .out
+            self.unanswered = self
+                .unanswered
                 .checked_add(self.handed.len())
                 .ok_or(WalkError::Invariant("more out than ids"))?;
 
             return Ok(Next::Look);
         }
 
-        if self.out > 0 {
+        if self.unanswered > 0 {
             return Ok(Next::Wait);
         }
 
@@ -915,7 +957,7 @@ impl Check {
     /// The answer's work.
     fn take(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         let unasked = WalkError::Unasked { id };
-        let at = self.ids.get(&id).ok_or(unasked)?;
+        let at = self.node_of(&id).ok_or(unasked)?;
         let n = node_mut(&mut self.nodes, at)?;
 
         match n.state {
@@ -953,8 +995,8 @@ impl Check {
 
         n.state = state;
         n.judged = PackedJudged::new(judged, self.limits.max_bytes)?;
-        self.out = self
-            .out
+        self.unanswered = self
+            .unanswered
             .checked_sub(1)
             .ok_or(WalkError::Invariant("more answers than ids out"))?;
         self.count(1)?;
@@ -966,7 +1008,13 @@ impl Check {
     }
 
     /// Checks the body of the object `id` at `at`, and meets what it names.
-    fn visit(&mut self, at: u32, id: ObjectId, read: Read, body: &[u8]) -> Result<(), WalkError> {
+    fn visit(
+        &mut self,
+        at: NodeIndex,
+        id: ObjectId,
+        read: Read,
+        body: &[u8],
+    ) -> Result<(), WalkError> {
         let kind = type_of(read);
         // The object check's scratch is charged to the walk: it may hold what the walk has
         // left, and frees it before it returns, so the walk's peak holds for it too.
@@ -1004,11 +1052,11 @@ impl Check {
             self.ids.budget(),
         )?;
         self.count(self.names.len())?;
-        self.named.clear();
+        self.named_ids.clear();
         self.ids
             .budget()
-            .reserve(&mut self.named, self.names.len())?;
-        self.named.extend(self.names.iter().map(|n| n.id));
+            .reserve(&mut self.named_ids, self.names.len())?;
+        self.named_ids.extend(self.names.iter().map(|n| n.id));
         self.meet_named()?;
 
         let max = self.limits.max_bytes;
@@ -1028,8 +1076,7 @@ impl Check {
                 .get(i)
                 .ok_or(WalkError::Invariant("a name past the names"))?;
             let named = self
-                .ids
-                .get(&name.id)
+                .node_of(&name.id)
                 .ok_or(WalkError::Invariant("a name met and not held"))?;
 
             self.edges.push(Edge::new(named, name.named_as, max)?);
@@ -1050,20 +1097,20 @@ impl Check {
     /// Notes the special files the tree at `at`, whose body is `body` and whose names are met,
     /// names: each blob once among the walk's special files with each name it has, and each
     /// file in the tree's list.
-    fn meet_specials(&mut self, at: u32, body: &[u8]) -> Result<(), WalkError> {
+    fn meet_specials(&mut self, at: NodeIndex, body: &[u8]) -> Result<(), WalkError> {
         let max = self.limits.max_bytes;
 
         for file in fsck::special_files(body) {
             self.count(1)?;
 
-            let blob = self.ids.get(&file.id).ok_or(WalkError::Invariant(
+            let blob = self.node_of(&file.id).ok_or(WalkError::Invariant(
                 "a special file not among the tree's names",
             ))?;
             let held = node(&self.nodes, blob)?.special;
-            let place_of = match self.specials.get(index(held)?) {
+            let place_of = match special(&self.specials, held) {
                 Some(s) if s.node == blob => held,
                 Some(_) | None => {
-                    let fresh = place(self.specials.len(), max)?;
+                    let fresh = SpecialIndex(place(self.specials.len(), max)?);
 
                     self.ids.budget().reserve(&mut self.specials, 1)?;
                     self.specials.push(SpecialBlob {
@@ -1074,9 +1121,7 @@ impl Check {
                     fresh
                 }
             };
-            let names = &mut self
-                .specials
-                .get_mut(index(place_of)?)
+            let names = &mut special_mut(&mut self.specials, place_of)
                 .ok_or(WalkError::Invariant("a special file that is not there"))?
                 .names;
 
@@ -1111,8 +1156,8 @@ impl Check {
             .checked_mul(2)
             .ok_or(WalkError::Invariant("special files past the address space"))?;
 
-        self.asked.clear();
-        self.ids.budget().reserve(&mut self.asked, slots)?;
+        self.specials_asked.clear();
+        self.ids.budget().reserve(&mut self.specials_asked, slots)?;
 
         for blob in &mut self.specials {
             let n = node(&self.nodes, blob.node)?;
@@ -1130,16 +1175,16 @@ impl Check {
 
             for name in blob.names.iter_mut().flatten() {
                 name.said = Said::Out;
-                self.asked.push(SpecialFile {
+                self.specials_asked.push(SpecialFile {
                     id: n.id,
                     kind: name.kind,
                 });
             }
         }
 
-        self.asked_left = self.asked.len();
+        self.specials_unanswered = self.specials_asked.len();
 
-        if self.asked.is_empty() {
+        if self.specials_asked.is_empty() {
             return Ok(false);
         }
 
@@ -1167,13 +1212,11 @@ impl Check {
 
     /// Where the blob `id` handed out as `kind` waits for its answer: its place among the walk's
     /// special files, and the name's.
-    fn asked_slot(&self, id: ObjectId, kind: Special) -> Result<(u32, usize), WalkError> {
+    fn asked_slot(&self, id: ObjectId, kind: Special) -> Result<(SpecialIndex, usize), WalkError> {
         let unasked = WalkError::Unasked { id };
-        let at = self.ids.get(&id).ok_or(unasked)?;
+        let at = self.node_of(&id).ok_or(unasked)?;
         let blob = node(&self.nodes, at)?.special;
-        let names = self
-            .specials
-            .get(index(blob)?)
+        let names = special(&self.specials, blob)
             .filter(|s| s.node == at)
             .ok_or(unasked)?
             .names;
@@ -1190,17 +1233,19 @@ impl Check {
         &mut self,
         id: ObjectId,
         kind: Special,
-        blob: u32,
+        blob: SpecialIndex,
         slot: usize,
         answer: Answer<'_>,
     ) -> Result<Keep, WalkError> {
         let (said, keep) = match answer {
             Answer::Kept(None) => (Said::Whole, Keep::Nothing),
             Answer::Kept(Some(text)) => {
-                let start = self.texts.len();
+                let start = self.kept_texts.len();
 
-                self.ids.budget().reserve(&mut self.texts, text.len())?;
-                self.texts.extend_from_slice(text.as_bytes());
+                self.ids
+                    .budget()
+                    .reserve(&mut self.kept_texts, text.len())?;
+                self.kept_texts.extend_from_slice(text.as_bytes());
 
                 let problem = StoredProblem::Kept {
                     start,
@@ -1234,16 +1279,14 @@ impl Check {
             },
         };
 
-        if let Some(Some(name)) = self
-            .specials
-            .get_mut(index(blob)?)
-            .and_then(|s| s.names.get_mut(slot))
+        if let Some(Some(name)) =
+            special_mut(&mut self.specials, blob).and_then(|s| s.names.get_mut(slot))
         {
             name.said = said;
         }
 
-        self.asked_left = self
-            .asked_left
+        self.specials_unanswered = self
+            .specials_unanswered
             .checked_sub(1)
             .ok_or(WalkError::Invariant("more special answers than asked"))?;
         self.count(1)?;
@@ -1252,8 +1295,8 @@ impl Check {
     }
 
     /// Keeps a problem found, and gives its place.
-    fn refuse(&mut self, problem: Stored) -> Result<u32, WalkError> {
-        let at = place(self.refusals.len(), self.limits.max_bytes)?;
+    fn refuse(&mut self, problem: Stored) -> Result<RefusalIndex, WalkError> {
+        let at = RefusalIndex(place(self.refusals.len(), self.limits.max_bytes)?);
 
         self.ids.budget().reserve(&mut self.refusals, 1)?;
         self.refusals.push(problem);
@@ -1266,9 +1309,7 @@ impl Check {
     fn finish(&mut self) -> Result<(), WalkError> {
         // A tree's special file with a problem is the tree's own, ahead of what is below it.
         for named in &self.in_trees {
-            let said = self
-                .specials
-                .get(index(named.blob)?)
+            let said = special(&self.specials, named.blob)
                 .and_then(|s| s.names.iter().flatten().find(|n| n.kind == named.kind))
                 .ok_or(WalkError::Invariant("a tree's special file not kept"))?
                 .said;
@@ -1285,13 +1326,13 @@ impl Check {
 
         self.in_trees.clear();
         self.specials.clear();
-        self.asked.clear();
+        self.specials_asked.clear();
 
-        let from = place(self.from, self.limits.max_bytes)?;
+        let from = place(self.first_node_of_root, self.limits.max_bytes)?;
         let to = place(self.nodes.len(), self.limits.max_bytes)?;
 
         for i in from..to {
-            self.settle(i)?;
+            self.settle(NodeIndex(i))?;
         }
 
         let root = *node(&self.nodes, self.root.node)?;
@@ -1317,7 +1358,7 @@ impl Check {
 
     /// Finds the first problem below `start` in name order. An explicit stack keeps deep
     /// history off the call stack.
-    fn settle(&mut self, start: u32) -> Result<(), WalkError> {
+    fn settle(&mut self, start: NodeIndex) -> Result<(), WalkError> {
         let broken = WalkError::Invariant("a name past the names");
         let max = self.limits.max_bytes;
 
@@ -1325,7 +1366,7 @@ impl Check {
         self.ids.budget().reserve(&mut self.frames, 1)?;
         self.frames.push(Frame {
             node: start,
-            next: 0,
+            next_name: 0,
         });
 
         while let Some(&frame) = self.frames.last() {
@@ -1342,7 +1383,7 @@ impl Check {
                 continue;
             }
 
-            if frame.next == n.count {
+            if frame.next_name == n.count {
                 node_mut(&mut self.nodes, frame.node)?.judged =
                     PackedJudged::new(Judged::Whole, max)?;
                 continue;
@@ -1350,7 +1391,7 @@ impl Check {
 
             node_mut(&mut self.nodes, frame.node)?.judged = PackedJudged::new(Judged::Open, max)?;
 
-            let at = n.first.checked_add(frame.next).ok_or(broken)?;
+            let at = n.first.checked_add(frame.next_name).ok_or(broken)?;
             let edge = *self.edges.get(index(at)?).ok_or(broken)?;
             let child = *node(&self.nodes, edge.node())?;
             let problem = name_problem(&child, Some(edge.named_as()))?;
@@ -1367,7 +1408,7 @@ impl Check {
                 self.ids.budget().reserve(&mut self.frames, 1)?;
                 self.frames.push(Frame {
                     node: edge.node(),
-                    next: 0,
+                    next_name: 0,
                 });
                 continue;
             }
@@ -1375,7 +1416,7 @@ impl Check {
             self.count(1)?;
 
             if let Some(top) = self.frames.last_mut() {
-                top.next = top.next.checked_add(1).ok_or(broken)?;
+                top.next_name = top.next_name.checked_add(1).ok_or(broken)?;
             }
 
             // An open child is on the current path. Refuse the cycle since declaring it
@@ -1400,11 +1441,11 @@ impl Check {
     /// published boundary too, so the driver can tell whether the old ref is still reached.
     fn list_checked(&mut self) -> Result<(), WalkError> {
         let number = self
-            .wholes
+            .whole_roots
             .checked_add(1)
             .ok_or(WalkError::Invariant("over 2^32 roots"))?;
 
-        self.wholes = number;
+        self.whole_roots = number;
         self.checked.clear();
         self.parents.clear();
         self.stack.clear();
@@ -1416,11 +1457,11 @@ impl Check {
 
             let n = node_mut(&mut self.nodes, at)?;
 
-            if n.reached == number {
+            if n.reached_by == number {
                 continue;
             }
 
-            n.reached = number;
+            n.reached_by = number;
 
             let State::Found {
                 kind,
@@ -1459,10 +1500,15 @@ impl Check {
                     .budget()
                     .reserve(&mut self.parents, parents.len().max(1))?;
                 if parents.is_empty() {
-                    self.parents.push((at, at));
+                    self.parents.push(ParentRow {
+                        commit: at,
+                        parent: at,
+                    });
                 } else {
-                    self.parents
-                        .extend(parents.iter().map(|parent| (at, parent.node())));
+                    self.parents.extend(parents.iter().map(|parent| ParentRow {
+                        commit: at,
+                        parent: parent.node(),
+                    }));
                 }
             }
         }
@@ -1480,7 +1526,7 @@ impl Check {
             Outcome::Refused(r) => {
                 let stored = self
                     .refusals
-                    .get(index(r)?)
+                    .get(index(r.0)?)
                     .ok_or(WalkError::Invariant("a verdict with no problem"))?;
 
                 Ok(Err(match *stored {
@@ -1510,7 +1556,7 @@ impl Check {
             StoredProblem::Kept { start, len } => {
                 let broken = WalkError::Invariant("a kept verdict's text out of its place");
                 let end = start.checked_add(len).ok_or(broken)?;
-                let bytes = self.texts.get(start..end).ok_or(broken)?;
+                let bytes = self.kept_texts.get(start..end).ok_or(broken)?;
 
                 // Written from a `str`, whole.
                 std::str::from_utf8(bytes)
@@ -1536,22 +1582,22 @@ mod tests {
     #[test]
     fn a_name_packs_a_node_below_2_30_with_its_type_and_one_at_2_30_or_past_is_past_the_limit() {
         let max = 1 << 20;
-        let last = Edge::new((1 << 30) - 1, ObjectType::Tag, max).unwrap();
+        let last = Edge::new(NodeIndex((1 << 30) - 1), ObjectType::Tag, max).unwrap();
 
         assert_eq!(
             (last.node(), last.named_as()),
-            ((1 << 30) - 1, ObjectType::Tag)
+            (NodeIndex((1 << 30) - 1), ObjectType::Tag)
         );
 
         for (node, named_as) in [(0, ObjectType::Commit), ((1 << 30) - 1, ObjectType::Blob)] {
-            let edge = Edge::new(node, named_as, max).unwrap();
+            let edge = Edge::new(NodeIndex(node), named_as, max).unwrap();
 
-            assert_eq!((edge.node(), edge.named_as()), (node, named_as));
+            assert_eq!((edge.node(), edge.named_as()), (NodeIndex(node), named_as));
         }
 
         for node in [1 << 30, (1 << 30) + 1, u32::MAX] {
             assert_eq!(
-                Edge::new(node, ObjectType::Commit, max),
+                Edge::new(NodeIndex(node), ObjectType::Commit, max),
                 Err(WalkError::TooLarge { max }),
                 "{node}"
             );
