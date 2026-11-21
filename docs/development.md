@@ -32,6 +32,7 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 | What | Module | Addon entry |
 | --- | --- | --- |
 | Hashing and `.git` name checks | `format/addon.ts` | `hashObject`, `isDotGit` |
+| A published tag's target (`db.ts`'s `publishedTagTargets`) | `format/addon.ts` | `tagTarget` |
 | A push's reading of its pack | `format/ingest.ts` | `PackIngest` |
 | Push commands, v2 and v0/v1 fetches, ref names, advertisement, pkt-lines, side-band | `format/requests.ts` | `readPush`, `readFetchV2`, `readFetchV1`, `refsWanted`, `validRefName`, `advertisement`, `pkt`, `sideband`, `FLUSH`, `DELIM` |
 | A fetch's want/have walk | `format/reached.ts` | `ReachWalk` (`history`) |
@@ -41,7 +42,7 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 
 A small set of TypeScript helpers remains under `packages/store/src/format/` for work the addon does not expose:
 
-- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit`, `tagTarget` (used by the file API).
+- `objects.ts`: `rawEntries`, `encodeTree`, `parseCommit`, `encodeCommit` (used by the file API; its commit reader reads commits the core's strict one refuses).
 - `pack.ts` and `pack-write.ts`: pack entry constants/types and `packStream` (streaming packs out on fetch).
 - `zlib.ts`: `compress` and `decompress` (used by storage and walk drivers).
 - `bundle.ts`: `bundleHead` and `parseBundle` (used for clone-based forks past Rivet's fork depth).

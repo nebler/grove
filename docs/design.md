@@ -124,7 +124,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    calls `repo.receive` (`repository.ts`): a share of the lock, a push's meter.
 2. `receive` (`receive.ts`) reads the pack in two passes (`format/ingest.ts`, through the Rust
    addon): index every entry, then resolve each object as soon as its base is. Objects are stored in
-   transactions of about 8 MiB, 200 rows a statement, each new one in quarantine.
+   transactions of about 8 MiB, 200 rows a statement, each new one in quarantine. The reader keeps
+   no copy of the pack: the store hands it the body it already holds at every step, and the reader
+   checks that body's length and checksum each time, so a push holds its pack once.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
    (`format/checked.ts`) walks the push's own commits and trees in memory and reads the rest back,
    on one graph that all the moves share, so each object is walked once; the objects a landing move
@@ -174,6 +176,14 @@ then the host destroys the actor; a crash between leaves the tombstone, which th
 (`finishDeletes`) destroys: grove-rivet's on the namespace's next wake, OpenOrange's beside its next
 binding call. OpenOrange can't destroy an object, so it empties the database (`Repository.clear`),
 which then refuses every write.
+
+Which format work is in Rust: everything that reads bytes a client sends (requests, packs, the
+push's check), the walks, and a published tag's target, read from the start of its stored stream.
+The file API's tree and commit helpers stay in TypeScript (`format/objects.ts`): they read only
+stored objects, and their commit reader is lenient on purpose, because older pushes stored commits
+the strict one refuses (a parent line that is no id), which `log`, `read` and `stat` still read.
+The walks' drivers inflate bodies in Node's zlib: `flate2`'s pure-Rust inflate takes about twice as
+long for a small object (4 µs against 2), which made a fetch's walk 12% slower (docs/perf.md).
 
 **Reads** (Cloudflare's `log`, `readCommit`, `readTree`, `readBlob`, `readFile`): the host checks
 the arguments (`logOpts`, `checkHash`, `fileArgs` in grove-artifacts `input.ts`), then `reads.ts`
