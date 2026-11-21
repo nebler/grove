@@ -75,11 +75,12 @@ holds a read/write lock in memory (`lock.ts`). Every request shares it from the 
 method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
 nothing moves a ref, stores or reads. For the first 14 s, gc lets new readers join active
-requests unless a regular writer is queued. New readers queue in the final second. If gc still
-cannot get the lock after 15 s, it returns "deferred". The next attempt queues new readers from
-the start. If requests already holding the lock also outlast that attempt, the following attempt
-offers the grace period again. The retry priority lives in memory. A restart ends the requests that were holding the
-lock, and the durable gc mark or quarantine still tells the host to schedule collection. *Tests:* "a fetch planned before
+requests unless an exclusive waiter already has FIFO priority. New readers queue in the final
+second. If gc still cannot get the lock after 15 s, it returns "deferred". The next attempt queues
+new readers from the start. If requests already holding the lock also outlast that attempt, the
+following attempt offers the grace period again. The retry priority lives in memory. A restart
+ends the requests that held the lock, and the durable gc mark or quarantine still tells the host
+to schedule collection. *Tests:* "a fetch planned before
 its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
 and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); that gc isn't starved, e2e "a gc
 among 40 clones collects the deleted branch". What gc keeps is what `git rev-list --objects --all`
