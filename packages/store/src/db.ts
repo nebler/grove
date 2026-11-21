@@ -9,9 +9,9 @@
 // object's sizes, and the body too when it is small (INLINE_BYTES), which most commits and trees
 // are; a fetch reads what it sends the same way (`lookUpToSend`). Larger bodies are read RUN_BYTES
 // a query (`objects`, `objectsToSend`, `deltas`). No query returns more than about RUN_BYTES of bodies.
-import type { ObjectType } from "./format/objects.js";
+import { type ObjectType, tagTarget } from "./format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
-import { decompress } from "./format/zlib.js";
+import { decompress, inflatePrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { READ_BATCH, RUN_BYTES, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
@@ -112,6 +112,45 @@ export class Db {
   async publishedObject(oid: string): Promise<GitObject | null> {
     return this.#one(`SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS zh FROM objects
       WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine)`, oid);
+  }
+
+  /** Direct targets of published tags. Absent keys are not published tags. */
+  async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
+    const outputBytes = 64; // Both header lines of any valid tag fit in one zlib chunk.
+    const inputBytes = 256;
+
+    const items = await this.#sql.execute<{ oid: string; size: number; stored: number }>(`SELECT oid, size, length(z) AS stored FROM objects
+      WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`, ...oids);
+
+    const targets = new Map<string, string | null>();
+    const later: typeof items = [];
+
+    for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), Math.min(item.size, outputBytes)));
+
+    if (!items.length) return targets;
+
+    const heads = await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
+      FROM objects WHERE oid IN (${marks(items.length)})`, inputBytes, ...items.map((item) => item.oid));
+
+    const byId = new Map(heads.map((head) => [head.oid, head.zh]));
+
+    for (const item of items) {
+      const head = byId.get(item.oid);
+      const partial = item.stored > inputBytes;
+      const prefix = head === undefined ? Buffer.alloc(0) : await inflatePrefix(Buffer.from(head, "hex"), outputBytes, partial);
+      const target = tagTarget(prefix);
+
+      targets.set(item.oid, target);
+
+      // Deflate can spend more input than usual on its headers or on empty blocks.
+      if (target === null && head !== undefined && partial && prefix.length < outputBytes) later.push(item);
+    }
+
+    for await (const item of this.#objects(later, (i) => i.stored)) {
+      targets.set(item.oid, tagTarget(await inflatePrefix(item.z, outputBytes, false)));
+    }
+
+    return targets;
   }
 
   async #one(query: string, oid: string): Promise<GitObject | null> {

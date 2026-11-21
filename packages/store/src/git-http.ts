@@ -100,11 +100,10 @@ async function advertisementOf(repo: Repository, service: Service, defaultBranch
   const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
   const listed: AdvertisedRef[] = [];
 
-  for (const [name, id] of refs) {
-    const peeled = service === "git-upload-pack" && name.startsWith("refs/tags/") ? await repo.peel(id, meter) : null;
+  const peeled = service === "git-upload-pack" && refs.size ? await repo.peelMany(
+    [...refs].flatMap(([name, id]) => name.startsWith("refs/tags/") ? [id] : []), meter) : undefined;
 
-    listed.push({ name, id, peeled });
-  }
+  for (const [name, id] of refs) listed.push({ name, id, peeled: name.startsWith("refs/tags/") ? peeled?.get(id) ?? null : null });
 
   const target = fullRef(defaultBranch);
 
@@ -277,14 +276,18 @@ async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls
     else if (request.unborn) out.push(`unborn HEAD symref-target:${target}`);
   }
 
-  for (const [i, n] of names.entries()) {
-    const o = refs.get(n);
+  const selected = names.flatMap((name, i) => {
+    const id = refs.get(name);
 
-    if (!wanted[i] || o === undefined) continue;
+    return wanted[i] && id !== undefined ? [{ name, id }] : [];
+  });
 
-    const peeled = request.peel && n.startsWith("refs/tags/") ? await repo.peel(o, meter) : null;
+  const peels = request.peel ? await repo.peelMany(selected.flatMap(({ name, id }) => name.startsWith("refs/tags/") ? [id] : []), meter) : undefined;
 
-    out.push(`${o} ${n}${peeled ? ` peeled:${peeled}` : ""}`);
+  for (const { name, id } of selected) {
+    const peeled = name.startsWith("refs/tags/") ? peels?.get(id) : undefined;
+
+    out.push(`${id} ${name}${peeled ? ` peeled:${peeled}` : ""}`);
   }
 
   return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);

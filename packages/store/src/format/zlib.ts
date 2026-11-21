@@ -1,5 +1,5 @@
 // zlib as git uses it: every object is compressed on its own.
-import { type ZlibOptions, deflateSync, inflateSync } from "node:zlib";
+import { type ZlibOptions, constants, createInflate, deflateSync, inflateSync } from "node:zlib";
 
 // zlib's sync calls allocate output in chunks of 16 KiB by default, so inflating 30,000 small
 // objects makes ~500 MB of garbage faster than the collector frees it. An object's size is known,
@@ -37,4 +37,19 @@ export function decompress(z: Uint8Array, size: number): Buffer {
   if (data.length !== size) throw new Error(`zlib stream makes ${data.length} bytes, expected ${size}`);
 
   return data;
+}
+
+/** The first output chunk. Published tags were already checked in full. */
+export function inflatePrefix(z: Uint8Array, chunkSize: number, partial: boolean): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const stream = createInflate({ chunkSize, finishFlush: partial ? constants.Z_SYNC_FLUSH : constants.Z_FINISH });
+
+    stream.once("error", reject);
+    stream.once("end", () => resolve(Buffer.alloc(0)));
+    stream.once("data", (prefix: Buffer) => {
+      stream.destroy();
+      resolve(prefix);
+    });
+    stream.end(z);
+  });
 }

@@ -10,7 +10,7 @@
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
-import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
+import { MAX_PATH, type PathStat, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
 import type { ObjectType, TreeEntry } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
@@ -312,6 +312,13 @@ export class Repository {
     checkOid(oid);
 
     return this.#request(meter, (d) => peel(d, oid));
+  }
+
+  /** Peels annotated tags in one shared request. */
+  peelMany(oids: string[], meter: Meter): Promise<Map<string, string>> {
+    for (const oid of oids) checkOid(oid);
+
+    return this.#request(meter, (d) => peelMany(d, oids));
   }
 
   /** Of the commits a fetching client says it has (the first MAX_HAVES distinct ones), those a ref here reaches. */

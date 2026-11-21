@@ -5,10 +5,12 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { FLUSH, pkt } from "../src/format/requests.js";
-import { type Access, type GitHttpResult, gitHttp } from "../src/git-http.js";
+import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
+import { type Access, type GitHttpResult, gitHttp, uploadPack } from "../src/git-http.js";
+import { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
+import { stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 // The token says what the caller may do; any other token, or none, is no access.
@@ -102,6 +104,53 @@ describe("gitHttp, with git as the client", () => {
     }
 
     assert.equal(peeled(work.run("ls-remote", work.dir)).length, 2);
+  });
+
+  it("peels many refs on a large tag by reading its header once", async () => {
+    const git = new Git();
+
+    try {
+      git.write("file", "hello");
+      git.commit("initial");
+      git.write("tag-message", Buffer.alloc(8 << 20, 97));
+      git.run("tag", "-a", "large", "-F", "tag-message");
+      git.run("-c", "advice.nestedTag=false", "tag", "-a", "nested", "-m", "nested", "large");
+      const nested = git.run("rev-parse", "nested");
+      const peeled = git.run("rev-parse", "nested^{}");
+      const refs = Array.from({ length: 600 }, (_, i) => ({ name: `refs/tags/large-${i}`, expect: null, to: nested }));
+      const sql = memorySql();
+      let tagQueries = 0;
+
+      const measured = new Repository({
+        execute: (query, ...params) => {
+          if (query.includes("FROM objects")) tagQueries++;
+
+          return sql.execute(query, ...params);
+        },
+        transaction: (fn) => sql.transaction(fn),
+      });
+
+      await measured.init({ defaultBranch: "main" });
+
+      for (const tag of ["large", "nested"]) await stored(sql, "tag", git.bytes(Buffer.alloc(0), "cat-file", "tag", tag));
+
+      await sql.execute("DELETE FROM quarantine");
+      await sql.transaction(async (tx) => {
+        for (const ref of refs) await tx.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", ref.name, ref.to);
+      });
+
+      tagQueries = 0;
+      const meter = new Meter({ bytes: 32 << 10, items: 1000, reach: 0 });
+      const body = Buffer.concat([pkt("command=ls-refs\n"), DELIM, pkt("peel\n"), FLUSH]);
+      const response = await uploadPack(measured, body, "main", true, meter);
+      const expected = refs.sort((a, b) => a.name < b.name ? -1 : 1).map((r) => pkt(`${nested} ${r.name} peeled:${peeled}\n`));
+
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.concat([...expected, FLUSH]));
+      assert.ok(tagQueries <= 5, `ran ${tagQueries} object queries`);
+      assert.ok(meter.left("bytes") > 31 << 10);
+    } finally {
+      git.remove();
+    }
   });
 
   it("answers a body that isn't gzip with 400, for a fetch and a push", async () => {

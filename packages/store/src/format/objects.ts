@@ -121,7 +121,10 @@ const isObjectType = (s: string | undefined): s is ObjectType => s !== undefined
 
 /** The object an annotated tag points at, from its first two lines as git reads them; null if they aren't there. */
 export function tagTarget(data: Uint8Array): string | null {
-  const { lines } = headerOf(data);
+  const lines = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1").split("\n", 3);
+
+  if (lines.length < 3) return null;
+
   const object = /^object ([0-9a-f]{40})$/.exec(lines[0] ?? "")?.[1];
   const type = /^type (.*)$/.exec(lines[1] ?? "")?.[1];
 
