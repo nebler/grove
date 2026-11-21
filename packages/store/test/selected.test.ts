@@ -1,18 +1,15 @@
-// What a fetch sends and its plan (format/selected.ts): clones with include-tag and incremental
-// fetches (thin and not), the choice past its memory, closing on every path, and parents-index
-// paging.
+import { SELECT_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { addon, selectsOf } from "../src/format/addon.js";
-import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
+import { type Entry, type NewSelect, type Selected, rustSelected } from "../src/format/selected.js";
 import type { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-/** `sql` as a fetch's Db, on a meter of a fetch's size (SQLite binds no infinity). */
 const fetchDb = (sql: Sql) => dbOf(sql, meterOf({ bytes: 64 << 20, items: 100_000 }));
 
 async function chosen(sql: Sql, select: Selected, wants: string[], common: string[], opts: { includeTag: boolean; thin: boolean }) {
@@ -26,7 +23,7 @@ async function chosen(sql: Sql, select: Selected, wants: string[], common: strin
         : query.startsWith("WITH RECURSIVE") ? "expand parents"
         : query.includes("FROM refs") ? "list tags"
         : query.includes("FROM deltas") ? "lookup bases"
-        : query.includes("hex(z) AS zh") ? "read bodies"
+        : query.includes("hex(z) AS compressedHex") ? "read bodies"
         : query.includes("FROM objects") ? "lookup objects" : query;
 
       statements.push(width === undefined ? operation : `${operation} ${width}`);
@@ -54,7 +51,6 @@ describe("the choice of what a fetch sends", () => {
   before(async () => {
     git = new Git();
 
-    // A file that grows each commit, which git stores as deltas, beside a directory kept.
     for (let i = 0; i < 30; i++) {
       git.write("big.txt", Array.from({ length: 200 + i }, (_, k) => `line ${k}\n`).join(""));
       git.write("dir/same.txt", "same\n");
@@ -93,7 +89,6 @@ describe("the choice of what a fetch sends", () => {
       const got = await chosen(sql, rustSelected(selectsOf(addon), () => {}), wants, common, { includeTag, thin });
       const expected = ids(git.run("rev-list", "--objects", ...wants, "--not", ...common));
 
-      // Both annotated tags peel to main~5, which these two include-tag requests send.
       if (includeTag) expected.push(tip("v1"), tip("v1-again"));
 
       assert.deepEqual(
@@ -147,7 +142,7 @@ it("answers a tree that disappears after lookup as missing", async () => {
       if (query.includes("CASE WHEN type <> 'blob'") && params.includes(tree)) {
         await sql.execute("DELETE FROM objects WHERE oid = ?", tree);
 
-        return rows.map((row) => row.oid === tree ? { ...row, zh: null } : row);
+        return rows.map((row) => row.oid === tree ? { ...row, compressedHex: null } : row);
       }
 
       return rows;
@@ -226,7 +221,6 @@ describe("the driver frees its selection and its plan", () => {
 
           const plan = walk.plan(thin);
 
-          // The plan takes the selection: one walk is open still, the plan.
           return {
             ...plan,
             close: () => {
@@ -238,7 +232,6 @@ describe("the driver frees its selection and its plan", () => {
       };
     };
 
-    /** A database that refuses the statement named by `match`. */
     const failingAt = (match: string): Sql => ({
       execute: (query, ...params) => (query.includes(match) ? Promise.reject(new Error("the database failed")) : sql.execute(query, ...params)),
       transaction: (fn) => sql.transaction(fn),

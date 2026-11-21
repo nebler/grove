@@ -1,4 +1,6 @@
+import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
@@ -6,20 +8,13 @@ import v8 from "node:v8";
 import vm from "node:vm";
 import { gzipSync } from "node:zlib";
 import { Admission, minBudget, worstCase } from "../src/admission.js";
-import { PUSHED_BODY_BYTES } from "../src/connected.js";
 import { BusyError, LimitError } from "../src/errors.js";
-import { CHECK_BYTES } from "../src/format/checked.js";
-import { BASE_BYTES, STEP_BYTES } from "../src/format/ingest.js";
-import { GC_WALK_BYTES } from "../src/format/marked.js";
-import { WALK_BYTES } from "../src/format/reached.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
-import { SELECT_BYTES } from "../src/format/selected.js";
-import { PLAN_BYTES } from "../src/gc.js";
-import { type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
-import { BATCH_BYTES } from "../src/receive.js";
+import { type GitHttpResult, gitHttp } from "../src/git-http.js";
+import { BodyTimeoutError, readBody, rejectGzipRead } from "../src/http-body.js";
 import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
-import { RUN_BYTES, type Sql } from "../src/sql.js";
+import { type Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { memorySql } from "./sqlite.js";
 
@@ -93,10 +88,10 @@ describe("Admission", () => {
   it("computes each operation's worst case from the store's limit constants and rejects non-finite limits", () => {
     assert.equal(
       worstCase("push", PROD_LIMITS),
-      PROD_LIMITS.maxPushBytes + PROD_LIMITS.maxObjects * 96 + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES,
+      PROD_LIMITS.maxPushBytes + PROD_LIMITS.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + PUSH_BATCH_BYTES,
     );
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
-    assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + PLAN_BYTES);
+    assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
     assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("push", PROD_LIMITS));
@@ -115,6 +110,26 @@ describe("Admission", () => {
     assert.equal(defaults.pushIdleMs, 30_000);
     assert.equal(defaults.cloneWaitMs, 25_000);
     assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs);
+  });
+
+  it("reserves the documented byte totals under the Artifacts limits", () => {
+    assert.deepEqual({
+      push: worstCase("push", PROD_LIMITS),
+      fetch: worstCase("fetch", PROD_LIMITS),
+      gc: worstCase("gc", PROD_LIMITS),
+      commit: worstCase("commit", PROD_LIMITS),
+      updateRefs: worstCase("updateRefs", PROD_LIMITS),
+      clone: worstCase("clone", PROD_LIMITS),
+      minimum: minBudget(PROD_LIMITS),
+    }, {
+      push: 357_121_536,
+      fetch: 285_212_672,
+      gc: 536_870_912,
+      commit: 134_217_728,
+      updateRefs: 68_157_440,
+      clone: 642_334_208,
+      minimum: 927_546_880,
+    });
   });
 
   it("refuses to construct a Repository with an Admission and non-finite limits", () => {
@@ -144,6 +159,25 @@ describe("Admission", () => {
     assert.ok(held);
     assert.deepEqual(await repo.gc(20), { deferred: "memory budget" });
     assert.ok(Date.now() - began < 5_000, "the brief wait, not the budget's own 60 s");
+    held();
+  });
+
+  it("gc defers at the admission deadline when the caller can wait longer", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const admission = new Admission(worstCase("gc", TEST_LIMITS), { gcWaitMs: 20 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+    const held = await admission.enter(admission.budget);
+
+    assert.ok(held);
+
+    const result = repo.gc(30_000);
+
+    t.mock.timers.tick(19);
+    assert.equal(await Promise.race([result, Promise.resolve("waiting")]), "waiting");
+    t.mock.timers.tick(1);
+    const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve("waiting")));
+
+    assert.deepEqual(await Promise.race([result, nextTurn]), { deferred: "memory budget" });
     held();
   });
 
@@ -432,7 +466,6 @@ describe("store admission across shared repositories", () => {
       );
     };
 
-    // 1. When full, a negotiation-only fetch is refused BEFORE reading its body or calling repo.have.
     const held = await admission.enter(fetchCost, 100);
 
     assert.ok(held);
@@ -457,8 +490,6 @@ describe("store admission across shared repositories", () => {
     held();
     assert.equal(admission.used, 0);
 
-    // 2. When space is available, reservation is already held at the moment the fetch body is first read,
-    // stays held during repo.have, and releases on answer.
     let usedOnFirstPull = -1;
 
     const nakRes = await gitHttp(
@@ -480,7 +511,6 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual(usedDuringHave, [fetchCost]);
     assert.equal(admission.used, 0);
 
-    // 3. A fetch that sends a pack carries the single reservation from first body pull through have and send to stream end.
     usedDuringHave = [];
     usedOnFirstPull = -1;
     const doneBody = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt("done\n"), FLUSH]);
@@ -505,7 +535,6 @@ describe("store admission across shared repositories", () => {
     await packRes.response.arrayBuffer();
     assert.equal(admission.used, 0);
 
-    // 4. An ls-refs round releases its reservation as soon as it answers.
     const lsRefsBody = Buffer.concat([pkt("command=ls-refs\n"), DELIM, FLUSH]);
 
     const lsRes = await gitHttp(
@@ -616,7 +645,6 @@ describe("store admission across shared repositories", () => {
 
     assert.ok(held);
 
-    // 1. Stalled body: pull() never resolves; drain cancels it at drainMs.
     let cancelled = false;
 
     const stalledBody = new ReadableStream<Uint8Array>({
@@ -638,7 +666,6 @@ describe("store admission across shared repositories", () => {
     assert.ok(elapsed < 500, `stalled refused push took ${Math.round(elapsed)} ms`);
     assert.match(Buffer.from(await stalledRes.response.arrayBuffer()).toString(), /unpack server busy, try again\n0000$/);
 
-    // 2. Client goes away mid-body: stream errors; refusal still returns cleanly.
     let pulled = 0;
 
     const brokenBody = new ReadableStream<Uint8Array>({
@@ -658,19 +685,24 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
   });
 
-  for (const encoding of ["plain", "gzip"]) {
-    it(`cancels an oversized admitted ${encoding} fetch without waiting for cancellation`, { timeout: 2000 }, async () => {
+  const overTheWireLimit = {
+    plain: Buffer.alloc(NEGOTIATION_BYTES + 1),
+    gzip: gzipSync(randomBytes(NEGOTIATION_BYTES + 1), { level: 0 }),
+  };
+
+  for (const encoding of ["plain", "gzip"] as const) {
+    it(`cancels an admitted ${encoding} fetch over the wire limit without waiting for cancellation`, { timeout: 2000 }, async () => {
       const admission = new Admission(worstCase("fetch", TEST_LIMITS));
       const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
 
       await repo.init({ defaultBranch: "main" });
 
-      const oversized = Buffer.alloc(NEGOTIATION_BYTES + 1);
+      const oversized = overTheWireLimit[encoding];
       let cancelled = false;
 
       const body = new ReadableStream<Uint8Array>({
         start(ctl) {
-          ctl.enqueue(encoding === "gzip" ? gzipSync(oversized) : oversized);
+          ctl.enqueue(oversized);
         },
         cancel() {
           cancelled = true;
@@ -692,6 +724,130 @@ describe("store admission across shared repositories", () => {
       assert.equal(response.status, 413);
       assert.equal(cancelled, true);
       assert.equal(admission.used, 0);
+    });
+  }
+
+  it("drains a bounded gzip upload before refusing a fetch that inflates over the limit", { timeout: 2000 }, async () => {
+    const admission = new Admission(worstCase("fetch", TEST_LIMITS));
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const oversized = gzipSync(Buffer.alloc(NEGOTIATION_BYTES + 1));
+    const events: string[] = [];
+
+    const body = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(oversized);
+      },
+      async pull(ctl) {
+        await pause(100);
+        ctl.enqueue(Buffer.from("a tail gunzip would reject"));
+        ctl.close();
+        events.push("body ended");
+      },
+      cancel() {
+        events.push("body cancelled");
+      },
+    });
+
+    // SAFETY: Node supports duplex: "half" for streaming request bodies.
+    const request = new Request("http://x/r.git/git-upload-pack", {
+      method: "POST", headers: { "content-encoding": "gzip" }, body, duplex: "half",
+    } as RequestInit);
+
+    const { response } = await gitHttp(repo, request, RW);
+
+    assert.deepEqual([response.status, events, admission.used], [413, ["body ended"], 0]);
+  });
+
+  it("waits for the deadline after draining a gzip tail and still answers HTTP 413", { timeout: 8000 }, async () => {
+    const fetchBodyMs = 3000;
+    const admission = new Admission(worstCase("fetch", TEST_LIMITS), { fetchBodyMs });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const oversized = gzipSync(Buffer.concat([randomBytes(128 << 10), Buffer.alloc(NEGOTIATION_BYTES)]), { level: 1 });
+    const events: string[] = [];
+    let sentTail = false;
+
+    const body = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(oversized);
+      },
+      async pull(ctl) {
+        if (sentTail) {
+          events.push("stalled after tail");
+
+          return new Promise<void>(() => {});
+        }
+
+        await pause(100);
+        sentTail = true;
+        events.push("sent tail");
+        ctl.enqueue(Buffer.alloc(256));
+      },
+      cancel() {
+        events.push("cancelled");
+      },
+    }, { highWaterMark: 0 });
+
+    // SAFETY: Node requires duplex: "half" for a streaming Request body.
+    const request = new Request("http://x/r.git/git-upload-pack", {
+      method: "POST", body, duplex: "half", headers: { "content-encoding": "gzip" },
+    } as RequestInit);
+
+    const started = performance.now();
+    const { response } = await gitHttp(repo, request, RW);
+
+    assert.ok(performance.now() - started >= fetchBodyMs - 10, "the tail waits for the body deadline");
+    assert.deepEqual([response.status, events, admission.used], [413, ["sent tail", "stalled after tail", "cancelled"], 0]);
+  });
+
+  it("reports a pending body deadline even if the gzip pipeline reports malformed data", async () => {
+    const deadline = new BodyTimeoutError("request body timed out");
+
+    await assert.rejects(rejectGzipRead(new Error("incorrect header check"), Promise.reject(deadline)), (error) => error === deadline);
+  });
+
+  for (const tail of ["error", "wire limit", "no deadline"] as const) {
+    it(`keeps the gzip refusal when the compressed tail hits ${tail}`, { timeout: 5000 }, async () => {
+      const maxBytes = 32 << 10;
+      const kept = Buffer.alloc(maxBytes, 0x61);
+      const compressed = gzipSync(Buffer.concat([kept, Buffer.from("extra")]));
+      const events: string[] = [];
+
+      const body = new ReadableStream<Uint8Array>({
+        start(ctl) {
+          ctl.enqueue(compressed);
+        },
+        async pull(ctl) {
+          if (tail === "no deadline") return new Promise<void>(() => {});
+
+          await pause(100);
+          events.push(tail);
+
+          if (tail === "error") ctl.error(new Error("client disconnected"));
+          else ctl.enqueue(Buffer.alloc(maxBytes));
+        },
+        cancel() {
+          events.push("cancelled");
+        },
+      }, { highWaterMark: 0 });
+
+      // SAFETY: Node requires duplex: "half" for a streaming Request body.
+      const request = new Request("http://x", {
+        method: "POST", body, duplex: "half", headers: { "content-encoding": "gzip" },
+      } as RequestInit);
+
+      const result = await readBody(request, {
+        maxBytes, plainOverflow: "cancel", deadline: tail === "no deadline" ? undefined : { totalMs: 500 },
+      });
+
+      const expectedEvents = tail === "wire limit" ? [tail, "cancelled"] : tail === "error" ? [tail] : ["cancelled"];
+
+      assert.deepEqual({ ...result, events }, { body: kept, tooLarge: true, events: expectedEvents });
     });
   }
 
@@ -742,7 +898,6 @@ describe("store admission across shared repositories", () => {
 
     await repo.init({ defaultBranch: "main" });
 
-    // 1. Trickling admitted fetch body exceeds whole-body fetchBodyMs (even though chunks arrive every 15 ms).
     let trickleCancelled = false;
 
     const trickleBody = new ReadableStream<Uint8Array>({
@@ -770,7 +925,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(trickleRes.response.status, 408);
     assert.equal(admission.used, 0);
 
-    // 2. Stalled gzipped admitted fetch body cancels and answers 408, not 400.
     let gzipCancelled = false;
 
     const gzipBody = new ReadableStream<Uint8Array>({
@@ -796,7 +950,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(gzipRes.response.status, 408);
     assert.equal(admission.used, 0);
 
-    // 3. Stalled admitted push body cancels at pushIdleMs, answers 408, moves no ref, and releases admission.
     let pushCancelled = false;
     let pushSent = 0;
 
@@ -825,7 +978,6 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual([...(await repo.refs()).keys()], []);
     assert.equal(admission.used, 0);
 
-    // 4. Active admitted push whose chunks arrive within pushIdleMs (total > pushIdleMs) still succeeds.
     const git = new Git();
 
     try {
@@ -930,7 +1082,6 @@ describe("store admission across shared repositories", () => {
 
     assert.equal(admission.used, 0);
 
-    // 1. SQL failure during commit, updateRefs, send, bundle, gc, and HTTP push.
     failSql = true;
     await assert.rejects(repo.commit({ changes: { b: "2" }, message: "fail" }), /sql/);
     assert.equal(admission.used, 0);
@@ -982,7 +1133,6 @@ describe("store admission across shared repositories", () => {
       git.remove();
     }
 
-    // 2. Cancelled HTTP fetch stream (before first read, and after first chunk).
     const v2 = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt("done\n"), FLUSH]);
 
     const fetchReq = () => new Request("http://x/r.git/git-upload-pack", {
@@ -1005,7 +1155,6 @@ describe("store admission across shared repositories", () => {
     await reader.cancel();
     assert.equal(admission.used, 0);
 
-    // 3. Unread PackStream and bundle returned unread.
     const unreadSend = await repo.send([commit], [], { ofs: true, thin: false });
 
     assert.equal(admission.used, worstCase("fetch", TEST_LIMITS));
@@ -1018,7 +1167,6 @@ describe("store admission across shared repositories", () => {
     await unreadBundle.return(undefined);
     assert.equal(admission.used, 0);
 
-    // 4. Idle timeout on an unread HTTP fetch Response and an unread bundle stream.
     const abandoned = await gitHttp(repo, fetchReq(), RW);
 
     assert.equal(admission.used, worstCase("fetch", TEST_LIMITS));
@@ -1033,7 +1181,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
     await assert.rejects(idleBundle.next(), /was not read/);
 
-    // 5. SQL failure mid-stream during send.
     const midStream = await repo.send([commit], [], { ofs: true, thin: false });
 
     failSql = true;
@@ -1043,7 +1190,6 @@ describe("store admission across shared repositories", () => {
     failSql = false;
     assert.equal(admission.used, 0);
 
-    // 6. Failing unbundle releases admission.
     await assert.rejects(repo.unbundle(async function* () {
       yield Buffer.from("not a bundle");
     }()));
@@ -1075,7 +1221,6 @@ describe("store admission across shared repositories", () => {
     await repo.commit({ changes: { b: "2" }, message: "ok" });
     assert.equal(admission.used, 0);
 
-    // No admission passed: commit queues its lock share synchronously before a gc started right after it.
     const open = new Repository(memorySql());
 
     await open.init({ defaultBranch: "main" });

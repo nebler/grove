@@ -1,5 +1,3 @@
-// A git bundle (v2): the refs, then one pack of everything they reach. What a clone of a whole
-// repository carries from one host to another; `git bundle verify` reads the same bytes.
 const SIGNATURE = "# v2 git bundle\n";
 
 export function bundleHead(refs: Map<string, string>): Buffer {
@@ -11,14 +9,8 @@ export interface Bundle {
   pack: Buffer;
 }
 
-/** UTF-8 that refuses what is not: a ref name decoded with replacement characters would name another ref. */
 const strict = new TextDecoder("utf-8", { fatal: true });
 
-/**
- * The refs and the pack of a bundle bundleHead began; a bundle with prerequisites is refused, a
- * clone has none, and so is a ref name that is not UTF-8, which the store, keying refs by string,
- * cannot hold.
- */
 export function parseBundle(b: Buffer): Bundle {
   if (b.subarray(0, SIGNATURE.length).toString() !== SIGNATURE) throw new Error("not a v2 git bundle");
 
@@ -40,7 +32,6 @@ export function parseBundle(b: Buffer): Bundle {
   }
 }
 
-/** `line` decoded as UTF-8, or an error naming it a ref name that is not. */
 function utf8(line: Buffer): string {
   try {
     return strict.decode(line);

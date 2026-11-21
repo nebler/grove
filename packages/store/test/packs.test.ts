@@ -1,5 +1,3 @@
-// What a pushed pack makes grove compute is bounded before it is done (design.md, invariant 5):
-// its inflated size in all, the delta bases it holds at once, and the order its deltas resolve in.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
@@ -11,7 +9,6 @@ import { pushMeter } from "../src/meter.js";
 
 const limits = { maxObjectBytes: 32 << 20, maxObjects: 50_000 };
 
-/** Ingests `p`, with no base outside it; the objects handed on, in order, or the error. */
 async function ingest(p: Buffer): Promise<{ handed: number; order: string[]; error?: unknown }> {
   const order: string[] = [];
 
@@ -31,7 +28,6 @@ describe("a pushed pack's bounds", () => {
     const zeros = deflateSync(Buffer.alloc(32 << 20));
     const r = await ingest(pack(Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])));
 
-    // The same request budget covers the reader and the later graph check.
     assert.ok(r.error instanceof LimitError && /over 1024 MiB/.test(r.error.message), String(r.error));
     assert.equal(r.handed, 0);
   });
@@ -47,7 +43,6 @@ describe("a pushed pack's bounds", () => {
       at += Buffer.concat(e).length;
     }
 
-    // Each delta: a base of 30 MiB, a result of one inserted byte.
     const delta = Buffer.from([...varint(30 << 20), ...varint(1), 1, 0x78]);
 
     for (const start of starts) {
@@ -84,7 +79,6 @@ describe("a pushed pack's bounds", () => {
 
     assert.equal(inOrder.error, undefined);
     assert.equal(reversed.error, undefined);
-    // Each delta is handed on once, as soon as the object before it in the chain is: none waits for a second look.
     assert.deepEqual(inOrder.order, chain);
     assert.deepEqual(reversed.order, chain);
   });

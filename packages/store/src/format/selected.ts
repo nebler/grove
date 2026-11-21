@@ -1,27 +1,16 @@
-// What a fetch sends, and in what order: the Rust core's selection and plan (`walk::Select`,
-// `walk::Plan`, through `addon.ts`), returning the pack's counts before its first entry and its
-// entries a part at a time as `send.ts` streams the pack.
-import { BASES_BATCH, type Db } from "../db.js";
-import { READ_BATCH, chunks } from "../sql.js";
-import { type Addon, addon, closeAfterError, selectsOf } from "./addon.js";
-import type { ObjectType } from "./objects.js";
-import { Answers, packed, unpacked } from "./reached.js";
-import { decompress } from "./zlib.js";
+import { inflateWalkBody } from "../storage.js";
+import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
+import { type Db, ROOT_COMMIT_PARENT } from "../db.js";
+import { chunks } from "../sql.js";
+import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
+import { type ObjectType, ZERO, isOid } from "./objects.js";
+import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
-/**
- * The most memory the selection and plan of one fetch may hold of their own: the ids met, each
- * one's flags and slots, what is sent, and the plan's records. A fetch past it is refused as a
- * limit, as a fetch's walk past WALK_BYTES is (docs/development.md says what it holds).
- */
-export const SELECT_BYTES = 256 << 20;
-
-/** One entry of a fetch's pack: the object, and the base it goes as a delta of, if it does. */
 export interface Entry {
   oid: string;
   base: string | undefined;
 }
 
-/** A fetch's pack as chosen: its counts, its entries in pack order READ_BATCH at a time, and what frees what holds them, which may be called more than once. */
 export interface Planned {
   objects: number;
   deltas: number;
@@ -29,7 +18,6 @@ export interface Planned {
   close(): void;
 }
 
-/** The choice of what `wants` reach beyond the `common` commits, and its plan. */
 export type Selected = (d: Db, wants: string[], common: string[], opts: { includeTag: boolean; thin: boolean }) => Promise<Planned>;
 
 type FullSelect = InstanceType<Addon["SelectWalk"]>;
@@ -42,51 +30,40 @@ export type PlanWalk = ReturnType<FullSelect["plan"]>;
 
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
 
-/** The ids of an expansion handed in one page. */
-const PAGE_IDS = 4096;
+function isIndexedAncestor(row: string): boolean {
+  return row !== ROOT_COMMIT_PARENT && isOid(row);
+}
 
-/** No base, as a plan's records say it. */
-const NO_BASE = "0".repeat(40);
+function* ancestorPages(rows: Iterable<string>): Generator<{ ids: string[]; last: boolean }> {
+  let page: string[] = [];
 
-/** A parent id in the index, whose older rows may also contain unvalidated parent text. */
-const ID = /^[0-9a-f]{40}$/;
+  for (const row of rows) {
+    if (!isIndexedAncestor(row)) continue;
 
-/**
- * Answers one ask of the selection (`SelectStep` in the core names each), the bodies in the order
- * `d.objects` yields them, then the rest as there and not read, or missing.
- */
+    if (page.length === ANCESTOR_PAGE_IDS) {
+      yield { ids: page, last: false };
+      page = [];
+    }
+
+    page.push(row);
+  }
+
+  yield { ids: page, last: true };
+}
+
 async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags", answers: Answers) {
   if (ask === "tagRefs") {
-    for await (const page of d.refPages("refs/tags/")) walk.page(packed(page.map((r) => r.oid)), false);
+    for await (const page of d.refPages("refs/tags/")) walk.page(packIds(page.map((r) => r.oid)), false);
 
-    walk.page(packed([]), true);
+    walk.page(packIds([]), true);
 
     return;
   }
 
-  const ids = unpacked(walk.ids());
+  const ids = unpackIds(walk.ids());
 
   if (ask === "expand") {
-    // Older stores may still hold invalid parent rows. The walk reads each commit's parents
-    // itself. One page is held back so the last can be marked when it is sent.
-    let held: string[] = [];
-    let page: string[] = [];
-
-    for (const row of await d.ancestors(ids)) {
-      if (!ID.test(row)) continue;
-
-      page.push(row);
-
-      if (page.length < PAGE_IDS) continue;
-
-      if (held.length) walk.page(packed(held), false);
-
-      [held, page] = [page, []];
-    }
-
-    if (page.length && held.length) walk.page(packed(held), false);
-
-    walk.page(packed(page.length ? page : held), true);
+    for (const page of ancestorPages(await d.ancestors(ids))) walk.page(packIds(page.ids), page.last);
 
     return;
   }
@@ -96,8 +73,10 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const answered = new Set<string>();
 
   for await (const o of d.objects(found.filter((s) => read(s.type)))) {
-    answers.body(o.oid, o.type, decompress(o.z, o.size));
-    answered.add(o.oid);
+    const { oid, type, data } = inflateWalkBody(o);
+
+    answers.body(oid, type, data);
+    answered.add(oid);
   }
 
   for (const s of found) {
@@ -109,24 +88,20 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
 
   for (const id of ids) if (!answered.has(id)) answers.missing(id);
 
-  answers.end();
+  answers.flush();
 }
 
-/** The entries a plan's step handed out: an id and its base, or zeros for none, each. */
 function entriesOf(packedEntries: Uint8Array): Entry[] {
   const out: Entry[] = [];
 
-  for (const [oid = "", base = ""] of chunks(unpacked(packedEntries), 2)) out.push({ oid, base: base === NO_BASE ? undefined : base });
+  for (const [oid = "", base = ""] of chunks(unpackIds(packedEntries), 2)) out.push({ oid, base: base === ZERO ? undefined : base });
 
   return out;
 }
 
-/** Plans the fetch before writing its header. The pack stream owns the plan after handoff. */
 export function rustSelected(newSelect: NewSelect, counted?: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
-    const walk = newSelect({ maxBytes }, packed(wants), packed(common), includeTag);
-    // What is to be freed: the selection, then the plan made of it (which takes it), or nothing
-    // once closed.
+    const walk = newSelect({ maxBytes }, packIds(wants), packIds(common), includeTag);
     let open: SelectWalk | PlanWalk | undefined = walk;
 
     const close = () => {
@@ -143,24 +118,22 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
       }
     };
 
-    try {
+    return withHandle(close, async (keepOpen) => {
       const answers = new Answers(walk);
 
-      for (let ask = walk.step(READ_BATCH); ask !== "done"; ask = walk.step(READ_BATCH)) {
-        // Every id handed out is answered, and every page given, before the next step.
+      for (let ask = walk.step(READ_BATCH_IDS); ask !== "done"; ask = walk.step(READ_BATCH_IDS)) {
         if (ask === "wait") throw new Error("the selection waits, though everything it asked was answered");
 
         await answer(d, walk, ask, answers);
       }
 
-      // Keep the selection open until its plan exists so a failed handoff still closes it.
       const plan = walk.plan(thin);
 
       open = plan;
 
       let first: Entry[] = [];
 
-      for (let ask = plan.step(BASES_BATCH); ask !== "done"; ask = plan.step(BASES_BATCH)) {
+      for (let ask = plan.step(DELTA_BASE_BATCH_IDS); ask !== "done"; ask = plan.step(DELTA_BASE_BATCH_IDS)) {
         if (ask === "send") {
           first = entriesOf(plan.entries());
           break;
@@ -168,19 +141,19 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
 
         if (ask === "wait") throw new Error("the plan waits, though every base it asked was answered");
 
-        const ids = unpacked(plan.ids());
+        const ids = unpackIds(plan.ids());
         const bases = await d.deltaBases(ids);
 
-        plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? NO_BASE)).join(""), "latin1"));
+        plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? ZERO)).join(""), "latin1"));
       }
 
-      return {
+      const planned: Planned = {
         objects: plan.objects(),
         deltas: plan.deltas(),
         *parts() {
-          yield* chunks(first, READ_BATCH);
+          yield* chunks(first, READ_BATCH_IDS);
 
-          for (let ask = plan.step(READ_BATCH); ask !== "done"; ask = plan.step(READ_BATCH)) {
+          for (let ask = plan.step(READ_BATCH_IDS); ask !== "done"; ask = plan.step(READ_BATCH_IDS)) {
             if (ask !== "send") throw new Error(`the plan asks for ${ask} once made`);
 
             yield entriesOf(plan.entries());
@@ -190,10 +163,11 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         },
         close,
       };
-    } catch (e) {
-      closeAfterError(close);
-      throw e;
-    }
+
+      keepOpen();
+
+      return planned;
+    });
   };
 }
 

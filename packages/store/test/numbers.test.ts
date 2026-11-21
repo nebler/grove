@@ -1,6 +1,3 @@
-// Every number read from what a caller sends is refused before it is used unless it is a safe
-// whole number within its bound: NaN, Infinity, negative, fractional and over-long ones included
-// (review 2026-11-17e, Opus B1). Also pack, delta and date edge cases judged against git.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { after, before, describe, it } from "node:test";
@@ -20,14 +17,12 @@ import { memorySql } from "./sqlite.js";
 
 const ingest = (p: Buffer) => ingestPack(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
 
-/** A parse to try: what it returns doesn't matter, only whether it throws. */
 type Attempt = () => Promise<void>;
 
 const tried = <T>(parse: () => T | Promise<T>): Attempt => async () => {
   await parse();
 };
 
-// 149 bytes that summed as git's varint would overflow JS numbers: 0x80 until 2^shift is Infinity, then 0.
 const NAN_VARINT = [...Array.from({ length: 148 }, () => 0x80), 0];
 
 describe("numbers read from what callers send", () => {
@@ -37,8 +32,6 @@ describe("numbers read from what callers send", () => {
 
     const refused: [string, Attempt, RegExp | typeof InputError][] = [
       ["an ofs-delta's offset over 8 bytes", tried(() => ingest(pack([[entryHead(6, 1), Buffer.from([...Array.from({ length: 8 }, () => 0xff), 1])]]))), /a distance over 8/],
-      // Git index-pack accepts padding that adds no bits, but Git cannot read a padded delta
-      // size past the delta's first 20 bytes. Refuse the 149-byte size before inflating the zeros.
       ["a NaN delta first, then 1.25 GiB of zeros", tried(() => ingest(pack([[entryHead(7, NAN_VARINT.length + 1), Buffer.alloc(20, 1), deflateSync(Buffer.from([0, ...NAN_VARINT]))], ...Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])]))), /delta at 12: delta size over 10 bytes/],
       ...["00zz", "-001", "+004", " 0x4", "1e3 "].map((h): [string, Attempt, typeof InputError] => [`a pkt-line length ${JSON.stringify(h)}`, tried(() => readFetchV2(Buffer.from(`${h}abcdefgh`), meterOf())), InputError]),
       ...[Number.NaN, Infinity, -1, 0, 1.5, 1001, 1e300].map((n): [string, Attempt, typeof InputError] => [`log's limit ${n}`, tried(() => repo.log("main", { limit: n })), InputError]),
@@ -47,7 +40,6 @@ describe("numbers read from what callers send", () => {
 
     for (const [what, parse, error] of refused) await assert.rejects(parse, error, what);
 
-    // Verdicts, not errors: a commit's date (bounds.test.ts has one of 16 million digits) and a ref's name.
     const dated = (date: string) => objectProblem("commit", Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${date} +0000\ncommitter a <a> 0 +0000\n`));
 
     assert.equal(dated("9".repeat(1e6)), "date out of range");
@@ -57,11 +49,6 @@ describe("numbers read from what callers send", () => {
   });
 });
 
-/**
- * What a push of `p` through Repository.receive, moving refs/tags/x onto `id`, does: "moved", or
- * why the pack was refused (what grove logs; the pusher is told only that it was not stored), or
- * "over a limit" and what the pusher is told of it. And whether git indexes `p` and reads `id` back.
- */
 async function verdicts(p: Buffer, id: string, limits: Limits = unlimited, meter?: Meter): Promise<{ grove: string; git: boolean }> {
   const refusals: string[] = [];
   const repo = new Repository(memorySql(), { log: { info: () => {}, warn: (_, fields) => void refusals.push(String(fields?.reason)) }, limits });
@@ -85,7 +72,6 @@ async function verdicts(p: Buffer, id: string, limits: Limits = unlimited, meter
 
 describe("a pack entry's size padded with zero-value continuation bytes", () => {
   it("padded to 9 bytes with bytes that add nothing: git reads it (its object reader stops at 9), as grove does", async () => {
-    // The blob "x": type 3 and size 1, then seven bytes that add nothing and a last that ends it.
     const p = pack([[Buffer.from([0xb1, ...Array.from({ length: 7 }, () => 0x80), 0]), deflateSync("x")]]);
 
     assert.deepEqual(await verdicts(p, hashObject("blob", Buffer.from("x"))), { grove: "moved", git: true });
@@ -115,7 +101,6 @@ describe("delta edge cases judged by git", () => {
   const baseLength = base.reduce((n, b) => n + b.length, 0);
 
   it("a delta of 2 bytes, under the 4 git requires: git refuses it (index-pack: failed to apply delta), as grove does", async () => {
-    // On the blob "x": its size 1, then a result of 0 bytes, and nothing else.
     const delta = Buffer.from([1, 0]);
     const p = pack([base, [entryHead(6, delta.length), ofsBytes(baseLength), deflateSync(delta)]]);
     const empty = hashObject("blob", Buffer.alloc(0));
@@ -127,7 +112,6 @@ describe("delta edge cases judged by git", () => {
   });
 
   it("a delta whose base's size is padded to 10 bytes with bytes that add nothing: git reads it, as grove does", async () => {
-    // On the blob "x": its size 1 in 10 bytes, a result of 2, copy the 1 byte, insert "y".
     const delta = Buffer.from([0x81, ...Array.from({ length: 8 }, () => 0x80), 0, 2, 0x90, 1, 1, 0x79]);
     const p = pack([base, [entryHead(6, delta.length), ofsBytes(baseLength), deflateSync(delta)]]);
     const xy = hashObject("blob", Buffer.from("xy"));
@@ -148,8 +132,6 @@ describe("a pack's signature with a high bit set", () => {
 });
 
 describe("a pack whose header counts one more entry than it holds", () => {
-  // A blob "blob2\n", then a checksum whose first bytes (b9 c0 02) read as the header of a blob of
-  // 5,129 bytes; the count is 2.
   const p = Buffer.from("5041434b000000020000000238789c4bcac94f523032e502000c1a0231b9c002d95b6521f9c6574a58797de5c908154354", "hex");
   const id = hashObject("blob", Buffer.from("blob2\n"));
 
@@ -169,7 +151,6 @@ describe("a pack whose header counts one more entry than it holds", () => {
 });
 
 describe("a ref-delta whose base id the pack cuts short", () => {
-  // One entry: a ref-delta of 101 bytes (f5 06), one byte of its base's id, then the checksum.
   const p = Buffer.from("5041434b0000000200000001f5060172eb71f63cbd2089c7f80fdedd32e74c36aef617", "hex");
 
   it("calls it cut short even under a small per-file limit", async () => {

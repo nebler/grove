@@ -1,11 +1,9 @@
-// What a request makes grove do is bounded by the request (design.md, invariant 5). The cases
-// that are pure CPU have a test timeout far above their run time: only a regression to quadratic
-// work reaches it, so a loaded machine doesn't.
+import { RUN_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { PushedObjects, storeOf } from "../src/connected.js";
-import { type Db, RUN_BYTES } from "../src/db.js";
+import { type Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { type Want, checks } from "../src/format/checked.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -25,13 +23,12 @@ async function checkRoot(d: Db, root: Want, pushed?: PushedObjects) {
   const c = checks();
 
   try {
-    return await c.check(storeOf(d, pushed), root, null);
+    return await d.transaction((tx) => c.check(storeOf(tx, pushed), root, null));
   } finally {
     c.close();
   }
 }
 
-/** A commit of `tree`, stored, not yet named by a ref. */
 async function commitOf(sql: Sql, tree: string): Promise<string> {
   const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
 
@@ -78,13 +75,12 @@ describe("CPU bounds", () => {
 
   it("a special file's verdict is kept: a blob checked once is never read again for it", async () => {
     let blobsRead = 0;
-    const sql = spied(memorySql(), (q, rows) => void (blobsRead += rows.filter((r) => r.type === "blob" && Boolean(r.zh)).length));
+    const sql = spied(memorySql(), (q, rows) => void (blobsRead += rows.filter((r) => r.type === "blob" && Boolean(r.compressedHex)).length));
     const repo = await newRepo(sql);
     const blobs: string[] = [];
 
     for (let i = 0; i < 3; i++) blobs.push(await stored(sql, "blob", Buffer.from(`# ${i}\n${"*.x binary\n".repeat(1000)}`)));
 
-    // New trees each time (a tree out of quarantine isn't walked again), naming the same blobs.
     const moves = async (salt: string) => Promise.all(blobs.map(async (oid, i) => {
       const tree = encodeTree([{ mode: "100644", name: Buffer.from(".gitattributes"), oid }, { mode: "100644", name: Buffer.from(salt), oid }]);
 
@@ -102,7 +98,6 @@ describe("CPU bounds", () => {
 
     await newRepo(sql);
 
-    // As refused pushes leave them in quarantine: incompressible "trees", named by one root tree.
     const junk: string[] = [];
 
     for (let i = 0; i < 8; i++) junk.push(await stored(sql, "tree", randomBytes(4 << 20)));
@@ -150,7 +145,6 @@ describe("CPU bounds", () => {
 
     assert.deepEqual(clashes.results.map((r) => r.ok || r.reason), ["conflicts with refs/heads/main", "conflicts with refs/tags/x/1", "conflicts with refs/tags/x/1"]);
 
-    // A name as deep as its length allows has some 2,000 directories to look for a ref at.
     const deep = `refs/tags/${"d/".repeat(2000)}e`;
 
     refRows = 0;
@@ -177,7 +171,6 @@ describe("CPU bounds", () => {
     const { commit } = await repo.commit({ changes: { a: "a" }, message: "a" });
     const { results, moved } = await repo.updateRefs([{ name: "refs/heads/\uD800x", expect: null, to: commit }]);
 
-    // As UTF-8 the surrogate would be U+FFFD: another name than the one asked for.
     assert.deepEqual({ results: results.map((r) => r.ok || r.reason), moved }, { results: ["invalid ref name"], moved: [] });
     await assert.rejects(repo.commit({ branch: "\uDC00", changes: { b: "b" }, message: "b" }), /not a branch name/);
     assert.deepEqual([...(await repo.refs()).keys()], ["refs/heads/main"]);
@@ -237,7 +230,7 @@ describe("CPU bounds", () => {
         for (const [oid, o] of objects) pushed.add(oid, o.type, o.data);
 
         let read = 0;
-        const c = await checkRoot(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), { oid: tip, type: "commit" }, pushed);
+        const c = await checkRoot(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.compressedHex !== undefined && r.compressedHex !== null).length))), { oid: tip, type: "commit" }, pushed);
 
         assert.ok(c.ok);
         assert.equal(read > 0, most !== Infinity, `${read} bodies read back, holding ${most} bytes`);

@@ -1,12 +1,9 @@
-// The cases git judges in fsck.test.ts and names.test.ts: commits, tags and trees, well formed
-// and not, and tree entry names and special files.
 import { createHash } from "node:crypto";
 import type { ObjectType } from "../src/format/objects.js";
 import { type Base, type Judged, raw, tree } from "./fsck-oracle.js";
 
 export type Case = [string, ObjectType, (b: Base) => Buffer];
 
-// Git only notes these (fsck's badFilemode is info level) and reads the mode as 100644.
 export const OBJECT_STRICTER = new Set(["mode 100645"]);
 
 const who = "t <t@t> 0 +0000";
@@ -70,20 +67,17 @@ export const OBJECT_CASES: Case[] = [
 const utf8 = (s: string) => Buffer.from(s, "utf8");
 const blobOid = (data: Buffer) => createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
 
-// .gitmodules spellings: as symlinks, which git refuses (gitmodulesSymlink) only for the real aliases.
 export const MODULES_NAMES = [
   ".gitmodules", ".GITMODULES", ".gitmodules.", ".gitmodules . ", ".gitmodules::$DATA", ".gitmodules:x", "a\\.gitmodules",
   "gitmod~1", "GITMOD~4", "gitmod~5", "gi7eba~1", "gi7eba~9", "gi7eb~12", "gi7e~123", "gi~12345", "~1234567", "gi7e~123. .",
   "gi7eb~1x", "gi7e~0", "gitmod~1x", "gitmodules", ".gitmodulesx",
 ];
 
-// .git spellings: as directories, which git refuses (hasDotgit) only for the real aliases.
 export const GIT_NAMES: (string | Buffer)[] = [
   "GIT~1", "git~1.", "git~2", ".git::$INDEX_ALLOCATION", ".git:x", ".git . .", "x\\.git", "x\\git~1", ".gitx", "a.git",
   utf8("﻿.git"), utf8(".gi‍t"), utf8(".g⁪it"), Buffer.from(".git\xff", "latin1"), Buffer.from(".gi\xc0\xaf", "latin1"),
 ];
 
-// .gitattributes spellings: as directories, which git refuses (gitattributesBlob).
 export const ATTRIBUTES_NAMES = [".gitattributes", ".GitAttributes.", "gi7d29~1", "gitatt~2", "gi7d2~19", ".gitattributes::$DATA", "gitatt~5"];
 
 const MODULES = [
@@ -131,9 +125,6 @@ const MODULES = [
 
 const ATTRIBUTES = [[`${"a".repeat(2047)}\n`, "a line of 2,047 bytes"], [`*.c text\n${"a".repeat(2048)}\n`, "a line of 2,048 bytes"], [`x\0${"a".repeat(3000)}`, "a long line after a NUL"]];
 
-// git reads a blob's config through a `char`: where that is signed (x86, Apple's arm64) a BOM is
-// a parse error (only noted) and git reads nothing more; where unsigned (Linux on arm64) the BOM
-// is skipped and the rest read. grove refuses a BOM everywhere.
 export const NAME_STRICTER = new Set([".gitmodules: a BOM, then a bad name", ".gitmodules: a BOM, then a good config"]);
 
 export function nameCases(b: Base): [string, Judged][] {

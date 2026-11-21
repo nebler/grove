@@ -1,8 +1,8 @@
-// gc and the requests around it: a push stopped half-way, and what waits for what (lock.ts).
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Lock, heldUntilRead } from "../src/lock.js";
+import { Lock } from "../src/lock.js";
+import { releaseOnStreamEndOrIdle } from "../src/stream.js";
 import type { GcOutcome, Repository } from "../src/repository.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { gated, memorySql } from "./sqlite.js";
@@ -18,7 +18,6 @@ describe("Repository: crashes and gc", () => {
       reached = r;
     });
 
-    // The process dies here: the push never goes on, so nothing after this point runs.
     const dying = await newRepo(sql, { beforeRefUpdate: async () => {
       reached();
       await new Promise<never>(() => {});
@@ -37,7 +36,6 @@ describe("Repository: crashes and gc", () => {
 
       assert.deepEqual(await restarted.refs(), before);
       assert.equal(await restarted.needsGc(), true);
-      // Repeatable until a gc completes: a host that crashed before scheduling it asks again.
       assert.equal(await restarted.needsGc(), true);
 
       const gc = await restarted.gc();
@@ -104,7 +102,6 @@ describe("Repository: crashes and gc", () => {
 
     assert.equal(await lock.alone(20), null);
 
-    // The gc that gave up left the queue: a share after it is not held behind it.
     const next = await lock.share();
 
     fetch();
@@ -125,7 +122,7 @@ describe("Repository: crashes and gc", () => {
     }
 
     const inner = pack();
-    const chunks = heldUntilRead(inner, await lock.share(), 60_000);
+    const chunks = releaseOnStreamEndOrIdle(inner, await lock.share(), 60_000);
 
     await chunks.return(undefined);
 
@@ -135,7 +132,6 @@ describe("Repository: crashes and gc", () => {
     gc();
     assert.equal(returned, false, "a pack never started has nothing to end");
     assert.equal((await inner.next()).done, true);
-    // Returned twice, the share is given back once.
     await chunks.return(undefined);
     assert.ok((await lock.share()) !== null);
   });
@@ -153,7 +149,7 @@ describe("Repository: crashes and gc", () => {
       }
     }
 
-    const chunks = heldUntilRead(pack(), await lock.share(), 20);
+    const chunks = releaseOnStreamEndOrIdle(pack(), await lock.share(), 20);
 
     assert.equal((await chunks.next()).value?.toString(), "PACK");
 

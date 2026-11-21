@@ -133,7 +133,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 
 ### A push's pack (`format/ingest.ts`)
 
-`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`, zlib's `compressBound`: the length plus its 4096th, 16384th and 2^25th parts and 13 bytes). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
+`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB or one larger object. The store's `STEP_BYTES` and `PUSH_BATCH_BYTES` are both 8 MiB. A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`, zlib's `compressBound`: the length plus its 4096th, 16384th and 2^25th parts and 13 bytes). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
 
 The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). It hands each deflated body over with no spare capacity, copied fallibly into a buffer of its length where the encoder left room: the addon's `Uint8Array::new` would otherwise shrink the vector itself, with an allocation that aborts the process when memory is short. `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
 
@@ -175,16 +175,16 @@ Every core error carries `blame` (`CodedError`):
 
 1. No walk and no ref read for no targets.
 2. Pages of refs (2,000 a query), until the walk reports every target reached.
-3. Steps of 400 ids (`READ_BATCH`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
+3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
 4. Bounded by `WALK_BYTES` (64 MiB: 2.51M ids in a line, 1.27M with 8 parents each, 1.02M refs). Past it, `walk.too_large` refuses the fetch as a `LimitError`.
 
 ### A fetch's selection and plan (`format/selected.ts`)
 
 `selected` drives `SelectWalk` and `PlanWalk` (`walk.plan(thin)` takes the finished selection):
 
-1. Steps of 400 ids (`READ_BATCH`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
-2. `PlanWalk` asks delta bases 4,096 ids at a query (`BASES_BATCH`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH`) as `send.ts` streams the pack.
-3. `send` wraps the stream in `endsOnReturn` (`lock.ts`) so the plan is closed on completion, error, early return, or idle abort.
+1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
+2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack.
+3. `send` wraps the stream in `closeOnStreamEnd` (`stream.ts`) so the plan is closed on completion, error, early return, or idle abort.
 4. Bounded by `SELECT_BYTES` (256 MiB). Corrupt or inconsistent stored data refuses the fetch (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`, `walk.absent`, `walk.file_and_tree`, `walk.partial`).
 
 ### gc's marking (`format/marked.ts`)
@@ -196,15 +196,22 @@ Every core error carries `blame` (`CodedError`):
 3. The Rust walk has a 256 MiB cap (`GC_WALK_BYTES`, about 8 million objects). The pending changes keep packed IDs and sizes in JavaScript under a separate 256 MiB cap.
 4. Fails closed before any write: corrupt objects (`walk.bad_*`), a stored commit/tree/tag named only as a file (`walk.unfollowed`), or hitting `GC_WALK_BYTES` (`walk.too_large`) abort gc leaving every table and `gcNeeded` unchanged. A `defaultBranchOnly` fork or clone runs gc during `seal` and fails its make if gc refuses.
 
+### Packed walk answers
+
+The store sends each walk answer as a 40-byte hexadecimal object ID followed by a code. A
+body answer carries an eight-byte little-endian length before the inflated body. In a check's
+parent rows, a root commit's parent field carries the root's own ID. The store converts that
+field to an empty parent in the SQL index.
+
 ### A push's check (`format/checked.ts`)
 
 `checks` drives `CheckWalk` for `refs.ts`'s `moveRefs`:
 
 1. One `CheckWalk` per `moveRefs` call, created at the first root and closed on every path.
 2. Steps up to 400 ids at a time: pushed objects in memory are charged and answered immediately; others wait until `step` returns `wait` and are looked up 400 at a time (`lookUpForCheck`), with quarantined commits/trees/tags read into `Answers`.
-3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written once the check completes, even when it returns a refusal.
+3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); the store writes new verdicts after the core settles the root and the driver reads its decision. A refusal can still keep its verdicts. A later error while reading parent rows rolls back those writes with the ref transaction.
 4. **Compatibility with older stores (`verdictsBy`):** `connected.ts` keeps a `meta` key `verdictsBy` set to `"rust"`. Before the first special-file verdict lookup of a push on a store whose `verdictsBy` is absent or not `"rust"` (written by older versions that ran the former TypeScript format layer), it clears `special` and writes `verdictsBy = "rust"` inside the push's transaction so old verdicts are never trusted and a failed push leaves the store untouched.
-5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). Past the meter, the graph is forgotten and the move refused; past `CHECK_BYTES` or on a walk error, the move is refused, the check closed, and a fresh check made for the next move.
+5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). When the store meter runs out, the core handle remains valid and forgets the graph. A core error can leave the handle unusable, so the driver closes it and opens a fresh check for the next move. Both failures refuse the current move.
 
 ## Where grove differs from git
 

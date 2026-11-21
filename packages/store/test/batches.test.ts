@@ -1,6 +1,3 @@
-// Every step made of many transactions (gc, a push) finishes after a
-// failure between any two of them: for each boundary, a fresh repository whose step fails there,
-// then runs again from what the database holds.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
@@ -11,7 +8,6 @@ import { memorySql } from "./sqlite.js";
 
 const FILES = 4500;
 
-/** An Sql whose n-th transaction after `arm(n)` fails: it throws, and nothing of it lands. */
 function killable(committed?: (rows: number) => void) {
   const inner = memorySql(committed ? { committed } : {});
   let left = 0;
@@ -30,10 +26,6 @@ interface Case {
   check(): Promise<void>;
 }
 
-/**
- * For n = 1, 2, …: a fresh case whose run fails at its n-th transaction, is run again whole, and
- * checked; until a run has fewer than n transactions. Returns how many failed: each boundary.
- */
 async function failAtEach(make: () => Promise<Case>): Promise<number> {
   for (let n = 1; ; n++) {
     const c = await make();
@@ -59,7 +51,6 @@ async function failAtEach(make: () => Promise<Case>): Promise<number> {
   }
 }
 
-/** A repository with main (one file) and `big` (FILES more), on `sql`. */
 async function withBig(sql: Sql = memorySql()) {
   const repo = await newRepo(sql);
   const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
@@ -110,12 +101,10 @@ describe("multi-batch steps resume after a failure between any two batches", () 
         return {
           arm,
           run: async () => {
-            // A retry after the ref moved (a failure after the move) finds it there, as git would.
             if ((await repo.refs()).get("refs/heads/main") === tip) return;
 
             const r = await push(git, repo, ["main"]);
 
-            // A killed transaction while storing the pack is an unpack failure; its reason is in the log, not the line.
             if (r.unpack !== "ok") throw new Error(`killed: ${r.unpack}`);
           },
           check: async () => {

@@ -1,4 +1,3 @@
-// git's formats, checked against real git: hashes, trees, commits and packs made or read by git.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
@@ -50,7 +49,6 @@ describe("objects", () => {
 
   before(() => {
     git = new Git();
-    // Names chosen for git's tree order: "a" is a directory, sorted as "a/" after "a.b" and "a-b".
     git.write("a/inner.txt", "inner\n");
     git.write("a.b", "dot\n");
     git.write("a-b", "dash\n");
@@ -120,7 +118,6 @@ describe("objects", () => {
   });
 });
 
-/** A repository whose packs have deltas: one large file edited in place, commit after commit. */
 function historyWithDeltas(): Git {
   const git = new Git();
   const lines = Array.from({ length: 4000 }, (_, i) => `line ${i}`);
@@ -159,7 +156,6 @@ async function ingest(pack: Buffer, outside = new Map<string, GitObject>()): Pro
   return got;
 }
 
-/** How many objects of `pack` git stores as deltas, from `git verify-pack -v`'s chain lengths. */
 function deltasIn(pack: Buffer): number {
   const other = new Git();
 
@@ -218,7 +214,7 @@ describe("reading packs git made", () => {
     for (const d of got.deltas.values()) assert.ok(objects.has(d.base));
   });
 
-  it("reads ref-deltas", async () => {
+  it("resolves ref-deltas from the same pack without looking them up", async () => {
     const got = await ingest(git.pack(["main", "v1"]));
 
     assertAllObjects(got, objects);
@@ -237,7 +233,6 @@ describe("reading packs git made", () => {
   });
 
   it("refuses a thin pack whose bases it can't find", async () => {
-    // A thin pack is refused at the first base the repository lacks.
     await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable delta/);
   });
 
@@ -268,7 +263,6 @@ describe("reading packs git made", () => {
   });
 });
 
-/** Entries in an order where every in-pack delta base comes before its deltas. */
 function entriesBasesFirst(got: Ingested, useDeltas: boolean): PackEntry[] {
   const out: PackEntry[] = [];
   const placed = new Set<string>();
@@ -278,7 +272,6 @@ function entriesBasesFirst(got: Ingested, useDeltas: boolean): PackEntry[] {
 
     const d = useDeltas ? got.deltas.get(oid) : undefined;
 
-    // A thin pack's base is on the client, not in the pack.
     if (d && got.objects.has(d.base)) place(d.base);
 
     placed.add(oid);
@@ -306,7 +299,6 @@ async function collect(count: number, entries: PackEntry[], ofs: boolean): Promi
   return Buffer.concat(parts);
 }
 
-/** A pack of one blob entry whose header says `size`, holding `content`. */
 function lyingPack(size: number, content: string): Buffer {
   const head: number[] = [];
   let c = (3 << 4) | (size & 15);
@@ -375,7 +367,7 @@ describe("writing packs git accepts", () => {
 
   after(() => git.remove());
 
-  it("writes whole objects", async () => {
+  it("writes whole objects in a pack that Git verifies", async () => {
     const entries = entriesBasesFirst(got, false);
 
     git.verifyPack(await collect(entries.length, entries, true), tip);
@@ -436,7 +428,6 @@ describe("deltas", () => {
   });
 });
 
-/** A small deterministic PRNG (mulberry32), so a failing fuzz case can be replayed from its seed. */
 function random(seed: number) {
   let a = seed;
 
@@ -451,7 +442,6 @@ function random(seed: number) {
   };
 }
 
-/** Rewrites a pack's trailer so a mutated pack gets past the checksum into the parser. */
 function resign(pack: Buffer): Buffer {
   const body = pack.subarray(0, pack.length - 20);
 
@@ -474,7 +464,6 @@ describe("fuzzing pack parsing", () => {
       const flips = 1 + Math.floor(rand() * 4);
 
       for (let i = 0; i < flips; i++) {
-        // Half the mutations hit the header and first entries, where the lengths and types are.
         const at = rand() < 0.5 ? 8 + Math.floor(rand() * 64) : Math.floor(rand() * (pack.length - 20));
 
         pack.writeUInt8(Math.floor(rand() * 256), at);

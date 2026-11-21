@@ -1,9 +1,3 @@
-// A push's check before its refs move (format/checked.ts): every kind of push (a clone-sized first
-// push, an incremental one on published history, a missing object at each depth, a wrong type, an
-// object fsck refuses, several moves good and bad in each order, special files good, bad and
-// judged already, a push in two steps, a spent meter, bodies past what a push keeps in memory, and
-// more than 400 stored objects to look up in one step); invalidation of stale special-file verdicts
-// written by older versions (`verdictsBy`); and every way the check can fail, each failing closed.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PushedObjects } from "../src/connected.js";
@@ -24,7 +18,6 @@ const WHO = "t <t@t> 0 +0000";
 
 type At = "pushed" | "quarantined" | "out";
 
-/** The objects of a database to check, each the push's own, stored in quarantine, or out of it; the verdicts kept, and the `verdictsBy` record; the refs there before. */
 class Objects {
   readonly all = new Map<string, { type: ObjectType; data: Buffer; at: At }>();
   readonly kept: [string, "gitmodules" | "gitattributes", string | null][] = [];
@@ -47,7 +40,6 @@ class Objects {
     return this.put("tree", encodeTree(entries.map(([mode, name, oid]) => ({ mode, name: Buffer.from(name), oid }))), at);
   }
 
-  /** A tree of `entries` in the order given, as git's own commands would not write it. */
   rawTree(entries: [string, string, string][], at: At = "pushed") {
     return this.put("tree", Buffer.concat(entries.map(([mode, name, oid]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(oid, "hex")]))), at);
   }
@@ -57,37 +49,33 @@ class Objects {
   }
 }
 
-/** An id no object has. */
 const nothing = (n: number) => n.toString(16).padStart(2, "0").repeat(20);
 
-/** The database `o` describes, and the push's own objects, of which it keeps at most `most` bytes of bodies in memory. */
 async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: PushedObjects }> {
   const sql = memorySql();
   const d = new Db(sql, meterOf());
   const pushed = new PushedObjects(most);
 
-  await migrate(d);
+  await migrate(sql);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
 
   for (const [oid, x] of o.all) {
-    if (x.at === "out") await d.run("DELETE FROM quarantine WHERE oid = ?", oid);
+    if (x.at === "out") await sql.execute("DELETE FROM quarantine WHERE oid = ?", oid);
 
     if (x.at === "pushed") pushed.add(oid, x.type, x.data);
   }
 
-  for (const [oid, kind, problem] of o.kept) await d.run("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
+  for (const [oid, kind, problem] of o.kept) await sql.execute("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
 
-  if (o.keptBy !== null) await d.run(SET_META, BY, o.keptBy);
+  if (o.keptBy !== null) await sql.execute(SET_META, BY, o.keptBy);
 
-  for (const [name, oid] of o.refs) await d.run("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
+  for (const [name, oid] of o.refs) await sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
 
   return { sql, pushed };
 }
 
-/** A statement as it was run: its text, then its arguments. */
 type Statement = [string, ...SqlValue[]];
 
-/** `sql`, writing each statement it runs, its text and its arguments, into `log`. */
 const logging = (sql: Sql, log: Statement[]): Sql => ({
   execute: <R extends Row = Row>(query: string, ...params: SqlValue[]) => {
     log.push([query, ...params]);
@@ -97,41 +85,32 @@ const logging = (sql: Sql, log: Statement[]): Sql => ({
   transaction: (fn) => sql.transaction((tx) => fn(logging(tx, log))),
 });
 
-/** What a run of one push's moves came to. */
 interface Run {
   results: RefResult[];
-  /** What the call threw, or null. */
   threw: string | null;
   quarantine: string[];
   special: [string, string, string | null][];
   refs: [string, string][];
   left: Allowance;
-  /** Every statement but the verdicts kept, in order. */
   reads: Statement[];
-  /** The verdicts kept on special files, in order. */
   keeps: Statement[];
 }
 
 const KEEP = "INSERT OR REPLACE INTO special";
 
-// The first special-file lookup invalidates verdicts left by an older store.
 const BY = "verdictsBy";
 const READ_BY = "SELECT v FROM meta WHERE k = ?";
 const FORGET = "DELETE FROM special";
 const SET_META = "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
 
-/** Identifies which older store wrote the cached verdicts, if the record exists. */
 const keptByOf = async (sql: Sql) => (await sql.execute<{ v: string }>(READ_BY, BY))[0]?.v ?? null;
 
-/** Isolates the SQL that reads and invalidates cached verdicts. */
 const modeStatements = (r: Run) => r.reads.filter(([q, k]) => q === FORGET || ((q === READ_BY || q === SET_META) && k === BY));
 
-/** Checks one push on a copy of the database so its writes stay local to this run. */
 async function run(base: { sql: Sql; pushed: PushedObjects }, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
   return runOn(await forkSql(base.sql), base.pushed, moves, checks, allowance);
 }
 
-/** Runs the moves on the given store and records the resulting rows, statements and meter. */
 async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: NewChecks, allowance: Partial<Allowance> = {}): Promise<Run> {
   const log: Statement[] = [];
   const meter = meterOf(allowance);
@@ -159,7 +138,6 @@ async function runOn(sql: Sql, pushed: PushedObjects, moves: RefMove[], checks: 
   };
 }
 
-/** Counts the work of addon checks into the supplied counter. */
 function rustOf(into: { work: number }): NewChecks {
   return rustChecks(checksOf(addon), (w) => {
     into.work += w;
@@ -178,7 +156,6 @@ async function checked(o: Objects, moves: RefMove[], options: { allowance?: Part
   return { r, work: work.work };
 }
 
-/** What each move came to, as a pusher is told it: `ok`, or the reason, ids written `<id>`; or what the call threw. */
 const told = (r: Run) => r.threw ?? r.results.map((m) => `${m.name} ${m.ok ? "ok" : m.reason.replace(/[0-9a-f]{40}/g, "<id>")}`);
 
 const GOOD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = https://example.com/lib\n';
@@ -221,7 +198,6 @@ describe("a push's check", () => {
       const { r, work } = await checked(o, [branch("main", git.run("rev-parse", "HEAD")), { name: "refs/tags/v1", expect: null, to: git.run("rev-parse", "v1") }]);
 
       assert.deepEqual(told(r), ["refs/heads/main ok", "refs/tags/v1 ok"]);
-      // Every object in the fixture is reachable, so publishing the refs empties quarantine.
       assert.deepEqual(r.quarantine, []);
       assert.equal(r.reads.length, 13);
       assert.ok(work > o.all.size, String(work));
@@ -320,7 +296,6 @@ describe("a push's check", () => {
 
     assert.deepEqual(told(r), ["refs/heads/m0 ok", "refs/heads/m1 blob <id>: disallowed submodule url", "refs/heads/m2 ok", "refs/heads/m3 blob <id>: a problem kept: -x"]);
 
-    // Two verdicts were already kept. Each of the four attributes and two new modules is judged once.
     const kept = [
       [attr0, "gitattributes", null], [good, "gitmodules", null],
       [attr1, "gitattributes", null], [bad, "gitmodules", "disallowed submodule url"],
@@ -345,19 +320,16 @@ describe("a push's check", () => {
     assert.deepEqual(told(first), ["refs/heads/main missing blob <id>"]);
     assert.deepEqual(first.special, []);
 
-    // There is no verdict or body lookup for a special file whose blob is missing.
     const asks = first.reads.filter((s) => s[0].includes("FROM special") || s[0].startsWith("SELECT type, size") || modeStatements(first).includes(s));
 
     assert.deepEqual([first.reads.length, asks.length], [3, 0]);
 
-    // The second push brings the blob, on what the first left: its tree and commit in quarantine.
     const pushed = new PushedObjects();
 
     pushed.add(blob, "blob", modules);
     await new Db(sql, meterOf()).transaction((tx) => tx.putObjects([{ o: { oid: blob, type: "blob", size: modules.length, z: compress(modules) } }]));
 
     const second = await runOn(sql, pushed, moves, rustOf(work));
-    // The store first records the verdict version when the second push brings the blob.
     const recorded = second.reads.filter(([q]) => q === FORGET || q === SET_META);
 
     assert.equal(second.reads.length, 9);
@@ -373,7 +345,6 @@ describe("a push's check", () => {
     const { r } = await checked(o, [branch("main", tip)], { allowance });
     const spent = `refs/heads/main the request inflates to over ${4000 / 2 ** 20} MiB`;
 
-    // The first blob fits in the meter. The second costs more than the remaining budget.
     assert.deepEqual(r.left, { bytes: 812, items: Infinity, reach: Infinity });
     assert.equal(r.reads.length, 8);
     assert.deepEqual([told(r), r.special], [[spent], []]);
@@ -388,7 +359,6 @@ describe("a push's check", () => {
 
     assert.deepEqual(told(r), ["a", "b"].map((n) => `refs/heads/${n} the request inflates to over ${100 / 2 ** 20} MiB`));
 
-    // Enough for `first`'s commit and all of `second`, not for `big` (200 entries, ~6.4 KiB).
     const { r: partial } = await checked(o, [branch("a", first), branch("b", second)], { allowance: { bytes: 500 } });
 
     assert.deepEqual(told(partial), [`refs/heads/a the request inflates to over ${500 / 2 ** 20} MiB`, "refs/heads/b ok"]);
@@ -470,7 +440,6 @@ describe("the check past its memory", () => {
     const o = new Objects();
     const tree = o.tree(Array.from({ length: 300 }, (_, i): [string, string, string] => ["100644", `f${String(i).padStart(3, "0")}`, o.blob(`${i}\n`)]));
     const moves = [branch("main", o.commit(tree))];
-    // A 4 KiB limit makes the fixture exhaust the walk budget without a huge tree.
     const small = rustChecks(checksOf(addon), () => {}, 4096);
     const r = await run(await database(o), moves, small);
 
@@ -478,7 +447,6 @@ describe("the check past its memory", () => {
   });
 });
 
-/** A commit of a tree that names `modules` as its .gitmodules (and `extra`, for another tree), and the blob's id. */
 function withModules(o: Objects, modules: string, extra = "") {
   const blob = o.blob(modules);
   const entries: [string, string, string][] = [["100644", ".gitmodules", blob]];
@@ -488,14 +456,11 @@ function withModules(o: Objects, modules: string, extra = "") {
   return { blob, tip: o.commit(o.tree(entries)) };
 }
 
-/** The reads of a special file's blob a run made. */
 const blobReads = (r: Run) => r.reads.filter(([q]) => q.startsWith("SELECT type, size")).length;
 
 describe("a store written by older code judges its special files again", () => {
   for (const { mode, modules, problem } of [
-    // The old TypeScript check could cache this path as valid although Rust refuses it.
     { mode: "ts", modules: '[submodule "x"]\n\tpath = \\\xff-x\n', problem: "disallowed submodule path" },
-    // Both implementations agreed on this verdict, which still has to be invalidated.
     { mode: "both", modules: GOOD_MODULES, problem: null },
   ]) {
     it(`verdicts marked ${mode} are forgotten and judged again, and verdictsBy becomes rust`, async () => {
@@ -567,7 +532,6 @@ describe("a store written by older code judges its special files again", () => {
   });
 });
 
-/** A check that counts what was made and closed, through `make`; `fail` makes one call throw. */
 function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefined) {
   const counts = { made: 0, closed: 0 };
 
@@ -607,7 +571,6 @@ function counting(make: NewCheck, fail?: (call: keyof Check) => Error | undefine
   return { newCheck, counts };
 }
 
-/** Every row of every table of `sql`, sorted, a table a line: what a failure must leave as it was. */
 async function dump(sql: Sql): Promise<string[]> {
   const tables = await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
   const out: string[] = [];
@@ -622,11 +585,9 @@ async function dump(sql: Sql): Promise<string[]> {
   return out;
 }
 
-/** Adds either a published tip to check for reachability or a kept verdict to reuse. */
 type Variant = { old?: boolean; kept?: boolean };
 
 describe("the check fails closed", () => {
-  /** Gives the check a valid ref, a bad special file and a tree too large for an inline lookup. */
   const push = (variant: Variant) => {
     const o = new Objects();
     const bad = o.commit(o.tree([["100644", ".gitmodules", o.blob(BAD_MODULES)], ["100644", "a", o.blob("a\n")]]), [], "pushed", "bad\n");
@@ -645,10 +606,8 @@ describe("the check fails closed", () => {
     return { o, moves: [branch("good", good, old), branch("bad", bad), branch("wide", wide)] };
   };
 
-  /** Captures the rows around a check so a failed move can be compared with omitting it. */
   async function after(checks: NewChecks, options: { sql?: (s: Sql) => Sql; only?: string[]; variant?: Variant; allowance?: Partial<Allowance> } = {}) {
     const { o, moves } = push(options.variant ?? {});
-    // Keep none of this push in memory so it exercises the database reads.
     const base = await database(o, 0);
     const fork = await forkSql(base.sql);
     const before = await dump(fork);
@@ -676,7 +635,6 @@ describe("the check fails closed", () => {
     assert.deepEqual(counts, { made: 3, closed: 3 });
   });
 
-  // A kept verdict exercises kept, and an existing branch tip exercises reached.
   for (const call of ["root", "step", "answer", "specials", "judge", "kept", "refusal", "checked", "reached"] as const) {
     it(`a walk error at ${call}: the move is refused with its code, the database as if it had not been asked, and the check closed`, async () => {
       let thrown = false;

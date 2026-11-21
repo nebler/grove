@@ -1,6 +1,4 @@
-// gc's marking (format/marked.ts): judged by git on repositories git made, unusual stored data
-// judged by git, every path on which gc must delete nothing (the database left as it was, row for
-// row), and the driver's answer batching.
+import { GC_PAGE_ROWS, GC_WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,10 +6,10 @@ import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import { InputError, LimitError } from "../src/errors.js";
 import { addon, hashObject, walksOf } from "../src/format/addon.js";
-import { GC_WALK_BYTES, type Mark, mark, rustMark } from "../src/format/marked.js";
+import { type Mark, mark, rustMark } from "../src/format/marked.js";
 import type { ObjectType } from "../src/format/objects.js";
 import type { NewWalk } from "../src/format/reached.js";
-import { MOVE_ROWS, collectGarbage } from "../src/gc.js";
+import { collectGarbage } from "../src/gc.js";
 import type { Log } from "../src/seams.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { type GcOutcome, Repository } from "../src/repository.js";
@@ -23,23 +21,19 @@ import { failing, forkSql, memorySql } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
-/** A log, and what gc warned through it. */
 interface Kept {
   log: Log;
   warned: string[];
 }
 
-/** A log that keeps what gc warns. */
 function kept(): Kept {
   const warned: string[] = [];
 
   return { log: { info: () => {}, warn: (msg, fields) => warned.push(`${msg} ${JSON.stringify(fields)}`) }, warned };
 }
 
-/** The Rust's marking, its work counted nowhere. */
 const rust = (maxBytes = GC_WALK_BYTES): Mark => rustMark(walksOf(addon), () => {}, maxBytes);
 
-/** Every row of every table, blobs in hex, each table's rows sorted: what "the database as it was" means here. */
 async function dump(sql: Sql): Promise<string[]> {
   const tables = await sql.execute<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
   const out: string[] = [];
@@ -54,12 +48,10 @@ async function dump(sql: Sql): Promise<string[]> {
   return out;
 }
 
-/** The ids of the stored objects. */
 async function storedIds(sql: Sql): Promise<string[]> {
   return (await sql.execute<{ oid: string }>("SELECT oid FROM objects ORDER BY oid")).map((r) => r.oid);
 }
 
-/** The ids in `git <args>`'s output, a line each, first on the line, sorted. */
 const listed = (git: Git, ...args: string[]) =>
   git
     .run(...args)
@@ -67,7 +59,6 @@ const listed = (git: Git, ...args: string[]) =>
     .flatMap((l) => (l ? [l.split(" ")[0] ?? ""] : []))
     .toSorted();
 
-/** The ids `git fsck --unreachable --no-reflogs` prints, sorted. */
 const unreachable = (git: Git) =>
   git
     .run("fsck", "--unreachable", "--no-reflogs", "--no-progress")
@@ -75,12 +66,6 @@ const unreachable = (git: Git) =>
     .flatMap((l) => (l.startsWith("unreachable ") ? [l.split(" ")[2] ?? ""] : []))
     .toSorted();
 
-/**
- * A repository of what gc meets: a merge, a file reachable only two directories down, a
- * submodule's entry, tags of a commit, of a tag, of a tree and of a blob, 40 commits on one tree,
- * 2,000 refs more (tags of main), and two branches that will be deleted, each with a commit, a
- * tree and a file only it has.
- */
 function gcRepo(): Git {
   const git = new Git();
 
@@ -121,7 +106,6 @@ function gcRepo(): Git {
   return git;
 }
 
-/** Every ref of `git`, by name, with its id. */
 const refsOf = (git: Git) =>
   git
     .run("for-each-ref", "--format=%(refname) %(objectname)")
@@ -132,12 +116,10 @@ const refsOf = (git: Git) =>
       return { name, expect: null, to };
     });
 
-/** Pushes the fixture refs and deletes gone1 and gone2 in both stores. Quarantine also holds the objects of a refused push and one reached object. */
 async function pushed(git: Git): Promise<{ sql: Sql; repo: Repository }> {
   const sql = memorySql();
   const repo = await newRepo(sql);
 
-  // Move the 2,000 tags in one call after pushing the objects their refs name.
   const refs = refsOf(git);
   const [tags, others] = [refs.filter((r) => /^refs\/tags\/n\d+$/.test(r.name)), refs.filter((r) => !/^refs\/tags\/n\d+$/.test(r.name))];
   const result = await repo.receive(git.pack(others.map((r) => r.to)), others);
@@ -150,7 +132,6 @@ async function pushed(git: Git): Promise<{ sql: Sql; repo: Repository }> {
     git.run("branch", "-q", "-D", gone);
   }
 
-  // The old id in the update is wrong, so its commit, tree and blob wait in quarantine.
   git.run("checkout", "-q", "-b", "refused", "main");
   git.write("refused", "refused\n");
   git.commit("refused");
@@ -161,7 +142,6 @@ async function pushed(git: Git): Promise<{ sql: Sql; repo: Repository }> {
   git.run("checkout", "-q", "main");
   git.run("branch", "-q", "-D", "refused");
 
-  // A gc stopped before clearing quarantine can also leave a reachable object there.
   await sql.execute("INSERT INTO quarantine (oid) VALUES (?)", git.run("rev-parse", "main:d"));
 
   return { sql, repo };
@@ -183,7 +163,6 @@ describe("gc's marking, judged by git", () => {
     const dead = unreachable(git).filter((id) => before.includes(id));
 
     assert.equal(dead.length, 13);
-    // The refused push leaves three dead objects. Each deleted branch leaves its commit, three trees and a blob.
     assert.deepEqual(before, [...kept, ...dead].toSorted());
 
     const gc = await repo.gc();
@@ -212,20 +191,16 @@ describe("gc's marking, judged by git", () => {
 
     const { deleted } = await collectGarbage(sql, kept().log, rust());
 
-    // Only the deleted branch's commit, tree and file "g" are dead.
     assert.equal(deleted, 3);
   });
 });
 
-/** A tree's body of `entries`, each its mode, its name and its id, in the order given. */
 const treeOf = (entries: [string, string, string][]) => Buffer.concat(entries.map(([mode, name, id]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")])));
 
-/** A commit's body of `lines` (its tree and parents), then an author, a committer and a message. */
 const commitOf = (...lines: string[]) => Buffer.from(`${lines.join("\n")}\nauthor ${WHO}\ncommitter ${WHO}\n\nm\n`);
 
 const PACK_KIND: Record<ObjectType, number> = { commit: 1, tree: 2, blob: 3, tag: 4 };
 
-/** Whether a push of `objects` and a ref at `tip` lands, on a new repository. */
 async function lands(objects: [ObjectType, Buffer][], tip: string): Promise<boolean> {
   const repo = await newRepo();
   const p = pack(objects.map(([type, data]) => [entryHead(PACK_KIND[type], data.length), deflateSync(data)]));
@@ -234,14 +209,12 @@ async function lands(objects: [ObjectType, Buffer][], tip: string): Promise<bool
   return results[0]?.ok === true;
 }
 
-/** What `git rev-list --objects --all` says of a repository of `objects`, written as they are, and a ref at each of `tips`: the ids it lists, sorted, or that it refuses. */
 function gitLists(objects: [ObjectType, Buffer][], tips: string[]): string[] | "refuses" {
   const git = new Git();
 
   try {
     for (const [type, data] of objects) git.bytes(data, "hash-object", "-t", type, "--literally", "-w", "--stdin");
 
-    // update-ref refuses an object it cannot parse: each ref is written as a file.
     mkdirSync(join(git.dir, ".git/refs/heads"), { recursive: true });
     tips.forEach((tip, i) => writeFileSync(join(git.dir, `.git/refs/heads/r${i}`), `${tip}\n`));
 
@@ -255,7 +228,6 @@ function gitLists(objects: [ObjectType, Buffer][], tips: string[]): string[] | "
   }
 }
 
-/** Gives gc a deleted branch to collect and a place to plant objects and refs as old data might store them. */
 async function handMade() {
   const sql = memorySql();
   const repo = await newRepo(sql);
@@ -282,11 +254,6 @@ async function handMade() {
   return { sql, repo, gone, put, ref, objects };
 }
 
-/**
- * What a gc by `run` came to: which of `ids` it kept; or, where it threw, its code, once the test
- * has checked that the database is as it was, row for row (the metadata table's too), and that
- * needsGc says what it said before.
- */
 async function outcome(sql: Sql, repo: Repository, ids: string[], run: () => Promise<GcOutcome> = () => repo.gc()): Promise<boolean[] | string> {
   const before = await dump(sql);
   const needed = await repo.needsGc();
@@ -322,7 +289,6 @@ describe("gc's marking on unusual stored data, judged by git", () => {
   });
 
   it("a directory of mode 040000, 40755 or 1040000: git lists what is below it, a push is refused, and gc follows it by its type bits", async () => {
-    // The walk follows the type bits even for modes that strict fsck rejects at push time.
     for (const mode of ["040000", "40755", "1040000"]) {
       const { sql, repo, put, ref, objects } = await handMade();
       const f = await put("blob", Buffer.from("below\n"));
@@ -372,7 +338,6 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     const f = await other.put("blob", Buffer.from("below\n"));
     const t = await other.put("tree", treeOf([["100644", "f", f]]));
     const c = await other.put("commit", commitOf(`tree ${t}`));
-    // Leave the object line valid so the refusal comes from the type line.
     const bogus = Buffer.from(`object ${c}\ntype bogus\ntag v\ntagger ${WHO}\n\nm\n`);
     const tag = await other.put("tag", bogus);
 
@@ -465,8 +430,6 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     const tree = await put("tree", treeOf([]));
     const tip = await put("commit", commitOf(`tree ${tree}`));
 
-    // The file API takes only lowercase ids. The push reader normalizes uppercase ids.
-    // See "a push whose ids are in uppercase" in request-differences.test.ts.
     await assert.rejects(repo.updateRefs([{ name: "refs/heads/upper", expect: null, to: tip.toUpperCase() }]));
     await ref(tip.toUpperCase());
     assert.deepEqual(await outcome(sql, repo, [tip, tree]), "refused: napi.bad_ids");
@@ -474,7 +437,6 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     const other = await handMade();
     const [{ oid: main } = { oid: "" }] = await other.sql.execute<{ oid: string }>("SELECT oid FROM refs WHERE name = 'refs/heads/main'");
 
-    // Copy the main commit under an uppercase id that no ref names.
     await other.sql.execute("CREATE TEMP TABLE upper AS SELECT * FROM objects WHERE oid = ?", main);
     await other.sql.execute("UPDATE upper SET oid = upper(oid)");
     await other.sql.execute("INSERT INTO objects SELECT * FROM upper");
@@ -538,7 +500,7 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
 
   await repo.commit({ changes: { live: "keep this" }, message: "initial" });
 
-  for (let i = 0; i <= MOVE_ROWS; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
+  for (let i = 0; i <= GC_PAGE_ROWS; i++) await stored(sql, "blob", Buffer.from(`dead ${i}`));
 
   await sql.execute("INSERT INTO meta (k, v) VALUES ('gcNeeded', '1')");
 
@@ -558,17 +520,16 @@ it("refuses a plan past its cap after paging, and a retry with room collects", a
 
   const { log } = kept();
 
-  await assert.rejects(collectGarbage(measured, log, rust(), MOVE_ROWS * 28 + 256), LimitError);
-  assert.deepEqual(pageLengths, [MOVE_ROWS, 4]);
+  await assert.rejects(collectGarbage(measured, log, rust(), GC_PAGE_ROWS * 28 + 256), LimitError);
+  assert.deepEqual(pageLengths, [GC_PAGE_ROWS, 4]);
   assert.deepEqual(await dump(sql), before);
 
   const { deleted, reachable } = await collectGarbage(sql, log, rust());
 
-  assert.deepEqual({ deleted, reachable, needsGc: await repo.needsGc() }, { deleted: MOVE_ROWS + 1, reachable: 3, needsGc: false });
+  assert.deepEqual({ deleted, reachable, needsGc: await repo.needsGc() }, { deleted: GC_PAGE_ROWS + 1, reachable: 3, needsGc: false });
 });
 
 describe("a gc whose marking fails writes nothing: no row deleted, none out of quarantine, the \"gc needed\" mark as it was, nothing logged, and the marking's error thrown as it is", () => {
-  /** Adds reachable and dead objects to quarantine and, optionally, a ref at a corrupt object. */
   async function failing_(bad?: (put: (type: ObjectType, data: Buffer) => Promise<string>) => Promise<string>) {
     const made = await handMade();
     const main = (await made.repo.refs()).get("refs/heads/main") ?? "";
@@ -582,7 +543,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
     return made;
   }
 
-  /** Checks that a failed gc leaves the same rows and warnings regardless of the initial gc-needed state. */
   async function refused(make: () => Promise<{ sql: Sql; repo: Repository }>, chosen: Mark, wrap: (sql: Sql) => Sql = (sql) => sql, stores: readonly ("marked" | "unmarked" | "nothing needed")[] = ["marked", "unmarked", "nothing needed"]) {
     const came: { came: boolean[] | string; warned: string[] }[] = [];
 
@@ -617,23 +577,21 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
   });
 
   it("a database that fails as the walk reads it, as gc pages the objects, and as it pages the deltas", async () => {
-    for (const bad of ["SELECT oid, type, size, length(z) AS stored, 0 AS q,", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
+    for (const bad of ["SELECT oid, type, size, length(z) AS stored,", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
       assert.deepEqual(await refused(() => failing_(), rust(), (sql) => failing(sql, bad)), { came: "refused: Error: disk I/O error", warned: [] }, bad);
     }
   });
 
   describe("a database that fails on any of the marking's queries, on the first of its kind or a later one: every walk closed", () => {
-    // Cover ref, object, delta and quarantine pages, plus lookups and bodies too large to come inline.
     const QUERIES = {
       refs: "SELECT name, oid FROM refs WHERE name > ?",
       objects: "SELECT oid AS k, oid, size, type FROM objects",
       deltas: "SELECT oid AS k, oid, size FROM deltas",
       quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine",
-      lookup: "SELECT oid, type, size, length(z) AS stored, 0 AS q,",
-      body: "SELECT oid, type, size, hex(z) AS zh FROM objects",
+      lookup: "SELECT oid, type, size, length(z) AS stored,",
+      body: "SELECT oid, type, size, hex(z) AS compressedHex FROM objects",
     };
 
-    /** Fails the nth matching statement, including statements inside transactions. */
     function failingAt(sql: Sql, bad: string, nth: number): Sql {
       let met = 0;
 
@@ -645,7 +603,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
       return wrap(sql);
     }
 
-    /** Counts statements by the prefixes in QUERIES. */
     function spied(sql: Sql, counts: Record<string, number>): Sql {
       const wrap = (s: Sql): Sql => ({
         execute: <R extends Row>(q: string, ...p: SqlValue[]) => {
@@ -659,7 +616,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
       return wrap(sql);
     }
 
-    /** Fills a second page of each row kind and puts two large trees on separate levels. */
     async function large(): Promise<Sql> {
       const made = await failing_();
       const main = (await made.repo.refs()).get("refs/heads/main") ?? "";
@@ -714,7 +670,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
           };
 
           const rustSide = rustMark(counting, () => {});
-          // A later page of the quarantine's is not there once quarantine is empty.
           const stores = query === "quarantine" && nth === 2 ? (["marked", "unmarked"] as const) : undefined;
           const came = (await refused(fork, rustSide, (sql) => failingAt(sql, prefix, nth), stores))?.came;
 
@@ -744,7 +699,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
   });
 
   describe("a walk whose close throws: the walk is closed, and the first error stands", () => {
-    /** Keeps the close error distinct from earlier failures so the test can tell which one wins. */
     const throwing = (closed: string[], fails: { step?: string; marks?: string }): NewWalk => () => ({
       tips: () => false,
       step: () => {
@@ -775,7 +729,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
         const closed: string[] = [];
         const came = await refused(() => failing_(), rustMark(throwing(closed, fails), () => {}));
 
-        // refused makes three stores, each a gc.
         assert.deepEqual([came?.came, closed], [`refused: Error: ${want}`, ["rust", "rust", "rust"]]);
       });
     }
@@ -819,8 +772,6 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
 describe("the marking's driver", () => {
   it("answers a level's bodies in calls of at most RUN_BYTES of records, a body larger than that in a call of its own, and reads each object once", async () => {
     const { sql, put, ref } = await handMade();
-    // Twelve trees of about 1 MiB and one of about 9 MiB, all of one level, each of entries of
-    // 64 KiB names naming one file.
     const file = await put("blob", Buffer.from("f\n"));
     const named = (count: number, tag: string) => treeOf(Array.from({ length: count }, (_, i): [string, string, string] => ["100644", `${tag}${i}`.padEnd(64 << 10, "x"), file]));
     const dirs: [string, string, string][] = [];
@@ -841,7 +792,7 @@ describe("the marking's driver", () => {
 
     const spying: Sql = {
       execute: (query, ...params) => {
-        if (query.startsWith("SELECT oid, type, size, length(z) AS stored, 0 AS q,")) lookups.push(params.slice(1).map(String));
+        if (query.startsWith("SELECT oid, type, size, length(z) AS stored,")) lookups.push(params.slice(1).map(String));
 
         return sql.execute(query, ...params);
       },
@@ -855,7 +806,6 @@ describe("the marking's driver", () => {
     }));
 
     const RUN = 8 << 20;
-    // The 9 MiB tree needs its own call. The smaller trees share batches of at most 8 MiB.
     const big = calls.filter((n) => n > RUN);
 
     assert.equal(big.length, 1);
@@ -864,10 +814,8 @@ describe("the marking's driver", () => {
 
     const looked = lookups.flat();
 
-    // Read both tips, their trees and the thirteen directories once. File bodies stay unread.
     assert.deepEqual([looked.length, new Set(looked).size], [17, 17]);
     assert.equal(deleted, 3);
-    // Count the tips, answers and their edges, then one verdict for each stored object.
     assert.equal(work, 2 + 17 + 2 + 1 + 13 + 16 * 12 + 144 + 22);
   });
 });

@@ -1,47 +1,26 @@
-// What garbage collection keeps: a walk from every ref over every commit, tree and tag, and then a
-// verdict on each stored object, a page at a time, as gc.ts pages through the tables. Driven over
-// the Rust core's `walk::Reach` over everything through `addon.ts`. gc holds the repository's lock
-// alone while it marks, so the database the walk read is the one the verdicts are asked of.
+import { inflateWalkBody } from "../storage.js";
+import { GC_WALK_BYTES, READ_BATCH_IDS } from "../limits.js";
 import type { Db } from "../db.js";
-import { READ_BATCH } from "../sql.js";
-import { addon, closeAfterError, walksOf } from "./addon.js";
+import { addon, walksOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
-import { decompress } from "./zlib.js";
+import { type NewWalk } from "./reached.js";
+import { Answers, OBJECT_TYPE_CODE, packIds, unpackIds } from "./walk-wire.js";
 
-/** What gc does with a stored row: keeps it (`live`, and takes it out of quarantine if it is there) or deletes it (`dead`). */
 export type Verdict = "live" | "dead";
 
-/** A stored object, as gc pages through the objects table. */
 export interface Stored {
   oid: string;
   type: ObjectType;
 }
 
-/** What a marking says of the stored rows, once its walk from the refs is done. */
 export interface Marking {
-  /** The verdict on each of a page of stored objects, in its order. */
   objects(page: Stored[]): Verdict[];
-  /** The verdict on each of a page of ids with no type (the deltas' and the quarantine's), in its order: live where the walk reached the id. */
   ids(oids: string[]): Verdict[];
-  /** Frees what the marking holds. */
   close(): void;
 }
 
-/** A marking of what the refs reach in the database. */
 export type Mark = (d: Db) => Promise<Marking>;
 
-/**
- * The most memory the walk of one gc may hold of its own: its ids met, its levels and its scratch
- * space, 24 to 36 bytes an id (about 7 to 10 million objects). Past it gc refuses: it writes
- * nothing, and the repository needs a gc as much as it did (gc.ts).
- */
-export const GC_WALK_BYTES = 256 << 20;
-
-/**
- * Runs every one of `closes`, whatever each throws, then throws the first error one threw: a
- * marking that fails to free its walk never keeps the next from being freed.
- */
 export function closeAll(closes: (() => void)[]): void {
   let failed: { error: unknown } | undefined;
 
@@ -56,13 +35,6 @@ export function closeAll(closes: (() => void)[]): void {
   if (failed) throw failed.error;
 }
 
-/** A stored object to mark, as index.d.ts packs it: its id and its type's byte. */
-const BYTE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
-
-/**
- * The verdicts `mark` and `reached` give, a byte an object: 1 to keep it, 0 to delete it. Any
- * other answer, or one of another length, is thrown, never read as dead.
- */
 function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
   if (flags.length !== count) throw new Error(`the walk gave ${flags.length} verdicts for ${count} objects`);
 
@@ -75,21 +47,19 @@ function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
   });
 }
 
-/** Drives the walk over all refs. A read or verdict that fails prevents gc from writing. */
 export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = GC_WALK_BYTES): Mark {
   return async (d) => {
-    const walk = newWalk({ maxBytes }, packed([]), "everything");
+    const walk = newWalk({ maxBytes }, packIds([]), "everything");
 
-    try {
-      for await (const page of d.refPages()) walk.tips(packed(page.map((r) => r.oid)));
+    return withHandle(() => walk.close(), async (keepOpen) => {
+      for await (const page of d.refPages()) walk.tips(packIds(page.map((r) => r.oid)));
 
       const answers = new Answers(walk);
 
-      for (let ask = walk.step(READ_BATCH); ask !== "done"; ask = walk.step(READ_BATCH)) {
-        // Every id handed out is answered before the next step, so the walk never waits.
+      for (let ask = walk.step(READ_BATCH_IDS); ask !== "done"; ask = walk.step(READ_BATCH_IDS)) {
         if (ask === "wait") throw new Error("the walk waits for an answer, though every id it handed out was answered");
 
-        const ids = unpacked(ask);
+        const ids = unpackIds(ask);
         const found = await d.lookUp(ids);
         const answered = new Set<string>();
 
@@ -101,25 +71,25 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
         }
 
         for await (const o of d.objects(found.filter((s) => s.type !== "blob"))) {
-          answers.body(o.oid, o.type, decompress(o.z, o.size));
-          answered.add(o.oid);
+          const { oid, type, data } = inflateWalkBody(o);
+
+          answers.body(oid, type, data);
+          answered.add(oid);
         }
 
         for (const id of ids) if (!answered.has(id)) answers.missing(id);
 
-        answers.end();
+        answers.flush();
       }
-    } catch (e) {
-      closeAfterError(() => walk.close());
-      throw e;
-    }
 
-    return {
-      objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${BYTE[o.type]}`).join(""), "latin1")), page.length),
-      ids: (oids) => verdictsOf(walk.reached(packed(oids)), oids.length),
-      // The work read last, once gc has asked every page: the core counts each verdict too.
-      close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
-    };
+      keepOpen();
+
+      return {
+        objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${OBJECT_TYPE_CODE[o.type]}`).join(""), "latin1")), page.length),
+        ids: (oids) => verdictsOf(walk.reached(packIds(oids)), oids.length),
+        close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
+      };
+    });
   };
 }
 
