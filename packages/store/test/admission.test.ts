@@ -761,14 +761,14 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual([response.status, events, admission.used], [413, ["body ended"], 0]);
   });
 
-  it("waits for the deadline after draining a gzip tail and still answers HTTP 413", { timeout: 5000 }, async () => {
-    const fetchBodyMs = 750;
+  it("waits for the deadline after draining a gzip tail and still answers HTTP 413", { timeout: 8000 }, async () => {
+    const fetchBodyMs = 3000;
     const admission = new Admission(worstCase("fetch", TEST_LIMITS), { fetchBodyMs });
     const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
 
     await repo.init({ defaultBranch: "main" });
 
-    const oversized = gzipSync(Buffer.alloc(NEGOTIATION_BYTES + 1));
+    const oversized = gzipSync(Buffer.concat([randomBytes(128 << 10), Buffer.alloc(NEGOTIATION_BYTES)]), { level: 1 });
     const events: string[] = [];
     let sentTail = false;
 
