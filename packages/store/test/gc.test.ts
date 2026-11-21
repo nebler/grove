@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock, heldUntilRead } from "../src/lock.js";
-import { Repository } from "../src/repository.js";
+import { Repository, type GcOutcome } from "../src/repository.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { gated, memorySql, spied } from "./sqlite.js";
 
@@ -184,7 +184,7 @@ async function busyRepo(sql = memorySql()) {
 
 async function expectDeferral(t: TestContext, repo: Repository, ms: number) {
   const start = Date.now();
-  let outcome: Awaited<ReturnType<Repository["gc"]>> | undefined;
+  let outcome: GcOutcome | undefined;
   const gc = repo.gc().then((result) => { outcome = result; });
   let read: { file: string | null; waited: number } | undefined;
   const reading = repo.read("main", "a").then((file) => { read = { file: text(file), waited: Date.now() - start }; });
@@ -199,6 +199,15 @@ async function expectDeferral(t: TestContext, repo: Repository, ms: number) {
   assert.deepEqual(outcome, { deferred: "requests under way" });
   assert.deepEqual(read, { file: "a", waited: ms });
   await Promise.all([gc, reading]);
+}
+
+function assertCollected(outcome: GcOutcome, expected: { reachable: number; deleted: number }) {
+  assert.ok("ms" in outcome, JSON.stringify(outcome));
+
+  const { ms, ...counts } = outcome;
+
+  assert.ok(Number.isSafeInteger(ms) && ms >= 0);
+  assert.deepEqual(counts, expected);
 }
 
 describe("Repository: gc lock wait", () => {
@@ -217,7 +226,7 @@ describe("Repository: gc lock wait", () => {
     assert.equal(Date.now() - start, 600_000);
     await chunks.return(undefined);
     t.mock.timers.tick(10_000);
-    assert.partialDeepStrictEqual(await repo.gc(), { reachable: 3, deleted: 3 });
+    assertCollected(await repo.gc(), { reachable: 3, deleted: 3 });
     assert.equal(await repo.needsGc(), false);
   });
 
@@ -236,7 +245,7 @@ describe("Repository: gc lock wait", () => {
 
     t.mock.timers.tick(14_999);
     await chunks.return(undefined);
-    assert.partialDeepStrictEqual(await gc, { reachable: 3, deleted: 3 });
+    assertCollected(await gc, { reachable: 3, deleted: 3 });
   });
 
   it("a failed gc preserves the deferral count and a successful gc resets it", async (t) => {
@@ -262,7 +271,7 @@ describe("Repository: gc lock wait", () => {
 
     await expectDeferral(t, repo, 15_000);
     await afterFailure.chunks.return(undefined);
-    assert.partialDeepStrictEqual(await repo.gc(), { reachable: 3, deleted: 3 });
+    assertCollected(await repo.gc(), { reachable: 3, deleted: 3 });
 
     const afterSuccess = await repo.send([main], [], { ofs: true, thin: false });
 
@@ -278,7 +287,7 @@ describe("Repository: gc lock wait", () => {
 
     t.mock.timers.tick(500);
     await chunks.return(undefined);
-    assert.partialDeepStrictEqual(await gc, { reachable: 3, deleted: 3 });
+    assertCollected(await gc, { reachable: 3, deleted: 3 });
     assert.equal(await read, null);
   });
 });
@@ -306,7 +315,7 @@ describe("Repository: gc excludes other requests", () => {
       assert.deepEqual(await sql.execute("SELECT oid FROM quarantine"), []);
       gate.release();
       assert.equal(await reading, true);
-      assert.partialDeepStrictEqual(await gc, { reachable: 6, deleted: 3 });
+      assertCollected(await gc, { reachable: 6, deleted: 3 });
     } finally {
       git.remove();
     }
@@ -351,7 +360,7 @@ describe("Repository: gc excludes other requests", () => {
 
       assert.deepEqual(await receive, { unpack: "ok", moved: [change], results: [{ name: change.name, ok: true, change }] });
       assert.deepEqual(outcome, { deferred: "requests under way" });
-      assert.partialDeepStrictEqual(await repo.gc(), { reachable: 9, deleted: 0 });
+      assertCollected(await repo.gc(), { reachable: 9, deleted: 0 });
       git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
     } finally {
       git.remove();
@@ -364,12 +373,12 @@ describe("Repository: gc excludes other requests", () => {
     const dropping = repo.updateRefs([{ name: "refs/heads/main", expect: main, to: null }]);
 
     await chunks.return(undefined);
-    assert.partialDeepStrictEqual(await gc, { reachable: 3, deleted: 3 });
+    assertCollected(await gc, { reachable: 3, deleted: 3 });
     assert.deepEqual((await dropping).moved, [{ name: "refs/heads/main", from: main, to: null }]);
     assert.deepEqual(await repo.refs(), new Map());
     assert.equal(await repo.typeOf(main), "commit");
     assert.equal(await repo.needsGc(), true);
-    assert.partialDeepStrictEqual(await repo.gc(), { reachable: 0, deleted: 3 });
+    assertCollected(await repo.gc(), { reachable: 0, deleted: 3 });
     assert.equal(await repo.needsGc(), false);
   });
 });
