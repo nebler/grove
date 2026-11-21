@@ -168,9 +168,11 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    objects and one for the deltas bring the small ones' bytes, the larger are read 8 MiB a query.
    A selection sends more or fails, never less than the wants reach and the common commits do
    not: its walk of the wants stops only at a commit a common commit reaches, the commit-time
-   cutoff only leaves fewer commits had, and anything else in doubt (a commit or tag it cannot
-   read, an object the wants reach that is missing, an id trees name both as a file and as a
-   directory) refuses the fetch.
+   cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
+   commit or tag of the wants' history, an object the wants reach that is missing, an id trees
+   name both as a file and as a directory) refuses the fetch; what it only uses to send less
+   (a commit at the border of what the client has that is missing or is no commit, a tag
+   include-tag might add whose header does not parse) makes it send more instead.
 
 **Fork**
 1. `forkRepo` (grove-artifacts `flows.ts`) records the make in the namespace: a new incarnation id
@@ -284,8 +286,12 @@ walks' `IdMap`, never a `HashMap`, so lookups stay logarithmic whatever the ids.
 are packed small because a push names each object once a name: a check's node is 44 bytes and a
 name 4, whose top two bits hold the type, so it names at most 2^30 nodes, 44 GiB of them, past
 any limit a host sets. After its first pass the pack reader has spent at most 88 bytes an entry
-of its own (56 to index it and 32 to file a delta under its base), and a step 24 more a delta.
-A `usize` is at most 64 bits on every target Rust has, so the core widens one to a `u64` with
+of its own (56 to index it and 32 to file a delta under its base). Its steps add 4 bytes for a
+delta ready to resolve and 20 for a base the caller lacked, in vectors that keep their room and
+at most double it, so at most 48 bytes a delta, beside a first room of 96.
+No error the core gives repeats a name, a mode or a value from the object it refuses, only
+what is wrong and where, so an error is never as large as the object. A `usize` is at most 64
+bits on every target Rust has, so the core widens one to a `u64` with
 `as`, and never narrows one that way.
 
 The core deflates what a delta makes at level 2: `flate2`'s pure-Rust backend at level 1 stores
