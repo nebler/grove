@@ -1,19 +1,3 @@
-//! `walk::Select` and `walk::Plan` over repositories real git made, judged by git. For wants W
-//! and common commits H, `git rev-list --objects W --not H` is all the selection may leave
-//! out of `git rev-list --objects W` (git's walk stops where it meets H; the selection may
-//! stop sooner, which sends more), and what it finds the client has is in `git rev-list
-//! --objects H`; with no H (a clone) it sends `rev-list --objects W` exactly. include-tag
-//! sends, for a clone, what `git pack-objects --include-tag` packs. And a pack written as a plan
-//! says, from deltas git made, is one `git index-pack --strict` takes, whole or thin, whose
-//! chains `git verify-pack` finds 50 links long at most. The histories: merges, criss-cross
-//! merges, tags, tags of tags, a tag of a tree and one of a blob, a gitlink, subtrees shared
-//! between trees and commits, and commit times that lie.
-//!
-//! What git cannot judge: where between the two the selection falls (the commit-time cutoff is
-//! grove's, and git's negotiation is not this), and the order, which is select.ts's.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -37,7 +21,6 @@ use grove_format::walk::Entry;
 use grove_format::zlib::deflate;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Adds everything and commits it, at `time` (seconds) as the committer's date.
 fn commit_at(git: &Git, message: &str, time: u64) -> ObjectId {
     git.run(&["add", "-A"]);
 
@@ -56,7 +39,6 @@ fn commit_at(git: &Git, message: &str, time: u64) -> ObjectId {
     git.id("HEAD")
 }
 
-/// Merges `other` into the branch checked out, at `time`.
 fn merge_at(git: &Git, other: &str, time: u64) -> ObjectId {
     let date = format!("@{time} +0000");
     let out = git.output(
@@ -73,15 +55,6 @@ fn merge_at(git: &Git, other: &str, time: u64) -> ObjectId {
     git.id("HEAD")
 }
 
-/// A history of every shape the selection must get right:
-///
-/// - `main`: one, two (`dir` and `copy` the same subtree), a merge of `side`, then a
-///   criss-cross: `x` and `y` each merge the other's first commit, and `main` merges both;
-///   then a commit with a gitlink, and one at a time older than its parents.
-/// - `old`: a branch off `two` whose commits say they are from long ago; `w`, one commit off
-///   `two`.
-/// - tags: `v1` of `two`, `v2` of `v1`, `tree` of `two`'s tree, `blob` of a blob, `v3` of
-///   `main`.
 fn history() -> Git {
     let git = Git::new();
 
@@ -146,7 +119,6 @@ fn history() -> Git {
     git
 }
 
-/// A store of everything in `git`, with its tag refs in name order.
 fn store_of(git: &Git) -> Store {
     let tags = git.run(&["for-each-ref", "--format=%(objectname)", "refs/tags/"]);
 
@@ -160,7 +132,6 @@ fn store_of(git: &Git) -> Store {
     }
 }
 
-/// What `git rev-list --objects` lists of `revs`.
 fn rev_list(git: &Git, revs: &[String]) -> BTreeSet<ObjectId> {
     let args = [
         &["rev-list", "--objects"][..],
@@ -235,9 +206,6 @@ fn a_selection_sends_what_git_would_and_at_most_what_the_wants_reach() {
 
 #[test]
 fn commit_times_that_lie_send_more_than_git_and_never_less() {
-    // `w` is one commit on `two`; the client has `old`, four commits on `two` that say they
-    // are from 1970. The wants' walk ends at `one` before the client's reaches `two`, and its
-    // commits are older than anything to be sent: it stops, and `two` and `one` go too.
     let git = history();
     let store = store_of(&git);
     let [w, old] = [git.id("w"), git.id("old")];
@@ -300,9 +268,6 @@ fn include_tag_in_a_clone_sends_what_git_pack_objects_include_tag_packs() {
     }
 }
 
-/// The store of `git` with the deltas of a pack git made of `revs` with `flags`, each kept as
-/// it came: its base, its size and its zlib stream, as a push stores them. A thin pack's bases
-/// are read from `git`.
 fn with_deltas(
     git: &Git,
     revs: &[&str],
@@ -322,7 +287,6 @@ fn with_deltas(
     (store, deltas)
 }
 
-/// The pack of `entries`, each delta as it was stored and each other object deflated whole.
 fn pack_of(
     store: &Store,
     deltas: &BTreeMap<ObjectId, (usize, Vec<u8>)>,
@@ -383,7 +347,6 @@ fn a_planned_clone_is_a_pack_git_index_pack_strict_takes() {
 #[test]
 fn a_planned_thin_pack_is_one_git_index_pack_fix_thin_takes_beside_what_the_client_has() {
     let git = history_with_deltas();
-    // As a push of main onto main~3 brings it: deltas on what the server had.
     let (store, deltas) = with_deltas(&git, &["main", "^main~3"], &["--thin"]);
     let [main, old] = [git.id("main"), git.id("main~3")];
     let s = store.select(&[main], &[old], false).unwrap();
@@ -397,7 +360,6 @@ fn a_planned_thin_pack_is_one_git_index_pack_fix_thin_takes_beside_what_the_clie
 
     assert!(thin > 0, "no delta on what the client has");
 
-    // The client: what main~3 reaches, then the thin pack.
     let client = Git::new();
     let client_has = git.pack(&[&old.to_hex()], &[]);
 
@@ -458,9 +420,6 @@ fn a_chain_of_120_deltas_is_planned_as_a_pack_whose_chains_git_finds_50_long_at_
 
 #[test]
 fn a_tree_naming_one_id_as_a_file_and_as_a_directory_is_refused_by_git_and_by_the_selection() {
-    // R names T as `a` and `b`, a file and a directory in either order; T holds B. git's walk
-    // refuses it ("has tree mode, but is not a tree", "has blob mode, but is not a blob"),
-    // and so does the selection, rather than end without B.
     for (a, b) in [("100644", "40000"), ("40000", "100644")] {
         let git = Git::new();
         let blob = git.run_with(b"b\n", &["hash-object", "-w", "--stdin"]);
@@ -485,7 +444,6 @@ fn a_tree_naming_one_id_as_a_file_and_as_a_directory_is_refused_by_git_and_by_th
     }
 }
 
-/// Writes `body` as an object of `kind` in `git`, whatever git would say of it.
 fn written(git: &Git, kind: &str, body: &[u8]) -> ObjectId {
     let id = git.run_with(
         body,
@@ -495,7 +453,6 @@ fn written(git: &Git, kind: &str, body: &[u8]) -> ObjectId {
     ObjectId::from_hex(id.as_bytes()).unwrap()
 }
 
-/// A tree of `entries` in the order given.
 fn tree_of(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
     let mut body = Vec::new();
 

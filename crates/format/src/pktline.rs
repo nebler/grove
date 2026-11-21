@@ -1,73 +1,38 @@
-//! pkt-lines: git's framing for its protocol, and side-band packets inside them.
-//!
-//! A pkt-line is its length as four hex digits, the four counted, then that many bytes less four:
-//!
-//! ```text
-//! 0006a\n     the line "a\n"
-//! 0000        flush: the end of a section
-//! 0001        delim: between the parts of a section (protocol v2)
-//! 0002        response end: the end of a response (protocol v2's servers send it; none takes it
-//!             in a request)
-//! ```
-//!
-//! A side-band packet is a pkt-line whose first byte says which band it is on: 1 for pack data,
-//! 2 for progress and 3 for an error.
-//!
-//! What is read comes from whoever pushed, so the reader is bounded: it stops with an error at a
-//! number of lines or bytes the caller sets, before it keeps any more of them.
-
 use crate::object::hex_digit;
 use std::fmt;
 
-/// git's LARGE_PACKET_DATA_MAX less the length: a packet is at most 65,520 bytes, its length
-/// included.
 pub(crate) const MAX_PAYLOAD: usize = 65516;
 
-/// The largest side-band packet: one pkt-line of the most bytes there can be.
-pub const MAX_PACKET: usize = MAX_PAYLOAD + 4;
+pub const MAX_PACKET: usize = MAX_PAYLOAD + LENGTH_BYTES;
 
-/// The longest line git reads, its length included. git writes at most 65,520 bytes, but reads
-/// a payload into a buffer of 65,520 that also holds a NUL after it: 65,519 bytes of payload.
-/// `git upload-pack` and `git receive-pack` take a line of 65,523 and refuse one of 65,524 with
-/// "protocol error: bad line length 65520" (git 2.50; `tests/pktline.rs` asks the git at hand).
+const LENGTH_BYTES: usize = 4;
+
+const FLUSH_LENGTH: usize = 0;
+const DELIM_LENGTH: usize = 1;
+const RESPONSE_END_LENGTH: usize = 2;
+
+const SIDEBAND_HEAD_BYTES: usize = LENGTH_BYTES + 1;
+
 const MAX_LINE: usize = 65523;
 
-/// The flush-pkt, which ends a section.
 pub const FLUSH: &[u8] = b"0000";
 
-/// The delim-pkt, which separates the parts of a protocol v2 section.
 pub const DELIM: &[u8] = b"0001";
 
-/// Why pkt-lines could not be written or read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PktError {
-    /// A line to write is over 65,516 bytes, the most a pkt-line holds.
     TooLong { len: u64 },
-    /// A side-band packet size that leaves no room for data, or is over [`MAX_PACKET`].
     BadPacketSize { packet: usize },
-    /// The four bytes at `at` are not four hex digits.
     BadLength { at: usize },
-    /// The line at `at` claims more bytes than there are, or a length of 3 or less that is
-    /// neither a flush nor a delim.
     Truncated { at: usize },
-    /// The line at `at` claims a length of `len`, over the 65,523 bytes git reads.
     LineTooLong { at: usize, len: usize },
-    /// The line at `at` takes the lines past the caller's bound of bytes.
     TooMuch { at: usize },
-    /// The line at `at` is one more than the caller's bound of lines (the flush and delims
-    /// count): told apart from [`PktError::TooMuch`] so that a caller can say which bound it set
-    /// was crossed.
     TooManyLines { at: usize },
-    /// No memory could be had for a line to write, or for the lines read.
     OutOfMemory,
-    /// This module's own invariant broke: `what` says which. No input reaches it; it is an
-    /// error rather than a panic, or a fallback that would read as valid input, all the same.
     Invariant(&'static str),
 }
 
 impl PktError {
-    /// A stable name for this error, the module first, which a binding hands to JavaScript
-    /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match *self {
             Self::TooLong { .. } => "pktline.too_long",
@@ -106,8 +71,6 @@ impl fmt::Display for PktError {
 
 impl std::error::Error for PktError {}
 
-// A pkt-line error wraps no other. Its limits are the caller's bound on what is read, of bytes
-// and of lines; the longest line is git's, not the caller's.
 impl crate::CodedError for PktError {
     fn code(&self) -> &'static str {
         PktError::code(self)
@@ -131,8 +94,6 @@ impl crate::CodedError for PktError {
     }
 }
 
-/// One pkt-line as read: its payload, a delim, or a response end (`0002`), which git's reader
-/// tells from a delim (`PACKET_READ_RESPONSE_END`). The payload borrows from the buffer read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Line<'a> {
     Data(&'a [u8]),
@@ -140,43 +101,19 @@ pub enum Line<'a> {
     ResponseEnd,
 }
 
-/// What [`read`] found. The lines borrow from the buffer it read (`'a`): nothing is copied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Lines<'a> {
-    /// The lines read. A push's commands and a v0/v1 fetch's sections, which `crate::request`
-    /// reads up to any packet that is not data, keep the delim or response end they ended at as
-    /// their last line.
     pub lines: Vec<Line<'a>>,
-    /// Where the next byte after the lines (and their flush) is.
     pub end: usize,
-    /// Whether a flush ended the lines, rather than the end of the buffer.
     pub flushed: bool,
 }
 
-/// The bound on what [`read`] takes: each line counts as one, and as its bytes (a flush and a
-/// delim as 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bound {
     pub lines: usize,
     pub bytes: usize,
 }
 
-/// Encodes `data` as one pkt-line.
-///
-/// ```
-/// use grove_format::pktline::{FLUSH, encode};
-///
-/// let mut request = encode(b"command=ls-refs\n")?;
-///
-/// request.extend_from_slice(FLUSH);
-/// assert_eq!(request, b"0014command=ls-refs\n0000");
-/// # Ok::<(), grove_format::pktline::PktError>(())
-/// ```
-///
-/// # Errors
-///
-/// [`PktError::TooLong`] for data over 65,516 bytes, which git would refuse to read, and
-/// [`PktError::OutOfMemory`] if the line cannot be held.
 pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     if data.len() > MAX_PAYLOAD {
         return Err(PktError::TooLong {
@@ -187,7 +124,7 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     let mut out = Vec::new();
     let len = data
         .len()
-        .checked_add(4)
+        .checked_add(LENGTH_BYTES)
         .ok_or(PktError::Invariant("a line within the most past usize"))?;
 
     out.try_reserve_exact(len)
@@ -197,13 +134,11 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     Ok(out)
 }
 
-/// Writes into `out` a pkt-line of `head` then `data`, which together are at most
-/// [`MAX_PAYLOAD`] bytes. `out` has room for it: nothing is allocated here.
 fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) -> Result<(), PktError> {
     let len = head
         .len()
         .checked_add(data.len())
-        .and_then(|len| len.checked_add(4))
+        .and_then(|len| len.checked_add(LENGTH_BYTES))
         .ok_or(PktError::Invariant("a line within the most past usize"))?;
 
     out.extend_from_slice(&length(len)?);
@@ -213,9 +148,7 @@ fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) -> Result<(), PktError> {
     Ok(())
 }
 
-/// `len` as the four lowercase hex digits of a pkt-line's length, in an array.
-pub(crate) fn length(len: usize) -> Result<[u8; 4], PktError> {
-    // The callers keep a line within MAX_PACKET, which four hex digits hold.
+pub(crate) fn length(len: usize) -> Result<[u8; LENGTH_BYTES], PktError> {
     let [high, low] = u16::try_from(len)
         .map_err(|_| PktError::Invariant("a line past four hex digits"))?
         .to_be_bytes();
@@ -228,7 +161,6 @@ pub(crate) fn length(len: usize) -> Result<[u8; 4], PktError> {
     ])
 }
 
-/// The value of four hex digits, as git's `packet_length` reads them: all four must be digits.
 fn hex4(digits: &[u8]) -> Option<usize> {
     let &[a, b, c, d] = digits else {
         return None;
@@ -238,39 +170,17 @@ fn hex4(digits: &[u8]) -> Option<usize> {
     Some((digit(a)? << 12) | (digit(b)? << 8) | (digit(c)? << 4) | digit(d)?)
 }
 
-/// Reads pkt-lines from `buf`, from `start` up to the first flush or the end of `buf`.
-///
-/// Each line is counted against `bound` before it is kept, so a buffer of a million empty lines
-/// is refused after `bound.lines` of them rather than held. Its bytes are counted first: a line
-/// that crosses both bounds is [`PktError::TooMuch`].
-///
-/// # Errors
-///
-/// A [`PktError`]: a length that is not four hex digits, a line longer than git reads, a line
-/// cut short, or more than the bound.
 pub fn read(buf: &[u8], start: usize, bound: Bound) -> Result<Lines<'_>, PktError> {
     read_counted(buf, start, bound).map_err(|(error, _)| error)
 }
 
-/// Which packet ends a reading of lines.
 #[derive(Clone, Copy)]
 pub(crate) enum Until {
-    /// The first flush: a delim and a response end are lines (a protocol v2 request, whose
-    /// parser says what each means where it is).
     Flush,
-    /// The first packet that is not data, a flush, a delim or a response end, as git's readers of
-    /// a push's commands and of a v0/v1 fetch stop at whatever `packet_reader_read` does not call
-    /// a line. A delim or a response end is kept as the last line.
     Packet,
-    /// As [`Until::Packet`], or the first data line `last` says is the last, which is kept: a
-    /// v0/v1 negotiation's `done`, after which git reads nothing.
     PacketOr(fn(&[u8]) -> bool),
 }
 
-/// [`read`], whose refusal also says what had been counted against `bound` by then, each line
-/// one and its bytes, so that a caller charges the work done before the refusal. A line refused
-/// for its length or for a bound is not counted: nothing of it was read. A line counted and then
-/// found cut short is, as is one there was no memory to keep.
 pub(crate) fn read_counted(
     buf: &[u8],
     start: usize,
@@ -279,22 +189,20 @@ pub(crate) fn read_counted(
     read_until(buf, start, bound, Until::Flush)
 }
 
-/// [`read_counted`], up to the packet `until` names rather than the first flush, or the end of
-/// `buf`.
 pub(crate) fn read_until(
     buf: &[u8],
     start: usize,
     bound: Bound,
     until: Until,
 ) -> Result<Lines<'_>, (PktError, Bound)> {
-    // One for each line read: it grows with the input, so it is reserved fallibly.
     let mut lines = Vec::new();
     let mut at = start;
     let mut bytes = 0usize;
 
-    // A start past the address space has no line after it, as one past the end of `buf`.
-    while let Some(head) = at.checked_add(4).and_then(|end| buf.get(at..end)) {
-        // What was counted before this line.
+    while let Some(head) = at
+        .checked_add(LENGTH_BYTES)
+        .and_then(|end| buf.get(at..end))
+    {
         let before = Bound {
             lines: lines.len(),
             bytes,
@@ -305,16 +213,13 @@ pub(crate) fn read_until(
             return Err((PktError::LineTooLong { at, len }, before));
         }
 
-        // The 4 bytes of `head` are in `buf`.
-        let after_head = at.checked_add(4).ok_or((
+        let after_head = at.checked_add(LENGTH_BYTES).ok_or((
             PktError::Invariant("a line's length past the address space"),
             before,
         ))?;
 
-        // A flush or a delim takes its 4 bytes, whatever its length says. A count past the
-        // address space is past any bound.
         bytes = bytes
-            .checked_add(len.max(4))
+            .checked_add(len.max(LENGTH_BYTES))
             .filter(|&bytes| bytes <= bound.bytes)
             .ok_or((PktError::TooMuch { at }, before))?;
 
@@ -322,7 +227,6 @@ pub(crate) fn read_until(
             return Err((PktError::TooManyLines { at }, before));
         }
 
-        // From here this line is counted, with its bytes.
         let counted = Bound {
             #[expect(
                 clippy::arithmetic_side_effects,
@@ -333,18 +237,18 @@ pub(crate) fn read_until(
         };
 
         match len {
-            0 => {
+            FLUSH_LENGTH => {
                 return Ok(Lines {
                     lines,
                     end: after_head,
                     flushed: true,
                 });
             }
-            1 | 2 => {
+            DELIM_LENGTH | RESPONSE_END_LENGTH => {
                 lines
                     .try_reserve(1)
                     .map_err(|_| (PktError::OutOfMemory, counted))?;
-                lines.push(if len == 1 {
+                lines.push(if len == DELIM_LENGTH {
                     Line::Delim
                 } else {
                     Line::ResponseEnd
@@ -363,13 +267,12 @@ pub(crate) fn read_until(
                 }
             }
             _ => {
-                // A line ending past the address space ends past `buf` too.
                 let end = at
                     .checked_add(len)
                     .ok_or((PktError::Truncated { at }, counted))?;
                 let line = buf
                     .get(after_head..end)
-                    .filter(|_| len >= 4)
+                    .filter(|_| len >= LENGTH_BYTES)
                     .ok_or((PktError::Truncated { at }, counted))?;
 
                 lines
@@ -401,40 +304,29 @@ pub(crate) fn read_until(
     })
 }
 
-/// Whether the packet at `at` in `buf` is cut short: its four hex digits say 4 bytes or more, and
-/// `buf` ends before them. git peeks at the first packet of a request (protocol v2) and of a
-/// v0/v1 negotiation allowing the input to end there, and takes such a packet, as it takes no
-/// packet at all, for the input's end; a length of 3 or less is refused all the same.
 pub(crate) fn cut_short(buf: &[u8], at: usize) -> bool {
-    let head = at.checked_add(4).and_then(|end| buf.get(at..end));
+    let head = at
+        .checked_add(LENGTH_BYTES)
+        .and_then(|end| buf.get(at..end));
 
     head.and_then(hex4)
-        .filter(|&len| len >= 4)
+        .filter(|&len| len >= LENGTH_BYTES)
         .is_some_and(|len| at.checked_add(len).is_none_or(|end| end > buf.len()))
 }
 
-/// The data a side-band packet of `packet` bytes holds: 4 bytes of length and 1 of band, then
-/// data.
 fn room(packet: usize) -> Result<usize, PktError> {
     packet
-        .checked_sub(5)
+        .checked_sub(SIDEBAND_HEAD_BYTES)
         .filter(|&room| room > 0 && packet <= MAX_PACKET)
         .ok_or(PktError::BadPacketSize { packet })
 }
 
-/// Wraps a chunk of data in side-band packets, using one buffer for the whole chunk.
-///
-/// # Errors
-///
-/// [`PktError::BadPacketSize`] as [`sideband`] gives it, and [`PktError::OutOfMemory`] if the
-/// buffer cannot be had.
 pub fn sideband_packets(band: u8, data: &[u8], packet: usize) -> Result<Vec<u8>, PktError> {
     let room = room(packet)?;
-    // Each packet adds 5 bytes to its data. More than usize::MAX in all is more than memory holds.
     let len = data
         .len()
         .div_ceil(room)
-        .checked_mul(5)
+        .checked_mul(SIDEBAND_HEAD_BYTES)
         .and_then(|heads| heads.checked_add(data.len()))
         .ok_or(PktError::OutOfMemory)?;
     let mut out = Vec::new();
@@ -449,9 +341,6 @@ pub fn sideband_packets(band: u8, data: &[u8], packet: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Writes into `out` one pkt-line of `parts` one after another, then, if there are any,
-/// a NUL and `capabilities` separated by spaces, each the concatenation of its parts; then a
-/// newline. The room is reserved first, fallibly.
 pub(crate) fn push_line(
     out: &mut Vec<u8>,
     parts: &[&[u8]],
@@ -465,7 +354,6 @@ pub(crate) fn push_line(
     };
     let mut len = sum(parts).ok_or(overflow)?;
 
-    // Each capability, and a NUL before the first or a space before each other.
     for capability in capabilities {
         len = sum(capability)
             .and_then(|n| n.checked_add(1))
@@ -473,15 +361,13 @@ pub(crate) fn push_line(
             .ok_or(overflow)?;
     }
 
-    // The newline.
     len = len.checked_add(1).ok_or(overflow)?;
 
     if len > MAX_PAYLOAD {
-        // As in `encode`: the cast loses nothing.
         return Err(PktError::TooLong { len: len as u64 });
     }
 
-    let total = len.checked_add(4).ok_or(overflow)?;
+    let total = len.checked_add(LENGTH_BYTES).ok_or(overflow)?;
 
     out.try_reserve(total).map_err(|_| PktError::OutOfMemory)?;
     out.extend_from_slice(&length(total)?);
@@ -505,7 +391,6 @@ pub(crate) fn push_line(
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,
@@ -573,7 +458,6 @@ mod tests {
             read(&line(65524), 0, ANY),
             Err(PktError::LineTooLong { at: 0, len: 65524 })
         );
-        // Refused for its length before its bytes are looked for: there are none here.
         assert_eq!(
             read(b"ffff", 0, ANY),
             Err(PktError::LineTooLong { at: 0, len: 0xffff })
@@ -588,7 +472,6 @@ mod tests {
 
     #[test]
     fn a_reading_until_any_packet_stops_after_a_delim_or_a_response_end_and_keeps_it() {
-        // After the packet that ends the section, bytes that are no pkt-line: a push's pack.
         for (packet, line) in [(&b"0001"[..], Line::Delim), (b"0002", Line::ResponseEnd)] {
             let buf = [&b"0006a\n"[..], packet, b"PACK"].concat();
             let read = read_until(&buf, 0, ANY, Until::Packet).unwrap();
@@ -638,7 +521,6 @@ mod tests {
         assert!(!cut_short(b"0003", 0));
         assert!(!cut_short(b"0002", 0));
         assert!(!cut_short(b"zzzz", 0));
-        // No length at all: no packet, not one cut short.
         assert!(!cut_short(b"000", 0));
         assert!(!cut_short(b"", 0));
     }
@@ -665,7 +547,6 @@ mod tests {
         };
 
         assert!(read(buf, 0, lines(3)).is_ok());
-        // The flush, at 10, is the third line and the 14th byte.
         assert_eq!(
             read(buf, 0, lines(2)),
             Err(PktError::TooManyLines { at: 10 })
@@ -698,15 +579,12 @@ mod tests {
 
     #[test]
     fn side_band_packets_in_one_buffer_are_the_packets_one_after_another() {
-        // Packets of 9 bytes hold 4 of data after their length and band: two packets, the
-        // second of the 3 bytes left.
         let two = sideband_packets(1, b"abcdefg", 9).unwrap();
         let data: Vec<u8> = (0..2500u32).map(|i| i as u8).collect();
         let together = sideband_packets(1, &data, 1000).unwrap();
 
         assert_eq!(two, b"0009\x01abcd0008\x01efg");
         assert_eq!(two.capacity(), two.len());
-        // 995 bytes a packet: three packets, 15 bytes more than the data, the last of 510.
         assert_eq!((together.len(), together.capacity()), (2515, 2515));
         assert_eq!(&together[..5], b"03e8\x01");
         assert_eq!(&together[1000..1005], b"03e8\x01");

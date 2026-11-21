@@ -1,16 +1,3 @@
-//! git as the judge of what a client may ask: each request below is handed to
-//! `git upload-pack --stateless-rpc` (under protocol v2 or v0) or `git receive-pack
-//! --stateless-rpc` in a repository of one commit, and git's verdict is what it answered: that
-//! it refused (it died, exit status 128, or hit a `BUG`, which aborts it), or for a fetch whether
-//! it answered nothing, a NAK alone, or a pack. The crate's verdict is what its body reader
-//! (`read_push`, `read_v2`, `read_v1`, as grove's store reads a request) makes of the same bytes.
-//! The two must agree, but for [`GROVE_REFUSES`]. And each ref name below is
-//! judged by `git receive-pack`, in a command that creates the ref and in one that deletes it;
-//! a name that is not UTF-8, which git takes, grove refuses. And git's own client reads grove's
-//! advertisement as it reads its own server's.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -31,9 +18,6 @@ use grove_format::request::{
     push_commands, read_push, read_v1, read_v2, ref_name_str, valid_ref_name,
 };
 
-/// Requests git takes and grove refuses, because they ask for what grove does not advertise:
-/// shallow clones, `wait-for-done`, server options. (A push from a shallow clone names its
-/// shallow commits whatever is advertised, and is read.)
 const GROVE_REFUSES: &[&str] = &[
     "v2: a fetch deepening a shallow clone",
     "v2: a fetch that waits for done",
@@ -48,9 +32,6 @@ enum Service {
     Push,
 }
 
-/// `lines` as pkt-lines: `F` a flush, `D` a delim, `R` a response end (`0002`), a line that
-/// starts `RAW:` the bytes after it as they are, `$C` in a line the commit's id. A request ends
-/// with its last flush or not at all.
 fn body(lines: &[&str], commit: &str) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -74,9 +55,6 @@ const ANY: Bound = Bound {
     bytes: usize::MAX,
 };
 
-/// What a server makes of a request: it refuses it, reads it and answers nothing, a NAK alone
-/// (a v0/v1 negotiation still under way) or a pack after a NAK (v0/v1), or reads it and answers
-/// something else (a v2 request's answer, or a push's report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Refused,
@@ -86,7 +64,6 @@ enum Verdict {
     Reads,
 }
 
-/// What the crate makes of `body` as a request of `service`, read as grove's store reads it.
 fn crate_reads(service: Service, body: &[u8]) -> Verdict {
     match service {
         Service::V2 => match read_v2(body, ANY) {
@@ -94,7 +71,6 @@ fn crate_reads(service: Service, body: &[u8]) -> Verdict {
             Ok(read) if read.request == V2::End => Verdict::Nothing,
             Ok(_) => Verdict::Reads,
         },
-        // A push of no command git answers with nothing, as it sends no report.
         Service::Push => match read_push(body, ANY) {
             Err(_) => Verdict::Refused,
             Ok(read) if read.request.is_empty() => Verdict::Nothing,
@@ -109,9 +85,6 @@ fn crate_reads(service: Service, body: &[u8]) -> Verdict {
     }
 }
 
-/// What git's server makes of `body`: refused if it died (git's 128) or hit a `BUG` (it aborts),
-/// which is `Err` with git's stderr; otherwise nothing, or for a v0/v1 fetch a NAK alone or a
-/// pack, or something else.
 fn git_reads(git: &Git, service: Service, body: &[u8]) -> Result<Verdict, String> {
     let (args, env): (&[&str], &[(&str, &str)]) = match service {
         Service::V2 => (
@@ -124,7 +97,6 @@ fn git_reads(git: &Git, service: Service, body: &[u8]) -> Result<Verdict, String
     let out = git.output(body, args, env);
     let stderr = String::from_utf8_lossy(&out.stderr);
 
-    // A BUG aborts git: no exit status, a signal.
     if out.status.code().is_none() && stderr.starts_with("BUG: ") {
         return Err(format!("git aborted: {stderr}"));
     }
@@ -150,7 +122,6 @@ fn git_reads(git: &Git, service: Service, body: &[u8]) -> Result<Verdict, String
     })
 }
 
-/// The requests, by name: which service, and the lines.
 fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
     use Service::{Push, V1, V2};
 
@@ -428,7 +399,6 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             Push,
             vec![push("$Z $C refs/heads/x\0report-status\n").leak()],
         ),
-        // git reads a line as a C string: what follows a NUL is not part of it.
         (
             "v2: a command with a NUL after it",
             V2,
@@ -454,8 +424,6 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             V1,
             vec!["want $C ofs-delta\0object-format=sha256\n", "F", "done\n"],
         ),
-        // git ends a push's commands and a v0/v1 fetch's sections at any packet that is not a
-        // line, a delim or a response end as a flush.
         (
             "v1: a delim where the wants' flush is",
             V1,
@@ -496,8 +464,6 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             Push,
             vec![push("$Z $C refs/heads/x\0report-status\n").leak(), "R"],
         ),
-        // A response end in a v2 request: in its head git hits a BUG, among its arguments it
-        // wants the flush.
         (
             "v2: a response end in the head",
             V2,
@@ -519,8 +485,6 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             V2,
             vec!["command=fetch\n", "D", "want $C\n", "R", "done\n", "F"],
         ),
-        // git keeps the last object format named, and refuses one unknown or without a value
-        // at once.
         (
             "v2: sha256, then sha1",
             V2,
@@ -571,7 +535,6 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             V2,
             vec!["command=ls-refs\n", "object-format=sha256\n", "D", "F"],
         ),
-        // Where git peeks for a request, or for a negotiation, allowing the input to end.
         ("v2: an empty request", V2, vec![]),
         ("v2: three bytes", V2, vec!["RAW:000"]),
         (
@@ -617,7 +580,6 @@ fn requests() -> Vec<(&'static str, Service, Vec<&'static str>)> {
             vec!["R", "RAW:zzzz"],
         ),
         ("v1: an empty request", V1, vec![]),
-        // git reads nothing after done.
         (
             "v1: done, then a length of 3",
             V1,
@@ -700,8 +662,6 @@ fn a_push_from_a_shallow_clone_is_read_as_the_command_git_sent() {
     clone.run(&["reset", "-q", "--hard", "FETCH_HEAD"]);
 
     let new = clone.commit("three");
-    // git runs the receive-pack it is given through the shell: this one keeps a copy of what
-    // the client sends it.
     let capture = clone.dir.join("request");
     let receive_pack = format!("tee '{}' | git receive-pack", capture.display());
     let pushed = clone.output(
@@ -724,7 +684,6 @@ fn a_push_from_a_shallow_clone_is_read_as_the_command_git_sent() {
 
     let request = std::fs::read(&capture).unwrap();
     let lines = pktline::read(&request, 0, ANY).unwrap();
-    // What git sent after the NUL of its command, whatever this git's agent is.
     let Line::Data(command) = lines.lines[1] else {
         panic!("a delim in {:?}", lines.lines);
     };
@@ -746,8 +705,6 @@ fn a_push_from_a_shallow_clone_is_read_as_the_command_git_sent() {
     );
 }
 
-/// Ref names, for `git receive-pack` to judge in a command that creates the ref and in one
-/// that deletes it.
 const REF_NAMES: &[&str] = &[
     "refs/heads/main",
     "refs/x",
@@ -793,9 +750,6 @@ const REF_NAMES: &[&str] = &[
     "HEAD",
 ];
 
-/// Whether `git receive-pack` takes `name` in a command that deletes the ref `deleting`, or
-/// creates it at `commit`: that its report does not call the name "funny", as `update()` in
-/// `builtin/receive-pack.c` does a name it refuses. `pack` is an empty pack, for a creation.
 fn receive_pack_takes(git: &Git, commit: &str, pack: &[u8], name: &str, deleting: bool) -> bool {
     let zero = "0".repeat(40);
     let (old, new) = if deleting {
@@ -814,7 +768,6 @@ fn receive_pack_takes(git: &Git, commit: &str, pack: &[u8], name: &str, deleting
     let out = git.output(&request, &["receive-pack", "--stateless-rpc", "."], &[]);
     let report = String::from_utf8_lossy(&out.stdout);
 
-    // The command was read, and answered.
     assert!(
         out.status.success()
             && (report.contains(&format!("ok {name}\n"))
@@ -854,8 +807,6 @@ fn takes_the_ref_names_git_receive_pack_takes_to_create_a_ref_and_to_delete_one(
 fn a_ref_name_that_is_not_utf8_git_takes_and_grove_refuses() {
     let git = Git::new();
 
-    // Refs kept in a table, not as files: a Mac's filesystem refuses a file name that is not
-    // UTF-8, so git's files backend there fails to store the ref its own check takes.
     git.run(&["refs", "migrate", "--ref-format=reftable"]);
 
     let commit = git.commit("one").to_hex();
@@ -878,22 +829,16 @@ fn a_ref_name_that_is_not_utf8_git_takes_and_grove_refuses() {
     let out = git.output(&request, &["receive-pack", "--stateless-rpc", "."], &[]);
     let ok = [b"ok ", &name[..], b"\n"].concat();
 
-    // git made the ref, under the bytes it was named by.
     assert!(out.status.success());
     assert!(out.stdout.windows(ok.len()).any(|w| w == ok));
     assert_eq!(
         git.bytes(b"", &["for-each-ref", "--format=%(refname)", "refs/heads/"]),
         [&b"refs/heads/main\n"[..], b"refs/heads/\xff\n"].concat()
     );
-    // git's check takes the name; grove's store, which keys refs by string, refuses it.
     assert!(valid_ref_name(name, false));
     assert_eq!(ref_name_str(name), None);
 }
 
-/// What git's client prints when the server it runs is `served`: grove's advertisement without
-/// what only HTTP sends (the service's line and its flush), then whatever else `then` is, the
-/// answer to a request the client sends after it. git runs a server for a path through the
-/// shell, with the path after it, which `:` takes.
 fn client_of(
     git: &Git,
     advertised: &[u8],
@@ -967,8 +912,6 @@ fn git_ls_remote_reads_a_fetchs_advertisement_as_it_reads_gits_own_under_v0_and_
     );
     assert_eq!((grove.status.success(), grove.stdout), (true, own.stdout));
 
-    // Under v2 the client asks for the refs with ls-refs; the answer here is one ref. What is
-    // judged is that git takes the capabilities and the command it asks with.
     let v2 = advertisement(Advertised::UploadPack, &refs, head, true).unwrap();
     let answer = [
         encode(format!("{commit} refs/heads/main\n").as_bytes()).unwrap(),
@@ -1033,7 +976,6 @@ fn git_reads_an_advertisement_of_no_ref_and_a_pushs_as_it_reads_its_own_servers(
     assert_eq!((own.status.success(), own.stdout.len()), (true, 0));
     assert_eq!((grove.status.success(), grove.stdout), (true, own.stdout));
 
-    // A dry run of a push reads the advertisement, says what it would do, and sends nothing.
     let remote = Git::new();
 
     remote.commit("remote");

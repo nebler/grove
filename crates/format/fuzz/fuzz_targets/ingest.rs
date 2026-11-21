@@ -1,15 +1,3 @@
-//! Reads one pack twice, with the pack reader alone and with `Ingest` over it, giving each the
-//! same answers, and checks that `Ingest` hands on the same objects in the same order, keeps what
-//! a store keeps of each (every body inflating to its object), ends the same way, and keeps each
-//! batch within its budget.
-//!
-//! An input is as the `pack` target's: two bytes and then the pack. The first byte's bit 0
-//! writes the right checksum; bits 1-2 give the type an answer gives its base as; bits 5-7
-//! choose the budget of a step, from 0 to no budget at all. The second byte holds four answers
-//! of two bits each, used in turn when a base is asked for: 0 says there is none, 1 and 3 give
-//! the base if this file knows it, 2 gives another object.
-//!
-//! This file may panic: a panic here is the fuzzer's finding. The crate may not.
 #![no_main]
 
 use grove_format::object::{ObjectId, ObjectType, hash};
@@ -20,7 +8,6 @@ use grove_format::zlib;
 use libfuzzer_sys::fuzz_target;
 use sha1::{Digest, Sha1};
 
-/// The `pack` target's limits.
 const LIMITS: Limits = Limits {
     max_pack_bytes: 12 << 10,
     max_object_bytes: 64 << 10,
@@ -29,13 +16,10 @@ const LIMITS: Limits = Limits {
     max_base_bytes: 256 << 10,
 };
 
-/// The budgets a step may have.
 const BUDGETS: [usize; 8] = [0, 1, 64, 512, 4096, 16 << 10, 64 << 10, usize::MAX];
 
-/// The bytes of the trailing SHA-1.
 const TRAILER: usize = 20;
 
-/// The file fuzz.sh commits, as its version `v`: 400 lines, one of them changed.
 fn version(v: usize) -> Vec<u8> {
     let mut text = String::new();
 
@@ -50,7 +34,6 @@ fn version(v: usize) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// The answer to the `asked`th question for `id`, by the second byte: the base to give, if any.
 fn answer(answers: u8, asked: u32, id: ObjectId) -> Option<Vec<u8>> {
     let bases: Vec<(ObjectId, Vec<u8>)> = (0..3)
         .map(version)
@@ -65,9 +48,6 @@ fn answer(answers: u8, asked: u32, id: ObjectId) -> Option<Vec<u8>> {
     }
 }
 
-/// An object as a store keeps it: id, type, size, its stream if it came whole, its delta's
-/// base, size and stream, and its data unless it is a blob. Every body `Ingest` keeps is
-/// checked to inflate to the object; a resolved delta's is then left out.
 type Kept = (
     ObjectId,
     ObjectType,
@@ -77,8 +57,11 @@ type Kept = (
     Option<Vec<u8>>,
 );
 
-/// What the reader alone hands on, as a store would keep it, and how the read ended.
-fn by_reader(pack: &[u8], given_as: ObjectType, answers: u8) -> (Vec<Kept>, Result<u32, ReadError>) {
+fn by_reader(
+    pack: &[u8],
+    given_as: ObjectType,
+    answers: u8,
+) -> (Vec<Kept>, Result<u32, ReadError>) {
     let mut kept = Vec::new();
     let mut reader = match Reader::new(pack, LIMITS) {
         Ok(reader) => reader,
@@ -91,9 +74,7 @@ fn by_reader(pack: &[u8], given_as: ObjectType, answers: u8) -> (Vec<Kept>, Resu
             Ok(Step::Object(o)) => {
                 let (z, delta) = match o.encoding {
                     Some(Encoding::Whole(z)) => (Some(pack[z].to_vec()), None),
-                    Some(Encoding::Delta(d)) => {
-                        (None, Some((d.base, d.size, pack[d.z].to_vec())))
-                    }
+                    Some(Encoding::Delta(d)) => (None, Some((d.base, d.size, pack[d.z].to_vec()))),
                     None => (None, None),
                 };
                 let data = (o.kind != ObjectType::Blob).then(|| o.data.clone());
@@ -118,8 +99,6 @@ fn by_reader(pack: &[u8], given_as: ObjectType, answers: u8) -> (Vec<Kept>, Resu
     }
 }
 
-/// What `Ingest` hands on, and how the read ended, and what it had charged then; each batch
-/// checked against `budget`.
 fn by_ingest(
     pack: &[u8],
     given_as: ObjectType,
@@ -130,8 +109,6 @@ fn by_ingest(
     let mut ingest = Ingest::new(pack, LIMITS);
     let mut asked = 0;
 
-    // Each step hands on an object, asks for a base or ends: no read takes more steps than
-    // twice the entries and once more.
     for _ in 0..=2 * LIMITS.max_objects + 1 {
         let Batch { objects, next } = match ingest.step(pack, budget) {
             Ok(batch) => batch,
@@ -142,7 +119,10 @@ fn by_ingest(
         };
         let bytes: usize = objects.iter().map(|o| o.bytes().unwrap()).sum();
 
-        assert!(bytes <= budget || objects.len() == 1, "{bytes} bytes over {budget}");
+        assert!(
+            bytes <= budget || objects.len() == 1,
+            "{bytes} bytes over {budget}"
+        );
 
         for o in objects {
             let z = match &o.arrival {
@@ -153,8 +133,6 @@ fn by_ingest(
 
             assert_eq!(o.content.data().is_none(), o.content == Content::Blob);
 
-            // Every body a store keeps inflates to its object: a whole entry's stream, a delta's
-            // result, and the result of a delta on its own base, which has no delta record.
             let inflated = zlib::inflate(&o.z, o.size).unwrap();
 
             assert_eq!(inflated.used, o.z.len());
@@ -186,7 +164,10 @@ fn by_ingest(
         }
     }
 
-    panic!("more steps than a pack of {} entries takes", LIMITS.max_objects);
+    panic!(
+        "more steps than a pack of {} entries takes",
+        LIMITS.max_objects
+    );
 }
 
 fuzz_target!(|input: &[u8]| {
@@ -210,10 +191,7 @@ fuzz_target!(|input: &[u8]| {
     ][usize::from((flags >> 1) & 3)];
     let budget = BUDGETS[usize::from(flags >> 5)];
     let (alone, ended) = by_reader(&pack, given_as, *answers);
-    // A delta on its own base is `Arrival::OwnBase`: neither a stream of the pack's nor a delta,
-    // as the reader gives it.
     let (ingested, ingest_ended, _) = by_ingest(&pack, given_as, *answers, budget);
-    // A batch, and an object held back for the next, are never handed on when the read fails.
     assert!(ingested.len() <= alone.len());
 
     assert_eq!(ingested[..], alone[..ingested.len()]);

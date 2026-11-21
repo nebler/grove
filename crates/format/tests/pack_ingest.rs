@@ -1,9 +1,3 @@
-//! Reading a push's pack for a store (`pack::Ingest`): packs git made, read into what a store
-//! keeps, checked against what git says is in them. The packs the tests build by hand are read
-//! in `ingest_crafted.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,7 +20,6 @@ use grove_format::pack::{Arrival, IngestError, Next, ReadError};
 use std::collections::BTreeMap;
 use std::io::Read;
 
-/// The bytes git's minimal varint of `size` takes in an entry's header: 4 bits, then 7 a byte.
 fn size_len(size: u64) -> usize {
     let mut len = 1;
     let mut rest = size >> 4;
@@ -39,8 +32,6 @@ fn size_len(size: u64) -> usize {
     len
 }
 
-/// The bytes git's encoding of an ofs-delta's distance `d` takes: 7 bits a byte, each byte
-/// after the first adding 1.
 fn distance_len(d: u64) -> usize {
     let mut len = 1;
     let mut rest = d >> 7;
@@ -53,9 +44,6 @@ fn distance_len(d: u64) -> usize {
     len
 }
 
-/// An object as git says a store should keep it: its id, type and size; for a whole entry the
-/// pack's zlib stream (for a delta, `None`: the store compresses the result itself); the delta's
-/// base, size and stream; and the inflated bytes of all but a blob.
 type Kept = (
     ObjectId,
     ObjectType,
@@ -65,8 +53,6 @@ type Kept = (
     Option<Vec<u8>>,
 );
 
-/// What a store should keep of each object of `pack`, from `git verify-pack -v` (each entry's
-/// type, size, size in the pack, offset and, for a delta, base) and `git cat-file`.
 fn kept_by_git(pack: &[u8], objects: &Objects, ofs: bool) -> Vec<Kept> {
     let other = Git::new();
     let file = other.dir.join("test.pack");
@@ -125,8 +111,6 @@ fn kept_by_git(pack: &[u8], objects: &Objects, ofs: bool) -> Vec<Kept> {
     kept
 }
 
-/// What the read kept, in the same shape, by id; a delta's result's own stream, which the store
-/// compresses itself, is checked to inflate to git's object and left out.
 fn kept_by_ingest(read: &IngestAll, objects: &Objects) -> Vec<Kept> {
     let mut kept: Vec<Kept> = read
         .objects
@@ -155,7 +139,6 @@ fn kept_by_ingest(read: &IngestAll, objects: &Objects) -> Vec<Kept> {
     kept
 }
 
-/// `z` inflated by flate2 directly, not by the crate.
 fn inflated(z: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -183,7 +166,7 @@ fn keeps_what_git_says_of_a_pack_of_whole_objects_of_ofs_deltas_and_of_ref_delta
 }
 
 #[test]
-fn a_pack_of_deltas_keeps_some_deltas() {
+fn each_delta_a_pack_holds_is_kept_as_it_arrived() {
     let git = history_with_deltas();
     let pack = git.pack(&["main", "v1"], &["--delta-base-offset"]);
     let read = ingest_all(&pack, &BTreeMap::new(), 8 << 20).unwrap();
@@ -225,7 +208,6 @@ fn reads_a_thin_pack_with_its_bases_given_and_keeps_each_delta_on_a_base_outside
         );
     }
 
-    // The thin pack's objects as git has them, but for the bases outside it.
     let mine: Objects = in_pack
         .iter()
         .map(|id| (*id, objects[id].clone()))
@@ -238,11 +220,7 @@ fn reads_a_thin_pack_with_its_bases_given_and_keeps_each_delta_on_a_base_outside
     );
 }
 
-/// What a store should keep of a thin pack: `kept_by_git` of the pack git completes with
-/// `index-pack --fix-thin`, for the objects the thin pack holds, with each delta on a base
-/// outside it as the thin pack has it.
 fn kept_by_git_thin(thin: &[u8], git: &Git, mine: &Objects) -> Vec<Kept> {
-    // index-pack keeps the thin pack's entries as they are and appends the bases.
     let completed = git.copy();
     let file = completed.dir.join("thin.pack");
 
@@ -264,9 +242,6 @@ fn kept_by_git_thin(thin: &[u8], git: &Git, mine: &Objects) -> Vec<Kept> {
         .collect()
 }
 
-/// The base of the first delta in `thin` whose base is not in it, from git: `index-pack
-/// --fix-thin` completes the pack, appending the bases after the thin pack's entries, and
-/// `verify-pack -v` lists each entry with its offset and a delta's base.
 fn first_base_outside(thin: &[u8], git: &Git) -> ObjectId {
     let completed = git.copy();
     let file = completed.dir.join("thin.pack");
@@ -282,7 +257,6 @@ fn first_base_outside(thin: &[u8], git: &Git) -> ObjectId {
     );
 
     let listed = completed.run(&["verify-pack", "-v", file.to_str().unwrap()]);
-    // id, type, size, size in pack, offset, and for a delta its depth and base.
     let mut entries: Vec<(usize, ObjectId, Option<ObjectId>)> = listed
         .lines()
         .filter_map(|l| {
@@ -317,8 +291,6 @@ fn refuses_a_thin_pack_whose_base_is_withheld_naming_the_first_one_asked_for() {
     );
 }
 
-/// An object as the reader hands it on: id, type, its data unless it is a blob, and how it
-/// arrived: the pack's stream of a whole object, or its delta's base, size and stream.
 type Handed = (
     ObjectId,
     ObjectType,
@@ -326,8 +298,6 @@ type Handed = (
     Result<Vec<u8>, (ObjectId, usize, Vec<u8>)>,
 );
 
-/// Every object a read handed on, in order, as [`Handed`]. These packs are git's, which holds
-/// no delta on itself.
 fn as_reader_gives(read: &IngestAll) -> Vec<Handed> {
     read.objects
         .iter()

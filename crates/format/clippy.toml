@@ -1,17 +1,8 @@
-# Tests may unwrap, expect, panic and index: a failure there is the test failing. Lints with no
-# such option (arithmetic, casts) are allowed at the top of each test file and test module.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
-
-# Tests may assert, print and copy: each test file and test module allows
-# clippy::disallowed_macros and clippy::disallowed_methods at its top. Nothing else here has an
-# exception.
-#
-# Clone::clone is not banned with to_vec and to_owned: clippy reports it inside every
-# #[derive(Clone)], and an exception cannot be scoped to the calls written by hand.
 
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "keep iteration deterministic: use BTreeMap" },

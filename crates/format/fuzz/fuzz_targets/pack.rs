@@ -1,19 +1,3 @@
-//! Feeds the pack reader a pack and the caller's answers, both chosen by the fuzzer, and checks
-//! what must hold whatever they are.
-//!
-//! An input is two bytes and then the pack. The first byte's bits:
-//!
-//! - bit 0: write the right checksum at the pack's end, so a pack the fuzzer has changed gets
-//!   past the checksum and into the reader;
-//! - bits 1-2: the type an answer gives its base as: blob, commit, tree or tag;
-//! - bit 3: after the first object, answer a question nobody asked (bit 4: with a base, or with
-//!   "there is none"); the read must then fail.
-//!
-//! The second byte holds four answers of two bits each, used in turn when the reader asks for a
-//! base: 0 says there is none, 1 and 3 give the base if this file knows it, 2 gives another
-//! object.
-//!
-//! This file may panic: a panic here is the fuzzer's finding. The reader may not.
 #![no_main]
 
 use grove_format::delta;
@@ -24,8 +8,6 @@ use libfuzzer_sys::fuzz_target;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
-/// Small limits, so the fuzzer reaches them: a pack of 12 KiB is under the 16 KiB fuzz.sh lets
-/// an input take, and over the largest of the seed corpus.
 const LIMITS: Limits = Limits {
     max_pack_bytes: 12 << 10,
     max_object_bytes: 64 << 10,
@@ -34,10 +16,8 @@ const LIMITS: Limits = Limits {
     max_base_bytes: 256 << 10,
 };
 
-/// The bytes of the trailing SHA-1.
 const TRAILER: usize = 20;
 
-/// The file fuzz.sh commits, as its version `v`: 400 lines, one of them changed.
 fn version(v: usize) -> Vec<u8> {
     let mut text = String::new();
 
@@ -52,7 +32,6 @@ fn version(v: usize) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// The blobs the seed corpus's thin packs are deltas against, each with its id.
 fn bases() -> Vec<(ObjectId, Vec<u8>)> {
     (0..3)
         .map(version)
@@ -84,13 +63,10 @@ fuzz_target!(|input: &[u8]| {
     ][usize::from((flags >> 1) & 3)];
     let unasked = flags & 8 != 0;
     let bases = bases();
-    // Every object handed on, and every base given: what a delta's encoding may name.
     let mut known: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
     let mut objects = 0u32;
     let mut asked = 0u32;
 
-    // Every entry is handed on once and every base asked for once, so a read that takes more
-    // steps than that is not making progress.
     for _ in 0..=2 * LIMITS.max_objects {
         assert!(reader.charged() <= LIMITS.max_total_bytes);
 
@@ -130,7 +106,6 @@ fuzz_target!(|input: &[u8]| {
 
                 let answered = match given {
                     Some((base_id, data)) => {
-                        // Kept under its id only if the type makes that id.
                         if hash(given_as, data) == *base_id {
                             known.insert(*base_id, data.clone());
                         }
@@ -140,7 +115,6 @@ fuzz_target!(|input: &[u8]| {
                     None => reader.no_base(),
                 };
 
-                // A failed answer fails the read: the next step says so again.
                 if let Err(error) = answered {
                     assert_eq!(reader.next(&pack), Err(error));
 
@@ -167,8 +141,6 @@ fuzz_target!(|input: &[u8]| {
     );
 });
 
-/// What a store keeps and sends again must make the object: a whole object's stream inflates to
-/// its data, and a delta's stream inflates to a delta that makes its data from the base it names.
 fn check_encoding(
     pack: &[u8],
     data: &[u8],

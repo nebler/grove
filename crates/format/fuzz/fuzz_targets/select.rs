@@ -1,30 +1,7 @@
-//! Drives `walk::Select` and its `walk::Plan` over a store the fuzzer's bytes choose: a pool
-//! of eight ids, each missing or an object naming ids of the pool (a commit with a tree,
-//! parents and a committer time that may be anything, a tree of entries of any mode, a tag of
-//! any type, a blob), tag refs, stored deltas on anything, wants, common commits, include-tag and
-//! thin. Answered as `db.ts` answers select.ts, a selection that finishes must hold what a
-//! traversal kept here says, which follows what git follows:
-//!
-//! - it sends each object once, everything the wants reach and the common commits do not (an
-//!   id reached as a file and named as a tree too is gone into), and
-//!   nothing the wants (or, with include-tag, the tag refs) do not reach; with no common commit
-//!   and no include-tag, exactly what the wants reach;
-//! - what it finds the client has, the common commits reach;
-//! - its plan sends each object selected once, each delta after its base in the pack or on a
-//!   base the client has in a thin pack, no chain past 50, and as many deltas as it says.
-//!
-//! Or, as the first byte chooses, answers the bytes choose for what was handed out and for what
-//! was not (bodies of any type and raw bytes, every kind of answer, pages at any time): none may
-//! panic, a step hands out no more than it may and nothing still out, an answer for an id not
-//! out is refused, and after any error every call is refused.
-//!
-//! This file may panic: a panic here is the fuzzer's finding.
 #![no_main]
 
 use grove_format::object::{Entry as TreeEntry, ObjectId, ObjectType, encode_tree};
-use grove_format::walk::{
-    Found, Limits, Page, PlanStep, Read, Select, SelectStep, WalkError,
-};
+use grove_format::walk::{Found, Limits, Page, PlanStep, Read, Select, SelectStep, WalkError};
 use libfuzzer_sys::fuzz_target;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +14,6 @@ fn pool(n: u8) -> ObjectId {
     ObjectId([(n % POOL as u8) + 1; 20])
 }
 
-/// The ids of the pool whose bits are set in `mask`.
 fn picked(mask: u8) -> Vec<ObjectId> {
     (0..POOL as u8)
         .filter(|i| mask & (1 << i) != 0)
@@ -45,7 +21,6 @@ fn picked(mask: u8) -> Vec<ObjectId> {
         .collect()
 }
 
-/// The fuzzer's bytes, one at a time; zero once they run out.
 struct Bytes<'a>(&'a [u8]);
 
 impl<'a> Bytes<'a> {
@@ -71,7 +46,6 @@ const MODES: [&[u8]; 8] = [
 ];
 const TIMES: [&str; 6] = ["1700000000", "5", "", "-5", "99999999999999999999999", "x"];
 
-/// An object of the pool the bytes choose, naming ids of the pool; none for a missing one.
 fn object(bytes: &mut Bytes<'_>) -> Option<(ObjectType, Vec<u8>)> {
     let kind = bytes.next();
     let a = bytes.next();
@@ -122,7 +96,6 @@ fn object(bytes: &mut Bytes<'_>) -> Option<(ObjectType, Vec<u8>)> {
     }
 }
 
-/// A store the bytes choose.
 struct Store {
     objects: BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
     tag_refs: Vec<ObjectId>,
@@ -157,7 +130,6 @@ impl Store {
         }
     }
 
-    /// What the lookup a step names finds of `id`.
     fn found(&self, step: Ask, id: &ObjectId) -> Found<'_> {
         let Some((kind, body)) = self.objects.get(id) else {
             return Found::Missing;
@@ -179,7 +151,6 @@ impl Store {
         }
     }
 
-    /// The parents the commit `id` names, as the parents index has them.
     fn parents(&self, id: &ObjectId) -> Vec<ObjectId> {
         match self.objects.get(id) {
             Some((ObjectType::Commit, body)) => std::str::from_utf8(body)
@@ -193,7 +164,6 @@ impl Store {
         }
     }
 
-    /// `d.ancestors`: `ids`, then the parents of each, breadth first, each once.
     fn ancestors(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -209,12 +179,6 @@ impl Store {
         out
     }
 
-    /// What git's walk reaches from `ids`: a commit's tree and parents, a tag's object, a
-    /// tree's entries by their modes (a directory gone into, a gitlink passed over, any other
-    /// reached and not gone into), each object as it is stored; and the ids trees name both as
-    /// files and as trees (a commit's tree and a tag's tree count as trees), which git refuses.
-    /// Reached and gone into are kept apart: an id reached first as a file is still gone into
-    /// when something names it as a tree.
     fn reach(&self, ids: &[ObjectId]) -> (BTreeSet<ObjectId>, bool) {
         let mut reached = BTreeSet::new();
         let mut expanded = BTreeSet::new();
@@ -241,17 +205,15 @@ impl Store {
                 Some((ObjectType::Tag, body)) => {
                     let target = ObjectId::from_hex(&body[7..47]);
 
-                    if let Some(t) = target.filter(|t| {
-                        matches!(self.objects.get(t), Some((ObjectType::Tree, _)))
-                    }) {
+                    if let Some(t) = target
+                        .filter(|t| matches!(self.objects.get(t), Some((ObjectType::Tree, _))))
+                    {
                         as_tree.insert(t);
                     }
 
                     stack.extend(target);
                 }
                 Some((ObjectType::Tree, body)) => {
-                    // A tree that cannot be read is refused by the selection, which then says
-                    // nothing to judge.
                     for e in grove_format::object::entries(body).map_while(Result::ok) {
                         match e.mode {
                             b"160000" => {}
@@ -275,7 +237,6 @@ impl Store {
     }
 }
 
-/// A lookup a step names.
 #[derive(Clone, Copy)]
 enum Ask {
     Look,
@@ -339,7 +300,10 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    let selected = select.selected().expect("a selection that ran out of steps").to_vec();
+    let selected = select
+        .selected()
+        .expect("a selection that ran out of steps")
+        .to_vec();
     let known: BTreeSet<ObjectId> = select.known().unwrap().collect();
     let sent: BTreeSet<ObjectId> = selected.iter().copied().collect();
     let (all, mixed) = store.reach(&wants);
@@ -348,16 +312,23 @@ fuzz_target!(|data: &[u8]| {
     let (tagged, _) = store.reach(&store.tag_refs);
 
     assert_eq!(sent.len(), selected.len(), "an object sent twice");
-    assert!(needed.is_subset(&sent), "left out {:?}", needed.difference(&sent));
     assert!(
-        sent.iter().all(|id| all.contains(id) || (include_tag && tagged.contains(id))),
+        needed.is_subset(&sent),
+        "left out {:?}",
+        needed.difference(&sent)
+    );
+    assert!(
+        sent.iter()
+            .all(|id| all.contains(id) || (include_tag && tagged.contains(id))),
         "sent what nothing wanted reaches"
     );
     assert!(known.is_subset(&had), "known what the client lacks");
 
-    // A clone reads every tree the wants reach, so one named both ways is refused.
     if common.is_empty() && !include_tag {
-        assert!(!mixed, "an id named as a file and as a tree, and not refused");
+        assert!(
+            !mixed,
+            "an id named as a file and as a tree, and not refused"
+        );
         assert_eq!(sent, all);
     }
 
@@ -391,7 +362,10 @@ fuzz_target!(|data: &[u8]| {
             };
 
             assert!(depth <= 50);
-            assert_eq!(store.bases.get(&e.id).filter(|_| e.base.is_some()), e.base.as_ref());
+            assert_eq!(
+                store.bases.get(&e.id).filter(|_| e.base.is_some()),
+                e.base.as_ref()
+            );
             assert!(placed.insert(e.id, depth).is_none(), "{} twice", e.id);
             entries += usize::from(e.base.is_some());
         }
@@ -401,7 +375,6 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!((objects, deltas), (sent.len(), entries));
 });
 
-/// Answers, pages and steps as the bytes choose, for ids out and not.
 fn hostile(bytes: &mut Bytes<'_>) {
     let head = bytes.next();
     let max_bytes = if head & 1 == 0 {
@@ -441,7 +414,6 @@ fn hostile(bytes: &mut Bytes<'_>) {
 
                         Ok(())
                     }
-                    // A wait may also be for an expansion's or the tag refs' last page.
                     Ok(
                         SelectStep::Wait
                         | SelectStep::Expand(_)
@@ -470,7 +442,10 @@ fn hostile(bytes: &mut Bytes<'_>) {
                     0 => Found::Missing,
                     1 => Found::Spent,
                     2 => Found::Whole(ObjectType::Commit),
-                    3 => Found::Unread([ObjectType::Tree, ObjectType::Blob, ObjectType::Commit][usize::from(kind >> 4) % 3]),
+                    3 => Found::Unread(
+                        [ObjectType::Tree, ObjectType::Blob, ObjectType::Commit]
+                            [usize::from(kind >> 4) % 3],
+                    ),
                     _ => Found::Body(read, body),
                 };
                 let was_out = out.remove(&id);
@@ -499,7 +474,6 @@ fn hostile(bytes: &mut Bytes<'_>) {
             assert_eq!(select.check_unbroken(), Err(WalkError::Broken));
         }
 
-        // A page asked for none, or an answer, may fail; any failure breaks the selection.
         if result.is_err() {
             broken = true;
             assert_eq!(select.step(1), Err(WalkError::Broken));

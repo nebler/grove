@@ -1,13 +1,3 @@
-//! `walk::Check` over repositories real git made, some with objects taken away or written
-//! broken, judged by git: a root is whole exactly when `git rev-list --objects --missing=print`
-//! from it finds every object and fails on none, and `git fsck --strict` of a repository
-//! holding just those objects finds nothing wrong (its contents, its `.gitmodules` and
-//! `.gitattributes`, and every link from the root). Every object is new, as a push brings it:
-//! where the walk stops at an object out of quarantine is grove's own, which git cannot judge.
-//! The walks the tests build by hand, which need no git, are in `walk_check.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,8 +18,6 @@ use std::collections::BTreeMap;
 
 type Objects = BTreeMap<ObjectId, (ObjectType, Vec<u8>)>;
 
-/// The crate's verdict on `root`, every object of `objects` the push's own, in quarantine: the
-/// refusal's text, or `None` for whole.
 fn check(objects: &Objects, root: ObjectId, must_be: Option<ObjectType>) -> Option<String> {
     let mut check = Check::new(Limits {
         max_bytes: usize::MAX,
@@ -71,8 +59,6 @@ fn check(objects: &Objects, root: ObjectId, must_be: Option<ObjectType>) -> Opti
     }
 }
 
-/// git's verdict on `root` in `git`: whether everything it reaches is there, of the types its
-/// names say, and passes `git fsck --strict`.
 fn judged(git: &Git, root: ObjectId) -> bool {
     let root = root.to_string();
     let Ok(listed) = git.try_bytes(b"", &["rev-list", "--objects", "--missing=print", &root])
@@ -85,7 +71,6 @@ fn judged(git: &Git, root: ObjectId) -> bool {
         return false;
     }
 
-    // Just what the root reaches, so that fsck judges nothing else.
     let alone = Git::new();
     let objects = git.objects();
 
@@ -111,7 +96,6 @@ fn judged(git: &Git, root: ObjectId) -> bool {
         .is_ok()
 }
 
-/// Writes `body` as an object of `kind` in `git`, whatever git would say of it.
 fn literally(git: &Git, kind: &str, body: &[u8]) -> ObjectId {
     ObjectId::from_hex(
         git.run_with(
@@ -123,7 +107,6 @@ fn literally(git: &Git, kind: &str, body: &[u8]) -> ObjectId {
     .unwrap()
 }
 
-/// A tree of `entries` as given, in that order.
 fn raw_tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
     let mut body = Vec::new();
 
@@ -135,7 +118,6 @@ fn raw_tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
     body
 }
 
-/// A commit of `tree` and `parents`.
 fn commit_of(tree: ObjectId, parents: &[ObjectId]) -> Vec<u8> {
     let parents: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
 
@@ -143,8 +125,6 @@ fn commit_of(tree: ObjectId, parents: &[ObjectId]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// A history git made: two commits of files in directories, a `.gitmodules` and a submodule's
-/// entry, and an annotated tag.
 fn history() -> Git {
     let git = Git::new();
 
@@ -234,8 +214,6 @@ fn an_object_git_refuses_at_any_depth_refuses_the_branch_as_git_does() {
     for body in &bad_trees {
         let bad = literally(&git, "tree", body);
 
-        // The broken tree as the root's tree, as a directory one and two below it, and as the
-        // tree of a parent.
         let wrapped = literally(&git, "tree", &raw_tree(&[("40000", "d", bad)]));
         let twice = literally(&git, "tree", &raw_tree(&[("40000", "e", wrapped)]));
 
@@ -268,8 +246,6 @@ fn an_object_git_refuses_at_any_depth_refuses_the_branch_as_git_does() {
         .map(|&(root, must_be)| (check(&objects, root, must_be).is_none(), judged(&git, root)))
         .collect();
 
-    // Git reports only a low-severity `badFilemode` for 100645 and reads it as 100644.
-    // The crate refuses that mode at each depth.
     let mut expected = vec![(false, false); 22];
 
     expected[4..8].fill((false, true));
@@ -283,10 +259,8 @@ fn a_name_of_another_type_than_its_object_refuses_the_root_as_git_does() {
     let tree = git.id("main^{tree}");
     let first = git.id("main~1");
     let roots = [
-        // A commit whose tree is a blob, whose parent is a tree.
         literally(&git, "commit", &commit_of(blob, &[])),
         literally(&git, "commit", &commit_of(tree, &[tree])),
-        // A directory that is a blob, a file that is a tree, a commit's tree a commit.
         literally(
             &git,
             "commit",

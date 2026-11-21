@@ -1,44 +1,20 @@
-//! zlib as git uses it: every object, and every pack entry, is compressed on its own.
-//!
-//! A zlib stream is a 2-byte header, deflate's compressed blocks and a 4-byte Adler-32 of what
-//! they make. In a pack the streams follow each other with nothing between them, so where one
-//! ends is known only by inflating it.
-//!
-//! Inflating is bounded: each stream is meant to make a size the caller already knows (an object
-//! header's or a pack entry's), and making one byte more than that is an error, so 30 bytes that
-//! inflate to a gigabyte never get to hold more than the size they claimed.
-
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::fmt;
 
-/// The most output allocated before the stream has shown it makes that much. An object's size
-/// is known, so the output is allocated to fit at once, up to this; past it, it grows as the
-/// stream fills it, so a size a pack only claims costs nothing until the bytes are there.
 const FIRST_CHUNK: usize = 1 << 20;
 
-/// Why a stream could not be inflated or deflated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZlibError {
-    /// The bytes are not a zlib stream, or its checksum is wrong.
     Corrupt,
-    /// The input ends before the stream does.
     Truncated,
-    /// The stream makes more than the `size` it should.
     TooLarge { size: usize },
-    /// The stream makes fewer bytes than the size it should.
     WrongSize { made: usize, size: usize },
-    /// zlib's encoder failed. It does not for input in memory, but its API can say so.
     Deflate,
-    /// No memory could be had for `size` bytes of output.
     OutOfMemory { size: usize },
-    /// zlib said it read more input than it was given. It does not; it is an error rather than
-    /// a panic, or a fallback that would read as valid input, all the same.
     Invariant,
 }
 
 impl ZlibError {
-    /// A stable name for this error, the module first, which a binding hands to JavaScript
-    /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match *self {
             Self::Corrupt => "zlib.corrupt",
@@ -72,7 +48,6 @@ impl fmt::Display for ZlibError {
 
 impl std::error::Error for ZlibError {}
 
-// None of these wraps another error, and none is a limit the caller set.
 impl crate::CodedError for ZlibError {
     fn code(&self) -> &'static str {
         ZlibError::code(self)
@@ -92,25 +67,12 @@ impl crate::CodedError for ZlibError {
     }
 }
 
-/// One stream inflated.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inflated {
-    /// What the stream makes: exactly the size asked for, in an allocation of at most one byte
-    /// more.
     pub data: Vec<u8>,
-    /// How many bytes of the input the stream took. In a pack, the next entry starts there.
     pub used: usize,
 }
 
-/// Inflates the zlib stream at the start of `input`, which must make exactly `size` bytes.
-/// Bytes after the stream are left alone: `used` says where it ended.
-///
-/// # Errors
-///
-/// [`ZlibError::TooLarge`] as soon as the stream makes byte `size + 1`, so the output is never
-/// allocated past `size + 1` bytes. [`ZlibError::OutOfMemory`] if even that cannot be had.
-/// [`ZlibError::WrongSize`] for a stream that ends short of `size`, and
-/// [`ZlibError::Corrupt`] or [`ZlibError::Truncated`] for one that cannot be read to its end.
 pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
     inflate_from(
         &mut Decompress::new(true),
@@ -121,15 +83,6 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
     )
 }
 
-/// Inflates, as [`inflate`] does, a stream that [`measure`] or [`inflate`] has already found to
-/// make exactly `size` bytes, a size the caller has checked against its limit: its output is
-/// allocated at once, exactly `size` bytes, rather than grown from 1 MiB. Grown, an object of 32
-/// MiB costs 63 MiB of allocations of six sizes, which an allocator may keep resident after they
-/// are freed; at once, one of the object's own size, which the next object of that size reuses.
-///
-/// # Errors
-///
-/// As [`inflate`]'s: a stream that does not make `size` bytes is refused all the same.
 pub fn inflate_sized(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
     inflate_sized_with(&mut Decompress::new(true), input, size)
 }
@@ -142,7 +95,13 @@ pub(crate) fn inflate_sized_with(
     inflate_from(z, input, size, size, size)
 }
 
-/// [`inflate`], with the output allocated at most `first` bytes at first and `room` in all.
+fn read_on_with_room_for_one_byte_too_many(
+    z: &mut Decompress,
+    rest: &[u8],
+) -> Result<Status, flate2::DecompressError> {
+    z.decompress(rest, &mut [0], FlushDecompress::None)
+}
+
 fn inflate_from(
     z: &mut Decompress,
     input: &[u8],
@@ -160,11 +119,8 @@ fn inflate_from(
             .ok()
             .and_then(|used| input.get(used..))
             .ok_or(ZlibError::Invariant)?;
-        // It writes into `out`'s spare room and lengthens it by what it made: nothing is
-        // zeroed first.
         let status = if out.len() == size {
-            // The trailer may still be unread. Catch an excess byte without growing the output.
-            z.decompress(rest, &mut [0], FlushDecompress::None)
+            read_on_with_room_for_one_byte_too_many(z, rest)
         } else {
             z.decompress_vec(rest, &mut out, FlushDecompress::None)
         }
@@ -186,37 +142,19 @@ fn inflate_from(
         }
 
         if made == out.capacity() && made < size {
-            // The output is full and the stream goes on: give it twice the room, up to `room`.
             reserve(&mut out, room.min(made.saturating_mul(2)))?;
         } else if (z.total_in(), z.total_out()) == before {
-            // There is room for output and none was made: the input has run out.
             return Err(ZlibError::Truncated);
         }
     }
 }
 
-/// The bytes [`measure`] inflates into at a time, on the stack: deflate's window, so each call
-/// can make as much as one back-reference copies.
 const SCRATCH: usize = 32 << 10;
 
-/// Checks that the zlib stream at the start of `input` makes exactly `size` bytes, as
-/// [`inflate`] does, and returns how many bytes of `input` it took; but keeps none of what it
-/// makes. The output goes through a buffer of 32 KiB on the stack, overwritten at each call, so
-/// a stream of any size costs the same memory: a pack's first pass learns where each whole entry
-/// ends without holding the object.
-///
-/// It reads the same input as [`inflate`] and stops where it does, at byte `size + 1` of output,
-/// so it fails where [`inflate`] does, with the same error.
-///
-/// # Errors
-///
-/// As [`inflate`]'s, but for [`ZlibError::OutOfMemory`], which it never returns: it allocates
-/// nothing but `flate2`'s fixed working memory.
 pub fn measure(input: &[u8], size: usize) -> Result<usize, ZlibError> {
     measure_chunks(&mut Decompress::new(true), input, size, |_| Ok(()))
 }
 
-/// As `measure`, copying the start of the output into `head`.
 pub(crate) fn measure_head(
     z: &mut Decompress,
     input: &[u8],
@@ -234,7 +172,6 @@ pub(crate) fn measure_head(
     })
 }
 
-/// As `measure`, visiting the chunks of output while they are in the scratch buffer.
 pub(crate) fn measure_chunks(
     z: &mut Decompress,
     input: &[u8],
@@ -243,8 +180,6 @@ pub(crate) fn measure_chunks(
 ) -> Result<usize, ZlibError> {
     z.reset(true);
     let mut scratch = [0u8; SCRATCH];
-    // One byte more than `size`, as in `inflate`: a stream that makes too much is caught by
-    // having made that byte. A `u64`, as zlib counts its output, holds it whatever `size` is.
     let size_out = u64::try_from(size).map_err(|_| ZlibError::Invariant)?;
     let room = size_out.checked_add(1).ok_or(ZlibError::Invariant)?;
 
@@ -254,8 +189,6 @@ pub(crate) fn measure_chunks(
             .ok()
             .and_then(|used| input.get(used..))
             .ok_or(ZlibError::Invariant)?;
-        // What is left of the room, at most the scratch buffer: at least 1, since `made` is at
-        // most `size` here.
         let left = room.checked_sub(before.1).ok_or(ZlibError::Invariant)?;
         let len = usize::try_from(left).map_or(SCRATCH, |left| left.min(SCRATCH));
         let out = scratch.get_mut(..len).ok_or(ZlibError::Invariant)?;
@@ -284,18 +217,18 @@ pub(crate) fn measure_chunks(
             return usize::try_from(z.total_in()).map_err(|_| ZlibError::Invariant);
         }
 
-        // Nothing read and nothing made, with room to make at least a byte: the input has run
-        // out. Otherwise the next call goes on, overwriting the buffer.
         if (z.total_in(), made) == before {
             return Err(ZlibError::Truncated);
         }
     }
 }
 
-/// Inflates the start of the zlib stream `input` into `out` until `out` is full, the stream
-/// ends, or the input runs out. Returns how many bytes it made, and whether the input ran out
-/// first. It allocates nothing but `flate2`'s fixed working memory.
-pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<(usize, bool), ZlibError> {
+pub(crate) struct Start {
+    pub(crate) made: usize,
+    pub(crate) input_ran_out: bool,
+}
+
+pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<Start, ZlibError> {
     let mut z = Decompress::new(true);
 
     loop {
@@ -314,33 +247,28 @@ pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<(usize, bool
         let made = usize::try_from(z.total_out()).map_err(|_| ZlibError::Invariant)?;
 
         if status == Status::StreamEnd || made == out.len() {
-            return Ok((made, false));
+            return Ok(Start {
+                made,
+                input_ran_out: false,
+            });
         }
 
         if (z.total_in(), z.total_out()) == before {
-            return Ok((made, true));
+            return Ok(Start {
+                made,
+                input_ran_out: true,
+            });
         }
     }
 }
 
-/// Gives `out` room for `len` bytes in all. The room is reserved exactly, not doubled as a
-/// `Vec` grows by itself, so an object of 1.5 MiB is not handed on in 2 MiB; and an allocation
-/// that fails is an error, not an abort.
 fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), ZlibError> {
     out.try_reserve_exact(len.saturating_sub(out.len()))
         .map_err(|_| ZlibError::OutOfMemory { size: len })
 }
 
-/// The level [`deflate`] compresses at. `flate2`'s pure-Rust backend at level 1 stores about a
-/// tenth more than zlib's level 1 for the same objects; at level
-/// 2 slightly less, for about a third more time deflating. A store keeps these bodies and sends
-/// them on in every fetch, so the smaller is worth the time.
 const LEVEL: u32 = 2;
 
-/// The most `len` bytes deflate to, as zlib's `compressBound` reckons it: the bytes, five more
-/// for each 16 KiB stored block that holds them, and the stream's header and checksum. `None`
-/// past the address space. `flate2`'s backend writes a stored block where a compressed one would
-/// be larger, so it stays within this too.
 pub(crate) fn deflate_bound(len: usize) -> Option<usize> {
     len.checked_add(len >> 12)?
         .checked_add(len >> 14)?
@@ -348,16 +276,6 @@ pub(crate) fn deflate_bound(len: usize) -> Option<usize> {
         .checked_add(13)
 }
 
-/// Compresses `data` at level 2 (`LEVEL`) into one allocation of `deflate_bound` of its
-/// length, reserved at once and written once: the stream is never moved to a larger allocation
-/// as it grows, so what it costs is that bound, not twice the output. Should the encoder ever
-/// need more, which no known input makes it, the output grows by the bound of what is left of
-/// `data`; a test reaches that growth by reserving less at first (`deflate_into`).
-///
-/// # Errors
-///
-/// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory, and
-/// [`ZlibError::OutOfMemory`] if the output cannot be held.
 pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
     deflate_with(&mut compressor(), data)
 }
@@ -372,8 +290,6 @@ pub(crate) fn deflate_with(z: &mut Compress, data: &[u8]) -> Result<Vec<u8>, Zli
     deflate_into(z, data, bound)
 }
 
-/// [`deflate`], reserving `first` bytes for the output at first: [`deflate`] reserves the bound,
-/// which no input outgrows, and a test reserves less, to reach the growth that follows.
 fn deflate_into(z: &mut Compress, data: &[u8], first: usize) -> Result<Vec<u8>, ZlibError> {
     z.reset();
     let mut out = Vec::new();
@@ -387,7 +303,6 @@ fn deflate_into(z: &mut Compress, data: &[u8], first: usize) -> Result<Vec<u8>, 
             .ok()
             .and_then(|used| data.get(used..))
             .ok_or(ZlibError::Invariant)?;
-        // It writes into `out`'s spare room and lengthens it by what it made.
         let status = z
             .compress_vec(rest, &mut out, FlushCompress::Finish)
             .map_err(|_| ZlibError::Deflate)?;
@@ -405,7 +320,6 @@ fn deflate_into(z: &mut Compress, data: &[u8], first: usize) -> Result<Vec<u8>, 
 
             reserve(&mut out, more)?;
         } else if (z.total_in(), z.total_out()) == before {
-            // There is room for output and the encoder made none: it is stuck.
             return Err(ZlibError::Deflate);
         }
     }
@@ -413,7 +327,6 @@ fn deflate_into(z: &mut Compress, data: &[u8], first: usize) -> Result<Vec<u8>, 
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,
@@ -439,8 +352,6 @@ mod tests {
 
     #[test]
     fn deflates_into_one_allocation_of_its_bound_that_no_input_outgrows() {
-        // Bytes no compressor shrinks, from a fixed sequence, at every length to 600 and at
-        // lengths that end blocks; and runs a compressor shrinks.
         let mut seed = 7u64;
         let noise: Vec<u8> = (0..(1 << 20) + 300)
             .map(|_| {
@@ -462,14 +373,12 @@ mod tests {
             }
         }
 
-        // The bound is zlib's compressBound: 1 MiB is 1 MiB, 256, 64 and 13 bytes.
         assert_eq!(deflate_bound(1 << 20), Some((1 << 20) + 256 + 64 + 13));
         assert_eq!(deflate_bound(usize::MAX), None);
     }
 
     #[test]
     fn grows_its_output_past_a_first_reservation_too_small_into_the_stream_one_allocation_makes() {
-        // Bytes no compressor shrinks, from a fixed sequence, and a run a compressor shrinks.
         let mut x = 1u32;
         let noise: Vec<u8> = (0..100_000)
             .map(|_| {
@@ -510,7 +419,6 @@ mod tests {
 
     #[test]
     fn deflates_at_level_2_smaller_than_at_level_1() {
-        // Text of the kind git stores: lines that repeat with a counter in them.
         let text: Vec<u8> = (0..20_000)
             .flat_map(|i| format!("line {i}: the quick brown fox, {}\n", i % 97).into_bytes())
             .collect();

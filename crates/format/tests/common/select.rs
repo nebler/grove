@@ -1,7 +1,3 @@
-//! A store that answers `walk::Select` and `walk::Plan` as `packages/store/src/db.ts` answers
-//! select.ts and send.ts: each ask with the lookup it names, from a map of objects. Its own
-//! objects are built by hand here, or are what real git made.
-
 use super::Objects;
 use grove_format::object::{Entry as TreeEntry, ObjectId, ObjectType, encode_tree, hash};
 use grove_format::walk::{
@@ -14,7 +10,6 @@ pub(crate) const NO_LIMIT: Limits = Limits {
     max_bytes: usize::MAX,
 };
 
-/// What a selection asked for, step by step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Asked {
     Look(Vec<ObjectId>),
@@ -26,7 +21,6 @@ pub(crate) enum Asked {
 }
 
 impl Asked {
-    /// The ids asked about, each to be answered; none for a page's ask.
     pub(crate) fn ids(&self) -> &[ObjectId] {
         match self {
             Self::Look(ids)
@@ -39,7 +33,6 @@ impl Asked {
     }
 }
 
-/// A finished selection: what it asked, what it sends and what it found the client has.
 pub(crate) struct Selected {
     pub(crate) asked: Vec<Asked>,
     pub(crate) selected: Vec<ObjectId>,
@@ -47,8 +40,6 @@ pub(crate) struct Selected {
     pub(crate) select: Select,
 }
 
-/// A made plan: the ids whose bases it asked for, ask by ask, its entries in order, and its
-/// counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Planned {
     pub(crate) asked: Vec<Vec<ObjectId>>,
@@ -60,16 +51,10 @@ pub(crate) struct Planned {
 #[derive(Default)]
 pub(crate) struct Store {
     pub(crate) objects: Objects,
-    /// The tag refs' ids, in the refs' order.
     pub(crate) tag_refs: Vec<ObjectId>,
-    /// The base each object stored as a delta was stored against.
     pub(crate) bases: BTreeMap<ObjectId, ObjectId>,
-    /// Whether a step's ids are answered in the order of the ids, as SQLite returns the rows
-    /// of an `IN` over its key, rather than in the order handed out.
     pub(crate) by_id: bool,
-    /// How many ids an expansion's pages hold, the last with the rest; 0 for one page.
     pub(crate) page: usize,
-    /// The most bytes a selection driven here held after any call, error or not.
     pub(crate) peak: Cell<usize>,
 }
 
@@ -85,7 +70,6 @@ impl Store {
         self.put(ObjectType::Blob, data.as_bytes().to_vec())
     }
 
-    /// A tree of `entries`, sorted as git sorts them.
     pub(crate) fn tree(&mut self, entries: &[(&str, &str, ObjectId)]) -> ObjectId {
         let entries: Vec<TreeEntry<'_>> = entries
             .iter()
@@ -99,7 +83,6 @@ impl Store {
         self.put(ObjectType::Tree, encode_tree(&entries).unwrap())
     }
 
-    /// A commit of `tree` and `parents`, made at `time`.
     pub(crate) fn commit(&mut self, tree: ObjectId, parents: &[ObjectId], time: u64) -> ObjectId {
         let parents: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
         let body = format!(
@@ -109,7 +92,6 @@ impl Store {
         self.put(ObjectType::Commit, body.into_bytes())
     }
 
-    /// An annotated tag of `object`, which it says is a `kind`.
     pub(crate) fn tag(&mut self, object: ObjectId, kind: ObjectType, name: &str) -> ObjectId {
         let body = format!(
             "object {object}\ntype {}\ntag {name}\ntagger t <t> 1 +0000\n\nm\n",
@@ -119,8 +101,6 @@ impl Store {
         self.put(ObjectType::Tag, body.into_bytes())
     }
 
-    /// The selection of what `wants` reach beyond `common`, answered at once, a step's ids in
-    /// the order handed out.
     pub(crate) fn select(
         &self,
         wants: &[ObjectId],
@@ -175,15 +155,12 @@ impl Store {
         })
     }
 
-    /// Notes what `select` holds, and hands on `r`.
     fn noted<T>(&self, select: &Select, r: Result<T, WalkError>) -> Result<T, WalkError> {
         self.peak.set(self.peak.get().max(select.bytes()));
 
         r
     }
 
-    /// Answers `ask`: each id with what its lookup finds, a step's ids in the order handed out
-    /// or of the ids; an expansion and the tag refs with their pages.
     fn answer(&self, select: &mut Select, ask: &Asked) -> Result<(), WalkError> {
         match ask {
             Asked::TagRefs => {
@@ -228,35 +205,26 @@ impl Store {
         }
     }
 
-    /// What the lookup of `ask` finds of `id`.
     pub(crate) fn found(&self, ask: &Asked, id: &ObjectId) -> Found<'_> {
         let Some((kind, body)) = self.objects.get(id) else {
             return Found::Missing;
         };
 
         match (ask, kind) {
-            // lookUp, then objects of the commits and tags.
             (Asked::Look(_), ObjectType::Commit) => Found::Body(Read::Commit, body),
             (Asked::Look(_), ObjectType::Tag) => Found::Body(Read::Tag, body),
             (Asked::Look(_), ObjectType::Tree | ObjectType::Blob) => Found::Unread(*kind),
-            // lookUpOfType(.., "commit"), then objects.
             (Asked::Commits(_), ObjectType::Commit) => Found::Body(Read::Commit, body),
-            // lookUp, then objects for every type except blobs.
             (Asked::Trees(_), ObjectType::Tree) => Found::Body(Read::Tree, body),
             (Asked::Trees(_), ObjectType::Commit) => Found::Body(Read::Commit, body),
             (Asked::Trees(_), ObjectType::Tag) => Found::Body(Read::Tag, body),
             (Asked::Trees(_), ObjectType::Blob) => Found::Unread(ObjectType::Blob),
-            // lookUpOfType(.., "tag"), then objects.
             (Asked::Tags(_), ObjectType::Tag) => Found::Body(Read::Tag, body),
             (Asked::Commits(_), _) | (Asked::Tags(_), _) => Found::Missing,
             (Asked::Expand(_) | Asked::TagRefs, _) => panic!("no ids to answer for {ask:?}"),
         }
     }
 
-    /// What `d.ancestors` gives: `ids` as they are, then the parents of each commit, breadth
-    /// first, each once, whether stored or not (the parents index names them). As SQLite
-    /// walks its recursive query: a queue, each row's parents in the index's order, which is
-    /// the parents' ids'.
     pub(crate) fn ancestors(&self, ids: &[ObjectId]) -> Vec<ObjectId> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -277,7 +245,6 @@ impl Store {
         out
     }
 
-    /// The parents the commit `id` names; none for any other object.
     pub(crate) fn parents(&self, id: &ObjectId) -> Vec<ObjectId> {
         match self.objects.get(id) {
             Some((ObjectType::Commit, body)) => std::str::from_utf8(body)
@@ -291,7 +258,6 @@ impl Store {
         }
     }
 
-    /// The plan of `select`'s pack, its bases answered from `bases`, a step's ids at once.
     pub(crate) fn plan(&self, select: Select, thin: bool) -> Result<Planned, WalkError> {
         let mut plan = select.plan(thin)?;
 
@@ -317,7 +283,6 @@ impl Store {
         })
     }
 
-    /// Answers every base `plan` asks for, `max_ids` at a time; what it asked, ask by ask.
     pub(crate) fn plan_bases(
         &self,
         plan: &mut Plan,

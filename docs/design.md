@@ -43,6 +43,12 @@ the walk stops there. Every ref move goes through `moveRefs` (`refs.ts`): pushes
 file API's `commit`, a clone's refs and a seal. Reads by id see only objects out of quarantine. A
 fetch refuses a want that is in quarantine and sends what the want reaches; after a gc that crashed,
 that can include an object still in quarantine (Known limits).
+The check settles a tree's `.gitmodules` or `.gitattributes` problem ahead of any below the tree,
+and refuses an object found below itself (ids that are not their bodies' hashes), since calling
+it whole could hide a problem past it. A special file's answer says what the store is to keep in
+one of three shapes (nothing new, no problem, the problem), so a driver that writes a row for
+every answer cannot write "no problem" over a problem it kept: that is how a bad `.gitmodules`
+pushed in two steps once landed unread.
 *Tests:* "refuses exactly the branches whose history git fsck --strict finds broken"
 (`test/bindings/check-walk.test.ts`), `checked.test.ts`, "agrees with git on 50 commits, tags and
 trees" (`fsck.test.ts`) and "agrees with git on every spelling of .git, .gitmodules and
@@ -160,6 +166,14 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
    each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query for the
    objects and one for the deltas bring the small ones' bytes, the larger are read 8 MiB a query.
+   A selection sends more or fails, never less than the wants reach and the common commits do
+   not: its walk of the wants stops only at a commit a common commit reaches, the commit-time
+   cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
+   commit or tag of the wants' history, an object the wants reach that is missing, an id trees
+   name both as a file and as a directory) refuses the fetch; what it only uses to send less
+   (a commit at the border of what the client has, or a tree of the client's, that is missing or
+   is not what its name says) makes it send more instead. A tag include-tag might add whose
+   header does not parse is left out, and the fetch goes on.
 
 **Fork**
 1. `forkRepo` (grove-artifacts `flows.ts`) records the make in the namespace: a new incarnation id
@@ -252,6 +266,40 @@ MEMORY_LIMIT in grove-artifacts); a
 `.gitmodules` 1 MiB and sent delta chains 50 deep. The default gc lock wait is 15 s. Rivet uses 1 s
 until 60 deferrals since the last successful gc. A pack goes unread for at most 30 s before it is
 aborted.
+
+### The core's limits, and git's
+
+The Rust core takes what git takes and refuses what git refuses, so most of its constants are
+git's: a pkt-line of at most 65,520 bytes as git writes it and 65,523 as `upload-pack` and
+`receive-pack` read it; side-band packets of 65,520 (`LARGE_PACKET_MAX`) or 1,000
+(`DEFAULT_PACKET_MAX`); from 65,536 `ref-prefix` arguments on, every ref listed
+(`TOO_MANY_PREFIXES`); a ref name of at most 4,096 bytes, Linux's `PATH_MAX`, since git keeps a
+ref as a file; a tree entry's name of at most 4,096 (`max_tree_entry_len`); a `.gitattributes`
+line under 2,048 bytes and a file of at most 100 MiB (`ATTR_MAX_LINE_LENGTH`,
+`ATTR_MAX_FILE_SIZE`); a delta of at least 4 bytes (`DELTA_SIZE_MIN`); a sent delta chain of at
+most 50 (`pack.depth`); and a tag chain of 100. A pack entry's header may take 9 bytes, the most
+git's object reader (`unpack_object_header_buffer`) reads back, though `index-pack` takes more;
+an ofs-delta's distance 8, which already reach past 2^49; a delta's size 10, so that its two
+sizes fit the 20 bytes `get_size_from_delta` reads.
+
+What a pusher names cannot choose the core's cost: maps keyed by an id are `BTreeMap`s or the
+walks' `IdMap`, never a `HashMap`, so lookups stay logarithmic whatever the ids. A walk's records
+are packed small because a push names each object once a name: a check's node is 44 bytes and a
+name 4, whose top two bits hold the type, so it names at most 2^30 nodes, 44 GiB of them, past
+any limit a host sets. After its first pass the pack reader has spent at most 88 bytes an entry
+of its own (56 to index it and 32 to file a delta under its base). Its steps add 4 bytes for a
+delta ready to resolve and 20 for a base the caller lacked, in vectors that keep their room and
+at most double it, so at most 48 bytes a delta, beside a first room of 96.
+No error the core gives repeats a name, a mode or a value from the object it refuses, only
+what is wrong and where, so an error is never as large as the object. A `usize` is at most 64
+bits on every target Rust has, so the core widens one to a `u64` with
+`as`, and never narrows one that way.
+
+The core deflates what a delta makes at level 2: `flate2`'s pure-Rust backend at level 1 stores
+about a tenth more than zlib's level 1, at level 2 slightly less, for a third more time, and a
+store sends these bodies in every fetch. It inflates an object whose size a pack claims into at
+most 1 MiB before the stream shows it makes more, so a claimed size costs nothing until the
+bytes are there.
 
 ### Process admission budget
 

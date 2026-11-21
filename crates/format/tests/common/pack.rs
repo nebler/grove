@@ -1,11 +1,9 @@
-//! Builds pack fixtures for readers and graph walks without requiring git.
 #![allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 
 use grove_format::object::{ObjectId, ObjectType};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
-/// A whole object or delta with its borrowed compressed bytes.
 #[derive(Clone, Copy)]
 pub(crate) enum Entry<'a> {
     Whole {

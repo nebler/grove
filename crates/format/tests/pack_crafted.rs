@@ -1,7 +1,3 @@
-//! Reads hand-built pack fixtures, including malformed entries git would never write. The tests need no git and also run with a 32-bit `usize`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -40,7 +36,6 @@ fn refuses_a_header_over_the_per_file_limit_before_inflating_anything() {
         max_object_bytes: 32 << 20,
         ..NO_LIMITS
     };
-    // 4 GB claimed, and a stream of 2 bytes: refused for the claim, not the stream.
     let pack = lying_pack(4_000_000_000, b"hi");
 
     assert_eq!(
@@ -73,7 +68,6 @@ fn resolves_8000_ref_deltas_in_a_chain_each_right_after_its_base_whatever_their_
     }];
 
     for i in 1..zs.len() {
-        // The delta's size is its own, as git's header says.
         let size = append_delta(i, b"y").len();
 
         entries.push(Entry::Delta {
@@ -101,7 +95,6 @@ fn asks_for_the_base_a_chain_of_deltas_starts_from_and_refuses_it_if_missing() {
     let [a_id, b_id, c_id] = [&a, &b, &c].map(|data| hash(ObjectType::Blob, data));
     let (b_delta, c_delta) = (append_delta(1, b"y"), append_delta(2, b"y"));
     let (b_z, c_z) = (deflate(&b_delta).unwrap(), deflate(&c_delta).unwrap());
-    // b is a delta of a, which is not in the pack; c is a delta of b.
     let pack = write_pack(
         &[
             Entry::Delta {
@@ -148,7 +141,6 @@ fn refuses_deltas_of_each_other() {
         },
     ];
 
-    // Neither base is ever made: each is asked for outside, and nobody has them.
     assert_eq!(
         read(&write_pack(&cycle, false)).err(),
         Some(ReadError::MissingBase(e))
@@ -170,12 +162,9 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
 
     body.truncate(body.len() - 20);
     body[11] = 2;
-    // An ofs-delta whose base is 1 byte after the blob's start: inside it, where no entry
-    // starts.
     body.extend([0x60 | delta.len() as u8, (body.len() - 13) as u8]);
     body.extend(&z);
 
-    // The delta starts after the header, the blob's 1-byte entry header and its stream.
     assert_eq!(
         read(&signed(&body)).err(),
         Some(ReadError::Unresolved {
@@ -187,7 +176,6 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
 
 #[test]
 fn refuses_delta_bases_over_128_mib_held_at_once() {
-    // 5 blobs of 30 MiB, then a delta of each: all 5 wait to be held at once.
     let size = 30 << 20;
     let blob = deflate(&vec![0; size]).unwrap();
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
@@ -213,10 +201,8 @@ fn refuses_delta_bases_over_128_mib_held_at_once() {
         });
     }
 
-    // Written as ofs-deltas: the 5 blobs are the same object, but at 5 offsets.
     let pack = write_pack(&entries, true);
 
-    // The fifth blob is the one too many: each entry is a 4-byte header and the stream.
     let fifth = 12 + 4 * (4 + blob.len());
 
     assert_eq!(BASE_BYTES, 128 << 20);
@@ -240,8 +226,6 @@ fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
     assert_eq!(reader.next(&pack), Err(ReadError::MissingBase(blobs[0].0)));
 }
 
-/// A thin pack of three ref-deltas, each making "x" from its own 1 MiB base outside the pack,
-/// and those bases. The first pass charges each delta 6 bytes and its result 1: 21 in all.
 fn three_deltas_on_1_mib_bases() -> (Vec<u8>, Objects) {
     let size = 1 << 20;
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
@@ -274,7 +258,6 @@ fn counts_the_bases_the_caller_gives_against_the_same_budget() {
         ..NO_LIMITS
     };
 
-    // The first base asked for, the first delta's, goes over.
     let first = *bases.keys().next().unwrap();
 
     assert_eq!(
@@ -288,8 +271,6 @@ fn counts_the_bases_the_caller_gives_against_the_same_budget() {
     assert_eq!(Reader::new(&pack, NO_LIMITS).unwrap().charged(), 21);
 }
 
-/// A blob of `size` copies of `byte`, its zlib stream, and a delta on it that makes "x": the
-/// delta's size and its zlib stream.
 fn blob_and_delta(size: usize, byte: u8) -> (Vec<u8>, Vec<u8>, (usize, Vec<u8>)) {
     let data = vec![byte; size];
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
@@ -298,7 +279,6 @@ fn blob_and_delta(size: usize, byte: u8) -> (Vec<u8>, Vec<u8>, (usize, Vec<u8>))
     (data, z, (delta.len(), delta_z))
 }
 
-/// The limits with only `max_base_bytes` set.
 fn base_bound(max_base_bytes: usize) -> Limits {
     Limits {
         max_base_bytes,
@@ -342,8 +322,6 @@ fn holds_a_base_exactly_at_the_bound_and_refuses_one_byte_more() {
 fn holds_and_counts_a_base_once_for_each_way_it_is_named() {
     let (data, z, delta) = blob_and_delta(1000, 0);
     let id = hash(ObjectType::Blob, &data);
-    // The writer knows the blob by a made-up id, so the delta on it by that id is an ofs-delta
-    // and the one on its real id a ref-delta.
     let made_up = ObjectId([1; 20]);
     let delta_on = |base| Entry::Delta {
         id: ObjectId::ZERO,
@@ -386,8 +364,6 @@ fn holds_an_entry_the_pack_holds_twice_once_and_releases_it_once() {
         size: delta.0,
         z: &delta.1,
     };
-    // Ref-deltas on x's id, after x twice; then y and a delta on it, which fits only if x was
-    // released, and released once (twice would wrap the count of bytes held).
     let pack = write_pack(
         &[
             whole(x_id, &x_z),
@@ -405,8 +381,6 @@ fn holds_an_entry_the_pack_holds_twice_once_and_releases_it_once() {
 
 #[test]
 fn releases_each_base_after_its_last_delta() {
-    // 12 blobs of 30 MiB, each followed by a delta on it: 360 MiB of bases in all, but one at
-    // a time.
     let size = 30 << 20;
     let (_, z, delta) = blob_and_delta(size, 0);
     let mut entries = Vec::new();
@@ -450,7 +424,6 @@ fn refuses_a_base_that_is_not_the_object_asked_for() {
     });
 
     assert_eq!(reader.next(&pack), Ok(Step::NeedBase(blobs[0].0)));
-    // The answer says so at once, and the read stays failed.
     assert_eq!(reader.give_base(wrong.0, &wrong.1).err(), error);
     assert_eq!(reader.next(&pack).err(), error);
 }
@@ -488,7 +461,6 @@ fn returns_the_same_error_after_an_error_and_done_after_done() {
 
     assert_eq!(failed.next(&pack).err(), error);
     assert_eq!(failed.next(&pack).err(), error);
-    // An answer after the error gives the error too.
     assert_eq!(failed.no_base().err(), error);
 
     let mut done = Reader::new(&[], NO_LIMITS).unwrap();
@@ -512,12 +484,10 @@ fn refuses_an_answer_when_no_base_was_asked_for() {
 
 #[test]
 fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with_nothing() {
-    // `printf x | git hash-object --stdin`, and the same of "xy".
     let x = ObjectId::from_hex(b"c1b0730e0133447badcfd47fd144e254807b06e1").unwrap();
     let xy = ObjectId::from_hex(b"a08fd8b55a60a839ea1f498332a5db899a07dc99").unwrap();
     let blob_z = deflate(b"x").unwrap();
     let to_xy = append_delta(1, b"y");
-    // A copy of the base's one byte: the result is the base again.
     let to_x = [1, 1, 0x90, 1];
     let (to_xy_z, to_x_z) = (deflate(&to_xy).unwrap(), deflate(&to_x).unwrap());
     let delta = |id, delta: &[u8], z| Entry::Delta {
@@ -538,8 +508,6 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
     );
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
     let steps: Vec<_> = (0..4).map(|_| reader.next(&pack).unwrap()).collect();
-    // Where each stream is: after the 12-byte header, the blob's 1-byte entry header; after
-    // the blob's stream, each delta's 1-byte header and its 1-byte distance back.
     let blob_at = 13..13 + blob_z.len();
     let to_xy_at = blob_at.end + 2..blob_at.end + 2 + to_xy_z.len();
     let object = |id, data: &[u8], encoding| {
@@ -568,13 +536,10 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
             Step::Done(3),
         ]
     );
-    // The ranges are of the pack's own bytes: the streams as they were written.
     assert_eq!(pack[blob_at], blob_z);
     assert_eq!(pack[to_xy_at], to_xy_z);
 }
 
-/// A pack of the blob "x" and `deltas` ref-deltas on it, each claiming a result of 2^55
-/// bytes; and where the first delta starts, and how long each is.
 #[cfg(target_pointer_width = "64")]
 fn deltas_claiming_2_to_the_55(deltas: usize) -> (Vec<u8>, usize, usize) {
     let blob = deflate(b"x").unwrap();
@@ -595,8 +560,6 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> (Vec<u8>, usize, usize) {
         z: &delta_z,
     }));
 
-    // After the pack's header, the blob's 1-byte header and its stream; each delta a 1-byte
-    // header, its base's 20 bytes and its stream.
     (
         write_pack(&entries, false),
         13 + blob.len(),
@@ -604,13 +567,9 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> (Vec<u8>, usize, usize) {
     )
 }
 
-// On 32 bits no `usize` holds 2^55, so each claim is refused as over the per-file limit
-// before the count or an allocation is reached.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
-    // 600 claims of 2^55 come to more than a u64 holds: the count is checked, not wrapped. The
-    // 512th makes 2^64.
     let (pack, first, each) = deltas_claiming_2_to_the_55(600);
 
     assert_eq!(
@@ -621,8 +580,6 @@ fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() 
         })
     );
 
-    // Three pass the first pass; then no allocator holds what the first one makes. That is the
-    // host's memory, not a malformed pack: the error is the reader's own, not a delta's.
     let (pack, first, _) = deltas_claiming_2_to_the_55(3);
 
     assert_eq!(
@@ -656,8 +613,6 @@ fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
         ],
         true,
     );
-    // What the read costs: the blob's 1 byte; the delta's 7 (base size 1, result size 2, a copy
-    // of 3 bytes, an insert of 1 and its "y"); and the 2 bytes the delta makes.
     assert_eq!(delta.len(), 7);
     let at = Limits {
         max_pack_bytes: pack.len(),
@@ -723,7 +678,6 @@ fn writes_a_delta_on_an_earlier_base_as_ofs_or_ref_and_reads_it_back_as_written(
         });
     }
 
-    // The second entry's header: after the pack's 12 bytes, the blob's 1 and its stream.
     for (ofs, entry_type) in [(true, 6), (false, 7)] {
         let pack = write_pack(&entries, ofs);
         let read = read_all(&pack, &BTreeMap::new(), NO_LIMITS).unwrap();
@@ -738,4 +692,50 @@ fn writes_a_delta_on_an_earlier_base_as_ofs_or_ref_and_reads_it_back_as_written(
             assert_eq!((&o.data, o.delta()), (data, delta), "ofs {ofs}, blob {i}");
         }
     }
+}
+
+#[test]
+fn a_caller_stores_each_object_and_answers_a_thin_packs_base_from_its_store() {
+    use grove_format::object::{ObjectType, hash};
+    use grove_format::pack::{BASE_BYTES, Limits, Reader, Step};
+    use sha1::{Digest, Sha1};
+    use std::collections::BTreeMap;
+
+    let hello = hash(ObjectType::Blob, b"hello");
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x01\x7c".to_vec();
+
+    pack.extend(hello.0);
+    pack.extend(grove_format::zlib::deflate(&delta).unwrap());
+    pack.extend(Sha1::digest(&pack));
+
+    let limits = Limits {
+        max_pack_bytes: 1 << 30,
+        max_object_bytes: 32 << 20,
+        max_objects: 100_000,
+        max_total_bytes: 1 << 30,
+        max_base_bytes: BASE_BYTES,
+    };
+    let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
+    let mut reader = Reader::new(&pack, limits).unwrap();
+
+    loop {
+        match reader.next(&pack).unwrap() {
+            Step::Object(object) => {
+                store.insert(object.id, (object.kind, object.data));
+            }
+            Step::NeedBase(id) => match store.get(&id) {
+                Some((kind, data)) => reader.give_base(*kind, data).unwrap(),
+                None => reader.no_base().unwrap(),
+            },
+            Step::Done(_) => break,
+        }
+    }
+
+    let id = hash(ObjectType::Blob, b"hello, world");
+
+    assert_eq!(
+        store.get(&id),
+        Some(&(ObjectType::Blob, b"hello, world".to_vec()))
+    );
 }

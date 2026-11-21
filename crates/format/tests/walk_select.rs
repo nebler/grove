@@ -1,10 +1,3 @@
-//! `walk::Select` over histories built by hand, answered as `packages/store/src/db.ts`
-//! answers select.ts: what it asks, in what order, what it sends and what it finds the client
-//! has, and every refusal. Repositories real git made, with git as the judge, are in
-//! `walk_select_git.rs`; the plan of the pack is in `walk_plan.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -27,8 +20,6 @@ use std::collections::BTreeSet;
 const DIR: &str = "40000";
 const FILE: &str = "100644";
 
-/// `main` is C3, C2, C1 (times 3, 2, 1); trees T3, T2, T1 each hold blob A as `a` and their
-/// own blob as `b`.
 struct Line {
     store: Store,
     c: [ObjectId; 3],
@@ -137,7 +128,6 @@ fn answers_in_any_order_make_the_same_selection() {
     let mut select = Select::new(&[l.c[2]], &[l.c[0]], false, NO_LIMIT).unwrap();
     let mut out: Vec<(Asked, ObjectId)> = Vec::new();
 
-    // Nothing is answered until the selection waits; then the last handed out first.
     loop {
         let ask = match select.step(1).unwrap() {
             SelectStep::Done => break,
@@ -165,8 +155,6 @@ fn answers_in_any_order_make_the_same_selection() {
     );
 }
 
-/// The wants are W, Y, Z (times 100 each, W the newest: its parent Y, then Z); the client's
-/// common commit H reaches Y through G1, G2 and G3, all of time `client`.
 fn behind(client: u64) -> (Store, [ObjectId; 3], ObjectId) {
     let mut store = Store::default();
     let blobs = ["z", "y", "w", "h", "g1", "g2", "g3"].map(|d| store.blob(d));
@@ -182,7 +170,6 @@ fn behind(client: u64) -> (Store, [ObjectId; 3], ObjectId) {
     (store, [w, y, z], h)
 }
 
-/// The commits of `selected`, in order.
 fn commits(store: &Store, selected: &[ObjectId]) -> Vec<ObjectId> {
     selected
         .iter()
@@ -191,7 +178,6 @@ fn commits(store: &Store, selected: &[ObjectId]) -> Vec<ObjectId> {
         .collect()
 }
 
-/// The tree of the commit `commit` of `behind`, and the one blob in it.
 fn tree_and_blob(store: &Store, commit: ObjectId) -> (ObjectId, ObjectId) {
     let tree = ObjectId::from_hex(&store.objects[&commit].1[5..45]).unwrap();
     let at = b"100644 f\0".len();
@@ -391,7 +377,6 @@ fn a_tag_ref_whose_object_line_cannot_be_read_is_passed_over() {
     assert_eq!(store.select(&[c], &[], true).unwrap().selected, [c, t]);
 }
 
-/// The error a selection of `wants` beyond `common` in `store` ends with.
 fn refused(store: &Store, wants: &[ObjectId], common: &[ObjectId]) -> WalkError {
     match store.select(wants, common, false) {
         Ok(s) => panic!("selected {:?}", s.selected),
@@ -408,7 +393,6 @@ fn a_commit_or_tree_the_wants_reach_that_is_not_stored_is_absent() {
     let orphan = store.commit(t, &[gone], 1);
     let no_tree = store.commit(gone, &[], 1);
 
-    // A clone: the parents index names the missing parent, and nothing stores it.
     for want in [orphan, no_tree] {
         let e = refused(&store, &[want], &[]);
 
@@ -419,7 +403,6 @@ fn a_commit_or_tree_the_wants_reach_that_is_not_stored_is_absent() {
         );
     }
 
-    // In an incremental fetch too, where no expansion names the parent first.
     let base = store.commit(t, &[], 0);
     let child = store.commit(t, &[base, gone], 2);
 
@@ -472,7 +455,6 @@ fn a_bad_commit_or_tag_the_wants_reach_is_refused() {
     }
 }
 
-/// A selection of the line's C3 beyond C1, stepped once: C1 and C3 out.
 fn begun(l: &Line) -> Select {
     let mut select = Select::new(&[l.c[2]], &[l.c[0]], false, NO_LIMIT).unwrap();
 
@@ -535,7 +517,6 @@ fn a_page_not_asked_for_is_refused() {
     assert_eq!(select.page(Page::Last(&[])), Err(WalkError::UnaskedPage));
     assert_eq!(select.check_unbroken(), Err(WalkError::Broken));
 
-    // A clone's expansion is taken only once it is asked for, and only until its last page.
     let mut clone = Select::new(&[l.c[2]], &[], false, NO_LIMIT).unwrap();
 
     assert_eq!(clone.page(Page::More(&[])), Err(WalkError::UnaskedPage));
@@ -566,9 +547,6 @@ fn what_was_selected_is_said_only_once_done_and_never_after_an_error() {
     assert!(matches!(select.plan(false), Err(WalkError::Broken)));
 }
 
-/// `levels` of two merges each of the two below, every commit of one tree, which names one
-/// subtree twice at each of `depth` levels: 2^levels paths to the first commits and 2^depth to
-/// the blob.
 fn ladder(levels: usize, depth: usize) -> (Store, ObjectId, ObjectId) {
     let mut store = Store::default();
     let f = store.blob("f");
@@ -591,8 +569,6 @@ fn ladder(levels: usize, depth: usize) -> (Store, ObjectId, ObjectId) {
     (store, a, first)
 }
 
-/// The walk's own counter of work, not a count of instructions: it holds the walk to its claim
-/// that each object and name is handled a bounded number of times, whatever the paths.
 #[test]
 fn many_paths_to_the_same_commits_and_trees_cost_work_linear_in_the_graph() {
     let work = |levels: usize, depth: usize, incremental: bool| {
@@ -634,7 +610,6 @@ fn a_limit_too_small_is_too_large_and_one_large_enough_makes_the_same_selection(
             Err(e) => assert_eq!(e, WalkError::TooLarge { max: max_bytes }),
         }
 
-        // Between calls, refused or not, it never held more than the limit.
         assert!(
             store.peak.get() <= max_bytes,
             "{max_bytes}: {}",
@@ -645,7 +620,6 @@ fn a_limit_too_small_is_too_large_and_one_large_enough_makes_the_same_selection(
 
 #[test]
 fn a_clone_holds_under_200_bytes_a_commit_as_it_walks_history_and_under_100_an_object_after() {
-    // 2,000 commits in a line, each of its own tree of one blob: 6,000 objects.
     let mut store = Store::default();
     let mut parents = vec![];
     let mut tip = ObjectId::ZERO;
@@ -703,8 +677,6 @@ fn a_clone_holds_under_200_bytes_a_commit_as_it_walks_history_and_under_100_an_o
     assert!(done < 6000 * 100, "{done}");
 }
 
-/// A commit of a root tree R holding T twice, as a file (`f`) and as a directory (`d`), in
-/// the order `file_first` says (by name); T holds the blob B. The ids: the commit, R, T, B.
 fn twice(store: &mut Store, file_first: bool, time: u64) -> [ObjectId; 4] {
     let b = store.blob("b");
     let t = store.tree(&[(FILE, "child", b)]);
@@ -769,7 +741,6 @@ fn the_clients_side_refuses_an_id_named_both_ways_too() {
 
 #[test]
 fn a_tree_sent_from_or_known_whole_that_a_tree_names_as_a_file_is_refused() {
-    // A wanted tag of T, a tree, and a commit whose tree names T as a file.
     let mut store = Store::default();
     let b = store.blob("b");
     let t = store.tree(&[(FILE, "child", b)]);
@@ -782,7 +753,6 @@ fn a_tree_sent_from_or_known_whole_that_a_tree_names_as_a_file_is_refused() {
         WalkError::FileAndTree { id: t }
     );
 
-    // The client has C1 of tree R1; what is sent names R1 as a file.
     let mut store = Store::default();
     let one = store.blob("1");
     let r1 = store.tree(&[(FILE, "f", one)]);
@@ -798,8 +768,6 @@ fn a_tree_sent_from_or_known_whole_that_a_tree_names_as_a_file_is_refused() {
 
 #[test]
 fn a_missing_commit_the_wants_meet_that_the_clients_walk_reaches_later_is_passed_over() {
-    // W's parent M is not stored. The wants' walk looks M up in its second round; the
-    // client's, from H through G1 and G2 (all newer than W), marks M had in its third.
     let mut store = Store::default();
     let m = ObjectId([0x99; 20]);
     let tree = |store: &mut Store, name: &str| {
@@ -845,8 +813,6 @@ fn a_commit_the_clients_walk_cannot_read_is_refused() {
 
 #[test]
 fn a_border_commit_read_for_its_tree_that_cannot_be_read_is_refused() {
-    // P is the client's and W's parent; it is not found as history is walked, so the border
-    // asks for it again, and gets a body with no tree line.
     let mut store = Store::default();
     let t = store.tree(&[]);
     let p = ObjectId([0x77; 20]);

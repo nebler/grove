@@ -1,8 +1,3 @@
-//! Objects of a small history git made: their ids, trees, commits and tags, read and written
-//! back as git does.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,7 +18,6 @@ use grove_format::object::{
 };
 use grove_format::zlib::{ZlibError, deflate};
 
-/// Two branches merged, a nested tree, an executable, a symlink and an annotated tag.
 fn small_history() -> Git {
     let git = Git::new();
 
@@ -36,8 +30,6 @@ fn small_history() -> Git {
     git.commit("side");
     git.run(&["checkout", "-q", "main"]);
     git.write("run.sh", b"#!/bin/sh\n");
-    // The executable and the symlink are made in git's index, not on disk, so that the tests
-    // build for targets with no Unix file modes.
     git.run(&["add", "-A"]);
     git.run(&["update-index", "--chmod=+x", "run.sh"]);
 
@@ -79,7 +71,6 @@ fn parses_and_re_encodes_every_tree_byte_for_byte_in_gits_order() {
             let mut entries = parse_tree(data).unwrap();
 
             modes.extend(entries.iter().map(|e| e.mode.to_vec()));
-            // Whatever order they are given in, they are written in git's.
             entries.reverse();
             assert_eq!(encode_tree(&entries).unwrap(), *data);
         }
@@ -139,7 +130,6 @@ fn asks_for_more_of_a_tag_whose_stream_spends_its_start_on_empty_blocks() {
     let git = small_history();
     let main = git.id("main");
     let z = deflate(format!("object {main}\ntype commit\ntag v1\n").as_bytes()).unwrap();
-    // Empty stored blocks, each 5 bytes, leave the checksum and the output as they were.
     let padded = [&z[..2], &b"\0\0\0\xff\xff".repeat(52), &z[2..]].concat();
 
     assert_eq!(tag_head(&padded[..256], true), Ok(TagHead::More));
@@ -200,7 +190,6 @@ fn reads_uppercase_hex_in_a_commit_and_a_tag_as_git_does_and_writes_it_lowercase
     );
     let tag_id = write("tag", &tag);
 
-    // git reads both: it walks from the tag through the commit to the tree.
     let walked = git.run(&["rev-list", "--objects", &tag_id.to_hex()]);
 
     assert!(walked.contains(&tree.to_hex()), "{walked}");
@@ -209,7 +198,6 @@ fn reads_uppercase_hex_in_a_commit_and_a_tag_as_git_does_and_writes_it_lowercase
 
     assert_eq!(parsed.tree, tree);
     assert_eq!(tag_target(tag.as_bytes()), Some(commit_id));
-    // The id is kept as 20 bytes, so its case is not: written back, it is lowercase.
     assert_eq!(
         encode_commit(&parsed).unwrap(),
         commit
@@ -223,13 +211,11 @@ fn refuses_the_trees_gits_own_walker_refuses_and_reads_the_rest() {
     let git = Git::new();
     let blob = git.run_with(b"hi", &["hash-object", "-w", "--stdin"]);
     let id = ObjectId::from_hex(blob.as_bytes()).unwrap();
-    // One entry each: its mode and name, and what git's walker and this module make of it.
     let cases: [(&str, Result<(), ObjectError>); 7] = [
         ("abc a", Err(ObjectError::BadMode { offset: 0 })),
         (" a", Err(ObjectError::BadMode { offset: 0 })),
         ("100648 a", Err(ObjectError::BadMode { offset: 0 })),
         ("100644 ", Err(ObjectError::EmptyName { offset: 0 })),
-        // fsck warns of these; the walker reads them.
         ("0100644 a", Ok(())),
         ("040000 d", Ok(())),
         ("100644 a/b", Ok(())),
@@ -248,7 +234,6 @@ fn refuses_the_trees_gits_own_walker_refuses_and_reads_the_rest() {
     }
 }
 
-/// What `git fsck` says of `tree`, written as it is.
 fn fsck_says(git: &Git, tree: &[u8]) -> String {
     let id = git.run_with(
         tree,
@@ -266,16 +251,12 @@ fn fsck_says(git: &Git, tree: &[u8]) -> String {
         .join("\n")
 }
 
-// Found by the fuzzer (the parsers target): a directory's mode written other than "40000" was
-// sorted as a file's.
 #[test]
 fn sorts_a_directory_by_its_modes_type_bits_as_git_does_however_the_mode_is_written() {
     let git = Git::new();
     let blob = git.run_with(b"hi", &["hash-object", "-w", "--stdin"]);
     let empty = git.run_with(b"", &["hash-object", "-t", "tree", "-w", "--stdin"]);
     let [blob, empty] = [blob, empty].map(|hex| ObjectId::from_hex(hex.as_bytes()).unwrap());
-    // git counts a mode a directory by its type bits, 040000, so "a" sorts as "a/", after
-    // "a.txt". The second tree is the one the fuzzer found, its modes 40644 and 10064440644.
     let entry = |mode: &'static [u8], name: &'static [u8], id| Entry { mode, name, id };
     let cases = [
         [
@@ -304,4 +285,11 @@ fn sorts_a_directory_by_its_modes_type_bits_as_git_does_however_the_mode_is_writ
         );
         assert_eq!(parse_tree(&in_gits_order).unwrap(), entries);
     }
+}
+
+#[test]
+fn the_empty_blob_hashes_to_the_id_git_hash_object_gives_it() {
+    let empty = grove_format::object::hash(grove_format::object::ObjectType::Blob, b"");
+
+    assert_eq!(empty.to_hex(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
 }

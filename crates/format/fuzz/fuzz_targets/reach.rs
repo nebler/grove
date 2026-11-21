@@ -1,27 +1,3 @@
-//! Drives `walk::Reach` with answers the fuzzer's bytes choose: over a pool of eight ids, which
-//! ids are targets and refs, how many a step may take, which id handed out is answered next
-//! and with what (missing, whole, unread, spent, a commit, tag or tree naming ids of the pool,
-//! or raw bytes as a body), and answers for ids it may not have handed out. None may panic,
-//! and what it does must hold, checked against a record kept here:
-//!
-//! - an id is handed out once at most, and never more at a time than the step allowed;
-//! - an answer for an id not out is refused as unasked, and one for an id out is not;
-//! - after any error the walk is broken: a step, an answer and `reached` are refused;
-//! - once done, every id handed out is reached; before, `reached` and `ids` are refused;
-//! - once done, `ids` lists the ids reached in id order, those handed out as asked for and
-//!   the rest as only met;
-//! - over everything, once done, every id a body read names to be followed (a commit's tree
-//!   and parents, a tag's object, a tree's directory) was handed out, even one met before as
-//!   a file;
-//! - the walk ends within the steps the input allows: a step that waits has ids out.
-//!
-//! Or, as the first byte chooses, a store of the pool's ids, each missing or an object of a
-//! type with a body naming ids of the pool, walked over everything as gc's driver walks it,
-//! and gc's verdict on each stored object judged by a traversal kept here, which follows what
-//! git follows: nothing it reaches is called dead, nothing it does not reach is kept, and a
-//! stored commit, tree or tag it reaches only as a file is refused, and nothing else.
-//!
-//! This file may panic: a panic here is the fuzzer's finding.
 #![no_main]
 
 use grove_format::object::{Entry, ObjectId, ObjectType, encode_tree};
@@ -35,7 +11,6 @@ fn pool(n: u8) -> ObjectId {
     ObjectId([(n % POOL as u8) + 1; 20])
 }
 
-/// The ids of the pool whose bits are set in `mask`.
 fn picked(mask: u8) -> Vec<ObjectId> {
     (0..POOL as u8)
         .filter(|i| mask & (1 << i) != 0)
@@ -43,7 +18,6 @@ fn picked(mask: u8) -> Vec<ObjectId> {
         .collect()
 }
 
-/// The fuzzer's bytes, one at a time; zero once they run out.
 struct Bytes<'a>(&'a [u8]);
 
 impl<'a> Bytes<'a> {
@@ -64,8 +38,6 @@ impl<'a> Bytes<'a> {
     }
 }
 
-/// The ids `body` makes of `kind` and `mask` names to be followed; none for raw bytes, whose
-/// names are not known here.
 fn followed(kind: u8, mask: u8) -> Vec<ObjectId> {
     match kind % 4 {
         0 => [pool(mask)].into_iter().chain(picked(mask)).collect(),
@@ -75,7 +47,6 @@ fn followed(kind: u8, mask: u8) -> Vec<ObjectId> {
     }
 }
 
-/// A body that names ids of the pool, as `kind` and `mask` say; the read type to answer it as.
 fn body(kind: u8, mask: u8, raw: &[u8]) -> (Read, Vec<u8>) {
     let ids = picked(mask);
 
@@ -104,8 +75,6 @@ fn body(kind: u8, mask: u8, raw: &[u8]) -> (Read, Vec<u8>) {
                 .zip(&names)
                 .enumerate()
                 .map(|(i, (&id, name))| Entry {
-                    // Every fourth a directory (`followed`); among the rest, modes git does
-                    // not write, which are met as files.
                     mode: [
                         &b"40000"[..],
                         b"100644",
@@ -182,7 +151,6 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => return broken(&mut reach),
         }
 
-        // Answer some of what is out, and now and then an id that may not be.
         for _ in 0..bytes.next() % 4 {
             let choice = bytes.next();
             let (id, asked) = if choice & 0x80 != 0 || out.is_empty() {
@@ -222,7 +190,6 @@ fuzz_target!(|data: &[u8]| {
             out.retain(|o| *o != id);
         }
 
-        // Unanswered, the walk would wait for ever: the input has run out.
         if bytes.0.is_empty() {
             break 'walk;
         }
@@ -270,7 +237,6 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
-/// Checks that a walk that returned an error is broken for good.
 fn broken(reach: &mut Reach) {
     let id = pool(0);
 
@@ -282,7 +248,6 @@ fn broken(reach: &mut Reach) {
     assert_eq!(reach.seen(&id), Err(WalkError::Broken));
 }
 
-/// The kinds a stored object of the pool may be, by a byte; `None` for an id not stored.
 fn stored(kind: u8) -> Option<ObjectType> {
     match kind % 5 {
         0 => None,
@@ -293,9 +258,6 @@ fn stored(kind: u8) -> Option<ObjectType> {
     }
 }
 
-/// What an object `body` made of `kind` and `mask` names: (to follow, only met). A tree's
-/// entries are `picked(mask)`, the mode of the `i`th the `i % 8`th of `body`'s: 40000 and
-/// 040000 are directories, 160000 a submodule's commit (nothing), the rest files.
 fn names_of(kind: ObjectType, mask: u8) -> (Vec<ObjectId>, Vec<ObjectId>) {
     match kind {
         ObjectType::Blob => (Vec::new(), Vec::new()),
@@ -316,7 +278,6 @@ fn names_of(kind: ObjectType, mask: u8) -> (Vec<ObjectId>, Vec<ObjectId>) {
     }
 }
 
-/// gc over a store the bytes choose, judged by a traversal of the same store kept here.
 fn marked(bytes: &mut Bytes<'_>) {
     let mut store: Vec<Option<(ObjectType, u8, Read, Vec<u8>)>> = Vec::new();
 
@@ -367,7 +328,6 @@ fn marked(bytes: &mut Bytes<'_>) {
         }
     }
 
-    // The traversal: every ref and every name to follow, read as what is stored under it.
     let mut follow: BTreeSet<ObjectId> = refs.iter().copied().collect();
     let mut met: BTreeSet<ObjectId> = BTreeSet::new();
     let mut queue = refs.clone();

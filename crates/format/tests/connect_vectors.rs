@@ -1,21 +1,3 @@
-//! Frozen regression vectors for `walk::Check` on pushes' graphs.
-//!
-//! `connect-vectors.bin` is a frozen fixture originally recorded from the former TypeScript push
-//! check: graphs made for each kind of problem (a missing commit, tree, blob and tag target; each
-//! wrong type; an object git's fsck refuses at each depth; shared subtrees; tags of tags; several
-//! roots, good and bad, in each order, and the same root twice; objects out of quarantine at each
-//! depth; special files good and bad, with and without a kept verdict; a root missing or of the
-//! wrong type; histories deeper, and a tree wider, than one step of 400) and seeded random ones,
-//! each checked one root after another on one graph. It needs no git, so it runs on 32 bits too.
-//!
-//! The driver answers cached objects immediately and batches lookups for stored objects.
-//! Both step sizes must match the fixture's verdict, checked objects, and reachability.
-//! The fixture records two historical behaviors. It includes attacker-supplied bytes in
-//! some refusal messages, which [`added_input`] restores for comparison. It also judges
-//! non-blobs as special files. The check now refuses their type and caches no verdict.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -36,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const GRAPHS: &[u8] = include_bytes!("connect-vectors.bin");
 
-/// The file, a field at a time.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -92,7 +73,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The verdicts kept on blobs as special files, by id and kind (`false` for `.gitmodules`).
 type Kept = BTreeMap<(ObjectId, bool), Option<String>>;
 
 fn kind_key(kind: Special) -> bool {
@@ -115,7 +95,6 @@ struct Object {
     body: Vec<u8>,
 }
 
-/// The fixture's recorded verdict for a root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
     Whole {
@@ -190,7 +169,6 @@ fn graphs() -> Vec<Graph> {
     out
 }
 
-/// What the store's driver answers for `id`.
 fn found(g: &Graph, id: ObjectId) -> Found<'_> {
     match g.objects.get(&id) {
         None => Found::Missing,
@@ -206,29 +184,15 @@ fn found(g: &Graph, id: ObjectId) -> Found<'_> {
     }
 }
 
-/// The bytes appended to some recorded problem descriptions, read at the problem's offset.
-/// Other descriptions matched the crate's wording. The table lists the allowed differences:
-///
-/// | code | the crate | recorded wording |
-/// | --- | --- | --- |
-/// | `fsck.bad_mode` | `bad mode` | `bad mode <mode>` |
-/// | `fsck.bad_entry_name` | `bad name` | `bad name "<name>"` |
-/// | `fsck.duplicate_entry` | `duplicate entry` | `duplicate entry "<name>"` |
-/// | `fsck.submodule_name` | `disallowed submodule name` | `…: <name>` |
-/// | `fsck.submodule_url` | `disallowed submodule url` | `…: <url>` |
-/// | `fsck.submodule_path` | `disallowed submodule path` | `…: <path>` |
-/// | `fsck.submodule_update` | `disallowed submodule update setting` | `…: <setting>` |
 fn added_input(error: FsckError, body: &[u8]) -> Option<String> {
     let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
     let from = |offset: usize| &body[offset..];
-    // A tree entry's mode, and its name, at the entry's offset.
     let mode = |offset: usize| text(from(offset).split(|&c| c == b' ').next().unwrap());
     let name = |offset: usize| {
         let after = from(offset).splitn(2, |&c| c == b' ').nth(1).unwrap();
 
         format!("\"{}\"", text(after.split(|&c| c == 0).next().unwrap()))
     };
-    // A .gitmodules value: what follows the line's `=`, to its end, trimmed.
     let value = |offset: usize| {
         let line = from(offset).split(|&c| c == b'\n').next().unwrap();
         let after = line.splitn(2, |&c| c == b'=').nth(1).unwrap();
@@ -291,12 +255,8 @@ fn added_input(error: FsckError, body: &[u8]) -> Option<String> {
     }
 }
 
-/// The verdicts the crate kept in this call, with the problem each was for: a later root that
-/// receives one of these verdicts gets the problem text. The fixture also recorded the input.
 type Written = BTreeMap<(ObjectId, bool), FsckError>;
 
-/// Answers special files through `Check::special` with the saved verdict or the blob bytes.
-/// Records any verdict the check says to keep.
 fn specials(
     check: &mut Check,
     g: &Graph,
@@ -309,7 +269,6 @@ fn specials(
         let held = kept.get(&key).cloned();
         let answer = match &held {
             Some(problem) => SpecialFound::Kept(problem.as_deref()),
-            // The crate hands out no blob it found missing.
             None => SpecialFound::Body(&g.objects[&f.id].body),
         };
 
@@ -324,7 +283,6 @@ fn specials(
     }
 }
 
-/// Reconstructs the recorded wording from the refusal and its input, as in `added_input`.
 fn in_typescripts_words(g: &Graph, refusal: &Refusal<'_>, written: &Written) -> String {
     let rust = refusal.to_string();
     let added = match *refusal {
@@ -335,8 +293,6 @@ fn in_typescripts_words(g: &Graph, refusal: &Refusal<'_>, written: &Written) -> 
             problem: Problem::Found(error),
             ..
         } => added_input(error, &g.objects[&blob].body),
-        // A verdict the store kept is told as it was kept, unless the crate kept it in this
-        // call, without the input.
         Refusal::Special {
             blob,
             kind,
@@ -349,15 +305,12 @@ fn in_typescripts_words(g: &Graph, refusal: &Refusal<'_>, written: &Written) -> 
     rust + added.as_deref().unwrap_or_default()
 }
 
-/// A root's verdict in the recorded wording, and whether the crate's wording differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Words {
     said: Said,
     shorter: bool,
 }
 
-/// What the crate says of each root of `g`, driven `max_ids` at a time, and the verdicts kept,
-/// with the problem each one the crate kept was for.
 fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
     let mut check = Check::new(Limits {
         max_bytes: usize::MAX,
@@ -365,7 +318,6 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
     let mut kept = g.before.clone();
     let mut written = Written::new();
     let mut said = Vec::new();
-    // Every id handed out for any root of the call.
     let mut handed = BTreeSet::new();
 
     for &(root, must_be, ref ts) in &g.roots {
@@ -410,7 +362,6 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
 
         said.push(match verdict {
             Ok(()) => {
-                // Ask about every recorded and encountered id to verify exact reachability.
                 let ids: BTreeSet<ObjectId> = g
                     .objects
                     .keys()
@@ -444,7 +395,6 @@ fn checked(g: &Graph, max_ids: usize) -> (Vec<Words>, Kept, Written) {
     (said, kept, written)
 }
 
-/// A fixture's old special-file refusal gives way to a type error for a non-blob.
 fn wrong_special_type(g: &Graph, text: &str) -> Option<Said> {
     let (id, _) = text.strip_prefix("blob ")?.split_once(':')?;
     let kind = g.objects.get(&ObjectId::from_hex(id.as_bytes())?)?.kind;
@@ -483,18 +433,15 @@ fn each_root_matches_the_recorded_verdict_or_refuses_the_special_file_type() {
         }
     }
 
-    // Each graph twice, at one id a step and at 400.
     assert_eq!((graphs.len(), roots / 2, refused / 2), (562, 1341, 802));
-    // The recorded verdicts that appended the bad mode, name or submodule setting.
     assert_eq!(shorter / 2, 62, "verdicts in shorter words");
 }
 
 #[test]
-fn the_cached_verdicts_match_the_fixture_for_blobs() {
+fn the_verdicts_kept_on_blobs_are_those_the_fixture_kept() {
     for g in &graphs() {
         let (_, kept, written) = checked(g, 400);
 
-        // The old check cached verdicts on any object the tree named as a special file.
         let after: Kept = g
             .after
             .iter()
@@ -512,7 +459,6 @@ fn the_cached_verdicts_match_the_fixture_for_blobs() {
         );
 
         for (key, problem) in &kept {
-            // Append the input to verdicts written in this run to match the recorded text.
             let words = problem.as_ref().map(|p| match written.get(key) {
                 Some(&error) => {
                     p.clone()
