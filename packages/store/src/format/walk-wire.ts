@@ -25,7 +25,6 @@ const UINT32_RANGE = 2 ** 32;
 
 export const OBJECT_TYPE_CODE: Record<ObjectType, string> = { commit: "c", tree: "r", tag: "t", blob: "b" };
 
-
 export type WalkBodyType = Exclude<ObjectType, "blob">;
 
 export function inflateWalkBody(object: StoredObject) {

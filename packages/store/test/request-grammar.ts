@@ -238,7 +238,6 @@ export function* changes(request: Request): Generator<Changed> {
   }
 }
 
-
 const SHALLOW_PUSH = "a push from a shallow clone, its shallow line first";
 const IDS_UPPER = "a push whose ids are in uppercase";
 const NAME_SPACE = "a push naming a ref with a space";

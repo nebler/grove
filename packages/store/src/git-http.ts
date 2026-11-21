@@ -10,7 +10,6 @@ import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
 
-
 export interface Access {
   read: boolean;
   write: boolean;
@@ -72,7 +71,6 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
   }
 }
 
-
 async function advertisementOf(repo: GitHttpRepository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
   const meter = fetchMeter();
   const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
@@ -89,7 +87,6 @@ async function advertisementOf(repo: GitHttpRepository, service: Service, defaul
     headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
   });
 }
-
 
 async function fetchPack(repo: GitHttpRepository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
   const admission = repo.admission;
@@ -281,7 +278,6 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
   return new Response(body, { headers: { "content-type": UPLOAD_RESULT } });
 }
 
-
 const BUSY_MESSAGE = "server busy, try again";
 
 async function receivePackBody(repo: GitHttpRepository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
@@ -332,7 +328,6 @@ async function receivePack(repo: GitHttpRepository, request: Request): Promise<G
 
 const NOT_UTF8 = "ref name is not UTF-8";
 
-
 const statusReason = (text: string) => text.slice(0, STATUS_REASON_CHARS).replace(/[\r\n]/g, " ");
 
 const CR = 0x0d;
@@ -380,7 +375,6 @@ function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
 
   return bytes(Buffer.concat([...status, ...refused, FLUSH]), RECEIVE_RESULT);
 }
-
 
 const UPLOAD_RESULT = "application/x-git-upload-pack-result";
 const RECEIVE_RESULT = "application/x-git-receive-pack-result";

@@ -5,7 +5,6 @@ import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
-
 export interface Entry {
   oid: string;
   base: string | undefined;
@@ -29,7 +28,6 @@ export type SelectWalk = Pick<FullSelect, "step" | "ids" | "answer" | "page" | "
 export type PlanWalk = ReturnType<FullSelect["plan"]>;
 
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
-
 
 const NO_BASE = "0".repeat(40);
 

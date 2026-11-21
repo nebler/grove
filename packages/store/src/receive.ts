@@ -8,8 +8,6 @@ import { ingestPack } from "./format/ingest.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 
-
-
 export interface ReceiveResult {
   unpack: string;
   results: RefResult[];

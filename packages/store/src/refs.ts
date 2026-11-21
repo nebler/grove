@@ -9,7 +9,6 @@ import { ZERO } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { markGcNeeded } from "./storage.js";
 
-
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
 export interface RefMove {

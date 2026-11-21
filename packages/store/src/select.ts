@@ -1,7 +1,6 @@
 import type { Db } from "./db.js";
 import { reached } from "./format/reached.js";
 
-
 export async function commonCommits(d: Db, haves: string[]): Promise<string[]> {
   const stored = await d.publishedCommits(haves);
   const commits = haves.filter((h) => stored.has(h));

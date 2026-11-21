@@ -10,8 +10,6 @@ export interface Sql {
 
 export const marks = (n: number) => Array.from({ length: n }, () => "?").join(",");
 
-
-
 export function chunks<T>(items: T[], n: number): T[][] {
   const out: T[][] = [];
 

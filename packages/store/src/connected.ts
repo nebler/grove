@@ -9,7 +9,6 @@ import { setMeta } from "./storage.js";
 
 export type { Want };
 
-
 export class PushedObjects {
   readonly #objects = new Map<string, { type: ObjectType; data?: Buffer }>();
   readonly #retainedByteLimit: number;

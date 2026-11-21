@@ -23,7 +23,6 @@ import {
   type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
 } from "./storage.js";
 
-
 export type GcOutcome = GcResult | { deferred: string };
 
 export interface RepositoryOptions {

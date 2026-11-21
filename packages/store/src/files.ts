@@ -37,7 +37,6 @@ export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry>
   }
 }
 
-
 export async function peelMany(d: Db, oids: Iterable<string>): Promise<Map<string, string>> {
   const peeled = new Map<string, string>();
   const links = new Map<string, string | null | undefined>();
@@ -92,7 +91,6 @@ export async function commitAt(d: Db, ref: string): Promise<{ oid: string; commi
 
   return { oid, commit };
 }
-
 
 async function entryNamed(d: Db, oid: string, name: Buffer): Promise<RawEntry | null> {
   for await (const e of treeEntries(d, oid)) if (e.name.equals(name)) return e;

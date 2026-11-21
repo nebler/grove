@@ -31,7 +31,6 @@ export interface Checks {
 
 export type NewChecks = () => Checks;
 
-
 export type Check = InstanceType<Addon["CheckWalk"]>;
 
 export type NewCheck = (limits: { maxBytes: number }) => Check;

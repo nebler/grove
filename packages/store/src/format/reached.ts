@@ -5,7 +5,6 @@ import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
 export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
 
-
 type BindingWalk = InstanceType<Addon["ReachWalk"]>;
 
 export type Walk = { [Method in keyof BindingWalk]: BindingWalk[Method] };

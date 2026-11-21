@@ -21,8 +21,6 @@ export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffe
 
 type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<number>;
 
-
-
 export function coreLimits(limits: PackLimits, meter: Meter) {
   return {
     maxPackBytes: NO_LIMIT_BYTES,

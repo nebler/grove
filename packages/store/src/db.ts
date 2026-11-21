@@ -20,7 +20,6 @@ export interface Sized {
   z?: Buffer;
 }
 
-
 export interface SizedForCheck extends Sized {
   quarantined: boolean;
 }
@@ -43,7 +42,6 @@ export function* runs<T>(items: Iterable<T>, bytes: (t: T) => number): Generator
   if (run.length) yield run;
 }
 
-
 const LOOK_UP = `SELECT oid, type, size, length(z) AS stored,
   CASE WHEN type <> 'blob' AND length(z) <= ${INLINE_OBJECT_BYTES} AND max(length(z), size) <= ? THEN hex(z) END AS compressedHex FROM objects`;
 
@@ -53,10 +51,7 @@ const LOOK_UP_FOR_CHECK = `SELECT o.oid, o.type, o.size, length(o.z) AS stored, 
 
 type SizedRow = { oid: string; type: ObjectType; size: number; stored: number; compressedHex: string | null };
 
-
 const PARENT_INDEX_ID_COST_BYTES = 100;
-
-
 
 const inflatedCost = (o: { stored: number; size: number }) => Math.max(o.stored, o.size);
 
@@ -307,7 +302,6 @@ export class Db {
     return refs;
   }
 
-
   async ref(name: string): Promise<string | null> {
     const [r] = await this.#sql.execute<{ oid: string }>("SELECT oid FROM refs WHERE name = ?", name);
 
@@ -426,7 +420,6 @@ export interface NewObject {
   o: StoredObject;
   delta?: StoredDelta | undefined;
 }
-
 
 export class Tx extends Db {
   run(query: string, ...params: SqlValue[]): Promise<void> {

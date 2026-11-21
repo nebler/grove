@@ -10,8 +10,6 @@ import type { Log } from "./seams.js";
 import { type Sql, chunks, marks } from "./sql.js";
 import { deleteMeta } from "./storage.js";
 
-
-
 export interface GcResult {
   reachable: number;
   deleted: number;

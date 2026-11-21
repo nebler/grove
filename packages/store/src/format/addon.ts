@@ -19,8 +19,6 @@ async function loaded(): Promise<Addon> {
 
 export const addon: Addon = await loaded();
 
-
-
 export const bytesLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_BYTES);
 
 export const objectsLimit = (n: number) => Math.min(Math.floor(n), NO_LIMIT_OBJECTS);

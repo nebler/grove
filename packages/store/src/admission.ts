@@ -5,9 +5,6 @@ export type Release = () => void;
 
 export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
 
-
-
-
 export interface AdmissionOptions {
   requestWaitMs?: number;
   cloneWaitMs?: number;
@@ -38,7 +35,6 @@ export function checkAdmissionLimits(limits: Limits): void {
 }
 
 const bodyBytes = (max: number) => (max <= SINGLE_BODY_BUFFER_BYTES ? max : 2 * max);
-
 
 export function worstCase(kind: AdmissionKind, limits: Limits): number {
   checkAdmissionLimits(limits);

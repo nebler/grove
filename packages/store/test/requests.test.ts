@@ -174,7 +174,6 @@ describe("what a request reads", () => {
     assert.equal(walked, 0);
   });
 
-
   it("a fetch of one new commit on a long history reads a few objects, not the history; a want the client has sends nothing", async () => {
     const git = new Git();
     const n = 400;

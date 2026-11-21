@@ -23,7 +23,6 @@ function commitInfo(oid: string, c: Commit): CommitInfo {
   return { oid, tree: c.tree, parents: c.parents, author: c.author, committer: c.committer, message: c.message };
 }
 
-
 function weight(c: Commit): number {
   return c.message.length + c.author.length + c.committer.length + 40 * (c.parents.length + 1);
 }

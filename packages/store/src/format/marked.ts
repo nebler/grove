@@ -20,7 +20,6 @@ export interface Marking {
 
 export type Mark = (d: Db) => Promise<Marking>;
 
-
 export function closeAll(closes: (() => void)[]): void {
   let failed: { error: unknown } | undefined;
 
@@ -34,7 +33,6 @@ export function closeAll(closes: (() => void)[]): void {
 
   if (failed) throw failed.error;
 }
-
 
 function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
   if (flags.length !== count) throw new Error(`the walk gave ${flags.length} verdicts for ${count} objects`);

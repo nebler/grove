@@ -1,7 +1,6 @@
 import { ZLIB_CHUNK_BYTES } from "../limits.js";
 import { type ZlibOptions, deflateSync, inflateSync } from "node:zlib";
 
-
 const FILE_API_DEFLATE_LEVEL = 1;
 
 const outputChunkBytes = (size: number) => Math.min(ZLIB_CHUNK_BYTES, Math.max(64, size + 1));
