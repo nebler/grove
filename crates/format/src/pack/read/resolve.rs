@@ -8,9 +8,10 @@ use super::{
 use crate::delta;
 use crate::object::{ObjectType, hash};
 use crate::zlib;
+use flate2::Decompress;
 
 impl Reader {
-    pub(super) fn step(&mut self) -> Result<ReadStep, ReadError> {
+    pub(super) fn step(&mut self, decoder: &mut Option<Decompress>) -> Result<ReadStep, ReadError> {
         loop {
             // A question not answered yet is asked again.
             if let Some(id) = self.asked {
@@ -19,7 +20,7 @@ impl Reader {
 
             // Phase 1, first whenever it has anything: resolve an entry whose base is held.
             if let Some(index) = self.ready.pop() {
-                return self.resolve(index);
+                return self.resolve(index, decoder);
             }
 
             // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
@@ -136,7 +137,11 @@ impl Reader {
 
     /// Resolves the entry at `index`, whose base is held if it is a delta; holds what it makes
     /// if deltas will need it, and readies the deltas that were waiting for it.
-    fn resolve(&mut self, index: u32) -> Result<ReadStep, ReadError> {
+    fn resolve(
+        &mut self,
+        index: u32,
+        decoder: &mut Option<Decompress>,
+    ) -> Result<ReadStep, ReadError> {
         let e = self
             .entry(index)
             .ok_or(ReadError::Invariant("an entry readied past the entries"))?;
@@ -158,7 +163,8 @@ impl Reader {
             .ok_or(ReadError::Invariant("an entry's stream outside the pack"))?;
         // The first pass found the stream makes `e.size` bytes, within the per-file limit: its
         // output is allocated at once.
-        let inflated = zlib::inflate_sized(z, e.size)
+        let decoder = decoder.get_or_insert_with(|| Decompress::new(true));
+        let inflated = zlib::inflate_sized_with(decoder, z, e.size)
             .map_err(|error| zlib_error(e.offset, error))?
             .data;
         let object = match e.kind {

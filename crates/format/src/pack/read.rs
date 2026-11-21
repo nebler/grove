@@ -35,6 +35,7 @@ pub use self::errors::ReadError;
 pub(crate) use self::errors::Refused;
 use super::{OFS_DELTA, REF_DELTA, number_type};
 use crate::object::{ObjectId, ObjectType, hash};
+use flate2::Decompress;
 use std::fmt;
 use std::ops::Range;
 
@@ -356,7 +357,7 @@ impl Reader {
         reason = "not an iterator: a step may be a question the caller answers before the next"
     )]
     pub fn next(&mut self) -> Result<Step, ReadError> {
-        self.sticky(|reader| match reader.step()? {
+        self.sticky(|reader| match reader.step(&mut None)? {
             ReadStep::Full(step) => Ok(step),
             ReadStep::WholeBlob { .. } => {
                 Err(ReadError::Invariant("a reader step omitted a blob body"))
@@ -364,8 +365,11 @@ impl Reader {
         })
     }
 
-    pub(super) fn next_ingest(&mut self) -> Result<ReadStep, ReadError> {
-        self.sticky(Self::step)
+    pub(super) fn next_ingest(
+        &mut self,
+        decoder: &mut Option<Decompress>,
+    ) -> Result<ReadStep, ReadError> {
+        self.sticky(|reader| reader.step(decoder))
     }
 
     /// Runs `call` unless the read has failed, and keeps the error it fails with, so that each

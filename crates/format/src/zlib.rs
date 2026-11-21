@@ -116,7 +116,13 @@ pub struct Inflated {
 /// [`ZlibError::WrongSize`] for a stream that ends short of `size`, and
 /// [`ZlibError::Corrupt`] or [`ZlibError::Truncated`] for one that cannot be read to its end.
 pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
-    inflate_from(input, size, FIRST_CHUNK, size.saturating_add(1))
+    inflate_from(
+        &mut Decompress::new(true),
+        input,
+        size,
+        FIRST_CHUNK,
+        size.saturating_add(1),
+    )
 }
 
 /// Inflates, as [`inflate`] does, a stream that [`measure`] or [`inflate`] has already found to
@@ -129,19 +135,27 @@ pub fn inflate(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
 ///
 /// As [`inflate`]'s: a stream that does not make `size` bytes is refused all the same.
 pub fn inflate_sized(input: &[u8], size: usize) -> Result<Inflated, ZlibError> {
-    inflate_from(input, size, size, size)
+    inflate_sized_with(&mut Decompress::new(true), input, size)
+}
+
+pub(crate) fn inflate_sized_with(
+    z: &mut Decompress,
+    input: &[u8],
+    size: usize,
+) -> Result<Inflated, ZlibError> {
+    inflate_from(z, input, size, size, size)
 }
 
 /// [`inflate`], with the output allocated at most `first` bytes at first and `room` in all.
 fn inflate_from(
+    z: &mut Decompress,
     input: &[u8],
     size: usize,
     first: usize,
     room: usize,
 ) -> Result<Inflated, ZlibError> {
     let mut out = Vec::new();
-    let mut z = Decompress::new(true);
-
+    z.reset(true);
     reserve(&mut out, room.min(first))?;
 
     loop {
@@ -318,15 +332,23 @@ pub(crate) fn deflate_bound(len: usize) -> Option<usize> {
 /// [`ZlibError::Deflate`] if zlib's encoder fails, which it does not for data in memory, and
 /// [`ZlibError::OutOfMemory`] if the output cannot be held.
 pub fn deflate(data: &[u8]) -> Result<Vec<u8>, ZlibError> {
+    deflate_with(&mut compressor(), data)
+}
+
+pub(crate) fn compressor() -> Compress {
+    Compress::new(Compression::new(LEVEL), true)
+}
+
+pub(crate) fn deflate_with(z: &mut Compress, data: &[u8]) -> Result<Vec<u8>, ZlibError> {
     let bound = deflate_bound(data.len()).ok_or(ZlibError::OutOfMemory { size: usize::MAX })?;
 
-    deflate_into(data, bound)
+    deflate_into(z, data, bound)
 }
 
 /// [`deflate`], reserving `first` bytes for the output at first: [`deflate`] reserves the bound,
 /// which no input outgrows, and a test reserves less, to reach the growth that follows.
-fn deflate_into(data: &[u8], first: usize) -> Result<Vec<u8>, ZlibError> {
-    let mut z = Compress::new(Compression::new(LEVEL), true);
+fn deflate_into(z: &mut Compress, data: &[u8], first: usize) -> Result<Vec<u8>, ZlibError> {
+    z.reset();
     let mut out = Vec::new();
     let room = |len: usize| deflate_bound(len).ok_or(ZlibError::OutOfMemory { size: usize::MAX });
 
@@ -431,13 +453,31 @@ mod tests {
         let run = vec![b'a'; 100_000];
 
         for data in [&noise, &run] {
-            let grown = deflate_into(data, 1).unwrap();
+            let grown = deflate_into(&mut compressor(), data, 1).unwrap();
             let mut back = Vec::new();
 
             std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&grown[..]), &mut back)
                 .unwrap();
 
             assert_eq!((&grown, &back), (&deflated(data), data));
+        }
+    }
+
+    #[test]
+    fn reused_codecs_produce_the_same_streams_as_fresh_ones() {
+        let mut encoder = compressor();
+        let mut decoder = Decompress::new(true);
+
+        for bytes in [b"".as_slice(), b"similar similar similar", b"similar again"] {
+            let reused = deflate_with(&mut encoder, bytes).unwrap();
+            assert_eq!(reused, deflate(bytes).unwrap());
+            assert_eq!(
+                inflate_sized_with(&mut decoder, &reused, bytes.len()).unwrap(),
+                Inflated {
+                    data: bytes.to_vec(),
+                    used: reused.len()
+                }
+            );
         }
     }
 

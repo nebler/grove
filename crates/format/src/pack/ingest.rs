@@ -45,6 +45,7 @@ use super::read::Refused;
 use super::{Encoding, Limits, Object, ReadError, Reader, Step};
 use crate::object::{ObjectId, ObjectType};
 use crate::zlib::{self, ZlibError};
+use flate2::Compress;
 use std::fmt;
 
 /// Reads one pack for a store, a [`Batch`] at a time. It owns its [`Reader`], which owns a copy
@@ -422,11 +423,14 @@ impl Ingest {
     ) -> Result<Batch, IngestError> {
         let mut objects: Vec<Ingested> = Vec::new();
         let mut bytes = 0usize;
+        // The codecs are scratch for this step. An idle reader holds neither.
+        let mut decoder = None;
+        let mut encoder = None;
 
         loop {
             let object = match held.take() {
                 Some(object) => object,
-                None => match reader.next_ingest()? {
+                None => match reader.next_ingest(&mut decoder)? {
                     ReadStep::WholeBlob { id, size, z } => Ingested {
                         id,
                         size,
@@ -434,7 +438,9 @@ impl Ingest {
                         arrival: Arrival::Whole,
                         content: Content::Blob,
                     },
-                    ReadStep::Full(Step::Object(object)) => Self::ingested(reader, object)?,
+                    ReadStep::Full(Step::Object(object)) => {
+                        Self::ingested(reader, object, &mut encoder)?
+                    }
                     ReadStep::Full(Step::NeedBase(id)) => {
                         return Ok(Batch {
                             objects,
@@ -489,7 +495,11 @@ impl Ingest {
 
     /// What the store keeps of `object`. The reader's inflated bytes are moved into it, or for
     /// a blob dropped here.
-    fn ingested(reader: &Reader, object: Object) -> Result<Ingested, IngestError> {
+    fn ingested(
+        reader: &Reader,
+        object: Object,
+        encoder: &mut Option<Compress>,
+    ) -> Result<Ingested, IngestError> {
         let Object {
             id,
             kind,
@@ -506,10 +516,16 @@ impl Ingest {
                     z: Self::copied(reader, d.z, id)?,
                 };
 
-                (deflated(&data, id)?, Arrival::Delta(delta))
+                (
+                    deflated(encoder.get_or_insert_with(zlib::compressor), &data, id)?,
+                    Arrival::Delta(delta),
+                )
             }
             // A delta that makes its own base: its result was never compressed.
-            None => (deflated(&data, id)?, Arrival::OwnBase),
+            None => (
+                deflated(encoder.get_or_insert_with(zlib::compressor), &data, id)?,
+                Arrival::OwnBase,
+            ),
         };
         let content = match kind {
             ObjectType::Blob => Content::Blob,
@@ -573,8 +589,8 @@ fn exact(bytes: Vec<u8>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
 }
 
 /// `data`, the object `id`, deflated at level 2, in a vector whose capacity is its length.
-fn deflated(data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
-    let z = zlib::deflate(data).map_err(|error| match error {
+fn deflated(encoder: &mut Compress, data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
+    let z = zlib::deflate_with(encoder, data).map_err(|error| match error {
         ZlibError::OutOfMemory { size } => IngestError::OutOfMemory { size, id },
         ZlibError::Corrupt
         | ZlibError::Truncated
