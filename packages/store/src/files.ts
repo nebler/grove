@@ -1,4 +1,4 @@
-import { MAX_PATH_BYTES, MAX_TAG_CHAIN_IDS, READ_BATCH_IDS } from "./limits.js";
+import { MAX_PATH_BYTES, MAX_TAG_CHAIN_DEPTH, READ_BATCH_IDS } from "./limits.js";
 import type { Db } from "./db.js";
 import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries } from "./format/objects.js";
@@ -45,7 +45,7 @@ export async function peelMany(d: Db, oids: Iterable<string>): Promise<Map<strin
 
   for (const oid of oids) pending.set(oid, oid);
 
-  for (let depth = 0; pending.size && depth <= MAX_TAG_CHAIN_IDS; depth++) {
+  for (let depth = 0; pending.size && depth <= MAX_TAG_CHAIN_DEPTH; depth++) {
     const needed = [...new Set(pending.values())].filter((id) => !links.has(id));
 
     for (const ids of chunks(needed, READ_BATCH_IDS)) {

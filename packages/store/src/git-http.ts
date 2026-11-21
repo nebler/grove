@@ -1,4 +1,4 @@
-import { MAX_STATUS_BYTES, NEGOTIATION_BYTES, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
+import { MAX_PKT_LINE_PAYLOAD_BYTES, NEGOTIATION_BYTES, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
 import { type Release, worstCase } from "./admission.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
@@ -368,7 +368,7 @@ function refStatus(name: Uint8Array, reason?: string): Buffer {
 
   if (reason === undefined) return pkt(Buffer.concat([REF_OK, safeName, STATUS_EOL]));
 
-  const reasonBytes = MAX_STATUS_BYTES - safeName.length - REF_NG_FRAMING_BYTES;
+  const reasonBytes = MAX_PKT_LINE_PAYLOAD_BYTES - safeName.length - REF_NG_FRAMING_BYTES;
   const detail = truncateUtf8(Buffer.from(statusReason(reason)), reasonBytes);
 
   return pkt(Buffer.concat([REF_NG, safeName, STATUS_SPACE, detail, STATUS_EOL]));

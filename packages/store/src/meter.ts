@@ -1,4 +1,4 @@
-import { FETCH_BYTES, FETCH_ITEMS, PUSH_AND_CALL_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
+import { FETCH_BYTES, FETCH_ITEMS, DEFAULT_METER_ITEMS, PUSH_BYTES, REACH_BYTES, READ_BYTES } from "./limits.js";
 import { LimitError } from "./errors.js";
 
 export type Counter = "bytes" | "items" | "reach";
@@ -48,13 +48,13 @@ export class Meter {
 
 
 
-export const pushMeter = () => new Meter({ bytes: PUSH_BYTES, items: PUSH_AND_CALL_ITEMS, reach: 0 });
+export const pushMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 
 export const fetchMeter = () => new Meter({ bytes: FETCH_BYTES, items: FETCH_ITEMS, reach: REACH_BYTES });
 
-export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: PUSH_AND_CALL_ITEMS, reach: 0 });
+export const callMeter = () => new Meter({ bytes: PUSH_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 
 
-export const readMeter = () => new Meter({ bytes: READ_BYTES, items: PUSH_AND_CALL_ITEMS, reach: 0 });
+export const readMeter = () => new Meter({ bytes: READ_BYTES, items: DEFAULT_METER_ITEMS, reach: 0 });
 
 export const unmetered = () => new Meter({ bytes: Infinity, items: Infinity, reach: Infinity });
