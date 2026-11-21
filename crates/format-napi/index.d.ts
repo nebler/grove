@@ -17,6 +17,32 @@
 
 export type Kind = "blob" | "tree" | "commit" | "tag";
 
+type HexOid40 = string;
+
+type PackedHexOids = Uint8Array;
+
+type PackedAnswers = Uint8Array;
+
+type PackedStoredObjects = Uint8Array;
+
+type PackedSpecialFiles = Uint8Array;
+
+type PackedParentPairs = Uint8Array;
+
+type PackedBasePairs = Uint8Array;
+
+type PackedPlanEntries = Uint8Array;
+
+type BooleanByteFlags = Uint8Array;
+
+type NulTerminatedNames = Uint8Array;
+
+type PackedHead = Uint8Array;
+
+type PackedAdvertisedRefs = Uint8Array;
+
+type Utf8Bytes = Uint8Array;
+
 /**
  * The largest size the addon takes for `maxPackBytes`, `maxObjectBytes`, `maxBaseBytes` and a
  * step's `budget`: 2^53 - 1 on 64-bit platforms. Anything over it, `Infinity` included, is refused
@@ -26,13 +52,10 @@ export type Kind = "blob" | "tree" | "commit" | "tag";
 export const MAX_SIZE: number;
 
 /** The id of an object of type `kind` with content `data`: 40 lowercase hex digits. */
-export function hashObject(kind: Kind, data: Uint8Array): string;
-
+export function hashObject(kind: Kind, contentBytes: Uint8Array): HexOid40;
 
 /** The packed parent ids of a legacy stored commit. */
-export function commitParents(data: Uint8Array): Uint8Array;
-
-
+export function commitParents(commitBytes: Uint8Array): PackedHexOids;
 
 /**
  * The object a stored tag points at, from the first 64 bytes its zlib stream `z` makes (or the
@@ -40,10 +63,10 @@ export function commitParents(data: Uint8Array): Uint8Array;
  * object and type; `"more"` if `z` is cut before they end. Throws `zlib.corrupt` for bytes that are
  * no zlib stream, and `zlib.truncated` for a whole stream that ends before its first two lines.
  */
-export function tagTarget(z: Uint8Array, cut: boolean): string | null | "more";
+export function tagTarget(compressedTagBytes: Uint8Array, isPrefixOnly: boolean): HexOid40 | null | "more";
 
 /** Whether a filesystem reads `name` as `.git`. */
-export function isDotGit(name: Uint8Array): boolean;
+export function isDotGit(nameBytes: Uint8Array): boolean;
 
 /**
  * What bounds the reading of a request's body, as the core counts it: each pkt-line one (a flush
@@ -78,8 +101,8 @@ export type Counted = Float64Array;
 
 /** A push's command: move `name` from `old` to `new` (`null`: no ref). `text` is the name as a string if it is UTF-8, else `null`. */
 export interface PushCommand {
-  old: string | null;
-  new: string | null;
+  old: HexOid40 | null;
+  new: HexOid40 | null;
   name: Uint8Array;
   text: string | null;
 }
@@ -89,12 +112,12 @@ export interface PushCommand {
  * skipped), what follows the first command's NUL, where the pack begins and what was counted.
  * Errors: the core's `pktline.*` and `request.*`.
  */
-export function readPush(bound: Bound, body: Uint8Array, counted?: Counted): { commands: PushCommand[]; capabilities: Uint8Array; end: number; spent: Spent };
+export function readPush(bound: Bound, bodyBytes: Uint8Array, countedOut?: Counted): { commands: PushCommand[]; capabilities: Uint8Array; end: number; spent: Spent };
 
 /** A protocol v2 request's body read. Ids are 40 lowercase hex digits, whatever case the client wrote. */
-export function readFetchV2(bound: Bound, body: Uint8Array, counted?: Counted):
+export function readFetchV2(bound: Bound, bodyBytes: Uint8Array, countedOut?: Counted):
   | { command: "ls-refs"; peel: boolean; symrefs: boolean; unborn: boolean; spent: Spent }
-  | { command: "fetch"; wants: string[]; haves: string[]; done: boolean; ofsDelta: boolean; thinPack: boolean; includeTag: boolean; spent: Spent }
+  | { command: "fetch"; wants: HexOid40[]; haves: HexOid40[]; done: boolean; ofsDelta: boolean; thinPack: boolean; includeTag: boolean; spent: Spent }
   | { command: "end"; spent: Spent };
 
 /**
@@ -102,26 +125,26 @@ export function readFetchV2(bound: Bound, body: Uint8Array, counted?: Counted):
  * it: a byte each, 1 or 0. The body is read again, within `bound`; one that is not an ls-refs is
  * `napi.not_ls_refs`, names not each ending in a NUL `napi.bad_names`, both the host's.
  */
-export function refsWanted(bound: Bound, body: Uint8Array, names: Uint8Array): Uint8Array;
+export function refsWanted(bound: Bound, bodyBytes: Uint8Array, nulTerminatedRefNames: NulTerminatedNames): BooleanByteFlags;
 
 /** A v0/v1 fetch's body read: its wants, how its negotiation ended (`done`; `pending`, answered with a NAK; `absent`, none, answered with nothing), and how it wants the pack. */
-export function readFetchV1(bound: Bound, body: Uint8Array, counted?: Counted): { wants: string[]; negotiation: "done" | "pending" | "absent"; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
+export function readFetchV1(bound: Bound, bodyBytes: Uint8Array, countedOut?: Counted): { wants: HexOid40[]; negotiation: "done" | "pending" | "absent"; ofsDelta: boolean; framing: "raw" | { packet: number }; spent: Spent };
 
 /** git's check of a pushed ref's name, in a command that deletes the ref (`deleting`) or any other. */
-export function validRefName(name: Uint8Array, deleting: boolean): boolean;
+export function validRefName(refNameBytes: Uint8Array, isDeleting: boolean): boolean;
 
 /**
  * What the server answers `GET info/refs?service=<service>`. `head` and `refs` are packed as
  * index.js says, above its `advertisement`; anything else is `napi.bad_refs`, an unknown service
  * `napi.bad_service`.
  */
-export function advertisement(service: "git-upload-pack" | "git-receive-pack", v2: boolean, head: Uint8Array, refs: Uint8Array): Uint8Array;
+export function advertisement(service: "git-upload-pack" | "git-receive-pack", isProtocolV2: boolean, packedHead: PackedHead, packedRefs: PackedAdvertisedRefs): Uint8Array;
 
 /** `data` as one pkt-line; over 65,516 bytes is `pktline.too_long`, the host's. */
-export function pkt(data: Uint8Array): Uint8Array;
+export function pkt(payloadBytes: Uint8Array): Uint8Array;
 
 /** `data` in side-band packets of at most `packet` bytes on `band`, one after another in one buffer. */
-export function sideband(band: number, data: Uint8Array, packet: number): Uint8Array;
+export function sideband(bandChannel: number, payloadBytes: Uint8Array, maxPacketBytes: number): Uint8Array;
 
 /** The flush-pkt, `0000`. */
 export const FLUSH: Uint8Array;
@@ -146,7 +169,7 @@ export interface PackLimits {
 /** What a step read, and what comes next: more, a base the pack lacks (its id), or the end with the count of entries. */
 export interface Batch {
   objects: Ingested[];
-  next: { more: true } | { need: string } | { done: number };
+  next: { more: true } | { need: HexOid40 } | { done: number };
 }
 
 /**
@@ -155,13 +178,13 @@ export interface Batch {
  * buffer is JavaScript's own: the addon moves the core's vector out into it.
  */
 export interface Ingested {
-  id: string;
+  id: HexOid40;
   kind: Kind;
   size: number;
   body: Uint8Array;
   /** Whether it came whole: `body` is then its entry's stream as it is in the pack. A delta that makes its own base has neither this nor `delta`. */
   whole: boolean;
-  delta?: { base: string; size: number; body: Uint8Array };
+  delta?: { base: HexOid40; size: number; body: Uint8Array };
   data?: Uint8Array;
 }
 
@@ -179,16 +202,16 @@ export class PackIngest {
    * The pack is read during the call and not kept: every `step` is handed the same bytes.
    * A pack the core refuses does not throw here: the first `step` throws its error, and `charged` says what was read before the refusal.
    */
-  constructor(limits: PackLimits, pack: Uint8Array);
+  constructor(limits: PackLimits, packBytes: Uint8Array);
   /**
    * The next objects, until their cost (each one's bytes kept and its size inflated, and for a delta's result the buffer it is
    * deflated into) reaches `budget`; an object costing more comes alone.
    * A delta's instructions, held while it is applied, are not in the cost: the per-file limit bounds them.
    * `pack` is the bytes the constructor was handed; other bytes (another length or checksum) throw `pack.other_pack`.
    */
-  step(pack: Uint8Array, budget: number): Batch;
+  step(packBytes: Uint8Array, budgetBytes: number): Batch;
   /** Answers a need with the base, which the reader copies and hashes. */
-  giveBase(kind: Kind, data: Uint8Array): void;
+  giveBase(kind: Kind, baseBytes: Uint8Array): void;
   /** Answers a need: there is no such object. */
   noBase(): void;
   /**
@@ -253,21 +276,21 @@ export class ReachWalk {
    * the targets. Throws `walk.too_large` if the targets cannot be held. Over everything the targets change nothing but what `reached` is
    * asked of them: `tips` never says to stop.
    */
-  constructor(limits: WalkLimits, targets: Uint8Array, scope?: Scope);
+  constructor(limits: WalkLimits, packedTargetOids: PackedHexOids, scope?: Scope);
   /** Takes a page of the refs' ids, in the order the refs are listed; true once every target is among the ids met, and the caller may read no more refs (over everything, never). */
-  tips(page: Uint8Array): boolean;
+  tips(packedTipOids: PackedHexOids): boolean;
   /** At most `maxIds` ids to look up (at least one), packed; `"wait"` until more of those out are answered; or `"done"`. */
-  step(maxIds: number): Uint8Array | "wait" | "done";
+  step(maxIdCount: number): PackedHexOids | "wait" | "done";
   /** Answers a batch of ids the walk handed out, packed as above, in one call. */
-  answer(answers: Uint8Array): void;
+  answer(packedAnswers: PackedAnswers): void;
   /** For each of `ids` (packed), whether the walk reached it: a byte each, 1 or 0. Only once a step has said `"done"` (else `walk.unfinished`). */
-  reached(ids: Uint8Array): Uint8Array;
+  reached(packedOids: PackedHexOids): BooleanByteFlags;
   /**
    * gc's verdict on each of `stored` (packed as above): a byte each, 1 to keep it, 0 to delete it. Only once a step has said `"done"` (else
    * `walk.unfinished`), of a walk over everything (else `walk.not_everything`). A stored commit, tree or tag that trees name only as a file
    * is `walk.unfollowed`: the walk never read it, so what is below it was not met, and gc must delete nothing.
    */
-  mark(stored: Uint8Array): Uint8Array;
+  mark(packedStoredObjects: PackedStoredObjects): BooleanByteFlags;
   /** The work done: ids taken from the refs, answers taken and names read, and gc's verdicts given (one for each stored object `mark` is asked of), which grows with the objects read and the ids they name. */
   work(): number;
   /** Frees the walk now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
@@ -319,27 +342,27 @@ export class CheckWalk {
   /** A check that holds at most `limits.maxBytes` of its own between calls. */
   constructor(limits: WalkLimits);
   /** Hands in the next root, one packed id, which must be a `mustBe` where that is given (a branch's: `commit`). Throws `walk.root_open` before the last root is settled. */
-  root(id: Uint8Array, mustBe?: Kind): void;
+  root(packedRootOid: PackedHexOids, mustBeKind?: Kind): void;
   /** At most `maxIds` ids to look up (at least one), packed; `"wait"` until more of those out are answered; `"special"` once the walk is over and its special files are handed out (`specials`), until each is answered; or `"settled"` (`refusal`). */
-  step(maxIds: number): Uint8Array | "wait" | "special" | "settled";
+  step(maxIdCount: number): PackedHexOids | "wait" | "special" | "settled";
   /** Answers a batch of ids the check handed out, packed as above, in one call. */
-  answer(answers: Uint8Array): void;
+  answer(packedAnswers: PackedAnswers): void;
   /** The special files the last step that said `"special"` handed out, packed as above; none at any other time. */
-  specials(): Uint8Array;
+  specials(): PackedSpecialFiles;
   /** Answers a special file with the verdict the store keeps: `problem`, its text in UTF-8, or no problem where it is not given. Nothing new is to be kept. */
-  kept(id: Uint8Array, kind: SpecialFile, problem?: Uint8Array | null): void;
+  kept(packedBlobOid: PackedHexOids, specialFile: SpecialFile, problemUtf8Bytes?: Utf8Bytes | null): void;
   /** Answers a special file with the blob's bytes, which the check reads as that file: what the store is to keep, `null` for no problem or the problem's text. */
-  judge(id: Uint8Array, kind: SpecialFile, blob: Uint8Array): string | null;
+  judge(packedBlobOid: PackedHexOids, specialFile: SpecialFile, blobBytes: Uint8Array): string | null;
   /** The settled root's refusal, the text a pusher is told, or `null` where it is whole; `walk.unsettled` before it is settled. */
   refusal(): string | null;
   /** What the settled root takes out of quarantine, packed, in the order found; from then on the check counts them out of quarantine. `walk.unsettled` unless it was settled whole. */
-  checked(): Uint8Array;
+  checked(): PackedHexOids;
   /** How many distinct parent rows the checked commits need. */
   parentCount(): number;
   /** A page of rows, each a packed commit id and parent id. A root commit pairs with itself. */
-  parents(start: number, limit: number): Uint8Array;
+  parents(startIndex: number, maxRowCount: number): PackedParentPairs;
   /** One byte (1 or 0) per packed id. The settled root reaches itself, each id returned by `checked`, and any id those objects name. Throws `walk.unsettled` unless the root settled whole. */
-  reached(ids: Uint8Array): Uint8Array;
+  reached(packedOids: PackedHexOids): BooleanByteFlags;
   /** Forgets everything the check met, as the store forgets its graph once a meter runs out: the next root starts from nothing. */
   forget(): void;
   /** The work done: each root, each id handed out or passed over, each answer, name, special file and verdict, each object listed as checked and parent row resolved; it grows with the objects and names, not the paths. */
@@ -385,22 +408,22 @@ export type SelectAsk = "look" | "expand" | "commits" | "trees" | "tagRefs" | "t
  */
 export class SelectWalk {
   /** The limits come first, then the wants and the common commits (packed), each any number of times. Throws `walk.too_large` if the ids cannot be held. */
-  constructor(limits: WalkLimits, wants: Uint8Array, common: Uint8Array, includeTag: boolean);
+  constructor(limits: WalkLimits, packedWantOids: PackedHexOids, packedCommonOids: PackedHexOids, includeTag: boolean);
   /** What the selection needs next: a lookup of at most `maxIds` ids (at least one), the tag refs, `"wait"` until a page or an answer comes, or `"done"`. */
-  step(maxIds: number): SelectAsk;
+  step(maxIdCount: number): SelectAsk;
   /** The packed ids of the last step. Pass `take` to consume the batch. */
-  ids(take?: boolean): Uint8Array;
+  ids(consumeBatch?: boolean): PackedHexOids;
   /** Answers a batch of ids the selection handed out, packed as above, in one call. */
-  answer(answers: Uint8Array): void;
+  answer(packedAnswers: PackedAnswers): void;
   /** A page of the answer to `expand` (the ancestors' rows, in order) or to `tagRefs` (packed ids); `last` for the last, which may be empty. */
-  page(ids: Uint8Array, last: boolean): void;
+  page(packedPageOids: PackedHexOids, isLastPage: boolean): void;
   /**
    * The plan of the pack of what was selected, a thin pack's where `thin`, which takes the selection: from then on it is closed
    * (`napi.closed`). A selection not done throws `walk.unfinished` and is kept; one a plan cannot be made of (`walk.too_large`) is thrown away,
    * every call but `close` then throwing `napi.poisoned`. The one way to make a `PlanWalk`: no export takes one of
    * the binding's classes as an argument.
    */
-  plan(thin: boolean): PlanWalk;
+  plan(isThinPack: boolean): PlanWalk;
   /** The work done: ids taken, answers taken and names read, commits marked had and tags peeled; it grows with the objects and names, not the paths. */
   work(): number;
   /** Frees the selection now. Every later call, `close` too, throws `napi.closed`; closing one thrown away does not. */
@@ -430,13 +453,13 @@ export type PlanAsk = "bases" | "wait" | "send" | "done";
  */
 export interface PlanWalk {
   /** At most `maxIds` ids whose bases to look up (`ids`), `"wait"` until they are answered, at most `maxIds` entries of the pack (`entries`), or `"done"`. */
-  step(maxIds: number): PlanAsk;
+  step(maxItemCount: number): PlanAsk;
   /** The packed ids of the last `bases` step. Pass `take` to consume the batch. */
-  ids(take?: boolean): Uint8Array;
+  ids(consumeBatch?: boolean): PackedHexOids;
   /** The packed entries of the last `send` step. Pass `take` to consume the batch. */
-  entries(take?: boolean): Uint8Array;
+  entries(consumeBatch?: boolean): PackedPlanEntries;
   /** Answers a batch of the ids handed out with their bases, packed as above, in one call. */
-  answer(bases: Uint8Array): void;
+  answer(packedBasePairs: PackedBasePairs): void;
   /** How many objects the pack holds: every one selected. Only once made (else `walk.unfinished`). */
   objects(): number;
   /** How many of them go as deltas. Only once made. */
