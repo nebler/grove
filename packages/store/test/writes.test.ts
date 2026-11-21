@@ -6,6 +6,7 @@ import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
+import { addon } from "../src/format/addon.js";
 import { parseCommit } from "../src/format/objects.js";
 import { decompress } from "../src/format/zlib.js";
 import { UNSTORED } from "../src/receive.js";
@@ -374,6 +375,30 @@ describe("writes", () => {
     assert.equal(await reopened.resolve("legacy"), invalid);
     assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row })), [{ oid: commit, parent: "" }]);
     assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
+  });
+
+  it("a published commit the strict reader refuses, a parent line that is no id, is still read by log, read and stat", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { commit } = await repo.commit({ changes: { a: "a" }, message: "valid" });
+    const tree = (await repo.readCommit(commit))?.tree;
+
+    assert.ok(tree);
+    const body = Buffer.from(`tree ${tree}\nparent invalid\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nold\n`);
+    const legacy = await stored(sql, "commit", body);
+
+    await sql.execute("DELETE FROM quarantine WHERE oid = ?", legacy);
+    await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/legacy', ?)", legacy);
+
+    assert.throws(() => addon.commitParents(body), (e) => e instanceof Error && "code" in e && e.code === "object.bad_commit");
+    assert.deepEqual(
+      { log: await repo.log("legacy", { limit: 1 }), read: text(await repo.read("legacy", "a")), stat: await repo.stat("legacy", "a") },
+      {
+        log: [{ oid: legacy, tree, parents: ["invalid"], author: "t <t@t> 0 +0000", committer: "t <t@t> 0 +0000", message: "old\n" }],
+        read: "a",
+        stat: { mode: "100644", oid: "2e65efe2a145dda7ee51d1741299f848e5bf752e", size: 1 },
+      },
+    );
   });
 
   it("migrate drops the tables older code kept (read pins), and the repository still fetches", async () => {
