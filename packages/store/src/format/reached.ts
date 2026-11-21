@@ -145,15 +145,7 @@ function record(out: Buffer, at: number, oid: string, type: string, data: Buffer
   return out;
 }
 
-/**
- * `reached` through the Rust's walk, driven as `walk::Reach`'s module doc says: no walk and no
- * ref read for no targets; pages of refs until the walk says every target is among them; then a
- * step of READ_BATCH ids at a time, looked up as commits and tags, charged to `reach` in the
- * query's order up to the first that does not fit, the bodies of those charged read through
- * `d.objects` and answered in the order it yields them, then `Spent` for the row that did not fit,
- * or else `Missing` for every id the query did not return or `d.objects` left out. `counted` is
- * told the walk's work once it is done.
- */
+/** Stops reading commits and tags when the reach allowance runs out. */
 export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = WALK_BYTES): Reached {
   return async (d, targets) => {
     if (!targets.length) return new Set();

@@ -75,18 +75,7 @@ function verdictsOf(flags: Uint8Array, count: number): Verdict[] {
   });
 }
 
-/**
- * gc's marking through the Rust's walk over everything, driven as `walk::Reach`'s module doc says,
- * reading what `reachable` reads: the refs' ids a page at a time; then a step of READ_BATCH ids,
- * looked up by `lookUp`, as `reachable` looks them up (every type, unmetered: gc is the store's own
- * job), the blobs answered as there and not read, the bodies of the rest read by `d.objects` and
- * answered as they come (`Answers`, at most RUN_BYTES of records a call), and every id the query
- * did not return, or `d.objects` left out, answered missing. Then each page's verdicts are the
- * core's (`mark`, `reached`). Any error of the walk's, a body it cannot read or memory past
- * `maxBytes`, is thrown, and so is a stored commit, tree or tag that trees name only as a file
- * (`walk.unfollowed`), which `mark` refuses: gc then deletes nothing. `counted` is told the walk's
- * work, its verdicts included, as the marking is closed.
- */
+/** Drives the walk over all refs. A read or verdict that fails prevents gc from writing. */
 export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = GC_WALK_BYTES): Mark {
   return async (d) => {
     const walk = newWalk({ maxBytes }, packed([]), "everything");

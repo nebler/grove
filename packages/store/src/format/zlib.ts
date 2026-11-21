@@ -16,7 +16,7 @@ const chunk = (size: number) => Math.min(MAX_CHUNK, Math.max(64, size + 1));
  */
 const inflateOptions = (size: number): ZlibOptions => ({ chunkSize: chunk(size), maxOutputLength: Math.max(1, size) });
 
-/** Compresses an object's content as we store it: fast, since storage is cheap and pushes are not. */
+/** Node zlib level 1 matches the stored size of the Rust backend at level 2. */
 export const compress = (data: Uint8Array) => deflateSync(data, { level: 1, chunkSize: chunk(data.length) });
 
 /** Runs an inflate bounded by `inflateOptions(size)`, naming what an overflow means. */

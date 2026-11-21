@@ -1,21 +1,9 @@
-// Garbage collection deletes the objects no ref reaches: a refused or killed push's, a deleted
-// branch's. It holds the repository's lock alone (Repository.gc), so while it marks and deletes no
-// ref moves, no push stores and no fetch reads: an object it finds dead stays dead until it is gone.
-//
-// 1. Mark: walk from every ref (format/marked.ts); here the tables are paged and each row given
-//    its verdict. A marking that fails (a body it cannot read, the walk past its memory, a stored
-//    tree that trees name only as a file) stops gc before step 2: nothing is written, and the
-//    repository needs a gc as much as it did.
-// 2. Put every dead object back into quarantine, so a gc stopped half-way never leaves an object
-//    out of quarantine (known whole) without the objects it names.
-// 3. Take the live objects that are in quarantine out of it.
-// 4. Delete the dead, a batch a transaction, from every table.
-// 5. Clear the "gc needed" mark.
-// Each step is its own transaction, within Rivet's limit on one. A crash between two leaves the
-// mark or the quarantine for the next gc, which starts over.
+// GC needs exclusive access so the refs and their graph stay fixed while it collects.
+// It closes the marking before writes. Quarantining all dead objects before deletion lets
+// a later gc restart safely after any transaction.
 import { publish } from "./connected.js";
-import { LimitError } from "./errors.js";
 import { Db } from "./db.js";
+import { LimitError } from "./errors.js";
 import { closeAfterError } from "./format/addon.js";
 import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
 import type { ObjectType } from "./format/objects.js";
@@ -24,11 +12,7 @@ import type { Log } from "./seams.js";
 import { READ_BATCH, type Sql, chunks, marks } from "./sql.js";
 import { deleteMeta } from "./storage.js";
 
-/**
- * Rows one transaction moves into or out of quarantine, and rows one query of the marking reads.
- * Each row changes at most a page of the table and one of its index: 16 MiB, far under Rivet's
- * 128 MiB of changed pages per transaction.
- */
+/** A quarantine batch fits under Rivet's 128 MiB limit even when every row changes two pages. */
 export const MOVE_ROWS = 2000;
 
 // What one delete transaction removes, at most: well under Rivet's 128 MiB of changed pages.
@@ -42,9 +26,6 @@ export interface GcResult {
   ms: number;
 }
 
-// Each lists a table in key order, MOVE_ROWS a query, with each row's size where it has one: no
-// query returns a whole table. gc reads them unmetered: it is the store's own job, and these are
-// ids and sizes, not bodies.
 const PAGES = {
   objects: "SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ?",
   deltas: `SELECT oid AS k, oid, size FROM deltas WHERE oid > ? AND NOT EXISTS
@@ -91,6 +72,8 @@ class GcPlan {
     if (this.#bytes > PLAN_BYTES) throw new LimitError(`gc's pending changes are over ${PLAN_BYTES / 2 ** 20} MiB`);
 
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
+
+    if (oids.length !== rows.length * ID_BYTES) throw new Error("the gc plan contains an invalid object id");
 
     if (dead) {
       this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) });
@@ -180,12 +163,7 @@ async function quarantine(d: Db, oids: string[]) {
   }
 }
 
-/**
- * Runs gc's steps (above). The caller holds the lock alone. A marking that throws stops gc before
- * its first write, and what it threw is thrown as it is: the database is as it was, the "gc
- * needed" mark included, so the host tries again when it would have. `chosen` defaults to
- * format/marked.ts's marking unless a test hands in its own.
- */
+/** Collects unreachable objects while the caller holds the repository lock alone. */
 export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());

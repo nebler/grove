@@ -121,14 +121,7 @@ function entriesOf(packedEntries: Uint8Array): Entry[] {
   return out;
 }
 
-/**
- * A fetch's choice and plan through the Rust's selection and plan. The selection steps READ_BATCH
- * ids at a time, each answered as `answer` says before the next step. Then the plan asks the bases
- * BASES_BATCH ids at a time, and its entries are handed out READ_BATCH at a time as the pack
- * streams, the first step's cut to READ_BATCH. The plan lives until `close`, which the pack's
- * stream calls where it ends, fails or is returned; a fetch that fails before is closed here.
- * `counted` is told the work done once it is closed.
- */
+/** Plans the fetch before writing its header. The pack stream owns the plan after handoff. */
 export function rustSelected(newSelect: NewSelect, counted?: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
     const walk = newSelect({ maxBytes }, packed(wants), packed(common), includeTag);
