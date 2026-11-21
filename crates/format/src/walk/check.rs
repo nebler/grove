@@ -13,6 +13,11 @@
 //! the remaining ids in batches. It charges each body before handing it in. When the meter
 //! runs out, [`Check::forget`] drops the graph so the next root starts fresh.
 //!
+//! The driver answers published objects with [`Found::Whole`], quarantined blobs with
+//! [`Found::Unread`], and other quarantined objects with an inflated [`Found::Body`]. It
+//! answers absent objects with [`Found::Missing`] or an unfinished read with [`Found::Spent`],
+//! which fails the check with [`WalkError::Partial`].
+//!
 //! At [`CheckStep::Special`] the driver answers each requested file with its cached verdict
 //! or the blob's bytes. Missing or wrongly typed objects are refused by the graph check.
 //! At [`CheckStep::Settled`] a refusal names the first problem in order, starting with the
