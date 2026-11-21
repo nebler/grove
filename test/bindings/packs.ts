@@ -26,7 +26,7 @@ export function packOf(entries: Buffer[][]): Buffer {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-/** 32 blobs under 1 MiB, stored without compression, so that the reader allocates its copy of the pack and each object once, at its size (a buffer grown step by step leaves blocks macOS's malloc keeps after they are freed); then, if `thin`, a delta on "hello", which no pack has. */
+/** 32 blobs under 1 MiB, stored without compression, so that the reader allocates each object once, at its size (a buffer grown step by step leaves blocks macOS's malloc keeps after they are freed); then, if `thin`, a delta on "hello", which no pack has. */
 export function bigPack(thin: boolean): Buffer {
   const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
 

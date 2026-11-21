@@ -19,8 +19,9 @@
 //! - the inflated bytes of a commit, a tree or a tag. A blob's are never kept: a store keeps
 //!   only a blob's type for the check, and a blob may be as large as the per-file limit.
 //!
-//! What a step does and holds, beside what the reader holds (its copy of the pack, its index of
-//! the entries and the bases its deltas still need, all bounded by [`Limits`]): it makes the
+//! The caller hands the same pack to [`Ingest::new`] and to every step; nothing keeps it.
+//!
+//! What a step does and holds, beside what the reader holds (its index of the entries and the bases its deltas still need, all bounded by [`Limits`]): it makes the
 //! objects of the batch it returns, whose cost ([`Ingested::bytes`]) comes to at most the budget
 //! unless the batch is one object alone; and it holds at most one object back for the next
 //! step, when it did not fit the batch. An object's cost is what making it held: its bytes kept
@@ -35,10 +36,10 @@
 //! work and memory are bounded by its budget, one object and one delta's instructions, however
 //! far its objects inflate, beside the fixed working memory `flate2` allocates for itself.
 //!
-//! The reader, and with it the copy of the pack, is dropped as soon as the read ends: when a
-//! step returns [`Next::Done`], or when any call fails, since the error stays. So a binding
-//! whose host frees the [`Ingest`] itself only when it gets round to it (a garbage collector)
-//! holds the pack no longer than the reading.
+//! The reader is dropped as soon as the read ends: when a step returns [`Next::Done`], or when
+//! any call fails, since the error stays. So a binding whose host frees the [`Ingest`] itself
+//! only when it gets round to it (a garbage collector) holds the reader's index no longer than
+//! the reading.
 
 use super::read::ReadStep;
 use super::read::Refused;
@@ -48,8 +49,8 @@ use crate::zlib::{self, ZlibError};
 use flate2::Compress;
 use std::fmt;
 
-/// Reads one pack for a store, a [`Batch`] at a time. It owns its [`Reader`], which owns a copy
-/// of the pack, so a binding can keep it between calls.
+/// Reads one pack for a store, a [`Batch`] at a time. It borrows nothing, so a binding can keep
+/// it between calls.
 ///
 /// After an error, every call to [`Ingest::step`], [`Ingest::give_base`] and
 /// [`Ingest::no_base`] returns that error again. After [`Next::Done`], a step returns it again
@@ -270,8 +271,7 @@ impl crate::CodedError for IngestError {
 }
 
 impl Ingest {
-    /// Checks `pack` against `limits` and finds its entries, as [`Reader::new`] does, which
-    /// copies it. A pack the reader refuses ends the read at once: the first step returns
+    /// Checks `pack` against `limits` and finds its entries, as [`Reader::new`] does. A pack the reader refuses ends the read at once: the first step returns
     /// [`IngestError::Read`] with the reader's error, and [`Ingest::charged`] says what the
     /// first pass had cost before it refused, so that a caller debits the work done whether the
     /// pack was read or refused.
@@ -287,7 +287,7 @@ impl Ingest {
         Self { state }
     }
 
-    /// Reads on and returns the objects made ready, until their cost ([`Ingested::bytes`])
+    /// Reads on in `pack`, the bytes [`Ingest::new`] checked, and returns the objects made ready, until their cost ([`Ingested::bytes`])
     /// reaches `budget`, a base is needed, or the pack ends. A batch's cost is at most `budget`,
     /// unless it is one object alone: an object that would take a batch over `budget` is held
     /// back to start the next one, and an object that costs more than `budget` comes in a batch
@@ -298,9 +298,9 @@ impl Ingest {
     /// The [`IngestError`] the read fails with: the reader's, or memory for an object's bytes
     /// that cannot be had. The objects the step had read are dropped with it: a read that
     /// fails stores nothing more.
-    pub fn step(&mut self, budget: usize) -> Result<Batch, IngestError> {
+    pub fn step(&mut self, pack: &[u8], budget: usize) -> Result<Batch, IngestError> {
         let result = match &mut self.state {
-            State::Reading { reader, held } => Self::batch(reader, held, budget),
+            State::Reading { reader, held } => Self::batch(pack, reader, held, budget),
             State::Ended { end, .. } => {
                 return end.map(|count| Batch {
                     objects: Vec::new(),
@@ -352,7 +352,7 @@ impl Ingest {
         }
     }
 
-    /// Heap bytes retained between calls, including the copy of the pack, index, queues, base
+    /// Heap bytes retained between calls, including the index, queues, base
     /// bodies and the object carried into the next batch. The base map's nodes are excluded.
     /// Returns `None` if the sum exceeds the address space.
     pub fn bytes(&self) -> Option<usize> {
@@ -392,7 +392,7 @@ impl Ingest {
         result
     }
 
-    /// Ends the read with `end`, dropping the reader and its copy of the pack. Every error
+    /// Ends the read with `end`, dropping the reader. Every error
     /// stays: an error of this module's own leaves the reader past an object it never handed
     /// on, and the reader's own errors stay in it.
     fn end(&mut self, end: Result<u32, IngestError>) {
@@ -402,6 +402,7 @@ impl Ingest {
     }
 
     fn batch(
+        pack: &[u8],
         reader: &mut Reader,
         held: &mut Option<Ingested>,
         budget: usize,
@@ -415,16 +416,16 @@ impl Ingest {
         loop {
             let object = match held.take() {
                 Some(object) => object,
-                None => match reader.next_ingest(&mut decoder)? {
+                None => match reader.next_ingest(pack, &mut decoder)? {
                     ReadStep::WholeBlob { id, size, z } => Ingested {
                         id,
                         size,
-                        z: Self::copied(reader, z, id)?,
+                        z: copied(pack, z, id)?,
                         arrival: Arrival::Whole,
                         content: Content::Blob,
                     },
                     ReadStep::Full(Step::Object(object)) => {
-                        Self::ingested(reader, object, &mut encoder)?
+                        Self::ingested(pack, object, &mut encoder)?
                     }
                     ReadStep::Full(Step::NeedBase(id)) => {
                         return Ok(Batch {
@@ -481,7 +482,7 @@ impl Ingest {
     /// What the store keeps of `object`. The reader's inflated bytes are moved into it, or for
     /// a blob dropped here.
     fn ingested(
-        reader: &Reader,
+        pack: &[u8],
         object: Object,
         encoder: &mut Option<Compress>,
     ) -> Result<Ingested, IngestError> {
@@ -493,12 +494,12 @@ impl Ingest {
         } = object;
         let size = data.len();
         let (z, arrival) = match encoding {
-            Some(Encoding::Whole(z)) => (Self::copied(reader, z, id)?, Arrival::Whole),
+            Some(Encoding::Whole(z)) => (copied(pack, z, id)?, Arrival::Whole),
             Some(Encoding::Delta(d)) => {
                 let delta = StoredDelta {
                     base: d.base,
                     size: d.size,
-                    z: Self::copied(reader, d.z, id)?,
+                    z: copied(pack, d.z, id)?,
                 };
 
                 (
@@ -527,29 +528,21 @@ impl Ingest {
             content,
         })
     }
+}
 
-    /// A copy of the range `z` of the reader's pack, the object `id`'s, in an allocation that may
-    /// fail.
-    fn copied(
-        reader: &Reader,
-        z: std::ops::Range<usize>,
-        id: ObjectId,
-    ) -> Result<Vec<u8>, IngestError> {
-        let len = z.len();
-        let bytes = reader
-            .pack()
-            .get(z)
-            .ok_or(IngestError::Read(ReadError::Invariant(
-                "an encoding's range outside the pack",
-            )))?;
-        let mut out = Vec::new();
+/// A copy of the range `z` of `pack`, the object `id`'s, in an allocation that may fail.
+fn copied(pack: &[u8], z: std::ops::Range<usize>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
+    let len = z.len();
+    let bytes = pack.get(z).ok_or(IngestError::Read(ReadError::Invariant(
+        "an encoding's range outside the pack",
+    )))?;
+    let mut out = Vec::new();
 
-        out.try_reserve_exact(len)
-            .map_err(|_| IngestError::OutOfMemory { size: len, id })?;
-        out.extend_from_slice(bytes);
+    out.try_reserve_exact(len)
+        .map_err(|_| IngestError::OutOfMemory { size: len, id })?;
+    out.extend_from_slice(bytes);
 
-        Ok(out)
-    }
+    Ok(out)
 }
 
 /// `bytes`, the object `id`'s, in a vector whose capacity is its length: as it is if it is

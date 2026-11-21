@@ -68,10 +68,10 @@ function outcome<T>(call: () => T): Outcome<T> {
 }
 
 /**
- * Reads a pushed pack through `binding`'s `PackIngest`, handing every resolved object to `sink`
- * (a blob's `data` empty), asking `lookup` for thin-pack bases, and charging `meter` after each
- * call on the reader, failed or not. The reader is closed on every path, so its copy of the pack
- * is freed when the read is over, not when V8 collects the reader.
+ * Reads a pushed pack through `binding`'s `PackIngest`, handing it the same `pack` at each step,
+ * every resolved object to `sink` (a blob's `data` empty), asking `lookup` for thin-pack bases,
+ * and charging `meter` after each call on the reader, failed or not. The reader is closed on
+ * every path, so its index of the pack is freed when the read is over, not when V8 collects it.
  */
 export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
   return async (pack, lookup, sink, limits, meter) => {
@@ -119,7 +119,7 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
       };
 
       for (;;) {
-        const { objects, next } = charged(() => reader.step(STEP_BYTES));
+        const { objects, next } = charged(() => reader.step(pack, STEP_BYTES));
 
         await yielded();
 

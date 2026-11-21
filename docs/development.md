@@ -98,7 +98,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 
 `pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
 
-The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` closes its `PackIngest` on every path so its copy of the pack is freed immediately.
+The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
 
 #### Its limits
 

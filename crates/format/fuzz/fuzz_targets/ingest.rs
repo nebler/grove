@@ -87,12 +87,12 @@ fn by_reader(pack: &[u8], given_as: ObjectType, answers: u8) -> (Vec<Kept>, Resu
     let mut asked = 0;
 
     loop {
-        match reader.next() {
+        match reader.next(pack) {
             Ok(Step::Object(o)) => {
                 let (z, delta) = match o.encoding {
-                    Some(Encoding::Whole(z)) => (Some(reader.pack()[z].to_vec()), None),
+                    Some(Encoding::Whole(z)) => (Some(pack[z].to_vec()), None),
                     Some(Encoding::Delta(d)) => {
-                        (None, Some((d.base, d.size, reader.pack()[d.z].to_vec())))
+                        (None, Some((d.base, d.size, pack[d.z].to_vec())))
                     }
                     None => (None, None),
                 };
@@ -133,10 +133,10 @@ fn by_ingest(
     // Each step hands on an object, asks for a base or ends: no read takes more steps than
     // twice the entries and once more.
     for _ in 0..=2 * LIMITS.max_objects + 1 {
-        let Batch { objects, next } = match ingest.step(budget) {
+        let Batch { objects, next } = match ingest.step(pack, budget) {
             Ok(batch) => batch,
             Err(error) => {
-                assert_eq!(ingest.step(budget), Err(error));
+                assert_eq!(ingest.step(pack, budget), Err(error));
                 return (kept, Err(error), ingest.charged());
             }
         };

@@ -158,8 +158,8 @@ export interface Ingested {
 }
 
 /**
- * A push's pack, read a batch at a time. It copies the pack, and holds the copy until the read
- * ends (a step returns `done`, or a call throws) or `close` is called; the addon tells V8 of it
+ * A push's pack, read a batch at a time. It holds its index of the pack until the read ends (a
+ * step returns `done`, or a call throws) or `close` is called; the addon tells V8 of it
  * meanwhile. After an error, every call throws that error again; after a batch the addon could
  * not make into JavaScript values, or a panic (code `napi.panic`), every call but `charged` throws
  * `napi.poisoned`. A call made while another call on the same reader runs (from JavaScript that
@@ -167,7 +167,8 @@ export interface Ingested {
  */
 export class PackIngest {
   /**
-   * The limits come first: reading them may run a getter, which must not be able to change the pack before it is copied.
+   * The limits come first: reading them may run a getter, which must not be able to change the pack while it is read.
+   * The pack is read during the call and not kept: every `step` is handed the same bytes.
    * A pack the core refuses does not throw here: the first `step` throws its error, and `charged` says what was read before the refusal.
    */
   constructor(limits: PackLimits, pack: Uint8Array);
@@ -175,8 +176,9 @@ export class PackIngest {
    * The next objects, until their cost (each one's bytes kept and its size inflated, and for a delta's result the buffer it is
    * deflated into) reaches `budget`; an object costing more comes alone.
    * A delta's instructions, held while it is applied, are not in the cost: the per-file limit bounds them.
+   * `pack` is the bytes the constructor was handed; other bytes (another length or checksum) throw `pack.other_pack`.
    */
-  step(budget: number): Batch;
+  step(pack: Uint8Array, budget: number): Batch;
   /** Answers a need with the base, which the reader copies and hashes. */
   giveBase(kind: Kind, data: Uint8Array): void;
   /** Answers a need: there is no such object. */
@@ -187,7 +189,7 @@ export class PackIngest {
    * Like every method, it throws `napi.busy` while another call on this reader runs.
    */
   charged(): number;
-  /** Frees the reader and its copy of the pack now. Every later call but `charged`, `close` too, throws `napi.closed`; closing one thrown away does not. */
+  /** Frees the reader now. Every later call but `charged`, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }
 

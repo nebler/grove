@@ -85,6 +85,10 @@ export class PackIngest extends addon.PackIngest {
     super(limits, unshared(pack));
   }
 
+  step(pack, budget) {
+    return super.step(unshared(pack), budget);
+  }
+
   giveBase(kind, data) {
     return super.giveBase(kind, unshared(data));
   }

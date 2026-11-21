@@ -39,7 +39,7 @@ function direct(pack: Buffer): Timed {
 
   for (;;) {
     const before = performance.now();
-    const { next } = reader.step(STEP_BYTES);
+    const { next } = reader.step(pack, STEP_BYTES);
 
     longest = Math.max(longest, performance.now() - before);
 

@@ -11,7 +11,13 @@ use crate::zlib;
 use flate2::Decompress;
 
 impl Reader {
-    pub(super) fn step(&mut self, decoder: &mut Option<Decompress>) -> Result<ReadStep, ReadError> {
+    pub(super) fn step(
+        &mut self,
+        pack: &[u8],
+        decoder: &mut Option<Decompress>,
+    ) -> Result<ReadStep, ReadError> {
+        let pack = self.pack.same(pack)?;
+
         loop {
             // A question not answered yet is asked again.
             if let Some(id) = self.asked {
@@ -20,7 +26,7 @@ impl Reader {
 
             // Phase 1, first whenever it has anything: resolve an entry whose base is held.
             if let Some(index) = self.ready.pop() {
-                return self.resolve(index, decoder);
+                return self.resolve(pack, index, decoder);
             }
 
             // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
@@ -139,6 +145,7 @@ impl Reader {
     /// if deltas will need it, and readies the deltas that were waiting for it.
     fn resolve(
         &mut self,
+        pack: &[u8],
         index: u32,
         decoder: &mut Option<Decompress>,
     ) -> Result<ReadStep, ReadError> {
@@ -157,8 +164,7 @@ impl Reader {
         }
 
         // The first pass found the stream within the pack, so the range is there.
-        let z = self
-            .pack
+        let z = pack
             .get(e.start..e.end)
             .ok_or(ReadError::Invariant("an entry's stream outside the pack"))?;
         // The first pass found the stream makes `e.size` bytes, within the per-file limit: its
