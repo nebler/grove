@@ -203,13 +203,18 @@ const SCRATCH: usize = 32 << 10;
 /// As [`inflate`]'s, but for [`ZlibError::OutOfMemory`], which it never returns: it allocates
 /// nothing but `flate2`'s fixed working memory.
 pub fn measure(input: &[u8], size: usize) -> Result<usize, ZlibError> {
-    measure_head(input, size, &mut [])
+    measure_head(&mut Decompress::new(true), input, size, &mut [])
 }
 
 /// As `measure`, copying the start of the output into `head`.
-pub(crate) fn measure_head(input: &[u8], size: usize, head: &mut [u8]) -> Result<usize, ZlibError> {
+pub(crate) fn measure_head(
+    z: &mut Decompress,
+    input: &[u8],
+    size: usize,
+    head: &mut [u8],
+) -> Result<usize, ZlibError> {
+    z.reset(true);
     let mut scratch = [0u8; SCRATCH];
-    let mut z = Decompress::new(true);
     // One byte more than `size`, as in `inflate`: a stream that makes too much is caught by
     // having made that byte. A `u64`, as zlib counts its output, holds it whatever `size` is.
     let size_out = u64::try_from(size).map_err(|_| ZlibError::Invariant)?;

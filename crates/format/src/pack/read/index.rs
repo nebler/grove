@@ -10,6 +10,7 @@ use super::{
 use crate::delta;
 use crate::object::ObjectId;
 use crate::zlib;
+use flate2::Decompress;
 use sha1::{Digest, Sha1};
 
 impl Reader {
@@ -127,6 +128,8 @@ fn index(
             })
     };
 
+    let mut decoder = Decompress::new(true);
+
     for _ in 0..count {
         let header = read_entry_header(body, at)?;
         let size = check_size(at, header.size)?;
@@ -139,8 +142,10 @@ fn index(
         // Only deltas need any inflated bytes: their two size varints take at most 20.
         let mut head = [0; 20];
         let used = match header.kind {
-            Kind::Whole(_) => zlib::measure(stream, size),
-            Kind::OfsDelta(_) | Kind::RefDelta(_) => zlib::measure_head(stream, size, &mut head),
+            Kind::Whole(_) => zlib::measure_head(&mut decoder, stream, size, &mut []),
+            Kind::OfsDelta(_) | Kind::RefDelta(_) => {
+                zlib::measure_head(&mut decoder, stream, size, &mut head)
+            }
         }
         .map_err(|error| zlib_error(at, error))?;
 
