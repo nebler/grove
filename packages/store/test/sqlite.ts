@@ -36,8 +36,7 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
   const run = <R extends Row>(query: string, params: SqlValue[]) => {
     const stmt = db.prepare(query);
 
-    // SAFETY: the caller names the columns of its own query; node:sqlite returns them as
-    // strings, numbers, bigints, Uint8Arrays or nulls, which is what a Row holds.
+    // SAFETY: the caller names the SQL columns and node:sqlite returns values covered by Row.
     return stmt.all(...params) as R[];
   };
 

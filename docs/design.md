@@ -76,8 +76,18 @@ method to the end; a fetch keeps its share until its pack is read to the end, fa
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
 nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
 
+Each public method acquires the lock once. If a method holding a share tried to acquire another
+behind a waiting GC, GC and the method would wait for each other. GC can run between HTTP calls
+to repository methods. The send operation checks wants again under its own share, and losing a
+common commit or a peeled tag between calls can only add pack data or omit a peeled line.
+
+Returning an async generator before its first read skips its body, including its `finally`
+block. The pack stream closes its plan on that path too. Cleanup runs once and preserves the
+operation's error if closing also fails.
+
 `Repository.gc` accepts a wait and defaults to 15 s. Under a process budget the same wait bounds
-its admission first and then the lock, so the full wait is at most 30 s, half the host's 60 s
+the lock, and the admission wait is also capped by the budget's GC wait. With both defaults the
+full wait is at most 30 s, half the host's 60 s
 action timeout, and the brief one at most 2 s. Rivet starts with a 1 s wait to limit how long readers queue behind an
 attempt that cannot get the lock promptly. On timeout, gc leaves the queue and returns "deferred"
 without writing to the database. After 60 deferrals since the last successful gc, Rivet asks for
@@ -132,6 +142,15 @@ memory, refused before it is trusted".
 
 Bodies are read back as `hex(z)`: RivetKit 3.1.1 returns a BLOB as a JS array of numbers.
 
+The SQL adapter queues statements from outside a transaction until it ends. SQLite applies
+each standalone statement atomically, and OpenOrange queues statements that its transaction
+API would otherwise refuse.
+
+The parents index gives a root commit a row with an empty parent, so an indexed root is
+distinguishable from a commit with no index row. The migration drops the old quarantine
+trigger after it fills the index. A start can check for that trigger in the schema without
+paging in the object tables through the fork chain, and a failed fill can run again.
+
 A namespace (grove-artifacts) is another database: `repos` (name, incarnation id, state, lease),
 `tokens` (hashes only, per incarnation) and `doomed` (tombstones to destroy).
 
@@ -161,6 +180,10 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
    each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query for the
    objects and one for the deltas bring the small ones' bytes, the larger are read 8 MiB a query.
 
+Tag peeling usually reads at most 256 compressed bytes. The core needs up to 64 inflated bytes
+for the target header. If DEFLATE headers or empty blocks use more of the prefix, the store
+charges the whole compressed size before reading the rest.
+
 **Fork**
 1. `forkRepo` (grove-artifacts `flows.ts`) records the make in the namespace: a new incarnation id
    and a 60 s lease the runner renews.
@@ -185,7 +208,8 @@ clone whose request fails starts over once, on a new incarnation.
    before writing if its separate plan of pending changes exceeds 256 MiB.
 2. Put the dead back into quarantine.
 3. Take the live objects in quarantine out of it.
-4. Delete the dead, 500 or 32 MiB a transaction, from every table.
+4. Delete the dead from every table, in batches of up to 500 rows and 32 MiB of inflated object
+   sizes. An object larger than the byte target is deleted by itself.
 5. Clear the `gcNeeded` mark.
 
 The host asks `needsGc` on start and after every write: a ref moved off its history, or anything in
@@ -205,6 +229,11 @@ the strict one refuses (a parent line that is no id), which `log`, `read` and `s
 The walks' drivers inflate bodies in Node's zlib: `flate2`'s pure-Rust inflate takes about twice as
 long for a small object (4 µs against 2), which made a fetch's walk 12% slower (docs/perf.md).
 
+The walk drivers send each answer as a 40-byte hexadecimal object ID followed by a code. A
+body answer includes an eight-byte little-endian length and the inflated body. The walk drivers
+reuse a buffer up to 8 MiB and send larger answers separately. A larger answer briefly holds two
+copies of its body, one from zlib and one in the record.
+
 **Reads** (Cloudflare's `log`, `readCommit`, `readTree`, `readBlob`, `readFile`): the host checks
 the arguments (`logOpts`, `checkHash`, `fileArgs` in grove-artifacts `input.ts`), then `reads.ts`
 calls the store's `log`, `readCommit`, `readTree`, `readBlob` or `read` and turns the result into
@@ -212,6 +241,11 @@ Cloudflare's shape. The store reads only what a ref has reached, so a refused pu
 fork's dropped branches stay hidden. In grove-rivet they are the repo actor's `artifacts*` actions;
 the actor is keyed by its incarnation, so a handle read before a delete never reaches a repo made
 later under the name. `info()` is the namespace's `info(name, id)`, a lookup of that incarnation.
+
+The file API preserves untouched tree names as bytes, including names that are invalid UTF-8.
+It refuses lone UTF-16 surrogates in lookup keys because SQLite would replace them with U+FFFD
+and could match a different name. A diff charges every visit to a tree, even when it reuses
+cached entries. The same subtree can appear at many paths.
 
 ## After a crash
 
@@ -263,6 +297,15 @@ aborted.
 | Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
 | Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |
 | GC walk state (`GC_WALK_BYTES`) and pending changes (`GC_PLAN_BYTES`) | 256 MiB each |
+
+Push inserts use at most 800 parameters per statement to stay within SQLite's historical
+999-parameter limit. Push and GC write batches keep ordinary transactions under Rivet's
+128 MiB limit on changed pages.
+
+For a body capped at 64 MiB, the store grows one resizable buffer as bytes arrive. Larger caps
+use separate parts and a final join, which can hold two copies. Stored object inflation uses
+the expected size to choose its first zlib chunk, capped at 1 MiB. The separate output limit
+enforces the expected size.
 
 ### Process admission budget
 
@@ -324,8 +367,8 @@ timeout. A stream returned unread also releases its reservation.
 
 When admission refuses a push, the handler discards up to `2 × maxPushBytes` of its body for up
 to 5 s and answers with git's report-status `unpack server busy, try again`. If the size cap or
-deadline cuts the drain short, git may print a transport error. A refused fetch drains for up to
-5 s and answers with git's `ERR upload-pack: server busy, try again` pkt-line. The file API
+deadline cuts the drain short, git may print a transport error. A refused fetch drains up to
+16 MiB for up to 5 s and answers with git's `ERR upload-pack: server busy, try again` pkt-line. The file API
 throws `BusyError`, a `LimitError` subclass that `grove-artifacts` maps to
 `UPSTREAM_UNAVAILABLE` (10401). Rivet's `/bundle` and `/clone` return HTTP 503 on refusal, and
 the fork call reports the error without restarting on a new incarnation. GC returns
