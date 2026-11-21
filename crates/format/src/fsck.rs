@@ -740,15 +740,7 @@ fn order<'a>(
     };
 
     match a_start.cmp(b_start) {
-        std::cmp::Ordering::Less => {
-            // Future names can match only prefixes whose directory still sorts after this entry.
-            while candidates.last().is_some_and(
-                |file| !matches!(b.name.strip_prefix(*file), Some([c, ..]) if less_than_slash(*c)),
-            ) {
-                candidates.pop();
-            }
-            return Ok(Order::Sorted);
-        }
+        std::cmp::Ordering::Less => return Ok(Order::Sorted),
         std::cmp::Ordering::Greater => return Ok(Order::Unsorted),
         std::cmp::Ordering::Equal => {}
     }
@@ -768,40 +760,39 @@ fn order<'a>(
     let (c1, c2) = (after(a), after(b));
 
     if c1 == 0 && less_than_slash(c2) {
-        let slots = max_scratch / size_of::<&[u8]>();
+        // A file is kept only as the first of two entries, so from `a` on at most one is kept
+        // for each entry from `b` to the end: room for that many, once, and the list never
+        // grows past it.
         if candidates.capacity() == 0 {
             let from_b = tree
                 .get(b.offset..)
                 .ok_or(FsckError::Invariant("an entry past its tree"))?;
 
-            // Preserve the scratch limit's admission test. Every complete entry takes more
-            // than its 20-byte id, so only a tree near the limit needs the exact count.
-            if from_b.len().div_ceil(20) > slots && raw_entries(from_b).count() > slots {
-                return Err(FsckError::ScratchTooLarge { max: max_scratch });
-            }
-        }
+            let room = raw_entries(from_b).count();
+            let too_large = FsckError::ScratchTooLarge { max: max_scratch };
 
-        if candidates.len() == candidates.capacity() {
-            let more = candidates.len().max(1);
-            let len = candidates.len().saturating_add(more).min(slots);
-            let extra = len
-                .checked_sub(candidates.len())
-                .filter(|&extra| extra > 0)
-                .ok_or(FsckError::ScratchTooLarge { max: max_scratch })?;
+            if room
+                .checked_mul(size_of::<&[u8]>())
+                .is_none_or(|bytes| bytes > max_scratch)
+            {
+                return Err(too_large);
+            }
 
             candidates
-                .try_reserve_exact(extra)
+                .try_reserve_exact(room)
                 .map_err(|_| FsckError::OutOfMemory)?;
         }
-        candidates.push(a.name);
+
+        push_candidate(candidates, a.name)?;
     } else if c2 == b'/' && less_than_slash(c1) {
-        while let Some(file) = candidates.last() {
-            match b.name.strip_prefix(*file) {
+        while let Some(file) = candidates.pop() {
+            match b.name.strip_prefix(file) {
                 Some([]) => return Ok(Order::Duplicate),
-                Some([c, ..]) if less_than_slash(*c) => break,
-                Some(_) | None => {
-                    candidates.pop();
+                Some([c, ..]) if less_than_slash(*c) => {
+                    push_candidate(candidates, file)?;
+                    break;
                 }
+                Some(_) | None => {}
             }
         }
     }
@@ -811,6 +802,16 @@ fn order<'a>(
     } else {
         Order::Unsorted
     })
+}
+
+/// Adds `name`, which borrows from the tree (`'a`), to the files kept.
+fn push_candidate<'a>(candidates: &mut Vec<&'a [u8]>, name: &'a [u8]) -> Result<(), FsckError> {
+    candidates
+        .try_reserve(1)
+        .map_err(|_| FsckError::OutOfMemory)?;
+    candidates.push(name);
+
+    Ok(())
 }
 
 /// Whether an entry of the tree `data` before `entry` has its name. Only asked once, of the
@@ -827,7 +828,7 @@ fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
 fn check_tree(data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     let mut previous: Option<RawEntry<'_>> = None;
     // Files whose names may come back as a directory's: git's name stack. It grows with the
-    // tree and is reserved fallibly as candidates are found.
+    // tree, so it is reserved fallibly, and only once one is kept (see `order`).
     let mut candidates = Vec::new();
 
     for entry in raw_entries(data) {

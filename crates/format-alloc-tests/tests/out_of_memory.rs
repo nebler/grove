@@ -670,7 +670,8 @@ fn a_reader_of_one_delta_keeps_88_bytes_and_80_more_to_note_the_base_it_lacks() 
 }
 
 /// A tree of `pairs` pairs of files, `a00000` then `a00000!` and so on: sorted, and each pair
-/// needs one candidate until the next pair rules it out.
+/// leaves the first name among the files whose name may come back as a directory's, which the
+/// check keeps until the end.
 fn tree_of_candidates(pairs: usize) -> Vec<u8> {
     (0..pairs)
         .flat_map(|i| {
@@ -684,11 +685,12 @@ fn tree_of_candidates(pairs: usize) -> Vec<u8> {
 
 #[test]
 fn names_a_trees_check_cannot_hold_are_out_of_memory() {
-    let tree = tree_of((0..512).map(|i| format!("a{}", "!".repeat(i))));
+    let tree = tree_of_candidates(8192);
 
     assert_eq!(fsck::check(ObjectType::Tree, &tree), Ok(()));
 
-    let checked = refusing(4 << 10, 0, || fsck::check(ObjectType::Tree, &tree));
+    // Room for a name for each of the 16,383 entries after the first, reserved at once.
+    let checked = refusing(64 << 10, 0, || fsck::check(ObjectType::Tree, &tree));
 
     assert_eq!(checked, Err(FsckError::OutOfMemory));
 }
@@ -703,10 +705,10 @@ fn tree_of(names: impl Iterator<Item = String>) -> Vec<u8> {
 // The figure is for a 64-bit host, where a name held is a reference of 16 bytes.
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_trees_check_allocates_room_for_its_simultaneous_candidates() {
+fn a_trees_check_allocates_at_most_16_bytes_for_each_entry_but_the_last() {
     const ENTRIES: usize = 20_000;
 
-    // Only one of the candidates is live at a time.
+    // Half the names stay among those that may come back as a directory's.
     let alternating = tree_of_candidates(ENTRIES / 2);
     // Every name but the last does: `a`, `a!`, `a!!` and so on.
     let chained = tree_of((0..1000).map(|i| format!("a{}", "!".repeat(i))));
@@ -715,20 +717,24 @@ fn a_trees_check_allocates_room_for_its_simultaneous_candidates() {
     let [alternating, chained, plain] =
         [alternating, chained, plain].map(|tree| counting(|| fsck::check(ObjectType::Tree, &tree)));
 
+    assert_eq!(alternating.0, Ok(()));
+    assert!(
+        alternating.1.allocated <= 16 * (ENTRIES - 1),
+        "{:?}",
+        alternating.1
+    );
+    assert_eq!(alternating.1.freed, alternating.1.allocated);
     assert_eq!(
-        alternating,
+        chained,
         (
             Ok(()),
             Count {
-                allocated: 16,
-                freed: 16,
-                peak: 16
+                allocated: 16 * 999,
+                freed: 16 * 999,
+                peak: 16 * 999
             }
         )
     );
-    assert_eq!(chained.0, Ok(()));
-    assert!(chained.1.peak <= 16 * (1024 + 512), "{:?}", chained.1);
-    assert_eq!(chained.1.freed, chained.1.allocated);
     assert_eq!(
         plain,
         (
