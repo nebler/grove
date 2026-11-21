@@ -1,7 +1,6 @@
 // gc and the requests around it: a push stopped half-way, and what waits for what (lock.ts).
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Repository } from "../src/repository.js";
 import { Lock, heldUntilRead } from "../src/lock.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -173,36 +172,6 @@ describe("Repository: crashes and gc", () => {
     t.mock.timers.tick(2_000);
     await Promise.all([...reads, late]);
     assert.equal(started, reads.length + 1);
-  });
-
-  it("offers grace again if an existing fetch outlasts the priority retry", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-
-    const repo = new Repository(memorySql(), { streamIdleMs: 60_000 });
-
-    await repo.init({ defaultBranch: "main" });
-
-    const { commit } = await repo.commit({ changes: { a: "1" }, message: "first" });
-    const stream = await repo.send([commit], [], { ofs: true, thin: false });
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const gc = repo.gc();
-
-      t.mock.timers.tick(15_000);
-      assert.deepEqual(await gc, { deferred: "requests under way" });
-    }
-
-    const order: string[] = [];
-    const gc = repo.gc().then(() => order.push("gc"));
-    const read = repo.settings().then(() => order.push("read"));
-
-    await new Promise((resolve) => setImmediate(resolve));
-
-    const during = [...order];
-
-    await stream.chunks.return(undefined);
-    await Promise.all([gc, read]);
-    assert.deepEqual([during, order], [["read"], ["read", "gc"]]);
   });
 
   it("a writer waiting behind gc still queues later reads", async () => {

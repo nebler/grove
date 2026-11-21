@@ -427,14 +427,10 @@ export class Repository {
 
   /** Collects with exclusive access. A deferred attempt gives its retry priority. */
   async gc(): Promise<GcOutcome> {
-    const priority = this.#gcDeferred;
-
-    this.#gcDeferred = false;
-
-    const release = await this.#lock.alone(GC_WAIT_MS, priority ? 0 : GC_GRACE_MS);
+    const release = await this.#lock.alone(GC_WAIT_MS, this.#gcDeferred ? 0 : GC_GRACE_MS);
 
     if (release === null) {
-      if (!priority) this.#gcDeferred = true;
+      this.#gcDeferred = true;
 
       return { deferred: "requests under way" };
     }
