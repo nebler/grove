@@ -146,7 +146,7 @@ export async function diffTrees(d: Db, a: string, b: string): Promise<PathChange
 
       const [ed, fd] = [e?.mode === TREE_MODE ? e.oid : null, f?.mode === TREE_MODE ? f.oid : null];
 
-      todo.push([ed, fd, `${path}/`]);
+      if (ed !== fd) todo.push([ed, fd, `${path}/`]);
     }
   }
 

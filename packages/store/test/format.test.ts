@@ -355,6 +355,21 @@ describe("entries that lie about their size", () => {
   });
 });
 
+it("streams the compressed body as the original buffer", async () => {
+  const z = deflateSync(Buffer.from("hello"));
+
+  async function* entries(): AsyncGenerator<PackEntry> {
+    yield { oid: hashObject("blob", Buffer.from("hello")), type: "blob", size: 5, z };
+  }
+
+  const sections: Buffer[] = [];
+
+  for await (const chunk of packStream(1, entries(), false)) sections.push(chunk);
+
+  assert.equal(sections.length, 4);
+  assert.equal(sections[2], z);
+});
+
 describe("writing packs git accepts", () => {
   let git: Git;
   let got: Ingested;
