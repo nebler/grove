@@ -558,6 +558,18 @@ fn the_first_pass_allocates_nothing_the_size_of_a_whole_entrys_object() {
     );
 }
 
+// The first pass needs two size varints, even when the instructions fill several MiB.
+#[test]
+fn the_first_pass_does_not_hold_the_deltas_instructions() {
+    let (_, pack, _) = delta_inserting(b"", 0, &vec![b'x'; 3 << 20]);
+    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+
+    assert!(
+        count.peak - reader.pack().len() < 128 << 10,
+        "allocated beside the pack: {count:?}"
+    );
+}
+
 // A vector's first entry reserves room for four: one base lacked costs 80 bytes, not 20.
 #[cfg(target_pointer_width = "64")]
 #[test]

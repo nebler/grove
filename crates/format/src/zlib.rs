@@ -197,6 +197,11 @@ const SCRATCH: usize = 32 << 10;
 /// As [`inflate`]'s, but for [`ZlibError::OutOfMemory`], which it never returns: it allocates
 /// nothing but `flate2`'s fixed working memory.
 pub fn measure(input: &[u8], size: usize) -> Result<usize, ZlibError> {
+    measure_head(input, size, &mut [])
+}
+
+/// As `measure`, copying the start of the output into `head`.
+pub(crate) fn measure_head(input: &[u8], size: usize, head: &mut [u8]) -> Result<usize, ZlibError> {
     let mut scratch = [0u8; SCRATCH];
     let mut z = Decompress::new(true);
     // One byte more than `size`, as in `inflate`: a stream that makes too much is caught by
@@ -222,6 +227,21 @@ pub fn measure(input: &[u8], size: usize) -> Result<usize, ZlibError> {
 
         if made > size_out {
             return Err(ZlibError::TooLarge { size });
+        }
+
+        if let Some(head) = usize::try_from(before.1)
+            .ok()
+            .and_then(|start| head.get_mut(start..))
+            .filter(|head| !head.is_empty())
+        {
+            let written = made
+                .checked_sub(before.1)
+                .and_then(|len| usize::try_from(len).ok())
+                .ok_or(ZlibError::Invariant)?;
+            let len = written.min(head.len());
+            head.get_mut(..len)
+                .ok_or(ZlibError::Invariant)?
+                .copy_from_slice(out.get(..len).ok_or(ZlibError::Invariant)?);
         }
 
         if status == Status::StreamEnd {

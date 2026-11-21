@@ -5,8 +5,8 @@
 //! makes, inflating each within the size its header claims, once that size is charged to
 //! [`Limits::max_total_bytes`]. Nothing is kept of what it inflates: it learns each stream's
 //! length and checks the sizes against the limits, so a pack over them is refused before any
-//! object is handed on. A whole entry's object goes through a small buffer and is never held
-//! ([`zlib::measure`]); a delta is held while its sizes are read, within its own size.
+//! object is handed on. The output goes through a small buffer. Only the prefix containing a
+//! delta's two sizes is used.
 //!
 //! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that

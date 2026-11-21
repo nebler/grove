@@ -136,23 +136,23 @@ fn index(
         let stream = body.get(header.start..).ok_or(ReadError::Invariant(
             "an entry's stream starting past the pack",
         ))?;
-        // A whole entry is measured, its object made through a small buffer and kept nowhere,
-        // so a pack of large objects costs this pass no more memory than a pack of small ones.
-        // A delta is inflated whole, within its own size, and the size it makes is read from the
-        // two sizes that lead it, which take at most 20 bytes (`delta.rs` refuses more).
+        // Only deltas need any inflated bytes: their two size varints take at most 20.
+        let mut head = [0; 20];
         let used = match header.kind {
-            Kind::Whole(_) => zlib::measure(stream, size).map_err(|error| zlib_error(at, error))?,
-            Kind::OfsDelta(_) | Kind::RefDelta(_) => {
-                let made = zlib::inflate(stream, size).map_err(|error| zlib_error(at, error))?;
-                let result =
-                    delta::result_size(&made.data).map_err(|error| delta_error(at, error))?;
+            Kind::Whole(_) => zlib::measure(stream, size),
+            Kind::OfsDelta(_) | Kind::RefDelta(_) => zlib::measure_head(stream, size, &mut head),
+        }
+        .map_err(|error| zlib_error(at, error))?;
 
-                check_size(at, result)?;
-                budget.charge(result, At::Entry(at))?;
+        if matches!(header.kind, Kind::OfsDelta(_) | Kind::RefDelta(_)) {
+            let sizes = head
+                .get(..size.min(head.len()))
+                .ok_or(ReadError::Invariant("the delta sizes past the prefix"))?;
+            let result = delta::result_size(sizes).map_err(|error| delta_error(at, error))?;
 
-                made.used
-            }
-        };
+            check_size(at, result)?;
+            budget.charge(result, At::Entry(at))?;
+        }
         let end = header
             .start
             .checked_add(used)
