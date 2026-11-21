@@ -1,11 +1,11 @@
 type Release = () => void;
 
 export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
-  let cleanupPromise: Promise<void> | undefined;
+  let cleanup: Promise<void> | undefined;
 
   const finish = async (failing: boolean) => {
     try {
-      await (cleanupPromise ??= Promise.resolve().then(end));
+      await (cleanup ??= Promise.resolve().then(end));
     } catch (e) {
       if (!failing) throw e;
     }

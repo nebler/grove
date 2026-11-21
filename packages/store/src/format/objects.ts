@@ -1,4 +1,3 @@
-
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 
 export const ZERO = "0".repeat(40);

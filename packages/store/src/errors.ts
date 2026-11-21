@@ -1,4 +1,3 @@
-
 export class LimitError extends Error {}
 
 export class BusyError extends LimitError {

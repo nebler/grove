@@ -308,10 +308,10 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Pack delta bases held at once (`BASE_BYTES`) | 128 MiB (twice the observed 55 MiB peak, [measurements](perf.md)) |
 | Pack index cost per object (`PACK_INDEX_ENTRY_BYTES`) | 96 bytes |
 | Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
-| Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (Express needed about 15 MiB) |
+| Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (a push of the expressjs/express repository needed about 15 MiB) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | File API whole-object read (`READ_BYTES`) | 64 MiB (twice the file limit so the path's trees fit beside the largest file) |
-| Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation) |
+| Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation; the rest are ignored, which costs only a larger pack) |
 | Annotated tag chain depth (`MAX_TAG_CHAIN_DEPTH`) | 100 |
 | Ref name and path (`MAX_REF_NAME_BYTES`, `MAX_PATH_BYTES`) | 4,096 bytes each (Linux's `PATH_MAX`, since Git stores loose refs as files) |
 | Fetch reach walk state (`WALK_BYTES`) | 64 MiB |

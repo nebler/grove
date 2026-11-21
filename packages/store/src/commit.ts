@@ -33,9 +33,7 @@ const plain = (s: string) => !/[<>\n\0]/.test(s);
 const bytesOf = (s: string | Uint8Array, max: number) => (s instanceof Uint8Array || s.length > max ? s.length : Buffer.byteLength(s));
 
 function chargeAuthorAndCommitter(author: Person, charge: (value: string) => void): void {
-  const signers = { author, committer: author };
-
-  for (const signer of [signers.author, signers.committer]) {
+  for (const signer of [author, author]) {
     charge(signer.name);
     charge(signer.email);
   }

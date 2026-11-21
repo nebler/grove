@@ -1,4 +1,3 @@
-
 export type SqlValue = string | number | bigint | Uint8Array | null;
 
 export type Row = Record<string, SqlValue>;

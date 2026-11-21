@@ -1,4 +1,3 @@
-
 type Release = () => void;
 
 interface Waiter {

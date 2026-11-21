@@ -685,14 +685,19 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
   });
 
-  for (const encoding of ["plain", "gzip"]) {
+  const overTheWireLimit = {
+    plain: Buffer.alloc(NEGOTIATION_BYTES + 1),
+    gzip: gzipSync(randomBytes(NEGOTIATION_BYTES + 1), { level: 0 }),
+  };
+
+  for (const encoding of ["plain", "gzip"] as const) {
     it(`cancels an admitted ${encoding} fetch over the wire limit without waiting for cancellation`, { timeout: 2000 }, async () => {
       const admission = new Admission(worstCase("fetch", TEST_LIMITS));
       const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
 
       await repo.init({ defaultBranch: "main" });
 
-      const oversized = encoding === "gzip" ? gzipSync(randomBytes(NEGOTIATION_BYTES + 1), { level: 1 }) : Buffer.alloc(NEGOTIATION_BYTES + 1);
+      const oversized = overTheWireLimit[encoding];
       let cancelled = false;
 
       const body = new ReadableStream<Uint8Array>({

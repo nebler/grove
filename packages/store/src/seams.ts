@@ -1,4 +1,3 @@
-
 export interface Log {
   info(msg: string, fields?: Record<string, string | number | boolean>): void;
   warn(msg: string, fields?: Record<string, string | number | boolean>): void;
