@@ -7,7 +7,7 @@
 // Each public method is a door. It checks its arguments before any work, then makes the request's
 // Db (db.ts) with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp
 // passes one meter to every method a git request calls.
-import { type Admission, type AdmissionKind, type Release, worstCase } from "./admission.js";
+import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, worstCase } from "./admission.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
@@ -34,10 +34,10 @@ export type GcOutcome = GcResult | { deferred: string };
 
 // How long gc waits for the requests under way before it answers "deferred": well inside a host's
 // action timeout (RivetKit's default is 60 s), so gc itself has the rest.
-const GC_WAIT_MS = 15_000;
+export const GC_WAIT_MS = 15_000;
 
 // A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
-const STREAM_IDLE_MS = 30_000;
+export const STREAM_IDLE_MS = 30_000;
 
 export interface RepositoryOptions {
   log?: Log;
@@ -114,6 +114,9 @@ export class Repository {
     this.#idleMs = opts.streamIdleMs ?? STREAM_IDLE_MS;
     this.#hooks = opts.hooks ?? {};
     this.limits = opts.limits ?? unlimited;
+
+    if (opts.admission) checkAdmissionLimits(this.limits);
+
     this.admission = opts.admission;
   }
 
@@ -127,14 +130,16 @@ export class Repository {
     return release;
   }
 
-  async #admit<T>(kind: AdmissionKind, waitMs: number, fn: () => Promise<T>): Promise<T> {
-    const release = await this.#enter(kind, waitMs);
+  #admit<T>(kind: AdmissionKind, waitMs: number, fn: () => Promise<T>): Promise<T> {
+    const admission = this.admission;
 
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
+    if (!admission) return fn();
+
+    return admission.enter(worstCase(kind, this.limits), waitMs).then((release) => {
+      if (release === null) throw new BusyError();
+
+      return fn().finally(release);
+    });
   }
 
   async #shared<T>(fn: () => Promise<T>): Promise<T> {
@@ -383,21 +388,43 @@ export class Repository {
    * for a want no ref reaches. The share of the lock is held until the pack is read to its end,
    * fails, is returned, or goes unread for STREAM_IDLE_MS, so gc can't delete an object it sends.
    */
-  async send(want: string[], common: string[], opts: SendOptions, meter: Meter = fetchMeter()): Promise<PackStream> {
-    checkOids(want, meter);
-    checkOids(common, meter);
+  async send(want: string[], common: string[], opts: SendOptions, meter: Meter = fetchMeter(), admitted?: Release): Promise<PackStream> {
+    if (!this.admission && !admitted) {
+      checkOids(want, meter);
+      checkOids(common, meter);
 
-    const admit = await this.#enter("fetch", this.admission?.requestWaitMs ?? 0);
-    let release: Release | undefined;
+      const release = await this.#lock.share();
+
+      try {
+        const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
+
+        return { ...pack, chunks: heldUntilRead(pack.chunks, release, this.#idleMs) };
+      } catch (e) {
+        release();
+        throw e;
+      }
+    }
+
+    let admit = admitted;
 
     try {
-      release = await this.#lock.share();
-      const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
+      checkOids(want, meter);
+      checkOids(common, meter);
+      admit ??= await this.#enter("fetch", this.admission?.requestWaitMs ?? 0);
 
-      return { ...pack, chunks: heldUntilRead(pack.chunks, () => { release?.(); admit(); }, this.#idleMs) };
+      const release = await this.#lock.share();
+
+      try {
+        const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
+        const free = admit;
+
+        return { ...pack, chunks: heldUntilRead(pack.chunks, () => { release(); free(); }, this.#idleMs) };
+      } catch (e) {
+        release();
+        throw e;
+      }
     } catch (e) {
-      release?.();
-      admit();
+      admit?.();
       throw e;
     }
   }
@@ -406,32 +433,59 @@ export class Repository {
    * Everything the refs reach, as a git bundle (format/bundle.ts): the refs, then one pack made by
    * `send`. What a fork past the host's depth clones. Its share is held as `send`'s is.
    */
-  async bundle(): Promise<AsyncGenerator<Buffer>> {
-    const admit = await this.#enter("fetch", this.admission?.cloneWaitMs ?? 0);
-    let release: Release | undefined;
+  async bundle(admitted?: Release): Promise<AsyncGenerator<Buffer>> {
+    if (!this.admission && !admitted) {
+      const release = await this.#lock.share();
+
+      try {
+        const d = new Db(this.#sql, fetchMeter());
+        const refs = await d.refs();
+        const head = bundleHead(refs);
+        const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
+
+        return heldUntilRead(withHead(head, pack.chunks), release, this.#idleMs);
+      } catch (e) {
+        release();
+        throw e;
+      }
+    }
+
+    let admit = admitted;
 
     try {
-      release = await this.#lock.share();
-      const d = new Db(this.#sql, fetchMeter());
-      const refs = await d.refs();
-      const head = bundleHead(refs);
-      const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
+      admit ??= await this.#enter("fetch", this.admission?.cloneWaitMs ?? 0);
 
-      return heldUntilRead(withHead(head, pack.chunks), () => { release?.(); admit(); }, this.#idleMs);
+      const release = await this.#lock.share();
+
+      try {
+        const d = new Db(this.#sql, fetchMeter());
+        const refs = await d.refs();
+        const head = bundleHead(refs);
+        const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
+        const free = admit;
+
+        return heldUntilRead(withHead(head, pack.chunks), () => { release(); free(); }, this.#idleMs);
+      } catch (e) {
+        release();
+        throw e;
+      }
     } catch (e) {
-      release?.();
-      admit();
+      admit?.();
       throw e;
     }
   }
 
   /** Fills this new, empty repository with another's `bundle`, as a push does (receive.ts). Over the clone cap (a push's limit): LimitError, and nothing is stored. */
-  unbundle(bundle: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
-    return this.#admit("push", this.admission?.cloneWaitMs ?? 0, () => this.#request(pushMeter(), async (d) => {
+  unbundle(bundle: AsyncIterable<Uint8Array>, admitted?: Release): Promise<RefChange[]> {
+    const run = () => this.#request(pushMeter(), async (d) => {
       await checkWritable(d);
 
       return receiveBundle(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle);
-    }));
+    });
+
+    if (admitted) return run().finally(admitted);
+
+    return this.#admit("push", this.admission?.cloneWaitMs ?? 0, run);
   }
 
   /** A push: stores the pack, then moves the refs (receive.ts). */
@@ -460,7 +514,19 @@ export class Repository {
    * under way, and requests that come after wait for it. "Deferred" if the wait passes GC_WAIT_MS.
    */
   async gc(): Promise<GcOutcome> {
-    const admit = this.admission ? await this.admission.enter(worstCase("gc", this.limits), this.admission.gcWaitMs) : () => {};
+    if (!this.admission) {
+      const release = await this.#lock.alone(GC_WAIT_MS);
+
+      if (release === null) return { deferred: "requests under way" };
+
+      try {
+        return await collectGarbage(this.#sql, this.#log);
+      } finally {
+        release();
+      }
+    }
+
+    const admit = await this.admission.enter(worstCase("gc", this.limits), this.admission.gcWaitMs);
 
     if (admit === null) return { deferred: "memory budget" };
 

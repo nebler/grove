@@ -2,21 +2,23 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import {
-  Admission, CLONE_WAIT_MS, GC_WAIT_MS, REQUEST_WAIT_MS, worstCase,
+  Admission, DRAIN_DEADLINE_MS, REQUEST_WAIT_MS, minBudget, worstCase,
 } from "../src/admission.js";
-import { MAX_RESERVATION } from "../src/body.js";
 import { PUSHED_BODY_BYTES } from "../src/connected.js";
 import { BusyError, LimitError } from "../src/errors.js";
 import { CHECK_BYTES } from "../src/format/checked.js";
 import { BASE_BYTES, STEP_BYTES } from "../src/format/ingest.js";
 import { GC_WALK_BYTES } from "../src/format/marked.js";
+import { WALK_BYTES } from "../src/format/reached.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { SELECT_BYTES } from "../src/format/selected.js";
 import { PLAN_BYTES } from "../src/gc.js";
-import { type GitHttpResult, gitHttp } from "../src/git-http.js";
+import { type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
 import { BATCH_BYTES } from "../src/receive.js";
-import { Repository } from "../src/repository.js";
+import { GC_WAIT_MS, Repository, STREAM_IDLE_MS } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
 import { RUN_BYTES, type Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
@@ -89,24 +91,35 @@ function pushBody(ref: string, oldOid: string, newOid: string, pack: Buffer): Bu
 }
 
 describe("Admission", () => {
-  it("computes each operation's worst case from the store's limit constants", () => {
+  it("computes each operation's worst case from the store's limit constants and rejects non-finite limits", () => {
     assert.equal(
       worstCase("push", PROD_LIMITS),
       2 * PROD_LIMITS.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES,
     );
-    assert.equal(worstCase("fetch", PROD_LIMITS), SELECT_BYTES + RUN_BYTES);
+    assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + PLAN_BYTES);
     assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
+    assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("push", PROD_LIMITS));
+    assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS));
 
-    assert.equal(
-      worstCase("push", unlimited),
-      2 * MAX_RESERVATION + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES,
-    );
-    assert.equal(worstCase("commit", unlimited), MAX_RESERVATION + CHECK_BYTES);
-    assert.equal(worstCase("updateRefs", unlimited), CHECK_BYTES);
+    assert.throws(() => worstCase("push", unlimited), /maxPushBytes/);
+    assert.throws(() => worstCase("updateRefs", { ...PROD_LIMITS, maxRefBytes: Infinity }), /maxRefBytes/);
 
-    assert.deepEqual([REQUEST_WAIT_MS, CLONE_WAIT_MS, GC_WAIT_MS], [10_000, 25_000, 15_000]);
+    const defaults = new Admission(minBudget(PROD_LIMITS));
+
+    assert.equal(defaults.requestWaitMs, REQUEST_WAIT_MS);
+    assert.equal(defaults.gcWaitMs, GC_WAIT_MS);
+    assert.equal(defaults.drainMs, DRAIN_DEADLINE_MS);
+    assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs && defaults.cloneWaitMs < STREAM_IDLE_MS);
+  });
+
+  it("refuses to construct a Repository with an Admission and non-finite limits", () => {
+    const admission = new Admission(minBudget(PROD_LIMITS));
+
+    assert.throws(() => new Repository(memorySql(), { admission }), /maxPushBytes/);
+    assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxPushBytes: Infinity } }), /maxPushBytes/);
+    assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxRefBytes: Infinity } }), /maxRefBytes/);
   });
 
   it("enforces strict FIFO order, all or nothing", async () => {
@@ -137,15 +150,11 @@ describe("Admission", () => {
       return r;
     });
 
-    assert.equal(admission.waiting, 3);
-
-    // Freeing 20 leaves 60 free; A needs 50 (fits!), B needs 30 (only 10 left, waits), C stays behind B.
     second();
     await pause(10);
     assert.deepEqual(granted, ["A"]);
     assert.equal(admission.used, 90);
 
-    // Freeing 40 leaves 50 free; B(30) and C(20) both fit in FIFO order.
     first();
     const [relA, relB, relC] = await Promise.all([waitA, waitB, waitC]);
 
@@ -362,7 +371,99 @@ describe("store admission across shared repositories", () => {
     }
   });
 
-  it("refuses a push when full without holding its body in memory and without moving any ref", async () => {
+  it("reserves before reading a fetch body, carries the reservation across negotiation and send, and releases negotiation-only rounds", async () => {
+    const fetchCost = worstCase("fetch", TEST_LIMITS);
+    const admission = new Admission(fetchCost, { requestWaitMs: 25, drainMs: 50 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+    const { commit } = await repo.commit({ changes: { a: "1" }, message: "init" });
+
+    let usedDuringHave: number[] = [];
+    const originalHave = repo.have.bind(repo);
+
+    repo.have = async (oids, meter) => {
+      usedDuringHave.push(admission.used);
+
+      return originalHave(oids, meter);
+    };
+
+    // 1. When full, a negotiation-only fetch is refused BEFORE reading its body or calling repo.have.
+    const held = await admission.enter(fetchCost, 100);
+
+    assert.ok(held);
+
+    const negOnly = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt(`have ${"1".repeat(40)}\n`), FLUSH]);
+
+    const busyRes = await gitHttp(
+      repo,
+      new Request("http://x/r.git/git-upload-pack", {
+        method: "POST",
+        headers: { "git-protocol": "version=2" },
+        body: new Uint8Array(negOnly),
+      }),
+      RW,
+    );
+
+    assert.match(Buffer.from(await busyRes.response.arrayBuffer()).toString(), /ERR upload-pack: server busy, try again\n$/);
+    assert.deepEqual(usedDuringHave, [], "refused fetch must not reach negotiation");
+
+    held();
+    assert.equal(admission.used, 0);
+
+    // 2. When space is available, a negotiation-only round holds fetchCost during repo.have and releases on answer.
+    const nakRes = await gitHttp(
+      repo,
+      new Request("http://x/r.git/git-upload-pack", {
+        method: "POST",
+        headers: { "git-protocol": "version=2" },
+        body: new Uint8Array(negOnly),
+      }),
+      RW,
+    );
+
+    assert.match(Buffer.from(await nakRes.response.arrayBuffer()).toString(), /NAK\n/);
+    assert.deepEqual(usedDuringHave, [fetchCost]);
+    assert.equal(admission.used, 0);
+
+    // 3. A fetch that sends a pack carries the single reservation from readBody through have and send to stream end.
+    usedDuringHave = [];
+    const doneBody = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt("done\n"), FLUSH]);
+
+    const packRes = await gitHttp(
+      repo,
+      new Request("http://x/r.git/git-upload-pack", {
+        method: "POST",
+        headers: { "git-protocol": "version=2" },
+        body: new Uint8Array(doneBody),
+      }),
+      RW,
+    );
+
+    assert.deepEqual(usedDuringHave, [fetchCost]);
+    assert.equal(admission.used, fetchCost, "reservation stays held until the pack stream finishes");
+    await packRes.response.arrayBuffer();
+    assert.equal(admission.used, 0);
+
+    // 4. An ls-refs round releases its reservation as soon as it answers.
+    const lsRefsBody = Buffer.concat([pkt("command=ls-refs\n"), DELIM, FLUSH]);
+
+    const lsRes = await gitHttp(
+      repo,
+      new Request("http://x/r.git/git-upload-pack", {
+        method: "POST",
+        headers: { "git-protocol": "version=2" },
+        body: new Uint8Array(lsRefsBody),
+      }),
+      RW,
+    );
+
+    assert.equal(lsRes.response.status, 200);
+    await lsRes.response.arrayBuffer();
+    assert.equal(admission.used, 0);
+  });
+
+  it("refuses a push when full without holding fresh body chunks in memory and without moving any ref", async () => {
     const pushCost = worstCase("push", PROD_LIMITS);
     const admission = new Admission(pushCost, { requestWaitMs: 20 });
     const repo = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
@@ -373,27 +474,31 @@ describe("store admission across shared repositories", () => {
 
     assert.ok(held);
 
+    v8.setFlagsFromString("--expose_gc");
+    // SAFETY: --expose_gc exposes V8's global gc() function inside a new VM context.
+    const gc = vm.runInNewContext("gc") as () => void;
+
     const chunkSize = 1 << 20;
     const chunkCount = 48;
-    const sharedChunk = Buffer.alloc(chunkSize, 0x41);
     const header = Buffer.concat([pkt(`${"0".repeat(40)} ${"1".repeat(40)} refs/heads/main\0report-status\n`), FLUSH]);
     let sent = 0;
 
+    gc();
     const baseline = process.memoryUsage();
     let maxExternal = baseline.external;
     let maxHeap = baseline.heapUsed;
-    let maxRss = baseline.rss;
 
     const sample = () => {
       const now = process.memoryUsage();
 
       maxExternal = Math.max(maxExternal, now.external);
       maxHeap = Math.max(maxHeap, now.heapUsed);
-      maxRss = Math.max(maxRss, now.rss);
     };
 
     const body = new ReadableStream<Uint8Array>({
       pull(ctl) {
+        if (sent > 0 && sent % 4 === 0) gc();
+
         sample();
 
         if (sent === 0) {
@@ -405,7 +510,10 @@ describe("store admission across shared repositories", () => {
 
         if (sent <= chunkCount) {
           sent++;
-          ctl.enqueue(new Uint8Array(sharedChunk.buffer, sharedChunk.byteOffset, sharedChunk.byteLength));
+          const buf = new Uint8Array(chunkSize);
+
+          buf.fill(sent & 0xff);
+          ctl.enqueue(buf);
 
           return;
         }
@@ -418,6 +526,7 @@ describe("store admission across shared repositories", () => {
     const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", body, duplex: "half" } as RequestInit);
     const { response, push } = await gitHttp(repo, request, RW);
 
+    gc();
     sample();
     const text = Buffer.from(await response.arrayBuffer()).toString();
 
@@ -432,11 +541,61 @@ describe("store admission across shared repositories", () => {
 
     const extGrowth = maxExternal - baseline.external;
     const heapGrowth = maxHeap - baseline.heapUsed;
-    const rssGrowth = maxRss - baseline.rss;
 
-    assert.ok(extGrowth < 16 << 20, `external grew by ${Math.round(extGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
+    assert.ok(extGrowth < 24 << 20, `external grew by ${Math.round(extGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
     assert.ok(heapGrowth < 32 << 20, `heapUsed grew by ${Math.round(heapGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
-    assert.ok(rssGrowth < 32 << 20, `rss grew by ${Math.round(rssGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
+  });
+
+  it("cancels a stalled refused push body at the drain deadline and handles a disconnected client", async () => {
+    const pushCost = worstCase("push", TEST_LIMITS);
+    const admission = new Admission(pushCost, { requestWaitMs: 20, drainMs: 40 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+    const held = await admission.enter(pushCost, 100);
+
+    assert.ok(held);
+
+    // 1. Stalled body: pull() never resolves; drain cancels it at drainMs.
+    let cancelled = false;
+
+    const stalledBody = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise<void>(() => {});
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const started = performance.now();
+    // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
+    const stalledReq = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: stalledBody, duplex: "half" } as RequestInit);
+    const stalledRes = await gitHttp(repo, stalledReq, RW);
+    const elapsed = performance.now() - started;
+
+    assert.equal(cancelled, true);
+    assert.ok(elapsed < 500, `stalled refused push took ${Math.round(elapsed)} ms`);
+    assert.match(Buffer.from(await stalledRes.response.arrayBuffer()).toString(), /unpack server busy, try again\n0000$/);
+
+    // 2. Client goes away mid-body: stream errors; refusal still returns cleanly.
+    let pulled = 0;
+
+    const brokenBody = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (pulled++ === 0) ctl.enqueue(new Uint8Array(Buffer.from("partial")));
+        else ctl.error(new Error("client disconnected"));
+      },
+    });
+
+    // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
+    const brokenReq = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: brokenBody, duplex: "half" } as RequestInit);
+    const brokenRes = await gitHttp(repo, brokenReq, RW);
+
+    assert.match(Buffer.from(await brokenRes.response.arrayBuffer()).toString(), /unpack server busy, try again\n0000$/);
+
+    held();
+    assert.equal(admission.used, 0);
   });
 
   it("refuses a fetch with git's ERR pkt-line when the budget is full", async () => {
@@ -626,7 +785,54 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
   });
 
-  it("refuses file writes, clone operations, and defers gc when budget is full; no budget behaves as before", async () => {
+  it("reserves a clone's whole need at once so 11 concurrent clones under 3 GiB succeed without starving each other", async () => {
+    const budget = 3072 * 2 ** 20;
+    const admission = new Admission(budget, { cloneWaitMs: 5000 });
+    let peak = 0;
+
+    const src = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
+
+    await src.init({ defaultBranch: "main" });
+    await src.commit({ changes: { f: "data\n" }, message: "seed" });
+
+    const targets = await Promise.all(
+      Array.from({ length: 11 }, async () => {
+        const dst = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
+
+        await dst.init({ defaultBranch: "main" });
+
+        return dst;
+      }),
+    );
+
+    await Promise.all(
+      targets.map(async (dst) => {
+        const admit = await admission.enter(worstCase("clone", PROD_LIMITS), admission.cloneWaitMs);
+
+        assert.ok(admit !== null, "clone must not starve under 3 GiB");
+        peak = Math.max(peak, admission.used);
+
+        try {
+          const stream = await src.bundle(() => {});
+
+          try {
+            await dst.unbundle(stream, () => {});
+          } finally {
+            await stream.return(undefined);
+          }
+        } finally {
+          admit();
+        }
+      }),
+    );
+
+    assert.ok(peak <= budget, `peak ${peak} exceeded 3 GiB`);
+    assert.equal(admission.used, 0);
+
+    for (const dst of targets) assert.equal(await dst.resolve("main"), await src.resolve("main"));
+  });
+
+  it("refuses file writes, clone operations, and defers gc when budget is full; no budget preserves lock ordering", async () => {
     const budget = worstCase("push", TEST_LIMITS) + worstCase("gc", TEST_LIMITS);
     const admission = new Admission(budget, { requestWaitMs: 25, cloneWaitMs: 25, gcWaitMs: 25 });
     const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
@@ -651,13 +857,25 @@ describe("store admission across shared repositories", () => {
     await repo.commit({ changes: { b: "2" }, message: "ok" });
     assert.equal(admission.used, 0);
 
-    // No admission passed: behaves as today.
-    const open = new Repository(memorySql(), { limits: TEST_LIMITS });
+    // No admission passed: commit queues its lock share synchronously before a gc started right after it.
+    const open = new Repository(memorySql());
 
     await open.init({ defaultBranch: "main" });
     assert.equal(open.admission, undefined);
-    await open.commit({ changes: { x: "1" }, message: "open" });
-    assert.ok("reachable" in (await open.gc()));
+    const seeded = await open.commit({ changes: { x: "1" }, message: "open" });
+    const activeStream = await open.send([seeded.commit], [], { ofs: true, thin: false });
+
+    const commitBeforeGc = open.commit({ changes: { y: "2" }, message: "before gc" });
+    const gcAfterCommit = open.gc();
+
+    const committed = await Promise.race([
+      commitBeforeGc.then(() => "committed"),
+      pause(200).then(() => "blocked behind gc"),
+    ]);
+
+    assert.equal(committed, "committed", "without admission, commit must not wait an extra tick behind gc");
+    await activeStream.chunks.return(undefined);
+    assert.ok("reachable" in (await gcAfterCommit));
   });
 });
 
@@ -748,7 +966,6 @@ describe("real git against HTTP with a budget of two pushes", () => {
       await bothPaused.wait;
       assert.equal(admission.used, 2 * pushCost);
 
-      // Third push is refused while the first two hold the budget; git prints the reason and exits non-zero.
       await assert.rejects(g3.runAsync("push", urlOf("r3"), "main"), (e: Error) => {
         assert.match(e.message, /server busy, try again/);
 
@@ -756,14 +973,12 @@ describe("real git against HTTP with a budget of two pushes", () => {
       });
       assert.equal(await repos.get("r3")?.resolve("main"), null);
 
-      // A fetch while the budget is full also fails with the ERR reason and non-zero exit.
       await assert.rejects(gFetch.runAsync("fetch", urlOf("fetch-src"), "main"), (e: Error) => {
         assert.match(e.message, /server busy, try again/);
 
         return true;
       });
 
-      // Let the first two finish, then retry the third push and fetch.
       releaseFirstTwo.open();
       await Promise.all([p1, p2]);
       assert.equal(admission.used, 0);

@@ -1,26 +1,30 @@
-import { MAX_RESERVATION } from "./body.js";
 import { PUSHED_BODY_BYTES } from "./connected.js";
 import { CHECK_BYTES } from "./format/checked.js";
 import { BASE_BYTES, STEP_BYTES } from "./format/ingest.js";
 import { GC_WALK_BYTES } from "./format/marked.js";
+import { WALK_BYTES } from "./format/reached.js";
 import { SELECT_BYTES } from "./format/selected.js";
 import { PLAN_BYTES } from "./gc.js";
+import { NEGOTIATION_BYTES } from "./git-http.js";
 import { BATCH_BYTES } from "./receive.js";
+import { GC_WAIT_MS, STREAM_IDLE_MS } from "./repository.js";
 import type { Limits } from "./seams.js";
 import { RUN_BYTES } from "./sql.js";
 
 export type Release = () => void;
 
-export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs";
+export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
 
 export const REQUEST_WAIT_MS = 10_000;
-export const CLONE_WAIT_MS = 25_000;
-export const GC_WAIT_MS = 15_000;
+export const DRAIN_DEADLINE_MS = 5_000;
+
+const CLONE_IDLE_MARGIN_MS = 5_000;
 
 export interface AdmissionOptions {
   requestWaitMs?: number;
   cloneWaitMs?: number;
   gcWaitMs?: number;
+  drainMs?: number;
 }
 
 interface Waiter {
@@ -28,21 +32,37 @@ interface Waiter {
   grant: (release: Release) => void;
 }
 
-const bodyLimit = (limit: number) => (Number.isFinite(limit) ? limit : MAX_RESERVATION);
+export function checkAdmissionLimits(limits: Limits): void {
+  if (!Number.isFinite(limits.maxPushBytes) || limits.maxPushBytes < 0) {
+    throw new RangeError(`admission requires a finite non-negative limits.maxPushBytes, got ${limits.maxPushBytes}`);
+  }
+
+  if (!Number.isFinite(limits.maxRefBytes) || limits.maxRefBytes < 0) {
+    throw new RangeError(`admission requires a finite non-negative limits.maxRefBytes, got ${limits.maxRefBytes}`);
+  }
+}
 
 export function worstCase(kind: AdmissionKind, limits: Limits): number {
+  checkAdmissionLimits(limits);
+
   switch (kind) {
     case "push":
-      return 2 * bodyLimit(limits.maxPushBytes) + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
+      return 2 * limits.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
     case "fetch":
-      return SELECT_BYTES + RUN_BYTES;
+      return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":
       return GC_WALK_BYTES + PLAN_BYTES;
     case "commit":
-      return bodyLimit(limits.maxPushBytes) + CHECK_BYTES;
+      return limits.maxPushBytes + CHECK_BYTES;
     case "updateRefs":
-      return CHECK_BYTES + (Number.isFinite(limits.maxRefBytes) ? limits.maxRefBytes : 0);
+      return CHECK_BYTES + limits.maxRefBytes;
+    case "clone":
+      return worstCase("fetch", limits) + worstCase("push", limits);
   }
+}
+
+export function minBudget(limits: Limits): number {
+  return worstCase("clone", limits);
 }
 
 export class Admission {
@@ -50,6 +70,7 @@ export class Admission {
   readonly requestWaitMs: number;
   readonly cloneWaitMs: number;
   readonly gcWaitMs: number;
+  readonly drainMs: number;
   #used = 0;
   readonly #queue: Waiter[] = [];
 
@@ -58,16 +79,13 @@ export class Admission {
 
     this.budget = budgetBytes;
     this.requestWaitMs = opts.requestWaitMs ?? REQUEST_WAIT_MS;
-    this.cloneWaitMs = opts.cloneWaitMs ?? CLONE_WAIT_MS;
+    this.cloneWaitMs = opts.cloneWaitMs ?? Math.max(0, STREAM_IDLE_MS - CLONE_IDLE_MARGIN_MS);
     this.gcWaitMs = opts.gcWaitMs ?? GC_WAIT_MS;
+    this.drainMs = opts.drainMs ?? DRAIN_DEADLINE_MS;
   }
 
   get used(): number {
     return this.#used;
-  }
-
-  get waiting(): number {
-    return this.#queue.length;
   }
 
   enter(bytes: number, waitMs = this.requestWaitMs): Promise<Release | null> {
