@@ -416,8 +416,8 @@ const name = "napi";
         ["a root in uppercase", () => new binding.CheckWalk(WIDE).root(packed([ID("A")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         // SAFETY: the type says what JavaScript may pass; this passes what it may not.
         ["a root of a type that is none", () => new binding.CheckWalk(WIDE).root(packed([ID("a")]), "branch" as never), { code: code("bad_kind"), blame: "host", isLimit: false, message: "an object's type is blob, tree, commit or tag" }],
-        ["an answer of another kind", () => stepped().answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
-        ["a budget spent, which a check does not take", () => stepped().answer(Buffer.from(`${ID("a")}s`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
+        ["an answer of another kind", () => stepped().answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
+        ["a budget spent, which a check does not take", () => stepped().answer(Buffer.from(`${ID("a")}s`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
         // SAFETY: the type says what JavaScript may pass; this passes what it may not.
         ["a special file of no kind", () => stepped().kept(packed([ID("a")]), "readme" as never), { code: code("bad_special"), blame: "host", isLimit: false, message: "a special file is gitmodules or gitattributes" }],
         ["a limit that is negative", () => new binding.CheckWalk({ maxBytes: -1 }), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],

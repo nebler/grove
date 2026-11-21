@@ -2,7 +2,7 @@ use super::StdResult;
 use super::bytes::{
     into_js_uint8_array, invalid_arg, try_copy_bytes, with_borrowed_bytes, with_two_borrowed_bytes,
 };
-use super::errors::{Fault, thrown, thrown_with_spent, unwound};
+use super::errors::{Fault, catching_panics, thrown, thrown_with_spent};
 use super::values::{index, js_size, key, size, whole};
 use super::walk::ID_HEX_LEN;
 use grove_format::object::ObjectId;
@@ -170,7 +170,7 @@ pub fn read_push(
     body: JsTypedArray,
     counted: Option<JsTypedArray>,
 ) -> Result<JsObject> {
-    unwound(env, || {
+    catching_panics(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
         let read = with_borrowed_bytes(body, |body| pushed(body, bound))?;
 
@@ -251,7 +251,7 @@ pub fn read_fetch_v2(
     body: JsTypedArray,
     counted: Option<JsTypedArray>,
 ) -> Result<JsObject> {
-    unwound(env, || {
+    catching_panics(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
         let read = with_borrowed_bytes(body, |body| read_v2(body, bound))?;
 
@@ -333,7 +333,7 @@ pub fn refs_wanted(
     body: JsTypedArray,
     names: JsTypedArray,
 ) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
         let flags = with_two_borrowed_bytes(body, names, |body, names| wanted(body, names, bound))?
             .map_err(|f| f.thrown(env, None))?;
@@ -369,7 +369,7 @@ pub fn read_fetch_v1(
     body: JsTypedArray,
     counted: Option<JsTypedArray>,
 ) -> Result<JsObject> {
-    unwound(env, || {
+    catching_panics(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
         let read = with_borrowed_bytes(body, |body| read_v1(body, bound))?;
 
@@ -411,7 +411,7 @@ pub fn read_fetch_v1(
 
 #[napi]
 pub fn valid_ref_name(env: Env, name: JsTypedArray, deleting: bool) -> Result<JsBoolean> {
-    unwound(env, || {
+    catching_panics(env, || {
         let valid = with_borrowed_bytes(name, |name| request::valid_ref_name(name, deleting))?;
 
         env.get_boolean(valid)
@@ -489,7 +489,7 @@ pub fn advertisement(
     head: JsTypedArray,
     refs: JsTypedArray,
 ) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let service = match service.as_str() {
             "git-upload-pack" => Service::UploadPack,
             "git-receive-pack" => Service::ReceivePack,
@@ -505,7 +505,7 @@ pub fn advertisement(
 
 #[napi]
 pub fn pkt(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let line = with_borrowed_bytes(data, |data| core(|| pktline::encode(data)))?
             .map_err(|e| thrown(env, &e))?;
 
@@ -515,7 +515,7 @@ pub fn pkt(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
 
 #[napi]
 pub fn sideband(env: Env, band: f64, data: JsTypedArray, packet: f64) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let band = whole(band, "band")
             .and_then(|n| u8::try_from(n).map_err(|_| Fault::BadNumber { name: "band" }))
             .map_err(|e| thrown(env, &e))?;
@@ -531,7 +531,7 @@ pub fn sideband(env: Env, band: f64, data: JsTypedArray, packet: f64) -> Result<
 
 #[napi]
 pub fn flush(env: Env) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let flush = try_copy_bytes(pktline::FLUSH).map_err(|e| thrown(env, &e))?;
 
         into_js_uint8_array(env, flush)
@@ -540,7 +540,7 @@ pub fn flush(env: Env) -> Result<JsTypedArray> {
 
 #[napi]
 pub fn delim(env: Env) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let delim = try_copy_bytes(pktline::DELIM).map_err(|e| thrown(env, &e))?;
 
         into_js_uint8_array(env, delim)

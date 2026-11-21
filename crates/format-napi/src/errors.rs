@@ -49,13 +49,23 @@ impl fmt::Display for Fault {
             }
             Self::OutOfMemory => write!(f, "no memory for what the addon copies or lists"),
             Self::BadService => write!(f, "a service is git-upload-pack or git-receive-pack"),
-            Self::BadRefs => write!(f, "refs to advertise are packed as index.d.ts says"),
+            Self::BadRefs => write!(
+                f,
+                "refs to advertise are packed as docs/development.md says"
+            ),
             Self::BadNames => write!(f, "ref names to match each end with a NUL"),
             Self::NotLsRefs => write!(f, "only an ls-refs asks for refs"),
             Self::BadIds => write!(f, "ids are 40 lowercase hex digits each, one after another"),
-            Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
+            Self::BadAnswers => {
+                write!(f, "a walk's answers are packed as docs/development.md says")
+            }
             Self::BadScope => write!(f, "a walk's scope is history or everything"),
-            Self::BadStored => write!(f, "stored objects to mark are packed as index.d.ts says"),
+            Self::BadStored => {
+                write!(
+                    f,
+                    "stored objects to mark are packed as docs/development.md says"
+                )
+            }
             Self::BadText => write!(f, "a kept verdict's text is UTF-8"),
         }
     }
@@ -112,7 +122,7 @@ impl CodedError for Fault {
     }
 }
 
-pub(crate) fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn catching_panics<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
         let message = panic_message(payload.as_ref());
         let made = catch_unwind(AssertUnwindSafe(|| {

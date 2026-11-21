@@ -251,7 +251,7 @@ const name = "napi";
 
       const unread = { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" };
       const isBroken = { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" };
-      const badStored = { code: code("bad_stored"), blame: "host", isLimit: false, message: "stored objects to mark are packed as index.d.ts says" };
+      const badStored = { code: code("bad_stored"), blame: "host", isLimit: false, message: "stored objects to mark are packed as docs/development.md says" };
       const badScope = { code: code("bad_scope"), blame: "host", isLimit: false, message: "a walk's scope is history or everything" };
       const wide = Array.from({ length: 1000 }, (_, i): [string, string, string] => ["40000", `d${String(i).padStart(4, "0")}`, (i + 1).toString(16).padStart(40, "0")]);
 
@@ -285,7 +285,7 @@ const name = "napi";
         ["an object of no type", () => filed().mark(Buffer.from(`${ID("1")}x`)), badStored],
         ["an object cut short", () => filed().mark(Buffer.from(ID("1"))), badStored],
         ["an object whose id is in capitals", () => filed().mark(Buffer.from(`${ID("A")}b`)), badStored],
-        ["an answer of another kind, over everything", () => everything([ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
+        ["an answer of another kind, over everything", () => everything([ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
       ];
 
       assert.deepEqual(

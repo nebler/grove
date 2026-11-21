@@ -8,7 +8,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub(super) trait Held {
+pub(super) trait ManagedHandle {
     const CLASS: &'static str;
     const BUSY: Fault = Fault::Busy(Self::CLASS);
     const CLOSED: Fault = Fault::Closed(Self::CLASS);
@@ -17,7 +17,7 @@ pub(super) trait Held {
     fn bytes(&self) -> Option<usize>;
 }
 
-pub(super) enum State<W> {
+pub(super) enum HandleState<W> {
     Open(W),
     Poisoned,
     Closed,
@@ -53,61 +53,61 @@ impl Refusal {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Failed<E> {
+pub(super) enum CallError<E> {
     Refused(Refusal),
-    Lost(E),
+    OutputLost(E),
 }
 
-impl<E> From<Refusal> for Failed<E> {
+impl<E> From<Refusal> for CallError<E> {
     fn from(refusal: Refusal) -> Self {
         Self::Refused(refusal)
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Called<T, E = Infallible> {
-    Returned(StdResult<T, Failed<E>>),
+pub(super) enum CallOutcome<T, E = Infallible> {
+    Returned(StdResult<T, CallError<E>>),
     Panicked(String),
     Poisoned,
     Closed,
 }
 
-pub(super) struct Kept<W> {
-    state: RefCell<State<W>>,
+pub(super) struct HandleCell<W> {
+    state: RefCell<HandleState<W>>,
     reported_external_bytes: Cell<i64>,
 }
 
-impl<W: Held> Kept<W> {
+impl<W: ManagedHandle> HandleCell<W> {
     pub(super) fn new(env: Env, walk: W) -> Result<Self> {
-        let kept = Self {
-            state: RefCell::new(State::Open(walk)),
+        let cell = Self {
+            state: RefCell::new(HandleState::Open(walk)),
             reported_external_bytes: Cell::new(0),
         };
 
-        kept.report_external_memory(env, &*kept.borrow_mut_or_busy(env)?)?;
+        cell.report_external_memory(env, &*cell.borrow_mut_or_busy(env)?)?;
 
-        Ok(kept)
+        Ok(cell)
     }
 
-    pub(super) fn borrow_mut_or_busy(&self, env: Env) -> Result<RefMut<'_, State<W>>> {
+    pub(super) fn borrow_mut_or_busy(&self, env: Env) -> Result<RefMut<'_, HandleState<W>>> {
         self.state
             .try_borrow_mut()
             .map_err(|_| thrown(env, &W::BUSY))
     }
 
-    pub(super) fn borrow_or_busy(&self, env: Env) -> Result<Ref<'_, State<W>>> {
+    pub(super) fn borrow_or_busy(&self, env: Env) -> Result<Ref<'_, HandleState<W>>> {
         self.state.try_borrow().map_err(|_| thrown(env, &W::BUSY))
     }
 
     pub(super) fn call<T>(
         &self,
         env: Env,
-        state: &mut State<W>,
+        state: &mut HandleState<W>,
         call: impl FnOnce(&mut W) -> StdResult<T, Refusal>,
     ) -> Result<T> {
-        let called = refusing(state, call);
+        let outcome = run_refusable(state, call);
 
-        self.finish_call(env, state, called)
+        self.finish_call(env, state, outcome)
     }
 
     pub(super) fn packed(
@@ -119,11 +119,11 @@ impl<W: Held> Kept<W> {
         let mut state = self.borrow_mut_or_busy(env)?;
 
         if take {
-            let called = guarded(&mut state, |walk| {
+            let outcome = run_or_poison(&mut state, |walk| {
                 let out = batch(walk).map(std::mem::take).unwrap_or_default();
-                into_js_uint8_array(env, out).map_err(Failed::Lost)
+                into_js_uint8_array(env, out).map_err(CallError::OutputLost)
             });
-            return self.finish_call(env, &mut state, called);
+            return self.finish_call(env, &mut state, outcome);
         }
 
         let out = self.call(env, &mut state, |walk| match batch(walk) {
@@ -137,19 +137,19 @@ impl<W: Held> Kept<W> {
     pub(super) fn finish_call<T, E: Into<Error>>(
         &self,
         env: Env,
-        state: &mut State<W>,
-        called: Called<T, E>,
+        state: &mut HandleState<W>,
+        outcome: CallOutcome<T, E>,
     ) -> Result<T> {
         if let Err(e) = self.report_external_memory(env, state) {
-            *state = State::Poisoned;
+            *state = HandleState::Poisoned;
             return Err(e);
         }
 
-        match called {
-            Called::Returned(Ok(value)) => Ok(value),
-            Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
-            Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::errors::build_js_error(
+        match outcome {
+            CallOutcome::Returned(Ok(value)) => Ok(value),
+            CallOutcome::Returned(Err(CallError::Refused(e))) => Err(e.thrown(env)),
+            CallOutcome::Returned(Err(CallError::OutputLost(e))) => Err(e.into()),
+            CallOutcome::Panicked(message) => Err(super::errors::build_js_error(
                 env,
                 super::errors::PANIC,
                 None,
@@ -158,18 +158,18 @@ impl<W: Held> Kept<W> {
                 &message,
                 None,
             )),
-            Called::Poisoned => Err(thrown(env, &W::POISONED)),
-            Called::Closed => Err(thrown(env, &W::CLOSED)),
+            CallOutcome::Poisoned => Err(thrown(env, &W::POISONED)),
+            CallOutcome::Closed => Err(thrown(env, &W::CLOSED)),
         }
     }
 
     pub(super) fn poison_on_lost_output(
         &self,
         env: Env,
-        state: &mut State<W>,
+        state: &mut HandleState<W>,
         error: Error,
     ) -> Error {
-        *state = State::Poisoned;
+        *state = HandleState::Poisoned;
 
         match self.report_external_memory(env, state) {
             Ok(()) => error,
@@ -180,16 +180,18 @@ impl<W: Held> Kept<W> {
     pub(super) fn close(&self, env: Env) -> Result<()> {
         let mut state = self.borrow_mut_or_busy(env)?;
 
-        match std::mem::replace(&mut *state, State::Closed) {
-            State::Open(_) | State::Poisoned => self.report_external_memory(env, &state),
-            State::Closed => Err(thrown(env, &W::CLOSED)),
+        match std::mem::replace(&mut *state, HandleState::Closed) {
+            HandleState::Open(_) | HandleState::Poisoned => {
+                self.report_external_memory(env, &state)
+            }
+            HandleState::Closed => Err(thrown(env, &W::CLOSED)),
         }
     }
 
-    fn report_external_memory(&self, env: Env, state: &State<W>) -> Result<()> {
+    fn report_external_memory(&self, env: Env, state: &HandleState<W>) -> Result<()> {
         let held = match state {
-            State::Open(walk) => walk.bytes(),
-            State::Poisoned | State::Closed => Some(0),
+            HandleState::Open(walk) => walk.bytes(),
+            HandleState::Poisoned | HandleState::Closed => Some(0),
         };
         let bad = || {
             thrown(
@@ -229,16 +231,16 @@ impl<W: Held> Kept<W> {
     }
 }
 
-pub(super) fn guarded<W, T, E>(
-    state: &mut State<W>,
-    call: impl FnOnce(&mut W) -> StdResult<T, Failed<E>>,
-) -> Called<T, E> {
-    let mut walk = match std::mem::replace(state, State::Poisoned) {
-        State::Open(walk) => walk,
-        State::Poisoned => return Called::Poisoned,
-        State::Closed => {
-            *state = State::Closed;
-            return Called::Closed;
+pub(super) fn run_or_poison<W, T, E>(
+    state: &mut HandleState<W>,
+    call: impl FnOnce(&mut W) -> StdResult<T, CallError<E>>,
+) -> CallOutcome<T, E> {
+    let mut walk = match std::mem::replace(state, HandleState::Poisoned) {
+        HandleState::Open(walk) => walk,
+        HandleState::Poisoned => return CallOutcome::Poisoned,
+        HandleState::Closed => {
+            *state = HandleState::Closed;
+            return CallOutcome::Closed;
         }
     };
     let ran = catch_unwind(AssertUnwindSafe(move || {
@@ -249,19 +251,19 @@ pub(super) fn guarded<W, T, E>(
 
     match ran {
         Ok((walk, result)) => {
-            if !matches!(result, Err(Failed::Lost(_))) {
-                *state = State::Open(walk);
+            if !matches!(result, Err(CallError::OutputLost(_))) {
+                *state = HandleState::Open(walk);
             }
 
-            Called::Returned(result)
+            CallOutcome::Returned(result)
         }
-        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
+        Err(payload) => CallOutcome::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 
-pub(super) fn refusing<W, T>(
-    state: &mut State<W>,
+pub(super) fn run_refusable<W, T>(
+    state: &mut HandleState<W>,
     call: impl FnOnce(&mut W) -> StdResult<T, Refusal>,
-) -> Called<T> {
-    guarded(state, |walk| call(walk).map_err(Failed::Refused))
+) -> CallOutcome<T> {
+    run_or_poison(state, |walk| call(walk).map_err(CallError::Refused))
 }

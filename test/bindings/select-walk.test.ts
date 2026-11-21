@@ -264,9 +264,9 @@ const name = "napi";
       assert.deepEqual(thrownBy(() => walk.step(400)), { code: "walk.broken", blame: "host", isLimit: false, message: "the walk was driven on after an error" });
     });
 
-    test("ids, answers and bases not packed as index.d.ts says are refused as the binding's, and change nothing", () => {
+    test("malformed ids, answers and bases are refused as the binding's, and change nothing", () => {
       const badIds = { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" };
-      const badAnswers = { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" };
+      const badAnswers = { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" };
       const walk = new binding.SelectWalk(WIDE, packed([repo.id("main")]), packed([repo.id("main~1")]), false);
 
       assert.deepEqual([thrownBy(() => new binding.SelectWalk(WIDE, Buffer.from(ID("A")), packed([]), false)), thrownBy(() => new binding.SelectWalk(WIDE, packed([]), Buffer.from("ab"), false))], [badIds, badIds]);

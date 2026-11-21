@@ -1,7 +1,7 @@
 use super::StdResult;
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
-use super::errors::{Fault, thrown, unwound};
-use super::kept::{Called, Failed, Held, Kept, Refusal, State};
+use super::errors::{Fault, catching_panics, thrown};
+use super::kept::{CallError, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal};
 use super::values::{index, js_number, js_size, key, kind_of, whole};
 use super::walk::ID_HEX_LEN;
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
@@ -22,11 +22,11 @@ pub struct PackLimits {
 
 #[napi(custom_finalize)]
 pub struct PackIngest {
-    kept: Kept<Ingest>,
+    handle: HandleCell<Ingest>,
     charged: Cell<u64>,
 }
 
-impl Held for Ingest {
+impl ManagedHandle for Ingest {
     const CLASS: &'static str = "PackIngest";
     const BYTES_NAME: &'static str = "the pack's length";
     const POISONED: Fault =
@@ -41,70 +41,70 @@ impl Held for Ingest {
 impl PackIngest {
     #[napi(constructor)]
     pub fn new(env: Env, limits: PackLimits, pack: JsTypedArray) -> Result<Self> {
-        unwound(env, || {
+        catching_panics(env, || {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
             let ingest = with_borrowed_bytes(pack, |pack| Ingest::new(pack, limits))?;
             Ok(Self {
                 charged: Cell::new(ingest.charged()),
-                kept: Kept::new(env, ingest)?,
+                handle: HandleCell::new(env, ingest)?,
             })
         })
     }
 
     #[napi]
     pub fn step(&self, env: Env, pack: JsTypedArray, budget: f64) -> Result<JsObject> {
-        unwound(env, || {
+        catching_panics(env, || {
             let budget = whole(budget, "budget")
                 .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
                 .map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(pack, |pack| {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(pack, |pack| {
                 self.run(&mut state, |ingest| {
                     core_step(ingest, pack, budget)
                         .map_err(Refusal::Pack)
-                        .map_err(Failed::<Infallible>::Refused)
+                        .map_err(CallError::<Infallible>::Refused)
                 })
             })?;
-            let batch = self.kept.finish_call(env, &mut state, called)?;
+            let batch = self.handle.finish_call(env, &mut state, outcome)?;
 
-            js_batch(env, batch).map_err(|e| self.kept.poison_on_lost_output(env, &mut state, e))
+            js_batch(env, batch).map_err(|e| self.handle.poison_on_lost_output(env, &mut state, e))
         })
     }
 
     #[napi]
     pub fn give_base(&self, env: Env, kind: String, data: JsTypedArray) -> Result<()> {
-        unwound(env, || {
+        catching_panics(env, || {
             let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(data, |data| {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(data, |data| {
                 self.run(&mut state, |ingest| {
                     ingest
                         .give_base(kind, data)
                         .map_err(Refusal::Pack)
-                        .map_err(Failed::<Infallible>::Refused)
+                        .map_err(CallError::<Infallible>::Refused)
                 })
             })?;
 
-            self.kept.finish_call(env, &mut state, called)
+            self.handle.finish_call(env, &mut state, outcome)
         })
     }
 
     #[napi]
     pub fn no_base(&self, env: Env) -> Result<()> {
-        unwound(env, || {
+        catching_panics(env, || {
             self.call(env, |ingest| {
                 ingest
                     .no_base()
                     .map_err(Refusal::Pack)
-                    .map_err(Failed::Refused)
+                    .map_err(CallError::Refused)
             })
         })
     }
 
     #[napi]
     pub fn charged(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let _entered = self.kept.borrow_or_busy(env)?;
+        catching_panics(env, || {
+            let _entered = self.handle.borrow_or_busy(env)?;
             let charged = js_number(self.charged.get(), "charged").map_err(|e| thrown(env, &e))?;
 
             env.create_double(charged)
@@ -113,10 +113,10 @@ impl PackIngest {
 
     #[napi]
     pub fn peak_base_bytes(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
             let peak = self
-                .kept
+                .handle
                 .call(env, &mut state, |ingest| Ok(ingest.peak_base_bytes()))?;
 
             env.create_double(js_size(peak, "peakBaseBytes").map_err(|e| thrown(env, &e))?)
@@ -125,37 +125,37 @@ impl PackIngest {
 
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
-        unwound(env, || self.kept.close(env))
+        catching_panics(env, || self.handle.close(env))
     }
 
     fn call<T>(
         &self,
         env: Env,
-        call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<Error>>,
+        call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<Error>>,
     ) -> Result<T> {
-        let mut state = self.kept.borrow_mut_or_busy(env)?;
-        let called = self.run(&mut state, call);
+        let mut state = self.handle.borrow_mut_or_busy(env)?;
+        let outcome = self.run(&mut state, call);
 
-        self.kept.finish_call(env, &mut state, called)
+        self.handle.finish_call(env, &mut state, outcome)
     }
 
     fn run<T, E>(
         &self,
-        state: &mut State<Ingest>,
-        call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<E>>,
-    ) -> Called<T, E> {
+        state: &mut HandleState<Ingest>,
+        call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<E>>,
+    ) -> CallOutcome<T, E> {
         let mut charged = self.charged.get();
-        let called = guarded(state, &mut charged, call);
+        let outcome = run_and_record_charge(state, &mut charged, call);
 
         self.charged.set(charged);
 
-        called
+        outcome
     }
 }
 
 impl ObjectFinalize for PackIngest {
     fn finalize(self, env: Env) -> Result<()> {
-        self.kept.finalize(env)
+        self.handle.finalize(env)
     }
 }
 
@@ -174,7 +174,7 @@ fn core_step(ingest: &mut Ingest, pack: &[u8], budget: usize) -> StdResult<Batch
 pub fn recount(env: Env) -> Result<JsObject> {
     use grove_format_alloc_tests::{Count, recount, uncounted};
 
-    unwound(env, || {
+    catching_panics(env, || {
         let count = recount().unwrap_or(Count {
             allocated: 0,
             freed: 0,
@@ -199,12 +199,12 @@ pub fn recount(env: Env) -> Result<JsObject> {
     })
 }
 
-pub(super) fn guarded<T, E>(
-    state: &mut State<Ingest>,
+pub(super) fn run_and_record_charge<T, E>(
+    state: &mut HandleState<Ingest>,
     charged: &mut u64,
-    call: impl FnOnce(&mut Ingest) -> StdResult<T, Failed<E>>,
-) -> Called<T, E> {
-    super::kept::guarded(state, |ingest| {
+    call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<E>>,
+) -> CallOutcome<T, E> {
+    super::kept::run_or_poison(state, |ingest| {
         let result = call(ingest);
 
         *charged = ingest.charged();

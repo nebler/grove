@@ -260,8 +260,8 @@ const name = "napi";
         ["targets that are no whole number of ids", () => void new binding.ReachWalk(WIDE, Buffer.from(`${ID("a")}b`)), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["a ref's id in uppercase", () => new binding.ReachWalk(WIDE, packed([])).tips(packed([ID("A")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
         ["an id asked of that is not hex", () => new binding.ReachWalk(WIDE, packed([])).reached(packed([ID("x")])), { code: code("bad_ids"), blame: "host", isLimit: false, message: "ids are 40 lowercase hex digits each, one after another" }],
-        ["an answer of another kind", () => asking([ID("c")], [ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
-        ["a body shorter than its length", () => asking([ID("c")], [ID("a")]).walk.answer(body(ID("a"), "c", commitBody()).subarray(0, 60)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as index.d.ts says" }],
+        ["an answer of another kind", () => asking([ID("c")], [ID("a")]).walk.answer(Buffer.from(`${ID("a")}x`)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
+        ["a body shorter than its length", () => asking([ID("c")], [ID("a")]).walk.answer(body(ID("a"), "c", commitBody()).subarray(0, 60)), { code: code("bad_answers"), blame: "host", isLimit: false, message: "a walk's answers are packed as docs/development.md says" }],
         ["a limit that is negative", () => void new binding.ReachWalk({ maxBytes: -1 }, packed([])), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
         ["a limit past MAX_SIZE", () => void new binding.ReachWalk({ maxBytes: binding.MAX_SIZE + 1 }, packed([])), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
         ["a step of NaN ids", () => asking([ID("c")], [ID("a")]).walk.step(Number.NaN), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxIds must be a whole number from 0 to 2^53 - 1 that its field holds" }],
@@ -331,7 +331,7 @@ const name = "napi";
       ]);
     });
 
-    test("a batch not packed as index.d.ts says gives no answer: the ids in it are still out, and answer after", () => {
+    test("a malformed answer batch gives no answer: the ids in it are still out, and answer after", () => {
       const { walk, ids } = asking([ID("c")], [ID("a"), ID("b")]);
 
       assert.deepEqual(ids, [ID("a"), ID("b")]);

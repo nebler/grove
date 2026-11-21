@@ -1,5 +1,5 @@
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
-use super::errors::{thrown, unwound};
+use super::errors::{catching_panics, thrown};
 use super::values::key;
 use super::values::kind_of;
 use super::walk::hex_of;
@@ -10,7 +10,7 @@ use napi_derive::napi;
 
 #[napi]
 pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsString> {
-    unwound(env, || {
+    catching_panics(env, || {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
 
         let id = with_borrowed_bytes(data, |data| hash(kind, data))?;
@@ -21,7 +21,7 @@ pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsStrin
 
 #[napi]
 pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
-    unwound(env, || {
+    catching_panics(env, || {
         let parsed =
             with_borrowed_bytes(data, |data| parse_commit(data).map(|commit| commit.parents))?;
         let parents = parsed.map_err(|e| thrown(env, &e))?;
@@ -33,7 +33,7 @@ pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
 
 #[napi]
 pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
-    unwound(env, || {
+    catching_panics(env, || {
         let head = with_borrowed_bytes(z, |z| tag_head(z, cut))?.map_err(|e| thrown(env, &e))?;
 
         match head {
@@ -46,7 +46,7 @@ pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
 
 #[napi]
 pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
-    unwound(env, || {
+    catching_panics(env, || {
         let is = with_borrowed_bytes(name, fsck::is_dot_git)?;
 
         env.get_boolean(is)

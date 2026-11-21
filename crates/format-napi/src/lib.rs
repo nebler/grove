@@ -18,8 +18,8 @@ mod tests {
 
     use super::*;
     use crate::errors::Fault;
-    use crate::kept::{Called, Failed, Refusal, State};
-    use crate::pack::{ObjectMetadata, guarded, object_metadata};
+    use crate::kept::{CallError, CallOutcome, HandleState, Refusal};
+    use crate::pack::{ObjectMetadata, object_metadata, run_and_record_charge};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
     use grove_format::object::{ObjectId, ObjectType};
@@ -28,8 +28,8 @@ mod tests {
     use grove_format::request::{AdvertisedRef, Service};
     use grove_format::{Blame, CodedError};
 
-    fn open() -> State<Ingest> {
-        State::Open(Ingest::new(
+    fn open() -> HandleState<Ingest> {
+        HandleState::Open(Ingest::new(
             b"",
             Limits {
                 max_pack_bytes: 0,
@@ -45,42 +45,48 @@ mod tests {
     fn a_reader_whose_call_panicked_is_thrown_away_and_every_later_call_is_poisoned() {
         let mut state = open();
         let mut charged = 0;
-        let returned: Called<u64, ()> =
-            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
-        let panicked: Called<(), ()> = guarded(&mut state, &mut charged, |_| panic!("on purpose"));
-        let after: Called<u64, ()> =
-            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let returned: CallOutcome<u64, ()> =
+            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let panicked: CallOutcome<(), ()> =
+            run_and_record_charge(&mut state, &mut charged, |_| panic!("on purpose"));
+        let after: CallOutcome<u64, ()> =
+            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
-        assert_eq!(returned, Called::Returned(Ok(0)));
-        assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
-        assert_eq!(after, Called::Poisoned);
-        assert!(matches!(state, State::Poisoned));
+        assert_eq!(returned, CallOutcome::Returned(Ok(0)));
+        assert_eq!(panicked, CallOutcome::Panicked(String::from("on purpose")));
+        assert_eq!(after, CallOutcome::Poisoned);
+        assert!(matches!(state, HandleState::Poisoned));
     }
 
     #[test]
     fn a_reader_whose_answer_could_not_be_handed_on_is_thrown_away_and_a_refusal_keeps_it() {
         let mut state = open();
         let mut charged = 0;
-        let refused: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
-            ingest
-                .no_base()
-                .map_err(Refusal::Pack)
-                .map_err(Failed::Refused)
+        let refused: CallOutcome<(), &str> =
+            run_and_record_charge(&mut state, &mut charged, |ingest| {
+                ingest
+                    .no_base()
+                    .map_err(Refusal::Pack)
+                    .map_err(CallError::Refused)
+            });
+        let kept: CallOutcome<u64, &str> =
+            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let lost: CallOutcome<(), &str> = run_and_record_charge(&mut state, &mut charged, |_| {
+            Err(CallError::OutputLost("no room"))
         });
-        let kept: Called<u64, &str> =
-            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
-        let lost: Called<(), &str> =
-            guarded(&mut state, &mut charged, |_| Err(Failed::Lost("no room")));
-        let after: Called<u64, &str> =
-            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let after: CallOutcome<u64, &str> =
+            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
         assert!(matches!(
             refused,
-            Called::Returned(Err(Failed::Refused(Refusal::Pack(_))))
+            CallOutcome::Returned(Err(CallError::Refused(Refusal::Pack(_))))
         ));
-        assert_eq!(kept, Called::Returned(Ok(0)));
-        assert_eq!(lost, Called::Returned(Err(Failed::Lost("no room"))));
-        assert_eq!(after, Called::Poisoned);
+        assert_eq!(kept, CallOutcome::Returned(Ok(0)));
+        assert_eq!(
+            lost,
+            CallOutcome::Returned(Err(CallError::OutputLost("no room")))
+        );
+        assert_eq!(after, CallOutcome::Poisoned);
     }
 
     #[test]
@@ -98,34 +104,40 @@ mod tests {
         let mut seen = Vec::new();
 
         for lose in [
-            |_: &mut Ingest| -> StdResult<(), Failed<&str>> { Err(Failed::Lost("no room")) },
-            |_: &mut Ingest| -> StdResult<(), Failed<&str>> { panic!("on purpose") },
+            |_: &mut Ingest| -> StdResult<(), CallError<&str>> {
+                Err(CallError::OutputLost("no room"))
+            },
+            |_: &mut Ingest| -> StdResult<(), CallError<&str>> { panic!("on purpose") },
         ] {
-            let mut state = State::Open(Ingest::new(pack, wide));
+            let mut state = HandleState::Open(Ingest::new(pack, wide));
             let mut charged = 0;
-            let first: Called<(), &str> = guarded(&mut state, &mut charged, lose);
+            let first: CallOutcome<(), &str> =
+                run_and_record_charge(&mut state, &mut charged, lose);
 
-            seen.push((charged, matches!(state, State::Poisoned)));
+            seen.push((charged, matches!(state, HandleState::Poisoned)));
 
-            state = State::Open(Ingest::new(pack, wide));
+            state = HandleState::Open(Ingest::new(pack, wide));
             charged = 0;
 
-            let read: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
-                ingest
-                    .step(pack, 1 << 20)
-                    .map(drop)
-                    .map_err(Refusal::Pack)
-                    .map_err(Failed::Refused)
-            });
-            let second: Called<(), &str> = guarded(&mut state, &mut charged, lose);
+            let read: CallOutcome<(), &str> =
+                run_and_record_charge(&mut state, &mut charged, |ingest| {
+                    ingest
+                        .step(pack, 1 << 20)
+                        .map(drop)
+                        .map_err(Refusal::Pack)
+                        .map_err(CallError::Refused)
+                });
+            let second: CallOutcome<(), &str> =
+                run_and_record_charge(&mut state, &mut charged, lose);
 
-            seen.push((charged, matches!(state, State::Poisoned)));
-            assert_eq!(read, Called::Returned(Ok(())));
+            seen.push((charged, matches!(state, HandleState::Poisoned)));
+            assert_eq!(read, CallOutcome::Returned(Ok(())));
 
             for lost in [first, second] {
                 assert!(matches!(
                     lost,
-                    Called::Returned(Err(Failed::Lost("no room"))) | Called::Panicked(_)
+                    CallOutcome::Returned(Err(CallError::OutputLost("no room")))
+                        | CallOutcome::Panicked(_)
                 ));
             }
         }
@@ -286,13 +298,13 @@ mod tests {
 
     #[test]
     fn a_closed_reader_stays_closed() {
-        let mut state = State::Closed;
+        let mut state = HandleState::Closed;
         let mut charged = 0;
-        let after: Called<u64, ()> =
-            guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+        let after: CallOutcome<u64, ()> =
+            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
-        assert_eq!(after, Called::Closed);
-        assert!(matches!(state, State::Closed));
+        assert_eq!(after, CallOutcome::Closed);
+        assert!(matches!(state, HandleState::Closed));
     }
 
     #[test]

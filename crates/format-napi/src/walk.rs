@@ -1,6 +1,6 @@
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
-use super::errors::{Fault, thrown, unwound};
-use super::kept::{Failed, Held, Kept, Refusal, guarded};
+use super::errors::{Fault, catching_panics, thrown};
+use super::kept::{CallError, HandleCell, ManagedHandle, Refusal, run_or_poison};
 use super::values::{js_number, key, size};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
@@ -16,15 +16,34 @@ pub(super) const ID_HEX_LEN: usize = 40;
 const STORED_RECORD_LEN: usize = ID_HEX_LEN + 1;
 
 pub(super) const BODY_LEN_BYTES: usize = 8;
-pub(super) const ANSWER_MISSING: u8 = b'm';
-pub(super) const ANSWER_SPENT: u8 = b's';
-pub(super) const ANSWER_UNREAD_BLOB: u8 = b'b';
-pub(super) const ANSWER_UNREAD_TYPED: u8 = b'u';
-pub(super) const ANSWER_WHOLE_TYPED: u8 = b'w';
-pub(super) const KIND_COMMIT: u8 = b'c';
-pub(super) const KIND_TREE: u8 = b'r';
-pub(super) const KIND_TAG: u8 = b't';
-pub(super) const KIND_BLOB: u8 = b'b';
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnswerTag {
+    Missing,
+    Spent,
+    UnreadBlob,
+    UnreadTyped,
+    WholeTyped,
+    CommitBody,
+    TreeBody,
+    TagBody,
+}
+
+impl AnswerTag {
+    pub(super) fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            b'm' => Some(Self::Missing),
+            b's' => Some(Self::Spent),
+            b'b' => Some(Self::UnreadBlob),
+            b'u' => Some(Self::UnreadTyped),
+            b'w' => Some(Self::WholeTyped),
+            b'c' => Some(Self::CommitBody),
+            b'r' => Some(Self::TreeBody),
+            b't' => Some(Self::TagBody),
+            _ => None,
+        }
+    }
+}
 
 #[napi(object)]
 pub struct WalkLimits {
@@ -33,10 +52,10 @@ pub struct WalkLimits {
 
 #[napi(custom_finalize)]
 pub struct ReachWalk {
-    kept: Kept<Reach>,
+    handle: HandleCell<Reach>,
 }
 
-impl Held for Reach {
+impl ManagedHandle for Reach {
     const CLASS: &'static str = "ReachWalk";
     const POISONED: Fault = Fault::Poisoned(
         "this ReachWalk panicked or lost the ids it handed out before, and was thrown away",
@@ -62,36 +81,36 @@ impl ReachWalk {
         targets: JsTypedArray,
         scope: Option<String>,
     ) -> Result<Self> {
-        unwound(env, || {
+        catching_panics(env, || {
             let limits = Limits {
                 max_bytes: size(limits.max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?,
             };
             let scope = scope_of(scope.as_deref()).map_err(|e| thrown(env, &e))?;
             let made = with_borrowed_bytes(targets, |targets| made(targets, limits, scope))?;
             Ok(Self {
-                kept: Kept::new(env, made.map_err(|e| e.thrown(env))?)?,
+                handle: HandleCell::new(env, made.map_err(|e| e.thrown(env))?)?,
             })
         })
     }
 
     #[napi]
     pub fn tips(&self, env: Env, page: JsTypedArray) -> Result<JsBoolean> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(page, |page| {
-                guarded(&mut state, |reach| {
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(page, |page| {
+                run_or_poison(&mut state, |reach| {
                     reach
                         .check_unbroken()
-                        .map_err(|e| Failed::Refused(Refusal::Walk(e)))?;
+                        .map_err(|e| CallError::Refused(Refusal::Walk(e)))?;
 
-                    let ids = ids_of(page).map_err(|e| Failed::Refused(Refusal::Addon(e)))?;
+                    let ids = ids_of(page).map_err(|e| CallError::Refused(Refusal::Addon(e)))?;
 
                     reach
                         .tips(&ids)
-                        .map_err(|e| Failed::<Infallible>::Refused(Refusal::Walk(e)))
+                        .map_err(|e| CallError::<Infallible>::Refused(Refusal::Walk(e)))
                 })
             })?;
-            let all_met = self.kept.finish_call(env, &mut state, called)?;
+            let all_met = self.handle.finish_call(env, &mut state, outcome)?;
 
             env.get_boolean(all_met)
         })
@@ -99,50 +118,50 @@ impl ReachWalk {
 
     #[napi]
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsUnknown> {
-        unwound(env, || {
+        catching_panics(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = guarded(&mut state, |reach| {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = run_or_poison(&mut state, |reach| {
                 let asked = match reach.step(max_ids) {
-                    Ok(Ask::Look(ids)) => {
-                        Asked::Look(hex_of(ids).map_err(|e| Failed::Lost(thrown(env, &e)))?)
-                    }
+                    Ok(Ask::Look(ids)) => Asked::Look(
+                        hex_of(ids).map_err(|e| CallError::OutputLost(thrown(env, &e)))?,
+                    ),
                     Ok(Ask::Wait) => Asked::Wait,
                     Ok(Ask::Done) => Asked::Done,
-                    Err(e) => return Err(Failed::Refused(Refusal::Walk(e))),
+                    Err(e) => return Err(CallError::Refused(Refusal::Walk(e))),
                 };
 
-                js_asked(env, asked).map_err(Failed::Lost)
+                js_asked(env, asked).map_err(CallError::OutputLost)
             });
 
-            self.kept.finish_call(env, &mut state, called)
+            self.handle.finish_call(env, &mut state, outcome)
         })
     }
 
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(answers, |answers| {
-                guarded(&mut state, |reach| {
-                    answer_all(reach, answers).map_err(Failed::<Infallible>::Refused)
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(answers, |answers| {
+                run_or_poison(&mut state, |reach| {
+                    answer_all(reach, answers).map_err(CallError::<Infallible>::Refused)
                 })
             })?;
 
-            self.kept.finish_call(env, &mut state, called)
+            self.handle.finish_call(env, &mut state, outcome)
         })
     }
 
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(ids, |ids| {
-                guarded(&mut state, |reach| {
-                    flags(reach, ids).map_err(Failed::<Infallible>::Refused)
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(ids, |ids| {
+                run_or_poison(&mut state, |reach| {
+                    flags(reach, ids).map_err(CallError::<Infallible>::Refused)
                 })
             })?;
-            let flags = self.kept.finish_call(env, &mut state, called)?;
+            let flags = self.handle.finish_call(env, &mut state, outcome)?;
 
             into_js_uint8_array(env, flags)
         })
@@ -150,14 +169,14 @@ impl ReachWalk {
 
     #[napi]
     pub fn mark(&self, env: Env, stored: JsTypedArray) -> Result<JsTypedArray> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(stored, |stored| {
-                guarded(&mut state, |reach| {
-                    verdicts(reach, stored).map_err(Failed::<Infallible>::Refused)
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(stored, |stored| {
+                run_or_poison(&mut state, |reach| {
+                    verdicts(reach, stored).map_err(CallError::<Infallible>::Refused)
                 })
             })?;
-            let verdicts = self.kept.finish_call(env, &mut state, called)?;
+            let verdicts = self.handle.finish_call(env, &mut state, outcome)?;
 
             into_js_uint8_array(env, verdicts)
         })
@@ -165,12 +184,12 @@ impl ReachWalk {
 
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = guarded(&mut state, |reach| {
-                Ok::<_, Failed<Infallible>>(reach.work())
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = run_or_poison(&mut state, |reach| {
+                Ok::<_, CallError<Infallible>>(reach.work())
             });
-            let work = self.kept.finish_call(env, &mut state, called)?;
+            let work = self.handle.finish_call(env, &mut state, outcome)?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
@@ -178,13 +197,13 @@ impl ReachWalk {
 
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
-        unwound(env, || self.kept.close(env))
+        catching_panics(env, || self.handle.close(env))
     }
 }
 
 impl ObjectFinalize for ReachWalk {
     fn finalize(self, env: Env) -> Result<()> {
-        self.kept.finalize(env)
+        self.handle.finalize(env)
     }
 }
 
@@ -314,10 +333,10 @@ fn verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
 
 pub(super) fn object_type_from_byte(byte: u8) -> Option<ObjectType> {
     match byte {
-        KIND_COMMIT => Some(ObjectType::Commit),
-        KIND_TREE => Some(ObjectType::Tree),
-        KIND_TAG => Some(ObjectType::Tag),
-        KIND_BLOB => Some(ObjectType::Blob),
+        b'c' => Some(ObjectType::Commit),
+        b'r' => Some(ObjectType::Tree),
+        b't' => Some(ObjectType::Tag),
+        b'b' => Some(ObjectType::Blob),
         _ => None,
     }
 }
@@ -339,31 +358,41 @@ fn stored(record: &[u8; STORED_RECORD_LEN]) -> Option<(ObjectId, ObjectType)> {
     Some((ObjectId::from_hex(hex)?, kind))
 }
 
-pub(super) type Record<'a> = ((&'a [u8; ID_HEX_LEN], Found<'a>), &'a [u8]);
-type ReadRecord = fn(&[u8]) -> StdResult<Record<'_>, Fault>;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Answer<'a> {
+    pub(super) id_hex: &'a [u8; ID_HEX_LEN],
+    pub(super) found: Found<'a>,
+}
+
+pub(super) struct ParsedAnswer<'a> {
+    pub(super) answer: Answer<'a>,
+    pub(super) remaining: &'a [u8],
+}
+
+type ReadAnswer = fn(&[u8]) -> StdResult<ParsedAnswer<'_>, Fault>;
 
 pub(super) struct Answers<'a> {
     packed: &'a [u8],
-    record: ReadRecord,
+    parse: ReadAnswer,
 }
 
 impl<'a> Answers<'a> {
-    pub(super) fn new(packed: &'a [u8], record: ReadRecord) -> Self {
-        Self { packed, record }
+    pub(super) fn new(packed: &'a [u8], parse: ReadAnswer) -> Self {
+        Self { packed, parse }
     }
 }
 
 impl<'a> Iterator for Answers<'a> {
-    type Item = StdResult<(&'a [u8; ID_HEX_LEN], Found<'a>), Fault>;
+    type Item = StdResult<Answer<'a>, Fault>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.packed.is_empty() {
             return None;
         }
 
-        match (self.record)(self.packed) {
-            Ok((answer, rest)) => {
-                self.packed = rest;
+        match (self.parse)(self.packed) {
+            Ok(ParsedAnswer { answer, remaining }) => {
+                self.packed = remaining;
                 Some(Ok(answer))
             }
             Err(error) => {
@@ -376,19 +405,19 @@ impl<'a> Iterator for Answers<'a> {
 
 pub(super) fn read_answers(
     packed: &[u8],
-    record: ReadRecord,
+    parse: ReadAnswer,
     mut give: impl FnMut(ObjectId, Found<'_>) -> StdResult<(), WalkError>,
 ) -> StdResult<(), Refusal> {
-    for answer in Answers::new(packed, record) {
-        if !valid_hex(answer?.0) {
+    for answer in Answers::new(packed, parse) {
+        if !valid_hex(answer?.id_hex) {
             return Err(Fault::BadAnswers.into());
         }
     }
 
-    for answer in Answers::new(packed, record) {
-        let (hex, found) = answer?;
+    for answer in Answers::new(packed, parse) {
+        let Answer { id_hex, found } = answer?;
 
-        give(ObjectId::from_hex(hex).ok_or(Fault::BadAnswers)?, found)?;
+        give(ObjectId::from_hex(id_hex).ok_or(Fault::BadAnswers)?, found)?;
     }
 
     Ok(())
@@ -398,23 +427,53 @@ pub(super) fn valid_hex(hex: &[u8]) -> bool {
     hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
-    let (id, rest) = packed
+fn record(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
+    let (id_hex, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
-    let (&what, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let read = match what {
-        ANSWER_MISSING => return Ok(((id, Found::Missing), rest)),
-        ANSWER_SPENT => return Ok(((id, Found::Spent), rest)),
-        ANSWER_UNREAD_BLOB => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
-        KIND_COMMIT => Read::Commit,
-        KIND_TREE => Read::Tree,
-        KIND_TAG => Read::Tag,
-        _ => return Err(Fault::BadAnswers),
+    let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
+    let read = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
+        AnswerTag::Missing => {
+            return Ok(ParsedAnswer {
+                answer: Answer {
+                    id_hex,
+                    found: Found::Missing,
+                },
+                remaining: rest,
+            });
+        }
+        AnswerTag::Spent => {
+            return Ok(ParsedAnswer {
+                answer: Answer {
+                    id_hex,
+                    found: Found::Spent,
+                },
+                remaining: rest,
+            });
+        }
+        AnswerTag::UnreadBlob => {
+            return Ok(ParsedAnswer {
+                answer: Answer {
+                    id_hex,
+                    found: Found::Unread(ObjectType::Blob),
+                },
+                remaining: rest,
+            });
+        }
+        AnswerTag::UnreadTyped | AnswerTag::WholeTyped => return Err(Fault::BadAnswers),
+        AnswerTag::CommitBody => Read::Commit,
+        AnswerTag::TreeBody => Read::Tree,
+        AnswerTag::TagBody => Read::Tag,
     };
-    let (body, rest) = read_body_slice(rest)?;
+    let (body, remaining) = read_body_slice(rest)?;
 
-    Ok(((id, Found::Body(read, body)), rest))
+    Ok(ParsedAnswer {
+        answer: Answer {
+            id_hex,
+            found: Found::Body(read, body),
+        },
+        remaining,
+    })
 }
 
 #[cfg(test)]
@@ -422,7 +481,8 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
-    use crate::kept::{Called, State};
+    use crate::bytes::try_copy_bytes;
+    use crate::kept::{CallOutcome, HandleState};
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -440,8 +500,8 @@ mod tests {
         out
     }
 
-    fn open() -> State<Reach> {
-        State::Open(Reach::new(&[B], Scope::History, Limits { max_bytes: 1 << 20 }).unwrap())
+    fn open() -> HandleState<Reach> {
+        HandleState::Open(Reach::new(&[B], Scope::History, Limits { max_bytes: 1 << 20 }).unwrap())
     }
 
     #[test]
@@ -460,6 +520,15 @@ mod tests {
     }
 
     #[test]
+    fn packed_output_vectors_have_exact_capacity_equal_to_length() {
+        let packed_ids = hex_of(&[A, B, A]).unwrap();
+        let copied = try_copy_bytes(b"exact-length-payload").unwrap();
+
+        assert_eq!(packed_ids.capacity(), packed_ids.len());
+        assert_eq!(copied.capacity(), copied.len());
+    }
+
+    #[test]
     fn answers_are_read_record_by_record_with_their_bodies_borrowed() {
         let packed = [
             hex(A),
@@ -474,7 +543,9 @@ mod tests {
         ]
         .concat();
         let read: Vec<_> = Answers::new(&packed, record)
-            .map(|answer| answer.map(|(id, found)| (ObjectId::from_hex(id).unwrap(), found)))
+            .map(|answer| {
+                answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
+            })
             .collect();
 
         assert_eq!(
@@ -491,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_not_packed_as_the_module_says_gives_no_answer() {
+    fn a_malformed_answer_batch_gives_no_answer() {
         let good = [hex(A), vec![b'm']].concat();
         let cases = [
             [good.clone(), hex(B)].concat(),
@@ -576,37 +647,41 @@ mod tests {
     #[test]
     fn a_walk_whose_call_panicked_or_lost_its_ids_is_thrown_away_and_a_refusal_keeps_it() {
         let mut state = open();
-        let refused: Called<(), ()> = guarded(&mut state, |reach| {
+        let refused: CallOutcome<(), ()> = run_or_poison(&mut state, |reach| {
             reach
                 .answer(A, Found::Missing)
-                .map_err(|e| Failed::Refused(Refusal::Walk(e)))
+                .map_err(|e| CallError::Refused(Refusal::Walk(e)))
         });
-        let kept: Called<u64, ()> = guarded(&mut state, |reach| Ok(reach.work()));
+        let kept: CallOutcome<u64, ()> = run_or_poison(&mut state, |reach| Ok(reach.work()));
 
         assert_eq!(
             refused,
-            Called::Returned(Err(Failed::Refused(Refusal::Walk(WalkError::Unasked {
+            CallOutcome::Returned(Err(CallError::Refused(Refusal::Walk(WalkError::Unasked {
                 id: A
             }))))
         );
-        assert_eq!(kept, Called::Returned(Ok(0)));
+        assert_eq!(kept, CallOutcome::Returned(Ok(0)));
 
-        let lost: Called<(), &str> = guarded(&mut state, |_| Err(Failed::Lost("no room")));
-        let after: Called<u64, &str> = guarded(&mut state, |reach| Ok(reach.work()));
+        let lost: CallOutcome<(), &str> =
+            run_or_poison(&mut state, |_| Err(CallError::OutputLost("no room")));
+        let after: CallOutcome<u64, &str> = run_or_poison(&mut state, |reach| Ok(reach.work()));
 
-        assert_eq!(lost, Called::Returned(Err(Failed::Lost("no room"))));
-        assert_eq!(after, Called::Poisoned);
+        assert_eq!(
+            lost,
+            CallOutcome::Returned(Err(CallError::OutputLost("no room")))
+        );
+        assert_eq!(after, CallOutcome::Poisoned);
 
         let mut state = open();
-        let panicked: Called<(), ()> = guarded(&mut state, |_| panic!("on purpose"));
-        let after: Called<u64, ()> = guarded(&mut state, |reach| Ok(reach.work()));
+        let panicked: CallOutcome<(), ()> = run_or_poison(&mut state, |_| panic!("on purpose"));
+        let after: CallOutcome<u64, ()> = run_or_poison(&mut state, |reach| Ok(reach.work()));
 
-        assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
-        assert_eq!(after, Called::Poisoned);
+        assert_eq!(panicked, CallOutcome::Panicked(String::from("on purpose")));
+        assert_eq!(after, CallOutcome::Poisoned);
 
-        let mut state: State<Reach> = State::Closed;
-        let after: Called<u64, ()> = guarded(&mut state, |reach| Ok(reach.work()));
+        let mut state: HandleState<Reach> = HandleState::Closed;
+        let after: CallOutcome<u64, ()> = run_or_poison(&mut state, |reach| Ok(reach.work()));
 
-        assert_eq!(after, Called::Closed);
+        assert_eq!(after, CallOutcome::Closed);
     }
 }

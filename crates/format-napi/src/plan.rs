@@ -1,6 +1,6 @@
 use super::bytes::with_borrowed_bytes;
-use super::errors::{Fault, thrown, unwound};
-use super::kept::{Called, Held, Kept, Refusal, State, refusing};
+use super::errors::{Fault, catching_panics, thrown};
+use super::kept::{CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal, run_refusable};
 use super::select::{SelectWalk, Selecting};
 use super::values::{js_number, js_size, key, size};
 use super::walk::{ID_HEX_LEN, hex_of, valid_hex};
@@ -15,11 +15,11 @@ type StdResult<T, E> = std::result::Result<T, E>;
 
 const PAIR_RECORD_LEN: usize = 2 * ID_HEX_LEN;
 
-const ZERO_OID_HEX: [u8; ID_HEX_LEN] = [b'0'; ID_HEX_LEN];
+const NO_BASE: [u8; ID_HEX_LEN] = [b'0'; ID_HEX_LEN];
 
 #[napi(custom_finalize)]
 pub struct PlanWalk {
-    kept: Kept<Planning>,
+    handle: HandleCell<Planning>,
 }
 
 struct Planning {
@@ -33,7 +33,7 @@ enum Handed {
     Entries(Vec<u8>),
 }
 
-impl Held for Planning {
+impl ManagedHandle for Planning {
     const CLASS: &'static str = "PlanWalk";
     const POISONED: Fault = Fault::Poisoned("this PlanWalk panicked before, and was thrown away");
 
@@ -49,16 +49,16 @@ impl Held for Planning {
 
 impl PlanWalk {
     pub(super) fn of(env: Env, selection: &SelectWalk, thin: bool) -> Result<Self> {
-        let mut from = selection.kept.borrow_mut_or_busy(env)?;
-        let called = planned(&mut from, thin);
-        let plan = selection.kept.finish_call(env, &mut from, called)?;
+        let mut from = selection.handle.borrow_mut_or_busy(env)?;
+        let outcome = planned(&mut from, thin);
+        let plan = selection.handle.finish_call(env, &mut from, outcome)?;
         let walk = Planning {
             plan,
             handed: Handed::Nothing,
         };
 
         Ok(Self {
-            kept: Kept::new(env, walk)?,
+            handle: HandleCell::new(env, walk)?,
         })
     }
 }
@@ -67,10 +67,12 @@ impl PlanWalk {
 impl PlanWalk {
     #[napi]
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
-        unwound(env, || {
+        catching_panics(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let name = self.kept.call(env, &mut state, |w| plan_step(w, max_ids))?;
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let name = self
+                .handle
+                .call(env, &mut state, |w| plan_step(w, max_ids))?;
 
             key(env, name)
         })
@@ -78,8 +80,8 @@ impl PlanWalk {
 
     #[napi]
     pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
-        unwound(env, || {
-            self.kept
+        catching_panics(env, || {
+            self.handle
                 .packed(env, take.unwrap_or(false), |w| match &mut w.handed {
                     Handed::Ids(ids) => Some(ids),
                     Handed::Nothing | Handed::Entries(_) => None,
@@ -89,8 +91,8 @@ impl PlanWalk {
 
     #[napi]
     pub fn entries(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
-        unwound(env, || {
-            self.kept
+        catching_panics(env, || {
+            self.handle
                 .packed(env, take.unwrap_or(false), |w| match &mut w.handed {
                     Handed::Entries(entries) => Some(entries),
                     Handed::Nothing | Handed::Ids(_) => None,
@@ -100,21 +102,23 @@ impl PlanWalk {
 
     #[napi]
     pub fn answer(&self, env: Env, bases: JsTypedArray) -> Result<()> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let called = with_borrowed_bytes(bases, |bases| {
-                refusing(&mut state, |w| bases_all(&mut w.plan, bases))
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(bases, |bases| {
+                run_refusable(&mut state, |w| bases_all(&mut w.plan, bases))
             })?;
 
-            self.kept.finish_call(env, &mut state, called)
+            self.handle.finish_call(env, &mut state, outcome)
         })
     }
 
     #[napi]
     pub fn objects(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let n = self.kept.call(env, &mut state, |w| Ok(w.plan.objects()?))?;
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let n = self
+                .handle
+                .call(env, &mut state, |w| Ok(w.plan.objects()?))?;
 
             env.create_double(js_size(n, "objects").map_err(|e| thrown(env, &e))?)
         })
@@ -122,9 +126,11 @@ impl PlanWalk {
 
     #[napi]
     pub fn deltas(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let n = self.kept.call(env, &mut state, |w| Ok(w.plan.deltas()?))?;
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let n = self
+                .handle
+                .call(env, &mut state, |w| Ok(w.plan.deltas()?))?;
 
             env.create_double(js_size(n, "deltas").map_err(|e| thrown(env, &e))?)
         })
@@ -132,9 +138,9 @@ impl PlanWalk {
 
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
-        unwound(env, || {
-            let mut state = self.kept.borrow_mut_or_busy(env)?;
-            let work = self.kept.call(env, &mut state, |w| Ok(w.plan.work()))?;
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let work = self.handle.call(env, &mut state, |w| Ok(w.plan.work()))?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
@@ -142,40 +148,40 @@ impl PlanWalk {
 
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
-        unwound(env, || self.kept.close(env))
+        catching_panics(env, || self.handle.close(env))
     }
 }
 
 impl ObjectFinalize for PlanWalk {
     fn finalize(self, env: Env) -> Result<()> {
-        self.kept.finalize(env)
+        self.handle.finalize(env)
     }
 }
 
-fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
-    let walk = match std::mem::replace(state, State::Poisoned) {
-        State::Open(walk) => walk,
-        State::Poisoned => return Called::Poisoned,
-        State::Closed => {
-            *state = State::Closed;
-            return Called::Closed;
+fn planned(state: &mut HandleState<Selecting>, thin: bool) -> CallOutcome<Plan> {
+    let walk = match std::mem::replace(state, HandleState::Poisoned) {
+        HandleState::Open(walk) => walk,
+        HandleState::Poisoned => return CallOutcome::Poisoned,
+        HandleState::Closed => {
+            *state = HandleState::Closed;
+            return CallOutcome::Closed;
         }
     };
 
     if let Err(e) = walk.select.selected() {
-        *state = State::Open(walk);
-        return Called::Returned(Err(Refusal::Walk(e).into()));
+        *state = HandleState::Open(walk);
+        return CallOutcome::Returned(Err(Refusal::Walk(e).into()));
     }
 
     let ran = catch_unwind(AssertUnwindSafe(move || walk.select.plan(thin)));
 
     match ran {
         Ok(Ok(plan)) => {
-            *state = State::Closed;
-            Called::Returned(Ok(plan))
+            *state = HandleState::Closed;
+            CallOutcome::Returned(Ok(plan))
         }
-        Ok(Err(e)) => Called::Returned(Err(Refusal::Walk(e).into())),
-        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
+        Ok(Err(e)) => CallOutcome::Returned(Err(Refusal::Walk(e).into())),
+        Err(payload) => CallOutcome::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 
@@ -207,7 +213,7 @@ fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
 
     for e in entries {
         out.extend_from_slice(&e.id.hex());
-        out.extend_from_slice(&e.base.map_or(ZERO_OID_HEX, |b| b.hex()));
+        out.extend_from_slice(&e.base.map_or(NO_BASE, |b| b.hex()));
     }
 
     Ok(out)
@@ -237,7 +243,7 @@ fn pair(record: &[u8; PAIR_RECORD_LEN]) -> Option<(ObjectId, Option<ObjectId>)> 
     let (id, base) = record.split_at(ID_HEX_LEN);
     let id = ObjectId::from_hex(id)?;
 
-    if base == ZERO_OID_HEX {
+    if base == NO_BASE {
         return Some((id, None));
     }
 
@@ -255,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_base_and_an_entry_cross_as_an_id_and_its_base_or_forty_zeros() {
-        let whole: [u8; PAIR_RECORD_LEN] = [A.hex(), ZERO_OID_HEX].concat().try_into().unwrap();
+        let whole: [u8; PAIR_RECORD_LEN] = [A.hex(), NO_BASE].concat().try_into().unwrap();
         let delta: [u8; PAIR_RECORD_LEN] = [A.hex(), B.hex()].concat().try_into().unwrap();
 
         assert_eq!(pair(&whole), Some((A, None)));
