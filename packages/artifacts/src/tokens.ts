@@ -31,20 +31,24 @@ export const TOKENS_SCHEMA = [
   "CREATE INDEX IF NOT EXISTS tokens_repo_created ON tokens (repo_id, created_at, id)",
 ];
 
-const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const TOKEN_PREFIX = "art_v1_";
+const TOKEN_RANDOM_BYTES = 30;
+const TOKEN_ID_BYTES = 12;
+
+const hashToken = (s: string) => createHash("sha256").update(s).digest("hex");
 
 /** Issues a token; the repo's tokens that ended over KEEP_ENDED_MS ago go, so the table doesn't grow with every one issued. */
 export async function issueToken(d: Sql, repoId: string, scope: Scope, ttl: number): Promise<TokenResult> {
-  const ended = Date.now() - KEEP_ENDED_MS;
+  const pruneBeforeMs = Date.now() - KEEP_ENDED_MS;
 
-  await d.execute("DELETE FROM tokens WHERE repo_id = ? AND (expires_at < ? OR (revoked > 0 AND revoked < ?))", repoId, ended, ended);
+  await d.execute("DELETE FROM tokens WHERE repo_id = ? AND (expires_at < ? OR (revoked > 0 AND revoked < ?))", repoId, pruneBeforeMs, pruneBeforeMs);
 
-  const plaintext = `art_v1_${randomBytes(30).toString("base64url")}`;
-  const id = randomBytes(12).toString("hex");
+  const plaintext = `${TOKEN_PREFIX}${randomBytes(TOKEN_RANDOM_BYTES).toString("base64url")}`;
+  const id = randomBytes(TOKEN_ID_BYTES).toString("hex");
   const expiresAt = Date.now() + ttl * 1000;
 
   await d.execute("INSERT INTO tokens (id, repo_id, hash, scope, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-    id, repoId, sha256(plaintext), scope, new Date().toISOString(), expiresAt);
+    id, repoId, hashToken(plaintext), scope, new Date().toISOString(), expiresAt);
 
   return { id, plaintext, scope, expiresAt: new Date(expiresAt).toISOString() };
 }
@@ -63,14 +67,14 @@ export async function listTokens(d: Sql, repoId: string): Promise<TokenInfo[]> {
 
 /** Revokes a token named by its id or by itself; false if none matched that wasn't revoked already (an expired one still can be). */
 export async function revokeToken(d: Sql, repoId: string, tokenOrId: string): Promise<boolean> {
-  const revoked = await d.execute("UPDATE tokens SET revoked = ? WHERE repo_id = ? AND revoked = 0 AND (id = ? OR hash = ?) RETURNING id", Date.now(), repoId, tokenOrId, sha256(tokenOrId));
+  const revoked = await d.execute("UPDATE tokens SET revoked = ? WHERE repo_id = ? AND revoked = 0 AND (id = ? OR hash = ?) RETURNING id", Date.now(), repoId, tokenOrId, hashToken(tokenOrId));
 
   return revoked.length > 0;
 }
 
 /** What `token` allows on the repo `repoId`, which the caller found ready; null for none. */
 export async function tokenAccess(d: Sql, repoId: string, token: string, readOnly: boolean): Promise<Access | null> {
-  const [t] = await d.execute<TokenRow>("SELECT id, scope, created_at, expires_at, revoked FROM tokens WHERE hash = ? AND repo_id = ?", sha256(token), repoId);
+  const [t] = await d.execute<TokenRow>("SELECT id, scope, created_at, expires_at, revoked FROM tokens WHERE hash = ? AND repo_id = ?", hashToken(token), repoId);
 
   if (!t || t.revoked || t.expires_at < Date.now()) return null;
 

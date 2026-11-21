@@ -42,6 +42,8 @@ export interface Forked extends Made {
   forkMs: number;
 }
 
+const LEASE_RENEW_INTERVAL_MS = LEASE_MS / 3;
+
 async function destroyDoomed(ns: NamespaceState, host: RepoHost, id: string) {
   await host.destroy(id);
   await ns.finishDelete(id);
@@ -52,10 +54,10 @@ async function destroyDoomed(ns: NamespaceState, host: RepoHost, id: string) {
  * replace a runner waiting on a slow host (a large fork). A renewal that fails is not an error:
  * `finish` checks the lease.
  */
-async function renewing<T>(ns: NamespaceState, o: Operation, work: () => Promise<T>): Promise<T> {
+async function withLeaseRenewal<T>(ns: NamespaceState, operation: Operation, work: () => Promise<T>): Promise<T> {
   const timer = setInterval(() => {
-    ns.renew(o).catch(() => undefined);
-  }, LEASE_MS / 3);
+    ns.renew(operation).catch(() => undefined);
+  }, LEASE_RENEW_INTERVAL_MS);
 
   try {
     return await work();
@@ -65,26 +67,26 @@ async function renewing<T>(ns: NamespaceState, o: Operation, work: () => Promise
 }
 
 /** Runs a make's host work and finishes it; on any failure its incarnation is abandoned and destroyed. */
-async function make<T>(ns: NamespaceState, host: RepoHost, o: Operation, work: () => Promise<T>): Promise<T & Made> {
+async function runMakeOperation<T>(ns: NamespaceState, host: RepoHost, operation: Operation, work: () => Promise<T>): Promise<T & Made> {
   // A destroy that fails leaves a tombstone, for finishDeletes.
-  if (o.replaced !== undefined) await destroyDoomed(ns, host, o.replaced).catch(() => undefined);
+  if (operation.replaced !== undefined) await destroyDoomed(ns, host, operation.replaced).catch(() => undefined);
 
   try {
-    const extra = await renewing(ns, o, work);
+    const extra = await withLeaseRenewal(ns, operation, work);
 
-    return { ...extra, ...(await ns.finish(o)) };
+    return { ...extra, ...(await ns.finish(operation)) };
   } catch (e) {
-    if (await ns.abandon(o)) await destroyDoomed(ns, host, o.id).catch(() => undefined);
+    if (await ns.abandon(operation)) await destroyDoomed(ns, host, operation.id).catch(() => undefined);
 
     throw e;
   }
 }
 
 export async function createRepo(ns: NamespaceState, host: RepoHost, name: string, opts: CheckedCreate): Promise<Made> {
-  const o = await ns.begin(name, "create", { description: opts.description, defaultBranch: opts.defaultBranch, readOnly: opts.readOnly, fork: null });
+  const operation = await ns.begin(name, "create", { description: opts.description, defaultBranch: opts.defaultBranch, readOnly: opts.readOnly, fork: null });
 
-  return make(ns, host, o, async () => {
-    await host.init(o.id, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly });
+  return runMakeOperation(ns, host, operation, async () => {
+    await host.init(operation.id, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly });
 
     return {};
   });
@@ -99,7 +101,7 @@ export async function createRepo(ns: NamespaceState, host: RepoHost, name: strin
 export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: string, source: string, name: string, opts: CheckedFork, sourceId?: string): Promise<Forked> {
   const src = await ns.get(source, sourceId);
 
-  const o = await ns.begin(name, "fork", {
+  const operation = await ns.begin(name, "fork", {
     description: opts.description ?? src.description,
     defaultBranch: src.default_branch,
     readOnly: opts.readOnly,
@@ -108,15 +110,15 @@ export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: st
 
   const policy: ForkPolicy = { readOnly: opts.readOnly, defaultBranchOnly: opts.defaultBranchOnly };
 
-  return make(ns, host, o, async () => {
+  return runMakeOperation(ns, host, operation, async () => {
     const started = performance.now();
 
-    if ((await host.fork(src.id, o.id, policy)) === "forked") return { mode: "fork" as const, forkMs: Math.round(performance.now() - started) };
+    if ((await host.fork(src.id, operation.id, policy)) === "forked") return { mode: "fork" as const, forkMs: Math.round(performance.now() - started) };
 
-    await host.init(o.id, { defaultBranch: src.default_branch, readOnly: false, inheritedDefault: true });
+    await host.init(operation.id, { defaultBranch: src.default_branch, readOnly: false, inheritedDefault: true });
 
     try {
-      await host.clone(src.id, o.id, policy);
+      await host.clone(src.id, operation.id, policy);
     } catch (e) {
       if (e instanceof BusyError) fail("UPSTREAM_UNAVAILABLE", e.message);
 

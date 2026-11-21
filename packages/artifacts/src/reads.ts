@@ -49,24 +49,27 @@ interface Signature {
   at: number;
 }
 
+const GIT_TIMESTAMP_RE = /^ (\d+) [+-]\d{4}$/;
+const GIT_TRAILING_SPACE_RE = /[ \t\n\r]+$/;
+
 /**
  * "Name <email> 1700000000 +0100", as `git fsck --strict` lets it be stored, into its parts. fsck
  * lets a date reach 2^63, so one past 2^53 is the nearest number; the name loses the spaces git
  * strips (space, tab, newline, return), not every character JavaScript calls a space.
  */
-function signature(line: string, what: string): Signature {
-  const lt = line.indexOf("<");
-  const gt = line.indexOf(">", lt);
-  const at = Number(/^ (\d+) [+-]\d{4}$/.exec(line.slice(gt + 1))?.[1]);
+function parseGitSignature(line: string, what: string): Signature {
+  const emailStart = line.indexOf("<");
+  const emailEnd = line.indexOf(">", emailStart);
+  const timestamp = Number(GIT_TIMESTAMP_RE.exec(line.slice(emailEnd + 1))?.[1]);
 
-  if (lt < 0 || gt < 0 || !Number.isFinite(at)) fail("INTERNAL_ERROR", `the commit's ${what} line is malformed`);
+  if (emailStart < 0 || emailEnd < 0 || !Number.isFinite(timestamp)) fail("INTERNAL_ERROR", `the commit's ${what} line is malformed`);
 
-  return { who: { name: line.slice(0, lt).replace(/[ \t\n\r]+$/, ""), email: line.slice(lt + 1, gt) }, at };
+  return { who: { name: line.slice(0, emailStart).replace(GIT_TRAILING_SPACE_RE, ""), email: line.slice(emailStart + 1, emailEnd) }, at: timestamp };
 }
 
 export function commitMetadata(c: CommitInfo): CommitMetadata {
-  const author = signature(c.author, "author");
-  const committer = signature(c.committer, "committer");
+  const author = parseGitSignature(c.author, "author");
+  const committer = parseGitSignature(c.committer, "committer");
 
   return {
     hash: c.oid,
@@ -86,7 +89,7 @@ interface Mode {
 }
 
 /** A stored mode's canonical spelling and type. Git reads 100664 as 100644 (tree-walk.c's canon_mode); fsck lets no other mode in. */
-function modeOf(stored: string): Mode {
+function canonicalTreeMode(stored: string): Mode {
   switch (stored) {
     case "40000":
       return { mode: stored, type: "tree" };
@@ -105,9 +108,9 @@ function modeOf(stored: string): Mode {
 }
 
 export function treeEntry(e: TreeEntry): ArtifactsTreeEntry {
-  const m = modeOf(e.mode);
+  const mode = canonicalTreeMode(e.mode);
 
-  return { name: e.name, mode: m.mode, hash: e.oid, type: m.type };
+  return { name: e.name, mode: mode.mode, hash: e.oid, type: mode.type };
 }
 
 /**
@@ -123,7 +126,7 @@ export function contentType(bytes: Uint8Array): string {
  * blob over the store's READ_BYTES, a tree or history too large to walk): MEMORY_LIMIT. Any
  * other error goes to the host as it is, which logs an unexpected one and keeps its text.
  */
-async function reading<T>(read: () => Promise<T>): Promise<T> {
+async function translateReadLimitError<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (e) {
@@ -139,7 +142,7 @@ async function reading<T>(read: () => Promise<T>): Promise<T> {
  * the object is missing" and INTERNAL_ERROR "if the object is not a valid" commit or tree, where
  * readBlob's say null for both.
  */
-async function isA(repo: Reader, hash: string, type: "commit" | "tree"): Promise<boolean> {
+async function assertPublishedObjectType(repo: Reader, hash: string, type: "commit" | "tree"): Promise<boolean> {
   const stored = await repo.typeOf(hash);
 
   if (stored !== null && stored !== type) fail("INTERNAL_ERROR", `the object is a ${stored}, not a ${type}`);
@@ -149,22 +152,22 @@ async function isA(repo: Reader, hash: string, type: "commit" | "tree"): Promise
 
 /** First parents from `ref`, newest first; [] if the ref doesn't resolve. */
 export function readLog(repo: Reader, o: CheckedLog): Promise<CommitMetadata[]> {
-  return reading(async () => (await repo.log(o.ref, { limit: o.limit, offset: o.offset })).map(commitMetadata));
+  return translateReadLimitError(async () => (await repo.log(o.ref, { limit: o.limit, offset: o.offset })).map(commitMetadata));
 }
 
 /** null if no ref has reached an object of that id; INTERNAL_ERROR if one has and it isn't a commit. */
 export function readCommit(repo: Reader, hash: string): Promise<CommitMetadata | null> {
-  return reading(async () => {
-    const c = (await isA(repo, hash, "commit")) ? await repo.readCommit(hash) : null;
+  return translateReadLimitError(async () => {
+    const commit = (await assertPublishedObjectType(repo, hash, "commit")) ? await repo.readCommit(hash) : null;
 
-    return c && commitMetadata(c);
+    return commit && commitMetadata(commit);
   });
 }
 
 /** null if no ref has reached an object of that id; INTERNAL_ERROR if one has and it isn't a tree. */
 export function readTree(repo: Reader, hash: string): Promise<ArtifactsTreeEntry[] | null> {
-  return reading(async () => {
-    const entries = (await isA(repo, hash, "tree")) ? await repo.readTree(hash) : null;
+  return translateReadLimitError(async () => {
+    const entries = (await assertPublishedObjectType(repo, hash, "tree")) ? await repo.readTree(hash) : null;
 
     return entries && entries.map(treeEntry);
   });
@@ -172,12 +175,12 @@ export function readTree(repo: Reader, hash: string): Promise<ArtifactsTreeEntry
 
 /** null if no ref has reached a blob of that id (another object's id included). */
 export function readBlob(repo: Reader, hash: string): Promise<Uint8Array | null> {
-  return reading(() => repo.readBlob(hash));
+  return translateReadLimitError(() => repo.readBlob(hash));
 }
 
 /** null if the ref or the path doesn't resolve to a file (a directory or a submodule isn't one). */
 export function readFile(repo: Reader, args: FileArgs): Promise<FileRead | null> {
-  return reading(async () => {
+  return translateReadLimitError(async () => {
     const bytes = await repo.read(args.ref, args.path);
 
     return bytes && { bytes, type: contentType(bytes) };

@@ -20,8 +20,11 @@ export type { Intent, Kind, Operation, RepoRow, RepoState } from "./repos.js";
 
 export type { TokenInfo, TokenResult } from "./tokens.js";
 
-const random = (bytes: number) => randomBytes(bytes).toString("hex");
-const now = () => new Date().toISOString();
+const INCARNATION_ID_BYTES = 16;
+const DEFAULT_INITIAL_TOKEN_TTL_SECONDS = 86_400;
+
+const randomHex = (bytes: number) => randomBytes(bytes).toString("hex");
+const nowIso = () => new Date().toISOString();
 
 export interface ListResult {
   repos: RepoRow[];
@@ -29,7 +32,7 @@ export interface ListResult {
   cursor?: string;
 }
 
-const inProgress = (row: RepoRow): never =>
+const throwMakeInProgress = (row: RepoRow): never =>
   isFork(row) ? fail("FORK_IN_PROGRESS", `repo ${row.name} is still being forked`) : fail("CREATE_IN_PROGRESS", `repo ${row.name} is still being created`);
 
 /** How long a runner holds a make without renewing it before another request may replace it. */
@@ -69,33 +72,33 @@ export class Namespace {
 
       if (row) await tombstone(tx, row);
 
-      const id = random(16);
+      const id = randomHex(INCARNATION_ID_BYTES);
 
       await tx.execute(
         `INSERT INTO repos (name, id, state, description, default_branch, read_only, source, source_id, branch_only, created_at, updated_at, lease_until)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         name, id, STATE_OF[kind], intent.description, intent.defaultBranch, intent.readOnly ? 1 : 0, intent.fork?.source ?? null,
-        intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, now(), now(), Date.now() + LEASE_MS);
+        intent.fork?.sourceId ?? null, intent.fork?.defaultBranchOnly ? 1 : 0, nowIso(), nowIso(), Date.now() + LEASE_MS);
 
       return row ? { name, id, replaced: row.id } : { name, id };
     });
   }
 
   /** Runs `set` on the operation's row while its lease holds; false if it doesn't. */
-  async #held(d: Sql, o: Operation, set: string, ...params: (string | number)[]): Promise<boolean> {
+  async #updateIfLeaseHeld(d: Sql, o: Operation, set: string, ...params: (string | number)[]): Promise<boolean> {
     const rows = await d.execute(`UPDATE repos SET ${set}, updated_at = ? WHERE id = ? AND state <> 'ready' AND lease_until > ? RETURNING id`,
-      ...params, now(), o.id, Date.now());
+      ...params, nowIso(), o.id, Date.now());
 
     return rows.length > 0;
   }
 
-  #lost(o: Operation): never {
+  #throwLeaseLost(o: Operation): never {
     fail("INTERNAL_ERROR", `making repo ${o.name} lost its lease, or was replaced by a retry or a delete`);
   }
 
   /** Keeps the lease while the work goes on. */
   async renew(o: Operation): Promise<void> {
-    if (!(await this.#held(this.#sql, o, "lease_until = ?", Date.now() + LEASE_MS))) this.#lost(o);
+    if (!(await this.#updateIfLeaseHeld(this.#sql, o, "lease_until = ?", Date.now() + LEASE_MS))) this.#throwLeaseLost(o);
   }
 
   /** The host made the repo: it's ready, with a first write token. A fork whose source was deleted meanwhile is NOT_FOUND. */
@@ -107,9 +110,9 @@ export class Namespace {
       // OpenOrange empties a deleted repo in place: a fork of it would have copied nothing.
       if (source && !(await tx.execute("SELECT 1 FROM repos WHERE id = ? AND state = 'ready'", source)).length) fail("NOT_FOUND", `repo ${o.name}: its source was deleted`);
 
-      if (!(await this.#held(tx, o, "state = 'ready', lease_until = 0"))) this.#lost(o);
+      if (!(await this.#updateIfLeaseHeld(tx, o, "state = 'ready', lease_until = 0"))) this.#throwLeaseLost(o);
 
-      return { repo: await this.#mustRow(tx, o.name), token: await issueToken(tx, o.id, "write", 86_400) };
+      return { repo: await this.#mustRow(tx, o.name), token: await issueToken(tx, o.id, "write", DEFAULT_INITIAL_TOKEN_TTL_SECONDS) };
     });
   }
 
@@ -159,7 +162,7 @@ export class Namespace {
 
     if (row && id !== undefined && row.id !== id) fail("NOT_FOUND", `repo ${name} not found`);
 
-    if (row && isMaking(row) && row.lease_until > Date.now()) inProgress(row);
+    if (row && isMaking(row) && row.lease_until > Date.now()) throwMakeInProgress(row);
 
     if (row?.state !== "ready") fail("NOT_FOUND", `repo ${name} not found`);
 
@@ -191,7 +194,7 @@ export class Namespace {
 
       if (!row) return null;
 
-      if (isMaking(row) && row.lease_until > Date.now()) inProgress(row);
+      if (isMaking(row) && row.lease_until > Date.now()) throwMakeInProgress(row);
 
       await tombstone(tx, row);
 
