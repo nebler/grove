@@ -97,73 +97,22 @@ fn index(
         .split_last_chunk::<TRAILER>()
         .ok_or(ReadError::Invariant("a pack shorter than its checksum"))?;
     let mut entries = Vec::new();
-    let room = usize::try_from(count)
+    let most_the_pack_can_hold = usize::try_from(count)
         .unwrap_or(usize::MAX)
         .min(body.len() / MIN_ENTRY);
     let mut at = HEADER;
 
     entries
-        .try_reserve_exact(room)
+        .try_reserve_exact(most_the_pack_can_hold)
         .map_err(|_| ReadError::OutOfMemory {
-            size: bytes_of::<Indexed>(room),
+            size: bytes_of::<Indexed>(most_the_pack_can_hold),
             at: None,
         })?;
-
-    let check_size = |offset: usize, size: u64| {
-        usize::try_from(size)
-            .ok()
-            .filter(|&size| size <= limits.max_object_bytes)
-            .ok_or(ReadError::ObjectTooLarge {
-                offset,
-                size,
-                max: limits.max_object_bytes,
-            })
-    };
 
     let mut decoder = Decompress::new(true);
 
     for _ in 0..count {
-        let header = read_entry_header(body, at)?;
-        let size = check_size(at, header.size)?;
-
-        budget.charge(header.size, At::Entry(at))?;
-
-        let stream = body.get(header.start..).ok_or(ReadError::Invariant(
-            "an entry's stream starting past the pack",
-        ))?;
-        let mut delta_sizes = [0; delta::SIZES_BYTES];
-        let mut kind = header.kind;
-        let used = match header.kind {
-            Kind::Whole(ObjectType::Blob, _) if hash_blobs => {
-                let mut sha = object_digest(ObjectType::Blob, size);
-                let used = zlib::measure_chunks(&mut decoder, stream, size, |data| {
-                    sha.update(data);
-                    Ok(())
-                });
-
-                kind = Kind::Whole(ObjectType::Blob, Some(ObjectId(sha.finalize().into())));
-                used
-            }
-            Kind::Whole(..) => zlib::measure_chunks(&mut decoder, stream, size, |_| Ok(())),
-            Kind::OfsDelta(_) | Kind::RefDelta(_) => {
-                zlib::measure_head(&mut decoder, stream, size, &mut delta_sizes)
-            }
-        }
-        .map_err(|error| zlib_error(at, error))?;
-
-        if matches!(header.kind, Kind::OfsDelta(_) | Kind::RefDelta(_)) {
-            let sizes = delta_sizes
-                .get(..size.min(delta_sizes.len()))
-                .ok_or(ReadError::Invariant("the delta sizes past the prefix"))?;
-            let result = delta::result_size(sizes).map_err(|error| delta_error(at, error))?;
-
-            check_size(at, result)?;
-            budget.charge(result, At::Entry(at))?;
-        }
-        let end = header
-            .start
-            .checked_add(used)
-            .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
+        let entry = measure_entry(body, at, limits, budget, hash_blobs, &mut decoder)?;
 
         entries.try_reserve(1).map_err(|_| ReadError::OutOfMemory {
             size: entries
@@ -172,14 +121,8 @@ fn index(
                 .map_or(usize::MAX, bytes_of::<Indexed>),
             at: Some(At::Entry(at)),
         })?;
-        entries.push(Indexed {
-            offset: at,
-            kind,
-            size,
-            start: header.start,
-            end,
-        });
-        at = end;
+        entries.push(entry);
+        at = entry.end;
     }
 
     if at != body.len() {
@@ -187,6 +130,77 @@ fn index(
     }
 
     Ok(entries)
+}
+
+fn measure_entry(
+    body: &[u8],
+    at: usize,
+    limits: &Limits,
+    budget: &mut Budget,
+    hash_blobs: bool,
+    decoder: &mut Decompress,
+) -> Result<Indexed, ReadError> {
+    let header = read_entry_header(body, at)?;
+    let size = within_object_limit(limits, at, header.size)?;
+
+    budget.charge(header.size, At::Entry(at))?;
+
+    let stream = body.get(header.start..).ok_or(ReadError::Invariant(
+        "an entry's stream starting past the pack",
+    ))?;
+    let mut delta_sizes = [0; delta::SIZES_BYTES];
+    let mut kind = header.kind;
+    let used = match header.kind {
+        Kind::Whole(ObjectType::Blob, _) if hash_blobs => {
+            let mut sha = object_digest(ObjectType::Blob, size);
+            let used = zlib::measure_chunks(decoder, stream, size, |data| {
+                sha.update(data);
+                Ok(())
+            });
+
+            kind = Kind::Whole(ObjectType::Blob, Some(ObjectId(sha.finalize().into())));
+            used
+        }
+        Kind::Whole(..) => zlib::measure_chunks(decoder, stream, size, |_| Ok(())),
+        Kind::OfsDelta(_) | Kind::RefDelta(_) => {
+            zlib::measure_head(decoder, stream, size, &mut delta_sizes)
+        }
+    }
+    .map_err(|error| zlib_error(at, error))?;
+
+    if matches!(header.kind, Kind::OfsDelta(_) | Kind::RefDelta(_)) {
+        let sizes = delta_sizes
+            .get(..size.min(delta_sizes.len()))
+            .ok_or(ReadError::Invariant("the delta sizes past the prefix"))?;
+        let result = delta::result_size(sizes).map_err(|error| delta_error(at, error))?;
+
+        within_object_limit(limits, at, result)?;
+        budget.charge(result, At::Entry(at))?;
+    }
+
+    let end = header
+        .start
+        .checked_add(used)
+        .ok_or(ReadError::Invariant("an entry ending past the pack"))?;
+
+    Ok(Indexed {
+        offset: at,
+        kind,
+        size,
+        start: header.start,
+        end,
+    })
+}
+
+fn within_object_limit(limits: &Limits, offset: usize, size: u64) -> Result<usize, ReadError> {
+    usize::try_from(size)
+        .ok()
+        .filter(|&size| size <= limits.max_object_bytes)
+        .ok_or(ReadError::ObjectTooLarge {
+            offset,
+            size,
+            max: limits.max_object_bytes,
+        })
 }
 
 const MORE: u8 = 0x80;
