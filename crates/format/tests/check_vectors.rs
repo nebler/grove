@@ -28,10 +28,10 @@ use grove_format::request::valid_ref_name;
 
 const CASES: &[u8] = include_bytes!("check-vectors.bin");
 
-/// The cases where the crate follows git and the TypeScript does not, with the crate's answer
-/// (empty for none). The TypeScript's must be another.
+/// The cases where git differed from the recorded answer, with the crate's expected result
+/// (empty for no problem).
 const DIFFERS: &[(&str, &str)] = &[
-    // git's date_overflows allows up to 2^63 - 1; the TypeScript refuses 2^63 - 1 itself.
+    // git's date_overflows allows up to 2^63 - 1; the recorded result refused 2^63 - 1 itself.
     ("a date of 9223372036854775807 (19 digits)", ""),
     // git's isspace is not ASCII's: a vertical tab or a form feed is any other byte.
     (
@@ -89,8 +89,7 @@ const DIFFERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The problems whose TypeScript text goes on with the bytes at fault, after a space or a
-/// colon and a space, where the crate's stops.
+/// Problems whose recorded descriptions appended the bytes at fault after a space or colon.
 const NAMES_THE_BYTES: &[&str] = &[
     "fsck.bad_mode",
     "fsck.bad_entry_name",
@@ -169,7 +168,7 @@ fn verdict(c: &Case<'_>) -> Result<Option<FsckError>, String> {
 
             return Err(read.join(" "));
         }
-        // The TypeScript's names are of refs a push makes or moves.
+        // The fixture records the validity of names for refs a push creates or moves.
         6 => {
             return Err(if valid_ref_name(c.bytes, false) {
                 "valid"
@@ -182,8 +181,7 @@ fn verdict(c: &Case<'_>) -> Result<Option<FsckError>, String> {
     })
 }
 
-/// Whether the crate's answer is the TypeScript's: the same text, or the same text up to
-/// where the TypeScript's goes on with the bytes at fault.
+/// Checks the crate's answer against the recorded text, excluding any appended input.
 fn agrees(ours: &Result<Option<FsckError>, String>, theirs: &[u8]) -> bool {
     match ours {
         Err(answer) => answer.as_bytes() == theirs,
@@ -220,7 +218,7 @@ fn gives_the_typescripts_answer_on_every_case_but_where_it_follows_git() {
             Some((_, answer)) => {
                 if written(&ours) != *answer || agrees(&ours, c.answer) {
                     wrong.push(format!(
-                        "{}: the crate {:?}, the TypeScript {theirs:?}",
+                        "{}: the crate {:?}, recorded {theirs:?}",
                         c.what,
                         written(&ours)
                     ));
@@ -228,7 +226,7 @@ fn gives_the_typescripts_answer_on_every_case_but_where_it_follows_git() {
             }
             None if !agrees(&ours, c.answer) => {
                 wrong.push(format!(
-                    "{}: the crate {:?}, the TypeScript {theirs:?}",
+                    "{}: the crate {:?}, recorded {theirs:?}",
                     c.what,
                     written(&ours)
                 ));
