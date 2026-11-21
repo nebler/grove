@@ -78,7 +78,7 @@ export const UNSTORED = "the pack could not be stored";
 
 /** The answer to a push of more than `max` bytes: nothing is stored. */
 export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
-  const why = `push is over the limit of ${max >> 20} MiB`;
+  const why = `push is over the limit of ${max / 2 ** 20} MiB`;
 
   return refused(moves, why, why);
 }

@@ -8,6 +8,7 @@ import { gzipSync } from "node:zlib";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { type Access, type GitHttpResult, gitHttp, uploadPack } from "../src/git-http.js";
 import { Meter } from "../src/meter.js";
+import { tooLargePush } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
 import { stored } from "./repos.js";
@@ -47,6 +48,11 @@ async function answer(res: ServerResponse, { response }: GitHttpResult) {
 
   res.end();
 }
+
+it("reports fractional and large push limits in MiB", () => {
+  assert.deepEqual([tooLargePush([], 512 << 10).unpack, tooLargePush([], 2 ** 31).unpack],
+    ["push is over the limit of 0.5 MiB", "push is over the limit of 2048 MiB"]);
+});
 
 describe("gitHttp, with git as the client", () => {
   let server: Server;
@@ -238,7 +244,7 @@ describe("gitHttp, with git as the client", () => {
     const said = async (r: GitHttpResult) => [r.response.status, Buffer.from(await r.response.arrayBuffer()).toString()];
 
     const plain = await said(await push(body, {}));
-    const zipped = await said(await push(gzipSync(body), { "content-encoding": "gzip" }));
+    const zipped = await said(await push(gzipSync(body), { "content-encoding": "GZIP" }));
     // A gzip stream that makes more than the limit from little on the wire.
     const bomb = await said(await push(gzipSync(Buffer.concat([body.subarray(0, line.length + 8), Buffer.alloc(4 << 20)])), { "content-encoding": "gzip" }));
 

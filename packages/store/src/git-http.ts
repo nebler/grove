@@ -126,7 +126,7 @@ interface Body {
  * is left unread and the host closes the connection.
  */
 async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
-  if (req.headers.get("content-encoding") === "gzip") return gunzipBody(req, max);
+  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max);
 
   const parts: Buffer[] = [];
   let n = 0;
@@ -208,7 +208,7 @@ async function gunzipBody(req: Request, max: number): Promise<Body> {
 async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
   const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
 
-  if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES >> 20} MiB`, 413) };
+  if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
 
   return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter()) };
 }

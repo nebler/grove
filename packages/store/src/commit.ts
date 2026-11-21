@@ -51,7 +51,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
   const hold = (s: string | Uint8Array) => {
     left -= bytesOf(s, left);
 
-    if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes >> 20} MiB of a push`);
+    if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes / 2 ** 20} MiB of a push`);
   };
 
   for (const s of c.author ? [c.author.name, c.author.email, c.author.name, c.author.email] : []) hold(s);
@@ -71,7 +71,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
     const size = content === null ? 0 : bytesOf(content, limits.maxFileBytes);
 
-    if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes >> 20} MiB per file`);
+    if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes / 2 ** 20} MiB per file`);
 
     if (content !== null) hold(content);
   }
@@ -126,7 +126,7 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
 
   const body = encodeCommit(commit);
 
-  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max >> 20} MiB per object`);
+  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
 
   const oid = await putObject(tx, "commit", body);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);

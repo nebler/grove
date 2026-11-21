@@ -82,7 +82,7 @@ async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
 
   const tree = encodeTree(entries);
 
-  if (tree.length > max) throw new LimitError(`a directory's tree of ${entries.length} entries is over the limit of ${max >> 20} MiB per object`);
+  if (tree.length > max) throw new LimitError(`a directory's tree of ${entries.length} entries is over the limit of ${max / 2 ** 20} MiB per object`);
 
   return putObject(d, "tree", tree);
 }
