@@ -163,6 +163,9 @@ describe("lifecycle races", () => {
     assert.equal(await ns.abandon(unfinished), "destroy");
     assert.deepEqual(await ns.doomed(), [unfinished.id]);
     await ns.finishDelete(unfinished.id);
+    assert.equal(await ns.abandon(unfinished), "destroy");
+    assert.deepEqual(await ns.doomed(), [unfinished.id]);
+    await ns.finishDelete(unfinished.id);
 
     const finished = await ns.begin("ready-repo", "create", intent);
 
