@@ -1,6 +1,3 @@
-// An in-memory SQLite `Sql` for tests, on node:sqlite (built into Node 22.5 and later). It keeps
-// sql.ts's contract as RivetKit does: transactions run one at a time, and a statement outside a
-// transaction waits for the open one to end rather than run inside it.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,9 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 
 export interface MemoryOptions {
-  /** A database file to start from (it is read into memory). */
   from?: string;
-  /** Called after each transaction commits, with the rows it changed (triggers' included). */
   committed?(rows: number): void;
 }
 
@@ -40,13 +35,11 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
     return stmt.all(...params) as R[];
   };
 
-  // Inside a transaction: its statements run at once.
   const tx: Sql = {
     execute: async <R extends Row = Row>(query: string, ...params: SqlValue[]) => run<R>(query, params),
     transaction: (fn) => fn(tx),
   };
 
-  /** Runs `step` after everything queued so far, and holds the queue until it ends. */
   const queued = <T>(step: () => Promise<T>): Promise<T> => {
     const done = queue.then(step);
 
@@ -77,7 +70,6 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
   };
 }
 
-/** A copy of `source` as it is now, as a host's fork of a database is (Rivet's actor fork). */
 export async function forkSql(source: Sql): Promise<Sql> {
   const dir = mkdtempSync(join(tmpdir(), "grove-fork-"));
 
@@ -90,7 +82,6 @@ export async function forkSql(source: Sql): Promise<Sql> {
   }
 }
 
-/** What a query returned of objects' and deltas' stored bytes (`zh`, as hex): the most one query returned, and in all. */
 export interface Reads {
   most: number;
   total: number;
@@ -101,7 +92,6 @@ export interface Counted {
   reads: Reads;
 }
 
-/** `sql`, counting in `reads` the stored bytes each query returns. */
 export function counted(sql: Sql, reads: Reads = { most: 0, total: 0 }): Counted {
   const count = <R extends Row>(rows: R[]) => {
     const n = rows.reduce((sum, r) => sum + ("zh" in r ? String(r.zh).length / 2 : 0), 0);
@@ -120,7 +110,6 @@ export function counted(sql: Sql, reads: Reads = { most: 0, total: 0 }): Counted
   return { sql: wrap(sql), reads };
 }
 
-/** `sql`, with `spy` seeing each statement and the rows it returned, in transactions too. */
 export function spied(sql: Sql, spy: (q: string, rows: Row[]) => void): Sql {
   return {
     execute: async <R extends Row>(q: string, ...p: SqlValue[]) => {
@@ -134,7 +123,6 @@ export function spied(sql: Sql, spy: (q: string, rows: Row[]) => void): Sql {
   };
 }
 
-/** `sql`, with every statement that starts with `bad` failing, in transactions too. */
 export function failing(sql: Sql, bad: string): Sql {
   return {
     execute: <R extends Row>(q: string, ...p: SqlValue[]) => (q.startsWith(bad) ? Promise.reject(new Error("disk I/O error")) : sql.execute<R>(q, ...p)),
@@ -144,12 +132,10 @@ export function failing(sql: Sql, bad: string): Sql {
 
 export interface Gated {
   sql: Sql;
-  /** Resolves once the first statement `match` names is waiting, before it runs. */
   reached: Promise<void>;
   release(): void;
 }
 
-/** `sql`, with the first statement `match` names, in a transaction or not, held until `release`. */
 export function gated(sql: Sql, match: (q: string, params: SqlValue[]) => boolean): Gated {
   const reached = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();

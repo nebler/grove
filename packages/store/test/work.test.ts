@@ -1,6 +1,3 @@
-// What hostile input makes grove do, counted as work rather than timed (design.md, invariant 5):
-// the blocks of grove-store's code a request runs, as V8's precise coverage counts them. A loop's
-// body runs once per iteration. The walk drivers also report the Rust work to each test.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
@@ -22,7 +19,6 @@ import { memorySql } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
-// On from the start: V8 counts blocks only in functions compiled after it is.
 const session = new Session();
 
 session.connect();
@@ -33,9 +29,7 @@ await session.post("Profiler.startPreciseCoverage", { callCount: true, detailed:
 
 after(() => session.disconnect());
 
-/** What `fn` resolves to, and the blocks of grove-store's own code it ran. */
 async function counted<T>(fn: () => Promise<T>): Promise<{ value: T; blocks: number }> {
-  // Taking the counts resets them: what ran before `fn` isn't counted.
   await session.post("Profiler.takePreciseCoverage");
 
   const value = await fn();
@@ -50,10 +44,8 @@ async function counted<T>(fn: () => Promise<T>): Promise<{ value: T; blocks: num
 
 const PACK_KIND = { commit: 1, tree: 2, blob: 3 } as const;
 
-/** A pack of `objects`, each whole. */
 const packOf = (objects: [keyof typeof PACK_KIND, Buffer][]) => pack(objects.map(([type, data]) => [entryHead(PACK_KIND[type], data.length), deflateSync(data)]));
 
-/** Stores a pack and counts the work of moving its refs with the push's bodies in memory. */
 async function checkedMoves(objects: [keyof typeof PACK_KIND, Buffer][], moves: RefMove[]) {
   const sql = memorySql();
   const repo = await newRepo(sql);
@@ -74,7 +66,6 @@ async function checkedMoves(objects: [keyof typeof PACK_KIND, Buffer][], moves: 
   return { ...measured, work };
 }
 
-/** `commits` commits, each with a parent that doesn't exist, all of one tree of `entries` entries naming one blob: the tree first. */
 function brokenCommits(commits: number, entries: number) {
   const blob = Buffer.from("x\n");
   const blobOid = hashObject("blob", blob);
@@ -89,11 +80,6 @@ function brokenCommits(commits: number, entries: number) {
   };
 }
 
-/**
- * Runs `fetch` and says how much work every reachability walk it made did: each walk's work is
- * read as the walk is closed. Counting a walk made beside the fetch would miss one the fetch
- * made twice.
- */
 async function reachWork<T>(fetch: () => Promise<T>): Promise<{ value: T; work: number }> {
   const proto = addon.ReachWalk.prototype;
   const close = proto.close;
@@ -129,8 +115,6 @@ describe("work per byte of hostile input", () => {
 
     assert.ok(many.work < 2 * one.work, `the Rust work is ${one.work} for 1 command and ${many.work} for 1,000`);
 
-    // Each additional command costs ref lookups, so the driver work does not grow with the tree: 1,000 commands on it
-    // cost the JavaScript about what they cost on a tree of 2 entries.
     const small = await push(1000, 2);
 
     assert.ok(many.blocks < 1.5 * small.blocks + one.blocks, `${many.blocks} blocks for 1,000 commands on 20,000 entries, ${small.blocks} on 2, ${one.blocks} for one`);
@@ -166,7 +150,6 @@ describe("work per byte of hostile input", () => {
   });
 
   it("a fetch's selection over many paths to the same commits and trees reads each once: 2^30 paths cost twice what 2^15 do", { timeout: 120_000 }, async () => {
-    /** Blocks run by a clone and an incremental fetch of a history of `levels` levels of two commits, each naming both of the level below, all of one tree that names one subtree twice at every level. */
     const fetched = async (levels: 15 | 30) => {
       const blob = Buffer.from("x\n");
       let tree = encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: hashObject("blob", blob) }]);
@@ -203,8 +186,6 @@ describe("work per byte of hostile input", () => {
 
       const { value, blocks } = await counted(async () => [(await fetchInto(repo, [top])).objects, (await fetchInto(repo, [top], [half])).objects]);
 
-      // The clone: every commit but the other top, each tree and the blob. The fetch, from the
-      // commit pushed after the first half: what is above it and beside it, and no tree.
       assert.deepEqual(value, { 15: [46, 14], 30: [91, 28] }[levels]);
 
       let work = 0;
@@ -234,7 +215,6 @@ describe("work per byte of hostile input", () => {
   });
 
   it("a fetch's negotiation is linear: two unrelated histories whose dates lie, at two sizes", { timeout: 120_000 }, async () => {
-    /** Blocks run by `have a`, `want b`, where a's NA commits are all newer than b's NB. */
     const negotiate = async (na: number, nb: number) => {
       const git = new Git();
 
@@ -258,7 +238,6 @@ describe("work per byte of hostile input", () => {
         const { value: { value, work }, blocks } = await counted(() => reachWork(async () => fetchInto(repo, [b], await repo.have([a]), true)));
 
         assert.equal(value.objects, nb + 1, "b's commits and its one tree: nothing left out");
-        // The have and the want are the refs themselves, so each of the fetch's two walks reads just the two refs.
         assert.equal(work, 4);
 
         return blocks;
@@ -270,12 +249,10 @@ describe("work per byte of hostile input", () => {
     const small = await negotiate(2000, 1000);
     const large = await negotiate(4000, 2000);
 
-    // Twice the commits, about twice the work; a quadratic walk does four times.
     assert.ok(large < 2.6 * small, `${small} blocks, then ${large} for twice the commits`);
   });
 
   it("a fetch's walk for a want no ref reaches is linear: a deleted branch's commit below a history of merges, at two sizes", { timeout: 120_000 }, async () => {
-    /** Blocks run by a fetch of `gone`, a deleted branch's commit, beside `n` commits each merging the two before it. */
     const walk = async (n: number) => {
       const git = new Git();
 
@@ -314,14 +291,11 @@ describe("work per byte of hostile input", () => {
     const small = await walk(1000);
     const large = await walk(2000);
 
-    // Twice the commits, about twice the work; a walk that went down each path would double it each level.
     assert.ok(large.blocks < 2.6 * small.blocks, `${small.blocks} blocks, then ${large.blocks} for twice the commits`);
-    // One tip, n commits and 2n - 3 parent lines.
     assert.deepEqual([small.work, large.work], [2998, 5998]);
   });
 
   it("gc's marking is linear: a history of commits each with a tree and a file of its own, beside a deleted branch, at two sizes", { timeout: 120_000 }, async () => {
-    /** Blocks run by a gc of `n` such commits on main. */
     const gc = async (n: number) => {
       const git = new Git();
 
@@ -354,7 +328,6 @@ describe("work per byte of hostile input", () => {
 
         const { value, blocks } = await counted(() => collectGarbage(sql, silent, mark));
 
-        // The deleted branch's commit, its tree and its file.
         assert.equal(value.deleted, 3);
 
         return { blocks, work };
@@ -367,7 +340,6 @@ describe("work per byte of hostile input", () => {
     const large = await gc(2000);
 
     assert.ok(large.blocks < 2.6 * small.blocks, `${small.blocks} blocks, then ${large.blocks} for twice the commits`);
-    // The walk costs 5n. It then gives one verdict per stored object, 3n + 3.
     assert.deepEqual([small.work, large.work], [5000 + 3003, 10_000 + 6003]);
   });
 

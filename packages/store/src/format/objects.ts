@@ -1,21 +1,16 @@
-// Git's object encodings for the file API: parsing and encoding trees and commits. Object
-// hashing, a tag's target and strict fsck live in the Rust addon (`addon.ts`).
 
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 
-/** The id git uses for "no object": a ref being created or deleted. */
 export const ZERO = "0".repeat(40);
 
 const dec = new TextDecoder();
 
-/** A tree entry as callers see it: its name as text (UTF-8; other bytes become U+FFFD). */
 export interface TreeEntry {
   mode: string;
   name: string;
   oid: string;
 }
 
-/** A tree entry with its name as the bytes git stores, which need not be UTF-8. */
 export interface RawEntry {
   mode: string;
   name: Buffer;
@@ -25,7 +20,6 @@ export interface RawEntry {
 export const TREE_MODE = "40000";
 export const SUBMODULE_MODE = "160000";
 
-/** A tree's entries one at a time, so a walk holds one entry of a large tree, not all of them. */
 export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
   const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   let p = 0;
@@ -41,10 +35,8 @@ export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
   }
 }
 
-/** The key git sorts a tree's entries by: the name, with a directory's compared as if it ended in "/". */
 const sortKey = (e: RawEntry) => (e.mode === TREE_MODE ? Buffer.concat([e.name, Buffer.from("/")]) : e.name);
 
-/** Encodes a tree in git's order. */
 export function encodeTree(entries: RawEntry[]): Buffer {
   const sorted = entries.toSorted((a, b) => Buffer.compare(sortKey(a), sortKey(b)));
 
@@ -59,7 +51,6 @@ export interface Commit {
   message: string;
 }
 
-/** A commit's or tag's header lines (before the first blank line, one character per byte), and what follows. */
 interface Header {
   lines: string[];
   body: string;
@@ -75,10 +66,6 @@ function headerOf(data: Uint8Array): Header {
 
 const text = (latin1: string) => dec.decode(Buffer.from(latin1, "latin1"));
 
-/**
- * Reads a commit as git does (commit.c's parse_commit_buffer): the tree on the first line, the
- * parents on the lines right after it, then the first author and committer lines.
- */
 export function parseCommit(data: Uint8Array): Commit {
   const { lines, body } = headerOf(data);
   const c: Commit = { tree: "", parents: [], author: "", committer: "", message: text(body) };
@@ -86,8 +73,6 @@ export function parseCommit(data: Uint8Array): Commit {
   let i = 0;
   let at = 0;
 
-  // The ids are copied out of the bytes: a slice of the header would keep the whole commit's text
-  // alive as long as the id, and walks keep ids of every commit (a clone's, a push's check).
   const id = (key: number) => {
     const line = lines[i++] ?? "";
     const v = b.toString("latin1", at + key, at + line.length);

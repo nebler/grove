@@ -1,22 +1,3 @@
-// Git's smart HTTP protocol, for any host: fetch over protocol v2 (and v0/v1 for old clients),
-// push over v1, which is all git uses for push. Every step calls a public Repository method,
-// passing the request's one meter, so a request is metered as one however many methods it calls.
-// Each method holds its own share of the lock, so a gc can run between two of them (`have` and
-// `send`, `refs` and a tag's `peel`). That is safe: `send` refuses a want no ref reaches under its
-// own share, a common commit gc deleted meanwhile only makes the pack larger, and a tag deleted
-// meanwhile only drops its peeled line.
-//
-// A fetch (`git clone`, `git fetch`):
-//   1. GET info/refs?service=git-upload-pack: the advertisement. Under v2 it lists capabilities
-//      only; under v0/v1 every ref too.
-//   2. POST git-upload-pack. Under v2, `command=ls-refs` lists the refs; `command=fetch` names
-//      the wants and haves. `repo.have` finds the haves we share, `repo.send` plans the pack
-//      (select.ts chooses the objects, send.ts writes the pack) and the pack streams back.
-//      Under v0/v1 there is no negotiation: the whole history the wants reach is sent.
-// A push (`git push`):
-//   1. GET info/refs?service=git-receive-pack: every ref, and our capabilities.
-//   2. POST git-receive-pack: the ref commands, then the pack. `repo.receive` stores the pack
-//      and moves the refs (receive.ts); the answer is git's report-status.
 import { MAX_STATUS_BYTES, NEGOTIATION_BYTES, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
 import { type Release, worstCase } from "./admission.js";
 import { InputError, LimitError } from "./errors.js";
@@ -30,7 +11,6 @@ import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
 
 
-/** What the caller's token allows; the host checked it. */
 export interface Access {
   read: boolean;
   write: boolean;
@@ -38,7 +18,6 @@ export interface Access {
 
 export interface GitHttpResult {
   response: Response;
-  /** Set for a push: what it stored and moved, for the host to broadcast and to gc after. */
   push?: ReceiveResult;
 }
 
@@ -61,7 +40,6 @@ function serviceOf(url: URL): { service: Service; advertisement: boolean } | nul
   return { service: name, advertisement };
 }
 
-/** Answers one git request: `…/info/refs?service=…`, `…/git-upload-pack` or `…/git-receive-pack`. */
 export async function gitHttp(repo: Repository, request: Request, access: Access): Promise<GitHttpResult> {
   const found = serviceOf(new URL(request.url));
 
@@ -86,22 +64,15 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
 
     return service === "git-receive-pack" ? await receivePack(repo, request) : await fetchPack(repo, request, defaultBranch, v2);
   } catch (e) {
-    // A body that isn't gzip, or a malformed pkt-line in a push's commands: the caller's fault.
     if (e instanceof InputError) return { response: text(e.message, 400) };
 
-    // More refs than one request may read: the advertisement reads them all before it sends a byte.
     if (e instanceof LimitError) return { response: text(e.message, 413) };
 
     throw e;
   }
 }
 
-// The advertisement.
 
-/**
- * The refs, read with a fetch's allowance for either service. Protocol v2's lists none: ls-refs
- * does. A fetch's lists each annotated tag's peeled object too, as git's upload-pack does.
- */
 async function advertisementOf(repo: GitHttpRepository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
   const meter = fetchMeter();
   const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
@@ -119,7 +90,6 @@ async function advertisementOf(repo: GitHttpRepository, service: Service, defaul
   });
 }
 
-// Fetch.
 
 async function fetchPack(repo: GitHttpRepository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
   const admission = repo.admission;
@@ -163,7 +133,6 @@ async function fetchPack(repo: GitHttpRepository, request: Request, defaultBranc
   }
 }
 
-/** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. A want no ref reaches gets git's ERR line. */
 export async function uploadPack(
   repo: GitHttpRepository,
   body: Buffer,
@@ -175,17 +144,14 @@ export async function uploadPack(
   try {
     return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter, takeAdmit) : uploadPackV1(repo, body, meter, takeAdmit));
   } catch (e) {
-    // A command we don't serve, or none: answered with HTTP 400.
     if (e instanceof InputError && "code" in e && (e.code === "request.unknown_command" || e.code === "request.no_command")) return text(e.message, 400);
 
-    // The message may echo what the client sent: a short prefix of it is enough.
     if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message.slice(0, UPLOAD_ERROR_CHARS)}\n`), UPLOAD_RESULT);
 
     throw e;
   }
 }
 
-/** Protocol v2: `command=ls-refs` or `command=fetch`, or a flush alone, which is answered with nothing. */
 async function uploadPackV2(
   repo: GitHttpRepository,
   body: Buffer,
@@ -202,12 +168,10 @@ async function uploadPackV2(
   const { wants } = request;
   const common = await repo.have(request.haves, meter);
 
-  // The client is done negotiating: the pack follows at once.
   if (request.done) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(request), meter, takeAdmit?.()), SIDE_BAND_64K);
 
   const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
 
-  // Nothing in common yet: the client sends more haves in its next request.
   if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
 
   const before = Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]);
@@ -224,7 +188,6 @@ const sendOptions = (request: Fetch): SendOptions => ({
   includeTag: request.includeTag,
 });
 
-/** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. Which refs it asks for is answered for all of them at once. */
 async function lsRefs(repo: GitHttpRepository, request: Extract<FetchV2, { command: "ls-refs" }>, defaultBranch: string, meter: Meter): Promise<Response> {
   const refs = await repo.refs(meter);
   const names = [...refs.keys()];
@@ -257,7 +220,6 @@ async function lsRefs(repo: GitHttpRepository, request: Extract<FetchV2, { comma
   return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);
 }
 
-/** Protocol v0/v1 (old clients): no negotiation, so the whole history the wants reach is sent. None at all is answered with nothing, as git answers it. */
 async function uploadPackV1(repo: GitHttpRepository, body: Buffer, meter: Meter, takeAdmit?: () => Release): Promise<Response> {
   const { wants, negotiation, ofsDelta, framing } = readFetchV1(body, meter);
 
@@ -268,12 +230,10 @@ async function uploadPackV1(repo: GitHttpRepository, body: Buffer, meter: Meter,
   return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false }, meter, takeAdmit?.()), framing);
 }
 
-/** How the pack travels: in side-band packets of at most `packet` bytes (band 1), or raw for a v0/v1 client that asked for no side-band. */
 type Framing = { packet: number } | "raw";
 
 const SIDE_BAND_64K = { packet: 65520 };
 
-/** The pack in side-band packets, gathered 1 MiB at a time, then a flush. */
 async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<Buffer> {
   let buf: Buffer[] = [];
   let size = 0;
@@ -294,7 +254,6 @@ async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<B
   yield FLUSH;
 }
 
-/** `before`, then the pack, read only as the client reads; a client that goes away ends the pack (and frees its share of the lock). */
 function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Response {
   const parts = framing === "raw" ? pack.chunks : sidebandPack(pack, framing.packet);
   let started = false;
@@ -315,8 +274,6 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
     },
     async cancel() {
       await parts.return(undefined);
-      // A generator that was never started ends without running, so the side-band's would leave
-      // the pack's open, and with it its share of the lock.
       await pack.chunks.return(undefined);
     },
   });
@@ -324,7 +281,6 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
   return new Response(body, { headers: { "content-type": UPLOAD_RESULT } });
 }
 
-// Push.
 
 const BUSY_MESSAGE = "server busy, try again";
 
@@ -336,18 +292,13 @@ async function receivePackBody(repo: GitHttpRepository, request: Request, deadli
   try {
     pushed = readPush(body, meter, repo.limits.maxRefBytes);
   } catch (e) {
-    // Of a body over the limit, what was kept may end before its commands do: refused as too
-    // large, naming no ref, not as a request git would not send.
     const push = e instanceof LimitError ? refused([], e.message, e.message) : tooLarge && e instanceof InputError ? tooLargePush([], repo.limits.maxPushBytes) : undefined;
 
     if (!push) throw e;
 
-    // Refused with git's unpack line alone: the commands past the limit were never read, so no ref is named.
     return { response: report(push, []), push };
   }
 
-  // A ref whose name is not UTF-8 cannot be keyed by the store: it is refused on its own, and
-  // not decoded into another ref's name.
   const moves: RefMove[] = pushed.commands.flatMap((c) => (c.text === null ? [] : [{ name: c.text, expect: c.old, to: c.new }]));
   const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(pushed.end), moves, meter);
 
@@ -379,7 +330,6 @@ async function receivePack(repo: GitHttpRepository, request: Request): Promise<G
   }
 }
 
-/** The reason a ref whose name is not UTF-8 is refused for. */
 const NOT_UTF8 = "ref name is not UTF-8";
 
 
@@ -424,7 +374,6 @@ function refStatus(name: Uint8Array, reason?: string): Buffer {
   return pkt(Buffer.concat([REF_NG, safeName, STATUS_SPACE, detail, STATUS_EOL]));
 }
 
-/** Git's report-status uses one pkt-line for the unpack result and one for each ref. */
 function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
   const status = [pkt(`unpack ${statusReason(r.unpack)}\n`), ...r.results.map((x) => refStatus(Buffer.from(x.name), x.ok ? undefined : x.reason))];
   const refused = unnamed.map((c) => refStatus(c.name, NOT_UTF8));
@@ -432,12 +381,10 @@ function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
   return bytes(Buffer.concat([...status, ...refused, FLUSH]), RECEIVE_RESULT);
 }
 
-// Responses.
 
 const UPLOAD_RESULT = "application/x-git-upload-pack-result";
 const RECEIVE_RESULT = "application/x-git-receive-pack-result";
 
-/** A Response with a Buffer body (Response's types want an ArrayBuffer-backed view). */
 const bytes = (b: Buffer, type: string) => new Response(new Uint8Array(b), { headers: { "content-type": type } });
 
 const text = (body: string, status: number, headers: Record<string, string> = {}) => new Response(`${body}\n`, { status, headers });

@@ -5,11 +5,7 @@ export type Release = () => void;
 
 export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
 
-/** The most a fetch's body may hold: its wants and haves, a few MiB even for a repository with many refs. */
 
-// How long gc waits before it answers "deferred", at most: for the budget first, then for the
-// requests under way. Together that is half a host's action timeout (RivetKit's default is 60 s),
-// so gc itself has the rest.
 
 
 export interface AdmissionOptions {
@@ -41,10 +37,8 @@ export function checkAdmissionLimits(limits: Limits): void {
   }
 }
 
-// A body within SINGLE_BODY_BUFFER_BYTES is held in one buffer; a larger one is gathered in parts and then joined, so it is held twice.
 const bodyBytes = (max: number) => (max <= SINGLE_BODY_BUFFER_BYTES ? max : 2 * max);
 
-// What the pack reader keeps for each entry of a pack: its place, and the base it is filed under.
 
 export function worstCase(kind: AdmissionKind, limits: Limits): number {
   checkAdmissionLimits(limits);

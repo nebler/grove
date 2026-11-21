@@ -1,19 +1,3 @@
-// A fetch's choice of what to send and its plan (`selected`, format/selected.ts) over the store
-// walk-bench.ts makes (51,000 commits, each with a tree and a blob of its own).
-// scripts/bench-select.sh runs it; each run is a fresh process.
-//
-//   select-bench.ts run <file> clone|fetch   reads <file> into memory and chooses three times: a
-//                               clone of main, or a fetch of main by a client that has the commit
-//                               100 back on main's first parents; once to warm the pages and the
-//                               code; once timed, the plan's entries all handed out; and once to
-//                               measure what is held once the plan is made, as the pack begins to
-//                               stream, after a forced collection, above the same before. Prints
-//                               one line of JSON.
-//   select-bench.ts own <file> clone|fetch   the selection's and plan's own bytes at their largest,
-//                               the least `maxBytes` the choice finishes within, found by halving,
-//                               which the heap does not hold.
-//
-// Run with node --expose-gc.
 import { SELECT_BYTES } from "../src/limits.js";
 import { LimitError } from "../src/errors.js";
 import { addon, selectsOf } from "../src/format/addon.js";
@@ -33,10 +17,8 @@ if (gc === undefined) throw new Error("run with node --expose-gc");
 
 const MIB = 2 ** 20;
 
-/** A fetch's Db: a meter of a fetch's size. */
 const fetchDb = (sql: Sql) => dbOf(sql, meterOf({ bytes: 1 << 30, items: 1_000_000 }));
 
-/** The wants and the common commits: main, and for a fetch the commit 100 back on its first parents. */
 async function asked(sql: Sql): Promise<[string[], string[]]> {
   const [main] = await sql.execute<{ oid: string }>("SELECT oid FROM refs WHERE name = 'refs/heads/main'");
 
@@ -55,7 +37,6 @@ async function asked(sql: Sql): Promise<[string[], string[]]> {
   return [[main.oid], [at]];
 }
 
-/** What the process holds after a forced collection: the heap in use and the external memory, as walk-bench.ts measures it. */
 async function held(): Promise<number> {
   gc?.();
   await new Promise((resolve) => setImmediate(resolve));
@@ -100,7 +81,6 @@ async function run(from: string) {
   console.log(JSON.stringify({ kind, ms: Math.round(ms), ...counts, heldMiB: Number(((atMade - before) / MIB).toFixed(1)) }));
 }
 
-/** The choice's own bytes at their largest, as counted against its limit: the least `maxBytes` it finishes within. */
 async function ownBytes(from: string): Promise<number> {
   const sql = memorySql({ from });
   const [wants, common] = await asked(sql);

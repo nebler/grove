@@ -1,7 +1,3 @@
-// A fetch's pack stream (`Repository.send`) and a bundle's (`Repository.bundle`) free what they
-// hold on every way they end: returned or thrown into, unread or after the first chunk, read to
-// the end, failing as they stream, left unread past the idle limit, and a failure between the plan
-// and the stream's handoff. Each frees its plan and the repository's share of its lock.
 import assert from "node:assert/strict";
 import { type TestContext, describe, it } from "node:test";
 import { addon } from "../src/format/addon.js";
@@ -46,7 +42,6 @@ function watchPlans(t: TestContext) {
 
 const thrown = new Error("thrown into the stream");
 
-/** What `use` does with a stream, by how it ends. */
 const uses: [string, (chunks: AsyncGenerator<Buffer>, sql: Sql) => Promise<void>][] = [
   ["returned unread", async (chunks) => void (await chunks.return(undefined))],
   [
@@ -90,10 +85,6 @@ const uses: [string, (chunks: AsyncGenerator<Buffer>, sql: Sql) => Promise<void>
   ],
 ];
 
-/**
- * Whether the share is free: a gc that waits for a held
- * share would wait GC_WAIT_MS and come back deferred, far past this test's patience for it.
- */
 async function freed(repo: Repository) {
   const gc = await Promise.race([repo.gc(), new Promise<{ deferred: string }>((resolve) => setTimeout(() => resolve({ deferred: "still waiting after a second" }), 1000).unref())]);
 
@@ -106,7 +97,6 @@ describe("a pack's stream frees its plan and share however it ends", () => {
       it(`${kind}, ${what}`, { timeout: 30_000 }, async (t) => {
         const plans = watchPlans(t);
         const sql = memorySql();
-        // An idle limit no case reaches: what frees the stream is its ending.
         const { repo, main } = await filled(sql, 600_000);
         const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
 
@@ -210,7 +200,6 @@ describe("closeOnStreamEnd", () => {
       throw new Error("the stream failed");
     }
 
-    // Thrown into unread, and after a read; failing as it is read; then the end alone, on a return and at the stream's own end.
     await assert.rejects(closeOnStreamEnd(two, failingEnd).throw(caller), caller);
 
     const read = closeOnStreamEnd(two, failingEnd);

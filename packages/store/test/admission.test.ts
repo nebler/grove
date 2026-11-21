@@ -465,7 +465,6 @@ describe("store admission across shared repositories", () => {
       );
     };
 
-    // 1. When full, a negotiation-only fetch is refused BEFORE reading its body or calling repo.have.
     const held = await admission.enter(fetchCost, 100);
 
     assert.ok(held);
@@ -490,8 +489,6 @@ describe("store admission across shared repositories", () => {
     held();
     assert.equal(admission.used, 0);
 
-    // 2. When space is available, reservation is already held at the moment the fetch body is first read,
-    // stays held during repo.have, and releases on answer.
     let usedOnFirstPull = -1;
 
     const nakRes = await gitHttp(
@@ -513,7 +510,6 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual(usedDuringHave, [fetchCost]);
     assert.equal(admission.used, 0);
 
-    // 3. A fetch that sends a pack carries the single reservation from first body pull through have and send to stream end.
     usedDuringHave = [];
     usedOnFirstPull = -1;
     const doneBody = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt("done\n"), FLUSH]);
@@ -538,7 +534,6 @@ describe("store admission across shared repositories", () => {
     await packRes.response.arrayBuffer();
     assert.equal(admission.used, 0);
 
-    // 4. An ls-refs round releases its reservation as soon as it answers.
     const lsRefsBody = Buffer.concat([pkt("command=ls-refs\n"), DELIM, FLUSH]);
 
     const lsRes = await gitHttp(
@@ -649,7 +644,6 @@ describe("store admission across shared repositories", () => {
 
     assert.ok(held);
 
-    // 1. Stalled body: pull() never resolves; drain cancels it at drainMs.
     let cancelled = false;
 
     const stalledBody = new ReadableStream<Uint8Array>({
@@ -671,7 +665,6 @@ describe("store admission across shared repositories", () => {
     assert.ok(elapsed < 500, `stalled refused push took ${Math.round(elapsed)} ms`);
     assert.match(Buffer.from(await stalledRes.response.arrayBuffer()).toString(), /unpack server busy, try again\n0000$/);
 
-    // 2. Client goes away mid-body: stream errors; refusal still returns cleanly.
     let pulled = 0;
 
     const brokenBody = new ReadableStream<Uint8Array>({
@@ -809,7 +802,6 @@ describe("store admission across shared repositories", () => {
 
     await repo.init({ defaultBranch: "main" });
 
-    // 1. Trickling admitted fetch body exceeds whole-body fetchBodyMs (even though chunks arrive every 15 ms).
     let trickleCancelled = false;
 
     const trickleBody = new ReadableStream<Uint8Array>({
@@ -837,7 +829,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(trickleRes.response.status, 408);
     assert.equal(admission.used, 0);
 
-    // 2. Stalled gzipped admitted fetch body cancels and answers 408, not 400.
     let gzipCancelled = false;
 
     const gzipBody = new ReadableStream<Uint8Array>({
@@ -863,7 +854,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(gzipRes.response.status, 408);
     assert.equal(admission.used, 0);
 
-    // 3. Stalled admitted push body cancels at pushIdleMs, answers 408, moves no ref, and releases admission.
     let pushCancelled = false;
     let pushSent = 0;
 
@@ -892,7 +882,6 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual([...(await repo.refs()).keys()], []);
     assert.equal(admission.used, 0);
 
-    // 4. Active admitted push whose chunks arrive within pushIdleMs (total > pushIdleMs) still succeeds.
     const git = new Git();
 
     try {
@@ -997,7 +986,6 @@ describe("store admission across shared repositories", () => {
 
     assert.equal(admission.used, 0);
 
-    // 1. SQL failure during commit, updateRefs, send, bundle, gc, and HTTP push.
     failSql = true;
     await assert.rejects(repo.commit({ changes: { b: "2" }, message: "fail" }), /sql/);
     assert.equal(admission.used, 0);
@@ -1049,7 +1037,6 @@ describe("store admission across shared repositories", () => {
       git.remove();
     }
 
-    // 2. Cancelled HTTP fetch stream (before first read, and after first chunk).
     const v2 = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt("done\n"), FLUSH]);
 
     const fetchReq = () => new Request("http://x/r.git/git-upload-pack", {
@@ -1072,7 +1059,6 @@ describe("store admission across shared repositories", () => {
     await reader.cancel();
     assert.equal(admission.used, 0);
 
-    // 3. Unread PackStream and bundle returned unread.
     const unreadSend = await repo.send([commit], [], { ofs: true, thin: false });
 
     assert.equal(admission.used, worstCase("fetch", TEST_LIMITS));
@@ -1085,7 +1071,6 @@ describe("store admission across shared repositories", () => {
     await unreadBundle.return(undefined);
     assert.equal(admission.used, 0);
 
-    // 4. Idle timeout on an unread HTTP fetch Response and an unread bundle stream.
     const abandoned = await gitHttp(repo, fetchReq(), RW);
 
     assert.equal(admission.used, worstCase("fetch", TEST_LIMITS));
@@ -1100,7 +1085,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
     await assert.rejects(idleBundle.next(), /was not read/);
 
-    // 5. SQL failure mid-stream during send.
     const midStream = await repo.send([commit], [], { ofs: true, thin: false });
 
     failSql = true;
@@ -1110,7 +1094,6 @@ describe("store admission across shared repositories", () => {
     failSql = false;
     assert.equal(admission.used, 0);
 
-    // 6. Failing unbundle releases admission.
     await assert.rejects(repo.unbundle(async function* () {
       yield Buffer.from("not a bundle");
     }()));
@@ -1142,7 +1125,6 @@ describe("store admission across shared repositories", () => {
     await repo.commit({ changes: { b: "2" }, message: "ok" });
     assert.equal(admission.used, 0);
 
-    // No admission passed: commit queues its lock share synchronously before a gc started right after it.
     const open = new Repository(memorySql());
 
     await open.init({ defaultBranch: "main" });

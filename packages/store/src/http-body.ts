@@ -68,12 +68,6 @@ interface BodyReadOptions {
   deadline?: BodyDeadline | undefined;
 }
 
-/**
- * Reads a request body, holding at most `max` bytes of it, compressed or gunzipped. A push's
- * plain body over `max` is read on and dropped (`drain`) up to twice the limit, so that git gets
- * our refusal and reports it instead of a broken connection. Past that, or for a fetch, the rest
- * is cancelled.
- */
 export async function readBody(req: Request, { maxBytes, plainOverflow, deadline }: BodyReadOptions): Promise<Body> {
   if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, maxBytes, deadline);
 
@@ -85,8 +79,6 @@ export async function readBody(req: Request, { maxBytes, plainOverflow, deadline
   for await (const chunk of src) {
     receivedBytes += chunk.length;
 
-    // What fits is kept even when the body is too large: a push's commands come first, so the
-    // refusal can still name its refs.
     if (!tooLarge) {
       const fit = Math.min(chunk.length, maxBytes - (receivedBytes - chunk.length));
 
@@ -100,7 +92,6 @@ export async function readBody(req: Request, { maxBytes, plainOverflow, deadline
   return { body: parts.bytes(), tooLarge };
 }
 
-/** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
 async function gunzipBody(req: Request, maxBytes: number, deadline?: BodyDeadline): Promise<Body> {
   if (!req.body) throw new InputError("the body isn't gzip: it is empty");
 

@@ -1,5 +1,3 @@
-// grove-store: a versioned, forkable file store on SQL. Git is its storage format, and git's
-// smart HTTP protocol one of its doors.
 export { Repository } from "./repository.js";
 
 export type { GcOutcome, RepositoryOptions } from "./repository.js";

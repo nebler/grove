@@ -1,7 +1,3 @@
-// No step rewrites every object in one transaction: Rivet refuses a transaction of over 128 MiB of
-// changed pages. Measured in rows changed per transaction (each changes at most a page of a table
-// and one of its index), on a repository of 12,000 objects, so a step that touched them all at
-// once would show.
 import { GC_PAGE_ROWS } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -11,7 +7,6 @@ import { memorySql } from "./sqlite.js";
 
 const FILES = 12_000;
 
-/** main with one file, and `big` with FILES more. */
 function bigBranch(): Git {
   const git = new Git();
 
@@ -26,7 +21,6 @@ function bigBranch(): Git {
   return git;
 }
 
-/** A repository whose transactions' row counts go to `rows` while `on.measuring` is set. */
 async function measured() {
   const on = { measuring: false };
   const rows: number[] = [];

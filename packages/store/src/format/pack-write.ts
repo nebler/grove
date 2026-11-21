@@ -1,5 +1,3 @@
-// Streaming the packs we send: stored objects and deltas are already compressed, so a pack is
-// their bodies with headers and a checksum.
 import { createHash } from "node:crypto";
 import { type PackEntry, OFS_DELTA, REF_DELTA, TYPE_NUM } from "./pack.js";
 
@@ -19,7 +17,6 @@ function entryHeader(kind: number, size: number): Buffer {
   return Buffer.from(head);
 }
 
-/** An ofs-delta's distance to its base, in git's big-endian base-128 with the +1 per byte. */
 function ofsBytes(distance: number): Buffer {
   const out = [distance & 127];
   let rest = Math.floor(distance / 128);
@@ -43,11 +40,6 @@ function packEntryHeader(o: PackEntry, offsets: Map<string, number> | undefined,
   return Buffer.concat([entryHeader(REF_DELTA, o.size), Buffer.from(o.base, "hex")]);
 }
 
-/**
- * Streams a packfile of `count` entries. A delta whose base was sent earlier in this pack is an
- * ofs-delta when `ofs` is allowed; otherwise it names its base (a ref-delta), which the caller
- * guarantees is in the pack or, for a thin pack, on the client.
- */
 export async function* packStream(count: number, entries: AsyncIterable<PackEntry>, ofs = true): AsyncGenerator<Buffer> {
   const sha = createHash("sha1");
   const header = Buffer.alloc(12);
@@ -58,7 +50,6 @@ export async function* packStream(count: number, entries: AsyncIterable<PackEntr
   sha.update(header);
   yield header;
 
-  // Where each entry starts, for ofs-deltas: an oid string and a number per object.
   const offsets = ofs ? new Map<string, number>() : undefined;
   let pos = 12;
   let n = 0;

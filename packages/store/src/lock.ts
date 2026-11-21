@@ -1,11 +1,3 @@
-// The repository's read/write lock, in memory: requests share it; gc, a fork's seal and clear
-// take it alone. A lock in memory is enough because a host keeps one Repository per database at
-// a time (an actor, a Durable Object), so every request on the database passes through it.
-//
-// Waiters are served in the order they came: a request that arrives after a waiting gc waits
-// behind it, so a steady stream of requests can't starve gc. A request holds its share from the
-// start of the public method to its end, and never asks for a second one: a second share asked
-// for behind a waiting gc would wait for the gc, which waits for the first share.
 
 type Release = () => void;
 
@@ -19,12 +11,10 @@ export class Lock {
   #alone = false;
   readonly #queue: Waiter[] = [];
 
-  /** Waits for a share; resolves with its release. */
   share(): Promise<Release> {
     return new Promise((grant) => this.#enqueue({ alone: false, grant }));
   }
 
-  /** Waits up to `ms` to hold the lock alone; resolves with its release, or with null (holding nothing) if it waited longer. */
   alone(ms = Infinity): Promise<Release | null> {
     return new Promise((resolve) => {
       const w: Waiter = { alone: true, grant: (release) => {
@@ -39,7 +29,6 @@ export class Lock {
 
         this.#queue.splice(i, 1);
         resolve(null);
-        // Shares queued behind it may run now.
         this.#serve();
       }, ms);
 
@@ -52,7 +41,6 @@ export class Lock {
     this.#serve();
   }
 
-  /** Grants the waiters at the head of the queue that can run now. */
   #serve() {
     while (this.#queue.length) {
       const w = this.#queue[0];
@@ -68,7 +56,6 @@ export class Lock {
     }
   }
 
-  /** A release that frees its hold once, however many times it is called. */
   #releaser(alone: boolean): Release {
     let held = true;
 

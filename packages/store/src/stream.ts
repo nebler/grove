@@ -1,15 +1,8 @@
 type Release = () => void;
 
-/**
- * A stream of what `make` yields, which runs `end` once as it ends, fails or is returned or thrown
- * into: before its first read too, when a generator ends without running its body, `finally`
- * included. `make` is not called for a stream ended unread, and a read after it finds it over.
- * Where the stream fails and `end` fails too, the stream's error stands.
- */
 export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => void | Promise<void>): AsyncGenerator<T> {
   let ended: Promise<void> | undefined;
 
-  /** `end`, once however often it is asked; its error is thrown unless another is already on its way. */
   const finish = async (failing: boolean) => {
     try {
       await (ended ??= Promise.resolve().then(end));
@@ -65,11 +58,6 @@ export function closeOnStreamEnd<T>(make: () => AsyncGenerator<T>, end: () => vo
   return stream;
 }
 
-/**
- * `chunks`, calling `release` once it ends, fails or is returned, or once nobody has asked for its
- * next chunk for `idleMs` (counted from now, so a stream never read is released too): a client
- * that stops reading must not keep gc waiting. After the timeout, the next read fails.
- */
 export function releaseOnStreamEndOrIdle(chunks: AsyncGenerator<Buffer>, release: Release, idleMs: number): AsyncGenerator<Buffer> {
   let idle = false;
   let freed: Promise<void> | undefined;
@@ -87,13 +75,11 @@ export function releaseOnStreamEndOrIdle(chunks: AsyncGenerator<Buffer>, release
 
   const abort = () => {
     idle = true;
-    // Nobody is reading to be told; the share is released whether the pack ends well or not.
     free().then(undefined, () => undefined);
   };
 
   let timer = setTimeout(abort, idleMs);
 
-  // A stream left unread mustn't keep the process up.
   timer.unref();
 
   return closeOnStreamEnd(async function* () {

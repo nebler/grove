@@ -1,5 +1,3 @@
-// The file API's writes: a commit of changed paths on top of a branch, in one transaction that
-// moves the branch only if it is still where it was read.
 import { MAX_PATH_BYTES } from "./limits.js";
 import { types } from "node:util";
 import type { Tx } from "./db.js";
@@ -17,11 +15,8 @@ export interface Person {
 }
 
 export interface CommitInput {
-  /** The branch to commit to; the default branch when left out. */
   branch?: string;
-  /** Where the branch must be: a commit id, or null for a new branch. Left out, it isn't checked. */
   expect?: string | null;
-  /** Each path's new content, or null to delete the file or directory there. */
   changes: Record<string, Uint8Array | string | null>;
   message: string;
   author?: Person;
@@ -33,18 +28,10 @@ function signature(who: Person, at: Date): string {
   return `${who.name} <${who.email}> ${Math.floor(at.getTime() / 1000)} +0000`;
 }
 
-/** Git's rule for a name or an email in a commit: no "<", ">", newline or NUL, which would break its header line. */
 const plain = (s: string) => !/[<>\n\0]/.test(s);
 
-/** `s`'s size in bytes, or its length when that is already over `max`: a long string isn't scanned. */
 const bytesOf = (s: string | Uint8Array, max: number) => (s instanceof Uint8Array || s.length > max ? s.length : Buffer.byteLength(s));
 
-/**
- * Refuses a commit before anything is read: a bad expect, path, author or message, a path
- * over MAX_PATH_BYTES bytes, a file over the limit, a path both deleted and written under, or more in
- * all (its message, its author twice, as author and committer, its paths and contents) than a
- * push may carry. Each string's length is checked before it is scanned.
- */
 export function checkCommit(c: CommitInput, limits: Limits) {
   if (c.expect !== undefined && c.expect !== null && !isOid(c.expect)) throw new InputError("expect must be a commit id or null");
 
@@ -78,10 +65,6 @@ export function checkCommit(c: CommitInput, limits: Limits) {
     if (content !== null) hold(content);
   }
 
-  // Nothing may be written under a path that is also written as a file, or deleted: the result
-  // would depend on the order of the keys, and JavaScript puts integer keys first. Sorted with "/"
-  // read as NUL (which no path holds), a path comes right before the paths under it, so a stack
-  // holds the paths above the one at hand.
   const paths = Object.entries(c.changes).map(([path, content]) => ({ key: path.replaceAll("/", "\0"), written: content !== null })).sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   const above: typeof paths = [];
 
@@ -102,12 +85,6 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
 export type Written = { commit: string; moved: RefChange } | { refused: string };
 
-/**
- * Commits `c` on `branch` (a full ref name) in `tx`. A commit git's checks refuse lands nothing
- * but leaves its objects in quarantine for gc, as a refused push does, and what checking it
- * learned (special files' verdicts) is kept: the caller throws after the transaction. Every object
- * it makes is at most `max` bytes, as a push's and a clone's are, or LimitError rolls it all back.
- */
 export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: number): Promise<Written> {
   const at = new Date();
   const current = await tx.ref(branch);
@@ -133,8 +110,6 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   const oid = await putObject(tx, "commit", body);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);
 
-  // The branch was read in this transaction and its name checked, so what can still refuse the
-  // move is the graph check of what the commit holds, such as a .gitmodules git would refuse.
   if (result?.ok) return { commit: oid, moved: result.change };
 
   await markGcNeeded(tx);

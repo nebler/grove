@@ -1,5 +1,3 @@
-// The file API's writes against what can land beside them (an emptying), and what
-// they keep of what they touch.
 import assert from "node:assert/strict";
 import { chmodSync } from "node:fs";
 import { Session } from "node:inspector/promises";
@@ -17,16 +15,8 @@ import { Git } from "./oracle.js";
 import { newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
-// What a push of one large commit may allocate on the JavaScript heap. Reading such a commit's
-// header there costs 80 MiB and more; the push itself is measured at well under 2 MiB.
 const JS_BYTES = 16 << 20;
 
-/**
- * Runs `work` and says how many bytes it allocated on the JavaScript heap, by V8's sampling
- * profiler. It counts objects a collection has freed since too, so garbage made between two
- * looks at the heap is not missed, as it is by comparing `heapUsed`. A Buffer's bytes are
- * outside the heap and not counted.
- */
 async function allocating<T>(work: () => Promise<T>): Promise<{ result: T; bytes: number }> {
   const session = new Session();
 
@@ -53,10 +43,6 @@ async function allocating<T>(work: () => Promise<T>): Promise<{ result: T; bytes
   }
 }
 
-/**
- * Stores `body` as a commit in `git`, unchecked unless `literally` is false, and returns its id.
- * The body goes by a file: 32 MiB on a child's stdin has stalled a whole run of the suite.
- */
 function hashed(git: Git, body: Buffer, literally = true): string {
   git.write(".git/commit-body", body);
 
@@ -64,9 +50,6 @@ function hashed(git: Git, body: Buffer, literally = true): string {
 }
 
 describe("writes", () => {
-  // A pushed commit's parents are read in Rust, inside the check's limit. These pushes are the
-  // ones that would cost hundreds of MiB if a commit were read in JavaScript again, so each also
-  // bounds what the push allocates there.
   const FULL = 32 << 20;
   const ID = "1".repeat(40);
 
@@ -151,7 +134,6 @@ describe("writes", () => {
     const inner = memorySql();
     let before: (() => void) | null = null;
 
-    // Runs `before` (the clear) right before the next transaction a write opens.
     const sql: Sql = {
       execute: (q, ...p) => inner.execute(q, ...p),
       transaction: async (fn) => {
@@ -231,7 +213,6 @@ describe("writes", () => {
     const git = source();
 
     try {
-      // A refused push (the branch names a tree) leaves every object it stored in quarantine.
       const sql = memorySql();
       const repo = await newRepo(sql);
       const tree = git.run("rev-parse", "main^{tree}");
@@ -242,7 +223,6 @@ describe("writes", () => {
       assert.deepEqual(await outside(sql), []);
       assert.deepEqual(await sql.execute("SELECT oid FROM parents"), []);
 
-      // Another push can publish the commits and their parents without sending their bodies again.
       const tip = git.run("rev-parse", "main");
       const emptyPack = git.bytes(Buffer.alloc(0), "pack-objects", "--stdout");
       const later = await repo.receive(emptyPack, [{ name: "refs/heads/main", expect: null, to: tip }]);
@@ -250,11 +230,9 @@ describe("writes", () => {
       assert.equal(later.results[0]?.ok, true);
       assert.ok((await sql.execute("SELECT parent FROM parents WHERE oid = ?", tip)).length > 0);
 
-      // The same pack again, after publication: what was published stays out.
       await repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: tree }]);
       assert.deepEqual(await sql.execute("SELECT oid FROM quarantine"), []);
 
-      // A refused commit (a .gitmodules git would refuse).
       const sql2 = memorySql();
       const repo2 = await newRepo(sql2);
 
@@ -262,7 +240,6 @@ describe("writes", () => {
       assert.ok((await sql2.execute("SELECT 1 FROM objects")).length > 0);
       assert.deepEqual(await outside(sql2), []);
 
-      // Quarantine's insert fails: the object's insert, in the same transaction, never lands.
       for (const write of [(x: Repository) => push(git, x, ["main"]), (x: Repository) => x.commit({ changes: { a: "a" }, message: "a" })]) {
         const inner = memorySql();
         const broken = await newRepo(failing(inner, "INSERT OR IGNORE INTO quarantine"));
@@ -271,7 +248,6 @@ describe("writes", () => {
         assert.deepEqual(await inner.execute("SELECT oid FROM objects"), []);
       }
 
-      // The pusher is told the pack wasn't stored, in the store's words: the storage's own stay in the log.
       const told = await push(git, await newRepo(failing(memorySql(), "INSERT OR IGNORE INTO quarantine")), ["main"]);
 
       assert.equal(told.unpack, UNSTORED);
@@ -282,7 +258,6 @@ describe("writes", () => {
   });
 
   it("the parents index never disagrees with the commits: after a push, a file-API commit, a clone by bundle, a gc, and migrate's filling", async () => {
-    // Every commit's parents as its body names them ('' for none), against the index's rows.
     const agrees = async (sql: Sql) => {
       const commits = await sql.execute<{ oid: string; size: number; z: Uint8Array }>("SELECT oid, size, z FROM objects WHERE type = 'commit'");
 
@@ -318,7 +293,6 @@ describe("writes", () => {
       await repo.gc();
       await agrees(sql);
 
-      // A repository stored before the index (it has the old trigger), and one whose filling a crash stopped: migrate fills them.
       const TRIGGER = "CREATE TRIGGER quarantine_new AFTER INSERT ON objects BEGIN INSERT OR IGNORE INTO quarantine (oid) VALUES (NEW.oid); END";
 
       for (const kept of ["", "WHERE oid > (SELECT oid FROM parents ORDER BY oid LIMIT 1 OFFSET 2)"]) {
@@ -329,7 +303,6 @@ describe("writes", () => {
         assert.deepEqual(await sql.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"), []);
       }
 
-      // A migrate, as on every start, scans none of the repository's tables.
       const asked: string[] = [];
 
       await new Repository(spied(sql, (q) => void (q.startsWith("SELECT") && asked.push(q)))).migrate();

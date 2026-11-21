@@ -1,5 +1,3 @@
-// What a request reads is bounded by the request, whatever the repository holds (design.md,
-// invariant 5): its body, its negotiation, a fetch's planning and pack, and a diff.
 import { NEGOTIATION_BYTES, RUN_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -16,12 +14,10 @@ import { counted, gated, memorySql, spied } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
-/** A request whose body is a stream: Node needs `duplex`, which the DOM's RequestInit doesn't declare. */
 interface StreamInit extends RequestInit {
   duplex: "half";
 }
 
-/** A commit of `tree`, stored, not yet named by a ref. */
 async function commitOf(sql: Sql, tree: string): Promise<string> {
   const c: Commit = { tree, parents: [], author: WHO, committer: WHO, message: "x\n" };
 
@@ -69,7 +65,6 @@ describe("what a request reads", () => {
 
     for (let i = 1; i < 200; i++) tip = (await repo.commit({ changes: { a: String(i) }, message: String(i) })).commit;
 
-    // Reading every commit above the first finds it.
     const needed = (await sql.execute<{ n: number }>("SELECT sum(size) AS n FROM objects WHERE type = 'commit' AND oid <> ?", first))[0]?.n ?? 0;
 
     assert.equal(await unreachable(dbOf(sql, meterOf({ reach: needed })), [first]), undefined, "within the bound: reached");
@@ -109,7 +104,6 @@ describe("what a request reads", () => {
 
     await repo.init({ defaultBranch: "main" });
 
-    /** A request whose body is 64 MiB, counting what is pulled of it. */
     const endless = (path: string) => {
       const read = { bytes: 0 };
 
@@ -117,7 +111,6 @@ describe("what a request reads", () => {
         pull(ctl) {
           read.bytes += 64 << 10;
 
-          // "0000…": a flush, then what a push's pack would be.
           ctl.enqueue(new Uint8Array(64 << 10).fill(0x30));
 
           if (read.bytes >= 64 << 20) ctl.close();
@@ -165,7 +158,6 @@ describe("what a request reads", () => {
 
     await g.reached;
 
-    // Were the walk in a transaction, this would wait for the gate, which opens only after it.
     await repo.commit({ changes: { b: "while the fetch walks" }, message: "w" });
     g.release();
     await assert.rejects(fetching, /not our ref/);
@@ -210,7 +202,6 @@ describe("what a request reads", () => {
       assert.equal(objects, 3, "the commit, its tree and its blob");
       assert.ok(read <= 12, `read ${read} objects`);
 
-      // The old branch is below main: everything it reaches the client has.
       assert.equal((await fetchInto(repo, [git.run("rev-parse", "old")], [commit])).objects, 0);
     } finally {
       git.remove();
@@ -240,7 +231,6 @@ describe("what a request reads", () => {
       assert.ok(read <= 2 * objects, `read ${read} objects`);
       assert.ok(queries <= 15, `${queries} queries: the history is one, not one per level (41)`);
 
-      // The index is a hint: without it the walk goes a level a query, and sends the same.
       await inner.execute("DELETE FROM parents");
       assert.equal((await fetchInto(repo, [git.run("rev-parse", "main")])).objects, objects);
     } finally {

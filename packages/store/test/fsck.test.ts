@@ -1,6 +1,3 @@
-// Git as the oracle for commits, tags and trees: each is judged by `git fsck --strict` and by
-// grove's quarantine check, and the verdicts must agree, except where grove is stricter on
-// purpose (STRICTER). Names and special files are in names.test.ts.
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import type { ObjectType } from "../src/format/objects.js";

@@ -1,4 +1,3 @@
-// What a reader can get: only what refs reach, and all of it; a gc waits for the reads under way.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { InputError } from "../src/errors.js";
@@ -17,7 +16,6 @@ async function newRepo(): Promise<Repository> {
   return repo;
 }
 
-/** main with two commits, and a branch `other` with a commit of its own holding a secret. */
 function source(): Git {
   const git = new Git();
 
@@ -81,7 +79,6 @@ describe("reads", () => {
       const other = git.run("rev-parse", "other");
       const blob = git.run("rev-parse", "other:secret.txt");
 
-      // A branch at a blob is refused; the push's objects stay in quarantine.
       await repo.receive(git.pack(["other"]), [{ name: "refs/heads/x", expect: null, to: blob }]);
       assert.deepEqual(await repo.refs(), new Map());
       await assert.rejects(repo.send([other], [], { ofs: true, thin: false }), (e) => e instanceof InputError && /not our ref/.test(e.message));
@@ -106,12 +103,10 @@ describe("reads", () => {
       const base = git.run("rev-parse", "HEAD~1");
       const edit = git.run("rev-parse", "HEAD");
 
-      // Refused (a branch at a tree): the base commit's objects stay in quarantine.
       await repo.receive(git.pack(["HEAD~1"]), [{ name: "refs/heads/x", expect: null, to: git.run("rev-parse", "HEAD~1^{tree}") }]);
 
       const thin = await repo.receive(git.pack([edit, `^${base}`], "--thin"), [{ name: "refs/heads/main", expect: null, to: edit }]);
 
-      // The reason (the delta's base is not here) is the log's; the pusher gets the fixed line.
       assert.equal(thin.unpack, UNSTORED, JSON.stringify(thin));
       assert.deepEqual(await repo.refs(), new Map());
     } finally {
@@ -185,7 +180,6 @@ describe("reads", () => {
   it("a read under way when its branch moves answers as of where it began; the gc waits for it, then collects what it read", async () => {
     type Read = string | number | string[] | null | undefined;
 
-    // Each reader, and what it reads at the old commit.
     const readers: [string, (r: Repository) => Promise<Read>, Read][] = [
       ["read", async (r) => text(await r.read("main", "a")), "old"],
       ["stat", async (r) => (await r.stat("main", "a"))?.size, 3],
@@ -203,7 +197,6 @@ describe("reads", () => {
       const old = await repo.commit({ changes: { a: "old" }, message: "old" });
       const fresh = await repo.commit({ branch: "other", expect: null, changes: { a: "new" }, message: "new" });
 
-      // The old commit for log, its tree for the others: held after the reader has resolved main.
       held = name === "log" ? old.commit : ((await repo.readCommit(old.commit))?.tree ?? "");
 
       const reading = reader(repo);

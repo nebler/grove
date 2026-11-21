@@ -1,5 +1,3 @@
-// One meter a request, charged where bytes are read, and arguments checked at the door: each case
-// is input that made grove do work no limit bounded, now refused before the work.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -27,7 +25,6 @@ const post = (service: string, body: Buffer, headers: Record<string, string> = {
 
 const answer = async (repo: Repository, r: Request) => Buffer.from(await (await gitHttp(repo, r, ALL)).response.arrayBuffer()).toString("latin1");
 
-/** A repository whose statements `n.statements` counts. */
 async function countedRepo(limits = LIMITS) {
   const n = { statements: 0 };
   const sql = spied(memorySql(), () => void n.statements++);
@@ -92,7 +89,6 @@ describe("limits charged where bytes are read", () => {
     assert.match(await answer(repo, post("git-receive-pack", mib(16))), /^[0-9a-f]{4}unpack ref updates over 1024 KiB\n0000$/);
     assert.match(await answer(repo, post("git-receive-pack", gzipSync(mib(64)), { "content-encoding": "gzip" })), /^[0-9a-f]{4}unpack ref updates over 1024 KiB\n0000$/);
     assert.match(await answer(repo, post("git-upload-pack", gzipSync(mib(8)), { "content-encoding": "gzip", "git-protocol": "version=2" })), /ERR upload-pack: over 1048576 pkt-lines/);
-    // Within the limits, a line that isn't `old new ref` is git's protocol error, not a ref named "".
     assert.equal((await gitHttp(repo, post("git-receive-pack", Buffer.from("000400040000")), ALL)).response.status, 400);
   });
 
@@ -127,7 +123,6 @@ describe("limits charged where bytes are read", () => {
 
     await assert.rejects(drain(512 << 10), /inflates to over 0.5 MiB/);
     await drain(2 << 20);
-    // The deltas it sends are charged before they are read, the same way.
     await assert.rejects(dbOf(memorySql(), meterOf({ bytes: 99 })).deltas([{ oid: commit, stored: 100 }]), LimitError);
   });
 
@@ -137,7 +132,6 @@ describe("limits charged where bytes are read", () => {
     const delta = Buffer.from([...varint(size), ...varint(size + 1), 0x80 | 0x40, size >> 16, 1, 0x79]);
     const deltas = Array.from({ length: 35 }, () => [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)]);
 
-    // The reader counts against what the meter has left, and reports its refusal in the meter's words.
     await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), (e) => e instanceof LimitError && e.message === "the request inflates to over 1024 MiB");
   });
 
@@ -147,7 +141,6 @@ describe("limits charged where bytes are read", () => {
     const delta = deflateSync(Buffer.from([...varint(size), 1, 1, 0x78]));
     const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
     const deltas: Buffer[][] = [];
-    // The deltas follow the 100 blobs, each an ofs-delta on its blob, as hostile.ts's `bases` builds them.
     let at = 12 + 100 * length(blob);
 
     for (let i = 0; i < 100; i++) {
@@ -292,7 +285,6 @@ describe("limits charged where bytes are read", () => {
     await newRepo(sql);
 
     const blob = await stored(sql, "blob", Buffer.from("x"));
-    // 20 entries, then bytes no tree entry is: only a parser that reads past the 10th meets them.
     const tree = await stored(sql, "tree", Buffer.concat([encodeTree(Array.from({ length: 20 }, (_, i) => ({ mode: "100644", name: Buffer.from(`f${i}`), oid: blob }))), Buffer.from("junk")]));
 
     const commitOf = (t: string, parents: string[]) => {

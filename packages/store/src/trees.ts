@@ -1,8 +1,3 @@
-// The file API's work on trees, bounded by the trees it touches, not by the paths a tree stands
-// for: a valid tree can name one subtree under two names at every level, so 30 small trees can
-// stand for a billion paths. A commit opens only the trees on its changed paths and keeps every
-// other subtree by its id; a diff skips subtrees both sides share. Each entry of a tree read is
-// charged as an item as it is parsed, and again each time a diff visits that tree.
 import type { Db, Tx } from "./db.js";
 import { LimitError } from "./errors.js";
 import { type RawEntry, TREE_MODE, encodeTree } from "./format/objects.js";
@@ -17,7 +12,6 @@ async function readTree(d: Db, oid: string): Promise<Map<PathKey, RawEntry>> {
   return out;
 }
 
-/** A directory a commit changes: its entries by name, a subdirectory opened only when a change goes into it. */
 interface Dir {
   entries: Map<PathKey, RawEntry | Dir>;
 }
@@ -30,11 +24,6 @@ async function openDir(d: Db, oid: string): Promise<Dir> {
 
 export type Content = string | Uint8Array;
 
-/**
- * Applies one change. A path is a file or a directory, never both: writing a file replaces a
- * directory at its path and any file at one of its parents' paths; deleting a path deletes the
- * file or the whole directory there.
- */
 async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | null, blob: (c: Content) => Promise<string>) {
   const parts = path.split("/");
   const name = parts.pop() ?? path;
@@ -46,7 +35,6 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
     if (!isDir(e) && e?.mode === TREE_MODE) e = await openDir(d, e.oid);
 
     if (!isDir(e)) {
-      // Nothing to delete under a file, or under nothing.
       if (content === null) return;
 
       e = { entries: new Map() };
@@ -56,7 +44,6 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
     dir = e;
   }
 
-  // An executable file stays executable; anything else written becomes a regular file.
   const was = dir.entries.get(name);
   const mode = !isDir(was) && was?.mode === "100755" ? "100755" : "100644";
 
@@ -64,10 +51,6 @@ async function applyChange(d: Db, root: Dir, path: PathKey, content: Content | n
   else dir.entries.set(name, { mode, name: Buffer.from(name, "latin1"), oid: await blob(content) });
 }
 
-/**
- * Writes the trees of the directories a commit opened; an empty one is left out, as git can't hold
- * it. LimitError for a tree over `max` bytes: a push or a clone of the repository would refuse it.
- */
 async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
   const entries: RawEntry[] = [];
 
@@ -87,7 +70,6 @@ async function writeDir(d: Tx, dir: Dir, max: number): Promise<string | null> {
   return putObject(d, "tree", tree);
 }
 
-/** The tree `root` (null: none) with `changes` applied, in order, each tree at most `max` bytes; returns the new tree's id. */
 export async function editTree(d: Tx, root: string | null, changes: [PathKey, Content | null][], blob: (c: Content) => Promise<string>, max: number): Promise<string> {
   const dir = root === null ? { entries: new Map() } : await openDir(d, root);
 
@@ -107,7 +89,6 @@ interface TreeDiffFrame {
   pathPrefix: PathKey;
 }
 
-/** The files (blobs, links, submodules) that differ between trees `a` and `b`, in no order. */
 export async function diffTrees(d: Db, fromTree: string, toTree: string): Promise<PathChange[]> {
   const changes: PathChange[] = [];
   const cachedTrees = new Map<string, Map<PathKey, RawEntry>>();
@@ -117,7 +98,6 @@ export async function diffTrees(d: Db, fromTree: string, toTree: string): Promis
 
     const cachedEntries = cachedTrees.get(oid);
 
-    // A tree visited again is charged again: one subtree named twice at every level is many paths.
     if (cachedEntries) {
       d.meter.charge("items", cachedEntries.size);
 
@@ -131,7 +111,6 @@ export async function diffTrees(d: Db, fromTree: string, toTree: string): Promis
     return entries;
   };
 
-  // Pairs of trees still to compare, from an explicit stack: however deep the trees, no recursion.
   const pending: TreeDiffFrame[] = [{ leftTree: fromTree, rightTree: toTree, pathPrefix: "" }];
 
   for (let frame = pending.pop(); frame; frame = pending.pop()) {

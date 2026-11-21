@@ -1,20 +1,3 @@
-// gc (gc.ts) with the Rust marking (format/marked.ts), over a store of about 200,000 objects.
-// scripts/bench-gc.sh runs it; each run is a fresh process.
-//
-//   gc-bench.ts make <file>   writes the store: 50,000 commits on main made by git fast-import, each
-//                             changing one of 200 files in 20 directories (so each brings a commit,
-//                             its tree, a directory's tree and a file: 200,222 objects with the
-//                             first commit's), and a branch of one commit, deleted, pushed through
-//                             Repository.receive into the tests' SQLite, saved to <file>
-//   gc-bench.ts run <file>    reads <file> into memory and runs gc: once timed, on a fresh copy;
-//                             and once, on another, to measure what the heap holds when gc pages
-//                             the objects (the walk done, its live set held), after a forced
-//                             collection, above the same before gc. Prints one line of JSON.
-//   gc-bench.ts own <file>    the walk's own bytes at their largest (`ownBytes`), in a process of
-//                             its own, since it marks some twenty times.
-//
-// The walk's own bytes are found apart (`ownBytes`), as the heap does not hold them. Run with
-// node --expose-gc.
 import { GC_WALK_BYTES } from "../src/limits.js";
 import { existsSync } from "node:fs";
 import { LimitError } from "../src/errors.js";
@@ -37,7 +20,6 @@ if (gc === undefined) throw new Error("run with node --expose-gc");
 
 const COMMITS = 50_000;
 
-/** The fast-import stream: a first commit of 200 files, then 50,000 commits each changing one, then a branch `gone` of one commit. */
 function history(): Buffer {
   const out: string[] = [];
   const blob = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`;
@@ -69,7 +51,6 @@ async function make(to: string) {
     const repo = await newRepo(sql);
     let had: string | null = null;
 
-    // A push takes at most 50,000 objects: 5,000 commits a push, four objects each.
     for (let back = COMMITS - 5_000; back >= 0; back -= 5_000) {
       const at = git.run("rev-parse", `main~${back}`);
       const pack = git.pack(had === null ? [at] : [at, `^${had}`], "--delta-base-offset");
@@ -92,11 +73,6 @@ async function make(to: string) {
   }
 }
 
-/**
- * What the process holds after a forced collection: the heap in use and the external memory V8 is
- * told of. A buffer the addon made is freed by a finalizer the collection queues for a later turn,
- * so it collects, lets that turn come, and collects again.
- */
 async function held(): Promise<number> {
   gc?.();
   await new Promise((resolve) => setImmediate(resolve));
@@ -107,7 +83,6 @@ async function held(): Promise<number> {
   return m.heapUsed + m.external;
 }
 
-/** `sql`, awaiting `at` before its first page of the objects, once the marking's walk is done. */
 function pausing(sql: Sql, at: () => Promise<void>): Sql {
   let paused = false;
 
@@ -148,12 +123,6 @@ async function run(from: string) {
   console.log(JSON.stringify({ ms: Math.round(ms), kept: result.reachable, deleted: result.deleted, heldMiB: Number(((atPages - before) / MIB).toFixed(1)) }));
 }
 
-/**
- * The walk's own bytes at their largest, as counted against its limit: the least `maxBytes` its
- * marking finishes within, found by halving, each on a fresh copy of the store. Node 24's
- * `process.memoryUsage()` does not count what the addon tells V8 of (napi_adjust_external_memory),
- * so the heap and external memory leave it out.
- */
 async function ownBytes(from: string): Promise<number> {
   const walks = walksOf(addon);
 

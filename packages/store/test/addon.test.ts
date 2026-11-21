@@ -1,7 +1,3 @@
-// The store's link to the Rust format layer's Node addon (`src/format/addon.ts`, `ingest.ts`,
-// `requests.ts`): failing at once when the addon cannot load, how Rust errors and store limits
-// cross, meter accounting on refused reads and requests, reader closing, event-loop yielding,
-// and advertisements.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
@@ -17,7 +13,6 @@ import { blobEntry, entryHead, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-/** Starts the server with a loader hook that prevents the addon from loading. */
 function failedStart(hook: string) {
   const out = spawnSync(process.execPath, ["--disable-warning=DEP0205", "--import", "tsx", "--import", `./test/${hook}.ts`, "../rivet/src/server.ts"], {
     cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 10_000,
@@ -56,7 +51,6 @@ describe("loading the Node addon at start", () => {
   });
 });
 
-/** An Error as the addon throws one. */
 const fromAddon = (code: string, blame: "input" | "limit" | "host") => Object.assign(new Error(`message of ${code}`), { code, blame, isLimit: blame === "limit" });
 
 describe("a Rust error in the store", () => {
@@ -104,8 +98,6 @@ describe("napi's own errors, for an argument of the wrong type", () => {
     const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
     const { maxObjects: _, ...missing } = limits;
 
-    // Each passes what the types forbid, the way untyped JavaScript could: Reflect's argument
-    // list is untyped, and JSON.parse gives a number where a kind belongs.
     const calls: (() => void)[] = [
       () => void Reflect.construct(addon.PackIngest, [limits, new Uint16Array(4)]),
       () => void Reflect.construct(addon.PackIngest, [missing, new Uint8Array()]),
@@ -219,7 +211,6 @@ describe("a read through the addon that runs out of the meter", () => {
 });
 
 describe("what a read through the addon charged, when it cannot be read", () => {
-  // The real reader, but for `charged`, which throws as the host's failure would.
   const failing = (host: Error) => {
     const Base = addon.PackIngest;
 
@@ -267,22 +258,13 @@ describe("a refused request", () => {
   const meter = (items: number, bytes: number) => new Meter({ items, bytes, reach: 0 });
   const left = (m: Meter) => ({ items: m.left("items"), bytes: m.left("bytes") });
 
-  // Each request, how it is read, the meter it is read within, and what that meter has left after
-  // the refusal: every line read before it charged, a line refused for a bound or its length not.
   const cases: { what: string; read: (r: Requests, m: Meter) => void; items: number; bytes: number; left: { items: number; bytes: number } }[] = [
-    // "bogus\n", 10 bytes, and the flush.
     { what: "a push of a line that is no command", read: (r, m) => void r.readPush(Buffer.concat([pkt("bogus\n"), FLUSH]), m, 1 << 20), items: 100, bytes: 1000, left: { items: 98, bytes: 986 } },
-    // command=ls-refs (20 bytes) and peel (9) fit two items; the flush is the third.
     { what: "a v2 request past an allowance of two lines", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), pkt("peel\n"), FLUSH]), m), items: 2, bytes: 1000, left: { items: 0, bytes: 971 } },
-    // The same within 25 bytes: the 9 bytes of peel do not fit after the 20.
     { what: "a v2 request past an allowance of 25 bytes", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), pkt("peel\n"), FLUSH]), m), items: 100, bytes: 25, left: { items: 99, bytes: 5 } },
-    // Two commands of 108 bytes within ref updates of 150 bytes: the second is not charged.
     { what: "a push past its ref updates' bytes", read: (r, m) => void r.readPush(Buffer.concat([pkt(`${A} ${A} refs/heads/abcdefghij\n`), pkt(`${A} ${A} refs/heads/abcdefghij\n`), FLUSH]), m, 150), items: 100, bytes: 1000, left: { items: 99, bytes: 892 } },
-    // A line that says 9 bytes and has 2: charged as it said, then refused.
     { what: "a v2 request whose last line is cut short", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 98, bytes: 971 } },
-    // A length that is not one is charged nothing.
     { what: "a v2 request whose second length is not hex", read: (r, m) => void r.readFetchV2(Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("00zz")]), m), items: 100, bytes: 1000, left: { items: 99, bytes: 980 } },
-    // A want (50 bytes) and its flush, a have (50), then a negotiation line cut short: the wants' charges and its.
     { what: "a v0 fetch whose negotiation is cut short", read: (r, m) => void r.readFetchV1(Buffer.concat([pkt(`want ${A}\n`), FLUSH, pkt(`have ${A}\n`), Buffer.from("0009ab")]), m), items: 100, bytes: 1000, left: { items: 96, bytes: 887 } },
   ];
 
@@ -301,7 +283,6 @@ describe("a refused request", () => {
     const fetch = Buffer.concat([pkt("command=fetch\n"), Buffer.from("0001"), pkt(`want ${A}\n`), pkt("done\n"), FLUSH]);
     const v1 = Buffer.concat([pkt(`want ${A}\n`), FLUSH, pkt("done\n")]);
 
-    // Code in the server's process: a setter for a key the addon gives its result.
     const throwing = (key: string, read: (m: Meter) => void) => {
       const m = meter(100, 1000);
 
@@ -330,7 +311,6 @@ describe("a refused request", () => {
       ["negotiation", (m) => void readers.readFetchV1(v1, m)],
     ];
 
-    // The push's command, 99 bytes, and its flush; the fetch's 18, 4, 50, 9 and 4; the v0 fetch's 50, 4 and 9.
     assert.deepEqual(
       reads.map(([key, read]) => ({ thrown: throwing(key, read), completed: completed(read) })),
       [
@@ -403,7 +383,6 @@ describe("ingestPack", () => {
       return { type: "blob", data: base };
     }, async (o) => void objects.push(o.oid), limits, meter);
 
-    // The store charges the base when it reads it. Ingest must leave that charge to the lookup.
     assert.deepEqual({ count, reads, objects, left: meter.left("bytes") }, {
       count: 2,
       reads: [baseId],
@@ -413,7 +392,6 @@ describe("ingestPack", () => {
   });
 
   test("yields to the event loop after the first pass and after each step", async () => {
-    // Three blobs of 6 MiB of zeros, a small pack: each costs a step of 8 MiB on its own.
     const zeros = Buffer.alloc(6 << 20);
     const three = pack([blobEntry(zeros), blobEntry(Buffer.concat([zeros, Buffer.from("1")])), blobEntry(Buffer.concat([zeros, Buffer.from("2")]))]);
     let turns = 0;
