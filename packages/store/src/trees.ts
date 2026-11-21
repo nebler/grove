@@ -101,54 +101,64 @@ export interface PathChange {
   status: "added" | "deleted" | "modified";
 }
 
-/** The files (blobs, links, submodules) that differ between trees `a` and `b`, in no order. */
-export async function diffTrees(d: Db, a: string, b: string): Promise<PathChange[]> {
-  const out: PathChange[] = [];
-  const read = new Map<string, Map<PathKey, RawEntry>>();
+interface TreeDiffFrame {
+  leftTree: string | null;
+  rightTree: string | null;
+  pathPrefix: PathKey;
+}
 
-  const entries = async (oid: string | null) => {
+/** The files (blobs, links, submodules) that differ between trees `a` and `b`, in no order. */
+export async function diffTrees(d: Db, fromTree: string, toTree: string): Promise<PathChange[]> {
+  const changes: PathChange[] = [];
+  const cachedTrees = new Map<string, Map<PathKey, RawEntry>>();
+
+  const entriesOf = async (oid: string | null) => {
     if (oid === null) return new Map<PathKey, RawEntry>();
 
-    const seen = read.get(oid);
+    const cachedEntries = cachedTrees.get(oid);
 
     // A tree visited again is charged again: one subtree named twice at every level is many paths.
-    if (seen) {
-      d.meter.charge("items", seen.size);
+    if (cachedEntries) {
+      d.meter.charge("items", cachedEntries.size);
 
-      return seen;
+      return cachedEntries;
     }
 
-    const t = await readTree(d, oid);
+    const entries = await readTree(d, oid);
 
-    read.set(oid, t);
+    cachedTrees.set(oid, entries);
 
-    return t;
+    return entries;
   };
 
   // Pairs of trees still to compare, from an explicit stack: however deep the trees, no recursion.
-  const todo: [string | null, string | null, PathKey][] = [[a, b, ""]];
+  const pending: TreeDiffFrame[] = [{ leftTree: fromTree, rightTree: toTree, pathPrefix: "" }];
 
-  for (let item = todo.pop(); item; item = todo.pop()) {
-    const [x, y, prefix] = item;
+  for (let frame = pending.pop(); frame; frame = pending.pop()) {
+    const { leftTree, rightTree, pathPrefix } = frame;
 
-    if (x === y) continue;
+    if (leftTree === rightTree) continue;
 
-    const [xs, ys] = [await entries(x), await entries(y)];
+    const leftEntries = await entriesOf(leftTree);
+    const rightEntries = await entriesOf(rightTree);
 
-    for (const name of new Set([...xs.keys(), ...ys.keys()])) {
-      const [e, f] = [xs.get(name), ys.get(name)];
-      const [ef, ff] = [e?.mode === TREE_MODE ? undefined : e, f?.mode === TREE_MODE ? undefined : f];
-      const path = prefix + name;
+    for (const name of new Set([...leftEntries.keys(), ...rightEntries.keys()])) {
+      const leftEntry = leftEntries.get(name);
+      const rightEntry = rightEntries.get(name);
+      const leftFile = leftEntry?.mode === TREE_MODE ? undefined : leftEntry;
+      const rightFile = rightEntry?.mode === TREE_MODE ? undefined : rightEntry;
+      const path = pathPrefix + name;
 
-      if (ef && ff && (ef.oid !== ff.oid || ef.mode !== ff.mode)) out.push({ path, status: "modified" });
-      else if (ef && !ff) out.push({ path, status: "deleted" });
-      else if (ff && !ef) out.push({ path, status: "added" });
+      if (leftFile && rightFile && (leftFile.oid !== rightFile.oid || leftFile.mode !== rightFile.mode)) changes.push({ path, status: "modified" });
+      else if (leftFile && !rightFile) changes.push({ path, status: "deleted" });
+      else if (rightFile && !leftFile) changes.push({ path, status: "added" });
 
-      const [ed, fd] = [e?.mode === TREE_MODE ? e.oid : null, f?.mode === TREE_MODE ? f.oid : null];
+      const leftSubtree = leftEntry?.mode === TREE_MODE ? leftEntry.oid : null;
+      const rightSubtree = rightEntry?.mode === TREE_MODE ? rightEntry.oid : null;
 
-      if (ed !== fd) todo.push([ed, fd, `${path}/`]);
+      if (leftSubtree !== rightSubtree) pending.push({ leftTree: leftSubtree, rightTree: rightSubtree, pathPrefix: `${path}/` });
     }
   }
 
-  return out;
+  return changes;
 }
