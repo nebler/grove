@@ -23,14 +23,14 @@ function commitInfo(oid: string, c: Commit): CommitInfo {
   return { oid, tree: c.tree, parents: c.parents, author: c.author, committer: c.committer, message: c.message };
 }
 
-function weight(c: Commit): number {
+function commitInfoCodeUnits(c: Commit): number {
   return c.message.length + c.author.length + c.committer.length + OID_HEX_BYTES * (c.parents.length + 1);
 }
 
 export async function log(d: Db, ref: string, limit: number, skip: number): Promise<CommitInfo[]> {
   const out: CommitInfo[] = [];
   let at = await resolve(d, ref);
-  let held = 0;
+  let returnedCodeUnits = 0;
 
   for (let i = 0; at && out.length < limit; i++) {
     d.meter.charge("items", 1);
@@ -40,9 +40,9 @@ export async function log(d: Db, ref: string, limit: number, skip: number): Prom
     if (!c) break;
 
     if (i >= skip) {
-      held += weight(c);
+      returnedCodeUnits += commitInfoCodeUnits(c);
 
-      if (held > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
+      if (returnedCodeUnits > READ_BYTES) throw new LimitError("the commits of this log come to over 64 MiB together: ask for fewer");
 
       out.push(commitInfo(at, c));
     }

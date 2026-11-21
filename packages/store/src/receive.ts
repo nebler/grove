@@ -25,30 +25,30 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer): 
   const t = performance.now();
   let batches = 0;
   let batch: NewObject[] = [];
-  let size = 0;
+  let batchBytes = 0;
 
   const flush = async () => {
     if (!batch.length) return;
 
-    const b = batch;
+    const rows = batch;
 
     batch = [];
-    size = 0;
-    await d.transaction((tx) => tx.putObjects(b));
+    batchBytes = 0;
+    await d.transaction((tx) => tx.putObjects(rows));
     batches++;
-    await hooks.afterObjectBatch?.(b.length);
+    await hooks.afterObjectBatch?.(rows.length);
   };
 
-  const n = await ingestPack(pack, (oid) => d.publishedObject(oid), async (o, delta, data) => {
+  const objectCount = await ingestPack(pack, (oid) => d.publishedObject(oid), async (o, delta, data) => {
     pushed.add(o.oid, o.type, data);
     batch.push({ o, delta });
-    size += o.z.length + (delta?.z.length ?? 0) + PUSH_OBJECT_ROW_BYTES;
+    batchBytes += o.z.length + (delta?.z.length ?? 0) + PUSH_OBJECT_ROW_BYTES;
 
-    if (size >= PUSH_BATCH_BYTES) await flush();
+    if (batchBytes >= PUSH_BATCH_BYTES) await flush();
   }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
 
   await flush();
-  log.info("push stored", { objects: n, transactions: batches, ms: Math.round(performance.now() - t) });
+  log.info("push stored", { objects: objectCount, transactions: batches, ms: Math.round(performance.now() - t) });
 
   return pushed;
 }
@@ -95,12 +95,12 @@ export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[
 export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
   const max = ctx.limits.maxPushBytes;
   const parts = new BodyBytes(max);
-  let n = 0;
+  let receivedBytes = 0;
 
   for await (const chunk of chunks) {
-    n += chunk.length;
+    receivedBytes += chunk.length;
 
-    if (n > max) throw new LimitError(`the request is over the limit of ${max / 2 ** 20} MiB`);
+    if (receivedBytes > max) throw new LimitError(`the request is over the limit of ${max / 2 ** 20} MiB`);
 
     parts.append(chunk);
   }

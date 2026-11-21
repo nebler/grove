@@ -3,6 +3,7 @@ export type ObjectType = "commit" | "tree" | "blob" | "tag";
 export type WalkBodyType = Exclude<ObjectType, "blob">;
 
 export const OID_HEX_BYTES = 40;
+export const OID_RAW_BYTES = OID_HEX_BYTES / 2;
 export const ZERO = "0".repeat(OID_HEX_BYTES);
 
 const NON_OID_DIGIT = /[^0-9a-f]/;
@@ -27,17 +28,23 @@ export const TREE_MODE = "40000";
 export const SUBMODULE_MODE = "160000";
 
 export function* rawEntries(data: Uint8Array): Generator<RawEntry> {
-  const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  let p = 0;
+  const tree = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  let entryStart = 0;
 
-  while (p < b.length) {
-    const sp = b.indexOf(0x20, p);
-    const nul = b.indexOf(0, sp);
+  while (entryStart < tree.length) {
+    const modeEnd = tree.indexOf(0x20, entryStart);
+    const nameEnd = tree.indexOf(0, modeEnd);
+    const oidStart = nameEnd + 1;
+    const entryEnd = oidStart + OID_RAW_BYTES;
 
-    if (sp < 0 || nul < 0 || nul + 21 > b.length) throw new Error("truncated tree entry");
+    if (modeEnd < 0 || nameEnd < 0 || entryEnd > tree.length) throw new Error("truncated tree entry");
 
-    yield { mode: b.subarray(p, sp).toString("latin1"), name: b.subarray(sp + 1, nul), oid: b.subarray(nul + 1, nul + 21).toString("hex") };
-    p = nul + 21;
+    yield {
+      mode: tree.subarray(entryStart, modeEnd).toString("latin1"),
+      name: tree.subarray(modeEnd + 1, nameEnd),
+      oid: tree.toString("hex", oidStart, entryEnd),
+    };
+    entryStart = entryEnd;
   }
 }
 

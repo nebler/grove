@@ -31,19 +31,20 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
 
         const ids = unpackIds(ask);
         const found = await d.lookUpCommitsAndTags(ids);
-        const i = found.findIndex((s) => !d.meter.take("reach", s.size));
+        const firstOverBudget = found.findIndex((object) => !d.meter.take("reach", object.size));
+        const affordable = firstOverBudget === -1 ? found : found.slice(0, firstOverBudget);
         const answered = new Set<string>();
 
-        for await (const o of d.objects(i >= 0 ? found.slice(0, i) : found)) {
+        for await (const o of d.objects(affordable)) {
           const { oid, type, data } = inflateWalkBody(o);
 
           answers.body(oid, type, data);
           answered.add(oid);
         }
 
-        const at = found[i];
+        const overBudget = found[firstOverBudget];
 
-        if (at) answers.spent(at.oid);
+        if (overBudget) answers.spent(overBudget.oid);
         else for (const id of ids) if (!answered.has(id)) answers.missing(id);
 
         answers.flush();

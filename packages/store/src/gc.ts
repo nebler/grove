@@ -4,7 +4,7 @@ import { Db, type Tx } from "./db.js";
 import { LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
-import type { ObjectType } from "./format/objects.js";
+import { OID_RAW_BYTES, type ObjectType } from "./format/objects.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
 import { type Sql, chunks, marks } from "./sql.js";
@@ -39,7 +39,6 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   }
 }
 
-const PACKED_SHA1_BYTES = 20;
 const PLAN_PAGE_OVERHEAD_BYTES = 256;
 
 type DeadPage = { oids: Buffer; sizes: Float64Array };
@@ -58,13 +57,13 @@ class GcPlan {
 
     const dead = side === "dead";
 
-    this.#bytes += rows.length * (PACKED_SHA1_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES;
+    this.#bytes += rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES;
 
     if (this.#bytes > this.maxBytes) throw new LimitError(`gc's pending changes are over ${this.maxBytes / 2 ** 20} MiB`);
 
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
-    if (oids.length !== rows.length * PACKED_SHA1_BYTES) throw new Error("the gc plan contains an invalid object id");
+    if (oids.length !== rows.length * OID_RAW_BYTES) throw new Error("the gc plan contains an invalid object id");
 
     if (dead) {
       this.dead.push({ oids, sizes: Float64Array.from(rows, (row) => row.size) });
@@ -76,12 +75,12 @@ class GcPlan {
 function ids(packed: Buffer): string[] {
   const out: string[] = [];
 
-  for (let at = 0; at < packed.length; at += PACKED_SHA1_BYTES) out.push(packed.toString("hex", at, at + PACKED_SHA1_BYTES));
+  for (let at = 0; at < packed.length; at += OID_RAW_BYTES) out.push(packed.toString("hex", at, at + OID_RAW_BYTES));
 
   return out;
 }
 
-async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
+async function planCollection(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
   const marking: Marking = await chosen(d);
   const plan = new GcPlan(maxPlanBytes);
 
@@ -125,7 +124,7 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
 
   for (const { oids, sizes } of dead) {
     for (const [i, n] of sizes.entries()) {
-      const at = i * PACKED_SHA1_BYTES;
+      const at = i * OID_RAW_BYTES;
 
       if (batch.length && (size + n > GC_DELETE_BATCH_BYTES || batch.length >= GC_DELETE_BATCH_ROWS)) {
         yield batch;
@@ -134,7 +133,7 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
         size = 0;
       }
 
-      batch.push(oids.toString("hex", at, at + PACKED_SHA1_BYTES));
+      batch.push(oids.toString("hex", at, at + OID_RAW_BYTES));
       size += n;
     }
   }
@@ -151,7 +150,7 @@ async function quarantine(d: Tx, oids: string[]) {
 export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMark, maxPlanBytes = GC_PLAN_BYTES): Promise<GcResult> {
   const t = performance.now();
   const d = new Db(sql, unmetered());
-  const { reachable, deleted, dead, live } = await mark(sql, d, chosen, maxPlanBytes);
+  const { reachable, deleted, dead, live } = await planCollection(sql, d, chosen, maxPlanBytes);
 
   for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 
