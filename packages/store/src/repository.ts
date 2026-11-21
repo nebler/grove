@@ -145,7 +145,7 @@ export class Repository {
   }
 
   migrate(): Promise<void> {
-    return this.#shared(() => migrate(this.#unmetered()));
+    return this.#shared(() => migrate(this.#sql));
   }
 
   async init(opts: { defaultBranch: string; readOnly?: boolean; inheritedDefault?: boolean }): Promise<void> {
@@ -158,9 +158,9 @@ export class Repository {
     return this.#shared(async () => {
       const d = this.#unmetered();
 
-      await migrate(d);
+      await migrate(this.#sql);
       await checkNotDeleted(d);
-      await initSettings(d, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
+      await initSettings(this.#sql, { defaultBranch: opts.defaultBranch, readOnly: opts.readOnly ?? false });
     });
   }
 

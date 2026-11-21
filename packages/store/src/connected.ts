@@ -1,5 +1,5 @@
 import { PUSHED_BODY_BYTES, READ_BATCH_IDS } from "./limits.js";
-import { type Tx, putParents } from "./db.js";
+import { type Tx } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
@@ -72,7 +72,7 @@ export function storeOf(d: Tx, pushed?: PushedObjects): CheckStore {
 }
 
 export async function publish(d: Tx, oids: string[], parents: Iterable<[string, string][]>) {
-  for (const rows of parents) await putParents(d, rows);
+  for (const rows of parents) await d.putParents(rows);
 
   for (const part of chunks(oids, READ_BATCH_IDS)) await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
 }

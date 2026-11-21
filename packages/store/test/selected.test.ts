@@ -23,7 +23,7 @@ async function chosen(sql: Sql, select: Selected, wants: string[], common: strin
         : query.startsWith("WITH RECURSIVE") ? "expand parents"
         : query.includes("FROM refs") ? "list tags"
         : query.includes("FROM deltas") ? "lookup bases"
-        : query.includes("hex(z) AS zh") ? "read bodies"
+        : query.includes("hex(z) AS compressedHex") ? "read bodies"
         : query.includes("FROM objects") ? "lookup objects" : query;
 
       statements.push(width === undefined ? operation : `${operation} ${width}`);
@@ -142,7 +142,7 @@ it("answers a tree that disappears after lookup as missing", async () => {
       if (query.includes("CASE WHEN type <> 'blob'") && params.includes(tree)) {
         await sql.execute("DELETE FROM objects WHERE oid = ?", tree);
 
-        return rows.map((row) => row.oid === tree ? { ...row, zh: null } : row);
+        return rows.map((row) => row.oid === tree ? { ...row, compressedHex: null } : row);
       }
 
       return rows;

@@ -577,7 +577,7 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
   });
 
   it("a database that fails as the walk reads it, as gc pages the objects, and as it pages the deltas", async () => {
-    for (const bad of ["SELECT oid, type, size, length(z) AS stored, 0 AS q,", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
+    for (const bad of ["SELECT oid, type, size, length(z) AS stored,", "SELECT oid AS k, oid, size, type FROM objects", "SELECT oid AS k, oid, size FROM deltas"]) {
       assert.deepEqual(await refused(() => failing_(), rust(), (sql) => failing(sql, bad)), { came: "refused: Error: disk I/O error", warned: [] }, bad);
     }
   });
@@ -588,8 +588,8 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
       objects: "SELECT oid AS k, oid, size, type FROM objects",
       deltas: "SELECT oid AS k, oid, size FROM deltas",
       quarantine: "SELECT oid AS k, oid, 0 AS size FROM quarantine",
-      lookup: "SELECT oid, type, size, length(z) AS stored, 0 AS q,",
-      body: "SELECT oid, type, size, hex(z) AS zh FROM objects",
+      lookup: "SELECT oid, type, size, length(z) AS stored,",
+      body: "SELECT oid, type, size, hex(z) AS compressedHex FROM objects",
     };
 
     function failingAt(sql: Sql, bad: string, nth: number): Sql {
@@ -792,7 +792,7 @@ describe("the marking's driver", () => {
 
     const spying: Sql = {
       execute: (query, ...params) => {
-        if (query.startsWith("SELECT oid, type, size, length(z) AS stored, 0 AS q,")) lookups.push(params.slice(1).map(String));
+        if (query.startsWith("SELECT oid, type, size, length(z) AS stored,")) lookups.push(params.slice(1).map(String));
 
         return sql.execute(query, ...params);
       },

@@ -1,5 +1,5 @@
 import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
-import { type Sized } from "../db.js";
+import { type Sized, type SizedForCheck } from "../db.js";
 import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
@@ -16,7 +16,7 @@ export type Checked = { ok: true; checked: string[]; parents: Iterable<[string, 
 export interface CheckStore {
   pushed(oid: string): { type: ObjectType; data?: Buffer } | undefined;
   charge(bytes: number): void;
-  lookUp(oids: string[]): Promise<Sized[]>;
+  lookUp(oids: string[]): Promise<SizedForCheck[]>;
   bodies(items: Sized[]): AsyncIterable<{ oid: string; type: WalkBodyType; data: Buffer }>;
   verdicts(oids: string[]): Promise<Map<string, string | null>>;
   blob(oid: string): Promise<Buffer | null>;

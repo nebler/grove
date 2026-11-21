@@ -184,7 +184,7 @@ describe("what a request reads", () => {
     git.run("branch", "old", "main~300");
 
     let read = 0;
-    const sql = spied(memorySql(), (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length));
+    const sql = spied(memorySql(), (_q, rows) => void (read += rows.filter((r) => r.compressedHex !== undefined && r.compressedHex !== null).length));
     const repo = await newRepo(sql);
 
     try {
@@ -218,7 +218,7 @@ describe("what a request reads", () => {
 
     let [read, queries] = [0, 0];
     const inner = memorySql();
-    const sql = spied(inner, (_q, rows) => void ((read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length), queries++));
+    const sql = spied(inner, (_q, rows) => void ((read += rows.filter((r) => r.compressedHex !== undefined && r.compressedHex !== null).length), queries++));
     const repo = await newRepo(sql);
 
     try {

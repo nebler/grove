@@ -1,10 +1,11 @@
 import { READ_BATCH_IDS } from "./limits.js";
-import { type Db, type Tx, putParents } from "./db.js";
+import { Db, type Tx, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
 import type { ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress, decompress } from "./format/zlib.js";
+import { unmetered } from "./meter.js";
 import { type Sql } from "./sql.js";
 
 const SCHEMA = [
@@ -17,19 +18,21 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
 ];
 
-export async function migrate(d: Db) {
-  for (const statement of SCHEMA) await d.run(statement);
+export async function migrate(sql: Sql) {
+  for (const statement of SCHEMA) await sql.execute(statement);
 
-  await d.run("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
+  await sql.execute("INSERT OR IGNORE INTO meta (k, v) SELECT 'emptied', '1' FROM meta WHERE k = 'fence' AND v = '9007199254740991'");
 
-  for (const table of ["exports", "pinned", "captured"]) await d.run(`DROP TABLE IF EXISTS ${table}`);
+  for (const table of ["exports", "pinned", "captured"]) await sql.execute(`DROP TABLE IF EXISTS ${table}`);
 
-  await indexParents(d);
-  await d.run(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom', 'lastPushAt')
+  await indexParents(sql);
+  await sql.execute(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom', 'lastPushAt')
     OR k LIKE 'copy:%'`);
 }
 
-async function indexParents(d: Db) {
+async function indexParents(sql: Sql) {
+  const d = new Db(sql, unmetered());
+
   if (!(await d.hasTrigger("quarantine_new"))) return;
 
   for await (const commit of d.commitsAfter("")) {
@@ -44,7 +47,7 @@ async function indexParents(d: Db) {
       throw e;
     }
 
-    if (ids.length === 0) await putParents(d, [[commit.oid, ""]]);
+    if (ids.length === 0) await insertParentRows(sql.execute.bind(sql), [[commit.oid, ""]]);
 
     for (let start = 0; start < ids.length; start += 40 * READ_BATCH_IDS) {
       const rows: [string, string][] = [];
@@ -52,19 +55,19 @@ async function indexParents(d: Db) {
 
       for (let i = start; i < end; i += 40) rows.push([commit.oid, ids.slice(i, i + 40)]);
 
-      await putParents(d, rows);
+      await insertParentRows(sql.execute.bind(sql), rows);
     }
   }
 
-  await d.run("DROP TRIGGER quarantine_new");
+  await sql.execute("DROP TRIGGER quarantine_new");
 }
 
-export type ObjectRow = { oid: string; type: ObjectType; size: number; zh: string };
+export type ObjectRow = { oid: string; type: ObjectType; size: number; compressedHex: string };
 
-export type DeltaRow = { oid: string; base: string; size: number; zh: string };
+export type DeltaRow = { oid: string; base: string; size: number; compressedHex: string };
 
-export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.zh, "hex") });
-export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.zh, "hex") });
+export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.compressedHex, "hex") });
+export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.compressedHex, "hex") });
 
 export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Promise<string> {
   const oid = hashObject(type, data);
@@ -76,11 +79,11 @@ export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Pro
 
 export const inflate = (o: StoredObject) => decompress(o.z, o.size);
 
-export async function setMeta(d: Db, k: string, v: string) {
+export async function setMeta(d: Tx, k: string, v: string) {
   await d.run("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
 }
 
-export async function deleteMeta(d: Db, k: string) {
+export async function deleteMeta(d: Tx, k: string) {
   await d.run("DELETE FROM meta WHERE k = ?", k);
 }
 
@@ -119,9 +122,9 @@ export interface Settings {
   readOnly: boolean;
 }
 
-export async function initSettings(d: Db, s: Settings) {
+export async function initSettings(sql: Sql, s: Settings) {
   for (const [k, v] of [["defaultBranch", s.defaultBranch], ["readOnly", s.readOnly ? "1" : "0"]] as const) {
-    await d.run("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
+    await sql.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
   }
 }
 

@@ -94,7 +94,7 @@ export interface Counted {
 
 export function counted(sql: Sql, reads: Reads = { most: 0, total: 0 }): Counted {
   const count = <R extends Row>(rows: R[]) => {
-    const n = rows.reduce((sum, r) => sum + ("zh" in r ? String(r.zh).length / 2 : 0), 0);
+    const n = rows.reduce((sum, r) => sum + ("compressedHex" in r ? String(r.compressedHex).length / 2 : 0), 0);
 
     reads.most = Math.max(reads.most, n);
     reads.total += n;

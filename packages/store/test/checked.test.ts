@@ -56,20 +56,20 @@ async function database(o: Objects, most?: number): Promise<{ sql: Sql; pushed: 
   const d = new Db(sql, meterOf());
   const pushed = new PushedObjects(most);
 
-  await migrate(d);
+  await migrate(sql);
   await d.transaction((tx) => tx.putObjects([...o.all].map(([oid, x]) => ({ o: { oid, type: x.type, size: x.data.length, z: compress(x.data) } }))));
 
   for (const [oid, x] of o.all) {
-    if (x.at === "out") await d.run("DELETE FROM quarantine WHERE oid = ?", oid);
+    if (x.at === "out") await sql.execute("DELETE FROM quarantine WHERE oid = ?", oid);
 
     if (x.at === "pushed") pushed.add(oid, x.type, x.data);
   }
 
-  for (const [oid, kind, problem] of o.kept) await d.run("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
+  for (const [oid, kind, problem] of o.kept) await sql.execute("INSERT INTO special (oid, kind, problem) VALUES (?, ?, ?)", oid, kind, problem);
 
-  if (o.keptBy !== null) await d.run(SET_META, BY, o.keptBy);
+  if (o.keptBy !== null) await sql.execute(SET_META, BY, o.keptBy);
 
-  for (const [name, oid] of o.refs) await d.run("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
+  for (const [name, oid] of o.refs) await sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
 
   return { sql, pushed };
 }

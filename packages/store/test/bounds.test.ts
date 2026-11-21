@@ -75,7 +75,7 @@ describe("CPU bounds", () => {
 
   it("a special file's verdict is kept: a blob checked once is never read again for it", async () => {
     let blobsRead = 0;
-    const sql = spied(memorySql(), (q, rows) => void (blobsRead += rows.filter((r) => r.type === "blob" && Boolean(r.zh)).length));
+    const sql = spied(memorySql(), (q, rows) => void (blobsRead += rows.filter((r) => r.type === "blob" && Boolean(r.compressedHex)).length));
     const repo = await newRepo(sql);
     const blobs: string[] = [];
 
@@ -230,7 +230,7 @@ describe("CPU bounds", () => {
         for (const [oid, o] of objects) pushed.add(oid, o.type, o.data);
 
         let read = 0;
-        const c = await checkRoot(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.zh !== undefined && r.zh !== null).length))), { oid: tip, type: "commit" }, pushed);
+        const c = await checkRoot(dbOf(spied(sql, (_q, rows) => void (read += rows.filter((r) => r.compressedHex !== undefined && r.compressedHex !== null).length))), { oid: tip, type: "commit" }, pushed);
 
         assert.ok(c.ok);
         assert.equal(read > 0, most !== Infinity, `${read} bodies read back, holding ${most} bytes`);

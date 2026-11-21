@@ -11,11 +11,21 @@ import { type Commit, encodeCommit, encodeTree } from "../src/format/objects.js"
 import { DELIM, FLUSH, pkt, readFetchV2, readPush } from "../src/format/requests.js";
 import { gitHttp } from "../src/git-http.js";
 import { diff, log } from "../src/history.js";
+import { READ_BATCH_IDS } from "../src/limits.js";
 import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
 import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
+
+it("rejects an inline lookup above its batch limit before issuing SQL", () => {
+  let queries = 0;
+  const db = dbOf(spied(memorySql(), () => { queries++; }));
+  const oids = Array.from({ length: READ_BATCH_IDS + 1 }, (_, i) => i.toString(16).padStart(40, "0"));
+
+  assert.throws(() => db.lookUp(oids), /one inline lookup takes at most 400 ids/);
+  assert.equal(queries, 0);
+});
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 const ALL = { read: true, write: true };
@@ -309,7 +319,7 @@ describe("limits charged where bytes are read", () => {
 
     const sql = spied(memorySql(), (q, rows) => {
       refScans += q.includes("SELECT name, oid FROM refs") ? 1 : 0;
-      bodies += rows.filter((r) => q.includes("hex(z)") && r.zh !== null).length;
+      bodies += rows.filter((r) => q.includes("hex(z)") && r.compressedHex !== null).length;
     });
 
     const repo = await newRepo(sql);
