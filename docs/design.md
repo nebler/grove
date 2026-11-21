@@ -220,6 +220,39 @@ MEMORY_LIMIT in grove-artifacts); a
 `.gitmodules` 1 MiB; sent delta chains 50 deep; a gc waits 15 s for requests; an unread pack is
 aborted after 30 s.
 
+### Process admission budget
+
+One `Admission` (`packages/store/src/admission.ts`) per process bounds concurrent memory-heavy work
+across all repositories (`RepositoryOptions.admission`; omitted means no admission control). Each
+operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
+in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
+`2 × bodyLimit + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES` (528 MiB
+under Cloudflare's 64 MiB push limit); fetch (`send`, `bundle`) reserves `SELECT_BYTES + RUN_BYTES`
+(264 MiB); `gc` and `defaultBranchOnly` `seal` reserve `GC_WALK_BYTES + PLAN_BYTES` (512 MiB);
+file-API `commit` reserves `bodyLimit + CHECK_BYTES` (128 MiB); and `updateRefs` reserves
+`CHECK_BYTES + maxRefBytes` (65 MiB). Every operation acquires `Admission` before the repository
+lock and releases the lock first, never calling `Admission` while holding a repository lock, which
+prevents lock/admission deadlocks. Strict FIFO prevents a steady stream of foreground requests from
+starving `gc`.
+
+**Guarantee:** the sum of the worst cases of admitted requests never exceeds the process budget,
+every reservation is released once on every ending (success, error, unread return, stream
+cancellation, or idle timeout), and a waiting request is answered within its wait bound: 10 s for
+pushes, fetches, and file-API writes (`REQUEST_WAIT_MS`), 15 s for `gc` (`GC_WAIT_MS`), and 25 s
+for clones (`bundle`, `unbundle`, and `defaultBranchOnly` `seal`, `CLONE_WAIT_MS`, kept under the
+30 s `STREAM_IDLE_MS` idle abort). When refused: a push discards its body without holding it in
+memory (bounded to `2 × maxPushBytes`) and answers git's report-status `unpack server busy, try
+again` with no ref moved; a fetch answers git's `ERR upload-pack: server busy, try again` pkt-line;
+file-API and clone calls throw `BusyError` (a `LimitError` subclass), which `grove-artifacts` maps
+to `UPSTREAM_UNAVAILABLE` (10401) and Rivet's `/bundle` and `/clone` return as HTTP 503; `gc`
+returns `{ deferred: "memory budget" }` so upkeep retries later. What is outside the budget: memory
+held by Rivet's layer (SQLite page caches at 4 MiB per awake actor, ~150 MiB of native memory per
+recently-pushed actor until it sleeps, outgoing response stream buffers, and decoded 32 MiB RPC
+messages), the separate Rivet engine process, Node/V8 baseline memory, and native allocator memory
+not yet returned to the OS. `grove-rivet` creates one `Admission` sized by
+`GROVE_REQUEST_MEMORY_MIB`, defaulting to 3,072 MiB (3 GiB) to leave ~5 GiB of headroom on an 8 GB
+server for what sits outside requests.
+
 ## Known limits
 
 - **The clone cap.** A fork past Rivet's depth is a clone, so a source over one push's limits

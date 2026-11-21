@@ -12,6 +12,8 @@ scripts/build-addon.sh
 cd packages/rivet && npx tsx src/server.ts            # git on http://localhost:8787/<namespace>/<repo>.git
 ```
 
+`GROVE_REQUEST_MEMORY_MIB` sets the process-wide request admission budget (`packages/store/src/admission.ts`, `packages/rivet/src/admission.ts`); it defaults to `3072` (3 GiB) on an 8 GB host.
+
 In a second terminal, from `packages/rivet`:
 
 ```sh
