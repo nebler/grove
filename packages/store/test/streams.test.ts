@@ -111,6 +111,35 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
     });
   }
 
+  it("a bundle header failure releases the lock without making a plan", async (t) => {
+    let plans = 0;
+
+    const log: Log = {
+      info: (message) => {
+        if (message === "fetch planned") plans++;
+      },
+      warn: () => {},
+    };
+
+    const { repo } = await filled(memorySql(), 600_000, log);
+    const from = Buffer.from;
+
+    const failing = t.mock.method(Buffer, "from", (...args: Parameters<typeof Buffer.from>) => {
+      if (String(args[0]).startsWith("# v2 git bundle\n")) throw new RangeError("the bundle header is too large");
+
+      return from(...args);
+    });
+
+    try {
+      await assert.rejects(repo.bundle(), { name: "RangeError", message: "the bundle header is too large" });
+    } finally {
+      failing.mock.restore();
+    }
+
+    const { lock } = await freed(repo, selectWork());
+    assert.deepEqual({ plans, lock }, { plans: 0, lock: true });
+  });
+
   it("a failure between the plan and the stream's handoff (a log that throws) frees both", { timeout: 30_000 }, async () => {
     let failing = false;
 

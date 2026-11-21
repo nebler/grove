@@ -358,9 +358,10 @@ export class Repository {
     try {
       const d = new Db(this.#sql, fetchMeter());
       const refs = await d.refs();
+      const head = bundleHead(refs);
       const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
 
-      return heldUntilRead(withHead(bundleHead(refs), pack.chunks), release, this.#idleMs);
+      return heldUntilRead(withHead(head, pack.chunks), release, this.#idleMs);
     } catch (e) {
       release();
       throw e;
