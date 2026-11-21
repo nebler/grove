@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-case "${1:-}" in
+CMD=${1:-restart}
+case "$CMD" in
   -h|--help)
     echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]"
     echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     exit 0 ;;
+  restart|logs|sh) ;;
+  *) echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]" >&2; exit 2 ;;
 esac
 HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 NAME=${GROVE_CONTAINER:-grove}
@@ -31,7 +34,7 @@ cd "$(dirname "$0")/.."
 rsync -a --delete --exclude node_modules --exclude data --exclude .git --exclude .installed --exclude tools \
   --exclude target --exclude '*.node' --exclude /.cargo-registry ./ "$HOST:$DIR/"
 ssh "$HOST" "echo $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- . 2>/dev/null || echo +) > $DIR/.revision"
-case "${1:-restart}" in
+case "$CMD" in
   restart)
     ssh "$HOST" "cd $DIR && mkdir -p .cargo-registry && podman run --rm -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
     ssh "$HOST" "cd $DIR && mkdir -p data && \
