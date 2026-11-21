@@ -125,8 +125,10 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 2. `receive` (`receive.ts`) reads the pack in two passes (`format/ingest.ts`, through the Rust
    addon): index every entry, then resolve each object as soon as its base is. Objects are stored in
    transactions of about 8 MiB, 200 rows a statement, each new one in quarantine. The reader keeps
-   no copy of the pack: the store hands it the body it already holds at every step, and the reader
-   checks that body's length and checksum each time, so a push holds its pack once.
+   no copy of the pack: the store hands it the body it already holds at every step, so a push holds
+   its pack once. Handing over the same, unchanged bytes is the caller's duty. The reader compares
+   only their length and last 20 bytes with the pack it checked, which catches a wrong buffer, not
+   a changed one: it does not hash the pack again at each step.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
    (`format/checked.ts`) walks the push's own commits and trees in memory and reads the rest back,
    on one graph that all the moves share, so each object is walked once; the objects a landing move
