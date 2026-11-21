@@ -11,6 +11,7 @@ const SERVE = { maxRequestBytes: 1 << 20, maxResponseBytes: 8 << 20 };
 class FakeHost implements Host {
   readonly repos = new Map<string, { sql: Sql; repo: Repository; ready: Promise<void> }>();
   failNextMove = false;
+  pauseNextOpen: Promise<void> | null = null;
   pauseAfterStore: Promise<void> | null = null;
   limits = LIMITS;
 
@@ -19,6 +20,13 @@ class FakeHost implements Host {
   }
 
   async open(appId: string, create: boolean): Promise<ReleaseRepository | null> {
+    const pause = this.pauseNextOpen;
+
+    if (pause !== null) {
+      this.pauseNextOpen = null;
+      await pause;
+    }
+
     let r = this.repos.get(appId);
 
     if (!r && create) {
@@ -238,7 +246,7 @@ describe("releases", () => {
     assert.equal((await releases.loadActiveRelease("app"))?.release, v1.release);
   });
 
-  it("a save where a file becomes a directory, and one where a directory becomes a file", async () => {
+  it("a save where a file becomes a directory, even with sibling names sorting between them, and one where a directory becomes a file", async () => {
     const { host, releases } = setup();
 
     await releases.saveSource("app", { a: "old", "b/c.ts": "1", "b/d/e.ts": "2" });
@@ -255,7 +263,6 @@ describe("releases", () => {
     assert.deepEqual((await host.repo("app").list(s3, "")).map((e) => e.name), ["a", "b"]);
     assert.deepEqual((await host.repo("app").list(s3, "b")).map((e) => e.name), ["c.ts"]);
 
-    // Names that sort between a file and what is written under it don't hide that it became a directory.
     const s4 = await releases.saveSource("app", { "a-b": "1", "a.b": "2", "a/c": "3" });
 
     assert.deepEqual((await host.repo("app").list(s4, "")).map((e) => e.name), ["a-b", "a.b", "a"]);
@@ -389,5 +396,28 @@ describe("releases", () => {
     }
 
     assert.equal(text((await releases.loadActiveRelease("app"))?.artifact.bytes), "v1");
+  });
+
+  it("publishRelease captures buildId and createdAt before opening the repository", async () => {
+    const { host, releases } = setup();
+    let resume = () => {};
+
+    host.pauseNextOpen = new Promise((r) => (resume = r));
+
+    const publishInput = input("app", "v1", 100);
+    const publishing = releases.publishRelease(publishInput);
+
+    while (host.pauseNextOpen !== null) await new Promise((r) => setImmediate(r));
+
+    publishInput.buildId = "build-mutated";
+    publishInput.createdAt = 999;
+    resume();
+
+    await publishing;
+
+    const [stored] = await releases.history("app");
+
+    assert.equal(stored?.buildId, "build-v1");
+    assert.equal(stored?.createdAt, 100);
   });
 });

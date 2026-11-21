@@ -183,7 +183,7 @@ export class Releases {
   }
 
   async publishRelease(input: PublishInput, options?: PublishOptions): Promise<{ appId: string; release: string }> {
-    const { appId, artifact } = input;
+    const { appId, buildId, artifact, createdAt } = input;
     const maxArtifactBytes = this.#host.maxArtifactBytes;
 
     assertValidAppId(appId);
@@ -199,7 +199,7 @@ export class Releases {
 
     const expectedActive = await repo.resolve(ACTIVE_BRANCH);
     const sourceCommit = await resolveSourceCommit(repo, appId, options?.source);
-    const release = await appendOrReuseRelease(repo, input, sourceCommit);
+    const release = await appendOrReuseRelease(repo, { buildId, artifact, createdAt }, sourceCommit);
 
     if (expectedActive !== release) await this.#activate(appId, repo, release, expectedActive);
 
@@ -326,8 +326,12 @@ async function resolveSourceCommit(repo: ReleaseRepository, appId: string, reque
   return requestedSource;
 }
 
-async function appendOrReuseRelease(repo: ReleaseRepository, input: PublishInput, sourceCommit: string | null): Promise<string> {
-  const { buildId, artifact, createdAt } = input;
+async function appendOrReuseRelease(
+  repo: ReleaseRepository,
+  releaseInput: Pick<PublishInput, "buildId" | "artifact" | "createdAt">,
+  sourceCommit: string | null,
+): Promise<string> {
+  const { buildId, artifact, createdAt } = releaseInput;
   const newestRelease = await repo.resolve(RELEASES_BRANCH);
   const newestMeta = newestRelease === null ? null : await readReleaseMetadata(repo, newestRelease);
 
