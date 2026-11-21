@@ -77,6 +77,8 @@ const ASKED: u8 = 1;
 const ANSWERED: u8 = 2;
 
 const DEPTH_UNKNOWN: u8 = u8::MAX;
+
+const DEPTH_OF_A_DELTA_ON_A_BASE_THE_CLIENT_HAS: u8 = 1;
 const ON_CHAIN: u8 = u8::MAX - 1;
 
 const NOT_PLACED: u8 = 0;
@@ -482,7 +484,7 @@ fn cut_chains(
                     break;
                 }
                 BaseOf::Thin => {
-                    *depth = 1;
+                    *depth = DEPTH_OF_A_DELTA_ON_A_BASE_THE_CLIENT_HAS;
                     break;
                 }
                 BaseOf::Place(base) => base,
