@@ -223,35 +223,52 @@ aborted after 30 s.
 ### Process admission budget
 
 One `Admission` (`packages/store/src/admission.ts`) per process bounds concurrent memory-heavy work
-across all repositories (`RepositoryOptions.admission`; omitted means no admission control). Each
+across all repositories (`RepositoryOptions.admission`; omitted means no admission control and
+identical execution order). Constructing a `Repository` with an `Admission` requires finite
+`limits.maxPushBytes` and `limits.maxRefBytes` so every reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
-`2 × bodyLimit + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES` (528 MiB
-under Cloudflare's 64 MiB push limit); fetch (`send`, `bundle`) reserves `SELECT_BYTES + RUN_BYTES`
-(264 MiB); `gc` and `defaultBranchOnly` `seal` reserve `GC_WALK_BYTES + PLAN_BYTES` (512 MiB);
-file-API `commit` reserves `bodyLimit + CHECK_BYTES` (128 MiB); and `updateRefs` reserves
-`CHECK_BYTES + maxRefBytes` (65 MiB). Every operation acquires `Admission` before the repository
-lock and releases the lock first, never calling `Admission` while holding a repository lock, which
-prevents lock/admission deadlocks. Strict FIFO prevents a steady stream of foreground requests from
-starving `gc`.
+`2 × maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
+(528 MiB under Cloudflare's 64 MiB push limit); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
+reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
+the reservation to the pack stream when `send` runs; clone (`/clone` in `grove-rivet`) reserves
+`fetch + push` (800 MiB) all at once before opening the source `/bundle` stream so concurrent
+clones cannot starve each other; `gc` and `defaultBranchOnly` `seal` reserve
+`GC_WALK_BYTES + PLAN_BYTES` (512 MiB); file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
+(128 MiB); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Every operation acquires
+`Admission` before the repository lock and releases the lock first, never calling `Admission` while
+holding a repository lock, which prevents lock/admission deadlocks. Strict FIFO prevents a steady
+stream of foreground requests from starving `gc`.
 
 **Guarantee:** the sum of the worst cases of admitted requests never exceeds the process budget,
 every reservation is released once on every ending (success, error, unread return, stream
 cancellation, or idle timeout), and a waiting request is answered within its wait bound: 10 s for
-pushes, fetches, and file-API writes (`REQUEST_WAIT_MS`), 15 s for `gc` (`GC_WAIT_MS`), and 25 s
-for clones (`bundle`, `unbundle`, and `defaultBranchOnly` `seal`, `CLONE_WAIT_MS`, kept under the
-30 s `STREAM_IDLE_MS` idle abort). When refused: a push discards its body without holding it in
-memory (bounded to `2 × maxPushBytes`) and answers git's report-status `unpack server busy, try
-again` with no ref moved; a fetch answers git's `ERR upload-pack: server busy, try again` pkt-line;
+pushes, fetches, and file-API writes (`REQUEST_WAIT_MS`, plus at most 5 s `DRAIN_DEADLINE_MS` to
+discard a refused body before cancelling it), 25 s for clones (`bundle`, `unbundle`, and
+`defaultBranchOnly` `seal`, derived as 5 s below the 30 s `STREAM_IDLE_MS` idle abort), and for
+`gc` up to 15 s (`GC_WAIT_MS`) for admission followed by up to 15 s (`GC_WAIT_MS`) for the
+repository lock (30 s in all before returning `{ deferred }`). When refused: a push discards its
+body without holding it in memory (bounded by `2 × maxPushBytes` and `DRAIN_DEADLINE_MS`) and
+answers git's report-status `unpack server busy, try again` with no ref moved; a fetch discards its
+body under the same deadline and answers git's `ERR upload-pack: server busy, try again` pkt-line;
 file-API and clone calls throw `BusyError` (a `LimitError` subclass), which `grove-artifacts` maps
-to `UPSTREAM_UNAVAILABLE` (10401) and Rivet's `/bundle` and `/clone` return as HTTP 503; `gc`
-returns `{ deferred: "memory budget" }` so upkeep retries later. What is outside the budget: memory
-held by Rivet's layer (SQLite page caches at 4 MiB per awake actor, ~150 MiB of native memory per
-recently-pushed actor until it sleeps, outgoing response stream buffers, and decoded 32 MiB RPC
-messages), the separate Rivet engine process, Node/V8 baseline memory, and native allocator memory
-not yet returned to the OS. `grove-rivet` creates one `Admission` sized by
-`GROVE_REQUEST_MEMORY_MIB`, defaulting to 3,072 MiB (3 GiB) to leave ~5 GiB of headroom on an 8 GB
-server for what sits outside requests.
+to `UPSTREAM_UNAVAILABLE` (10401) and Rivet's `/bundle` and `/clone` return as HTTP 503 without
+restarting on a new incarnation; `gc` returns `{ deferred: "memory budget" }` so upkeep retries
+later.
+
+**Outside the budget:** HTTP `GET /info/refs` (the advertisement, including v0/v1 tag peeling),
+direct `Repository` read/lookup calls (`refs`, `resolve`, `peel`, `peelMany`, `have`, `typeOf`,
+`settings`, `metrics`, `needsGc`, `read`, `readBlob`, `readCommit`, `readTree`, `log` up to
+`READ_BYTES` = 64 MiB or up to 3× that in UTF-8 bytes for `log`, `diff`, `list`, `stat`,
+`filePaths`, `hasFirstParent`), direct `Repository.receive` calls outside `gitHttp`, and memory
+held outside the store: Rivet's layer (SQLite page caches at 4 MiB per awake actor, ~150 MiB of
+native memory per recently-pushed actor until it sleeps, outgoing response stream buffers, and
+decoded 32 MiB RPC messages), the separate Rivet engine process, Node/V8 baseline memory, and
+native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
+registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below the largest single request,
+800 MiB for a clone).
 
 ## Known limits
 
