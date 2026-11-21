@@ -218,7 +218,7 @@ describe("reading packs git made", () => {
     for (const d of got.deltas.values()) assert.ok(objects.has(d.base));
   });
 
-  it("reads ref-deltas", async () => {
+  it("resolves ref-deltas from the same pack without looking them up", async () => {
     const got = await ingest(git.pack(["main", "v1"]));
 
     assertAllObjects(got, objects);
@@ -375,7 +375,7 @@ describe("writing packs git accepts", () => {
 
   after(() => git.remove());
 
-  it("writes whole objects", async () => {
+  it("writes whole objects in a pack that Git verifies", async () => {
     const entries = entriesBasesFirst(got, false);
 
     git.verifyPack(await collect(entries.length, entries, true), tip);

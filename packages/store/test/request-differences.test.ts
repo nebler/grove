@@ -277,7 +277,7 @@ describe("requests through gitHttp beside git's verdict", () => {
     });
   }
 
-  it("names 51 requests", () => assert.equal(CASES.length, 51));
+  it("covers 51 named requests in the Git comparison corpus", () => assert.equal(CASES.length, 51));
 });
 
 const keyOf = (c: Changed) => `${c.kind}, ${c.base}: ${c.section}, ${c.line} ${JSON.stringify(c.text)}, ${c.change}`;

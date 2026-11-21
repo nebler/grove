@@ -33,19 +33,19 @@ export type { Want };
  */
 export class PushedObjects {
   readonly #objects = new Map<string, { type: ObjectType; data?: Buffer }>();
-  readonly #most: number;
-  #bytes = 0;
+  readonly #retainedByteLimit: number;
+  #retainedBytes = 0;
 
-  constructor(most = PUSHED_BODY_BYTES) {
-    this.#most = most;
+  constructor(retainedByteLimit = PUSHED_BODY_BYTES) {
+    this.#retainedByteLimit = retainedByteLimit;
   }
 
   add(oid: string, type: ObjectType, data: Buffer) {
     if (this.#objects.has(oid)) return;
 
-    const keep = type !== "blob" && this.#bytes + data.length <= this.#most;
+    const keep = type !== "blob" && this.#retainedBytes + data.length <= this.#retainedByteLimit;
 
-    if (keep) this.#bytes += data.length;
+    if (keep) this.#retainedBytes += data.length;
 
     this.#objects.set(oid, keep ? { type, data } : { type });
   }
