@@ -429,7 +429,7 @@ fn copied(pack: &[u8], z: std::ops::Range<usize>, id: ObjectId) -> Result<Vec<u8
     Ok(out)
 }
 
-fn exact(bytes: Vec<u8>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
+fn with_no_spare_capacity(bytes: Vec<u8>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
     if bytes.capacity() == bytes.len() {
         return Ok(bytes);
     }
@@ -457,7 +457,7 @@ fn deflated(encoder: &mut Compress, data: &[u8], id: ObjectId) -> Result<Vec<u8>
         | ZlibError::Invariant => IngestError::Deflate { id, error },
     })?;
 
-    exact(z, id)
+    with_no_spare_capacity(z, id)
 }
 
 fn push(objects: &mut Vec<Ingested>, object: Ingested) -> Result<(), IngestError> {
