@@ -14,9 +14,9 @@
 //! runs out, [`Check::forget`] drops the graph so the next root starts fresh.
 //!
 //! The driver answers published objects with [`Found::Whole`], quarantined blobs with
-//! [`Found::Unread`], and other quarantined objects with an inflated [`Found::Body`]. It
-//! answers absent objects with [`Found::Missing`] or an unfinished read with [`Found::Spent`],
-//! which fails the check with [`WalkError::Partial`].
+//! [`Found::Unread`], other quarantined objects with an inflated [`Found::Body`], and absent
+//! objects with [`Found::Missing`]. An unread commit, tree or tag or a [`Found::Spent`] answer
+//! fails the check with [`WalkError::Partial`].
 //!
 //! At [`CheckStep::Special`] the driver answers each requested file with its cached verdict
 //! or the blob's bytes. Missing or wrongly typed objects are refused by the graph check.
