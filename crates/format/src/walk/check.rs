@@ -804,30 +804,58 @@ impl Check {
         read: Read,
         body: &[u8],
     ) -> Result<(), WalkError> {
+        if self.refused_by_gits_check(at, id, read, body)? {
+            return Ok(());
+        }
+
+        self.meet_what_it_names(id, read, body)?;
+        self.record_its_names_as_edges(at)?;
+
+        match read {
+            Read::Tree => self.meet_specials(at, body),
+            Read::Commit | Read::Tag => Ok(()),
+        }
+    }
+
+    fn refused_by_gits_check(
+        &mut self,
+        at: NodeIndex,
+        id: ObjectId,
+        read: Read,
+        body: &[u8],
+    ) -> Result<bool, WalkError> {
         let kind = type_of(read);
         let budget = self.ids.budget();
-        let room = budget
+        let room_left = budget
             .max()
             .checked_sub(budget.held())
             .ok_or(WalkError::Invariant("a walk holding past its limit"))?;
+        let Err(error) = fsck::check_within(kind, body, room_left) else {
+            return Ok(false);
+        };
 
-        if let Err(error) = fsck::check_within(kind, body, room) {
-            return match CodedError::blame(&error) {
-                Blame::Input => {
-                    let r = self.refuse(Stored::Malformed { id, kind, error })?;
+        match CodedError::blame(&error) {
+            Blame::Input => {
+                let r = self.refuse(Stored::Malformed { id, kind, error })?;
 
-                    node_mut(&mut self.nodes, at)?.judged =
-                        PackedJudged::new(Judged::Refused(r), self.limits.max_bytes)?;
+                node_mut(&mut self.nodes, at)?.judged =
+                    PackedJudged::new(Judged::Refused(r), self.limits.max_bytes)?;
 
-                    Ok(())
-                }
-                Blame::Limit => Err(WalkError::TooLarge {
-                    max: self.limits.max_bytes,
-                }),
-                Blame::Host => Err(WalkError::Unchecked { id, error }),
-            };
+                Ok(true)
+            }
+            Blame::Limit => Err(WalkError::TooLarge {
+                max: self.limits.max_bytes,
+            }),
+            Blame::Host => Err(WalkError::Unchecked { id, error }),
         }
+    }
 
+    fn meet_what_it_names(
+        &mut self,
+        id: ObjectId,
+        read: Read,
+        body: &[u8],
+    ) -> Result<(), WalkError> {
         names::names(
             id,
             read,
@@ -842,8 +870,10 @@ impl Check {
             .budget()
             .reserve(&mut self.named_ids, self.names.len())?;
         self.named_ids.extend(self.names.iter().map(|n| n.id));
-        self.meet_named()?;
+        self.meet_named()
+    }
 
+    fn record_its_names_as_edges(&mut self, at: NodeIndex) -> Result<(), WalkError> {
         let max = self.limits.max_bytes;
         let first = place(self.edges.len(), max)?;
         let count = place(self.names.len(), max)?;
@@ -873,10 +903,7 @@ impl Check {
         n.first_edge = first;
         n.edge_count = count;
 
-        match read {
-            Read::Tree => self.meet_specials(at, body),
-            Read::Commit | Read::Tag => Ok(()),
-        }
+        Ok(())
     }
 
     fn meet_specials(&mut self, at: NodeIndex, body: &[u8]) -> Result<(), WalkError> {
