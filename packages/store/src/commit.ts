@@ -113,7 +113,7 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)), max);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", typeof content === "string" ? Buffer.from(content) : content), max);
   const who = c.author ?? GROVE;
 
   const commit: Commit = {
