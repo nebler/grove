@@ -31,6 +31,16 @@ describe("names and options", () => {
     assert.equal(forkOpts({ defaultBranchOnly: false }).defaultBranchOnly, false);
   });
 
+  it("refuses non-branch refs in create and commit input", () => {
+    for (const branch of ["refs/tags/v1", "refs/notes/commits"]) {
+      assert.throws(() => createOpts({ setDefaultBranch: branch }), code("INVALID_INPUT"));
+      assert.throws(() => commitInput({ branch, changes: {}, message: "m" }), code("INVALID_INPUT"));
+    }
+
+    assert.equal(createOpts({ setDefaultBranch: "refs/heads/main" }).defaultBranch, "refs/heads/main");
+    assert.equal(commitInput({ branch: "topic/one", changes: {}, message: "m" }).branch, "topic/one");
+  });
+
   it("takes integers only as safe ones: a limit past 2^53, NaN or Infinity is INVALID_INPUT", () => {
     for (const n of [2 ** 60, 1e300, Number.NaN, Infinity, -Infinity, 1.5]) assert.throws(() => listOpts({ limit: n }), code("INVALID_INPUT"), String(n));
   });

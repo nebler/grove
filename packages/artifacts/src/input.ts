@@ -10,6 +10,12 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const BRANCH = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[A-Za-z0-9._/-]{1,200}(?<![./])(?<!\.lock)$/;
 const MAX_TEXT = 1000;
 
+function isBranch(name: string): boolean {
+  const ref = fullRef(name);
+
+  return ref.startsWith("refs/heads/") && validRefName(ref);
+}
+
 export function checkName(name: unknown): string {
   if (typeof name !== "string" || !NAME.test(name) || name.endsWith(".git")) {
     fail("INVALID_REPO_NAME", `invalid repo name: ${String(name).slice(0, 80)}`);
@@ -43,7 +49,7 @@ function checkOpts(opts: unknown, fields: Record<string, Kind>): Map<string, Val
 
     if (kind === "string" && (typeof v !== "string" || v.length > MAX_TEXT)) fail("INVALID_INPUT", `${k} must be a string of at most ${MAX_TEXT} characters`);
 
-    if (kind === "branch" && (typeof v !== "string" || !BRANCH.test(v) || !validRefName(fullRef(v)))) fail("INVALID_INPUT", `${k} is not a valid branch name`);
+    if (kind === "branch" && (typeof v !== "string" || !BRANCH.test(v) || !isBranch(v))) fail("INVALID_INPUT", `${k} is not a valid branch name`);
 
     // Safe: an integer past 2^53 isn't the number it says, and every bound below assumes one that is.
     if (kind === "integer" && !Number.isSafeInteger(v)) fail("INVALID_INPUT", `${k} must be an integer`);
@@ -244,7 +250,11 @@ export function commitInput(input: unknown): CommitInput {
 
   const c: CommitInput = { changes, message: o.message };
 
-  if (o.branch !== undefined) c.branch = isText(o.branch) ? o.branch : fail("INVALID_INPUT", "branch must be a string");
+  if (o.branch !== undefined) {
+    if (!isText(o.branch) || !isBranch(o.branch)) fail("INVALID_INPUT", "branch is not a valid branch name");
+
+    c.branch = o.branch;
+  }
 
   if (o.expect !== undefined) c.expect = o.expect === null || isOid(o.expect) ? o.expect : fail("INVALID_INPUT", "expect must be a commit id or null");
 

@@ -89,6 +89,14 @@ function wholeNumber(n: number, what: string, min: number, max: number): number 
   return n;
 }
 
+function branchRef(branch: string): string {
+  const ref = fullRef(branch);
+
+  if (!ref.startsWith("refs/heads/") || !validRefName(ref)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
+
+  return ref;
+}
+
 export class Repository {
   readonly #sql: Sql;
   readonly #log: Log;
@@ -146,8 +154,8 @@ export class Repository {
    * stay. A default branch that is no branch name is refused (InputError), as a commit's is: HEAD
    * would name a ref no move can make, and one not well-formed, through SQLite, the U+FFFD one.
    */
-  init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
-    if (!validRefName(fullRef(opts.defaultBranch))) return Promise.reject(new InputError(`not a branch name: ${opts.defaultBranch.slice(0, 100)}`));
+  async init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
+    branchRef(opts.defaultBranch);
 
     return this.#shared(async () => {
       const d = this.#unmetered();
@@ -235,9 +243,7 @@ export class Repository {
 
     return this.#request(callMeter(), async (d) => {
       const { defaultBranch } = await checkWritable(d);
-      const branch = fullRef(c.branch ?? defaultBranch);
-
-      if (!validRefName(branch)) throw new InputError(`not a branch name: ${branch.slice(0, 100)}`);
+      const branch = branchRef(c.branch ?? defaultBranch);
 
       const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));
 
