@@ -19,101 +19,112 @@ impl Reader {
         let pack = self.pack.same(pack)?;
 
         loop {
-            // A question not answered yet is asked again.
             if let Some(id) = self.asked {
                 return Ok(ReadStep::Full(Step::NeedBase(id)));
             }
 
-            // Phase 1, first whenever it has anything: resolve an entry whose base is held.
             if let Some(index) = self.ready.pop() {
                 return self.resolve(pack, index, decoder);
             }
 
-            // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
-            // is held (or it has none). Otherwise it waits for its base, filed under it since
-            // `new`, and is readied when its base comes to be held.
-            if let Some(e) = self.entry(self.next_entry) {
-                let index = self.next_entry;
-
-                // At most the count of entries, a `u32`.
-                self.next_entry = index
-                    .checked_add(1)
-                    .ok_or(ReadError::Invariant("an entry past the count"))?;
-
-                match e.base() {
-                    Some(key) if !self.bases.held.contains_key(&key) => {}
-                    Some(_) | None => {
-                        reserve_ready(&mut self.ready, 1, At::Entry(e.offset))?;
-                        self.ready.push(index);
-                    }
-                }
-
+            if self.look_at_next_entry()? {
                 continue;
             }
 
-            // Phase 3 starts only once `next_entry` is past the end, so every entry of the pack
-            // has been looked at: what still waits on an id the pack never made waits on a base
-            // outside it. Resolving one may make another's base inside the pack, so each is
-            // asked for only if it still waits, and once: at the first delta on it.
-            if let Some(e) = self.entry(self.next_outside) {
-                let index = self.next_outside;
-
-                self.next_outside = index
-                    .checked_add(1)
-                    .ok_or(ReadError::Invariant("an entry past the count"))?;
-
-                let named = match e.kind {
-                    Kind::RefDelta(id) => Some(id),
-                    Kind::Whole(..) | Kind::OfsDelta(_) => None,
-                };
-
-                if let Some(id) = named
-                    && let Some(first) = self.bases.on(Key::Id(id)).first()
-                    && first.entry == index
-                    && self.bases.wants(Key::Id(id))
-                {
-                    self.asked = Some(id);
-                }
-
+            if self.ask_next_outside_base()? {
                 continue;
             }
 
-            // The end: every entry looked at and every outside base asked for. A delta not
-            // resolved now waits for a base that never came.
-            let mut deltas = 0usize;
-            let mut first = None;
-
-            for d in self.bases.unresolved() {
-                let offset = self
-                    .entry(d.entry)
-                    .ok_or(ReadError::Invariant("a delta filed past the entries"))?
-                    .offset;
-
-                // At most the count of entries, a `u32`.
-                deltas = usize::try_from(d.left)
-                    .ok()
-                    .and_then(|left| deltas.checked_add(left))
-                    .ok_or(ReadError::Invariant("more deltas than the address space"))?;
-                // A key's first delta is its first in the pack.
-                first = Some(first.map_or(offset, |first: usize| first.min(offset)));
-            }
-
-            if let Some(offset) = first {
-                // The first base the caller lacked that deltas still wait for, if one does:
-                // that is what the pusher left out.
-                let lacked = self
-                    .lacked
-                    .iter()
-                    .find(|&&id| self.bases.left(Key::Id(id)) > 0);
-
-                return Err(match lacked {
-                    Some(&id) => ReadError::MissingBase(id),
-                    None => ReadError::Unresolved { offset, deltas },
-                });
-            }
-
-            return Ok(ReadStep::Full(Step::Done(self.count)));
+            return self.end().map(ReadStep::Full);
         }
+    }
+
+    /// The second pass, in the pack's order: readies the next entry if its base is held (or it
+    /// has none); otherwise it waits for its base, filed under it since `new`, and is readied
+    /// when its base comes to be held. False once every entry has been looked at.
+    fn look_at_next_entry(&mut self) -> Result<bool, ReadError> {
+        let index = self.next_entry;
+        let Some(e) = self.entry(index) else {
+            return Ok(false);
+        };
+
+        self.next_entry = index
+            .checked_add(1)
+            .ok_or(ReadError::Invariant("an entry past the count"))?;
+
+        match e.base() {
+            Some(key) if !self.bases.held.contains_key(&key) => {}
+            Some(_) | None => {
+                reserve_ready(&mut self.ready, 1, At::Entry(e.offset))?;
+                self.ready.push(index);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Once every entry has been looked at, what still waits on an id the pack never made
+    /// waits on a base outside it. Resolving one may make another's base inside the pack, so
+    /// each id is asked for only if deltas still wait on it, and once: at the first delta on
+    /// it. False once every entry has been gone through for this.
+    fn ask_next_outside_base(&mut self) -> Result<bool, ReadError> {
+        let index = self.next_outside;
+        let Some(e) = self.entry(index) else {
+            return Ok(false);
+        };
+
+        self.next_outside = index
+            .checked_add(1)
+            .ok_or(ReadError::Invariant("an entry past the count"))?;
+
+        let named = match e.kind {
+            Kind::RefDelta(id) => Some(id),
+            Kind::Whole(..) | Kind::OfsDelta(_) => None,
+        };
+
+        if let Some(id) = named
+            && let Some(first) = self.bases.on(Key::Id(id)).first()
+            && first.entry == index
+            && self.bases.wants(Key::Id(id))
+        {
+            self.asked = Some(id);
+        }
+
+        Ok(true)
+    }
+
+    /// Every entry looked at and every outside base asked for: done, unless a delta still
+    /// waits for a base that never came. Then the error names the first base the caller lacked
+    /// that deltas wait for, which is what the pusher left out, or else the first such delta.
+    fn end(&self) -> Result<Step, ReadError> {
+        let mut deltas = 0usize;
+        let mut first = None;
+
+        for d in self.bases.unresolved() {
+            let offset = self
+                .entry(d.entry)
+                .ok_or(ReadError::Invariant("a delta filed past the entries"))?
+                .offset;
+
+            deltas = usize::try_from(d.left)
+                .ok()
+                .and_then(|left| deltas.checked_add(left))
+                .ok_or(ReadError::Invariant("more deltas than the address space"))?;
+            first = Some(first.map_or(offset, |first: usize| first.min(offset)));
+        }
+
+        let Some(offset) = first else {
+            return Ok(Step::Done(self.count));
+        };
+        let lacked = self
+            .lacked
+            .iter()
+            .find(|&&id| self.bases.left(Key::Id(id)) > 0);
+
+        Err(match lacked {
+            Some(&id) => ReadError::MissingBase(id),
+            None => ReadError::Unresolved { offset, deltas },
+        })
     }
 
     /// The entry at `index` of `entries`, as `ready` and the deltas name it.
