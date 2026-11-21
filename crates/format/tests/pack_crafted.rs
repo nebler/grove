@@ -739,3 +739,49 @@ fn writes_a_delta_on_an_earlier_base_as_ofs_or_ref_and_reads_it_back_as_written(
         }
     }
 }
+
+#[test]
+fn a_caller_stores_each_object_and_answers_a_thin_packs_base_from_its_store() {
+    use grove_format::object::{ObjectType, hash};
+    use grove_format::pack::{BASE_BYTES, Limits, Reader, Step};
+    use sha1::{Digest, Sha1};
+    use std::collections::BTreeMap;
+
+    let hello = hash(ObjectType::Blob, b"hello");
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x01\x7c".to_vec();
+
+    pack.extend(hello.0);
+    pack.extend(grove_format::zlib::deflate(&delta).unwrap());
+    pack.extend(Sha1::digest(&pack));
+
+    let limits = Limits {
+        max_pack_bytes: 1 << 30,
+        max_object_bytes: 32 << 20,
+        max_objects: 100_000,
+        max_total_bytes: 1 << 30,
+        max_base_bytes: BASE_BYTES,
+    };
+    let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
+    let mut reader = Reader::new(&pack, limits).unwrap();
+
+    loop {
+        match reader.next(&pack).unwrap() {
+            Step::Object(object) => {
+                store.insert(object.id, (object.kind, object.data));
+            }
+            Step::NeedBase(id) => match store.get(&id) {
+                Some((kind, data)) => reader.give_base(*kind, data).unwrap(),
+                None => reader.no_base().unwrap(),
+            },
+            Step::Done(_) => break,
+        }
+    }
+
+    let id = hash(ObjectType::Blob, b"hello, world");
+
+    assert_eq!(
+        store.get(&id),
+        Some(&(ObjectType::Blob, b"hello, world".to_vec()))
+    );
+}

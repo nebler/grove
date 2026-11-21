@@ -61,3 +61,12 @@ fn refuses_the_first_line_length_git_refuses_and_reads_the_one_before() {
         );
     }
 }
+
+#[test]
+fn a_request_is_its_lines_each_after_its_length_in_hex_and_then_a_flush() {
+    let mut request = grove_format::pktline::encode(b"command=ls-refs\n").unwrap();
+
+    request.extend_from_slice(FLUSH);
+
+    assert_eq!(request, b"0014command=ls-refs\n0000");
+}

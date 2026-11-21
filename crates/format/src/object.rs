@@ -257,15 +257,6 @@ impl crate::CodedError for ObjectError {
 }
 
 /// The id of an object of type `kind` with content `data`.
-///
-/// ```
-/// use grove_format::object::{ObjectType, hash};
-///
-/// // `git hash-object -t blob /dev/null`
-/// let empty = hash(ObjectType::Blob, b"");
-///
-/// assert_eq!(empty.to_hex(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
-/// ```
 pub fn hash(kind: ObjectType, data: &[u8]) -> ObjectId {
     let mut sha = object_digest(kind, data.len());
 

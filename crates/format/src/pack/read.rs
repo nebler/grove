@@ -223,60 +223,6 @@ impl Indexed {
 ///
 /// After an error, every call to [`Reader::next`], [`Reader::give_base`] and
 /// [`Reader::no_base`] returns that error again.
-///
-/// # Examples
-///
-/// The loop a caller writes: store each object, answer each base asked for from the store, and
-/// stop at the end. Here the pack is thin: its one entry is "hello, world" as a delta on
-/// "hello", which only the store has.
-///
-/// ```
-/// use grove_format::object::{ObjectType, hash};
-/// use grove_format::pack::{BASE_BYTES, Limits, Reader, Step};
-/// use std::collections::BTreeMap;
-///
-/// # use sha1::{Digest, Sha1};
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// # let hello = hash(ObjectType::Blob, b"hello");
-/// # let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
-/// # let z = grove_format::zlib::deflate(&delta)?;
-/// # let mut pack = b"PACK\0\0\0\x02\0\0\0\x01\x7c".to_vec();
-/// # pack.extend(hello.0);
-/// # pack.extend(z);
-/// # pack.extend(Sha1::digest(&pack));
-/// let limits = Limits {
-///     max_pack_bytes: 1 << 30,
-///     max_object_bytes: 32 << 20,
-///     max_objects: 100_000,
-///     max_total_bytes: 1 << 30,
-///     max_base_bytes: BASE_BYTES,
-/// };
-/// // The caller's store: what earlier pushes left, and where this pack's objects go.
-/// let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
-/// // The objects the reader hands on are the caller's.
-/// let mut reader = Reader::new(&pack, limits)?;
-///
-/// loop {
-///     match reader.next(&pack)? {
-///         Step::Object(object) => {
-///             store.insert(object.id, (object.kind, object.data));
-///         }
-///         // The store keeps its object; the reader copies what it is given, and holds the copy
-///         // until the deltas on it are done.
-///         Step::NeedBase(id) => match store.get(&id) {
-///             Some((kind, data)) => reader.give_base(*kind, data)?,
-///             None => reader.no_base()?,
-///         },
-///         Step::Done(_) => break,
-///     }
-/// }
-///
-/// let id = hash(ObjectType::Blob, b"hello, world");
-///
-/// assert_eq!(store.get(&id), Some(&(ObjectType::Blob, b"hello, world".to_vec())));
-/// # Ok(())
-/// # }
-/// ```
 pub struct Reader {
     pack: Checked,
     max_object_bytes: usize,

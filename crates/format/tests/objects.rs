@@ -305,3 +305,10 @@ fn sorts_a_directory_by_its_modes_type_bits_as_git_does_however_the_mode_is_writ
         assert_eq!(parse_tree(&in_gits_order).unwrap(), entries);
     }
 }
+
+#[test]
+fn the_empty_blob_hashes_to_the_id_git_hash_object_gives_it() {
+    let empty = grove_format::object::hash(grove_format::object::ObjectType::Blob, b"");
+
+    assert_eq!(empty.to_hex(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+}

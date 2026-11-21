@@ -73,3 +73,10 @@ fn refuses_each_of_them_cut_short_or_with_a_byte_changed_in_its_sizes() {
         assert!(apply(base, &other, result.len()).is_err());
     }
 }
+
+#[test]
+fn a_copy_of_the_base_then_an_insert_makes_the_result() {
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+
+    assert_eq!(apply(b"hello", &delta, 1 << 20).unwrap(), b"hello, world");
+}
