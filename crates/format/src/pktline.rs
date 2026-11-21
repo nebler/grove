@@ -7,6 +7,10 @@ pub const MAX_PACKET: usize = MAX_PAYLOAD + LENGTH_BYTES;
 
 const LENGTH_BYTES: usize = 4;
 
+const FLUSH_LENGTH: usize = 0;
+const DELIM_LENGTH: usize = 1;
+const RESPONSE_END_LENGTH: usize = 2;
+
 const SIDEBAND_HEAD_BYTES: usize = LENGTH_BYTES + 1;
 
 const MAX_LINE: usize = 65523;
@@ -233,18 +237,18 @@ pub(crate) fn read_until(
         };
 
         match len {
-            0 => {
+            FLUSH_LENGTH => {
                 return Ok(Lines {
                     lines,
                     end: after_head,
                     flushed: true,
                 });
             }
-            1 | 2 => {
+            DELIM_LENGTH | RESPONSE_END_LENGTH => {
                 lines
                     .try_reserve(1)
                     .map_err(|_| (PktError::OutOfMemory, counted))?;
-                lines.push(if len == 1 {
+                lines.push(if len == DELIM_LENGTH {
                     Line::Delim
                 } else {
                     Line::ResponseEnd
