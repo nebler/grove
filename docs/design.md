@@ -247,8 +247,7 @@ whole commit's text while a walk holds its IDs.
 The walks' drivers inflate bodies in Node's zlib: `flate2`'s pure-Rust inflate takes about twice as
 long for a small object (4 µs against 2), which made a fetch's walk 12% slower (docs/perf.md).
 
-The walk drivers
-reuse a buffer up to 8 MiB and send larger answers separately. A larger answer briefly holds two
+The walk drivers reuse a buffer up to 8 MiB and send larger answers separately. A larger answer briefly holds two
 copies of its body, one from zlib and one in the record.
 
 **Reads** (Cloudflare's `log`, `readCommit`, `readTree`, `readBlob`, `readFile`): the host checks
@@ -267,8 +266,8 @@ cached entries. The same subtree can appear at many paths.
 A file API commit uses its author as committer too, so validation charges the supplied identity
 twice. To detect overlapping changes regardless of property order, validation sorts with path
 separators treated as NUL. The bytes for `-` and `.` otherwise sort before `/` and can separate
-parents from their children. A write below a deletion would make the result depend on the order
-of the changes.
+parents from their children. JavaScript enumerates integer-like keys first. A write below a deletion would make the result
+depend on the order of the changes.
 
 ## After a crash
 
@@ -299,7 +298,8 @@ the following work allowances.
 | commits and tags searched below the refs for a want or have | | 256 MiB | |
 | body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
 
-Also: a `log` returns up to 1,000 commits whose combined text is at most 64 MiB of characters.
+Also: a `log` returns up to 1,000 commits whose combined text is at most 64 MiB of characters,
+which may take up to three times as many UTF-8 bytes.
 The `.gitmodules` limit is 1 MiB and sent delta chains are at most 50 deep. The default GC lock
 wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 
@@ -318,6 +318,9 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
 | Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |
 | GC walk state (`GC_WALK_BYTES`) and pending changes (`GC_PLAN_BYTES`) | 256 MiB each |
+
+A push over the delta base cap gets `unpack the pack's delta bases need over 128 MiB held at once`.
+Whole-object reads test the stored size before inflating the body.
 
 Push inserts use at most 800 parameters per statement to stay within SQLite's historical
 999-parameter limit. Ref conflict checks pass up to roughly 2,000 parent paths to `json_each`
@@ -385,8 +388,9 @@ timeout. A stream returned unread also releases its reservation.
   has 8 minutes, enough for a 64 MiB pack at about 1.12 Mbit/s (137 KiB/s).
 - An admitted HTTP push also has a 30 s idle limit between reads. Either body deadline cancels
   the input before any ref moves. The handler returns HTTP 408 unless it has already decided an
-  oversized gzip refusal. Without an `Admission`, HTTP body reads have no added deadline. An outgoing pack or bundle stream releases its reservation after 30 s
-  without a read, counting from the time it was opened if the client has yet to read it.
+  oversized gzip refusal. Without an `Admission`, HTTP body reads have no added deadline. An
+  outgoing pack or bundle stream releases its reservation after 30 s without a read, counting
+  from the time it was opened if the client has yet to read it.
 
 When admission refuses a push, the handler discards up to `2 × maxPushBytes` of its body for up
 to 5 s and answers with git's report-status `unpack server busy, try again`. If the size cap or
