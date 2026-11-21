@@ -1,5 +1,5 @@
 // The JavaScript half of idmap_bench.rs: a Set of fresh 40-character hex strings, as the
-// TypeScript's walks keep ids, built of a million in batches and asked three million times.
+// legacy walks kept ids, built of a million in batches and asked three million times.
 // Run with `node --expose-gc`; scripts/bench-idmap.sh does.
 //
 // What is timed is what the Rust times: the build is the inserts alone, of strings made

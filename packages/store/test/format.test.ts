@@ -244,8 +244,7 @@ describe("reading packs git made", () => {
   });
 
   it("refuses a thin pack whose bases it can't find", async () => {
-    // The TypeScript says "unresolvable deltas: bases of n never resolved", the Rust
-    // "unresolvable delta: no base <id>", naming the first base it lacked.
+    // A thin pack is refused at the first base the repository lacks.
     await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable delta/);
   });
 

@@ -58,7 +58,7 @@ const FIRST_ROOM = 64 << 10;
  * A walk's answers, packed as index.d.ts says, given to the walk as they come: each record is
  * written into one buffer, which is handed to `walk.answer` before a record would take it past
  * RUN_BYTES, and at the end of the step. So the driver holds at most RUN_BYTES of records beside
- * the run of compressed rows `d.objects` read, as the TypeScript holds one body beside that run. A
+ * the compressed rows `d.objects` read and the body being copied. A
  * body larger than RUN_BYTES goes in a call of its own, in a buffer made for it: then the driver
  * holds that body twice, as it was inflated and as its record, beside the run.
  */
@@ -100,8 +100,7 @@ export class Answers {
   }
 
   /**
-   * A body: a commit's, a tree's (gc's walk and a push's check alone ask for one), or any other object's as a tag's,
-   * as the fetch's TypeScript reads any object that is not a commit as a tag.
+   * An inflated commit, tag, or tree. Only garbage collection and push checks ask for trees.
    */
   body(oid: string, type: string, data: Buffer) {
     const length = HEAD + data.length;

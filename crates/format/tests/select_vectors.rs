@@ -238,9 +238,8 @@ fn the_one_difference_in_the_lookups_is_a_level_of_tags_that_names_an_id_twice()
     assert_eq!(differ, ["seeded 22", "seeded 23"]);
 }
 
-/// The TypeScript's lookups with each level of include-tag's tags holding each id once, the
-/// first time it comes: where two tags name one object, `followTags` puts it in the next level
-/// twice, and the crate once. The same rows are read, each charged once.
+/// Deduplicates a fixture's include-tag lookups in first-seen order. Each object's row is
+/// read and charged once even if two tags name it.
 fn once_a_tag_level(lookups: &[(u8, Vec<ObjectId>)]) -> Vec<(u8, Vec<ObjectId>)> {
     lookups
         .iter()

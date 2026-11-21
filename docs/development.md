@@ -165,7 +165,7 @@ Every core error carries `blame` (`CodedError`):
 
 1. One `CheckWalk` per `moveRefs` call, created at the first root and closed on every path.
 2. Steps one id at a time: pushed objects in memory are charged and answered immediately; others wait until `step` returns `wait` and are looked up 400 at a time (`lookUpForCheck`), with quarantined commits/trees/tags read into `Answers`.
-3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written only once the root settles cleanly.
+3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written once the check completes, even when it returns a refusal.
 4. **Compatibility with older stores (`verdictsBy`):** `connected.ts` keeps a `meta` key `verdictsBy` set to `"rust"`. Before the first special-file verdict lookup of a push on a store whose `verdictsBy` is absent or not `"rust"` (written by older versions that ran the former TypeScript format layer), it clears `special` and writes `verdictsBy = "rust"` inside the push's transaction so old verdicts are never trusted and a failed push leaves the store untouched.
 5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). Past the meter, the graph is forgotten and the move refused; past `CHECK_BYTES` or on a walk error, the move is refused, the check closed, and a fresh check made for the next move.
 

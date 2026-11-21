@@ -1,8 +1,8 @@
 //! `walk::Reach` given objects and answers made by hand: what each type of body names in each
 //! scope, bodies that cannot be read, answers the walk did not ask for or cannot go on from,
 //! refs handed in late, a spent budget, a limit, a walk broken by an error, and the asks a
-//! fetch's driver makes, against the TypeScript's; and gc's verdict on stored objects made by
-//! hand. No git: these run on 32 bits too. The walks over repositories git made are in
+//! fetch's driver makes. It also covers garbage collection over hand-built graphs. The
+//! fixtures need no git, so they run on 32 bits too. The walks over repositories git made are in
 //! `walk_reach.rs`.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
@@ -155,9 +155,8 @@ fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule
     let odd = |n| ObjectId([n; 20]);
     // A directory as git writes it and one with a leading zero; a file, an executable and a
     // link; a submodule's commit; and modes of no type git writes (a socket's, none at all),
-    // which push refuses, met as files as the TypeScript's `pointsAt` keeps them. So are modes
-    // git reads as a submodule's that are not the six bytes it writes one as (other
-    // permission bits, a leading zero): `pointsAt` passes over "160000" alone.
+    // which a push refuses. The walk keeps those as files, including noncanonical submodule
+    // modes, so garbage collection preserves conservatively named objects.
     let body = tree(&[
         ("40000", "d", A),
         ("040000", "e", B),
@@ -292,8 +291,7 @@ fn a_body_that_cannot_be_read_is_an_error_saying_which_object_and_where() {
                 error: ObjectError::BadCommit { offset: 0 },
             },
         ),
-        // A parent line's offset, after a tree line of 46 bytes: in history too, where the
-        // TypeScript takes the line's text for an id and passes over it.
+        // The error points to the parent line, even when the walk only reads history.
         (
             Scope::History,
             Read::Commit,
@@ -426,8 +424,7 @@ fn over_history_tips_say_when_every_target_is_met_and_the_walk_then_has_nothing_
     assert!(matches!(step(&mut reach), Ask::Done));
     assert_eq!(reached(&reach, &[A, B, C, D]), [true, true, true, false]);
 
-    // With no targets the TypeScript reads no ref: an empty page says so, and the walk is
-    // done.
+    // With no targets the walk needs no ref pages.
     let mut none = Reach::new(&[], Scope::History, NO_LIMIT).unwrap();
 
     assert!(none.tips(&[]).unwrap());

@@ -134,7 +134,7 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
 2. `fetch`: `repo.have` (`select.ts`, `commonCommits`) finds which haves a ref reaches.
 3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`), choose the objects
-   (`selectObjects`: the commits the client lacks, walked down to where they meet its history, then
+   (`format/selected.ts`: the commits the client lacks, walked down to where they meet its history, then
    the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
    each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query for the
    objects and one for the deltas bring the small ones' bytes, the larger are read 8 MiB a query.

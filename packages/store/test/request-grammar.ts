@@ -371,7 +371,7 @@ function capabilities(change: string): string | undefined {
   return m ? JSON.parse(m[1] ?? '""') : undefined;
 }
 
-/** A push's line both read as a command, and a shallow line the Rust reads and the TypeScript refuses. */
+/** A ref command and a shallow declaration, with optional suffixes. */
 const PUSH_COMMANDS = [`${Z} ${C} refs/heads/z\n`, `${Z} ${C} refs/heads/z\0report-status\n`];
 const SHALLOW_LINES = [`shallow ${C}\n`, `shallow ${C}junk\n`];
 
@@ -391,7 +391,7 @@ function pushRow(c: Changed): string | undefined {
 
     if (/^line \d+, a flush, as 0002$/.test(c.change)) return PUSH_DELIM;
 
-    // A line made long: the TypeScript reads it (a shallow line, and then refuses it), and charges it.
+    // The pkt-line size limit applies before the shallow line is parsed.
     if (/^line \d+ of 65,524 bytes$/.test(c.change)) return PKT_TOO_LONG;
 
     // Anything after the flush is the pack's; a length in uppercase both read.
@@ -460,8 +460,7 @@ function pushRow(c: Changed): string | undefined {
 function inHead(line: string, beforeCommand: boolean, beforeSha1: boolean): string | undefined {
   if (line === "command=fetch\n" || line === "command=ls-refs\n") return TWO_COMMANDS;
 
-  // Another command after the request's: the TypeScript reads the first. Before it, an unknown
-  // command both refuse.
+  // A second command is refused. An unknown first command fails before reaching this case.
   if (line.startsWith("command=")) return beforeCommand ? undefined : TWO_COMMANDS;
 
   // git keeps the last object format named: sha256 before the head's sha1 is read.
@@ -500,7 +499,7 @@ function v2Row(c: Changed): string | undefined {
 
   if (c.change.endsWith("of 65,524 bytes")) return PKT_TOO_LONG;
 
-  // A flush alone, which the Rust answers with nothing, as no request at all; the TypeScript refuses both.
+  // A flush alone has no command to answer.
   if (c.base === "the end") {
     if (c.section === "pkt") return /^line \d+, a flush, as 0002$/.test(c.change) ? undefined : FLUSH_ALONE;
 
@@ -582,7 +581,7 @@ function v2Row(c: Changed): string | undefined {
 
   const prefix = c.text.slice("ref-prefix ".length, -1);
 
-  // A prefix of refs/heads/ and 0xff, which the TypeScript reads as the U+FFFD branch's.
+  // The prefix is matched byte for byte, including 0xff.
   if (c.change === "a prefix with 0xff") return prefix === "refs/heads/" ? PREFIX_FF : undefined;
 
   if (c.change === "a prefix of U+FFFD" || c.change === "a prefix after two spaces") return undefined;
@@ -602,7 +601,7 @@ function v2Row(c: Changed): string | undefined {
 
   const caps = capabilities(c.change);
 
-  // What a v0 want's id may be followed by, after a v2 want's: the TypeScript reads it into the id.
+  // A suffix after the 40 hex digits is ignored on a v2 want.
   if (want && caps !== undefined) return caps === "" ? undefined : WANT_AFTER;
 
   if (o === undefined) return undefined;
@@ -627,7 +626,7 @@ function v2Row(c: Changed): string | undefined {
     if (o.where === "space" || (o.where === "end" && o.what === "x")) return undefined;
   }
 
-  // git holds a line as a C string; the TypeScript, and the fetch's flags it reads, do not.
+  // Git ends the line at NUL, so bytes after it cannot affect a fetch flag.
   if (nul(o.what) && o.where === "end") return command === "ls-refs" ? LS_NUL : c.text === "no-progress\n" ? undefined : FETCH_NUL;
 
   if (TRIMMED.has(o.what) && (o.where === "end" || o.where === "start")) return command === "ls-refs" ? LS_SPACE : FETCH_SPACE;
@@ -635,7 +634,7 @@ function v2Row(c: Changed): string | undefined {
   return unknown;
 }
 
-/** What follows a v0 want's id that is read differently, on the first want (whose capabilities the TypeScript reads) and on a later one (whose, it does not). */
+/** Git reads v0 capabilities after the first want only. */
 const FIRST_WANT_CAPABILITIES = new Map([
   [" side-band-64k=1", CAPABILITY_VALUE],
   [" side-band-64k\tofs-delta", CAPABILITY_VALUE],
@@ -667,8 +666,7 @@ function v0Row(c: Changed): string | undefined {
   if (c.line === "end" && c.change !== "the last line dropped") return c.base === "a clone" ? AFTER_DONE : undefined;
 
   if (c.section === "pkt") {
-    // A flush as 0002 ends the section as the flush did; the TypeScript reads it as a line, and
-    // reads on, to a done (a clone's, a fetch's) it would not have read. A negotiation has none.
+    // A response-end packet terminates this section before a following done line.
     if (/^line \d+, a flush, as 0002$/.test(c.change)) return c.base === "a negotiation" ? undefined : V0_DELIM;
 
     // A clone's done cut short, or dropped: a negotiation of nothing.
@@ -711,7 +709,7 @@ function v0Row(c: Changed): string | undefined {
 
       if (!p.line.startsWith("want ")) return V0_SHALLOW;
 
-      // A want before the first, whose capabilities the TypeScript then does not read.
+      // An inserted want becomes first and takes the original want's capability slot.
       return first && !p.place && firstAsks ? LATER_WANT : undefined;
     }
 
@@ -749,7 +747,7 @@ function v0Row(c: Changed): string | undefined {
     return bare && !TRIMMED.has(o.what) ? V0_WANT_AFTER : undefined;
   }
 
-  // The negotiation: done ends it, and what follows done only the TypeScript reads.
+  // A done line ends negotiation and later lines are ignored.
   const done = p !== undefined && (p.line === "done\n" || p.line === "done");
 
   if (c.line === "flush") {

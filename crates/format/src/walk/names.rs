@@ -2,12 +2,11 @@
 //! them: a commit its tree and its parents, a tag the object it says, a tree each entry, a
 //! directory as a tree and a file or a link as a blob. A submodule's entry names a commit of
 //! another repository, so nothing here. An entry of a mode of no type git writes (`140000`,
-//! say), which git's tree walker reads as a submodule's, is met as a file, as grove's
-//! TypeScript keeps it: gc deletes less.
+//! say), is kept as a file so garbage collection cannot delete a legacy object it names.
 //!
 //! Each name is one the walk asks for (it reads what the caller says the object is) or one it
-//! only meets: a tree's file or link, which gc keeps and never reads, as grove's TypeScript
-//! (`pointsAt` in `packages/store/src/gc.ts`) keeps it. A tag's object is always asked for,
+//! only meets: a tree's file or link, which garbage collection keeps without reading its body.
+//! A tag's object is always asked for,
 //! whatever type the tag says: a tag that says `blob` of a tree would otherwise leave the
 //! tree's contents unmet.
 //!
@@ -125,9 +124,8 @@ fn tree(
         } else {
             // A file or a link; and a mode git does not write: one of no type, which git's
             // `canon_mode` reads as a submodule's, or a submodule's type bits in any other
-            // bytes than the six git writes ("160644", "0160000"). The TypeScript's `pointsAt`
-            // passes over "160000" alone and keeps each of these as a file: push refuses
-            // them, so only old stored data holds one, and kept it deletes less.
+            // bytes than the six git writes ("160644", "0160000"). Keep the object as
+            // a file. Only old stored data can contain those modes.
             (How::Meet, ObjectType::Blob)
         };
 

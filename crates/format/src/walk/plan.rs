@@ -1,10 +1,9 @@
-//! Which objects of a selection go as the delta they were stored as, and in what order, as
-//! `planPack` and `cutChains` in `packages/store/src/send.ts` choose. A delta is kept when its
+//! Which stored deltas a fetch can reuse and the order of its pack. A delta is kept when its
 //! base is sent too or, in a thin pack, the client has it; a chain past 50 links (git's
 //! `pack.depth`) is cut by sending its 51st link whole, counted from the bottom, a base the
 //! client has the first link; a loop of deltas by sending one link whole. Each object then
-//! comes after the bases in the pack below it, deepest first: for the same selection, the
-//! TypeScript's order. The plan is made once the last base is answered, so its counts are
+//! follows all its bases in the pack so the reader can resolve it at once. The plan is made
+//! once the last base is answered, so its counts are
 //! ready before the first entry ([`PlanStep`] says what each ask is).
 //!
 //! The plan borrows nothing. Once made it keeps 28 bytes an object (its id, its base's place,

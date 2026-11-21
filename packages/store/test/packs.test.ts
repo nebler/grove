@@ -31,7 +31,7 @@ describe("a pushed pack's bounds", () => {
     const zeros = deflateSync(Buffer.alloc(32 << 20));
     const r = await ingest(pack(Array.from({ length: 40 }, () => [entryHead(3, 32 << 20), zeros])));
 
-    // "the request inflates to over 1024 MiB" in the TypeScript's words, "the pack costs over 1024 MiB to read" in the Rust's.
+    // The same request budget covers the reader and the later graph check.
     assert.ok(r.error instanceof LimitError && /over 1024 MiB/.test(r.error.message), String(r.error));
     assert.equal(r.handed, 0);
   });
