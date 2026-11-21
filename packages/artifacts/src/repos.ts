@@ -48,7 +48,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS repos (name TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, description TEXT,
     default_branch TEXT NOT NULL, read_only INTEGER NOT NULL, source TEXT, source_id TEXT, branch_only INTEGER NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, last_push_at TEXT)`,
-  TOKENS_SCHEMA,
+  ...TOKENS_SCHEMA,
   "CREATE TABLE IF NOT EXISTS doomed (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
 ];
 

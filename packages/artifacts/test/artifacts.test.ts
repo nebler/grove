@@ -7,8 +7,23 @@ import { memorySql } from "grove-store/testing";
 import { ArtifactsError } from "../src/errors.js";
 import { createRepo, deleteRepo, finishDeletes, forkRepo } from "../src/flows.js";
 import { checkName, checkTtl, commitInput, createOpts, forkOpts, listOpts } from "../src/input.js";
+import { Namespace } from "../src/namespace.js";
 import { KEEP_ENDED_MS } from "../src/tokens.js";
 import { code, repoOf, setup, withSource } from "./fake-host.js";
+
+it("migrates existing and new token stores to an ordered repository lookup", async () => {
+  const sql = memorySql();
+  const ns = new Namespace(sql);
+  const plan = () => sql.execute<{ detail: string }>(
+    "EXPLAIN QUERY PLAN SELECT id, scope FROM tokens WHERE repo_id = ? ORDER BY created_at, id", "repo");
+
+  await ns.migrate();
+  assert.deepEqual((await plan()).map((row) => row.detail), ["SEARCH tokens USING INDEX tokens_repo_created (repo_id=?)"]);
+  await sql.execute("DROP INDEX tokens_repo_created");
+  assert.deepEqual((await plan()).map((row) => row.detail), ["SCAN tokens", "USE TEMP B-TREE FOR ORDER BY"]);
+  await ns.migrate();
+  assert.deepEqual((await plan()).map((row) => row.detail), ["SEARCH tokens USING INDEX tokens_repo_created (repo_id=?)"]);
+});
 
 describe("names and options", () => {
   it("takes Cloudflare's names and refuses others", () => {
