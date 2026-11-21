@@ -428,14 +428,11 @@ export class Repository {
    * Everything the refs reach, as a git bundle (format/bundle.ts): the refs, then one pack made by
    * `send`. What a fork past the host's depth clones. Its share is held as `send`'s is.
    */
-  async bundle(admitted?: Release): Promise<AsyncGenerator<Buffer>> {
-    let admit = admitted;
+  async bundle(): Promise<AsyncGenerator<Buffer>> {
+    const entering = this.#enter("fetch", "clone");
+    const admit = entering && await entering;
 
     try {
-      const entering = admit ? undefined : this.#enter("fetch", "clone");
-
-      if (entering) admit = await entering;
-
       const release = await this.#lock.share();
 
       try {
@@ -443,8 +440,7 @@ export class Repository {
         const refs = await d.refs();
         const head = bundleHead(refs);
         const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
-        const free = admit;
-        const releaseStream = free ? () => { release(); free(); } : release;
+        const releaseStream = admit ? () => { release(); admit(); } : release;
 
         return heldUntilRead(withHead(head, pack.chunks), releaseStream, this.#idleMs);
       } catch (e) {

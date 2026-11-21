@@ -1,7 +1,6 @@
 // One repository = one Rivet actor: a grove-store Repository on the actor's SQLite. Git's smart
 // HTTP is served from onRequest; the file API, Cloudflare's reads, refs and upkeep are actions;
 // every ref change is broadcast as `branchMoved`.
-import { randomUUID } from "node:crypto";
 import {
   type FileArgs, LIMITS, type ForkPolicy, type LogOpts, applyForkPolicy, checkHash, commitInput, fileArgs, forkPolicy, logOpts, readBlob, readCommit,
   readFile, readLog, readTree, refMoves,
@@ -77,7 +76,6 @@ export function repoRequestHandler(admission: Admission) {
   const fetchBytes = worstCase("fetch", LIMITS);
   const pushBytes = worstCase("push", LIMITS);
   const cloneBytes = fetchBytes + pushBytes;
-  const permits = new Map<string, () => void>();
   const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes), { cloneWaitMs: admission.cloneWaitMs });
   const repoFor = (c: RepoCtx) => repoOf(c, admission);
 
@@ -90,13 +88,9 @@ export function repoRequestHandler(admission: Admission) {
     // front door forwards git's paths alone.
     if (url.pathname.endsWith("/bundle")) {
       const repo = repoFor(c);
-      const nonce = req.headers.get("x-grove-clone-permit");
-      const permit = nonce !== null ? permits.get(nonce) : undefined;
-
-      if (nonce !== null && permit !== undefined) permits.delete(nonce);
 
       try {
-        return new Response(streamOf(await repo.bundle(permit)));
+        return new Response(streamOf(await repo.bundle()));
       } catch (e) {
         if (e instanceof BusyError) return new Response(e.message, { status: 503 });
 
@@ -112,26 +106,12 @@ export function repoRequestHandler(admission: Admission) {
       if (releaseGate === null) return new Response("server busy, try again", { status: 503 });
 
       try {
-        const split = await admission.enterSplit(fetchBytes, pushBytes, Math.max(0, deadline - Date.now()));
+        const releasePush = await admission.enter(pushBytes, Math.max(0, deadline - Date.now()));
 
-        if (split === null) return new Response("server busy, try again", { status: 503 });
-
-        const [releaseFetch, releasePush] = split;
-        const nonce = randomUUID();
-
-        permits.set(nonce, releaseFetch);
+        if (releasePush === null) return new Response("server busy, try again", { status: 503 });
 
         try {
-          let res: Response;
-
-          try {
-            res = await client.repo.get([ns, from]).fetch("/bundle", { headers: { "x-grove-clone-permit": nonce } });
-          } finally {
-            const unusedFetch = permits.get(nonce);
-
-            permits.delete(nonce);
-            unusedFetch?.();
-          }
+          const res = await client.repo.get([ns, from]).fetch("/bundle");
 
           if (res.status === 503) return new Response(await res.text(), { status: 503 });
 

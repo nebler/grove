@@ -251,75 +251,52 @@ describe("repo actor request handler clone admission", () => {
     assert.equal(admission.used, 0);
   });
 
-  it("rejects delayed or replayed clone permits instead of bypassing admission", async () => {
-    const fetchCost = worstCase("fetch", LIMITS);
-    const admission = new Admission(minBudget(LIMITS), { cloneWaitMs: 50 });
-    const handle = repoRequestHandler(admission);
-    const srcSql = memorySql();
+  for (const remote of [false, true]) {
+    it(`returns 503 when ordinary traffic fills the ${remote ? "remote" : "local"} source bundle's budget`, async () => {
+      const pushCost = worstCase("push", LIMITS);
+      const budget = minBudget(LIMITS);
+      const target = new Admission(budget, { cloneWaitMs: 50 });
+      const source = remote ? new Admission(budget, { cloneWaitMs: 50 }) : target;
+      const handleTarget = repoRequestHandler(target);
+      const handleSource = remote ? repoRequestHandler(source) : handleTarget;
+      const srcSql = memorySql();
+      const dstSql = memorySql();
 
-    await seedRepo(srcSql, "secret\n");
-    const srcCtx = makeRepoCtx("src", srcSql);
-    const dstSql = memorySql();
+      await seedRepo(srcSql, "hello clone\n");
+      await emptyRepo(dstSql);
 
-    await emptyRepo(dstSql);
-    const dstCtx = makeRepoCtx("dst", dstSql);
+      const src = makeRepoCtx("src", srcSql);
+      const dst = makeRepoCtx("dst", dstSql);
+      const busyBytes = remote ? budget : budget - pushCost;
+      const held = await source.enter(busyBytes);
 
-    // 1. Capture outgoing headers from a clone whose source fetch fails, then deliver a delayed /bundle.
-    let captured: Headers | null = null;
+      assert.ok(held);
 
-    const interceptFail = makeClient((_key, _path, init) => {
-      captured = new Headers(init?.headers);
+      let calls = 0;
 
-      return Promise.reject(new Error("transport dropped"));
+      const client = makeClient((_key, path, init) => {
+        calls++;
+
+        return handleSource(src, new Request(`http://actor${path}`, init), client);
+      });
+
+      try {
+        const response = await handleTarget(dst, new Request("http://actor/clone?from=src"), client);
+
+        assert.equal(response.status, 503);
+        assert.equal(calls, 1, "the target's push fits and the source independently refuses the bundle");
+        assert.equal(source.used, busyBytes);
+        assert.equal(await new Repository(dstSql, { limits: LIMITS }).resolve("main"), null);
+      } finally {
+        held();
+      }
+
+      assert.equal(source.used, 0);
+      assert.equal(target.used, 0);
     });
+  }
 
-    await assert.rejects(handle(dstCtx, new Request("http://actor/clone?from=src"), interceptFail), /transport dropped/);
-    assert.equal(admission.used, 0);
-    assert.ok(captured !== null);
-
-    // While budget is full, the delayed /bundle with the captured permit must be refused (503).
-    const held = await admission.enter(admission.budget, 100);
-
-    assert.ok(held);
-
-    const delayedFull = await handle(srcCtx, new Request("http://actor/bundle", { headers: captured }), interceptFail);
-
-    assert.equal(delayedFull.status, 503);
-    held();
-    assert.equal(admission.used, 0);
-
-    // With room available, the delayed /bundle must reserve fetchCost for itself instead of running at used === 0.
-    const delayedOpen = await handle(srcCtx, new Request("http://actor/bundle", { headers: captured }), interceptFail);
-
-    assert.equal(delayedOpen.status, 200);
-    assert.equal(admission.used, fetchCost);
-    await delayedOpen.body?.cancel();
-    assert.equal(admission.used, 0);
-
-    // 2. A permit already consumed by a succeeding same-process clone cannot be replayed.
-    let usedHeaders: Headers | null = null;
-
-    const interceptPass = makeClient((_key, path, init) => {
-      usedHeaders = new Headers(init?.headers);
-
-      return handle(srcCtx, new Request(`http://actor${path}`, init), interceptPass);
-    });
-
-    const okRes = await handle(dstCtx, new Request("http://actor/clone?from=src"), interceptPass);
-
-    assert.equal(okRes.status, 204);
-    assert.equal(admission.used, 0);
-    assert.ok(usedHeaders !== null);
-
-    const replayed = await handle(srcCtx, new Request("http://actor/bundle", { headers: usedHeaders }), interceptPass);
-
-    assert.equal(replayed.status, 200);
-    assert.equal(admission.used, fetchCost);
-    await replayed.body?.cancel();
-    assert.equal(admission.used, 0);
-  });
-
-  it("allows two separate processes at the minimum budget to clone from each other concurrently without deadlocking or holding unused fetch shares", async () => {
+  it("allows two separate processes at the minimum budget to clone from each other concurrently with a push share at each target", { timeout: 3000 }, async () => {
     const budget = minBudget(LIMITS);
     const pushCost = worstCase("push", LIMITS);
     const admissionA = new Admission(budget, { cloneWaitMs: 1000 });
@@ -355,12 +332,14 @@ describe("repo actor request handler clone admission", () => {
     };
 
     const clientA = makeClient(async (_key, path, init) => {
+      assert.equal(admissionA.used, pushCost);
       await waitBoth();
 
       return handleB(srcBCtx, new Request(`http://actor${path}`, init), clientB);
     });
 
     const clientB = makeClient(async (_key, path, init) => {
+      assert.equal(admissionB.used, pushCost);
       await waitBoth();
 
       return handleA(srcACtx, new Request(`http://actor${path}`, init), clientA);
@@ -378,7 +357,7 @@ describe("repo actor request handler clone admission", () => {
     assert.equal(admissionA.used, 0);
     assert.equal(admissionB.used, 0);
 
-    // Single cross-process clone: once the remote /bundle answers, target holds only pushCost (not fetch + push).
+    // The target still holds its push share while it reads the remote bundle.
     const dstA2Sql = memorySql();
 
     await emptyRepo(dstA2Sql);
@@ -416,7 +395,7 @@ describe("repo actor request handler clone admission", () => {
     const resA2 = await handleA(dstA2Ctx, new Request("http://actor/clone?from=src-b"), observeClientA);
 
     assert.equal(resA2.status, 204);
-    assert.equal(usedOnADuringRemoteUnbundle, pushCost, "target must release its unused fetch share once the remote /bundle answers");
+    assert.equal(usedOnADuringRemoteUnbundle, pushCost);
     assert.equal(admissionA.used, 0);
     assert.equal(admissionB.used, 0);
   });

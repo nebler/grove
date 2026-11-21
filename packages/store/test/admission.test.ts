@@ -1028,42 +1028,6 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
   });
 
-  it("reserves split shares atomically in FIFO order and releases each share independently and idempotently", async () => {
-    const admission = new Admission(100);
-    const held = await admission.enter(40, 50);
-
-    assert.ok(held);
-    assert.equal(await admission.enterSplit(60, 50, 20), null);
-
-    const waiting = admission.enterSplit(30, 50, 500);
-    const behind = admission.enter(30, 500);
-
-    await pause(10);
-    assert.equal(admission.used, 40);
-
-    held();
-    const split = await waiting;
-
-    assert.ok(split !== null);
-    const [first, second] = split;
-
-    assert.equal(admission.used, 80);
-
-    first();
-    first();
-    const relBehind = await behind;
-
-    assert.ok(relBehind !== null);
-    assert.equal(admission.used, 80);
-
-    second();
-    second();
-    assert.equal(admission.used, 30);
-
-    relBehind();
-    assert.equal(admission.used, 0);
-  });
-
   it("refuses file writes, clone operations, and defers gc when budget is full; no budget preserves lock ordering", async () => {
     const budget = worstCase("push", TEST_LIMITS) + worstCase("gc", TEST_LIMITS);
     const admission = new Admission(budget, { requestWaitMs: 25, cloneWaitMs: 25, gcWaitMs: 25 });
