@@ -151,11 +151,14 @@ export class Repository {
 
   /**
    * Creates the tables and sets a new repository's settings. Safe to repeat: settings already there
-   * stay. A default branch that is no branch name is refused (InputError), as a commit's is: HEAD
-   * would name a ref no move can make, and one not well-formed, through SQLite, the U+FFFD one.
+   * stay. A new HEAD must name a branch. A copy may inherit any valid ref from its source's settings.
    */
-  async init(opts: { defaultBranch: string; readOnly?: boolean }): Promise<void> {
-    branchRef(opts.defaultBranch);
+  async init(opts: { defaultBranch: string; readOnly?: boolean; inheritedDefault?: boolean }): Promise<void> {
+    if (opts.inheritedDefault === true) {
+      if (!validRefName(fullRef(opts.defaultBranch))) throw new InputError("invalid inherited HEAD");
+    } else {
+      branchRef(opts.defaultBranch);
+    }
 
     return this.#shared(async () => {
       const d = this.#unmetered();
@@ -243,6 +246,11 @@ export class Repository {
 
     return this.#request(callMeter(), async (d) => {
       const { defaultBranch } = await checkWritable(d);
+
+      if (c.branch === undefined && !fullRef(defaultBranch).startsWith("refs/heads/")) {
+        throw new InputError("HEAD does not name a branch; specify a branch to commit to");
+      }
+
       const branch = branchRef(c.branch ?? defaultBranch);
 
       const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));

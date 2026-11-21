@@ -61,7 +61,7 @@ export class FakeHost implements RepoHost {
     return r;
   }
 
-  async init(id: string, opts: { defaultBranch: string; readOnly: boolean }) {
+  async init(id: string, opts: Parameters<RepoHost["init"]>[1]) {
     await this.#at("init");
 
     const r = this.repos.get(id) ?? new Repository(memorySql(), { limits: this.limits });
@@ -78,7 +78,7 @@ export class FakeHost implements RepoHost {
 
     const target = new Repository(memorySql(), { limits: this.limits });
 
-    await target.init({ defaultBranch: (await this.repo(from).settings()).defaultBranch });
+    await target.init({ defaultBranch: (await this.repo(from).settings()).defaultBranch, inheritedDefault: true });
     this.repos.set(to, target);
     await target.unbundle(await this.repo(from).bundle());
     this.depth.set(to, (this.depth.get(from) ?? 0) + 1);
