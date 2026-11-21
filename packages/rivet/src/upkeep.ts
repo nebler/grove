@@ -21,8 +21,8 @@ export interface BranchMoved {
 
 /** The part of an actor's context these helpers use. */
 export interface UpkeepCtx {
-  state: { gcAt: number };
-  schedule: { after(ms: number, action: string): Promise<string> };
+  state: { gcAt: number; gcId?: string };
+  schedule: { after(ms: number, action: string): Promise<string>; cancel(id: string): Promise<boolean> };
   broadcast(name: "branchMoved", event: BranchMoved): void;
 }
 
@@ -34,8 +34,12 @@ export function announce(c: UpkeepCtx, moved: RefChange[]) {
 async function scheduleGc(c: UpkeepCtx, ms: number) {
   if (c.state.gcAt > Date.now() && c.state.gcAt <= Date.now() + ms) return;
 
-  await c.schedule.after(ms, "gc");
+  const prior = c.state.gcId;
+
+  c.state.gcId = await c.schedule.after(ms, "gc");
   c.state.gcAt = Date.now() + ms;
+
+  if (prior !== undefined) await c.schedule.cancel(prior);
 }
 
 /** After a write, and on wake: a gc if the repository says one is needed (Repository.needsGc). Safe to repeat. */
@@ -45,7 +49,12 @@ export async function gcIfNeeded(c: UpkeepCtx, repo: Repository, ms = GC_DELAY_M
 
 /** The scheduled gc: deletes objects no ref reaches, or tries again later if requests kept it waiting. */
 export async function runGc(c: UpkeepCtx, repo: Repository): Promise<GcOutcome> {
+  const prior = c.state.gcId;
+
   c.state.gcAt = 0;
+  delete c.state.gcId;
+
+  if (prior !== undefined) await c.schedule.cancel(prior);
 
   const result = await repo.gc();
 
