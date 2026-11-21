@@ -29,7 +29,7 @@ mod tags;
 pub use table::Known;
 
 use super::names::{self, How, Name};
-use super::plan::{self, Plan};
+use super::plan::{Plan, SendPlace};
 use super::{Budget, Found, Limits, Read, Scope, WalkError};
 use crate::object::{self, Link, ObjectError, ObjectId, ObjectType};
 use table::{
@@ -353,22 +353,17 @@ impl Select {
         } = self;
         let (mut ids, flags, mut places, work) = graph.into_parts();
 
-        // Each rank's slot becomes its place in what is sent, or whether the client has it.
         for (place, &f) in places.iter_mut().zip(&flags) {
-            *place = if !f.has(KNOWN) {
-                plan::NOT_SENT
+            *place = if f.has(KNOWN) {
+                SendPlace::ClientHas
             } else {
-                plan::KNOWN_ONLY
-            };
+                SendPlace::NotSent
+            }
+            .packed();
         }
 
         for (at, id) in list.iter().enumerate() {
-            let at = u32::try_from(at)
-                .ok()
-                .filter(|&p| p < plan::KNOWN_ONLY)
-                .ok_or(WalkError::TooLarge {
-                    max: ids.budget().max(),
-                })?;
+            let at = SendPlace::sent(at, ids.budget().max())?.packed();
             let rank = ids
                 .get(id)
                 .ok_or(WalkError::Invariant("an id sent and not held"))?;

@@ -18,25 +18,95 @@ use crate::object::ObjectId;
 /// The longest chain of deltas sent, as `MAX_DEPTH` in send.ts and git's `pack.depth`.
 const MAX_DEPTH: u8 = 50;
 
-/// An id's place in what is sent, from [`super::Select::plan`]: below [`KNOWN_ONLY`], or one
-/// of these two.
-pub(super) const NOT_SENT: u32 = u32::MAX;
-/// Not sent, and the client has it.
-pub(super) const KNOWN_ONLY: u32 = u32::MAX - 1;
+/// Where an id of the selection is in what is sent, as [`super::Select::plan`] hands it over by
+/// rank, each packed in a `u32` ([`SendPlace::packed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendPlace {
+    Sent(u32),
+    NotSent,
+    ClientHas,
+}
 
-/// A place's base: the base's place, or one of these two.
-const WHOLE: u32 = u32::MAX;
-/// A delta on an object the client has, whose id is in `thin`.
-const THIN: u32 = u32::MAX - 1;
+impl SendPlace {
+    const NOT_SENT: u32 = u32::MAX;
+    const CLIENT_HAS: u32 = u32::MAX - 1;
+
+    /// The place `at` in what is sent; one a `u32` cannot hold beside the two others is past
+    /// the walk's limit (`max`).
+    pub(super) fn sent(at: usize, max: usize) -> Result<Self, WalkError> {
+        u32::try_from(at)
+            .ok()
+            .filter(|&at| at < Self::CLIENT_HAS)
+            .map(Self::Sent)
+            .ok_or(WalkError::TooLarge { max })
+    }
+
+    pub(super) fn packed(self) -> u32 {
+        match self {
+            Self::Sent(at) => at,
+            Self::NotSent => Self::NOT_SENT,
+            Self::ClientHas => Self::CLIENT_HAS,
+        }
+    }
+
+    fn unpacked(packed: u32) -> Self {
+        match packed {
+            Self::NOT_SENT => Self::NotSent,
+            Self::CLIENT_HAS => Self::ClientHas,
+            at => Self::Sent(at),
+        }
+    }
+}
+
+/// How a place goes in the pack, in four bytes: whole, as a delta on a base the client has
+/// (whose id is in `thin`), or as a delta on the object at another place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedBase(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseOf {
+    Whole,
+    Thin,
+    Place(u32),
+}
+
+impl PackedBase {
+    const WHOLE: Self = Self(u32::MAX);
+    const THIN: Self = Self(u32::MAX - 1);
+
+    /// A delta on the place `base`, which is a place in what is sent, and so below both.
+    fn on_place(base: u32) -> Self {
+        Self(base)
+    }
+
+    fn get(self) -> BaseOf {
+        match self {
+            Self::WHOLE => BaseOf::Whole,
+            Self::THIN => BaseOf::Thin,
+            Self(place) => BaseOf::Place(place),
+        }
+    }
+}
+
+/// A delta on a base the client has: the delta's place, and the base's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThinBase {
+    place: u32,
+    base: ObjectId,
+}
 
 /// A place's mark while bases are asked for.
 const UNASKED: u8 = 0;
 const ASKED: u8 = 1;
 const ANSWERED: u8 = 2;
 
-/// A depth not known yet, and a link of the chain being followed.
-const UNSET: u8 = u8::MAX;
+/// A place's depth while chains are cut: a number of links, or one of these two.
+const DEPTH_UNKNOWN: u8 = u8::MAX;
 const ON_CHAIN: u8 = u8::MAX - 1;
+
+/// A place's mark while the order is made.
+const NOT_PLACED: u8 = 0;
+const PLACED: u8 = 1;
 
 /// The plan of a fetch's pack. It owns everything it holds.
 pub struct Plan {
@@ -53,17 +123,16 @@ enum State {
 /// Asking for the bases.
 struct Asking {
     thin_pack: bool,
-    /// The selection's ids, and each one's place in `list` (or [`NOT_SENT`], [`KNOWN_ONLY`]),
-    /// by rank.
+    /// The selection's ids, and each one's [`SendPlace`] in `list`, packed, by rank.
     ids: IdMap,
     places: Vec<u32>,
     list: Vec<ObjectId>,
     /// Each place's base, and the bases the client has, as `(place, id)`.
-    bases: Vec<u32>,
-    thin: Vec<(u32, ObjectId)>,
+    bases: Vec<PackedBase>,
+    thin: Vec<ThinBase>,
     marks: Vec<u8>,
     handed: usize,
-    out: usize,
+    unanswered: usize,
     answered: usize,
 }
 
@@ -71,9 +140,9 @@ struct Asking {
 struct Made {
     budget: Budget,
     list: Vec<ObjectId>,
-    bases: Vec<u32>,
+    bases: Vec<PackedBase>,
     /// Sorted by place.
-    thin: Vec<(u32, ObjectId)>,
+    thin: Vec<ThinBase>,
     /// The places, in the pack's order.
     order: Vec<u32>,
     handed: usize,
@@ -130,7 +199,7 @@ impl Plan {
                 thin: Vec::new(),
                 marks,
                 handed: 0,
-                out: 0,
+                unanswered: 0,
                 answered: 0,
             }),
             work,
@@ -142,7 +211,7 @@ impl Plan {
         let len = asking.list.len();
 
         asking.ids.budget().reserve_exact(&mut asking.bases, len)?;
-        asking.bases.resize(len, WHOLE);
+        asking.bases.resize(len, PackedBase::WHOLE);
 
         if len == 0 {
             plan.make()?;
@@ -168,13 +237,13 @@ impl Plan {
         match (taken?, &self.state) {
             (Next::Wait, _) => Ok(PlanStep::Wait),
             (Next::Done, _) => Ok(PlanStep::Done),
-            (Next::Bases(start, end), State::Asking(a)) => a
+            (Next::Bases { start, end }, State::Asking(a)) => a
                 .list
                 .get(start..end)
                 .map(PlanStep::Bases)
                 .ok_or(WalkError::Invariant("bases handed out past the end")),
             (Next::Send, State::Made(m)) => Ok(PlanStep::Send(&m.entries)),
-            (Next::Bases(..) | Next::Send, _) => {
+            (Next::Bases { .. } | Next::Send, _) => {
                 Err(WalkError::Invariant("a step of another state"))
             }
         }
@@ -275,10 +344,10 @@ impl Plan {
                 }
 
                 a.handed = end;
-                a.out = a.out.checked_add(count).ok_or(broken)?;
+                a.unanswered = a.unanswered.checked_add(count).ok_or(broken)?;
                 count_work(&mut self.work, count)?;
 
-                Ok(Next::Bases(start, end))
+                Ok(Next::Bases { start, end })
             }
             State::Made(m) => {
                 let count = m.order.len().checked_sub(m.handed).ok_or(broken)?.min(most);
@@ -322,8 +391,8 @@ impl Plan {
         }
 
         *mark = ANSWERED;
-        a.out = a
-            .out
+        a.unanswered = a
+            .unanswered
             .checked_sub(1)
             .ok_or(WalkError::Invariant("more answers than ids out"))?;
         a.answered = a
@@ -339,14 +408,14 @@ impl Plan {
                     .ok()
                     .and_then(|r| a.places.get(r).copied())
             });
-            let kept = match held {
-                Some(KNOWN_ONLY) if a.thin_pack => {
+            let kept = match held.map(SendPlace::unpacked) {
+                Some(SendPlace::ClientHas) if a.thin_pack => {
                     a.ids.budget().reserve(&mut a.thin, 1)?;
-                    a.thin.push((place, b));
-                    THIN
+                    a.thin.push(ThinBase { place, base: b });
+                    PackedBase::THIN
                 }
-                Some(base_place) if base_place < KNOWN_ONLY => base_place,
-                Some(_) | None => WHOLE,
+                Some(SendPlace::Sent(base_place)) => PackedBase::on_place(base_place),
+                Some(SendPlace::ClientHas | SendPlace::NotSent) | None => PackedBase::WHOLE,
             };
 
             *a.bases
@@ -380,10 +449,9 @@ impl Plan {
 
         budget.free(places)?;
 
-        // The marks become each place's depth, then whether it is placed.
         let mut depths = marks;
 
-        depths.fill(UNSET);
+        depths.fill(DEPTH_UNKNOWN);
 
         let mut chain = Vec::new();
 
@@ -408,9 +476,9 @@ impl Plan {
         )?;
         budget.free(chain)?;
         budget.free(depths)?;
-        thin.sort_unstable_by_key(|&(place, _)| place);
+        thin.sort_unstable_by_key(|thin| thin.place);
 
-        let deltas = bases.iter().filter(|&&b| b != WHOLE).count();
+        let deltas = bases.iter().filter(|&&b| b != PackedBase::WHOLE).count();
 
         self.state = State::Made(Made {
             budget,
@@ -429,7 +497,7 @@ impl Plan {
 
 /// What a step hands out, before it is borrowed from the plan.
 enum Next {
-    Bases(usize, usize),
+    Bases { start: usize, end: usize },
     Wait,
     Send,
     Done,
@@ -442,21 +510,22 @@ impl Made {
             .list
             .get(at)
             .ok_or(WalkError::Invariant("a place past the list"))?;
-        let base = match *self
+        let base = match self
             .bases
             .get(at)
             .ok_or(WalkError::Invariant("a place with no base"))?
+            .get()
         {
-            WHOLE => None,
-            THIN => {
+            BaseOf::Whole => None,
+            BaseOf::Thin => {
                 let found = self
                     .thin
-                    .binary_search_by_key(&place, |&(p, _)| p)
+                    .binary_search_by_key(&place, |thin| thin.place)
                     .map_err(|_| WalkError::Invariant("a thin delta with no base"))?;
 
-                self.thin.get(found).map(|&(_, base)| base)
+                self.thin.get(found).map(|thin| thin.base)
             }
-            base => Some(
+            BaseOf::Place(base) => Some(
                 *self
                     .list
                     .get(index(base)?)
@@ -472,7 +541,7 @@ impl Made {
 /// each place is visited at most once, even if several deltas share a base.
 fn cut_chains(
     budget: &mut Budget,
-    bases: &mut [u32],
+    bases: &mut [PackedBase],
     depths: &mut [u8],
     chain: &mut Vec<u32>,
     work: &mut u64,
@@ -487,28 +556,27 @@ fn cut_chains(
         loop {
             let at = index(cur)?;
 
-            if *depths.get(at).ok_or(broken)? != UNSET {
+            if *depths.get(at).ok_or(broken)? != DEPTH_UNKNOWN {
                 break;
             }
 
             count_work(work, 1)?;
 
-            let base = *bases.get(at).ok_or(broken)?;
             let depth = depths.get_mut(at).ok_or(broken)?;
-
-            if base == WHOLE {
-                *depth = 0;
-                break;
-            }
-
-            // A base the client has is the first link.
-            if base == THIN {
-                *depth = 1;
-                break;
-            }
+            let base = match bases.get(at).ok_or(broken)?.get() {
+                BaseOf::Whole => {
+                    *depth = 0;
+                    break;
+                }
+                BaseOf::Thin => {
+                    *depth = 1;
+                    break;
+                }
+                BaseOf::Place(base) => base,
+            };
 
             if base == cur || *depths.get(index(base)?).ok_or(broken)? == ON_CHAIN {
-                *bases.get_mut(at).ok_or(broken)? = WHOLE;
+                *bases.get_mut(at).ok_or(broken)? = PackedBase::WHOLE;
                 *depths.get_mut(at).ok_or(broken)? = 0;
                 break;
             }
@@ -519,10 +587,11 @@ fn cut_chains(
             cur = base;
         }
 
-        // From the bottom up: each link one deeper than its base, or cut past the most.
         for &link in chain.iter().rev() {
             let at = index(link)?;
-            let base = *bases.get(at).ok_or(broken)?;
+            let BaseOf::Place(base) = bases.get(at).ok_or(broken)?.get() else {
+                return Err(broken);
+            };
             let below = *depths.get(index(base)?).ok_or(broken)?;
             let depth = below
                 .checked_add(1)
@@ -530,7 +599,7 @@ fn cut_chains(
                 .ok_or(WalkError::Invariant("a depth past the most"))?;
 
             if depth > MAX_DEPTH {
-                *bases.get_mut(at).ok_or(broken)? = WHOLE;
+                *bases.get_mut(at).ok_or(broken)? = PackedBase::WHOLE;
                 *depths.get_mut(at).ok_or(broken)? = 0;
             } else {
                 *depths.get_mut(at).ok_or(broken)? = depth;
@@ -545,7 +614,7 @@ fn cut_chains(
 /// doubles as the placed flags. A chain left over after cutting must end within the entry count.
 fn place_all(
     budget: &mut Budget,
-    bases: &[u32],
+    bases: &[PackedBase],
     placed: &mut [u8],
     chain: &mut Vec<u32>,
     order: &mut Vec<u32>,
@@ -553,7 +622,7 @@ fn place_all(
 ) -> Result<(), WalkError> {
     let broken = WalkError::Invariant("a place past the plan");
 
-    placed.fill(0);
+    placed.fill(NOT_PLACED);
 
     for start in 0..bases.len() {
         let mut cur = Some(u32::try_from(start).map_err(|_| broken)?);
@@ -563,7 +632,7 @@ fn place_all(
         while let Some(place) = cur {
             let at = index(place)?;
 
-            if *placed.get(at).ok_or(broken)? != 0 {
+            if *placed.get(at).ok_or(broken)? == PLACED {
                 break;
             }
 
@@ -575,14 +644,14 @@ fn place_all(
             budget.reserve(chain, 1)?;
             chain.push(place);
 
-            cur = match *bases.get(at).ok_or(broken)? {
-                WHOLE | THIN => None,
-                base => Some(base),
+            cur = match bases.get(at).ok_or(broken)?.get() {
+                BaseOf::Whole | BaseOf::Thin => None,
+                BaseOf::Place(base) => Some(base),
             };
         }
 
         for &place in chain.iter().rev() {
-            *placed.get_mut(index(place)?).ok_or(broken)? = 1;
+            *placed.get_mut(index(place)?).ok_or(broken)? = PLACED;
 
             // Room for every place was had: each is placed once.
             if order.len() >= order.capacity() {
@@ -600,7 +669,10 @@ fn place_all(
 fn place_of(ids: &IdMap, places: &[u32], id: &ObjectId) -> Option<u32> {
     let rank = usize::try_from(ids.get(id)?).ok()?;
 
-    places.get(rank).copied().filter(|&p| p < KNOWN_ONLY)
+    match SendPlace::unpacked(*places.get(rank)?) {
+        SendPlace::Sent(at) => Some(at),
+        SendPlace::NotSent | SendPlace::ClientHas => None,
+    }
 }
 
 fn index(n: u32) -> Result<usize, WalkError> {
