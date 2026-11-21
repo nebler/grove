@@ -48,9 +48,10 @@ export async function migrate(d: Db) {
 
 /**
  * Fills the parents index of a repository made before it. Such a repository still has the
- * trigger older code filled quarantine with, and the trigger is dropped only once the index is
- * whole: its presence is how a start knows to fill (a fill a crash stopped is done again) without
- * reading a row, which would page the tables in through a fork's whole chain.
+ * trigger older code filled quarantine with, and the trigger is dropped only once the fill is
+ * done (it skips a commit whose parent lines cannot be read): its presence is how a start knows
+ * to fill (a fill a crash stopped is done again) without reading a row, which would page the
+ * tables in through a fork's whole chain.
  */
 async function indexParents(d: Db) {
   if (!(await d.hasTrigger("quarantine_new"))) return;

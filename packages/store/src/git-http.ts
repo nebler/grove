@@ -402,8 +402,9 @@ function refStatus(name: Uint8Array, reason?: string): Buffer {
 
   // The largest command leaves 65,437 bytes for the name after its length and two ids with
   // spaces. A 65,516-byte status with "ng ", a space and a newline still has 74 reason bytes.
+  // Never below zero: a negative end would cut the reason from its other side.
   const detail = Buffer.from(statusReason(reason));
-  let end = Math.min(detail.length, MAX_STATUS_BYTES - safe.length - 5);
+  let end = Math.max(0, Math.min(detail.length, MAX_STATUS_BYTES - safe.length - 5));
 
   while (end > 0 && ((detail[end] ?? 0) & 0xc0) === 0x80) end--;
 

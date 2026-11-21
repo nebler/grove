@@ -417,8 +417,10 @@ export class Db {
 
 /**
  * Indexes each commit's parents, so a history is walked in one query (`ancestors`). A root
- * commit's one row names '', so every commit has a row. The index only says which commits to
- * read: a walk still reads each commit it sends and follows the parents the commit names.
+ * commit's one row names '', so every commit a move publishes has a row. Commits published
+ * another way have none (gc.ts, and an old commit the fill in storage.ts skips), which is safe:
+ * the index only says which commits to read, and a walk still reads each commit it sends and
+ * follows the parents the commit names.
  */
 export async function putParents(d: Db, rows: [string, string][]): Promise<void> {
   if (rows.length) await d.run(`INSERT OR IGNORE INTO parents (oid, parent) VALUES ${rows.map(() => "(?, ?)").join(",")}`, ...rows.flat());

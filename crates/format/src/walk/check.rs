@@ -750,8 +750,7 @@ impl Check {
     /// hand out (handed out, or passed over as handed out already), each answer, each name
     /// read, each special file a tree names, each special answer, each object and each name
     /// settled, each object listed or passed over while [`Check::checked`] is found, and each
-    /// parent row resolved. It
-    /// grows with the objects and names, not the paths.
+    /// parent row resolved. It grows with the objects and names, not the paths.
     pub fn work(&self) -> u64 {
         self.work
     }

@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { PushedObjects } from "../src/connected.js";
 import { Db } from "../src/db.js";
 import { addon, checksOf, hashObject } from "../src/format/addon.js";
-import { type Check, type NewCheck, type NewChecks, rustChecks } from "../src/format/checked.js";
+import { CHECK_BYTES, type Check, type NewCheck, type NewChecks, rustChecks } from "../src/format/checked.js";
 import { type ObjectType, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { compress } from "../src/format/zlib.js";
 import type { Allowance } from "../src/meter.js";
@@ -425,19 +425,32 @@ describe("a push's check", () => {
 });
 
 describe("the check past its memory", () => {
+  // The 64-parent cases are the same refusals at a small limit. The full-size ones are the inputs
+  // that matter: a commit as large as a file may be, at the limits a repository runs with, where
+  // reading the parents in JavaScript would cost hundreds of MiB of heap.
+  const FULL = 32 << 20;
+  const over = `the walk would hold over ${CHECK_BYTES} bytes`;
+
   for (const example of [
-    { name: "malformed parents are refused before indexing", parents: "malformed", budget: 4096, reason: "commit <id>: bad parent line" },
-    { name: "repeated parents over the walk budget are refused before indexing", parents: "repeated", budget: 1024, reason: "the walk would hold over 1024 bytes" },
-    { name: "distinct parents over the walk budget are refused before indexing", parents: "distinct", budget: 1024, reason: "the walk would hold over 1024 bytes" },
-    { name: "repeated parents within the walk budget produce one row", parents: "repeated", budget: 16_384, reason: null },
+    { name: "malformed parents are refused before indexing", parents: "malformed", count: 64, budget: 4096, reason: "commit <id>: bad parent line" },
+    { name: "repeated parents over the walk budget are refused before indexing", parents: "repeated", count: 64, budget: 1024, reason: "the walk would hold over 1024 bytes" },
+    { name: "distinct parents over the walk budget are refused before indexing", parents: "distinct", count: 64, budget: 1024, reason: "the walk would hold over 1024 bytes" },
+    { name: "repeated parents within the walk budget produce one row", parents: "repeated", count: 64, budget: 16_384, reason: null },
+    { name: "a 32 MiB commit of malformed parents is refused before indexing", parents: "malformed", count: Math.floor(FULL / "parent invalid\n".length), budget: CHECK_BYTES, reason: "commit <id>: bad parent line" },
+    { name: "a 32 MiB commit of one parent repeated is refused before indexing", parents: "repeated", count: Math.floor(FULL / 48), budget: CHECK_BYTES, reason: over },
+    { name: "a 32 MiB commit of distinct parents is refused before indexing", parents: "absent", count: Math.floor(FULL / 48), budget: CHECK_BYTES, reason: over },
+    { name: "100,000 copies of one parent produce one row", parents: "repeated", count: 100_000, budget: CHECK_BYTES, reason: null },
   ]) {
     it(example.name, async () => {
       const o = new Objects();
       const tree = o.tree([], "out");
       const parent = o.commit(tree, [], "out");
 
-      const parents = Array.from({ length: 64 }, (_, i) => {
+      const parents = Array.from({ length: example.count }, (_, i) => {
         if (example.parents === "distinct") return o.commit(tree, [], "out", `parent ${i}\n`);
+
+        // Ids of the right shape that name nothing: 700,000 stored commits would be the test's cost, not the check's.
+        if (example.parents === "absent") return i.toString(16).padStart(40, "0");
 
         return example.parents === "malformed" ? "invalid" : parent;
       });
