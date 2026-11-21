@@ -2,10 +2,11 @@
 //! calls: [`PackIngest`], and the second catch, `guarded`, which throws a reader away.
 
 use super::StdResult;
-use super::bytes::{bytes, read};
+use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Called, Failed, Held, Kept, Refusal, State};
 use super::values::{index, js_number, js_size, key, kind_of, whole};
+use super::walk::ID_HEX_LEN;
 use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, Error, JsNumber, JsObject, JsString, JsTypedArray, Result};
@@ -62,7 +63,7 @@ impl PackIngest {
     pub fn new(env: Env, limits: PackLimits, pack: JsTypedArray) -> Result<Self> {
         unwound(env, || {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
-            let ingest = read(pack, |pack| Ingest::new(pack, limits))?;
+            let ingest = with_borrowed_bytes(pack, |pack| Ingest::new(pack, limits))?;
             Ok(Self {
                 charged: Cell::new(ingest.charged()),
                 kept: Kept::new(env, ingest)?,
@@ -81,17 +82,17 @@ impl PackIngest {
                 .map_err(|e| thrown(env, &e))?;
             // Held to the end: JavaScript that runs as the batch is made, and calls this reader,
             // finds it taken.
-            let mut state = self.kept.entered(env)?;
-            let called = read(pack, |pack| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(pack, |pack| {
                 self.run(&mut state, |ingest| {
                     core_step(ingest, pack, budget)
                         .map_err(Refusal::Pack)
                         .map_err(Failed::<Infallible>::Refused)
                 })
             })?;
-            let batch = self.kept.answer_of(env, &mut state, called)?;
+            let batch = self.kept.finish_call(env, &mut state, called)?;
 
-            js_batch(env, batch).map_err(|e| self.kept.lost(env, &mut state, e))
+            js_batch(env, batch).map_err(|e| self.kept.poison_on_lost_output(env, &mut state, e))
         })
     }
 
@@ -103,9 +104,9 @@ impl PackIngest {
             let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
             // Taken before the bytes are, so that a busy reader's error is made with no borrow
             // of them, and held to the end, as in `call`.
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             // The core copies what it keeps; its error is made a JavaScript `Error` after.
-            let called = read(data, |data| {
+            let called = with_borrowed_bytes(data, |data| {
                 self.run(&mut state, |ingest| {
                     ingest
                         .give_base(kind, data)
@@ -114,7 +115,7 @@ impl PackIngest {
                 })
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -138,7 +139,7 @@ impl PackIngest {
     #[napi]
     pub fn charged(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let _entered = self.kept.entered_read(env)?;
+            let _entered = self.kept.borrow_or_busy(env)?;
             let charged = js_number(self.charged.get(), "charged").map_err(|e| thrown(env, &e))?;
 
             env.create_double(charged)
@@ -150,7 +151,7 @@ impl PackIngest {
     #[napi]
     pub fn peak_base_bytes(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let peak = self
                 .kept
                 .call(env, &mut state, |ingest| Ok(ingest.peak_base_bytes()))?;
@@ -175,10 +176,10 @@ impl PackIngest {
     ) -> Result<T> {
         // Held to the end: JavaScript that runs below (as the batch or an error is made) and
         // calls this reader finds it taken.
-        let mut state = self.kept.entered(env)?;
+        let mut state = self.kept.borrow_mut_or_busy(env)?;
         let called = self.run(&mut state, call);
 
-        self.kept.answer_of(env, &mut state, called)
+        self.kept.finish_call(env, &mut state, called)
     }
 
     /// Runs `call` on the reader in `state`, this object's, which the caller has borrowed, in
@@ -289,7 +290,7 @@ fn core_limits(limits: &PackLimits) -> StdResult<Limits, Fault> {
 /// and type name is written from the stack ([`Told`]), and every byte vector is moved into an
 /// `ArrayBuffer`, not copied.
 fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
-    let keys = Keys::new(env)?;
+    let keys = IngestedKeys::new(env)?;
     let mut next = env.create_object()?;
 
     match batch.next {
@@ -315,7 +316,7 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
 }
 
 /// The keys of an object's properties, made once a batch.
-struct Keys {
+struct IngestedKeys {
     id: JsString,
     kind: JsString,
     size: JsString,
@@ -326,7 +327,7 @@ struct Keys {
     base: JsString,
 }
 
-impl Keys {
+impl IngestedKeys {
     fn new(env: Env) -> Result<Self> {
         Ok(Self {
             id: key(env, "id")?,
@@ -345,22 +346,22 @@ impl Keys {
 /// its delta's base in hex on the stack, its type's static name, and its sizes as JavaScript
 /// numbers.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Told {
-    pub(crate) id: [u8; 40],
+pub(crate) struct ObjectMetadata {
+    pub(crate) id: [u8; ID_HEX_LEN],
     pub(crate) kind: &'static str,
     pub(crate) size: f64,
     pub(crate) whole: bool,
     /// The delta it arrived as, if one is kept: its base's id and the delta's size.
-    pub(crate) delta: Option<([u8; 40], f64)>,
+    pub(crate) delta: Option<([u8; ID_HEX_LEN], f64)>,
 }
 
-pub(crate) fn told(o: &Ingested) -> StdResult<Told, Fault> {
+pub(crate) fn object_metadata(o: &Ingested) -> StdResult<ObjectMetadata, Fault> {
     let delta = match o.arrival.kept() {
         Some(d) => Some((d.base.hex(), js_size(d.size, "size")?)),
         None => None,
     };
 
-    Ok(Told {
+    Ok(ObjectMetadata {
         id: o.id.hex(),
         kind: o.content.kind().name(),
         size: js_size(o.size, "size")?,
@@ -371,29 +372,29 @@ pub(crate) fn told(o: &Ingested) -> StdResult<Told, Fault> {
 
 /// One object as a store keeps it, `{ id, kind, size, body, whole, delta?, data? }`: [`Ingested`],
 /// translated, its bytes moved.
-fn js_ingested(env: Env, keys: &Keys, o: Ingested) -> Result<JsObject> {
-    let told = told(&o).map_err(|e| thrown(env, &e))?;
+fn js_ingested(env: Env, keys: &IngestedKeys, o: Ingested) -> Result<JsObject> {
+    let meta = object_metadata(&o).map_err(|e| thrown(env, &e))?;
     let mut out = env.create_object()?;
 
-    out.set_property(keys.id, env.create_string_latin1(&told.id)?)?;
-    out.set_property(keys.kind, key(env, told.kind)?)?;
-    out.set_property(keys.size, env.create_double(told.size)?)?;
-    out.set_property(keys.body, bytes(env, o.z)?)?;
-    out.set_property(keys.whole, env.get_boolean(told.whole)?)?;
+    out.set_property(keys.id, env.create_string_latin1(&meta.id)?)?;
+    out.set_property(keys.kind, key(env, meta.kind)?)?;
+    out.set_property(keys.size, env.create_double(meta.size)?)?;
+    out.set_property(keys.body, into_js_uint8_array(env, o.z)?)?;
+    out.set_property(keys.whole, env.get_boolean(meta.whole)?)?;
 
-    if let (Arrival::Delta(d), Some((base, size))) = (o.arrival, told.delta) {
+    if let (Arrival::Delta(d), Some((base, size))) = (o.arrival, meta.delta) {
         let mut delta = env.create_object()?;
 
         delta.set_property(keys.base, env.create_string_latin1(&base)?)?;
         delta.set_property(keys.size, env.create_double(size)?)?;
-        delta.set_property(keys.body, bytes(env, d.z)?)?;
+        delta.set_property(keys.body, into_js_uint8_array(env, d.z)?)?;
         out.set_property(keys.delta, delta)?;
     }
 
     match o.content {
         Content::Blob => {}
         Content::Commit(data) | Content::Tree(data) | Content::Tag(data) => {
-            out.set_property(keys.data, bytes(env, data)?)?;
+            out.set_property(keys.data, into_js_uint8_array(env, data)?)?;
         }
     }
 

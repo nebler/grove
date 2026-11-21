@@ -58,7 +58,7 @@ mod tests {
     use super::*;
     use crate::errors::Fault;
     use crate::kept::{Called, Failed, Refusal, State};
-    use crate::pack::{Told, guarded, told};
+    use crate::pack::{ObjectMetadata, guarded, object_metadata};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
     use grove_format::object::{ObjectId, ObjectType};
@@ -223,7 +223,7 @@ mod tests {
             let mut seen = (0, 0, 0);
 
             for o in &objects {
-                let t = told(o).unwrap();
+                let t = object_metadata(o).unwrap();
 
                 seen.0 += 1;
                 seen.1 += usize::from(t.kind == "commit");
@@ -236,8 +236,8 @@ mod tests {
         // Every object told, the commit and the delta among them, and not a byte allocated.
         assert_eq!((seen, count.allocated), ((203, 1, 1), 0));
         assert_eq!(
-            told(&objects[202]).unwrap(),
-            Told {
+            object_metadata(&objects[202]).unwrap(),
+            ObjectMetadata {
                 id: *b"8c01d89ae06311834ee4b1fab2f0414d35f01102",
                 kind: "blob",
                 size: 12.0,

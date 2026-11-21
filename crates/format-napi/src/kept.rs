@@ -1,7 +1,7 @@
 //! The lifetime of a core reader or walk kept by the addon between calls.
 
 use super::StdResult;
-use super::bytes::{bytes, copied};
+use super::bytes::{into_js_uint8_array, try_copy_bytes};
 use super::errors::{Fault, thrown};
 use grove_format::pack::IngestError;
 use grove_format::walk::WalkError;
@@ -89,29 +89,29 @@ pub(super) enum Called<T, E = Infallible> {
 /// been told it holds, set only while the state is borrowed.
 pub(super) struct Kept<W> {
     state: RefCell<State<W>>,
-    told: Cell<i64>,
+    reported_external_bytes: Cell<i64>,
 }
 
 impl<W: Held> Kept<W> {
     pub(super) fn new(env: Env, walk: W) -> Result<Self> {
         let kept = Self {
             state: RefCell::new(State::Open(walk)),
-            told: Cell::new(0),
+            reported_external_bytes: Cell::new(0),
         };
 
-        kept.tell(env, &*kept.entered(env)?)?;
+        kept.report_external_memory(env, &*kept.borrow_mut_or_busy(env)?)?;
 
         Ok(kept)
     }
 
-    pub(super) fn entered(&self, env: Env) -> Result<RefMut<'_, State<W>>> {
+    pub(super) fn borrow_mut_or_busy(&self, env: Env) -> Result<RefMut<'_, State<W>>> {
         self.state
             .try_borrow_mut()
             .map_err(|_| thrown(env, &W::BUSY))
     }
 
     /// Holds the re-entry guard for a scalar read that works after close or failure.
-    pub(super) fn entered_read(&self, env: Env) -> Result<Ref<'_, State<W>>> {
+    pub(super) fn borrow_or_busy(&self, env: Env) -> Result<Ref<'_, State<W>>> {
         self.state.try_borrow().map_err(|_| thrown(env, &W::BUSY))
     }
 
@@ -125,7 +125,7 @@ impl<W: Held> Kept<W> {
     ) -> Result<T> {
         let called = refusing(state, call);
 
-        self.answer_of(env, state, called)
+        self.finish_call(env, state, called)
     }
 
     /// Gives a batch to a caller that reads it once, or copies it for repeatable reads.
@@ -135,31 +135,31 @@ impl<W: Held> Kept<W> {
         take: bool,
         batch: impl FnOnce(&mut W) -> Option<&mut Vec<u8>>,
     ) -> Result<JsTypedArray> {
-        let mut state = self.entered(env)?;
+        let mut state = self.borrow_mut_or_busy(env)?;
 
         if take {
             let called = guarded(&mut state, |walk| {
                 let out = batch(walk).map(std::mem::take).unwrap_or_default();
-                bytes(env, out).map_err(Failed::Lost)
+                into_js_uint8_array(env, out).map_err(Failed::Lost)
             });
-            return self.answer_of(env, &mut state, called);
+            return self.finish_call(env, &mut state, called);
         }
 
         let out = self.call(env, &mut state, |walk| match batch(walk) {
-            Some(data) => Ok(copied(data)?),
+            Some(data) => Ok(try_copy_bytes(data)?),
             None => Ok(Vec::new()),
         })?;
 
-        bytes(env, out)
+        into_js_uint8_array(env, out)
     }
 
-    pub(super) fn answer_of<T, E: Into<Error>>(
+    pub(super) fn finish_call<T, E: Into<Error>>(
         &self,
         env: Env,
         state: &mut State<W>,
         called: Called<T, E>,
     ) -> Result<T> {
-        if let Err(e) = self.tell(env, state) {
+        if let Err(e) = self.report_external_memory(env, state) {
             *state = State::Poisoned;
             return Err(e);
         }
@@ -168,7 +168,7 @@ impl<W: Held> Kept<W> {
             Called::Returned(Ok(value)) => Ok(value),
             Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
             Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::errors::error(
+            Called::Panicked(message) => Err(super::errors::build_js_error(
                 env,
                 super::errors::PANIC,
                 None,
@@ -184,10 +184,15 @@ impl<W: Held> Kept<W> {
 
     /// Throws the value away because what a call returned could not be handed on, and returns
     /// `error`, or the error telling V8 failed with.
-    pub(super) fn lost(&self, env: Env, state: &mut State<W>, error: Error) -> Error {
+    pub(super) fn poison_on_lost_output(
+        &self,
+        env: Env,
+        state: &mut State<W>,
+        error: Error,
+    ) -> Error {
         *state = State::Poisoned;
 
-        match self.tell(env, state) {
+        match self.report_external_memory(env, state) {
             Ok(()) => error,
             Err(told) => told,
         }
@@ -195,16 +200,16 @@ impl<W: Held> Kept<W> {
 
     /// Frees the walk now; a second `close` throws the class's `closed`.
     pub(super) fn close(&self, env: Env) -> Result<()> {
-        let mut state = self.entered(env)?;
+        let mut state = self.borrow_mut_or_busy(env)?;
 
         match std::mem::replace(&mut *state, State::Closed) {
-            State::Open(_) | State::Poisoned => self.tell(env, &state),
+            State::Open(_) | State::Poisoned => self.report_external_memory(env, &state),
             State::Closed => Err(thrown(env, &W::CLOSED)),
         }
     }
 
     /// Tells V8 how much the walk holds now, beside what it was told before.
-    fn tell(&self, env: Env, state: &State<W>) -> Result<()> {
+    fn report_external_memory(&self, env: Env, state: &State<W>) -> Result<()> {
         let held = match state {
             State::Open(walk) => walk.bytes(),
             State::Poisoned | State::Closed => Some(0),
@@ -218,13 +223,15 @@ impl<W: Held> Kept<W> {
             )
         };
         let held = held.and_then(|h| i64::try_from(h).ok()).ok_or_else(bad)?;
-        let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
+        let change = held
+            .checked_sub(self.reported_external_bytes.get())
+            .ok_or_else(bad)?;
 
         if change != 0 {
             let mut env = env;
 
             env.adjust_external_memory(change)?;
-            self.told.set(held);
+            self.reported_external_bytes.set(held);
         }
 
         Ok(())
@@ -232,10 +239,10 @@ impl<W: Held> Kept<W> {
 
     /// Tells V8 the memory it was told of is gone, when it collects a walk not closed.
     pub(super) fn finalize(&self, mut env: Env) -> Result<()> {
-        let told = self.told.get();
+        let reported = self.reported_external_bytes.get();
 
-        if told != 0 {
-            let gone = told
+        if reported != 0 {
+            let gone = reported
                 .checked_neg()
                 .ok_or_else(|| Error::from_reason("the bytes told cannot be negated"))?;
 

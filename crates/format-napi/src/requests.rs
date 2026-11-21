@@ -3,9 +3,12 @@
 //! advertisement and every pkt-line.
 
 use super::StdResult;
-use super::bytes::{bytes, copied, read, read_two, wrong};
-use super::errors::{Fault, coded, thrown, unwound};
+use super::bytes::{
+    into_js_uint8_array, invalid_arg, try_copy_bytes, with_borrowed_bytes, with_two_borrowed_bytes,
+};
+use super::errors::{Fault, thrown, thrown_with_spent, unwound};
 use super::values::{index, js_size, key, size, whole};
+use super::walk::ID_HEX_LEN;
 use grove_format::object::ObjectId;
 use grove_format::pktline::{self, PktError};
 use grove_format::request::{
@@ -16,6 +19,10 @@ use napi::{
     TypedArrayType,
 };
 use napi_derive::napi;
+
+const COUNTED_SLOTS: usize = 2;
+const COUNTED_SLOT_BYTES: usize = 8;
+const COUNTED_BUFFER_BYTES: usize = COUNTED_SLOTS * COUNTED_SLOT_BYTES;
 
 /// What bounds the reading of a request's body: [`pktline::Bound`], field for field, each a
 /// whole number from 0 to 2^53 - 1 that its field holds.
@@ -52,9 +59,9 @@ impl Failure {
     /// it is a request's.
     fn thrown(self, env: Env, spent: Option<pktline::Bound>) -> Error {
         match self {
-            Self::Body(e) => coded(env, &e, spent),
-            Self::Pkt(e) => coded(env, &e, spent),
-            Self::Addon(e) => coded(env, &e, spent),
+            Self::Body(e) => thrown_with_spent(env, &e, spent),
+            Self::Pkt(e) => thrown_with_spent(env, &e, spent),
+            Self::Addon(e) => thrown_with_spent(env, &e, spent),
         }
     }
 }
@@ -91,7 +98,11 @@ impl Unread {
 /// the caller reads it whatever the call then throws, as a `PackIngest` keeps what its reader
 /// charged beside the reader. The array's bytes are borrowed only while they are written, when
 /// no JavaScript runs.
-fn tell(env: Env, counted: Option<JsTypedArray>, spent: pktline::Bound) -> Result<()> {
+fn write_counted_to_array(
+    env: Env,
+    counted: Option<JsTypedArray>,
+    spent: pktline::Bound,
+) -> Result<()> {
     let Some(counted) = counted else {
         return Ok(());
     };
@@ -103,18 +114,18 @@ fn tell(env: Env, counted: Option<JsTypedArray>, spent: pktline::Bound) -> Resul
         ..
     } = counted.into_value()?;
 
-    if typedarray_type != TypedArrayType::Float64 || length != 2 {
-        return Err(wrong("expected a Float64Array of two"));
+    if typedarray_type != TypedArrayType::Float64 || length != COUNTED_SLOTS {
+        return Err(invalid_arg("expected a Float64Array of two"));
     }
 
     let lines = js_size(spent.lines, "lines").map_err(|e| thrown(env, &e))?;
     let bytes = js_size(spent.bytes, "bytes").map_err(|e| thrown(env, &e))?;
     let mut buffer = arraybuffer.into_value()?;
     let slots = byte_offset
-        .checked_add(16)
+        .checked_add(COUNTED_BUFFER_BYTES)
         .and_then(|end| buffer.get_mut(byte_offset..end))
-        .ok_or_else(|| wrong("a Float64Array that ends past its buffer"))?;
-    let (first, second) = slots.split_at_mut(8);
+        .ok_or_else(|| invalid_arg("a Float64Array that ends past its buffer"))?;
+    let (first, second) = slots.split_at_mut(COUNTED_SLOT_BYTES);
 
     first.copy_from_slice(&lines.to_ne_bytes());
     second.copy_from_slice(&bytes.to_ne_bytes());
@@ -170,13 +181,13 @@ pub(crate) fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Un
         commands.push(OwnedCommand {
             old: c.old,
             new: c.new,
-            name: copied(c.name).map_err(|_| no_room())?,
+            name: try_copy_bytes(c.name).map_err(|_| no_room())?,
         });
     }
 
     Ok(Pushed {
         commands,
-        capabilities: copied(read.request.first().map_or(&[][..], |c| c.capabilities))
+        capabilities: try_copy_bytes(read.request.first().map_or(&[][..], |c| c.capabilities))
             .map_err(|_| no_room())?,
         end: read.end,
         spent: read.spent,
@@ -188,7 +199,7 @@ pub(crate) fn pushed(body: &[u8], bound: pktline::Bound) -> StdResult<Pushed, Un
 /// `name` its bytes, and `text` the name as a string where it is UTF-8 (the core's
 /// `ref_name_str`), else `null`. `capabilities` are what follows the first command's NUL;
 /// `end` is where the pack begins, and `spent` what the reading counted (`{ lines, bytes }`),
-/// which is written into `counted` too, if it is given, whatever the call then throws (`tell`).
+/// which is written into `counted` too, if it is given, whatever the call then throws.
 /// The bound comes first: reading it may run a getter, which must not find the body borrowed.
 #[napi]
 pub fn read_push(
@@ -199,14 +210,14 @@ pub fn read_push(
 ) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let read = read(body, |body| pushed(body, bound))?;
+        let read = with_borrowed_bytes(body, |body| pushed(body, bound))?;
 
         let spent = match &read {
             Ok(pushed) => pushed.spent,
             Err(unread) => unread.spent,
         };
 
-        tell(env, counted, spent)?;
+        write_counted_to_array(env, counted, spent)?;
 
         let pushed = read.map_err(|u| u.thrown(env))?;
         let keys = [
@@ -227,7 +238,7 @@ pub fn read_push(
             command.set_property(keys[0], id_or_null(env, c.old)?)?;
             command.set_property(keys[1], id_or_null(env, c.new)?)?;
             command.set_property(keys[2], text)?;
-            command.set_property(keys[3], bytes(env, c.name)?)?;
+            command.set_property(keys[3], into_js_uint8_array(env, c.name)?)?;
             commands.set_element(index(env, at)?, command)?;
         }
 
@@ -235,7 +246,10 @@ pub fn read_push(
         let end = js_size(pushed.end, "end").map_err(|e| thrown(env, &e))?;
 
         out.set_property(key(env, "commands")?, commands)?;
-        out.set_property(key(env, "capabilities")?, bytes(env, pushed.capabilities)?)?;
+        out.set_property(
+            key(env, "capabilities")?,
+            into_js_uint8_array(env, pushed.capabilities)?,
+        )?;
         out.set_property(key(env, "end")?, env.create_double(end)?)?;
         out.set_property(key(env, "spent")?, js_spent(env, pushed.spent)?)?;
 
@@ -285,14 +299,14 @@ pub fn read_fetch_v2(
 ) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let read = read(body, |body| read_v2(body, bound))?;
+        let read = with_borrowed_bytes(body, |body| read_v2(body, bound))?;
 
         let spent = match &read {
             Ok((_, spent)) => *spent,
             Err(unread) => unread.spent,
         };
 
-        tell(env, counted, spent)?;
+        write_counted_to_array(env, counted, spent)?;
 
         let (request, spent) = read.map_err(|u| u.thrown(env))?;
         let mut out = env.create_object()?;
@@ -373,10 +387,10 @@ pub fn refs_wanted(
 ) -> Result<JsTypedArray> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let flags = read_two(body, names, |body, names| wanted(body, names, bound))?
+        let flags = with_two_borrowed_bytes(body, names, |body, names| wanted(body, names, bound))?
             .map_err(|f| f.thrown(env, None))?;
 
-        bytes(env, flags)
+        into_js_uint8_array(env, flags)
     })
 }
 
@@ -414,14 +428,14 @@ pub fn read_fetch_v1(
 ) -> Result<JsObject> {
     unwound(env, || {
         let bound = core_bound(&bound).map_err(|e| thrown(env, &e))?;
-        let read = read(body, |body| read_v1(body, bound))?;
+        let read = with_borrowed_bytes(body, |body| read_v1(body, bound))?;
 
         let spent = match &read {
             Ok(fetch) => fetch.spent,
             Err(unread) => unread.spent,
         };
 
-        tell(env, counted, spent)?;
+        write_counted_to_array(env, counted, spent)?;
 
         let fetch = read.map_err(|u| u.thrown(env))?;
         let mut out = env.create_object()?;
@@ -457,7 +471,7 @@ pub fn read_fetch_v1(
 #[napi]
 pub fn valid_ref_name(env: Env, name: JsTypedArray, deleting: bool) -> Result<JsBoolean> {
     unwound(env, || {
-        let valid = read(name, |name| request::valid_ref_name(name, deleting))?;
+        let valid = with_borrowed_bytes(name, |name| request::valid_ref_name(name, deleting))?;
 
         env.get_boolean(valid)
     })
@@ -495,8 +509,8 @@ pub(crate) fn js_spent(env: Env, spent: pktline::Bound) -> Result<JsObject> {
 }
 
 /// The id in 40 hex digits at the start of `packed`, `None` for git's zero id, and what follows.
-fn packed_id(packed: &[u8]) -> StdResult<(Option<ObjectId>, &[u8]), Fault> {
-    let (hex, rest) = packed.split_at_checked(40).ok_or(Fault::BadRefs)?;
+fn split_packed_hex_id(packed: &[u8]) -> StdResult<(Option<ObjectId>, &[u8]), Fault> {
+    let (hex, rest) = packed.split_at_checked(ID_HEX_LEN).ok_or(Fault::BadRefs)?;
     let id = ObjectId::from_hex(hex).ok_or(Fault::BadRefs)?;
 
     Ok(((id != ObjectId::ZERO).then_some(id), rest))
@@ -510,13 +524,13 @@ pub(crate) fn advertised(
     head: &[u8],
     refs: &[u8],
 ) -> StdResult<Vec<u8>, Failure> {
-    let (id, target) = packed_id(head)?;
+    let (id, target) = split_packed_hex_id(head)?;
     let mut list = Vec::new();
     let mut rest = refs;
 
     while !rest.is_empty() {
-        let (id, after) = packed_id(rest)?;
-        let (peeled, after) = packed_id(after)?;
+        let (id, after) = split_packed_hex_id(rest)?;
+        let (peeled, after) = split_packed_hex_id(after)?;
         let nul = after.iter().position(|&c| c == 0).ok_or(Fault::BadRefs)?;
         let (name, tail) = after.split_at_checked(nul).ok_or(Fault::BadRefs)?;
 
@@ -550,10 +564,11 @@ pub fn advertisement(
             "git-receive-pack" => Service::ReceivePack,
             _ => return Err(thrown(env, &Fault::BadService)),
         };
-        let written = read_two(head, refs, |head, refs| advertised(service, v2, head, refs))?
-            .map_err(|f| f.thrown(env, None))?;
+        let written =
+            with_two_borrowed_bytes(head, refs, |head, refs| advertised(service, v2, head, refs))?
+                .map_err(|f| f.thrown(env, None))?;
 
-        bytes(env, written)
+        into_js_uint8_array(env, written)
     })
 }
 
@@ -561,10 +576,10 @@ pub fn advertisement(
 #[napi]
 pub fn pkt(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
     unwound(env, || {
-        let line =
-            read(data, |data| core(|| pktline::encode(data)))?.map_err(|e| thrown(env, &e))?;
+        let line = with_borrowed_bytes(data, |data| core(|| pktline::encode(data)))?
+            .map_err(|e| thrown(env, &e))?;
 
-        bytes(env, line)
+        into_js_uint8_array(env, line)
     })
 }
 
@@ -577,12 +592,12 @@ pub fn sideband(env: Env, band: f64, data: JsTypedArray, packet: f64) -> Result<
             .and_then(|n| u8::try_from(n).map_err(|_| Fault::BadNumber { name: "band" }))
             .map_err(|e| thrown(env, &e))?;
         let packet = size(packet, "packet").map_err(|e| thrown(env, &e))?;
-        let packets = read(data, |data| {
+        let packets = with_borrowed_bytes(data, |data| {
             core(|| pktline::sideband_packets(band, data, packet))
         })?
         .map_err(|e| thrown(env, &e))?;
 
-        bytes(env, packets)
+        into_js_uint8_array(env, packets)
     })
 }
 
@@ -590,9 +605,9 @@ pub fn sideband(env: Env, band: f64, data: JsTypedArray, packet: f64) -> Result<
 #[napi]
 pub fn flush(env: Env) -> Result<JsTypedArray> {
     unwound(env, || {
-        let flush = copied(pktline::FLUSH).map_err(|e| thrown(env, &e))?;
+        let flush = try_copy_bytes(pktline::FLUSH).map_err(|e| thrown(env, &e))?;
 
-        bytes(env, flush)
+        into_js_uint8_array(env, flush)
     })
 }
 
@@ -600,8 +615,8 @@ pub fn flush(env: Env) -> Result<JsTypedArray> {
 #[napi]
 pub fn delim(env: Env) -> Result<JsTypedArray> {
     unwound(env, || {
-        let delim = copied(pktline::DELIM).map_err(|e| thrown(env, &e))?;
+        let delim = try_copy_bytes(pktline::DELIM).map_err(|e| thrown(env, &e))?;
 
-        bytes(env, delim)
+        into_js_uint8_array(env, delim)
     })
 }

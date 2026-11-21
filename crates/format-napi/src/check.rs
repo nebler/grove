@@ -26,11 +26,15 @@
 //! the core's `Display`, for a person to read; and, once a check, napi's box of it, the cell of its
 //! finalizer and its entry in napi's map of instances, as for a `PackIngest` (lib.rs says which).
 
-use super::bytes::{bytes, read, read_two};
+use super::bytes::{into_js_uint8_array, with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Failed, Held, Kept, Refusal, guarded, refusing};
 use super::values::{js_number, key, kind_of, size, special_of};
-use super::walk::{ID_HEX, Record, WalkLimits, hex_of, read_answers, valid_hex};
+use super::walk::{
+    ANSWER_MISSING, ANSWER_UNREAD_BLOB, ANSWER_WHOLE_TYPED, ID_HEX_LEN, KIND_COMMIT, KIND_TAG,
+    KIND_TREE, Record, WalkLimits, hex_of, object_type_from_byte, read_answers, read_body_slice,
+    valid_hex,
+};
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, WalkError};
@@ -41,7 +45,10 @@ use napi_derive::napi;
 type StdResult<T, E> = std::result::Result<T, E>;
 
 /// A special file handed out as it crosses: its id's digits and its kind's byte.
-const SPECIAL: usize = 41;
+const SPECIAL_RECORD_LEN: usize = ID_HEX_LEN + 1;
+const PARENT_PAIR_LEN: usize = 2 * ID_HEX_LEN;
+const SPECIAL_GITMODULES: u8 = b'm';
+const SPECIAL_GITATTRIBUTES: u8 = b'a';
 
 /// The check of a push's ref moves, one root after another on one graph: the core's [`Check`],
 /// kept between calls.
@@ -93,8 +100,8 @@ impl CheckWalk {
                 .map(kind_of)
                 .transpose()
                 .map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
-            let called = read(id, |id| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(id, |id| {
                 refusing(&mut state, |check| {
                     check.check_unbroken().map_err(Refusal::Walk)?;
 
@@ -104,7 +111,7 @@ impl CheckWalk {
                 })
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -114,7 +121,7 @@ impl CheckWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsUnknown> {
         unwound(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             // The value JavaScript gets is made inside the catch: ids handed out that cannot be
             // made one are lost, and the check thrown away, as a `ReachWalk` is.
             let called = guarded(&mut state, |check| {
@@ -123,7 +130,7 @@ impl CheckWalk {
                 js_asked(env, asked).map_err(Failed::Lost)
             });
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -131,12 +138,12 @@ impl CheckWalk {
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(answers, |answers| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(answers, |answers| {
                 refusing(&mut state, |check| answer_all(check, answers))
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -144,13 +151,13 @@ impl CheckWalk {
     #[napi]
     pub fn specials(&self, env: Env) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| {
                 packed_specials(check.special_files().map_err(Refusal::Walk)?)
             });
-            let packed = self.kept.answer_of(env, &mut state, called)?;
+            let packed = self.kept.finish_call(env, &mut state, called)?;
 
-            bytes(env, packed)
+            into_js_uint8_array(env, packed)
         })
     }
 
@@ -166,17 +173,17 @@ impl CheckWalk {
     ) -> Result<()> {
         unwound(env, || {
             let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = match problem {
-                None => read(id, |id| {
+                None => with_borrowed_bytes(id, |id| {
                     refusing(&mut state, |check| kept(check, id, kind, None))
                 })?,
-                Some(problem) => read_two(id, problem, |id, problem| {
+                Some(problem) => with_two_borrowed_bytes(id, problem, |id, problem| {
                     refusing(&mut state, |check| kept(check, id, kind, Some(problem)))
                 })?,
             };
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -192,8 +199,8 @@ impl CheckWalk {
     ) -> Result<JsUnknown> {
         unwound(env, || {
             let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
-            let called = read_two(id, blob, |id, blob| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_two_borrowed_bytes(id, blob, |id, blob| {
                 refusing(&mut state, |check| {
                     check.check_unbroken().map_err(Refusal::Walk)?;
 
@@ -204,7 +211,7 @@ impl CheckWalk {
                         .map_err(Refusal::Walk)
                 })
             })?;
-            let keep = self.kept.answer_of(env, &mut state, called)?;
+            let keep = self.kept.finish_call(env, &mut state, called)?;
 
             match keep {
                 Keep::NoProblem => Ok(env.get_null()?.into_unknown()),
@@ -222,14 +229,14 @@ impl CheckWalk {
     #[napi]
     pub fn refusal(&self, env: Env) -> Result<JsUnknown> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| {
                 check
                     .verdict()
                     .map(|v| v.err().map(|r| r.to_string()))
                     .map_err(Refusal::Walk)
             });
-            let text = self.kept.answer_of(env, &mut state, called)?;
+            let text = self.kept.finish_call(env, &mut state, called)?;
 
             match text {
                 None => Ok(env.get_null()?.into_unknown()),
@@ -242,13 +249,13 @@ impl CheckWalk {
     #[napi]
     pub fn checked(&self, env: Env) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| {
                 hex_of(check.checked().map_err(Refusal::Walk)?).map_err(Refusal::Addon)
             });
-            let packed = self.kept.answer_of(env, &mut state, called)?;
+            let packed = self.kept.finish_call(env, &mut state, called)?;
 
-            bytes(env, packed)
+            into_js_uint8_array(env, packed)
         })
     }
 
@@ -256,14 +263,14 @@ impl CheckWalk {
     #[napi]
     pub fn parent_count(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| {
                 let len = check.parent_count().map_err(Refusal::Walk)?;
 
                 u32::try_from(len).map_err(|_| Refusal::Addon(Fault::OutOfMemory))
             });
 
-            env.create_uint32(self.kept.answer_of(env, &mut state, called)?)
+            env.create_uint32(self.kept.finish_call(env, &mut state, called)?)
         })
     }
 
@@ -273,12 +280,12 @@ impl CheckWalk {
         unwound(env, || {
             let start = size(start, "start").map_err(|e| thrown(env, &e))?;
             let limit = size(limit, "limit").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| {
                 let parents = check.parents(start, limit).map_err(Refusal::Walk)?;
                 let bytes = parents
                     .len()
-                    .checked_mul(2 * ID_HEX)
+                    .checked_mul(PARENT_PAIR_LEN)
                     .ok_or(Refusal::Addon(Fault::OutOfMemory))?;
                 let mut packed = Vec::new();
 
@@ -294,9 +301,9 @@ impl CheckWalk {
 
                 Ok(packed)
             });
-            let packed = self.kept.answer_of(env, &mut state, called)?;
+            let packed = self.kept.finish_call(env, &mut state, called)?;
 
-            bytes(env, packed)
+            into_js_uint8_array(env, packed)
         })
     }
 
@@ -304,11 +311,12 @@ impl CheckWalk {
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(ids, |ids| refusing(&mut state, |check| flags(check, ids)))?;
-            let flags = self.kept.answer_of(env, &mut state, called)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called =
+                with_borrowed_bytes(ids, |ids| refusing(&mut state, |check| flags(check, ids)))?;
+            let flags = self.kept.finish_call(env, &mut state, called)?;
 
-            bytes(env, flags)
+            into_js_uint8_array(env, flags)
         })
     }
 
@@ -316,10 +324,10 @@ impl CheckWalk {
     #[napi]
     pub fn forget(&self, env: Env) -> Result<()> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| check.forget().map_err(Refusal::Walk));
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -327,9 +335,9 @@ impl CheckWalk {
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = refusing(&mut state, |check| Ok(check.work()));
-            let work = self.kept.answer_of(env, &mut state, called)?;
+            let work = self.kept.finish_call(env, &mut state, called)?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
@@ -351,7 +359,7 @@ impl ObjectFinalize for CheckWalk {
 
 /// The one id packed in `packed`: [`Fault::BadIds`] for anything else.
 fn one_id(packed: &[u8]) -> StdResult<ObjectId, Fault> {
-    let hex: &[u8; ID_HEX] = packed.try_into().map_err(|_| Fault::BadIds)?;
+    let hex: &[u8; ID_HEX_LEN] = packed.try_into().map_err(|_| Fault::BadIds)?;
 
     ObjectId::from_hex(hex).ok_or(Fault::BadIds)
 }
@@ -359,7 +367,7 @@ fn one_id(packed: &[u8]) -> StdResult<ObjectId, Fault> {
 /// What a step asks, as JavaScript sees it: the ids moved into a `Uint8Array`, or a static name.
 fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
     match asked {
-        Asked::Look(ids) => Ok(bytes(env, ids)?.into_unknown()),
+        Asked::Look(ids) => Ok(into_js_uint8_array(env, ids)?.into_unknown()),
         Asked::Wait => Ok(key(env, "wait")?.into_unknown()),
         Asked::Special => Ok(key(env, "special")?.into_unknown()),
         Asked::Settled => Ok(key(env, "settled")?.into_unknown()),
@@ -387,7 +395,7 @@ fn stepped<E>(
 fn packed_specials(files: &[SpecialFile]) -> StdResult<Vec<u8>, Refusal> {
     let len = files
         .len()
-        .checked_mul(SPECIAL)
+        .checked_mul(SPECIAL_RECORD_LEN)
         .ok_or(Refusal::Addon(Fault::OutOfMemory))?;
     let mut out = Vec::new();
 
@@ -397,8 +405,8 @@ fn packed_specials(files: &[SpecialFile]) -> StdResult<Vec<u8>, Refusal> {
     for f in files {
         out.extend_from_slice(&f.id.hex());
         out.push(match f.kind {
-            Special::Gitmodules => b'm',
-            Special::Gitattributes => b'a',
+            Special::Gitmodules => SPECIAL_GITMODULES,
+            Special::Gitattributes => SPECIAL_GITATTRIBUTES,
         });
     }
 
@@ -445,7 +453,7 @@ fn answer_all(check: &mut Check, packed: &[u8]) -> StdResult<(), Refusal> {
 fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
-    let (ids, []) = packed.as_chunks::<ID_HEX>() else {
+    let (ids, []) = packed.as_chunks::<ID_HEX_LEN>() else {
         return Err(Refusal::Addon(Fault::BadIds));
     };
 
@@ -469,39 +477,27 @@ fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-/// The type a whole object's byte names.
-fn whole_kind(byte: u8) -> StdResult<ObjectType, Fault> {
-    match byte {
-        b'c' => Ok(ObjectType::Commit),
-        b'r' => Ok(ObjectType::Tree),
-        b't' => Ok(ObjectType::Tag),
-        b'b' => Ok(ObjectType::Blob),
-        _ => Err(Fault::BadAnswers),
-    }
-}
-
 /// The first record of `packed`, and what follows it.
 fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
     let (id, rest) = packed
-        .split_first_chunk::<ID_HEX>()
+        .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
     let (&what, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
     let read = match what {
-        b'm' => return Ok(((id, Found::Missing), rest)),
-        b'b' => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
-        b'w' => {
+        ANSWER_MISSING => return Ok(((id, Found::Missing), rest)),
+        ANSWER_UNREAD_BLOB => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
+        ANSWER_WHOLE_TYPED => {
             let (&kind, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
+            let kind = object_type_from_byte(kind).ok_or(Fault::BadAnswers)?;
 
-            return Ok(((id, Found::Whole(whole_kind(kind)?)), rest));
+            return Ok(((id, Found::Whole(kind)), rest));
         }
-        b'c' => Read::Commit,
-        b'r' => Read::Tree,
-        b't' => Read::Tag,
+        KIND_COMMIT => Read::Commit,
+        KIND_TREE => Read::Tree,
+        KIND_TAG => Read::Tag,
         _ => return Err(Fault::BadAnswers),
     };
-    let (len, rest) = rest.split_first_chunk::<8>().ok_or(Fault::BadAnswers)?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| Fault::BadAnswers)?;
-    let (body, rest) = rest.split_at_checked(len).ok_or(Fault::BadAnswers)?;
+    let (body, rest) = read_body_slice(rest)?;
 
     Ok(((id, Found::Body(read, body)), rest))
 }
@@ -640,7 +636,7 @@ mod tests {
         }
 
         // One id's 40 digits is the first allocation of 40 bytes or more the step makes.
-        let lost: Called<Asked, Fault> = refusing(ID_HEX, 0, || {
+        let lost: Called<Asked, Fault> = refusing(ID_HEX_LEN, 0, || {
             guarded(&mut state, |check| stepped(check, 400, |e| e))
         });
         let after: Called<u64, Fault> = guarded(&mut state, |check| Ok(check.work()));

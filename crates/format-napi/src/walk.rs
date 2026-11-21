@@ -27,7 +27,7 @@
 //! once a walk, napi's box of it, the cell of its finalizer and its entry in napi's map of
 //! instances, as for a `PackIngest` (lib.rs says which).
 
-use super::bytes::{bytes, read};
+use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Failed, Held, Kept, Refusal, guarded};
 use super::values::{js_number, key, size};
@@ -41,10 +41,21 @@ use std::convert::Infallible;
 type StdResult<T, E> = std::result::Result<T, E>;
 
 /// The digits of one id as it crosses.
-pub(super) const ID_HEX: usize = 40;
+pub(super) const ID_HEX_LEN: usize = 40;
 
 /// A stored object to mark as it crosses: its id's digits and its type's byte.
-const STORED: usize = 41;
+const STORED_RECORD_LEN: usize = ID_HEX_LEN + 1;
+
+pub(super) const BODY_LEN_BYTES: usize = 8;
+pub(super) const ANSWER_MISSING: u8 = b'm';
+pub(super) const ANSWER_SPENT: u8 = b's';
+pub(super) const ANSWER_UNREAD_BLOB: u8 = b'b';
+pub(super) const ANSWER_UNREAD_TYPED: u8 = b'u';
+pub(super) const ANSWER_WHOLE_TYPED: u8 = b'w';
+pub(super) const KIND_COMMIT: u8 = b'c';
+pub(super) const KIND_TREE: u8 = b'r';
+pub(super) const KIND_TAG: u8 = b't';
+pub(super) const KIND_BLOB: u8 = b'b';
 
 /// The limits of a walk: [`Limits`], a whole number from 0 to `MAX_SIZE`.
 #[napi(object)]
@@ -95,7 +106,7 @@ impl ReachWalk {
                 max_bytes: size(limits.max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?,
             };
             let scope = scope_of(scope.as_deref()).map_err(|e| thrown(env, &e))?;
-            let made = read(targets, |targets| made(targets, limits, scope))?;
+            let made = with_borrowed_bytes(targets, |targets| made(targets, limits, scope))?;
             Ok(Self {
                 kept: Kept::new(env, made.map_err(|e| e.thrown(env))?)?,
             })
@@ -108,8 +119,8 @@ impl ReachWalk {
         unwound(env, || {
             // Taken before the bytes are, so that a busy walk's error is made with no borrow of
             // them, as `PackIngest::give_base` does.
-            let mut state = self.kept.entered(env)?;
-            let called = read(page, |page| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(page, |page| {
                 guarded(&mut state, |reach| {
                     reach
                         .check_unbroken()
@@ -122,7 +133,7 @@ impl ReachWalk {
                         .map_err(|e| Failed::<Infallible>::Refused(Refusal::Walk(e)))
                 })
             })?;
-            let all_met = self.kept.answer_of(env, &mut state, called)?;
+            let all_met = self.kept.finish_call(env, &mut state, called)?;
 
             env.get_boolean(all_met)
         })
@@ -134,7 +145,7 @@ impl ReachWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsUnknown> {
         unwound(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = guarded(&mut state, |reach| {
                 let asked = match reach.step(max_ids) {
                     Ok(Ask::Look(ids)) => {
@@ -148,7 +159,7 @@ impl ReachWalk {
                 js_asked(env, asked).map_err(Failed::Lost)
             });
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -157,14 +168,14 @@ impl ReachWalk {
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(answers, |answers| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(answers, |answers| {
                 guarded(&mut state, |reach| {
                     answer_all(reach, answers).map_err(Failed::<Infallible>::Refused)
                 })
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -173,15 +184,15 @@ impl ReachWalk {
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(ids, |ids| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(ids, |ids| {
                 guarded(&mut state, |reach| {
                     flags(reach, ids).map_err(Failed::<Infallible>::Refused)
                 })
             })?;
-            let flags = self.kept.answer_of(env, &mut state, called)?;
+            let flags = self.kept.finish_call(env, &mut state, called)?;
 
-            bytes(env, flags)
+            into_js_uint8_array(env, flags)
         })
     }
 
@@ -190,15 +201,15 @@ impl ReachWalk {
     #[napi]
     pub fn mark(&self, env: Env, stored: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(stored, |stored| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(stored, |stored| {
                 guarded(&mut state, |reach| {
                     verdicts(reach, stored).map_err(Failed::<Infallible>::Refused)
                 })
             })?;
-            let verdicts = self.kept.answer_of(env, &mut state, called)?;
+            let verdicts = self.kept.finish_call(env, &mut state, called)?;
 
-            bytes(env, verdicts)
+            into_js_uint8_array(env, verdicts)
         })
     }
 
@@ -206,11 +217,11 @@ impl ReachWalk {
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let called = guarded(&mut state, |reach| {
                 Ok::<_, Failed<Infallible>>(reach.work())
             });
-            let work = self.kept.answer_of(env, &mut state, called)?;
+            let work = self.kept.finish_call(env, &mut state, called)?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
@@ -234,7 +245,7 @@ impl ObjectFinalize for ReachWalk {
 /// decoded, so that nothing is allocated for more than the walk could hold: a length that is no
 /// whole number of ids, then too many ids, then ids that are not hex.
 fn made(targets: &[u8], limits: Limits, scope: Scope) -> StdResult<Reach, Refusal> {
-    let (count, []) = targets.as_chunks::<ID_HEX>() else {
+    let (count, []) = targets.as_chunks::<ID_HEX_LEN>() else {
         return Err(Refusal::Addon(Fault::BadIds));
     };
 
@@ -257,7 +268,7 @@ fn scope_of(name: Option<&str>) -> StdResult<Scope, Fault> {
 /// The ids packed in `packed`, 40 lowercase hex digits each: [`Fault::BadIds`] for anything
 /// else, [`Fault::OutOfMemory`] if they cannot be held.
 pub(super) fn ids_of(packed: &[u8]) -> StdResult<Vec<ObjectId>, Fault> {
-    let (ids, []) = packed.as_chunks::<ID_HEX>() else {
+    let (ids, []) = packed.as_chunks::<ID_HEX_LEN>() else {
         return Err(Fault::BadIds);
     };
     let mut out = Vec::new();
@@ -274,7 +285,10 @@ pub(super) fn ids_of(packed: &[u8]) -> StdResult<Vec<ObjectId>, Fault> {
 
 /// `ids` packed, 40 lowercase hex digits each.
 pub(super) fn hex_of(ids: &[ObjectId]) -> StdResult<Vec<u8>, Fault> {
-    let len = ids.len().checked_mul(ID_HEX).ok_or(Fault::OutOfMemory)?;
+    let len = ids
+        .len()
+        .checked_mul(ID_HEX_LEN)
+        .ok_or(Fault::OutOfMemory)?;
     let mut out = Vec::new();
 
     out.try_reserve_exact(len).map_err(|_| Fault::OutOfMemory)?;
@@ -289,7 +303,7 @@ pub(super) fn hex_of(ids: &[ObjectId]) -> StdResult<Vec<u8>, Fault> {
 /// What a step asks, as JavaScript sees it: the ids moved into a `Uint8Array`, or a static name.
 fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
     match asked {
-        Asked::Look(ids) => Ok(bytes(env, ids)?.into_unknown()),
+        Asked::Look(ids) => Ok(into_js_uint8_array(env, ids)?.into_unknown()),
         Asked::Wait => Ok(key(env, "wait")?.into_unknown()),
         Asked::Done => Ok(key(env, "done")?.into_unknown()),
     }
@@ -310,7 +324,7 @@ fn answer_all(reach: &mut Reach, packed: &[u8]) -> StdResult<(), Refusal> {
 fn flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
-    let (ids, []) = packed.as_chunks::<ID_HEX>() else {
+    let (ids, []) = packed.as_chunks::<ID_HEX_LEN>() else {
         return Err(Refusal::Addon(Fault::BadIds));
     };
 
@@ -341,7 +355,7 @@ fn flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
 fn verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
-    let (records, []) = packed.as_chunks::<STORED>() else {
+    let (records, []) = packed.as_chunks::<STORED_RECORD_LEN>() else {
         return Err(Refusal::Addon(Fault::BadStored));
     };
 
@@ -369,24 +383,36 @@ fn verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
+pub(super) fn object_type_from_byte(byte: u8) -> Option<ObjectType> {
+    match byte {
+        KIND_COMMIT => Some(ObjectType::Commit),
+        KIND_TREE => Some(ObjectType::Tree),
+        KIND_TAG => Some(ObjectType::Tag),
+        KIND_BLOB => Some(ObjectType::Blob),
+        _ => None,
+    }
+}
+
+pub(super) fn read_body_slice(rest: &[u8]) -> StdResult<(&[u8], &[u8]), Fault> {
+    let (len, rest) = rest
+        .split_first_chunk::<BODY_LEN_BYTES>()
+        .ok_or(Fault::BadAnswers)?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| Fault::BadAnswers)?;
+    rest.split_at_checked(len).ok_or(Fault::BadAnswers)
+}
+
 /// A stored object's id and type, from its record.
-fn stored(record: &[u8; STORED]) -> Option<(ObjectId, ObjectType)> {
-    let (hex, [kind]) = record.split_first_chunk::<ID_HEX>()? else {
+fn stored(record: &[u8; STORED_RECORD_LEN]) -> Option<(ObjectId, ObjectType)> {
+    let (hex, [kind]) = record.split_first_chunk::<ID_HEX_LEN>()? else {
         return None;
     };
-    let kind = match kind {
-        b'c' => ObjectType::Commit,
-        b'r' => ObjectType::Tree,
-        b't' => ObjectType::Tag,
-        b'b' => ObjectType::Blob,
-        _ => return None,
-    };
+    let kind = object_type_from_byte(*kind)?;
 
     Some((ObjectId::from_hex(hex)?, kind))
 }
 
 /// An answer's ID and body borrow from the packed batch, as does its remaining input.
-pub(super) type Record<'a> = ((&'a [u8; ID_HEX], Found<'a>), &'a [u8]);
+pub(super) type Record<'a> = ((&'a [u8; ID_HEX_LEN], Found<'a>), &'a [u8]);
 type ReadRecord = fn(&[u8]) -> StdResult<Record<'_>, Fault>;
 
 pub(super) struct Answers<'a> {
@@ -401,7 +427,7 @@ impl<'a> Answers<'a> {
 }
 
 impl<'a> Iterator for Answers<'a> {
-    type Item = StdResult<(&'a [u8; ID_HEX], Found<'a>), Fault>;
+    type Item = StdResult<(&'a [u8; ID_HEX_LEN], Found<'a>), Fault>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.packed.is_empty() {
@@ -450,21 +476,19 @@ pub(super) fn valid_hex(hex: &[u8]) -> bool {
 /// The first record of `packed`, and what follows it.
 fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
     let (id, rest) = packed
-        .split_first_chunk::<ID_HEX>()
+        .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
     let (&what, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
     let read = match what {
-        b'm' => return Ok(((id, Found::Missing), rest)),
-        b's' => return Ok(((id, Found::Spent), rest)),
-        b'b' => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
-        b'c' => Read::Commit,
-        b'r' => Read::Tree,
-        b't' => Read::Tag,
+        ANSWER_MISSING => return Ok(((id, Found::Missing), rest)),
+        ANSWER_SPENT => return Ok(((id, Found::Spent), rest)),
+        ANSWER_UNREAD_BLOB => return Ok(((id, Found::Unread(ObjectType::Blob)), rest)),
+        KIND_COMMIT => Read::Commit,
+        KIND_TREE => Read::Tree,
+        KIND_TAG => Read::Tag,
         _ => return Err(Fault::BadAnswers),
     };
-    let (len, rest) = rest.split_first_chunk::<8>().ok_or(Fault::BadAnswers)?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| Fault::BadAnswers)?;
-    let (body, rest) = rest.split_at_checked(len).ok_or(Fault::BadAnswers)?;
+    let (body, rest) = read_body_slice(rest)?;
 
     Ok(((id, Found::Body(read, body)), rest))
 }

@@ -157,7 +157,7 @@ pub(crate) fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
         // (any other status it would make an Error of, with a `code`, and panic outside any
         // catch), so the setter's exception, which V8 holds, is what JavaScript gets.
         let made = catch_unwind(AssertUnwindSafe(|| {
-            error(env, PANIC, None, Blame::Host, false, &message, None)
+            build_js_error(env, PANIC, None, Blame::Host, false, &message, None)
         }));
 
         Err(made.unwrap_or_else(|_| Error::new(Status::PendingException, message)))
@@ -174,15 +174,19 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 /// The JavaScript `Error` a core error becomes. Every export sends its errors through here, or
-/// through [`coded`].
+/// through [`thrown_with_spent`].
 pub(crate) fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
-    coded(env, e, None)
+    thrown_with_spent(env, e, None)
 }
 
 /// The JavaScript `Error` a core error becomes, with `spent` (`{ lines, bytes }`) where a
 /// reading of a request failed after counting it.
-pub(crate) fn coded<E: CodedError>(env: Env, e: &E, spent: Option<pktline::Bound>) -> Error {
-    error(
+pub(crate) fn thrown_with_spent<E: CodedError>(
+    env: Env,
+    e: &E,
+    spent: Option<pktline::Bound>,
+) -> Error {
+    build_js_error(
         env,
         e.code(),
         e.cause_code(),
@@ -197,7 +201,7 @@ pub(crate) fn coded<E: CodedError>(env: Env, e: &E, spent: Option<pktline::Bound
 /// `spent` (when there is one), which the generated glue throws as it is. If even making it
 /// fails, that failure is returned instead: napi then throws an `Error` whose code is napi's
 /// status.
-pub(crate) fn error(
+pub(crate) fn build_js_error(
     env: Env,
     code: &str,
     cause: Option<&str>,

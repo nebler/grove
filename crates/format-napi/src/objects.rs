@@ -1,6 +1,6 @@
 //! Object IDs, legacy commit parents, a stored tag's target and .git names.
 
-use super::bytes::{bytes, read};
+use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
 use super::errors::{thrown, unwound};
 use super::values::key;
 use super::values::kind_of;
@@ -18,7 +18,7 @@ pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsStrin
     unwound(env, || {
         let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
 
-        let id = read(data, |data| hash(kind, data))?;
+        let id = with_borrowed_bytes(data, |data| hash(kind, data))?;
 
         env.create_string_latin1(&id.hex())
     })
@@ -28,11 +28,12 @@ pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsStrin
 #[napi]
 pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
     unwound(env, || {
-        let parsed = read(data, |data| parse_commit(data).map(|commit| commit.parents))?;
+        let parsed =
+            with_borrowed_bytes(data, |data| parse_commit(data).map(|commit| commit.parents))?;
         let parents = parsed.map_err(|e| thrown(env, &e))?;
         let packed = hex_of(&parents).map_err(|e| thrown(env, &e))?;
 
-        bytes(env, packed)
+        into_js_uint8_array(env, packed)
     })
 }
 
@@ -42,7 +43,7 @@ pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
 #[napi]
 pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
     unwound(env, || {
-        let head = read(z, |z| tag_head(z, cut))?.map_err(|e| thrown(env, &e))?;
+        let head = with_borrowed_bytes(z, |z| tag_head(z, cut))?.map_err(|e| thrown(env, &e))?;
 
         match head {
             TagHead::Target(id) => Ok(env.create_string_latin1(&id.hex())?.into_unknown()),
@@ -56,7 +57,7 @@ pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
 #[napi]
 pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
     unwound(env, || {
-        let is = read(name, fsck::is_dot_git)?;
+        let is = with_borrowed_bytes(name, fsck::is_dot_git)?;
 
         env.get_boolean(is)
     })

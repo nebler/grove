@@ -4,12 +4,12 @@
 //! it allocates). It is made only by a finished selection's `plan`, which it takes: it has no
 //! constructor, and `new` of its class throws.
 
-use super::bytes::read;
+use super::bytes::with_borrowed_bytes;
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Called, Held, Kept, Refusal, State, refusing};
 use super::select::{SelectWalk, Selecting};
 use super::values::{js_number, js_size, key, size};
-use super::walk::{ID_HEX, hex_of, valid_hex};
+use super::walk::{ID_HEX_LEN, hex_of, valid_hex};
 use grove_format::object::ObjectId;
 use grove_format::walk::{Entry, Plan, PlanStep};
 use napi::bindgen_prelude::ObjectFinalize;
@@ -20,10 +20,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 type StdResult<T, E> = std::result::Result<T, E>;
 
 /// A plan's base or entry as it crosses: an id, then its base's id or zeros.
-const PAIR: usize = 2 * ID_HEX;
+const PAIR_RECORD_LEN: usize = 2 * ID_HEX_LEN;
 
 /// The id that stands for no base.
-const NO_BASE: [u8; ID_HEX] = [b'0'; ID_HEX];
+const ZERO_OID_HEX: [u8; ID_HEX_LEN] = [b'0'; ID_HEX_LEN];
 
 /// The plan of a fetch's pack: the core's [`Plan`], kept between calls.
 #[napi(custom_finalize)]
@@ -62,9 +62,9 @@ impl PlanWalk {
     /// `PlanWalk`, so that no export takes one of the addon's classes as an argument (napi-rs 2
     /// unwraps one without checking its class).
     pub(super) fn of(env: Env, selection: &SelectWalk, thin: bool) -> Result<Self> {
-        let mut from = selection.kept.entered(env)?;
+        let mut from = selection.kept.borrow_mut_or_busy(env)?;
         let called = planned(&mut from, thin);
-        let plan = selection.kept.answer_of(env, &mut from, called)?;
+        let plan = selection.kept.finish_call(env, &mut from, called)?;
         let walk = Planning {
             plan,
             handed: Handed::Nothing,
@@ -84,7 +84,7 @@ impl PlanWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
         unwound(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let name = self.kept.call(env, &mut state, |w| plan_step(w, max_ids))?;
 
             key(env, name)
@@ -119,12 +119,12 @@ impl PlanWalk {
     #[napi]
     pub fn answer(&self, env: Env, bases: JsTypedArray) -> Result<()> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let called = read(bases, |bases| {
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
+            let called = with_borrowed_bytes(bases, |bases| {
                 refusing(&mut state, |w| bases_all(&mut w.plan, bases))
             })?;
 
-            self.kept.answer_of(env, &mut state, called)
+            self.kept.finish_call(env, &mut state, called)
         })
     }
 
@@ -132,7 +132,7 @@ impl PlanWalk {
     #[napi]
     pub fn objects(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let n = self.kept.call(env, &mut state, |w| Ok(w.plan.objects()?))?;
 
             env.create_double(js_size(n, "objects").map_err(|e| thrown(env, &e))?)
@@ -143,7 +143,7 @@ impl PlanWalk {
     #[napi]
     pub fn deltas(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let n = self.kept.call(env, &mut state, |w| Ok(w.plan.deltas()?))?;
 
             env.create_double(js_size(n, "deltas").map_err(|e| thrown(env, &e))?)
@@ -154,7 +154,7 @@ impl PlanWalk {
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
+            let mut state = self.kept.borrow_mut_or_busy(env)?;
             let work = self.kept.call(env, &mut state, |w| Ok(w.plan.work()))?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
@@ -226,14 +226,17 @@ fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, Refusa
 
 /// `entries` packed: each id, then its base's or zeros.
 fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
-    let len = entries.len().checked_mul(PAIR).ok_or(Fault::OutOfMemory)?;
+    let len = entries
+        .len()
+        .checked_mul(PAIR_RECORD_LEN)
+        .ok_or(Fault::OutOfMemory)?;
     let mut out = Vec::new();
 
     out.try_reserve_exact(len).map_err(|_| Fault::OutOfMemory)?;
 
     for e in entries {
         out.extend_from_slice(&e.id.hex());
-        out.extend_from_slice(&e.base.map_or(NO_BASE, |b| b.hex()));
+        out.extend_from_slice(&e.base.map_or(ZERO_OID_HEX, |b| b.hex()));
     }
 
     Ok(out)
@@ -244,7 +247,7 @@ fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
 fn bases_all(plan: &mut Plan, packed: &[u8]) -> StdResult<(), Refusal> {
     plan.check_unbroken()?;
 
-    let (records, []) = packed.as_chunks::<PAIR>() else {
+    let (records, []) = packed.as_chunks::<PAIR_RECORD_LEN>() else {
         return Err(Fault::BadAnswers.into());
     };
 
@@ -262,11 +265,11 @@ fn bases_all(plan: &mut Plan, packed: &[u8]) -> StdResult<(), Refusal> {
 }
 
 /// An id and its base (none for zeros), from a record.
-fn pair(record: &[u8; PAIR]) -> Option<(ObjectId, Option<ObjectId>)> {
-    let (id, base) = record.split_at(ID_HEX);
+fn pair(record: &[u8; PAIR_RECORD_LEN]) -> Option<(ObjectId, Option<ObjectId>)> {
+    let (id, base) = record.split_at(ID_HEX_LEN);
     let id = ObjectId::from_hex(id)?;
 
-    if base == NO_BASE {
+    if base == ZERO_OID_HEX {
         return Some((id, None));
     }
 
@@ -284,8 +287,8 @@ mod tests {
 
     #[test]
     fn a_base_and_an_entry_cross_as_an_id_and_its_base_or_forty_zeros() {
-        let whole: [u8; PAIR] = [A.hex(), NO_BASE].concat().try_into().unwrap();
-        let delta: [u8; PAIR] = [A.hex(), B.hex()].concat().try_into().unwrap();
+        let whole: [u8; PAIR_RECORD_LEN] = [A.hex(), ZERO_OID_HEX].concat().try_into().unwrap();
+        let delta: [u8; PAIR_RECORD_LEN] = [A.hex(), B.hex()].concat().try_into().unwrap();
 
         assert_eq!(pair(&whole), Some((A, None)));
         assert_eq!(pair(&delta), Some((A, Some(B))));
