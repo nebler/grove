@@ -19,6 +19,7 @@ export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
 export const WALK_BYTES = 64 << 20;
 
 type BindingWalk = InstanceType<Addon["ReachWalk"]>;
+
 export type Walk = { [Method in keyof BindingWalk]: BindingWalk[Method] };
 
 /** A walk over history (a fetch's, here) or over everything (gc's, in marked.ts). */
