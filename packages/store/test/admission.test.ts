@@ -1109,6 +1109,30 @@ describe("store admission across shared repositories", () => {
     await activeStream.chunks.return(undefined);
     assert.ok("reachable" in (await gcAfterCommit));
   });
+  it("queues unbudgeted send and bundle before a gc started immediately after them", async () => {
+    const repo = new Repository(memorySql());
+
+    await repo.init({ defaultBranch: "main" });
+    const { commit } = await repo.commit({ changes: { a: "1" }, message: "seed" });
+    const send = async () => (await repo.send([commit], [], { ofs: true, thin: false })).chunks;
+
+    for (const open of [send, () => repo.bundle()]) {
+      const active = await send();
+      const next = open();
+      const gc = repo.gc();
+
+      try {
+        const stream = await Promise.race([next, pause(500).then(() => null)]);
+
+        assert.ok(stream, "the stream must get a lock share while gc is still waiting");
+      } finally {
+        await active.return(undefined);
+        await (await next).return(undefined);
+        await gc;
+      }
+    }
+  });
+
 });
 
 describe("real git against HTTP with a budget of two pushes", () => {

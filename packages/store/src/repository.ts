@@ -32,7 +32,7 @@ import {
   type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
 } from "./storage.js";
 
-export { GC_WAIT_MS, STREAM_IDLE_MS } from "./admission.js";
+export { STREAM_IDLE_MS } from "./admission.js";
 
 export type GcOutcome = GcResult | { deferred: string };
 
@@ -117,17 +117,18 @@ export class Repository {
     this.admission = opts.admission;
   }
 
-  async #enter(kind: AdmissionKind, wait: "request" | "clone" = "request"): Promise<Release> {
+  #enter(kind: AdmissionKind, wait: "request" | "clone" = "request"): Promise<Release> | undefined {
     const admission = this.admission;
 
-    if (!admission) return () => {};
+    if (!admission) return undefined;
 
     const waitMs = wait === "clone" ? admission.cloneWaitMs : admission.requestWaitMs;
-    const release = await admission.enter(worstCase(kind, this.limits), waitMs);
 
-    if (release === null) throw new BusyError();
+    return admission.enter(worstCase(kind, this.limits), waitMs).then((release) => {
+      if (release === null) throw new BusyError();
 
-    return release;
+      return release;
+    });
   }
 
   async #shared<T>(fn: () => Promise<T>): Promise<T> {
@@ -210,7 +211,8 @@ export class Repository {
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
     checkMoves(moves, this.limits.maxRefBytes);
 
-    const admit = this.admission ? await this.#enter("updateRefs") : undefined;
+    const entering = this.#enter("updateRefs");
+    const admit = entering && await entering;
 
     try {
       return await this.#request(callMeter(), async (d) => {
@@ -229,7 +231,8 @@ export class Repository {
 
   /** A new repository's last write (seal.ts). Holds the lock alone, since it may run a gc. */
   async seal(opts: SealOptions): Promise<void> {
-    const admit = opts.defaultBranchOnly && this.admission ? await this.#enter("gc", "clone") : undefined;
+    const entering = opts.defaultBranchOnly ? this.#enter("gc", "clone") : undefined;
+    const admit = entering && await entering;
 
     try {
       await this.#alone(async () => {
@@ -281,7 +284,8 @@ export class Repository {
 
     checkCommit(c, this.limits);
 
-    const admit = this.admission ? await this.#enter("commit") : undefined;
+    const entering = this.#enter("commit");
+    const admit = entering && await entering;
 
     try {
       return await this.#request(callMeter(), async (d) => {
@@ -393,36 +397,23 @@ export class Repository {
    * fails, is returned, or goes unread for STREAM_IDLE_MS, so gc can't delete an object it sends.
    */
   async send(want: string[], common: string[], opts: SendOptions, meter: Meter = fetchMeter(), admitted?: Release): Promise<PackStream> {
-    if (!this.admission && !admitted) {
-      checkOids(want, meter);
-      checkOids(common, meter);
-
-      const release = await this.#lock.share();
-
-      try {
-        const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
-
-        return { ...pack, chunks: heldUntilRead(pack.chunks, release, this.#idleMs) };
-      } catch (e) {
-        release();
-        throw e;
-      }
-    }
-
     let admit = admitted;
 
     try {
       checkOids(want, meter);
       checkOids(common, meter);
-      admit ??= await this.#enter("fetch");
+      const entering = admit ? undefined : this.#enter("fetch");
+
+      if (entering) admit = await entering;
 
       const release = await this.#lock.share();
 
       try {
         const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
         const free = admit;
+        const releaseStream = free ? () => { release(); free(); } : release;
 
-        return { ...pack, chunks: heldUntilRead(pack.chunks, () => { release(); free(); }, this.#idleMs) };
+        return { ...pack, chunks: heldUntilRead(pack.chunks, releaseStream, this.#idleMs) };
       } catch (e) {
         release();
         throw e;
@@ -438,26 +429,12 @@ export class Repository {
    * `send`. What a fork past the host's depth clones. Its share is held as `send`'s is.
    */
   async bundle(admitted?: Release): Promise<AsyncGenerator<Buffer>> {
-    if (!this.admission && !admitted) {
-      const release = await this.#lock.share();
-
-      try {
-        const d = new Db(this.#sql, fetchMeter());
-        const refs = await d.refs();
-        const head = bundleHead(refs);
-        const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
-
-        return heldUntilRead(withHead(head, pack.chunks), release, this.#idleMs);
-      } catch (e) {
-        release();
-        throw e;
-      }
-    }
-
     let admit = admitted;
 
     try {
-      admit ??= await this.#enter("fetch", "clone");
+      const entering = admit ? undefined : this.#enter("fetch", "clone");
+
+      if (entering) admit = await entering;
 
       const release = await this.#lock.share();
 
@@ -467,8 +444,9 @@ export class Repository {
         const head = bundleHead(refs);
         const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
         const free = admit;
+        const releaseStream = free ? () => { release(); free(); } : release;
 
-        return heldUntilRead(withHead(head, pack.chunks), () => { release(); free(); }, this.#idleMs);
+        return heldUntilRead(withHead(head, pack.chunks), releaseStream, this.#idleMs);
       } catch (e) {
         release();
         throw e;
@@ -481,7 +459,8 @@ export class Repository {
 
   /** Fills this new, empty repository with another's `bundle`, as a push does (receive.ts). Over the clone cap (a push's limit): LimitError, and nothing is stored. */
   async unbundle(bundle: AsyncIterable<Uint8Array>, admitted?: Release): Promise<RefChange[]> {
-    const admit = admitted ?? (this.admission ? await this.#enter("push", "clone") : undefined);
+    const entering = admitted ? undefined : this.#enter("push", "clone");
+    const admit = entering ? await entering : admitted;
 
     try {
       return await this.#request(pushMeter(), async (d) => {
