@@ -105,6 +105,34 @@ function setup() {
 
 const text = (b: Uint8Array | undefined) => (b === undefined ? undefined : Buffer.from(b).toString("utf8"));
 
+it("walks release history and nested files with one read of each body", async () => {
+  const sql = memorySql();
+  let objects = 0;
+  const repo = new Repository({
+    execute: (query, ...params) => {
+      if (query.includes("FROM objects")) objects++;
+
+      return sql.execute(query, ...params);
+    },
+    transaction: (fn) => sql.transaction(fn),
+  });
+
+  await repo.init({ defaultBranch: "main" });
+  const first = await repo.commit({ changes: { "a/b/c/file": "text" }, message: "first" });
+
+  for (let i = 0; i < 5; i++) await repo.commit({ changes: {}, message: String(i) });
+
+  const releases = releaseRepository(repo);
+
+  objects = 0;
+  assert.equal(await releases.inHistory("main", first.commit), true);
+  const historyReads = objects;
+
+  objects = 0;
+  assert.deepEqual(await releases.files(first.commit), ["a/b/c/file"]);
+  assert.deepEqual([historyReads, objects], [6, 6]);
+});
+
 describe("releases", () => {
   it("publish then load gives back the same bytes and fields, with the host's serve limits", async () => {
     const { releases } = setup();

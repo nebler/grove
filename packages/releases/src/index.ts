@@ -102,31 +102,13 @@ export const MAX_SOURCE_FILES = 2_000;
 export const HISTORY_DEPTH = 10_000;
 
 /** Whether `oid` is one of the newest HISTORY_DEPTH commits on `branch`, back along first parents. One walk from the tip. */
-export async function inHistory(repo: Pick<Repository, "resolve" | "readCommit">, branch: string, oid: string): Promise<boolean> {
-  let at = await repo.resolve(branch);
-
-  for (let i = 0; at !== null && i < HISTORY_DEPTH; i++) {
-    if (at === oid) return true;
-
-    at = (await repo.readCommit(at))?.parents[0] ?? null;
-  }
-
-  return false;
+export function inHistory(repo: Pick<Repository, "hasFirstParent">, branch: string, oid: string): Promise<boolean> {
+  return repo.hasFirstParent(branch, oid, HISTORY_DEPTH);
 }
 
 /** Every file's path at `commit`. */
-export async function filesAt(repo: Pick<Repository, "list">, commit: string, dir = ""): Promise<string[]> {
-  const out: string[] = [];
-
-  for (const e of await repo.list(commit, dir)) {
-    const path = dir === "" ? e.name : `${dir}/${e.name}`;
-
-    // A directory's mode, as git writes it in a tree.
-    if (e.mode === "40000") out.push(...(await filesAt(repo, commit, path)));
-    else out.push(path);
-  }
-
-  return out;
+export function filesAt(repo: Pick<Repository, "filePaths">, commit: string, dir = ""): Promise<string[]> {
+  return repo.filePaths(commit, dir);
 }
 
 /** A ReleaseRepository over a Repository in this process. */

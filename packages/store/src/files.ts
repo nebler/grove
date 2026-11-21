@@ -4,7 +4,7 @@
 // per byte (latin1 strings, `PathKey`), so a commit rewrites the names it doesn't touch exactly
 // as they were; callers' paths (UTF-8 text) become keys with `keyOf`.
 import type { Db } from "./db.js";
-import { MissingObject, NotFoundError } from "./errors.js";
+import { InputError, MissingObject, NotFoundError } from "./errors.js";
 import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
 import { isOid } from "./refs.js";
@@ -174,6 +174,36 @@ export async function listDir(d: Db, ref: string, path: string): Promise<TreeEnt
   const e = await entryAt(d, ref, path);
 
   return e?.mode === TREE_MODE ? listTree(d, e.oid) : [];
+}
+
+/** Paths below a directory, reading each tree directly in Git's order. */
+export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const root = await entryAt(d, ref, dir);
+
+  async function visit(tree: string, prefix: string): Promise<void> {
+    for await (const entry of treeEntries(d, tree)) {
+      const name = entry.name.toString("utf8");
+      const path = prefix ? `${prefix}/${name}` : name;
+
+      if (entry.mode !== TREE_MODE) {
+        d.meter.charge("bytes", Buffer.byteLength(path));
+        out.push(path);
+        continue;
+      }
+
+      if (Buffer.byteLength(path) > MAX_PATH) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+
+      // The public file API addresses a directory by its UTF-8 name.
+      const child = Buffer.from(name).equals(entry.name) ? entry : await entryNamed(d, tree, Buffer.from(name));
+
+      if (child?.mode === TREE_MODE) await visit(child.oid, path);
+    }
+  }
+
+  if (root?.mode === TREE_MODE) await visit(root.oid, dir);
+
+  return out;
 }
 
 /** A tree's entries with their names as text. */
