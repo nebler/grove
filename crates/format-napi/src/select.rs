@@ -11,8 +11,8 @@ use super::errors::{Fault, thrown, unwound};
 use super::kept::{Held, Kept, Refusal, refusing};
 use super::plan::PlanWalk;
 use super::values::{js_number, key, size};
-use super::walk::{ID_HEX, WalkLimits, hex_of, ids_of};
-use grove_format::object::{ObjectId, ObjectType};
+use super::walk::{ID_HEX, Record, WalkLimits, hex_of, ids_of, read_answers};
+use grove_format::object::ObjectType;
 use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, JsNumber, JsString, JsTypedArray, Result};
@@ -228,46 +228,14 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Ref
 fn answer_all(select: &mut Select, packed: &[u8]) -> StdResult<(), Refusal> {
     select.check_unbroken()?;
 
-    for answer in Answers(packed) {
-        answer?;
-    }
-
-    for answer in Answers(packed) {
-        let (id, found) = answer?;
-
-        select.answer(id, found)?;
-    }
-
-    Ok(())
-}
-
-/// The answers packed in a buffer, in order, each borrowing its body from it (`'a`). A record
-/// not packed as the module says is [`Fault::BadAnswers`], and ends them.
-struct Answers<'a>(&'a [u8]);
-
-impl<'a> Iterator for Answers<'a> {
-    type Item = StdResult<(ObjectId, Found<'a>), Fault>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
-            return None;
-        }
-
-        let next = record(self.0);
-
-        self.0 = match next {
-            Ok((_, rest)) => rest,
-            Err(_) => &[],
-        };
-
-        Some(next.map(|(answer, _)| answer))
-    }
+    read_answers(packed, record, |id, found| select.answer(id, found))
 }
 
 /// The first record of `packed`, and what follows it.
-fn record(packed: &[u8]) -> StdResult<((ObjectId, Found<'_>), &[u8]), Fault> {
-    let (hex, rest) = packed.split_at_checked(ID_HEX).ok_or(Fault::BadAnswers)?;
-    let id = ObjectId::from_hex(hex).ok_or(Fault::BadAnswers)?;
+fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
+    let (id, rest) = packed
+        .split_first_chunk::<ID_HEX>()
+        .ok_or(Fault::BadAnswers)?;
     let (&what, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
     let read = match what {
         b'm' => return Ok(((id, Found::Missing), rest)),
@@ -304,6 +272,8 @@ mod tests {
 
     use super::*;
     use crate::kept::{Called, Failed, State};
+    use crate::walk::Answers;
+    use grove_format::object::ObjectId;
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -330,7 +300,9 @@ mod tests {
             body,
         ]
         .concat();
-        let read: Vec<_> = Answers(&packed).collect();
+        let read: Vec<_> = Answers::new(&packed, record)
+            .map(|answer| answer.map(|(id, found)| (ObjectId::from_hex(id).unwrap(), found)))
+            .collect();
 
         assert_eq!(
             read,
@@ -349,7 +321,7 @@ mod tests {
             [hex(A), vec![b'u']].concat(),
         ] {
             assert_eq!(
-                Answers(&bad).last(),
+                Answers::new(&bad, record).last(),
                 Some(Err(Fault::BadAnswers)),
                 "{bad:?}"
             );

@@ -30,7 +30,7 @@ use super::bytes::{bytes, read, read_two};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Failed, Held, Kept, Refusal, guarded, refusing};
 use super::values::{js_number, key, kind_of, size, special_of};
-use super::walk::{ID_HEX, WalkLimits, hex_of};
+use super::walk::{ID_HEX, Record, WalkLimits, hex_of, read_answers, valid_hex};
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, WalkError};
@@ -436,17 +436,7 @@ fn kept(
 fn answer_all(check: &mut Check, packed: &[u8]) -> StdResult<(), Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
-    for answer in Answers(packed) {
-        answer.map_err(Refusal::Addon)?;
-    }
-
-    for answer in Answers(packed) {
-        let (id, found) = answer.map_err(Refusal::Addon)?;
-
-        check.answer(id, found).map_err(Refusal::Walk)?;
-    }
-
-    Ok(())
+    read_answers(packed, record, |id, found| check.answer(id, found))
 }
 
 /// A byte for each of `ids`, packed: 1 where the settled root reached it. A broken check refuses
@@ -459,7 +449,7 @@ fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
         return Err(Refusal::Addon(Fault::BadIds));
     };
 
-    if !ids.iter().all(|hex| ObjectId::from_hex(hex).is_some()) {
+    if !ids.iter().all(|hex| valid_hex(hex)) {
         return Err(Refusal::Addon(Fault::BadIds));
     }
 
@@ -479,29 +469,6 @@ fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-/// The answers packed in a buffer, in order, each borrowing its body from it (`'a`). A record
-/// not packed as the module says is [`Fault::BadAnswers`], and ends them.
-struct Answers<'a>(&'a [u8]);
-
-impl<'a> Iterator for Answers<'a> {
-    type Item = StdResult<(ObjectId, Found<'a>), Fault>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
-            return None;
-        }
-
-        let next = record(self.0);
-
-        self.0 = match next {
-            Ok((_, rest)) => rest,
-            Err(_) => &[],
-        };
-
-        Some(next.map(|(answer, _)| answer))
-    }
-}
-
 /// The type a whole object's byte names.
 fn whole_kind(byte: u8) -> StdResult<ObjectType, Fault> {
     match byte {
@@ -514,9 +481,10 @@ fn whole_kind(byte: u8) -> StdResult<ObjectType, Fault> {
 }
 
 /// The first record of `packed`, and what follows it.
-fn record(packed: &[u8]) -> StdResult<((ObjectId, Found<'_>), &[u8]), Fault> {
-    let (hex, rest) = packed.split_at_checked(ID_HEX).ok_or(Fault::BadAnswers)?;
-    let id = ObjectId::from_hex(hex).ok_or(Fault::BadAnswers)?;
+fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
+    let (id, rest) = packed
+        .split_first_chunk::<ID_HEX>()
+        .ok_or(Fault::BadAnswers)?;
     let (&what, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
     let read = match what {
         b'm' => return Ok(((id, Found::Missing), rest)),
@@ -544,6 +512,7 @@ mod tests {
 
     use super::*;
     use crate::kept::{Called, State};
+    use crate::walk::Answers;
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -581,7 +550,9 @@ mod tests {
             vec![b'w', b'b'],
         ]
         .concat();
-        let read: Vec<_> = Answers(&packed).collect();
+        let read: Vec<_> = Answers::new(&packed, record)
+            .map(|answer| answer.map(|(id, found)| (ObjectId::from_hex(id).unwrap(), found)))
+            .collect();
 
         assert_eq!(
             read,

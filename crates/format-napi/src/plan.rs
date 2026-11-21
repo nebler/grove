@@ -9,7 +9,7 @@ use super::errors::{Fault, thrown, unwound};
 use super::kept::{Called, Held, Kept, Refusal, State, refusing};
 use super::select::{SelectWalk, Selecting};
 use super::values::{js_number, js_size, key, size};
-use super::walk::{ID_HEX, hex_of};
+use super::walk::{ID_HEX, hex_of, valid_hex};
 use grove_format::object::ObjectId;
 use grove_format::walk::{Entry, Plan, PlanStep};
 use napi::bindgen_prelude::ObjectFinalize;
@@ -248,7 +248,7 @@ fn bases_all(plan: &mut Plan, packed: &[u8]) -> StdResult<(), Refusal> {
         return Err(Fault::BadAnswers.into());
     };
 
-    if !records.iter().all(|r| pair(r).is_some()) {
+    if !records.iter().all(|r| valid_hex(r)) {
         return Err(Fault::BadAnswers.into());
     }
 
