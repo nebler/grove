@@ -100,6 +100,73 @@ fn delta_on_zeros(size: usize, with_blob: bool) -> (ObjectId, Vec<u8>) {
     (id, pack)
 }
 
+#[test]
+fn a_delta_chain_releases_the_parent_before_copying_the_child() {
+    let base = vec![0; 1 << 20];
+    let child = [&base[..], b"y"].concat();
+    let base_id = hash(ObjectType::Blob, &base);
+    let child_id = hash(ObjectType::Blob, &child);
+    let delta = |size| {
+        let mut delta = [varint(size), varint(base.len() + 1), vec![0x80]].concat();
+
+        for k in 1..16u8 {
+            delta.extend([0x84, k]);
+        }
+
+        delta.extend([1, b'y']);
+        delta
+    };
+    let first = delta(base.len());
+    let second = delta(child.len());
+    let (base_z, first_z, second_z) = (
+        deflate(&base).unwrap(),
+        deflate(&first).unwrap(),
+        deflate(&second).unwrap(),
+    );
+    let pack = write_pack(
+        &[
+            PackEntry::Whole {
+                id: base_id,
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &base_z,
+            },
+            PackEntry::Delta {
+                id: child_id,
+                base: base_id,
+                size: first.len(),
+                z: &first_z,
+            },
+            PackEntry::Delta {
+                id: child_id,
+                base: child_id,
+                size: second.len(),
+                z: &second_z,
+            },
+        ],
+        false,
+    );
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+
+    assert!(matches!(reader.next(), Ok(Step::Object(_))));
+    let (step, count) = counting(|| reader.next());
+    assert!(matches!(step, Ok(Step::Object(o)) if o.data == child));
+    assert!(count.peak < (1 << 20) + (128 << 10), "{count:?}");
+
+    let max = child.len();
+    let mut reader = Reader::new(
+        &pack,
+        Limits {
+            max_base_bytes: max,
+            ..NO_LIMITS
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(reader.next(), Ok(Step::Object(_))));
+    assert!(matches!(reader.next(), Err(ReadError::BasesTooLarge { max: got, .. }) if got == max));
+}
+
 /// A git varint, 7 bits a byte, lowest first.
 fn varint(mut n: usize) -> Vec<u8> {
     let mut out = Vec::new();

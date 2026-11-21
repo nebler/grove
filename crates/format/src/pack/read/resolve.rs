@@ -161,25 +161,37 @@ impl Reader {
 
         let at = At::Entry(e.offset);
 
-        for key in [Key::Offset(e.offset), Key::Id(object.id)] {
-            if self.bases.wants(key) {
-                // The room is checked before the copy is made, so memory never goes over the
-                // bound, not even by the one object.
-                self.bases.room_for(object.data.len(), at)?;
+        let wanted = [Key::Offset(e.offset), Key::Id(object.id)]
+            .map(|key| self.bases.wants(key).then_some(key));
+        let copies = wanted.iter().flatten().count();
 
-                let base = Base {
-                    kind: object.kind,
-                    id: object.id,
-                    data: copy(&object.data, Some(at))?,
-                };
-
-                self.bases.hold(key, base, at)?;
-                self.wake(key, at)?;
-            }
+        if copies != 0 {
+            // Keep the same admission rule while the parent is still counted. Once the delta
+            // is applied, the parent's bytes are no longer needed for the copies themselves.
+            let len = object
+                .data
+                .len()
+                .checked_mul(copies)
+                .ok_or(ReadError::BasesTooLarge {
+                    at,
+                    max: self.bases.max,
+                })?;
+            self.bases.room_for(len, at)?;
         }
 
         if let Some(key) = e.base() {
             self.bases.release(key)?;
+        }
+
+        for key in wanted.into_iter().flatten() {
+            let base = Base {
+                kind: object.kind,
+                id: object.id,
+                data: copy(&object.data, Some(at))?,
+            };
+
+            self.bases.hold(key, base, at)?;
+            self.wake(key, at)?;
         }
 
         Ok(object)
