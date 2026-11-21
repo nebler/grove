@@ -16,7 +16,8 @@ import { type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, s
 import type { ObjectType, TreeEntry } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
-import { Lock, endsOnReturn, heldUntilRead } from "./lock.js";
+import { Lock } from "./lock.js";
+import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
@@ -412,7 +413,7 @@ export class Repository {
         const free = admit;
         const releaseStream = free ? () => { release(); free(); } : release;
 
-        return { ...pack, chunks: heldUntilRead(pack.chunks, releaseStream, this.#idleMs) };
+        return { ...pack, chunks: releaseOnStreamEndOrIdle(pack.chunks, releaseStream, this.#idleMs) };
       } catch (e) {
         release();
         throw e;
@@ -441,7 +442,7 @@ export class Repository {
         const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
         const releaseStream = admit ? () => { release(); admit(); } : release;
 
-        return heldUntilRead(withHead(head, pack.chunks), releaseStream, this.#idleMs);
+        return releaseOnStreamEndOrIdle(withHead(head, pack.chunks), releaseStream, this.#idleMs);
       } catch (e) {
         release();
         throw e;
@@ -528,7 +529,7 @@ export class Repository {
 
 /** `head`, then `rest`, which is ended however this one ends: returned before it reaches `rest` too. */
 function withHead(head: Buffer, rest: AsyncGenerator<Buffer>): AsyncGenerator<Buffer> {
-  return endsOnReturn(
+  return closeOnStreamEnd(
     async function* () {
       yield head;
       yield* rest;

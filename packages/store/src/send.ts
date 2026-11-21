@@ -12,7 +12,7 @@ import { withHandle } from "./format/addon.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
 import { type Entry, selected } from "./format/selected.js";
-import { endsOnReturn } from "./lock.js";
+import { closeOnStreamEnd } from "./stream.js";
 import { unreachable } from "./select.js";
 import type { Log } from "./seams.js";
 
@@ -47,7 +47,7 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
   return withHandle(planned.close, (keepOpen) => {
     log.info("fetch planned", { objects: planned.objects, deltas: planned.deltas, common: common.length, ms: Math.round(performance.now() - t) });
 
-    const pack = { objects: planned.objects, deltas: planned.deltas, chunks: endsOnReturn(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
+    const pack = { objects: planned.objects, deltas: planned.deltas, chunks: closeOnStreamEnd(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
 
     keepOpen();
 

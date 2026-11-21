@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { type TestContext, describe, it } from "node:test";
 import { addon } from "../src/format/addon.js";
-import { endsOnReturn } from "../src/lock.js";
+import { closeOnStreamEnd } from "../src/stream.js";
 import { Repository } from "../src/repository.js";
 import { type Log, silent } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
@@ -174,7 +174,7 @@ describe("a pack's stream frees its plan and share however it ends", () => {
   });
 });
 
-describe("endsOnReturn", () => {
+describe("closeOnStreamEnd", () => {
   async function* two(): AsyncGenerator<number> {
     yield 1;
     yield 2;
@@ -183,7 +183,7 @@ describe("endsOnReturn", () => {
   it("ended unread twice at once: neither ending is over before the one end is", async () => {
     let [ends, release] = [0, () => {}];
 
-    const stream = endsOnReturn(two, async () => {
+    const stream = closeOnStreamEnd(two, async () => {
       await new Promise<void>((resolve) => (release = resolve));
       ends += 1;
     });
@@ -211,20 +211,20 @@ describe("endsOnReturn", () => {
     }
 
     // Thrown into unread, and after a read; failing as it is read; then the end alone, on a return and at the stream's own end.
-    await assert.rejects(endsOnReturn(two, failingEnd).throw(caller), caller);
+    await assert.rejects(closeOnStreamEnd(two, failingEnd).throw(caller), caller);
 
-    const read = endsOnReturn(two, failingEnd);
+    const read = closeOnStreamEnd(two, failingEnd);
 
     await read.next();
     await assert.rejects(read.throw(caller), caller);
 
-    const broken = endsOnReturn(failing, failingEnd);
+    const broken = closeOnStreamEnd(failing, failingEnd);
 
     await broken.next();
     await assert.rejects(broken.next(), /the stream failed/);
-    await assert.rejects(endsOnReturn(two, failingEnd).return(undefined), /the end failed/);
+    await assert.rejects(closeOnStreamEnd(two, failingEnd).return(undefined), /the end failed/);
 
-    const whole = endsOnReturn(two, failingEnd);
+    const whole = closeOnStreamEnd(two, failingEnd);
 
     await whole.next();
     await whole.next();

@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Lock, heldUntilRead } from "../src/lock.js";
+import { Lock } from "../src/lock.js";
+import { releaseOnStreamEndOrIdle } from "../src/stream.js";
 import type { GcOutcome, Repository } from "../src/repository.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
 import { gated, memorySql } from "./sqlite.js";
@@ -125,7 +126,7 @@ describe("Repository: crashes and gc", () => {
     }
 
     const inner = pack();
-    const chunks = heldUntilRead(inner, await lock.share(), 60_000);
+    const chunks = releaseOnStreamEndOrIdle(inner, await lock.share(), 60_000);
 
     await chunks.return(undefined);
 
@@ -153,7 +154,7 @@ describe("Repository: crashes and gc", () => {
       }
     }
 
-    const chunks = heldUntilRead(pack(), await lock.share(), 20);
+    const chunks = releaseOnStreamEndOrIdle(pack(), await lock.share(), 20);
 
     assert.equal((await chunks.next()).value?.toString(), "PACK");
 
