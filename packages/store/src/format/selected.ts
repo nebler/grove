@@ -3,7 +3,7 @@
 // entries a part at a time as `send.ts` streams the pack.
 import { BASES_BATCH, type Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
-import { addon, closeAfterError, selectsOf } from "./addon.js";
+import { type Addon, addon, closeAfterError, selectsOf } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
@@ -32,27 +32,13 @@ export interface Planned {
 /** The choice of what `wants` reach beyond the `common` commits, and its plan. */
 export type Selected = (d: Db, wants: string[], common: string[], opts: { includeTag: boolean; thin: boolean }) => Promise<Planned>;
 
-/** A binding's `SelectWalk` as `addon.ts` wraps it, its errors the store's, with `plan` making its `PlanWalk`. */
-export interface SelectWalk {
-  step(maxIds: number): "look" | "expand" | "commits" | "trees" | "tagRefs" | "tags" | "wait" | "done";
-  ids(): Uint8Array;
-  answer(answers: Uint8Array): void;
-  page(ids: Uint8Array, last: boolean): void;
-  plan(thin: boolean): PlanWalk;
-  work(): number;
-  close(): void;
-}
+type FullSelect = InstanceType<Addon["SelectWalk"]>;
 
-export interface PlanWalk {
-  step(maxIds: number): "bases" | "wait" | "send" | "done";
-  ids(): Uint8Array;
-  entries(): Uint8Array;
-  answer(bases: Uint8Array): void;
-  objects(): number;
-  deltas(): number;
-  work(): number;
-  close(): void;
-}
+export type SelectWalk = Pick<FullSelect, "step" | "ids" | "answer" | "page" | "work" | "close"> & {
+  plan(thin: boolean): PlanWalk;
+};
+
+export type PlanWalk = ReturnType<FullSelect["plan"]>;
 
 export type NewSelect = (limits: { maxBytes: number }, wants: Uint8Array, common: Uint8Array, includeTag: boolean) => SelectWalk;
 

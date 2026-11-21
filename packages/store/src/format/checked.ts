@@ -13,7 +13,7 @@
 import { PARENT_ROW_BYTES, type Sized } from "../db.js";
 import { LimitError } from "../errors.js";
 import { READ_BATCH, chunks } from "../sql.js";
-import { type SpecialFile, addon, checksOf } from "./addon.js";
+import { type Addon, type SpecialFile, addon, checksOf, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
 
@@ -69,26 +69,7 @@ export type NewChecks = () => Checks;
  */
 export const CHECK_BYTES = 64 << 20;
 
-/**
- * A binding's `CheckWalk` as `addon.ts` wraps it: its errors already the store's (a limit a
- * LimitError, the input's an InputError, each with the core's code).
- */
-export interface Check {
-  root(id: Uint8Array, mustBe?: ObjectType): void;
-  step(maxIds: number): Uint8Array | "wait" | "special" | "settled";
-  answer(answers: Uint8Array): void;
-  specials(): Uint8Array;
-  kept(id: Uint8Array, kind: SpecialFile, problem?: Uint8Array): void;
-  judge(id: Uint8Array, kind: SpecialFile, blob: Uint8Array): string | null;
-  refusal(): string | null;
-  checked(): Uint8Array;
-  parentCount(): number;
-  parents(start: number, limit: number): Uint8Array;
-  reached(ids: Uint8Array): Uint8Array;
-  forget(): void;
-  work(): number;
-  close(): void;
-}
+export type Check = InstanceType<Addon["CheckWalk"]>;
 
 /** A check that holds at most `limits.maxBytes` of its own. */
 export type NewCheck = (limits: { maxBytes: number }) => Check;
@@ -104,7 +85,7 @@ class CheckFailed extends Error {
 function guarded(check: Check): Check {
   const call = <T>(f: () => T): T => {
     try {
-      return f();
+      return rustCall(f);
     } catch (e) {
       throw new CheckFailed(e instanceof Error ? e : new Error(String(e)));
     }

@@ -3,7 +3,7 @@
 // `walk::Reach` through `addon.ts`.
 import type { Db } from "../db.js";
 import { READ_BATCH, RUN_BYTES } from "../sql.js";
-import { addon, closeAfterError, walksOf } from "./addon.js";
+import { type Addon, addon, closeAfterError, walksOf } from "./addon.js";
 import { decompress } from "./zlib.js";
 
 /** Which of `targets` the refs reach. */
@@ -18,19 +18,7 @@ export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
  */
 export const WALK_BYTES = 64 << 20;
 
-/**
- * A binding's `ReachWalk` as `addon.ts` wraps it: its errors already the store's (a limit a
- * LimitError, a body that cannot be read an InputError, each with the core's code).
- */
-export interface Walk {
-  tips(page: Uint8Array): boolean;
-  step(maxIds: number): Uint8Array | "wait" | "done";
-  answer(answers: Uint8Array): void;
-  reached(ids: Uint8Array): Uint8Array;
-  mark(stored: Uint8Array): Uint8Array;
-  work(): number;
-  close(): void;
-}
+export type Walk = InstanceType<Addon["ReachWalk"]>;
 
 /** A walk over history (a fetch's, here) or over everything (gc's, in marked.ts). */
 export type NewWalk = (limits: { maxBytes: number }, targets: Uint8Array, scope?: "history" | "everything") => Walk;

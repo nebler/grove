@@ -127,29 +127,9 @@ export const walksOf =
     };
   };
 
-/** A binding's push check as checked.ts's driver takes it: each call's error made the store's (`translated`). */
 export const checksOf =
   (binding: Pick<Addon, "CheckWalk">): NewCheck =>
-  (limits) => {
-    const check = rustCall(() => new binding.CheckWalk(limits));
-
-    return {
-      root: (id, mustBe) => rustCall(() => check.root(id, mustBe)),
-      step: (maxIds) => rustCall(() => check.step(maxIds)),
-      answer: (answers) => rustCall(() => check.answer(answers)),
-      specials: () => rustCall(() => check.specials()),
-      kept: (id, kind, problem) => rustCall(() => check.kept(id, kind, problem)),
-      judge: (id, kind, blob) => rustCall(() => check.judge(id, kind, blob)),
-      refusal: () => rustCall(() => check.refusal()),
-      checked: () => rustCall(() => check.checked()),
-      parentCount: () => rustCall(() => check.parentCount()),
-      parents: (start, limit) => rustCall(() => check.parents(start, limit)),
-      reached: (ids) => rustCall(() => check.reached(ids)),
-      forget: () => rustCall(() => check.forget()),
-      work: () => rustCall(() => check.work()),
-      close: () => rustCall(() => check.close()),
-    };
-  };
+  (limits) => rustCall(() => new binding.CheckWalk(limits));
 
 /** A binding's selection as selected.ts's driver takes it: each call's error made the store's (`translated`), and `plan` the plan it makes. */
 export const selectsOf =
