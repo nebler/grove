@@ -43,9 +43,8 @@
 //! [`read_fetch_v1`](requests::read_fetch_v1) each take the body and a [`Bound`](requests::Bound) and hand back what the core read and what
 //! reading it counted, which the store charges to the request's meter; an ls-refs' prefixes are
 //! matched against every ref name in one more call, [`refs_wanted`](requests::refs_wanted), which reads the request
-//! again rather than keep a value that borrows from it. The core writes
-//! [`advertisement`](requests::advertisement) and exposes [`pkt`](requests::pkt),
-//! [`sideband`](requests::sideband), [`flush`](requests::flush), and [`delim`](requests::delim).
+//! again rather than keep a value that borrows from it. [`advertisement`](requests::advertisement) is the core's, and so
+//! is every pkt-line the server writes ([`pkt`](requests::pkt), [`sideband`](requests::sideband), [`flush`](requests::flush), [`delim`](requests::delim)).
 //!
 //! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
 //! where it keeps them (the pack, a base given); the loader refuses bytes over a

@@ -20,7 +20,7 @@
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { InputError, LimitError } from "./errors.js";
-import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sidebandChunks } from "./format/requests.js";
+import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
 import type { RefMove } from "./refs.js";
@@ -316,13 +316,13 @@ async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<B
     size += chunk.length;
 
     if (size >= 1 << 20) {
-      yield sidebandChunks(buf, size, packet);
+      yield* sideband(1, Buffer.concat(buf), packet);
       buf = [];
       size = 0;
     }
   }
 
-  if (size) yield sidebandChunks(buf, size, packet);
+  if (size) yield* sideband(1, Buffer.concat(buf), packet);
 
   yield FLUSH;
 }
