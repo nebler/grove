@@ -8,14 +8,26 @@ import { AddonLoadError } from "grove-store/errors";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
 import { proxyHttp } from "./proxy.js";
+import type { Registry } from "./registry.js";
 
 // The registry loads the addon before either listener starts.
-const { registry } = await import("./registry.js").catch((e) => {
+const { ConfigError, createRegistry } = await import("./registry.js").catch((e) => {
   if (!(e instanceof AddonLoadError)) throw e;
 
   writeSync(process.stderr.fd, `${e.message}\n`);
   process.exit(1);
 });
+
+let registry: Registry;
+
+try {
+  registry = createRegistry();
+} catch (e) {
+  if (!(e instanceof ConfigError)) throw e;
+
+  writeSync(process.stderr.fd, `${e.message}\n`);
+  process.exit(1);
+}
 
 const endpoint = new URL(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 
@@ -32,7 +44,7 @@ const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
 const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(?:\?(.*))?$/;
 const FORWARDED = ["content-type", "content-encoding", "git-protocol", "accept"];
 
-type Client = ReturnType<typeof createClient<typeof registry>>;
+type Client = ReturnType<typeof createClient<Registry>>;
 
 function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
   const headers: OutgoingHttpHeaders = {};
@@ -95,7 +107,7 @@ async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) 
 
 registry.start();
 
-const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
+const client = createClient<Registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
 
 createServer((req, res) => {
   proxy(client, req, res).catch((e: Error) => fail(res, e));

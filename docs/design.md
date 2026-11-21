@@ -252,6 +252,81 @@ MEMORY_LIMIT in grove-artifacts); a
 until 60 deferrals since the last successful gc. A pack goes unread for at most 30 s before it is
 aborted.
 
+### Process admission budget
+
+One `Admission` (`packages/store/src/admission.ts`) per process bounds concurrent memory-heavy work
+across all repositories (`RepositoryOptions.admission`; omitted means no admission control and
+identical execution order). Constructing a `Repository` with an `Admission` requires finite
+`limits.maxPushBytes` and `limits.maxRefBytes` so every reservation is an upper bound. Each
+operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
+in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
+`2 × maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
+(528 MiB under Cloudflare's 64 MiB push limit); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
+reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
+the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
+`GC_WALK_BYTES + PLAN_BYTES` (512 MiB); file-API `commit` reserves `maxPushBytes + CHECK_BYTES`
+(128 MiB); and `updateRefs` reserves `CHECK_BYTES + maxRefBytes` (65 MiB). Each operation acquires
+`Admission` before taking the repository lock for the reserved work and releases the lock first.
+This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
+later requests from overtaking `gc`.
+
+**Clones in one process and across two processes.** A clone takes a slot in the process's clone
+gate before it reserves its push share. The gate charges each clone `fetch + push` against
+`budget − fetch`. The target reserves `push` in its
+`Admission` and the source reserves `fetch` in its own `Admission` for `/bundle`, including when
+both repositories share one process.
+
+For `n` clones in the gate, `n ≤ (budget − fetch) / (fetch + push)`. Their push reservations
+consume at most `n × push`, so `budget − n × push ≥ (n + 1) × fetch`. Without other traffic, that
+covers all `n` local bundles and leaves room for an incoming bundle from another process. At the
+minimum budget, two processes can each hold a push share while serving the other's bundle.
+
+Ordinary traffic can use that room. In one process, the bundle waits in the same FIFO as the
+other reservations. Across processes, the bundle waits in the source's FIFO. In either case,
+the target has up to 25 s for the gate and its push share combined, then the source has up to
+25 s for its bundle share. If either wait expires, the clone returns HTTP 503 and frees its
+reservations. The admission waits can add up to 50 s, so a clone cannot deadlock waiting for a
+reservation.
+
+**Guarantee.** The sum of the worst cases of admitted work never exceeds the process budget.
+A reservation ends on success, failure, stream cancellation, body timeout, or stream idle
+timeout. A stream returned unread also releases its reservation.
+
+- The admission decision takes up to 10 s for HTTP pushes, HTTP fetches, direct `send` calls, and
+  file-API writes. The limit is 25 s for each clone wait described above, direct `bundle` and
+  `unbundle` calls, and `defaultBranchOnly` seals. GC waits up to 15 s for admission and then up to
+  15 s for the repository lock before returning a deferral. Body reading, repository lock waits,
+  and answering the request follow admission.
+- An admitted HTTP request has a total body-read deadline. A fetch has 10 s for up to 8 MiB. A push
+  has 8 minutes, enough for a 64 MiB pack at about 1.12 Mbit/s (137 KiB/s).
+- An admitted HTTP push also has a 30 s idle limit between reads. Either body deadline cancels
+  the input and returns HTTP 408 before any ref moves. Without an `Admission`, HTTP body reads
+  have no added deadline. An outgoing pack or bundle stream releases its reservation after 30 s
+  without a read, counting from the time it was opened if the client has yet to read it.
+
+When admission refuses a push, the handler discards up to `2 × maxPushBytes` of its body for up
+to 5 s and answers with git's report-status `unpack server busy, try again`. If the size cap or
+deadline cuts the drain short, git may print a transport error. A refused fetch drains for up to
+5 s and answers with git's `ERR upload-pack: server busy, try again` pkt-line. The file API
+throws `BusyError`, a `LimitError` subclass that `grove-artifacts` maps to
+`UPSTREAM_UNAVAILABLE` (10401). Rivet's `/bundle` and `/clone` return HTTP 503 on refusal, and
+the fork call reports the error without restarting on a new incarnation. GC returns
+`{ deferred: "memory budget" }` so upkeep retries later.
+
+**Outside the budget:** HTTP `GET /info/refs` (the advertisement, including v0/v1 tag peeling),
+direct `Repository` read/lookup calls (`refs`, `resolve`, `peel`, `peelMany`, `have`, `typeOf`,
+`settings`, `metrics`, `needsGc`, `read`, `readBlob`, `readCommit`, `readTree`, `log` up to
+`READ_BYTES` = 64 MiB or up to 3× that in UTF-8 bytes for `log`, `diff`, `list`, `stat`,
+`filePaths`, `hasFirstParent`), direct `Repository.receive` calls outside `gitHttp`, and memory
+held outside the store: Rivet's layer (SQLite page caches at 4 MiB per awake actor, ~150 MiB of
+native memory per recently-pushed actor until it sleeps, outgoing response stream buffers, and
+decoded 32 MiB RPC messages), the separate Rivet engine process, Node/V8 baseline memory, and
+native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
+registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 1,072 MiB so one clone fits in the gate and leaves a fetch share free,
+or values whose byte count overflows safe integers).
+
 ## Known limits
 
 - **The clone cap.** A fork past Rivet's depth is a clone, so a source over one push's limits

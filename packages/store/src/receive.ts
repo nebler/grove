@@ -15,7 +15,7 @@ import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, mo
 import type { Hooks, Limits, Log } from "./seams.js";
 
 // A batch's size: well under Rivet's 128 MiB of changed pages per transaction.
-const BATCH_BYTES = 8 << 20;
+export const BATCH_BYTES = 8 << 20;
 
 // What a row costs beyond its compressed bytes, roughly: the oid, the type and the index entry.
 const ROW_BYTES = 150;

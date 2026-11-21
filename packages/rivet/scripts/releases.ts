@@ -13,7 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { type AddressInfo, type Socket, connect, createServer } from "node:net";
 import { type Artifact, Releases } from "grove-releases";
 import { createClient } from "rivetkit/client";
-import type { registry } from "../src/registry.js";
+import type { Registry } from "../src/registry.js";
 import { RivetHost, RivetWatch, rivetApps } from "../src/releases.js";
 
 const ENDPOINT = process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420";
@@ -110,7 +110,7 @@ async function run(): Promise<object> {
 
     case "gc":
       // The gc action isn't one the host uses, so it isn't on AppActors' handle.
-      return { gc: await createClient<typeof registry>(ENDPOINT).app.get([app]).gc() };
+      return { gc: await createClient<Registry>(ENDPOINT).app.get([app]).gc() };
 
     default:
       throw new Error(`unknown command ${command}`);
