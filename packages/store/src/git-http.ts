@@ -393,21 +393,28 @@ const MAX_STATUS_BYTES = 65516;
 const statusReason = (text: string) => text.slice(0, 4096).replace(/[\r\n]/g, " ");
 
 /** An invalid name can be longer than a ref the store accepts. Keep its echo within one pkt-line. */
-function refStatus(name: string | Uint8Array, reason?: string): Buffer {
-  const head = reason === undefined ? "ok " : "ng ";
-  const tail = reason === undefined ? "\n" : ` ${statusReason(reason)}\n`;
-  // Latin-1 preserves a raw name's bytes, even if the name is invalid UTF-8.
-  const encoding = typeof name === "string" ? "utf8" : "latin1";
-  const safe = (typeof name === "string" ? name : Buffer.from(name).toString("latin1")).replace(/[\r\n]/g, "?");
-  const tooLong = head.length + Buffer.byteLength(safe, encoding) + Buffer.byteLength(tail) > MAX_STATUS_BYTES;
-  const ref = tooLong ? safe.slice(0, MAX_REF_NAME) : safe;
+function refStatus(name: Uint8Array, reason?: string): Buffer {
+  const head = Buffer.from(reason === undefined ? "ok " : "ng ");
+  const tail = Buffer.from(reason === undefined ? "\n" : ` ${statusReason(reason)}\n`);
+  const safe = Buffer.from(name);
 
-  return pkt(Buffer.concat([Buffer.from(head), Buffer.from(ref, encoding), Buffer.from(tail)]));
+  for (const [i, byte] of safe.entries()) if (byte === 13 || byte === 10) safe[i] = 63;
+
+  let end = safe.length;
+
+  if (head.length + end + tail.length > MAX_STATUS_BYTES) {
+    end = MAX_REF_NAME;
+
+    // Keep any UTF-8 character at the truncation boundary whole.
+    while (end > 0 && ((safe[end] ?? 0) & 0xc0) === 0x80) end--;
+  }
+
+  return pkt(Buffer.concat([head, safe.subarray(0, end), tail]));
 }
 
 /** Git's report-status uses one pkt-line for the unpack result and one for each ref. */
 function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
-  const status = [pkt(`unpack ${statusReason(r.unpack)}\n`), ...r.results.map((x) => refStatus(x.name, x.ok ? undefined : x.reason))];
+  const status = [pkt(`unpack ${statusReason(r.unpack)}\n`), ...r.results.map((x) => refStatus(Buffer.from(x.name), x.ok ? undefined : x.reason))];
   const refused = unnamed.map((c) => refStatus(c.name, NOT_UTF8));
 
   return bytes(Buffer.concat([...status, ...refused, FLUSH]), RECEIVE_RESULT);

@@ -211,11 +211,15 @@ describe("gitHttp, with git as the client", () => {
     }(memorySql());
 
     await fake.init({ defaultBranch: "main" });
+
     const name = "refs/heads/" + "x".repeat(65_400) + "\r\nend";
+
     const command = pkt(`${"0".repeat(40)} ${"1".repeat(40)} ${name}`);
+
     const request = new Request("http://x/ns/repo.git/git-receive-pack", {
-      method: "POST", body: new Uint8Array(Buffer.concat([command, FLUSH])),
+      method: "POST", body: new Uint8Array(Buffer.concat([command, pkt(`${"0".repeat(40)} ${"1".repeat(40)} refs/heads/line\r\nbreak`), FLUSH])),
     });
+
     const { response } = await gitHttp(fake, request, { read: true, write: true });
     const body = Buffer.from(await response.arrayBuffer());
     const unpackEnd = Number.parseInt(body.toString("ascii", 0, 4), 16);
@@ -224,7 +228,10 @@ describe("gitHttp, with git as the client", () => {
     assert.equal(response.status, 200);
     assert.equal(body.toString("utf8", 4, unpackEnd), "unpack refused  pack\n");
     assert.match(body.toString("utf8", unpackEnd + 4, statusEnd), /^ng refs\/heads\/x+ bad  é+\n$/);
-    assert.deepEqual(body.subarray(statusEnd), FLUSH);
+    const lastEnd = statusEnd + Number.parseInt(body.toString("ascii", statusEnd, statusEnd + 4), 16);
+
+    assert.equal(body.toString("utf8", statusEnd + 4, lastEnd), `ng refs/heads/line??break bad  ${"é".repeat(100)}\n`);
+    assert.deepEqual(body.subarray(lastEnd), FLUSH);
   });
 
   it("refuses a read-only repository's push with 403", async () => {
