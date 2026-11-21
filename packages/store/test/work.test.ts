@@ -90,6 +90,29 @@ function brokenCommits(commits: number, entries: number) {
   };
 }
 
+/**
+ * Runs `fetch` and says how much work every reachability walk it made did: each walk's work is
+ * read as the walk is closed. Counting a walk made beside the fetch would miss one the fetch
+ * made twice.
+ */
+async function reachWork<T>(fetch: () => Promise<T>): Promise<{ value: T; work: number }> {
+  const proto = addon.ReachWalk.prototype;
+  const close = proto.close;
+  let work = 0;
+
+  proto.close = function (this: InstanceType<typeof addon.ReachWalk>) {
+    work += Number(this.work());
+
+    return close.call(this);
+  };
+
+  try {
+    return { value: await fetch(), work };
+  } finally {
+    proto.close = close;
+  }
+}
+
 describe("work per byte of hostile input", () => {
   it("a push's check walks each object once: 1,000 refused ref commands on one tree of 20,000 entries cost about what one does", { timeout: 120_000 }, async () => {
     const push = async (n: number, entries: number) => {
@@ -233,20 +256,10 @@ describe("work per byte of hostile input", () => {
 
         assert.ok(pushed.results.every((r) => r.ok));
 
-        const { value, blocks } = await counted(async () => fetchInto(repo, [b], await repo.have([a]), true));
+        const { value: { value, work }, blocks } = await counted(() => reachWork(async () => fetchInto(repo, [b], await repo.have([a]), true)));
 
         assert.equal(value.objects, nb + 1, "b's commits and its one tree: nothing left out");
-
-        let work = 0;
-
-        const reach = rustReached(walksOf(addon), (n) => {
-          work += n;
-        });
-
-        const db = dbOf(sql, fetchMeter());
-
-        // The have and the want are the refs themselves, so each walk reads just the two refs.
-        assert.deepEqual([await reach(db, [a]), await reach(db, [b])], [new Set([a]), new Set([b])]);
+        // The have and the want are the refs themselves, so each of the fetch's two walks reads just the two refs.
         assert.equal(work, 4);
 
         return blocks;
@@ -289,17 +302,9 @@ describe("work per byte of hostile input", () => {
         assert.ok(pushed.results.every((r) => r.ok));
         await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
 
-        const { value, blocks } = await counted(async () => fetchInto(repo, [gone]).then(() => "sent", (e: Error) => e.message));
+        const { value: { value, work }, blocks } = await counted(() => reachWork(() => fetchInto(repo, [gone]).then(() => "sent", (e: Error) => e.message)));
 
         assert.equal(value, `not our ref ${gone}`);
-
-        let work = 0;
-
-        const reach = rustReached(walksOf(addon), (n) => {
-          work += n;
-        });
-
-        assert.deepEqual(await reach(dbOf(sql, fetchMeter()), [gone]), new Set());
 
         return { blocks, work };
       } finally {
