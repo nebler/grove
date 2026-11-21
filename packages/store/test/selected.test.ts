@@ -7,7 +7,7 @@ import { LimitError } from "../src/errors.js";
 import { addon, selectsOf } from "../src/format/addon.js";
 import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
 import type { Repository } from "../src/repository.js";
-import type { Sql } from "../src/sql.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -133,6 +133,32 @@ it("splits the first fetch plan into parts of at most 400 entries", async () => 
   }
 });
 
+it("answers a tree that disappears after lookup as missing", async () => {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+  const { commit } = await repo.commit({ changes: { a: "file" }, message: "one tree" });
+  const tree = (await repo.readCommit(commit))?.tree;
+  assert.ok(tree);
+
+  const disappearing: Sql = {
+    execute: async <R extends Row>(query: string, ...params: SqlValue[]): Promise<R[]> => {
+      const rows = await sql.execute<R>(query, ...params);
+
+      if (query.includes("CASE WHEN type <> 'blob'") && params.includes(tree)) {
+        await sql.execute("DELETE FROM objects WHERE oid = ?", tree);
+
+        return rows.map((row) => row.oid === tree ? { ...row, zh: null } : row);
+      }
+
+      return rows;
+    },
+    transaction: (fn) => sql.transaction(fn),
+  };
+
+  await assert.rejects(rustSelected(selectsOf(addon), () => {})(fetchDb(disappearing), [commit], [], { includeTag: false, thin: false }),
+    { code: "walk.absent" });
+});
+
 describe("the choice past its memory", () => {
   it("is refused as a limit, its code kept: a LimitError, which git-http answers with its ERR line", async () => {
     const sql = memorySql();
@@ -151,6 +177,21 @@ describe("the choice past its memory", () => {
     assert.deepEqual(refused, [true, "walk.too_large"]);
     assert.equal(SELECT_BYTES, 256 << 20);
   });
+});
+
+it("preserves a limit refusal when making the plan consumes the selection", async () => {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+  const changes: Record<string, string> = {};
+
+  for (let directory = 0; directory < 200; directory++) {
+    for (let file = 0; file < 20; file++) changes[`${"a/".repeat(directory + 1)}f${file}`] = String(directory * 20 + file);
+  }
+
+  const { commit } = await repo.commit({ changes, message: "a deep tree" });
+  const select = rustSelected(selectsOf(addon), () => {}, { maxBytes: 310_000 });
+
+  await assert.rejects(select(fetchDb(sql), [commit], [], { includeTag: false, thin: false }), Object.assign(new LimitError("the walk would hold over 310000 bytes"), { code: "walk.too_large" }));
 });
 
 describe("the driver frees its selection and its plan", () => {

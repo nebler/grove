@@ -31,7 +31,7 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 
 | What | Module | Addon entry |
 | --- | --- | --- |
-| Hashing, fsck checks, `.git` name check | `format/addon.ts` | `hashObject`, `checkObject`, `checkSpecial`, `isDotGit` |
+| Hashing and `.git` name checks | `format/addon.ts` | `hashObject`, `isDotGit` |
 | A push's reading of its pack | `format/ingest.ts` | `PackIngest` |
 | Push commands, v2 and v0/v1 fetches, ref names, advertisement, pkt-lines, side-band | `format/requests.ts` | `readPush`, `readFetchV2`, `readFetchV1`, `refsWanted`, `validRefName`, `advertisement`, `pkt`, `sideband`, `FLUSH`, `DELIM` |
 | A fetch's want/have walk | `format/reached.ts` | `ReachWalk` (`history`) |
@@ -154,9 +154,9 @@ Every core error carries `blame` (`CodedError`):
 
 `mark` drives `ReachWalk` (`Scope::Everything`) unmetered while gc holds the repository lock alone:
 
-1. Hands refs in pages of 2,000 (`REF_PAGE`), steps 400 ids at a time (`lookUp`), answers blobs without reading them (`b`), inflates commits/trees/tags into `Answers` (up to `RUN_BYTES`), and marks absent ids missing.
+1. Hands refs in pages of 2,000, steps 400 ids at a time (`lookUp`), answers blobs without reading them (`b`), inflates commits/trees/tags into `Answers` (up to `RUN_BYTES`), and marks absent ids missing.
 2. Pages stored objects (with `type`, asked via `walk.mark`), deltas and quarantine (asked via `walk.reached`).
-3. Bounded by `GC_WALK_BYTES` (256 MiB, ~8 million objects at ~31 bytes/id).
+3. The Rust walk has a 256 MiB cap (`GC_WALK_BYTES`, about 8 million objects). The pending changes keep packed IDs and sizes in JavaScript under a separate 256 MiB cap.
 4. Fails closed before any write: corrupt objects (`walk.bad_*`), a stored commit/tree/tag named only as a file (`walk.unfollowed`), or hitting `GC_WALK_BYTES` (`walk.too_large`) abort gc leaving every table and `gcNeeded` unchanged. A `defaultBranchOnly` fork or clone runs gc during `seal` and fails its make if gc refuses.
 
 ### A push's check (`format/checked.ts`)

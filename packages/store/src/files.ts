@@ -4,10 +4,11 @@
 // per byte (latin1 strings, `PathKey`), so a commit rewrites the names it doesn't touch exactly
 // as they were; callers' paths (UTF-8 text) become keys with `keyOf`.
 import type { Db } from "./db.js";
-import { MissingObject, NotFoundError } from "./errors.js";
-import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries, tagTarget } from "./format/objects.js";
+import { InputError, MissingObject, NotFoundError } from "./errors.js";
+import { type Commit, type RawEntry, SUBMODULE_MODE, TREE_MODE, type TreeEntry, parseCommit, rawEntries } from "./format/objects.js";
 import { isDotGit } from "./format/addon.js";
 import { isOid } from "./refs.js";
+import { READ_BATCH, chunks } from "./sql.js";
 import { fullRef } from "./storage.js";
 
 /** A path as its bytes, one character per byte. */
@@ -50,20 +51,41 @@ export async function* treeEntries(d: Db, oid: string): AsyncGenerator<RawEntry>
 /** A chain of tags deeper than this isn't peeled or followed: each level is a read. */
 export const MAX_PEEL = 100;
 
-/** What an annotated tag a ref has reached names, through any tags of tags, as git peels it; null if `oid` isn't one, or the chain is over MAX_PEEL deep. */
-export async function peel(d: Db, oid: string): Promise<string | null> {
-  let target: string | null = oid;
+/** Peels each distinct tag through its chain, sharing lookups across refs and levels. */
+export async function peelMany(d: Db, oids: Iterable<string>): Promise<Map<string, string>> {
+  const peeled = new Map<string, string>();
+  const links = new Map<string, string | null | undefined>();
+  const pending = new Map<string, string>();
 
-  for (let depth = 0; target !== null && depth <= MAX_PEEL; depth++) {
-    // A lookup of the type first: only a tag's body is read.
-    if ((await d.publishedType(target)) !== "tag") return depth === 0 ? null : target;
+  for (const oid of oids) pending.set(oid, oid);
 
-    const t = await d.publishedObject(target);
+  for (let depth = 0; pending.size && depth <= MAX_PEEL; depth++) {
+    const needed = [...new Set(pending.values())].filter((id) => !links.has(id));
 
-    target = t ? tagTarget(t.data) : null;
+    for (const ids of chunks(needed, READ_BATCH)) {
+      const targets = await d.publishedTagTargets(ids);
+
+      for (const id of ids) links.set(id, targets.get(id));
+    }
+
+    for (const [root, id] of pending) {
+      const target = links.get(id);
+
+      if (target) pending.set(root, target);
+      else {
+        pending.delete(root);
+
+        if (target === undefined && depth > 0) peeled.set(root, id);
+      }
+    }
   }
 
-  return null;
+  return peeled;
+}
+
+/** What an annotated tag peels to, if it reaches a non-tag within MAX_PEEL links. */
+export async function peel(d: Db, oid: string): Promise<string | null> {
+  return (await peelMany(d, [oid])).get(oid) ?? null;
 }
 
 /**
@@ -152,6 +174,36 @@ export async function listDir(d: Db, ref: string, path: string): Promise<TreeEnt
   const e = await entryAt(d, ref, path);
 
   return e?.mode === TREE_MODE ? listTree(d, e.oid) : [];
+}
+
+/** Paths below a directory, reading each tree directly in Git's order. */
+export async function filePaths(d: Db, ref: string, dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const root = await entryAt(d, ref, dir);
+
+  async function visit(tree: string, prefix: string): Promise<void> {
+    for await (const entry of treeEntries(d, tree)) {
+      const name = entry.name.toString("utf8");
+      const path = prefix ? `${prefix}/${name}` : name;
+
+      if (entry.mode !== TREE_MODE) {
+        d.meter.charge("bytes", Buffer.byteLength(path));
+        out.push(path);
+        continue;
+      }
+
+      if (Buffer.byteLength(path) > MAX_PATH) throw new InputError(`${path.slice(0, 100)}…: a path is at most ${MAX_PATH} bytes`);
+
+      // The public file API addresses a directory by its UTF-8 name.
+      const child = Buffer.from(name).equals(entry.name) ? entry : await entryNamed(d, tree, Buffer.from(name));
+
+      if (child?.mode === TREE_MODE) await visit(child.oid, path);
+    }
+  }
+
+  if (root?.mode === TREE_MODE) await visit(root.oid, dir);
+
+  return out;
 }
 
 /** A tree's entries with their names as text. */

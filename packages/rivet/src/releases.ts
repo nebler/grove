@@ -87,7 +87,7 @@ function wire(c: CommitInput): WireCommit {
   const bytes: [string, string][] = [];
 
   for (const [path, content] of Object.entries(c.changes)) {
-    if (content instanceof Uint8Array) bytes.push([path, Buffer.from(content).toString("base64")]);
+    if (content instanceof Uint8Array) bytes.push([path, Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString("base64")]);
     else text.push([path, content]);
   }
 

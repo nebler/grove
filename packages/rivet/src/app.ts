@@ -115,7 +115,7 @@ export const app = actor({
     read: (c, ref: string, path: string) => call(async () => {
       const data = await repoOf(c).read(ref, path);
 
-      return data === null ? null : Buffer.from(data).toString("base64");
+      return data === null ? null : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
     }),
     /** grove-releases' walks, here so each is one call: whether `oid` is on `branch` (HISTORY_DEPTH back), and a commit's files. */
     inHistory: (c, branch: string, oid: string) => call(() => inHistory(repoOf(c), branch, oid)),

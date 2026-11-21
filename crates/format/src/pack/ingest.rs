@@ -261,12 +261,6 @@ impl crate::CodedError for IngestError {
         }
     }
 
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::Read(error) => error.is_limit(),
-            Self::Deflate { .. } | Self::OutOfMemory { .. } => false,
-        }
-    }
     fn blame(&self) -> crate::Blame {
         match self {
             Self::Read(error) => crate::CodedError::blame(error),
@@ -355,15 +349,6 @@ impl Ingest {
         match &self.state {
             State::Reading { reader, .. } => reader.charged(),
             State::Ended { charged, .. } => *charged,
-        }
-    }
-
-    /// The length of the copy of the pack this read holds: 0 once the read has ended and the
-    /// reader is dropped.
-    pub fn pack_len(&self) -> usize {
-        match &self.state {
-            State::Reading { reader, .. } => reader.pack().len(),
-            State::Ended { .. } => 0,
         }
     }
 

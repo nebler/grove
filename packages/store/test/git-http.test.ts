@@ -5,10 +5,13 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { FLUSH, pkt } from "../src/format/requests.js";
-import { type Access, type GitHttpResult, gitHttp } from "../src/git-http.js";
+import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
+import { type Access, type GitHttpResult, gitHttp, uploadPack } from "../src/git-http.js";
+import { Meter } from "../src/meter.js";
+import { tooLargePush } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
+import { stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 // The token says what the caller may do; any other token, or none, is no access.
@@ -45,6 +48,11 @@ async function answer(res: ServerResponse, { response }: GitHttpResult) {
 
   res.end();
 }
+
+it("reports fractional and large push limits in MiB", () => {
+  assert.deepEqual([tooLargePush([], 512 << 10).unpack, tooLargePush([], 2 ** 31).unpack],
+    ["push is over the limit of 0.5 MiB", "push is over the limit of 2048 MiB"]);
+});
 
 describe("gitHttp, with git as the client", () => {
   let server: Server;
@@ -102,6 +110,61 @@ describe("gitHttp, with git as the client", () => {
     }
 
     assert.equal(peeled(work.run("ls-remote", work.dir)).length, 2);
+  });
+
+  it("peels many refs on a large tag by reading its header once", async () => {
+    const git = new Git();
+
+    try {
+      git.write("file", "hello");
+      git.commit("initial");
+      git.write("tag-message", Buffer.alloc(8 << 20, 97));
+      git.run("tag", "-a", "large", "-F", "tag-message");
+      git.run("-c", "advice.nestedTag=false", "tag", "-a", "nested", "-m", "nested", "large");
+      const nested = git.run("rev-parse", "nested");
+      const peeled = git.run("rev-parse", "nested^{}");
+      const refs = Array.from({ length: 600 }, (_, i) => ({ name: `refs/tags/large-${i}`, expect: null, to: nested }));
+      const sql = memorySql();
+      let tagQueries = 0;
+
+      const measured = new Repository({
+        execute: (query, ...params) => {
+          if (query.includes("FROM objects")) tagQueries++;
+
+          return sql.execute(query, ...params);
+        },
+        transaction: (fn) => sql.transaction(fn),
+      });
+
+      await measured.init({ defaultBranch: "main" });
+
+      for (const tag of ["large", "nested"]) await stored(sql, "tag", git.bytes(Buffer.alloc(0), "cat-file", "tag", tag));
+
+      await sql.execute("DELETE FROM quarantine");
+      await sql.transaction(async (tx) => {
+        for (const ref of refs) await tx.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", ref.name, ref.to);
+      });
+
+      tagQueries = 0;
+      const meter = new Meter({ bytes: 32 << 10, items: 1000, reach: 0 });
+      const body = Buffer.concat([pkt("command=ls-refs\n"), DELIM, pkt("peel\n"), FLUSH]);
+      const response = await uploadPack(measured, body, "main", true, meter);
+      const expected = refs.sort((a, b) => a.name < b.name ? -1 : 1).map((r) => pkt(`${nested} ${r.name} peeled:${peeled}\n`));
+
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.concat([...expected, FLUSH]));
+      assert.equal(tagQueries, 3, "one object query per depth, including the peeled target");
+      assert.ok(meter.left("bytes") > 31 << 10);
+
+      // A batch of possible tags can be bigger than the remaining meter, while the actual tags fit.
+      const candidates = [nested, ...Array.from({ length: 16 }, (_, i) => i.toString(16).padStart(40, "0"))];
+      const small = new Meter({ bytes: 1024, items: 100, reach: 0 });
+
+      tagQueries = 0;
+      assert.deepEqual(await measured.peelMany(candidates, small), new Map([[nested, peeled]]));
+      assert.equal(tagQueries, 4, "only the first batch needs a second query for its prefixes");
+    } finally {
+      git.remove();
+    }
   });
 
   it("answers a body that isn't gzip with 400, for a fetch and a push", async () => {
@@ -189,7 +252,7 @@ describe("gitHttp, with git as the client", () => {
     const said = async (r: GitHttpResult) => [r.response.status, Buffer.from(await r.response.arrayBuffer()).toString()];
 
     const plain = await said(await push(body, {}));
-    const zipped = await said(await push(gzipSync(body), { "content-encoding": "gzip" }));
+    const zipped = await said(await push(gzipSync(body), { "content-encoding": "GZIP" }));
     // A gzip stream that makes more than the limit from little on the wire.
     const bomb = await said(await push(gzipSync(Buffer.concat([body.subarray(0, line.length + 8), Buffer.alloc(4 << 20)])), { "content-encoding": "gzip" }));
 

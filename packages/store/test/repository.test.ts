@@ -126,6 +126,31 @@ describe("Repository: files", () => {
 });
 
 describe("Repository: bundle and unbundle (a clone)", () => {
+  it("reads a bundle from a producer that reuses its chunk buffer", async () => {
+    const from = await newRepo();
+    const to = new Repository(memorySql(), { limits: { ...unlimited, maxPushBytes: 1 << 20 } });
+
+    await from.commit({ changes: { a: "hello" }, message: "initial" });
+    await to.init({ defaultBranch: "main" });
+
+    const bundle = await from.bundle();
+
+    async function* reused() {
+      const scratch = Buffer.alloc(16);
+
+      for await (const chunk of bundle) {
+        for (let offset = 0; offset < chunk.length; offset += scratch.length) {
+          const length = chunk.copy(scratch, 0, offset, offset + scratch.length);
+
+          yield scratch.subarray(0, length);
+        }
+      }
+    }
+
+    await to.unbundle(reused());
+    assert.equal(text(await to.read("main", "a")), "hello");
+  });
+
   it("a bundle over the clone cap (one push's limit) is refused before anything is stored, and frees its source", async () => {
     const from = await newRepo();
     const to = new Repository(memorySql(), { limits: { ...unlimited, maxPushBytes: 64 << 10 } });

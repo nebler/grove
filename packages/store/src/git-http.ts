@@ -19,6 +19,7 @@
 //      and moves the refs (receive.ts); the answer is git's report-status.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { BodyBytes } from "./body.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
@@ -100,11 +101,10 @@ async function advertisementOf(repo: Repository, service: Service, defaultBranch
   const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
   const listed: AdvertisedRef[] = [];
 
-  for (const [name, id] of refs) {
-    const peeled = service === "git-upload-pack" && name.startsWith("refs/tags/") ? await repo.peel(id, meter) : null;
+  const peeled = service === "git-upload-pack" && refs.size ? await repo.peelMany(
+    [...refs].flatMap(([name, id]) => name.startsWith("refs/tags/") ? [id] : []), meter) : undefined;
 
-    listed.push({ name, id, peeled });
-  }
+  for (const [name, id] of refs) listed.push({ name, id, peeled: name.startsWith("refs/tags/") ? peeled?.get(id) ?? null : null });
 
   const target = fullRef(defaultBranch);
 
@@ -127,9 +127,9 @@ interface Body {
  * is left unread and the host closes the connection.
  */
 async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
-  if (req.headers.get("content-encoding") === "gzip") return gunzipBody(req, max);
+  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max);
 
-  const parts: Buffer[] = [];
+  const parts = new BodyBytes(max);
   let n = 0;
   let tooLarge = false;
 
@@ -141,14 +141,14 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
     if (!tooLarge) {
       const fit = Math.min(chunk.length, max - (n - chunk.length));
 
-      parts.push(Buffer.from(chunk.subarray(0, fit)));
+      parts.append(chunk.subarray(0, fit));
       tooLarge = fit < chunk.length;
     }
 
     if (tooLarge && (!drain || n > 2 * max)) break;
   }
 
-  return { body: Buffer.concat(parts), tooLarge };
+  return { body: parts.bytes(), tooLarge };
 }
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
@@ -209,7 +209,7 @@ async function gunzipBody(req: Request, max: number): Promise<Body> {
 async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
   const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
 
-  if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES >> 20} MiB`, 413) };
+  if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
 
   return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter()) };
 }
@@ -277,14 +277,18 @@ async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls
     else if (request.unborn) out.push(`unborn HEAD symref-target:${target}`);
   }
 
-  for (const [i, n] of names.entries()) {
-    const o = refs.get(n);
+  const selected = names.flatMap((name, i) => {
+    const id = refs.get(name);
 
-    if (!wanted[i] || o === undefined) continue;
+    return wanted[i] && id !== undefined ? [{ name, id }] : [];
+  });
 
-    const peeled = request.peel && n.startsWith("refs/tags/") ? await repo.peel(o, meter) : null;
+  const peels = request.peel ? await repo.peelMany(selected.flatMap(({ name, id }) => name.startsWith("refs/tags/") ? [id] : []), meter) : undefined;
 
-    out.push(`${o} ${n}${peeled ? ` peeled:${peeled}` : ""}`);
+  for (const { name, id } of selected) {
+    const peeled = name.startsWith("refs/tags/") ? peels?.get(id) : undefined;
+
+    out.push(`${id} ${name}${peeled ? ` peeled:${peeled}` : ""}`);
   }
 
   return bytes(Buffer.concat([...out.map((l) => pkt(`${l}\n`)), FLUSH]), UPLOAD_RESULT);

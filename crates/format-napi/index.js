@@ -7,11 +7,8 @@
 // reads either), so the check is here, as the core's errors are made: an Error with a code of its
 // own, blamed on the host, which passes the bytes.
 //
-// And it tells the addon of one thing napi cannot: a Uint8Array that a resize of its buffer left
-// out of bounds. The engine gives such a view a length of 0 and the offset it was made with, so
-// the addon refuses one that begins past its buffer's end ("ends past its buffer") and would read
-// one that begins before it as no bytes. The loader hands the addon, for any such view, one that
-// begins past its buffer's end, which the addon refuses where and as it refuses that.
+// It also rejects views left out of bounds by a resize. Node 26 reports those to N-API
+// with the same offset and length as an empty view.
 import { createRequire } from "node:module";
 import { types } from "node:util";
 
@@ -30,16 +27,6 @@ const detachedOf = getterOf(ArrayBuffer.prototype, "detached");
 // makes an iterator, which is never stepped.
 const inBounds = Function.prototype.call.bind(TypedArray.keys);
 
-/** A Uint8Array that begins past the end of its buffer, which no caller holds. */
-const PAST_ITS_BUFFER = (() => {
-  const buffer = new ArrayBuffer(8, { maxByteLength: 8 });
-  const view = new Uint8Array(buffer, 4, 4);
-
-  buffer.resize(2);
-
-  return view;
-})();
-
 /** Whether `bytes`, a typed array not over a SharedArrayBuffer, is a Uint8Array that a resize of its buffer left out of bounds. */
 function outOfBounds(bytes) {
   if (nameOf(bytes) !== "Uint8Array" || lengthOf(bytes) !== 0 || detachedOf(bufferOf(bytes))) return false;
@@ -53,10 +40,6 @@ function outOfBounds(bytes) {
   return false;
 }
 
-/**
- * `bytes` as it is; an Error if it is a typed array over a SharedArrayBuffer; or, for a Uint8Array
- * out of bounds, one the addon refuses as that. Anything else is the addon's to refuse.
- */
 function unshared(bytes) {
   if (!types.isTypedArray(bytes)) return bytes;
 
@@ -68,15 +51,14 @@ function unshared(bytes) {
     });
   }
 
-  return outOfBounds(bytes) ? PAST_ITS_BUFFER : bytes;
+  if (outOfBounds(bytes)) throw Object.assign(new Error("a Uint8Array that ends past its buffer"), { code: "InvalidArg" });
+
+  return bytes;
 }
 
 export const MAX_SIZE = addon.MAX_SIZE;
 export const hashObject = (kind, data) => addon.hashObject(kind, unshared(data));
 export const commitParents = (data) => addon.commitParents(unshared(data));
-export const checkObject = (kind, data) => addon.checkObject(kind, unshared(data));
-export const specialFiles = (tree) => addon.specialFiles(unshared(tree));
-export const checkSpecial = (kind, blob) => addon.checkSpecial(kind, unshared(blob));
 export const isDotGit = (name) => addon.isDotGit(unshared(name));
 export const readPush = (bound, body, counted) => addon.readPush(bound, unshared(body), unshared(counted));
 export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unshared(body), unshared(counted));

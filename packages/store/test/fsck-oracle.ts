@@ -4,8 +4,9 @@
 import { cpSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import { hashObject } from "../src/format/addon.js";
+import { type SpecialFile, addon, hashObject } from "../src/format/addon.js";
 import type { ObjectType } from "../src/format/objects.js";
+import { Answers, packed } from "../src/format/reached.js";
 import { TYPE_NUM } from "../src/format/pack.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -134,4 +135,52 @@ export async function disagreements(template: Git, b: Base, cases: [string, Judg
   }
 
   return out;
+}
+
+/** A push check's verdict on the body before it follows any links. */
+export function objectProblem(type: ObjectType, data: Buffer): string | null {
+  const oid = hashObject(type, data);
+  const walk = new addon.CheckWalk({ maxBytes: 64 << 20 });
+
+  try {
+    walk.root(packed([oid]), type);
+    walk.step(1);
+
+    const answers = new Answers(walk);
+
+    answers.body(oid, type, data);
+    answers.end();
+
+    if (walk.step(1) !== "settled") return null;
+
+    return walk.refusal()?.split(": ").slice(1).join(": ") ?? null;
+  } finally {
+    walk.close();
+  }
+}
+
+/** A push check's verdict on a blob named by a tree as a special file. */
+export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | null {
+  const oid = hashObject("blob", blob);
+  const body = tree([["100644", `.${kind}`, oid]]);
+  const root = hashObject("tree", body);
+  const walk = new addon.CheckWalk({ maxBytes: 64 << 20 });
+
+  try {
+    walk.root(packed([root]));
+    walk.step(1);
+
+    const answers = new Answers(walk);
+
+    answers.body(root, "tree", body);
+    answers.end();
+    walk.step(1);
+    answers.blob(oid);
+    answers.end();
+    walk.step(1);
+
+    return walk.judge(packed([oid]), kind, blob);
+  } finally {
+    walk.close();
+  }
 }

@@ -3,7 +3,7 @@
 // `walk::Reach` through `addon.ts`.
 import type { Db } from "../db.js";
 import { READ_BATCH, RUN_BYTES } from "../sql.js";
-import { addon, walksOf } from "./addon.js";
+import { type Addon, addon, closeAfterError, walksOf } from "./addon.js";
 import { decompress } from "./zlib.js";
 
 /** Which of `targets` the refs reach. */
@@ -18,19 +18,9 @@ export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
  */
 export const WALK_BYTES = 64 << 20;
 
-/**
- * A binding's `ReachWalk` as `addon.ts` wraps it: its errors already the store's (a limit a
- * LimitError, a body that cannot be read an InputError, each with the core's code).
- */
-export interface Walk {
-  tips(page: Uint8Array): boolean;
-  step(maxIds: number): Uint8Array | "wait" | "done";
-  answer(answers: Uint8Array): void;
-  reached(ids: Uint8Array): Uint8Array;
-  mark(stored: Uint8Array): Uint8Array;
-  work(): number;
-  close(): void;
-}
+type BindingWalk = InstanceType<Addon["ReachWalk"]>;
+
+export type Walk = { [Method in keyof BindingWalk]: BindingWalk[Method] };
 
 /** A walk over history (a fetch's, here) or over everything (gc's, in marked.ts). */
 export type NewWalk = (limits: { maxBytes: number }, targets: Uint8Array, scope?: "history" | "everything") => Walk;
@@ -156,20 +146,14 @@ function record(out: Buffer, at: number, oid: string, type: string, data: Buffer
   return out;
 }
 
-/**
- * `reached` through the Rust's walk, driven as `walk::Reach`'s module doc says: no walk and no
- * ref read for no targets; pages of refs until the walk says every target is among them; then a
- * step of READ_BATCH ids at a time, looked up as commits and tags, charged to `reach` in the
- * query's order up to the first that does not fit, the bodies of those charged read through
- * `d.objects` and answered in the order it yields them, then `Spent` for the row that did not fit,
- * or else `Missing` for every id the query did not return or `d.objects` left out. `counted` is
- * told the walk's work once it is done.
- */
-export function rustReached(newWalk: NewWalk, counted: (work: number) => void, maxBytes = WALK_BYTES): Reached {
+/** Stops reading commits and tags when the reach allowance runs out. */
+export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = WALK_BYTES): Reached {
   return async (d, targets) => {
     if (!targets.length) return new Set();
 
     const walk = newWalk({ maxBytes }, packed(targets));
+    const close = () => walk.close();
+    let failing = false;
 
     try {
       for await (const page of d.refPages()) {
@@ -204,22 +188,17 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
 
       const flags = walk.reached(packed(targets));
 
-      counted(walk.work());
+      counted?.(walk.work());
 
       return new Set(targets.filter((_, k) => flags[k] === 1));
+    } catch (e) {
+      failing = true;
+      throw e;
     } finally {
-      walk.close();
+      if (failing) closeAfterError(close);
+      else close();
     }
   };
 }
 
-/** The work of every fetch walk this process has finished: a test's count of what the Rust did, which V8 cannot see. */
-let walked = 0;
-
-/** What the fetch walks have done so far in this process (`walk::Reach::work`). */
-export const walkWork = () => walked;
-
-/** Which of `targets` the refs reach. */
-export const reached: Reached = rustReached(walksOf(addon), (work) => {
-  walked += work;
-});
+export const reached: Reached = rustReached(walksOf(addon));

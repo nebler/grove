@@ -10,7 +10,7 @@
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { InputError, ReadOnlyError } from "./errors.js";
-import { MAX_PATH, type PathStat, listDir, peel, readFile, resolve, statPath } from "./files.js";
+import { MAX_PATH, type PathStat, filePaths, listDir, peel, peelMany, readFile, resolve, statPath } from "./files.js";
 import type { ObjectType, TreeEntry } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
@@ -18,7 +18,7 @@ import { Lock, endsOnReturn, heldUntilRead } from "./lock.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
 import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
-import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, log, treeById } from "./history.js";
+import { type Change, type CommitInfo, MAX_LOG, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
 import { MAX_REF_NAME, type RefChange, type RefMove, type RefResult, changesOf, checkMoves, isOid, moveRefs, overBytes } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 import { MAX_HAVES, commonCommits } from "./select.js";
@@ -238,6 +238,14 @@ export class Repository {
     return this.#request(callMeter(), (d) => listDir(d, ref, path));
   }
 
+  /** Lists all file paths below a directory in one request. */
+  filePaths(ref: string, dir = ""): Promise<string[]> {
+    checkRef(ref);
+    checkPath(dir);
+
+    return this.#request(callMeter(), (d) => filePaths(d, ref, dir));
+  }
+
   /** Commits `changes` on top of the branch, moving it only if it is still where it was read. */
   async commit(c: CommitInput): Promise<{ commit: string; moved: RefChange }> {
     if (c.branch !== undefined) checkRef(c.branch);
@@ -269,6 +277,16 @@ export class Repository {
     const skip = wholeNumber(opts.offset ?? 0, "offset", 0, Number.MAX_SAFE_INTEGER);
 
     return this.#request(callMeter(), (d) => log(d, ref, limit, skip));
+  }
+
+  /** Whether `oid` is among the newest `limit` commits on the first-parent chain of `ref`. */
+  hasFirstParent(ref: string, oid: string, limit: number): Promise<boolean> {
+    checkRef(ref);
+    wholeNumber(limit, "limit", 1, Number.MAX_SAFE_INTEGER);
+
+    if (!isOid(oid)) return Promise.resolve(false);
+
+    return this.#request(callMeter(), (d) => hasFirstParent(d, ref, oid, limit));
   }
 
   /** The paths that differ between two commits (or refs), sorted. */
@@ -311,6 +329,13 @@ export class Repository {
     checkOid(oid);
 
     return this.#request(meter, (d) => peel(d, oid));
+  }
+
+  /** Peels annotated tags in one shared request. */
+  peelMany(oids: string[], meter: Meter): Promise<Map<string, string>> {
+    for (const oid of oids) checkOid(oid);
+
+    return this.#request(meter, (d) => peelMany(d, oids));
   }
 
   /** Of the commits a fetching client says it has (the first MAX_HAVES distinct ones), those a ref here reaches. */

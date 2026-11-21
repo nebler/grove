@@ -19,6 +19,7 @@ use common::{
     Entry, NO_LIMITS, Objects, append_delta, blob_chain, lying_pack, read, read_all, signed,
     thin_pack, varint, write_pack,
 };
+use grove_format::CodedError;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
     At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step,

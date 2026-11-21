@@ -71,34 +71,9 @@ export function rustCall<T>(call: () => T): T {
 /** A view of `bytes` as a Buffer, not a copy. */
 export const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-/** A check through the addon: the problem's text, or null; memory or a panic is thrown, never a problem. */
-function rustProblem(check: () => void): string | null {
-  try {
-    check();
-
-    return null;
-  } catch (e) {
-    const error = translated(e instanceof Error ? e : new Error(String(e)));
-
-    if (error instanceof InputError) return error.message;
-
-    throw error;
-  }
-}
-
-/** The SHA-1 id of a git object of type `kind` with content `data`. */
+/** The ID Git gives this object. */
 export function hashObject(kind: ObjectType, data: Uint8Array): string {
   return rustCall(() => addon.hashObject(kind, data));
-}
-
-/** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
-export function fsckObject(type: ObjectType, data: Buffer): string | null {
-  return rustProblem(() => addon.checkObject(type, data));
-}
-
-/** What a .gitmodules or .gitattributes says that git refuses, or null. */
-export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | null {
-  return rustProblem(() => addon.checkSpecial(kind, blob));
 }
 
 /** Whether a filesystem reads `name` as `.git`. */
@@ -127,29 +102,9 @@ export const walksOf =
     };
   };
 
-/** A binding's push check as checked.ts's driver takes it: each call's error made the store's (`translated`). */
 export const checksOf =
   (binding: Pick<Addon, "CheckWalk">): NewCheck =>
-  (limits) => {
-    const check = rustCall(() => new binding.CheckWalk(limits));
-
-    return {
-      root: (id, mustBe) => rustCall(() => check.root(id, mustBe)),
-      step: (maxIds) => rustCall(() => check.step(maxIds)),
-      answer: (answers) => rustCall(() => check.answer(answers)),
-      specials: () => rustCall(() => check.specials()),
-      kept: (id, kind, problem) => rustCall(() => check.kept(id, kind, problem)),
-      judge: (id, kind, blob) => rustCall(() => check.judge(id, kind, blob)),
-      refusal: () => rustCall(() => check.refusal()),
-      checked: () => rustCall(() => check.checked()),
-      parentCount: () => rustCall(() => check.parentCount()),
-      parents: (start, limit) => rustCall(() => check.parents(start, limit)),
-      reached: (ids) => rustCall(() => check.reached(ids)),
-      forget: () => rustCall(() => check.forget()),
-      work: () => rustCall(() => check.work()),
-      close: () => rustCall(() => check.close()),
-    };
-  };
+  (limits) => rustCall(() => new binding.CheckWalk(limits));
 
 /** A binding's selection as selected.ts's driver takes it: each call's error made the store's (`translated`), and `plan` the plan it makes. */
 export const selectsOf =
@@ -180,3 +135,12 @@ export const selectsOf =
       },
     };
   };
+
+/** Releases a handle without replacing the error already being reported. */
+export function closeAfterError(close: () => void): void {
+  try {
+    close();
+  } catch {
+    // The first error stands.
+  }
+}

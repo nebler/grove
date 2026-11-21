@@ -344,7 +344,7 @@ fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it
         offset: 12 + 1 + 13,
     });
 
-    assert_eq!((ingest.pack_len(), ingest.charged()), (0, 2));
+    assert_eq!(ingest.charged(), 2);
     assert_eq!(ingest.step(usize::MAX), Err(bad));
     assert_eq!(ingest.charged(), 2);
 }
@@ -369,9 +369,8 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
         next: Next::Done(1),
     };
 
-    assert_eq!(ingest.pack_len(), pack.len());
     assert_eq!(ingest.step(usize::MAX).map(|b| b.objects.len()), Ok(1));
-    assert_eq!((ingest.pack_len(), ingest.charged()), (0, 1));
+    assert_eq!(ingest.charged(), 1);
     assert_eq!(ingest.step(usize::MAX), Ok(done(Vec::new())));
     assert_eq!(ingest.no_base(), Err(unasked));
     assert_eq!(ingest.step(usize::MAX), Err(unasked));

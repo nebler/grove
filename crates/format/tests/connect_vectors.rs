@@ -295,8 +295,8 @@ fn added_input(error: FsckError, body: &[u8]) -> Option<String> {
 /// receives one of these verdicts gets the problem text. The fixture also recorded the input.
 type Written = BTreeMap<(ObjectId, bool), FsckError>;
 
-/// Answers the special files as `checkSpecial` does: a kept verdict, or the object's bytes,
-/// writing into `kept` what the check says to keep.
+/// Answers special files through `Check::special` with the saved verdict or the blob bytes.
+/// Records any verdict the check says to keep.
 fn specials(
     check: &mut Check,
     g: &Graph,

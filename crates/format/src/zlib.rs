@@ -82,10 +82,6 @@ impl crate::CodedError for ZlibError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        false
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::Corrupt | Self::Truncated | Self::TooLarge { .. } | Self::WrongSize { .. } => {

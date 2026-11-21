@@ -30,7 +30,9 @@ pub trait CodedError: std::error::Error {
 
     /// Whether the input was refused for going over a limit the caller set, rather than for
     /// being malformed or for want of memory.
-    fn is_limit(&self) -> bool;
+    fn is_limit(&self) -> bool {
+        self.blame() == Blame::Limit
+    }
 
     /// Whose fault the error is, which a host acts on: the pusher's input, a limit the caller
     /// set (exactly when [`CodedError::is_limit`] is true), or the host's own. A wrapper answers

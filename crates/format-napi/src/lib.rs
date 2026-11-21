@@ -1,100 +1,39 @@
-//! `grove-format` as a Node addon. Each export translates JavaScript's values into the core's,
-//! calls the core, and translates the answer back: every check, limit and decision stays in the
-//! core.
+//! Node bindings for grove-format. The core owns format checks and limits.
 //!
-//! An error reaches JavaScript as an `Error` with the core's `code`, `causeCode` when it wraps
-//! another error, `blame` (`input`, `limit` or `host`), `isLimit`, and the core's message (its
-//! `Display`), all made by `thrown`. A panic does not reach Node: everything an export does
-//! once napi's glue has converted its arguments (translating them, calling the core, and making
-//! the value JavaScript gets back) runs inside `unwound`, and a panic becomes an `Error` whose
-//! code is `PANIC`.
+//! Core errors cross with their code, cause code, blame and message. Exports catch panics
+//! after argument conversion. A panic during a live walk discards it, as does an answer
+//! the binding could not hand back. Napi-rs 2's argument conversion runs before this catch.
+//! If a setter for `Object.prototype.code` throws while the glue makes its own error, the
+//! glue's debug assertion aborts a debug build.
 //!
-//! [`PackIngest`](pack::PackIngest) is one of the five values JavaScript keeps between calls, beside
-//! [`walk::ReachWalk`], a fetch's walk and gc's, [`check::CheckWalk`], a push's check, and
-//! [`select::SelectWalk`] and [`plan::PlanWalk`], a fetch's selection and its pack's plan, kept by
-//! the same rules (`walk.rs`, `check.rs` and `select.rs` say how, and what each allocates). A `PackIngest` owns
-//! its reader, which
-//! owns a copy of the pack. [`PackIngest::close`](pack::PackIngest::close) frees the reader at once, and the core drops
-//! it when the read ends. V8 is told about the pack, index, queues, base bodies, and any object
-//! carried into the next batch. A method of it that panics, or whose
-//! batch cannot be made a JavaScript value, leaves it poisoned: every later call but `charged`
-//! throws `Fault::Poisoned`'s code. After `close`, every call but `charged` throws
-//! `Fault::Closed`'s. `charged` says what the reader had charged when a call into it last
-//! returned, which is kept beside the reader, so that throwing the reader away loses only what a
-//! call that panicked charged.
+//! A JavaScript setter can reenter a method while an answer or error is being made. Methods
+//! borrow a RefCell for the full call so reentry receives napi.busy. The binding reads borrowed
+//! JavaScript bytes only before it calls anything that can run JavaScript and detach the buffer.
+//! The loader rejects shared buffers, since another thread could write through the borrow.
+//! PackIngest reads its limits before borrowing the pack because a limit getter can detach it.
 //!
-//! The addon stays sound and alive whatever bytes a push holds and whatever the store calls, in
-//! whatever order. Against code already running in the server's process that redefines a
-//! prototype it keeps its memory sound (the two rules below) but not the shape of what it
-//! throws, and in one case not the process: a setter on `Object.prototype` for `code` that
-//! throws makes a call throw the setter's error, in a debug build and a release build alike
-//! (`unwound` says how), but makes a debug build abort when the `Error` is one napi's glue
-//! makes before the addon runs (for an argument of the wrong type), whose `debug_assert` panics
-//! outside any catch.
+//! Kept walks and the pack reader own their bytes and report retained memory to V8. PackIngest
+//! keeps the last reported charge when it drops the reader, so the store can still bill it.
+//! Returned vectors have capacity equal to length so the binding can transfer them to V8
+//! without copying or leaving spare bytes unaccounted for.
 //!
-//! JavaScript can run during a method (a setter on `Object.prototype` for a name the batch's
-//! objects get, or for an `Error`'s `code`, runs as the addon sets it, and making an `Error`
-//! calls `Error.prototype.toString`) and call the same reader
-//! again, and napi-rs 2 checks nothing when it makes `self` of a call. So every method takes
-//! `&self`, and the reader's state is in a `RefCell` each method borrows for its whole length: a
-//! call made while one runs on the same reader throws `Fault::Busy`'s code and changes nothing.
+//! Allocations in the addon, apart from the core:
+//! - Napi-rs copies kind names and limit property names when it converts arguments. Each
+//!   retained handle needs a box, a finalizer reference and a thread-local map entry. The
+//!   latter two live until V8 collects the handle.
+//! - A pack step allocates only a 16-byte box for every non-empty byte vector handed back.
+//!   Taking the selection's packed IDs also needs just the box. Copying them allocates
+//!   their bytes as well.
+//! - The request readers allocate C strings for the bound's two names. Push also reserves
+//!   the command list and copies ref names and capabilities, with a box per byte vector.
+//!   Fetch v0 and v2 move the core's IDs. Matching ref names allocates one flag per name
+//!   and its box.
+//! - An advertisement copies the service name, grows its ref list fallibly, and boxes the
+//!   output. Flush and delimiter each allocate their four bytes. Error paths allocate
+//!   their messages. IDs and static type names need no Rust heap string.
 //!
-//! What a client asks is read in one call a request: [`read_push`](requests::read_push), [`read_fetch_v2`](requests::read_fetch_v2) and
-//! [`read_fetch_v1`](requests::read_fetch_v1) each take the body and a [`Bound`](requests::Bound) and hand back what the core read and what
-//! reading it counted, which the store charges to the request's meter; an ls-refs' prefixes are
-//! matched against every ref name in one more call, [`refs_wanted`](requests::refs_wanted), which reads the request
-//! again rather than keep a value that borrows from it. [`advertisement`](requests::advertisement) is the core's, and so
-//! is every pkt-line the server writes ([`pkt`](requests::pkt), [`sideband`](requests::sideband), [`flush`](requests::flush), [`delim`](requests::delim)).
-//!
-//! Bytes JavaScript hands in are read where they lie, during the call, and copied by the core
-//! where it keeps them (the pack, a base given); the loader refuses bytes over a
-//! `SharedArrayBuffer` before they get here (`read` says why there).
-//! Nothing that can run JavaScript happens while a slice of JavaScript's bytes is alive, since
-//! JavaScript could detach the buffer under it: inside `read`'s borrow only the core runs and
-//! only Rust values are made (an answer, a core error kept as a value, a list of special files),
-//! and JavaScript values are made after it ends. So the constructor takes its limits, whose
-//! getters a caller may write, before the pack. Bytes going out are moved, not copied here:
-//! each `Vec` the core returns becomes the memory of a JavaScript `ArrayBuffer`, which frees it
-//! when collected. The core hands on every vector with a capacity of its length, having copied
-//! it, fallibly, where it had allocated more (a deflated body, an inflated object's spare byte),
-//! so JavaScript holds no room it cannot see.
-//!
-//! What the addon allocates in Rust beside the core (whose allocations AGENTS.md states): napi's
-//! glue makes a `String` of a type's or a special file's name (which the store passes, at most
-//! 13 bytes), a C string of each of the five names it reads of a [`PackLimits`](pack::PackLimits), and a box for a
-//! [`PackIngest`](pack::PackIngest), once a read; when it makes a [`PackIngest`](pack::PackIngest) (`CallbackInfo::_construct` in
-//! napi-rs 2.16.17's `bindgen_runtime/callback_info.rs`), a reference-counted cell for the
-//! instance's finalizer (an `Rc`, 32 bytes on 64 bits), freed when V8 collects the instance
-//! (`raw_finalize_unchecked`), and an entry in a thread-local `HashMap` of every instance
-//! (`REFERENCE_MAP`, `Reference::add_ref` in `js_values/value_ref.rs`), removed then too, whose
-//! table may grow, and never shrinks, to hold the most instances alive at once on the thread
-//! (one per reader not yet collected, closed or not): both are bounded by readers, not by a
-//! pack's objects; for each non-empty byte vector it hands out, a box of 16 bytes
-//! (`Env::create_arraybuffer_with_data`; up to three an object, so a batch's are bounded by its
-//! objects, which its budget bounds), freed with the vector when V8 collects its `ArrayBuffer`;
-//! for `specialFiles`, the list of a tree's special files, grown fallibly one entry a special
-//! file (so bounded by the tree's entries) and freed before the call returns; for each reading
-//! of a request, a C string of each of the two names it reads of a [`Bound`](requests::Bound); for `readPush`, the
-//! list of its commands (reserved at once, fallibly: the core's list bounds it), each name and the
-//! capabilities copied into a vector of their own length, fallibly, and moved out; for
-//! `refsWanted`, a byte a name, reserved at once, fallibly, and moved out; for `advertisement`, a
-//! `String` napi's glue makes of its `service` (the store passes one of two names, at most 16
-//! bytes, and the `String` holds a NUL after it), and the list of the refs it is given, grown
-//! fallibly a ref at a time (the buffer the store packs them in bounds it); for `flush` and
-//! `delim`, their 4 bytes;
-//! and an error or a panic, its message. No id or type name is written to the heap: each is made
-//! a JavaScript string from the stack or a static name.
-//!
-//! Tests hold a step and the readings of requests to that: `test/allocations.test.ts` counts, in
-//! the counting build (feature `counting`, `scripts/build-addon.sh --counting`, whose global
-//! allocator is `crates/format-alloc-tests`'), every Rust allocation from JavaScript's call of
-//! `step` to its return but the core's own, napi's glue for the method included, and requires a
-//! box of 16 bytes for each byte vector handed out and nothing else; and of `readPush`,
-//! `readFetchV2`, `refsWanted`, `readFetchV1` and `advertisement`, and requires what is listed
-//! above for each and nothing else. The unit tests refuse each reservation of what the addon
-//! copies or lists of a request (the commands, a name, the capabilities, the flags, the refs) and
-//! require `napi.out_of_memory` and every byte allocated freed.
-//! The rest of the list rests on reading napi-rs 2.16.17's source, at the functions named.
+//! The counting tests in `test/allocations.test.ts` check the pack step, transferred IDs,
+//! request readers and advertisement. Rust tests check failed reservations and cleanup.
 
 pub mod bytes;
 pub mod check;
@@ -119,11 +58,9 @@ mod tests {
     use super::*;
     use crate::errors::Fault;
     use crate::kept::{Called, Failed, Refusal, State};
-    use crate::objects::special_list;
     use crate::pack::{Told, guarded, told};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
-    use grove_format::fsck::{Special, SpecialFile};
     use grove_format::object::{ObjectId, ObjectType};
     use grove_format::pack::{Ingest, Limits};
     use grove_format::pktline;
@@ -307,45 +244,6 @@ mod tests {
                 whole: false,
                 delta: Some((*b"b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", 12.0)),
             }
-        );
-    }
-
-    #[test]
-    fn a_trees_special_files_are_all_listed_before_one_is_handed_on_and_no_room_is_out_of_memory() {
-        use grove_format::object::ObjectId;
-        use grove_format_alloc_tests::refusing;
-
-        // Three special files among other entries, written as a tree's bytes.
-        let entries: [(&str, &[u8], u8); 5] = [
-            ("100644", b".gitattributes", 1),
-            ("100644", b"a", 2),
-            ("100644", b".GITMODULES", 3),
-            ("40000", b"b", 4),
-            ("100644", b"gitmod~1", 5),
-        ];
-        let mut tree = Vec::new();
-
-        for (mode, name, id) in entries {
-            tree.extend([mode.as_bytes(), b" ", name, b"\0", &[id; 20]].concat());
-        }
-
-        let file = |id, kind| SpecialFile {
-            id: ObjectId([id; 20]),
-            kind,
-        };
-
-        // The whole list is a value of its own: the borrow of the tree has ended when it returns.
-        assert_eq!(
-            special_list(&tree),
-            Ok(vec![
-                file(1, Special::Gitattributes),
-                file(3, Special::Gitmodules),
-                file(5, Special::Gitmodules),
-            ])
-        );
-        assert_eq!(
-            refusing(1, 0, || special_list(&tree)),
-            Err(Fault::OutOfMemory)
         );
     }
 

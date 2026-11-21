@@ -137,17 +137,17 @@ pub enum SelectStep<'a> {
     /// A clone asks `d.ancestors(ids)` for an entire history and feeds it back in pages
     /// with [`Select::page`].
     Expand(&'a [ObjectId]),
-    /// The border's commits not read: `d.eachOfType(ids, "commit")`, each id answered with
-    /// the body yielded or [`Found::Missing`].
+    /// The border's unread commits. The driver calls `lookUpOfType(ids, "commit")` then
+    /// `objects` and answers each id with its body or [`Found::Missing`].
     Commits(&'a [ObjectId]),
-    /// `d.eachObject(ids)`: each id answered with a tree's body, [`Found::Unread`] of a blob,
-    /// or [`Found::Missing`].
+    /// The driver calls `lookUp` then reads non-blob bodies with `objects`. A blob is
+    /// [`Found::Unread`], and an absent object is [`Found::Missing`].
     Trees(&'a [ObjectId]),
     /// include-tag: `d.refPages("refs/tags/")`, each page's ids handed in with
     /// [`Select::page`].
     TagRefs,
-    /// include-tag: `d.eachOfType(ids, "tag")`, each id answered with the body yielded or
-    /// [`Found::Missing`].
+    /// For include-tag, the driver calls `lookUpOfType(ids, "tag")` then `objects` and
+    /// answers each id with its body or [`Found::Missing`].
     Tags(&'a [ObjectId]),
     /// Every id the selection can hand out is out (or, after an expansion or the tag refs, it
     /// waits for the last page).

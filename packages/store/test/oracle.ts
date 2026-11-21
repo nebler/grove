@@ -1,7 +1,7 @@
 // Real git, for tests: builds repositories and packs, and reads objects back, so our formats are
 // checked against git's own rather than against our idea of them.
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ObjectType } from "../src/format/objects.js";
@@ -83,6 +83,17 @@ export class Git {
    */
   bytes(input: Buffer, ...args: string[]): Buffer {
     return execFileSync("git", args, { cwd: this.dir, env: ENV, input, maxBuffer: 256 << 20, timeout: 600_000 });
+  }
+
+  /** Gives git a file as stdin so a large fixture need not pass through a pipe. */
+  runWithInputFile(path: string, ...args: string[]): void {
+    const fd = openSync(join(this.dir, path), "r");
+
+    try {
+      execFileSync("git", args, { cwd: this.dir, env: ENV, stdio: [fd, "pipe", "pipe"], timeout: 600_000 });
+    } finally {
+      closeSync(fd);
+    }
   }
 
   write(path: string, content: string | Buffer) {

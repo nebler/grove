@@ -71,34 +71,6 @@ pub enum ReadError {
 }
 
 impl ReadError {
-    /// Whether the pack was refused for being over a limit rather than for being malformed.
-    pub fn is_limit(&self) -> bool {
-        match self {
-            Self::PackTooLarge { .. }
-            | Self::TooManyObjects { .. }
-            | Self::ObjectTooLarge { .. }
-            | Self::TotalTooLarge { .. }
-            | Self::BasesTooLarge { .. } => true,
-            Self::NotAPack
-            | Self::UnsupportedVersion(_)
-            | Self::BadChecksum
-            | Self::Truncated { .. }
-            | Self::NumberTooLong { .. }
-            | Self::BadType { .. }
-            | Self::BaseBeforePack { .. }
-            | Self::DeltaOnItself { .. }
-            | Self::Zlib { .. }
-            | Self::Delta { .. }
-            | Self::Junk { .. }
-            | Self::OutOfMemory { .. }
-            | Self::Invariant(_)
-            | Self::MissingBase(_)
-            | Self::Unresolved { .. }
-            | Self::UnaskedBase
-            | Self::WrongBase { .. } => false,
-        }
-    }
-
     /// A stable name for this error, the module first, which a binding hands to JavaScript
     /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
@@ -263,14 +235,10 @@ impl crate::CodedError for ReadError {
         }
     }
 
-    fn is_limit(&self) -> bool {
-        ReadError::is_limit(self)
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             // The cause's own fault, but for a limit: a stream or a delta over its size is
-            // malformed, not over a limit the caller set, as `is_limit` says.
+            // malformed, even when the decoder had an output bound.
             Self::Zlib { error, .. } => input_unless_host(crate::CodedError::blame(error)),
             Self::Delta { error, .. } => input_unless_host(crate::CodedError::blame(error)),
             Self::NotAPack

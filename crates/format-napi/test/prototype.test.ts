@@ -48,9 +48,9 @@ function withThrowingCode(call: string): [Ended, boolean] {
 test("a setter on Object.prototype for `code` that throws makes an error napi's glue makes abort a debug build only", { skip }, () => {
   // Out of order: the addon refuses it, and makes the Error. A debug build panics as it makes the
   // Error (napi-rs's debug_assert), and catches it; a release build has no such assert.
-  const [, debug] = withThrowingCode('addon.checkObject("tree", Buffer.from("100644 b\\0aaaaaaaaaaaaaaaaaaaa100644 a\\0aaaaaaaaaaaaaaaaaaaa", "latin1"))');
+  const [, debug] = withThrowingCode('addon.hashObject("unknown", Buffer.alloc(0))');
   // A kind that is not a string: napi's glue refuses it, and makes the Error, before the addon runs.
-  const [glueMade] = withThrowingCode("addon.checkObject(7, Buffer.alloc(1))");
+  const [glueMade] = withThrowingCode("addon.hashObject(7, Buffer.alloc(1))");
   const lives: Ended = { printed: "the setter's error", status: 0, signal: null };
 
   assert.deepEqual(glueMade, debug ? { printed: "", status: null, signal: "SIGABRT" } : lives);

@@ -26,8 +26,10 @@ type TokenRow = { id: string; scope: Scope; created_at: string; expires_at: numb
 /** How long a token that expired or was revoked is still listed (as such) before it is deleted. */
 export const KEEP_ENDED_MS = 30 * 86_400_000;
 
-export const TOKENS_SCHEMA =
-  "CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)";
+export const TOKENS_SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+  "CREATE INDEX IF NOT EXISTS tokens_repo_created ON tokens (repo_id, created_at, id)",
+];
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 

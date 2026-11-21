@@ -237,10 +237,6 @@ impl crate::CodedError for ObjectError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        false
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::TruncatedTree { .. }

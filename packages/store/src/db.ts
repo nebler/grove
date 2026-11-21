@@ -9,9 +9,9 @@
 // object's sizes, and the body too when it is small (INLINE_BYTES), which most commits and trees
 // are; a fetch reads what it sends the same way (`lookUpToSend`). Larger bodies are read RUN_BYTES
 // a query (`objects`, `objectsToSend`, `deltas`). No query returns more than about RUN_BYTES of bodies.
-import type { ObjectType } from "./format/objects.js";
+import { type ObjectType, tagTarget } from "./format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "./format/pack.js";
-import { decompress } from "./format/zlib.js";
+import { decompress, inflatePrefix } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { READ_BATCH, RUN_BYTES, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
@@ -112,6 +112,59 @@ export class Db {
   async publishedObject(oid: string): Promise<GitObject | null> {
     return this.#one(`SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS zh FROM objects
       WHERE oid = ? AND oid NOT IN (SELECT oid FROM quarantine)`, oid);
+  }
+
+  /** Direct targets of published tags. Absent keys are not published tags. */
+  async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
+    const outputBytes = 64; // Both header lines of any valid tag fit in one zlib chunk.
+    const inputBytes = 256;
+
+    // The inline prefixes together must fit before SQLite returns their bodies.
+    const inline = this.meter.left("bytes") >= inputBytes * oids.length;
+
+    const items = await this.#sql.execute<{ oid: string; size: number; stored: number; zh: string | null }>(`SELECT oid, size, length(z) AS stored,
+      CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS zh FROM objects
+      WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`, Number(inline), inputBytes, ...oids);
+
+    const targets = new Map<string, string | null>();
+    const later: typeof items = [];
+
+    // A complete small tag can use the sync inflater, whose entire output fits this charge.
+    const small = (item: { size: number; stored: number }) => item.size <= inputBytes && item.stored <= inputBytes;
+
+    for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));
+
+    const deferred = items.filter((item) => item.zh === null);
+
+    const heads = deferred.length ? await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
+      FROM objects WHERE oid IN (${marks(deferred.length)})`, inputBytes, ...deferred.map((item) => item.oid)) : [];
+
+    const byId = new Map(heads.map((head) => [head.oid, head.zh]));
+
+    for (const item of items) {
+      const head = item.zh ?? byId.get(item.oid);
+
+      if (head === undefined) {
+        targets.set(item.oid, null);
+        continue;
+      }
+
+      const partial = item.stored > inputBytes;
+      const data = Buffer.from(head, "hex");
+      const prefix = small(item) ? decompress(data, item.size).subarray(0, outputBytes) : await inflatePrefix(data, outputBytes, partial);
+      const target = tagTarget(prefix);
+
+      targets.set(item.oid, target);
+
+      // Deflate can spend more input than usual on its headers or on empty blocks.
+      if (target === null && partial && prefix.length < outputBytes) later.push(item);
+    }
+
+    for await (const item of this.#objects(later, (i) => i.stored)) {
+      targets.set(item.oid, tagTarget(await inflatePrefix(item.z, outputBytes, false)));
+    }
+
+    return targets;
   }
 
   async #one(query: string, oid: string): Promise<GitObject | null> {
@@ -228,16 +281,6 @@ export class Db {
         if (r) yield storedObject(r);
       }
     }
-  }
-
-  /** The stored commits, trees and tags of `oids`, read a batch at a time. */
-  async* eachObject(oids: string[]): AsyncGenerator<StoredObject> {
-    for (const part of chunks(oids, READ_BATCH)) yield* this.objects((await this.lookUp(part)).filter((s) => s.type !== "blob"));
-  }
-
-  /** As `eachObject`, only those of `type` (a commit or a tag). */
-  async* eachOfType(oids: string[], type: "commit" | "tag"): AsyncGenerator<StoredObject> {
-    for (const part of chunks(oids, READ_BATCH)) yield* this.objects(await this.lookUpOfType(part, type));
   }
 
   /** The stored deltas of `items`, a run its caller sized by their stored sizes, charged before it is read. */

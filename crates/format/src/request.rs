@@ -173,10 +173,6 @@ impl crate::CodedError for RequestError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        false
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::Unflushed
@@ -863,13 +859,6 @@ impl crate::CodedError for BodyError {
         match self {
             Self::Pkt(error) => crate::CodedError::cause_code(error),
             Self::Request(error) => crate::CodedError::cause_code(error),
-        }
-    }
-
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::Pkt(error) => crate::CodedError::is_limit(error),
-            Self::Request(error) => crate::CodedError::is_limit(error),
         }
     }
 

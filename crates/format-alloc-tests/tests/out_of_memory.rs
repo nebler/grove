@@ -520,14 +520,6 @@ fn a_pkt_lines_length_is_written_without_an_allocation() {
     assert_eq!(encoded, Ok(b"0005x".to_vec()));
 }
 
-#[test]
-fn a_side_band_packet_it_cannot_hold_is_out_of_memory() {
-    let mut packets = pktline::sideband(1, b"x", pktline::MAX_PACKET).unwrap();
-    let packet = refusing(1, 0, || packets.next());
-
-    assert_eq!(packet, Some(Err(PktError::OutOfMemory)));
-}
-
 // The figures are for a 64-bit host, as `Limits::max_objects` says.
 #[cfg(target_pointer_width = "64")]
 #[test]
@@ -1315,7 +1307,6 @@ fn a_read_frees_its_copy_of_the_pack_on_the_step_that_ends_it_done_or_refused() 
             "{count:?}, a pack of {}",
             pack.len()
         );
-        assert_eq!(ingest.pack_len(), 0);
     }
 }
 

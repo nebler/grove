@@ -3,7 +3,7 @@
 import type { Db } from "./db.js";
 import { LimitError } from "./errors.js";
 import { commitAt, listTree, pathOf, readCommitObject, resolve } from "./files.js";
-import type { Commit, TreeEntry } from "./format/objects.js";
+import { type Commit, type TreeEntry, parseCommit } from "./format/objects.js";
 import { READ_BYTES } from "./meter.js";
 import { diffTrees } from "./trees.js";
 
@@ -62,6 +62,23 @@ export async function log(d: Db, ref: string, limit: number, skip: number): Prom
   }
 
   return out;
+}
+
+/** Searches at most `limit` commits on the first-parent chain of `ref`. */
+export async function hasFirstParent(d: Db, ref: string, oid: string, limit: number): Promise<boolean> {
+  let at = await resolve(d, ref);
+
+  for (let i = 0; at !== null && i < limit; i++) {
+    if (at === oid) return true;
+
+    d.meter.charge("items", 1);
+
+    const object = await d.publishedObject(at);
+
+    at = object?.type === "commit" ? parseCommit(object.data).parents[0] ?? null : null;
+  }
+
+  return false;
 }
 
 /** The paths that differ between two commits (or refs), sorted. */

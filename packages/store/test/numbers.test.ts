@@ -6,13 +6,13 @@ import { createHash } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
-import { fsckObject, hashObject } from "../src/format/addon.js";
+import { hashObject } from "../src/format/addon.js";
 import { ingestPack } from "../src/format/ingest.js";
 import { readFetchV2, validRefName } from "../src/format/requests.js";
 import type { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
-import { type Base, base, gitAccepts, pushAccepts, raw } from "./fsck-oracle.js";
+import { type Base, base, gitAccepts, objectProblem, pushAccepts, raw } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
 import { meterOf, newRepo } from "./repos.js";
@@ -48,7 +48,7 @@ describe("numbers read from what callers send", () => {
     for (const [what, parse, error] of refused) await assert.rejects(parse, error, what);
 
     // Verdicts, not errors: a commit's date (bounds.test.ts has one of 16 million digits) and a ref's name.
-    const dated = (date: string) => fsckObject("commit", Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${date} +0000\ncommitter a <a> 0 +0000\n`));
+    const dated = (date: string) => objectProblem("commit", Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${date} +0000\ncommitter a <a> 0 +0000\n`));
 
     assert.equal(dated("9".repeat(1e6)), "date out of range");
     assert.equal(dated("9223372036854775806"), null);

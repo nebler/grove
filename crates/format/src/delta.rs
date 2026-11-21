@@ -133,21 +133,6 @@ impl crate::CodedError for DeltaError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::TooLarge { .. } => true,
-            Self::TooShort { .. }
-            | Self::Truncated
-            | Self::SizeTooLong
-            | Self::PaddedSize
-            | Self::WrongBase { .. }
-            | Self::CopyOutOfRange
-            | Self::ReservedOp
-            | Self::WrongSize
-            | Self::OutOfMemory { .. } => false,
-        }
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::TooShort { .. }

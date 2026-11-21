@@ -152,9 +152,8 @@ impl Store {
             .insert((id, modules(kind)), problem.map(str::to_owned));
     }
 
-    /// Answers each special file as `checkSpecial` does: the verdict kept, or the blob's bytes
-    /// (none for a blob it does not have), and writes what the check says to keep, whatever it
-    /// was answered: a driver that writes every row the check gives.
+    /// Calls `Check::special` with the saved verdict or the blob bytes, using empty bytes for
+    /// an absent blob. Records any verdict the check says to keep.
     fn answer_specials(&self, check: &mut Check, files: &[SpecialFile]) {
         for f in files {
             let kept = self.1.borrow().get(&(f.id, modules(f.kind))).cloned();
@@ -189,8 +188,8 @@ enum Asked {
 
 /// Drives `check` to the verdict of the root it was handed, as the store's driver will: the
 /// push's own objects answered at once, the rest held back until the walk waits, then answered
-/// 400 at a time, and its special files as `checkSpecial` does. Returns what each step asked
-/// and the verdict, in words.
+/// 400 at a time. The driver answers special files with cached verdicts or blob bodies.
+/// Returns the requests and the verdict.
 fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Result<(), String>) {
     let mut asked = Vec::new();
     let mut held: Vec<ObjectId> = Vec::new();

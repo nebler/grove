@@ -31,8 +31,6 @@ describe("napi: the interface", () => {
       "ReachWalk",
       "SelectWalk",
       "advertisement",
-      "checkObject",
-      "checkSpecial",
       "commitParents",
       "hashObject",
       "isDotGit",
@@ -42,7 +40,6 @@ describe("napi: the interface", () => {
       "readPush",
       "refsWanted",
       "sideband",
-      "specialFiles",
       "validRefName",
     ]);
 
@@ -60,7 +57,7 @@ describe("napi: the interface", () => {
     assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "step"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
     assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
-    assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "counts", "ids", "known", "page", "plan", "selected", "step", "work"]);
+    assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "page", "plan", "step", "work"]);
 
     // A plan is made by a selection alone: its class is the one its prototype names.
     const done = new api.SelectWalk({ maxBytes: 1 << 20 }, new Uint8Array(0), new Uint8Array(0), false);
@@ -83,11 +80,10 @@ describe("napi: the interface", () => {
       // SAFETY: as above.
       ["a kind that is a number", () => api.hashObject(7 as never, Buffer.alloc(1)), "StringExpected", toString("Number 7 ")],
       // SAFETY: as above.
-      ["bytes that are a string", () => api.checkObject("blob", "x" as never), "InvalidArg", ""],
+      ["bytes that are a string", () => api.hashObject("blob", "x" as never), "InvalidArg", ""],
       // SAFETY: as above.
-      ["bytes that are an Int8Array", () => api.specialFiles(new Int8Array(1) as never), "InvalidArg", "expected a Uint8Array"],
       // SAFETY: as above.
-      ["a special file that is a number", () => api.checkSpecial(7 as never, Buffer.alloc(1)), "StringExpected", toString("Number 7 ")],
+      ["a special file that is a number", () => new api.CheckWalk({ maxBytes: 1 }).judge(Buffer.alloc(40), 7 as never, Buffer.alloc(1)), "StringExpected", toString("Number 7 ")],
       // SAFETY: as above.
       ["no bytes", () => api.isDotGit(undefined as never), "InvalidArg", ""],
       // SAFETY: as above.

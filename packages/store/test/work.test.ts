@@ -1,23 +1,24 @@
 // What hostile input makes grove do, counted as work rather than timed (design.md, invariant 5):
 // the blocks of grove-store's code a request runs, as V8's precise coverage counts them. A loop's
-// body counts once a turn, so work that grows faster than its input shows here at any load. What
-// the Rust does V8 cannot count, so its own count of its work (`walkWork` for a fetch's,
-// `markWork` for gc's, the core's `Reach::work`; `checkWork` for a push's check, the core's
-// `Check::work`; `selectWork` for a fetch's selection and plan, the core's `Plan::work`) is held
-// to the same bound.
+// body runs once per iteration. The walk drivers also report the Rust work to each test.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { Session } from "node:inspector/promises";
 import { deflateSync } from "node:zlib";
-import { hashObject } from "../src/format/addon.js";
-import { checkWork } from "../src/format/checked.js";
-import { markWork } from "../src/format/marked.js";
+import { PushedObjects } from "../src/connected.js";
+import { addon, checksOf, hashObject, selectsOf, walksOf } from "../src/format/addon.js";
+import { rustChecks } from "../src/format/checked.js";
+import { rustMark } from "../src/format/marked.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
-import { walkWork } from "../src/format/reached.js";
-import { selectWork } from "../src/format/selected.js";
+import { rustSelected } from "../src/format/selected.js";
+import { collectGarbage } from "../src/gc.js";
+import { fetchMeter, pushMeter } from "../src/meter.js";
+import { type RefMove, moveRefs } from "../src/refs.js";
+import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
-import { fetchInto, newRepo } from "./repos.js";
+import { dbOf, fetchInto, newRepo } from "./repos.js";
+import { memorySql } from "./sqlite.js";
 
 const WHO = "t <t@t> 0 +0000";
 
@@ -52,6 +53,27 @@ const PACK_KIND = { commit: 1, tree: 2, blob: 3 } as const;
 /** A pack of `objects`, each whole. */
 const packOf = (objects: [keyof typeof PACK_KIND, Buffer][]) => pack(objects.map(([type, data]) => [entryHead(PACK_KIND[type], data.length), deflateSync(data)]));
 
+/** Stores a pack and counts the work of moving its refs with the push's bodies in memory. */
+async function checkedMoves(objects: [keyof typeof PACK_KIND, Buffer][], moves: RefMove[]) {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+  const pushed = new PushedObjects();
+  const meter = pushMeter();
+  let work = 0;
+
+  assert.equal((await repo.receive(packOf(objects), [], meter)).unpack, "ok");
+
+  for (const [kind, data] of objects) pushed.add(hashObject(kind, data), kind, data);
+
+  const checks = rustChecks(checksOf(addon), (n) => {
+    work += n;
+  });
+
+  const measured = await counted(() => dbOf(sql, meter).transaction((tx) => moveRefs(tx, moves, pushed, checks)));
+
+  return { ...measured, work };
+}
+
 /** `commits` commits, each with a parent that doesn't exist, all of one tree of `entries` entries naming one blob: the tree first. */
 function brokenCommits(commits: number, entries: number) {
   const blob = Buffer.from("x\n");
@@ -67,27 +89,45 @@ function brokenCommits(commits: number, entries: number) {
   };
 }
 
+/**
+ * Runs `fetch` and says how much work every reachability walk it made did: each walk's work is
+ * read as the walk is closed. Counting a walk made beside the fetch would miss one the fetch
+ * made twice.
+ */
+async function reachWork<T>(fetch: () => Promise<T>): Promise<{ value: T; work: number }> {
+  const proto = addon.ReachWalk.prototype;
+  const close = proto.close;
+  let work = 0;
+
+  proto.close = function (this: InstanceType<typeof addon.ReachWalk>) {
+    work += Number(this.work());
+
+    return close.call(this);
+  };
+
+  try {
+    return { value: await fetch(), work };
+  } finally {
+    proto.close = close;
+  }
+}
+
 describe("work per byte of hostile input", () => {
   it("a push's check walks each object once: 1,000 refused ref commands on one tree of 20,000 entries cost about what one does", { timeout: 120_000 }, async () => {
     const push = async (n: number, entries: number) => {
       const { objects, tips } = brokenCommits(1000, entries);
-      const p = packOf(objects);
-      const repo = await newRepo();
-      const before = checkWork();
-      const { value, blocks } = await counted(() => repo.receive(p, tips.slice(0, n).map((to, i) => ({ name: `refs/heads/b${i}`, expect: null, to }))));
+      const { value, blocks, work } = await checkedMoves(objects, tips.slice(0, n).map((to, i) => ({ name: `refs/heads/b${i}`, expect: null, to })));
 
-      assert.equal(value.results.length, n);
-      assert.ok(value.results.every((r) => !r.ok));
+      assert.equal(value.length, n);
+      assert.ok(value.every((r) => !r.ok));
 
-      return { blocks, work: checkWork() - before };
+      return { blocks, work };
     };
 
     const one = await push(1, 20_000);
     const many = await push(1000, 20_000);
 
-    // The Rust walks the tree once, and each command beyond the first costs its root, its commit
-    // and its two names.
-    assert.ok(many.work < 2 * one.work, `the Rust's work: ${one.work} for 1 command, ${many.work} for 1,000`);
+    assert.ok(many.work < 2 * one.work, `the Rust work is ${one.work} for 1 command and ${many.work} for 1,000`);
 
     // Each additional command costs ref lookups, so the driver work does not grow with the tree: 1,000 commands on it
     // cost the JavaScript about what they cost on a tree of 2 entries.
@@ -110,25 +150,23 @@ describe("work per byte of hostile input", () => {
       }
 
       const commit = encodeCommit({ tree: hashObject("tree", tree), parents: [], author: WHO, committer: WHO, message: "deep\n" });
-      const p = packOf([["commit", commit], ...trees.map((t): [keyof typeof PACK_KIND, Buffer] => ["tree", t]), ["blob", blob]]);
-      const repo = await newRepo();
-      const before = checkWork();
-      const { value, blocks } = await counted(() => repo.receive(p, [{ name: "refs/heads/main", expect: null, to: hashObject("commit", commit) }]));
+      const objects: [keyof typeof PACK_KIND, Buffer][] = [["commit", commit], ...trees.map((t): [keyof typeof PACK_KIND, Buffer] => ["tree", t]), ["blob", blob]];
+      const { value, blocks, work } = await checkedMoves(objects, [{ name: "refs/heads/main", expect: null, to: hashObject("commit", commit) }]);
 
-      assert.ok(value.results.every((r) => r.ok));
+      assert.ok(value.every((r) => r.ok));
 
-      return { blocks, work: checkWork() - before };
+      return { blocks, work };
     };
 
     const half = await push(15);
     const whole = await push(30);
 
     assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
-    assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
+    assert.ok(whole.work > half.work && whole.work < 3 * half.work, `the Rust work is ${half.work} for 2^15 paths and ${whole.work} for 2^30`);
   });
 
   it("a fetch's selection over many paths to the same commits and trees reads each once: 2^30 paths cost twice what 2^15 do", { timeout: 120_000 }, async () => {
-    /** Blocks run, and the Rust's work, by a clone and an incremental fetch of a history of `levels` levels of two commits, each naming both of the level below, all of one tree that names one subtree twice at every level. */
+    /** Blocks run by a clone and an incremental fetch of a history of `levels` levels of two commits, each naming both of the level below, all of one tree that names one subtree twice at every level. */
     const fetched = async (levels: 15 | 30) => {
       const blob = Buffer.from("x\n");
       let tree = encodeTree([{ mode: "100644", name: Buffer.from("f"), oid: hashObject("blob", blob) }]);
@@ -156,27 +194,43 @@ describe("work per byte of hostile input", () => {
         });
       }
 
-      const repo = await newRepo();
+      const sql = memorySql();
+      const repo = await newRepo(sql);
       const [top = "", half = ""] = [below[0], commits[levels]];
       const pushed = await repo.receive(packOf(objects), [{ name: "refs/heads/main", expect: null, to: top }]);
 
       assert.ok(pushed.results.every((r) => r.ok));
 
-      const before = selectWork();
       const { value, blocks } = await counted(async () => [(await fetchInto(repo, [top])).objects, (await fetchInto(repo, [top], [half])).objects]);
 
       // The clone: every commit but the other top, each tree and the blob. The fetch, from the
       // commit pushed after the first half: what is above it and beside it, and no tree.
       assert.deepEqual(value, { 15: [46, 14], 30: [91, 28] }[levels]);
 
-      return { blocks, work: selectWork() - before };
+      let work = 0;
+
+      const select = rustSelected(selectsOf(addon), (n) => {
+        work += n;
+      });
+
+      for (const common of [[], [half]]) {
+        const plan = await select(dbOf(sql, fetchMeter()), [top], common, { includeTag: false, thin: false });
+
+        try {
+          for (const part of plan.parts()) void part;
+        } finally {
+          plan.close();
+        }
+      }
+
+      return { blocks, work };
     };
 
     const half = await fetched(15);
     const whole = await fetched(30);
 
     assert.ok(whole.blocks < 3 * half.blocks, `${half.blocks} blocks for 2^15 paths, ${whole.blocks} for 2^30`);
-    assert.ok(whole.work < 3 * half.work && whole.work > half.work, `the Rust's work: ${half.work} for 2^15 paths, ${whole.work} for 2^30`);
+    assert.ok(whole.work > half.work && whole.work < 3 * half.work, `the Rust work is ${half.work} for 2^15 paths and ${whole.work} for 2^30`);
   });
 
   it("a fetch's negotiation is linear: two unrelated histories whose dates lie, at two sizes", { timeout: 120_000 }, async () => {
@@ -191,20 +245,21 @@ describe("work per byte of hostile input", () => {
           for (let i = 1; i <= n; i++) script += `commit refs/heads/${branch}\nmark :${mark + i}\ncommitter t <t@t> ${time + i} +0000\ndata 2\n${i % 10}\n${i > 1 ? `from :${mark + i - 1}\n` : ""}\n`;
         }
 
-        git.bytes(Buffer.from(script), "fast-import", "--quiet");
+        git.write(".git/work-input", script);
+        git.runWithInputFile(".git/work-input", "fast-import", "--quiet");
 
         const [a, b] = [git.run("rev-parse", "a"), git.run("rev-parse", "b")];
-        const repo = await newRepo();
+        const sql = memorySql();
+        const repo = await newRepo(sql);
         const pushed = await repo.receive(git.pack(["a", "b"], "--delta-base-offset"), [{ name: "refs/heads/a", expect: null, to: a }, { name: "refs/heads/b", expect: null, to: b }]);
 
         assert.ok(pushed.results.every((r) => r.ok));
 
-        const before = walkWork();
-        const { value, blocks } = await counted(async () => fetchInto(repo, [b], await repo.have([a]), true));
+        const { value: { value, work }, blocks } = await counted(() => reachWork(async () => fetchInto(repo, [b], await repo.have([a]), true)));
 
         assert.equal(value.objects, nb + 1, "b's commits and its one tree: nothing left out");
-        // The have and the want are the refs' own: each walk takes the two refs and reads no commit.
-        assert.equal(walkWork() - before, 4);
+        // The have and the want are the refs themselves, so each of the fetch's two walks reads just the two refs.
+        assert.equal(work, 4);
 
         return blocks;
       } finally {
@@ -220,7 +275,7 @@ describe("work per byte of hostile input", () => {
   });
 
   it("a fetch's walk for a want no ref reaches is linear: a deleted branch's commit below a history of merges, at two sizes", { timeout: 120_000 }, async () => {
-    /** Blocks run, and the Rust's walk's work, by a fetch of `gone`, a deleted branch's commit, beside `n` commits each merging the two before it. */
+    /** Blocks run by a fetch of `gone`, a deleted branch's commit, beside `n` commits each merging the two before it. */
     const walk = async (n: number) => {
       const git = new Git();
 
@@ -235,21 +290,22 @@ describe("work per byte of hostile input", () => {
         }
 
         script += `commit refs/heads/gone\nmark :${n + 1}\ncommitter t <t@t> ${2000 + n} +0000\ndata 5\ngone\nfrom :${n}\n\n`;
-        git.bytes(Buffer.from(script), "fast-import", "--quiet");
+        git.write(".git/work-input", script);
+        git.runWithInputFile(".git/work-input", "fast-import", "--quiet");
 
         const [main, gone] = [git.run("rev-parse", "main"), git.run("rev-parse", "gone")];
-        const repo = await newRepo();
+        const sql = memorySql();
+        const repo = await newRepo(sql);
         const pushed = await repo.receive(git.pack(["main", "gone"], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: main }, { name: "refs/heads/gone", expect: null, to: gone }]);
 
         assert.ok(pushed.results.every((r) => r.ok));
         await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
 
-        const before = walkWork();
-        const { value, blocks } = await counted(async () => fetchInto(repo, [gone]).then(() => "sent", (e: Error) => e.message));
+        const { value: { value, work }, blocks } = await counted(() => reachWork(() => fetchInto(repo, [gone]).then(() => "sent", (e: Error) => e.message)));
 
         assert.equal(value, `not our ref ${gone}`);
 
-        return { blocks, work: walkWork() - before };
+        return { blocks, work };
       } finally {
         git.remove();
       }
@@ -260,14 +316,12 @@ describe("work per byte of hostile input", () => {
 
     // Twice the commits, about twice the work; a walk that went down each path would double it each level.
     assert.ok(large.blocks < 2.6 * small.blocks, `${small.blocks} blocks, then ${large.blocks} for twice the commits`);
-
-    // The Rust's: one ref, each commit answered once, and each parent line read once (none for the
-    // first commit, one for the second, two for each after): 1 + 1,000 + 1,997, and 1 + 2,000 + 3,997.
+    // One tip, n commits and 2n - 3 parent lines.
     assert.deepEqual([small.work, large.work], [2998, 5998]);
   });
 
   it("gc's marking is linear: a history of commits each with a tree and a file of its own, beside a deleted branch, at two sizes", { timeout: 120_000 }, async () => {
-    /** Blocks run, and the Rust's marking's work, by a gc of `n` such commits on main. */
+    /** Blocks run by a gc of `n` such commits on main. */
     const gc = async (n: number) => {
       const git = new Git();
 
@@ -281,22 +335,29 @@ describe("work per byte of hostile input", () => {
         }
 
         script += `commit refs/heads/gone\nmark :${n + 1}\ncommitter t <t@t> ${2000 + n} +0000\ndata 5\ngone\nfrom :${n}\nM 644 inline g\ndata 4\ngone\n\n`;
-        git.bytes(Buffer.from(script), "fast-import", "--quiet");
+        git.write(".git/work-input", script);
+        git.runWithInputFile(".git/work-input", "fast-import", "--quiet");
 
         const [main, gone] = [git.run("rev-parse", "main"), git.run("rev-parse", "gone")];
-        const repo = await newRepo();
+        const sql = memorySql();
+        const repo = await newRepo(sql);
         const pushed = await repo.receive(git.pack(["main", "gone"], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: main }, { name: "refs/heads/gone", expect: null, to: gone }]);
 
         assert.ok(pushed.results.every((r) => r.ok));
         await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
 
-        const before = markWork();
-        const { value, blocks } = await counted(() => repo.gc());
+        let work = 0;
+
+        const mark = rustMark(walksOf(addon), (n) => {
+          work += n;
+        });
+
+        const { value, blocks } = await counted(() => collectGarbage(sql, silent, mark));
 
         // The deleted branch's commit, its tree and its file.
-        assert.equal("deleted" in value && value.deleted, 3);
+        assert.equal(value.deleted, 3);
 
-        return { blocks, work: markWork() - before };
+        return { blocks, work };
       } finally {
         git.remove();
       }
@@ -306,13 +367,7 @@ describe("work per byte of hostile input", () => {
     const large = await gc(2000);
 
     assert.ok(large.blocks < 2.6 * small.blocks, `${small.blocks} blocks, then ${large.blocks} for twice the commits`);
-
-    // The Rust's: one ref; each commit and each tree answered once; each commit's tree and parent
-    // line read (no parent for the first) and each tree's one file: 1 + 2n + (2n - 1) + n. Then
-    // one verdict for each stored object, n of each type and the deleted branch's three: 3n + 3.
-    // The count holds the marking to reading nothing twice and asking of no object twice; what a
-    // verdict costs inside the core (one lookup in the walk's set) it does not see: the core's
-    // benchmark of that set does (scripts/bench-idmap.sh).
+    // The walk costs 5n. It then gives one verdict per stored object, 3n + 3.
     assert.deepEqual([small.work, large.work], [5000 + 3003, 10_000 + 6003]);
   });
 

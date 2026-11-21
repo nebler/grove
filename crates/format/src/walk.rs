@@ -286,32 +286,6 @@ impl crate::CodedError for WalkError {
         }
     }
 
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::TooLarge { .. } => true,
-            Self::OutOfMemory { .. }
-            | Self::BadCommit { .. }
-            | Self::BadTree { .. }
-            | Self::BadTag { .. }
-            | Self::Unasked { .. }
-            | Self::LateTips
-            | Self::Partial { .. }
-            | Self::Broken
-            | Self::Unfinished
-            | Self::NotEverything
-            | Self::Unfollowed { .. }
-            | Self::RootOpen
-            | Self::NoRoot
-            | Self::Unsettled
-            | Self::Unchecked { .. }
-            | Self::Cycle { .. }
-            | Self::Absent { .. }
-            | Self::UnaskedPage
-            | Self::FileAndTree { .. }
-            | Self::Invariant(_) => false,
-        }
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::TooLarge { .. } => crate::Blame::Limit,

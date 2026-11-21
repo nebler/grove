@@ -1,5 +1,6 @@
 // The file API's writes: a commit of changed paths on top of a branch, in one transaction that
 // moves the branch only if it is still where it was read.
+import { types } from "node:util";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { MAX_PATH, type PathKey, commitAt, keyOf, validPath } from "./files.js";
@@ -51,7 +52,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
   const hold = (s: string | Uint8Array) => {
     left -= bytesOf(s, left);
 
-    if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes >> 20} MiB of a push`);
+    if (left < 0) throw new LimitError(`the commit is over the limit of ${limits.maxPushBytes / 2 ** 20} MiB of a push`);
   };
 
   for (const s of c.author ? [c.author.name, c.author.email, c.author.name, c.author.email] : []) hold(s);
@@ -71,7 +72,7 @@ export function checkCommit(c: CommitInput, limits: Limits) {
 
     const size = content === null ? 0 : bytesOf(content, limits.maxFileBytes);
 
-    if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes >> 20} MiB per file`);
+    if (size > limits.maxFileBytes) throw new LimitError(`${path} is over the limit of ${limits.maxFileBytes / 2 ** 20} MiB per file`);
 
     if (content !== null) hold(content);
   }
@@ -113,7 +114,7 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", Buffer.from(content)), max);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", types.isUint8Array(content) && !types.isSharedArrayBuffer(content.buffer) ? content : Buffer.from(content)), max);
   const who = c.author ?? GROVE;
 
   const commit: Commit = {
@@ -126,7 +127,7 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
 
   const body = encodeCommit(commit);
 
-  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max >> 20} MiB per object`);
+  if (body.length > max) throw new LimitError(`the commit is over the limit of ${max / 2 ** 20} MiB per object`);
 
   const oid = await putObject(tx, "commit", body);
   const [result] = await moveRefs(tx, [{ name: branch, expect: current, to: oid }]);

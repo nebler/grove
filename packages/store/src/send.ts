@@ -8,6 +8,7 @@
 // No gc runs until the pack is sent: Repository.send holds its share of the lock until then.
 import { type Db, runs } from "./db.js";
 import { InputError } from "./errors.js";
+import { closeAfterError } from "./format/addon.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
 import { type Entry, selected } from "./format/selected.js";
@@ -48,7 +49,7 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
 
     return { objects: planned.objects, deltas: planned.deltas, chunks: endsOnReturn(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
   } catch (e) {
-    planned.close();
+    closeAfterError(planned.close);
     throw e;
   }
 }

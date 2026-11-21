@@ -117,19 +117,6 @@ impl crate::CodedError for PktError {
         None
     }
 
-    fn is_limit(&self) -> bool {
-        match self {
-            Self::TooMuch { .. } | Self::TooManyLines { .. } => true,
-            Self::TooLong { .. }
-            | Self::BadPacketSize { .. }
-            | Self::BadLength { .. }
-            | Self::Truncated { .. }
-            | Self::LineTooLong { .. }
-            | Self::OutOfMemory
-            | Self::Invariant(_) => false,
-        }
-    }
-
     fn blame(&self) -> crate::Blame {
         match self {
             Self::BadLength { .. } | Self::Truncated { .. } | Self::LineTooLong { .. } => {
@@ -426,39 +413,6 @@ pub(crate) fn cut_short(buf: &[u8], at: usize) -> bool {
         .is_some_and(|len| at.checked_add(len).is_none_or(|end| end > buf.len()))
 }
 
-/// Wraps `data` in side-band packets of at most `packet` bytes on `band` (1 data, 2 progress,
-/// 3 error). Each packet is made as the iterator is read, so the packets of a large pack are
-/// never all held at once.
-///
-/// The iterator borrows `data` (`'a`): it slices it as it goes. Each packet is an allocation of
-/// its own size that may fail: then the iterator gives [`PktError::OutOfMemory`] for it.
-///
-/// # Errors
-///
-/// [`PktError::BadPacketSize`] for a `packet` of 5 bytes or less (no room for data) or over
-/// [`MAX_PACKET`].
-pub fn sideband(
-    band: u8,
-    data: &[u8],
-    packet: usize,
-) -> Result<impl Iterator<Item = Result<Vec<u8>, PktError>> + '_, PktError> {
-    let room = room(packet)?;
-
-    Ok(data.chunks(room).map(move |chunk| {
-        let mut out = Vec::new();
-        let len = chunk
-            .len()
-            .checked_add(5)
-            .ok_or(PktError::Invariant("a packet within the most past usize"))?;
-
-        out.try_reserve_exact(len)
-            .map_err(|_| PktError::OutOfMemory)?;
-        frame(&mut out, &[band], chunk)?;
-
-        Ok(out)
-    }))
-}
-
 /// The data a side-band packet of `packet` bytes holds: 4 bytes of length and 1 of band, then
 /// data.
 fn room(packet: usize) -> Result<usize, PktError> {
@@ -468,9 +422,7 @@ fn room(packet: usize) -> Result<usize, PktError> {
         .ok_or(PktError::BadPacketSize { packet })
 }
 
-/// The packets [`sideband`] makes of `data`, one after another in one buffer, allocated once at
-/// its length: for a caller that sends them together, such as a pack streamed a chunk at a time,
-/// which then makes one buffer a chunk rather than one a packet.
+/// Wraps a chunk of data in side-band packets, using one buffer for the whole chunk.
 ///
 /// # Errors
 ///
@@ -725,16 +677,12 @@ mod tests {
     #[test]
     fn splits_side_band_data_into_packets_of_at_most_65520_bytes() {
         let data = vec![7u8; 150_000];
-        let packets: Vec<Vec<u8>> = sideband(1, &data, MAX_PACKET)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let all = [packets.concat(), FLUSH.to_vec()].concat();
+        let packets = sideband_packets(1, &data, MAX_PACKET).unwrap();
+        let all = [packets, FLUSH.to_vec()].concat();
         let read = read(&all, 0, ANY).unwrap();
         let mut back = Vec::new();
 
-        assert_eq!(packets.len(), 3);
-        assert!(packets.iter().all(|p| p.len() <= MAX_PACKET));
+        assert_eq!(read.lines.len(), 3);
 
         for line in read.lines {
             match line {
@@ -773,11 +721,8 @@ mod tests {
 
     #[test]
     fn refuses_a_side_band_packet_size_with_no_room_or_over_the_most() {
-        assert!(sideband(2, b"x", 5).is_err());
-        assert!(sideband(2, b"x", MAX_PACKET + 1).is_err());
-        assert_eq!(
-            sideband(2, b"x", 6).unwrap().collect::<Vec<_>>(),
-            [Ok(b"0006\x02x".to_vec())]
-        );
+        assert!(sideband_packets(2, b"x", 5).is_err());
+        assert!(sideband_packets(2, b"x", MAX_PACKET + 1).is_err());
+        assert_eq!(sideband_packets(2, b"x", 6).unwrap(), b"0006\x02x");
     }
 }
