@@ -24,7 +24,13 @@ use std::fmt;
 pub(crate) const MAX_PAYLOAD: usize = 65516;
 
 /// The largest side-band packet: one pkt-line of the most bytes there can be.
-pub const MAX_PACKET: usize = MAX_PAYLOAD + 4;
+pub const MAX_PACKET: usize = MAX_PAYLOAD + LENGTH_BYTES;
+
+/// The four hex digits of a pkt-line's length, which counts them too.
+const LENGTH_BYTES: usize = 4;
+
+/// What a side-band packet holds besides its data: its length and its band.
+const SIDEBAND_HEAD_BYTES: usize = LENGTH_BYTES + 1;
 
 /// The longest line git reads, its length included. git writes at most 65,520 bytes, but reads
 /// a payload into a buffer of 65,520 that also holds a NUL after it: 65,519 bytes of payload.
@@ -187,7 +193,7 @@ pub fn encode(data: &[u8]) -> Result<Vec<u8>, PktError> {
     let mut out = Vec::new();
     let len = data
         .len()
-        .checked_add(4)
+        .checked_add(LENGTH_BYTES)
         .ok_or(PktError::Invariant("a line within the most past usize"))?;
 
     out.try_reserve_exact(len)
@@ -203,7 +209,7 @@ fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) -> Result<(), PktError> {
     let len = head
         .len()
         .checked_add(data.len())
-        .and_then(|len| len.checked_add(4))
+        .and_then(|len| len.checked_add(LENGTH_BYTES))
         .ok_or(PktError::Invariant("a line within the most past usize"))?;
 
     out.extend_from_slice(&length(len)?);
@@ -214,7 +220,7 @@ fn frame(out: &mut Vec<u8>, head: &[u8], data: &[u8]) -> Result<(), PktError> {
 }
 
 /// `len` as the four lowercase hex digits of a pkt-line's length, in an array.
-pub(crate) fn length(len: usize) -> Result<[u8; 4], PktError> {
+pub(crate) fn length(len: usize) -> Result<[u8; LENGTH_BYTES], PktError> {
     // The callers keep a line within MAX_PACKET, which four hex digits hold.
     let [high, low] = u16::try_from(len)
         .map_err(|_| PktError::Invariant("a line past four hex digits"))?
@@ -293,7 +299,10 @@ pub(crate) fn read_until(
     let mut bytes = 0usize;
 
     // A start past the address space has no line after it, as one past the end of `buf`.
-    while let Some(head) = at.checked_add(4).and_then(|end| buf.get(at..end)) {
+    while let Some(head) = at
+        .checked_add(LENGTH_BYTES)
+        .and_then(|end| buf.get(at..end))
+    {
         // What was counted before this line.
         let before = Bound {
             lines: lines.len(),
@@ -306,7 +315,7 @@ pub(crate) fn read_until(
         }
 
         // The 4 bytes of `head` are in `buf`.
-        let after_head = at.checked_add(4).ok_or((
+        let after_head = at.checked_add(LENGTH_BYTES).ok_or((
             PktError::Invariant("a line's length past the address space"),
             before,
         ))?;
@@ -314,7 +323,7 @@ pub(crate) fn read_until(
         // A flush or a delim takes its 4 bytes, whatever its length says. A count past the
         // address space is past any bound.
         bytes = bytes
-            .checked_add(len.max(4))
+            .checked_add(len.max(LENGTH_BYTES))
             .filter(|&bytes| bytes <= bound.bytes)
             .ok_or((PktError::TooMuch { at }, before))?;
 
@@ -369,7 +378,7 @@ pub(crate) fn read_until(
                     .ok_or((PktError::Truncated { at }, counted))?;
                 let line = buf
                     .get(after_head..end)
-                    .filter(|_| len >= 4)
+                    .filter(|_| len >= LENGTH_BYTES)
                     .ok_or((PktError::Truncated { at }, counted))?;
 
                 lines
@@ -406,10 +415,12 @@ pub(crate) fn read_until(
 /// v0/v1 negotiation allowing the input to end there, and takes such a packet, as it takes no
 /// packet at all, for the input's end; a length of 3 or less is refused all the same.
 pub(crate) fn cut_short(buf: &[u8], at: usize) -> bool {
-    let head = at.checked_add(4).and_then(|end| buf.get(at..end));
+    let head = at
+        .checked_add(LENGTH_BYTES)
+        .and_then(|end| buf.get(at..end));
 
     head.and_then(hex4)
-        .filter(|&len| len >= 4)
+        .filter(|&len| len >= LENGTH_BYTES)
         .is_some_and(|len| at.checked_add(len).is_none_or(|end| end > buf.len()))
 }
 
@@ -417,7 +428,7 @@ pub(crate) fn cut_short(buf: &[u8], at: usize) -> bool {
 /// data.
 fn room(packet: usize) -> Result<usize, PktError> {
     packet
-        .checked_sub(5)
+        .checked_sub(SIDEBAND_HEAD_BYTES)
         .filter(|&room| room > 0 && packet <= MAX_PACKET)
         .ok_or(PktError::BadPacketSize { packet })
 }
@@ -434,7 +445,7 @@ pub fn sideband_packets(band: u8, data: &[u8], packet: usize) -> Result<Vec<u8>,
     let len = data
         .len()
         .div_ceil(room)
-        .checked_mul(5)
+        .checked_mul(SIDEBAND_HEAD_BYTES)
         .and_then(|heads| heads.checked_add(data.len()))
         .ok_or(PktError::OutOfMemory)?;
     let mut out = Vec::new();
@@ -481,7 +492,7 @@ pub(crate) fn push_line(
         return Err(PktError::TooLong { len: len as u64 });
     }
 
-    let total = len.checked_add(4).ok_or(overflow)?;
+    let total = len.checked_add(LENGTH_BYTES).ok_or(overflow)?;
 
     out.try_reserve(total).map_err(|_| PktError::OutOfMemory)?;
     out.extend_from_slice(&length(total)?);

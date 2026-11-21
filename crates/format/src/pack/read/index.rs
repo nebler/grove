@@ -144,7 +144,7 @@ fn index(
         let stream = body.get(header.start..).ok_or(ReadError::Invariant(
             "an entry's stream starting past the pack",
         ))?;
-        let mut head = [0; 20];
+        let mut delta_sizes = [0; delta::SIZES_BYTES];
         let mut kind = header.kind;
         let used = match header.kind {
             Kind::Whole(ObjectType::Blob, _) if hash_blobs => {
@@ -160,14 +160,14 @@ fn index(
             Kind::Whole(..) => zlib::measure_chunks(&mut decoder, stream, size, |_| Ok(())),
             // A delta's two size varints take at most 20 bytes.
             Kind::OfsDelta(_) | Kind::RefDelta(_) => {
-                zlib::measure_head(&mut decoder, stream, size, &mut head)
+                zlib::measure_head(&mut decoder, stream, size, &mut delta_sizes)
             }
         }
         .map_err(|error| zlib_error(at, error))?;
 
         if matches!(header.kind, Kind::OfsDelta(_) | Kind::RefDelta(_)) {
-            let sizes = head
-                .get(..size.min(head.len()))
+            let sizes = delta_sizes
+                .get(..size.min(delta_sizes.len()))
                 .ok_or(ReadError::Invariant("the delta sizes past the prefix"))?;
             let result = delta::result_size(sizes).map_err(|error| delta_error(at, error))?;
 
@@ -205,6 +205,17 @@ fn index(
     Ok(entries)
 }
 
+/// In each byte of an entry's header: more bytes follow.
+const MORE: u8 = 0x80;
+
+/// The bits of a number in each byte after an entry's first.
+const SEVEN_BITS: u8 = 0x7f;
+
+/// The first byte of an entry: its type in the three bits above its size's low four.
+const TYPE_SHIFT: u32 = 4;
+const TYPE_BITS: u8 = 0b111;
+const FIRST_SIZE_BITS: u8 = 0b1111;
+
 /// An entry's header as read: what it is, the size its stream makes, and where that starts.
 struct EntryHeader {
     kind: Kind,
@@ -221,29 +232,29 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
         offset,
     };
     let mut c = bytes.byte()?;
-    let number = (c >> 4) & 7;
-    let mut size = u64::from(c & 15);
+    let number = (c >> TYPE_SHIFT) & TYPE_BITS;
+    let mut size = u64::from(c & FIRST_SIZE_BITS);
     // 4 bits from the first byte, then 7 from each byte after it: where each byte's bits go,
     // for as many bytes as a size may take.
-    let mut shifts = (4..4 + 7 * (SIZE_BYTES - 1)).step_by(7);
+    let mut shifts = (TYPE_SHIFT..TYPE_SHIFT + 7 * (SIZE_BYTES - 1)).step_by(7);
 
-    while c & 0x80 != 0 {
+    while c & MORE != 0 {
         let shift = shifts.next().ok_or(ReadError::NumberTooLong { offset })?;
 
         c = bytes.byte()?;
-        size |= u64::from(c & 0x7f) << shift;
+        size |= u64::from(c & SEVEN_BITS) << shift;
     }
 
     let kind = match number {
         OFS_DELTA => {
             let mut c = bytes.byte()?;
-            let mut distance = u64::from(c & 0x7f);
+            let mut distance = u64::from(c & SEVEN_BITS);
             // The bytes after the first a distance may take.
             let mut more = 1..DISTANCE_BYTES;
 
             // Each byte after the first adds 1 first, so that no two encodings mean one
             // distance. 8 bytes make under 2^57, so neither the sum nor the shift overflows.
-            while c & 0x80 != 0 {
+            while c & MORE != 0 {
                 more.next().ok_or(ReadError::NumberTooLong { offset })?;
                 c = bytes.byte()?;
 
@@ -251,7 +262,7 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
                     .checked_add(1)
                     .ok_or(ReadError::Invariant("a distance of 8 bytes past 64 bits"))?;
 
-                distance = (plus_one << 7) | u64::from(c & 0x7f);
+                distance = (plus_one << 7) | u64::from(c & SEVEN_BITS);
             }
 
             // The base must come before the delta. git refuses a distance of 0 here too, as
@@ -306,7 +317,7 @@ impl Bytes<'_> {
     }
 
     /// The next 20 bytes: a ref-delta's base.
-    fn take_id(&mut self) -> Result<[u8; 20], ReadError> {
+    fn take_id(&mut self) -> Result<[u8; ObjectId::LEN], ReadError> {
         let (&id, rest) = self.rest.split_first_chunk().ok_or(ReadError::Truncated {
             offset: self.offset,
         })?;

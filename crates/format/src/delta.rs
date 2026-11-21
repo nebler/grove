@@ -43,6 +43,25 @@ const SIZE_BITS: u32 = u64::BITS;
 /// most the 20 bytes git reads them back from (`delta_head` in `get_size_from_delta`).
 const SIZE_BYTES: u32 = SIZE_BITS.div_ceil(7);
 
+/// The most bytes a delta's two sizes take, at its start.
+pub(crate) const SIZES_BYTES: usize = 20;
+
+/// In a size's byte: more bytes follow. In an instruction: it is a copy.
+const HIGH_BIT: u8 = 0x80;
+
+/// A size's seven bits in each byte.
+const LOW_SEVEN_BITS: u8 = 0x7f;
+
+/// The bytes a copy's offset and length may take, each present where its bit of the
+/// instruction is set: the offset's four in its low bits, the length's three above them.
+const COPY_OFFSET_BYTES: usize = 4;
+const COPY_LENGTH_BYTES: usize = 3;
+const COPY_LENGTH_SHIFT: u8 = 4;
+
+/// Each bit of an instruction that says a byte of a copy's number follows, and where that
+/// byte goes in the number.
+const PRESENT_BYTES: [(u8, u32); 4] = [(1, 0), (2, 8), (4, 16), (8, 24)];
+
 /// The fewest bytes a delta may be: git's `DELTA_SIZE_MIN`, below which its `patch_delta`
 /// refuses a delta whatever it says (`git index-pack` reports "failed to apply delta").
 const MIN_DELTA: usize = 4;
@@ -188,7 +207,7 @@ impl<'a> Reader<'a> {
         // Where each byte's bits land: byte i at bit 7i, for the ten bytes a size may take.
         for shift in (0..SIZE_BITS).step_by(7) {
             let byte = self.byte()?;
-            let bits = u64::from(byte & 0x7f);
+            let bits = u64::from(byte & LOW_SEVEN_BITS);
             let moved = bits << shift;
 
             // Bits shifted past the 64th would be lost.
@@ -198,7 +217,7 @@ impl<'a> Reader<'a> {
 
             value |= moved;
 
-            if byte & 0x80 == 0 {
+            if byte & HIGH_BIT == 0 {
                 return Ok(value);
             }
         }
@@ -212,10 +231,7 @@ impl<'a> Reader<'a> {
         let mut value = 0u64;
 
         // Each bit of the mask, and where its byte goes in the number.
-        for (bit, shift) in [(1u8, 0u32), (2, 8), (4, 16), (8, 24)]
-            .into_iter()
-            .take(count)
-        {
+        for (bit, shift) in PRESENT_BYTES.into_iter().take(count) {
             if mask & bit != 0 {
                 value |= u64::from(self.byte()?) << shift;
             }
@@ -287,9 +303,9 @@ pub fn apply(base: &[u8], delta: &[u8], max_result: usize) -> Result<Vec<u8>, De
 
     while !delta.rest.is_empty() {
         let op = delta.byte()?;
-        let piece = if op & 0x80 != 0 {
-            let offset = delta.sparse(op, 4)?;
-            let length = match delta.sparse(op >> 4, 3)? {
+        let piece = if op & HIGH_BIT != 0 {
+            let offset = delta.sparse(op, COPY_OFFSET_BYTES)?;
+            let length = match delta.sparse(op >> COPY_LENGTH_SHIFT, COPY_LENGTH_BYTES)? {
                 0 => COPY_SIZE_OF_ZERO,
                 n => n,
             };
@@ -339,6 +355,11 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn a_deltas_two_sizes_fit_in_sizes_bytes() {
+        assert_eq!(SIZES_BYTES, 2 * SIZE_BYTES as usize);
+    }
 
     const BASE: &[u8] = b"hello, world";
     const NO_LIMIT: usize = usize::MAX;

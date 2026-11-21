@@ -213,7 +213,7 @@ fn c_string(line: &[u8]) -> &[u8] {
 /// The id in the first 40 bytes of `hex`, of either case, as git's `get_oid_hex` reads it,
 /// and what follows it; both borrow from `hex`.
 fn id_prefix(hex: &[u8]) -> Option<(ObjectId, &[u8])> {
-    let (digits, rest) = hex.split_at_checked(40)?;
+    let (digits, rest) = hex.split_at_checked(ObjectId::HEX_LEN)?;
 
     Some((ObjectId::from_any_hex(digits)?, rest))
 }

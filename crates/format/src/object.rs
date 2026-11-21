@@ -90,11 +90,17 @@ impl TryFrom<&[u8]> for ObjectType {
 /// one copies 20 bytes and allocates nothing, and because a fixed-size array is `Copy` and works
 /// as a map key as it is. Hex is only for people and for commit and tag headers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ObjectId(pub [u8; 20]);
+pub struct ObjectId(pub [u8; ObjectId::LEN]);
 
 impl ObjectId {
     /// The id git uses for "no object": a ref being created or deleted.
-    pub const ZERO: Self = Self([0; 20]);
+    pub const ZERO: Self = Self([0; Self::LEN]);
+
+    /// The bytes of an id.
+    pub const LEN: usize = 20;
+
+    /// The hex digits of an id.
+    pub const HEX_LEN: usize = 40;
 
     /// The id from 40 lowercase hex digits, as git writes ids in commits and tags; `None` for
     /// anything else.
@@ -109,12 +115,12 @@ impl ObjectId {
     /// The id from 40 hex digits of either case, as git's `get_oid_hex` reads the ids in a
     /// commit or a tag; `None` for anything else.
     pub(crate) fn from_any_hex(hex: &[u8]) -> Option<Self> {
-        let mut id = [0u8; 20];
+        let mut id = [0u8; Self::LEN];
         let (pairs, []) = hex.as_chunks::<2>() else {
             return None;
         };
 
-        if pairs.len() != 20 {
+        if pairs.len() != Self::LEN {
             return None;
         }
 
@@ -132,8 +138,8 @@ impl ObjectId {
 
     /// The id as 40 lowercase hex digits, in an array: nothing is allocated. A binding makes
     /// its host's string from it, on a push's path, where [`ObjectId::to_hex`] would allocate.
-    pub fn hex(self) -> [u8; 40] {
-        let mut hex = [0u8; 40];
+    pub fn hex(self) -> [u8; Self::HEX_LEN] {
+        let mut hex = [0u8; Self::HEX_LEN];
         let (pairs, _) = hex.as_chunks_mut::<2>();
 
         for (pair, byte) in pairs.iter_mut().zip(self.0) {
@@ -679,8 +685,8 @@ pub(crate) fn links(data: &[u8]) -> Links<'_> {
 pub fn encode_commit(c: &Commit<'_>) -> Result<Vec<u8>, ObjectError> {
     // A "tree " or "parent " line is its key, 40 hex digits and a newline; the author and the
     // committer are their key, their value and a newline; then the blank line and the message.
-    const TREE: usize = b"tree \n".len() + 40;
-    const PARENT: usize = b"parent \n".len() + 40;
+    const TREE: usize = b"tree \n".len() + ObjectId::HEX_LEN;
+    const PARENT: usize = b"parent \n".len() + ObjectId::HEX_LEN;
     const KEYS_AND_BLANK: usize = b"author \n".len() + b"committer \n".len() + 1;
 
     // A sum past the address space is memory no host has.

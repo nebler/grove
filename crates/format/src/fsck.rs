@@ -624,7 +624,7 @@ impl<'a> Iterator for RawEntries<'a> {
         let entry = after_mode.and_then(|after| {
             let mut parts = after.splitn(2, |&c| c == 0);
             let name = parts.next()?;
-            let (&id, rest) = parts.next()?.split_first_chunk::<20>()?;
+            let (&id, rest) = parts.next()?.split_first_chunk::<{ ObjectId::LEN }>()?;
 
             Some((name, ObjectId(id), rest))
         });
