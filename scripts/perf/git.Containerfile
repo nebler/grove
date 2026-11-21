@@ -1,6 +1,3 @@
-# The baseline grove is measured against: plain git over smart HTTP (git http-backend as a CGI
-# behind lighttpd), checking every object it receives as grove does. Built on the image grove
-# itself runs on, which the server already has.
 FROM docker.io/library/node:22-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git lighttpd \

@@ -1,10 +1,12 @@
-// Summarizes a V8 .cpuprofile of grove: where the main thread's time went by kind of work, grove's
-// own functions by inclusive time (with when each first and last ran, to read phases off), and
-// the functions that spent the time themselves.
-// Usage: node cpuprofile.mjs <file.cpuprofile> [rows]
 import fs from "node:fs";
 
 const [file, rowsArg = "25"] = process.argv.slice(2);
+
+if (!file || file === "-h" || file === "--help") {
+  console.error("usage: node scripts/perf/cpuprofile.mjs <file.cpuprofile> [rows]");
+  process.exit(file ? 0 : 2);
+}
+
 const rows = Number(rowsArg);
 const p = JSON.parse(fs.readFileSync(file, "utf8"));
 const byId = new Map(p.nodes.map((n) => [n.id, n]));
@@ -18,8 +20,7 @@ const at = [];
 
 for (let t = 0, i = 0; i < deltas.length; i++) at.push((t += deltas[i]) / 1000);
 
-// A sample stands for the time until the next one.
-const weight = (i) => (i + 1 < deltas.length ? deltas[i + 1] : deltas[i] ?? 0) / 1000;
+const sampleDurationMs = (i) => (i + 1 < deltas.length ? deltas[i + 1] : deltas[i] ?? 0) / 1000;
 const short = (url) => url.replace(/^file:\/\//, "").replace(/.*\/packages\//, "").replace(/.*\/node_modules\/(\.pnpm\/[^/]+\/node_modules\/)?/, "");
 const label = (f) => `${f.functionName || "(anonymous)"} ${f.url ? `${short(f.url)}:${f.lineNumber + 1}` : ""}`.trim();
 
@@ -57,7 +58,7 @@ const incl = new Map();
 
 for (let i = 0; i < p.samples.length; i++) {
   const id = p.samples[i];
-  const w = weight(i);
+  const w = sampleDurationMs(i);
 
   kinds.set(kind(id), (kinds.get(kind(id)) ?? 0) + w);
   self.set(label(byId.get(id).callFrame), (self.get(label(byId.get(id).callFrame)) ?? 0) + w);
