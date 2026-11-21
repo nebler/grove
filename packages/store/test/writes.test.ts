@@ -2,6 +2,7 @@
 // they keep of what they touch.
 import assert from "node:assert/strict";
 import { chmodSync } from "node:fs";
+import { Session } from "node:inspector/promises";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
@@ -15,49 +16,131 @@ import { Git } from "./oracle.js";
 import { newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
+// What a push of one large commit may allocate on the JavaScript heap. Reading such a commit's
+// header there costs 80 MiB and more; the push itself is measured at well under 2 MiB.
+const JS_BYTES = 16 << 20;
+
+/**
+ * Runs `work` and says how many bytes it allocated on the JavaScript heap, by V8's sampling
+ * profiler. It counts objects a collection has freed since too, so garbage made between two
+ * looks at the heap is not missed, as it is by comparing `heapUsed`. A Buffer's bytes are
+ * outside the heap and not counted.
+ */
+async function allocating<T>(work: () => Promise<T>): Promise<{ result: T; bytes: number }> {
+  const session = new Session();
+
+  session.connect();
+
+  try {
+    await session.post("HeapProfiler.startSampling", { samplingInterval: 4096, includeObjectsCollectedByMajorGC: true, includeObjectsCollectedByMinorGC: true });
+    const result = await work();
+    const { profile } = await session.post("HeapProfiler.stopSampling");
+    let bytes = 0;
+
+    for (const todo = [profile.head]; todo.length; ) {
+      const node = todo.pop();
+
+      if (!node) break;
+
+      bytes += node.selfSize;
+      todo.push(...node.children);
+    }
+
+    return { result, bytes };
+  } finally {
+    session.disconnect();
+  }
+}
+
+/**
+ * Stores `body` as a commit in `git`, unchecked unless `literally` is false, and returns its id.
+ * The body goes by a file: 32 MiB on a child's stdin has stalled a whole run of the suite.
+ */
+function hashed(git: Git, body: Buffer, literally = true): string {
+  git.write(".git/commit-body", body);
+
+  return git.run("hash-object", "-w", ...(literally ? ["--literally"] : []), "-t", "commit", ".git/commit-body");
+}
+
 describe("writes", () => {
-  it("leaves the parents index empty when a 32 MiB commit has an invalid parent", async () => {
+  // A pushed commit's parents are read in Rust, inside the check's limit. These pushes are the
+  // ones that would cost hundreds of MiB if a commit were read in JavaScript again, so each also
+  // bounds what the push allocates there.
+  const FULL = 32 << 20;
+  const ID = "1".repeat(40);
+
+  for (const example of [
+    { name: "a 32 MiB commit of malformed parent lines", parents: () => "parent invalid\n".repeat(Math.floor(FULL / 15) - 8), refused: /bad parent/ },
+    { name: "a 32 MiB commit of one parent id repeated", parents: () => `parent ${ID}\n`.repeat(Math.floor(FULL / 48) - 4), refused: /the walk would hold over/ },
+    {
+      name: "a 32 MiB commit of distinct parent ids",
+      parents: () => Array.from({ length: Math.floor(FULL / 48) - 4 }, (_, i) => `parent ${i.toString(16).padStart(40, "0")}\n`).join(""),
+      refused: /the walk would hold over/,
+    },
+  ]) {
+    it(`${example.name} is refused, indexes nothing and allocates little in JavaScript`, async () => {
+      const git = new Git();
+
+      try {
+        git.commit("root");
+        const tree = git.run("rev-parse", "HEAD^{tree}");
+        const body = Buffer.from(`tree ${tree}\n${example.parents()}author t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nm\n`);
+        const oid = hashed(git, body);
+        const pack = git.bytes(Buffer.from(`${oid}\n`), "pack-objects", "--stdout", "-q");
+        let inserts = 0;
+        const sql = spied(memorySql(), (q) => { if (q.startsWith("INSERT OR IGNORE INTO parents")) inserts++; });
+        const repo = await newRepo(sql);
+        const { result: r, bytes } = await allocating(() => repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]));
+
+        assert.ok(body.length > FULL - 1024 && body.length <= FULL, `the commit is ${body.length} bytes`);
+        assert.equal(r.unpack, "ok");
+        assert.match(JSON.stringify(r.results), example.refused);
+        assert.deepEqual([await sql.execute("SELECT oid, parent FROM parents"), inserts], [[], 0]);
+        assert.ok(bytes < JS_BYTES, `the push allocated ${bytes} bytes in JavaScript`);
+      } finally {
+        git.remove();
+      }
+    });
+  }
+
+  it("100,000 copies of one parent are accepted as one row, allocating little in JavaScript", async () => {
     const git = new Git();
 
     try {
       git.commit("root");
+      const root = git.run("rev-parse", "HEAD");
       const tree = git.run("rev-parse", "HEAD^{tree}");
-      const header = Buffer.from(`tree ${tree}\nparent invalid\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\n`);
-      const body = Buffer.alloc(32 << 20, "x");
-
-      header.copy(body);
-      const oid = git.bytes(body, "hash-object", "-w", "--literally", "-t", "commit", "--stdin").toString().trim();
-      const pack = git.bytes(Buffer.from(`${oid}\n`), "pack-objects", "--stdout", "-q");
+      const body = Buffer.from(`tree ${tree}\n${`parent ${root}\n`.repeat(100_000)}author t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nm\n`);
+      const oid = hashed(git, body);
+      const pack = git.pack([oid]);
       const sql = memorySql();
       const repo = await newRepo(sql);
-      const r = await repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]);
+      const { result: r, bytes } = await allocating(() => repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]));
 
-      assert.equal(r.unpack, "ok");
-      assert.match(JSON.stringify(r.results), /bad parent/);
-      assert.deepEqual(await sql.execute("SELECT oid, parent FROM parents"), []);
+      assert.equal(r.results[0]?.ok, true);
+      assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents WHERE oid = ?", oid)).map((row) => ({ ...row })), [{ oid, parent: root }]);
+      assert.ok(bytes < JS_BYTES, `the push allocated ${bytes} bytes in JavaScript`);
     } finally {
       git.remove();
     }
   });
 
-  it("indexes a large signed commit within a small JavaScript heap budget", async () => {
+  it("indexes a large signed commit, allocating little in JavaScript", async () => {
     const git = new Git();
 
     try {
       git.commit("root");
       const tree = git.run("rev-parse", "HEAD^{tree}");
       const body = Buffer.from(`tree ${tree}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\ngpgsig signature\n${" signature line\n".repeat(500_000)}\nmessage\n`);
-      const oid = git.bytes(body, "hash-object", "-w", "-t", "commit", "--stdin").toString().trim();
+      const oid = hashed(git, body, false);
       const pack = git.pack([oid]);
-      const initial = process.memoryUsage().heapUsed;
-      let peak = initial;
-      const sql = spied(memorySql(), () => { peak = Math.max(peak, process.memoryUsage().heapUsed); });
+      const sql = memorySql();
       const repo = await newRepo(sql);
-      const r = await repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]);
+      const { result: r, bytes } = await allocating(() => repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: oid }]));
 
       assert.equal(r.results[0]?.ok, true);
       assert.deepEqual((await sql.execute("SELECT oid, parent FROM parents")).map((row) => ({ ...row })), [{ oid, parent: "" }]);
-      assert.ok(peak - initial < 8 << 20, `heap grew by ${peak - initial} bytes`);
+      assert.ok(bytes < JS_BYTES, `the push allocated ${bytes} bytes in JavaScript`);
     } finally {
       git.remove();
     }
