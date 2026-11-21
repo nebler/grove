@@ -19,7 +19,7 @@ import { memorySql } from "./sqlite.js";
 
 /** Starts the server with a loader hook that prevents the addon from loading. */
 function failedStart(hook: string) {
-  const out = spawnSync(process.execPath, ["--import", "tsx", "--import", `./test/${hook}.ts`, "../rivet/src/server.ts"], {
+  const out = spawnSync(process.execPath, ["--disable-warning=DEP0205", "--import", "tsx", "--import", `./test/${hook}.ts`, "../rivet/src/server.ts"], {
     cwd: new URL("..", import.meta.url), encoding: "utf8", timeout: 10_000,
   });
 
@@ -29,7 +29,7 @@ function failedStart(hook: string) {
 describe("loading the Node addon at start", () => {
   test("loads cleanly when the addon is built", () => {
     const script = 'const a = await import("./src/format/addon.ts"); const i = await import("./src/index.ts"); console.log(JSON.stringify({ ok: typeof a.addon.hashObject === "function" && typeof i.validRefName === "function" }))';
-    const out = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
+    const out = spawnSync(process.execPath, ["--disable-warning=DEP0205", "--import", "tsx", "--input-type=module", "-e", script], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
 
     assert.deepEqual([out.status, out.stdout, out.stderr], [0, '{"ok":true}\n', ""]);
   });
