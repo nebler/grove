@@ -260,8 +260,9 @@ identical execution order). Constructing a `Repository` with an `Admission` requ
 `limits.maxPushBytes` and `limits.maxRefBytes` so every reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
-`2 × maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
-(528 MiB under Cloudflare's 64 MiB push limit); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+`maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
+(336 MiB under Cloudflare's 64 MiB push limit: the pack is held once, since the reader keeps no
+copy of it); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -324,7 +325,7 @@ native memory per recently-pushed actor until it sleeps, outgoing response strea
 decoded 32 MiB RPC messages), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below 1,072 MiB so one clone fits in the gate and leaves a fetch share free,
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 880 MiB so one clone fits in the gate and leaves a fetch share free,
 or values whose byte count overflows safe integers).
 
 ## Known limits

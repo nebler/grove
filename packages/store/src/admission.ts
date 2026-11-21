@@ -57,7 +57,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
 
   switch (kind) {
     case "push":
-      return 2 * limits.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
+      return limits.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
     case "fetch":
       return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":

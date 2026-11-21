@@ -93,7 +93,7 @@ describe("Admission", () => {
   it("computes each operation's worst case from the store's limit constants and rejects non-finite limits", () => {
     assert.equal(
       worstCase("push", PROD_LIMITS),
-      2 * PROD_LIMITS.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES,
+      PROD_LIMITS.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES,
     );
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + PLAN_BYTES);

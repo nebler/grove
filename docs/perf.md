@@ -380,18 +380,20 @@ two modes within a round, which do not differ in one direction. The runs are in
 ## Process admission under 15 concurrent max-size pushes (2026-11-21)
 
 `npx tsx packages/store/scripts/admission-memory.ts` on macOS (`darwin` `arm64`), Node `v26.13.1`,
-streaming 15 concurrent 63.01 MiB pushes (528 MiB push worst case under Cloudflare's 64 MiB limit)
+streaming 15 concurrent 63.01 MiB pushes (336 MiB push worst case under Cloudflare's 64 MiB limit)
 into 15 separate file-backed `node:sqlite` repositories in a fresh child process per mode.
 `process.resourceUsage().maxRSS` is reported by Node in **KiB** on macOS and Linux (divided by
 1,024 for MiB; verified against `process.memoryUsage().rss` at 49,312 KiB = 48 MiB).
 
 | mode (budget) | admitted pushes at once | baseline maxRSS | peak maxRSS | ok / busy | elapsed |
 |---|---|---|---|---|---|
-| `none` (unbounded) | 15 | 91 MiB | 2,199 MiB | 15 / 0 | 5,365 ms |
-| `3072` (default 3 GiB) | 5 | 91 MiB | 1,307 MiB | 15 / 0 | 3,862 ms |
-| `1056` (2 × push) | 2 | 91 MiB | 824 MiB | 15 / 0 | 3,669 ms |
+| `none` (unbounded) | 15 | 98 MiB | 1,679 MiB | 15 / 0 | 5,278 ms |
+| `3072` (default 3 GiB) | 9 | 97 MiB | 1,237 MiB | 15 / 0 | 4,931 ms |
+| `1056` | 3 | 97 MiB | 751 MiB | 15 / 0 | 4,197 ms |
 
-The `1056` MiB budget is for measurement only. The server requires at least 1,072 MiB.
+Before the pack reader stopped keeping its own copy of the pack and `BASE_BYTES` went from 256 to
+128 MiB, a push reserved 528 MiB and the same run peaked at 2,199 MiB with no budget, 1,307 MiB at
+`3072` (5 at once) and 824 MiB at `1056` (2 at once).
 
 ## Earlier runs
 
