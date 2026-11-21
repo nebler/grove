@@ -217,6 +217,10 @@ impl Graph {
         self.slot(rank)
     }
 
+    fn set_tag_target_index(&mut self, rank: Rank, index: usize) -> Result<(), WalkError> {
+        self.set_slot(rank, index)
+    }
+
     pub(super) fn named(
         &mut self,
         id: ObjectId,
@@ -260,7 +264,7 @@ impl Graph {
             return Ok(());
         }
 
-        self.set_slot(rank, self.targets.len())?;
+        self.set_tag_target_index(rank, self.targets.len())?;
         self.ids.budget().reserve(&mut self.targets, 1)?;
         self.targets.push(target);
         self.set(rank, TAG_READ)?;
