@@ -74,8 +74,10 @@ nothing. `Repository`
 holds a read/write lock in memory (`lock.ts`). Every request shares it from the start of its public
 method to the end; a fetch keeps its share until its pack is read to the end, fails, is cancelled, or
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
-nothing moves a ref, stores or reads. Waiters are served in order, so requests can't starve gc; a gc
-that waits over 15 s answers "deferred" and the host tries again. *Tests:* "a fetch planned before
+nothing moves a ref, stores or reads. For its first 14 s of waiting, gc lets new reads join requests
+already under way, unless an exclusive operation is queued. For the final second, new requests
+queue so short, overlapping reads cannot keep gc out. After 15 s, gc answers "deferred" and the
+host tries again. *Tests:* "a fetch planned before
 its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
 and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); that gc isn't starved, e2e "a gc
 among 40 clones collects the deleted branch". What gc keeps is what `git rev-list --objects --all`
