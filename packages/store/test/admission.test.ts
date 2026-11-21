@@ -380,17 +380,21 @@ describe("store admission across shared repositories", () => {
     let sent = 0;
 
     const baseline = process.memoryUsage();
-    let maxArrayBuffers = baseline.arrayBuffers;
     let maxExternal = baseline.external;
     let maxHeap = baseline.heapUsed;
+    let maxRss = baseline.rss;
+
+    const sample = () => {
+      const now = process.memoryUsage();
+
+      maxExternal = Math.max(maxExternal, now.external);
+      maxHeap = Math.max(maxHeap, now.heapUsed);
+      maxRss = Math.max(maxRss, now.rss);
+    };
 
     const body = new ReadableStream<Uint8Array>({
       pull(ctl) {
-        const now = process.memoryUsage();
-
-        maxArrayBuffers = Math.max(maxArrayBuffers, now.arrayBuffers);
-        maxExternal = Math.max(maxExternal, now.external);
-        maxHeap = Math.max(maxHeap, now.heapUsed);
+        sample();
 
         if (sent === 0) {
           sent = 1;
@@ -413,6 +417,8 @@ describe("store admission across shared repositories", () => {
     // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
     const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", body, duplex: "half" } as RequestInit);
     const { response, push } = await gitHttp(repo, request, RW);
+
+    sample();
     const text = Buffer.from(await response.arrayBuffer()).toString();
 
     held();
@@ -424,13 +430,13 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual([...(await repo.refs()).keys()], []);
     assert.equal(admission.used, 0);
 
-    const abGrowth = maxArrayBuffers - baseline.arrayBuffers;
     const extGrowth = maxExternal - baseline.external;
     const heapGrowth = maxHeap - baseline.heapUsed;
+    const rssGrowth = maxRss - baseline.rss;
 
-    assert.ok(abGrowth < 16 << 20, `arrayBuffers grew by ${Math.round(abGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
     assert.ok(extGrowth < 16 << 20, `external grew by ${Math.round(extGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
     assert.ok(heapGrowth < 32 << 20, `heapUsed grew by ${Math.round(heapGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
+    assert.ok(rssGrowth < 32 << 20, `rss grew by ${Math.round(rssGrowth / 2 ** 20)} MiB on a 48 MiB refused push`);
   });
 
   it("refuses a fetch with git's ERR pkt-line when the budget is full", async () => {
