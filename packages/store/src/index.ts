@@ -28,7 +28,7 @@ export type { GcResult } from "./gc.js";
 
 export type { TreeEntry, ObjectType } from "./format/objects.js";
 
-export { Admission, type AdmissionOptions, type Release, minBudget, worstCase } from "./admission.js";
+export { Admission, minBudget, worstCase } from "./admission.js";
 
 export { ConflictError, BusyError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
 

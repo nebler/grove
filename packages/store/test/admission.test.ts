@@ -4,9 +4,7 @@ import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
 import v8 from "node:v8";
 import vm from "node:vm";
-import {
-  Admission, DRAIN_DEADLINE_MS, REQUEST_WAIT_MS, minBudget, worstCase,
-} from "../src/admission.js";
+import { Admission, minBudget, worstCase } from "../src/admission.js";
 import { PUSHED_BODY_BYTES } from "../src/connected.js";
 import { BusyError, LimitError } from "../src/errors.js";
 import { CHECK_BYTES } from "../src/format/checked.js";
@@ -18,7 +16,7 @@ import { SELECT_BYTES } from "../src/format/selected.js";
 import { PLAN_BYTES } from "../src/gc.js";
 import { type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
 import { BATCH_BYTES } from "../src/receive.js";
-import { GC_WAIT_MS, Repository, STREAM_IDLE_MS } from "../src/repository.js";
+import { Repository, STREAM_IDLE_MS } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
 import { RUN_BYTES, type Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
@@ -108,9 +106,10 @@ describe("Admission", () => {
 
     const defaults = new Admission(minBudget(PROD_LIMITS));
 
-    assert.equal(defaults.requestWaitMs, REQUEST_WAIT_MS);
-    assert.equal(defaults.gcWaitMs, GC_WAIT_MS);
-    assert.equal(defaults.drainMs, DRAIN_DEADLINE_MS);
+    assert.equal(defaults.requestWaitMs, 10_000);
+    assert.equal(defaults.gcWaitMs, 15_000);
+    assert.equal(defaults.drainMs, 5_000);
+    assert.equal(defaults.cloneWaitMs, 25_000);
     assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs && defaults.cloneWaitMs < STREAM_IDLE_MS);
   });
 

@@ -7,7 +7,9 @@
 // Each public method is a door. It checks its arguments before any work, then makes the request's
 // Db (db.ts) with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp
 // passes one meter to every method a git request calls.
-import { type Admission, type AdmissionKind, type Release, checkAdmissionLimits, worstCase } from "./admission.js";
+import {
+  type Admission, type AdmissionKind, GC_WAIT_MS, type Release, STREAM_IDLE_MS, checkAdmissionLimits, worstCase,
+} from "./admission.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
 import { BusyError, InputError, ReadOnlyError } from "./errors.js";
@@ -30,14 +32,9 @@ import {
   type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
 } from "./storage.js";
 
+export { GC_WAIT_MS, STREAM_IDLE_MS } from "./admission.js";
+
 export type GcOutcome = GcResult | { deferred: string };
-
-// How long gc waits for the requests under way before it answers "deferred": well inside a host's
-// action timeout (RivetKit's default is 60 s), so gc itself has the rest.
-export const GC_WAIT_MS = 15_000;
-
-// A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
-export const STREAM_IDLE_MS = 30_000;
 
 export interface RepositoryOptions {
   log?: Log;
@@ -120,26 +117,17 @@ export class Repository {
     this.admission = opts.admission;
   }
 
-  async #enter(kind: AdmissionKind, waitMs: number): Promise<Release> {
-    if (!this.admission) return () => {};
+  async #enter(kind: AdmissionKind, wait: "request" | "clone" = "request"): Promise<Release> {
+    const admission = this.admission;
 
-    const release = await this.admission.enter(worstCase(kind, this.limits), waitMs);
+    if (!admission) return () => {};
+
+    const waitMs = wait === "clone" ? admission.cloneWaitMs : admission.requestWaitMs;
+    const release = await admission.enter(worstCase(kind, this.limits), waitMs);
 
     if (release === null) throw new BusyError();
 
     return release;
-  }
-
-  #admit<T>(kind: AdmissionKind, waitMs: number, fn: () => Promise<T>): Promise<T> {
-    const admission = this.admission;
-
-    if (!admission) return fn();
-
-    return admission.enter(worstCase(kind, this.limits), waitMs).then((release) => {
-      if (release === null) throw new BusyError();
-
-      return fn().finally(release);
-    });
   }
 
   async #shared<T>(fn: () => Promise<T>): Promise<T> {
@@ -222,25 +210,35 @@ export class Repository {
   async updateRefs(moves: RefMove[]): Promise<{ results: RefResult[]; moved: RefChange[] }> {
     checkMoves(moves, this.limits.maxRefBytes);
 
-    return this.#admit("updateRefs", this.admission?.requestWaitMs ?? 0, () => this.#request(callMeter(), async (d) => {
-      const results = await d.transaction(async (tx) => {
-        await checkWritable(tx);
+    const admit = this.admission ? await this.#enter("updateRefs") : undefined;
 
-        return moveRefs(tx, moves);
+    try {
+      return await this.#request(callMeter(), async (d) => {
+        const results = await d.transaction(async (tx) => {
+          await checkWritable(tx);
+
+          return moveRefs(tx, moves);
+        });
+
+        return { results, moved: changesOf(results) };
       });
-
-      return { results, moved: changesOf(results) };
-    }));
+    } finally {
+      admit?.();
+    }
   }
 
   /** A new repository's last write (seal.ts). Holds the lock alone, since it may run a gc. */
-  seal(opts: SealOptions): Promise<void> {
-    const run = () => this.#alone(async () => {
-      await checkNotDeleted(this.#unmetered());
-      await seal(this.#sql, opts, this.#log);
-    });
+  async seal(opts: SealOptions): Promise<void> {
+    const admit = opts.defaultBranchOnly && this.admission ? await this.#enter("gc", "clone") : undefined;
 
-    return opts.defaultBranchOnly ? this.#admit("gc", this.admission?.cloneWaitMs ?? 0, run) : run();
+    try {
+      await this.#alone(async () => {
+        await checkNotDeleted(this.#unmetered());
+        await seal(this.#sql, opts, this.#log);
+      });
+    } finally {
+      admit?.();
+    }
   }
 
   /**
@@ -283,21 +281,27 @@ export class Repository {
 
     checkCommit(c, this.limits);
 
-    return this.#admit("commit", this.admission?.requestWaitMs ?? 0, () => this.#request(callMeter(), async (d) => {
-      const { defaultBranch } = await checkWritable(d);
+    const admit = this.admission ? await this.#enter("commit") : undefined;
 
-      if (c.branch === undefined && !fullRef(defaultBranch).startsWith("refs/heads/")) {
-        throw new InputError("HEAD does not name a branch; specify a branch to commit to");
-      }
+    try {
+      return await this.#request(callMeter(), async (d) => {
+        const { defaultBranch } = await checkWritable(d);
 
-      const branch = branchRef(c.branch ?? defaultBranch);
+        if (c.branch === undefined && !fullRef(defaultBranch).startsWith("refs/heads/")) {
+          throw new InputError("HEAD does not name a branch; specify a branch to commit to");
+        }
 
-      const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));
+        const branch = branchRef(c.branch ?? defaultBranch);
 
-      if ("refused" in written) throw new InputError(written.refused);
+        const written = await d.transaction((tx) => writeCommit(tx, branch, c, this.limits.maxFileBytes));
 
-      return written;
-    }));
+        if ("refused" in written) throw new InputError(written.refused);
+
+        return written;
+      });
+    } finally {
+      admit?.();
+    }
   }
 
   /** Commits from `ref` back along first parents, newest first. */
@@ -410,7 +414,7 @@ export class Repository {
     try {
       checkOids(want, meter);
       checkOids(common, meter);
-      admit ??= await this.#enter("fetch", this.admission?.requestWaitMs ?? 0);
+      admit ??= await this.#enter("fetch");
 
       const release = await this.#lock.share();
 
@@ -453,7 +457,7 @@ export class Repository {
     let admit = admitted;
 
     try {
-      admit ??= await this.#enter("fetch", this.admission?.cloneWaitMs ?? 0);
+      admit ??= await this.#enter("fetch", "clone");
 
       const release = await this.#lock.share();
 
@@ -476,16 +480,18 @@ export class Repository {
   }
 
   /** Fills this new, empty repository with another's `bundle`, as a push does (receive.ts). Over the clone cap (a push's limit): LimitError, and nothing is stored. */
-  unbundle(bundle: AsyncIterable<Uint8Array>, admitted?: Release): Promise<RefChange[]> {
-    const run = () => this.#request(pushMeter(), async (d) => {
-      await checkWritable(d);
+  async unbundle(bundle: AsyncIterable<Uint8Array>, admitted?: Release): Promise<RefChange[]> {
+    const admit = admitted ?? (this.admission ? await this.#enter("push", "clone") : undefined);
 
-      return receiveBundle(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle);
-    });
+    try {
+      return await this.#request(pushMeter(), async (d) => {
+        await checkWritable(d);
 
-    if (admitted) return run().finally(admitted);
-
-    return this.#admit("push", this.admission?.cloneWaitMs ?? 0, run);
+        return receiveBundle(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, bundle);
+      });
+    } finally {
+      admit?.();
+    }
   }
 
   /** A push: stores the pack, then moves the refs (receive.ts). */

@@ -19,7 +19,7 @@
 //      and moves the refs (receive.ts); the answer is git's report-status.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { type Release, worstCase } from "./admission.js";
+import { NEGOTIATION_BYTES, type Release, worstCase } from "./admission.js";
 import { BodyBytes } from "./body.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
@@ -30,8 +30,7 @@ import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
 
-/** The most a fetch's body may hold: its wants and haves, a few MiB even for a repository with many refs. */
-export const NEGOTIATION_BYTES = 8 << 20;
+export { NEGOTIATION_BYTES } from "./admission.js";
 
 /** What the caller's token allows; the host checked it. */
 export interface Access {
@@ -239,18 +238,14 @@ async function fetchPack(repo: Repository, request: Request, defaultBranch: stri
       return admit;
     };
 
-    return { response: await serveUploadPack(repo, body, defaultBranch, v2, fetchMeter(), takeAdmit) };
+    return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter(), takeAdmit) };
   } finally {
     if (!handedOff) admit();
   }
 }
 
 /** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. A want no ref reaches gets git's ERR line. */
-export function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean, meter: Meter): Promise<Response> {
-  return serveUploadPack(repo, body, defaultBranch, v2, meter);
-}
-
-async function serveUploadPack(
+export async function uploadPack(
   repo: Repository,
   body: Buffer,
   defaultBranch: string,

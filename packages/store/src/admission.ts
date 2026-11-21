@@ -5,9 +5,7 @@ import { GC_WALK_BYTES } from "./format/marked.js";
 import { WALK_BYTES } from "./format/reached.js";
 import { SELECT_BYTES } from "./format/selected.js";
 import { PLAN_BYTES } from "./gc.js";
-import { NEGOTIATION_BYTES } from "./git-http.js";
 import { BATCH_BYTES } from "./receive.js";
-import { GC_WAIT_MS, STREAM_IDLE_MS } from "./repository.js";
 import type { Limits } from "./seams.js";
 import { RUN_BYTES } from "./sql.js";
 
@@ -15,9 +13,18 @@ export type Release = () => void;
 
 export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
 
-export const REQUEST_WAIT_MS = 10_000;
-export const DRAIN_DEADLINE_MS = 5_000;
+/** The most a fetch's body may hold: its wants and haves, a few MiB even for a repository with many refs. */
+export const NEGOTIATION_BYTES = 8 << 20;
 
+// How long gc waits for the requests under way before it answers "deferred": well inside a host's
+// action timeout (RivetKit's default is 60 s), so gc itself has the rest.
+export const GC_WAIT_MS = 15_000;
+
+// A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
+export const STREAM_IDLE_MS = 30_000;
+
+const REQUEST_WAIT_MS = 10_000;
+const DRAIN_DEADLINE_MS = 5_000;
 const CLONE_IDLE_MARGIN_MS = 5_000;
 
 export interface AdmissionOptions {
