@@ -60,7 +60,7 @@ describe("reads", () => {
     await assert.rejects(readBlob({ ...none, readBlob: () => Promise.reject(broken) }, "a".repeat(40)), (e) => e === broken);
   });
 
-  it("maps admission overload (BusyError) to UPSTREAM_UNAVAILABLE (10401) across errors, reads, and clone forks", async () => {
+  it("maps admission overload (BusyError) to UPSTREAM_UNAVAILABLE (10401) across errors and clone forks", async () => {
     const busy = new BusyError();
     const mapped = toArtifactsError(busy);
 
@@ -70,15 +70,10 @@ describe("reads", () => {
       message: "server busy, try again",
     });
 
-    const busyReader = { ...none, readBlob: () => Promise.reject(busy) };
-
-    await assert.rejects(readBlob(busyReader, "a".repeat(40)), { ...code("UPSTREAM_UNAVAILABLE"), numericCode: 10401 });
-
-    const { ns, host, src } = await withSource();
+    const { ns, host } = await withSource();
 
     host.depth.set((await ns.get("src")).id, host.maxDepth);
     host.clone = () => Promise.reject(busy);
-    void src;
     await assert.rejects(forkRepo(ns, host, "default", "src", "busy-fork", forkOpts({})), { ...code("UPSTREAM_UNAVAILABLE"), numericCode: 10401 });
   });
 

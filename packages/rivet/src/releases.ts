@@ -7,7 +7,7 @@ import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
 import { LIMITS, STORE_CODES, STORE_ERRORS, type WireCommit } from "./app.js";
 import { retryingOverload } from "./overload.js";
-import type { registry } from "./registry.js";
+import type { Registry } from "./registry.js";
 import type { BranchMoved } from "./upkeep.js";
 
 const ACTIVE = "refs/heads/active";
@@ -56,7 +56,7 @@ export interface AppActors {
 
 /** The app actors of the grove instance whose engine is at `endpoint` (http://[namespace:token@]host:6420). */
 export function rivetApps(endpoint: string): AppActors {
-  return createClient<typeof registry>(endpoint).app;
+  return createClient<Registry>(endpoint).app;
 }
 
 /** An action's call, the store's errors made again from the code they traveled under (app.ts). */
