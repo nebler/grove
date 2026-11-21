@@ -28,19 +28,15 @@
 
 use super::bytes::{bytes, read, read_two};
 use super::errors::{Fault, thrown, unwound};
+use super::kept::{Failed, Held, Kept, Refusal, guarded, refusing};
 use super::values::{js_number, key, kind_of, size, special_of};
-use super::walk::{ID_HEX, hex_of};
+use super::walk::{ID_HEX, WalkLimits, hex_of};
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Check, CheckStep, Found, Keep, Limits, Read, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
-use napi::{Env, Error, JsNumber, JsTypedArray, JsUnknown, Result};
+use napi::{Env, JsNumber, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
-use std::cell::{Cell, RefCell, RefMut};
-use std::convert::Infallible;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
-use super::walk::WalkLimits;
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
@@ -51,69 +47,17 @@ const SPECIAL: usize = 41;
 /// kept between calls.
 #[napi(custom_finalize)]
 pub struct CheckWalk {
-    /// Borrowed mutably by each method for its whole length, so that a call JavaScript makes on
-    /// this check while one runs finds it taken and throws `napi.busy`.
-    state: RefCell<State>,
-    /// The bytes V8 has been told this object holds. Set only while `state` is borrowed mutably.
-    told: Cell<i64>,
+    kept: Kept<Check>,
 }
 
-/// Whether a [`CheckWalk`] has a check to call.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per check, which napi boxes whole; boxing the check too would add an allocation that aborts when it fails"
-)]
-enum State {
-    Open(Check),
-    /// A call panicked: the check is thrown away.
-    Poisoned,
-    /// [`CheckWalk::close`] freed the check.
-    Closed,
-}
+impl Held for Check {
+    const CLASS: &'static str = "CheckWalk";
+    const BYTES_NAME: &'static str = "the check's bytes";
+    const POISONED: Fault = Fault::Poisoned("this CheckWalk panicked before, and was thrown away");
 
-/// What a call into the core refused, kept as a Rust value until no bytes of JavaScript's are
-/// borrowed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    Walk(WalkError),
-    Addon(Fault),
-}
-
-impl Refusal {
-    fn thrown(self, env: Env) -> Error {
-        match self {
-            Self::Walk(e) => thrown(env, &e),
-            Self::Addon(e) => thrown(env, &e),
-        }
+    fn bytes(&self) -> Option<usize> {
+        Some(Check::bytes(self))
     }
-}
-
-/// How a call on a kept check failed. Generic over the error only so that the unit tests can
-/// compare it: the addon's is napi's `Error`, which has no `PartialEq`.
-#[derive(Debug, PartialEq, Eq)]
-enum Failed<E> {
-    /// The core or the addon refused; the check is kept (the core's error breaks it for good).
-    Refused(Refusal),
-    /// The ids a step handed out could not be made a JavaScript value: they are lost, and the
-    /// check, which waits for their answers, is thrown away.
-    Lost(E),
-}
-
-impl<E> From<Refusal> for Failed<E> {
-    fn from(r: Refusal) -> Self {
-        Self::Refused(r)
-    }
-}
-
-/// What a call on a kept check came to, before it is a JavaScript value.
-#[derive(Debug, PartialEq, Eq)]
-enum Called<T, E> {
-    Returned(StdResult<T, Failed<E>>),
-    /// The call panicked, with this message; the check is thrown away.
-    Panicked(String),
-    /// A call before this one panicked or lost its ids.
-    Poisoned,
-    Closed,
 }
 
 /// What a step asks, made a Rust value before any JavaScript value is made.
@@ -134,14 +78,9 @@ impl CheckWalk {
             let limits = Limits {
                 max_bytes: size(limits.max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?,
             };
-            let this = Self {
-                state: RefCell::new(State::Open(Check::new(limits))),
-                told: Cell::new(0),
-            };
-
-            this.tell(env, &*this.entered(env)?)?;
-
-            Ok(this)
+            Ok(Self {
+                kept: Kept::new(env, Check::new(limits))?,
+            })
         })
     }
 
@@ -154,7 +93,7 @@ impl CheckWalk {
                 .map(kind_of)
                 .transpose()
                 .map_err(|e| thrown(env, &e))?;
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(id, |id| {
                 refusing(&mut state, |check| {
                     check.check_unbroken().map_err(Refusal::Walk)?;
@@ -165,7 +104,7 @@ impl CheckWalk {
                 })
             })?;
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -175,7 +114,7 @@ impl CheckWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsUnknown> {
         unwound(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             // The value JavaScript gets is made inside the catch: ids handed out that cannot be
             // made one are lost, and the check thrown away, as a `ReachWalk` is.
             let called = guarded(&mut state, |check| {
@@ -184,7 +123,7 @@ impl CheckWalk {
                 js_asked(env, asked).map_err(Failed::Lost)
             });
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -192,12 +131,12 @@ impl CheckWalk {
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(answers, |answers| {
                 refusing(&mut state, |check| answer_all(check, answers))
             })?;
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -205,11 +144,11 @@ impl CheckWalk {
     #[napi]
     pub fn specials(&self, env: Env) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| {
                 packed_specials(check.special_files().map_err(Refusal::Walk)?)
             });
-            let packed = self.answer_of(env, &mut state, called)?;
+            let packed = self.kept.answer_of(env, &mut state, called)?;
 
             bytes(env, packed)
         })
@@ -227,7 +166,7 @@ impl CheckWalk {
     ) -> Result<()> {
         unwound(env, || {
             let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = match problem {
                 None => read(id, |id| {
                     refusing(&mut state, |check| kept(check, id, kind, None))
@@ -237,7 +176,7 @@ impl CheckWalk {
                 })?,
             };
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -253,7 +192,7 @@ impl CheckWalk {
     ) -> Result<JsUnknown> {
         unwound(env, || {
             let kind = special_of(&kind).map_err(|e| thrown(env, &e))?;
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read_two(id, blob, |id, blob| {
                 refusing(&mut state, |check| {
                     check.check_unbroken().map_err(Refusal::Walk)?;
@@ -265,7 +204,7 @@ impl CheckWalk {
                         .map_err(Refusal::Walk)
                 })
             })?;
-            let keep = self.answer_of(env, &mut state, called)?;
+            let keep = self.kept.answer_of(env, &mut state, called)?;
 
             match keep {
                 Keep::NoProblem => Ok(env.get_null()?.into_unknown()),
@@ -283,14 +222,14 @@ impl CheckWalk {
     #[napi]
     pub fn refusal(&self, env: Env) -> Result<JsUnknown> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| {
                 check
                     .verdict()
                     .map(|v| v.err().map(|r| r.to_string()))
                     .map_err(Refusal::Walk)
             });
-            let text = self.answer_of(env, &mut state, called)?;
+            let text = self.kept.answer_of(env, &mut state, called)?;
 
             match text {
                 None => Ok(env.get_null()?.into_unknown()),
@@ -303,11 +242,11 @@ impl CheckWalk {
     #[napi]
     pub fn checked(&self, env: Env) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| {
                 hex_of(check.checked().map_err(Refusal::Walk)?).map_err(Refusal::Addon)
             });
-            let packed = self.answer_of(env, &mut state, called)?;
+            let packed = self.kept.answer_of(env, &mut state, called)?;
 
             bytes(env, packed)
         })
@@ -317,14 +256,14 @@ impl CheckWalk {
     #[napi]
     pub fn parent_count(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| {
                 let len = check.parent_count().map_err(Refusal::Walk)?;
 
                 u32::try_from(len).map_err(|_| Refusal::Addon(Fault::OutOfMemory))
             });
 
-            env.create_uint32(self.answer_of(env, &mut state, called)?)
+            env.create_uint32(self.kept.answer_of(env, &mut state, called)?)
         })
     }
 
@@ -334,7 +273,7 @@ impl CheckWalk {
         unwound(env, || {
             let start = size(start, "start").map_err(|e| thrown(env, &e))?;
             let limit = size(limit, "limit").map_err(|e| thrown(env, &e))?;
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| {
                 let parents = check.parents(start, limit).map_err(Refusal::Walk)?;
                 let bytes = parents
@@ -355,7 +294,7 @@ impl CheckWalk {
 
                 Ok(packed)
             });
-            let packed = self.answer_of(env, &mut state, called)?;
+            let packed = self.kept.answer_of(env, &mut state, called)?;
 
             bytes(env, packed)
         })
@@ -365,9 +304,9 @@ impl CheckWalk {
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(ids, |ids| refusing(&mut state, |check| flags(check, ids)))?;
-            let flags = self.answer_of(env, &mut state, called)?;
+            let flags = self.kept.answer_of(env, &mut state, called)?;
 
             bytes(env, flags)
         })
@@ -377,10 +316,10 @@ impl CheckWalk {
     #[napi]
     pub fn forget(&self, env: Env) -> Result<()> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| check.forget().map_err(Refusal::Walk));
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -388,9 +327,9 @@ impl CheckWalk {
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = refusing(&mut state, |check| Ok(check.work()));
-            let work = self.answer_of(env, &mut state, called)?;
+            let work = self.kept.answer_of(env, &mut state, called)?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
@@ -400,141 +339,14 @@ impl CheckWalk {
     /// thrown away does not.
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
-        unwound(env, || {
-            let mut state = self.entered(env)?;
-
-            match std::mem::replace(&mut *state, State::Closed) {
-                State::Open(_) | State::Poisoned => self.tell(env, &state),
-                State::Closed => Err(thrown(env, &Fault::CheckClosed)),
-            }
-        })
-    }
-
-    fn entered(&self, env: Env) -> Result<RefMut<'_, State>> {
-        self.state
-            .try_borrow_mut()
-            .map_err(|_| thrown(env, &Fault::CheckBusy))
-    }
-
-    /// What a call came to, made a JavaScript value or `Error`, once V8 is told what the check
-    /// holds now (before the `Error` is made, which can run JavaScript).
-    fn answer_of<T, E: Into<Error>>(
-        &self,
-        env: Env,
-        state: &mut State,
-        called: Called<T, E>,
-    ) -> Result<T> {
-        if let Err(e) = self.tell(env, state) {
-            *state = State::Poisoned;
-            return Err(e);
-        }
-
-        match called {
-            Called::Returned(Ok(value)) => Ok(value),
-            Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
-            Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::errors::error(
-                env,
-                super::errors::PANIC,
-                None,
-                grove_format::Blame::Host,
-                false,
-                &message,
-                None,
-            )),
-            Called::Poisoned => Err(thrown(env, &Fault::CheckPoisoned)),
-            Called::Closed => Err(thrown(env, &Fault::CheckClosed)),
-        }
-    }
-
-    /// Tells V8 how much this object holds now, by `state`, beside what it was told before.
-    fn tell(&self, env: Env, state: &State) -> Result<()> {
-        let held = match state {
-            State::Open(check) => check.bytes(),
-            State::Poisoned | State::Closed => 0,
-        };
-        let bad = || {
-            thrown(
-                env,
-                &Fault::BadNumber {
-                    name: "the check's bytes",
-                },
-            )
-        };
-        let held = i64::try_from(held).map_err(|_| bad())?;
-        let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
-
-        if change != 0 {
-            let mut env = env;
-
-            env.adjust_external_memory(change)?;
-            self.told.set(held);
-        }
-
-        Ok(())
+        unwound(env, || self.kept.close(env))
     }
 }
 
 impl ObjectFinalize for CheckWalk {
-    /// Tells V8 the memory it was told of is gone, when it collects a check that was not closed.
-    fn finalize(self, mut env: Env) -> Result<()> {
-        let told = self.told.get();
-
-        if told != 0 {
-            let gone = told
-                .checked_neg()
-                .ok_or_else(|| Error::from_reason("the bytes told cannot be negated"))?;
-
-            env.adjust_external_memory(gone)?;
-        }
-
-        Ok(())
+    fn finalize(self, env: Env) -> Result<()> {
+        self.kept.finalize(env)
     }
-}
-
-/// The second catch, inside [`unwound`]'s: the one that throws the check away. It makes no
-/// JavaScript value unless `call` does, so it can run while bytes JavaScript handed in are
-/// borrowed. The check is moved into the call and back out only if the call returns without
-/// losing what it handed out: one whose call panicked may be half way through a change, and one
-/// whose ids were lost waits for answers nobody will give. Either is dropped, and `state` stays
-/// poisoned for good.
-fn guarded<T, E>(
-    state: &mut State,
-    call: impl FnOnce(&mut Check) -> StdResult<T, Failed<E>>,
-) -> Called<T, E> {
-    let mut check = match std::mem::replace(state, State::Poisoned) {
-        State::Open(check) => check,
-        State::Poisoned => return Called::Poisoned,
-        State::Closed => {
-            *state = State::Closed;
-            return Called::Closed;
-        }
-    };
-    // Unwind safety: after a panic nothing sees the check again.
-    let ran = catch_unwind(AssertUnwindSafe(move || {
-        let result = call(&mut check);
-
-        (check, result)
-    }));
-
-    match ran {
-        Ok((check, result)) => {
-            if !matches!(result, Err(Failed::Lost(_))) {
-                *state = State::Open(check);
-            }
-
-            Called::Returned(result)
-        }
-        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
-    }
-}
-
-/// [`guarded`], for a call that loses nothing: what it refuses is the core's or the addon's.
-fn refusing<T>(
-    state: &mut State,
-    call: impl FnOnce(&mut Check) -> StdResult<T, Refusal>,
-) -> Called<T, Infallible> {
-    guarded(state, |check| call(check).map_err(Failed::Refused))
 }
 
 /// The one id packed in `packed`: [`Fault::BadIds`] for anything else.
@@ -731,6 +543,7 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
+    use crate::kept::{Called, State};
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -748,7 +561,7 @@ mod tests {
         out
     }
 
-    fn open() -> State {
+    fn open() -> State<Check> {
         State::Open(Check::new(Limits { max_bytes: 1 << 20 }))
     }
 
@@ -899,7 +712,7 @@ mod tests {
         assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
         assert_eq!(after, Called::Poisoned);
 
-        let mut state = State::Closed;
+        let mut state: State<Check> = State::Closed;
         let after: Called<u64, ()> = guarded(&mut state, |check| Ok(check.work()));
 
         assert_eq!(after, Called::Closed);

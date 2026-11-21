@@ -29,15 +29,14 @@
 
 use super::bytes::{bytes, read};
 use super::errors::{Fault, thrown, unwound};
+use super::kept::{Failed, Held, Kept, Refusal, guarded};
 use super::values::{js_number, key, size};
 use grove_format::object::{ObjectId, ObjectType};
-use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict, WalkError};
+use grove_format::walk::{Ask, Found, Limits, Reach, Read, Scope, Verdict};
 use napi::bindgen_prelude::ObjectFinalize;
-use napi::{Env, Error, JsBoolean, JsNumber, JsTypedArray, JsUnknown, Result};
+use napi::{Env, JsBoolean, JsNumber, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
-use std::cell::{Cell, RefCell, RefMut};
 use std::convert::Infallible;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
@@ -57,64 +56,18 @@ pub struct WalkLimits {
 /// the core's [`Reach`] in [`Scope::History`] or [`Scope::Everything`], kept between calls.
 #[napi(custom_finalize)]
 pub struct ReachWalk {
-    /// Borrowed mutably by each method for its whole length, so that a call JavaScript makes on
-    /// this walk while one runs finds it taken and throws `napi.busy`, as a `PackIngest` does.
-    state: RefCell<State>,
-    /// The bytes V8 has been told this object holds: what the walk holds. Set only while
-    /// `state` is borrowed mutably.
-    told: Cell<i64>,
+    kept: Kept<Reach>,
 }
 
-/// Whether a [`ReachWalk`] has a walk to call.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per walk, which napi boxes whole; boxing the walk too would add an allocation that aborts when it fails"
-)]
-enum State {
-    Open(Reach),
-    /// A call panicked, or lost the ids a step handed out: the walk is thrown away.
-    Poisoned,
-    /// [`ReachWalk::close`] freed the walk.
-    Closed,
-}
+impl Held for Reach {
+    const CLASS: &'static str = "ReachWalk";
+    const POISONED: Fault = Fault::Poisoned(
+        "this ReachWalk panicked or lost the ids it handed out before, and was thrown away",
+    );
 
-/// What a call into the core refused, kept as a Rust value until no bytes of JavaScript's are
-/// borrowed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    Walk(WalkError),
-    Addon(Fault),
-}
-
-impl Refusal {
-    fn thrown(self, env: Env) -> Error {
-        match self {
-            Self::Walk(e) => thrown(env, &e),
-            Self::Addon(e) => thrown(env, &e),
-        }
+    fn bytes(&self) -> Option<usize> {
+        Some(Reach::bytes(self))
     }
-}
-
-/// How a call on a kept walk failed. Generic over the error only so that the unit tests can
-/// compare it: the addon's is napi's `Error`, which has no `PartialEq`.
-#[derive(Debug, PartialEq, Eq)]
-enum Failed<E> {
-    /// The core or the addon refused; the walk is kept (the core's error breaks it for good).
-    Refused(Refusal),
-    /// The ids a step handed out could not be made a JavaScript value: they are lost, and the
-    /// walk, which waits for their answers, is thrown away.
-    Lost(E),
-}
-
-/// What a call on a kept walk came to, before it is a JavaScript value.
-#[derive(Debug, PartialEq, Eq)]
-enum Called<T, E> {
-    Returned(StdResult<T, Failed<E>>),
-    /// The call panicked, with this message; the walk is thrown away.
-    Panicked(String),
-    /// A call before this one panicked or lost its ids.
-    Poisoned,
-    Closed,
 }
 
 /// What a step asks, made a Rust value before any JavaScript value is made.
@@ -143,14 +96,9 @@ impl ReachWalk {
             };
             let scope = scope_of(scope.as_deref()).map_err(|e| thrown(env, &e))?;
             let made = read(targets, |targets| made(targets, limits, scope))?;
-            let this = Self {
-                state: RefCell::new(State::Open(made.map_err(|e| e.thrown(env))?)),
-                told: Cell::new(0),
-            };
-
-            this.tell(env, &*this.entered(env)?)?;
-
-            Ok(this)
+            Ok(Self {
+                kept: Kept::new(env, made.map_err(|e| e.thrown(env))?)?,
+            })
         })
     }
 
@@ -160,7 +108,7 @@ impl ReachWalk {
         unwound(env, || {
             // Taken before the bytes are, so that a busy walk's error is made with no borrow of
             // them, as `PackIngest::give_base` does.
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(page, |page| {
                 guarded(&mut state, |reach| {
                     reach
@@ -174,7 +122,7 @@ impl ReachWalk {
                         .map_err(|e| Failed::<Infallible>::Refused(Refusal::Walk(e)))
                 })
             })?;
-            let all_met = self.answer_of(env, &mut state, called)?;
+            let all_met = self.kept.answer_of(env, &mut state, called)?;
 
             env.get_boolean(all_met)
         })
@@ -186,7 +134,7 @@ impl ReachWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsUnknown> {
         unwound(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = guarded(&mut state, |reach| {
                 let asked = match reach.step(max_ids) {
                     Ok(Ask::Look(ids)) => {
@@ -200,7 +148,7 @@ impl ReachWalk {
                 js_asked(env, asked).map_err(Failed::Lost)
             });
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -209,14 +157,14 @@ impl ReachWalk {
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(answers, |answers| {
                 guarded(&mut state, |reach| {
                     answer_all(reach, answers).map_err(Failed::<Infallible>::Refused)
                 })
             })?;
 
-            self.answer_of(env, &mut state, called)
+            self.kept.answer_of(env, &mut state, called)
         })
     }
 
@@ -225,13 +173,13 @@ impl ReachWalk {
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(ids, |ids| {
                 guarded(&mut state, |reach| {
                     flags(reach, ids).map_err(Failed::<Infallible>::Refused)
                 })
             })?;
-            let flags = self.answer_of(env, &mut state, called)?;
+            let flags = self.kept.answer_of(env, &mut state, called)?;
 
             bytes(env, flags)
         })
@@ -242,13 +190,13 @@ impl ReachWalk {
     #[napi]
     pub fn mark(&self, env: Env, stored: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = read(stored, |stored| {
                 guarded(&mut state, |reach| {
                     verdicts(reach, stored).map_err(Failed::<Infallible>::Refused)
                 })
             })?;
-            let verdicts = self.answer_of(env, &mut state, called)?;
+            let verdicts = self.kept.answer_of(env, &mut state, called)?;
 
             bytes(env, verdicts)
         })
@@ -258,11 +206,11 @@ impl ReachWalk {
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
-            let mut state = self.entered(env)?;
+            let mut state = self.kept.entered(env)?;
             let called = guarded(&mut state, |reach| {
                 Ok::<_, Failed<Infallible>>(reach.work())
             });
-            let work = self.answer_of(env, &mut state, called)?;
+            let work = self.kept.answer_of(env, &mut state, called)?;
 
             env.create_double(js_number(work, "work").map_err(|e| thrown(env, &e))?)
         })
@@ -272,95 +220,13 @@ impl ReachWalk {
     /// thrown away does not.
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
-        unwound(env, || {
-            let mut state = self.entered(env)?;
-
-            match std::mem::replace(&mut *state, State::Closed) {
-                State::Open(_) | State::Poisoned => self.tell(env, &state),
-                State::Closed => Err(thrown(env, &Fault::WalkClosed)),
-            }
-        })
-    }
-
-    fn entered(&self, env: Env) -> Result<RefMut<'_, State>> {
-        self.state
-            .try_borrow_mut()
-            .map_err(|_| thrown(env, &Fault::WalkBusy))
-    }
-
-    /// What a call came to, made a JavaScript value or `Error`, once V8 is told what the walk
-    /// holds now (before the `Error` is made, which can run JavaScript, as a `PackIngest` does).
-    fn answer_of<T, E: Into<Error>>(
-        &self,
-        env: Env,
-        state: &mut State,
-        called: Called<T, E>,
-    ) -> Result<T> {
-        if let Err(e) = self.tell(env, state) {
-            *state = State::Poisoned;
-            return Err(e);
-        }
-
-        match called {
-            Called::Returned(Ok(value)) => Ok(value),
-            Called::Returned(Err(Failed::Refused(e))) => Err(e.thrown(env)),
-            Called::Returned(Err(Failed::Lost(e))) => Err(e.into()),
-            Called::Panicked(message) => Err(super::errors::error(
-                env,
-                super::errors::PANIC,
-                None,
-                grove_format::Blame::Host,
-                false,
-                &message,
-                None,
-            )),
-            Called::Poisoned => Err(thrown(env, &Fault::WalkPoisoned)),
-            Called::Closed => Err(thrown(env, &Fault::WalkClosed)),
-        }
-    }
-
-    /// Tells V8 how much this object holds now, by `state`, beside what it was told before.
-    fn tell(&self, env: Env, state: &State) -> Result<()> {
-        let held = match state {
-            State::Open(reach) => reach.bytes(),
-            State::Poisoned | State::Closed => 0,
-        };
-        let bad = || {
-            thrown(
-                env,
-                &Fault::BadNumber {
-                    name: "the walk's bytes",
-                },
-            )
-        };
-        let held = i64::try_from(held).map_err(|_| bad())?;
-        let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
-
-        if change != 0 {
-            let mut env = env;
-
-            env.adjust_external_memory(change)?;
-            self.told.set(held);
-        }
-
-        Ok(())
+        unwound(env, || self.kept.close(env))
     }
 }
 
 impl ObjectFinalize for ReachWalk {
-    /// Tells V8 the memory it was told of is gone, when it collects a walk that was not closed.
-    fn finalize(self, mut env: Env) -> Result<()> {
-        let told = self.told.get();
-
-        if told != 0 {
-            let gone = told
-                .checked_neg()
-                .ok_or_else(|| Error::from_reason("the bytes told cannot be negated"))?;
-
-            env.adjust_external_memory(gone)?;
-        }
-
-        Ok(())
+    fn finalize(self, env: Env) -> Result<()> {
+        self.kept.finalize(env)
     }
 }
 
@@ -385,43 +251,6 @@ fn scope_of(name: Option<&str>) -> StdResult<Scope, Fault> {
         None | Some("history") => Ok(Scope::History),
         Some("everything") => Ok(Scope::Everything),
         Some(_) => Err(Fault::BadScope),
-    }
-}
-
-/// The second catch, inside [`unwound`]'s: the one that throws the walk away. Makes no
-/// JavaScript value of its own unless `call` does, so it can run while bytes JavaScript handed in
-/// are borrowed. The walk is moved
-/// into the call and back out only if the call returns without losing what it handed out: one
-/// whose call panicked may be half way through a change, and one whose ids were lost waits for
-/// answers nobody will give. Either is dropped, and `state` stays poisoned for good.
-fn guarded<T, E>(
-    state: &mut State,
-    call: impl FnOnce(&mut Reach) -> StdResult<T, Failed<E>>,
-) -> Called<T, E> {
-    let mut reach = match std::mem::replace(state, State::Poisoned) {
-        State::Open(reach) => reach,
-        State::Poisoned => return Called::Poisoned,
-        State::Closed => {
-            *state = State::Closed;
-            return Called::Closed;
-        }
-    };
-    // Unwind safety: after a panic nothing sees the walk again, as `super::pack::guarded` says.
-    let ran = catch_unwind(AssertUnwindSafe(move || {
-        let result = call(&mut reach);
-
-        (reach, result)
-    }));
-
-    match ran {
-        Ok((reach, result)) => {
-            if !matches!(result, Err(Failed::Lost(_))) {
-                *state = State::Open(reach);
-            }
-
-            Called::Returned(result)
-        }
-        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 
@@ -615,6 +444,8 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
+    use crate::kept::{Called, State};
+    use grove_format::walk::WalkError;
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -632,7 +463,7 @@ mod tests {
         out
     }
 
-    fn open() -> State {
+    fn open() -> State<Reach> {
         State::Open(Reach::new(&[B], Scope::History, Limits { max_bytes: 1 << 20 }).unwrap())
     }
 
@@ -795,7 +626,7 @@ mod tests {
         assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
         assert_eq!(after, Called::Poisoned);
 
-        let mut state = State::Closed;
+        let mut state: State<Reach> = State::Closed;
         let after: Called<u64, ()> = guarded(&mut state, |reach| Ok(reach.work()));
 
         assert_eq!(after, Called::Closed);

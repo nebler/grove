@@ -6,7 +6,8 @@
 
 use super::bytes::{bytes, copied, read};
 use super::errors::{Fault, thrown, unwound};
-use super::select::{Called, Kept, Refusal, SelectWalk, Selecting, State, Walk, guarded};
+use super::kept::{Called, Held, Kept, Refusal, State, refusing};
+use super::select::{SelectWalk, Selecting};
 use super::values::{js_number, js_size, key, size};
 use super::walk::{ID_HEX, hex_of};
 use grove_format::object::ObjectId;
@@ -42,10 +43,9 @@ enum Handed {
     Entries(Vec<u8>),
 }
 
-impl Walk for Planning {
-    const BUSY: Fault = Fault::PlanBusy;
-    const POISONED: Fault = Fault::PlanPoisoned;
-    const CLOSED: Fault = Fault::PlanClosed;
+impl Held for Planning {
+    const CLASS: &'static str = "PlanWalk";
+    const POISONED: Fault = Fault::Poisoned("this PlanWalk panicked before, and was thrown away");
 
     fn bytes(&self) -> Option<usize> {
         let handed = match &self.handed {
@@ -126,7 +126,7 @@ impl PlanWalk {
         unwound(env, || {
             let mut state = self.kept.entered(env)?;
             let called = read(bases, |bases| {
-                guarded(&mut state, |w| bases_all(&mut w.plan, bases))
+                refusing(&mut state, |w| bases_all(&mut w.plan, bases))
             })?;
 
             self.kept.answer_of(env, &mut state, called)
@@ -195,7 +195,7 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
 
     if let Err(e) = walk.select.selected() {
         *state = State::Open(walk);
-        return Called::Returned(Err(e.into()));
+        return Called::Returned(Err(Refusal::Walk(e).into()));
     }
 
     // Unwind safety: the selection is moved in and never seen again, whatever happens.
@@ -206,7 +206,7 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
             *state = State::Closed;
             Called::Returned(Ok(plan))
         }
-        Ok(Err(e)) => Called::Returned(Err(e.into())),
+        Ok(Err(e)) => Called::Returned(Err(Refusal::Walk(e).into())),
         Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
