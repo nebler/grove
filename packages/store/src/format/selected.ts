@@ -153,6 +153,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         await answer(d, walk, ask, answers);
       }
 
+      // Keep the selection open until its plan exists so a failed handoff still closes it.
       const plan = walk.plan(thin);
 
       open = plan;

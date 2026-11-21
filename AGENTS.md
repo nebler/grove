@@ -37,7 +37,7 @@ Follow, in this order: this file; the [Pragmatic Rust Guidelines](https://micros
 - **A broken invariant is an error.** Where a sum or a subtraction cannot fail because of something checked earlier, use the checked form and return the crate's invariant error, or `#[expect]` the lint with the reason. No `saturating_` or `wrapping_` arithmetic beside a comment that says it never saturates: if the comment were wrong, the answer would be.
 - **Borrow from the input** where it is natural, and say so: every struct or function with a lifetime has one line saying what borrows from what. Where a value is copied or owned instead, say who owns it.
 - **Plain code.** No macros beyond the standard derives. No generics or trait objects unless the code is clearly worse without them. No clone that only quiets the borrow checker: say who owns the bytes instead. A type that owns bytes on the heap (a `Vec`) does not derive `Clone`: a derived clone allocates plainly, and a caller who needs a copy makes it where it can handle there being no room.
-- **Deterministic.** No clocks, randomness, threads, printing or `HashMap`/`HashSet` (their order is not behaviour to rely on, and ids the pusher picks are their keys): `BTreeMap`. `clippy.toml` bans each with its reason.
+- **Deterministic.** No clocks, randomness, threads or printing. Use `BTreeMap` and `BTreeSet` for deterministic iteration. `clippy.toml` bans each with its reason.
 - **Small public surface.** A module exports what a caller needs and nothing else; the rest is private.
 - **Dependencies:** `sha1` and `flate2` with its pure-Rust backend. Anything else: ask first, and say why the standard library isn't enough.
 

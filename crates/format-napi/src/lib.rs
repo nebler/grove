@@ -3,19 +3,37 @@
 //! Core errors cross with their code, cause code, blame and message. Exports catch panics
 //! after argument conversion. A panic during a live walk discards it, as does an answer
 //! the binding could not hand back. Napi-rs 2's argument conversion runs before this catch.
+//! If a setter for `Object.prototype.code` throws while the glue makes its own error, the
+//! glue's debug assertion aborts a debug build.
 //!
 //! A JavaScript setter can reenter a method while an answer or error is being made. Methods
 //! borrow a RefCell for the full call so reentry receives napi.busy. The binding reads borrowed
 //! JavaScript bytes only before it calls anything that can run JavaScript and detach the buffer.
 //! The loader rejects shared buffers, since another thread could write through the borrow.
+//! PackIngest reads its limits before borrowing the pack because a limit getter can detach it.
 //!
 //! Kept walks and the pack reader own their bytes and report retained memory to V8. PackIngest
 //! keeps the last reported charge when it drops the reader, so the store can still bill it.
-//! Returned vectors move into ArrayBuffers and are freed when those buffers are collected.
+//! Returned vectors have capacity equal to length so the binding can transfer them to V8
+//! without copying or leaving spare bytes unaccounted for.
 //!
-//! The counting build checks the allocations this layer makes beyond the core. A returned
-//! non-empty byte vector needs a 16-byte finalizer box. Request metadata is reserved fallibly,
-//! and handle bookkeeping in napi-rs 2 scales with live handles rather than objects in a pack.
+//! Allocations in the addon, apart from the core:
+//! - Napi-rs copies kind names and limit property names when it converts arguments. Each
+//!   retained handle needs a box, a finalizer reference and a thread-local map entry. The
+//!   latter two live until V8 collects the handle.
+//! - A pack step allocates only a 16-byte box for every non-empty byte vector handed back.
+//!   Taking the selection's packed IDs also needs just the box. Copying them allocates
+//!   their bytes as well.
+//! - The request readers allocate C strings for the bound's two names. Push also reserves
+//!   the command list and copies ref names and capabilities, with a box per byte vector.
+//!   Fetch v0 and v2 move the core's IDs. Matching ref names allocates one flag per name
+//!   and its box.
+//! - An advertisement copies the service name, grows its ref list fallibly, and boxes the
+//!   output. Flush and delimiter each allocate their four bytes. Error paths allocate
+//!   their messages. IDs and static type names need no Rust heap string.
+//!
+//! The counting tests in `test/allocations.test.ts` check the pack step, transferred IDs,
+//! request readers and advertisement. Rust tests check failed reservations and cleanup.
 
 pub mod bytes;
 pub mod check;

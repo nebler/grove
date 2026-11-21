@@ -15,7 +15,7 @@ allow-dbg-in-tests = true
 
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "keep iteration deterministic: use BTreeMap" },
-    { path = "std::collections::HashSet", reason = "its order is not behaviour to rely on, and ids a pusher picks are its keys: use BTreeSet" },
+    { path = "std::collections::HashSet", reason = "keep iteration deterministic: use BTreeSet" },
 ]
 
 disallowed-methods = [

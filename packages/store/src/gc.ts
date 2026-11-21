@@ -1,6 +1,12 @@
-// GC needs exclusive access so the refs and their graph stay fixed while it collects.
-// It closes the marking before writes. Quarantining all dead objects before deletion lets
-// a later gc restart safely after any transaction.
+// GC holds the repository lock alone so the refs and objects stay fixed while it collects.
+//
+// 1. Mark from the refs, page the verdicts and close the marking before the first write.
+// 2. Quarantine all dead objects before deleting any, so an interrupted gc leaves no
+//    published dead object whose dependencies may have been deleted.
+// 3. Publish live objects that a previous operation left in quarantine.
+// 4. Delete dead rows in bounded transactions.
+// 5. Clear gcNeeded.
+// A crash between steps leaves gcNeeded or quarantine for the next gc, which starts over.
 import { publish } from "./connected.js";
 import { Db } from "./db.js";
 import { LimitError } from "./errors.js";
@@ -171,6 +177,7 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
 
   for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 
+  // Selection reads parents from commit bodies even when the index has no rows for them.
   for (const page of live) await d.transaction((tx) => publish(tx, ids(page), []));
 
   for (const batch of deleteBatches(dead)) {
