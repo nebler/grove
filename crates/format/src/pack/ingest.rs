@@ -174,11 +174,11 @@ impl Content {
 }
 
 impl Ingested {
-    /// What it costs a batch: its compressed bytes, its delta's, and its inflated size.
-    /// The inflated size also counts for a blob whose body was only read during indexing. A delta's result also
-    /// costs the buffer it was deflated into, held while its stream is copied to exact size.
-    /// The delta's instructions are freed once applied and are charged to the read's total.
-    /// Returns `None` if the sum exceeds the address space.
+    /// What it costs a batch: its compressed bytes, its delta's, and its inflated size. The
+    /// inflated size also counts for a blob whose body was only read during indexing. A delta's
+    /// result also costs the buffer it was deflated into, held while its stream is copied to
+    /// exact size. The delta's instructions are freed once applied and are charged to the read's
+    /// total. Returns `None` if the sum exceeds the address space.
     pub fn bytes(&self) -> Option<usize> {
         let delta = self.arrival.kept().map_or(0, |d| d.z.len());
         let deflating = match self.arrival {
