@@ -65,7 +65,7 @@ export const repo = actor({
   // source 16 forks deep goes through the fork chain: planning express's pack took 59 s on the
   // VPS. Ten minutes, as the namespace's fork action that waits for it.
   options: { actionTimeout: 10 * 60_000 },
-  state: { gcAt: 0 },
+  state: { gcAt: 0, gcDeferrals: 0 },
   createVars: (): Vars => ({ repo: null, pauseArmed: false }),
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
   onCreate: (c, input: RepoInput) => new Repository(c.db).init(input),

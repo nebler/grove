@@ -302,15 +302,19 @@ check "after gc the repo clones and passes git fsck --strict" 'git -C crash-gc f
 (cd crash && git push -q "$(url $CT $CR)" main 2>&1 | tail -1)
 check "the same push, retried, succeeds" '[ "$(git ls-remote "$(url $CT $CR)" refs/heads/main | cut -f1)" = "$(git -C crash rev-parse HEAD)" ]'
 
-# Liveness: clones keep the lock shared, yet gc gets its turn. The clones fetch main, which gc keeps,
-# so whether gc waits for a fetch is not shown here: gc.test.ts and reads.test.ts show that.
-echo "== gc while clones keep coming: it waits its turn, then runs whole"
+# The clones fetch main, which gc keeps. A short lock wait can defer the first attempt.
+echo "== gc during 40 clones"
 GR=$R-busy; OUT=$(api $NS create $GR); GT=$(echo "$OUT" | field token)
 git init -q -b main busy && (cd busy && echo a > a && git add -A && git commit -qm a && git checkout -qb gone && echo g > g && git add -A && git commit -qm gone \
   && git push -q "$(url $GT $GR)" main gone 2>&1 | tail -1 && git push -q "$(url $GT $GR)" :gone 2>&1 | tail -1)
 ( for i in $(seq 1 40); do git clone -q "$(url $GT $GR)" busy-c$i 2>/dev/null & if (( i % 4 == 0 )); then wait; fi; done; wait ) & BP=$!
 sleep 1
-OUT=$(api $NS/$GR gc); wait $BP; echo "   gc: $(echo "$OUT" | tr -d '\n ')"
+for attempt in $(seq 1 10); do
+  OUT=$(api $NS/$GR gc)
+  echo "$OUT" | grep -q '"deferred":' || break
+  if (( attempt < 10 )); then sleep 1; fi
+done
+wait $BP; echo "   gc, attempt $attempt: $(echo "$OUT" | tr -d '\n ')"
 check "a gc among 40 clones collects the deleted branch (its commit, tree and blob)" 'echo "$OUT" | grep -q "\"deleted\": 3"'
 check "every one of the 40 clones is whole" '[ "$(ls -d busy-c* | wc -l)" = 40 ] && for d in busy-c*; do git -C $d fsck --full --strict >/dev/null 2>&1 || echo bad; done | (! grep -q bad)'
 

@@ -79,7 +79,7 @@ function repoOf(c: { db: Sql; vars: Vars; key: string[] }): Repository {
 const APP_REFS = ["refs/heads/source", "refs/heads/releases", "refs/heads/active"];
 
 export const app = actor({
-  state: { gcAt: 0 },
+  state: { gcAt: 0, gcDeferrals: 0 },
   createVars: (): Vars => ({ repo: null }),
   db: db({ onMigrate: (d) => new Repository(d).migrate() }),
   onCreate: (c) => new Repository(c.db).init({ defaultBranch: "main", readOnly: false }),
