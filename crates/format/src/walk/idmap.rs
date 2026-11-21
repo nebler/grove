@@ -2,7 +2,7 @@ use super::{Budget, Limits, WalkError, bytes_of};
 use crate::object::ObjectId;
 use std::cmp::Ordering;
 
-const MAX_RUNS: usize = 17;
+const MAX_RUNS: usize = (u32::BITS / RATIO.ilog2()) as usize + 1;
 
 const RATIO: usize = 4;
 
@@ -204,21 +204,7 @@ impl IdMap {
             max: self.budget.max(),
         };
 
-        self.budget.reserve(&mut self.batch, ids.len())?;
-
-        for (at, &id) in ids.iter().enumerate() {
-            let value = u32::try_from(at).map_err(|_| too_large)?;
-
-            self.batch.push(Slot { id, value });
-        }
-
-        self.batch
-            .sort_unstable_by(|a, b| a.id.cmp(&b.id).then(a.value.cmp(&b.value)));
-        self.batch.dedup_by(|later, first| later.id == first.id);
-
-        let runs = &self.runs;
-
-        self.batch.retain(|s| find(runs, &s.id).is_none());
+        self.batch_the_new_ids_with_their_first_place_in(ids)?;
 
         let added = self.batch.len();
 
@@ -237,9 +223,9 @@ impl IdMap {
             return Err(WalkError::Invariant("more runs than ids could fill"));
         }
 
-        let need = cascade(&self.runs, added)?;
+        let lengths = run_lengths_after_merges(&self.runs, added)?;
         let within = self
-            .planned(&need, added)?
+            .planned(&lengths, added)?
             .checked_add(self.budget.held())
             .is_some_and(|held| held <= self.budget.max());
 
@@ -252,24 +238,13 @@ impl IdMap {
             fanout: Vec::new(),
             bits: 0,
         };
-        let room = self.reserve_cascade(&need, &mut run, added);
+        let room = self.reserve_room_for_the_merges(&lengths, &mut run, added);
 
         if let Err(e) = room {
             return Err(self.budget.free_run(run).err().unwrap_or(e));
         }
 
-        self.batch.sort_unstable_by_key(|s| s.value);
-
-        let mut value = first;
-
-        for s in &mut self.batch {
-            s.value = value;
-            self.fresh.push(s.id);
-            value = value
-                .checked_add(1)
-                .ok_or(WalkError::Invariant("a number past what was checked"))?;
-        }
-
+        self.number_the_batch_in_the_order_given(first)?;
         self.batch.sort_unstable_by_key(|s| s.id);
         run.slots.extend_from_slice(&self.batch);
         run.index(fanout_bits(added))?;
@@ -278,7 +253,53 @@ impl IdMap {
         self.merge()
     }
 
-    fn planned(&self, need: &[usize; MAX_RUNS], added: usize) -> Result<usize, WalkError> {
+    fn batch_the_new_ids_with_their_first_place_in(
+        &mut self,
+        ids: &[ObjectId],
+    ) -> Result<(), WalkError> {
+        let too_large = WalkError::TooLarge {
+            max: self.budget.max(),
+        };
+
+        self.budget.reserve(&mut self.batch, ids.len())?;
+
+        for (at, &id) in ids.iter().enumerate() {
+            let place_given = u32::try_from(at).map_err(|_| too_large)?;
+
+            self.batch.push(Slot {
+                id,
+                value: place_given,
+            });
+        }
+
+        self.batch
+            .sort_unstable_by(|a, b| a.id.cmp(&b.id).then(a.value.cmp(&b.value)));
+        self.batch.dedup_by(|later, first| later.id == first.id);
+
+        let runs = &self.runs;
+
+        self.batch.retain(|s| find(runs, &s.id).is_none());
+
+        Ok(())
+    }
+
+    fn number_the_batch_in_the_order_given(&mut self, first: u32) -> Result<(), WalkError> {
+        self.batch.sort_unstable_by_key(|s| s.value);
+
+        let mut number = first;
+
+        for s in &mut self.batch {
+            s.value = number;
+            self.fresh.push(s.id);
+            number = number
+                .checked_add(1)
+                .ok_or(WalkError::Invariant("a number past what was checked"))?;
+        }
+
+        Ok(())
+    }
+
+    fn planned(&self, lengths: &[usize; MAX_RUNS], added: usize) -> Result<usize, WalkError> {
         let past = WalkError::TooLarge {
             max: self.budget.max(),
         };
@@ -292,7 +313,7 @@ impl IdMap {
             .checked_add(growth::<ObjectId>(self.fresh.capacity(), added)?)
             .ok_or(past)?;
 
-        for (r, &len) in self.runs.iter().chain([&none]).zip(need) {
+        for (r, &len) in self.runs.iter().chain([&none]).zip(lengths) {
             let len = len.max(r.slots.len());
             let slots = growth::<Slot>(r.slots.capacity(), len)?;
             let fanout = growth::<u32>(r.fanout.capacity(), places(fanout_bits(len))?)?;
@@ -306,16 +327,16 @@ impl IdMap {
         Ok(bytes)
     }
 
-    fn reserve_cascade(
+    fn reserve_room_for_the_merges(
         &mut self,
-        need: &[usize; MAX_RUNS],
+        lengths: &[usize; MAX_RUNS],
         run: &mut Run,
         added: usize,
     ) -> Result<(), WalkError> {
         {
             let mut runs = self.runs.iter_mut().chain([&mut *run]);
 
-            for (r, &len) in (&mut runs).zip(need) {
+            for (r, &len) in (&mut runs).zip(lengths) {
                 let len = len.max(r.slots.len());
                 let more = len
                     .checked_sub(r.slots.len())
@@ -417,32 +438,32 @@ impl Budget {
     }
 }
 
-fn cascade(runs: &[Run], added: usize) -> Result<[usize; MAX_RUNS], WalkError> {
+fn run_lengths_after_merges(runs: &[Run], added: usize) -> Result<[usize; MAX_RUNS], WalkError> {
     let broken = WalkError::Invariant("more runs than ids could fill");
-    let mut need = [0; MAX_RUNS];
-    let mut tail = added;
-    let mut holder = runs.len();
+    let mut lengths = [0; MAX_RUNS];
+    let mut merged_len = added;
+    let mut merged_into = runs.len();
 
-    *need.get_mut(holder).ok_or(broken)? = added;
+    *lengths.get_mut(merged_into).ok_or(broken)? = added;
 
     for (i, run) in runs.iter().enumerate().rev() {
         let len = run.slots.len();
-        let close = tail.checked_mul(RATIO).is_none_or(|n| len <= n);
+        let close = merged_len.checked_mul(RATIO).is_none_or(|n| len <= n);
 
         if !close {
             break;
         }
 
-        tail = tail.checked_add(len).ok_or(broken)?;
+        merged_len = merged_len.checked_add(len).ok_or(broken)?;
 
-        if len >= *need.get(holder).ok_or(broken)? {
-            holder = i;
+        if len >= *lengths.get(merged_into).ok_or(broken)? {
+            merged_into = i;
         }
 
-        *need.get_mut(holder).ok_or(broken)? = tail;
+        *lengths.get_mut(merged_into).ok_or(broken)? = merged_len;
     }
 
-    Ok(need)
+    Ok(lengths)
 }
 
 fn find(runs: &[Run], id: &ObjectId) -> Option<u32> {
@@ -505,5 +526,17 @@ impl Iterator for Iter<'_> {
         *at = at.checked_add(1)?;
 
         Some((slot.id, slot.value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_macros)]
+
+    use super::*;
+
+    #[test]
+    fn seventeen_runs_hold_every_id_a_u32_numbers_when_each_run_is_over_four_times_the_next() {
+        assert_eq!((RATIO, MAX_RUNS), (4, 17));
     }
 }
