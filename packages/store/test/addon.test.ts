@@ -36,6 +36,27 @@ test("a handle closes once and the operation's error takes precedence over a clo
   assert.equal(closes, 2);
 });
 
+test("a successful hand-off leaves the handle open, and a later throw still closes it", async () => {
+  let closes = 0;
+  const close = () => { closes++; };
+
+  const handedOff = await withHandle(close, (keepOpen) => {
+    keepOpen();
+
+    return { close };
+  });
+
+  assert.deepEqual({ handedOff, closes }, { handedOff: { close }, closes: 0 });
+  handedOff.close();
+
+  await assert.rejects(withHandle(close, (keepOpen) => {
+    keepOpen();
+    throw new Error("failed after requesting hand-off");
+  }), /failed after requesting hand-off/);
+
+  assert.equal(closes, 2);
+});
+
 describe("loading the Node addon at start", () => {
   test("loads cleanly when the addon is built", () => {
     const script = 'const a = await import("./src/format/addon.ts"); const i = await import("./src/index.ts"); console.log(JSON.stringify({ ok: typeof a.addon.hashObject === "function" && typeof i.validRefName === "function" }))';
