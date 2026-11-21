@@ -4,8 +4,8 @@ use super::handle::{ByteCountOverflow, HandleCell, ManagedHandle, Refusal, run_r
 use super::plan::PlanWalk;
 use super::values::{js_number, key, size};
 use super::walk::{
-    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, ids_of, object_type_from_byte,
-    read_answers, read_body_slice,
+    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, ids_of, read_answers,
+    read_body_answer, read_object_type,
 };
 use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
 use napi::bindgen_prelude::ObjectFinalize;
@@ -181,7 +181,7 @@ fn whole_ids(packed: &[u8]) -> StdResult<usize, Fault> {
 }
 
 fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Refusal> {
-    w.handed.clear();
+    w.handed = Vec::new();
 
     let (name, ids) = match w.select.step(max_ids)? {
         SelectStep::Look(ids) => ("look", ids),
@@ -202,50 +202,31 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Ref
 fn answer_all(select: &mut Select, packed: &[u8]) -> StdResult<(), Refusal> {
     select.check_unbroken()?;
 
-    read_answers(packed, record, |id, found| select.answer(id, found))
+    read_answers(packed, parse_answer, |id, found| select.answer(id, found))
 }
 
-fn record(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
+fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
     let (id_hex, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
     let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let read = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
-        AnswerTag::Missing => {
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Missing,
-                },
-                remaining: rest,
-            });
-        }
+    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
+        AnswerTag::Missing => (Found::Missing, rest),
         AnswerTag::UnreadTyped => {
-            let (&kind, remaining) = rest.split_first().ok_or(Fault::BadAnswers)?;
-            let kind = object_type_from_byte(kind).ok_or(Fault::BadAnswers)?;
+            let (kind, remaining) = read_object_type(rest)?;
 
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Unread(kind),
-                },
-                remaining,
-            });
+            (Found::Unread(kind), remaining)
         }
         AnswerTag::Spent | AnswerTag::UnreadBlob | AnswerTag::WholeTyped => {
             return Err(Fault::BadAnswers);
         }
-        AnswerTag::CommitBody => Read::Commit,
-        AnswerTag::TreeBody => Read::Tree,
-        AnswerTag::TagBody => Read::Tag,
+        AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
+        AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
+        AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
     };
-    let (body, remaining) = read_body_slice(rest)?;
 
     Ok(ParsedAnswer {
-        answer: Answer {
-            id_hex,
-            found: Found::Body(read, body),
-        },
+        answer: Answer { id_hex, found },
         remaining,
     })
 }
@@ -284,7 +265,7 @@ mod tests {
             body,
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, record)
+        let read: Vec<_> = Answers::new(&packed, parse_answer)
             .map(|answer| {
                 answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
             })
@@ -307,7 +288,7 @@ mod tests {
             [hex(A), vec![b'u']].concat(),
         ] {
             assert_eq!(
-                Answers::new(&bad, record).last(),
+                Answers::new(&bad, parse_answer).last(),
                 Some(Err(Fault::BadAnswers)),
                 "{bad:?}"
             );
@@ -343,6 +324,23 @@ mod tests {
 
         w.handed = Vec::with_capacity(400 * ID_HEX_LEN);
         assert_eq!(w.held_bytes(), Ok(core + 400 * ID_HEX_LEN));
+    }
+
+    #[test]
+    fn a_non_id_step_replaces_the_handed_vector_so_no_spare_capacity_remains() {
+        let mut w = Selecting {
+            select: selection(&hex(A), b"", false, Limits { max_bytes: 1 << 20 }).unwrap(),
+            handed: Vec::new(),
+        };
+
+        assert_eq!(select_step(&mut w, 400), Ok("look"));
+        assert_eq!(
+            (w.handed.len(), w.handed.capacity()),
+            (ID_HEX_LEN, ID_HEX_LEN)
+        );
+        assert_eq!(select_step(&mut w, 400), Ok("wait"));
+        assert_eq!((w.handed.len(), w.handed.capacity()), (0, 0));
+        assert_eq!(w.held_bytes(), Ok(w.select.bytes()));
     }
 
     #[test]

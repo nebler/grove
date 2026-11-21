@@ -5,8 +5,8 @@ use super::handle::{
 };
 use super::values::{js_number, key, kind_of, size, special_of};
 use super::walk::{
-    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, object_type_from_byte,
-    read_answers, read_body_slice, valid_hex,
+    Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, read_answers,
+    read_body_answer, read_object_type, valid_hex,
 };
 use grove_format::fsck::{Special, SpecialFile};
 use grove_format::object::{ObjectId, ObjectType};
@@ -264,7 +264,7 @@ impl CheckWalk {
         catching_panics(env, || {
             let mut state = self.handle.borrow_mut_or_busy(env)?;
             let outcome = with_borrowed_bytes(ids, |ids| {
-                run_refusable(&mut state, |check| flags(check, ids))
+                run_refusable(&mut state, |check| reached_flags(check, ids))
             })?;
             let flags = self.handle.finish_call(env, &mut state, outcome)?;
 
@@ -383,10 +383,10 @@ fn kept(
 fn answer_all(check: &mut Check, packed: &[u8]) -> StdResult<(), Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
-    read_answers(packed, record, |id, found| check.answer(id, found))
+    read_answers(packed, parse_answer, |id, found| check.answer(id, found))
 }
 
-fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
+fn reached_flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
     let (ids, []) = packed.as_chunks::<ID_HEX_LEN>() else {
@@ -413,54 +413,27 @@ fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-fn record(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
+fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
     let (id_hex, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
     let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let read = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
-        AnswerTag::Missing => {
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Missing,
-                },
-                remaining: rest,
-            });
-        }
-        AnswerTag::UnreadBlob => {
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Unread(ObjectType::Blob),
-                },
-                remaining: rest,
-            });
-        }
+    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
+        AnswerTag::Missing => (Found::Missing, rest),
+        AnswerTag::UnreadBlob => (Found::Unread(ObjectType::Blob), rest),
         AnswerTag::WholeTyped => {
-            let (&kind, remaining) = rest.split_first().ok_or(Fault::BadAnswers)?;
-            let kind = object_type_from_byte(kind).ok_or(Fault::BadAnswers)?;
+            let (kind, remaining) = read_object_type(rest)?;
 
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Whole(kind),
-                },
-                remaining,
-            });
+            (Found::Whole(kind), remaining)
         }
         AnswerTag::Spent | AnswerTag::UnreadTyped => return Err(Fault::BadAnswers),
-        AnswerTag::CommitBody => Read::Commit,
-        AnswerTag::TreeBody => Read::Tree,
-        AnswerTag::TagBody => Read::Tag,
+        AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
+        AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
+        AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
     };
-    let (body, remaining) = read_body_slice(rest)?;
 
     Ok(ParsedAnswer {
-        answer: Answer {
-            id_hex,
-            found: Found::Body(read, body),
-        },
+        answer: Answer { id_hex, found },
         remaining,
     })
 }
@@ -509,7 +482,7 @@ mod tests {
             vec![b'w', b'b'],
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, record)
+        let read: Vec<_> = Answers::new(&packed, parse_answer)
             .map(|answer| {
                 answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
             })

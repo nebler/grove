@@ -182,7 +182,7 @@ pub fn read_push(
         write_counted_to_array(env, counted, spent)?;
 
         let pushed = read.map_err(|u| u.thrown(env))?;
-        let keys = [
+        let [old_key, new_key, text_key, name_key] = [
             key(env, "old")?,
             key(env, "new")?,
             key(env, "text")?,
@@ -197,10 +197,10 @@ pub fn read_push(
                 None => env.get_null()?.into_unknown(),
             };
 
-            command.set_property(keys[0], id_or_null(env, c.old)?)?;
-            command.set_property(keys[1], id_or_null(env, c.new)?)?;
-            command.set_property(keys[2], text)?;
-            command.set_property(keys[3], into_js_uint8_array(env, c.name)?)?;
+            command.set_property(old_key, id_or_null(env, c.old)?)?;
+            command.set_property(new_key, id_or_null(env, c.new)?)?;
+            command.set_property(text_key, text)?;
+            command.set_property(name_key, into_js_uint8_array(env, c.name)?)?;
             commands.set_element(index(env, at)?, command)?;
         }
 
@@ -446,7 +446,7 @@ pub(crate) fn js_spent(env: Env, spent: pktline::Bound) -> Result<JsObject> {
     Ok(out)
 }
 
-fn split_packed_hex_id(packed: &[u8]) -> StdResult<(Option<ObjectId>, &[u8]), Fault> {
+fn split_optional_hex_id(packed: &[u8]) -> StdResult<(Option<ObjectId>, &[u8]), Fault> {
     let (hex, rest) = packed.split_at_checked(ID_HEX_LEN).ok_or(Fault::BadRefs)?;
     let id = ObjectId::from_hex(hex).ok_or(Fault::BadRefs)?;
 
@@ -459,13 +459,13 @@ pub(crate) fn advertised(
     head: &[u8],
     refs: &[u8],
 ) -> StdResult<Vec<u8>, Failure> {
-    let (id, target) = split_packed_hex_id(head)?;
+    let (id, target) = split_optional_hex_id(head)?;
     let mut list = Vec::new();
     let mut rest = refs;
 
     while !rest.is_empty() {
-        let (id, after) = split_packed_hex_id(rest)?;
-        let (peeled, after) = split_packed_hex_id(after)?;
+        let (id, after) = split_optional_hex_id(rest)?;
+        let (peeled, after) = split_optional_hex_id(after)?;
         let nul = after.iter().position(|&c| c == 0).ok_or(Fault::BadRefs)?;
         let (name, tail) = after.split_at_checked(nul).ok_or(Fault::BadRefs)?;
 

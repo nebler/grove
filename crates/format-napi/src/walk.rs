@@ -19,6 +19,16 @@ const STORED_RECORD_LEN: usize = ID_HEX_LEN + 1;
 
 pub(super) const BODY_LEN_BYTES: usize = 8;
 
+const TYPE_COMMIT: u8 = b'c';
+const TYPE_TREE: u8 = b'r';
+const TYPE_TAG: u8 = b't';
+const TYPE_BLOB: u8 = b'b';
+
+const TAG_MISSING: u8 = b'm';
+const TAG_SPENT: u8 = b's';
+const TAG_UNREAD_TYPED: u8 = b'u';
+const TAG_WHOLE_TYPED: u8 = b'w';
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AnswerTag {
     Missing,
@@ -34,14 +44,14 @@ pub(super) enum AnswerTag {
 impl AnswerTag {
     pub(super) fn from_byte(byte: u8) -> Option<Self> {
         match byte {
-            b'm' => Some(Self::Missing),
-            b's' => Some(Self::Spent),
-            b'b' => Some(Self::UnreadBlob),
-            b'u' => Some(Self::UnreadTyped),
-            b'w' => Some(Self::WholeTyped),
-            b'c' => Some(Self::CommitBody),
-            b'r' => Some(Self::TreeBody),
-            b't' => Some(Self::TagBody),
+            TAG_MISSING => Some(Self::Missing),
+            TAG_SPENT => Some(Self::Spent),
+            TYPE_BLOB => Some(Self::UnreadBlob),
+            TAG_UNREAD_TYPED => Some(Self::UnreadTyped),
+            TAG_WHOLE_TYPED => Some(Self::WholeTyped),
+            TYPE_COMMIT => Some(Self::CommitBody),
+            TYPE_TREE => Some(Self::TreeBody),
+            TYPE_TAG => Some(Self::TagBody),
             _ => None,
         }
     }
@@ -88,9 +98,10 @@ impl ReachWalk {
                 max_bytes: size(limits.max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?,
             };
             let scope = scope_of(scope.as_deref()).map_err(|e| thrown(env, &e))?;
-            let made = with_borrowed_bytes(targets, |targets| made(targets, limits, scope))?;
+            let reach =
+                with_borrowed_bytes(targets, |targets| build_reach(targets, limits, scope))?;
             Ok(Self {
-                handle: HandleCell::new(env, made.map_err(|e| e.thrown(env))?)?,
+                handle: HandleCell::new(env, reach.map_err(|e| e.thrown(env))?)?,
             })
         })
     }
@@ -160,7 +171,7 @@ impl ReachWalk {
             let mut state = self.handle.borrow_mut_or_busy(env)?;
             let outcome = with_borrowed_bytes(ids, |ids| {
                 run_or_poison(&mut state, |reach| {
-                    flags(reach, ids).map_err(CallError::<Infallible>::Refused)
+                    reached_flags(reach, ids).map_err(CallError::<Infallible>::Refused)
                 })
             })?;
             let flags = self.handle.finish_call(env, &mut state, outcome)?;
@@ -175,7 +186,7 @@ impl ReachWalk {
             let mut state = self.handle.borrow_mut_or_busy(env)?;
             let outcome = with_borrowed_bytes(stored, |stored| {
                 run_or_poison(&mut state, |reach| {
-                    verdicts(reach, stored).map_err(CallError::<Infallible>::Refused)
+                    mark_verdicts(reach, stored).map_err(CallError::<Infallible>::Refused)
                 })
             })?;
             let verdicts = self.handle.finish_call(env, &mut state, outcome)?;
@@ -209,7 +220,7 @@ impl ObjectFinalize for ReachWalk {
     }
 }
 
-fn made(targets: &[u8], limits: Limits, scope: Scope) -> StdResult<Reach, Refusal> {
+fn build_reach(targets: &[u8], limits: Limits, scope: Scope) -> StdResult<Reach, Refusal> {
     let (count, []) = targets.as_chunks::<ID_HEX_LEN>() else {
         return Err(Refusal::Addon(Fault::BadIds));
     };
@@ -272,10 +283,10 @@ fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
 fn answer_all(reach: &mut Reach, packed: &[u8]) -> StdResult<(), Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
-    read_answers(packed, record, |id, found| reach.answer(id, found))
+    read_answers(packed, parse_answer, |id, found| reach.answer(id, found))
 }
 
-fn flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
+fn reached_flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
     let (ids, []) = packed.as_chunks::<ID_HEX_LEN>() else {
@@ -302,14 +313,14 @@ fn flags(reach: &Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-fn verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
+fn mark_verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     reach.check_unbroken().map_err(Refusal::Walk)?;
 
     let (records, []) = packed.as_chunks::<STORED_RECORD_LEN>() else {
         return Err(Refusal::Addon(Fault::BadStored));
     };
 
-    if !records.iter().all(|r| stored(r).is_some()) {
+    if !records.iter().all(|r| parse_stored_record(r).is_some()) {
         return Err(Refusal::Addon(Fault::BadStored));
     }
 
@@ -321,7 +332,7 @@ fn verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
         .map_err(|_| Refusal::Addon(Fault::OutOfMemory))?;
 
     for r in records {
-        let (id, kind) = stored(r).ok_or(Refusal::Addon(Fault::BadStored))?;
+        let (id, kind) = parse_stored_record(r).ok_or(Refusal::Addon(Fault::BadStored))?;
         let verdict = reach.mark(&id, kind).map_err(Refusal::Walk)?;
 
         out.push(match verdict {
@@ -333,25 +344,34 @@ fn verdicts(reach: &mut Reach, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-pub(super) fn object_type_from_byte(byte: u8) -> Option<ObjectType> {
+fn object_type_from_byte(byte: u8) -> Option<ObjectType> {
     match byte {
-        b'c' => Some(ObjectType::Commit),
-        b'r' => Some(ObjectType::Tree),
-        b't' => Some(ObjectType::Tag),
-        b'b' => Some(ObjectType::Blob),
+        TYPE_COMMIT => Some(ObjectType::Commit),
+        TYPE_TREE => Some(ObjectType::Tree),
+        TYPE_TAG => Some(ObjectType::Tag),
+        TYPE_BLOB => Some(ObjectType::Blob),
         _ => None,
     }
 }
 
-pub(super) fn read_body_slice(rest: &[u8]) -> StdResult<(&[u8], &[u8]), Fault> {
+pub(super) fn read_object_type(rest: &[u8]) -> StdResult<(ObjectType, &[u8]), Fault> {
+    let (&kind, remaining) = rest.split_first().ok_or(Fault::BadAnswers)?;
+    let kind = object_type_from_byte(kind).ok_or(Fault::BadAnswers)?;
+
+    Ok((kind, remaining))
+}
+
+pub(super) fn read_body_answer(read: Read, rest: &[u8]) -> StdResult<(Found<'_>, &[u8]), Fault> {
     let (len, rest) = rest
         .split_first_chunk::<BODY_LEN_BYTES>()
         .ok_or(Fault::BadAnswers)?;
     let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| Fault::BadAnswers)?;
-    rest.split_at_checked(len).ok_or(Fault::BadAnswers)
+    let (body, remaining) = rest.split_at_checked(len).ok_or(Fault::BadAnswers)?;
+
+    Ok((Found::Body(read, body), remaining))
 }
 
-fn stored(record: &[u8; STORED_RECORD_LEN]) -> Option<(ObjectId, ObjectType)> {
+fn parse_stored_record(record: &[u8; STORED_RECORD_LEN]) -> Option<(ObjectId, ObjectType)> {
     let (hex, [kind]) = record.split_first_chunk::<ID_HEX_LEN>()? else {
         return None;
     };
@@ -429,51 +449,23 @@ pub(super) fn valid_hex(hex: &[u8]) -> bool {
     hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn record(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
+fn parse_answer(packed: &[u8]) -> StdResult<ParsedAnswer<'_>, Fault> {
     let (id_hex, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
         .ok_or(Fault::BadAnswers)?;
     let (&tag, rest) = rest.split_first().ok_or(Fault::BadAnswers)?;
-    let read = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
-        AnswerTag::Missing => {
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Missing,
-                },
-                remaining: rest,
-            });
-        }
-        AnswerTag::Spent => {
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Spent,
-                },
-                remaining: rest,
-            });
-        }
-        AnswerTag::UnreadBlob => {
-            return Ok(ParsedAnswer {
-                answer: Answer {
-                    id_hex,
-                    found: Found::Unread(ObjectType::Blob),
-                },
-                remaining: rest,
-            });
-        }
+    let (found, remaining) = match AnswerTag::from_byte(tag).ok_or(Fault::BadAnswers)? {
+        AnswerTag::Missing => (Found::Missing, rest),
+        AnswerTag::Spent => (Found::Spent, rest),
+        AnswerTag::UnreadBlob => (Found::Unread(ObjectType::Blob), rest),
         AnswerTag::UnreadTyped | AnswerTag::WholeTyped => return Err(Fault::BadAnswers),
-        AnswerTag::CommitBody => Read::Commit,
-        AnswerTag::TreeBody => Read::Tree,
-        AnswerTag::TagBody => Read::Tag,
+        AnswerTag::CommitBody => read_body_answer(Read::Commit, rest)?,
+        AnswerTag::TreeBody => read_body_answer(Read::Tree, rest)?,
+        AnswerTag::TagBody => read_body_answer(Read::Tag, rest)?,
     };
-    let (body, remaining) = read_body_slice(rest)?;
 
     Ok(ParsedAnswer {
-        answer: Answer {
-            id_hex,
-            found: Found::Body(read, body),
-        },
+        answer: Answer { id_hex, found },
         remaining,
     })
 }
@@ -544,7 +536,7 @@ mod tests {
             body(B, b'r', b"100644 x"),
         ]
         .concat();
-        let read: Vec<_> = Answers::new(&packed, record)
+        let read: Vec<_> = Answers::new(&packed, parse_answer)
             .map(|answer| {
                 answer.map(|Answer { id_hex, found }| (ObjectId::from_hex(id_hex).unwrap(), found))
             })
@@ -609,20 +601,20 @@ mod tests {
     #[test]
     fn stored_objects_cross_as_an_id_and_a_type_byte_and_are_marked_a_byte_each() {
         let limits = Limits { max_bytes: 1 << 20 };
-        let mut reach = made(&[], limits, Scope::Everything).unwrap();
+        let mut reach = build_reach(&[], limits, Scope::Everything).unwrap();
         let stored = |id: ObjectId, kind: u8| [hex(id), vec![kind]].concat();
         let page = [stored(A, b'c'), stored(B, b'b')].concat();
 
         reach.tips(&[A]).unwrap();
         assert_eq!(
-            verdicts(&mut reach, &page),
+            mark_verdicts(&mut reach, &page),
             Err(Refusal::Walk(WalkError::Unfinished))
         );
         assert!(matches!(reach.step(400), Ok(Ask::Look(_))));
         answer_all(&mut reach, &[hex(A), vec![b'm']].concat()).unwrap();
         assert!(matches!(reach.step(400), Ok(Ask::Done)));
-        assert_eq!(verdicts(&mut reach, &page), Ok(vec![1, 0]));
-        assert_eq!(verdicts(&mut reach, b""), Ok(vec![]));
+        assert_eq!(mark_verdicts(&mut reach, &page), Ok(vec![1, 0]));
+        assert_eq!(mark_verdicts(&mut reach, b""), Ok(vec![]));
 
         for bad in [
             page[..40].to_vec(),
@@ -631,17 +623,17 @@ mod tests {
             stored(A, b'c').to_ascii_uppercase(),
         ] {
             assert_eq!(
-                verdicts(&mut reach, &bad),
+                mark_verdicts(&mut reach, &bad),
                 Err(Refusal::Addon(Fault::BadStored)),
                 "{bad:?}"
             );
         }
 
-        let mut history = made(&[], limits, Scope::History).unwrap();
+        let mut history = build_reach(&[], limits, Scope::History).unwrap();
 
         assert!(matches!(history.step(400), Ok(Ask::Done)));
         assert_eq!(
-            verdicts(&mut history, b""),
+            mark_verdicts(&mut history, b""),
             Err(Refusal::Walk(WalkError::NotEverything))
         );
     }

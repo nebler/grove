@@ -32,9 +32,16 @@ pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
 }
 
 #[napi]
-pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
+pub fn tag_target(
+    env: Env,
+    compressed_tag: JsTypedArray,
+    is_prefix_only: bool,
+) -> Result<JsUnknown> {
     catching_panics(env, || {
-        let head = with_borrowed_bytes(z, |z| tag_head(z, cut))?.map_err(|e| thrown(env, &e))?;
+        let head = with_borrowed_bytes(compressed_tag, |compressed_tag| {
+            tag_head(compressed_tag, is_prefix_only)
+        })?
+        .map_err(|e| thrown(env, &e))?;
 
         match head {
             TagHead::Target(id) => Ok(env.create_string_latin1(&id.hex())?.into_unknown()),

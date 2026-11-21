@@ -284,4 +284,29 @@ mod tests {
 
         assert_eq!(pair(&upper), None);
     }
+
+    #[test]
+    fn a_plan_wait_step_drops_previous_handed_buffer_capacity() {
+        use grove_format::object::ObjectType;
+        use grove_format::walk::{Found, Limits, Select, SelectStep};
+
+        let mut select = Select::new(&[A], &[], false, Limits { max_bytes: 1 << 20 }).unwrap();
+
+        assert!(matches!(select.step(400), Ok(SelectStep::Look(_))));
+        select.answer(A, Found::Unread(ObjectType::Blob)).unwrap();
+        assert!(matches!(select.step(400), Ok(SelectStep::Done)));
+
+        let mut w = Planning {
+            plan: select.plan(false).unwrap(),
+            handed: Handed::Nothing,
+        };
+
+        assert_eq!(plan_step(&mut w, 400), Ok("bases"));
+        assert!(
+            matches!(&w.handed, Handed::Ids(v) if v.len() == ID_HEX_LEN && v.capacity() == ID_HEX_LEN)
+        );
+        assert_eq!(plan_step(&mut w, 400), Ok("wait"));
+        assert!(matches!(&w.handed, Handed::Nothing));
+        assert_eq!(w.held_bytes(), Ok(w.plan.bytes()));
+    }
 }
