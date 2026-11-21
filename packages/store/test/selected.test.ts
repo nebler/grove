@@ -7,7 +7,7 @@ import { LimitError } from "../src/errors.js";
 import { addon, selectsOf } from "../src/format/addon.js";
 import { type Entry, type NewSelect, SELECT_BYTES, type Selected, rustSelected } from "../src/format/selected.js";
 import type { Repository } from "../src/repository.js";
-import type { Sql } from "../src/sql.js";
+import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -131,6 +131,32 @@ it("splits the first fetch plan into parts of at most 400 entries", async () => 
   } finally {
     plan.close();
   }
+});
+
+it("answers a tree that disappears after lookup as missing", async () => {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+  const { commit } = await repo.commit({ changes: { a: "file" }, message: "one tree" });
+  const tree = (await repo.readCommit(commit))?.tree;
+  assert.ok(tree);
+
+  const disappearing: Sql = {
+    execute: async <R extends Row>(query: string, ...params: SqlValue[]): Promise<R[]> => {
+      const rows = await sql.execute<R>(query, ...params);
+
+      if (query.includes("CASE WHEN type <> 'blob'") && params.includes(tree)) {
+        await sql.execute("DELETE FROM objects WHERE oid = ?", tree);
+
+        return rows.map((row) => row.oid === tree ? { ...row, zh: null } : row);
+      }
+
+      return rows;
+    },
+    transaction: (fn) => sql.transaction(fn),
+  };
+
+  await assert.rejects(rustSelected(selectsOf(addon), () => {})(fetchDb(disappearing), [commit], [], { includeTag: false, thin: false }),
+    { code: "walk.absent" });
 });
 
 describe("the choice past its memory", () => {

@@ -4,6 +4,7 @@
 import { BASES_BATCH, type Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
 import { addon, closeAfterError, selectsOf } from "./addon.js";
+import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
 
@@ -105,19 +106,22 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   }
 
   const found = ask === "commits" ? await d.lookUpOfType(ids, "commit") : ask === "tags" ? await d.lookUpOfType(ids, "tag") : await d.lookUp(ids);
-  const read = ask === "trees" ? found.filter((s) => s.type !== "blob") : found.filter((s) => s.type === "commit" || s.type === "tag");
+  const read = (type: ObjectType) => type === "commit" || type === "tag" || (ask === "trees" && type === "tree");
   const answered = new Set<string>();
 
-  for await (const o of d.objects(read)) {
+  for await (const o of d.objects(found.filter((s) => read(s.type)))) {
     answers.body(o.oid, o.type, decompress(o.z, o.size));
     answered.add(o.oid);
   }
 
-  for (const s of found) if (!answered.has(s.oid)) answers.unread(s.oid, s.type);
+  for (const s of found) {
+    if (read(s.type)) continue;
 
-  const there = new Set(found.map((s) => s.oid));
+    answers.unread(s.oid, s.type);
+    answered.add(s.oid);
+  }
 
-  for (const id of ids) if (!there.has(id)) answers.missing(id);
+  for (const id of ids) if (!answered.has(id)) answers.missing(id);
 
   answers.end();
 }
