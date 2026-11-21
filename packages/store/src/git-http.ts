@@ -120,20 +120,74 @@ interface Body {
   tooLarge: boolean;
 }
 
+class BodyTimeoutError extends Error {}
+
+interface BodyDeadline {
+  mode: "total" | "idle";
+  ms: number;
+}
+
+async function* timedBody(body: ReadableStream<Uint8Array>, deadline: BodyDeadline): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  const endAt = deadline.mode === "total" ? Date.now() + deadline.ms : 0;
+
+  try {
+    while (true) {
+      const waitMs = deadline.mode === "total" ? endAt - Date.now() : deadline.ms;
+
+      if (waitMs <= 0) {
+        void reader.cancel().catch(() => undefined);
+        throw new BodyTimeoutError("request body timed out");
+      }
+
+      let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+      const pending = reader.read();
+
+      const chunk = await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          void reader.cancel().catch(() => undefined);
+          reject(new BodyTimeoutError("request body timed out"));
+        }, waitMs);
+
+        pending.then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err) => {
+            clearTimeout(timer);
+
+            if (!timedOut) reject(err);
+          },
+        );
+      });
+
+      if (chunk.done) return;
+
+      yield chunk.value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Reads a request body, holding at most `max` bytes of it, compressed or gunzipped. A push's
  * plain body over `max` is read on and dropped (`drain`) up to twice the limit, so that git gets
  * our refusal and reports it instead of a broken connection. Past that, or for a fetch, the rest
  * is left unread and the host closes the connection.
  */
-async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
-  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max);
+async function readBody(req: Request, max: number, drain: boolean, deadline?: BodyDeadline): Promise<Body> {
+  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max, deadline);
 
   const parts = new BodyBytes(max);
   let n = 0;
   let tooLarge = false;
+  const src = req.body ? (deadline ? timedBody(req.body, deadline) : req.body) : [];
 
-  for await (const chunk of req.body ?? []) {
+  for await (const chunk of src) {
     n += chunk.length;
 
     // What fits is kept even when the body is too large: a push's commands come first, so the
@@ -152,7 +206,7 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
 }
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
-async function gunzipBody(req: Request, max: number): Promise<Body> {
+async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): Promise<Body> {
   const parts: Buffer[] = [];
   let wire = 0;
   let out = 0;
@@ -162,7 +216,7 @@ async function gunzipBody(req: Request, max: number): Promise<Body> {
 
   try {
     await pipeline(
-      req.body,
+      deadline ? timedBody(req.body, deadline) : req.body,
       // Past the limit on the wire the stream is ended, not failed: gunzip then hands on what
       // the bytes within the limit make before it fails for being cut short.
       async function* (src: AsyncIterable<Uint8Array>) {
@@ -194,6 +248,8 @@ async function gunzipBody(req: Request, max: number): Promise<Body> {
       },
     );
   } catch (e) {
+    if (e instanceof BodyTimeoutError) throw e;
+
     // What was gunzipped within the limit is kept, as a plain body's is: a push's commands come
     // first, so the refusal can still name its refs.
     if (tooLarge || e instanceof LimitError) return { body: Buffer.concat(parts), tooLarge: true };
@@ -228,7 +284,7 @@ async function fetchPack(repo: Repository, request: Request, defaultBranch: stri
   let handedOff = false;
 
   try {
-    const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
+    const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false, { mode: "total", ms: admission.fetchBodyMs });
 
     if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
 
@@ -239,6 +295,10 @@ async function fetchPack(repo: Repository, request: Request, defaultBranch: stri
     };
 
     return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter(), takeAdmit) };
+  } catch (e) {
+    if (e instanceof BodyTimeoutError) return { response: text(e.message, 408) };
+
+    throw e;
   } finally {
     if (!handedOff) admit();
   }
@@ -456,9 +516,9 @@ async function discardBody(req: Request, cap: number, deadlineMs: number): Promi
   }
 }
 
-async function receivePackBody(repo: Repository, request: Request): Promise<GitHttpResult> {
+async function receivePackBody(repo: Repository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
   const meter = pushMeter();
-  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
+  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true, deadline);
   let pushed;
 
   try {
@@ -497,7 +557,11 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
   }
 
   try {
-    return await receivePackBody(repo, request);
+    return await receivePackBody(repo, request, { mode: "idle", ms: admission.pushIdleMs });
+  } catch (e) {
+    if (e instanceof BodyTimeoutError) return { response: text(e.message, 408) };
+
+    throw e;
   } finally {
     admit();
   }

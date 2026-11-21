@@ -109,6 +109,8 @@ describe("Admission", () => {
     assert.equal(defaults.requestWaitMs, 10_000);
     assert.equal(defaults.gcWaitMs, 15_000);
     assert.equal(defaults.drainMs, 5_000);
+    assert.equal(defaults.fetchBodyMs, 10_000);
+    assert.equal(defaults.pushIdleMs, 30_000);
     assert.equal(defaults.cloneWaitMs, 25_000);
     assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs && defaults.cloneWaitMs < STREAM_IDLE_MS);
   });
@@ -387,6 +389,25 @@ describe("store admission across shared repositories", () => {
       return originalHave(oids, meter);
     };
 
+    const observedBody = (buf: Buffer, onFirstPull: () => void) => {
+      let sent = false;
+
+      return new ReadableStream<Uint8Array>(
+        {
+          pull(ctl) {
+            if (!sent) {
+              sent = true;
+              onFirstPull();
+              ctl.enqueue(new Uint8Array(buf));
+            } else {
+              ctl.close();
+            }
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    };
+
     // 1. When full, a negotiation-only fetch is refused BEFORE reading its body or calling repo.have.
     const held = await admission.enter(fetchCost, 100);
 
@@ -396,11 +417,13 @@ describe("store admission across shared repositories", () => {
 
     const busyRes = await gitHttp(
       repo,
+      // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
       new Request("http://x/r.git/git-upload-pack", {
         method: "POST",
         headers: { "git-protocol": "version=2" },
-        body: new Uint8Array(negOnly),
-      }),
+        body: observedBody(negOnly, () => {}),
+        duplex: "half",
+      } as RequestInit),
       RW,
     );
 
@@ -410,35 +433,49 @@ describe("store admission across shared repositories", () => {
     held();
     assert.equal(admission.used, 0);
 
-    // 2. When space is available, a negotiation-only round holds fetchCost during repo.have and releases on answer.
+    // 2. When space is available, reservation is already held at the moment the fetch body is first read,
+    // stays held during repo.have, and releases on answer.
+    let usedOnFirstPull = -1;
+
     const nakRes = await gitHttp(
       repo,
+      // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
       new Request("http://x/r.git/git-upload-pack", {
         method: "POST",
         headers: { "git-protocol": "version=2" },
-        body: new Uint8Array(negOnly),
-      }),
+        body: observedBody(negOnly, () => {
+          usedOnFirstPull = admission.used;
+        }),
+        duplex: "half",
+      } as RequestInit),
       RW,
     );
 
     assert.match(Buffer.from(await nakRes.response.arrayBuffer()).toString(), /NAK\n/);
+    assert.equal(usedOnFirstPull, fetchCost, "reservation must be held before the first byte of the fetch body is pulled");
     assert.deepEqual(usedDuringHave, [fetchCost]);
     assert.equal(admission.used, 0);
 
-    // 3. A fetch that sends a pack carries the single reservation from readBody through have and send to stream end.
+    // 3. A fetch that sends a pack carries the single reservation from first body pull through have and send to stream end.
     usedDuringHave = [];
+    usedOnFirstPull = -1;
     const doneBody = Buffer.concat([pkt("command=fetch\n"), DELIM, pkt(`want ${commit}\n`), pkt("done\n"), FLUSH]);
 
     const packRes = await gitHttp(
       repo,
+      // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
       new Request("http://x/r.git/git-upload-pack", {
         method: "POST",
         headers: { "git-protocol": "version=2" },
-        body: new Uint8Array(doneBody),
-      }),
+        body: observedBody(doneBody, () => {
+          usedOnFirstPull = admission.used;
+        }),
+        duplex: "half",
+      } as RequestInit),
       RW,
     );
 
+    assert.equal(usedOnFirstPull, fetchCost);
     assert.deepEqual(usedDuringHave, [fetchCost]);
     assert.equal(admission.used, fetchCost, "reservation stays held until the pack stream finishes");
     await packRes.response.arrayBuffer();
@@ -595,6 +632,134 @@ describe("store admission across shared repositories", () => {
 
     held();
     assert.equal(admission.used, 0);
+  });
+
+  it("cancels stalled admitted fetch and push bodies at their deadlines and releases the reservation", { timeout: 2000 }, async () => {
+    const budget = Math.max(worstCase("fetch", TEST_LIMITS), worstCase("push", TEST_LIMITS));
+    const admission = new Admission(budget, { requestWaitMs: 50, fetchBodyMs: 45, pushIdleMs: 55 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    // 1. Trickling admitted fetch body exceeds whole-body fetchBodyMs (even though chunks arrive every 15 ms).
+    let trickleCancelled = false;
+
+    const trickleBody = new ReadableStream<Uint8Array>({
+      async pull(ctl) {
+        await pause(15);
+
+        if (!trickleCancelled) ctl.enqueue(new Uint8Array([0x30]));
+      },
+      cancel() {
+        trickleCancelled = true;
+      },
+    });
+
+    // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
+    const trickleReq = new Request("http://x/r.git/git-upload-pack", {
+      method: "POST",
+      headers: { "git-protocol": "version=2" },
+      body: trickleBody,
+      duplex: "half",
+    } as RequestInit);
+
+    const trickleRes = await gitHttp(repo, trickleReq, RW);
+
+    assert.equal(trickleCancelled, true);
+    assert.equal(trickleRes.response.status, 408);
+    assert.equal(admission.used, 0);
+
+    // 2. Stalled gzipped admitted fetch body cancels and answers 408, not 400.
+    let gzipCancelled = false;
+
+    const gzipBody = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise<void>(() => {});
+      },
+      cancel() {
+        gzipCancelled = true;
+      },
+    });
+
+    // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
+    const gzipReq = new Request("http://x/r.git/git-upload-pack", {
+      method: "POST",
+      headers: { "git-protocol": "version=2", "content-encoding": "gzip" },
+      body: gzipBody,
+      duplex: "half",
+    } as RequestInit);
+
+    const gzipRes = await gitHttp(repo, gzipReq, RW);
+
+    assert.equal(gzipCancelled, true);
+    assert.equal(gzipRes.response.status, 408);
+    assert.equal(admission.used, 0);
+
+    // 3. Stalled admitted push body cancels at pushIdleMs, answers 408, moves no ref, and releases admission.
+    let pushCancelled = false;
+    let pushSent = 0;
+
+    const stalledPushBody = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (pushSent++ === 0) {
+          ctl.enqueue(new Uint8Array(Buffer.concat([pkt(`${"0".repeat(40)} ${"1".repeat(40)} refs/heads/main\0report-status\n`), FLUSH])));
+
+          return;
+        }
+
+        return new Promise<void>(() => {});
+      },
+      cancel() {
+        pushCancelled = true;
+      },
+    });
+
+    // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
+    const stalledPushReq = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: stalledPushBody, duplex: "half" } as RequestInit);
+    const stalledPushRes = await gitHttp(repo, stalledPushReq, RW);
+
+    assert.equal(pushCancelled, true);
+    assert.equal(stalledPushRes.response.status, 408);
+    assert.equal(stalledPushRes.push, undefined);
+    assert.deepEqual([...(await repo.refs()).keys()], []);
+    assert.equal(admission.used, 0);
+
+    // 4. Active admitted push whose chunks arrive within pushIdleMs (total > pushIdleMs) still succeeds.
+    const git = new Git();
+
+    try {
+      git.write("slow.txt", "steady\n");
+      git.commit("steady");
+      const head = git.run("rev-parse", "main");
+      const rawPush = pushBody("refs/heads/main", "0".repeat(40), head, git.pack(["main"], "--delta-base-offset"));
+      const step = Math.ceil(rawPush.length / 5);
+      let offset = 0;
+
+      const steadyBody = new ReadableStream<Uint8Array>({
+        async pull(ctl) {
+          if (offset >= rawPush.length) {
+            ctl.close();
+
+            return;
+          }
+
+          await pause(20);
+          ctl.enqueue(new Uint8Array(rawPush.subarray(offset, offset + step)));
+          offset += step;
+        },
+      });
+
+      // SAFETY: Node's undici Request accepts duplex: "half" for streaming bodies, omitted from lib.dom types.
+      const steadyReq = new Request("http://x/r.git/git-receive-pack", { method: "POST", body: steadyBody, duplex: "half" } as RequestInit);
+      const steadyRes = await gitHttp(repo, steadyReq, RW);
+
+      assert.equal(steadyRes.response.status, 200);
+      assert.equal(steadyRes.push?.unpack, "ok");
+      assert.equal(await repo.resolve("main"), head);
+      assert.equal(admission.used, 0);
+    } finally {
+      git.remove();
+    }
   });
 
   it("refuses a fetch with git's ERR pkt-line when the budget is full", async () => {

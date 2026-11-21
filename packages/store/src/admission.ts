@@ -25,6 +25,8 @@ export const STREAM_IDLE_MS = 30_000;
 
 const REQUEST_WAIT_MS = 10_000;
 const DRAIN_DEADLINE_MS = 5_000;
+const FETCH_BODY_TIMEOUT_MS = 10_000;
+const PUSH_IDLE_TIMEOUT_MS = 30_000;
 const CLONE_IDLE_MARGIN_MS = 5_000;
 
 export interface AdmissionOptions {
@@ -32,6 +34,8 @@ export interface AdmissionOptions {
   cloneWaitMs?: number;
   gcWaitMs?: number;
   drainMs?: number;
+  fetchBodyMs?: number;
+  pushIdleMs?: number;
 }
 
 interface Waiter {
@@ -78,6 +82,8 @@ export class Admission {
   readonly cloneWaitMs: number;
   readonly gcWaitMs: number;
   readonly drainMs: number;
+  readonly fetchBodyMs: number;
+  readonly pushIdleMs: number;
   #used = 0;
   readonly #queue: Waiter[] = [];
 
@@ -89,6 +95,8 @@ export class Admission {
     this.cloneWaitMs = opts.cloneWaitMs ?? Math.max(0, STREAM_IDLE_MS - CLONE_IDLE_MARGIN_MS);
     this.gcWaitMs = opts.gcWaitMs ?? GC_WAIT_MS;
     this.drainMs = opts.drainMs ?? DRAIN_DEADLINE_MS;
+    this.fetchBodyMs = opts.fetchBodyMs ?? FETCH_BODY_TIMEOUT_MS;
+    this.pushIdleMs = opts.pushIdleMs ?? PUSH_IDLE_TIMEOUT_MS;
   }
 
   get used(): number {
