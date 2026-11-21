@@ -257,6 +257,15 @@ describe("a push's check", () => {
     assert.equal(r.reads.length, 6);
   });
 
+  it("refuses non-blob special files for their type and caches no verdict", async () => {
+    const o = new Objects();
+    const wrong = o.tree([["100644", "a", o.blob("a")]]);
+    const tip = o.commit(o.tree([["100644", ".gitattributes", wrong], ["100644", ".gitmodules", wrong]]));
+    const { r } = await checked(o, [branch("main", tip)]);
+
+    assert.deepEqual([told(r), r.special, r.keeps], [["refs/heads/main <id> is a tree, not a blob"], [], []]);
+  });
+
   for (const { order, reads } of [
     { order: ["good", "bad", "good2"], reads: 11 },
     { order: ["bad", "good", "good2"], reads: 11 },

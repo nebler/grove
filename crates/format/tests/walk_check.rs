@@ -1290,7 +1290,7 @@ fn one_blob_with_both_special_names_is_handed_out_once_for_each() {
 }
 
 #[test]
-fn a_special_file_that_is_missing_is_not_handed_out_and_one_of_another_type_is() {
+fn a_special_file_is_handed_out_only_when_it_is_a_blob() {
     let mut store = Store::default();
 
     store.put(
@@ -1313,18 +1313,28 @@ fn a_special_file_that_is_missing_is_not_handed_out_and_one_of_another_type_is()
     assert_eq!(verdict, Err(format!("missing blob {G}")));
     assert!(store.1.borrow().is_empty());
 
-    // A tree where a blob is named: its bytes are checked as the file, as the TypeScript reads
-    // them, and its problem is the tree's, ahead of the wrong type.
     store.put(
         G,
         ObjectType::Tree,
         tree(&[("100644", "a", B)]),
         At::Quarantined,
     );
+    let mut check = Check::new(NO_LIMIT);
+    check.root(T, None).unwrap();
+    let (asked, verdict) = drive(&mut check, &store, 400);
+
     assert_eq!(
-        self::verdict(&store, T, None),
-        format!("blob {G}: NUL in .gitmodules")
+        asked,
+        [
+            Asked::Look(vec![T]),
+            Asked::Look(vec![G]),
+            Asked::Wait,
+            Asked::Look(vec![B]),
+            Asked::Wait
+        ]
     );
+    assert_eq!(verdict, Err(format!("{G} is a tree, not a blob")));
+    assert!(store.1.borrow().is_empty());
 }
 
 #[test]

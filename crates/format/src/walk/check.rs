@@ -1151,8 +1151,7 @@ impl Check {
         Ok(())
     }
 
-    /// Hands out the walk's special files, but those of a blob found missing: whether there
-    /// are any to answer.
+    /// Hands out only blobs. The graph check handles missing objects and wrong types.
     fn ask_specials(&mut self) -> Result<bool, WalkError> {
         let slots = self
             .specials
@@ -1167,8 +1166,11 @@ impl Check {
             let n = node(&self.nodes, blob.node)?;
 
             match n.state {
-                State::Found { .. } => {}
-                State::Missing => continue,
+                State::Found {
+                    kind: ObjectType::Blob,
+                    ..
+                } => {}
+                State::Missing | State::Found { .. } => continue,
                 State::Queued | State::Out => {
                     return Err(WalkError::Invariant("a special file not answered"));
                 }
