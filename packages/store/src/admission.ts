@@ -40,7 +40,7 @@ export interface AdmissionOptions {
 
 interface Waiter {
   bytes: number;
-  grant: (release: Release) => void;
+  grant: () => void;
 }
 
 export function checkAdmissionLimits(limits: Limits): void {
@@ -73,7 +73,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
 }
 
 export function minBudget(limits: Limits): number {
-  return worstCase("clone", limits);
+  return worstCase("clone", limits) + worstCase("fetch", limits);
 }
 
 export class Admission {
@@ -104,6 +104,18 @@ export class Admission {
   }
 
   enter(bytes: number, waitMs = this.requestWaitMs): Promise<Release | null> {
+    return this.#enterRaw(bytes, waitMs, () => this.#releaser(bytes));
+  }
+
+  enterSplit(firstBytes: number, secondBytes: number, waitMs = this.requestWaitMs): Promise<[Release, Release] | null> {
+    if (!Number.isFinite(firstBytes) || firstBytes < 0 || !Number.isFinite(secondBytes) || secondBytes < 0) {
+      return Promise.reject(new RangeError(`invalid split reservation size: ${firstBytes}, ${secondBytes}`));
+    }
+
+    return this.#enterRaw(firstBytes + secondBytes, waitMs, () => [this.#releaser(firstBytes), this.#releaser(secondBytes)]);
+  }
+
+  #enterRaw<T>(bytes: number, waitMs: number, make: () => T): Promise<T | null> {
     if (!Number.isFinite(bytes) || bytes < 0) return Promise.reject(new RangeError(`invalid reservation size: ${bytes}`));
 
     if (bytes > this.budget) return Promise.resolve(null);
@@ -111,7 +123,7 @@ export class Admission {
     if (this.#queue.length === 0 && this.#used + bytes <= this.budget) {
       this.#used += bytes;
 
-      return Promise.resolve(this.#releaser(bytes));
+      return Promise.resolve(make());
     }
 
     if (!(waitMs > 0)) return Promise.resolve(null);
@@ -119,9 +131,9 @@ export class Admission {
     return new Promise((resolve) => {
       const waiter: Waiter = {
         bytes,
-        grant: (release) => {
+        grant: () => {
           clearTimeout(timer);
-          resolve(release);
+          resolve(make());
         },
       };
 
@@ -148,7 +160,7 @@ export class Admission {
 
       this.#queue.shift();
       this.#used += next.bytes;
-      next.grant(this.#releaser(next.bytes));
+      next.grant();
     }
   }
 

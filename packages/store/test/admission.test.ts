@@ -99,7 +99,7 @@ describe("Admission", () => {
     assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
     assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("push", PROD_LIMITS));
-    assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS));
+    assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS) + worstCase("fetch", PROD_LIMITS));
 
     assert.throws(() => worstCase("push", unlimited), /maxPushBytes/);
     assert.throws(() => worstCase("updateRefs", { ...PROD_LIMITS, maxRefBytes: Infinity }), /maxRefBytes/);
@@ -949,51 +949,40 @@ describe("store admission across shared repositories", () => {
     assert.equal(admission.used, 0);
   });
 
-  it("reserves a clone's whole need at once so 11 concurrent clones under 3 GiB succeed without starving each other", async () => {
-    const budget = 3072 * 2 ** 20;
-    const admission = new Admission(budget, { cloneWaitMs: 5000 });
-    let peak = 0;
+  it("reserves split shares atomically in FIFO order and releases each share independently and idempotently", async () => {
+    const admission = new Admission(100);
+    const held = await admission.enter(40, 50);
 
-    const src = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
+    assert.ok(held);
+    assert.equal(await admission.enterSplit(60, 50, 20), null);
 
-    await src.init({ defaultBranch: "main" });
-    await src.commit({ changes: { f: "data\n" }, message: "seed" });
+    const waiting = admission.enterSplit(30, 50, 500);
+    const behind = admission.enter(30, 500);
 
-    const targets = await Promise.all(
-      Array.from({ length: 11 }, async () => {
-        const dst = new Repository(memorySql(), { limits: PROD_LIMITS, admission });
+    await pause(10);
+    assert.equal(admission.used, 40);
 
-        await dst.init({ defaultBranch: "main" });
+    held();
+    const split = await waiting;
 
-        return dst;
-      }),
-    );
+    assert.ok(split !== null);
+    const [first, second] = split;
 
-    await Promise.all(
-      targets.map(async (dst) => {
-        const admit = await admission.enter(worstCase("clone", PROD_LIMITS), admission.cloneWaitMs);
+    assert.equal(admission.used, 80);
 
-        assert.ok(admit !== null, "clone must not starve under 3 GiB");
-        peak = Math.max(peak, admission.used);
+    first();
+    first();
+    const relBehind = await behind;
 
-        try {
-          const stream = await src.bundle(() => {});
+    assert.ok(relBehind !== null);
+    assert.equal(admission.used, 80);
 
-          try {
-            await dst.unbundle(stream, () => {});
-          } finally {
-            await stream.return(undefined);
-          }
-        } finally {
-          admit();
-        }
-      }),
-    );
+    second();
+    second();
+    assert.equal(admission.used, 30);
 
-    assert.ok(peak <= budget, `peak ${peak} exceeded 3 GiB`);
+    relBehind();
     assert.equal(admission.used, 0);
-
-    for (const dst of targets) assert.equal(await dst.resolve("main"), await src.resolve("main"));
   });
 
   it("refuses file writes, clone operations, and defers gc when budget is full; no budget preserves lock ordering", async () => {

@@ -18,9 +18,13 @@ export function requestMemoryBytes(env: string | undefined): number {
 
   const bytes = Math.floor(mib * 2 ** 20);
 
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+    throw new ConfigError(`GROVE_REQUEST_MEMORY_MIB must be a positive number of MiB within safe integer bytes, got ${JSON.stringify(env)}`);
+  }
+
   if (bytes < minimum) {
     throw new ConfigError(
-      `GROVE_REQUEST_MEMORY_MIB must be at least ${Math.ceil(minimum / 2 ** 20)} MiB (largest single request: clone), got ${JSON.stringify(env)}`,
+      `GROVE_REQUEST_MEMORY_MIB must be at least ${Math.ceil(minimum / 2 ** 20)} MiB (clone plus incoming bundle), got ${JSON.stringify(env)}`,
     );
   }
 
