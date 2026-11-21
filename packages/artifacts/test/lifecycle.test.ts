@@ -154,6 +154,22 @@ describe("lifecycle races", () => {
     paused.release();
     assert.equal((await making).repo.state, "ready");
   });
+
+  it("abandon returns destroy for an unfinished or missing make and already-ready for a finished one", async () => {
+    const { ns } = await setup();
+    const intent = { description: null, defaultBranch: "main", readOnly: false, fork: null };
+    const unfinished = await ns.begin("unfinished", "create", intent);
+
+    assert.equal(await ns.abandon(unfinished), "destroy");
+    assert.deepEqual(await ns.doomed(), [unfinished.id]);
+    await ns.finishDelete(unfinished.id);
+
+    const finished = await ns.begin("ready-repo", "create", intent);
+
+    await ns.finish(finished);
+    assert.equal(await ns.abandon(finished), "already-ready");
+    assert.deepEqual(await ns.doomed(), []);
+  });
 });
 
 describe("lifecycle: a lapsed make is replaced, never resumed", () => {

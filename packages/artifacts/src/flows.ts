@@ -51,9 +51,7 @@ async function runMakeOperation<T>(ns: NamespaceState, host: RepoHost, operation
 
     return { ...extra, ...(await ns.finish(operation)) };
   } catch (e) {
-    const shouldDestroyIncarnation = await ns.abandon(operation);
-
-    if (shouldDestroyIncarnation) await destroyDoomed(ns, host, operation.id).catch(() => undefined);
+    if ((await ns.abandon(operation)) === "destroy") await destroyDoomed(ns, host, operation.id).catch(() => undefined);
 
     throw e;
   }

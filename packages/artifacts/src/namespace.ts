@@ -24,6 +24,8 @@ export interface ListResult {
 const throwMakeInProgress = (row: RepoRow): never =>
   isFork(row) ? fail("FORK_IN_PROGRESS", `repo ${row.name} is still being forked`) : fail("CREATE_IN_PROGRESS", `repo ${row.name} is still being created`);
 
+export type AbandonOutcome = "destroy" | "already-ready";
+
 export const LEASE_MS = 60_000;
 
 export class Namespace {
@@ -103,16 +105,16 @@ export class Namespace {
     return row;
   }
 
-  async abandon(o: Operation): Promise<boolean> {
+  async abandon(o: Operation): Promise<AbandonOutcome> {
     return this.#sql.transaction(async (tx) => {
       const [row] = await tx.execute<RepoRow>("SELECT * FROM repos WHERE id = ?", o.id);
 
-      if (row?.state === "ready") return false;
+      if (row?.state === "ready") return "already-ready";
 
       if (row) await tombstone(tx, row);
       else await tx.execute("INSERT OR IGNORE INTO doomed (id, name) VALUES (?, ?)", o.id, o.name);
 
-      return true;
+      return "destroy";
     });
   }
 
