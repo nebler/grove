@@ -211,8 +211,7 @@ describe("gc's marking, judged by git", () => {
 
     const { deleted } = await collectGarbage(sql, kept().log, rust());
 
-    // The deleted branch's commit, its tree and its file "g".
-    // Only the deleted branch's commit, tree and file are dead.
+    // Only the deleted branch's commit, tree and file "g" are dead.
     assert.equal(deleted, 3);
   });
 });
@@ -465,7 +464,8 @@ describe("gc's marking on unusual stored data, judged by git", () => {
     const tree = await put("tree", treeOf([]));
     const tip = await put("commit", commitOf(`tree ${tree}`));
 
-    // The file API takes only lowercase ids. The push reader normalizes uppercase ids to lowercase.
+    // The file API takes only lowercase ids. The push reader normalizes uppercase ids.
+    // See "a push whose ids are in uppercase" in request-differences.test.ts.
     await assert.rejects(repo.updateRefs([{ name: "refs/heads/upper", expect: null, to: tip.toUpperCase() }]));
     await ref(tip.toUpperCase());
     assert.deepEqual(await outcome(sql, repo, [tip, tree]), "refused: napi.bad_ids");

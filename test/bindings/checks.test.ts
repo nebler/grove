@@ -243,12 +243,12 @@ describe(`${name}: object checks`, () => {
         ["checkSpecial", Buffer.from('[submodule "../../hooks"]\n\tpath = x\n\turl = https://example.com/x\n'), (b) => binding.checkSpecial("gitmodules", b)],
         ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
         // The addon releases the borrowed body before creating a request result or error.
-        // A successful byte-only result does not invoke the setters.
         ["readPush", push, (b) => binding.readPush(bound, b)],
         ["readFetchV2, a fetch", fetch, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV2, an ls-refs", lsRefs, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV1", v1, (b) => binding.readFetchV1(bound, b)],
         ["readFetchV1, refused", Buffer.concat([pkt("bogus\n"), Buffer.from("0000")]), (b) => binding.readFetchV1(bound, b)],
+        // These functions normally return bytes. Use failures so their error objects run the setters.
         ["refsWanted, of a fetch", fetch, (b) => binding.refsWanted(bound, b, Buffer.from("HEAD\0"))],
         ["advertisement, refs not packed", Buffer.from("refs/heads/main\0"), (b) => binding.advertisement("git-upload-pack", false, Buffer.from(`${"0".repeat(40)}refs/heads/main`), b)],
         ["pkt, too long", Buffer.alloc(65_517), (b) => binding.pkt(b)],

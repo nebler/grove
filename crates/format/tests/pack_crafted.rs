@@ -1,6 +1,5 @@
-//! Reading packs the tests build with the crate's own writer, the hostile ones a pusher could
-//! send among them. None needs git, so these run on 32 bits too (wasm32-wasip1, under
-//! wasmtime), where a `usize` is 32 bits.
+//! Reads packs built with the crate's own writer, including malformed packs a pusher could
+//! send. The tests need no git and also run with a 32-bit `usize`.
 
 // Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
 // allows the first three in test functions only, not in the helpers beside them.

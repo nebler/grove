@@ -325,7 +325,7 @@ export class CheckWalk {
   refusal(): string | null;
   /** What the settled root takes out of quarantine, packed, in the order found; from then on the check counts them out of quarantine. `walk.unsettled` unless it was settled whole. */
   checked(): Uint8Array;
-  /** For each of `ids` (packed), whether the settled root reached it, in the TypeScript's sense: a byte each, 1 or 0. `walk.unsettled` unless it was settled whole. */
+  /** One byte (1 or 0) per packed id. The settled root reaches itself, each id returned by `checked`, and any id those objects name. Throws `walk.unsettled` unless the root settled whole. */
   reached(ids: Uint8Array): Uint8Array;
   /** Forgets everything the check met, as the store forgets its graph once a meter runs out: the next root starts from nothing. */
   forget(): void;

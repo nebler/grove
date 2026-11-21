@@ -1,5 +1,5 @@
 //! The object checks and the request parsers on crafted input: every prefix of a valid input,
-//! the bounds the TypeScript's `bounds.test.ts` and `numbers.test.ts` state, where each error
+//! the bounds exercised by the store's `bounds.test.ts` and `numbers.test.ts`, where each error
 //! says the problem is, and each claim of the two modules' docs; and the reading of a request's
 //! whole body and the advertisement, its bytes written out. No git: these run on 32 bits too.
 
@@ -119,7 +119,7 @@ fn a_date_of_16_million_digits_is_out_of_range_and_2_to_the_63_less_1_is_not() {
         check(ObjectType::Commit, &dated(&"9".repeat(16_000_000))),
         Err(FsckError::DateOutOfRange { offset })
     );
-    // git's date_overflows takes up to 2^63 - 1; the TypeScript refuses that one too.
+    // Git's date_overflows accepts dates up to 2^63 - 1.
     assert_eq!(
         check(ObjectType::Commit, &dated("9223372036854775807")),
         Ok(())

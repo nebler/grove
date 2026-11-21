@@ -268,9 +268,8 @@ fn an_object_git_refuses_at_any_depth_refuses_the_branch_as_git_does() {
         .map(|&(root, must_be)| (check(&objects, root, must_be).is_none(), judged(&git, root)))
         .collect();
 
-    // Refused by both, but a mode git does not write: git only notes 100645 (`badFilemode` is
-    // of its lowest level) and reads it as 100644, where the crate's object check refuses it,
-    // as the TypeScript's does (`fsck.rs` lists it among the corners stricter than git).
+    // Git reports only a low-severity `badFilemode` for 100645 and reads it as 100644.
+    // The crate refuses that mode at each depth.
     let mut expected = vec![(false, false); 22];
 
     expected[4..8].fill((false, true));
