@@ -1,40 +1,3 @@
-//! Node bindings for grove-format. The core owns format checks and limits.
-//!
-//! Core errors cross with their code, cause code, blame and message. Exports catch panics
-//! after argument conversion. A panic during a live walk discards it, as does an answer
-//! the binding could not hand back. Napi-rs 2's argument conversion runs before this catch.
-//! If a setter for `Object.prototype.code` throws while the glue makes its own error, the
-//! glue's debug assertion aborts a debug build.
-//!
-//! A JavaScript setter can reenter a method while an answer or error is being made. Methods
-//! borrow a RefCell for the full call so reentry receives napi.busy. The binding reads borrowed
-//! JavaScript bytes only before it calls anything that can run JavaScript and detach the buffer.
-//! The loader rejects shared buffers, since another thread could write through the borrow.
-//! PackIngest reads its limits before borrowing the pack because a limit getter can detach it.
-//!
-//! Kept walks and the pack reader own their bytes and report retained memory to V8. PackIngest
-//! keeps the last reported charge when it drops the reader, so the store can still bill it.
-//! Returned vectors have capacity equal to length so the binding can transfer them to V8
-//! without copying or leaving spare bytes unaccounted for.
-//!
-//! Allocations in the addon, apart from the core:
-//! - Napi-rs copies kind names and limit property names when it converts arguments. Each
-//!   retained handle needs a box, a finalizer reference and a thread-local map entry. The
-//!   latter two live until V8 collects the handle.
-//! - A pack step allocates only a 16-byte box for every non-empty byte vector handed back.
-//!   Taking the selection's packed IDs also needs just the box. Copying them allocates
-//!   their bytes as well.
-//! - The request readers allocate C strings for the bound's two names. Push also reserves
-//!   the command list and copies ref names and capabilities, with a box per byte vector.
-//!   Fetch v0 and v2 move the core's IDs. Matching ref names allocates one flag per name
-//!   and its box.
-//! - An advertisement copies the service name, grows its ref list fallibly, and boxes the
-//!   output. Flush and delimiter each allocate their four bytes. Error paths allocate
-//!   their messages. IDs and static type names need no Rust heap string.
-//!
-//! The counting tests in `test/allocations.test.ts` check the pack step, transferred IDs,
-//! request readers and advertisement. Rust tests check failed reservations and cleanup.
-
 pub mod bytes;
 pub mod check;
 pub mod errors;
@@ -47,8 +10,6 @@ pub mod select;
 pub mod values;
 pub mod walk;
 
-/// The standard library's `Result`. `Result` in this file is napi's, `Result<T, napi::Error>`,
-/// which every export returns; this is for the helpers whose errors are the addon's own.
 type StdResult<T, E> = std::result::Result<T, E>;
 
 #[cfg(test)]
@@ -124,7 +85,6 @@ mod tests {
 
     #[test]
     fn what_a_reader_charged_is_kept_when_its_batch_is_lost_and_up_to_a_call_that_panicked() {
-        // git pack-objects --stdout, given the id of the blob "x\n".
         let pack = b"PACK\x00\x00\x00\x02\x00\x00\x00\x01\x32\x78\x9c\xab\xe0\x02\
                      \x00\x00\xfc\x00\x83\xa8\xf3\xdc\xb1\xb2\xe0\x2a\x06\x2d\x2d\
                      \x2c\x13\xb4\x28\xae\x78\x9e\x23\x79\x5c";
@@ -147,7 +107,6 @@ mod tests {
 
             seen.push((charged, matches!(state, State::Poisoned)));
 
-            // Reopened, the first call reads the blob and the second loses or panics.
             state = State::Open(Ingest::new(pack, wide));
             charged = 0;
 
@@ -171,10 +130,6 @@ mod tests {
             }
         }
 
-        // The first pass charged the blob's 2 bytes, and the step nothing more. A call that lost
-        // its batch says what the reader had charged when it returned, so even as the first call
-        // it keeps the 2; a call that panicked cannot, so what the call before it left is kept,
-        // nothing if it was the first.
         assert_eq!(seen, [(2, true), (2, true), (0, true), (2, true)]);
     }
 
@@ -184,7 +139,6 @@ mod tests {
         use grove_format::pack::{Arrival, Content, Ingested, StoredDelta};
         use grove_format_alloc_tests::counting;
 
-        // Only the object metadata reaches told. Packed bytes are moved separately.
         let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n";
         let mut objects = vec![Ingested {
             id: hash(ObjectType::Commit, commit),
@@ -233,7 +187,6 @@ mod tests {
             seen
         });
 
-        // Every object told, the commit and the delta among them, and not a byte allocated.
         assert_eq!((seen, count.allocated), ((203, 1, 1), 0));
         assert_eq!(
             object_metadata(&objects[202]).unwrap(),
@@ -270,8 +223,6 @@ mod tests {
             out.extend_from_slice(pktline::FLUSH);
             out
         };
-        // 100 commands: the core's list of them (80 bytes each) is had first, then the addon's
-        // (72 each); a name of 3,000 bytes; capabilities of 3,000 bytes.
         let commands = pkts(
             &(0..100)
                 .map(|i| format!("{zero} {a} refs/heads/b{i:04}\n"))
@@ -279,12 +230,10 @@ mod tests {
         );
         let long_name = pkts(&[format!("{zero} {a} refs/heads/{}\n", "n".repeat(3000))]);
         let long_caps = pkts(&[format!("{zero} {a} refs/heads/x\0{}\n", "c".repeat(3000))]);
-        // An ls-refs, and 5,000 names to match: a flag each.
         let ls = pkts(&[String::from("command=ls-refs\n")]);
         let names: Vec<u8> = (0..5000)
             .flat_map(|i| format!("refs/heads/b{i}\0").into_bytes())
             .collect();
-        // 200 refs to advertise: the list grows to 128 of 64 bytes, refused, before the core runs.
         let refs: Vec<u8> = (0..200)
             .flat_map(|i| format!("{a}{zero}refs/heads/b{i:04}\0").into_bytes())
             .collect();

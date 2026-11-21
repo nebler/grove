@@ -1,13 +1,3 @@
-// What reading a push's pack costs through the addon (`PackIngest`), with a sink that stores
-// nothing: a real repository's whole history as git packs it (`git pack-objects --revs --all`),
-// three runs each. Reports the total, the first pass alone (its constructor, which blocks the
-// event loop as a step does), the longest single step at the store's 8 MiB budget, and the
-// longest stretch without a yield to the event loop as a push reads it (`rustIngestPack`). That
-// sink yields as the store's does, once for every 8 MiB of bytes stored (a transaction). And the
-// most bytes of delta bases held at once while reading the pack as `git push` sends it to grove,
-// which advertises ofs-delta (`--delta-base-offset`): what BASE_BYTES must allow. Build the addon
-// with `scripts/build-addon.sh --release` first.
-// Usage: pnpm --filter grove-format-napi bench:ingest [repository...]   (default: this one)
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as addon from "../index.js";
@@ -26,7 +16,6 @@ function packOf(repository: string, ...flags: string[]): Buffer {
   return execFileSync("git", ["-C", repository, "pack-objects", "--revs", "--all", "--stdout", "-q", ...flags], { input: "", maxBuffer: 2 ** 31 });
 }
 
-/** The most bytes of delta bases a read of `pack` holds at once. */
 function peakBases(pack: Buffer): number {
   const reader = new addon.PackIngest(WIDE, pack);
 
@@ -41,7 +30,6 @@ function peakBases(pack: Buffer): number {
 
 const mib = (n: number) => `${(n / 2 ** 20).toFixed(1)} MiB`;
 
-/** The times of a read through the addon: in all, its first pass, and its longest step. */
 interface Timed {
   total: number;
   first: number;
@@ -68,7 +56,6 @@ function direct(pack: Buffer): Timed {
   return { total: performance.now() - start, first, longest };
 }
 
-/** A sink that stores nothing and yields as the store's does: once for every 8 MiB stored. */
 function yieldingSink(): Sink {
   let size = 0;
 
@@ -82,7 +69,6 @@ function yieldingSink(): Sink {
   };
 }
 
-/** The longest stretch in which `read` kept Node's event loop from turning: the longest gap between two turns of a ticker that asks for every turn. */
 async function longestBlock(read: () => Promise<number>): Promise<number> {
   let last = performance.now();
   let longest = 0;

@@ -1,12 +1,9 @@
-// The Node addon against real git: the ids it gives are git's, and an error crosses with the
-// addon's code, whose fault it is, whether it is a limit, and the message.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { describe, test } from "node:test";
 import { deflateSync } from "node:zlib";
 import { api as binding, code } from "./binding.js";
 
-/** The id git gives an object of type `kind` with content `data`. */
 function gitHash(kind: string, data: Uint8Array): string {
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 

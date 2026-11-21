@@ -1,9 +1,3 @@
-//! The addon's [`PlanWalk`]: the core's [`Plan`] of a fetch's pack, which of what was selected
-//! goes as its stored delta and in what order, kept between calls by the rules of
-//! [`super::select::SelectWalk`] (`select.rs` says them, how its bases and entries cross, and what
-//! it allocates). It is made only by a finished selection's `plan`, which it takes: it has no
-//! constructor, and `new` of its class throws.
-
 use super::bytes::with_borrowed_bytes;
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Called, Held, Kept, Refusal, State, refusing};
@@ -19,19 +13,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
-/// A plan's base or entry as it crosses: an id, then its base's id or zeros.
 const PAIR_RECORD_LEN: usize = 2 * ID_HEX_LEN;
 
-/// The id that stands for no base.
 const ZERO_OID_HEX: [u8; ID_HEX_LEN] = [b'0'; ID_HEX_LEN];
 
-/// The plan of a fetch's pack: the core's [`Plan`], kept between calls.
 #[napi(custom_finalize)]
 pub struct PlanWalk {
     kept: Kept<Planning>,
 }
 
-/// A plan, and the ids or entries its last step handed out, packed.
 struct Planning {
     plan: Plan,
     handed: Handed,
@@ -58,9 +48,6 @@ impl Held for Planning {
 }
 
 impl PlanWalk {
-    /// The plan of `selection`, which [`SelectWalk::plan`] takes: the one way to make a
-    /// `PlanWalk`, so that no export takes one of the addon's classes as an argument (napi-rs 2
-    /// unwraps one without checking its class).
     pub(super) fn of(env: Env, selection: &SelectWalk, thin: bool) -> Result<Self> {
         let mut from = selection.kept.borrow_mut_or_busy(env)?;
         let called = planned(&mut from, thin);
@@ -78,8 +65,6 @@ impl PlanWalk {
 
 #[napi]
 impl PlanWalk {
-    /// What the plan needs next, by name: `bases` (at most `max_ids` ids, which `ids` gives),
-    /// `wait`, `send` (at most `max_ids` entries, which `entries` gives) or `done`.
     #[napi]
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
         unwound(env, || {
@@ -91,7 +76,6 @@ impl PlanWalk {
         })
     }
 
-    /// The ids the last step said `bases` for, packed. Pass `take` to consume the batch.
     #[napi]
     pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -103,7 +87,6 @@ impl PlanWalk {
         })
     }
 
-    /// The entries the last step said `send` for, packed. Pass `take` to consume the batch.
     #[napi]
     pub fn entries(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -115,7 +98,6 @@ impl PlanWalk {
         })
     }
 
-    /// Answers a batch of the ids handed out with their bases, packed as the module says.
     #[napi]
     pub fn answer(&self, env: Env, bases: JsTypedArray) -> Result<()> {
         unwound(env, || {
@@ -128,7 +110,6 @@ impl PlanWalk {
         })
     }
 
-    /// How many objects the pack holds; once every base is answered.
     #[napi]
     pub fn objects(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -139,7 +120,6 @@ impl PlanWalk {
         })
     }
 
-    /// How many of the pack's objects go as deltas; once every base is answered.
     #[napi]
     pub fn deltas(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -150,7 +130,6 @@ impl PlanWalk {
         })
     }
 
-    /// The work done, the selection's included ([`Plan::work`]).
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -161,7 +140,6 @@ impl PlanWalk {
         })
     }
 
-    /// Frees the plan now. Every later call, `close` too, throws `napi.closed`.
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
         unwound(env, || self.kept.close(env))
@@ -174,10 +152,6 @@ impl ObjectFinalize for PlanWalk {
     }
 }
 
-/// The plan of the selection in `state`, which it takes, leaving the state closed. A selection
-/// not done (or broken) is refused and kept, so that the refusal loses nothing; one the plan
-/// cannot be made of is lost with the plan's error, as the core says, and thrown away (poisoned),
-/// so that closing it, as its driver does after the error, succeeds.
 fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
     let walk = match std::mem::replace(state, State::Poisoned) {
         State::Open(walk) => walk,
@@ -193,7 +167,6 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
         return Called::Returned(Err(Refusal::Walk(e).into()));
     }
 
-    // Unwind safety: the selection is moved in and never seen again, whatever happens.
     let ran = catch_unwind(AssertUnwindSafe(move || walk.select.plan(thin)));
 
     match ran {
@@ -206,7 +179,6 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
     }
 }
 
-/// A plan's next step, its ids or entries kept packed beside it, and the step's name.
 fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, Refusal> {
     w.handed = Handed::Nothing;
 
@@ -224,7 +196,6 @@ fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, Refusa
     }
 }
 
-/// `entries` packed: each id, then its base's or zeros.
 fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
     let len = entries
         .len()
@@ -242,8 +213,6 @@ fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
     Ok(out)
 }
 
-/// Gives the plan every base packed in `packed`, once the whole buffer has been read: records
-/// of 80 bytes, else [`Fault::BadAnswers`], and none is given. A broken plan refuses any.
 fn bases_all(plan: &mut Plan, packed: &[u8]) -> StdResult<(), Refusal> {
     plan.check_unbroken()?;
 
@@ -264,7 +233,6 @@ fn bases_all(plan: &mut Plan, packed: &[u8]) -> StdResult<(), Refusal> {
     Ok(())
 }
 
-/// An id and its base (none for zeros), from a record.
 fn pair(record: &[u8; PAIR_RECORD_LEN]) -> Option<(ObjectId, Option<ObjectId>)> {
     let (id, base) = record.split_at(ID_HEX_LEN);
     let id = ObjectId::from_hex(id)?;

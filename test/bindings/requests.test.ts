@@ -1,8 +1,3 @@
-// Each binding's reading of what a client asks, its advertisement and the pkt-lines it writes:
-// each reading export on requests captured from real git (a clone, a fetch, an ls-remote, a push
-// and a push from a shallow clone, under protocol v2 and v0, each kept by a `tee` git runs as its
-// server), every error's code and blame written out, and what a reading writes into `counted`.
-// Run for each built binding (binding.ts).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -13,7 +8,6 @@ import { api as binding, code } from "./binding.js";
 
 const name = "napi";
 
-// Within the MAX_SIZE of both bindings.
 const ANY = { lines: 1 << 20, bytes: 2 ** 32 - 1 };
 const ZERO = "0".repeat(40);
 
@@ -26,7 +20,6 @@ const ENV = {
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env: ENV, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
 
-/** `body` cut after each flush: a v2 client sends one request after another on one stream. */
 function requests(body: Buffer): Buffer[] {
   const out: Buffer[] = [];
   let [start, p] = [0, 0];
@@ -57,11 +50,9 @@ const D = Buffer.from("0001");
 describe("what real git sends", () => {
   const dir = mkdtempSync(join(tmpdir(), "grove-napi-requests-"));
   const origin = join(dir, "origin");
-  // What git sent the server it ran, by name.
   const sent = new Map<string, Buffer>();
   let [first, second, third, tag] = ["", "", "", ""];
 
-  /** Runs `git <version> <command> --<service> <a server that keeps a copy of what it is sent, as name> ...rest` in `cwd`. */
   const capturing = (name: string, cwd: string, service: "upload-pack" | "receive-pack", version: string, command: string, ...rest: string[]) => {
     const file = join(dir, name);
 
@@ -77,7 +68,6 @@ describe("what real git sends", () => {
     tag = git(origin, "rev-parse", "v1");
     git(origin, "commit", "-q", "--allow-empty", "-m", "two");
     second = git(origin, "rev-parse", "HEAD");
-    // Pushes are taken, and receive-pack takes a push from a shallow clone.
     git(origin, "config", "receive.denyCurrentBranch", "ignore");
 
     capturing("v2 clone", dir, "upload-pack", "2", "clone", "-q", `file://${origin}`, "c2");
@@ -97,7 +87,6 @@ describe("what real git sends", () => {
   after(() => rmSync(dir, { recursive: true, force: true }));
 
   test(`${name}: a v2 clone's ls-refs and fetch, an ls-remote's ls-refs, and a fetch's negotiation`, () => {
-      // What each request asks, beside what reading it counted, which grows with git's agent string.
       const without = <T extends { spent: { lines: number; bytes: number } }>({ spent, ...rest }: T) => {
         assert.ok(spent.lines > 0 && spent.bytes >= 4 * spent.lines);
 
@@ -109,12 +98,9 @@ describe("what real git sends", () => {
 
       assert.deepEqual(read("v2 clone"), [
         lsRefs,
-        // A clone asks for HEAD, main and the tag: one want a ref.
         { command: "fetch", wants: [second, second, tag], haves: [], done: true, ofsDelta: true, thinPack: true, includeTag: false },
       ]);
       assert.deepEqual(read("v2 ls-remote"), [lsRefs, { command: "end" }]);
-      // A fetch's first round tells what the clone has, the tag's commit first; the server, which
-      // has a common commit, is ready, and the client sends no second.
       assert.deepEqual(read("v2 fetch"), [
         lsRefs,
         { command: "fetch", wants: [third], haves: [first, second], done: false, ofsDelta: true, thinPack: true, includeTag: true },
@@ -146,7 +132,6 @@ describe("what real git sends", () => {
         const body = sent.get(name) ?? Buffer.alloc(0);
         const { commands, end } = binding.readPush(ANY, body);
 
-        // What follows the commands is the pack.
         return { commands: commands.map((c) => ({ ...c, name: Buffer.from(c.name).toString() })), pack: body.subarray(end, end + 4).toString() };
       };
 
@@ -155,12 +140,10 @@ describe("what real git sends", () => {
 
       assert.deepEqual(read("push"), { commands: [{ old: null, new: pushed, name: "refs/heads/pushed", text: "refs/heads/pushed" }], pack: "PACK" });
       assert.deepEqual(read("shallow push"), { commands: [{ old: null, new: shallow, name: "refs/heads/shallow", text: "refs/heads/shallow" }], pack: "PACK" });
-      // git writes a space after the NUL.
       assert.match(Buffer.from(binding.readPush(ANY, sent.get("push") ?? Buffer.alloc(0)).capabilities).toString(), /^ report-status/);
     });
 });
 
-/** What a call threw, as written out: its code, whose fault, and whether a limit. */
 function thrown(call: () => void): string {
   try {
     call();
@@ -183,7 +166,6 @@ describe(`${name}: errors for requests`, () => {
 
       const cases: [string, () => void, string][] = [
         ["a bad length", () => binding.readPush(ANY, Buffer.from("00zz")), "pktline.bad_length, input"],
-        // A second line: a first one cut short git, and the core, take for the request's end.
         ["a line cut short", () => binding.readFetchV2(ANY, Buffer.concat([pkt("command=ls-refs\n"), Buffer.from("0009ab")])), "pktline.truncated, input"],
         ["a line longer than git reads", () => binding.readFetchV1(ANY, Buffer.from("fff8")), "pktline.line_too_long, input"],
         ["past the bound's bytes", () => binding.readPush({ lines: 10, bytes: 10 }, push), "pktline.too_much, limit, a limit"],
@@ -215,7 +197,6 @@ describe(`${name}: errors for requests`, () => {
   });
 
   describe(`${name}: a bound's sizes`, () => {
-    // The shared tests read within a bound both bindings take (ANY); each binding's own limit is here.
     test("are at most the binding's MAX_SIZE: a bound of it is read within, and one past it is refused as no size", () => {
       const push = Buffer.concat([pkt(`${ZERO} ${"a".repeat(40)} refs/heads/x\n`), F]);
       const most = binding.MAX_SIZE;
@@ -246,7 +227,6 @@ describe(`${name}: errors for requests`, () => {
         return "read";
       };
 
-      // "bogus\n" is 10 bytes, the push's command 99, "command=ls-refs\n" 20.
       assert.deepEqual(
         {
           command: spent(() => binding.readPush(ANY, Buffer.concat([pkt("bogus\n"), F]))),
@@ -298,7 +278,6 @@ describe(`${name}: errors for requests`, () => {
       const bound = {
         lines: 100,
         get bytes() {
-          // Moved before the addon reads the body's address: it finds it empty, without the flush git waits for.
           if (body.buffer instanceof ArrayBuffer) new Uint8Array(body.buffer.transfer()).fill(0);
 
           return 1000;
@@ -316,7 +295,6 @@ describe(`${name}: errors for requests`, () => {
     const v1 = Buffer.concat([pkt(`want ${"a".repeat(40)} side-band-64k\n`), F, pkt("done\n")]);
     const fromSetter = new Error("from the setter");
 
-    /** What `call` threw (the setter's error named so), and what it wrote into a counter of two NaNs it was given, while a setter on Object.prototype for `key`, if any, throws. */
     function counting(call: (counted: Float64Array) => void, key?: string): [string, number[]] {
       const counted = new Float64Array([Number.NaN, Number.NaN]);
 
@@ -339,8 +317,6 @@ describe(`${name}: errors for requests`, () => {
     test("is [lines, bytes] as the core counted them, whether the reading returned, the core refused it, or making its result or its error threw; nothing when the bound is refused", () => {
       const nothing = [Number.NaN, Number.NaN];
 
-      // The push is a command of 99 bytes and a flush; "bogus\n" is 10 bytes; the fetch is 18,
-      // 4, 50 and 4; the v1 fetch 64, 4 and 9.
       assert.deepEqual(
         [
           counting((c) => binding.readPush(ANY, push, c)),
@@ -367,7 +343,6 @@ describe(`${name}: errors for requests`, () => {
 
     test("is written where the array lies in its buffer, by the engine's length, whatever the array's own length says", () => {
       const doubles = new Float64Array(4).fill(-1);
-      /** A Float64Array whose class says its length is 3. */
 
       class Longer extends Float64Array {
         override get length() {
@@ -454,9 +429,7 @@ describe(`${name}: errors for requests`, () => {
     const push = Buffer.concat([pkt(`${ZERO} ${"a".repeat(40)} refs/heads/x\n`), F]);
     const ls = Buffer.concat([pkt("command=ls-refs\n"), D, pkt("ref-prefix refs/heads/\n"), F]);
     const head = Buffer.from(`${ZERO}refs/heads/main`);
-    /** `bytes`, with an own `length` of `length`, which the engine does not read. */
     const saying = (bytes: Uint8Array, length: number) => Object.defineProperty(new Uint8Array(bytes), "length", { value: length });
-    /** A Uint8Array whose class says its length is 0. */
 
     class Shorter extends Uint8Array {
       override get length() {
@@ -510,7 +483,6 @@ describe(`${name}: errors for requests`, () => {
       assert.deepEqual(binding.readPush(ANY, push).spent, { lines: 2, bytes: 103 });
     });
 
-    // Zeroed pages are not touched until they are written: the 2 GiB costs no real memory.
     test("a body of 2 GiB is read as far as its bound reaches, data of 2 GiB to frame is refused by its length, and a side-band size with no room before the data is read", () => {
       const big = new Uint8Array(2 ** 31);
       const bound = { lines: 10, bytes: 100 };
@@ -529,7 +501,6 @@ describe(`${name}: errors for requests`, () => {
       );
     });
 
-    // No limit of the core's bounds these: the addon reads the bytes where they lie.
     test("bytes of 2 GiB that no length bounds (names to match, a ref's name, HEAD or refs to advertise) are read by the addon", () => {
       const big = new Uint8Array(2 ** 31);
       const head = Buffer.from(`${ZERO}refs/heads/main`);
@@ -541,8 +512,6 @@ describe(`${name}: errors for requests`, () => {
           thrown(() => binding.advertisement("git-upload-pack", false, big, Buffer.alloc(0))),
           thrown(() => binding.advertisement("git-upload-pack", false, head, big)),
         ],
-        // The addon finds a flush alone no ls-refs, 2 GiB of zeros a valid name's bytes, and
-        // zeros no id.
         [`${code("not_ls_refs")}, host`, "nothing thrown", `${code("bad_refs")}, host`, `${code("bad_refs")}, host`],
       );
     });

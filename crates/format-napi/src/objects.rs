@@ -1,5 +1,3 @@
-//! Object IDs, legacy commit parents, a stored tag's target and .git names.
-
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
 use super::errors::{thrown, unwound};
 use super::values::key;
@@ -10,9 +8,6 @@ use grove_format::object::{TagHead, hash, parse_commit, tag_head};
 use napi::{Env, JsBoolean, JsString, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
 
-/// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
-/// as 40 lowercase hex digits. `data` is borrowed for this call only: the core reads it where
-/// JavaScript holds it, and nothing keeps it.
 #[napi]
 pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsString> {
     unwound(env, || {
@@ -24,7 +19,6 @@ pub fn hash_object(env: Env, kind: String, data: JsTypedArray) -> Result<JsStrin
     })
 }
 
-/// The commit's packed parent ids, for rebuilding the index of a legacy store.
 #[napi]
 pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
     unwound(env, || {
@@ -37,9 +31,6 @@ pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
     })
 }
 
-/// The object the stored tag whose zlib stream is `z` (or starts with `z`, if `cut`) points at,
-/// in 40 lowercase hex digits; `null` if it names none; `"more"` if `z` is cut before the tag's
-/// first two lines.
 #[napi]
 pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
     unwound(env, || {
@@ -53,7 +44,6 @@ pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
     })
 }
 
-/// Whether a filesystem reads `name` as `.git`.
 #[napi]
 pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
     unwound(env, || {

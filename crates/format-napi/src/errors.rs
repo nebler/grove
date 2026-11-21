@@ -1,7 +1,3 @@
-//! What the addon throws: its own errors (`Fault`), every error made a JavaScript `Error`
-//! (`thrown`, `coded`, `error`), and the first catch, which keeps a panic from reaching
-//! Node (`unwound`).
-
 use super::requests::js_spent;
 use grove_format::pktline;
 use grove_format::{Blame, CodedError};
@@ -10,49 +6,26 @@ use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The code of the error a panic in the core becomes. No input should reach one; if one does,
-/// JavaScript sees this code rather than the process aborting.
 pub(crate) const PANIC: &str = "napi.panic";
 
-/// What the addon itself refuses: a value JavaScript gave that has no core value, a reader
-/// thrown away or closed, and memory the host could not give. None is a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {
-    /// A number that is not a whole number from 0 to 2^53 - 1, or more than its field holds.
     BadNumber { name: &'static str },
-    /// An object type's name other than `blob`, `tree`, `commit` and `tag`.
     BadKind,
-    /// A special file's name other than `gitmodules` and `gitattributes`.
     BadSpecial,
-    /// The class was discarded after a failed call, with the class-specific message.
     Poisoned(&'static str),
-    /// The class was closed.
     Closed(&'static str),
-    /// The class was called again while a method was still running.
     Busy(&'static str),
-    /// Making a plan took ownership of a selection.
     SelectionTaken,
-    /// No memory for what the addon copies or lists beside the core: a tree's special files, a
-    /// push's commands and their names, an advertisement's refs, the flags of the refs an
-    /// ls-refs wants.
     OutOfMemory,
-    /// A service's name other than `git-upload-pack` and `git-receive-pack`.
     BadService,
-    /// Refs or HEAD to advertise not packed as the loader packs them.
     BadRefs,
-    /// Ref names to match that do not each end with a NUL.
     BadNames,
-    /// Refs asked of a request that is not an ls-refs.
     NotLsRefs,
-    /// Ids for a walk that are not 40 lowercase hex digits each, one after another.
     BadIds,
-    /// A walk's answers not packed as `index.d.ts` says.
     BadAnswers,
-    /// A walk's scope other than `history` and `everything`.
     BadScope,
-    /// Stored objects to mark not packed as `index.d.ts` says.
     BadStored,
-    /// A kept verdict's text that is not UTF-8.
     BadText,
 }
 
@@ -116,8 +89,6 @@ impl CodedError for Fault {
         None
     }
 
-    // A value the store should not have passed (a number, a type's or a special file's name), a
-    // reader it should not call, or memory it could not give: its own.
     fn blame(&self) -> Blame {
         match self {
             Self::BadNumber { .. }
@@ -141,21 +112,9 @@ impl CodedError for Fault {
     }
 }
 
-/// The first catch. Runs `f`, all of an export after napi's glue has converted its arguments,
-/// and turns a panic in it into an `Error` whose code is [`PANIC`] and whose message is the
-/// panic's, so that a panic never unwinds into Node.
-///
-/// Unwind safety: what `f` touches is the export's own arguments, dropped with it, and for a
-/// method of [`PackIngest`] its state, whose reader [`guarded`] takes out for each call into the
-/// core; a panic around that leaves the state as it was between calls.
 pub(crate) fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
         let message = panic_message(payload.as_ref());
-        // Making it can panic as the first did: in a debug build, napi-rs's `debug_assert` that
-        // `napi_create_error` succeeded fails when a setter on `Object.prototype` for `code`
-        // throws. Then the status `PendingException` alone, which napi's glue throws nothing for
-        // (any other status it would make an Error of, with a `code`, and panic outside any
-        // catch), so the setter's exception, which V8 holds, is what JavaScript gets.
         let made = catch_unwind(AssertUnwindSafe(|| {
             build_js_error(env, PANIC, None, Blame::Host, false, &message, None)
         }));
@@ -164,7 +123,6 @@ pub(crate) fn unwound<T>(env: Env, f: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
-/// What a panic said.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
@@ -173,14 +131,10 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| String::from("a panic with no message"))
 }
 
-/// The JavaScript `Error` a core error becomes. Every export sends its errors through here, or
-/// through [`thrown_with_spent`].
 pub(crate) fn thrown<E: CodedError>(env: Env, e: &E) -> Error {
     thrown_with_spent(env, e, None)
 }
 
-/// The JavaScript `Error` a core error becomes, with `spent` (`{ lines, bytes }`) where a
-/// reading of a request failed after counting it.
 pub(crate) fn thrown_with_spent<E: CodedError>(
     env: Env,
     e: &E,
@@ -197,10 +151,6 @@ pub(crate) fn thrown_with_spent<E: CodedError>(
     )
 }
 
-/// An `Error` with `code`, `causeCode` (when there is one), `blame`, `isLimit`, `message` and
-/// `spent` (when there is one), which the generated glue throws as it is. If even making it
-/// fails, that failure is returned instead: napi then throws an `Error` whose code is napi's
-/// status.
 pub(crate) fn build_js_error(
     env: Env,
     code: &str,
@@ -229,7 +179,6 @@ pub(crate) fn build_js_error(
     })();
 
     match made {
-        // An Error made from a JavaScript value holds that value, and the glue throws it as it is.
         Ok(object) => Error::from(object),
         Err(e) => e,
     }

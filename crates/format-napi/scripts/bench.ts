@@ -1,7 +1,3 @@
-// What a crossing into the addon costs: the time to hash 100,000 blobs of 1 KiB and 1,000 blobs
-// of 1 MiB through the addon, three runs each. Build the addon with
-// `scripts/build-addon.sh --release` first: a debug build measures unoptimised Rust.
-// Usage: pnpm --filter grove-format-napi bench
 import { randomBytes } from "node:crypto";
 import { hashObject } from "../index.js";
 

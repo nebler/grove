@@ -1,7 +1,3 @@
-// PackIngest against real git, through the addon (binding.ts): packs git made read into
-// what a store keeps, a need answered with a base and with none, and every error with its code,
-// whose fault it is and whether it is a limit, written out. The addon's own errors are told by
-// their blame and by their code (`napi.busy`).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,7 +10,6 @@ import type { Batch, Ingested, Kind, PackIngest as PackIngestType, PackLimits } 
 import { api as binding, code } from "./binding.js";
 import { bigPack } from "./packs.js";
 
-
 const env = {
   ...process.env,
   GIT_CONFIG_NOSYSTEM: "1",
@@ -25,7 +20,6 @@ const env = {
   GIT_COMMITTER_EMAIL: "t@t",
   GIT_AUTHOR_DATE: "1700000000 +0000",
   GIT_COMMITTER_DATE: "1700000000 +0000",
-  // One thread for the delta search, so one repository packs the same way each run.
   GIT_CONFIG_COUNT: "1",
   GIT_CONFIG_KEY_0: "pack.threads",
   GIT_CONFIG_VALUE_0: "1",
@@ -41,7 +35,6 @@ function kindOf(name: string): Kind {
   return kind;
 }
 
-/** A repository whose packs have deltas: a large file edited commit after commit, and a tag. */
 class Repo {
   readonly dir = mkdtempSync(join(tmpdir(), "grove-binding-"));
 
@@ -77,7 +70,6 @@ class Repo {
     return this.input(Buffer.from(`${revs.join("\n")}\n`), "pack-objects", "--stdout", "--revs", "-q", ...flags);
   }
 
-  /** Every object, as `git cat-file --batch-all-objects --batch` prints it. */
   objects(): Map<string, { kind: Kind; data: Buffer }> {
     const out = this.git("cat-file", "--batch-all-objects", "--batch");
     const objects = new Map<string, { kind: Kind; data: Buffer }>();
@@ -94,11 +86,6 @@ class Repo {
     return objects;
   }
 
-  /**
-   * The first base outside the thin pack `thin` that one of its deltas names, in the pack's order,
-   * as git finds it: index-pack completes the pack from this repository (--fix-thin), appending the
-   * bases after its entries, and verify-pack lists every entry's offset and base.
-   */
   firstBaseOutside(thin: Buffer): string {
     const dir = mkdtempSync(join(tmpdir(), "grove-binding-thin-"));
 
@@ -107,7 +94,6 @@ class Repo {
 
       this.input(thin, "index-pack", "--stdin", "--fix-thin", file);
 
-      // id, type, size, size in pack, offset, and for a delta its depth and base.
       const entries = this.git("verify-pack", "-v", file)
         .toString()
         .split("\n")
@@ -133,7 +119,6 @@ class Repo {
   }
 }
 
-/** What a store keeps of an object: its type and size, and the bytes of all but a blob (null). */
 interface Kept {
   id: string;
   kind: Kind;
@@ -141,15 +126,12 @@ interface Kept {
   data: Buffer | null;
 }
 
-/** What a store keeps of an object, by git. */
 const asGit = (id: string, o: { kind: Kind; data: Buffer }): Kept => ({ id, kind: o.kind, size: o.data.length, data: o.kind === "blob" ? null : o.data });
 
-/** What a store keeps of an object the binding handed on, its bytes as a Buffer for comparing. */
 const asRead = (o: Ingested): Kept => ({ id: o.id, kind: o.kind, size: o.size, data: o.data ? Buffer.from(o.data) : null });
 
 const byId = <T extends { id: string }>(list: T[]) => list.toSorted((a, b) => (a.id < b.id ? -1 : 1));
 
-/** What a binding throws: the core's code or its own, its cause's code if any, whose fault it is, whether it is a limit, and the message. */
 interface Thrown {
   code: string;
   causeCode?: string;
@@ -158,7 +140,6 @@ interface Thrown {
   message: string;
 }
 
-/** What `fn` throws, read off the Error the binding makes; "nothing thrown" if it returns. */
 function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   try {
     fn();
@@ -175,7 +156,6 @@ function thrownBy(fn: () => void): Thrown | "nothing thrown" {
   return "nothing thrown";
 }
 
-/** What `call` returned, or what it threw as thrownBy makes it. */
 function answerOf(call: () => Batch | void): Batch | void | Thrown {
   let batch: Batch | void = undefined;
 
@@ -186,10 +166,6 @@ function answerOf(call: () => Batch | void): Batch | void | Thrown {
   return thrown === "nothing thrown" ? batch : thrown;
 }
 
-/**
- * Every name a binding gives a property of an object it makes, an Error's included, and the
- * indices of a batch's array of objects.
- */
 const SET_BY_THE_BINDING = [
   "id",
   "kind",
@@ -211,17 +187,10 @@ const SET_BY_THE_BINDING = [
   ...Array.from({ length: 100 }, (_, i) => String(i)),
 ];
 
-/** What a binding sets a property of. */
 type SetOn = Batch | Batch["next"] | Ingested | NonNullable<Ingested["delta"]> | Ingested[] | Error;
 
-/** What a binding sets a property to. */
 type SetTo = SetOn | string | number | boolean | Uint8Array;
 
-/**
- * What `fn` returns while Object.prototype has a setter for each of `names` that calls `onSet` and
- * then defines the property on the object it was set on, as setting it would have. Object.prototype
- * is restored whatever happens.
- */
 function settingCalls<T>(names: string[], onSet: () => void, fn: () => T): T {
   try {
     for (const name of names) {
@@ -242,16 +211,13 @@ function settingCalls<T>(names: string[], onSet: () => void, fn: () => T): T {
 
 const name = "napi";
 
-// The widest sizes the binding takes, and the widest total: a JavaScript number's largest whole number.
 const MAX = binding.MAX_SIZE;
   const WIDE: PackLimits = { maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2 ** 32 - 1, maxTotalBytes: Number.MAX_SAFE_INTEGER, maxBaseBytes: MAX };
 
-  /** A new reader of `pack`. */
   function reading(pack: Uint8Array, limits = WIDE): PackIngestType {
     return new binding.PackIngest(limits, pack);
   }
 
-  /** Reads `pack` to the end in steps of `budget`, answering each need from `outside`: every object, and the needs. */
   function readAll(pack: Uint8Array, outside: Map<string, { kind: Kind; data: Buffer }>, budget = 8 << 20, limits = WIDE) {
     const reader = reading(pack, limits);
     const objects: Ingested[] = [];
@@ -304,7 +270,6 @@ const MAX = binding.MAX_SIZE;
       for (const o of read.objects) {
         assert.deepEqual(inflateSync(o.body), objects.get(o.id)?.data, o.id);
 
-        // A whole entry's stream is the pack's own bytes.
         if (!o.delta) assert.ok(pack.includes(Buffer.from(o.body)), o.id);
       }
 
@@ -363,11 +328,6 @@ const MAX = binding.MAX_SIZE;
 
     const rss = () => process.memoryUsage().rss;
 
-    // Every reader stays reachable, as V8 may leave any it has not collected yet. A reader that
-    // kept a copy of its pack would hold 40 copies, 1.25 GiB (1,178 MiB measured). This one keeps
-    // none: one reading's batches are alive at a time, and the batches JavaScript dropped wait for
-    // a collection and their finalizers, which Node runs when the loop yields, as a push does
-    // between steps.
     test("keeps no copy of the pack and frees what it holds when its read ends or it is closed, though JavaScript still holds it: 40 readers of a 32 MiB pack grow memory by less than 512 MiB", async () => {
       const pack = bigPack(true);
       const held: PackIngestType[] = [];
@@ -381,7 +341,6 @@ const MAX = binding.MAX_SIZE;
 
         while ("more" in next) next = reader.step(pack, 8 << 20).next;
 
-        // Ended in turn: refused for want of the base, read to its end with it, closed at the question.
         if (i % 3 === 0) {
           reader.noBase();
           assert.notEqual(thrownBy(() => reader.step(pack, 8 << 20)), "nothing thrown");
@@ -431,7 +390,6 @@ const MAX = binding.MAX_SIZE;
         assert.equal(e, lost);
       }
 
-      // A reader of the addon's is thrown away after a panic too, which its message names.
       const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const poisoned = { code: code("poisoned"), blame: "host", isLimit: false, message };
 
@@ -459,7 +417,6 @@ const MAX = binding.MAX_SIZE;
     test("a setter's exception is returned unchanged, poisons its reader and leaves other readers usable", () => {
       const otherPack = repo.pack(["main", "v1"]);
       const other = reading(otherPack);
-      // An empty pack: its step sets `done` on the batch's `next`.
       const empty = Buffer.alloc(0);
       const reader = reading(empty);
       const own = new Error("a setter's own");
@@ -480,7 +437,6 @@ const MAX = binding.MAX_SIZE;
         Reflect.deleteProperty(Object.prototype, "done");
       }
 
-      // A reader of the addon's is thrown away after a panic too, which its message names.
       const message = "this PackIngest panicked or lost a batch before, and was thrown away";
       const objects = repo.objects();
 
@@ -493,13 +449,10 @@ const MAX = binding.MAX_SIZE;
 
     test("a call made while a call on the same reader runs, from a setter on Object.prototype, throws the binding's busy, and the outer call's answer is right", () => {
       const pack = repo.pack(["main", "v1"]);
-      // The first entry's stream, its first byte past the header changed, and the pack signed again.
       const bad = Buffer.from(pack.subarray(0, pack.length - 20));
 
       bad[14] = 0xff;
 
-      // A batch, a refusal of the pack, a zlib error with its cause's code, and a refusal made in a
-      // call on the reader: each answer without setters, then with them.
       const cases: [Uint8Array, (r: PackIngestType, bytes: Uint8Array) => Batch | void][] = [
         [pack, (r, bytes) => r.step(bytes, MAX)],
         [Buffer.from("not a pack at all, not at all, no"), (r, bytes) => r.step(bytes, MAX)],
@@ -510,7 +463,6 @@ const MAX = binding.MAX_SIZE;
       const plain = cases.map(([bytes, call]) => answerOf(() => call(reading(bytes), bytes)));
       const inner: string[] = [];
 
-      // Not again while it runs: an inner call's own Error sets `code`, which would call it again.
       let calling = false;
 
       const withSetters = cases.map(([bytes, call]) => {
@@ -525,7 +477,6 @@ const MAX = binding.MAX_SIZE;
           calling = false;
         };
 
-        // An error is made plain (answerOf) once the setters are gone.
         return answerOf(() => settingCalls(SET_BY_THE_BINDING, callEveryMethod, () => call(r, bytes)));
       });
 
@@ -538,7 +489,6 @@ const MAX = binding.MAX_SIZE;
   describe(`${name}: PackIngest's errors`, () => {
     const limited = (limits: Partial<PackLimits>) => ({ ...WIDE, ...limits });
     const ingest = reading;
-    /** The first step of a new reader of `bytes`. */
     const firstStep = (bytes: Uint8Array, limits = WIDE) => ingest(bytes, limits).step(bytes, MAX);
     let repo: Repo;
     let pack: Buffer;
@@ -556,7 +506,6 @@ const MAX = binding.MAX_SIZE;
       assert.deepEqual(thrownBy(() => reader.step(pack, MAX)), thrownBy(() => reader.step(pack, MAX)));
       assert.equal(reader.charged(), 0);
 
-      // Refused at the entry that would go over 300: the entries before it are charged, it is not.
       const total = ingest(pack, limited({ maxTotalBytes: 300 }));
       const refused = thrownBy(() => total.step(pack, MAX));
 
@@ -592,7 +541,6 @@ const MAX = binding.MAX_SIZE;
     });
 
     test("a zlib error carries its cause's code", () => {
-      // The first entry's stream, its first byte past the header changed: not zlib.
       const bad = Buffer.from(pack.subarray(0, pack.length - 20));
 
       bad[14] = 0xff;
@@ -619,7 +567,6 @@ const MAX = binding.MAX_SIZE;
       assert.deepEqual(thrownBy(() => reader.step(thin, MAX)), wrong);
     });
 
-    // Zeroed pages are not touched until they are written: the 2 GiB costs no real memory.
     test("a base of 2 GiB refused for its length (not asked for, over the total, over the room) is refused as the core refuses it, never copied", () => {
       const big = new Uint8Array(2 ** 31);
       const thin = repo.pack(["main", "^main~1"], "--thin");
@@ -651,8 +598,6 @@ const MAX = binding.MAX_SIZE;
       );
     });
 
-    // Zeroed pages are not touched until they are written: the 4 GiB costs no real memory. Its
-    // length is more than a 32-bit usize holds, and is refused against the limit all the same.
     test("a pack of 4 GiB or more over its limit is refused by its length on the first step, as a limit, never copied", () => {
       const one = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
 
@@ -677,7 +622,6 @@ const MAX = binding.MAX_SIZE;
         assert.deepEqual(thrownBy(() => ingest(pack).step(pack, n)), refused("budget"), String(n));
       }
 
-      // A pack's header counts at most 2^32 - 1 entries, the most this field holds.
       assert.deepEqual(thrownBy(() => ingest(pack, limited({ maxObjects: 2 ** 32 }))), refused("maxObjects"));
       assert.deepEqual(ingest(pack, limited({ maxObjects: 2 ** 32 - 1 })).charged() > 0, true);
     });

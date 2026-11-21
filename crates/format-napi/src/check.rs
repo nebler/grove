@@ -1,31 +1,3 @@
-//! The addon's [`CheckWalk`]: the core's [`Check`], the walk that decides whether a pushed ref may
-//! move, kept between calls by the rules [`super::walk::ReachWalk`] keeps: every method takes
-//! `&self` and borrows the check's state for its whole length (a call made while one runs throws
-//! `napi.busy`), runs inside `unwound`, and runs its call into the core inside a second catch,
-//! `guarded`, that throws the check away after a panic; V8 is told what the check holds
-//! ([`Check::bytes`]) after every call; and [`CheckWalk::close`] frees it at once.
-//!
-//! Ids cross packed, as a `ReachWalk`'s do: 40 lowercase hex digits each, one after another. A
-//! root is one such id. A batch of answers is one buffer, read where it lies, its bodies borrowed
-//! from it for the call: for each answer the id, then one byte, `m` (missing), `b` (a blob in
-//! quarantine, not read), `w` and the type's byte, `c`, `r`, `t` or `b` (an object out of
-//! quarantine, known whole), or `c`, `r` or `t` (its body follows, a commit's, a tree's or a
-//! tag's, inflated), and for a body its length in 8 bytes, a little-endian number, then the
-//! body. The whole buffer is read before any answer is given. The special files a step hands out
-//! cross as one buffer of an id and a byte each, `m` (`.gitmodules`) or `a` (`.gitattributes`).
-//! A special file's answer is one call: [`CheckWalk::kept`], the verdict the store keeps (nothing
-//! new to keep, so it returns nothing), or [`CheckWalk::judge`], the blob's bytes, which returns
-//! what the store is to keep (`null` for no problem, or the problem's text): two calls, so that
-//! the three answers of [`grove_format::walk::Keep`] cannot be told apart wrongly. `index.d.ts`
-//! says the same, for JavaScript.
-//!
-//! What it allocates in Rust beside the core: the ids asked whether they were reached, checked
-//! and read where they lie; the ids a step hands out, the checked ids and the special files, 40 or
-//! 41 bytes an entry, each reserved at once, fallibly, and moved out; a byte an id for what
-//! `reached` answers, reserved at once, fallibly, and moved out; a refusal's or a problem's text,
-//! the core's `Display`, for a person to read; and, once a check, napi's box of it, the cell of its
-//! finalizer and its entry in napi's map of instances, as for a `PackIngest` (lib.rs says which).
-
 use super::bytes::{into_js_uint8_array, with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Failed, Held, Kept, Refusal, guarded, refusing};
@@ -44,14 +16,11 @@ use napi_derive::napi;
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
-/// A special file handed out as it crosses: its id's digits and its kind's byte.
 const SPECIAL_RECORD_LEN: usize = ID_HEX_LEN + 1;
 const PARENT_PAIR_LEN: usize = 2 * ID_HEX_LEN;
 const SPECIAL_GITMODULES: u8 = b'm';
 const SPECIAL_GITATTRIBUTES: u8 = b'a';
 
-/// The check of a push's ref moves, one root after another on one graph: the core's [`Check`],
-/// kept between calls.
 #[napi(custom_finalize)]
 pub struct CheckWalk {
     kept: Kept<Check>,
@@ -67,7 +36,6 @@ impl Held for Check {
     }
 }
 
-/// What a step asks, made a Rust value before any JavaScript value is made.
 #[derive(Debug, PartialEq, Eq)]
 enum Asked {
     Look(Vec<u8>),
@@ -78,7 +46,6 @@ enum Asked {
 
 #[napi]
 impl CheckWalk {
-    /// A check that holds at most `limits.max_bytes` of its own.
     #[napi(constructor)]
     pub fn new(env: Env, limits: WalkLimits) -> Result<Self> {
         unwound(env, || {
@@ -91,7 +58,6 @@ impl CheckWalk {
         })
     }
 
-    /// Hands in the next root, `id` (packed), which must be a `must_be` where that is given.
     #[napi]
     pub fn root(&self, env: Env, id: JsTypedArray, must_be: Option<String>) -> Result<()> {
         unwound(env, || {
@@ -115,15 +81,11 @@ impl CheckWalk {
         })
     }
 
-    /// What the walk needs next: at most `max_ids` ids to look up (packed), `"wait"`,
-    /// `"special"` (its special files are handed out: `specials`), or `"settled"` (`refusal`).
     #[napi]
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsUnknown> {
         unwound(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
             let mut state = self.kept.borrow_mut_or_busy(env)?;
-            // The value JavaScript gets is made inside the catch: ids handed out that cannot be
-            // made one are lost, and the check thrown away, as a `ReachWalk` is.
             let called = guarded(&mut state, |check| {
                 let asked = stepped(check, max_ids, |e| thrown(env, &e))?;
 
@@ -134,7 +96,6 @@ impl CheckWalk {
         })
     }
 
-    /// Answers a batch of ids the walk handed out, packed as the module says, in one call.
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
         unwound(env, || {
@@ -147,7 +108,6 @@ impl CheckWalk {
         })
     }
 
-    /// The special files the last step handed out, packed as the module says.
     #[napi]
     pub fn specials(&self, env: Env) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -161,8 +121,6 @@ impl CheckWalk {
         })
     }
 
-    /// Answers the special file `id` as `kind` with the verdict the store keeps: `problem`'s
-    /// text (UTF-8), or no problem where it is not given. Nothing new is to be kept.
     #[napi]
     pub fn kept(
         &self,
@@ -187,8 +145,6 @@ impl CheckWalk {
         })
     }
 
-    /// Answers the special file `id` as `kind` with the blob's bytes, which the core checks:
-    /// what the store is to keep, `null` for no problem or the problem's text.
     #[napi]
     pub fn judge(
         &self,
@@ -216,7 +172,6 @@ impl CheckWalk {
             match keep {
                 Keep::NoProblem => Ok(env.get_null()?.into_unknown()),
                 Keep::Problem(e) => Ok(env.create_string(&e.to_string())?.into_unknown()),
-                // Bytes checked always say what to keep.
                 Keep::Nothing => Err(thrown(
                     env,
                     &WalkError::Invariant("bytes checked with nothing to keep"),
@@ -225,7 +180,6 @@ impl CheckWalk {
         })
     }
 
-    /// The settled root's refusal, its text as a pusher is told it, or `null` where it is whole.
     #[napi]
     pub fn refusal(&self, env: Env) -> Result<JsUnknown> {
         unwound(env, || {
@@ -245,7 +199,6 @@ impl CheckWalk {
         })
     }
 
-    /// What the settled root takes out of quarantine, packed, in the order found.
     #[napi]
     pub fn checked(&self, env: Env) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -259,7 +212,6 @@ impl CheckWalk {
         })
     }
 
-    /// The number of parent rows the store must budget before publishing a whole root.
     #[napi]
     pub fn parent_count(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -274,7 +226,6 @@ impl CheckWalk {
         })
     }
 
-    /// A page of parent rows, two packed ids each.
     #[napi]
     pub fn parents(&self, env: Env, start: f64, limit: f64) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -307,7 +258,6 @@ impl CheckWalk {
         })
     }
 
-    /// For each of `ids` (packed), whether the settled root reached it: a byte each, 1 or 0.
     #[napi]
     pub fn reached(&self, env: Env, ids: JsTypedArray) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -320,7 +270,6 @@ impl CheckWalk {
         })
     }
 
-    /// Forgets everything the check met, as a spent meter makes the store forget its graph.
     #[napi]
     pub fn forget(&self, env: Env) -> Result<()> {
         unwound(env, || {
@@ -331,7 +280,6 @@ impl CheckWalk {
         })
     }
 
-    /// The work the check has done ([`Check::work`]).
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -343,8 +291,6 @@ impl CheckWalk {
         })
     }
 
-    /// Frees the check now. Every later call, `close` too, throws `napi.closed`; closing one
-    /// thrown away does not.
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
         unwound(env, || self.kept.close(env))
@@ -357,14 +303,12 @@ impl ObjectFinalize for CheckWalk {
     }
 }
 
-/// The one id packed in `packed`: [`Fault::BadIds`] for anything else.
 fn one_id(packed: &[u8]) -> StdResult<ObjectId, Fault> {
     let hex: &[u8; ID_HEX_LEN] = packed.try_into().map_err(|_| Fault::BadIds)?;
 
     ObjectId::from_hex(hex).ok_or(Fault::BadIds)
 }
 
-/// What a step asks, as JavaScript sees it: the ids moved into a `Uint8Array`, or a static name.
 fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
     match asked {
         Asked::Look(ids) => Ok(into_js_uint8_array(env, ids)?.into_unknown()),
@@ -374,8 +318,6 @@ fn js_asked(env: Env, asked: Asked) -> Result<JsUnknown> {
     }
 }
 
-/// What a step of `check` asks, the ids packed. Ids that cannot be packed are lost, `lose`
-/// saying why: the check handed them out, and waits for their answers.
 fn stepped<E>(
     check: &mut Check,
     max_ids: usize,
@@ -391,7 +333,6 @@ fn stepped<E>(
     }
 }
 
-/// `files` packed: an id's digits and a kind's byte each.
 fn packed_specials(files: &[SpecialFile]) -> StdResult<Vec<u8>, Refusal> {
     let len = files
         .len()
@@ -413,7 +354,6 @@ fn packed_specials(files: &[SpecialFile]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-/// Answers the special file packed in `id` as `kind` with a kept verdict, `problem`'s text.
 fn kept(
     check: &mut Check,
     id: &[u8],
@@ -438,18 +378,12 @@ fn kept(
     }
 }
 
-/// Gives the check every answer packed in `packed`, once the whole buffer has been read and
-/// found packed as the module says: a buffer that is not is [`Fault::BadAnswers`], and gives
-/// none. A broken check refuses any buffer, an empty one too.
 fn answer_all(check: &mut Check, packed: &[u8]) -> StdResult<(), Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
     read_answers(packed, record, |id, found| check.answer(id, found))
 }
 
-/// A byte for each of `ids`, packed: 1 where the settled root reached it. A broken check refuses
-/// any ids, none too; then ids not packed so are [`Fault::BadIds`]; then a check not settled
-/// whole refuses them, none too.
 fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     check.check_unbroken().map_err(Refusal::Walk)?;
 
@@ -477,7 +411,6 @@ fn flags(check: &Check, packed: &[u8]) -> StdResult<Vec<u8>, Refusal> {
     Ok(out)
 }
 
-/// The first record of `packed`, and what follows it.
 fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
     let (id, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
@@ -586,7 +519,6 @@ mod tests {
                 Err(Refusal::Addon(Fault::BadAnswers)),
                 "{packed:?}"
             );
-            // A was not answered: it is still out, and answers now.
             assert_eq!(answer_all(&mut check, &good), Ok(()));
         }
     }
@@ -635,7 +567,6 @@ mod tests {
             check.root(A, None).unwrap();
         }
 
-        // One id's 40 digits is the first allocation of 40 bytes or more the step makes.
         let lost: Called<Asked, Fault> = refusing(ID_HEX_LEN, 0, || {
             guarded(&mut state, |check| stepped(check, 400, |e| e))
         });

@@ -1,5 +1,3 @@
-//! The lifetime of a core reader or walk kept by the addon between calls.
-
 use super::StdResult;
 use super::bytes::{into_js_uint8_array, try_copy_bytes};
 use super::errors::{Fault, thrown};
@@ -10,28 +8,21 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// What a kept value holds and the errors its class reports.
 pub(super) trait Held {
     const CLASS: &'static str;
     const BUSY: Fault = Fault::Busy(Self::CLASS);
     const CLOSED: Fault = Fault::Closed(Self::CLASS);
     const BYTES_NAME: &'static str = "the walk's bytes";
     const POISONED: Fault;
-    /// What it holds, the core's bytes and what the addon keeps beside them; none past a `usize`.
     fn bytes(&self) -> Option<usize>;
 }
 
-/// Whether a kept value can be called.
 pub(super) enum State<W> {
     Open(W),
-    /// A call panicked, or a plan could not be made of the selection: the walk is thrown away.
     Poisoned,
-    /// `close` freed it, or a plan took the selection.
     Closed,
 }
 
-/// What a call into the core refused, kept as a Rust value until no bytes of JavaScript's are
-/// borrowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refusal {
     Walk(WalkError),
@@ -61,8 +52,6 @@ impl Refusal {
     }
 }
 
-/// A refusal leaves the value available. Losing an answer discards it, because the caller
-/// cannot supply the next input or store the output it never received.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failed<E> {
     Refused(Refusal),
@@ -75,18 +64,14 @@ impl<E> From<Refusal> for Failed<E> {
     }
 }
 
-/// What a call on a kept walk came to, before it is a JavaScript value.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Called<T, E = Infallible> {
     Returned(StdResult<T, Failed<E>>),
-    /// The call panicked, with this message; the walk is thrown away.
     Panicked(String),
     Poisoned,
     Closed,
 }
 
-/// A walk's state, borrowed mutably by each method for its whole length, and the bytes V8 has
-/// been told it holds, set only while the state is borrowed.
 pub(super) struct Kept<W> {
     state: RefCell<State<W>>,
     reported_external_bytes: Cell<i64>,
@@ -110,13 +95,10 @@ impl<W: Held> Kept<W> {
             .map_err(|_| thrown(env, &W::BUSY))
     }
 
-    /// Holds the re-entry guard for a scalar read that works after close or failure.
     pub(super) fn borrow_or_busy(&self, env: Env) -> Result<Ref<'_, State<W>>> {
         self.state.try_borrow().map_err(|_| thrown(env, &W::BUSY))
     }
 
-    /// Runs `call` on the walk inside the second catch, then makes what it came to a value or
-    /// an `Error`, once V8 is told what the walk holds now.
     pub(super) fn call<T>(
         &self,
         env: Env,
@@ -128,7 +110,6 @@ impl<W: Held> Kept<W> {
         self.finish_call(env, state, called)
     }
 
-    /// Gives a batch to a caller that reads it once, or copies it for repeatable reads.
     pub(super) fn packed(
         &self,
         env: Env,
@@ -182,8 +163,6 @@ impl<W: Held> Kept<W> {
         }
     }
 
-    /// Throws the value away because what a call returned could not be handed on, and returns
-    /// `error`, or the error telling V8 failed with.
     pub(super) fn poison_on_lost_output(
         &self,
         env: Env,
@@ -198,7 +177,6 @@ impl<W: Held> Kept<W> {
         }
     }
 
-    /// Frees the walk now; a second `close` throws the class's `closed`.
     pub(super) fn close(&self, env: Env) -> Result<()> {
         let mut state = self.borrow_mut_or_busy(env)?;
 
@@ -208,7 +186,6 @@ impl<W: Held> Kept<W> {
         }
     }
 
-    /// Tells V8 how much the walk holds now, beside what it was told before.
     fn report_external_memory(&self, env: Env, state: &State<W>) -> Result<()> {
         let held = match state {
             State::Open(walk) => walk.bytes(),
@@ -237,7 +214,6 @@ impl<W: Held> Kept<W> {
         Ok(())
     }
 
-    /// Tells V8 the memory it was told of is gone, when it collects a walk not closed.
     pub(super) fn finalize(&self, mut env: Env) -> Result<()> {
         let reported = self.reported_external_bytes.get();
 
@@ -253,10 +229,6 @@ impl<W: Held> Kept<W> {
     }
 }
 
-/// The second catch, inside [`unwound`]'s: the one that throws the walk away. It makes no
-/// JavaScript value, so it can run while bytes JavaScript handed in are borrowed. The walk is
-/// put back only if the call returned without losing an answer. A panic can leave the value
-/// partly changed, and a lost answer leaves the caller unable to continue.
 pub(super) fn guarded<W, T, E>(
     state: &mut State<W>,
     call: impl FnOnce(&mut W) -> StdResult<T, Failed<E>>,
@@ -269,7 +241,6 @@ pub(super) fn guarded<W, T, E>(
             return Called::Closed;
         }
     };
-    // Unwind safety: after a panic nothing sees the walk again.
     let ran = catch_unwind(AssertUnwindSafe(move || {
         let result = call(&mut walk);
 
@@ -288,7 +259,6 @@ pub(super) fn guarded<W, T, E>(
     }
 }
 
-/// Runs a call whose return value can be retried if it cannot be made into JavaScript.
 pub(super) fn refusing<W, T>(
     state: &mut State<W>,
     call: impl FnOnce(&mut W) -> StdResult<T, Refusal>,

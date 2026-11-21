@@ -1,9 +1,6 @@
-// Packs the bindings' tests build by hand: an entry's header, a pack of entries, and a large pack
-// of incompressible blobs for the tests of what a binding holds.
 import { createHash, randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 
-/** A pack entry's header: its kind and size, 4 bits then 7 a byte. */
 export function entryHead(kind: number, size: number): Buffer {
   const out = [(kind << 4) | (size & 15)];
 
@@ -15,7 +12,6 @@ export function entryHead(kind: number, size: number): Buffer {
   return Buffer.from(out);
 }
 
-/** A pack of `entries`, each its header and body, with its count and checksum. */
 export function packOf(entries: Buffer[][]): Buffer {
   const head = Buffer.from("PACK\0\0\0\x02\0\0\0\0", "latin1");
 
@@ -26,7 +22,6 @@ export function packOf(entries: Buffer[][]): Buffer {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-/** 32 blobs under 1 MiB, stored without compression, so that the reader allocates each object once, at its size (a buffer grown step by step leaves blocks macOS's malloc keeps after they are freed); then, if `thin`, a delta on "hello", which no pack has. */
 export function bigPack(thin: boolean): Buffer {
   const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
 

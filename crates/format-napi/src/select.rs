@@ -1,11 +1,3 @@
-//! The addon's [`SelectWalk`], the core's [`Select`], kept between calls by `ReachWalk`'s rules
-//! (`walk.rs`): `&self` and a `RefCell` (`napi.busy`), two catches (`napi.panic`, then
-//! `napi.poisoned`), V8 told what it holds after every call, `close`. Its `plan` makes the
-//! [`PlanWalk`](super::plan::PlanWalk) that takes it. A step's ids are kept beside the walk
-//! until the next step, so `ids()` can be called again and nothing is lost. How ids, answers,
-//! bases and entries cross is in `index.d.ts`. Beside the core it allocates, fallibly, the ids
-//! decoded for a call, the ids a step hands out, and what it copies out.
-
 use super::bytes::{with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Held, Kept, Refusal, refusing};
@@ -22,13 +14,11 @@ use napi_derive::napi;
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
-/// Which objects a fetch sends: the core's [`Select`], kept between calls.
 #[napi(custom_finalize)]
 pub struct SelectWalk {
     pub(super) kept: Kept<Selecting>,
 }
 
-/// A selection, and the ids its last step handed out, packed.
 pub(super) struct Selecting {
     pub(super) select: Select,
     handed: Vec<u8>,
@@ -46,9 +36,6 @@ impl Held for Selecting {
 
 #[napi]
 impl SelectWalk {
-    /// A selection of what `wants` reach beyond the `common` commits (each packed), with
-    /// include-tag's tags where `include_tag`, holding at most `limits.max_bytes` of its own.
-    /// The limits are read first, then the ids, as a `ReachWalk`'s are.
     #[napi(constructor)]
     pub fn new(
         env: Env,
@@ -76,8 +63,6 @@ impl SelectWalk {
         })
     }
 
-    /// What the selection needs next, by name: `look`, `expand`, `commits`, `trees` or `tags`
-    /// (at most `max_ids` ids, which `ids` gives), `tagRefs`, `wait` or `done`.
     #[napi]
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
         unwound(env, || {
@@ -91,7 +76,6 @@ impl SelectWalk {
         })
     }
 
-    /// The ids the last step handed out, packed. Pass `take` to consume the batch.
     #[napi]
     pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
@@ -100,7 +84,6 @@ impl SelectWalk {
         })
     }
 
-    /// Answers a batch of ids the selection handed out, packed as the module says.
     #[napi]
     pub fn answer(&self, env: Env, answers: JsTypedArray) -> Result<()> {
         unwound(env, || {
@@ -113,7 +96,6 @@ impl SelectWalk {
         })
     }
 
-    /// A page of the rows of an `expand` or of the tag refs (packed ids), `last` for the last.
     #[napi]
     pub fn page(&self, env: Env, ids: JsTypedArray, last: bool) -> Result<()> {
         unwound(env, || {
@@ -137,14 +119,11 @@ impl SelectWalk {
         })
     }
 
-    /// The plan of the pack of what was selected, a thin pack's where `thin`, which takes the
-    /// selection once a step has said `done`: from then on it is closed, and V8 is told so.
     #[napi]
     pub fn plan(&self, env: Env, thin: bool) -> Result<PlanWalk> {
         unwound(env, || PlanWalk::of(env, self, thin))
     }
 
-    /// The work the selection has done ([`Select::work`]).
     #[napi]
     pub fn work(&self, env: Env) -> Result<JsNumber> {
         unwound(env, || {
@@ -155,7 +134,6 @@ impl SelectWalk {
         })
     }
 
-    /// Frees the selection now. Every later call, `close` too, throws `napi.closed`.
     #[napi]
     pub fn close(&self, env: Env) -> Result<()> {
         unwound(env, || self.kept.close(env))
@@ -168,10 +146,6 @@ impl ObjectFinalize for SelectWalk {
     }
 }
 
-/// The selection of `wants` and `common`, packed. Their count is checked against the limit
-/// before they are decoded (each is 20 bytes, which the selection holds at least), so that
-/// nothing is allocated for more than it could hold: a length that is no whole number of ids,
-/// then too many ids, then ids that are not hex.
 fn selection(
     wants: &[u8],
     common: &[u8],
@@ -196,7 +170,6 @@ fn selection(
     )?)
 }
 
-/// How many ids `packed` holds, if it is a whole number of them.
 fn whole_ids(packed: &[u8]) -> StdResult<usize, Fault> {
     match packed.as_chunks::<ID_HEX_LEN>() {
         (ids, []) => Ok(ids.len()),
@@ -204,7 +177,6 @@ fn whole_ids(packed: &[u8]) -> StdResult<usize, Fault> {
     }
 }
 
-/// A selection's next step, its ids kept packed beside it, and the step's name.
 fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Refusal> {
     w.handed.clear();
 
@@ -224,16 +196,12 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Ref
     Ok(name)
 }
 
-/// Gives the selection every answer packed in `packed`, once the whole buffer has been read and
-/// found packed as the module says: one that is not is [`Fault::BadAnswers`], and gives none.
-/// A broken selection refuses any buffer, an empty one too.
 fn answer_all(select: &mut Select, packed: &[u8]) -> StdResult<(), Refusal> {
     select.check_unbroken()?;
 
     read_answers(packed, record, |id, found| select.answer(id, found))
 }
 
-/// The first record of `packed`, and what follows it.
 fn record(packed: &[u8]) -> StdResult<Record<'_>, Fault> {
     let (id, rest) = packed
         .split_first_chunk::<ID_HEX_LEN>()
