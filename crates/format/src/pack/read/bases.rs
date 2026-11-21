@@ -46,6 +46,7 @@ pub(super) struct Bases {
     /// [`Limits::max_objects`] bounds it.
     pub(super) held: BTreeMap<Key, Base>,
     bytes: usize,
+    pub(super) peak: usize,
     pub(super) max: usize,
 }
 
@@ -98,6 +99,7 @@ impl Bases {
             deltas,
             held: BTreeMap::new(),
             bytes: 0,
+            peak: 0,
             max,
         })
     }
@@ -146,6 +148,7 @@ impl Bases {
 
     pub(super) fn hold(&mut self, key: Key, base: Base, at: At) -> Result<(), ReadError> {
         self.bytes = self.room_for(base.data.len(), at)?;
+        self.peak = self.peak.max(self.bytes);
         self.held.insert(key, base);
 
         Ok(())

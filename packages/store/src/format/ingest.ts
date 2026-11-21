@@ -28,7 +28,7 @@ export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffe
 type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<number>;
 
 /** The most delta base bytes a push's pack reading may hold in memory at once. */
-export const BASE_BYTES = 256 << 20;
+export const BASE_BYTES = 128 << 20;
 
 /**
  * What a step of the reading costs at most, its objects' bytes kept and inflated (or one object):

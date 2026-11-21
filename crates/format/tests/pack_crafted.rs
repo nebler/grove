@@ -186,13 +186,13 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
 }
 
 #[test]
-fn refuses_delta_bases_over_256_mib_held_at_once() {
-    // 9 blobs of 30 MiB, then a delta of each: all 9 wait to be held at once.
+fn refuses_delta_bases_over_128_mib_held_at_once() {
+    // 5 blobs of 30 MiB, then a delta of each: all 5 wait to be held at once.
     let size = 30 << 20;
     let blob = deflate(&vec![0; size]).unwrap();
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let z = deflate(&delta).unwrap();
-    let ids: Vec<ObjectId> = (0..9u8).map(|i| ObjectId([i; 20])).collect();
+    let ids: Vec<ObjectId> = (0..5u8).map(|i| ObjectId([i; 20])).collect();
     let mut entries = Vec::new();
 
     for &id in &ids {
@@ -213,17 +213,17 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
         });
     }
 
-    // Written as ofs-deltas: the 9 blobs are the same object, but at 9 offsets.
+    // Written as ofs-deltas: the 5 blobs are the same object, but at 5 offsets.
     let pack = write_pack(&entries, true);
 
-    // The ninth blob is the one too many: each entry is a 4-byte header and the stream.
-    let ninth = 12 + 8 * (4 + blob.len());
+    // The fifth blob is the one too many: each entry is a 4-byte header and the stream.
+    let fifth = 12 + 4 * (4 + blob.len());
 
-    assert!(9 * size > BASE_BYTES);
+    assert_eq!(BASE_BYTES, 128 << 20);
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), base_bound(BASE_BYTES)).err(),
         Some(ReadError::BasesTooLarge {
-            at: At::Entry(ninth),
+            at: At::Entry(fifth),
             max: BASE_BYTES
         })
     );

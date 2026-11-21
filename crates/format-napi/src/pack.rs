@@ -145,6 +145,20 @@ impl PackIngest {
         })
     }
 
+    /// The most bytes of delta bases the read has held at once, as the core's
+    /// `Limits::max_base_bytes` counts them.
+    #[napi]
+    pub fn peak_base_bytes(&self, env: Env) -> Result<JsNumber> {
+        unwound(env, || {
+            let mut state = self.kept.entered(env)?;
+            let peak = self
+                .kept
+                .call(env, &mut state, |ingest| Ok(ingest.peak_base_bytes()))?;
+
+            env.create_double(js_size(peak, "peakBaseBytes").map_err(|e| thrown(env, &e))?)
+        })
+    }
+
     /// Frees the reader now, rather than when JavaScript collects this
     /// object. Every later call but `charged`, `close` too, throws `Fault::Closed`'s code. A
     /// reader thrown away after a panic is closed without complaint: there is nothing left to

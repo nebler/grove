@@ -54,7 +54,7 @@ describe("napi: the interface", () => {
       return [...out].toSorted();
     };
 
-    assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "step"]);
+    assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "peakBaseBytes", "step"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
     assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
     assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "page", "plan", "step", "work"]);

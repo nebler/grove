@@ -211,7 +211,9 @@ The store's own (`meter.ts` and beside the code that uses them):
 | commits and tags searched below the refs for a want or have | | 256 MiB | |
 | body | 64 MiB | 8 MiB | 64 MiB (a commit's message, paths and contents) |
 
-Also: delta bases held at once 256 MiB; a push's own bodies kept for its check 64 MiB; haves looked
+Also: delta bases held at once 128 MiB, twice the most a first push of a real repository held (55 MiB,
+docs/perf.md), a push over it refused in git's report as `unpack the pack's delta bases need over 128 MiB
+held at once`; a push's own bodies kept for its check 64 MiB; haves looked
 at 256; a ref name or a path 4,096 bytes; a tag chain 100 deep; a `log` 1,000 commits; a read
 that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`) 64 MiB, refused from the
 stored size before it is inflated, and the commits one `log` returns 64 MiB of characters together, so up to three times that as

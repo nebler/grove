@@ -40,7 +40,7 @@ mod index;
 mod resolve;
 
 /// The most bytes of delta bases held at once that grove allows: its [`Limits::max_base_bytes`].
-pub const BASE_BYTES: usize = 256 << 20;
+pub const BASE_BYTES: usize = 128 << 20;
 
 /// The most bytes an entry's type and size may take, as git reads them back: 4 bits, then 7 in
 /// each of 8 more bytes, 60 bits in all, so a size cannot overflow a `u64`. git 2.50's
@@ -396,6 +396,12 @@ impl Reader {
     /// with a wider budget (the store's request meter) debits it.
     pub fn charged(&self) -> u64 {
         self.budget.charged
+    }
+
+    /// The most bytes of delta bases held at once so far, as [`Limits::max_base_bytes`] counts
+    /// them.
+    pub fn peak_base_bytes(&self) -> usize {
+        self.bases.peak
     }
 
     /// Answers [`Step::NeedBase`]: the base is the object of type `kind` with content `data`,

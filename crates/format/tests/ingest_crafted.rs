@@ -328,6 +328,37 @@ fn after_an_error_every_call_returns_it_again() {
 }
 
 #[test]
+fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends() {
+    // Two thin deltas on "hello", which the caller gives, then a blob.
+    let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
+    let z = stored(&delta);
+    let base = hash(ObjectType::Blob, b"hello");
+    let on_hello = Entry::Delta {
+        id: hash(ObjectType::Blob, b"hello, world"),
+        base,
+        size: delta.len(),
+        z: &z,
+    };
+    let pack = write_pack(&[on_hello, on_hello], false);
+    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+    let mut peaks = vec![ingest.peak_base_bytes()];
+
+    assert_eq!(
+        ingest.step(&pack, usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(base))
+    );
+    assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Ok(()));
+    peaks.push(ingest.peak_base_bytes());
+    assert_eq!(
+        ingest.step(&pack, usize::MAX).map(|b| b.next),
+        Ok(Next::Done(2))
+    );
+    peaks.push(ingest.peak_base_bytes());
+
+    assert_eq!(peaks, [0, 5, 5]);
+}
+
+#[test]
 fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it_read() {
     // A blob of 2 bytes, charged and inflated, then an entry of type 5, which no object has.
     let body = [

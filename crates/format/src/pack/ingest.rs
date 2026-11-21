@@ -71,10 +71,12 @@ enum State {
         held: Option<Ingested>,
     },
     /// The read ended: every entry read, with the pack's count, or failed, with an error that
-    /// stays. What it cost is kept for [`Ingest::charged`].
+    /// stays. What it cost is kept for [`Ingest::charged`], and the bases it held at most for
+    /// [`Ingest::peak_base_bytes`].
     Ended {
         end: Result<u32, IngestError>,
         charged: u64,
+        peak_base_bytes: usize,
     },
 }
 
@@ -281,6 +283,7 @@ impl Ingest {
             Err(Refused { error, charged }) => State::Ended {
                 end: Err(IngestError::Read(error)),
                 charged,
+                peak_base_bytes: 0,
             },
         };
 
@@ -352,6 +355,16 @@ impl Ingest {
         }
     }
 
+    /// The most bytes of delta bases held at once, as [`Reader::peak_base_bytes`] counts them.
+    pub fn peak_base_bytes(&self) -> usize {
+        match &self.state {
+            State::Reading { reader, .. } => reader.peak_base_bytes(),
+            State::Ended {
+                peak_base_bytes, ..
+            } => *peak_base_bytes,
+        }
+    }
+
     /// Heap bytes retained between calls, including the index, queues, base
     /// bodies and the object carried into the next batch. The base map's nodes are excluded.
     /// Returns `None` if the sum exceeds the address space.
@@ -397,8 +410,13 @@ impl Ingest {
     /// on, and the reader's own errors stay in it.
     fn end(&mut self, end: Result<u32, IngestError>) {
         let charged = self.charged();
+        let peak_base_bytes = self.peak_base_bytes();
 
-        self.state = State::Ended { end, charged };
+        self.state = State::Ended {
+            end,
+            charged,
+            peak_base_bytes,
+        };
     }
 
     fn batch(

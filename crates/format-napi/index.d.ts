@@ -189,6 +189,8 @@ export class PackIngest {
    * Like every method, it throws `napi.busy` while another call on this reader runs.
    */
   charged(): number;
+  /** The most bytes of delta bases the read has held at once, as `maxBaseBytes` counts them. */
+  peakBaseBytes(): number;
   /** Frees the reader now. Every later call but `charged`, `close` too, throws `napi.closed`; closing one thrown away does not. */
   close(): void;
 }

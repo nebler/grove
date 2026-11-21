@@ -108,7 +108,7 @@ The reading yields to Node's event loop after the constructor and after each ste
 | `max_object_bytes` | `PackLimits.maxObjectBytes` (`Limits.maxFileBytes`), clamped to `2^53 - 1` |
 | `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`), clamped to `2^32 - 1` |
 | `max_total_bytes` | what the request's meter (`meter.ts`) has left of `bytes`, clamped to `2^53 - 1` |
-| `max_base_bytes` | `BASE_BYTES`, 256 MiB |
+| `max_base_bytes` | `BASE_BYTES`, 128 MiB |
 
 A fractional setting is floored first; a negative or NaN setting is left for the addon to refuse (`napi.bad_number`).
 
