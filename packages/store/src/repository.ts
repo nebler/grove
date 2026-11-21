@@ -8,7 +8,7 @@
 // Db (db.ts) with a meter (meter.ts) of a push's, a fetch's or a host call's allowance. gitHttp
 // passes one meter to every method a git request calls.
 import {
-  type Admission, type AdmissionKind, GC_WAIT_MS, type Release, STREAM_IDLE_MS, checkAdmissionLimits, worstCase,
+  type Admission, type AdmissionKind, GC_WAIT_MS, type Release, checkAdmissionLimits, worstCase,
 } from "./admission.js";
 import { type CommitInput, checkCommit, writeCommit } from "./commit.js";
 import { Db } from "./db.js";
@@ -32,7 +32,8 @@ import {
   type Metrics, type Settings, clearAll, fullRef, initSettings, metricsOf, migrate, readSettings, setMeta,
 } from "./storage.js";
 
-export { STREAM_IDLE_MS } from "./admission.js";
+// A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
+const STREAM_IDLE_MS = 30_000;
 
 export type GcOutcome = GcResult | { deferred: string };
 
@@ -495,19 +496,7 @@ export class Repository {
    * under way, and requests that come after wait for it. "Deferred" if the wait passes GC_WAIT_MS.
    */
   async gc(): Promise<GcOutcome> {
-    if (!this.admission) {
-      const release = await this.#lock.alone(GC_WAIT_MS);
-
-      if (release === null) return { deferred: "requests under way" };
-
-      try {
-        return await collectGarbage(this.#sql, this.#log);
-      } finally {
-        release();
-      }
-    }
-
-    const admit = await this.admission.enter(worstCase("gc", this.limits), this.admission.gcWaitMs);
+    const admit = this.admission ? await this.admission.enter(worstCase("gc", this.limits), this.admission.gcWaitMs) : undefined;
 
     if (admit === null) return { deferred: "memory budget" };
 
@@ -522,7 +511,7 @@ export class Repository {
         release();
       }
     } finally {
-      admit();
+      admit?.();
     }
   }
 

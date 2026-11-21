@@ -76,7 +76,7 @@ export function repoRequestHandler(admission: Admission) {
   const fetchBytes = worstCase("fetch", LIMITS);
   const pushBytes = worstCase("push", LIMITS);
   const cloneBytes = fetchBytes + pushBytes;
-  const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes), { cloneWaitMs: admission.cloneWaitMs });
+  const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes));
   const repoFor = (c: RepoCtx) => repoOf(c, admission);
 
   return async (c: RepoCtx, req: Request, client: RepoRequestClient): Promise<Response> => {

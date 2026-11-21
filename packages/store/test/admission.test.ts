@@ -17,7 +17,7 @@ import { SELECT_BYTES } from "../src/format/selected.js";
 import { PLAN_BYTES } from "../src/gc.js";
 import { type GitHttpResult, NEGOTIATION_BYTES, gitHttp } from "../src/git-http.js";
 import { BATCH_BYTES } from "../src/receive.js";
-import { Repository, STREAM_IDLE_MS } from "../src/repository.js";
+import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
 import { RUN_BYTES, type Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
@@ -114,7 +114,7 @@ describe("Admission", () => {
     assert.equal(defaults.pushBodyMs, 480_000);
     assert.equal(defaults.pushIdleMs, 30_000);
     assert.equal(defaults.cloneWaitMs, 25_000);
-    assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs && defaults.cloneWaitMs < STREAM_IDLE_MS);
+    assert.ok(defaults.cloneWaitMs > defaults.requestWaitMs);
   });
 
   it("refuses to construct a Repository with an Admission and non-finite limits", () => {

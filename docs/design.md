@@ -241,7 +241,7 @@ later requests from overtaking `gc`.
 
 **Clones in one process and across two processes.** A clone takes a slot in the process's clone
 gate before it reserves its push share. The gate charges each clone `fetch + push` against
-`budget − fetch`. The gate tracks clone concurrency. The target reserves `push` in its
+`budget − fetch`. The target reserves `push` in its
 `Admission` and the source reserves `fetch` in its own `Admission` for `/bundle`, including when
 both repositories share one process.
 

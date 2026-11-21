@@ -499,7 +499,7 @@ async function discardBody(req: Request, cap: number, deadlineMs: number): Promi
         seen += chunk.value.byteLength;
 
         if (seen > cap) {
-          await cancel();
+          void cancel();
 
           return;
         }

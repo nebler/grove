@@ -20,15 +20,12 @@ export const NEGOTIATION_BYTES = 8 << 20;
 // action timeout (RivetKit's default is 60 s), so gc itself has the rest.
 export const GC_WAIT_MS = 15_000;
 
-// A fetch whose pack nobody reads for this long is aborted, so that its share doesn't keep gc waiting.
-export const STREAM_IDLE_MS = 30_000;
-
 const REQUEST_WAIT_MS = 10_000;
 const DRAIN_DEADLINE_MS = 5_000;
 const FETCH_BODY_TIMEOUT_MS = 10_000;
 const PUSH_BODY_TIMEOUT_MS = 8 * 60_000;
 const PUSH_IDLE_TIMEOUT_MS = 30_000;
-const CLONE_IDLE_MARGIN_MS = 5_000;
+const CLONE_WAIT_MS = 25_000;
 
 export interface AdmissionOptions {
   requestWaitMs?: number;
@@ -95,7 +92,7 @@ export class Admission {
 
     this.budget = budgetBytes;
     this.requestWaitMs = opts.requestWaitMs ?? REQUEST_WAIT_MS;
-    this.cloneWaitMs = opts.cloneWaitMs ?? Math.max(0, STREAM_IDLE_MS - CLONE_IDLE_MARGIN_MS);
+    this.cloneWaitMs = opts.cloneWaitMs ?? CLONE_WAIT_MS;
     this.gcWaitMs = opts.gcWaitMs ?? GC_WAIT_MS;
     this.drainMs = opts.drainMs ?? DRAIN_DEADLINE_MS;
     this.fetchBodyMs = opts.fetchBodyMs ?? FETCH_BODY_TIMEOUT_MS;
