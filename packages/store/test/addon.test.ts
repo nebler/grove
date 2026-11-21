@@ -119,7 +119,7 @@ describe("napi's own errors, for an argument of the wrong type", () => {
 });
 
 describe("the core's limits for a push", () => {
-  test("are the per-file limit and count as given, what the meter has left, and 256 MiB of bases", () => {
+  test("are the per-file limit and count as given, what the meter has left, and 128 MiB of bases", () => {
     const meter = meterOf({ bytes: 1 << 30 });
 
     meter.charge("bytes", 100);
@@ -129,7 +129,7 @@ describe("the core's limits for a push", () => {
       maxObjectBytes: 32 << 20,
       maxObjects: 50_000,
       maxTotalBytes: (1 << 30) - 100,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 128 << 20,
     });
   });
 
@@ -139,7 +139,7 @@ describe("the core's limits for a push", () => {
       maxObjectBytes: Number.MAX_SAFE_INTEGER,
       maxObjects: 2 ** 32 - 1,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 128 << 20,
     });
   });
 });
@@ -153,7 +153,7 @@ describe("a store's limits past what the core takes", () => {
       maxObjectBytes: Number.MAX_SAFE_INTEGER,
       maxObjects: 2 ** 32 - 1,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 128 << 20,
     });
   });
 

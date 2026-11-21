@@ -10,7 +10,9 @@
 //! This file may panic: a panic here is the fuzzer's finding. The parsers may not.
 #![no_main]
 
-use grove_format::object::{Entry, encode_tree, entries, parse_commit, parse_tag, parse_tree};
+use grove_format::object::{
+    Entry, TagHead, encode_tree, entries, parse_commit, parse_tag, parse_tree, tag_head,
+};
 use grove_format::pktline::{self, Bound};
 use grove_format::{delta, zlib};
 use libfuzzer_sys::fuzz_target;
@@ -61,6 +63,14 @@ fuzz_target!(|input: &[u8]| {
         assert_eq!(inflated.data.len(), size);
         assert!(inflated.used <= data.len());
     }
+
+    // The start of a stream names a target only if the whole stream does, and a whole stream
+    // never asks for more.
+    if let Ok(TagHead::Target(id)) = tag_head(data, true) {
+        assert_eq!(tag_head(data, false), Ok(TagHead::Target(id)));
+    }
+
+    assert_ne!(tag_head(data, false), Ok(TagHead::More));
 });
 
 /// git's order of tree entries, as `base_name_compare` has it: by name, a directory's as if it

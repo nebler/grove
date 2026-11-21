@@ -257,8 +257,8 @@ describe("limits charged where bytes are read", () => {
     await assert.rejects(log(dbOf(sql, meterOf({ items: 10 })), "main", 1, 15), /over 10 pkt-lines, refs, tree entries or commits/);
   });
 
-  it("an entry a pack holds twice is held once as a delta base: two copies of 129 MiB fit 256 MiB", async () => {
-    const big = Buffer.alloc(129 << 20);
+  it("an entry a pack holds twice is held once as a delta base: two copies of 65 MiB fit 128 MiB", async () => {
+    const big = Buffer.alloc(65 << 20);
     const oid = hashObject("blob", big);
     const delta = Buffer.from([...varint(big.length), 1, 1, 120]);
     const twice = pack([blobEntry(big), blobEntry(big), [entryHead(7, delta.length), Buffer.from(oid, "hex"), deflateSync(delta)]]);
