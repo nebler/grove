@@ -369,6 +369,28 @@ impl Reader {
         &self.pack
     }
 
+    /// The capacities of the pack, index, queues and base bodies, for the host's collector.
+    pub(crate) fn bytes(&self) -> Option<usize> {
+        self.pack
+            .capacity()
+            .checked_add(
+                self.entries
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Indexed>())?,
+            )?
+            .checked_add(
+                self.ready
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<u32>())?,
+            )?
+            .checked_add(
+                self.lacked
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<ObjectId>())?,
+            )?
+            .checked_add(self.bases.bytes()?)
+    }
+
     /// The bytes this read has cost so far, as [`Limits::max_total_bytes`] counts them. A caller
     /// with a wider budget (the store's request meter) debits it.
     pub fn charged(&self) -> u64 {

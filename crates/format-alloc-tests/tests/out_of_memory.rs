@@ -570,6 +570,22 @@ fn the_first_pass_does_not_hold_the_deltas_instructions() {
     );
 }
 
+#[test]
+fn ingest_reports_the_body_of_a_base_it_keeps_until_its_delta_is_read() {
+    let base = vec![0; 1 << 20];
+    let (id, pack) = delta_on_zeros(base.len(), false);
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    assert_eq!(ingest.step(0).unwrap().next, Next::NeedBase(id));
+    let before = ingest.bytes().unwrap();
+    ingest.give_base(ObjectType::Blob, &base).unwrap();
+    let with_base = ingest.bytes().unwrap();
+
+    assert!(with_base >= before + base.len(), "{before} to {with_base}");
+    assert_eq!(ingest.step(usize::MAX).unwrap().next, Next::Done(1));
+    assert_eq!(ingest.bytes(), Some(0));
+}
+
 // A vector's first entry reserves room for four: one base lacked costs 80 bytes, not 20.
 #[cfg(target_pointer_width = "64")]
 #[test]

@@ -357,11 +357,32 @@ impl Ingest {
     }
 
     /// The length of the copy of the pack this read holds: 0 once the read has ended and the
-    /// reader is dropped. A binding tells its host's collector about it.
+    /// reader is dropped.
     pub fn pack_len(&self) -> usize {
         match &self.state {
             State::Reading { reader, .. } => reader.pack().len(),
             State::Ended { .. } => 0,
+        }
+    }
+
+    /// Heap bytes retained between calls, including the copy of the pack, index, queues, base
+    /// bodies and the object carried into the next batch. The base map's nodes are excluded.
+    /// Returns `None` if the sum exceeds the address space.
+    pub fn bytes(&self) -> Option<usize> {
+        match &self.state {
+            State::Reading { reader, held } => {
+                let bytes = reader.bytes()?;
+
+                if let Some(object) = held {
+                    bytes
+                        .checked_add(object.z.capacity())?
+                        .checked_add(object.arrival.kept().map_or(0, |d| d.z.capacity()))?
+                        .checked_add(object.content.data().map_or(0, <[u8]>::len))
+                } else {
+                    Some(bytes)
+                }
+            }
+            State::Ended { .. } => Some(0),
         }
     }
 

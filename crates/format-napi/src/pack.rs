@@ -39,8 +39,7 @@ pub struct PackIngest {
     /// reader, so that a reader thrown away still says what its read cost up to the call that
     /// threw it away. Set only while `state` is borrowed mutably.
     charged: Cell<u64>,
-    /// The bytes V8 has been told this object holds: the reader's copy of the pack, while it
-    /// has one. Set only while `state` is borrowed mutably.
+    /// The bytes V8 has been told this object holds. Set only while `state` is borrowed mutably.
     told: Cell<i64>,
 }
 
@@ -236,11 +235,11 @@ impl PackIngest {
     }
 
     /// Tells V8 how much this object holds now, by `state`, this object's, which the caller has
-    /// borrowed (the reader's copy of the pack, or nothing), beside what it was told before.
+    /// borrowed, beside what it was told before.
     fn tell(&self, env: Env, state: &State) -> Result<()> {
         let held = match state {
-            State::Open(ingest) => ingest.pack_len(),
-            State::Poisoned | State::Closed => 0,
+            State::Open(ingest) => ingest.bytes(),
+            State::Poisoned | State::Closed => Some(0),
         };
         let bad = || {
             thrown(
@@ -250,7 +249,9 @@ impl PackIngest {
                 },
             )
         };
-        let held = i64::try_from(held).map_err(|_| bad())?;
+        let held = held
+            .and_then(|held| i64::try_from(held).ok())
+            .ok_or_else(bad)?;
         let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
 
         if change != 0 {
