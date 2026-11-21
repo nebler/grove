@@ -22,6 +22,8 @@ pub(super) fn check_len(kind: Special, len: u64) -> Result<(), FsckError> {
     }
 }
 
+const EOF_AS_SIGNED_CHAR: u8 = 0xff;
+
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn is_space(c: u8) -> bool {
@@ -41,7 +43,7 @@ enum Char {
 struct Source<'a> {
     blob: &'a [u8],
     rest: &'a [u8],
-    eof: bool,
+    returned_eof: bool,
     char: Char,
 }
 
@@ -50,7 +52,7 @@ impl<'a> Source<'a> {
         Self {
             blob,
             rest: blob,
-            eof: false,
+            returned_eof: false,
             char,
         }
     }
@@ -58,16 +60,16 @@ impl<'a> Source<'a> {
     fn next(&mut self) -> u8 {
         let (c, rest) = match (self.rest, self.char) {
             ([b'\r', b'\n', rest @ ..], Char::Signed | Char::Unsigned) => (b'\n', rest),
-            ([b'\r', 0xff, rest @ ..], Char::Signed) => (b'\r', rest),
-            ([0xff, rest @ ..], Char::Signed) => {
-                self.eof = true;
+            ([b'\r', EOF_AS_SIGNED_CHAR, rest @ ..], Char::Signed) => (b'\r', rest),
+            ([EOF_AS_SIGNED_CHAR, rest @ ..], Char::Signed) => {
+                self.returned_eof = true;
                 self.rest = rest;
 
                 return b'\n';
             }
             ([c, rest @ ..], Char::Signed | Char::Unsigned) => (*c, rest),
             ([], Char::Signed | Char::Unsigned) => {
-                self.eof = true;
+                self.returned_eof = true;
 
                 return b'\n';
             }
@@ -104,7 +106,7 @@ pub(super) fn check_gitmodules(blob: &[u8]) -> Result<(), FsckError> {
 
     read_config(blob, Char::Unsigned, &mut value)?;
 
-    if blob.contains(&0xff) {
+    if blob.contains(&EOF_AS_SIGNED_CHAR) {
         read_config(blob, Char::Signed, &mut value)?;
     }
 
@@ -135,7 +137,7 @@ fn read_config(blob: &[u8], char: Char, value: &mut Vec<u8>) -> Result<(), FsckE
         let c = s.next();
 
         if c == b'\n' {
-            if s.eof {
+            if s.returned_eof {
                 return Ok(());
             }
 
@@ -219,7 +221,7 @@ fn key_value(
 
         c = s.next();
 
-        if s.eof || !is_key_char(c) {
+        if s.returned_eof || !is_key_char(c) {
             break;
         }
     }
@@ -328,68 +330,82 @@ fn parse_value(s: &mut Source<'_>, mut value: Option<&mut Vec<u8>>) -> Result<bo
     }
 }
 
-struct SectionName {
-    prefix: Option<usize>,
-    empty: bool,
-    named: bool,
-    dots: Option<u8>,
+enum SectionName {
+    ReadingPrefix(usize),
+    NotASubmodule,
+    Submodule(Option<SubmoduleName>),
+}
+
+#[derive(Clone, Copy)]
+struct SubmoduleName {
+    segment: Segment,
     climbs: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Segment {
+    Empty,
+    Dot,
+    DotDot,
+    Other,
 }
 
 impl SectionName {
     const SUBMODULE: &'static [u8] = b"submodule.";
 
     fn new() -> Self {
-        Self {
-            prefix: Some(0),
-            empty: true,
-            named: false,
-            dots: Some(0),
-            climbs: false,
-        }
+        Self::ReadingPrefix(0)
     }
 
     fn push(&mut self, c: u8) {
-        self.empty = false;
-
-        match self.prefix {
-            Some(matched) if matched < Self::SUBMODULE.len() => {
-                self.prefix = if Self::SUBMODULE.get(matched) == Some(&c) {
-                    matched.checked_add(1)
-                } else {
-                    None
+        match self {
+            Self::ReadingPrefix(matched) => {
+                *self = match matched.checked_add(1) {
+                    Some(next) if Self::SUBMODULE.get(*matched) == Some(&c) => {
+                        if next == Self::SUBMODULE.len() {
+                            Self::Submodule(None)
+                        } else {
+                            Self::ReadingPrefix(next)
+                        }
+                    }
+                    Some(_) | None => Self::NotASubmodule,
                 };
             }
-            Some(_) => self.name_byte(c),
-            None => {}
-        }
-    }
-
-    fn name_byte(&mut self, c: u8) {
-        self.named = true;
-
-        if c == b'/' || c == b'\\' {
-            self.climbs |= self.dots == Some(2);
-            self.dots = Some(0);
-        } else if c == b'.' {
-            self.dots = self.dots.and_then(|n| n.checked_add(1)).filter(|&n| n <= 3);
-        } else {
-            self.dots = None;
+            Self::NotASubmodule => {}
+            Self::Submodule(name) => name
+                .get_or_insert(SubmoduleName {
+                    segment: Segment::Empty,
+                    climbs: false,
+                })
+                .push(c),
         }
     }
 
     fn section(&self, offset: usize) -> Option<Section> {
-        if self.empty {
-            return None;
+        match self {
+            Self::ReadingPrefix(0) => None,
+            Self::ReadingPrefix(_) | Self::NotASubmodule => Some(Section::Other),
+            Self::Submodule(name) => Some(Section::Submodule {
+                offset,
+                good: name.is_some_and(|n| !n.climbs && n.segment != Segment::DotDot),
+            }),
+        }
+    }
+}
+
+impl SubmoduleName {
+    fn push(&mut self, c: u8) {
+        if c == b'/' || c == b'\\' {
+            self.climbs |= self.segment == Segment::DotDot;
+            self.segment = Segment::Empty;
+            return;
         }
 
-        Some(match self.prefix {
-            Some(matched) if matched == Self::SUBMODULE.len() => Section::Submodule {
-                offset,
-                good: self.named && !self.climbs && self.dots != Some(2),
-            },
-            Some(_) | None => Section::Other,
-        })
+        self.segment = match (self.segment, c) {
+            (Segment::Empty, b'.') => Segment::Dot,
+            (Segment::Dot, b'.') => Segment::DotDot,
+            (Segment::Empty | Segment::Dot | Segment::DotDot | Segment::Other, _) => Segment::Other,
+        };
     }
 }
 
@@ -399,7 +415,7 @@ fn section_header(s: &mut Source<'_>, offset: usize) -> Option<Section> {
     loop {
         let mut c = s.next();
 
-        if s.eof {
+        if s.returned_eof {
             return None;
         }
 
