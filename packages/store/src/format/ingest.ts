@@ -34,7 +34,7 @@ export const BASE_BYTES = 256 << 20;
  * What a step of the reading costs at most, its objects' bytes kept and inflated (or one object):
  * 8 MiB, the size at which receive.ts cuts its transactions (BATCH_BYTES).
  */
-const STEP_BYTES = 8 << 20;
+export const STEP_BYTES = 8 << 20;
 
 /**
  * The core's limits for a read with the store's `limits` and `meter`: the per-file limit and the

@@ -28,7 +28,11 @@ export type { GcResult } from "./gc.js";
 
 export type { TreeEntry, ObjectType } from "./format/objects.js";
 
-export { ConflictError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
+export {
+  Admission, type AdmissionKind, type AdmissionOptions, CLONE_WAIT_MS, GC_WAIT_MS, REQUEST_WAIT_MS, type Release, worstCase,
+} from "./admission.js";
+
+export { ConflictError, BusyError, InputError, LimitError, NotFoundError, ReadOnlyError } from "./errors.js";
 
 export { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
 

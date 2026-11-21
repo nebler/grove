@@ -1,5 +1,5 @@
 // Holds streamed request bytes until the pack reader can take them as one buffer.
-const MAX_RESERVATION = 64 << 20;
+export const MAX_RESERVATION = 64 << 20;
 
 export class BodyBytes {
   readonly #buffer: ArrayBuffer | undefined;

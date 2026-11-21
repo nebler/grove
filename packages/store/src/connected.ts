@@ -22,7 +22,7 @@ export type { Want };
 
 // The most a push keeps in memory of its own commits', trees' and tags' bodies for its check.
 // expressjs/express's are about 15 MiB.
-const PUSHED_BODY_BYTES = 64 << 20;
+export const PUSHED_BODY_BYTES = 64 << 20;
 
 /**
  * A push's own objects, as its pack was read: each one's type, and the body of each commit, tree

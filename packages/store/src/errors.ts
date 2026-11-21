@@ -3,6 +3,12 @@
 /** Over one of the store's limits (`Limits`). No ref moved; what a push stored before the limit stays in quarantine until a gc deletes it. */
 export class LimitError extends Error {}
 
+export class BusyError extends LimitError {
+  constructor(message = "server busy, try again") {
+    super(message);
+  }
+}
+
 /** A ref wasn't where the caller expected it: someone else moved it first. */
 export class ConflictError extends Error {
   constructor(
