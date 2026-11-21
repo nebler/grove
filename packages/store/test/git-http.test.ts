@@ -152,8 +152,16 @@ describe("gitHttp, with git as the client", () => {
       const expected = refs.sort((a, b) => a.name < b.name ? -1 : 1).map((r) => pkt(`${nested} ${r.name} peeled:${peeled}\n`));
 
       assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.concat([...expected, FLUSH]));
-      assert.ok(tagQueries <= 5, `ran ${tagQueries} object queries`);
+      assert.equal(tagQueries, 3, "one object query per depth, including the peeled target");
       assert.ok(meter.left("bytes") > 31 << 10);
+
+      // A batch of possible tags can be bigger than the remaining meter, while the actual tags fit.
+      const candidates = [nested, ...Array.from({ length: 16 }, (_, i) => i.toString(16).padStart(40, "0"))];
+      const small = new Meter({ bytes: 1024, items: 100, reach: 0 });
+
+      tagQueries = 0;
+      assert.deepEqual(await measured.peelMany(candidates, small), new Map([[nested, peeled]]));
+      assert.equal(tagQueries, 4, "only the first batch needs a second query for its prefixes");
     } finally {
       git.remove();
     }

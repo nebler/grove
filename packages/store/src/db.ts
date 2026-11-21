@@ -119,8 +119,11 @@ export class Db {
     const outputBytes = 64; // Both header lines of any valid tag fit in one zlib chunk.
     const inputBytes = 256;
 
-    const items = await this.#sql.execute<{ oid: string; size: number; stored: number }>(`SELECT oid, size, length(z) AS stored FROM objects
-      WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`, ...oids);
+    // The inline prefixes together must fit before SQLite returns their bodies.
+    const inline = this.meter.left("bytes") >= inputBytes * oids.length;
+    const items = await this.#sql.execute<{ oid: string; size: number; stored: number; zh: string | null }>(`SELECT oid, size, length(z) AS stored,
+      CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS zh FROM objects
+      WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)`, Number(inline), inputBytes, ...oids);
 
     const targets = new Map<string, string | null>();
     const later: typeof items = [];
@@ -130,15 +133,14 @@ export class Db {
 
     for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));
 
-    if (!items.length) return targets;
-
-    const heads = await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
-      FROM objects WHERE oid IN (${marks(items.length)})`, inputBytes, ...items.map((item) => item.oid));
+    const deferred = items.filter((item) => item.zh === null);
+    const heads = deferred.length ? await this.#sql.execute<{ oid: string; zh: string }>(`SELECT oid, hex(substr(z, 1, ?)) AS zh
+      FROM objects WHERE oid IN (${marks(deferred.length)})`, inputBytes, ...deferred.map((item) => item.oid)) : [];
 
     const byId = new Map(heads.map((head) => [head.oid, head.zh]));
 
     for (const item of items) {
-      const head = byId.get(item.oid);
+      const head = item.zh ?? byId.get(item.oid);
       const partial = item.stored > inputBytes;
       const data = head === undefined ? undefined : Buffer.from(head, "hex");
       const prefix = !data ? Buffer.alloc(0)
