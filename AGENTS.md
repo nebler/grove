@@ -58,14 +58,16 @@ JavaScript can run during a method of a kept value (a setter on `Object.prototyp
 ## Tests
 
 - A test's name is a sentence saying what holds. A test is short enough to read in one screen.
-- Every claim in a module's doc comment has a test that fails if the claim is false.
+- Every guarantee docs/design.md states has a test that fails if the guarantee is false.
 - A test's expected value is written out or comes from git, never computed by the code under test or by a copy of its logic.
 - Compare whole values, not one field of them.
 - A bug found in review gets its test before its fix.
 
 ## Comments
 
-Say why, not what, in full sentences. Each module opens with a short description of the format it reads or the job it does. No commented-out code.
+None. A name, a type, a small function or a test's name says what the code does. A reason the code cannot say (why an order of steps is crash-safe, why a limit has its value, what a platform does) goes in [docs/design.md](docs/design.md), in a sentence or two, beside the guarantee it explains.
+
+The only comment lines are the ones the build requires: a `// SAFETY:` line where the lint asks for one on a type assertion, and the `reason` of a Rust `#[expect(...)]`. If code needs a comment to be understood, change the code: rename, split the function, give the value a type.
 
 ## Don't
 
