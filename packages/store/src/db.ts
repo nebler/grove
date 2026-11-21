@@ -125,7 +125,10 @@ export class Db {
     const targets = new Map<string, string | null>();
     const later: typeof items = [];
 
-    for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), Math.min(item.size, outputBytes)));
+    // A complete small tag can use the sync inflater, whose entire output fits this charge.
+    const small = (item: { size: number; stored: number }) => item.size <= inputBytes && item.stored <= inputBytes;
+
+    for (const item of items) this.meter.charge("bytes", Math.max(Math.min(item.stored, inputBytes), small(item) ? item.size : Math.min(item.size, outputBytes)));
 
     if (!items.length) return targets;
 
@@ -137,7 +140,10 @@ export class Db {
     for (const item of items) {
       const head = byId.get(item.oid);
       const partial = item.stored > inputBytes;
-      const prefix = head === undefined ? Buffer.alloc(0) : await inflatePrefix(Buffer.from(head, "hex"), outputBytes, partial);
+      const data = head === undefined ? undefined : Buffer.from(head, "hex");
+      const prefix = !data ? Buffer.alloc(0)
+        : small(item) ? decompress(data, item.size).subarray(0, outputBytes)
+        : await inflatePrefix(data, outputBytes, partial);
       const target = tagTarget(prefix);
 
       targets.set(item.oid, target);
