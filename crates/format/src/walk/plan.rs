@@ -384,7 +384,7 @@ impl Plan {
         let mut order = Vec::new();
 
         budget.reserve_exact(&mut order, list.len())?;
-        place_all(
+        order_each_base_before_its_deltas(
             &mut budget,
             &bases,
             &mut depths,
@@ -525,7 +525,7 @@ fn cut_chains(
     Ok(())
 }
 
-fn place_all(
+fn order_each_base_before_its_deltas(
     budget: &mut Budget,
     bases: &[PackedBase],
     placed: &mut [u8],
