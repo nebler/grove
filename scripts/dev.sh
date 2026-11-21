@@ -46,5 +46,4 @@ case "$CMD" in
       echo $NAME up $WHERE" ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;
-  *) echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]" >&2; exit 2 ;;
 esac

@@ -2,9 +2,16 @@ import fs from "node:fs";
 
 const [file, rowsArg = "25"] = process.argv.slice(2);
 
-if (!file || file === "-h" || file === "--help") {
-  console.error("usage: node scripts/perf/cpuprofile.mjs <file.cpuprofile> [rows]");
-  process.exit(file ? 0 : 2);
+const USAGE = "usage: node scripts/perf/cpuprofile.mjs <file.cpuprofile> [rows]";
+
+if (file === "-h" || file === "--help") {
+  console.log(USAGE);
+  process.exit(0);
+}
+
+if (!file) {
+  console.error(USAGE);
+  process.exit(2);
 }
 
 const rows = Number(rowsArg);

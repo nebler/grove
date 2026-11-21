@@ -551,7 +551,8 @@ a storage redesign.
 - **Baseline:** `git http-backend` 2.39.5 as a CGI behind lighttpd 1.4.69, in a Podman container
   (`grove-perf-git`, same 1500 MiB limit, 127.0.0.1 only), with `receive.fsckObjects=true` and
   `transfer.fsckObjects=true`. lighttpd buffers a push's body before the CGI starts (git sends it
-  chunked; a CGI needs its length), and streams responses.
+  chunked; a CGI needs its length), allows up to 1 GiB (`server.max-request-size = 1048576`, in
+  KiB), and streams responses.
 - **Client:** the host's git 2.53.0 for both, over HTTP on 127.0.0.1.
 - **Repository:** expressjs/express, `master` (6,186 commits, 3,916 on the first-parent line, 485
   merges; 32,576 objects; pack 9.9 MiB), from the bare clone `/root/grove-work/express`.
