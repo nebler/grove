@@ -516,9 +516,8 @@ impl Select {
         }
     }
 
-    /// The start of a round, as `walkCommits`'s loop starts one: the wants' ranks not had nor
-    /// met, each once; the client's, unless the wants' walk has ended with nothing to send;
-    /// and the round reads what neither has read (expanded first, in a clone).
+    /// Starts a round for each remaining history. A clone expands commit IDs first so it
+    /// can read heads and ancestors in batches.
     fn begin_round(&mut self) -> Result<(), WalkError> {
         let (g, h) = (&mut self.graph, &mut self.history);
 
@@ -916,8 +915,8 @@ impl History {
         Ok(())
     }
 
-    /// The end of a round, as `walkCommits` ends one: true where the cutoff ends the walk;
-    /// else the client's commits' parents are marked had, then the wants' ranks met.
+    /// Applies the time cutoff. If the walk continues, it marks the client's parents before
+    /// the wants so shared history stays out of the pack.
     fn finish_round(&mut self, g: &mut Graph) -> Result<bool, WalkError> {
         // Only the client's walk is left, and it is older than anything to be sent: an older
         // commit cannot reach a newer one unless the times lie, and stopping only leaves fewer

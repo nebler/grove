@@ -15,9 +15,9 @@
 //! driver pages refs until it finds all targets, then reads missing targets' history in
 //! batches. It charges each batch's stored objects to the reach meter in query order and
 //! answers with the bodies in the same order. After the first object that does not fit, it
-//! answers [`Found::Spent`] and stops charging. When a target is found, the walk finishes
-//! handing out its current level. Those answers are taken without following their links,
-//! so both walks of a fetch share the same budget regardless of batch size.
+//! answers [`Found::Spent`] and stops charging. When all targets are found, the walk
+//! finishes handing out its current level. It takes those answers without following their
+//! links so the next walk sees the remaining reach budget after the same level.
 //!
 //! [`Scope::Everything`] walks every reachable link for garbage collection. It follows
 //! directories by their mode bits and follows a tag's target regardless of the declared
