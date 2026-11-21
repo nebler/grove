@@ -17,7 +17,7 @@
 //   1. GET info/refs?service=git-receive-pack: every ref, and our capabilities.
 //   2. POST git-receive-pack: the ref commands, then the pack. `repo.receive` stores the pack
 //      and moves the refs (receive.ts); the answer is git's report-status.
-import { MAX_STATUS_BYTES, NEGOTIATION_BYTES } from "./limits.js";
+import { MAX_STATUS_BYTES, NEGOTIATION_BYTES, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
 import { type Release, worstCase } from "./admission.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
@@ -125,7 +125,7 @@ async function fetchPack(repo: GitHttpRepository, request: Request, defaultBranc
   const admission = repo.admission;
 
   if (!admission) {
-    const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
+    const { body, tooLarge } = await readBody(request, { maxBytes: NEGOTIATION_BYTES, plainOverflow: "cancel" });
 
     if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
 
@@ -143,7 +143,7 @@ async function fetchPack(repo: GitHttpRepository, request: Request, defaultBranc
   let handedOff = false;
 
   try {
-    const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false, { totalMs: admission.fetchBodyMs });
+    const { body, tooLarge } = await readBody(request, { maxBytes: NEGOTIATION_BYTES, plainOverflow: "cancel", deadline: { totalMs: admission.fetchBodyMs } });
 
     if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
 
@@ -179,7 +179,7 @@ export async function uploadPack(
     if (e instanceof InputError && "code" in e && (e.code === "request.unknown_command" || e.code === "request.no_command")) return text(e.message, 400);
 
     // The message may echo what the client sent: a short prefix of it is enough.
-    if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message.slice(0, 1000)}\n`), UPLOAD_RESULT);
+    if (e instanceof InputError || e instanceof LimitError) return bytes(pkt(`ERR upload-pack: ${e.message.slice(0, UPLOAD_ERROR_CHARS)}\n`), UPLOAD_RESULT);
 
     throw e;
   }
@@ -282,7 +282,7 @@ async function* sidebandPack(pack: PackStream, packet: number): AsyncGenerator<B
     buf.push(chunk);
     size += chunk.length;
 
-    if (size >= 1 << 20) {
+    if (size >= SIDEBAND_BATCH_BYTES) {
       yield* sideband(1, Buffer.concat(buf), packet);
       buf = [];
       size = 0;
@@ -330,7 +330,7 @@ const BUSY_MESSAGE = "server busy, try again";
 
 async function receivePackBody(repo: GitHttpRepository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
   const meter = pushMeter();
-  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true, deadline);
+  const { body, tooLarge } = await readBody(request, { maxBytes: repo.limits.maxPushBytes, plainOverflow: "drain", deadline });
   let pushed;
 
   try {
@@ -383,25 +383,45 @@ async function receivePack(repo: GitHttpRepository, request: Request): Promise<G
 const NOT_UTF8 = "ref name is not UTF-8";
 
 
-const statusReason = (text: string) => text.slice(0, 4096).replace(/[\r\n]/g, " ");
+const statusReason = (text: string) => text.slice(0, STATUS_REASON_CHARS).replace(/[\r\n]/g, " ");
 
-/** Git matches a status by its ref name, so only the reason can be shortened. */
-function refStatus(name: Uint8Array, reason?: string): Buffer {
+const CR = 0x0d;
+const LF = 0x0a;
+const QUESTION_MARK = 0x3f;
+const UTF8_CONTINUATION_MASK = 0xc0;
+const UTF8_CONTINUATION_BITS = 0x80;
+
+const REF_OK = Buffer.from("ok ");
+const REF_NG = Buffer.from("ng ");
+const STATUS_SPACE = Buffer.from(" ");
+const STATUS_EOL = Buffer.from("\n");
+const REF_NG_FRAMING_BYTES = REF_NG.length + STATUS_SPACE.length + STATUS_EOL.length;
+
+function safeStatusName(name: Uint8Array): Buffer {
   const safe = Buffer.from(name);
 
-  for (const [i, byte] of safe.entries()) if (byte === 13 || byte === 10) safe[i] = 63;
+  for (const [offset, byte] of safe.entries()) if (byte === CR || byte === LF) safe[offset] = QUESTION_MARK;
 
-  if (reason === undefined) return pkt(Buffer.concat([Buffer.from("ok "), safe, Buffer.from("\n")]));
+  return safe;
+}
 
-  // The largest command leaves 65,437 bytes for the name after its length and two ids with
-  // spaces. A 65,516-byte status with "ng ", a space and a newline still has 74 reason bytes.
-  // Never below zero: a negative end would cut the reason from its other side.
-  const detail = Buffer.from(statusReason(reason));
-  let end = Math.max(0, Math.min(detail.length, MAX_STATUS_BYTES - safe.length - 5));
+function truncateUtf8(bytes: Buffer, maxBytes: number): Buffer {
+  let end = Math.max(0, Math.min(bytes.length, maxBytes));
 
-  while (end > 0 && ((detail[end] ?? 0) & 0xc0) === 0x80) end--;
+  while (end > 0 && ((bytes[end] ?? 0) & UTF8_CONTINUATION_MASK) === UTF8_CONTINUATION_BITS) end--;
 
-  return pkt(Buffer.concat([Buffer.from("ng "), safe, Buffer.from(" "), detail.subarray(0, end), Buffer.from("\n")]));
+  return bytes.subarray(0, end);
+}
+
+function refStatus(name: Uint8Array, reason?: string): Buffer {
+  const safeName = safeStatusName(name);
+
+  if (reason === undefined) return pkt(Buffer.concat([REF_OK, safeName, STATUS_EOL]));
+
+  const reasonBytes = MAX_STATUS_BYTES - safeName.length - REF_NG_FRAMING_BYTES;
+  const detail = truncateUtf8(Buffer.from(statusReason(reason)), reasonBytes);
+
+  return pkt(Buffer.concat([REF_NG, safeName, STATUS_SPACE, detail, STATUS_EOL]));
 }
 
 /** Git's report-status uses one pkt-line for the unpack result and one for each ref. */

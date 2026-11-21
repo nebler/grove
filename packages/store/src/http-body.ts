@@ -15,7 +15,7 @@ export interface BodyDeadline {
   idleMs?: number;
 }
 
-async function* timedBody(
+async function* readRequestChunks(
   body: ReadableStream<Uint8Array>, deadline: BodyDeadline | undefined, signal?: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
   const reader = body.getReader();
@@ -62,45 +62,51 @@ async function readBefore(reader: ReadableStreamDefaultReader<Uint8Array>, waitM
   }).finally(() => clearTimeout(timer));
 }
 
+interface BodyReadOptions {
+  maxBytes: number;
+  plainOverflow: "cancel" | "drain";
+  deadline?: BodyDeadline | undefined;
+}
+
 /**
  * Reads a request body, holding at most `max` bytes of it, compressed or gunzipped. A push's
  * plain body over `max` is read on and dropped (`drain`) up to twice the limit, so that git gets
  * our refusal and reports it instead of a broken connection. Past that, or for a fetch, the rest
  * is cancelled.
  */
-export async function readBody(req: Request, max: number, drain: boolean, deadline?: BodyDeadline): Promise<Body> {
-  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max, deadline);
+export async function readBody(req: Request, { maxBytes, plainOverflow, deadline }: BodyReadOptions): Promise<Body> {
+  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, maxBytes, deadline);
 
-  const parts = new BodyBytes(max);
-  let n = 0;
+  const parts = new BodyBytes(maxBytes);
+  let receivedBytes = 0;
   let tooLarge = false;
-  const src = req.body ? (deadline ? timedBody(req.body, deadline) : req.body) : [];
+  const src = req.body ? (deadline ? readRequestChunks(req.body, deadline) : req.body) : [];
 
   for await (const chunk of src) {
-    n += chunk.length;
+    receivedBytes += chunk.length;
 
     // What fits is kept even when the body is too large: a push's commands come first, so the
     // refusal can still name its refs.
     if (!tooLarge) {
-      const fit = Math.min(chunk.length, max - (n - chunk.length));
+      const fit = Math.min(chunk.length, maxBytes - (receivedBytes - chunk.length));
 
       parts.append(chunk.subarray(0, fit));
       tooLarge = fit < chunk.length;
     }
 
-    if (tooLarge && (!drain || n > 2 * max)) break;
+    if (tooLarge && (plainOverflow === "cancel" || receivedBytes > 2 * maxBytes)) break;
   }
 
   return { body: parts.bytes(), tooLarge };
 }
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
-async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): Promise<Body> {
+async function gunzipBody(req: Request, maxBytes: number, deadline?: BodyDeadline): Promise<Body> {
   if (!req.body) throw new InputError("the body isn't gzip: it is empty");
 
-  const parts = new BodyBytes(max);
+  const parts = new BodyBytes(maxBytes);
   const cancelInput = new AbortController();
-  const chunks = timedBody(req.body, deadline, cancelInput.signal);
+  const chunks = readRequestChunks(req.body, deadline, cancelInput.signal);
   let compressedBytes = 0;
   let inflatedBytes = 0;
   let inflatedOverLimit = false;
@@ -112,7 +118,7 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
 
       if (next.done) return undefined;
 
-      const fit = Math.min(next.value.length, max - compressedBytes);
+      const fit = Math.min(next.value.length, maxBytes - compressedBytes);
 
       compressedBytes += next.value.length;
 
@@ -133,7 +139,7 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
           if (!inflatedOverLimit) cancelInput.abort();
         }, { once: true });
 
-        while (!inflatedOverLimit && compressedBytes <= max) {
+        while (!inflatedOverLimit && compressedBytes <= maxBytes) {
           reading = readCompressed();
 
           const chunk = await reading;
@@ -146,7 +152,7 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
       createGunzip(),
       async (gunzipped: AsyncIterable<Buffer>) => {
         for await (const chunk of gunzipped) {
-          const fit = Math.min(chunk.length, max - inflatedBytes);
+          const fit = Math.min(chunk.length, maxBytes - inflatedBytes);
 
           inflatedBytes += chunk.length;
 
@@ -165,8 +171,8 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
     if (inflatedOverLimit) {
       await reading;
 
-      while (compressedBytes <= max && await readCompressed() !== undefined) {}
-    } else if (compressedBytes <= max) {
+      while (compressedBytes <= maxBytes && await readCompressed() !== undefined) {}
+    } else if (compressedBytes <= maxBytes) {
       throw new InputError(`the body isn't gzip: ${error instanceof Error ? error.message : String(error)}`);
     }
   } finally {
@@ -174,7 +180,7 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
     await chunks.return(undefined);
   }
 
-  return { body: parts.bytes(), tooLarge: inflatedOverLimit || compressedBytes > max };
+  return { body: parts.bytes(), tooLarge: inflatedOverLimit || compressedBytes > maxBytes };
 }
 
 export async function discardBody(req: Request, cap: number, deadlineMs: number): Promise<void> {

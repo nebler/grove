@@ -48,3 +48,6 @@ export const MAX_STATUS_BYTES = 65516;
 export const ZLIB_CHUNK_BYTES = 1 << 20;
 export const TAG_COMPRESSED_PREFIX_BYTES = 256;
 export const TAG_INFLATED_HEADER_BYTES = 64;
+export const STATUS_REASON_CHARS = 4096;
+export const UPLOAD_ERROR_CHARS = 1000;
+export const SIDEBAND_BATCH_BYTES = 1 << 20;
