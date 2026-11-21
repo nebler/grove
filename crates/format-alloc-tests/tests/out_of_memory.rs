@@ -100,6 +100,73 @@ fn delta_on_zeros(size: usize, with_blob: bool) -> (ObjectId, Vec<u8>) {
     (id, pack)
 }
 
+#[test]
+fn a_delta_chain_releases_the_parent_before_copying_the_child() {
+    let base = vec![0; 1 << 20];
+    let child = [&base[..], b"y"].concat();
+    let base_id = hash(ObjectType::Blob, &base);
+    let child_id = hash(ObjectType::Blob, &child);
+    let delta = |size| {
+        let mut delta = [varint(size), varint(base.len() + 1), vec![0x80]].concat();
+
+        for k in 1..16u8 {
+            delta.extend([0x84, k]);
+        }
+
+        delta.extend([1, b'y']);
+        delta
+    };
+    let first = delta(base.len());
+    let second = delta(child.len());
+    let (base_z, first_z, second_z) = (
+        deflate(&base).unwrap(),
+        deflate(&first).unwrap(),
+        deflate(&second).unwrap(),
+    );
+    let pack = write_pack(
+        &[
+            PackEntry::Whole {
+                id: base_id,
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &base_z,
+            },
+            PackEntry::Delta {
+                id: child_id,
+                base: base_id,
+                size: first.len(),
+                z: &first_z,
+            },
+            PackEntry::Delta {
+                id: child_id,
+                base: child_id,
+                size: second.len(),
+                z: &second_z,
+            },
+        ],
+        false,
+    );
+    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+
+    assert!(matches!(reader.next(), Ok(Step::Object(_))));
+    let (step, count) = counting(|| reader.next());
+    assert!(matches!(step, Ok(Step::Object(o)) if o.data == child));
+    assert!(count.peak < (1 << 20) + (128 << 10), "{count:?}");
+
+    let max = child.len();
+    let mut reader = Reader::new(
+        &pack,
+        Limits {
+            max_base_bytes: max,
+            ..NO_LIMITS
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(reader.next(), Ok(Step::Object(_))));
+    assert!(matches!(reader.next(), Err(ReadError::BasesTooLarge { max: got, .. }) if got == max));
+}
+
 /// A git varint, 7 bits a byte, lowest first.
 fn varint(mut n: usize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -558,6 +625,34 @@ fn the_first_pass_allocates_nothing_the_size_of_a_whole_entrys_object() {
     );
 }
 
+// The first pass needs two size varints, even when the instructions fill several MiB.
+#[test]
+fn the_first_pass_does_not_hold_the_deltas_instructions() {
+    let (_, pack, _) = delta_inserting(b"", 0, &vec![b'x'; 3 << 20]);
+    let (reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+
+    assert!(
+        count.peak - reader.pack().len() < 128 << 10,
+        "allocated beside the pack: {count:?}"
+    );
+}
+
+#[test]
+fn ingest_reports_the_body_of_a_base_it_keeps_until_its_delta_is_read() {
+    let base = vec![0; 1 << 20];
+    let (id, pack) = delta_on_zeros(base.len(), false);
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+
+    assert_eq!(ingest.step(0).unwrap().next, Next::NeedBase(id));
+    let before = ingest.bytes().unwrap();
+    ingest.give_base(ObjectType::Blob, &base).unwrap();
+    let with_base = ingest.bytes().unwrap();
+
+    assert!(with_base >= before + base.len(), "{before} to {with_base}");
+    assert_eq!(ingest.step(usize::MAX).unwrap().next, Next::Done(1));
+    assert_eq!(ingest.bytes(), Some(0));
+}
+
 // A vector's first entry reserves room for four: one base lacked costs 80 bytes, not 20.
 #[cfg(target_pointer_width = "64")]
 #[test]
@@ -873,6 +968,33 @@ fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so(
 }
 
 #[test]
+fn an_ingested_blob_without_deltas_does_not_hold_its_inflated_body() {
+    let data = vec![0; 32 << 20];
+    let z = deflate(&data).unwrap();
+    let id = hash(ObjectType::Blob, &data);
+    let pack = write_pack(
+        &[PackEntry::Whole {
+            id,
+            kind: ObjectType::Blob,
+            size: data.len(),
+            z: &z,
+        }],
+        true,
+    );
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+    let (batch, count) = counting(|| ingest.step(usize::MAX).unwrap());
+    let [object] = &batch.objects[..] else {
+        panic!("expected one blob")
+    };
+
+    assert_eq!(
+        (object.id, object.size, &object.z, &object.content),
+        (id, data.len(), &z, &pack::Content::Blob)
+    );
+    assert!(count.peak < 128 << 10, "{count:?}");
+}
+
+#[test]
 fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
     // On an empty base, 1 MiB inserted: a delta of more than 1 MiB, its stream larger still.
     let (made, pack, delta_z) = delta_inserting(b"", 0, &incompressible(1 << 20));
@@ -880,7 +1002,7 @@ fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
 
     assert_eq!(ingest.step(0).map(|b| b.objects.len()), Ok(1));
 
-    // Inflating the delta takes its size and a byte, and its result 1 MiB: the stream, a
+    // Inflating the delta takes its size, and its result 1 MiB: the stream, a
     // little larger than the delta, is the first allocation this large.
     let step = refusing(delta_z, 0, || ingest.step(0));
 
@@ -918,7 +1040,7 @@ fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
 }
 
 #[test]
-fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
+fn a_whole_commits_body_is_allocated_once() {
     // A commit of 1 MiB of noise: its stream is larger still.
     let data = incompressible(1 << 20);
     let z = deflate(&data).unwrap();
@@ -934,17 +1056,10 @@ fn a_commits_bytes_it_cannot_copy_to_their_own_size_are_out_of_memory() {
     );
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
 
-    // Let through the commit's inflating (its size and a byte) and the copy of its stream;
-    // refuse the copy of its bytes to an allocation of their own size.
-    let step = refusing(data.len(), 2, || ingest.step(usize::MAX));
+    // Only the body and the stored stream need allocations of 1 MiB or more.
+    let step = refusing(data.len(), 2, || ingest.step(usize::MAX)).unwrap();
 
-    assert_eq!(
-        step,
-        Err(IngestError::OutOfMemory {
-            size: data.len(),
-            id
-        })
-    );
+    assert_eq!(step.objects[0].content, pack::Content::Commit(data));
 }
 
 #[test]

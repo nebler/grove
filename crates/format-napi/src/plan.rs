@@ -4,9 +4,10 @@
 //! it allocates). It is made only by a finished selection's `plan`, which it takes: it has no
 //! constructor, and `new` of its class throws.
 
-use super::bytes::{bytes, copied, read};
+use super::bytes::read;
 use super::errors::{Fault, thrown, unwound};
-use super::select::{Called, Kept, Refusal, SelectWalk, Selecting, State, Walk, guarded};
+use super::kept::{Called, Held, Kept, Refusal, State, refusing};
+use super::select::{SelectWalk, Selecting};
 use super::values::{js_number, js_size, key, size};
 use super::walk::{ID_HEX, hex_of};
 use grove_format::object::ObjectId;
@@ -42,10 +43,9 @@ enum Handed {
     Entries(Vec<u8>),
 }
 
-impl Walk for Planning {
-    const BUSY: Fault = Fault::PlanBusy;
-    const POISONED: Fault = Fault::PlanPoisoned;
-    const CLOSED: Fault = Fault::PlanClosed;
+impl Held for Planning {
+    const CLASS: &'static str = "PlanWalk";
+    const POISONED: Fault = Fault::Poisoned("this PlanWalk panicked before, and was thrown away");
 
     fn bytes(&self) -> Option<usize> {
         let handed = match &self.handed {
@@ -91,32 +91,27 @@ impl PlanWalk {
         })
     }
 
-    /// The ids the last step said `bases` for, packed; none at any other time.
+    /// The ids the last step said `bases` for, packed. Pass `take` to consume the batch.
     #[napi]
-    pub fn ids(&self, env: Env) -> Result<JsTypedArray> {
+    pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let ids = self.kept.call(env, &mut state, |w| match &w.handed {
-                Handed::Ids(ids) => Ok(copied(ids)?),
-                Handed::Nothing | Handed::Entries(_) => Ok(Vec::new()),
-            })?;
-
-            bytes(env, ids)
+            self.kept
+                .packed(env, take.unwrap_or(false), |w| match &mut w.handed {
+                    Handed::Ids(ids) => Some(ids),
+                    Handed::Nothing | Handed::Entries(_) => None,
+                })
         })
     }
 
-    /// The entries the last step said `send` for, packed as the module says; none at any
-    /// other time.
+    /// The entries the last step said `send` for, packed. Pass `take` to consume the batch.
     #[napi]
-    pub fn entries(&self, env: Env) -> Result<JsTypedArray> {
+    pub fn entries(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let entries = self.kept.call(env, &mut state, |w| match &w.handed {
-                Handed::Entries(entries) => Ok(copied(entries)?),
-                Handed::Nothing | Handed::Ids(_) => Ok(Vec::new()),
-            })?;
-
-            bytes(env, entries)
+            self.kept
+                .packed(env, take.unwrap_or(false), |w| match &mut w.handed {
+                    Handed::Entries(entries) => Some(entries),
+                    Handed::Nothing | Handed::Ids(_) => None,
+                })
         })
     }
 
@@ -126,7 +121,7 @@ impl PlanWalk {
         unwound(env, || {
             let mut state = self.kept.entered(env)?;
             let called = read(bases, |bases| {
-                guarded(&mut state, |w| bases_all(&mut w.plan, bases))
+                refusing(&mut state, |w| bases_all(&mut w.plan, bases))
             })?;
 
             self.kept.answer_of(env, &mut state, called)
@@ -195,7 +190,7 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
 
     if let Err(e) = walk.select.selected() {
         *state = State::Open(walk);
-        return Called::Returned(Err(e.into()));
+        return Called::Returned(Err(Refusal::Walk(e).into()));
     }
 
     // Unwind safety: the selection is moved in and never seen again, whatever happens.
@@ -206,7 +201,7 @@ fn planned(state: &mut State<Selecting>, thin: bool) -> Called<Plan> {
             *state = State::Closed;
             Called::Returned(Ok(plan))
         }
-        Ok(Err(e)) => Called::Returned(Err(e.into())),
+        Ok(Err(e)) => Called::Returned(Err(Refusal::Walk(e).into())),
         Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }

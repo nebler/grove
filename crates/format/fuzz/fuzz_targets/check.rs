@@ -244,7 +244,9 @@ fn plain(
                 .specials
                 .iter()
                 .find_map(|&(blob, kind)| {
-                    let bytes = &pool.get(&blob)?.body;
+                    // Only a blob is judged as a special file: the walk refuses another kind
+                    // for its type, where the names are checked.
+                    let bytes = &pool.get(&blob).filter(|b| b.kind == ObjectType::Blob)?.body;
                     let problem = match kept.get(&key(blob, kind)) {
                         Some(k) => k.clone(),
                         None => fsck::check_special(kind, bytes).err().map(|e| e.to_string()),

@@ -15,8 +15,8 @@
 //! the same rules (`walk.rs`, `check.rs` and `select.rs` say how, and what each allocates). A `PackIngest` owns
 //! its reader, which
 //! owns a copy of the pack. [`PackIngest::close`](pack::PackIngest::close) frees the reader at once, and the core drops
-//! it when the read ends; V8 is told of the copy while it is held, so that a caller who forgets
-//! to close one is collected under the right pressure. A method of it that panics, or whose
+//! it when the read ends. V8 is told about the pack, index, queues, base bodies, and any object
+//! carried into the next batch. A method of it that panics, or whose
 //! batch cannot be made a JavaScript value, leaves it poisoned: every later call but `charged`
 //! throws `Fault::Poisoned`'s code. After `close`, every call but `charged` throws
 //! `Fault::Closed`'s. `charged` says what the reader had charged when a call into it last
@@ -99,6 +99,7 @@
 pub mod bytes;
 pub mod check;
 pub mod errors;
+mod kept;
 pub mod objects;
 pub mod pack;
 pub mod plan;
@@ -117,8 +118,9 @@ mod tests {
 
     use super::*;
     use crate::errors::Fault;
+    use crate::kept::{Called, Failed, Refusal, State};
     use crate::objects::special_list;
-    use crate::pack::{Called, Failed, State, Told, guarded, told};
+    use crate::pack::{Told, guarded, told};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
     use grove_format::fsck::{Special, SpecialFile};
@@ -128,7 +130,7 @@ mod tests {
     use grove_format::request::{AdvertisedRef, Service};
     use grove_format::{Blame, CodedError};
 
-    fn open() -> State {
+    fn open() -> State<Ingest> {
         State::Open(Ingest::new(
             b"",
             Limits {
@@ -162,19 +164,24 @@ mod tests {
         let mut state = open();
         let mut charged = 0;
         let refused: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
-            ingest.no_base().map_err(Failed::Core)
+            ingest
+                .no_base()
+                .map_err(Refusal::Pack)
+                .map_err(Failed::Refused)
         });
         let kept: Called<u64, &str> =
             guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
-        let lost: Called<(), &str> = guarded(&mut state, &mut charged, |_| {
-            Err(Failed::Handing("no room"))
-        });
+        let lost: Called<(), &str> =
+            guarded(&mut state, &mut charged, |_| Err(Failed::Lost("no room")));
         let after: Called<u64, &str> =
             guarded(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
 
-        assert!(matches!(refused, Called::Returned(Err(Failed::Core(_)))));
+        assert!(matches!(
+            refused,
+            Called::Returned(Err(Failed::Refused(Refusal::Pack(_))))
+        ));
         assert_eq!(kept, Called::Returned(Ok(0)));
-        assert_eq!(lost, Called::Returned(Err(Failed::Handing("no room"))));
+        assert_eq!(lost, Called::Returned(Err(Failed::Lost("no room"))));
         assert_eq!(after, Called::Poisoned);
     }
 
@@ -194,7 +201,7 @@ mod tests {
         let mut seen = Vec::new();
 
         for lose in [
-            |_: &mut Ingest| -> StdResult<(), Failed<&str>> { Err(Failed::Handing("no room")) },
+            |_: &mut Ingest| -> StdResult<(), Failed<&str>> { Err(Failed::Lost("no room")) },
             |_: &mut Ingest| -> StdResult<(), Failed<&str>> { panic!("on purpose") },
         ] {
             let mut state = State::Open(Ingest::new(pack, wide));
@@ -208,7 +215,11 @@ mod tests {
             charged = 0;
 
             let read: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
-                ingest.step(1 << 20).map(drop).map_err(Failed::Core)
+                ingest
+                    .step(1 << 20)
+                    .map(drop)
+                    .map_err(Refusal::Pack)
+                    .map_err(Failed::Refused)
             });
             let second: Called<(), &str> = guarded(&mut state, &mut charged, lose);
 
@@ -218,7 +229,7 @@ mod tests {
             for lost in [first, second] {
                 assert!(matches!(
                     lost,
-                    Called::Returned(Err(Failed::Handing("no room"))) | Called::Panicked(_)
+                    Called::Returned(Err(Failed::Lost("no room"))) | Called::Panicked(_)
                 ));
             }
         }
@@ -443,25 +454,28 @@ mod tests {
             Fault::BadNumber { name: "n" },
             Fault::BadKind,
             Fault::BadSpecial,
-            Fault::Poisoned,
-            Fault::Closed,
-            Fault::Busy,
+            Fault::Poisoned("this PackIngest panicked or lost a batch before, and was thrown away"),
+            Fault::Closed("PackIngest"),
+            Fault::Busy("PackIngest"),
             Fault::OutOfMemory,
             Fault::BadService,
             Fault::BadRefs,
             Fault::BadNames,
             Fault::NotLsRefs,
-            Fault::WalkPoisoned,
-            Fault::WalkClosed,
-            Fault::WalkBusy,
+            Fault::Poisoned(
+                "this ReachWalk panicked or lost the ids it handed out before, and was thrown away",
+            ),
+            Fault::Closed("ReachWalk"),
+            Fault::Busy("ReachWalk"),
             Fault::BadIds,
             Fault::BadAnswers,
             Fault::BadScope,
             Fault::BadStored,
-            Fault::CheckPoisoned,
-            Fault::CheckClosed,
-            Fault::CheckBusy,
+            Fault::Poisoned("this CheckWalk panicked before, and was thrown away"),
+            Fault::Closed("CheckWalk"),
+            Fault::Busy("CheckWalk"),
             Fault::BadText,
+            Fault::SelectionTaken,
         ];
 
         for f in faults {

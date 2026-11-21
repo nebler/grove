@@ -6,18 +6,17 @@
 //! bases and entries cross is in `index.d.ts`. Beside the core it allocates, fallibly, the ids
 //! decoded for a call, the ids a step hands out, and what it copies out.
 
-use super::bytes::{bytes, copied, read, read_two};
+use super::bytes::{bytes, read, read_two};
 use super::errors::{Fault, thrown, unwound};
+use super::kept::{Held, Kept, Refusal, refusing};
 use super::plan::PlanWalk;
 use super::values::{js_number, js_size, key, size};
 use super::walk::{ID_HEX, WalkLimits, hex_of, ids_of};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
 use napi::bindgen_prelude::{Float64Array, ObjectFinalize};
-use napi::{Env, Error, JsNumber, JsString, JsTypedArray, Result};
+use napi::{Env, JsNumber, JsString, JsTypedArray, Result};
 use napi_derive::napi;
-use std::cell::{Cell, RefCell, RefMut};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
@@ -33,181 +32,13 @@ pub(super) struct Selecting {
     handed: Vec<u8>,
 }
 
-/// The walks' own faults, by class, and what each holds.
-pub(super) trait Walk {
-    const BUSY: Fault;
-    const POISONED: Fault;
-    const CLOSED: Fault;
-    /// What it holds, the core's bytes and what the addon keeps beside them; none past a `usize`.
-    fn bytes(&self) -> Option<usize>;
-}
-
-impl Walk for Selecting {
-    const BUSY: Fault = Fault::SelectBusy;
-    const POISONED: Fault = Fault::SelectPoisoned;
-    const CLOSED: Fault = Fault::SelectClosed;
+impl Held for Selecting {
+    const CLASS: &'static str = "SelectWalk";
+    const POISONED: Fault = Fault::Poisoned("this SelectWalk panicked before, and was thrown away");
+    const CLOSED: Fault = Fault::SelectionTaken;
 
     fn bytes(&self) -> Option<usize> {
         self.select.bytes().checked_add(self.handed.capacity())
-    }
-}
-
-/// Whether a kept walk can be called.
-pub(super) enum State<W> {
-    Open(W),
-    /// A call panicked, or a plan could not be made of the selection: the walk is thrown away.
-    Poisoned,
-    /// `close` freed it, or a plan took the selection.
-    Closed,
-}
-
-/// What a call into the core refused, kept as a Rust value until no bytes of JavaScript's are
-/// borrowed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Refusal {
-    Walk(WalkError),
-    Addon(Fault),
-}
-
-impl From<WalkError> for Refusal {
-    fn from(e: WalkError) -> Self {
-        Self::Walk(e)
-    }
-}
-
-impl From<Fault> for Refusal {
-    fn from(e: Fault) -> Self {
-        Self::Addon(e)
-    }
-}
-
-/// What a call on a kept walk came to, before it is a JavaScript value.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Called<T> {
-    Returned(StdResult<T, Refusal>),
-    /// The call panicked, with this message; the walk is thrown away.
-    Panicked(String),
-    Poisoned,
-    Closed,
-}
-
-/// A walk's state, borrowed mutably by each method for its whole length, and the bytes V8 has
-/// been told it holds, set only while the state is borrowed.
-pub(super) struct Kept<W> {
-    state: RefCell<State<W>>,
-    told: Cell<i64>,
-}
-
-impl<W: Walk> Kept<W> {
-    pub(super) fn new(env: Env, walk: W) -> Result<Self> {
-        let kept = Self {
-            state: RefCell::new(State::Open(walk)),
-            told: Cell::new(0),
-        };
-
-        kept.tell(env, &*kept.entered(env)?)?;
-
-        Ok(kept)
-    }
-
-    pub(super) fn entered(&self, env: Env) -> Result<RefMut<'_, State<W>>> {
-        self.state
-            .try_borrow_mut()
-            .map_err(|_| thrown(env, &W::BUSY))
-    }
-
-    /// Runs `call` on the walk inside the second catch, then makes what it came to a value or
-    /// an `Error`, once V8 is told what the walk holds now.
-    pub(super) fn call<T>(
-        &self,
-        env: Env,
-        state: &mut State<W>,
-        call: impl FnOnce(&mut W) -> StdResult<T, Refusal>,
-    ) -> Result<T> {
-        let called = guarded(state, call);
-
-        self.answer_of(env, state, called)
-    }
-
-    pub(super) fn answer_of<T>(
-        &self,
-        env: Env,
-        state: &mut State<W>,
-        called: Called<T>,
-    ) -> Result<T> {
-        if let Err(e) = self.tell(env, state) {
-            *state = State::Poisoned;
-            return Err(e);
-        }
-
-        match called {
-            Called::Returned(Ok(value)) => Ok(value),
-            Called::Returned(Err(Refusal::Walk(e))) => Err(thrown(env, &e)),
-            Called::Returned(Err(Refusal::Addon(e))) => Err(thrown(env, &e)),
-            Called::Panicked(message) => Err(super::errors::error(
-                env,
-                super::errors::PANIC,
-                None,
-                grove_format::Blame::Host,
-                false,
-                &message,
-                None,
-            )),
-            Called::Poisoned => Err(thrown(env, &W::POISONED)),
-            Called::Closed => Err(thrown(env, &W::CLOSED)),
-        }
-    }
-
-    /// Frees the walk now; a second `close` throws the class's `closed`.
-    pub(super) fn close(&self, env: Env) -> Result<()> {
-        let mut state = self.entered(env)?;
-
-        match std::mem::replace(&mut *state, State::Closed) {
-            State::Open(_) | State::Poisoned => self.tell(env, &state),
-            State::Closed => Err(thrown(env, &W::CLOSED)),
-        }
-    }
-
-    /// Tells V8 how much the walk holds now, beside what it was told before.
-    fn tell(&self, env: Env, state: &State<W>) -> Result<()> {
-        let held = match state {
-            State::Open(walk) => walk.bytes(),
-            State::Poisoned | State::Closed => Some(0),
-        };
-        let bad = || {
-            thrown(
-                env,
-                &Fault::BadNumber {
-                    name: "the walk's bytes",
-                },
-            )
-        };
-        let held = held.and_then(|h| i64::try_from(h).ok()).ok_or_else(bad)?;
-        let change = held.checked_sub(self.told.get()).ok_or_else(bad)?;
-
-        if change != 0 {
-            let mut env = env;
-
-            env.adjust_external_memory(change)?;
-            self.told.set(held);
-        }
-
-        Ok(())
-    }
-
-    /// Tells V8 the memory it was told of is gone, when it collects a walk not closed.
-    pub(super) fn finalize(&self, mut env: Env) -> Result<()> {
-        let told = self.told.get();
-
-        if told != 0 {
-            let gone = told
-                .checked_neg()
-                .ok_or_else(|| Error::from_reason("the bytes told cannot be negated"))?;
-
-            env.adjust_external_memory(gone)?;
-        }
-
-        Ok(())
     }
 }
 
@@ -231,10 +62,7 @@ impl SelectWalk {
             let made = read_two(wants, common, |wants, common| {
                 selection(wants, common, include_tag, limits)
             })?;
-            let select = made.map_err(|e| match e {
-                Refusal::Walk(e) => thrown(env, &e),
-                Refusal::Addon(e) => thrown(env, &e),
-            })?;
+            let select = made.map_err(|e| e.thrown(env))?;
             let walk = Selecting {
                 select,
                 handed: Vec::new(),
@@ -261,16 +89,12 @@ impl SelectWalk {
         })
     }
 
-    /// The ids the last step handed out, packed; none after `tagRefs`, `wait` or `done`.
+    /// The ids the last step handed out, packed. Pass `take` to consume the batch.
     #[napi]
-    pub fn ids(&self, env: Env) -> Result<JsTypedArray> {
+    pub fn ids(&self, env: Env, take: Option<bool>) -> Result<JsTypedArray> {
         unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let ids = self
-                .kept
-                .call(env, &mut state, |w| Ok(copied(&w.handed)?))?;
-
-            bytes(env, ids)
+            self.kept
+                .packed(env, take.unwrap_or(false), |w| Some(&mut w.handed))
         })
     }
 
@@ -280,7 +104,7 @@ impl SelectWalk {
         unwound(env, || {
             let mut state = self.kept.entered(env)?;
             let called = read(answers, |answers| {
-                guarded(&mut state, |w| answer_all(&mut w.select, answers))
+                refusing(&mut state, |w| answer_all(&mut w.select, answers))
             })?;
 
             self.kept.answer_of(env, &mut state, called)
@@ -293,7 +117,7 @@ impl SelectWalk {
         unwound(env, || {
             let mut state = self.kept.entered(env)?;
             let called = read(ids, |ids| {
-                guarded(&mut state, |w| {
+                refusing(&mut state, |w| {
                     w.select.check_unbroken()?;
 
                     let ids = ids_of(ids)?;
@@ -378,38 +202,6 @@ impl SelectWalk {
 impl ObjectFinalize for SelectWalk {
     fn finalize(self, env: Env) -> Result<()> {
         self.kept.finalize(env)
-    }
-}
-
-/// The second catch, inside [`unwound`]'s: the one that throws the walk away. It makes no
-/// JavaScript value, so it can run while bytes JavaScript handed in are borrowed. The walk is
-/// moved into the call and back out unless the call panicked, when it may be half way through
-/// a change: then it is dropped, and `state` stays poisoned for good.
-pub(super) fn guarded<W, T>(
-    state: &mut State<W>,
-    call: impl FnOnce(&mut W) -> StdResult<T, Refusal>,
-) -> Called<T> {
-    let mut walk = match std::mem::replace(state, State::Poisoned) {
-        State::Open(walk) => walk,
-        State::Poisoned => return Called::Poisoned,
-        State::Closed => {
-            *state = State::Closed;
-            return Called::Closed;
-        }
-    };
-    // Unwind safety: after a panic nothing sees the walk again.
-    let ran = catch_unwind(AssertUnwindSafe(move || {
-        let result = call(&mut walk);
-
-        (walk, result)
-    }));
-
-    match ran {
-        Ok((walk, result)) => {
-            *state = State::Open(walk);
-            Called::Returned(result)
-        }
-        Err(payload) => Called::Panicked(super::errors::panic_message(payload.as_ref())),
     }
 }
 
@@ -568,6 +360,7 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
+    use crate::kept::{Called, Failed, State};
 
     const A: ObjectId = ObjectId([0xa0; 20]);
     const B: ObjectId = ObjectId([0xb0; 20]);
@@ -654,17 +447,17 @@ mod tests {
     #[test]
     fn a_walk_whose_call_panicked_is_thrown_away_and_a_refusal_keeps_it() {
         let mut state = State::Open(0u8);
-        let refused: Called<()> = guarded(&mut state, |_| Err(Fault::BadIds.into()));
-        let kept: Called<u8> = guarded(&mut state, |w| Ok(*w));
+        let refused: Called<()> = refusing(&mut state, |_| Err(Fault::BadIds.into()));
+        let kept: Called<u8> = refusing(&mut state, |w| Ok(*w));
 
         assert_eq!(
             refused,
-            Called::Returned(Err(Refusal::Addon(Fault::BadIds)))
+            Called::Returned(Err(Failed::Refused(Refusal::Addon(Fault::BadIds))))
         );
         assert_eq!(kept, Called::Returned(Ok(0)));
 
-        let panicked: Called<()> = guarded(&mut state, |_| panic!("on purpose"));
-        let after: Called<u8> = guarded(&mut state, |w| Ok(*w));
+        let panicked: Called<()> = refusing(&mut state, |_| panic!("on purpose"));
+        let after: Called<u8> = refusing(&mut state, |w| Ok(*w));
 
         assert_eq!(panicked, Called::Panicked(String::from("on purpose")));
         assert_eq!(after, Called::Poisoned);

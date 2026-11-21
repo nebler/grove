@@ -24,12 +24,14 @@ pub(crate) enum Fault {
     BadKind,
     /// A special file's name other than `gitmodules` and `gitattributes`.
     BadSpecial,
-    /// A `PackIngest` whose method panicked before, or lost a batch it could not hand on.
-    Poisoned,
-    /// A `PackIngest` that was closed.
-    Closed,
-    /// A `PackIngest` called while a call on it was still running, from JavaScript that call ran.
-    Busy,
+    /// The class was discarded after a failed call, with the class-specific message.
+    Poisoned(&'static str),
+    /// The class was closed.
+    Closed(&'static str),
+    /// The class was called again while a method was still running.
+    Busy(&'static str),
+    /// Making a plan took ownership of a selection.
+    SelectionTaken,
     /// No memory for what the addon copies or lists beside the core: a tree's special files, a
     /// push's commands and their names, an advertisement's refs, the flags of the refs an
     /// ls-refs wants.
@@ -42,12 +44,6 @@ pub(crate) enum Fault {
     BadNames,
     /// Refs asked of a request that is not an ls-refs.
     NotLsRefs,
-    /// A `ReachWalk` whose method panicked before, or lost the ids a step handed out.
-    WalkPoisoned,
-    /// A `ReachWalk` that was closed.
-    WalkClosed,
-    /// A `ReachWalk` called while a call on it was still running, from JavaScript that call ran.
-    WalkBusy,
     /// Ids for a walk that are not 40 lowercase hex digits each, one after another.
     BadIds,
     /// A walk's answers not packed as `index.d.ts` says.
@@ -56,26 +52,8 @@ pub(crate) enum Fault {
     BadScope,
     /// Stored objects to mark not packed as `index.d.ts` says.
     BadStored,
-    /// A `CheckWalk` whose method panicked before, or lost the ids a step handed out.
-    CheckPoisoned,
-    /// A `CheckWalk` that was closed.
-    CheckClosed,
-    /// A `CheckWalk` called while a call on it was still running, from JavaScript that call ran.
-    CheckBusy,
     /// A kept verdict's text that is not UTF-8.
     BadText,
-    /// A `SelectWalk` whose method panicked before, or that a plan could not be made of.
-    SelectPoisoned,
-    /// A `SelectWalk` that was closed, or that a plan was made of.
-    SelectClosed,
-    /// A `SelectWalk` called while a call on it was still running, from JavaScript that call ran.
-    SelectBusy,
-    /// A `PlanWalk` whose method panicked before.
-    PlanPoisoned,
-    /// A `PlanWalk` that was closed.
-    PlanClosed,
-    /// A `PlanWalk` called while a call on it was still running, from JavaScript that call ran.
-    PlanBusy,
 }
 
 impl fmt::Display for Fault {
@@ -87,54 +65,25 @@ impl fmt::Display for Fault {
             ),
             Self::BadKind => write!(f, "an object's type is blob, tree, commit or tag"),
             Self::BadSpecial => write!(f, "a special file is gitmodules or gitattributes"),
-            Self::Poisoned => write!(
+            Self::Poisoned(message) => f.write_str(message),
+            Self::Closed(class) => write!(f, "this {class} was closed"),
+            Self::Busy(class) => write!(
                 f,
-                "this PackIngest panicked or lost a batch before, and was thrown away"
+                "this {class} was called while a call on it was still running"
             ),
-            Self::Closed => write!(f, "this PackIngest was closed"),
-            Self::Busy => write!(
-                f,
-                "this PackIngest was called while a call on it was still running"
-            ),
+            Self::SelectionTaken => {
+                write!(f, "this SelectWalk was closed, or a plan was made of it")
+            }
             Self::OutOfMemory => write!(f, "no memory for what the addon copies or lists"),
             Self::BadService => write!(f, "a service is git-upload-pack or git-receive-pack"),
             Self::BadRefs => write!(f, "refs to advertise are packed as index.d.ts says"),
             Self::BadNames => write!(f, "ref names to match each end with a NUL"),
             Self::NotLsRefs => write!(f, "only an ls-refs asks for refs"),
-            Self::WalkPoisoned => write!(
-                f,
-                "this ReachWalk panicked or lost the ids it handed out before, and was thrown away"
-            ),
-            Self::WalkClosed => write!(f, "this ReachWalk was closed"),
-            Self::WalkBusy => write!(
-                f,
-                "this ReachWalk was called while a call on it was still running"
-            ),
             Self::BadIds => write!(f, "ids are 40 lowercase hex digits each, one after another"),
             Self::BadAnswers => write!(f, "a walk's answers are packed as index.d.ts says"),
             Self::BadScope => write!(f, "a walk's scope is history or everything"),
             Self::BadStored => write!(f, "stored objects to mark are packed as index.d.ts says"),
-            Self::CheckPoisoned => write!(f, "this CheckWalk panicked before, and was thrown away"),
-            Self::CheckClosed => write!(f, "this CheckWalk was closed"),
-            Self::CheckBusy => write!(
-                f,
-                "this CheckWalk was called while a call on it was still running"
-            ),
             Self::BadText => write!(f, "a kept verdict's text is UTF-8"),
-            Self::SelectPoisoned => {
-                write!(f, "this SelectWalk panicked before, and was thrown away")
-            }
-            Self::SelectClosed => write!(f, "this SelectWalk was closed, or a plan was made of it"),
-            Self::SelectBusy => write!(
-                f,
-                "this SelectWalk was called while a call on it was still running"
-            ),
-            Self::PlanPoisoned => write!(f, "this PlanWalk panicked before, and was thrown away"),
-            Self::PlanClosed => write!(f, "this PlanWalk was closed"),
-            Self::PlanBusy => write!(
-                f,
-                "this PlanWalk was called while a call on it was still running"
-            ),
         }
     }
 }
@@ -147,28 +96,19 @@ impl CodedError for Fault {
             Self::BadNumber { .. } => "napi.bad_number",
             Self::BadKind => "napi.bad_kind",
             Self::BadSpecial => "napi.bad_special",
-            Self::Poisoned => "napi.poisoned",
-            Self::Closed => "napi.closed",
-            Self::Busy => "napi.busy",
+            Self::Poisoned(_) => "napi.poisoned",
+            Self::Closed(_) | Self::SelectionTaken => "napi.closed",
+            Self::Busy(_) => "napi.busy",
             Self::OutOfMemory => "napi.out_of_memory",
             Self::BadService => "napi.bad_service",
             Self::BadRefs => "napi.bad_refs",
             Self::BadNames => "napi.bad_names",
             Self::NotLsRefs => "napi.not_ls_refs",
-            Self::WalkPoisoned => "napi.poisoned",
-            Self::WalkClosed => "napi.closed",
-            Self::WalkBusy => "napi.busy",
             Self::BadIds => "napi.bad_ids",
             Self::BadAnswers => "napi.bad_answers",
             Self::BadScope => "napi.bad_scope",
             Self::BadStored => "napi.bad_stored",
-            Self::CheckPoisoned => "napi.poisoned",
-            Self::CheckClosed => "napi.closed",
-            Self::CheckBusy => "napi.busy",
             Self::BadText => "napi.bad_text",
-            Self::SelectPoisoned | Self::PlanPoisoned => "napi.poisoned",
-            Self::SelectClosed | Self::PlanClosed => "napi.closed",
-            Self::SelectBusy | Self::PlanBusy => "napi.busy",
         }
     }
 
@@ -187,31 +127,20 @@ impl CodedError for Fault {
             Self::BadNumber { .. }
             | Self::BadKind
             | Self::BadSpecial
-            | Self::Poisoned
-            | Self::Closed
-            | Self::Busy
+            | Self::Poisoned(_)
+            | Self::Closed(_)
+            | Self::SelectionTaken
+            | Self::Busy(_)
             | Self::OutOfMemory
             | Self::BadService
             | Self::BadRefs
             | Self::BadNames
             | Self::NotLsRefs
-            | Self::WalkPoisoned
-            | Self::WalkClosed
-            | Self::WalkBusy
             | Self::BadIds
             | Self::BadAnswers
             | Self::BadScope
             | Self::BadStored
-            | Self::CheckPoisoned
-            | Self::CheckClosed
-            | Self::CheckBusy
-            | Self::BadText
-            | Self::SelectPoisoned
-            | Self::SelectClosed
-            | Self::SelectBusy
-            | Self::PlanPoisoned
-            | Self::PlanClosed
-            | Self::PlanBusy => Blame::Host,
+            | Self::BadText => Blame::Host,
         }
     }
 }

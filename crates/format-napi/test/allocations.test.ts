@@ -20,6 +20,7 @@ interface Count {
 interface Counting {
   PackIngest: new (limits: PackLimits, pack: Uint8Array) => PackIngest;
   recount(): Count;
+  SelectWalk: typeof import("../index.js").SelectWalk;
   readPush: typeof import("../index.js").readPush;
   readFetchV2: typeof import("../index.js").readFetchV2;
   refsWanted: typeof import("../index.js").refsWanted;
@@ -100,6 +101,29 @@ test("a step of 303 objects allocates in Rust, beside the core, one box of 16 by
     assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { done: 303 }, vectors: 306, allocated: 306 * 16 });
   } finally {
     reader.close();
+  }
+});
+
+test("taking a 400-id batch allocates only the box for the handed-off vector", { skip }, () => {
+  if (!addon) return;
+
+  const ids = Buffer.from(Array.from({ length: 400 }, (_, i) => i.toString(16).padStart(40, "0")).join(""));
+  const walk = new addon.SelectWalk({ maxBytes: MAX }, ids, Buffer.alloc(0), false);
+
+  try {
+    assert.equal(walk.step(400), "expand");
+    addon.recount();
+
+    const copy = walk.ids();
+    const copied = addon.recount();
+    const taken = walk.ids(true);
+    const moved = addon.recount();
+
+    assert.deepEqual(Buffer.from(taken), Buffer.from(copy));
+    assert.deepEqual([copied.allocated, moved.allocated], [16_016, 16]);
+    assert.equal(walk.ids().length, 0);
+  } finally {
+    walk.close();
   }
 });
 

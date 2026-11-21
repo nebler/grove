@@ -50,6 +50,14 @@ pub(super) struct Bases {
 }
 
 impl Bases {
+    /// The retained base bodies and delta index. The B-tree's nodes are not counted.
+    pub(super) fn bytes(&self) -> Option<usize> {
+        self.deltas
+            .capacity()
+            .checked_mul(std::mem::size_of::<OnBase>())?
+            .checked_add(self.bytes)
+    }
+
     /// The deltas among `entries`, filed by their bases, and no base held.
     pub(super) fn new(entries: &[Indexed], max: usize) -> Result<Self, ReadError> {
         let count = entries.iter().filter(|e| e.base().is_some()).count();

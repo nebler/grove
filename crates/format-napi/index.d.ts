@@ -178,8 +178,8 @@ export class PackIngest {
    */
   constructor(limits: PackLimits, pack: Uint8Array);
   /**
-   * The next objects, until their cost (each one's bytes kept and its size inflated, the copy of a whole commit's, tree's or tag's
-   * bytes handed on, and for a delta's result the buffer it is deflated into) reaches `budget`; an object costing more comes alone.
+   * The next objects, until their cost (each one's bytes kept and its size inflated, and for a delta's result the buffer it is
+   * deflated into) reaches `budget`; an object costing more comes alone.
    * A delta's instructions, held while it is applied, are not in the cost: the per-file limit bounds them.
    */
   step(budget: number): Batch;
@@ -382,8 +382,8 @@ export class SelectWalk {
   constructor(limits: WalkLimits, wants: Uint8Array, common: Uint8Array, includeTag: boolean);
   /** What the selection needs next: a lookup of at most `maxIds` ids (at least one), the tag refs, `"wait"` until a page or an answer comes, or `"done"`. */
   step(maxIds: number): SelectAsk;
-  /** The ids the last step handed out, packed; none after `tagRefs`, `wait` or `done`. */
-  ids(): Uint8Array;
+  /** The packed ids of the last step. Pass `take` to consume the batch. */
+  ids(take?: boolean): Uint8Array;
   /** Answers a batch of ids the selection handed out, packed as above, in one call. */
   answer(answers: Uint8Array): void;
   /** A page of the answer to `expand` (the ancestors' rows, in order) or to `tagRefs` (packed ids); `last` for the last, which may be empty. */
@@ -431,10 +431,10 @@ export type PlanAsk = "bases" | "wait" | "send" | "done";
 export interface PlanWalk {
   /** At most `maxIds` ids whose bases to look up (`ids`), `"wait"` until they are answered, at most `maxIds` entries of the pack (`entries`), or `"done"`. */
   step(maxIds: number): PlanAsk;
-  /** The ids the last step said `bases` for, packed; none at any other time. */
-  ids(): Uint8Array;
-  /** The entries the last step said `send` for, packed as above; none at any other time. */
-  entries(): Uint8Array;
+  /** The packed ids of the last `bases` step. Pass `take` to consume the batch. */
+  ids(take?: boolean): Uint8Array;
+  /** The packed entries of the last `send` step. Pass `take` to consume the batch. */
+  entries(take?: boolean): Uint8Array;
   /** Answers a batch of the ids handed out with their bases, packed as above, in one call. */
   answer(bases: Uint8Array): void;
   /** How many objects the pack holds: every one selected. Only once made (else `walk.unfinished`). */

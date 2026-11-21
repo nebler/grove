@@ -2,22 +2,25 @@
 
 use super::bases::Base;
 use super::errors::{ReadError, delta_error, zlib_error};
-use super::{At, Delta, Encoding, Indexed, Key, Kind, Object, Reader, Step, bytes_of, copy};
+use super::{
+    At, Delta, Encoding, Indexed, Key, Kind, Object, ReadStep, Reader, Step, bytes_of, copy,
+};
 use crate::delta;
-use crate::object::hash;
+use crate::object::{ObjectType, hash};
 use crate::zlib;
+use flate2::Decompress;
 
 impl Reader {
-    pub(super) fn step(&mut self) -> Result<Step, ReadError> {
+    pub(super) fn step(&mut self, decoder: &mut Option<Decompress>) -> Result<ReadStep, ReadError> {
         loop {
             // A question not answered yet is asked again.
             if let Some(id) = self.asked {
-                return Ok(Step::NeedBase(id));
+                return Ok(ReadStep::Full(Step::NeedBase(id)));
             }
 
             // Phase 1, first whenever it has anything: resolve an entry whose base is held.
             if let Some(index) = self.ready.pop() {
-                return self.resolve(index).map(Step::Object);
+                return self.resolve(index, decoder);
             }
 
             // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
@@ -55,7 +58,7 @@ impl Reader {
 
                 let named = match e.kind {
                     Kind::RefDelta(id) => Some(id),
-                    Kind::Whole(_) | Kind::OfsDelta(_) => None,
+                    Kind::Whole(..) | Kind::OfsDelta(_) => None,
                 };
 
                 if let Some(id) = named
@@ -103,7 +106,7 @@ impl Reader {
                 });
             }
 
-            return Ok(Step::Done(self.count));
+            return Ok(ReadStep::Full(Step::Done(self.count)));
         }
     }
 
@@ -134,10 +137,25 @@ impl Reader {
 
     /// Resolves the entry at `index`, whose base is held if it is a delta; holds what it makes
     /// if deltas will need it, and readies the deltas that were waiting for it.
-    fn resolve(&mut self, index: u32) -> Result<Object, ReadError> {
+    fn resolve(
+        &mut self,
+        index: u32,
+        decoder: &mut Option<Decompress>,
+    ) -> Result<ReadStep, ReadError> {
         let e = self
             .entry(index)
             .ok_or(ReadError::Invariant("an entry readied past the entries"))?;
+        if let Kind::Whole(ObjectType::Blob, Some(id)) = e.kind
+            && !self.bases.wants(Key::Offset(e.offset))
+            && !self.bases.wants(Key::Id(id))
+        {
+            return Ok(ReadStep::WholeBlob {
+                id,
+                size: e.size,
+                z: e.start..e.end,
+            });
+        }
+
         // The first pass found the stream within the pack, so the range is there.
         let z = self
             .pack
@@ -145,12 +163,13 @@ impl Reader {
             .ok_or(ReadError::Invariant("an entry's stream outside the pack"))?;
         // The first pass found the stream makes `e.size` bytes, within the per-file limit: its
         // output is allocated at once.
-        let inflated = zlib::inflate_sized(z, e.size)
+        let decoder = decoder.get_or_insert_with(|| Decompress::new(true));
+        let inflated = zlib::inflate_sized_with(decoder, z, e.size)
             .map_err(|error| zlib_error(e.offset, error))?
             .data;
         let object = match e.kind {
-            Kind::Whole(kind) => Object {
-                id: hash(kind, &inflated),
+            Kind::Whole(kind, id) => Object {
+                id: id.unwrap_or_else(|| hash(kind, &inflated)),
                 kind,
                 data: inflated,
                 encoding: Some(Encoding::Whole(e.start..e.end)),
@@ -161,28 +180,40 @@ impl Reader {
 
         let at = At::Entry(e.offset);
 
-        for key in [Key::Offset(e.offset), Key::Id(object.id)] {
-            if self.bases.wants(key) {
-                // The room is checked before the copy is made, so memory never goes over the
-                // bound, not even by the one object.
-                self.bases.room_for(object.data.len(), at)?;
+        let wanted = [Key::Offset(e.offset), Key::Id(object.id)]
+            .map(|key| self.bases.wants(key).then_some(key));
+        let copies = wanted.iter().flatten().count();
 
-                let base = Base {
-                    kind: object.kind,
-                    id: object.id,
-                    data: copy(&object.data, Some(at))?,
-                };
-
-                self.bases.hold(key, base, at)?;
-                self.wake(key, at)?;
-            }
+        if copies != 0 {
+            // Keep the same admission rule while the parent is still counted. Once the delta
+            // is applied, the parent's bytes are no longer needed for the copies themselves.
+            let len = object
+                .data
+                .len()
+                .checked_mul(copies)
+                .ok_or(ReadError::BasesTooLarge {
+                    at,
+                    max: self.bases.max,
+                })?;
+            self.bases.room_for(len, at)?;
         }
 
         if let Some(key) = e.base() {
             self.bases.release(key)?;
         }
 
-        Ok(object)
+        for key in wanted.into_iter().flatten() {
+            let base = Base {
+                kind: object.kind,
+                id: object.id,
+                data: copy(&object.data, Some(at))?,
+            };
+
+            self.bases.hold(key, base, at)?;
+            self.wake(key, at)?;
+        }
+
+        Ok(ReadStep::Full(Step::Object(object)))
     }
 
     /// The object the delta `e` makes from the base held under `key`.
