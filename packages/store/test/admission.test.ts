@@ -147,6 +147,25 @@ describe("Admission", () => {
     held();
   });
 
+  it("gc defers at the admission deadline when the caller can wait longer", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const admission = new Admission(worstCase("gc", TEST_LIMITS), { gcWaitMs: 20 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+    const held = await admission.enter(admission.budget);
+
+    assert.ok(held);
+
+    const result = repo.gc(30_000);
+
+    t.mock.timers.tick(19);
+    assert.equal(await Promise.race([result, Promise.resolve("waiting")]), "waiting");
+    t.mock.timers.tick(1);
+    const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve("waiting")));
+
+    assert.deepEqual(await Promise.race([result, nextTurn]), { deferred: "memory budget" });
+    held();
+  });
+
   it("enforces strict FIFO order, all or nothing", async () => {
     const admission = new Admission(100);
     const first = await admission.enter(40, 100);

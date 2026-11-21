@@ -300,11 +300,10 @@ timeout. A stream returned unread also releases its reservation.
 
 - The admission decision takes up to 10 s for HTTP pushes, HTTP fetches, direct `send` calls, and
   file-API writes. The limit is 25 s for each clone wait described above, direct `bundle` and
-  `unbundle` calls, and `defaultBranchOnly` seals. GC waits for admission and then for the
-  repository lock, each for the wait its caller gave (1 s in Rivet's brief phase, 15 s in the full
-  one), before returning a deferral, so a brief gc does not hold the budget's queue for longer than
-  it holds the lock's. Body reading, repository lock waits,
-  and answering the request follow admission.
+  `unbundle` calls, and `defaultBranchOnly` seals. GC waits for admission up to the caller's wait,
+  capped at the budget's own GC wait (15 s by default). It then waits for the repository lock up
+  to the caller's wait (1 s in Rivet's brief phase, 15 s in the full one). Body reading, repository
+  lock waits, and answering the request follow admission.
 - An admitted HTTP request has a total body-read deadline. A fetch has 10 s for up to 8 MiB. A push
   has 8 minutes, enough for a 64 MiB pack at about 1.12 Mbit/s (137 KiB/s).
 - An admitted HTTP push also has a 30 s idle limit between reads. Either body deadline cancels
