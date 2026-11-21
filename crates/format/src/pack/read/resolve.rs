@@ -29,7 +29,7 @@ impl Reader {
                 continue;
             }
 
-            if self.ask_next_outside_base()? {
+            if self.scan_next_entry_for_an_outside_base()? {
                 continue;
             }
 
@@ -58,7 +58,7 @@ impl Reader {
         Ok(true)
     }
 
-    fn ask_next_outside_base(&mut self) -> Result<bool, ReadError> {
+    fn scan_next_entry_for_an_outside_base(&mut self) -> Result<bool, ReadError> {
         let index = self.next_outside;
         let Some(e) = self.entry(index) else {
             return Ok(false);
@@ -122,14 +122,18 @@ impl Reader {
             .copied()
     }
 
-    pub(super) fn wake(&mut self, key: Key, at: At) -> Result<(), ReadError> {
+    pub(super) fn ready_the_deltas_already_looked_at(
+        &mut self,
+        key: Key,
+        at: At,
+    ) -> Result<(), ReadError> {
         let on = self.bases.on(key);
-        let waiting = on
+        let looked_at = on
             .get(..on.partition_point(|d| d.entry < self.next_entry))
             .unwrap_or_default();
 
-        reserve_ready(&mut self.ready, waiting.len(), at)?;
-        self.ready.extend(waiting.iter().map(|d| d.entry));
+        reserve_ready(&mut self.ready, looked_at.len(), at)?;
+        self.ready.extend(looked_at.iter().map(|d| d.entry));
 
         Ok(())
     }
@@ -178,17 +182,7 @@ impl Reader {
             .map(|key| self.bases.wants(key).then_some(key));
         let copies = wanted.iter().flatten().count();
 
-        if copies != 0 {
-            let len = object
-                .data
-                .len()
-                .checked_mul(copies)
-                .ok_or(ReadError::BasesTooLarge {
-                    at,
-                    max: self.bases.max,
-                })?;
-            self.bases.room_for(len, at)?;
-        }
+        self.room_for_copies_while_its_base_is_still_held(&object, copies, at)?;
 
         if let Some(key) = e.base() {
             self.bases.release(key)?;
@@ -202,10 +196,32 @@ impl Reader {
             };
 
             self.bases.hold(key, base, at)?;
-            self.wake(key, at)?;
+            self.ready_the_deltas_already_looked_at(key, at)?;
         }
 
         Ok(ReadStep::Full(Step::Object(object)))
+    }
+
+    fn room_for_copies_while_its_base_is_still_held(
+        &self,
+        object: &Object,
+        copies: usize,
+        at: At,
+    ) -> Result<(), ReadError> {
+        if copies == 0 {
+            return Ok(());
+        }
+
+        let len = object
+            .data
+            .len()
+            .checked_mul(copies)
+            .ok_or(ReadError::BasesTooLarge {
+                at,
+                max: self.bases.max,
+            })?;
+
+        self.bases.room_for(len, at).map(|_| ())
     }
 
     fn apply(&self, e: Indexed, key: Key, delta: &[u8]) -> Result<Object, ReadError> {
@@ -217,7 +233,8 @@ impl Reader {
         let data = delta::apply(&base.data, delta, self.max_object_bytes)
             .map_err(|error| delta_error(e.offset, error))?;
         let id = hash(base.kind, &data);
-        let encoding = (base.id != id).then_some(Encoding::Delta(Delta {
+        let makes_its_own_base = base.id == id;
+        let encoding = (!makes_its_own_base).then_some(Encoding::Delta(Delta {
             base: base.id,
             size: e.size,
             z: e.start..e.end,

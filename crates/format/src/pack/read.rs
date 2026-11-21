@@ -249,7 +249,7 @@ impl Reader {
         let at = At::Base(base.id);
 
         self.bases.hold(key, base, at)?;
-        self.wake(key, at)
+        self.ready_the_deltas_already_looked_at(key, at)
     }
 
     pub fn no_base(&mut self) -> Result<(), ReadError> {
