@@ -31,6 +31,7 @@
 //! in order, a name without a slash, a mode without a leading zero) is fsck's job, not this
 //! module's: the walker reads such objects, and so does this.
 
+use crate::zlib::{self, ZlibError};
 use sha1::{Digest, Sha1};
 use std::cmp::Ordering;
 use std::fmt;
@@ -742,6 +743,50 @@ pub fn parse_tag(data: &[u8]) -> Option<Tag> {
 /// The object an annotated tag points at.
 pub fn tag_target(data: &[u8]) -> Option<ObjectId> {
     parse_tag(data).map(|t| t.object)
+}
+
+/// The bytes of a stored tag [`tag_head`] inflates: its object and type lines fit in them.
+pub const TAG_HEAD_BYTES: usize = 64;
+
+/// What the start of a stored tag's zlib stream says of its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagHead {
+    /// Its first two lines name this object, of a type git has.
+    Target(ObjectId),
+    /// Its first two lines are not an object and a type, or it has no two lines.
+    NoTarget,
+    /// The bytes given end before its first two lines do: the caller reads the whole stream.
+    More,
+}
+
+/// The target of the tag whose zlib stream is `z`, or starts with `z` if `cut`, from the first
+/// [`TAG_HEAD_BYTES`] bytes it makes, as [`tag_target`] reads it. Its lines must each end in a
+/// newline there.
+///
+/// # Errors
+///
+/// [`ZlibError::Corrupt`] for bytes that are not a zlib stream, and [`ZlibError::Truncated`] for
+/// a whole stream (`cut` false) that ends before it makes its first two lines.
+pub fn tag_head(z: &[u8], cut: bool) -> Result<TagHead, ZlibError> {
+    let mut out = [0; TAG_HEAD_BYTES];
+    let (made, ran_out) = zlib::inflate_start(z, &mut out)?;
+    let head = out.get(..made).ok_or(ZlibError::Invariant)?;
+    let second = head
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'\n')
+        .nth(1)
+        .map(|(at, _)| at);
+
+    match (second, ran_out, cut) {
+        (Some(at), _, _) => Ok(head
+            .get(..at)
+            .and_then(tag_target)
+            .map_or(TagHead::NoTarget, TagHead::Target)),
+        (None, false, _) => Ok(TagHead::NoTarget),
+        (None, true, true) => Ok(TagHead::More),
+        (None, true, false) => Err(ZlibError::Truncated),
+    }
 }
 
 #[cfg(test)]

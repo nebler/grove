@@ -65,6 +65,7 @@ describe("napi: the bytes of a Uint8Array", () => {
       });
 
       const reader = new api.PackIngest(one, Buffer.alloc(0));
+      const firstStep = (limits: typeof one, bytes: Uint8Array) => new api.PackIngest(limits, bytes).step(bytes, 1);
 
       return [
         ["hi, saying a length of 0", () => api.hashObject("blob", sayingLength("hi", 0)), HI],
@@ -72,7 +73,7 @@ describe("napi: the bytes of a Uint8Array", () => {
         [".git, saying a length of 0", () => api.isDotGit(sayingLength(".git", 0)), true],
         [
           "a bad pack, saying a length of 0",
-          () => new api.PackIngest(wide, sayingLength("not a pack at all", 0)).step(1),
+          () => firstStep(wide, sayingLength("not a pack at all", 0)),
           { code: "pack.not_a_pack", blame: "input", message: "not a packfile" },
         ],
         ["hi, saying a length of 3", () => api.hashObject("blob", sayingLength("hi", 3)), HI],
@@ -97,7 +98,7 @@ describe("napi: the bytes of a Uint8Array", () => {
           () => [
             answerOf(() => api.hashObject("blob", shrunk(4, 4, 2))),
             answerOf(() => api.hashObject("blob", shrunk(4, undefined, 2))),
-            answerOf(() => new api.PackIngest(one, shrunk(4, 0, 2)).step(1)),
+            answerOf(() => firstStep(one, shrunk(4, 0, 2))),
             // From where the buffer still is, to past its end: the engine says its length is 0 too.
             answerOf(() => api.hashObject("blob", shrunk(0, 8, 4))),
             answerOf(() => [...api.pkt(shrunk(2, 6, 4))]),
@@ -130,7 +131,7 @@ describe("napi: the bytes of a Uint8Array", () => {
 
       for (let round = 0; round < 1000; round++) for (const [, call] of rows()) answerOf(call);
 
-      assert.deepEqual([api.hashObject("blob", Buffer.from("x")), kept.step(1)], [X, { objects: [], next: { done: 0 } }]);
+      assert.deepEqual([api.hashObject("blob", Buffer.from("x")), kept.step(Buffer.alloc(0), 1)], [X, { objects: [], next: { done: 0 } }]);
     });
   });
 

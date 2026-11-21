@@ -172,6 +172,31 @@ describe("limits charged where bytes are read", () => {
     });
   });
 
+  it("5 blobs of 30 MiB, each the base of a delta after all of them: refused as a limit once the bases held pass 128 MiB, in git's report", async () => {
+    const size = 30 << 20;
+    const blobs = Array.from({ length: 5 }, (_, i) => blobEntry(Buffer.alloc(size, i)));
+    const delta = deflateSync(Buffer.from([...varint(size), 1, 1, 0x78]));
+    const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
+    const starts = blobs.map((_, i) => 12 + blobs.slice(0, i).reduce((n, b) => n + length(b), 0));
+    const deltas: Buffer[][] = [];
+    let at = 12 + blobs.reduce((n, b) => n + length(b), 0);
+
+    for (const start of starts) {
+      const entry = [entryHead(6, 7), ofsBytes(at - start), delta];
+
+      deltas.push(entry);
+      at += length(entry);
+    }
+
+    const repo = await newRepo();
+    const command = pkt(`${"0".repeat(40)} ${hashObject("blob", Buffer.from("x"))} refs/heads/bases\0report-status\n`);
+    const said = await answer(repo, post("git-receive-pack", Buffer.concat([command, FLUSH, pack([...blobs, ...deltas])])));
+    const why = `the pack's delta bases need over 128 MiB held at once, at the entry at ${starts[4]}`;
+
+    assert.equal(said, `${pkt(`unpack ${why}\n`).toString()}${pkt(`ng refs/heads/bases ${why}\n`).toString()}0000`);
+    assert.deepEqual(await repo.refs(), new Map());
+  });
+
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {
     const repo = new Repository(memorySql(), { limits: { ...LIMITS, maxPushBytes: 1024 } });
 
@@ -232,8 +257,8 @@ describe("limits charged where bytes are read", () => {
     await assert.rejects(log(dbOf(sql, meterOf({ items: 10 })), "main", 1, 15), /over 10 pkt-lines, refs, tree entries or commits/);
   });
 
-  it("an entry a pack holds twice is held once as a delta base: two copies of 129 MiB fit 256 MiB", async () => {
-    const big = Buffer.alloc(129 << 20);
+  it("an entry a pack holds twice is held once as a delta base: two copies of 65 MiB fit 128 MiB", async () => {
+    const big = Buffer.alloc(65 << 20);
     const oid = hashObject("blob", big);
     const delta = Buffer.from([...varint(big.length), 1, 1, 120]);
     const twice = pack([blobEntry(big), blobEntry(big), [entryHead(7, delta.length), Buffer.from(oid, "hex"), deflateSync(delta)]]);

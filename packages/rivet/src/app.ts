@@ -7,7 +7,7 @@
 // are the trusted calls of the threat model (docs/design.md). App ids, which users choose, are
 // checked by grove-releases before they name an actor.
 import {
-  type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
+  type Admission, BusyError, type CommitInput, ConflictError, InputError, LimitError, type Limits, NotFoundError, ReadOnlyError, type RefMove, Repository, type Sql,
 } from "grove-store";
 import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
@@ -23,9 +23,10 @@ import { GC_SOON_MS, announce, gcIfNeeded, runGc } from "./upkeep.js";
 export const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
 
 /** The store's errors a caller acts on, by the code they travel under; releases.ts makes them again. */
-export const STORE_ERRORS = { conflict: ConflictError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
+export const STORE_ERRORS = { conflict: ConflictError, busy: BusyError, limit: LimitError, invalid_input: InputError, not_found: NotFoundError, read_only: ReadOnlyError };
 
-export const STORE_CODES = ["conflict", "limit", "invalid_input", "not_found", "read_only"] as const;
+// `busy` before `limit`: a BusyError is a LimitError too, and the first match names it.
+export const STORE_CODES = ["conflict", "busy", "limit", "invalid_input", "not_found", "read_only"] as const;
 
 const codeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
 
@@ -69,60 +70,61 @@ interface Vars {
   repo: Repository | null;
 }
 
-function repoOf(c: { db: Sql; vars: Vars; key: string[] }): Repository {
-  c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: LIMITS });
-
-  return c.vars.repo;
-}
-
-/** An app's branches, as grove-releases names them: its source, its releases, the active one. */
 const APP_REFS = ["refs/heads/source", "refs/heads/releases", "refs/heads/active"];
 
-export const app = actor({
-  state: { gcAt: 0 },
-  createVars: (): Vars => ({ repo: null }),
-  db: db({ onMigrate: (d) => new Repository(d).migrate() }),
-  onCreate: (c) => new Repository(c.db).init({ defaultBranch: "main", readOnly: false }),
-  // A fork may hold its source's dead objects; a crash, objects in quarantine.
-  onWake: (c) => gcIfNeeded(c, repoOf(c), GC_SOON_MS),
-  actions: {
-    // Not `resolve`: a handle's own resolve() gives the actor's id.
-    resolveRef: (c, ref: string) => call(() => repoOf(c).resolve(ref)),
-    /** The app's three branches (APP_REFS, in order) from one read: what they were together, for a remix's comparison. */
-    appRefs: (c) => call(async () => {
-      const all = await repoOf(c).refs();
+export function appActor(admission: Admission) {
+  const repoOf = (c: { db: Sql; vars: Vars; key: string[] }): Repository => {
+    c.vars.repo ??= new Repository(c.db, { log: actorLog(["app", ...c.key]), limits: LIMITS, admission });
 
-      return APP_REFS.map((ref) => all.get(ref) ?? null);
-    }),
-    commit: (c, input: WireCommit) => call(async () => {
-      const result = await repoOf(c).commit(commitInput(input));
+    return c.vars.repo;
+  };
 
-      // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
-      announce(c, [result.moved]);
-      await gcIfNeeded(c, repoOf(c));
+  return actor({
+    state: { gcAt: 0, gcDeferrals: 0 },
+    createVars: (): Vars => ({ repo: null }),
+    db: db({ onMigrate: (d) => new Repository(d).migrate() }),
+    onCreate: (c) => new Repository(c.db).init({ defaultBranch: "main", readOnly: false }),
+    // A fork may hold its source's dead objects; a crash, objects in quarantine.
+    onWake: (c) => gcIfNeeded(c, repoOf(c), GC_SOON_MS),
+    actions: {
+      // Not `resolve`: a handle's own resolve() gives the actor's id.
+      resolveRef: (c, ref: string) => call(() => repoOf(c).resolve(ref)),
+      /** The app's three branches (APP_REFS, in order) from one read: what they were together, for a remix's comparison. */
+      appRefs: (c) => call(async () => {
+        const all = await repoOf(c).refs();
 
-      return result;
-    }),
-    updateRefs: (c, moves: RefMove[]) => call(async () => {
-      const result = await repoOf(c).updateRefs(moves);
+        return APP_REFS.map((ref) => all.get(ref) ?? null);
+      }),
+      commit: (c, input: WireCommit) => call(async () => {
+        const result = await repoOf(c).commit(commitInput(input));
 
-      announce(c, result.moved);
-      await gcIfNeeded(c, repoOf(c));
+        // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
+        announce(c, [result.moved]);
+        await gcIfNeeded(c, repoOf(c));
 
-      return result;
-    }),
-    /** A file's bytes, as base64 (WireCommit says why). */
-    read: (c, ref: string, path: string) => call(async () => {
-      const data = await repoOf(c).read(ref, path);
+        return result;
+      }),
+      updateRefs: (c, moves: RefMove[]) => call(async () => {
+        const result = await repoOf(c).updateRefs(moves);
 
-      return data === null ? null : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
-    }),
-    /** grove-releases' walks, here so each is one call: whether `oid` is on `branch` (HISTORY_DEPTH back), and a commit's files. */
-    inHistory: (c, branch: string, oid: string) => call(() => inHistory(repoOf(c), branch, oid)),
-    files: (c, commit: string) => call(() => filesAt(repoOf(c), commit)),
-    log: (c, ref: string, opts: { limit?: number; offset?: number }) => call(() => repoOf(c).log(ref, opts)),
-    diff: (c, from: string, to: string) => call(() => repoOf(c).diff(from, to)),
-    /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
-    gc: (c) => call(() => runGc(c, repoOf(c))),
-  },
-});
+        announce(c, result.moved);
+        await gcIfNeeded(c, repoOf(c));
+
+        return result;
+      }),
+      /** A file's bytes, as base64 (WireCommit says why). */
+      read: (c, ref: string, path: string) => call(async () => {
+        const data = await repoOf(c).read(ref, path);
+
+        return data === null ? null : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
+      }),
+      /** grove-releases' walks, here so each is one call: whether `oid` is on `branch` (HISTORY_DEPTH back), and a commit's files. */
+      inHistory: (c, branch: string, oid: string) => call(() => inHistory(repoOf(c), branch, oid)),
+      files: (c, commit: string) => call(() => filesAt(repoOf(c), commit)),
+      log: (c, ref: string, opts: { limit?: number; offset?: number }) => call(() => repoOf(c).log(ref, opts)),
+      diff: (c, from: string, to: string) => call(() => repoOf(c).diff(from, to)),
+      /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
+      gc: (c) => call(() => runGc(c, repoOf(c))),
+    },
+  });
+}

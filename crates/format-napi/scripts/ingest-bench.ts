@@ -3,8 +3,10 @@
 // three runs each. Reports the total, the first pass alone (its constructor, which blocks the
 // event loop as a step does), the longest single step at the store's 8 MiB budget, and the
 // longest stretch without a yield to the event loop as a push reads it (`rustIngestPack`). That
-// sink yields as the store's does, once for every 8 MiB of bytes stored (a transaction). Build
-// the addon with `scripts/build-addon.sh --release` first.
+// sink yields as the store's does, once for every 8 MiB of bytes stored (a transaction). And the
+// most bytes of delta bases held at once while reading the pack as `git push` sends it to grove,
+// which advertises ofs-delta (`--delta-base-offset`): what BASE_BYTES must allow. Build the addon
+// with `scripts/build-addon.sh --release` first.
 // Usage: pnpm --filter grove-format-napi bench:ingest [repository...]   (default: this one)
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -20,9 +22,24 @@ const NO_LIMITS = { maxObjectBytes: Infinity, maxObjects: Infinity };
 
 const ms = (t: number) => `${t.toFixed(0)} ms`;
 
-function packOf(repository: string): Buffer {
-  return execFileSync("git", ["-C", repository, "pack-objects", "--revs", "--all", "--stdout", "-q"], { input: "", maxBuffer: 2 ** 31 });
+function packOf(repository: string, ...flags: string[]): Buffer {
+  return execFileSync("git", ["-C", repository, "pack-objects", "--revs", "--all", "--stdout", "-q", ...flags], { input: "", maxBuffer: 2 ** 31 });
 }
+
+/** The most bytes of delta bases a read of `pack` holds at once. */
+function peakBases(pack: Buffer): number {
+  const reader = new addon.PackIngest(WIDE, pack);
+
+  try {
+    while (!("done" in reader.step(pack, STEP_BYTES).next));
+
+    return reader.peakBaseBytes();
+  } finally {
+    reader.close();
+  }
+}
+
+const mib = (n: number) => `${(n / 2 ** 20).toFixed(1)} MiB`;
 
 /** The times of a read through the addon: in all, its first pass, and its longest step. */
 interface Timed {
@@ -39,7 +56,7 @@ function direct(pack: Buffer): Timed {
 
   for (;;) {
     const before = performance.now();
-    const { next } = reader.step(STEP_BYTES);
+    const { next } = reader.step(pack, STEP_BYTES);
 
     longest = Math.max(longest, performance.now() - before);
 
@@ -111,4 +128,8 @@ for (const repository of repositories) {
 
   console.log(`  addon       ${rust.join("  ")}`);
   console.log(`  longest without a yield, as a push reads: ${blocked.join("  ")}`);
+
+  const pushed = packOf(repository, "--delta-base-offset");
+
+  console.log(`  delta bases held at once at most, as git pushes it (${mib(pushed.length)}): ${mib(peakBases(pushed))}; as above: ${mib(peakBases(pack))}`);
 }

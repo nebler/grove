@@ -19,6 +19,7 @@
 //      and moves the refs (receive.ts); the answer is git's report-status.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { NEGOTIATION_BYTES, type Release, worstCase } from "./admission.js";
 import { BodyBytes } from "./body.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
@@ -29,8 +30,7 @@ import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
 
-/** The most a fetch's body may hold: its wants and haves, a few MiB even for a repository with many refs. */
-export const NEGOTIATION_BYTES = 8 << 20;
+export { NEGOTIATION_BYTES } from "./admission.js";
 
 /** What the caller's token allows; the host checked it. */
 export interface Access {
@@ -120,20 +120,73 @@ interface Body {
   tooLarge: boolean;
 }
 
+class BodyTimeoutError extends Error {}
+
+interface BodyDeadline {
+  totalMs: number;
+  idleMs?: number;
+}
+
+async function* timedBody(
+  body: ReadableStream<Uint8Array>, deadline: BodyDeadline, signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  const endAt = performance.now() + deadline.totalMs;
+
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+
+  let ended = false;
+
+  signal?.addEventListener("abort", cancel, { once: true });
+
+  try {
+    while (true) {
+      const waitMs = Math.min(endAt - performance.now(), deadline.idleMs ?? Infinity);
+
+      if (waitMs <= 0) throw new BodyTimeoutError("request body timed out");
+
+      let timer: NodeJS.Timeout | undefined;
+      const pending = reader.read();
+
+      const chunk = await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+        timer = setTimeout(() => reject(new BodyTimeoutError("request body timed out")), waitMs);
+        pending.then(resolve, reject);
+      }).finally(() => clearTimeout(timer));
+
+      if (chunk.done) {
+        ended = true;
+
+        return;
+      }
+
+      yield chunk.value;
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+
+    if (!ended) cancel();
+
+    reader.releaseLock();
+  }
+}
+
 /**
  * Reads a request body, holding at most `max` bytes of it, compressed or gunzipped. A push's
  * plain body over `max` is read on and dropped (`drain`) up to twice the limit, so that git gets
  * our refusal and reports it instead of a broken connection. Past that, or for a fetch, the rest
- * is left unread and the host closes the connection.
+ * is cancelled.
  */
-async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
-  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max);
+async function readBody(req: Request, max: number, drain: boolean, deadline?: BodyDeadline): Promise<Body> {
+  if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max, deadline);
 
   const parts = new BodyBytes(max);
   let n = 0;
   let tooLarge = false;
+  const src = req.body ? (deadline ? timedBody(req.body, deadline) : req.body) : [];
 
-  for await (const chunk of req.body ?? []) {
+  for await (const chunk of src) {
     n += chunk.length;
 
     // What fits is kept even when the body is too large: a push's commands come first, so the
@@ -152,17 +205,20 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
 }
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
-async function gunzipBody(req: Request, max: number): Promise<Body> {
-  const parts: Buffer[] = [];
+async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): Promise<Body> {
+  const parts = new BodyBytes(max);
   let wire = 0;
   let out = 0;
   let tooLarge = false;
 
-  if (!req.body) throw new InputError("the body isn't gzip: it is empty");
+  const body = req.body;
+
+  if (!body) throw new InputError("the body isn't gzip: it is empty");
 
   try {
     await pipeline(
-      req.body,
+      // The pipeline can stop while a read is pending, before the iterator can reach its finally.
+      deadline ? (options?: { signal: AbortSignal }) => timedBody(body, deadline, options?.signal) : body,
       // Past the limit on the wire the stream is ended, not failed: gunzip then hands on what
       // the bytes within the limit make before it fails for being cut short.
       async function* (src: AsyncIterable<Uint8Array>) {
@@ -187,37 +243,80 @@ async function gunzipBody(req: Request, max: number): Promise<Body> {
 
           out += c.length;
 
-          if (fit) parts.push(c.subarray(0, fit));
+          if (fit) parts.append(c.subarray(0, fit));
 
           if (fit < c.length) throw new LimitError("body over the limit");
         }
       },
     );
   } catch (e) {
+    if (e instanceof BodyTimeoutError) throw e;
+
     // What was gunzipped within the limit is kept, as a plain body's is: a push's commands come
     // first, so the refusal can still name its refs.
-    if (tooLarge || e instanceof LimitError) return { body: Buffer.concat(parts), tooLarge: true };
+    if (tooLarge || e instanceof LimitError) return { body: parts.bytes(), tooLarge: true };
 
     throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  return { body: Buffer.concat(parts), tooLarge };
+  return { body: parts.bytes(), tooLarge };
 }
 
 // Fetch.
 
 async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
-  const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
+  const admission = repo.admission;
 
-  if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
+  if (!admission) {
+    const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false);
 
-  return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter()) };
+    if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
+
+    return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter()) };
+  }
+
+  const admit = await admission.enter(worstCase("fetch", repo.limits), admission.requestWaitMs);
+
+  if (admit === null) {
+    await discardBody(request, 2 * NEGOTIATION_BYTES, admission.drainMs);
+
+    return { response: bytes(pkt(`ERR upload-pack: ${BUSY_MESSAGE}\n`), UPLOAD_RESULT) };
+  }
+
+  let handedOff = false;
+
+  try {
+    const { body, tooLarge } = await readBody(request, NEGOTIATION_BYTES, false, { totalMs: admission.fetchBodyMs });
+
+    if (tooLarge) return { response: text(`request is over ${NEGOTIATION_BYTES / 2 ** 20} MiB`, 413) };
+
+    const takeAdmit = () => {
+      handedOff = true;
+
+      return admit;
+    };
+
+    return { response: await uploadPack(repo, body, defaultBranch, v2, fetchMeter(), takeAdmit) };
+  } catch (e) {
+    if (e instanceof BodyTimeoutError) return { response: text(e.message, 408) };
+
+    throw e;
+  } finally {
+    if (!handedOff) admit();
+  }
 }
 
 /** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. A want no ref reaches gets git's ERR line. */
-export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: string, v2: boolean, meter: Meter): Promise<Response> {
+export async function uploadPack(
+  repo: Repository,
+  body: Buffer,
+  defaultBranch: string,
+  v2: boolean,
+  meter: Meter,
+  takeAdmit?: () => Release,
+): Promise<Response> {
   try {
-    return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter) : uploadPackV1(repo, body, meter));
+    return await (v2 ? uploadPackV2(repo, body, defaultBranch, meter, takeAdmit) : uploadPackV1(repo, body, meter, takeAdmit));
   } catch (e) {
     // A command we don't serve, or none: answered with HTTP 400.
     if (e instanceof InputError && "code" in e && (e.code === "request.unknown_command" || e.code === "request.no_command")) return text(e.message, 400);
@@ -230,7 +329,13 @@ export async function uploadPack(repo: Repository, body: Buffer, defaultBranch: 
 }
 
 /** Protocol v2: `command=ls-refs` or `command=fetch`, or a flush alone, which is answered with nothing. */
-async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: string, meter: Meter): Promise<Response> {
+async function uploadPackV2(
+  repo: Repository,
+  body: Buffer,
+  defaultBranch: string,
+  meter: Meter,
+  takeAdmit?: () => Release,
+): Promise<Response> {
   const request = readFetchV2(body, meter);
 
   if (request.command === "end") return bytes(Buffer.alloc(0), UPLOAD_RESULT);
@@ -241,16 +346,17 @@ async function uploadPackV2(repo: Repository, body: Buffer, defaultBranch: strin
   const common = await repo.have(request.haves, meter);
 
   // The client is done negotiating: the pack follows at once.
-  if (request.done) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(request), meter), SIDE_BAND_64K);
+  if (request.done) return streamResponse(pkt("packfile\n"), await repo.send(wants, common, sendOptions(request), meter, takeAdmit?.()), SIDE_BAND_64K);
 
   const acks = [pkt("acknowledgments\n"), ...(common.length ? common.map((o) => pkt(`ACK ${o}\n`)) : [pkt("NAK\n")])];
 
   // Nothing in common yet: the client sends more haves in its next request.
   if (common.length === 0) return bytes(Buffer.concat([...acks, FLUSH]), UPLOAD_RESULT);
 
-  const pack = await repo.send(wants, common, sendOptions(request), meter);
+  const before = Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]);
+  const pack = await repo.send(wants, common, sendOptions(request), meter, takeAdmit?.());
 
-  return streamResponse(Buffer.concat([...acks, pkt("ready\n"), DELIM, pkt("packfile\n")]), pack, SIDE_BAND_64K);
+  return streamResponse(before, pack, SIDE_BAND_64K);
 }
 
 type Fetch = Extract<FetchV2, { command: "fetch" }>;
@@ -295,14 +401,14 @@ async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls
 }
 
 /** Protocol v0/v1 (old clients): no negotiation, so the whole history the wants reach is sent. None at all is answered with nothing, as git answers it. */
-async function uploadPackV1(repo: Repository, body: Buffer, meter: Meter): Promise<Response> {
+async function uploadPackV1(repo: Repository, body: Buffer, meter: Meter, takeAdmit?: () => Release): Promise<Response> {
   const { wants, negotiation, ofsDelta, framing } = readFetchV1(body, meter);
 
   if (negotiation === "absent") return bytes(Buffer.alloc(0), UPLOAD_RESULT);
 
   if (negotiation === "pending") return bytes(pkt("NAK\n"), UPLOAD_RESULT);
 
-  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false }, meter), framing);
+  return streamResponse(pkt("NAK\n"), await repo.send(wants, [], { ofs: ofsDelta, thin: false }, meter, takeAdmit?.()), framing);
 }
 
 /** How the pack travels: in side-band packets of at most `packet` bytes (band 1), or raw for a v0/v1 client that asked for no side-band. */
@@ -363,9 +469,58 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
 
 // Push.
 
-async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
+const BUSY_MESSAGE = "server busy, try again";
+
+async function discardBody(req: Request, cap: number, deadlineMs: number): Promise<void> {
+  if (!req.body) return;
+
+  const reader = req.body.getReader();
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  const cancel = () => reader.cancel().catch(() => undefined);
+
+  const timedOut = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      stopped = true;
+      void cancel();
+      resolve();
+    }, deadlineMs);
+  });
+
+  const drain = (async () => {
+    let seen = 0;
+
+    try {
+      while (!stopped) {
+        const chunk = await reader.read();
+
+        if (chunk.done) return;
+
+        seen += chunk.value.byteLength;
+
+        if (seen > cap) {
+          void cancel();
+
+          return;
+        }
+      }
+    } catch {
+      return;
+    }
+  })();
+
+  try {
+    await Promise.race([drain, timedOut]);
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+    reader.releaseLock();
+  }
+}
+
+async function receivePackBody(repo: Repository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
   const meter = pushMeter();
-  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true);
+  const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true, deadline);
   let pushed;
 
   try {
@@ -387,6 +542,31 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
   const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(pushed.end), moves, meter);
 
   return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
+}
+
+async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
+  const admission = repo.admission;
+
+  if (!admission) return receivePackBody(repo, request);
+
+  const admit = await admission.enter(worstCase("push", repo.limits), admission.requestWaitMs);
+
+  if (admit === null) {
+    await discardBody(request, 2 * repo.limits.maxPushBytes, admission.drainMs);
+    const push = refused([], BUSY_MESSAGE, BUSY_MESSAGE);
+
+    return { response: report(push, []), push };
+  }
+
+  try {
+    return await receivePackBody(repo, request, { totalMs: admission.pushBodyMs, idleMs: admission.pushIdleMs });
+  } catch (e) {
+    if (e instanceof BodyTimeoutError) return { response: text(e.message, 408) };
+
+    throw e;
+  } finally {
+    admit();
+  }
 }
 
 /** The reason a ref whose name is not UTF-8 is refused for. */

@@ -7,25 +7,13 @@ import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import { hashObject } from "../src/format/addon.js";
 import { ingestPack } from "../src/format/ingest.js";
-import { encodeCommit, encodeTree, parseCommit, rawEntries, tagTarget } from "../src/format/objects.js";
+import { encodeCommit, encodeTree, parseCommit, rawEntries } from "../src/format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
 import { packStream } from "../src/format/pack-write.js";
 import { pkt, sideband } from "../src/format/requests.js";
-import { compress, inflatePrefix } from "../src/format/zlib.js";
 import { LimitError } from "../src/errors.js";
 import { Git, type GitObject } from "./oracle.js";
 import { meterOf } from "./repos.js";
-
-it("reads a tag prefix even if the compressed input ends before the header", async () => {
-  const header = Buffer.from(`object ${"a".repeat(40)}\ntype commit\ntag v1\n`);
-  const compressed = compress(header);
-  // Empty stored blocks leave the checksum and output unchanged.
-  const padding = Buffer.from("000000ffff".repeat(52), "hex");
-  const padded = Buffer.concat([compressed.subarray(0, 2), padding, compressed.subarray(2)]);
-
-  assert.deepEqual(await inflatePrefix(padded.subarray(0, 256), 64, true), Buffer.alloc(0));
-  assert.deepEqual(await inflatePrefix(padded, 64, false), header.subarray(0, 64));
-});
 
 describe("pkt-line", () => {
   it("encodes a line with its 4-hex-digit length", () => {
@@ -129,13 +117,6 @@ describe("objects", () => {
 
     assert.ok(m);
     assert.equal(parseCommit(m.data).parents.length, 2);
-  });
-
-  it("finds an annotated tag's target", () => {
-    const tag = objects.get(git.run("rev-parse", "v1"));
-
-    assert.ok(tag);
-    assert.equal(tagTarget(tag.data), merge);
   });
 });
 

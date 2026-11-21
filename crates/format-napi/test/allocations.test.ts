@@ -89,12 +89,13 @@ function pack(): Buffer {
 test("a step of 303 objects allocates in Rust, beside the core, one box of 16 bytes for each of the 306 byte vectors it hands out, and nothing else", { skip }, () => {
   if (!addon) return;
 
-  const reader = new addon.PackIngest(WIDE, pack());
+  const bytes = pack();
+  const reader = new addon.PackIngest(WIDE, bytes);
 
   try {
     addon.recount();
 
-    const batch: Batch = reader.step(MAX);
+    const batch: Batch = reader.step(bytes, MAX);
     const count = addon.recount();
     const vectors = batch.objects.flatMap((o) => [o.body, o.delta?.body, o.data]).filter((b) => b !== undefined && b.length > 0);
 
@@ -102,6 +103,23 @@ test("a step of 303 objects allocates in Rust, beside the core, one box of 16 by
   } finally {
     reader.close();
   }
+});
+
+test("a reader of a pack of 303 objects holds its index and no copy of the pack", { skip }, () => {
+  if (!addon) return;
+
+  const bytes = pack();
+
+  addon.recount();
+
+  const reader = new addon.PackIngest(WIDE, bytes);
+  const count = addon.recount();
+
+  const held = count.allocated - count.freed;
+
+  reader.close();
+  // A copy of the pack alone would hold its length; the index is 56 bytes an entry.
+  assert.ok(held >= 303 * 56 && held < bytes.length, `${held} bytes held, a pack of ${bytes.length}`);
 });
 
 test("taking a 400-id batch allocates only the box for the handed-off vector", { skip }, () => {

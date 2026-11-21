@@ -1,12 +1,13 @@
-//! Object IDs, legacy commit parents and .git names.
+//! Object IDs, legacy commit parents, a stored tag's target and .git names.
 
 use super::bytes::{bytes, read};
 use super::errors::{thrown, unwound};
+use super::values::key;
 use super::values::kind_of;
 use super::walk::hex_of;
 use grove_format::fsck;
-use grove_format::object::{hash, parse_commit};
-use napi::{Env, JsBoolean, JsString, JsTypedArray, Result};
+use grove_format::object::{TagHead, hash, parse_commit, tag_head};
+use napi::{Env, JsBoolean, JsString, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
 
 /// The id of an object of type `kind` (`blob`, `tree`, `commit` or `tag`) with content `data`,
@@ -32,6 +33,22 @@ pub fn commit_parents(env: Env, data: JsTypedArray) -> Result<JsTypedArray> {
         let packed = hex_of(&parents).map_err(|e| thrown(env, &e))?;
 
         bytes(env, packed)
+    })
+}
+
+/// The object the stored tag whose zlib stream is `z` (or starts with `z`, if `cut`) points at,
+/// in 40 lowercase hex digits; `null` if it names none; `"more"` if `z` is cut before the tag's
+/// first two lines.
+#[napi]
+pub fn tag_target(env: Env, z: JsTypedArray, cut: bool) -> Result<JsUnknown> {
+    unwound(env, || {
+        let head = read(z, |z| tag_head(z, cut))?.map_err(|e| thrown(env, &e))?;
+
+        match head {
+            TagHead::Target(id) => Ok(env.create_string_latin1(&id.hex())?.into_unknown()),
+            TagHead::NoTarget => Ok(env.get_null()?.into_unknown()),
+            TagHead::More => Ok(key(env, "more")?.into_unknown()),
+        }
     })
 }
 

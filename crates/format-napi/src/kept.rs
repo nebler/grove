@@ -182,6 +182,17 @@ impl<W: Held> Kept<W> {
         }
     }
 
+    /// Throws the value away because what a call returned could not be handed on, and returns
+    /// `error`, or the error telling V8 failed with.
+    pub(super) fn lost(&self, env: Env, state: &mut State<W>, error: Error) -> Error {
+        *state = State::Poisoned;
+
+        match self.tell(env, state) {
+            Ok(()) => error,
+            Err(told) => told,
+        }
+    }
+
     /// Frees the walk now; a second `close` throws the class's `closed`.
     pub(super) fn close(&self, env: Env) -> Result<()> {
         let mut state = self.entered(env)?;

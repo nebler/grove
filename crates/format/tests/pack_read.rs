@@ -254,7 +254,7 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
         let mut reader = Reader::new(&original, limits).unwrap();
         let mut levels = Vec::new();
 
-        while let Step::Object(o) = reader.next().unwrap() {
+        while let Step::Object(o) = reader.next(&original).unwrap() {
             levels.push(match o.encoding.unwrap() {
                 Encoding::Whole(z) => z.start + 1,
                 Encoding::Delta(d) => d.z.start + 1,
@@ -339,7 +339,7 @@ fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
     let mut handed_on = 0;
 
     loop {
-        match reader.next() {
+        match reader.next(pack) {
             Ok(Step::Object(o)) => {
                 assert_eq!(objects.get(&o.id), Some(&(o.kind, o.data)), "{}", o.id);
                 handed_on += 1;
@@ -353,7 +353,7 @@ fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
                 // The answer may fail the read (a base over a limit); the next step says so
                 // again.
                 if answered.is_err() {
-                    assert_eq!(reader.next().err(), answered.err());
+                    assert_eq!(reader.next(pack).err(), answered.err());
                     return false;
                 }
             }

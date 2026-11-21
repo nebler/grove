@@ -4,13 +4,13 @@ import {
   type CreateOpts, type ForkOpts, type ForkPolicy, type ListOpts, Namespace, type RepoHost, checkName, checkScope, checkText, checkTtl,
   createOpts, createRepo, createResult, deleteRepo, finishDeletes, forkOpts, forkRepo, listOpts, listResult, repoInfo,
 } from "grove-artifacts";
-import { LimitError, type Sql } from "grove-store";
+import { BusyError, LimitError, type Sql } from "grove-store";
 import { RivetError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { action } from "./errors.js";
 import { actorLog } from "./log.js";
 import { retryingOverload } from "./overload.js";
-import type { registry } from "./registry.js";
+import type { Registry } from "./registry.js";
 import type { RepoInput } from "./repo.js";
 
 const PUBLIC_URL = process.env.GROVE_PUBLIC_URL ?? "http://127.0.0.1:8787";
@@ -47,8 +47,18 @@ interface RepoHandle {
  */
 class CloneFailed extends Error {}
 
+export async function sealRepo(handle: Pick<RepoHandle, "seal">, policy: ForkPolicy): Promise<void> {
+  try {
+    await retryingOverload(() => handle.seal(policy));
+  } catch (e) {
+    if (RivetError.isRivetError(e) && e.code === "UPSTREAM_UNAVAILABLE") throw new BusyError(e.message);
+
+    throw e;
+  }
+}
+
 /** Rivet as the host: repo actors keyed [namespace, incarnation id]. */
-function rivetHost(repos: RepoActors, ns: string): RepoHost {
+export function rivetHost(repos: RepoActors, ns: string): RepoHost {
   return {
     init: async (id, opts) => {
       await repos.getOrCreate([ns, id], { createWithInput: opts }).resolve();
@@ -72,7 +82,7 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
 
       // Not in onFork, which runs at the fork's first start with a few seconds for it: keeping
       // only the default branch walks what it reaches. Nothing reads the fork before it is ready.
-      await retryingOverload(() => repos.get([ns, to]).seal(policy));
+      await sealRepo(repos.get([ns, to]), policy);
 
       return "forked";
     },
@@ -86,9 +96,11 @@ function rivetHost(repos: RepoActors, ns: string): RepoHost {
 
       if (res.status === 413) throw new LimitError(await res.text());
 
+      if (res.status === 503) throw new BusyError((await res.text()).slice(0, 300) || "server busy, try again");
+
       if (!res.ok) throw new CloneFailed(`clone of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
 
-      await retryingOverload(() => child.seal(policy));
+      await sealRepo(child, policy);
     },
     destroy: async (id) => {
       try {
@@ -113,13 +125,13 @@ export const namespace = actor({
     await nsOf(c).abandonMakes();
 
     // One that fails stays a tombstone for the next wake; the rest go on.
-    for (const e of await finishDeletes(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""))) {
+    for (const e of await finishDeletes(nsOf(c), rivetHost(c.client<Registry>().repo, c.key[0] ?? ""))) {
       actorLog(c.key).warn("a delete a crash interrupted failed again", { error: e.message });
     }
   },
   actions: {
     create: (c, name: string, opts?: CreateOpts) => action(async () => {
-      const { repo, token } = await createRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), checkName(name), createOpts(opts));
+      const { repo, token } = await createRepo(nsOf(c), rivetHost(c.client<Registry>().repo, c.key[0] ?? ""), checkName(name), createOpts(opts));
 
       return createResult(repo, token, remote(c, repo.name));
     }),
@@ -138,9 +150,9 @@ export const namespace = actor({
     list: (c, opts?: ListOpts) => action(async () => listResult(await nsOf(c).list(listOpts(opts)))),
     /** The incarnation id a repo's actor is keyed by: the front door's lookup. */
     repoId: (c, name: string) => action(async () => (await nsOf(c).get(checkName(name))).id),
-    delete: (c, name: string) => action(() => deleteRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), checkName(name))),
+    delete: (c, name: string) => action(() => deleteRepo(nsOf(c), rivetHost(c.client<Registry>().repo, c.key[0] ?? ""), checkName(name))),
     fork: (c, source: string, name: string, opts?: ForkOpts) => action(async () => {
-      const fork = () => forkRepo(nsOf(c), rivetHost(c.client<typeof registry>().repo, c.key[0] ?? ""), c.key[0] ?? "", checkName(source), checkName(name), forkOpts(opts));
+      const fork = () => forkRepo(nsOf(c), rivetHost(c.client<Registry>().repo, c.key[0] ?? ""), c.key[0] ?? "", checkName(source), checkName(name), forkOpts(opts));
       let f;
 
       try {

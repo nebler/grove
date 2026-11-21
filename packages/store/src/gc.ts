@@ -57,7 +57,7 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
 
 // The plan keeps verdicts until the walk closes so a failed mark writes nothing.
 const ID_BYTES = 20;
-const PLAN_BYTES = 256 << 20;
+export const PLAN_BYTES = 256 << 20;
 
 type DeadPage = { oids: Buffer; sizes: Float64Array };
 

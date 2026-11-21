@@ -48,20 +48,20 @@ impl Held for Ingest {
 
 #[napi]
 impl PackIngest {
-    /// Checks `pack` against `limits` and finds its entries. The core copies the pack; the
-    /// buffer JavaScript handed in is not kept. A pack the core refuses is not thrown here: the
-    /// first step throws its error, and `charged` says what the first pass had cost by then.
-    /// Only a limit the addon cannot take, or a panic, throws from the constructor.
+    /// Checks `pack` against `limits` and finds its entries. The buffer JavaScript handed in is
+    /// read during the call and not kept: every step is handed the same bytes. A pack the core
+    /// refuses is not thrown here: the first step throws its error, and `charged` says what the
+    /// first pass had cost by then. Only a limit the addon cannot take, or a panic, throws from
+    /// the constructor.
     ///
     /// The limits come first: napi's glue converts the arguments in order, and reading the
     /// limits object may run the caller's getters, which could transfer the pack's buffer. Taken
-    /// after them, the pack's address is read when no JavaScript can run before it is copied: a
-    /// buffer transferred by then reads as empty.
+    /// after them, the pack's address is read when no JavaScript can run before the first pass
+    /// ends: a buffer transferred by then reads as empty.
     #[napi(constructor)]
     pub fn new(env: Env, limits: PackLimits, pack: JsTypedArray) -> Result<Self> {
         unwound(env, || {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
-            // The core copies the pack before anything else.
             let ingest = read(pack, |pack| Ingest::new(pack, limits))?;
             Ok(Self {
                 charged: Cell::new(ingest.charged()),
@@ -70,21 +70,28 @@ impl PackIngest {
         })
     }
 
-    /// The next batch: its objects cost at most `budget` bytes, unless it is one object.
+    /// The next batch of `pack`, the bytes the constructor was handed: its objects cost at most
+    /// `budget` bytes, unless it is one object. The batch is made JavaScript values once the pack
+    /// is no longer borrowed; a batch that cannot be made throws the reader away.
     #[napi]
-    pub fn step(&self, env: Env, budget: f64) -> Result<JsObject> {
+    pub fn step(&self, env: Env, pack: JsTypedArray, budget: f64) -> Result<JsObject> {
         unwound(env, || {
             let budget = whole(budget, "budget")
                 .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
                 .map_err(|e| thrown(env, &e))?;
+            // Held to the end: JavaScript that runs as the batch is made, and calls this reader,
+            // finds it taken.
+            let mut state = self.kept.entered(env)?;
+            let called = read(pack, |pack| {
+                self.run(&mut state, |ingest| {
+                    core_step(ingest, pack, budget)
+                        .map_err(Refusal::Pack)
+                        .map_err(Failed::<Infallible>::Refused)
+                })
+            })?;
+            let batch = self.kept.answer_of(env, &mut state, called)?;
 
-            self.call(env, |ingest| {
-                let batch = core_step(ingest, budget)
-                    .map_err(Refusal::Pack)
-                    .map_err(Failed::Refused)?;
-
-                js_batch(env, batch).map_err(Failed::Lost)
-            })
+            js_batch(env, batch).map_err(|e| self.kept.lost(env, &mut state, e))
         })
     }
 
@@ -138,7 +145,21 @@ impl PackIngest {
         })
     }
 
-    /// Frees the reader and its copy of the pack now, rather than when JavaScript collects this
+    /// The most bytes of delta bases the read has held at once, as the core's
+    /// `Limits::max_base_bytes` counts them.
+    #[napi]
+    pub fn peak_base_bytes(&self, env: Env) -> Result<JsNumber> {
+        unwound(env, || {
+            let mut state = self.kept.entered(env)?;
+            let peak = self
+                .kept
+                .call(env, &mut state, |ingest| Ok(ingest.peak_base_bytes()))?;
+
+            env.create_double(js_size(peak, "peakBaseBytes").map_err(|e| thrown(env, &e))?)
+        })
+    }
+
+    /// Frees the reader now, rather than when JavaScript collects this
     /// object. Every later call but `charged`, `close` too, throws `Fault::Closed`'s code. A
     /// reader thrown away after a panic is closed without complaint: there is nothing left to
     /// free, and a caller closing it in a `finally` must not hide the panic's error.
@@ -186,14 +207,14 @@ impl ObjectFinalize for PackIngest {
 /// The core's step. The counting build leaves what it allocates out of the count: that is the
 /// core's own account (AGENTS.md), and the count is of what the addon and napi's glue add.
 #[cfg(feature = "counting")]
-fn core_step(ingest: &mut Ingest, budget: usize) -> StdResult<Batch, IngestError> {
-    grove_format_alloc_tests::uncounted(|| ingest.step(budget))
+fn core_step(ingest: &mut Ingest, pack: &[u8], budget: usize) -> StdResult<Batch, IngestError> {
+    grove_format_alloc_tests::uncounted(|| ingest.step(pack, budget))
 }
 
 /// The core's step.
 #[cfg(not(feature = "counting"))]
-fn core_step(ingest: &mut Ingest, budget: usize) -> StdResult<Batch, IngestError> {
-    ingest.step(budget)
+fn core_step(ingest: &mut Ingest, pack: &[u8], budget: usize) -> StdResult<Batch, IngestError> {
+    ingest.step(pack, budget)
 }
 
 /// In the counting build only: what Rust allocated and freed on this thread since the last call,

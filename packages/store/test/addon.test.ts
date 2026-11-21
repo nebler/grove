@@ -75,11 +75,12 @@ describe("a Rust error in the store", () => {
       }
     };
 
-    const refused = new addon.PackIngest(limits, Buffer.from("not a pack at all, not at all, not"));
+    const notAPack = Buffer.from("not a pack at all, not at all, not");
+    const refused = new addon.PackIngest(limits, notAPack);
     const closed = new addon.PackIngest(limits, Buffer.alloc(0));
 
     closed.close();
-    assert.deepEqual([blameOf(() => void refused.step(1)), blameOf(() => void closed.step(1)), blameOf(() => void new addon.PackIngest({ ...limits, maxObjects: 0.5 }, Buffer.alloc(0)))], ["input", "host", "host"]);
+    assert.deepEqual([blameOf(() => void refused.step(notAPack, 1)), blameOf(() => void closed.step(Buffer.alloc(0), 1)), blameOf(() => void new addon.PackIngest({ ...limits, maxObjects: 0.5 }, Buffer.alloc(0)))], ["input", "host", "host"]);
   });
 });
 
@@ -118,7 +119,7 @@ describe("napi's own errors, for an argument of the wrong type", () => {
 });
 
 describe("the core's limits for a push", () => {
-  test("are the per-file limit and count as given, what the meter has left, and 256 MiB of bases", () => {
+  test("are the per-file limit and count as given, what the meter has left, and 128 MiB of bases", () => {
     const meter = meterOf({ bytes: 1 << 30 });
 
     meter.charge("bytes", 100);
@@ -128,7 +129,7 @@ describe("the core's limits for a push", () => {
       maxObjectBytes: 32 << 20,
       maxObjects: 50_000,
       maxTotalBytes: (1 << 30) - 100,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 128 << 20,
     });
   });
 
@@ -138,7 +139,7 @@ describe("the core's limits for a push", () => {
       maxObjectBytes: Number.MAX_SAFE_INTEGER,
       maxObjects: 2 ** 32 - 1,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 128 << 20,
     });
   });
 });
@@ -152,7 +153,7 @@ describe("a store's limits past what the core takes", () => {
       maxObjectBytes: Number.MAX_SAFE_INTEGER,
       maxObjects: 2 ** 32 - 1,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 128 << 20,
     });
   });
 

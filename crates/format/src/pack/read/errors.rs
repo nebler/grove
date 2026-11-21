@@ -53,8 +53,7 @@ pub enum ReadError {
     BasesTooLarge { at: At, max: usize },
     /// No memory could be had for `size` bytes: the host's limit, not the pusher's fault, so
     /// never reported as a malformed pack. `at` is the entry or the base the memory was for;
-    /// `None` for what is the whole pack's: its copy, the index of its entries, its deltas
-    /// filed by base.
+    /// `None` for what is the whole pack's: the index of its entries, its deltas filed by base.
     OutOfMemory { size: usize, at: Option<At> },
     /// The reader's own invariant broke: `what` says which. No input reaches it; it is an
     /// error rather than a panic, or a fallback that would read as valid input, all the same.
@@ -68,6 +67,8 @@ pub enum ReadError {
     UnaskedBase,
     /// [`Reader::give_base`](crate::pack::Reader::give_base) was given another object than the one asked for.
     WrongBase { asked: ObjectId, given: ObjectId },
+    /// A step was handed other bytes than the pack [`Reader::new`](crate::pack::Reader::new) checked.
+    OtherPack,
 }
 
 impl ReadError {
@@ -97,6 +98,7 @@ impl ReadError {
             Self::Unresolved { .. } => "pack.unresolved",
             Self::UnaskedBase => "pack.unasked_base",
             Self::WrongBase { .. } => "pack.wrong_base",
+            Self::OtherPack => "pack.other_pack",
         }
     }
 }
@@ -168,6 +170,7 @@ impl fmt::Display for ReadError {
             Self::WrongBase { asked, given } => {
                 write!(f, "base {asked} was asked for and {given} given")
             }
+            Self::OtherPack => write!(f, "a step was handed other bytes than the pack it reads"),
         }
     }
 }
@@ -198,7 +201,8 @@ impl std::error::Error for ReadError {
             | Self::MissingBase(_)
             | Self::Unresolved { .. }
             | Self::UnaskedBase
-            | Self::WrongBase { .. } => None,
+            | Self::WrongBase { .. }
+            | Self::OtherPack => None,
         }
     }
 }
@@ -231,7 +235,8 @@ impl crate::CodedError for ReadError {
             | Self::MissingBase(_)
             | Self::Unresolved { .. }
             | Self::UnaskedBase
-            | Self::WrongBase { .. } => None,
+            | Self::WrongBase { .. }
+            | Self::OtherPack => None,
         }
     }
 
@@ -260,7 +265,8 @@ impl crate::CodedError for ReadError {
             Self::OutOfMemory { .. }
             | Self::Invariant(_)
             | Self::UnaskedBase
-            | Self::WrongBase { .. } => crate::Blame::Host,
+            | Self::WrongBase { .. }
+            | Self::OtherPack => crate::Blame::Host,
         }
     }
 }

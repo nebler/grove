@@ -443,7 +443,7 @@ pub(crate) fn read_all(
     };
 
     loop {
-        match reader.next()? {
+        match reader.next(pack)? {
             Step::Object(o) => {
                 all.order.push(o.id);
                 all.objects.insert(
@@ -452,9 +452,9 @@ pub(crate) fn read_all(
                         kind: o.kind,
                         data: o.data,
                         arrived: o.encoding.map(|e| match e {
-                            Encoding::Whole(z) => Arrived::Whole(reader.pack()[z].to_vec()),
+                            Encoding::Whole(z) => Arrived::Whole(pack[z].to_vec()),
                             Encoding::Delta(d) => {
-                                Arrived::Delta(d.base, d.size, reader.pack()[d.z].to_vec())
+                                Arrived::Delta(d.base, d.size, pack[d.z].to_vec())
                             }
                         }),
                     },
@@ -579,7 +579,7 @@ pub(crate) fn ingest_all(
     };
 
     loop {
-        let Batch { objects, next } = ingest.step(budget)?;
+        let Batch { objects, next } = ingest.step(pack, budget)?;
 
         all.batches
             .push((objects.iter().map(|o| o.id).collect(), next));

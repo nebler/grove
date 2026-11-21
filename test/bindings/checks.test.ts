@@ -191,6 +191,7 @@ describe(`${name}: names`, () => {
       const calls: [string, (b: Uint8Array) => void][] = [
         ["hashObject", (b) => void binding.hashObject("blob", b)],
         ["isDotGit", (b) => void binding.isDotGit(b)],
+        ["tagTarget", (b) => void binding.tagTarget(b, true)],
         ["new PackIngest", (b) => new PackIngest(limits, b).close()],
         ["giveBase", (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
         ["readPush", (b) => void binding.readPush(bound, b)],

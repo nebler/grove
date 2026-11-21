@@ -4,8 +4,8 @@
 use super::bases::Bases;
 use super::errors::{ReadError, Refused, delta_error, zlib_error};
 use super::{
-    At, Budget, DISTANCE_BYTES, HEADER, Indexed, Kind, Limits, MIN_ENTRY, OFS_DELTA, REF_DELTA,
-    Reader, SIZE_BYTES, TRAILER, bytes_of, number_type,
+    At, Budget, Checked, DISTANCE_BYTES, HEADER, Indexed, Kind, Limits, MIN_ENTRY, OFS_DELTA,
+    REF_DELTA, Reader, SIZE_BYTES, TRAILER, bytes_of, number_type,
 };
 use crate::delta;
 use crate::object::{ObjectId, ObjectType, object_digest};
@@ -14,9 +14,9 @@ use flate2::Decompress;
 use sha1::{Digest, Sha1};
 
 impl Reader {
-    /// The first pass over `pack`, the reader's own copy: its header, checksum and entries.
+    /// The first pass over `pack`: its header, checksum and entries.
     pub(super) fn first_pass(
-        pack: Vec<u8>,
+        pack: &[u8],
         limits: Limits,
         hash_blobs: bool,
     ) -> Result<Self, Refused> {
@@ -28,9 +28,8 @@ impl Reader {
         let indexed = if pack.is_empty() {
             Ok((0, Vec::new()))
         } else {
-            check_header(&pack, &limits).and_then(|count| {
-                index(&pack, count, &limits, &mut budget, hash_blobs)
-                    .map(|entries| (count, entries))
+            check_header(pack, &limits).and_then(|count| {
+                index(pack, count, &limits, &mut budget, hash_blobs).map(|entries| (count, entries))
             })
         };
         let refused = |error| Refused {
@@ -41,7 +40,7 @@ impl Reader {
         let bases = Bases::new(&entries, limits.max_base_bytes).map_err(refused)?;
 
         Ok(Self {
-            pack,
+            pack: Checked::of(pack),
             max_object_bytes: limits.max_object_bytes,
             count,
             entries,

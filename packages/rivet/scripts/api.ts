@@ -5,9 +5,9 @@
 // Whether a namespace's actor exists, making none: tsx scripts/api.ts <namespace> exists
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import type { registry } from "../src/registry.js";
+import type { Registry } from "../src/registry.js";
 
-const client = createClient<typeof registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
+const client = createClient<Registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 const [target = "", name = "", ...rest] = process.argv.slice(2);
 
 /** A JSON argument, or the word itself when it isn't JSON (a repo name). */

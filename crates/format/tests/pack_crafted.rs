@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 fn reads_an_empty_pack_as_no_objects() {
     let mut reader = Reader::new(&[], NO_LIMITS).unwrap();
 
-    assert_eq!(reader.next(), Ok(Step::Done(0)));
+    assert_eq!(reader.next(&[]), Ok(Step::Done(0)));
 }
 
 #[test]
@@ -186,13 +186,13 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
 }
 
 #[test]
-fn refuses_delta_bases_over_256_mib_held_at_once() {
-    // 9 blobs of 30 MiB, then a delta of each: all 9 wait to be held at once.
+fn refuses_delta_bases_over_128_mib_held_at_once() {
+    // 5 blobs of 30 MiB, then a delta of each: all 5 wait to be held at once.
     let size = 30 << 20;
     let blob = deflate(&vec![0; size]).unwrap();
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let z = deflate(&delta).unwrap();
-    let ids: Vec<ObjectId> = (0..9u8).map(|i| ObjectId([i; 20])).collect();
+    let ids: Vec<ObjectId> = (0..5u8).map(|i| ObjectId([i; 20])).collect();
     let mut entries = Vec::new();
 
     for &id in &ids {
@@ -213,17 +213,17 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
         });
     }
 
-    // Written as ofs-deltas: the 9 blobs are the same object, but at 9 offsets.
+    // Written as ofs-deltas: the 5 blobs are the same object, but at 5 offsets.
     let pack = write_pack(&entries, true);
 
-    // The ninth blob is the one too many: each entry is a 4-byte header and the stream.
-    let ninth = 12 + 8 * (4 + blob.len());
+    // The fifth blob is the one too many: each entry is a 4-byte header and the stream.
+    let fifth = 12 + 4 * (4 + blob.len());
 
-    assert!(9 * size > BASE_BYTES);
+    assert_eq!(BASE_BYTES, 128 << 20);
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), base_bound(BASE_BYTES)).err(),
         Some(ReadError::BasesTooLarge {
-            at: At::Entry(ninth),
+            at: At::Entry(fifth),
             max: BASE_BYTES
         })
     );
@@ -235,9 +235,9 @@ fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
     let pack = thin_pack(&blobs, &[1, 1]);
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
 
-    assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
+    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(blobs[0].0)));
     assert_eq!(reader.no_base(), Ok(()));
-    assert_eq!(reader.next(), Err(ReadError::MissingBase(blobs[0].0)));
+    assert_eq!(reader.next(&pack), Err(ReadError::MissingBase(blobs[0].0)));
 }
 
 /// A thin pack of three ref-deltas, each making "x" from its own 1 MiB base outside the pack,
@@ -449,10 +449,30 @@ fn refuses_a_base_that_is_not_the_object_asked_for() {
         given: hash(wrong.0, &wrong.1),
     });
 
-    assert_eq!(reader.next(), Ok(Step::NeedBase(blobs[0].0)));
+    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(blobs[0].0)));
     // The answer says so at once, and the read stays failed.
     assert_eq!(reader.give_base(wrong.0, &wrong.1).err(), error);
-    assert_eq!(reader.next().err(), error);
+    assert_eq!(reader.next(&pack).err(), error);
+}
+
+#[test]
+fn a_step_handed_other_bytes_than_the_pack_checked_fails_the_read_and_blames_the_host() {
+    let blobs = blob_chain(2);
+    let pack = thin_pack(&blobs, &[]);
+    let mut shorter = pack.clone();
+    let mut resigned = pack.clone();
+
+    shorter.pop();
+    *resigned.last_mut().unwrap() ^= 1;
+
+    for other in [&shorter[..], &resigned[..], &[]] {
+        let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+
+        assert_eq!(reader.next(other), Err(ReadError::OtherPack));
+        assert_eq!(reader.next(&pack), Err(ReadError::OtherPack));
+    }
+
+    assert_eq!(ReadError::OtherPack.blame(), grove_format::Blame::Host);
 }
 
 #[test]
@@ -461,20 +481,20 @@ fn returns_the_same_error_after_an_error_and_done_after_done() {
     let pack = thin_pack(&blobs, &[1]);
     let mut failed = Reader::new(&pack, NO_LIMITS).unwrap();
 
-    failed.next().unwrap();
+    failed.next(&pack).unwrap();
     failed.no_base().unwrap();
 
     let error = Some(ReadError::MissingBase(blobs[0].0));
 
-    assert_eq!(failed.next().err(), error);
-    assert_eq!(failed.next().err(), error);
+    assert_eq!(failed.next(&pack).err(), error);
+    assert_eq!(failed.next(&pack).err(), error);
     // An answer after the error gives the error too.
     assert_eq!(failed.no_base().err(), error);
 
     let mut done = Reader::new(&[], NO_LIMITS).unwrap();
 
-    assert_eq!(done.next(), Ok(Step::Done(0)));
-    assert_eq!(done.next(), Ok(Step::Done(0)));
+    assert_eq!(done.next(&[]), Ok(Step::Done(0)));
+    assert_eq!(done.next(&[]), Ok(Step::Done(0)));
 }
 
 #[test]
@@ -486,7 +506,7 @@ fn refuses_an_answer_when_no_base_was_asked_for() {
         let mut reader = Reader::new(&[], NO_LIMITS).unwrap();
 
         assert_eq!(answer(&mut reader), Err(ReadError::UnaskedBase));
-        assert_eq!(reader.next(), Err(ReadError::UnaskedBase));
+        assert_eq!(reader.next(&[]), Err(ReadError::UnaskedBase));
     }
 }
 
@@ -517,7 +537,7 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
         true,
     );
     let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-    let steps: Vec<_> = (0..4).map(|_| reader.next().unwrap()).collect();
+    let steps: Vec<_> = (0..4).map(|_| reader.next(&pack).unwrap()).collect();
     // Where each stream is: after the 12-byte header, the blob's 1-byte entry header; after
     // the blob's stream, each delta's 1-byte header and its 1-byte distance back.
     let blob_at = 13..13 + blob_z.len();
@@ -549,8 +569,8 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
         ]
     );
     // The ranges are of the pack's own bytes: the streams as they were written.
-    assert_eq!(reader.pack()[blob_at], blob_z);
-    assert_eq!(reader.pack()[to_xy_at], to_xy_z);
+    assert_eq!(pack[blob_at], blob_z);
+    assert_eq!(pack[to_xy_at], to_xy_z);
 }
 
 /// A pack of the blob "x" and `deltas` ref-deltas on it, each claiming a result of 2^55

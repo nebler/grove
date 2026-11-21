@@ -153,7 +153,7 @@ mod tests {
 
             let read: Called<(), &str> = guarded(&mut state, &mut charged, |ingest| {
                 ingest
-                    .step(1 << 20)
+                    .step(pack, 1 << 20)
                     .map(drop)
                     .map_err(Refusal::Pack)
                     .map_err(Failed::Refused)

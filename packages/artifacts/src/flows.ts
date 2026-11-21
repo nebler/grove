@@ -2,7 +2,7 @@
 // the namespace, has the host do the work on the repo's incarnation, then finishes. Hosts give
 // the work (`RepoHost`) and the namespace's state (`NamespaceState`: a local Namespace, or a
 // stub calling one elsewhere).
-import { LimitError, type Repository } from "grove-store";
+import { BusyError, LimitError, type Repository } from "grove-store";
 import { fail } from "./errors.js";
 import type { CheckedCreate, CheckedFork, ForkPolicy } from "./input.js";
 import { LEASE_MS, type Namespace, type Operation, type RepoRow, type TokenResult } from "./namespace.js";
@@ -118,6 +118,8 @@ export async function forkRepo(ns: NamespaceState, host: RepoHost, namespace: st
     try {
       await host.clone(src.id, o.id, policy);
     } catch (e) {
+      if (e instanceof BusyError) fail("UPSTREAM_UNAVAILABLE", e.message);
+
       if (e instanceof LimitError) fail("INVALID_INPUT", `repo ${source} is too large to fork this deep, where a fork is a clone: ${e.message}`);
 
       throw e;
