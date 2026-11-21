@@ -75,7 +75,7 @@ fn reads_ofs_deltas_and_keeps_each_delta_with_its_base() {
 }
 
 #[test]
-fn reads_ref_deltas() {
+fn reads_a_pack_of_ref_deltas_as_git_made_it_asking_for_no_base() {
     let git = history_with_deltas();
     let pack = git.pack(&["main", "v1"], &[]);
     let read = read(&pack).unwrap();

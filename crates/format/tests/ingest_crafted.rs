@@ -46,7 +46,7 @@ fn stored(data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn a_budget_makes_the_batches_written_here() {
+fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     // Blobs a, b and c cost 189, 389 and 589: their 100, 200 and 300 bytes of stream, which a
     // blob keeps, and their 89, 189 and 289 inflated, which it does not. The tree costs 98: its
     // 40-byte stream, its 29 bytes inflated, and the copy of them it hands on.

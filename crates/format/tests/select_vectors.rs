@@ -158,7 +158,7 @@ fn cases() -> Vec<Case> {
 }
 
 #[test]
-fn the_file_holds_every_case_the_script_writes() {
+fn the_fixture_holds_all_74_cases() {
     assert_eq!(cases().len(), 74);
 }
 
@@ -188,7 +188,7 @@ fn each_selection_sends_what_the_typescript_sends_and_finds_what_it_finds_the_cl
 }
 
 #[test]
-fn each_plan_is_the_typescripts_entry_for_entry() {
+fn each_plan_has_the_entries_and_counts_the_typescript_plan_had() {
     for c in cases() {
         let s = c.store.select(&c.wants, &c.common, c.include_tag).unwrap();
         let plan = c.store.plan(s.select, c.thin).unwrap();

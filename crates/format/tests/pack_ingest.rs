@@ -183,7 +183,7 @@ fn keeps_what_git_says_of_a_pack_of_whole_objects_of_ofs_deltas_and_of_ref_delta
 }
 
 #[test]
-fn a_pack_of_deltas_keeps_some_deltas() {
+fn each_delta_a_pack_holds_is_kept_as_it_arrived() {
     let git = history_with_deltas();
     let pack = git.pack(&["main", "v1"], &["--delta-base-offset"]);
     let read = ingest_all(&pack, &BTreeMap::new(), 8 << 20).unwrap();

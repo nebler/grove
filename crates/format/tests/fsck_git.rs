@@ -877,7 +877,7 @@ fn agrees_with_git_fsck_on_every_spelling_of_the_special_names_and_on_what_the_f
 }
 
 #[test]
-fn every_named_exception_is_a_case() {
+fn every_difference_from_git_the_lists_name_is_a_case_the_tests_run() {
     let base = Base {
         blob: ObjectId([1; 20]),
         tree: ObjectId([2; 20]),

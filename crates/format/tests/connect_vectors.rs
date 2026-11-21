@@ -490,7 +490,7 @@ fn each_root_matches_the_recorded_verdict_or_refuses_the_special_file_type() {
 }
 
 #[test]
-fn the_cached_verdicts_match_the_fixture_for_blobs() {
+fn the_verdicts_kept_on_blobs_are_those_the_fixture_kept() {
     for g in &graphs() {
         let (_, kept, written) = checked(g, 400);
 
