@@ -819,7 +819,7 @@ export function withoutShallowLine(c: Changed): Buffer | undefined {
 const SHALLOW_PKT = encoded([data(SHALLOW, "shallow", "push")]);
 
 /** The same 4,000 pairs each run, with the second change applied to the first one's lines. */
-export function* pairs(): Generator<Changed> {
+export function* pairs(): Generator<[first: Changed, second: Changed]> {
   // The seed keeps the sampled pairs stable.
   let state = 0x9e3779b9;
 
@@ -847,6 +847,6 @@ export function* pairs(): Generator<Changed> {
 
     const second = pick([...changes({ ...base, lines: first.lines })]);
 
-    if (second !== undefined) yield second;
+    if (second !== undefined) yield [first, second];
   }
 }

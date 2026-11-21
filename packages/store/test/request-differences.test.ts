@@ -1,10 +1,17 @@
 // Requests sent through gitHttp beside git's verdict (`git upload-pack --stateless-rpc` under
 // protocol v2 or v0, or `git receive-pack --stateless-rpc`), in a repository of the same commit:
 // 51 named edge cases and a 312-request sample from the request grammar (request-grammar.ts).
+// The addon reading tests cover all single changes and 4,000 pairs. The fixture records a digest
+// and outcome counts per base and section. A mismatch prints that section's keyed readings.
+// To regenerate from the repository root with the addon built and Node 24, run:
+// UPDATE_REQUEST_READINGS=1 pnpm exec tsx --test --test-name-pattern='the addon reads every change' packages/store/test/request-differences.test.ts
+// Read the fixture diff and the changed sections' readings before accepting an update.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { InputError, LimitError } from "../src/errors.js";
 import { type FetchV1, type FetchV2, type PushCommand, readFetchV1, readFetchV2, readPush } from "../src/format/requests.js";
 import { fetchMeter, pushMeter } from "../src/meter.js";
@@ -275,7 +282,6 @@ describe("requests through gitHttp beside git's verdict", () => {
 
 const keyOf = (c: Changed) => `${c.kind}, ${c.base}: ${c.section}, ${c.line} ${JSON.stringify(c.text)}, ${c.change}`;
 
-
 // These names let the ls-refs fixture distinguish byte prefixes and overlapping prefixes.
 const NAMES = ["HEAD", "refs/heads/main", "refs/heads/x", "refs/tags/v1", "refs/heads/\ufffd", "refs/notes/n"];
 
@@ -321,56 +327,58 @@ function reading(kind: Service, body: Buffer): Reading {
   }
 }
 
-const singles = () => BASES.flatMap((base) => [...changes(base)]);
+type Mutation = { key: string; change: Changed };
+
+function* singles(): Generator<Mutation> {
+  for (const base of BASES) {
+    for (const change of changes(base)) yield { key: keyOf(change), change };
+  }
+}
+
+function* doubles(): Generator<Mutation> {
+  for (const [first, second] of pairs()) yield { key: `${keyOf(first)}; then ${keyOf(second)}`, change: second };
+}
+
+type OutcomeCounts = Record<Reading["outcome"], number>;
+
+type SectionSummary = { digest: string; outcomes: OutcomeCounts };
+
+type ReadingFixture = Record<string, Record<string, SectionSummary>>;
 
 describe("the addon reads every change to the request grammar", () => {
-  // Each digest covers the outcomes, fields and charges in mutation order for one base.
   const groups = [
-    {
-      what: "single changes", make: singles, total: 7166, shallow: 325,
-      expected: {
-        "a clone": "dbc631604e29fea97b0355519150fb61d28bf8da5b904b5113b20945ac7ea7b6",
-        "a create": "a51fedd58c62bc3b60743a387409823ce2407ec59c063dcad3ffc9e30c04f1f1",
-        "a create and a delete": "2737f23f0a838eb86ae9c7c9202820252563d79950013379a567ed4aa5641815",
-        "a fetch": "2854bd44617fda8dfc2377b884b1c9f856abadc58291630e80c62473929ed0ab",
-        "a fetch negotiating": "86f8b7efcf72c1c7f8fd073eef459f801a7b9cbddd5a826fbbe12e8ac572b4e1",
-        "a fetch that is done": "7ccef7b287a58914e14eb40f8fef2004963bda2d7f0d13b72d281fc1be616708",
-        "a negotiation": "eca3a3804befd3d0e631b0ed67870d1adb5fc5168d8e15f14ef28ac327cee93f",
-        "a shallow push": "e748c713e58610f6960b2b5f9065a019829505b8cb49990a1daf733b69d9542f",
-        "an ls-refs": "b1d8b6cb908696b08448c6278426f50a85c9e1f65b1aa1e1d180c375e3a9b401",
-        "the end": "a1b4748262318659cfacdbca9af31672e9eb0b0c0f5d2135e7d22d3f01f6f65c",
-      },
-    },
-    {
-      what: "pairs of changes", make: pairs, total: 4000, shallow: 202,
-      expected: {
-        "a clone": "b0571c512f5070d45862d7b31b2f12e45bbe601b28437673615a172c0f03476e",
-        "a create": "0bde2c09eb7024a0437cafb9747be7f8992c898276060ea51657200a61e7f413",
-        "a create and a delete": "ff5775ae8ac58766dad56c84fed14e1b37b32c7f1f889bbc4f5a1c456d47395f",
-        "a fetch": "6e2144d5aae622b95f51ac95b5b10896891d0e20527764b4a4f272548128c1d2",
-        "a fetch negotiating": "0f8256e1d29eeec13e9954f82fa540f6f7b7a1aa6178e9e3978a3f673940d63e",
-        "a fetch that is done": "2c0f5be3facf3aa7c442df8eede0b8e71791e1017dcdfb67e5362aa012a7a746",
-        "a negotiation": "8b23802807af44052ef4076445e31defae96bbf6fc3a3582572eb9151a689844",
-        "a shallow push": "1a77b6328127c1847daba7503966d1bc6c9e2ff4f804b5a73e3266353e1633ac",
-        "an ls-refs": "6d439b512ea8dac00ec48222441e433534ab3812fe6c35864e7b7386bab85c6b",
-      },
-    },
+    { what: "single changes", make: singles, total: 7166, shallow: 325 },
+    { what: "pairs of changes", make: doubles, total: 4000, shallow: 202 },
   ];
 
-  for (const { what, make, total, shallow, expected } of groups) {
+  const fixture = new URL("./fixtures/request-readings.json", import.meta.url);
+  const update = process.env.UPDATE_REQUEST_READINGS === "1";
+  const expected: ReadingFixture = update && !existsSync(fixture) ? {} : JSON.parse(readFileSync(fixture, "utf8"));
+  const updated: ReadingFixture = {};
+
+  after(() => {
+    if (!update) return;
+
+    assert.equal(Object.keys(updated).length, groups.length, "all groups must pass their grammar checks before updating the fixture");
+    writeFileSync(fixture, JSON.stringify(updated, null, 2) + "\n");
+  });
+
+  for (const { what, make, total, shallow } of groups) {
     it(`${what} preserve the recorded readings and charges, including the shallow line's separate charge`, () => {
-      const byBase = new Map<string, ReturnType<typeof createHash>>();
+      const sections = new Map<string, { outcomes: OutcomeCounts; readings: string[] }>();
       let [checked, shallowChecked] = [0, 0];
 
-      for (const c of make()) {
-        const own = reading(c.kind, c.body);
-        const digest = byBase.get(c.base) ?? createHash("sha256");
+      for (const { key, change } of make()) {
+        const own = reading(change.kind, change.body);
+        const section = `${change.base} / ${change.section}`;
+        const entry = sections.get(section) ?? { outcomes: { read: 0, refused: 0, limit: 0 }, readings: [] };
 
-        digest.update(JSON.stringify(own) + "\n");
-        byBase.set(c.base, digest);
+        entry.outcomes[own.outcome] += 1;
+        entry.readings.push(JSON.stringify([key, own]));
+        sections.set(section, entry);
         checked += 1;
 
-        const without = withoutShallowLine(c);
+        const without = withoutShallowLine(change);
 
         if (without === undefined) continue;
 
@@ -378,12 +386,33 @@ describe("the addon reads every change to the request grammar", () => {
         const alone = reading("push", without);
         const fields = alone.fields !== null && "end" in alone.fields ? { ...alone.fields, end: alone.fields.end + 53 } : alone.fields;
 
-        assert.deepEqual(own, { ...alone, fields, items: alone.items + 1, bytes: alone.bytes + 53 }, keyOf(c));
+        assert.deepEqual(own, { ...alone, fields, items: alone.items + 1, bytes: alone.bytes + 53 }, key);
         shallowChecked += 1;
       }
 
       assert.deepEqual({ checked, shallowChecked }, { checked: total, shallowChecked: shallow });
-      assert.deepEqual(Object.fromEntries([...byBase].map(([base, digest]) => [base, digest.digest("hex")])), expected);
+
+      const summary: Record<string, SectionSummary> = {};
+      const known = expected[what] ?? {};
+
+      for (const section of new Set([...sections.keys(), ...Object.keys(known)].toSorted())) {
+        const entry = sections.get(section);
+        const readings = entry?.readings.join("\n") ?? "";
+        const actual = entry && { digest: createHash("sha256").update(readings).digest("hex"), outcomes: entry.outcomes };
+        const previous = known[section];
+
+        if (actual) summary[section] = actual;
+
+        if (isDeepStrictEqual(actual, previous)) continue;
+
+        const diagnostic = `${what}, ${section}\n${readings}`;
+
+        if (update) {
+          if (expected[what] !== undefined) console.log(diagnostic);
+        } else assert.deepEqual(actual, previous, diagnostic);
+      }
+
+      if (update) updated[what] = summary;
     });
   }
 });
