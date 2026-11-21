@@ -579,7 +579,10 @@ pub enum TagHead {
 
 pub fn tag_head(z: &[u8], cut: bool) -> Result<TagHead, ZlibError> {
     let mut out = [0; TAG_HEAD_BYTES];
-    let (made, ran_out) = zlib::inflate_start(z, &mut out)?;
+    let zlib::Start {
+        made,
+        input_ran_out: ran_out,
+    } = zlib::inflate_start(z, &mut out)?;
     let head = out.get(..made).ok_or(ZlibError::Invariant)?;
     let second = head
         .iter()

@@ -95,6 +95,13 @@ pub(crate) fn inflate_sized_with(
     inflate_from(z, input, size, size, size)
 }
 
+fn read_on_with_room_for_one_byte_too_many(
+    z: &mut Decompress,
+    rest: &[u8],
+) -> Result<Status, flate2::DecompressError> {
+    z.decompress(rest, &mut [0], FlushDecompress::None)
+}
+
 fn inflate_from(
     z: &mut Decompress,
     input: &[u8],
@@ -113,7 +120,7 @@ fn inflate_from(
             .and_then(|used| input.get(used..))
             .ok_or(ZlibError::Invariant)?;
         let status = if out.len() == size {
-            z.decompress(rest, &mut [0], FlushDecompress::None)
+            read_on_with_room_for_one_byte_too_many(z, rest)
         } else {
             z.decompress_vec(rest, &mut out, FlushDecompress::None)
         }
@@ -216,7 +223,12 @@ pub(crate) fn measure_chunks(
     }
 }
 
-pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<(usize, bool), ZlibError> {
+pub(crate) struct Start {
+    pub(crate) made: usize,
+    pub(crate) input_ran_out: bool,
+}
+
+pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<Start, ZlibError> {
     let mut z = Decompress::new(true);
 
     loop {
@@ -235,11 +247,17 @@ pub(crate) fn inflate_start(input: &[u8], out: &mut [u8]) -> Result<(usize, bool
         let made = usize::try_from(z.total_out()).map_err(|_| ZlibError::Invariant)?;
 
         if status == Status::StreamEnd || made == out.len() {
-            return Ok((made, false));
+            return Ok(Start {
+                made,
+                input_ran_out: false,
+            });
         }
 
         if (z.total_in(), z.total_out()) == before {
-            return Ok((made, true));
+            return Ok(Start {
+                made,
+                input_ran_out: true,
+            });
         }
     }
 }
