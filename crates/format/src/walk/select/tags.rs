@@ -3,7 +3,7 @@
 //! Its levels and its tags are ids, not ranks: what they name is handed out next, and the ids
 //! of a rank are not kept once history is walked.
 
-use super::table::{SENT, TAGGED, TIP};
+use super::table::{CHAIN_LINK, Rank, SENT, TAG_REF};
 use super::{Phase, Select};
 use crate::object::{self, ObjectId};
 use crate::walk::WalkError;
@@ -21,8 +21,8 @@ impl Select {
         for id in ids {
             let rank = self.graph.rank(id)?;
 
-            if self.graph.flags(rank)? & TIP == 0 {
-                self.graph.set(rank, TIP)?;
+            if !self.graph.flags(rank)?.has(TAG_REF) {
+                self.graph.set(rank, TAG_REF)?;
                 self.level.push(*id);
             }
         }
@@ -41,19 +41,19 @@ impl Select {
     pub(super) fn read_followed(
         &mut self,
         id: ObjectId,
-        rank: u32,
+        rank: Rank,
         body: &[u8],
     ) -> Result<(), WalkError> {
         let Some(tag) = object::parse_tag(body) else {
             return Ok(());
         };
 
-        if self.graph.flags(rank)? & TAGGED != 0 {
+        if self.graph.flags(rank)?.has(CHAIN_LINK) {
             return Ok(());
         }
 
         self.graph.record_target(id, rank, tag.object)?;
-        self.graph.set(rank, TAGGED)?;
+        self.graph.set(rank, CHAIN_LINK)?;
         self.graph.budget().reserve(&mut self.tagged, 1)?;
         self.tagged.push(id);
         self.graph.budget().reserve(&mut self.next, 1)?;
@@ -69,7 +69,8 @@ impl Select {
             .checked_add(1)
             .ok_or(WalkError::Invariant("levels past a usize"))?;
         self.level.clear();
-        self.graph.once_ids(&self.next, TAGGED, &mut self.level)?;
+        self.graph
+            .once_ids(&self.next, CHAIN_LINK, &mut self.level)?;
         self.next.clear();
         self.handed = 0;
 
@@ -94,9 +95,9 @@ impl Select {
                 continue;
             };
             let rank = self.graph.rank(&tag)?;
-            let end_sent = self.graph.flags(self.graph.rank(&end)?)? & SENT != 0;
+            let end_sent = self.graph.flags(self.graph.rank(&end)?)?.has(SENT);
 
-            if end_sent && self.graph.flags(rank)? & SENT == 0 {
+            if end_sent && !self.graph.flags(rank)?.has(SENT) {
                 self.send(tag, rank)?;
             }
         }
@@ -114,7 +115,7 @@ impl Select {
 
             let rank = self.graph.rank(&at)?;
 
-            if self.graph.flags(rank)? & TAGGED == 0 {
+            if !self.graph.flags(rank)?.has(CHAIN_LINK) {
                 return Ok(Some(at));
             }
 
@@ -123,6 +124,6 @@ impl Select {
 
         let rank = self.graph.rank(&at)?;
 
-        Ok((self.graph.flags(rank)? & TAGGED == 0).then_some(at))
+        Ok((!self.graph.flags(rank)?.has(CHAIN_LINK)).then_some(at))
     }
 }

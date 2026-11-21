@@ -33,7 +33,8 @@ use super::plan::{self, Plan};
 use super::{Budget, Found, Limits, Read, Scope, WalkError};
 use crate::object::{self, Link, ObjectError, ObjectId, ObjectType};
 use table::{
-    BORDER, COMMIT_READ, Graph, HAD, KNOWN, MARK, MET, OUT, SENT, TAG_READ, index, kind_of,
+    BORDER, COMMIT_READ, Graph, HAD, HANDED_OUT, KNOWN, LISTED, MET_BY_WANTS, NamedAs, Rank, SENT,
+    TAG_READ, index,
 };
 
 /// A selection of what a fetch sends. It owns everything it holds; bodies handed in are read
@@ -48,12 +49,12 @@ pub struct Select {
     /// expansion's pages.
     level: Vec<ObjectId>,
     handed: usize,
-    out: usize,
+    unanswered: usize,
     next: Vec<ObjectId>,
     /// The trees to send from: each sent commit's, and each tree the wants' walk met.
     roots: Vec<ObjectId>,
     /// What is sent, in order.
-    list: Vec<ObjectId>,
+    send_order: Vec<ObjectId>,
     /// include-tag's tags read, in order, and its levels read.
     tagged: Vec<ObjectId>,
     tag_levels: usize,
@@ -87,16 +88,16 @@ enum Phase {
 struct History {
     commits: Vec<CommitRecord>,
     /// The parents of each commit read, a run for each.
-    parents: Vec<u32>,
-    want_next: Vec<u32>,
-    have_next: Vec<u32>,
-    want_round: Vec<u32>,
-    have_round: Vec<u32>,
-    met: Vec<u32>,
+    parents: Vec<Rank>,
+    want_next: Vec<Rank>,
+    have_next: Vec<Rank>,
+    want_round: Vec<Rank>,
+    have_round: Vec<Rank>,
+    met: Vec<Rank>,
     /// Marking commits had, depth first; at the end, the border.
-    stack: Vec<u32>,
+    stack: Vec<Rank>,
     /// What the wants' walk found missing: an error at the end, unless the client has it.
-    absent: Vec<u32>,
+    absent: Vec<Rank>,
     /// A commit's parents' ids as it is read.
     parent_ids: Vec<ObjectId>,
     any_had: bool,
@@ -119,8 +120,15 @@ struct CommitRecord {
     parent_count: u32,
 }
 
+/// Which of the two walks of trees a tree is read in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeWalk {
+    ClientHas,
+    ToSend,
+}
+
 enum Next {
-    Range(usize, usize),
+    Hand { start: usize, end: usize },
     Expand,
     TagRefs,
     Wait,
@@ -185,10 +193,10 @@ impl Select {
             history: History::new(),
             level: Vec::new(),
             handed: 0,
-            out: 0,
+            unanswered: 0,
             next: Vec::new(),
             roots: Vec::new(),
-            list: Vec::new(),
+            send_order: Vec::new(),
             tagged: Vec::new(),
             tag_levels: 0,
             names: Vec::new(),
@@ -237,7 +245,7 @@ impl Select {
             Next::Done => Ok(SelectStep::Done),
             Next::TagRefs => Ok(SelectStep::TagRefs),
             Next::Expand => Ok(SelectStep::Expand(&self.level)),
-            Next::Range(start, end) => {
+            Next::Hand { start, end } => {
                 let ids = self.level.get(start..end);
 
                 match (self.phase, ids) {
@@ -313,7 +321,7 @@ impl Select {
     pub fn selected(&self) -> Result<&[ObjectId], WalkError> {
         self.check_finished()?;
 
-        Ok(&self.list)
+        Ok(&self.send_order)
     }
 
     /// The trees and blobs found in the border's trees, which the client has, in the order of
@@ -338,12 +346,16 @@ impl Select {
     pub fn plan(self, thin: bool) -> Result<Plan, WalkError> {
         self.check_finished()?;
 
-        let Self { graph, list, .. } = self;
+        let Self {
+            graph,
+            send_order: list,
+            ..
+        } = self;
         let (mut ids, flags, mut places, work) = graph.into_parts();
 
         // Each rank's slot becomes its place in what is sent, or whether the client has it.
         for (place, &f) in places.iter_mut().zip(&flags) {
-            *place = if f & KNOWN == 0 {
+            *place = if !f.has(KNOWN) {
                 plan::NOT_SENT
             } else {
                 plan::KNOWN_ONLY
@@ -451,7 +463,7 @@ impl Select {
                         return self.hand_out(max_ids);
                     }
 
-                    if self.out > 0 {
+                    if self.unanswered > 0 {
                         return Ok(Next::Wait);
                     }
 
@@ -470,14 +482,14 @@ impl Select {
         let end = start.checked_add(count).ok_or(broken)?;
 
         for id in self.level.get(start..end).ok_or(broken)? {
-            self.graph.set(self.graph.rank(id)?, OUT)?;
+            self.graph.set(self.graph.rank(id)?, HANDED_OUT)?;
         }
 
         self.handed = end;
-        self.out = self.out.checked_add(count).ok_or(broken)?;
+        self.unanswered = self.unanswered.checked_add(count).ok_or(broken)?;
         self.graph.count(count)?;
 
-        Ok(Next::Range(start, end))
+        Ok(Next::Hand { start, end })
     }
 
     /// Every id of the level is answered: the next round or level, or the next phase.
@@ -522,7 +534,7 @@ impl Select {
         let (g, h) = (&mut self.graph, &mut self.history);
 
         h.want_round.clear();
-        g.once(&h.want_next, HAD | MET, &mut h.want_round)?;
+        g.once(&h.want_next, HAD | MET_BY_WANTS, &mut h.want_round)?;
         h.want_next.clear();
 
         if h.want_round.is_empty() && h.wants == WantsWalk::Going {
@@ -546,15 +558,15 @@ impl Select {
         self.level.clear();
 
         for &r in h.have_round.iter().chain(&h.want_round) {
-            if g.flags(r)? & (COMMIT_READ | MARK) == 0 {
-                g.set(r, MARK)?;
+            if !g.flags(r)?.has_any(COMMIT_READ | LISTED) {
+                g.set(r, LISTED)?;
                 g.budget().reserve(&mut self.level, 1)?;
                 self.level.push(g.id(r)?);
             }
         }
 
         for &r in h.have_round.iter().chain(&h.want_round) {
-            g.unset(r, MARK)?;
+            g.unset(r, LISTED)?;
         }
 
         self.next.clear();
@@ -574,7 +586,7 @@ impl Select {
         let (g, h) = (&mut self.graph, &mut self.history);
 
         for &a in &h.absent {
-            if g.flags(a)? & HAD == 0 {
+            if !g.flags(a)?.has(HAD) {
                 return Err(WalkError::Absent { id: g.id(a)? });
             }
         }
@@ -585,11 +597,11 @@ impl Select {
         for &o in &h.met {
             let flags = g.flags(o)?;
 
-            if flags & HAD != 0 {
+            if flags.has(HAD) {
                 continue;
             }
 
-            if flags & COMMIT_READ == 0 && kind_of(flags) == Some(ObjectType::Tree) {
+            if !flags.has(COMMIT_READ) && flags.kind() == Some(ObjectType::Tree) {
                 g.budget().reserve(&mut self.roots, 1)?;
                 self.roots.push(g.id(o)?);
                 continue;
@@ -597,9 +609,9 @@ impl Select {
 
             let id = g.id(o)?;
 
-            send(g, &mut self.list, id, o)?;
+            send(g, &mut self.send_order, id, o)?;
 
-            if flags & COMMIT_READ == 0 {
+            if !flags.has(COMMIT_READ) {
                 continue;
             }
 
@@ -609,7 +621,9 @@ impl Select {
             self.roots.push(record.tree);
 
             for &p in parents(&h.parents, record)? {
-                if g.flags(p)? & (HAD | BORDER) == HAD {
+                let flags = g.flags(p)?;
+
+                if flags.has(HAD) && !flags.has(BORDER) {
                     g.set(p, BORDER)?;
                     g.budget().reserve(&mut h.stack, 1)?;
                     h.stack.push(p);
@@ -622,7 +636,7 @@ impl Select {
         self.next.clear();
 
         for &c in &h.stack {
-            if g.flags(c)? & COMMIT_READ == 0 {
+            if !g.flags(c)?.has(COMMIT_READ) {
                 g.budget().reserve(&mut self.level, 1)?;
                 self.level.push(g.id(c)?);
             } else {
@@ -651,9 +665,9 @@ impl Select {
         for t in &self.next {
             let rank = g.rank(t)?;
 
-            g.named(*t, rank, true)?;
+            g.named(*t, rank, NamedAs::Tree)?;
 
-            if g.flags(rank)? & KNOWN == 0 {
+            if !g.flags(rank)?.has(KNOWN) {
                 g.set(rank, KNOWN)?;
                 g.budget().reserve(&mut self.level, 1)?;
                 self.level.push(*t);
@@ -677,10 +691,10 @@ impl Select {
         for t in &self.roots {
             let rank = g.rank(t)?;
 
-            g.named(*t, rank, true)?;
+            g.named(*t, rank, NamedAs::Tree)?;
 
-            if g.flags(rank)? & (KNOWN | SENT) == 0 {
-                send(g, &mut self.list, *t, rank)?;
+            if !g.flags(rank)?.has_any(KNOWN | SENT) {
+                send(g, &mut self.send_order, *t, rank)?;
                 g.budget().reserve(&mut self.level, 1)?;
                 self.level.push(*t);
             }
@@ -716,14 +730,14 @@ impl Select {
         let g = &mut self.graph;
         let rank = g.get(&id).ok_or(WalkError::Unasked { id })?;
 
-        if g.flags(rank)? & OUT == 0 {
+        if !g.flags(rank)?.has(HANDED_OUT) {
             return Err(WalkError::Unasked { id });
         }
 
-        g.unset(rank, OUT)?;
+        g.unset(rank, HANDED_OUT)?;
         g.count(1)?;
-        self.out = self
-            .out
+        self.unanswered = self
+            .unanswered
             .checked_sub(1)
             .ok_or(WalkError::Invariant("more answers than ids out"))?;
 
@@ -762,10 +776,14 @@ impl Select {
             }
             // Not a commit, or not read: nothing is known of it, which sends more.
             (Phase::Border, _, _) => Ok(()),
-            (Phase::Known, Some(body), Some(ObjectType::Tree)) => self.read_tree(id, body, false),
+            (Phase::Known, Some(body), Some(ObjectType::Tree)) => {
+                self.read_tree(id, body, TreeWalk::ClientHas)
+            }
             // Not a tree, or missing: nothing is known below it, which sends more.
             (Phase::Known, _, _) => Ok(()),
-            (Phase::Sent, Some(body), Some(ObjectType::Tree)) => self.read_tree(id, body, true),
+            (Phase::Sent, Some(body), Some(ObjectType::Tree)) => {
+                self.read_tree(id, body, TreeWalk::ToSend)
+            }
             (Phase::Sent, _, None) => Err(WalkError::Absent { id }),
             (Phase::Sent, _, Some(_)) => Err(WalkError::Partial { id }),
             (Phase::Tags, Some(body), Some(ObjectType::Tag)) => self.read_followed(id, rank, body),
@@ -778,9 +796,9 @@ impl Select {
     }
 
     /// Reads the tree `id`: each entry is met as a file or a tree. In the walk of what is sent
-    /// (`to_send`), each the client lacks and that is not sent yet is sent; in the walk of what
-    /// the client has, each is known. A directory newly sent or known is read next.
-    fn read_tree(&mut self, id: ObjectId, body: &[u8], to_send: bool) -> Result<(), WalkError> {
+    /// ([`TreeWalk::ToSend`]), each the client lacks and that is not sent yet is sent; in the
+    /// walk of what the client has, each is known. A directory newly sent or known is read next.
+    fn read_tree(&mut self, id: ObjectId, body: &[u8], walk: TreeWalk) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
         names::names(
@@ -799,31 +817,29 @@ impl Select {
 
         for name in &self.names {
             let rank = g.rank(&name.id)?;
-            let tree = match name.how {
-                How::Ask => true,
-                How::Meet => false,
+            let named_as = match name.how {
+                How::Ask => NamedAs::Tree,
+                How::Meet => NamedAs::File,
             };
 
-            g.named(name.id, rank, tree)?;
+            g.named(name.id, rank, named_as)?;
 
             let flags = g.flags(rank)?;
-            let fresh = if to_send {
-                flags & (KNOWN | SENT) == 0
-            } else {
-                flags & KNOWN == 0
+            let fresh = match walk {
+                TreeWalk::ToSend => !flags.has_any(KNOWN | SENT),
+                TreeWalk::ClientHas => !flags.has(KNOWN),
             };
 
             if !fresh {
                 continue;
             }
 
-            if to_send {
-                send(g, &mut self.list, name.id, rank)?;
-            } else {
-                g.set(rank, KNOWN)?;
+            match walk {
+                TreeWalk::ToSend => send(g, &mut self.send_order, name.id, rank)?,
+                TreeWalk::ClientHas => g.set(rank, KNOWN)?,
             }
 
-            if tree {
+            if named_as == NamedAs::Tree {
                 g.budget().reserve(&mut self.next, 1)?;
                 self.next.push(name.id);
             }
@@ -872,8 +888,8 @@ impl Select {
         }
     }
 
-    fn send(&mut self, id: ObjectId, rank: u32) -> Result<(), WalkError> {
-        send(&mut self.graph, &mut self.list, id, rank)
+    fn send(&mut self, id: ObjectId, rank: Rank) -> Result<(), WalkError> {
+        send(&mut self.graph, &mut self.send_order, id, rank)
     }
 }
 
@@ -943,7 +959,7 @@ impl History {
         self.stack.clear();
 
         for &c in self.have_round.iter().rev() {
-            if g.flags(c)? & COMMIT_READ != 0 {
+            if g.flags(c)?.has(COMMIT_READ) {
                 let ps = parents(&self.parents, record(&self.commits, g, c)?)?;
 
                 g.budget().reserve(&mut self.stack, ps.len())?;
@@ -957,14 +973,14 @@ impl History {
         for &o in &self.want_round {
             let flags = g.flags(o)?;
 
-            if flags & HAD != 0 {
+            if flags.has(HAD) {
                 continue;
             }
 
-            let kind = if flags & COMMIT_READ != 0 {
+            let kind = if flags.has(COMMIT_READ) {
                 Some(ObjectType::Commit)
             } else {
-                kind_of(flags)
+                flags.kind()
             };
             let Some(kind) = kind else {
                 // Looked up and found nowhere: an error at the end, unless the client has it.
@@ -973,7 +989,7 @@ impl History {
                 continue;
             };
 
-            g.set(o, MET)?;
+            g.set(o, MET_BY_WANTS)?;
             g.budget().reserve(&mut self.met, 1)?;
             self.met.push(o);
             g.count(1)?;
@@ -1007,14 +1023,14 @@ impl History {
 
             let flags = g.flags(c)?;
 
-            if flags & HAD != 0 {
+            if flags.has(HAD) {
                 continue;
             }
 
             g.set(c, HAD)?;
             self.any_had = true;
 
-            if flags & COMMIT_READ == 0 {
+            if !flags.has(COMMIT_READ) {
                 g.budget().reserve(&mut self.have_next, 1)?;
                 self.have_next.push(c);
                 continue;
@@ -1034,7 +1050,9 @@ impl History {
         let mut oldest: Option<u64> = None;
 
         for &o in &self.met {
-            if g.flags(o)? & (COMMIT_READ | HAD) == COMMIT_READ {
+            let flags = g.flags(o)?;
+
+            if flags.has(COMMIT_READ) && !flags.has(HAD) {
                 let t = time(&self.commits, g, o)?;
 
                 oldest = Some(oldest.map_or(t, |old| old.min(t)));
@@ -1051,16 +1069,16 @@ impl History {
         &mut self,
         g: &mut Graph,
         id: ObjectId,
-        rank: u32,
+        rank: Rank,
         body: &[u8],
     ) -> Result<(), WalkError> {
         let flags = g.flags(rank)?;
 
-        if flags & TAG_READ != 0 {
+        if flags.has(TAG_READ) {
             return Err(WalkError::Partial { id });
         }
 
-        if flags & COMMIT_READ != 0 {
+        if flags.has(COMMIT_READ) {
             return Ok(());
         }
 
@@ -1094,7 +1112,12 @@ impl History {
     }
 }
 
-fn send(g: &mut Graph, list: &mut Vec<ObjectId>, id: ObjectId, rank: u32) -> Result<(), WalkError> {
+fn send(
+    g: &mut Graph,
+    list: &mut Vec<ObjectId>,
+    id: ObjectId,
+    rank: Rank,
+) -> Result<(), WalkError> {
     g.set(rank, SENT)?;
     g.budget().reserve(list, 1)?;
     list.push(id);
@@ -1102,14 +1125,14 @@ fn send(g: &mut Graph, list: &mut Vec<ObjectId>, id: ObjectId, rank: u32) -> Res
     Ok(())
 }
 
-fn record(commits: &[CommitRecord], g: &Graph, rank: u32) -> Result<CommitRecord, WalkError> {
+fn record(commits: &[CommitRecord], g: &Graph, rank: Rank) -> Result<CommitRecord, WalkError> {
     commits
         .get(g.slot(rank)?)
         .copied()
         .ok_or(WalkError::Invariant("a commit read with no record"))
 }
 
-fn parents(parents: &[u32], record: CommitRecord) -> Result<&[u32], WalkError> {
+fn parents(parents: &[Rank], record: CommitRecord) -> Result<&[Rank], WalkError> {
     let at = index(record.parents_at)?;
     let end = at
         .checked_add(index(record.parent_count)?)
@@ -1122,8 +1145,8 @@ fn parents(parents: &[u32], record: CommitRecord) -> Result<&[u32], WalkError> {
 
 /// The committer time of the commit of rank `rank`; 0 where it is not read, as `timeOf` gives
 /// a commit with none.
-fn time(commits: &[CommitRecord], g: &Graph, rank: u32) -> Result<u64, WalkError> {
-    if g.flags(rank)? & COMMIT_READ == 0 {
+fn time(commits: &[CommitRecord], g: &Graph, rank: Rank) -> Result<u64, WalkError> {
+    if !g.flags(rank)?.has(COMMIT_READ) {
         return Ok(0);
     }
 
