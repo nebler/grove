@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LocalWatch, Releases } from "grove-releases";
-import { ConflictError } from "grove-store";
-import { RivetError } from "rivetkit";
+import { BusyError, ConflictError } from "grove-store";
+import { RivetError, UserError } from "rivetkit";
+import { runStoreAction } from "../src/app.js";
 import { type AppActors, RivetHost, RivetWatch } from "../src/releases.js";
 import type { BranchMoved } from "../src/upkeep.js";
 
@@ -279,5 +280,42 @@ describe("RivetWatch", () => {
     conns[0]?.moved("refs/heads/active");
     conns[0]?.open();
     assert.equal(changed, 1);
+  });
+});
+
+describe("app actor store error boundary", () => {
+  it("a BusyError crosses the actor boundary as busy, not limit, and unwraps back to BusyError", async () => {
+    await assert.rejects(
+      runStoreAction(async () => {
+        throw new BusyError("server busy");
+      }),
+      (err: Error) => err instanceof UserError && err.code === "busy" && err.message === "server busy",
+    );
+
+    const busyHandle = (): ReturnType<AppActors["get"]> => ({
+      resolve: async () => "actor-app",
+      connect: unused,
+      resolveRef: async () => {
+        throw new RivetError("actor", "busy", "server busy");
+      },
+      appRefs: unused,
+      commit: unused,
+      updateRefs: unused,
+      read: unused,
+      inHistory: unused,
+      files: unused,
+      log: unused,
+      diff: unused,
+    });
+
+    const apps: AppActors = {
+      get: busyHandle,
+      getOrCreate: busyHandle,
+      fork: unused,
+    };
+
+    const releases = new Releases(new RivetHost(apps), new LocalWatch(), { maxRequestBytes: 1, maxResponseBytes: 1 });
+
+    await assert.rejects(releases.loadActiveRelease("app"), (err: Error) => err instanceof BusyError && err.message === "server busy");
   });
 });

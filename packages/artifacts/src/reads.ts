@@ -115,7 +115,7 @@ async function translateReadLimitError<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
-async function assertPublishedObjectType(repo: Reader, hash: string, type: "commit" | "tree"): Promise<boolean> {
+async function hasPublishedObjectOfType(repo: Reader, hash: string, type: "commit" | "tree"): Promise<boolean> {
   const stored = await repo.typeOf(hash);
 
   if (stored !== null && stored !== type) fail("INTERNAL_ERROR", `the object is a ${stored}, not a ${type}`);
@@ -129,7 +129,7 @@ export function readLog(repo: Reader, o: CheckedLog): Promise<CommitMetadata[]> 
 
 export function readCommit(repo: Reader, hash: string): Promise<CommitMetadata | null> {
   return translateReadLimitError(async () => {
-    const commit = (await assertPublishedObjectType(repo, hash, "commit")) ? await repo.readCommit(hash) : null;
+    const commit = (await hasPublishedObjectOfType(repo, hash, "commit")) ? await repo.readCommit(hash) : null;
 
     return commit && commitMetadata(commit);
   });
@@ -137,7 +137,7 @@ export function readCommit(repo: Reader, hash: string): Promise<CommitMetadata |
 
 export function readTree(repo: Reader, hash: string): Promise<ArtifactsTreeEntry[] | null> {
   return translateReadLimitError(async () => {
-    const entries = (await assertPublishedObjectType(repo, hash, "tree")) ? await repo.readTree(hash) : null;
+    const entries = (await hasPublishedObjectOfType(repo, hash, "tree")) ? await repo.readTree(hash) : null;
 
     return entries && entries.map(treeEntry);
   });

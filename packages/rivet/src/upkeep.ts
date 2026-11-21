@@ -29,7 +29,7 @@ export function announce(c: UpkeepCtx, moved: RefChange[]) {
   for (const m of moved) c.broadcast("branchMoved", { branch: m.name, from: m.from, to: m.to });
 }
 
-async function replaceGcAlarmWithoutGap(c: UpkeepCtx, delayMs: number) {
+async function scheduleGc(c: UpkeepCtx, delayMs: number) {
   const now = Date.now();
   const hasPendingAlarm = c.state.gcAt > now;
 
@@ -44,7 +44,7 @@ async function replaceGcAlarmWithoutGap(c: UpkeepCtx, delayMs: number) {
 }
 
 export async function gcIfNeeded(c: UpkeepCtx, repo: Repository, delayMs = GC_DELAY_MS) {
-  if (await repo.needsGc()) await replaceGcAlarmWithoutGap(c, delayMs);
+  if (await repo.needsGc()) await scheduleGc(c, delayMs);
 }
 
 export async function runGc(c: UpkeepCtx, repo: Repository): Promise<GcOutcome> {
@@ -56,7 +56,7 @@ export async function runGc(c: UpkeepCtx, repo: Repository): Promise<GcOutcome> 
 
   if ("deferred" in result) {
     c.state.gcDeferrals = Math.min(deferrals + 1, GC_BRIEF_ATTEMPTS);
-    await replaceGcAlarmWithoutGap(c, GC_RETRY_MS);
+    await scheduleGc(c, GC_RETRY_MS);
   } else {
     c.state.gcDeferrals = 0;
   }

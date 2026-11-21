@@ -15,7 +15,7 @@ export const STORE_CODES = ["conflict", "busy", "limit", "invalid_input", "not_f
 
 const storeErrorCodeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
 
-async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
+export async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
