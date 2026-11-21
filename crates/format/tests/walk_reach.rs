@@ -1,10 +1,3 @@
-//! `walk::Reach` driven by a caller that answers from a repository real git made, and judged by
-//! git: what it reaches over everything is what `git rev-list --objects --all` lists, and over
-//! history what git lists of commits and tags with the objects those tags name. The walks the
-//! tests build by hand, which need no git, are in `walk_crafted.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -27,18 +20,12 @@ const NO_LIMIT: Limits = Limits {
     max_bytes: usize::MAX,
 };
 
-/// How the test's caller answers.
 #[derive(Clone, Copy)]
 enum Order {
-    /// Each step's ids at once, in the order handed out.
     AsAsked,
-    /// Nothing until the walk waits, then everything out, last handed out first.
     Reversed,
 }
 
-/// A caller of the walk with a store's objects: the refs, a page of two at a time, then each
-/// id answered from `objects`, a body for a commit or a tag (and a tree, over everything),
-/// until `bodies` have been read; after that `Spent`.
 struct Caller<'a> {
     objects: &'a Objects,
     refs: &'a [ObjectId],
@@ -48,7 +35,6 @@ struct Caller<'a> {
     bodies: usize,
 }
 
-/// What a walk asked for, step by step, and the walk once done.
 struct Walked {
     asked: Vec<Vec<ObjectId>>,
     reach: Reach,
@@ -126,7 +112,6 @@ impl Caller<'_> {
     }
 }
 
-/// The ids git prints first on each line of `git <args>`.
 fn listed(git: &Git, args: &[&str]) -> BTreeSet<ObjectId> {
     git.run(args)
         .lines()
@@ -134,7 +119,6 @@ fn listed(git: &Git, args: &[&str]) -> BTreeSet<ObjectId> {
         .collect()
 }
 
-/// The refs' ids, in the order git lists the refs.
 fn refs_of(git: &Git) -> Vec<ObjectId> {
     git.run(&["for-each-ref", "--format=%(objectname)"])
         .lines()
@@ -142,9 +126,6 @@ fn refs_of(git: &Git) -> Vec<ObjectId> {
         .collect()
 }
 
-/// What git says the refs reach through commits and tags: the commits and tags
-/// `rev-list --filter=tree:0` lists, what each of those tags names (its `object` line, as
-/// `cat-file` prints it: the filter leaves out a tag's tree) and the refs' own ids.
 fn history_by_git(git: &Git) -> BTreeSet<ObjectId> {
     let mut reached = listed(git, &["rev-list", "--objects", "--all", "--filter=tree:0"]);
     let tags: Vec<ObjectId> = reached
@@ -169,9 +150,6 @@ fn history_by_git(git: &Git) -> BTreeSet<ObjectId> {
     reached
 }
 
-/// A repository with a merge, a submodule's entry, annotated tags of a commit, of a tag, of a
-/// tree and of a blob, a lightweight tag of a tree, and objects no ref reaches: a commit
-/// reset away and a blob written alone.
 fn rich() -> Git {
     let git = Git::new();
 
@@ -204,7 +182,6 @@ fn rich() -> Git {
     git
 }
 
-/// Every object of `objects`, and two ids that are no object.
 fn every_id(objects: &Objects) -> Vec<ObjectId> {
     objects
         .keys()
@@ -221,7 +198,6 @@ fn over_history_reaches_what_git_lists_of_commits_and_tags_and_what_the_tags_nam
     let want = history_by_git(&git);
     let targets = every_id(&objects);
 
-    // Git's list is the judge, so it must hold what the case is about.
     assert!(want.contains(&git.id("tt^{tree}")) && want.contains(&git.id("tb^{}")));
     assert!(!want.contains(&git.id("main:d")));
 
@@ -277,8 +253,6 @@ fn over_everything_reaches_what_rev_list_objects_lists() {
         let asked: BTreeSet<ObjectId> = walked.asked.concat().into_iter().collect();
 
         assert_eq!(reached, want, "{max_ids} at a time");
-        // No blob is asked for but a ref's own and a tag's object (here `tb`'s), and that
-        // only where no tree met it first.
         let blobs: BTreeSet<ObjectId> = asked
             .iter()
             .filter(|id| objects[*id].0 == ObjectType::Blob)
@@ -292,8 +266,6 @@ fn over_everything_reaches_what_rev_list_objects_lists() {
     }
 }
 
-/// A repository whose `main` merges three branches, each one commit on a commit of its own
-/// on a common root: levels of 1, 3, 3 and 1 commits.
 fn octopus() -> Git {
     let git = Git::new();
 
@@ -307,7 +279,6 @@ fn octopus() -> Git {
         git.commit(branch);
     }
 
-    // Made by hand: `git merge` would make main, the root, a parent too.
     let tree = git.run(&["write-tree"]);
     let parents = ["p1", "p2", "p3"].map(|b| git.run(&["rev-parse", b]));
     let octopus = git.run(&[
@@ -356,7 +327,6 @@ fn hands_out_a_level_whole_before_the_next_in_the_order_its_ids_were_met() {
         ]
     );
 
-    // Answered last first, a level is the order of the answers.
     let reversed = Caller {
         order: Order::Reversed,
         ..Caller::new(&objects, &refs, Scope::History)
@@ -390,7 +360,6 @@ fn over_history_stops_at_the_end_of_the_level_in_which_every_target_is_met() {
         ]
     );
     assert!(walked.reach.reached(&git.id("main^2~1")).unwrap());
-    // Met while main^2 was read, beside the target, though not asked for.
     assert!(walked.reach.reached(&git.id("main^1~1")).unwrap());
     assert!(!walked.reach.reached(&git.id("main^1~2")).unwrap());
 }
@@ -407,7 +376,6 @@ fn a_spent_budget_stops_the_walk_where_it_runs_out() {
     let refs = refs_of(&git);
     let root = git.id("main~5");
 
-    // With k bodies read, main to main~k are met: each body names the commit below it.
     for k in 0..=6 {
         let walked = Caller {
             bodies: k,
@@ -426,7 +394,6 @@ fn a_spent_budget_stops_the_walk_where_it_runs_out() {
         }
     }
 
-    // In the middle of a level: main^1 is read, main^2 is not, so only main^1's parent is met.
     let git = octopus();
     let objects = git.objects();
     let refs = refs_of(&git);
@@ -481,8 +448,6 @@ fn a_target_no_ref_reaches_is_not_reached_after_the_whole_history() {
 
 #[test]
 fn the_work_grows_with_the_graph_not_with_the_paths_through_it() {
-    // 20 diamonds: each commit's two parents have one parent, the commit before. 2^20 paths
-    // lead from main to the root.
     let git = Git::new();
     let tree = git.run(&["write-tree"]);
     let commit = |parents: &[&str], message: &str| {
@@ -509,7 +474,6 @@ fn the_work_grows_with_the_graph_not_with_the_paths_through_it() {
     let refs = refs_of(&git);
     let walked = Caller::new(&objects, &refs, Scope::History).walk(&[ObjectId([0x11; 20])]);
 
-    // One ref; 61 commits answered; 2 names a merge and 1 each other commit but the root.
     assert_eq!(walked.reach.work(), 1 + 61 + 20 * 2 + 40);
     assert_eq!(walked.asked.concat().len(), 61);
 }
@@ -521,12 +485,10 @@ fn over_everything_a_tag_that_says_blob_of_a_tree_is_followed_as_the_tree_it_is(
     git.write("a", b"a\n");
     git.commit("one");
 
-    // A tree no commit names, of a directory of one file.
     let blob = git.run_with(b"hidden\n", &["hash-object", "-w", "--stdin"]);
     let dir = git.run_with(format!("100644 blob {blob}\tf\n").as_bytes(), &["mktree"]);
     let top = git.run_with(format!("040000 tree {dir}\td\n").as_bytes(), &["mktree"]);
     let text = format!("object {top}\ntype blob\ntag lie\ntagger t <t@t> 1 +0000\n\nm\n");
-    // git mktag refuses a tag whose type is not its object's; --literally writes it unchecked.
     let lie = git.run_with(
         text.as_bytes(),
         &["hash-object", "-t", "tag", "-w", "--literally", "--stdin"],
@@ -534,9 +496,6 @@ fn over_everything_a_tag_that_says_blob_of_a_tree_is_followed_as_the_tree_it_is(
 
     git.run(&["update-ref", "refs/tags/lie", &lie]);
 
-    // git's own walk dies on it: `rev-list --objects --all` says "object <top> is a tree, not
-    // a blob" and "bad tag pointer", and exits 128. A walk gc trusts must not stop at the
-    // lie: it follows the tree as the tree it is and reaches all of it.
     assert!(
         git.try_bytes(b"", &["rev-list", "--objects", "--all"])
             .is_err()
@@ -559,9 +518,6 @@ fn over_everything_a_tag_that_says_blob_of_a_tree_is_followed_as_the_tree_it_is(
     assert_eq!(reached, want);
 }
 
-/// `rich`'s repository, and beside it what a gc meets: a branch deleted with the commit,
-/// the tree and the file only it had (in a subdirectory two deep), 40 commits on one tree,
-/// a file reachable only through a subdirectory, and 2,000 refs more, each a tag of `main`.
 fn for_gc() -> Git {
     let git = rich();
 
@@ -593,7 +549,6 @@ fn for_gc() -> Git {
     git
 }
 
-/// The ids `git fsck --unreachable --no-reflogs` prints: every object no ref reaches.
 fn unreachable_by_git(git: &Git) -> BTreeSet<ObjectId> {
     git.run(&["fsck", "--unreachable", "--no-reflogs", "--no-progress"])
         .lines()
@@ -612,7 +567,6 @@ fn gc_keeps_what_rev_list_objects_lists_and_calls_dead_what_fsck_finds_unreachab
     let kept = listed(&git, &["rev-list", "--objects", "--all"]);
     let dead = unreachable_by_git(&git);
 
-    // The repository holds what the test says: something of each kind for gc to delete.
     for gone in ["gone", "gone/x", "gone/x/y"] {
         let id = git.run(&["rev-parse", &format!("HEAD@{{1}}:{gone}")]);
 

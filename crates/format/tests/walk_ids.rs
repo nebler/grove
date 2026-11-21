@@ -1,10 +1,3 @@
-//! The walk's set of ids against a model, a `BTreeMap` of each id and the order it was first
-//! met in: batches that repeat ids, sorted and reversed batches, ids that share their first
-//! bits, and a limit that refuses growth without losing what was held. No git: these run on
-//! 32 bits too.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,12 +17,10 @@ const NO_LIMIT: Limits = Limits {
     max_bytes: usize::MAX,
 };
 
-/// The `n`th of a list of ids spread as SHA-1s are.
 fn id(n: u64) -> ObjectId {
     hash(ObjectType::Blob, &n.to_le_bytes())
 }
 
-/// The `n`th id with its first 4 bytes zero: all in one place of every fan-out table.
 fn ground(n: u64) -> ObjectId {
     let mut id = id(n);
 
@@ -37,12 +28,10 @@ fn ground(n: u64) -> ObjectId {
     id
 }
 
-/// The model: each id with the order it was first inserted in.
 #[derive(Default)]
 struct Model(BTreeMap<ObjectId, u32>);
 
 impl Model {
-    /// The ids of `batch` the model did not hold, in the order they first come, and holds them.
     fn insert(&mut self, batch: &[ObjectId]) -> Vec<ObjectId> {
         let mut fresh = Vec::new();
 
@@ -59,8 +48,6 @@ impl Model {
     }
 }
 
-/// Everything `map` says against `model`: the length, every id's number, ids never inserted,
-/// and the ids in order.
 fn same(map: &IdMap, model: &Model, absent: &[ObjectId], at: &str) {
     assert_eq!(map.len(), model.0.len(), "{at}");
 
@@ -78,8 +65,6 @@ fn same(map: &IdMap, model: &Model, absent: &[ObjectId], at: &str) {
     assert_eq!(listed, modelled, "{at}");
 }
 
-/// Inserts each batch into a map and the model, and compares everything after each: what was
-/// added, and all [`same`] compares.
 fn against_model(batches: &[Vec<ObjectId>], absent: &[ObjectId]) {
     let mut map = IdMap::new(NO_LIMIT);
     let mut model = Model::default();
@@ -94,7 +79,6 @@ fn against_model(batches: &[Vec<ObjectId>], absent: &[ObjectId]) {
 
 #[test]
 fn holds_what_a_model_holds_for_batches_of_every_size_that_repeat_ids() {
-    // Batches of 1 to 300 ids, each with some of the ids before it and some of its own twice.
     let mut batches = Vec::new();
     let mut next = 0u64;
 
@@ -131,7 +115,6 @@ fn holds_what_a_model_holds_for_batches_given_sorted_and_reversed() {
 
 #[test]
 fn holds_what_a_model_holds_of_ids_that_share_their_first_32_bits() {
-    // With ids at the ends of every table too: all zeros and all ones.
     let mut batches: Vec<Vec<ObjectId>> = (0..30_000)
         .collect::<Vec<u64>>()
         .chunks(1000)
@@ -163,7 +146,6 @@ fn an_empty_batch_or_one_of_held_ids_adds_nothing() {
 
 #[test]
 fn a_limit_refuses_growth_and_the_map_keeps_what_it_held() {
-    // Room for some thousands of ids, given 300 at a time until it is refused.
     let max_bytes = 200_000;
     let mut map = IdMap::new(Limits { max_bytes });
     let mut model = Model::default();
@@ -190,7 +172,6 @@ fn a_limit_refuses_growth_and_the_map_keeps_what_it_held() {
     let listed: Vec<(ObjectId, u32)> = map.iter().collect();
 
     assert_eq!(listed, model.0.into_iter().collect::<Vec<_>>());
-    // What it held can still be asked for, and inserting it again is no growth.
     assert_eq!(map.insert(&[id(0), id(1)]).unwrap(), &[] as &[ObjectId]);
 }
 
@@ -203,7 +184,6 @@ fn holds_24_bytes_an_id_and_its_tables() {
         map.insert(batch).unwrap();
     }
 
-    // 24 bytes a slot, half a byte an id of tables, the scratch space of one batch.
     let bytes = map.bytes();
 
     assert!((2_400_000..2_500_000).contains(&bytes), "{bytes} bytes");
@@ -211,8 +191,6 @@ fn holds_24_bytes_an_id_and_its_tables() {
 
 #[test]
 fn a_refused_insert_leaves_the_bytes_as_they_were_and_room_for_what_fits() {
-    // The reviewer's case: 20,000 ids refused left their batch's 480,000 bytes counted, and
-    // 5,000 that fit an empty map were then refused.
     let max_bytes = 500_000;
     let mut map = IdMap::new(Limits { max_bytes });
     let few: Vec<ObjectId> = (0..100).map(id).collect();
@@ -233,9 +211,6 @@ fn a_refused_insert_leaves_the_bytes_as_they_were_and_room_for_what_fits() {
 
 #[test]
 fn a_limit_met_at_any_point_of_an_insert_leaves_the_map_as_the_model_and_its_bytes_as_they_were() {
-    // Batches that make fan-out tables and set off merges of several runs; limits a little
-    // apart, so the refusal falls at every reservation in turn: the batch, the fan-out
-    // tables, the room for the merges, the new run and the list of fresh ids.
     let batches: Vec<Vec<ObjectId>> = [100u64, 30, 300, 70, 1000, 5, 2500, 40, 600]
         .iter()
         .scan(0u64, |next, &size| {
@@ -274,9 +249,6 @@ fn a_limit_met_at_any_point_of_an_insert_leaves_the_map_as_the_model_and_its_byt
         }
     }
 
-    // The batches need about 250 KB at their peak: the limits under it refuse, in each batch
-    // that grows the map past what it held, and a small batch after a large one fits in the
-    // room the large one left.
     assert!(refusals > 150, "{refusals} refusals");
     assert_eq!(refused, [0, 1, 2, 4, 6].into());
 }

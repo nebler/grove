@@ -1,11 +1,3 @@
-//! `walk::Check` given objects and answers made by hand: what each problem refuses and in which
-//! words, which problem a root gets when there are several, where the walk stops, what several
-//! roots share, what a root lists as checked and says it reached, the protocol's edges (ids a
-//! step at a time, answers held back, unasked, twice, a root too soon, a step with no root),
-//! errors that break it, its limit, and its work, counted. No git: these run on 32 bits too.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -69,7 +61,6 @@ fn tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
     encode_tree(&entries).unwrap()
 }
 
-/// A tree of `entries` as they are given, which `encode_tree` would sort.
 fn raw_tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
     let mut body = Vec::new();
 
@@ -81,14 +72,10 @@ fn raw_tree(entries: &[(&str, &str, ObjectId)]) -> Vec<u8> {
     body
 }
 
-/// Where the driver has an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
-    /// In the push's memory, in quarantine: answered at once.
     Pushed,
-    /// Stored, in quarantine: answered when the walk waits.
     Quarantined,
-    /// Stored and out of quarantine: answered when the walk waits.
     Out,
 }
 
@@ -98,15 +85,12 @@ struct Object {
     at: At,
 }
 
-/// The objects, and the verdicts the store keeps on blobs as special files: `None` for no
-/// problem, or the problem's text. The check's new verdicts are kept as they come.
 #[derive(Default)]
 struct Store(
     BTreeMap<ObjectId, Object>,
     RefCell<BTreeMap<(ObjectId, bool), Option<String>>>,
 );
 
-/// A special file's kind as a key: true for `.gitmodules`.
 fn modules(kind: Special) -> bool {
     match kind {
         Special::Gitmodules => true,
@@ -124,7 +108,6 @@ impl Store {
         self.put(id, ObjectType::Blob, b"x\n".to_vec(), at)
     }
 
-    /// What the store answers for `id`, as connected.ts's driver would.
     fn found(&self, id: ObjectId) -> Found<'_> {
         match self.0.get(&id) {
             None => Found::Missing,
@@ -152,8 +135,6 @@ impl Store {
             .insert((id, modules(kind)), problem.map(str::to_owned));
     }
 
-    /// Calls `Check::special` with the saved verdict or the blob bytes, using empty bytes for
-    /// an absent blob. Records any verdict the check says to keep.
     fn answer_specials(&self, check: &mut Check, files: &[SpecialFile]) {
         for f in files {
             let kept = self.1.borrow().get(&(f.id, modules(f.kind))).cloned();
@@ -178,7 +159,6 @@ impl Store {
     }
 }
 
-/// What a step said, as the driver saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
     Look(Vec<ObjectId>),
@@ -186,10 +166,6 @@ enum Asked {
     Special(Vec<SpecialFile>),
 }
 
-/// Drives `check` to the verdict of the root it was handed, as the store's driver will: the
-/// push's own objects answered at once, the rest held back until the walk waits, then answered
-/// 400 at a time. The driver answers special files with cached verdicts or blob bodies.
-/// Returns the requests and the verdict.
 fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Result<(), String>) {
     let mut asked = Vec::new();
     let mut held: Vec<ObjectId> = Vec::new();
@@ -231,7 +207,6 @@ fn drive(check: &mut Check, store: &Store, max_ids: usize) -> (Vec<Asked>, Resul
     }
 }
 
-/// The verdict on one root, from a new check, in words.
 fn verdict(store: &Store, root: ObjectId, must_be: Option<ObjectType>) -> String {
     let mut check = Check::new(NO_LIMIT);
 
@@ -243,8 +218,6 @@ fn verdict(store: &Store, root: ObjectId, must_be: Option<ObjectType>) -> String
         .unwrap_or_else(|| "ok".to_owned())
 }
 
-/// The design's example: a push of C (tree T, parent P out of quarantine), T (B `a.txt`, S
-/// `src`), S (B2) and the blobs.
 fn example() -> Store {
     let mut store = Store::default();
 
@@ -277,8 +250,6 @@ fn a_whole_push_asks_for_the_last_named_object_first() {
 
     let (asked, verdict) = drive(&mut check, &store, 400);
 
-    // P comes before T and S before B. The driver holds P back until the walk waits. An
-    // earlier push published P, so the walk asks for nothing below it.
     assert_eq!(
         asked,
         [
@@ -323,7 +294,6 @@ fn with_one_id_a_step_the_walk_reads_cached_objects_depth_first() {
 
 #[test]
 fn a_missing_object_refuses_what_names_it_in_the_typescripts_words() {
-    // Each a push of C over a tree T (when given), in which one object is missing.
     let cases = [
         (commit(T, &[]), None, format!("missing tree {T}")),
         (
@@ -362,7 +332,6 @@ fn a_missing_object_refuses_what_names_it_in_the_typescripts_words() {
         .put(G, ObjectType::Tag, tag(T, "tree"), At::Pushed);
     assert_eq!(verdict(&store, X, None), format!("missing commit {C}"));
     assert_eq!(verdict(&store, G, None), format!("missing tree {T}"));
-    // A root itself: as anything, or as the commit a branch must name.
     assert_eq!(verdict(&store, C, None), format!("missing object {C}"));
     assert_eq!(
         verdict(&store, C, Some(ObjectType::Commit)),
@@ -402,7 +371,6 @@ fn an_object_of_another_type_than_its_name_says_refuses_what_names_it() {
         (T2, None, format!("{T} is a tree, not a blob")),
         (S, None, format!("{B} is a blob, not a tree")),
         (X, None, format!("{T} is a tree, not a commit")),
-        // A root under refs/heads/ must be a commit; another may be anything.
         (
             T,
             Some(ObjectType::Commit),
@@ -425,7 +393,6 @@ fn an_object_gits_check_refuses_refuses_what_reaches_it_with_the_checks_words_at
 
     for depth in 0..3 {
         let mut store = Store::default();
-        // A chain of `depth` commits above the commit whose tree is unsorted.
         let mut top = C;
 
         store
@@ -470,9 +437,6 @@ fn an_object_gits_check_refuses_refuses_what_reaches_it_with_the_checks_words_at
 fn a_root_is_refused_for_the_first_problem_in_name_order_its_objects_own_first() {
     let mut store = Store::default();
 
-    // C's tree is fine but for its second entry; C's parent is missing: the tree's problem
-    // comes first, as the tree is named first. C2's own check fails: that comes before any
-    // problem below it.
     store
         .put(C, ObjectType::Commit, commit(T, &[P]), At::Pushed)
         .put(
@@ -504,7 +468,6 @@ fn a_root_is_refused_for_the_first_problem_in_name_order_its_objects_own_first()
 fn the_walk_stops_at_an_object_out_of_quarantine_and_reads_nothing_below_it() {
     let mut store = Store::default();
 
-    // P is out of quarantine; what it names is not there, and is never asked for.
     store
         .put(C, ObjectType::Commit, commit(T, &[P]), At::Pushed)
         .put(T, ObjectType::Tree, tree(&[("40000", "d", S)]), At::Out)
@@ -528,8 +491,6 @@ fn the_walk_stops_at_an_object_out_of_quarantine_and_reads_nothing_below_it() {
     );
 }
 
-/// Each root in turn, as moveRefs checks them: the verdict of each, and what each whole one
-/// checked.
 fn roots(
     check: &mut Check,
     store: &Store,
@@ -551,7 +512,6 @@ fn roots(
 fn roots_share_one_graph_each_judged_on_its_own_and_none_lists_what_an_earlier_one_took_out() {
     let mut store = Store::default();
 
-    // C2 is C with a missing parent; X a tag of C.
     store
         .put(C, ObjectType::Commit, commit(T, &[]), At::Pushed)
         .put(C2, ObjectType::Commit, commit(T, &[P]), At::Pushed)
@@ -582,7 +542,6 @@ fn roots_share_one_graph_each_judged_on_its_own_and_none_lists_what_an_earlier_o
             Err(format!("missing commit {P}")),
         ]
     );
-    // The last root reaches C alone because the earlier move already published it.
     let mut again = Check::new(NO_LIMIT);
 
     roots(&mut again, &store, &[(C, commit_), (X, None)]);
@@ -631,13 +590,11 @@ fn answers_may_come_in_any_order_and_be_held_back_until_the_walk_waits() {
     assert_eq!(check.step(400).unwrap(), CheckStep::Wait);
     check.answer(C, store.found(C)).unwrap();
     assert_eq!(check.step(400).unwrap(), CheckStep::Look(&[P2, P, T]));
-    // The last first, the first held back past a step.
     check.answer(T, store.found(T)).unwrap();
     check.answer(P2, store.found(P2)).unwrap();
     assert_eq!(check.step(400).unwrap(), CheckStep::Wait);
     check.answer(P, store.found(P)).unwrap();
     assert_eq!(check.step(400).unwrap(), CheckStep::Settled(Ok(())));
-    // Depth first, the last name first: P2 is out of quarantine, then P, then T below it.
     assert_eq!(check.checked().unwrap(), [C, P, T]);
 }
 
@@ -732,7 +689,6 @@ fn a_root_waits_for_the_last_to_be_settled_and_a_step_needs_a_root() {
     assert_eq!(check.root(C2, None), Err(WalkError::RootOpen));
     assert_eq!(check.step(400), Err(WalkError::Broken));
 
-    // Settled, the next may come; and a step after the verdict says it again.
     let mut check = Check::new(NO_LIMIT);
 
     check.root(C, None).unwrap();
@@ -771,7 +727,6 @@ fn what_a_root_checked_and_reached_is_said_only_once_it_is_settled_whole() {
     assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
     assert_eq!(check.checked().map(<[ObjectId]>::len), Ok(5));
 
-    // Refused: nothing said.
     check.root(X, Some(ObjectType::Commit)).unwrap();
     assert_eq!(
         drive(&mut check, &store, 400).1,
@@ -779,7 +734,6 @@ fn what_a_root_checked_and_reached_is_said_only_once_it_is_settled_whole() {
     );
     assert_eq!(check.checked(), Err(WalkError::Unsettled));
     assert_eq!(check.reached(&C), Err(WalkError::Unsettled));
-    // Asking too soon breaks nothing.
     check.root(C, None).unwrap();
     assert_eq!(drive(&mut check, &store, 400).1, Ok(()));
 }
@@ -819,7 +773,6 @@ fn a_check_forgets_everything_it_met_and_refuses_answers_for_what_was_out() {
     assert!(check.bytes() < held, "{} then {held}", check.bytes());
     assert_eq!(check.step(400), Err(WalkError::NoRoot));
 
-    // A fresh check of C starts with no cached verdict.
     let mut check = Check::new(NO_LIMIT);
 
     check.root(C, None).unwrap();
@@ -921,7 +874,6 @@ fn a_refusal_says_what_git_says_for_each_kind_of_problem() {
     );
 }
 
-/// The `n`th id of a family `f`.
 fn nth(f: u8, n: u32) -> ObjectId {
     let mut id = [f; 20];
 
@@ -929,7 +881,6 @@ fn nth(f: u8, n: u32) -> ObjectId {
     ObjectId(id)
 }
 
-/// A walk of every id answered at once from `store`, to the root's verdict in words.
 fn at_once(check: &mut Check, store: &Store) -> Result<(), String> {
     loop {
         let ids = match check.step(400).unwrap() {
@@ -952,8 +903,6 @@ fn at_once(check: &mut Check, store: &Store) -> Result<(), String> {
 
 #[test]
 fn a_tree_naming_one_subtree_twice_at_every_level_31_deep_is_31_trees_of_work() {
-    // 2^30 paths. Per level d below the commit: the tree is popped twice (once handed out,
-    // once passed over), answered, its two names read and settled, and listed through twice.
     let work = |depth: u32| {
         let mut store = Store::default();
         let mut below = X;
@@ -982,9 +931,6 @@ fn a_tree_naming_one_subtree_twice_at_every_level_31_deep_is_31_trees_of_work() 
         check.work()
     };
 
-    // With d levels of two names: the root 1; popped 2d + 3; answered d + 3; names read
-    // 2d + 2; settled: d + 2 objects and 2d + 2 names below the commit, and the d + 2 nodes
-    // after it once more; listed 2d + 3. In all 11d + 18.
     assert_eq!(work(30), 11 * 30 + 18);
     assert_eq!(work(15), 11 * 15 + 18);
 }
@@ -1005,14 +951,11 @@ fn a_thousand_roots_at_one_commit_cost_one_walk_and_two_each() {
         assert_eq!(check.checked().unwrap(), []);
     }
 
-    // Each root after the first: taken, and its node listed as reached.
     assert_eq!(check.work(), one + 999 * 2);
 }
 
 #[test]
 fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
-    // work.test.ts's: commits each of one tree of 20,000 entries naming one blob and of a
-    // parent that is not there.
     let entries = 20_000u32;
     let names: Vec<String> = (0..entries).map(|i| format!("f{i:07}")).collect();
     let listed: Vec<(&str, &str, ObjectId)> =
@@ -1047,10 +990,6 @@ fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
             .all(|v| *v == Err(format!("missing commit {P}")))
     );
 
-    // The first: the root 1; popped 3 and the blob's 20,000 names; answered 4 (the commit,
-    // the tree, the parent and the blob); names read 2 + 20,000; settled the commit and the
-    // tree, their 20,002 names, and the 3 nodes after the commit once more. Each other: the
-    // root, popped, answered, its 2 names read and settled, and it settled.
     let first = 1 + 20_003 + 4 + 20_002 + (2 + 20_002 + 3);
 
     assert_eq!(check.work(), first + 999 * 8);
@@ -1059,7 +998,6 @@ fn a_thousand_refused_roots_on_one_tree_of_20000_entries_cost_one_walk_of_it() {
 const GOOD_MODULES: &[u8] = b"[submodule \"lib\"]\n\tpath = lib\n\turl = https://example.com/lib\n";
 const BAD_MODULES: &[u8] = b"[submodule \"lib\"]\n\tpath = lib\n\turl = -x\n";
 
-/// The design's example with a `.gitmodules`, G, of `modules` in the top tree.
 fn with_modules(modules: &[u8]) -> Store {
     let mut store = example();
 
@@ -1124,14 +1062,12 @@ fn a_special_file_git_refuses_refuses_its_tree_and_the_store_keeps_the_problem()
 fn a_verdict_the_store_kept_is_used_as_it_is_and_nothing_new_is_kept() {
     let store = with_modules(BAD_MODULES);
 
-    // A cached verdict with detail is sent to the pusher verbatim.
     store.keep(G, Special::Gitmodules, Some("disallowed submodule url: -x"));
     assert_eq!(
         verdict(&store, C, Some(ObjectType::Commit)),
         format!("blob {G}: disallowed submodule url: -x")
     );
 
-    // Kept as whole: whole, whatever the bytes say.
     let store = with_modules(BAD_MODULES);
 
     store.keep(G, Special::Gitmodules, None);
@@ -1167,7 +1103,6 @@ fn a_special_answer_says_what_to_keep_nothing_for_a_kept_verdict_and_the_bytes_v
         [
             answer(&good, SpecialFound::Body(GOOD_MODULES)),
             answer(&bad, SpecialFound::Body(BAD_MODULES)),
-            // A problem kept, and no problem kept: nothing new, though the bytes say otherwise.
             answer(
                 &good,
                 SpecialFound::Kept(Some("disallowed submodule url: -x"))
@@ -1185,8 +1120,6 @@ fn a_special_answer_says_what_to_keep_nothing_for_a_kept_verdict_and_the_bytes_v
 
 #[test]
 fn a_kept_problem_written_back_as_the_check_says_stays_a_problem() {
-    // The bug bedd3fc fixed, by another door: a driver that writes every row the check gives
-    // must not overwrite a problem kept with no problem.
     let store = with_modules(GOOD_MODULES);
 
     store.keep(G, Special::Gitmodules, Some("disallowed submodule url: -x"));
@@ -1208,8 +1141,6 @@ fn a_kept_problem_written_back_as_the_check_says_stays_a_problem() {
 fn a_trees_special_file_problem_comes_before_the_problems_below_it() {
     let mut store = Store::default();
 
-    // "!a" sorts before ".gitmodules": its missing blob is the first name with a problem, but
-    // the tree's own special file takes precedence over missing descendants.
     store
         .put(
             T,
@@ -1224,7 +1155,6 @@ fn a_trees_special_file_problem_comes_before_the_problems_below_it() {
         format!("blob {G}: disallowed submodule url")
     );
 
-    // The tree's own check comes first of all: a .gitmodules that is a link is the tree's.
     let mut store = Store::default();
 
     store
@@ -1275,7 +1205,6 @@ fn one_blob_with_both_special_names_is_handed_out_once_for_each() {
     let (asked, verdict) = drive(&mut check, &store, 400);
     let special = |id, kind| SpecialFile { id, kind };
 
-    // Each blob once, with its names in the order first found; a blob out of quarantine too.
     assert_eq!(
         asked.last(),
         Some(&Asked::Special(vec![
@@ -1354,7 +1283,6 @@ fn a_gitattributes_git_cannot_parse_refuses_its_tree() {
     );
 }
 
-/// A check of `store`'s tree T, driven to the step that hands out its special files.
 fn at_specials(store: &Store) -> Check {
     let mut check = Check::new(NO_LIMIT);
 
@@ -1379,7 +1307,6 @@ fn special_answers_not_asked_for_or_given_twice_are_refused_and_steps_wait_for_a
     let whole = |check: &mut Check, kind| check.special(G, kind, SpecialFound::Kept(None));
     let unasked = Err(WalkError::Unasked { id: G });
 
-    // Before the walk is over.
     let mut check = Check::new(NO_LIMIT);
 
     check.root(T, None).unwrap();
@@ -1387,13 +1314,11 @@ fn special_answers_not_asked_for_or_given_twice_are_refused_and_steps_wait_for_a
     assert_eq!(whole(&mut check, Special::Gitmodules), unasked);
     assert_eq!(check.step(400), Err(WalkError::Broken));
 
-    // Steps wait for every answer; then the verdict.
     let mut check = at_specials(&store);
 
     assert_eq!(check.step(400), Ok(CheckStep::Wait));
     assert_eq!(whole(&mut check, Special::Gitmodules), Ok(Keep::Nothing));
     assert_eq!(check.step(400), Ok(CheckStep::Settled(Ok(()))));
-    // Twice, and for a name it was not handed out as.
     assert_eq!(whole(&mut check, Special::Gitmodules), unasked);
     assert_eq!(
         whole(&mut at_specials(&store), Special::Gitattributes),
@@ -1429,7 +1354,6 @@ fn a_refusal_for_a_special_file_says_blob_and_the_problem_found_or_kept() {
 
 #[test]
 fn an_object_found_below_itself_fails_the_walk_as_the_inputs_fault() {
-    // Ids that are not hashes: T names S, which names T; C is its own parent.
     let mut store = Store::default();
 
     store
@@ -1455,7 +1379,6 @@ fn an_object_found_below_itself_fails_the_walk_as_the_inputs_fault() {
 
     let error = check.step(400).unwrap_err();
 
-    // Settled from C: T, then S, below which T is found again.
     assert_eq!(error, WalkError::Cycle { id: T });
     assert_eq!(
         (
@@ -1473,8 +1396,6 @@ fn an_object_found_below_itself_fails_the_walk_as_the_inputs_fault() {
     assert_eq!(check.checked(), Err(WalkError::Broken));
 }
 
-/// The cycle a reviewer made: commit A names B, then the missing X; B names A. Both of tree T,
-/// an empty tree.
 fn crafted_cycle() -> Store {
     let (a, b) = (C, C2);
     let mut store = Store::default();
@@ -1486,8 +1407,6 @@ fn crafted_cycle() -> Store {
     store
 }
 
-/// What each of `order`'s roots gets on one check, in turn: its verdict in words, or the error
-/// that ended the walk.
 fn in_turn(store: &Store, order: &[ObjectId]) -> Vec<Result<String, WalkError>> {
     let mut check = Check::new(NO_LIMIT);
     let mut said = Vec::new();
@@ -1525,8 +1444,6 @@ fn in_turn(store: &Store, order: &[ObjectId]) -> Vec<Result<String, WalkError>> 
 fn a_crafted_cycle_beside_a_missing_object_fails_the_walk_whichever_root_comes_first() {
     let store = crafted_cycle();
 
-    // Before, root A was refused for X and B then settled ok, though B reaches A and A reaches
-    // the missing X. Now the walk fails, and every later root is refused as broken.
     assert_eq!(
         in_turn(&store, &[C, C2]),
         [Err(WalkError::Cycle { id: C }), Err(WalkError::Broken)]
@@ -1539,11 +1456,6 @@ fn a_crafted_cycle_beside_a_missing_object_fails_the_walk_whichever_root_comes_f
 
 #[test]
 fn objects_reached_again_through_a_second_parent_before_they_settle_are_no_cycle() {
-    // Ids that are hashes, so no object is below itself. A history of five commits, each a
-    // merge of the one before and of a side commit on the one before that; every commit's tree
-    // shares a subtree with the trees before it, at another depth, and half the objects are
-    // stored in quarantine, answered only when the walk waits: so objects are met again through
-    // a second parent while the walk is still handing out the levels below them.
     let hash = grove_format::object::hash;
     let mut store = Store::default();
     let blob = hash(ObjectType::Blob, b"x\n");
@@ -1594,7 +1506,6 @@ fn objects_reached_again_through_a_second_parent_before_they_settle_are_no_cycle
     }
 }
 
-/// An id for the `n`th object of `kind`, its first bytes spread as SHA-1s are.
 fn spread_id(kind: u8, n: u32) -> ObjectId {
     let mut id = [0; 20];
 
@@ -1608,9 +1519,6 @@ fn spread_id(kind: u8, n: u32) -> ObjectId {
     ObjectId(id)
 }
 
-/// Whether a push of 100,001 objects and 1,001,000 names settles under `max_bytes`: a root
-/// tree of 1,000 trees, each naming 1,000 of 99,000 blobs, every tree the push's own and every
-/// blob stored.
 fn wide_push_settles(max_bytes: usize) -> bool {
     let names: Vec<String> = (0..1000).map(|n| format!("f{n:04}")).collect();
     let mut store = Store::default();
@@ -1684,7 +1592,6 @@ fn wide_push_settles(max_bytes: usize) -> bool {
 
 #[test]
 fn a_push_of_100001_objects_and_1001000_names_settles_within_15_6_mib_and_not_15_5() {
-    // The figure the module doc gives (16,321,792 bytes measured, 2026-11-20): 15.6 and 15.5 MiB.
     assert_eq!(
         [wide_push_settles(16_357_786), wide_push_settles(16_252_928)],
         [true, false]
@@ -1706,7 +1613,6 @@ fn a_check_says_the_special_files_its_step_handed_out_until_each_is_answered() {
     }];
 
     assert_eq!(check.special_files(), Ok(&files[..]));
-    // A step that waits for them says them still.
     assert_eq!(check.step(400), Ok(CheckStep::Wait));
     assert_eq!(check.special_files(), Ok(&files[..]));
     check
@@ -1742,12 +1648,10 @@ fn a_checks_verdict_is_said_once_settled_and_not_before() {
             named_as: Some(ObjectType::Commit)
         }))
     );
-    // Asking is no work, and changes nothing.
     let work = check.work();
 
     assert_eq!(check.verdict().map(|v| v.is_err()), Ok(true));
     assert_eq!(check.work(), work);
-    // An answer not asked for breaks it.
     check.answer(C, Found::Missing).unwrap_err();
     assert_eq!(check.verdict(), Err(WalkError::Broken));
 }

@@ -1,28 +1,3 @@
-//! Which objects a fetch sends: what the wants reach that the client's common commits do not,
-//! Each [`SelectStep`] tells the driver which store lookup to make next.
-//!
-//! Two histories are walked at once, a round of each at a time: down from the wants (`met`)
-//! and down from the common commits (`had`), each commit read once; a clone's rounds are first
-//! expanded through the parents index. Once the wants' walk ends, the client's goes on only
-//! while one of its round's commits is as new as the oldest commit to be sent. Then the trees
-//! of the border (the had parents of what is sent) are walked as `known`, and the trees of what
-//! is sent are walked for what the client lacks. Last, with include-tag, the tags ([`tags`]).
-//!
-//! The rule: a selection sends more or fails, never less than the wants reach and the common
-//! commits do not. Its early stops cannot break it. The wants' walk stops at a commit had, and
-//! a commit is had only where a common commit reaches it. The cutoff, and a committer time
-//! however it reads, only leave fewer commits had. A known tree is under a had commit, and a
-//! tree sent is gone into once. A gitlink names another repository's commit. A tag include-tag
-//! leaves out is none of what the wants reach. Anything else in doubt is an error: a commit or
-//! tag that cannot be read, on either side or at the border; an object the wants reach that is
-//! missing and the client's walk does not reach ([`WalkError::Absent`]); an id trees name both
-//! as a file and as a directory ([`WalkError::FileAndTree`]); an answer it cannot go on from
-//! ([`WalkError::Partial`]). What stays unseen: an id trees name only as files that is stored
-//! as a tree. A file's body is never read; the push check refuses such a tree.
-//!
-//! See "A fetch's selection and plan" in `docs/development.md` for the driver. Any error
-//! breaks the selection, so every later call returns [`WalkError::Broken`].
-
 mod table;
 mod tags;
 
@@ -37,75 +12,51 @@ use table::{
     TAG_READ, index,
 };
 
-/// A selection of what a fetch sends. It owns everything it holds; bodies handed in are read
-/// during the call and not kept.
 pub struct Select {
     phase: Phase,
     include_tag: bool,
     graph: Graph,
     history: History,
-    /// What is handed out (a round's unread commits, a level of trees or tags), how many of
-    /// it are, and how many of those are not answered yet; and the next level, or an
-    /// expansion's pages.
     level: Vec<ObjectId>,
     handed: usize,
     unanswered: usize,
     next: Vec<ObjectId>,
-    /// The trees to send from: each sent commit's, and each tree the wants' walk met.
     roots: Vec<ObjectId>,
-    /// What is sent, in order.
     send_order: Vec<ObjectId>,
-    /// include-tag's tags read, in order, and its levels read.
     tagged: Vec<ObjectId>,
     tag_levels: usize,
-    /// What the last tree read names, and its ids alone.
     names: Vec<Name>,
     named: Vec<ObjectId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// A round of the two histories: its unread commits handed out.
     Round,
-    /// A clone's round: its unread ids to expand, handed out once `asked`, the pages taken
-    /// into `next`.
-    Expand {
-        asked: bool,
-    },
-    /// The border's unread commits, for their trees.
+    Expand { asked: bool },
     Border,
     Known,
     Sent,
-    TagRefs {
-        asked: bool,
-    },
+    TagRefs { asked: bool },
     Tags,
     Done,
     Broken,
 }
 
-/// The two histories' walk, which holds ranks, and the commits it read. Freed when it ends.
 struct History {
     commits: Vec<CommitRecord>,
-    /// The parents of each commit read, a run for each.
     parents: Vec<Rank>,
     want_next: Vec<Rank>,
     have_next: Vec<Rank>,
     want_round: Vec<Rank>,
     have_round: Vec<Rank>,
     met: Vec<Rank>,
-    /// Marking commits had, depth first; at the end, the border.
     stack: Vec<Rank>,
-    /// What the wants' walk found missing: an error at the end, unless the client has it.
     absent: Vec<Rank>,
-    /// A commit's parents' ids as it is read.
     parent_ids: Vec<ObjectId>,
     any_had: bool,
     wants: WantsWalk,
 }
 
-/// Whether the wants' walk has ended, and the committer time of the oldest commit to be sent
-/// then: none where nothing is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WantsWalk {
     Going,
@@ -120,7 +71,6 @@ struct CommitRecord {
     parent_count: u32,
 }
 
-/// Which of the two walks of trees a tree is read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TreeWalk {
     ClientHas,
@@ -135,37 +85,18 @@ enum Next {
     Done,
 }
 
-/// What a selection needs next, each ask one lookup of `packages/store/src/db.ts`. It borrows
-/// from the selection until it is next called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectStep<'a> {
-    /// `d.lookUp(ids)`, then `d.objects` of the commits and tags found: each id answered with
-    /// its body, [`Found::Unread`] of its type for a tree or a blob, or [`Found::Missing`].
     Look(&'a [ObjectId]),
-    /// A clone asks `d.ancestors(ids)` for an entire history and feeds it back in pages
-    /// with [`Select::page`].
     Expand(&'a [ObjectId]),
-    /// The border's unread commits. The driver calls `lookUpOfType(ids, "commit")` then
-    /// `objects` and answers each id with its body or [`Found::Missing`].
     Commits(&'a [ObjectId]),
-    /// The driver calls `lookUp` then reads non-blob bodies with `objects`. A blob is
-    /// [`Found::Unread`], and an absent object is [`Found::Missing`].
     Trees(&'a [ObjectId]),
-    /// include-tag: `d.refPages("refs/tags/")`, each page's ids handed in with
-    /// [`Select::page`].
     TagRefs,
-    /// For include-tag, the driver calls `lookUpOfType(ids, "tag")` then `objects` and
-    /// answers each id with its body or [`Found::Missing`].
     Tags(&'a [ObjectId]),
-    /// Every id the selection can hand out is out (or, after an expansion or the tag refs, it
-    /// waits for the last page).
     Wait,
     Done,
 }
 
-/// A page answering [`SelectStep::Expand`] (the rows of `d.ancestors`, in order) or
-/// [`SelectStep::TagRefs`] (the tag refs' ids, in the refs' order): more to come, or the last,
-/// which may be empty. It borrows the ids for the call alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page<'a> {
     More(&'a [ObjectId]),
@@ -173,13 +104,6 @@ pub enum Page<'a> {
 }
 
 impl Select {
-    /// A selection of what `wants` reach that the `common` commits do not (either any number
-    /// of times each), with include-tag's tags where `include_tag`, holding between calls at
-    /// most `limits.max_bytes` bytes of its own (see [`Limits`]).
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the ids cannot be held.
     pub fn new(
         wants: &[ObjectId],
         common: &[ObjectId],
@@ -212,7 +136,6 @@ impl Select {
             h.want_next.push(g.rank(w)?);
         }
 
-        // As `markHad` of each common commit in turn: the first on top.
         g.budget().reserve(&mut h.stack, common.len())?;
 
         for c in common.iter().rev() {
@@ -225,14 +148,6 @@ impl Select {
         Ok(select)
     }
 
-    /// What the selection needs next: at most `max_ids` ids (at least one) to look up as the
-    /// step says, a clone's round to expand, the tag refs, to wait, or nothing more.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error; [`WalkError::Absent`], found as the history walk
-    /// ends; [`WalkError::FileAndTree`] for a tree to send from that trees name as a file;
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`]. Any of them breaks the walk.
     pub fn step(&mut self, max_ids: usize) -> Result<SelectStep<'_>, WalkError> {
         if self.phase == Phase::Broken {
             return Err(WalkError::Broken);
@@ -273,18 +188,6 @@ impl Select {
         }
     }
 
-    /// Takes the caller's answer for `id`, which the selection handed out and has not had an
-    /// answer for. A body is read now.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unasked`] for an id not out; [`WalkError::Partial`] for an answer the
-    /// selection cannot go on from (a budget spent, an object known whole, a commit or tag not
-    /// read, a tree to send that is something else, a body of another type than an earlier
-    /// answer gave); [`WalkError::Absent`] for a tree to send that is missing;
-    /// [`WalkError::FileAndTree`]; [`WalkError::BadCommit`], [`WalkError::BadTree`] or
-    /// [`WalkError::BadTag`] for a body that cannot be read; [`WalkError::TooLarge`] or
-    /// [`WalkError::OutOfMemory`]. Any of them breaks the walk.
     pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         if self.phase == Phase::Broken {
             return Err(WalkError::Broken);
@@ -295,12 +198,6 @@ impl Select {
         self.broken_by(taken)
     }
 
-    /// Takes a page of the answer to [`SelectStep::Expand`] or [`SelectStep::TagRefs`].
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::UnaskedPage`] where neither is asked for and not yet answered with its last
-    /// page; [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`]. Any error breaks the walk.
     pub fn page(&mut self, page: Page<'_>) -> Result<(), WalkError> {
         if self.phase == Phase::Broken {
             return Err(WalkError::Broken);
@@ -311,38 +208,18 @@ impl Select {
         self.broken_by(taken)
     }
 
-    /// What the fetch sends, each object once: the commits, tags and blobs the wants' walk
-    /// met, then the trees and blobs below them, then include-tag's tags.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unfinished`] before a step has said [`SelectStep::Done`], and
-    /// [`WalkError::Broken`] after an error.
     pub fn selected(&self) -> Result<&[ObjectId], WalkError> {
         self.check_finished()?;
 
         Ok(&self.send_order)
     }
 
-    /// The trees and blobs found in the border's trees, which the client has, in the order of
-    /// the ids: what a thin pack's deltas may use as bases.
-    ///
-    /// # Errors
-    ///
-    /// As [`Select::selected`].
     pub fn known(&self) -> Result<Known<'_>, WalkError> {
         self.check_finished()?;
 
         Ok(self.graph.known())
     }
 
-    /// The plan of the pack of what was selected, a thin pack's where `thin`. It keeps the ids
-    /// and what is sent, and counts only them: the rest is dropped.
-    ///
-    /// # Errors
-    ///
-    /// As [`Select::selected`] (the selection is lost with it); [`WalkError::TooLarge`] if the
-    /// plan cannot number what is sent or hold its own records.
     pub fn plan(self, thin: bool) -> Result<Plan, WalkError> {
         self.check_finished()?;
 
@@ -380,24 +257,14 @@ impl Select {
         Plan::new(ids, places, list, thin, work)
     }
 
-    /// The work done: ids taken, answers taken and names read, commits marked had and tags
-    /// peeled. It grows with the objects and the names in the graph, not the paths through it.
     pub fn work(&self) -> u64 {
         self.graph.work()
     }
 
-    /// The bytes held, as counted against the limit. For a binding to tell its host's
-    /// collector.
     pub fn bytes(&self) -> usize {
         self.graph.bytes()
     }
 
-    /// That the selection never broke: for a binding, which refuses a call on a broken walk
-    /// before it reads what it was handed.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error.
     pub fn check_unbroken(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Broken => Err(WalkError::Broken),
@@ -434,8 +301,6 @@ impl Select {
         r
     }
 
-    /// The step's work. Each turn of the loop hands something out or ends a round or a level,
-    /// and there are as many of those as the graph is deep.
     fn advance(&mut self, max_ids: usize) -> Result<Next, WalkError> {
         loop {
             match self.phase {
@@ -468,7 +333,6 @@ impl Select {
         }
     }
 
-    /// Hands out the next `max_ids` (at least one) of the level, each marked out.
     fn hand_out(&mut self, max_ids: usize) -> Result<Next, WalkError> {
         let broken = WalkError::Invariant("a level handed out past its end");
         let rest = self.level.len().checked_sub(self.handed).ok_or(broken)?;
@@ -487,7 +351,6 @@ impl Select {
         Ok(Next::Hand { start, end })
     }
 
-    /// Every id of the level is answered: the next round or level, or the next phase.
     fn level_done(&mut self) -> Result<(), WalkError> {
         self.handed = 0;
 
@@ -523,8 +386,6 @@ impl Select {
         }
     }
 
-    /// Starts a round for each remaining history. A clone expands commit IDs first so it
-    /// can read heads and ancestors in batches.
     fn begin_round(&mut self) -> Result<(), WalkError> {
         let (g, h) = (&mut self.graph, &mut self.history);
 
@@ -574,9 +435,6 @@ impl Select {
         Ok(())
     }
 
-    /// The history walk is over. A missing object the wants met that no common commit reaches
-    /// is [`WalkError::Absent`]. Walk the trees of commits the client lacks. Read any remaining
-    /// border commits to learn which trees the client already has.
     fn end_history(&mut self) -> Result<(), WalkError> {
         let (g, h) = (&mut self.graph, &mut self.history);
 
@@ -626,7 +484,6 @@ impl Select {
             }
         }
 
-        // The border's trees in its order, those of the commits read first.
         self.level.clear();
         self.next.clear();
 
@@ -650,7 +507,6 @@ impl Select {
         Ok(())
     }
 
-    /// The border's trees are found: the walk of what the client has begins with each once.
     fn begin_known(&mut self) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
@@ -675,8 +531,6 @@ impl Select {
         Ok(())
     }
 
-    /// What the client has is found: the walk of what is sent begins with each tree to send
-    /// from that the client lacks, once.
     fn begin_sent(&mut self) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
@@ -702,7 +556,6 @@ impl Select {
         Ok(())
     }
 
-    /// The selection is made: what only the walks needed is freed.
     fn finish(&mut self) -> Result<(), WalkError> {
         let budget = self.graph.budget();
 
@@ -736,7 +589,6 @@ impl Select {
             .checked_sub(1)
             .ok_or(WalkError::Invariant("more answers than ids out"))?;
 
-        // No walk here has a soft stop, nor stops at an object known whole.
         let (body, kind) = match found {
             Found::Spent | Found::Whole(_) => return Err(WalkError::Partial { id }),
             Found::Missing => (None, None),
@@ -769,12 +621,10 @@ impl Select {
                 self.next.push(tree);
                 Ok(())
             }
-            // Not a commit, or not read: nothing is known of it, which sends more.
             (Phase::Border, _, _) => Ok(()),
             (Phase::Known, Some(body), Some(ObjectType::Tree)) => {
                 self.read_tree(id, body, TreeWalk::ClientHas)
             }
-            // Not a tree, or missing: nothing is known below it, which sends more.
             (Phase::Known, _, _) => Ok(()),
             (Phase::Sent, Some(body), Some(ObjectType::Tree)) => {
                 self.read_tree(id, body, TreeWalk::ToSend)
@@ -782,7 +632,6 @@ impl Select {
             (Phase::Sent, _, None) => Err(WalkError::Absent { id }),
             (Phase::Sent, _, Some(_)) => Err(WalkError::Partial { id }),
             (Phase::Tags, Some(body), Some(ObjectType::Tag)) => self.read_followed(id, rank, body),
-            // Only a tag's body is asked for: anything else ends no chain here.
             (Phase::Tags, _, _) => Ok(()),
             (Phase::Expand { .. } | Phase::TagRefs { .. } | Phase::Done | Phase::Broken, _, _) => {
                 Err(WalkError::Invariant("an id out where none is handed out"))
@@ -790,9 +639,6 @@ impl Select {
         }
     }
 
-    /// Reads the tree `id`: each entry is met as a file or a tree. In the walk of what is sent
-    /// ([`TreeWalk::ToSend`]), each the client lacks and that is not sent yet is sent; in the
-    /// walk of what the client has, each is known. A directory newly sent or known is read next.
     fn read_tree(&mut self, id: ObjectId, body: &[u8], walk: TreeWalk) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
@@ -859,8 +705,6 @@ impl Select {
                 self.next.extend_from_slice(ids);
 
                 if last {
-                    // The round reads what the expansion names that is not read yet, each
-                    // once, in its order. The pages may be a whole history: their room goes.
                     self.level.clear();
                     g.once_ids(&self.next, COMMIT_READ, &mut self.level)?;
                     g.budget().free(std::mem::take(&mut self.next))?;
@@ -926,12 +770,7 @@ impl History {
         Ok(())
     }
 
-    /// Applies the time cutoff. If the walk continues, it marks the client's parents before
-    /// the wants so shared history stays out of the pack.
     fn finish_round(&mut self, g: &mut Graph) -> Result<bool, WalkError> {
-        // Only the client's walk is left, and it is older than anything to be sent: an older
-        // commit cannot reach a newer one unless the times lie, and stopping only leaves fewer
-        // commits had.
         if let WantsWalk::Ended {
             oldest: Some(bound),
         } = self.wants
@@ -950,7 +789,6 @@ impl History {
             }
         }
 
-        // As `markHad` of each parent of each of the round's commits in turn: the first on top.
         self.stack.clear();
 
         for &c in self.have_round.iter().rev() {
@@ -978,7 +816,6 @@ impl History {
                 flags.kind()
             };
             let Some(kind) = kind else {
-                // Looked up and found nowhere: an error at the end, unless the client has it.
                 g.budget().reserve(&mut self.absent, 1)?;
                 self.absent.push(o);
                 continue;
@@ -1009,9 +846,6 @@ impl History {
         Ok(false)
     }
 
-    /// Marks had each rank on the stack and what it reaches through the commits read, depth
-    /// first, the top first and a commit's last parent first, as `markHad`'s stack pops them.
-    /// A commit not read yet goes to the client's next round. Each is marked once.
     fn mark_had(&mut self, g: &mut Graph) -> Result<(), WalkError> {
         while let Some(c) = self.stack.pop() {
             g.count(1)?;
@@ -1040,7 +874,6 @@ impl History {
         Ok(())
     }
 
-    /// The committer time of the oldest commit the wants met that is not had; none for none.
     fn oldest_sent(&self, g: &mut Graph) -> Result<Option<u64>, WalkError> {
         let mut oldest: Option<u64> = None;
 
@@ -1059,7 +892,6 @@ impl History {
         Ok(oldest)
     }
 
-    /// Reads the commit `id`, of rank `rank`: its tree, its parents and its committer time.
     fn read_commit(
         &mut self,
         g: &mut Graph,
@@ -1138,8 +970,6 @@ fn parents(parents: &[Rank], record: CommitRecord) -> Result<&[Rank], WalkError>
         .ok_or(WalkError::Invariant("parents past the list"))
 }
 
-/// The committer time of the commit of rank `rank`; 0 where it is not read, as `timeOf` gives
-/// a commit with none.
 fn time(commits: &[CommitRecord], g: &Graph, rank: Rank) -> Result<u64, WalkError> {
     if !g.flags(rank)?.has(COMMIT_READ) {
         return Ok(0);
@@ -1148,8 +978,6 @@ fn time(commits: &[CommitRecord], g: &Graph, rank: Rank) -> Result<u64, WalkErro
     Ok(record(commits, g, rank)?.time)
 }
 
-/// The tree, the parents (into `parents`) and the committer time of the commit `id`. A commit
-/// with no tree line, which git refuses, cannot be sent with its files.
 fn parse_commit(
     id: ObjectId,
     body: &[u8],
@@ -1176,7 +1004,6 @@ fn parse_commit(
     Ok((tree, committer(line, rest).map_or(0, time_of)))
 }
 
-/// The tree of the commit `id`: its first line's.
 fn tree_of(id: ObjectId, body: &[u8]) -> Result<ObjectId, WalkError> {
     tree_link(id, object::links(body).next())
 }
@@ -1195,8 +1022,6 @@ fn tree_link(
     }
 }
 
-/// The value of a commit's first `committer` line with one, among its header lines after the
-/// parents (`line`, then `rest`), as `parseCommit` finds it.
 fn committer<'a>(line: Option<&'a [u8]>, rest: object::HeaderLines<'a>) -> Option<&'a [u8]> {
     line.into_iter()
         .chain(rest)
@@ -1204,12 +1029,6 @@ fn committer<'a>(line: Option<&'a [u8]>, rest: object::HeaderLines<'a>) -> Optio
         .find(|value| !value.is_empty())
 }
 
-/// The seconds of a committer line's value (`name <email> 1700000000 +0100`), as
-/// `Number(committer.split(" ").at(-2)) || 0` reads them where fsck lets a commit be stored:
-/// the field before the last, in the digits 0 to 9. 0 for none, an empty field or any other
-/// byte (where `Number` gives 0 or `NaN`, which `||` makes 0); the largest `u64` for more
-/// digits than one holds (`Number` reads a large number). Only data fsck refuses reads
-/// otherwise there (`-5`, `1e3`, `0x10`, `Infinity`), and no time can leave an object out.
 fn time_of(committer: &[u8]) -> u64 {
     let mut fields = committer.rsplit(|&b| b == b' ');
     let (Some(_zone), Some(seconds)) = (fields.next(), fields.next()) else {
@@ -1232,7 +1051,6 @@ fn time_of(committer: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,

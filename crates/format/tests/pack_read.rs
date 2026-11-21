@@ -1,8 +1,3 @@
-//! Reading packs: the ones git makes, and hostile ones whose verdict git gives. The packs the
-//! tests build by hand, which need no git, are read in `pack_crafted.rs`.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,7 +21,6 @@ use grove_format::pack::{At, BASE_BYTES, Encoding, Limits, ReadError, Reader, St
 use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
 
-/// Every object read is git's, type and content, and every one of git's was read.
 fn assert_same_objects(read: &ReadAll, git: &Objects) {
     let mut ids: Vec<_> = read.objects.keys().collect();
     let mut want: Vec<_> = git.keys().collect();
@@ -108,7 +102,6 @@ fn refuses_a_thin_pack_whose_bases_the_caller_does_not_have() {
     let git = history_with_deltas();
     let thin = git.pack(&["main", "^main~1"], &["--thin"]);
 
-    // The first base the reader asks for, which is what it says is missing when nobody has it.
     let first = read_all(&thin, &git.objects(), NO_LIMITS).unwrap().asked[0];
 
     assert_eq!(read(&thin).err(), Some(ReadError::MissingBase(first)));
@@ -154,12 +147,9 @@ fn checks_every_limit_before_handing_on_any_object() {
         max_total_bytes,
         max_base_bytes: usize::MAX,
     };
-    // `new` does the first pass: an error there comes before the first step.
     let refused = |limits| Reader::new(&pack, limits).err().unwrap();
 
-    // The pack's count, as git wrote it in the header.
     let count = u32::from_be_bytes(pack[8..12].try_into().unwrap());
-    // The first entry over 1,000 bytes is the newest big.txt, which git sends whole.
     let big: u64 = git
         .run(&["cat-file", "-s", "main:big.txt"])
         .parse()
@@ -177,7 +167,6 @@ fn checks_every_limit_before_handing_on_any_object() {
             max: 1000
         }
     );
-    // Over the total at an entry git counts in the pack.
     let ReadError::TotalTooLarge {
         at: At::Entry(offset),
         max: 100_000,
@@ -223,8 +212,6 @@ fn refuses_every_prefix_of_a_pack_with_an_error_never_a_panic() {
 
     for end in 1..pack.len() {
         let prefix = &pack[..end];
-        // The prefix with a checksum that matches, so its entries are read as far as they go.
-        // The one of all the entries is the pack itself.
         let signed = signed(prefix);
 
         assert!(read(prefix).is_err(), "prefix of {end} bytes");
@@ -247,9 +234,6 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
         max_total_bytes: 1 << 30,
         max_base_bytes: BASE_BYTES,
     };
-    // Where each zlib stream's second byte is. It says only how hard the stream was compressed:
-    // after git's 0x78, any of 0x01, 0x5e, 0x9c and 0xda leaves the stream as valid. The
-    // reader finds the streams; what it reads of the mutated packs is checked below.
     let levels: Vec<usize> = {
         let mut reader = Reader::new(&original, limits).unwrap();
         let mut levels = Vec::new();
@@ -263,8 +247,6 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
 
         levels
     };
-    // A fixed sequence, so a failure happens again on the next run: git made the pack with one
-    // thread (tests/common), so the pack it mutates is the same each run too.
     let mut seed = 1u64;
     let mut random = |below: usize| {
         seed = seed
@@ -279,14 +261,11 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
 
         for _ in 0..1 + random(4) {
             mutations.push(match random(4) {
-                // Changes a pack survives: the version, and how hard a stream says it was
-                // compressed.
                 0 => (7, [2, 3][random(2)]),
                 1 => (
                     levels[random(levels.len())],
                     [0x01, 0x5e, 0x9c, 0xda][random(4)],
                 ),
-                // Any byte of the header and first entries, where the sizes and types are.
                 2 => (8 + random(64), random(256) as u8),
                 _ => (random(original.len() - 20), random(256) as u8),
             });
@@ -300,7 +279,6 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
 
         let pack = signed(&pack[..pack.len() - 20]);
 
-        // A failure leaves the pack and its mutations in a file, named here, to make a test of.
         match std::panic::catch_unwind(|| read_mutated(&pack, &objects, limits)) {
             Ok(true) => read += 1,
             Ok(false) => refused += 1,
@@ -323,15 +301,9 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
         }
     }
 
-    // Both happen, so each check above was reached.
     assert!(read > 0 && refused > 0, "{read} read, {refused} refused");
 }
 
-/// Reads a mutated `pack`, answering its bases from `objects`: true if it is read, false if it
-/// is refused. Either may be right; a panic fails the test. What is read is what a pack must
-/// make: each object handed on is one git made, its id, type and data as `git cat-file` gave
-/// them (a mutation either leaves an object as it was or breaks it), and as many objects as the
-/// header counts.
 fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
     let Ok(mut reader) = Reader::new(pack, limits) else {
         return false;
@@ -350,8 +322,6 @@ fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
                     None => reader.no_base(),
                 };
 
-                // The answer may fail the read (a base over a limit); the next step says so
-                // again.
                 if answered.is_err() {
                     assert_eq!(reader.next(pack).err(), answered.err());
                     return false;
@@ -366,8 +336,6 @@ fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
     }
 }
 
-/// What `git index-pack --stdin --fix-thin` says of `pack` in a repository that has `has`, and
-/// the repository, which a failing test keeps.
 fn git_fixes_thin(pack: &[u8], has: &[u8]) -> (Result<(), String>, Git) {
     let git = Git::new();
 
@@ -386,7 +354,6 @@ fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_doe
     let outside = BTreeMap::from([(blobs[0].0, (ObjectType::Blob, blobs[0].1.clone()))]);
     let ids = |is: &[usize]| is.iter().map(|&i| blobs[i].0).collect::<Vec<_>>();
 
-    // [made, order asked, order handed on]
     let cases: [(&[usize], &[usize], &[usize]); 3] = [
         (&[2, 1], &[1, 0], &[1, 2]),
         (&[1, 2], &[0], &[1, 2]),
@@ -403,7 +370,6 @@ fn reads_a_thin_pack_whose_first_delta_needs_a_base_a_later_one_makes_as_git_doe
 
         assert_eq!(fixed, Ok(()), "{made:?}");
 
-        // Without a: refused, by git and here, for the first base the caller lacked.
         let (fixed, git) = git_fixes_thin(&pack, b"other");
 
         assert!(
@@ -447,7 +413,6 @@ fn refuses_a_delta_of_fewer_than_4_bytes_as_git_does() {
             .is_err_and(|e| e.contains("failed to apply delta")),
         "{git:?}"
     );
-    // After the header, the blob's 1-byte entry header and its stream.
     assert_eq!(
         read(&pack).err(),
         Some(ReadError::Delta {
@@ -457,15 +422,12 @@ fn refuses_a_delta_of_fewer_than_4_bytes_as_git_does() {
     );
 }
 
-/// A pack of one empty blob whose entry header is `header`.
 fn empty_blob_with_header(header: &[u8]) -> Vec<u8> {
     let body = [b"PACK\0\0\0\x02\0\0\0\x01", header, &deflate(b"").unwrap()].concat();
 
     signed(&body)
 }
 
-/// What git makes of `pack`: whether `git index-pack --stdin` takes it, and then whether
-/// `git cat-file -p` reads `id` back.
 fn git_indexes_and_reads(pack: &[u8], id: ObjectId) -> GitRead {
     let git = Git::new();
     let indexed = git.try_bytes(pack, &["index-pack", "--stdin"]).map(|_| ());
@@ -477,9 +439,6 @@ fn git_indexes_and_reads(pack: &[u8], id: ObjectId) -> GitRead {
     GitRead { indexed, read, git }
 }
 
-/// What `git index-pack` and then `git cat-file` said of a pack: each `Err` holds git's exit
-/// status and stderr. It holds the repository, so a test whose assertion about it fails leaves
-/// the repository, and the pack, where the message says.
 struct GitRead {
     indexed: Result<(), String>,
     read: Result<(), String>,
@@ -487,7 +446,6 @@ struct GitRead {
 }
 
 impl GitRead {
-    /// Whether git indexed the pack, and whether it read the object back.
     fn verdict(&self) -> (bool, bool) {
         (self.indexed.is_ok(), self.read.is_ok())
     }
@@ -508,7 +466,6 @@ impl std::fmt::Display for GitRead {
 #[test]
 fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back() {
     let empty = hash(ObjectType::Blob, b"");
-    // Type 3, size 0: the first byte, then bytes that add no bits, then the last.
     let padded = |len: usize| [&[0xb0][..], &vec![0x80; len - 2], &[0]].concat();
 
     for len in [2, 8, 9] {
@@ -520,8 +477,6 @@ fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back()
         assert_eq!(read(&pack).unwrap().order, [empty], "{len}");
     }
 
-    // git's index-pack takes these, but git cannot read the object back ("bad object header"),
-    // so a store that took them would hold an object git cannot serve.
     for len in [10, 12] {
         let pack = empty_blob_with_header(&padded(len));
 
@@ -536,15 +491,10 @@ fn reads_an_entry_size_padded_to_9_bytes_and_refuses_10_as_git_reads_them_back()
     }
 }
 
-/// A pack of the blob "hello" and a ref-delta on it that makes "hello, world" with its two
-/// sizes written as `base_size` and `result_size`.
 fn hello_world_with_sizes(base_size: &[u8], result_size: &[u8]) -> Vec<u8> {
     hello_and_delta(base_size, result_size, b", world")
 }
 
-/// A pack of the blob "hello" and a ref-delta on it that makes "hello" and then `tail`, with its
-/// two sizes written as `base_size` and `result_size`: a copy of the 5 bytes, then `tail` in
-/// inserts of at most 127 bytes.
 fn hello_and_delta(base_size: &[u8], result_size: &[u8], tail: &[u8]) -> Vec<u8> {
     let hello = hash(ObjectType::Blob, b"hello");
     let inserts: Vec<u8> = tail
@@ -574,7 +524,6 @@ fn hello_and_delta(base_size: &[u8], result_size: &[u8], tail: &[u8]) -> Vec<u8>
     )
 }
 
-/// `value` (under 128) in `len` bytes: the bytes after the first add no bits.
 fn padded(value: u8, len: usize) -> Vec<u8> {
     match len {
         1 => vec![value],
@@ -582,9 +531,6 @@ fn padded(value: u8, len: usize) -> Vec<u8> {
     }
 }
 
-/// What git reads back of the object `id` in `pack`, which `git index-pack` must take: the size
-/// `git cat-file -s` gives and whether `git cat-file blob` gives `content`, on each of `runs`
-/// runs. A size git reads wrongly by chance would show as more than one answer.
 fn git_reads_back(pack: &[u8], id: ObjectId, content: &[u8], runs: usize) -> Vec<(String, bool)> {
     let git = Git::new();
 
@@ -603,16 +549,9 @@ fn git_reads_back(pack: &[u8], id: ObjectId, content: &[u8], runs: usize) -> Vec
         .collect()
 }
 
-// git reads a delta's two sizes back from its first 20 bytes alone (`get_size_from_delta`), and
-// its index-pack takes them however long. These are the cases on either side of the crate's rule,
-// a size of at most 10 bytes, each with an answer git gives the same way on every run; a base's
-// size of 20 bytes or more, past which git reads outside its buffer, is left out: git's answer is
-// undefined there, and the crate refuses it as it refuses 11 (`delta.rs`'s tests).
 #[test]
 fn reads_a_deltas_sizes_of_up_to_10_bytes_and_refuses_more_as_git_reads_them_back() {
     let tail_300: Vec<u8> = (0..295u32).map(|i| (i * 7 + 3) as u8).collect();
-    // The base's size in `a` bytes and the result's in `b`; what `git cat-file -s` says; whether
-    // the crate reads the pack. 300 is [0xac, 0x02]; 12 fits one byte.
     let cases: [(usize, usize, &[u8], &str, bool); 7] = [
         (1, 1, b", world", "12", true),
         (10, 1, b", world", "12", true),
@@ -635,7 +574,6 @@ fn reads_a_deltas_sizes_of_up_to_10_bytes_and_refuses_more_as_git_reads_them_bac
 
         assert_eq!(git, vec![(String::from(git_size), true); 5], "{a} and {b}");
 
-        // Everything the crate reads, git reads back rightly: its size, every time.
         let right = git_size == content.len().to_string();
 
         assert!(right || !read_by_crate, "{a} and {b}");
@@ -660,10 +598,6 @@ fn reads_a_deltas_sizes_of_up_to_10_bytes_and_refuses_more_as_git_reads_them_bac
 #[test]
 fn refuses_a_deltas_size_with_a_bit_past_the_64th_as_git_does() {
     let world = hash(ObjectType::Blob, b"hello, world");
-    // The base's size 5 with bit 64 set, in the tenth byte: git refuses it as an overflow
-    // ("size_t overflow"). A bit past it is in an eleventh byte, which the crate refuses as a
-    // size of more than 10 bytes, and which git shifts by more than 64 bits, which C leaves
-    // undefined.
     let bit_64 = [&[0x85][..], &[0x80; 8], &[0x02]].concat();
     let pack = hello_world_with_sizes(&bit_64, &[12]);
 
@@ -687,7 +621,6 @@ fn refuses_an_ofs_delta_distance_of_8_or_9_bytes_as_git_does() {
     let blob = deflate(b"hello").unwrap();
     let delta = [&[5, 12, 0x90, 5, 7][..], b", world"].concat();
 
-    // 8 bytes make a distance past the pack's start; 9 are more than this reads.
     for (len, want) in [
         (
             8,
@@ -729,7 +662,6 @@ fn refuses_an_ofs_delta_distance_of_8_or_9_bytes_as_git_does() {
 fn refuses_an_ofs_delta_distance_of_0_while_reading_its_header_as_git_does() {
     let blob = deflate(b"hello").unwrap();
     let delta = [&[5, 12, 0x90, 5, 7][..], b", world"].concat();
-    // The delta's base would be the delta itself.
     let body = [
         &b"PACK\0\0\0\x02\0\0\0\x02\x35"[..],
         &blob,
@@ -745,7 +677,6 @@ fn refuses_an_ofs_delta_distance_of_0_while_reading_its_header_as_git_does() {
             .is_err_and(|e| e.contains("delta base offset is out of bound")),
         "{git:?}"
     );
-    // Refused by the first pass, before any object is handed on.
     assert_eq!(
         Reader::new(&pack, NO_LIMITS).err(),
         Some(ReadError::DeltaOnItself {
@@ -760,7 +691,6 @@ fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_saying_wher
     let pack = git.pack(&["main~4"], &[]);
     let with_junk = signed(&[&pack[..pack.len() - 20], b"x"].concat());
 
-    // git reads the checksum where the entries end, so to it the pack's checksum is wrong.
     assert!(
         Git::new()
             .try_bytes(&with_junk, &["index-pack", "--stdin"])
@@ -774,13 +704,10 @@ fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_saying_wher
     );
 }
 
-/// A pack of one empty blob whose zlib stream is padded with `blocks` empty stored blocks, which
-/// inflate to nothing: 44 bytes, and 5 for each block.
 fn empty_blob_padded(blocks: usize) -> Vec<u8> {
     let stream = [
         &[0x78, 0x01][..],
         &[0x00, 0x00, 0x00, 0xff, 0xff].repeat(blocks),
-        // The last block, empty too, then the Adler-32 of nothing.
         &[0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01],
     ]
     .concat();
@@ -790,8 +717,6 @@ fn empty_blob_padded(blocks: usize) -> Vec<u8> {
 
 #[test]
 fn refuses_a_pack_over_its_own_length_before_its_checksum_however_little_it_makes() {
-    // 200,000 empty blocks: a pack of 1,000,044 bytes that makes one empty blob, which git
-    // indexes and reads.
     let pack = empty_blob_padded(200_000);
     let empty = hash(ObjectType::Blob, b"");
     let at = Limits {
@@ -809,8 +734,6 @@ fn refuses_a_pack_over_its_own_length_before_its_checksum_however_little_it_make
         len: 1_000_044,
         max: 1_000_043,
     });
-    // The same pack with its checksum broken: refused for its length all the same, so the
-    // length was checked before the pack was hashed.
     let mut broken = pack.clone();
 
     *broken.last_mut().unwrap() ^= 1;

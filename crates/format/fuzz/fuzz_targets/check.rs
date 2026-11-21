@@ -1,26 +1,3 @@
-//! Drives `walk::Check` over graphs the fuzzer's bytes choose: a pool of eight ids, each
-//! missing or an object (a blob, possibly a `.gitmodules` or `.gitattributes` git refuses; a
-//! tree, a commit or a tag naming ids of the pool, of any type, under names that may be special
-//! files; or one git's check refuses), each the push's own, stored in quarantine or out of it;
-//! verdicts the store keeps; the roots, each a branch's or any ref's; how many ids a step may
-//! take, and whether the driver answers the push's own at once or everything at the wait, last
-//! first; and a limit. None may panic, and what it says must be what a check written the plain
-//! way here says: recursive, over the pool in a `BTreeMap`.
-//!
-//! - every root gets the plain check's verdict, in the same words;
-//! - nothing a whole root reaches through objects in quarantine is missing;
-//! - what a whole root lists as checked is exactly what it reaches in quarantine and no earlier
-//!   whole root took out, and `reached` says yes of exactly what it reaches;
-//! - an id is handed out once at most, and never more at a time than a step allows; a step
-//!   that waits has ids or special files out;
-//! - under a limit, the check either says what it says without one or is refused as too large,
-//!   and holds within it; once refused, every call is refused.
-//!
-//! An object names only ids after its own in the pool, so no object is below itself, as with
-//! ids that are hashes. Where the first byte allows it, an object may name any id: then only
-//! that the check ends without a panic, settled or failed as below itself (`walk.cycle`), is held.
-//!
-//! This file may panic: a panic here is the fuzzer's finding.
 #![no_main]
 
 use grove_format::fsck::{self, Special};
@@ -35,10 +12,8 @@ fn pool(n: u8) -> ObjectId {
     ObjectId([(n % POOL) + 1; 20])
 }
 
-/// An id no object of the pool has.
 const ABSENT: ObjectId = ObjectId([0xee; 20]);
 
-/// The fuzzer's bytes, one at a time; zero once they run out.
 struct Bytes<'a>(&'a [u8]);
 
 impl Bytes<'_> {
@@ -63,10 +38,7 @@ struct Object {
     kind: ObjectType,
     body: Vec<u8>,
     at: At,
-    /// What it names, in order, with the type each name says; empty for a blob, or one git's
-    /// check refuses.
     names: Vec<(ObjectId, ObjectType)>,
-    /// A tree's special files, in order.
     specials: Vec<(ObjectId, Special)>,
 }
 
@@ -85,8 +57,6 @@ const BLOBS: [&[u8]; 5] = [
     b"*.c text\n",
 ];
 
-/// The ids of the pool after `own` whose bits are set in `mask`, or any of the pool where
-/// `any`.
 fn named(own: u8, mask: u8, any: bool) -> Vec<ObjectId> {
     (0..POOL)
         .filter(|&i| mask & (1 << i) != 0 && (any || i > own))
@@ -123,7 +93,8 @@ fn object(n: u8, b: &mut Bytes<'_>, any: bool) -> Option<Object> {
 
             for (i, &id) in ids.iter().enumerate() {
                 let how = b.next();
-                let mode: &[u8] = [&b"100644"[..], b"40000", b"120000", b"160000"][usize::from(how % 4)];
+                let mode: &[u8] =
+                    [&b"100644"[..], b"40000", b"120000", b"160000"][usize::from(how % 4)];
                 let name: Vec<u8> = match how >> 2 & 3 {
                     0 if taken.insert(".gitmodules") => b".gitmodules".to_vec(),
                     1 if taken.insert(".gitattributes") => b".gitattributes".to_vec(),
@@ -133,7 +104,6 @@ fn object(n: u8, b: &mut Bytes<'_>, any: bool) -> Option<Object> {
                 entries.push((mode, name, id));
             }
 
-            // Sorted as git sorts them, so the plain check sees the names in the tree's order.
             let tree: Vec<Entry<'_>> = entries
                 .iter()
                 .map(|(mode, name, id)| Entry {
@@ -184,16 +154,25 @@ fn object(n: u8, b: &mut Bytes<'_>, any: bool) -> Option<Object> {
                 says.name()
             );
 
-            made(ObjectType::Tag, text.into_bytes(), vec![(object, says)], Vec::new())
+            made(
+                ObjectType::Tag,
+                text.into_bytes(),
+                vec![(object, says)],
+                Vec::new(),
+            )
         }
         _ => {
-            // Broken: a commit with no author, or a tree out of order.
             let id = ids.first().copied().unwrap_or(ABSENT);
 
             if mask & 1 == 0 {
                 let text = format!("tree {id}\ncommitter a <a> 1 +0000\n\nm\n");
 
-                made(ObjectType::Commit, text.into_bytes(), Vec::new(), Vec::new())
+                made(
+                    ObjectType::Commit,
+                    text.into_bytes(),
+                    Vec::new(),
+                    Vec::new(),
+                )
             } else {
                 let mut body = Vec::new();
 
@@ -215,8 +194,6 @@ fn key(id: ObjectId, kind: Special) -> (ObjectId, bool) {
     (id, matches!(kind, Special::Gitmodules))
 }
 
-/// The plain check: what is wrong with naming `id` as `named_as` (as anything, for `None`),
-/// recursively; each object's own verdict kept in `memo`, as the walk keeps it for later roots.
 fn plain(
     pool: &Pool,
     kept: &Kept,
@@ -225,7 +202,10 @@ fn plain(
     named_as: Option<ObjectType>,
 ) -> Option<String> {
     let Some(o) = pool.get(&id) else {
-        return Some(format!("missing {} {id}", named_as.map_or("object", ObjectType::name)));
+        return Some(format!(
+            "missing {} {id}",
+            named_as.map_or("object", ObjectType::name)
+        ));
     };
 
     if let Some(t) = named_as.filter(|&t| t != o.kind) {
@@ -244,12 +224,12 @@ fn plain(
                 .specials
                 .iter()
                 .find_map(|&(blob, kind)| {
-                    // Only a blob is judged as a special file: the walk refuses another kind
-                    // for its type, where the names are checked.
                     let bytes = &pool.get(&blob).filter(|b| b.kind == ObjectType::Blob)?.body;
                     let problem = match kept.get(&key(blob, kind)) {
                         Some(k) => k.clone(),
-                        None => fsck::check_special(kind, bytes).err().map(|e| e.to_string()),
+                        None => fsck::check_special(kind, bytes)
+                            .err()
+                            .map(|e| e.to_string()),
                     };
 
                     problem.map(|p| format!("blob {blob}: {p}"))
@@ -266,8 +246,6 @@ fn plain(
     v
 }
 
-/// What `root` reaches through objects in quarantine not taken out yet, `out` holding those
-/// taken out: each once.
 fn reach(pool: &Pool, out: &BTreeSet<ObjectId>, root: ObjectId, into: &mut BTreeSet<ObjectId>) {
     if !into.insert(root) || out.contains(&root) {
         return;
@@ -293,8 +271,6 @@ fn found(pool: &Pool, id: ObjectId) -> Found<'_> {
     }
 }
 
-/// Drives `check` to `root`'s verdict, as the bytes chose: the verdict's text or `None`, or the
-/// check's error.
 fn drive(
     check: &mut Check,
     pool: &Pool,
@@ -329,7 +305,9 @@ fn drive(
                         None => SpecialFound::Body(&pool[&f.id].body),
                     };
                     match check.special(f.id, f.kind, answer)? {
-                        Keep::Nothing => assert!(kept.contains_key(&k), "nothing to keep for bytes"),
+                        Keep::Nothing => {
+                            assert!(kept.contains_key(&k), "nothing to keep for bytes")
+                        }
                         Keep::NoProblem => drop(kept.insert(k, None)),
                         Keep::Problem(e) => drop(kept.insert(k, Some(e.to_string()))),
                     }
@@ -381,7 +359,10 @@ fuzz_target!(|data: &[u8]| {
                 Special::Gitattributes
             };
 
-            kept.insert(key(pool(n), kind), (n % 3 == 0).then(|| "kept problem".to_owned()));
+            kept.insert(
+                key(pool(n), kind),
+                (n % 3 == 0).then(|| "kept problem".to_owned()),
+            );
         }
     }
 
@@ -404,12 +385,17 @@ fuzz_target!(|data: &[u8]| {
 
     for (root, must_be) in roots {
         let walked = check.root(root, must_be).and_then(|()| {
-            drive(&mut check, &objects, &mut kept, &mut handed, max_ids, at_once)
+            drive(
+                &mut check,
+                &objects,
+                &mut kept,
+                &mut handed,
+                max_ids,
+                at_once,
+            )
         });
         let said = match walked {
             Ok(said) => said,
-            // An object below itself, which only a graph whose names may go anywhere makes,
-            // fails the walk; any other graph only past the limit.
             Err(WalkError::Cycle { .. }) if any => {
                 assert_eq!(check.step(1), Err(WalkError::Broken));
                 return;
@@ -441,12 +427,20 @@ fuzz_target!(|data: &[u8]| {
                 let mut reached = BTreeSet::new();
 
                 reach(&objects, &out, root, &mut reached);
-                assert!(reached.iter().all(|id| objects.contains_key(id)), "missing below {root}");
+                assert!(
+                    reached.iter().all(|id| objects.contains_key(id)),
+                    "missing below {root}"
+                );
 
-                let checked: BTreeSet<ObjectId> = check.checked().unwrap().iter().copied().collect();
+                let checked: BTreeSet<ObjectId> =
+                    check.checked().unwrap().iter().copied().collect();
                 let fresh: BTreeSet<ObjectId> = reached.difference(&out).copied().collect();
 
-                assert_eq!(checked.len(), check.checked().unwrap().len(), "checked twice");
+                assert_eq!(
+                    checked.len(),
+                    check.checked().unwrap().len(),
+                    "checked twice"
+                );
                 assert_eq!(checked, fresh);
 
                 for n in 0..=POOL {

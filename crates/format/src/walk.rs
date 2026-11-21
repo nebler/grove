@@ -1,23 +1,3 @@
-//! Walks over a repository's objects that the caller looks up. Nothing here reads a store: a
-//! walk names the ids it needs, the caller looks each one up and answers it, and the walk goes
-//! on from the answers. The bodies the caller hands in are borrowed for one call and never
-//! kept; a walk keeps ids and its own small records, every byte of them counted against the
-//! caller's [`Limits`] (which say what that bounds, between calls and within one).
-//!
-//! [`Reach`] finds which of some ids the refs reach, as a fetch asks of its wants and haves,
-//! or marks everything they reach, as gc does; [`Reach::mark`] then says of each stored object
-//! whether gc keeps it ([`Verdict`]). [`Check`] decides whether what a ref's new target
-//! reaches is there and well formed, before a push moves the ref. [`Select`] chooses what a
-//! fetch sends, and its [`Plan`] which of that goes as deltas, and in what order. [`IdMap`] is
-//! the set of ids a walk has met.
-//!
-//! A walk is driven as [`crate::pack::Ingest`] is: the caller calls `step`, which hands out
-//! ids to look up ([`Ask::Look`], [`CheckStep::Look`]), says it must have an answer before it
-//! can go on ([`Ask::Wait`]) or that it is done ([`Ask::Done`], [`CheckStep::Settled`]); and
-//! answers each id it was handed with what it found ([`Found`]), in any order and whenever it
-//! likes before the walk waits on it. Once a call fails, the walk is broken: every later call
-//! fails too.
-
 mod check;
 mod idmap;
 mod mark;
@@ -37,29 +17,17 @@ use crate::fsck::FsckError;
 use crate::object::{ObjectError, ObjectId, ObjectType};
 use std::fmt;
 
-/// The most memory a walk may hold of its own between calls: its ids, its lists and its
-/// scratch space, each vector counted by its capacity. Inside a call, a vector being grown
-/// holds its old room and its new for a moment, so the most held at once is up to twice the
-/// limit. Not counted: the bodies the caller hands in, and the walk's own struct, of a fixed
-/// size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_bytes: usize,
 }
 
-/// Which objects a walk goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
-    /// Commits and tags: a commit's parents and a tag's object, never a commit's tree. What a
-    /// fetch looks through for its wants and haves.
     History,
-    /// Every commit, tree and tag, and the blobs trees and tags name: a tree's files it only
-    /// meets, without asking for them; a tag's object it asks for whatever its type. What gc
-    /// keeps.
     Everything,
 }
 
-/// A type of object whose body a walk reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Read {
     Commit,
@@ -67,104 +35,48 @@ pub enum Read {
     Tag,
 }
 
-/// The caller's answer for an id a walk handed out. A body is borrowed for the call alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found<'a> {
-    /// The caller has no such object, or none it will let the walk see.
     Missing,
-    /// The object is there and known whole: the walk does not go below it. A [`Reach`] over
-    /// [`Scope::History`] takes it; over everything it is refused ([`WalkError::Partial`]). A
-    /// [`Check`] takes it, for an object out of quarantine, which an earlier push found whole.
     Whole(ObjectType),
-    /// The object is there; its body was not brought (a blob, or a type the walk does not
-    /// read). A [`Reach`] over history takes any type; over everything, and a [`Check`], only a
-    /// blob.
     Unread(ObjectType),
-    /// The object's body, inflated, of the type given.
     Body(Read, &'a [u8]),
-    /// The caller's budget for the walk ran out before this object could be read: the walk
-    /// stops here, as if what it had not met were not there. Only a [`Reach`] over
-    /// [`Scope::History`] takes it: over everything, and in a [`Check`], it is refused.
     Spent,
 }
 
-/// What a walk needs next. `Look` borrows from the walk until it is next called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask<'a> {
-    /// Ids to look up, each to be answered once.
     Look(&'a [ObjectId]),
-    /// Every id the walk can hand out now is out: it can go no further until more are
-    /// answered.
     Wait,
-    /// The walk is over.
     Done,
 }
 
-/// Why a walk stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalkError {
-    /// Holding more would take the walk past `max` bytes, the caller's limit.
     TooLarge { max: usize },
-    /// No memory could be had for `size` more bytes, within the limit.
     OutOfMemory { size: usize },
-    /// The commit `id` could not be read: a tree or parent line without an id, or no tree
-    /// line where the walk needs the commit's tree.
     BadCommit { id: ObjectId, error: ObjectError },
-    /// The tree `id` could not be read: an entry cut short, or one git's tree walker refuses.
     BadTree { id: ObjectId, error: ObjectError },
-    /// The tag `id` does not start with an `object` line and a `type` line naming one of the
-    /// four types.
     BadTag { id: ObjectId },
-    /// The caller answered `id`, which the walk had not handed out, or had handed out and
-    /// been answered for already.
     Unasked { id: ObjectId },
-    /// The caller handed in refs once the walk had started on them.
     LateTips,
-    /// The caller answered `id` with something a walk over everything, or a [`Check`], cannot
-    /// go on from: its budget spent, or the object known whole or not read though it is no
-    /// blob (a check takes an object known whole, but not one unread). The walk would stop
-    /// below `id`, and what is there would go unmet.
     Partial { id: ObjectId },
-    /// The walk was driven, or asked what it reached, after an error broke it.
     Broken,
-    /// The walk was asked what it reached before it was done.
     Unfinished,
-    /// A walk over history was asked what gc keeps: it never read a tree, so it cannot say.
     NotEverything,
-    /// The stored object `id` is of `kind`, a commit, a tree or a tag, and trees name it only
-    /// as a file: the walk never read it, so what is below it was not met, and gc must delete
-    /// nothing. Only stored data a push would have refused holds one.
     Unfollowed { id: ObjectId, kind: ObjectType },
-    /// A root was handed to a [`Check`] before the last one was settled.
     RootOpen,
-    /// A [`Check`] was stepped with no root to walk: before the first, or after it forgot.
     NoRoot,
-    /// A [`Check`] was asked what a root reached before the root was settled whole: none was
-    /// settled, or the last was refused.
     Unsettled,
-    /// A [`Check`] could not check the object `id`: git's check of it found no memory, or
-    /// broke. No verdict on the object.
     Unchecked { id: ObjectId, error: FsckError },
-    /// A [`Check`] found the object `id` below itself: only ids that are not the hashes of
-    /// their bodies make a cycle. The check cannot establish that the graph is whole.
     Cycle { id: ObjectId },
-    /// A [`Select`] found the object `id` missing, which the wants reach and the client
-    /// lacks: it cannot be sent, nor what is below it. Only stored data a push would have
-    /// refused holds one.
     Absent { id: ObjectId },
-    /// A page of ids was handed to a [`Select`] that had asked for none, or had had its last.
     UnaskedPage,
-    /// A [`Select`] met `id` named by trees both as a file and as a directory: it does not
-    /// read a file's body, so what is below `id` would go unsent. No two objects of two types
-    /// share an id, so only stored data a push would have refused holds one.
     FileAndTree { id: ObjectId },
-    /// The walk found its own records broken: a bug here, not the input's fault.
     Invariant(&'static str),
 }
 
 impl WalkError {
-    /// A stable name for this error, the module first, which a binding hands to JavaScript
-    /// unchanged.
     pub fn code(&self) -> &'static str {
         match self {
             Self::TooLarge { .. } => "walk.too_large",
@@ -289,11 +201,9 @@ impl crate::CodedError for WalkError {
     fn blame(&self) -> crate::Blame {
         match self {
             Self::TooLarge { .. } => crate::Blame::Limit,
-            // A body is the input's to blame, unless reading it wanted memory the host lacked.
             Self::BadCommit { error, .. } | Self::BadTree { error, .. } => {
                 crate::CodedError::blame(error)
             }
-            // Only an object's check that could not be made: the host's.
             Self::Unchecked { error, .. } => crate::CodedError::blame(error),
             Self::BadTag { .. }
             | Self::Unfollowed { .. }
@@ -316,9 +226,6 @@ impl crate::CodedError for WalkError {
     }
 }
 
-/// What a walk holds against its limit. Every vector a walk grows is grown through it, so the
-/// count is of what was allocated (capacity, not length) and a refusal leaves the vector as it
-/// was.
 pub(crate) struct Budget {
     max: usize,
     held: usize,
@@ -332,20 +239,14 @@ impl Budget {
         }
     }
 
-    /// The bytes held now.
     pub(crate) fn held(&self) -> usize {
         self.held
     }
 
-    /// The limit.
     pub(crate) fn max(&self) -> usize {
         self.max
     }
 
-    /// Room in `v` for `additional` more, at least doubling its capacity where the limit lets
-    /// it, so a vector pushed to one batch at a time is not copied each time. Where doubling
-    /// would pass the limit, it grows to the most the limit lets (if that is room enough), so
-    /// it is grown at most once more before it is refused, not once a push.
     pub(crate) fn reserve<T>(
         &mut self,
         v: &mut Vec<T>,
@@ -366,7 +267,6 @@ impl Budget {
         }
     }
 
-    /// Room in `v` for exactly `additional` more: for a vector whose length is final.
     pub(crate) fn reserve_exact<T>(
         &mut self,
         v: &mut Vec<T>,
@@ -381,8 +281,6 @@ impl Budget {
         self.grow(v, want)
     }
 
-    /// Counts `v`'s room as held: for a walk that keeps `v` after its count was cleared
-    /// ([`IdMap::recount`]).
     pub(crate) fn count<T>(&mut self, v: &Vec<T>) -> Result<(), WalkError> {
         self.held = self
             .held
@@ -392,7 +290,6 @@ impl Budget {
         Ok(())
     }
 
-    /// Frees `v` and what it held.
     pub(crate) fn free<T>(&mut self, v: Vec<T>) -> Result<(), WalkError> {
         let bytes = bytes_of::<T>(v.capacity())?;
 
@@ -403,21 +300,16 @@ impl Budget {
         Ok(())
     }
 
-    /// The capacity `v` needs for `additional` more.
     fn wanted<T>(&self, v: &[T], additional: usize) -> Result<usize, WalkError> {
         v.len()
             .checked_add(additional)
             .ok_or(WalkError::TooLarge { max: self.max })
     }
 
-    /// Whether growing `v` to `capacity` stays within the limit.
     fn fits<T>(&self, v: &Vec<T>, capacity: usize) -> bool {
         self.after(v, capacity).is_some_and(|held| held <= self.max)
     }
 
-    /// The largest capacity of `v` within the limit, and within what one allocation may be
-    /// (`isize::MAX` bytes): what is left with `v`'s own room given back, in values of `T`. A
-    /// type of no size takes none, so any capacity fits.
     fn most<T>(&self, v: &Vec<T>) -> usize {
         let left = bytes_of::<T>(v.capacity())
             .ok()
@@ -432,7 +324,6 @@ impl Budget {
         }
     }
 
-    /// What would be held with `v` at `capacity`; `None` past the address space.
     fn after<T>(&self, v: &Vec<T>, capacity: usize) -> Option<usize> {
         let now = bytes_of::<T>(v.capacity()).ok()?;
 
@@ -458,7 +349,6 @@ impl Budget {
                 size: bytes_of::<T>(additional).unwrap_or(usize::MAX),
             })?;
 
-        // The allocator may give more than was asked for; what it gave is what is held.
         let given = bytes_of::<T>(v.capacity())?;
         let before = bytes_of::<T>(capacity)?;
 
@@ -471,7 +361,6 @@ impl Budget {
     }
 }
 
-/// The bytes `capacity` values of `T` take.
 fn bytes_of<T>(capacity: usize) -> Result<usize, WalkError> {
     capacity
         .checked_mul(size_of::<T>())

@@ -1,25 +1,8 @@
-//! Which stored deltas a fetch can reuse and the order of its pack. A delta is kept when its
-//! base is sent too or, in a thin pack, the client has it; a chain past 50 links (git's
-//! `pack.depth`) is cut by sending its 51st link whole, counted from the bottom, a base the
-//! client has the first link; a loop of deltas by sending one link whole. Each object then
-//! follows all its bases in the pack so the reader can resolve it at once. The plan is made
-//! once the last base is answered, so its counts are
-//! ready before the first entry ([`PlanStep`] says what each ask is).
-//!
-//! The plan borrows nothing. Once made it keeps 28 bytes an object (its id, its base's place,
-//! its place in the order) and 24 more a delta on a base the client has; while it asks for
-//! bases it also holds the selection's map of ids (24 bytes an id met), each id's place (4) and
-//! a byte an object, which it frees once the last base is in. Any error breaks the plan: every
-//! later call is [`WalkError::Broken`].
-
 use super::{Budget, IdMap, WalkError};
 use crate::object::ObjectId;
 
-/// The longest chain of deltas sent, as `MAX_DEPTH` in send.ts and git's `pack.depth`.
 const MAX_DEPTH: u8 = 50;
 
-/// Where an id of the selection is in what is sent, as [`super::Select::plan`] hands it over by
-/// rank, each packed in a `u32` ([`SendPlace::packed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SendPlace {
     Sent(u32),
@@ -31,8 +14,6 @@ impl SendPlace {
     const NOT_SENT: u32 = u32::MAX;
     const CLIENT_HAS: u32 = u32::MAX - 1;
 
-    /// The place `at` in what is sent; one a `u32` cannot hold beside the two others is past
-    /// the walk's limit (`max`).
     pub(super) fn sent(at: usize, max: usize) -> Result<Self, WalkError> {
         u32::try_from(at)
             .ok()
@@ -58,8 +39,6 @@ impl SendPlace {
     }
 }
 
-/// How a place goes in the pack, in four bytes: whole, as a delta on a base the client has
-/// (whose id is in `thin`), or as a delta on the object at another place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PackedBase(u32);
 
@@ -74,7 +53,6 @@ impl PackedBase {
     const WHOLE: Self = Self(u32::MAX);
     const THIN: Self = Self(u32::MAX - 1);
 
-    /// A delta on the place `base`, which is a place in what is sent, and so below both.
     fn on_place(base: u32) -> Self {
         Self(base)
     }
@@ -88,27 +66,22 @@ impl PackedBase {
     }
 }
 
-/// A delta on a base the client has: the delta's place, and the base's id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ThinBase {
     place: u32,
     base: ObjectId,
 }
 
-/// A place's mark while bases are asked for.
 const UNASKED: u8 = 0;
 const ASKED: u8 = 1;
 const ANSWERED: u8 = 2;
 
-/// A place's depth while chains are cut: a number of links, or one of these two.
 const DEPTH_UNKNOWN: u8 = u8::MAX;
 const ON_CHAIN: u8 = u8::MAX - 1;
 
-/// A place's mark while the order is made.
 const NOT_PLACED: u8 = 0;
 const PLACED: u8 = 1;
 
-/// The plan of a fetch's pack. It owns everything it holds.
 pub struct Plan {
     state: State,
     work: u64,
@@ -120,14 +93,11 @@ enum State {
     Broken,
 }
 
-/// Asking for the bases.
 struct Asking {
     thin_pack: bool,
-    /// The selection's ids, and each one's [`SendPlace`] in `list`, packed, by rank.
     ids: IdMap,
     places: Vec<u32>,
     list: Vec<ObjectId>,
-    /// Each place's base, and the bases the client has, as `(place, id)`.
     bases: Vec<PackedBase>,
     thin: Vec<ThinBase>,
     marks: Vec<u8>,
@@ -136,46 +106,32 @@ struct Asking {
     answered: usize,
 }
 
-/// Made: handing out the entries.
 struct Made {
     budget: Budget,
     list: Vec<ObjectId>,
     bases: Vec<PackedBase>,
-    /// Sorted by place.
     thin: Vec<ThinBase>,
-    /// The places, in the pack's order.
     order: Vec<u32>,
     handed: usize,
     deltas: usize,
     entries: Vec<Entry>,
 }
 
-/// One entry of the pack: the object, and the base it goes as a delta of (in the pack before
-/// it, or, in a thin pack, one the client has), or none to go whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub id: ObjectId,
     pub base: Option<ObjectId>,
 }
 
-/// What a plan needs next, or hands out. It borrows from the plan until it is next called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanStep<'a> {
-    /// Ids whose stored delta's base to look up, in the selection's order: `d.deltaBases(ids)`,
-    /// with `max_ids` = 4096 (`BASES_BATCH`), each id answered once with [`Plan::answer`].
     Bases(&'a [ObjectId]),
-    /// Every id is handed out and some are not answered.
     Wait,
-    /// The pack's next entries, in order: what `entriesOf` writes, with `max_ids` = 400
-    /// (`READ_BATCH`).
     Send(&'a [Entry]),
-    /// Every entry has been handed out.
     Done,
 }
 
 impl Plan {
-    /// The plan of `list`, whose ids `ids` holds with each one's place by rank (`places`), as
-    /// [`super::Select::plan`] hands them over with the work done so far.
     pub(super) fn new(
         ids: IdMap,
         places: Vec<u32>,
@@ -220,13 +176,6 @@ impl Plan {
         Ok(plan)
     }
 
-    /// What the plan needs next: at most `max_ids` ids (at least one) whose bases to look up,
-    /// to wait for answers, the next `max_ids` entries of the pack, or nothing more.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error; [`WalkError::TooLarge`] or
-    /// [`WalkError::OutOfMemory`] if the entries cannot be held, which breaks the plan.
     pub fn step(&mut self, max_ids: usize) -> Result<PlanStep<'_>, WalkError> {
         let taken = self.advance(max_ids);
 
@@ -249,15 +198,6 @@ impl Plan {
         }
     }
 
-    /// Takes the caller's answer for `id`, one the plan handed out to look up: the base of its
-    /// stored delta, or `None` where it is stored whole. Once every id is answered, the plan
-    /// is made.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unasked`] for an id not handed out, or answered already;
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the plan cannot be held. Any of
-    /// them breaks the plan, and after one every answer is [`WalkError::Broken`].
     pub fn answer(&mut self, id: ObjectId, base: Option<ObjectId>) -> Result<(), WalkError> {
         let taken = self.take(id, base);
 
@@ -268,12 +208,6 @@ impl Plan {
         taken
     }
 
-    /// How many objects the pack holds: every one selected.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unfinished`] before every base is answered, [`WalkError::Broken`] after
-    /// an error.
     pub fn objects(&self) -> Result<usize, WalkError> {
         match &self.state {
             State::Made(m) => Ok(m.list.len()),
@@ -282,11 +216,6 @@ impl Plan {
         }
     }
 
-    /// How many of the pack's objects go as deltas.
-    ///
-    /// # Errors
-    ///
-    /// As [`Plan::objects`].
     pub fn deltas(&self) -> Result<usize, WalkError> {
         match &self.state {
             State::Made(m) => Ok(m.deltas),
@@ -295,14 +224,10 @@ impl Plan {
         }
     }
 
-    /// The work done, the selection's included: answers taken, links of chains followed and
-    /// entries handed out. It grows with the objects, not with the chains' lengths.
     pub fn work(&self) -> u64 {
         self.work
     }
 
-    /// The bytes the plan holds, as counted against its limit. For a binding to tell its
-    /// host's collector.
     pub fn bytes(&self) -> usize {
         match &self.state {
             State::Asking(a) => a.ids.bytes(),
@@ -311,12 +236,6 @@ impl Plan {
         }
     }
 
-    /// That the plan never broke: for a binding, which refuses a call on a broken plan before
-    /// it reads what it was handed.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error.
     pub fn check_unbroken(&self) -> Result<(), WalkError> {
         match self.state {
             State::Broken => Err(WalkError::Broken),
@@ -401,7 +320,6 @@ impl Plan {
             .ok_or(WalkError::Invariant("more answers than ids"))?;
         count_work(&mut self.work, 1)?;
 
-        // Reuse a delta only when its base is in the pack or already on the thin-pack client.
         if let Some(b) = base {
             let held = a.ids.get(&b).and_then(|rank| {
                 usize::try_from(rank)
@@ -430,8 +348,6 @@ impl Plan {
         Ok(())
     }
 
-    /// Every base is in: cuts the chains, places each object after its bases, and frees what
-    /// only the asking needed.
     fn make(&mut self) -> Result<(), WalkError> {
         let State::Asking(asking) = std::mem::replace(&mut self.state, State::Broken) else {
             return Err(WalkError::Invariant("a plan made twice"));
@@ -495,7 +411,6 @@ impl Plan {
     }
 }
 
-/// What a step hands out, before it is borrowed from the plan.
 enum Next {
     Bases { start: usize, end: usize },
     Wait,
@@ -537,8 +452,6 @@ impl Made {
     }
 }
 
-/// Cuts long chains and cycles by sending a link whole. A known depth ends the walk so
-/// each place is visited at most once, even if several deltas share a base.
 fn cut_chains(
     budget: &mut Budget,
     bases: &mut [PackedBase],
@@ -610,8 +523,6 @@ fn cut_chains(
     Ok(())
 }
 
-/// Puts each entry after its bases so the pack can be resolved in order. The depth buffer
-/// doubles as the placed flags. A chain left over after cutting must end within the entry count.
 fn place_all(
     budget: &mut Budget,
     bases: &[PackedBase],
@@ -653,7 +564,6 @@ fn place_all(
         for &place in chain.iter().rev() {
             *placed.get_mut(index(place)?).ok_or(broken)? = PLACED;
 
-            // Room for every place was had: each is placed once.
             if order.len() >= order.capacity() {
                 return Err(WalkError::Invariant("a place placed twice"));
             }
@@ -665,7 +575,6 @@ fn place_all(
     Ok(())
 }
 
-/// The place of `id` in what is sent; none where it is not sent.
 fn place_of(ids: &IdMap, places: &[u32], id: &ObjectId) -> Option<u32> {
     let rank = usize::try_from(ids.get(id)?).ok()?;
 
@@ -680,7 +589,6 @@ fn index(n: u32) -> Result<usize, WalkError> {
 }
 
 fn count_work(work: &mut u64, n: usize) -> Result<(), WalkError> {
-    // One for each answer, link or entry: no plan handles 2^64.
     *work = u64::try_from(n)
         .ok()
         .and_then(|n| work.checked_add(n))

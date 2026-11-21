@@ -1,99 +1,35 @@
-//! Which ids the refs reach: a breadth-first walk down from the refs' ids, a level at a time.
-//!
-//! The refs come first, a page at a time ([`Reach::tips`]): they are the first level. Each
-//! level is handed out in the order its ids were queued, `max_ids` at a time, and the next
-//! level is the ids the answers name to be followed that no level had, in the order the
-//! answers came and the objects name them. A level is handed out whole before the next
-//! starts, however many ids a step may take. Each id is handed out once at most.
-//!
-//! A name to be followed is a ref, a commit's tree or parent, a tag's object or a tree's
-//! directory; a tree's file or link is only met. An id first met as a file and then named to
-//! be followed (a directory of another tree, a commit's tree, a tag's object) is queued then,
-//! and handed out: whatever it is, what is below it is reached.
-//!
-//! [`Scope::History`] reads only commits and tags. With no targets it skips the refs. The
-//! driver pages refs until it finds all targets, then reads missing targets' history in
-//! batches. It charges each batch's stored objects to the reach meter in query order and
-//! answers with the bodies in the same order. After the first object that does not fit, it
-//! answers [`Found::Spent`] and stops charging. When all targets are found, the walk
-//! finishes handing out its current level. It takes those answers without following their
-//! links so the next walk sees the remaining reach budget after the same level.
-//!
-//! [`Scope::Everything`] walks every reachable link for garbage collection. It follows
-//! directories by their mode bits and follows a tag's target regardless of the declared
-//! type. Files and links are kept without reading their bodies. If an object is named only
-//! as a file but has another stored type, [`Reach::mark`] refuses the marking rather than
-//! risk deleting its contents. A later directory reference still queues an id that was
-//! first met as a file.
-//!
-//! Malformed tag headers or parent ids fail the walk. A missing tree line also fails
-//! garbage collection, which deletes nothing unless the marking completes. Object ids
-//! are read as hex in either case, as git reads them. Missing objects are considered
-//! reached and have no links to follow.
-//!
-//! An id counts as reached once something names it, whether or not the caller has it: a ref
-//! at a missing object reaches it, and nothing below it.
-//!
-//! Any error of [`Reach::tips`], [`Reach::step`] or [`Reach::answer`] breaks the walk for
-//! good: every later call is refused with [`WalkError::Broken`], and [`Reach::reached`]
-//! answers only once the walk is done and was never broken, so no driver reads a set of ids
-//! out of a walk that did not finish. Asking what it reached too soon
-//! ([`WalkError::Unfinished`]) changes nothing: the walk goes on.
-
 use super::names::{self, How, Name};
 use super::{Ask, Budget, Found, IdMap, Limits, Read, Scope, WalkError, idmap};
 use crate::object::{ObjectId, ObjectType};
 
-/// A walk down from the refs, to find which of some targets they reach, or to meet
-/// everything they reach. It owns everything it holds; bodies handed in are read during the
-/// call and not kept.
 pub struct Reach {
     scope: Scope,
     phase: Phase,
-    /// Every id met, with the order it was met in: its rank, by which `marks` keeps what
-    /// was done with it.
     seen: IdMap,
-    /// Where each id met stands, by rank.
     marks: Marks,
-    /// The ids asked about, sorted, each once.
     targets: Vec<ObjectId>,
-    /// How many of `targets` are not met yet.
     targets_unmet: usize,
-    /// The level being handed out, in the order its ids were queued, and the rank of each.
-    /// An id first met as a file and then named to be followed has a rank below those met
-    /// before it was queued, so the ranks are not in order.
     level: Vec<ObjectId>,
     ranks: Vec<u32>,
-    /// How many of `level` have been handed out.
     handed: usize,
-    /// Handed out and not answered yet.
     unanswered: usize,
-    /// The level after this one, as the answers make it.
     next: Vec<ObjectId>,
     next_ranks: Vec<u32>,
-    /// What the last body named, split into what the walk asks for and what it only meets.
     names: Vec<Name>,
     follow: Vec<ObjectId>,
     meet: Vec<ObjectId>,
     work: u64,
 }
 
-/// Where a walk is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Taking refs: no step yet.
     Tips,
-    /// Handing out ids and reading answers.
     Walking,
-    /// The caller's budget ran out: answers are taken and not read, and the next step ends it.
     Spent,
-    /// A step said [`Ask::Done`]: what was met is what was reached.
     Done,
-    /// A call failed: nothing more is done, and nothing is said of what was reached.
     Broken,
 }
 
-/// What a step hands out, before it is borrowed from the level.
 enum Next {
     Look { start: usize, end: usize },
     Wait,
@@ -101,12 +37,6 @@ enum Next {
 }
 
 impl Reach {
-    /// A walk that looks for `targets` (any number of times each) in `scope`, holding
-    /// between calls at most `limits.max_bytes` bytes of its own (see [`Limits`]).
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the targets cannot be held.
     pub fn new(targets: &[ObjectId], scope: Scope, limits: Limits) -> Result<Self, WalkError> {
         let mut seen = IdMap::new(limits);
         let mut sorted = Vec::new();
@@ -136,14 +66,6 @@ impl Reach {
         })
     }
 
-    /// [`Reach::new`]'s refusal of `count` targets by their count alone, before they are read:
-    /// [`WalkError::TooLarge`] where holding them would take a walk with `limits` past its
-    /// limit. For a binding that must copy the targets in before the walk can see them, so that
-    /// it refuses as [`Reach::new`] does, and copies nothing, whatever their count.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::TooLarge`], as [`Reach::new`] gives it for that many targets.
     pub fn check_targets(count: usize, limits: Limits) -> Result<(), WalkError> {
         let fits = count
             .checked_mul(size_of::<ObjectId>())
@@ -158,9 +80,6 @@ impl Reach {
         }
     }
 
-    /// Whether a driver need read no more refs: in [`Scope::History`], once every target is
-    /// among the ids met (with no targets, before the first page). Never in
-    /// [`Scope::Everything`]: everything every ref reaches is kept, so every ref is read.
     fn all_met(&self) -> bool {
         match self.scope {
             Scope::History => self.targets_unmet == 0,
@@ -168,17 +87,6 @@ impl Reach {
         }
     }
 
-    /// Takes a page of the refs' ids, in the order the refs are listed. True where the driver
-    /// may stop reading refs: in [`Scope::History`], once every target is among the ids met,
-    /// and with no targets at once, so a driver with none need read no ref (it may call this
-    /// with an empty page, or skip the refs). Never in [`Scope::Everything`], whatever the
-    /// targets: everything every ref reaches is kept, so a driver reads every page.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::LateTips`] once [`Reach::step`] has been called, and
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if the ids cannot be held. Any
-    /// error breaks the walk.
     pub fn tips(&mut self, page: &[ObjectId]) -> Result<bool, WalkError> {
         let taken = match self.phase {
             Phase::Tips => self.take_tips(page),
@@ -191,14 +99,6 @@ impl Reach {
         Ok(self.all_met())
     }
 
-    /// What the walk needs next: at most `max_ids` ids to look up (at least one), to wait
-    /// for answers, or nothing more.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error; [`WalkError::TooLarge`] or
-    /// [`WalkError::OutOfMemory`] if the walk cannot hold its record of which ids are
-    /// answered, which breaks it.
     pub fn step(&mut self, max_ids: usize) -> Result<Ask<'_>, WalkError> {
         let next = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
@@ -220,19 +120,6 @@ impl Reach {
         }
     }
 
-    /// Takes the caller's answer for `id`, one the walk handed out. A body is read now: the
-    /// ids it names that no level had go into the next level. In [`Scope::History`],
-    /// [`Found::Spent`] stops the walk; once it is stopped, or every target is met, answers
-    /// for ids it handed out are taken and not read.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unasked`] for an id not handed out, or answered already;
-    /// [`WalkError::Partial`] in [`Scope::Everything`] for an answer that is not a body, a
-    /// blob or an absence; [`WalkError::BadCommit`], [`WalkError::BadTree`] or
-    /// [`WalkError::BadTag`] for a body that cannot be read; [`WalkError::TooLarge`] or
-    /// [`WalkError::OutOfMemory`] if what it names cannot be held. Any of them breaks the
-    /// walk, and after one every answer is [`WalkError::Broken`].
     pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         let taken = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
@@ -242,30 +129,12 @@ impl Reach {
         self.broken_by(taken)
     }
 
-    /// Whether the walk reached `id`: a ref's id, or one an object it read names.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unfinished`] before a step has said [`Ask::Done`], and
-    /// [`WalkError::Broken`] after an error: a walk that did not finish says nothing of what
-    /// it reached, so a driver cannot take what it met so far for all there is.
     pub fn reached(&self, id: &ObjectId) -> Result<bool, WalkError> {
         self.check_finished()?;
 
         Ok(self.seen.contains(id))
     }
 
-    /// Every id the walk reached, in the order of the ids, each with whether it was handed
-    /// out to be looked up or only met. For gc, which pages through the stored objects in
-    /// the same order beside it: an id only met ([`Seen::Met`]) was never read, so where
-    /// one is stored as a commit, a tree or a tag (a tree that names it as a file, of an
-    /// object that is a tree, as only stored data a push would have refused can hold),
-    /// what is below it may not have been reached, and gc must delete nothing.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
-    /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
     pub fn ids(&self) -> Result<Ids<'_>, WalkError> {
         self.check_finished()?;
 
@@ -275,28 +144,12 @@ impl Reach {
         })
     }
 
-    /// How the walk reached `id`: handed out to be looked up, only met, or not at all
-    /// (`None`). What [`Reach::ids`] says of each id, for one id: for a caller that pages
-    /// through the stored objects and cannot keep an iterator that borrows the walk between
-    /// its pages, as a binding's host cannot.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
-    /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
     pub fn seen(&self, id: &ObjectId) -> Result<Option<Seen>, WalkError> {
         self.check_finished()?;
 
         Ok(self.seen.get(id).map(|rank| self.marks.seen(rank)))
     }
 
-    /// That the walk never broke: for a binding, which refuses a call on a broken walk before
-    /// it reads what it was handed, though that be nothing the walk would be given (an empty
-    /// batch of answers).
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error.
     pub fn check_unbroken(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Broken => Err(WalkError::Broken),
@@ -304,13 +157,6 @@ impl Reach {
         }
     }
 
-    /// That the walk is done and never broke: only then does it say what it reached. For a
-    /// binding asked what it reached of no ids, so that it answers as for some.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reach::reached`]: [`WalkError::Unfinished`] before a step has said
-    /// [`Ask::Done`], and [`WalkError::Broken`] after an error.
     pub fn check_finished(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Done => Ok(()),
@@ -319,25 +165,18 @@ impl Reach {
         }
     }
 
-    /// The work done: ids taken from the refs, answers taken and names read, and gc's verdicts
-    /// given ([`Reach::mark`]). It grows with the objects and the names in the graph, not with
-    /// the paths through it.
     pub fn work(&self) -> u64 {
         self.work
     }
 
-    /// Which objects the walk goes through.
     pub(super) fn scope(&self) -> Scope {
         self.scope
     }
 
-    /// The bytes the walk holds, as counted against its limit: its ids, its levels and its
-    /// scratch space. For a binding to tell its host's collector.
     pub fn bytes(&self) -> usize {
         self.seen.bytes()
     }
 
-    /// Breaks the walk if `r` is an error, and returns it.
     fn broken_by<T>(&mut self, r: Result<T, WalkError>) -> Result<T, WalkError> {
         if r.is_err() {
             self.phase = Phase::Broken;
@@ -358,7 +197,6 @@ impl Reach {
         self.count(page.len())
     }
 
-    /// The step's work, with what it hands out as a range of the level.
     fn advance(&mut self, max_ids: usize) -> Result<Next, WalkError> {
         let broken = WalkError::Invariant("a level handed out past its end");
 
@@ -372,7 +210,6 @@ impl Reach {
 
         loop {
             if self.handed < self.level.len() {
-                // Finish handing out the current level before stopping at a found target.
                 if self.handed == 0 && self.all_met() {
                     self.phase = Phase::Done;
                     return Ok(Next::Done);
@@ -417,13 +254,10 @@ impl Reach {
         Ok(Next::Look { start, end })
     }
 
-    /// The answer's work.
     fn take(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         self.mark_answered(id)?;
         self.count(1)?;
 
-        // Over everything, an answer that stops below an object that is there would leave
-        // what is under it unmet, and gc would delete it.
         match (self.scope, found) {
             (
                 Scope::Everything,
@@ -445,7 +279,6 @@ impl Reach {
             ) => {}
         }
 
-        // Once spent or done, the answers still out are taken unread.
         match self.phase {
             Phase::Walking => {}
             Phase::Tips | Phase::Spent | Phase::Done | Phase::Broken => return Ok(()),
@@ -457,14 +290,11 @@ impl Reach {
                 self.phase = Phase::Spent;
                 Ok(())
             }
-            // Every target met, in history: the rest of the level is handed out and taken,
-            // and not read.
             Found::Body(..) if self.all_met() => Ok(()),
             Found::Body(read, body) => self.read(id, read, body),
         }
     }
 
-    /// Records the answer for `id`, which must be handed out and not answered.
     fn mark_answered(&mut self, id: ObjectId) -> Result<(), WalkError> {
         let unasked = WalkError::Unasked { id };
         let rank = self.seen.get(&id).ok_or(unasked)?;
@@ -482,7 +312,6 @@ impl Reach {
         Ok(())
     }
 
-    /// Reads the body of `id` and meets what it names.
     fn read(&mut self, id: ObjectId, read: Read, body: &[u8]) -> Result<(), WalkError> {
         names::names(
             id,
@@ -534,7 +363,6 @@ impl Reach {
     }
 
     pub(super) fn count(&mut self, n: usize) -> Result<(), WalkError> {
-        // One for each id or name handled: no walk handles 2^64.
         self.work = u64::try_from(n)
             .ok()
             .and_then(|n| self.work.checked_add(n))
@@ -544,9 +372,6 @@ impl Reach {
     }
 }
 
-/// Meets `ids`: adds those `seen` lacks to it and counts the targets among them. With a
-/// queue, the ids are to be followed: each not yet queued, whether new or so far only met (as
-/// a file), is put on it with its rank, in the order of `ids`, once.
 fn meet(
     seen: &mut IdMap,
     marks: &mut Marks,
@@ -557,7 +382,6 @@ fn meet(
 ) -> Result<(), WalkError> {
     let mut queue = queue;
 
-    // Room for all of them before any is added, so a refusal leaves the queue whole.
     if let Some((ids_out, ranks_out)) = &mut queue {
         seen.budget().reserve(ids_out, ids.len())?;
         seen.budget().reserve(ranks_out, ids.len())?;
@@ -597,20 +421,12 @@ fn meet(
     Ok(())
 }
 
-/// How a walk reached an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seen {
-    /// Handed out to be looked up: named by a ref, or by an object as one to follow. In
-    /// [`Scope::History`], once the caller's budget ran out, perhaps not answered.
     Asked,
-    /// Only met: named by a tree as a file or a link, and never as one to follow, so never
-    /// looked up or read. In [`Scope::History`], also an id queued and not handed out
-    /// before the walk stopped.
     Met,
 }
 
-/// The ids a finished walk reached, in the order of the ids, each with how: a merge of the
-/// walk's runs, which borrows the walk (`'a`). It allocates nothing.
 pub struct Ids<'a> {
     ids: idmap::Iter<'a>,
     marks: &'a Marks,
@@ -626,22 +442,14 @@ impl Iterator for Ids<'_> {
     }
 }
 
-/// Where an id met stands. Ids not handed out yet keep their place: an id first met as a file
-/// is queued when something names it to be followed, and handed out once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
-    /// Met, not queued: a file, so far.
     Met,
-    /// On a level, not handed out yet.
     Queued,
-    /// Handed out, not answered.
     Out,
-    /// Handed out and answered.
     Answered,
 }
 
-/// Two bits for each rank: what has been done with the id of that rank. Ranks are dense, so
-/// this takes a quarter of a byte an id.
 struct Marks(Vec<u64>);
 
 impl Marks {
@@ -649,7 +457,6 @@ impl Marks {
     const MASK: u64 = 0b11;
     const PER_WORD: usize = 64 / Self::BITS;
 
-    /// Room and a mark ([`Mark::Met`]) for every rank below `len`.
     fn grow(&mut self, budget: &mut Budget, len: usize) -> Result<(), WalkError> {
         let words = len.div_ceil(Self::PER_WORD);
 
@@ -661,7 +468,6 @@ impl Marks {
         Ok(())
     }
 
-    /// The word and the shift of `rank`'s mark.
     fn place(rank: u32) -> Result<(usize, u32), WalkError> {
         let broken = WalkError::Invariant("a rank past a usize");
         let rank = usize::try_from(rank).map_err(|_| broken)?;
@@ -673,9 +479,6 @@ impl Marks {
         Ok((rank / Self::PER_WORD, shift))
     }
 
-    /// Whether the id of `rank` was handed out or only met. Every rank has its mark once the
-    /// walk is done (a walk that could not hold one broke). Were one missing, `Met` is the
-    /// side that makes gc delete nothing.
     fn seen(&self, rank: u32) -> Seen {
         match self.get(rank) {
             Ok(Mark::Out | Mark::Answered) => Seen::Asked,

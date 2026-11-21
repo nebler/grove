@@ -1,79 +1,81 @@
-//! What a read refuses, and why: [`ReadError`], and [`Refused`], which says beside it what the
-//! first pass had charged when it refused.
-
 use super::{At, DISTANCE_BYTES, SIZE_BYTES};
 use crate::delta::DeltaError;
 use crate::object::ObjectId;
 use crate::zlib::ZlibError;
 use std::fmt;
 
-/// Why a pack was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The pack is `len` bytes, over [`Limits::max_pack_bytes`](crate::pack::Limits::max_pack_bytes).
-    PackTooLarge { len: u64, max: usize },
-    /// It does not start with "PACK", or is too short to hold a header and a checksum.
+    PackTooLarge {
+        len: u64,
+        max: usize,
+    },
     NotAPack,
-    /// A version other than 2 or 3.
     UnsupportedVersion(u32),
-    /// It holds more entries than [`Limits::max_objects`](crate::pack::Limits::max_objects).
-    TooManyObjects { count: u32, max: u32 },
-    /// The trailing SHA-1 is not the SHA-1 of what comes before it.
+    TooManyObjects {
+        count: u32,
+        max: u32,
+    },
     BadChecksum,
-    /// The entry at `offset` is cut short.
-    Truncated { offset: usize },
-    /// The entry at `offset` has a type and size of more than 9 bytes, or a distance of more
-    /// than 8.
-    NumberTooLong { offset: usize },
-    /// An entry type that is not 1-4, 6 or 7.
-    BadType { number: u8, offset: usize },
-    /// An ofs-delta whose base would start before the first entry.
-    BaseBeforePack { offset: usize },
-    /// An ofs-delta whose distance is 0: its base would be itself.
-    DeltaOnItself { offset: usize },
-    /// The entry at `offset`, or what it makes as a delta, is over
-    /// [`Limits::max_object_bytes`](crate::pack::Limits::max_object_bytes).
+    Truncated {
+        offset: usize,
+    },
+    NumberTooLong {
+        offset: usize,
+    },
+    BadType {
+        number: u8,
+        offset: usize,
+    },
+    BaseBeforePack {
+        offset: usize,
+    },
+    DeltaOnItself {
+        offset: usize,
+    },
     ObjectTooLarge {
         offset: usize,
         size: u64,
         max: usize,
     },
-    /// The entries, what the deltas make and the bases given come to more than
-    /// [`Limits::max_total_bytes`](crate::pack::Limits::max_total_bytes), `at` the entry or the base given that goes over.
-    TotalTooLarge { at: At, max: u64 },
-    /// The zlib stream of the entry at `offset` cannot be read, or makes another size than its
-    /// header says.
-    Zlib { offset: usize, error: ZlibError },
-    /// The delta at `offset` cannot be applied to its base.
-    Delta { offset: usize, error: DeltaError },
-    /// Bytes between the last entry and the checksum, from `offset`.
-    Junk { offset: usize },
-    /// The bases deltas still need are over [`Limits::max_base_bytes`](crate::pack::Limits::max_base_bytes), `at` the entry whose
-    /// object, or the base given, would be held.
-    BasesTooLarge { at: At, max: usize },
-    /// No memory could be had for `size` bytes: the host's limit, not the pusher's fault, so
-    /// never reported as a malformed pack. `at` is the entry or the base the memory was for;
-    /// `None` for what is the whole pack's: the index of its entries, its deltas filed by base.
-    OutOfMemory { size: usize, at: Option<At> },
-    /// The reader's own invariant broke: `what` says which. No input reaches it; it is an
-    /// error rather than a panic, or a fallback that would read as valid input, all the same.
+    TotalTooLarge {
+        at: At,
+        max: u64,
+    },
+    Zlib {
+        offset: usize,
+        error: ZlibError,
+    },
+    Delta {
+        offset: usize,
+        error: DeltaError,
+    },
+    Junk {
+        offset: usize,
+    },
+    BasesTooLarge {
+        at: At,
+        max: usize,
+    },
+    OutOfMemory {
+        size: usize,
+        at: Option<At>,
+    },
     Invariant(&'static str),
-    /// The caller has no object with this id, which a delta needs as its base.
     MissingBase(ObjectId),
-    /// `deltas` deltas whose bases never appeared, the first of them at `offset`: an ofs-delta
-    /// pointing at no entry, or deltas in a cycle.
-    Unresolved { offset: usize, deltas: usize },
-    /// [`Reader::give_base`](crate::pack::Reader::give_base) or [`Reader::no_base`](crate::pack::Reader::no_base) was called when no base was asked for.
+    Unresolved {
+        offset: usize,
+        deltas: usize,
+    },
     UnaskedBase,
-    /// [`Reader::give_base`](crate::pack::Reader::give_base) was given another object than the one asked for.
-    WrongBase { asked: ObjectId, given: ObjectId },
-    /// A step was handed other bytes than the pack [`Reader::new`](crate::pack::Reader::new) checked.
+    WrongBase {
+        asked: ObjectId,
+        given: ObjectId,
+    },
     OtherPack,
 }
 
 impl ReadError {
-    /// A stable name for this error, the module first, which a binding hands to JavaScript
-    /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match self {
             Self::PackTooLarge { .. } => "pack.too_large",
@@ -136,7 +138,6 @@ impl fmt::Display for ReadError {
             Self::DeltaOnItself { offset } => {
                 write!(f, "ofs-delta at {offset} is its own base")
             }
-            // As f64 only to print: a size off by a byte in the 16th digit is still the size.
             Self::ObjectTooLarge { offset, size, max } => write!(
                 f,
                 "pack entry at {offset}: an object of {:.1} MiB, over the limit of {} MiB per file",
@@ -175,8 +176,6 @@ impl fmt::Display for ReadError {
     }
 }
 
-// The message of a wrapper says what it wraps too: a binding hands on the code, the cause's code
-// and the message, not the chain.
 impl std::error::Error for ReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -242,8 +241,6 @@ impl crate::CodedError for ReadError {
 
     fn blame(&self) -> crate::Blame {
         match self {
-            // The cause's own fault, but for a limit: a stream or a delta over its size is
-            // malformed, even when the decoder had an output bound.
             Self::Zlib { error, .. } => input_unless_host(crate::CodedError::blame(error)),
             Self::Delta { error, .. } => input_unless_host(crate::CodedError::blame(error)),
             Self::NotAPack
@@ -271,8 +268,6 @@ impl crate::CodedError for ReadError {
     }
 }
 
-/// A wrapped error's fault as the wrapper's: the host's stays the host's, and anything else is
-/// the input's.
 fn input_unless_host(blame: crate::Blame) -> crate::Blame {
     match blame {
         crate::Blame::Host => crate::Blame::Host,
@@ -280,17 +275,11 @@ fn input_unless_host(blame: crate::Blame) -> crate::Blame {
     }
 }
 
-/// A pack [`Reader::new_charged`] refused: why, and what the first pass had charged to
-/// [`Limits::max_total_bytes`] by then, as [`Reader::charged`] would have (each entry's size, and
-/// a delta's result, charged before it was inflated). A caller with a wider budget debits it, so
-/// a refused pack costs it the work done, as a read pack does.
 pub(crate) struct Refused {
     pub(crate) error: ReadError,
     pub(crate) charged: u64,
 }
 
-/// The error for the zlib stream of the entry at `offset`. Memory the host could not give is
-/// its own error: the pack is not to blame for it.
 pub(super) fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
     match error {
         ZlibError::OutOfMemory { size } => ReadError::OutOfMemory {
@@ -306,8 +295,6 @@ pub(super) fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
     }
 }
 
-/// The error for the delta at `offset`, with memory the host could not give its own error, as
-/// in [`zlib_error`].
 pub(super) fn delta_error(offset: usize, error: DeltaError) -> ReadError {
     match error {
         DeltaError::OutOfMemory { size } => ReadError::OutOfMemory {

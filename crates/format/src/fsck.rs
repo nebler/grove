@@ -1,41 +1,3 @@
-//! Whether a commit, tree or tag is well formed, by the rules of `git fsck --strict` and of
-//! `git index-pack --strict` (as `receive.fsckObjects` runs it): git's errors, and the warnings
-//! `--strict` makes errors. A port of git v2.50.0's `fsck.c` (`fsck_commit`, `fsck_tag`,
-//! `fsck_ident`, `fsck_tree`, `verify_headers`, `verify_ordered`).
-//!
-//! A commit is `tree`, any `parent`s, one `author` and a `committer`, each an id or an ident
-//! (`Name <email> <seconds> <+hhmm>`), with no NUL anywhere; a tag is `object`, `type`, `tag`
-//! and, in all but the earliest tags, a `tagger`. The header of both ends in a newline and
-//! holds no NUL. A tree's entries have the modes git writes, plain names that no filesystem
-//! reads as `.git`, ids that are not all zeros, are sorted in git's order and name nothing
-//! twice; a `.gitmodules` or `.gitattributes` in it is a file, not a link.
-//!
-//! What a `.gitmodules` or `.gitattributes` says is [`check_special`]'s, once the caller knows
-//! which blobs a tree gives those names ([`special_files`]): git checks them as it meets them
-//! in a walk, whatever else names the same blob.
-//!
-//! This follows git's own rules closely: it takes a date of 2^63 - 1, which git's
-//! `date_overflows` takes; it reads a vertical tab and a form feed in a `.gitmodules` as any
-//! other byte, as git's `isspace` does; it leaves an escape before a relative url's first colon
-//! undecoded, as git's `url_decode` does; it takes a `file://` url without a host behind
-//! `http::`, as git's `url_normalize` does; and it takes an escaped newline in a url's path
-//! segment that a later `..` removes, as git, which looks for a newline once it has normalized
-//! the url, does.
-//!
-//! In a few corners this is stricter than git:
-//!
-//! - an id in uppercase hex in a commit or a tag, which git reads;
-//! - a date after more than one space, or a tab, which git skips;
-//! - a mode git does not write: git only notes most (it reads 100645 as 100644), and some it
-//!   does not even note, as `1100644`, which it reads as 100644 because it keeps a mode in 16
-//!   bits; only 100664, which early git wrote, passes beside the five git writes;
-//! - a `.gitattributes` that is a symbolic link, which git only notes;
-//! - a `.gitmodules` with a NUL or a BOM, or over 1 MiB, and one with a 0xff byte that some git
-//!   refuses, whether or not this platform's would (see [`check_special`]).
-//!
-//! Every problem is an error of its own ([`FsckError`]), which says where the problem is and,
-//! for a person, what git's fsck would have said.
-
 mod names;
 mod special;
 mod url;
@@ -45,13 +7,9 @@ pub use names::{is_dot_git, is_dot_gitattributes, is_dot_gitmodules};
 use crate::object::{ObjectId, ObjectType, SUBMODULE_MODE, TREE_MODE};
 use std::fmt;
 
-/// The most digits a date may have: without a leading zero, 20 are at least 10^19, past
-/// the 2^63 git allows.
 const MAX_DATE_DIGITS: usize = 19;
-/// The mode of a symbolic link.
 const LINK_MODE: &[u8] = b"120000";
 
-/// The modes a tree entry may have: the five git writes, and 100664, which early git wrote.
 const MODES: [&[u8]; 6] = [
     b"100644",
     b"100755",
@@ -61,118 +19,64 @@ const MODES: [&[u8]; 6] = [
     SUBMODULE_MODE,
 ];
 
-/// fsck.c's `max_tree_entry_len`: a longer name is git's `largePathname`.
 const MAX_NAME: usize = 4096;
 
-/// The two files whose content git's fsck checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Special {
     Gitmodules,
     Gitattributes,
 }
 
-/// Why an object is not well formed, or a special file says what git refuses. Each says where
-/// the problem is: `offset` is where, in the object's bytes, the line, the tree entry or the
-/// config line with the problem starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsckError {
-    /// A commit's or tag's header has a NUL, at `offset`.
     NulInHeader { offset: usize },
-    /// A commit's or tag's header does not end in a newline.
     UnterminatedHeader,
-    /// A commit does not start with a `tree` line.
     MissingTree,
-    /// A commit's `tree` line does not hold 40 lowercase hex digits.
     BadTree { offset: usize },
-    /// A `parent` line does not hold 40 lowercase hex digits.
     BadParent { offset: usize },
-    /// No `author` line follows the tree and the parents.
     MissingAuthor { offset: usize },
-    /// A second `author` line follows the first.
     MultipleAuthors { offset: usize },
-    /// No `committer` line follows the author.
     MissingCommitter { offset: usize },
-    /// An ident starts with its email.
     MissingName { offset: usize },
-    /// An ident's name has a `>`, or the ident has no `<`.
     BadName { offset: usize },
-    /// An ident has no space before its `<`.
     MissingSpaceBeforeEmail { offset: usize },
-    /// An ident's email has no `>`, or has another `<`.
     BadEmail { offset: usize },
-    /// An ident's date and time zone are not ` <digits> <+ or -><4 digits>`.
     BadDate { offset: usize },
-    /// An ident's date has a leading zero.
     ZeroPaddedDate { offset: usize },
-    /// An ident's date is 2^63 or more, past what git's `time_t` holds.
     DateOutOfRange { offset: usize },
-    /// A commit holds a NUL past its header, at `offset`.
     NulInCommit { offset: usize },
-    /// A tag does not start with an `object` line holding 40 lowercase hex digits.
     BadObject,
-    /// A tag's second line is not `type` and an object type.
     BadType { offset: usize },
-    /// A tag's third line is not `tag`.
     MissingTag { offset: usize },
-    /// A tree ends inside the entry at `offset`.
     TruncatedTree { offset: usize },
-    /// The mode of the entry at `offset` is not octal digits.
     MalformedMode { offset: usize },
-    /// The mode of the entry at `offset` starts with a zero.
     ZeroPaddedMode { offset: usize },
-    /// The mode of the entry at `offset` is not one git writes.
     BadMode { offset: usize },
-    /// The name of the entry at `offset` is empty, `.`, `..` or has a slash.
     BadEntryName { offset: usize },
-    /// The name of the entry at `offset` is over 4,096 bytes.
     NameTooLong { offset: usize },
-    /// The name of the entry at `offset` is one a filesystem reads as `.git`.
     DotGit { offset: usize },
-    /// The id of the entry at `offset` is all zeros.
     NullId { offset: usize },
-    /// The entry at `offset` is named `.gitmodules` and is a symbolic link.
     GitmodulesSymlink { offset: usize },
-    /// The entry at `offset` is named `.gitattributes` and is a symbolic link.
     GitattributesSymlink { offset: usize },
-    /// The entry at `offset` is named `.gitmodules` and is a directory or a submodule.
     GitmodulesNotFile { offset: usize },
-    /// The entry at `offset` is named `.gitattributes` and is a directory or a submodule.
     GitattributesNotFile { offset: usize },
-    /// The entry at `offset` has the name of an entry before it.
     DuplicateEntry { offset: usize },
-    /// The entry at `offset` sorts before the one before it.
     NotSorted { offset: usize },
-    /// A `.gitmodules` is over 1 MiB.
     GitmodulesTooLarge,
-    /// A `.gitmodules` has a NUL at `offset`.
     GitmodulesNul { offset: usize },
-    /// A `.gitmodules` starts with a byte order mark.
     GitmodulesBom,
-    /// The submodule section whose header starts at `offset` names a submodule git refuses:
-    /// an empty name, or one with a `..` part.
     SubmoduleName { offset: usize },
-    /// The `url` at `offset` is one git refuses.
     SubmoduleUrl { offset: usize },
-    /// The `path` at `offset` starts with `-`.
     SubmodulePath { offset: usize },
-    /// The `update` at `offset` is a command (`!…`).
     SubmoduleUpdate { offset: usize },
-    /// A `.gitattributes` is over 100 MiB.
     GitattributesTooLarge,
-    /// The `.gitattributes` line at `offset` is 2,048 bytes or more.
     GitattributesLongLine { offset: usize },
-    /// No memory could be had for a `.gitmodules` value, or for the names a tree's check holds.
     OutOfMemory,
-    /// The names a tree's check must hold would take it past `max` bytes, the caller's room
-    /// for them ([`check_within`]). Never from [`check`].
     ScratchTooLarge { max: usize },
-    /// This module's own invariant broke: `what` says which. No input reaches it.
     Invariant(&'static str),
 }
 
 impl FsckError {
-    /// A stable name for this error, the module first, which a binding hands to JavaScript
-    /// unchanged. It never changes once given, whatever the message says.
     pub fn code(&self) -> &'static str {
         match *self {
             Self::NulInHeader { .. } => "fsck.nul_in_header",
@@ -224,8 +128,6 @@ impl FsckError {
     }
 }
 
-// Report the problem and its offset. Echoing the pusher's name, mode or value could make an
-// error as large as the object.
 impl fmt::Display for FsckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match *self {
@@ -284,8 +186,6 @@ impl fmt::Display for FsckError {
 
 impl std::error::Error for FsckError {}
 
-// None of these wraps another error, and only the room a caller gave a tree's check is a limit
-// the caller set.
 impl crate::CodedError for FsckError {
     fn code(&self) -> &'static str {
         FsckError::code(self)
@@ -345,32 +245,10 @@ impl crate::CodedError for FsckError {
     }
 }
 
-/// Checks the object `data` of type `kind` as `git fsck --strict` does. A blob is any bytes.
-///
-/// Only a tree's check allocates, and only if a file's name in it may come back as a
-/// directory's (the file `a`, then `a.b`, then perhaps the directory `a`): it keeps those
-/// names, as git's name stack does. When it keeps the first, it reserves room, once, for one
-/// for each entry from there to the end, the most it can keep from then on. So the check of a
-/// tree of `e` entries holds at most `e - 1` references to names in the tree, 16 bytes each on
-/// a 64-bit host (8 on 32 bits), and frees them before it returns.
-///
-/// # Errors
-///
-/// The [`FsckError`] for the first problem in check order.
-/// [`FsckError::OutOfMemory`] if a tree's check cannot hold the names it keeps.
 pub fn check(kind: ObjectType, data: &[u8]) -> Result<(), FsckError> {
     check_within(kind, data, usize::MAX)
 }
 
-/// [`check`], with the names a tree's check holds bounded: where they would take more than
-/// `max_scratch` bytes, counted as [`check`] says before any is reserved, the check is refused
-/// ([`FsckError::ScratchTooLarge`]) and holds nothing. For a caller with a memory limit of its
-/// own, a walk, which gives the room it has left. Problems found before the names are kept
-/// come first, as in [`check`].
-///
-/// # Errors
-///
-/// As [`check`], and [`FsckError::ScratchTooLarge`].
 pub fn check_within(kind: ObjectType, data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     match kind {
         ObjectType::Blob => Ok(()),
@@ -386,7 +264,6 @@ pub fn check_within(kind: ObjectType, data: &[u8], max_scratch: usize) -> Result
     }
 }
 
-/// fsck.c's `verify_headers`: no NUL before the blank line, and a header that ends in a newline.
 fn check_header(data: &[u8]) -> Result<(), FsckError> {
     let end = data.windows(2).position(|pair| pair == b"\n\n");
     let header = end.and_then(|end| data.get(..end)).unwrap_or(data);
@@ -402,8 +279,6 @@ fn check_header(data: &[u8]) -> Result<(), FsckError> {
     Ok(())
 }
 
-/// A commit's or tag's header lines in order: each [`HeaderLines::take`] reads the next line
-/// only if it starts with the key asked for. It borrows the object (`'a`).
 struct HeaderLines<'a> {
     data: &'a [u8],
     rest: &'a [u8],
@@ -414,13 +289,10 @@ impl<'a> HeaderLines<'a> {
         Self { data, rest: data }
     }
 
-    /// Where the next line starts.
     fn offset(&self) -> usize {
         offset_in(self.data, self.rest)
     }
 
-    /// The rest of the next line if it starts with `key`, moving past it; otherwise `None`,
-    /// staying where it is.
     fn take(&mut self, key: &[u8]) -> Option<&'a [u8]> {
         let after = self.rest.strip_prefix(key)?;
         let mut parts = after.splitn(2, |&c| c == b'\n');
@@ -432,7 +304,6 @@ impl<'a> HeaderLines<'a> {
     }
 }
 
-/// Where `rest`, a suffix of `whole`, starts in it.
 fn offset_in(whole: &[u8], rest: &[u8]) -> usize {
     #[expect(
         clippy::arithmetic_side_effects,
@@ -443,12 +314,10 @@ fn offset_in(whole: &[u8], rest: &[u8]) -> usize {
     offset
 }
 
-/// Whether `hex` is an id as git writes one: 40 lowercase hex digits.
 fn is_id(hex: &[u8]) -> bool {
     ObjectId::from_hex(hex).is_some()
 }
 
-/// fsck.c's `fsck_commit`, on a commit whose header is sound.
 fn check_commit(data: &[u8]) -> Result<(), FsckError> {
     let mut lines = HeaderLines::new(data);
     let tree = lines.take(b"tree ").ok_or(FsckError::MissingTree)?;
@@ -487,15 +356,12 @@ fn check_commit(data: &[u8]) -> Result<(), FsckError> {
     check_ident(author, author_at)?;
     check_ident(committer, committer_at)?;
 
-    // git's nulInCommit is a warning, so an error under --strict.
     match data.iter().position(|&c| c == 0) {
         Some(offset) => Err(FsckError::NulInCommit { offset }),
         None => Ok(()),
     }
 }
 
-/// fsck.c's `fsck_tag`, on a tag whose header is sound. Early tags have no tagger: git only
-/// notes that.
 fn check_tag(data: &[u8]) -> Result<(), FsckError> {
     let mut lines = HeaderLines::new(data);
 
@@ -527,9 +393,6 @@ fn check_tag(data: &[u8]) -> Result<(), FsckError> {
     }
 }
 
-/// fsck.c's `fsck_ident` on `ident`, the rest of the line at `offset`:
-/// `Name <email> <seconds> <+hhmm>`, with the seconds under 2^63, as git's `date_overflows`
-/// wants them on a 64-bit `time_t`.
 fn check_ident(ident: &[u8], offset: usize) -> Result<(), FsckError> {
     let angle = |c: &u8| *c == b'<' || *c == b'>';
 
@@ -556,9 +419,6 @@ fn check_ident(ident: &[u8], offset: usize) -> Result<(), FsckError> {
     check_date(when, offset)
 }
 
-/// The date and time zone that end an ident: ` <seconds> <+ or -><hhmm>`, the seconds in
-/// decimal without a leading zero and under 2^63. Digits of any number are read in one pass,
-/// and never parsed past the 19 a `u64` holds.
 fn check_date(when: &[u8], offset: usize) -> Result<(), FsckError> {
     let digits_and_zone = when.strip_prefix(b" ").unwrap_or_default();
     let count = digits_and_zone
@@ -591,8 +451,6 @@ fn check_date(when: &[u8], offset: usize) -> Result<(), FsckError> {
     }
 }
 
-/// A tree entry as fsck reads it, split but not checked: its mode may be any bytes but a space,
-/// its name any but a NUL. The mode and name borrow from the tree (`'a`).
 struct RawEntry<'a> {
     offset: usize,
     mode: &'a [u8],
@@ -600,8 +458,6 @@ struct RawEntry<'a> {
     id: ObjectId,
 }
 
-/// A tree's entries one at a time, as fsck reads them. It borrows the tree (`'a`). After a
-/// truncated entry it gives nothing more.
 struct RawEntries<'a> {
     tree: &'a [u8],
     rest: &'a [u8],
@@ -631,7 +487,6 @@ impl<'a> Iterator for RawEntries<'a> {
             Some((name, ObjectId(id), rest))
         });
 
-        // A tree that is cut short gives its error once, then ends.
         let Some((name, id, rest)) = entry else {
             self.rest = &[];
 
@@ -649,7 +504,6 @@ impl<'a> Iterator for RawEntries<'a> {
     }
 }
 
-/// The special file a tree entry's name makes it, if any.
 fn special_of(name: &[u8]) -> Option<Special> {
     if is_dot_gitmodules(name) {
         Some(Special::Gitmodules)
@@ -660,7 +514,6 @@ fn special_of(name: &[u8]) -> Option<Special> {
     }
 }
 
-/// The entry's own checks come before the checks that compare it with other entries.
 fn check_entry(e: &RawEntry<'_>) -> Result<(), FsckError> {
     let offset = e.offset;
 
@@ -692,7 +545,6 @@ fn check_entry(e: &RawEntry<'_>) -> Result<(), FsckError> {
         return Err(FsckError::NullId { offset });
     }
 
-    // git reads .gitmodules and .gitattributes, so each must be a file, and not a link.
     let link = e.mode == LINK_MODE;
     let not_file = e.mode == TREE_MODE || e.mode == SUBMODULE_MODE;
 
@@ -705,26 +557,16 @@ fn check_entry(e: &RawEntry<'_>) -> Result<(), FsckError> {
     }
 }
 
-/// How an entry stands to the one before it.
 enum Order {
     Sorted,
     Unsorted,
     Duplicate,
 }
 
-/// Whether `c` sorts after a name's end and before the `/` a directory's name sorts as if it
-/// ended in.
 fn less_than_slash(c: u8) -> bool {
     0 < c && c < b'/'
 }
 
-/// fsck.c's `verify_ordered`: how `b` stands to `a`, the entry before it, in git's order (by
-/// name, a directory's as if it ended in `/`).
-///
-/// A file and a directory of one name need not be next to each other: `a`, `a.b`, `a/` is in
-/// order, and names `a` twice. So, as git does, a file whose name may come back as a
-/// directory's is kept in `candidates` until an entry shows it cannot. `tree` is the tree
-/// both entries are in, and the names borrow from it (`'a`).
 fn order<'a>(
     tree: &[u8],
     a: &RawEntry<'a>,
@@ -743,8 +585,6 @@ fn order<'a>(
         std::cmp::Ordering::Equal => {}
     }
 
-    // The byte after the common part, or 0 at the end of a name, which a directory's reads
-    // as `/`.
     let after = |e: &RawEntry<'_>| match e.name.get(common) {
         Some(&c) => c,
         None if e.mode == TREE_MODE => b'/',
@@ -758,9 +598,6 @@ fn order<'a>(
     let (c1, c2) = (after(a), after(b));
 
     if c1 == 0 && less_than_slash(c2) {
-        // A file is kept only as the first of two entries, so from `a` on at most one is kept
-        // for each entry from `b` to the end: room for that many, once, and the list never
-        // grows past it.
         if candidates.capacity() == 0 {
             let from_b = tree
                 .get(b.offset..)
@@ -802,7 +639,6 @@ fn order<'a>(
     })
 }
 
-/// Adds `name`, which borrows from the tree (`'a`), to the files kept.
 fn push_candidate<'a>(candidates: &mut Vec<&'a [u8]>, name: &'a [u8]) -> Result<(), FsckError> {
     candidates
         .try_reserve(1)
@@ -812,8 +648,6 @@ fn push_candidate<'a>(candidates: &mut Vec<&'a [u8]>, name: &'a [u8]) -> Result<
     Ok(())
 }
 
-/// Whether an entry of the tree `data` before `entry` has its name. Only asked once, of the
-/// first entry out of order. A repeated name takes precedence over the sort error.
 fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
     raw_entries(data)
         .map_while(Result::ok)
@@ -821,12 +655,8 @@ fn named_before(data: &[u8], entry: &RawEntry<'_>) -> bool {
         .any(|e| e.name == entry.name)
 }
 
-/// fsck.c's `fsck_tree`: entries parse, have git's modes and plain names, are sorted, and no
-/// name repeats.
 fn check_tree(data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     let mut previous: Option<RawEntry<'_>> = None;
-    // Files whose names may come back as a directory's: git's name stack. It grows with the
-    // tree, so it is reserved fallibly, and only once one is kept (see `order`).
     let mut candidates = Vec::new();
 
     for entry in raw_entries(data) {
@@ -852,24 +682,16 @@ fn check_tree(data: &[u8], max_scratch: usize) -> Result<(), FsckError> {
     Ok(())
 }
 
-/// A blob a tree names as a special file, which [`check_special`] then checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpecialFile {
     pub id: ObjectId,
     pub kind: Special,
 }
 
-/// The special files of a tree, one at a time. It borrows the tree (`'a`); the ids are
-/// copied out of it.
 pub struct SpecialFiles<'a> {
     entries: RawEntries<'a>,
 }
 
-/// The blobs the tree `data` names `.gitmodules` or `.gitattributes` (in any spelling git
-/// reads as those) and that are not symbolic links, whose content git checks too. The iterator
-/// borrows `data`. Meant for a
-/// tree [`check`] accepts: of any other it gives the special files before the first entry that
-/// does not parse, then nothing.
 pub fn special_files(data: &[u8]) -> SpecialFiles<'_> {
     SpecialFiles {
         entries: raw_entries(data),
@@ -892,13 +714,6 @@ impl Iterator for SpecialFiles<'_> {
     }
 }
 
-/// Checks `blob`, which a tree names as the special file `kind`, as git's fsck does: what a
-/// `.gitmodules` says of each submodule, and that a `.gitattributes` fits git's parser.
-///
-/// # Errors
-///
-/// The [`FsckError`] for the first problem, with where it starts, and
-/// [`FsckError::OutOfMemory`] if a `.gitmodules` value cannot be held.
 pub fn check_special(kind: Special, blob: &[u8]) -> Result<(), FsckError> {
     match kind {
         Special::Gitmodules => special::check_gitmodules(blob),

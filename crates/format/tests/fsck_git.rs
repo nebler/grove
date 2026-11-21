@@ -1,16 +1,3 @@
-//! git as the judge of the object checks: each case below is written into a repository with
-//! `git hash-object -w --literally`, a ref is pointed at it, and `git fsck --strict` (which
-//! checks `.gitmodules` and `.gitattributes` too, as `receive.fsckObjects` does) gives git's
-//! verdict, as `packages/store/test/fsck-oracle.ts` asks for it. The crate's verdict is
-//! [`check`] of the object and, for a tree, [`check_special`] of each special file it names.
-//! The two must agree, but for the cases named in [`STRICTER`], [`BY_PLATFORM`] and
-//! [`NOT_ONE_OBJECT`].
-//!
-//! Cases include the objects exercised by the store's `fsck.test.ts`, `names.test.ts`, and
-//! `numbers.test.ts`, plus additional edge cases.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,10 +15,6 @@ use common::{BASE_BLOB, Base, Git, git_accepts};
 use grove_format::fsck::{check, check_special, special_files};
 use grove_format::object::{ObjectId, ObjectType, hash};
 
-/// Cases git accepts and the crate refuses on purpose: modes git only
-/// notes or reads past, uppercase hex, a date after extra space, a `.gitattributes` link, and a
-/// `.gitmodules` git accepts on every platform but that holds a BOM or a NUL, or that git
-/// would have to cut short.
 const STRICTER: &[&str] = &[
     "mode 100645",
     "mode 1100644, which git keeps in 16 bits as 100644",
@@ -47,14 +30,7 @@ const STRICTER: &[&str] = &[
     ".gitmodules: 1 MiB and a byte of spaces",
 ];
 
-/// Cases the crate refuses whose verdict from git depends on whether the platform's `char` is
-/// signed (x86, Apple's arm64) or not (Linux's arm64), with git's verdict on each (true: it
-/// accepts): where `char` is signed, git reads a BOM as a line it cannot parse, and 0xff as the
-/// end of the file, though it reads on past it (`special.rs`); where not, it skips a BOM and reads
-/// 0xff as any byte. The crate refuses each, since one git does. Git here is held to the verdict
-/// for this platform's `char`; the other was given by git 2.50.1 built with `-funsigned-char`.
 const BY_PLATFORM: &[(&str, bool, bool)] = &[
-    // (case, signed, unsigned)
     (".gitmodules: a BOM, then a bad name", true, false),
     (".gitmodules: 0xff, then a bad name", true, false),
     (
@@ -90,17 +66,13 @@ const BY_PLATFORM: &[(&str, bool, bool)] = &[
     ),
 ];
 
-/// Whether this platform's C `char`, which git reads a `.gitmodules` through, is signed.
 const SIGNED_CHAR: bool = std::ffi::c_char::MIN != 0;
 
-/// Cases git refuses for what the object names, not for the object: the store's walk checks
-/// those, not [`check`].
 const NOT_ONE_OBJECT: &[&str] = &[
     "a tree id that is a blob",
     "a tag whose type isn't its object's",
 ];
 
-/// One object to judge, and the blobs it names that the base does not have.
 struct Case {
     what: String,
     kind: ObjectType,
@@ -117,7 +89,6 @@ fn case(what: &str, kind: ObjectType, data: Vec<u8>) -> Case {
     }
 }
 
-/// A tree of `entries` (mode, name, id) as given, in that order: no sorting, no checks.
 fn tree(entries: &[(&str, &[u8], ObjectId)]) -> Vec<u8> {
     entries
         .iter()
@@ -127,12 +98,10 @@ fn tree(entries: &[(&str, &[u8], ObjectId)]) -> Vec<u8> {
 
 const WHO: &str = "t <t@t> 0 +0000";
 
-/// A commit of `head` lines and then `body`.
 fn commit(head: &str) -> Vec<u8> {
     format!("{head}\n\nm\n").into_bytes()
 }
 
-/// `fsck.test.ts`'s cases, and the corners named above.
 fn object_cases(b: &Base) -> Vec<Case> {
     use ObjectType::{Commit, Tag, Tree};
 
@@ -370,7 +339,6 @@ fn object_cases(b: &Base) -> Vec<Case> {
             Tree,
             one("100644", b"a", x)[..20].to_vec(),
         ),
-        // The crate refuses modes that git reads or only warns about.
         case(
             "mode 1100644, which git keeps in 16 bits as 100644",
             Tree,
@@ -418,7 +386,6 @@ fn object_cases(b: &Base) -> Vec<Case> {
             Tree,
             one("120000", b".gitattributes", x),
         ),
-        // Git accepts 2^63 - 1, which numbers.test.ts also checks through the store.
         case(
             "a date of 2^63 - 1",
             Commit,
@@ -433,7 +400,6 @@ fn object_cases(b: &Base) -> Vec<Case> {
                 "tree {t}\nauthor t <t@t> 9223372036854775808 +0000\ncommitter {WHO}"
             )),
         ),
-        // A reviewer's probe: idents, dates and tags at their edges.
         case(
             "an author with an empty name",
             Commit,
@@ -497,7 +463,6 @@ fn object_cases(b: &Base) -> Vec<Case> {
     ]
 }
 
-/// `.gitmodules` spellings, as symlinks, which git refuses only for the real aliases.
 const MODULES_NAMES: &[&str] = &[
     ".gitmodules",
     ".GITMODULES",
@@ -523,7 +488,6 @@ const MODULES_NAMES: &[&str] = &[
     ".gitmodulesx",
 ];
 
-/// `.git` spellings, as directories, which git refuses only for the real aliases.
 const GIT_NAMES: &[&[u8]] = &[
     b"GIT~1",
     b"git~1.",
@@ -545,8 +509,6 @@ const GIT_NAMES: &[&[u8]] = &[
     b"a\\b\\git~1",
 ];
 
-/// Spellings of `.gitmodules`, as files holding a bad name, which git checks only for the real
-/// aliases.
 const MODULES_FILES: &[&str] = &[
     "g~123456",
     "gi7eba~1234",
@@ -555,7 +517,6 @@ const MODULES_FILES: &[&str] = &[
     "x\\~1234567",
 ];
 
-/// `.gitattributes` spellings, as directories.
 const ATTRIBUTES_NAMES: &[&str] = &[
     ".gitattributes",
     ".GitAttributes.",
@@ -566,7 +527,6 @@ const ATTRIBUTES_NAMES: &[&str] = &[
     "gitatt~5",
 ];
 
-/// `.gitmodules` contents, `names.test.ts`'s and then those of the corners named above.
 const MODULES: &[(&str, &[u8])] = &[
     ("a submodule", b"[submodule \"lib\"]\n\tpath = lib\n\turl = https://example.com/lib.git\n\tupdate = rebase\n"),
     ("a name with ..", b"[submodule \"../../hooks\"]\n\tpath = x\n\turl = https://example.com/x\n"),
@@ -608,19 +568,15 @@ const MODULES: &[(&str, &[u8])] = &[
     ("no subsection", b"[submodule]\n\turl = -x\n"),
     ("a bad name after a line git can't parse", b"[submodule \"a\"]\n\tpath = \"unterminated\n[submodule \"..\"]\n\turl = x\n"),
     ("another section", b"[core]\n\teditor = -x\n"),
-    // Whitespace, a colon after an escaped newline, and 0xff matter to git's config parser.
     ("a vertical tab before a path that is an option", b"[submodule \"x\"]\n\tpath =\x0b-x\n"),
     ("a form feed before a section header", b"\x0c[submodule \"..\"]\n\tpath = x\n"),
     ("an escaped newline before a relative url's colon", b"[submodule \"x\"]\n\turl = ../x%0a:evil\n"),
     ("0xff after a url going above its root", b"[submodule \"x\"]\n\turl = https://h/..\xff\n"),
     ("0xff after a backslash, then a path that is an option", b"[submodule \"x\"]\n\tpath = \\\xff-x\n"),
     ("0xff after a CR, then a bad name", b"[submodule \"x\"]\n\r\xff\n[submodule \"..\"]\n\tpath = y\n"),
-    // Signed: 0xff ends a key's name, so the key is bare (or, after a backslash, a value goes on
-    // past the end of the line), and the bad name is checked. Unsigned: a line git cannot parse.
     ("0xff after a bare key, under a bad name", b"[submodule \"..\"]\n\tpath\xff\n"),
     ("0xff after the spaces after a key, under a bad name", b"[submodule \"..\"]\n\tx \xff\n"),
     ("0xff after a backslash in a value, under a bad name", b"[submodule \"..\"]\n\tx = \\\xff\n"),
-    // A reviewer's probe: schemes, relative urls, headers, line ends, ports and paths.
     ("an ftp url with an escaped newline", b"[submodule \"x\"]\n\turl = ftp://h/%0a\n"),
     ("an ftps url with port 0", b"[submodule \"x\"]\n\turl = ftps://h:0/x\n"),
     ("an https:: url without a scheme after it", b"[submodule \"x\"]\n\turl = https::h/x\n"),
@@ -660,23 +616,18 @@ const MODULES: &[(&str, &[u8])] = &[
     ("an escaped newline in the user", b"[submodule \"x\"]\n\turl = https://u%0a@h/a/../x\n"),
     ("an escaped newline in the query after a ..", b"[submodule \"x\"]\n\turl = https://h/a/..?%0a\n"),
     ("an escaped newline in a segment a . follows", b"[submodule \"x\"]\n\turl = https://h/a%0a/.\n"),
-    // The corners the crate is stricter in.
     ("a NUL in a value", b"[submodule \"x\"]\n\tpath = x\0y\n"),
     ("0xff, then a bad name", b"[submodule \"a\"]\n\tpath = x\xff\n[submodule \"..\"]\n\tpath = x\n"),
     ("0xff in a quoted path that is an option", b"[submodule \"x\"]\n\tpath = \"-x\xff\"\n"),
-    // 0xff that every git reads alike: in a comment, at the end of a value, in a section's
-    // name, as the first byte and as the last.
     ("0xff in a comment", b"#\xff\n"),
     ("0xff at the end of a path", b"[submodule \"x\"]\n\tpath = x\xff\n"),
     ("0xff in a section's name", b"[submodule \"..\xff\"]\n\tpath = x\n"),
     ("0xff, the first byte, then a bad name", b"\xff[submodule \"..\"]\n\tpath = x\n"),
     ("0xff, the last byte, after an update command", b"[submodule \"x\"]\n\tupdate = !x\xff"),
-    // A key and a section after a 0xff, which git where `char` is signed reads with `eof` set.
     ("0xff, then a path that is an option", b"[submodule \"x\"]\n\tpath = x\xffpath = -x\n"),
     ("0xff, then a section with a bad name", b"[submodule \"x\"]\n\tpath = x\xff[submodule \"..\"]\n\tpath = y\n"),
 ];
 
-/// `.gitattributes` contents.
 fn attributes() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         (
@@ -694,7 +645,6 @@ fn attributes() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// A tree naming one file `name` that holds `content`, with that blob.
 fn file(what: &str, name: &str, content: &[u8]) -> Case {
     let id = hash(ObjectType::Blob, content);
 
@@ -706,7 +656,6 @@ fn file(what: &str, name: &str, content: &[u8]) -> Case {
     }
 }
 
-/// `names.test.ts`'s cases, and the corners named above.
 fn name_cases(b: &Base) -> Vec<Case> {
     let one = |mode: &str, name: &[u8], id| tree(&[(mode, name, id)]);
     let mut cases = Vec::new();
@@ -786,8 +735,6 @@ fn name_cases(b: &Base) -> Vec<Case> {
     cases
 }
 
-/// The crate's verdict: the object passes [`check`], and if it is a tree, each special file it
-/// names that the case or the base holds passes [`check_special`].
 fn crate_accepts(c: &Case) -> bool {
     let blob = |id: ObjectId| {
         c.blobs
@@ -803,7 +750,6 @@ fn crate_accepts(c: &Case) -> bool {
                 .all(|f| blob(f.id).is_none_or(|data| check_special(f.kind, data).is_ok())))
 }
 
-/// Each case's verdict from git and from the crate, a few cases at a time.
 fn judged(template: &Git, cases: &[Case]) -> Vec<(String, Result<(), String>, bool)> {
     cases
         .chunks(8)
@@ -830,8 +776,6 @@ fn judged(template: &Git, cases: &[Case]) -> Vec<(String, Result<(), String>, bo
         .collect()
 }
 
-/// The cases where the crate's verdict is not git's, other than those named as such; and those
-/// named whose verdicts are not as named, so a stale name fails too.
 fn disagreements(verdicts: &[(String, Result<(), String>, bool)]) -> Vec<String> {
     verdicts
         .iter()

@@ -1,10 +1,3 @@
-//! The object checks and the request parsers on crafted input: every prefix of a valid input,
-//! the bounds exercised by the store's `bounds.test.ts` and `numbers.test.ts`, where each error
-//! says the problem is, and each claim of the two modules' docs; and the reading of a request's
-//! whole body and the advertisement, its bytes written out. No git: these run on 32 bits too.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,7 +25,6 @@ const A: ObjectId = ObjectId([0xaa; 20]);
 const B: ObjectId = ObjectId([0xbb; 20]);
 const ZERO_HEX: &str = "0000000000000000000000000000000000000000";
 
-/// A tree of `entries` (mode, name, id) as given, in that order.
 fn tree(entries: &[(&str, &[u8], ObjectId)]) -> Vec<u8> {
     entries
         .iter()
@@ -40,12 +32,10 @@ fn tree(entries: &[(&str, &[u8], ObjectId)]) -> Vec<u8> {
         .collect()
 }
 
-/// A commit with `date` as the author's seconds.
 fn dated(date: &str) -> Vec<u8> {
     format!("tree {A}\nauthor a <a> {date} +0000\ncommitter a <a> 0 +0000\n\nx\n").into_bytes()
 }
 
-/// Lines as `pktline::read` reads them from `lines` encoded, each one a pkt-line, then a flush.
 fn read(lines: &[&[u8]]) -> Vec<u8> {
     let mut buf = Vec::new();
 
@@ -119,7 +109,6 @@ fn a_date_of_16_million_digits_is_out_of_range_and_2_to_the_63_less_1_is_not() {
         check(ObjectType::Commit, &dated(&"9".repeat(16_000_000))),
         Err(FsckError::DateOutOfRange { offset })
     );
-    // Git's date_overflows accepts dates up to 2^63 - 1.
     assert_eq!(
         check(ObjectType::Commit, &dated("9223372036854775807")),
         Ok(())
@@ -281,7 +270,6 @@ fn a_mode_other_than_the_six_is_refused_though_git_only_notes_most() {
 
 #[test]
 fn a_tree_names_each_duplicate_or_disorder_at_the_entry_that_shows_it() {
-    // Each entry is "100644 ", its name, a NUL and 20 bytes: 29 bytes for a name of one byte.
     let file = |name: &'static [u8]| ("100644", name, A);
     let dir = |name: &'static [u8]| ("40000", name, B);
 
@@ -306,7 +294,6 @@ fn a_tree_names_each_duplicate_or_disorder_at_the_entry_that_shows_it() {
         ),
         Err(FsckError::NotSorted { offset: 58 })
     );
-    // A directory sorts as if its name ended in "/": after "a.b", before "a0".
     assert_eq!(
         check(
             ObjectType::Tree,
@@ -405,7 +392,6 @@ fn the_name_checks_read_hfs_and_ntfs_spellings_and_nothing_else() {
         );
     }
 
-    // Git does not look for .gitattributes after a backslash, as it does for the other two.
     assert!(!is_dot_gitattributes(b"a\\.gitattributes"));
 
     for name in [
@@ -466,51 +452,36 @@ fn a_gitmodules_over_1_mib_or_with_a_nul_or_a_bom_is_refused() {
 
 #[test]
 fn a_gitmodules_with_0xff_is_refused_where_either_reading_of_it_is() {
-    // Each case's verdict where git's `char` is signed (0xff is the end of the file, but the
-    // bytes after it are read on), where it is unsigned (0xff is a byte), and the crate's: the
-    // first refusal of the reading of 0xff as a byte, else of the other. fsck_git.rs has git
-    // judge them.
     let cases: [(&[u8], Result<(), FsckError>); 12] = [
-        // A comment, a value, a section's name and the first byte: neither reading refuses.
         (b"#\xff\n", Ok(())),
         (b"[submodule \"x\"]\n\tpath = x\xff\n", Ok(())),
         (b"[submodule \"..\xff\"]\n\tpath = x\n", Ok(())),
         (b"\xff[submodule \"..\"]\n\tpath = x\n", Ok(())),
-        // Signed: `eof` stays set past the 0xff, so a key after it ends at its second byte and a
-        // section header is a line git cannot parse. Unsigned: a value of all of it.
         (b"[submodule \"x\"]\n\tpath = x\xffpath = -x\n", Ok(())),
         (
             b"[submodule \"x\"]\n\tpath = x\xff[submodule \"..\"]\n\tpath = y\n",
             Ok(()),
         ),
-        // Signed: the url ends at 0xff, above its root. Unsigned: a segment `..\xff`.
         (
             b"[submodule \"x\"]\n\turl = https://h/..\xff\n",
             Err(FsckError::SubmoduleUrl { offset: 17 }),
         ),
-        // Signed: the 0xff after a backslash is a line continuation, and the path goes on to
-        // `-x`. Unsigned: an escape git does not know, a line it cannot parse.
         (
             b"[submodule \"x\"]\n\tpath = \\\xff-x\n",
             Err(FsckError::SubmodulePath { offset: 17 }),
         ),
-        // Signed: a CR drops the 0xff after it, and the bad name is read. Unsigned: 0xff
-        // starts a line git cannot parse.
         (
             b"[submodule \"x\"]\n\r\xff\n[submodule \"..\"]\n\tpath = y\n",
             Err(FsckError::SubmoduleName { offset: 19 }),
         ),
-        // Signed: the file ends at 0xff. Unsigned: the bad name is read.
         (
             b"[submodule \"a\"]\n\tpath = x\xff\n[submodule \"..\"]\n\tpath = x\n",
             Err(FsckError::SubmoduleName { offset: 27 }),
         ),
-        // Signed: a quote left open, a line git cannot parse. Unsigned: a path `-x\xff`.
         (
             b"[submodule \"x\"]\n\tpath = \"-x\xff\"\n",
             Err(FsckError::SubmodulePath { offset: 17 }),
         ),
-        // The last byte: both readings refuse.
         (
             b"[submodule \"x\"]\n\tupdate = !x\xff",
             Err(FsckError::SubmoduleUpdate { offset: 17 }),
@@ -531,7 +502,6 @@ fn a_gitmodules_with_0xff_is_refused_where_either_reading_of_it_is() {
 fn a_submodules_name_url_path_and_update_are_checked_saying_where() {
     let refused = |blob: &[u8]| check_special(Special::Gitmodules, blob).unwrap_err();
 
-    // The name is checked at its header, for any key.
     assert_eq!(
         refused(b"[core]\n[submodule \"a/../b\"]\n\tactive\n"),
         FsckError::SubmoduleName { offset: 7 }
@@ -548,7 +518,6 @@ fn a_submodules_name_url_path_and_update_are_checked_saying_where() {
         refused(b"[submodule \"x\"]\n\tUPDATE=!sh\n"),
         FsckError::SubmoduleUpdate { offset: 17 }
     );
-    // A key of another section, or a name with dots but no `..` part, passes.
     assert_eq!(
         check_special(Special::Gitmodules, b"[core]\n\tpath = -x\n"),
         Ok(())
@@ -564,7 +533,6 @@ fn a_submodules_name_url_path_and_update_are_checked_saying_where() {
 
 #[test]
 fn a_vertical_tab_and_a_form_feed_are_not_spaces_to_gits_config_parser() {
-    // git reads the value "\x0b-x", which is no option, and stops at the form feed.
     assert_eq!(
         check_special(Special::Gitmodules, b"[submodule \"x\"]\n\tpath =\x0b-x\n"),
         Ok(())
@@ -627,7 +595,6 @@ fn a_push_is_read_as_git_reads_it() {
             Command {
                 old: None,
                 new: Some(A),
-                // git takes any name here, and refuses a bad one for its ref alone.
                 name: b"refs/heads/a b",
                 capabilities: b"report-status object-format=sha1",
             },
@@ -669,8 +636,6 @@ fn a_push_line_that_is_not_a_command_is_a_protocol_error_naming_it() {
         refused(sha256.as_bytes()),
         Err(RequestError::ObjectFormat { line: 1 })
     );
-    // A delim ends the commands, as git's read_head_info ends them at any packet that is not a
-    // line: the line after it is not read.
     assert_eq!(refused(b"DELIM"), Ok(1));
 
     let unflushed = encode(good.as_bytes()).unwrap();
@@ -730,7 +695,6 @@ fn a_v2_ls_refs_reads_its_arguments_exactly_as_git_does() {
     assert!(!ls.prefixes.matches(b"refs/notes/x"));
     assert!(!ls.prefixes.matches(b"HEAD"));
 
-    // A space at the end makes another argument, which git refuses; JavaScript's trim does not.
     let spaced = read(&[b"command=ls-refs\n", b"DELIM", b"peel \n"]);
 
     assert_eq!(
@@ -819,7 +783,6 @@ fn a_v2_fetch_reads_wants_haves_and_flags() {
     assert_eq!(
         v2(&lines(&buf)),
         Ok(V2::Fetch(Fetch {
-            // git reads the 40 digits of a want and ignores what follows.
             wants: vec![A, B],
             haves: vec![B],
             done: true,
@@ -917,7 +880,6 @@ fn a_v1_fetch_is_refused_where_git_refuses_it() {
     let want = format!("want {A}\n");
     let wants = read(&[want.as_bytes()]);
 
-    // The want is line 0; the negotiation's lines are counted on from it.
     assert_eq!(
         v1(&lines(&wants), &lines(&read(&[b"done \n"]))),
         Err(RequestError::ExpectedHaves { line: 1 })
@@ -930,19 +892,16 @@ fn a_v1_fetch_is_refused_where_git_refuses_it() {
         v1(&lines(&read(&[b"deepen 1\n"])), &lines(FLUSH)),
         Err(RequestError::BadWant { line: 0 })
     );
-    // Haves that end before a flush or done: git's reader dies at the end of the input.
     assert_eq!(
         v1(&lines(&wants), &lines(&have_then_end())),
         Err(RequestError::Unflushed)
     );
-    // With no wants git reads no further: whatever follows is not looked at.
     assert_eq!(
         v1(&lines(FLUSH), &lines(b"0009bogus")).map(|f| f.wants),
         Ok(vec![])
     );
 }
 
-/// A have's line, with no flush after it.
 fn have_then_end() -> Vec<u8> {
     encode(format!("have {B}\n").as_bytes()).unwrap()
 }
@@ -953,7 +912,6 @@ fn a_v1_fetchs_negotiation_lines_are_counted_on_from_its_wants() {
     let two_wants = read(&[want.as_bytes(), want.as_bytes()]);
     let bad_have = read(&[format!("have {B}\n").as_bytes(), b"have x\n"]);
 
-    // The wants are lines 0 and 1, the negotiation's lines 2 and 3.
     assert_eq!(
         v1(&lines(&two_wants), &lines(&bad_have)),
         Err(RequestError::BadHave { line: 3 })
@@ -974,9 +932,7 @@ fn a_delim_or_a_response_end_ends_a_v1_fetchs_wants_and_its_negotiation_as_a_flu
 
     for end in ["D", "0002"] {
         let packet = if end == "D" { "D" } else { "R" };
-        // git answers a delim or 0002 where the wants' flush is, then done, with the pack.
         let wants_then_done = with(&[&want, packet, "done\n"]);
-        // And a have, then one of them, with a NAK.
         let have_then_end = with(&[&want, "F", &have, packet]);
 
         assert_eq!(
@@ -992,7 +948,6 @@ fn a_delim_or_a_response_end_ends_a_v1_fetchs_wants_and_its_negotiation_as_a_flu
     }
 }
 
-/// `lines` as pkt-lines, written out: `F` a flush, `D` a delim, `R` a response end (`0002`).
 fn with(lines: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -1010,7 +965,6 @@ fn with(lines: &[&str]) -> Vec<u8> {
 fn a_v1_fetch_with_no_negotiation_after_its_wants_is_answered_with_nothing_as_git_answers_it() {
     let want = format!("want {A}\n");
     let wants = body(&[&want, "F"]);
-    // The first negotiation packet cut short, at 54: git's peek takes it for the input's end.
     let cut = [&wants[..], b"0009do"].concat();
     let absent = |end, lines, bytes| Body {
         request: V1 {
@@ -1025,10 +979,7 @@ fn a_v1_fetch_with_no_negotiation_after_its_wants_is_answered_with_nothing_as_gi
     };
 
     assert_eq!(read_v1(&wants, ANY), Ok(absent(54, 2, 54)));
-    // The cut packet is counted, as its length said; the input ends at 60.
     assert_eq!(read_v1(&cut, ANY), Ok(absent(60, 3, 63)));
-    // A length of 3 there git refuses ("bad line length 3"), as it refuses a cut packet after
-    // a have.
     assert_eq!(
         read_v1(&[&wants[..], b"0003"].concat(), ANY).map(|b| b.request),
         Err(refused(
@@ -1049,8 +1000,6 @@ fn a_v1_fetch_with_no_negotiation_after_its_wants_is_answered_with_nothing_as_gi
 
 #[test]
 fn a_v1_fetch_whose_wants_end_at_a_response_end_first_reads_nothing_after_it() {
-    // Found by the fuzzer: 0002, then bytes that are no pkt-lines. git ends the wants at the
-    // response end, finds none, and answers nothing (requests_git.rs).
     let buf = [&b"0002"[..], &[0xe3; 68], b"\\]="].concat();
 
     assert_eq!(
@@ -1077,7 +1026,6 @@ fn a_v1_fetch_reads_nothing_after_done() {
     ]
     .concat();
 
-    // The want's 50 bytes and the flush's 4, then done's 9: the 0003 after it is not read.
     assert_eq!(
         read_v1(&buf, ANY).map(|b| (b.request.negotiation, b.end, b.spent)),
         Ok((
@@ -1098,7 +1046,6 @@ fn a_delim_or_a_response_end_ends_a_pushs_commands_and_its_pack_begins_after_it(
     for end in ["D", "R"] {
         let buf = [&with(&[&command, end])[..], b"PACK"].concat();
 
-        // The command's 113 bytes, then the packet's 4: the pack begins at 117.
         assert_eq!(
             read_push(&buf, ANY),
             Ok(Body {
@@ -1146,7 +1093,6 @@ fn a_v2_request_keeps_the_last_object_format_it_names_and_refuses_one_unknown_or
         ls(&["object-format=sha256\n", "object-format=sha1\n"]),
         Ok(())
     );
-    // SHA-256 last: refused once the head is read, so after the line that names no command.
     assert_eq!(
         ls(&["object-format=sha1\n", "object-format=sha256\n"]),
         Err(RequestError::ObjectFormat { line: 2 })
@@ -1155,7 +1101,6 @@ fn a_v2_request_keeps_the_last_object_format_it_names_and_refuses_one_unknown_or
         read(&["object-format=sha256\n", "agent\n"]),
         Err(RequestError::NoCommand)
     );
-    // No value, or a name git does not know, is refused at its line, a later sha1 unread.
     assert_eq!(
         ls(&["object-format\n", "object-format=sha1\n"]),
         Err(RequestError::ObjectFormat { line: 1 })
@@ -1170,8 +1115,6 @@ fn a_v2_request_keeps_the_last_object_format_it_names_and_refuses_one_unknown_or
     );
 }
 
-/// `lines` as `pktline::read` reads them from [`body`] of them, with a flush after them. The
-/// bytes are leaked: a test's lines outlive the call that made them.
 fn lines_of_text(lines: &[&str]) -> Lines<'static> {
     let mut all = lines.to_vec();
 
@@ -1185,11 +1128,8 @@ fn a_v2_request_of_no_packet_or_of_a_first_packet_cut_short_is_the_end_as_a_flus
     let counted = |lines, bytes| Ok((true, Bound { lines, bytes }));
 
     assert_eq!(read(b""), counted(0, 0));
-    // Fewer bytes than a length: no packet, nothing counted.
     assert_eq!(read(b"00"), counted(0, 0));
-    // A packet of 20 bytes, 13 of them there: counted as its length said.
     assert_eq!(read(b"0014command=ls"), counted(1, 20));
-    // A length of 3, or one that is no length, git refuses.
     assert_eq!(
         read(b"0003"),
         Err(refused(BodyError::Pkt(PktError::Truncated { at: 0 }), 1, 4))
@@ -1198,7 +1138,6 @@ fn a_v2_request_of_no_packet_or_of_a_first_packet_cut_short_is_the_end_as_a_flus
         read(b"zzzz"),
         Err(refused(BodyError::Pkt(PktError::BadLength { at: 0 }), 0, 0))
     );
-    // A second packet cut short git refuses, as the end of the input in the middle of a request.
     assert_eq!(
         read(&[&body(&["command=ls-refs\n"])[..], b"0009do"].concat()),
         Err(refused(
@@ -1236,7 +1175,6 @@ fn every_prefix_of_each_request_is_an_error_or_a_request() {
         }
     }
 
-    // A line cut inside its id is refused.
     let cut = Lines {
         lines: vec![Line::Data(&command.as_bytes()[..50])],
         end: 0,
@@ -1297,7 +1235,6 @@ fn an_ls_refs_with_no_arguments_lists_everything() {
     );
 }
 
-/// `lines` as pkt-lines, written out: `F` a flush, `D` a delim.
 fn body(lines: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -1322,7 +1259,6 @@ fn a_push_body_is_its_commands_where_its_pack_begins_and_what_reading_it_counted
 
     buf.extend_from_slice(b"PACK");
 
-    // Lines of 53 and 113 bytes, then the flush's 4: the pack begins at 170.
     assert_eq!(
         read_push(&buf, ANY),
         Ok(Body {
@@ -1342,7 +1278,6 @@ fn a_push_body_is_its_commands_where_its_pack_begins_and_what_reading_it_counted
     assert_eq!(&buf[170..], b"PACK");
 }
 
-/// A refusal of `error` after `lines` lines and `bytes` bytes were counted.
 fn refused(error: BodyError, lines: usize, bytes: usize) -> Refused {
     Refused {
         error,
@@ -1353,7 +1288,6 @@ fn refused(error: BodyError, lines: usize, bytes: usize) -> Refused {
 #[test]
 fn a_body_past_its_bound_says_whether_its_lines_or_its_bytes_crossed_it_and_counts_the_lines_before()
  {
-    // Three lines of 9 bytes, then a flush at 27: 4 lines, 31 bytes.
     let buf = body(&["want\n", "want\n", "want\n", "F"]);
     let bound = |lines, bytes| Bound { lines, bytes };
     let before_the_flush = |error| refused(BodyError::Pkt(error), 3, 27);
@@ -1366,12 +1300,10 @@ fn a_body_past_its_bound_says_whether_its_lines_or_its_bytes_crossed_it_and_coun
         read_push(&buf, bound(4, 30)).map(|b| b.spent),
         Err(before_the_flush(PktError::TooMuch { at: 27 }))
     );
-    // Both crossed at one line: its bytes are counted first.
     assert_eq!(
         read_push(&buf, bound(3, 30)).map(|b| b.spent),
         Err(before_the_flush(PktError::TooMuch { at: 27 }))
     );
-    // Within both, the lines are read, every one counted, and refused for what they ask.
     assert_eq!(
         read_push(&buf, bound(4, 31)).map(|b| b.spent),
         Err(refused(
@@ -1390,7 +1322,6 @@ fn a_refused_body_counts_the_lines_read_before_the_refusal_and_a_line_cut_short_
     let bad = [body(&["command=ls-refs\n"]), b"00zz".to_vec()].concat();
     let long = [body(&["command=ls-refs\n"]), b"fff4".to_vec()].concat();
 
-    // A v2 request refused for what it asks: its 20 bytes, the delim, 10 and the flush.
     assert_eq!(
         v2(&["command=ls-refs\n", "D", "bogus\n", "F"]),
         Err(refused(
@@ -1399,7 +1330,6 @@ fn a_refused_body_counts_the_lines_read_before_the_refusal_and_a_line_cut_short_
             38
         ))
     );
-    // A line of 9 bytes with 2 of them there: counted, as its length said, then refused.
     assert_eq!(
         read_v2(&cut, ANY).map(|b| b.spent),
         Err(refused(
@@ -1408,7 +1338,6 @@ fn a_refused_body_counts_the_lines_read_before_the_refusal_and_a_line_cut_short_
             29
         ))
     );
-    // A length that is not one, or too long for git, is not counted.
     assert_eq!(
         read_v2(&bad, ANY).map(|b| b.spent),
         Err(refused(
@@ -1450,7 +1379,6 @@ fn a_v2_body_is_its_request_and_what_reading_it_counted() {
                 no_progress: false,
             }),
             end: 85,
-            // 18 bytes, the delim's 4, 50, 9 and the flush's 4.
             spent: Bound {
                 lines: 5,
                 bytes: 85,
@@ -1461,8 +1389,6 @@ fn a_v2_body_is_its_request_and_what_reading_it_counted() {
 
 #[test]
 fn a_v1_body_shares_one_bound_between_its_wants_and_its_negotiation() {
-    // 60 bytes and a flush, then a have of 50 bytes at 64 and a flush at 114: 4 lines, 118
-    // bytes. The negotiation is read to its flush.
     let want = format!("want {A} ofs-delta\n");
     let have = format!("have {B}\n");
     let buf = body(&[&want, "F", &have, "F"]);
@@ -1485,7 +1411,6 @@ fn a_v1_body_shares_one_bound_between_its_wants_and_its_negotiation() {
             },
         })
     );
-    // Refused at the negotiation's flush, the wants' two lines and the have counted.
     assert_eq!(
         read(3, 118).map(|b| b.spent),
         Err(refused(
@@ -1506,7 +1431,6 @@ fn a_v1_body_shares_one_bound_between_its_wants_and_its_negotiation() {
 
 #[test]
 fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_flush() {
-    // What follows is not pkt-lines at all: git does not read it, and neither does this.
     let none = [FLUSH, b"zzzz"].concat();
     let unflushed = [
         encode(format!("want {A}\n").as_bytes()).unwrap(),
@@ -1528,7 +1452,6 @@ fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_fl
             spent: Bound { lines: 1, bytes: 4 },
         })
     );
-    // The want's line is read, then "zzzz" as a length: a bad one, before any flush.
     assert_eq!(
         read_v1(&unflushed, ANY).map(|b| b.spent),
         Err(refused(
@@ -1541,7 +1464,6 @@ fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_fl
         read_v1(&unflushed[..50], ANY).map(|b| b.spent),
         Err(refused(BodyError::Request(RequestError::Unflushed), 1, 50))
     );
-    // After a want and its flush, at 54, the same bytes are read, and refused.
     assert_eq!(
         read_v1(
             &[&body(&[&format!("want {A}\n"), "F"]), &b"zzzz"[..]].concat(),
@@ -1560,9 +1482,7 @@ fn a_v1_body_reads_no_negotiation_after_no_wants_or_after_wants_without_their_fl
 fn a_ref_name_that_is_not_utf8_has_no_text_and_one_that_is_is_itself() {
     assert_eq!(ref_name_str(b"refs/heads/\xc3\xa9"), Some("refs/heads/é"));
     assert_eq!(ref_name_str(b"refs/heads/\xff"), None);
-    // A lone half of a UTF-16 surrogate pair, as a lossy encoder would write it.
     assert_eq!(ref_name_str(b"refs/heads/\xed\xa0\x80"), None);
-    // valid_ref_name, git's check, takes what ref_name_str refuses: grove is stricter.
     assert!(valid_ref_name(b"refs/heads/\xff", false));
 }
 
@@ -1574,7 +1494,6 @@ const MAIN: Head<'static> = Head {
     id: Some(A),
 };
 
-/// main at A and an annotated tag v1, B, of A.
 const REFS: [AdvertisedRef<'static>; 2] = [
     AdvertisedRef {
         name: b"refs/heads/main",
@@ -1676,7 +1595,6 @@ fn under_v2_a_fetch_is_advertised_its_capabilities_alone() {
 
 #[test]
 fn a_ref_too_long_for_a_pkt_line_is_too_long_to_advertise() {
-    // 65,516 bytes hold the id, a space, the name and a newline: a name of 65,474 fits.
     let fits = vec![b'a'; 65474];
     let over = vec![b'a'; 65475];
     let one = |name: &[u8]| {
@@ -1700,10 +1618,7 @@ fn a_ref_too_long_for_a_pkt_line_is_too_long_to_advertise() {
     assert_eq!(one(&over), Err(PktError::TooLong { len: 65517 }));
 }
 
-/// The capabilities an advertisement names, each with its value if it has one: under v2 a line
-/// each after `version 2`, otherwise those after the first line's NUL.
 fn capabilities(advertisement: &str) -> Vec<(String, Option<String>)> {
-    // After the service's line and its flush.
     let service = pktline::read(advertisement.as_bytes(), 0, ANY).unwrap();
     let lines = pktline::read(advertisement.as_bytes(), service.end, ANY).unwrap();
     let texts: Vec<&str> = lines
@@ -1728,8 +1643,6 @@ fn capabilities(advertisement: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// The names of what `capabilities` advertise: each capability's, and under v2 each feature its
-/// value lists (`fetch=shallow filter` advertises `shallow` and `filter`).
 fn advertised_names(capabilities: &[(String, Option<String>)], v2: bool) -> Vec<String> {
     let mut names = Vec::new();
 
@@ -1756,7 +1669,6 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
             )
         })
     };
-    // Whether each command deletes its ref.
     let push_reads = |command: &str| {
         read_push(&body(&[command, "F"]), ANY).map(|b| {
             b.request
@@ -1771,8 +1683,6 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
     let want = format!("want {A}\n");
     let mut taken = Vec::new();
 
-    // What a client sends for each capability it is advertised, and for each feature a v2
-    // capability's value lists, read by the parser for it.
     for (c, value) in capabilities(&fetch_v2) {
         let features: Vec<&str> = value
             .as_deref()
@@ -1841,7 +1751,6 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
             "ofs-delta" => v1_reads(&c).map(|f| f.1),
             "no-progress" => v1_reads(&c).map(|f| f.2),
             "agent" => v1_reads("agent=git/2.50.1").map(|f| f.2),
-            // What HEAD is, for the client to know: it sends nothing back.
             "symref" => Ok(value.is_some()),
             other => panic!("v0 advertises {other}, which this test sends nothing for"),
         };
@@ -1867,9 +1776,6 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
     assert!(taken.iter().all(|(_, read)| *read), "{taken:?}");
     assert_eq!(taken.len(), 14);
 
-    // What the parsers refuse because grove does not advertise it, and what a client sends only
-    // if it is advertised (`atomic`, and `push-options`, whose options would be read as the
-    // pack), never advertised.
     let refused = [
         (
             "deepen",
@@ -1954,8 +1860,6 @@ fn every_capability_advertised_is_one_the_parsers_take_and_none_they_refuse_on_p
 
 #[test]
 fn a_trees_check_within_a_room_refuses_names_past_it_before_it_holds_them() {
-    // The file `a`, then `a.0`, `a.1` and `a.2`: from `a.0` on, a name for each entry may be
-    // kept, three, 16 bytes each on 64 bits (8 on 32).
     let room = 3 * size_of::<&[u8]>();
     let names = tree(&[
         ("100644", b"a", A),
@@ -1963,7 +1867,6 @@ fn a_trees_check_within_a_room_refuses_names_past_it_before_it_holds_them() {
         ("100644", b"a.1", A),
         ("100644", b"a.2", A),
     ]);
-    // A problem before any name is kept comes first.
     let bad = tree(&[("100645", b"a", A), ("100644", b"a.0", A)]);
 
     assert_eq!(

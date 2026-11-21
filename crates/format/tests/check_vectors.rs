@@ -1,14 +1,3 @@
-//! Frozen regression vectors on objects, special files, names and ref names.
-//!
-//! `check-vectors.bin` is a frozen fixture originally recorded from the former TypeScript format
-//! layer: every case of `fsck.test.ts`, `names.test.ts` and `numbers.test.ts`, seeded mutations
-//! of them, the cases where the crate follows git rather than the former TypeScript ([`DIFFERS`]),
-//! and a `.gitmodules` with 0xff where the crate's two readings give the recorded verdict. Each
-//! case is a name, a kind, the bytes and the recorded answer, each string after its length as 4
-//! bytes, lowest first. It needs no git, so it runs on 32 bits too.
-
-// Tests may unwrap, panic, index, add, cast, assert, print and copy: a failure is the test failing. clippy.toml
-// allows the first three in test functions only, not in the helpers beside them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,29 +17,22 @@ use grove_format::request::valid_ref_name;
 
 const CASES: &[u8] = include_bytes!("check-vectors.bin");
 
-/// The cases where git differed from the recorded answer, with the crate's expected result
-/// (empty for no problem).
 const DIFFERS: &[(&str, &str)] = &[
-    // git's date_overflows allows up to 2^63 - 1; the recorded result refused 2^63 - 1 itself.
     ("a date of 9223372036854775807 (19 digits)", ""),
-    // git's isspace is not ASCII's: a vertical tab or a form feed is any other byte.
     (
         "git differs: a vertical tab before a path that is an option",
         "",
     ),
     ("git differs: a form feed before a section header", ""),
-    // git's url_decode leaves what is before the first colon as it is.
     (
         "git differs: an escaped newline before a relative url's colon",
         "",
     ),
-    // git's url_normalize allows a file:// URL without a host.
     (
         "git differs: an http:: url of a file:// url without a host",
         "",
     ),
     ("git differs: an http:: url of file:// alone", ""),
-    // git looks for a newline in the URL normalized, which drops a segment a .. removes.
     (
         "git differs: an escaped newline in a segment a .. removes",
         "",
@@ -59,10 +41,7 @@ const DIFFERS: &[(&str, &str)] = &[
         "git differs: an escaped newline in the last segment but a .. that removes it",
         "",
     ),
-    // git's receive-pack refuses to make a ref of one part under refs/ ("funny refname").
     ("the ref refs/x (6 bytes)", ""),
-    // Where git reads through a signed char, 0xff is the end of the file but for the bytes
-    // after it, which are read on: the crate refuses what that reading or the other refuses.
     (
         "git differs: 0xff after a url going above its root",
         "disallowed submodule url",
@@ -89,7 +68,6 @@ const DIFFERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Problems whose recorded descriptions appended the bytes at fault after a space or colon.
 const NAMES_THE_BYTES: &[&str] = &[
     "fsck.bad_mode",
     "fsck.bad_entry_name",
@@ -100,7 +78,6 @@ const NAMES_THE_BYTES: &[&str] = &[
     "fsck.submodule_update",
 ];
 
-/// Splits the next length-prefixed byte string off the front of `rest`.
 fn sized<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
     let (length, after) = rest.split_at(4);
     let length = u32::from_le_bytes(length.try_into().unwrap()) as usize;
@@ -111,7 +88,6 @@ fn sized<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
     bytes
 }
 
-/// One case of the file.
 struct Case<'a> {
     what: &'a str,
     kind: u8,
@@ -143,8 +119,6 @@ fn cases() -> Vec<Case<'static>> {
     all
 }
 
-/// The crate's verdict on a case: the problem, if any, and for names and ref names the answer
-/// written as the script writes it.
 fn verdict(c: &Case<'_>) -> Result<Option<FsckError>, String> {
     let object = |kind| check(kind, c.bytes).err();
 
@@ -168,7 +142,6 @@ fn verdict(c: &Case<'_>) -> Result<Option<FsckError>, String> {
 
             return Err(read.join(" "));
         }
-        // The fixture records the validity of names for refs a push creates or moves.
         6 => {
             return Err(if valid_ref_name(c.bytes, false) {
                 "valid"
@@ -181,7 +154,6 @@ fn verdict(c: &Case<'_>) -> Result<Option<FsckError>, String> {
     })
 }
 
-/// Checks the crate's answer against the recorded text, excluding any appended input.
 fn agrees(ours: &Result<Option<FsckError>, String>, theirs: &[u8]) -> bool {
     match ours {
         Err(answer) => answer.as_bytes() == theirs,
@@ -196,7 +168,6 @@ fn agrees(ours: &Result<Option<FsckError>, String>, theirs: &[u8]) -> bool {
     }
 }
 
-/// The crate's answer as the script would write it.
 fn written(ours: &Result<Option<FsckError>, String>) -> String {
     match ours {
         Err(answer) => answer.clone(),

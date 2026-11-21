@@ -1,18 +1,11 @@
-//! For include-tag, follow annotated tag chains up to `MAX_PEEL` levels. Send tags whose
-//! chains end at a sent object. Skip unreadable target lines because they prove no chain.
-//! Its levels and its tags are ids, not ranks: what they name is handed out next, and the ids
-//! of a rank are not kept once history is walked.
-
 use super::table::{CHAIN_LINK, Rank, SENT, TAG_REF};
 use super::{Phase, Select};
 use crate::object::{self, ObjectId};
 use crate::walk::WalkError;
 
-/// The most levels of tags of tags read, as `MAX_PEEL` in `packages/store/src/files.ts`.
 const MAX_PEEL: usize = 100;
 
 impl Select {
-    /// Takes a page of the tag refs' ids: the first level, each once.
     pub(super) fn take_tips(&mut self, ids: &[ObjectId], last: bool) -> Result<(), WalkError> {
         self.graph.meet(ids)?;
         self.graph.count(ids.len())?;
@@ -36,8 +29,6 @@ impl Select {
         Ok(())
     }
 
-    /// Reads a tag of a level: the first time, it is a link of a chain, and what it names goes
-    /// into the next level.
     pub(super) fn read_followed(
         &mut self,
         id: ObjectId,
@@ -61,8 +52,6 @@ impl Select {
         self.graph.count(1)
     }
 
-    /// A level is read: the next is what it names that is not a tag read, each once, unless
-    /// `MAX_PEEL` levels are read. Then the choice is made.
     pub(super) fn next_tags(&mut self) -> Result<(), WalkError> {
         self.tag_levels = self
             .tag_levels
@@ -82,9 +71,6 @@ impl Select {
         Ok(())
     }
 
-    /// Sends each tag read, in the order read, whose chain ends at an object sent, and that is
-    /// not sent itself. Only a tag is sent here, and a chain ends only at what is not a tag
-    /// read, so a tag sent here changes no later tag's choice.
     fn finish_tags(&mut self) -> Result<(), WalkError> {
         for at in 0..self.tagged.len() {
             let tag = *self
@@ -105,8 +91,6 @@ impl Select {
         self.finish()
     }
 
-    /// Where the chain of `tag` ends: the first object that is not a tag read; none past
-    /// `MAX_PEEL` links.
     fn peeled(&mut self, tag: ObjectId) -> Result<Option<ObjectId>, WalkError> {
         let mut at = tag;
 

@@ -1,17 +1,3 @@
-//! Whether git takes a URL as a submodule's: git v2.50.0's `check_submodule_url`
-//! (`submodule-config.c`), and the failures of `url_normalize_1` (`urlmatch.c`), for which
-//! git refuses a URL it would hand to curl.
-//!
-//! git refuses a URL that starts with `-` (an option to whatever runs it); a relative URL or a
-//! `git://` URL that decodes to one with a newline, or whose `../` climb out to a host or a
-//! scheme; and an `http`, `https`, `ftp` or `ftps` URL that does not normalize (a bad scheme,
-//! escape, host or port, a missing host where the scheme is not `file`, or a `..` above the
-//! root) or whose normalized form decodes to one with a newline. Normalizing drops a path
-//! segment a `..` removes, and a newline with it: `https://h/a%0a/../x` is taken.
-//!
-//! Everything here reads the bytes in place: nothing is decoded or normalized into a copy.
-
-/// Whether git's fsck takes `url`, a submodule's `url` value.
 pub(super) fn good_url(url: &[u8]) -> bool {
     if url.first() == Some(&b'-') {
         return false;
@@ -30,8 +16,6 @@ pub(super) fn good_url(url: &[u8]) -> bool {
     curl_url(url).is_none_or(normalizes_without_newline)
 }
 
-/// Whether `url` starts with `./` or `../`, either slash: git checks relative URLs alike on
-/// every platform.
 fn relative(url: &[u8]) -> bool {
     matches!(
         url,
@@ -47,13 +31,10 @@ fn decodes_to_newline(url: &[u8]) -> bool {
     url.contains(&b'\n') || newline_escape(url, decoded_from)
 }
 
-/// Whether a part of a URL to normalize holds a newline once normalized and decoded: a newline
-/// byte, which normalizing escapes as `%0A`, or a `%0a` escape, which it keeps.
 fn has_newline(part: &[u8]) -> bool {
     part.contains(&b'\n') || newline_escape(part, 0)
 }
 
-/// Whether `url` has a `%0a` escape, of either case, starting at `from` or later.
 fn newline_escape(url: &[u8], from: usize) -> bool {
     url.get(from..)
         .unwrap_or_default()
@@ -61,8 +42,6 @@ fn newline_escape(url: &[u8], from: usize) -> bool {
         .any(|w| matches!(w, [b'%', b'0', b'a' | b'A']))
 }
 
-/// git's `count_leading_dotdots`: whether `url` climbs (has a `../` among its leading `./` and
-/// `../`), and what follows them. The rest borrows from `url`.
 fn leading_dots(mut url: &[u8]) -> (bool, &[u8]) {
     let mut climbs = false;
 
@@ -92,8 +71,6 @@ fn curl_url(url: &[u8]) -> Option<&[u8]> {
         .then_some(url)
 }
 
-/// Whether every `%` in `part` has two hex digits after it, as `append_normalized_escapes`
-/// requires.
 fn escapes_ok(part: &[u8]) -> bool {
     part.iter().enumerate().all(|(i, &c)| {
         c != b'%'
@@ -104,8 +81,6 @@ fn escapes_ok(part: &[u8]) -> bool {
     })
 }
 
-/// A path segment as normalization reads it: `Some(1)` for `.` and `Some(2)` for `..`, each
-/// dot written as itself or escaped (`%2e`), which normalizing decodes; `None` for anything else.
 fn dots(mut segment: &[u8]) -> Option<u8> {
     let mut count = 0u8;
 
@@ -120,11 +95,8 @@ fn dots(mut segment: &[u8]) -> Option<u8> {
     Some(count)
 }
 
-/// The port after a host's colon is as git takes it: empty, the scheme's own (80 for http, 443
-/// for https), or a number from 1 to 65,535, leading zeros aside.
 fn port_ok(scheme: &[u8], port: &[u8]) -> bool {
     let significant = port.iter().position(|&c| c != b'0');
-    // All zeros is a port of 0; no digits at all is the scheme's own.
     let digits = match significant {
         Some(start) => port.get(start..).unwrap_or_default(),
         None if port.is_empty() => return true,
@@ -137,7 +109,6 @@ fn port_ok(scheme: &[u8], port: &[u8]) -> bool {
         return true;
     }
 
-    // Five digits at most, so the number fits; a byte that is no digit is no port.
     let number = digits.iter().try_fold(0u32, |n, &d| {
         n.checked_mul(10)?.checked_add(char::from(d).to_digit(10)?)
     });
@@ -145,11 +116,6 @@ fn port_ok(scheme: &[u8], port: &[u8]) -> bool {
     digits.len() <= 5 && number.is_some_and(|n| (1..=65535).contains(&n))
 }
 
-/// Whether git's `url_normalize` takes `url` and what it makes decodes to no newline: a scheme
-/// and `://`, escapes that are two hex digits in the user and the path, a host of the
-/// characters git allows (or none, for `file`, which then has no port), a port it takes, no
-/// `..` that climbs above the root, and no newline in the user, a path segment the
-/// normalization keeps, or the query.
 fn normalizes_without_newline(url: &[u8]) -> bool {
     let scheme_len = url
         .iter()
@@ -166,7 +132,6 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
 
     let delimiter = |c: &u8| b"/?#".contains(c);
     let slash = rest.iter().position(delimiter).unwrap_or(rest.len());
-    // The user and password, if any, end at the first `@` before the path.
     let rest = match rest.iter().position(|&c| c == b'@') {
         Some(at) if at < slash => {
             let (user, from_at) = rest.split_at(at);
@@ -180,14 +145,12 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
         Some(_) | None => rest,
     };
     let (host_port, tail) = rest.split_at(rest.iter().position(delimiter).unwrap_or(rest.len()));
-    // git reads the host as missing if a colon or the path starts it. Only `file` may lack one.
     let no_host = host_port.first().is_none_or(|&c| c == b':');
 
     if no_host && !scheme.eq_ignore_ascii_case(b"file") {
         return false;
     }
 
-    // The port's colon is the last one after any IPv6 literal's `]`.
     let colon = host_port.iter().rposition(|&c| c == b':');
     let bracket = host_port.iter().rposition(|&c| c == b']');
     let (host, port) = match colon {
@@ -206,7 +169,6 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
         return false;
     }
 
-    // A `file` URL without a host may have an empty port and no other.
     if port.is_some_and(|port| !port_ok(scheme, port) || (no_host && !port.is_empty())) {
         return false;
     }
@@ -216,10 +178,6 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
             .position(|&c| c == b'?' || c == b'#')
             .unwrap_or(tail.len()),
     );
-    // Only whether the path is at its root, and whether a segment it keeps holds a newline,
-    // matter: so a level is counted, not kept, and of the segments with a newline only the
-    // lowest level one is at. A `..` that goes back to that level or above removes it and every
-    // segment with a newline after it.
     let mut depth = 0usize;
     let mut newline_at: Option<usize> = None;
 

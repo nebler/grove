@@ -1,42 +1,3 @@
-//! Checks that a ref's new target reaches a complete, well-formed graph before the ref moves
-//! (grove's first invariant in `docs/design.md`).
-//!
-//! The roots of one call share a graph so each object only needs one check. The walk follows
-//! each object's names with their required types. It stops at published objects because an
-//! earlier ref move proved them whole. It checks each blob named `.gitmodules` or
-//! `.gitattributes` once per name, even if that blob is already published. A tree's special
-//! file problem takes precedence over problems below the tree.
-//!
-//! The driver calls [`Check::root`] for each proposed move. It gives a required type of
-//! [`ObjectType::Commit`] for branches. With a step size of one it can answer cached push
-//! objects at once, depth first and last name first. At [`CheckStep::Wait`] it looks up
-//! the remaining ids in batches. It charges each body before handing it in. When the meter
-//! runs out, [`Check::forget`] drops the graph so the next root starts fresh.
-//!
-//! The driver answers published objects with [`Found::Whole`], quarantined blobs with
-//! [`Found::Unread`], other quarantined objects with an inflated [`Found::Body`], and absent
-//! objects with [`Found::Missing`]. An unread commit, tree or tag or a [`Found::Spent`] answer
-//! fails the check with [`WalkError::Partial`].
-//!
-//! At [`CheckStep::Special`] the driver answers each requested file with its cached verdict
-//! or the blob's bytes. Missing or wrongly typed objects are refused by the graph check.
-//! At [`CheckStep::Settled`] a refusal names the first problem in order, starting with the
-//! root's required type, then each object's own checks and the names it holds.
-//!
-//! A whole root publishes [`Check::checked`] and indexes [`Check::parents`] in the ref
-//! transaction. Those objects are listed depth first, last name first, once across all roots.
-//! [`Check::reached`] also includes the root and named boundary objects, which lets the
-//! driver tell whether a ref moved away from its old target and may need garbage collection.
-//!
-//! The walk charges ids, nodes, edges, queues, index rows and verdicts to
-//! [`Limits::max_bytes`]. The object check uses the remaining room for its scratch space.
-//! The caller owns the bytes it hands in. Checking a special file needs at most 1 MiB of
-//! additional scratch for a config value. The graph's retained size is [`Check::bytes`].
-//!
-//! Shared ancestors are safe. A cycle means an object was found below itself while settling,
-//! so the check fails with [`WalkError::Cycle`]. An error that breaks the check leaves no
-//! usable verdict. The driver makes a fresh check for the remaining roots.
-
 use super::names::{self, Name};
 use super::{Found, IdMap, Limits, Read, Scope, WalkError};
 use crate::fsck::{self, FsckError, Special, SpecialFile};
@@ -44,143 +5,95 @@ use crate::object::{ObjectId, ObjectType};
 use crate::{Blame, CodedError};
 use std::fmt;
 
-/// The check of the roots of one call: the graph they reach and the verdicts on it. It owns
-/// everything it holds; a body handed in is read during the call and not kept.
 pub struct Check {
     limits: Limits,
     phase: Phase,
-    /// Every id met, numbered in the order met: the number is the place of its node.
     ids: IdMap,
     nodes: Vec<Node>,
-    /// Every name read, each object's in one stretch, in the order the object holds them.
     edges: Vec<Edge>,
-    /// Each problem found where it starts; a verdict is a place here.
     refusals: Vec<Stored>,
-    /// The nodes to hand out, the last pushed first; a node pushed again is handed out from
-    /// its later place so a repeat cannot cause another lookup.
     stack: Vec<NodeIndex>,
-    /// What the last step handed out.
     handed: Vec<ObjectId>,
-    /// Handed out and not answered.
     unanswered: usize,
-    /// The root being walked, or the last settled.
     root: Root,
-    /// The first node met by this root's walk: it and those after it are settled when the walk
-    /// ends. Earlier nodes already have verdicts.
     first_node_of_root: usize,
-    /// What the last body named, and their ids.
     names: Vec<Name>,
     named_ids: Vec<ObjectId>,
     frames: Vec<Frame>,
-    /// The blobs this root's walk found named as special files, each once with the names it
-    /// has, in the order first found: a node's `special` is its place here.
     specials: Vec<SpecialBlob>,
-    /// Each special file of each tree this walk read, in the order read and named.
     in_trees: Vec<InTree>,
-    /// The special files handed out, and how many of them are not answered.
     specials_asked: Vec<SpecialFile>,
     specials_unanswered: usize,
-    /// The text of each verdict the store kept and handed in.
     kept_texts: Vec<u8>,
-    /// What the last root settled whole takes out of quarantine, in the order found.
     checked: Vec<ObjectId>,
-    /// Commit and parent node pairs for the last whole root. A root commit pairs with itself.
     parents: Vec<ParentRow>,
-    /// How many roots were settled whole: each marks what it reached with its number.
     whole_roots: u32,
     work: u64,
 }
 
-/// Where a check is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// No root yet, or forgotten.
     Idle,
-    /// A root's walk: ids handed out and answers taken.
     Walking,
-    /// The walk is over, and its special files are handed out.
     Specials,
-    /// The root is settled.
     Settled(Outcome),
-    /// A call failed: nothing more is done.
     Broken,
 }
 
-/// A root's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Whole,
     Refused(RefusalIndex),
 }
 
-/// The root being walked: its node, and the type its ref must name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Root {
     node: NodeIndex,
     must_be: Option<ObjectType>,
 }
 
-/// An object met: 44 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Node {
     id: ObjectId,
     state: State,
     judged: PackedJudged,
-    /// Its names: `count` of them in `edges` from `first`.
     first: u32,
     count: u32,
-    /// The number of the last root settled whole that reached it; 0 for none.
     reached_by: u32,
-    /// Its place among the walk's special files, where that place holds it.
     special: SpecialIndex,
 }
 
-/// A node's place in `nodes`, which is also its id's place in the walk's [`IdMap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct NodeIndex(u32);
 
-/// A problem's place in `refusals`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RefusalIndex(u32);
 
-/// A blob's place in `specials`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SpecialIndex(u32);
 
-/// A row of the parents index: a commit and one of its parents, or for a root commit the
-/// commit twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ParentRow {
     commit: NodeIndex,
     parent: NodeIndex,
 }
 
-/// What the walk knows of an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Met, not handed out yet.
     Queued,
-    /// Handed out, not answered.
     Out,
-    /// The caller has no such object.
     Missing,
-    /// There, of `kind`; in quarantine until a root settled whole takes it out.
     Found { kind: ObjectType, quarantined: bool },
 }
 
-/// Whether an object and what is below it are whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Judged {
-    /// Not known yet.
     Unsettled,
-    /// Being settled: what is below it is being looked at.
     Open,
     Whole,
     Refused(RefusalIndex),
 }
 
-/// [`Judged`] in four bytes, where the enum takes eight: 0 to 2 for the verdicts with no place,
-/// and a refusal's place plus 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PackedJudged(u32);
 
@@ -203,7 +116,6 @@ impl PackedJudged {
         }
     }
 
-    /// Packs `judged`; a refusal's place too large to pack is past the walk's limit (`max`).
     fn new(judged: Judged, max: usize) -> Result<Self, WalkError> {
         match judged {
             Judged::Unsettled => Ok(Self::UNSETTLED),
@@ -217,21 +129,14 @@ impl PackedJudged {
     }
 }
 
-/// A name: the object named, and the type the name says it is, in four bytes: the node's place
-/// in the low 30 bits, the type in the top two. A push names an object once for each name, so
-/// this is most of what a check holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Edge(u32);
 
-/// Where an edge's type starts: the bits below it hold the node.
 const EDGE_KIND_SHIFT: u32 = 30;
 
-/// The most nodes an edge can name: 2^30, at 44 bytes a node 44 GiB, past any limit a host sets.
 const EDGE_NODES: u32 = 1 << EDGE_KIND_SHIFT;
 
 impl Edge {
-    /// The name of the node `node` as `named_as`; a node past [`EDGE_NODES`] is past the walk's
-    /// limit (`max`).
     fn new(
         NodeIndex(node): NodeIndex,
         named_as: ObjectType,
@@ -265,40 +170,32 @@ impl Edge {
     }
 }
 
-/// An object being settled, and how far through its names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Frame {
     node: NodeIndex,
     next_name: u32,
 }
 
-/// A blob named as a special file, and each name it has, in the order first found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SpecialBlob {
     node: NodeIndex,
     names: [Option<SpecialName>; 2],
 }
 
-/// A blob's special name, and what is known of it as that file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SpecialName {
     kind: Special,
     said: Said,
 }
 
-/// What is known of a blob as a special file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Said {
-    /// Found, not handed out.
     Met,
-    /// Handed out, not answered.
     Out,
     Whole,
     Refused(RefusalIndex),
 }
 
-/// A special file a tree names: the tree, the blob's place among the special files, and the
-/// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InTree {
     tree: NodeIndex,
@@ -306,7 +203,6 @@ struct InTree {
     kind: Special,
 }
 
-/// A problem where it starts, as the walk keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stored {
     Missing {
@@ -330,87 +226,54 @@ enum Stored {
     },
 }
 
-/// A special file's problem: found here, or kept by the store, whose text is `len` bytes of
-/// `texts` from `start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredProblem {
     Found(FsckError),
     Kept { start: usize, len: usize },
 }
 
-/// What a step needs next. It borrows from the check until it is next called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStep<'a> {
-    /// Ids to look up, each to be answered once with [`Check::answer`].
     Look(&'a [ObjectId]),
-    /// Every id the walk can hand out now is out: it can go no further until more are
-    /// answered.
     Wait,
-    /// The blobs the walk's trees name as special files, each with a name it has (a blob may
-    /// come twice, once for each), to be answered once each with [`Check::special`].
     Special(&'a [SpecialFile]),
-    /// The root is settled: whole, or refused for the first problem below it. Every step
-    /// says the same until the next root.
     Settled(Result<(), Refusal<'a>>),
 }
 
-/// The caller's answer for a special file handed out. It borrows the verdict or the bytes for
-/// the call alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialFound<'a> {
-    /// The verdict the store keeps for this blob as this file: `None` for no problem, or the
-    /// problem's text as it was kept.
     Kept(Option<&'a str>),
-    /// The blob's bytes, to be checked as this file: the store keeps no verdict on it.
     Body(&'a [u8]),
 }
 
-/// A special answer as the walk takes it: a verdict kept, or what git's check of the bytes
-/// found. It borrows a kept verdict's text for the call alone.
 enum Answer<'a> {
     Kept(Option<&'a str>),
     Checked(Result<(), FsckError>),
 }
 
-/// What the store is to keep after a special file's answer ([`Check::special`]). Three cases
-/// with three shapes, so that a driver that writes a row for every answer cannot write "no
-/// problem" over a problem it kept: the class of bug that let a bad `.gitmodules` pushed in two
-/// steps land unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
-    /// The answer was the verdict the store keeps ([`SpecialFound::Kept`]): nothing new, and
-    /// the row is left as it is.
     Nothing,
-    /// The bytes were checked and git's check finds no problem: keep "no problem".
     NoProblem,
-    /// The bytes were checked and have this problem: keep it, as its text (`Display`).
     Problem(FsckError),
 }
 
-/// The first problem in name order, displayed to the pusher. A cached verdict borrows its
-/// text from the check (`'a`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal<'a> {
-    /// The object `id`, named as `named_as` (as anything, for a root that may be any type), is
-    /// not there: `missing commit <id>`, `missing object <id>`.
     Missing {
         id: ObjectId,
         named_as: Option<ObjectType>,
     },
-    /// The object `id` is a `is`, and is named as a `named_as`: `<id> is a tree, not a commit`.
     WrongType {
         id: ObjectId,
         is: ObjectType,
         named_as: ObjectType,
     },
-    /// The object `id`, a `kind`, fails git's check: `tree <id>: <error>`.
     Malformed {
         id: ObjectId,
         kind: ObjectType,
         error: FsckError,
     },
-    /// The blob `blob`, which a tree names as the special file `kind`, says what git refuses:
-    /// `blob <id>: <problem>`.
     Special {
         blob: ObjectId,
         kind: Special,
@@ -418,12 +281,9 @@ pub enum Refusal<'a> {
     },
 }
 
-/// What is wrong with a special file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem<'a> {
-    /// Found now, by [`fsck::check_special`].
     Found(FsckError),
-    /// Kept by the store from an earlier check, as its text.
     Kept(&'a str),
 }
 
@@ -453,7 +313,6 @@ impl fmt::Display for Refusal<'_> {
     }
 }
 
-/// What a step does next, before it borrows from the check.
 enum Next {
     Look,
     Wait,
@@ -461,7 +320,6 @@ enum Next {
     Settled,
 }
 
-/// The type a body is read as.
 fn type_of(read: Read) -> ObjectType {
     match read {
         Read::Commit => ObjectType::Commit,
@@ -470,7 +328,6 @@ fn type_of(read: Read) -> ObjectType {
     }
 }
 
-/// A place in a vector, as the walk keeps it.
 fn place(n: usize, max: usize) -> Result<u32, WalkError> {
     u32::try_from(n).map_err(|_| WalkError::TooLarge { max })
 }
@@ -502,8 +359,6 @@ fn special_mut(
     specials.get_mut(usize::try_from(i).ok()?)
 }
 
-/// What is wrong with naming `named` as `named_as` (as anything, where `None`): it is missing,
-/// or of another type.
 fn name_problem(named: &Node, named_as: Option<ObjectType>) -> Result<Option<Stored>, WalkError> {
     match (named.state, named_as) {
         (State::Missing, _) => Ok(Some(Stored::Missing {
@@ -523,8 +378,6 @@ fn name_problem(named: &Node, named_as: Option<ObjectType>) -> Result<Option<Sto
 }
 
 impl Check {
-    /// A check that holds, between calls, at most `limits.max_bytes` bytes of its own (see
-    /// [`Limits`]).
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
@@ -556,13 +409,6 @@ impl Check {
         }
     }
 
-    /// Hands in the next root: a ref's new target `id`, which must be a `must_be` where that is
-    /// given. What earlier roots met is kept, and not walked again.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::RootOpen`] while the last root is not settled; [`WalkError::TooLarge`] or
-    /// [`WalkError::OutOfMemory`] if the root cannot be held. Any error breaks the check.
     pub fn root(&mut self, id: ObjectId, must_be: Option<ObjectType>) -> Result<(), WalkError> {
         let taken = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
@@ -573,14 +419,6 @@ impl Check {
         self.broken_by(taken)
     }
 
-    /// What the walk needs next: at most `max_ids` ids to look up (at least one), to wait for
-    /// answers, or the root's verdict.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::NoRoot`] before the first root, or after [`Check::forget`];
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if what it must hold to hand out
-    /// ids or to settle cannot be held. Any error breaks the check.
     pub fn step(&mut self, max_ids: usize) -> Result<CheckStep<'_>, WalkError> {
         let next = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
@@ -594,8 +432,6 @@ impl Check {
             Next::Wait => Ok(CheckStep::Wait),
             Next::Special => Ok(CheckStep::Special(&self.specials_asked)),
             Next::Settled => {
-                // Tried once to break the check on an error, then again to borrow the verdict
-                // for the caller: it gives the same both times.
                 let readable = self.verdict().map(|_| ());
 
                 self.broken_by(readable)?;
@@ -604,17 +440,6 @@ impl Check {
         }
     }
 
-    /// Takes the caller's answer for `id`, one the walk handed out. A body is checked and read
-    /// now: the objects it names are met, and those not met before are handed out later.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unasked`] for an id not handed out, or answered already;
-    /// [`WalkError::Partial`] for [`Found::Spent`] or an unread commit, tree or tag;
-    /// [`WalkError::Unchecked`] where the object's check could not be made (no memory for it);
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if what it names cannot be held.
-    /// A body git's check refuses is no error: it refuses what reaches it. Any error breaks
-    /// the check.
     pub fn answer(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         let taken = match self.phase {
             Phase::Broken => return Err(WalkError::Broken),
@@ -626,17 +451,6 @@ impl Check {
         self.broken_by(taken)
     }
 
-    /// Takes the caller's answer for the blob `id` as the special file `kind`, one the step
-    /// handed out: the verdict the store keeps, or the bytes to check. Returns what the store is
-    /// to keep ([`Keep`]): nothing for a verdict kept; for bytes checked now, no problem or the
-    /// problem found.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unasked`] for a blob and name not handed out, or answered already;
-    /// [`WalkError::Unchecked`] where the blob's check could not be made (no memory for it);
-    /// [`WalkError::TooLarge`] or [`WalkError::OutOfMemory`] if a kept verdict cannot be held.
-    /// A blob git's check refuses is no error. Any error breaks the check.
     pub fn special(
         &mut self,
         id: ObjectId,
@@ -652,12 +466,6 @@ impl Check {
         self.broken_by(taken)
     }
 
-    /// The special files the last step that said [`CheckStep::Special`] handed out, for a
-    /// binding to hand on, while the walk waits for their answers; none at any other time.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error. It does not break the check.
     pub fn special_files(&self) -> Result<&[SpecialFile], WalkError> {
         match self.phase {
             Phase::Specials => Ok(&self.specials_asked),
@@ -666,13 +474,6 @@ impl Check {
         }
     }
 
-    /// The last root's verdict, once settled, as [`CheckStep::Settled`] says it: for a binding,
-    /// which hands on that a step settled and is then asked the verdict. Asking does no work.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unsettled`] before the root is settled, [`WalkError::Broken`] after an error.
-    /// Neither breaks the check.
     pub fn verdict(&self) -> Result<Result<(), Refusal<'_>>, WalkError> {
         match self.phase {
             Phase::Settled(outcome) => self.verdict_of(outcome),
@@ -681,38 +482,18 @@ impl Check {
         }
     }
 
-    /// What the last root takes out of quarantine with its move: the objects in quarantine it
-    /// reaches without passing through one out of it, and that no earlier root of the call
-    /// took out, in the order found. The check counts them as out of quarantine from now on.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Unsettled`] unless the last root was settled whole, and
-    /// [`WalkError::Broken`] after an error. Neither breaks the check.
     pub fn checked(&self) -> Result<&[ObjectId], WalkError> {
         self.check_whole()?;
 
         Ok(&self.checked)
     }
 
-    /// The number of parent rows for commits the last root takes out of quarantine.
-    ///
-    /// # Errors
-    ///
-    /// As [`Check::checked`].
     pub fn parent_count(&self) -> Result<usize, WalkError> {
         self.check_whole()?;
 
         Ok(self.parents.len())
     }
 
-    /// A page of the parent rows the last root takes out of quarantine. A root commit pairs
-    /// with itself so it still gets an index row. The iterator borrows the check and counts
-    /// each row it resolves as work.
-    ///
-    /// # Errors
-    ///
-    /// As [`Check::checked`].
     pub fn parents(
         &mut self,
         start: usize,
@@ -739,12 +520,6 @@ impl Check {
         }))
     }
 
-    /// Whether `id` is the root, a newly checked object, or a named boundary object. The
-    /// walk stopped at objects that were already published.
-    ///
-    /// # Errors
-    ///
-    /// As [`Check::checked`].
     pub fn reached(&self, id: &ObjectId) -> Result<bool, WalkError> {
         self.check_whole()?;
 
@@ -755,12 +530,6 @@ impl Check {
         Ok(node(&self.nodes, i)?.reached_by == self.whole_roots)
     }
 
-    /// Frees the graph after the meter runs out so the next root starts afresh. Previously
-    /// requested ids need no answers. The work counter is kept.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error: a broken check stays broken.
     pub fn forget(&mut self) -> Result<(), WalkError> {
         self.check_unbroken()?;
 
@@ -772,12 +541,6 @@ impl Check {
         Ok(())
     }
 
-    /// That the check never broke: for a binding, which refuses a call on a broken check before
-    /// it reads what it was handed.
-    ///
-    /// # Errors
-    ///
-    /// [`WalkError::Broken`] after an error.
     pub fn check_unbroken(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Broken => Err(WalkError::Broken),
@@ -785,17 +548,10 @@ impl Check {
         }
     }
 
-    /// The work done: one for each root taken, each object taken from the queue of those to
-    /// hand out (handed out, or passed over as handed out already), each answer, each name
-    /// read, each special file a tree names, each special answer, each object and each name
-    /// settled, each object listed or passed over while [`Check::checked`] is found, and each
-    /// parent row resolved. It grows with the objects and names, not the paths.
     pub fn work(&self) -> u64 {
         self.work
     }
 
-    /// The bytes the check holds, as counted against its limit. For a binding to tell its
-    /// host's collector.
     pub fn bytes(&self) -> usize {
         self.ids.bytes()
     }
@@ -804,7 +560,6 @@ impl Check {
         self.ids.get(id).map(NodeIndex)
     }
 
-    /// That the last root was settled whole, and the check never broke.
     fn check_whole(&self) -> Result<(), WalkError> {
         match self.phase {
             Phase::Settled(Outcome::Whole) => Ok(()),
@@ -816,7 +571,6 @@ impl Check {
         }
     }
 
-    /// Breaks the check if `r` is an error, and returns it.
     fn broken_by<T>(&mut self, r: Result<T, WalkError>) -> Result<T, WalkError> {
         if r.is_err() {
             self.phase = Phase::Broken;
@@ -826,7 +580,6 @@ impl Check {
     }
 
     fn count(&mut self, n: usize) -> Result<(), WalkError> {
-        // One for each id or name handled: no check handles 2^64.
         self.work = u64::try_from(n)
             .ok()
             .and_then(|n| self.work.checked_add(n))
@@ -856,13 +609,11 @@ impl Check {
         Ok(())
     }
 
-    /// Adds a node for each of `named` not met before, in the order first named.
     fn meet_named(&mut self) -> Result<(), WalkError> {
         let budget = self.ids.budget();
 
         budget.reserve(&mut self.nodes, self.named_ids.len())?;
 
-        // Room for each was had above, so the pushes do not allocate.
         for &id in self.ids.insert(&self.named_ids)? {
             self.nodes.push(Node {
                 id,
@@ -882,8 +633,6 @@ impl Check {
         }
     }
 
-    /// Puts the node `at` on the stack if it is still to be handed out, in the room the caller
-    /// reserved.
     fn queue(&mut self, at: NodeIndex) -> Result<(), WalkError> {
         match node(&self.nodes, at)?.state {
             State::Queued => self.stack.push(at),
@@ -893,7 +642,6 @@ impl Check {
         Ok(())
     }
 
-    /// The step's work.
     fn advance(&mut self, max_ids: usize) -> Result<Next, WalkError> {
         match self.phase {
             Phase::Idle => return Err(WalkError::NoRoot),
@@ -954,7 +702,6 @@ impl Check {
         Ok(Next::Settled)
     }
 
-    /// The answer's work.
     fn take(&mut self, id: ObjectId, found: Found<'_>) -> Result<(), WalkError> {
         let unasked = WalkError::Unasked { id };
         let at = self.node_of(&id).ok_or(unasked)?;
@@ -974,7 +721,6 @@ impl Check {
                 },
                 Judged::Whole,
             ),
-            // A blob is whole by itself.
             Found::Unread(ObjectType::Blob) => (
                 State::Found {
                     kind: ObjectType::Blob,
@@ -1007,7 +753,6 @@ impl Check {
         }
     }
 
-    /// Checks the body of the object `id` at `at`, and meets what it names.
     fn visit(
         &mut self,
         at: NodeIndex,
@@ -1016,8 +761,6 @@ impl Check {
         body: &[u8],
     ) -> Result<(), WalkError> {
         let kind = type_of(read);
-        // The object check's scratch is charged to the walk: it may hold what the walk has
-        // left, and frees it before it returns, so the walk's peak holds for it too.
         let budget = self.ids.budget();
         let room = budget
             .max()
@@ -1034,11 +777,9 @@ impl Check {
 
                     Ok(())
                 }
-                // Its scratch past what the walk has left.
                 Blame::Limit => Err(WalkError::TooLarge {
                     max: self.limits.max_bytes,
                 }),
-                // No memory to check it, or the check broken: no verdict on the object.
                 Blame::Host => Err(WalkError::Unchecked { id, error }),
             };
         }
@@ -1094,9 +835,6 @@ impl Check {
         }
     }
 
-    /// Notes the special files the tree at `at`, whose body is `body` and whose names are met,
-    /// names: each blob once among the walk's special files with each name it has, and each
-    /// file in the tree's list.
     fn meet_specials(&mut self, at: NodeIndex, body: &[u8]) -> Result<(), WalkError> {
         let max = self.limits.max_bytes;
 
@@ -1148,7 +886,6 @@ impl Check {
         Ok(())
     }
 
-    /// Hands out only blobs. The graph check handles missing objects and wrong types.
     fn ask_specials(&mut self) -> Result<bool, WalkError> {
         let slots = self
             .specials
@@ -1193,8 +930,6 @@ impl Check {
         Ok(true)
     }
 
-    /// The special answer's work, the bytes checked only once the answer is known to be asked
-    /// for.
     fn take_special(
         &mut self,
         id: ObjectId,
@@ -1210,8 +945,6 @@ impl Check {
         self.settle_special(id, kind, blob, slot, answer)
     }
 
-    /// Where the blob `id` handed out as `kind` waits for its answer: its place among the walk's
-    /// special files, and the name's.
     fn asked_slot(&self, id: ObjectId, kind: Special) -> Result<(SpecialIndex, usize), WalkError> {
         let unasked = WalkError::Unasked { id };
         let at = self.node_of(&id).ok_or(unasked)?;
@@ -1228,7 +961,6 @@ impl Check {
         Ok((blob, slot))
     }
 
-    /// Takes `answer` for the blob `id` as `kind`, at `blob` and `slot` ([`Check::asked_slot`]).
     fn settle_special(
         &mut self,
         id: ObjectId,
@@ -1294,7 +1026,6 @@ impl Check {
         Ok(keep)
     }
 
-    /// Keeps a problem found, and gives its place.
     fn refuse(&mut self, problem: Stored) -> Result<RefusalIndex, WalkError> {
         let at = RefusalIndex(place(self.refusals.len(), self.limits.max_bytes)?);
 
@@ -1304,10 +1035,7 @@ impl Check {
         Ok(at)
     }
 
-    /// The walk is over: settles what it met, then the root, and lists what a root found whole
-    /// takes out of quarantine.
     fn finish(&mut self) -> Result<(), WalkError> {
-        // A tree's special file with a problem is the tree's own, ahead of what is below it.
         for named in &self.in_trees {
             let said = special(&self.specials, named.blob)
                 .and_then(|s| s.names.iter().flatten().find(|n| n.kind == named.kind))
@@ -1356,8 +1084,6 @@ impl Check {
         Ok(())
     }
 
-    /// Finds the first problem below `start` in name order. An explicit stack keeps deep
-    /// history off the call stack.
     fn settle(&mut self, start: NodeIndex) -> Result<(), WalkError> {
         let broken = WalkError::Invariant("a name past the names");
         let max = self.limits.max_bytes;
@@ -1419,8 +1145,6 @@ impl Check {
                 top.next_name = top.next_name.checked_add(1).ok_or(broken)?;
             }
 
-            // An open child is on the current path. Refuse the cycle since declaring it
-            // whole could hide a problem beyond it.
             let verdict = match (problem, child.judged.get()) {
                 (Some(problem), _) => Some(self.refuse(problem)?),
                 (None, Judged::Refused(r)) => Some(r),
@@ -1437,8 +1161,6 @@ impl Check {
         Ok(())
     }
 
-    /// Lists each quarantined object once, depth first and last name first. Marks the
-    /// published boundary too, so the driver can tell whether the old ref is still reached.
     fn list_checked(&mut self) -> Result<(), WalkError> {
         let number = self
             .whole_roots
@@ -1491,7 +1213,6 @@ impl Check {
             self.stack.extend(names.iter().map(|e| e.node()));
 
             if kind == ObjectType::Commit {
-                // The first edge names the tree. The rest are parents validated by fsck.
                 let parents = names
                     .get(1..)
                     .ok_or(WalkError::Invariant("commit without tree"))?;
@@ -1519,7 +1240,6 @@ impl Check {
         Ok(())
     }
 
-    /// A settled root's verdict, as the caller is told it.
     fn verdict_of(&self, outcome: Outcome) -> Result<Result<(), Refusal<'_>>, WalkError> {
         match outcome {
             Outcome::Whole => Ok(Ok(())),
@@ -1549,7 +1269,6 @@ impl Check {
         }
     }
 
-    /// A special file's problem as the caller is told it: a kept one's text borrowed.
     fn problem(&self, problem: StoredProblem) -> Result<Problem<'_>, WalkError> {
         match problem {
             StoredProblem::Found(error) => Ok(Problem::Found(error)),
@@ -1558,7 +1277,6 @@ impl Check {
                 let end = start.checked_add(len).ok_or(broken)?;
                 let bytes = self.kept_texts.get(start..end).ok_or(broken)?;
 
-                // Written from a `str`, whole.
                 std::str::from_utf8(bytes)
                     .map(Problem::Kept)
                     .map_err(|_| broken)
@@ -1569,7 +1287,6 @@ impl Check {
 
 #[cfg(test)]
 mod tests {
-    // Tests may add, cast, assert, print and copy; clippy.toml allows them the rest.
     #![allow(
         clippy::arithmetic_side_effects,
         clippy::cast_possible_truncation,
