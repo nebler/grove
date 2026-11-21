@@ -303,7 +303,9 @@ mod tests {
                 | SelectStep::Commits(ids)
                 | SelectStep::Trees(ids)
                 | SelectStep::Tags(ids) => {
-                    for id in ids.to_vec() {
+                    let ids: Vec<_> = ids.to_vec();
+
+                    for id in ids {
                         let found = if id == A {
                             Found::Body(Read::Commit, commit.as_bytes())
                         } else if id == B {
