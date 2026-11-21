@@ -7,12 +7,11 @@ import { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse, cr
 import { AddonLoadError } from "grove-store/errors";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
-import { ConfigError } from "./admission.js";
 import { proxyHttp } from "./proxy.js";
 import type { Registry } from "./registry.js";
 
 // The registry loads the addon before either listener starts.
-const { createRegistry } = await import("./registry.js").catch((e) => {
+const { ConfigError, createRegistry } = await import("./registry.js").catch((e) => {
   if (!(e instanceof AddonLoadError)) throw e;
 
   writeSync(process.stderr.fd, `${e.message}\n`);
