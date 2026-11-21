@@ -23,7 +23,7 @@ import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
-import type { RefMove } from "./refs.js";
+import { MAX_REF_NAME, type RefMove } from "./refs.js";
 import type { Repository } from "./repository.js";
 import type { PackStream, SendOptions } from "./send.js";
 import { fullRef } from "./storage.js";
@@ -388,12 +388,29 @@ async function receivePack(repo: Repository, request: Request): Promise<GitHttpR
 /** The reason a ref whose name is not UTF-8 is refused for. */
 const NOT_UTF8 = "ref name is not UTF-8";
 
-/** git's report-status: the unpack line, then `ok` or `ng` for each ref, and `ng` for each ref of `unnamed`, whose name the store cannot key. */
-function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
-  const status = [`unpack ${r.unpack}\n`, ...r.results.map((x) => (x.ok ? `ok ${x.name}\n` : `ng ${x.name} ${x.reason}\n`))];
-  const refused = unnamed.map((c) => Buffer.concat([Buffer.from("ng "), c.name, Buffer.from(` ${NOT_UTF8}\n`)]));
+const MAX_STATUS_BYTES = 65516;
 
-  return bytes(Buffer.concat([...status.map((s) => pkt(s)), ...refused.map((s) => pkt(s)), FLUSH]), RECEIVE_RESULT);
+const statusReason = (text: string) => text.slice(0, 4096).replace(/[\r\n]/g, " ");
+
+/** An invalid name can be longer than a ref the store accepts. Keep its echo within one pkt-line. */
+function refStatus(name: string | Uint8Array, reason?: string): Buffer {
+  const head = reason === undefined ? "ok " : "ng ";
+  const tail = reason === undefined ? "\n" : ` ${statusReason(reason)}\n`;
+  // Latin-1 preserves a raw name's bytes, even if the name is invalid UTF-8.
+  const encoding = typeof name === "string" ? "utf8" : "latin1";
+  const safe = (typeof name === "string" ? name : Buffer.from(name).toString("latin1")).replace(/[\r\n]/g, "?");
+  const tooLong = head.length + Buffer.byteLength(safe, encoding) + Buffer.byteLength(tail) > MAX_STATUS_BYTES;
+  const ref = tooLong ? safe.slice(0, MAX_REF_NAME) : safe;
+
+  return pkt(Buffer.concat([Buffer.from(head), Buffer.from(ref, encoding), Buffer.from(tail)]));
+}
+
+/** Git's report-status uses one pkt-line for the unpack result and one for each ref. */
+function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
+  const status = [pkt(`unpack ${statusReason(r.unpack)}\n`), ...r.results.map((x) => refStatus(x.name, x.ok ? undefined : x.reason))];
+  const refused = unnamed.map((c) => refStatus(c.name, NOT_UTF8));
+
+  return bytes(Buffer.concat([...status, ...refused, FLUSH]), RECEIVE_RESULT);
 }
 
 // Responses.
