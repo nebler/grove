@@ -58,7 +58,7 @@ pub struct Reach {
     /// The ids asked about, sorted, each once.
     targets: Vec<ObjectId>,
     /// How many of `targets` are not met yet.
-    left: usize,
+    targets_unmet: usize,
     /// The level being handed out, in the order its ids were queued, and the rank of each.
     /// An id first met as a file and then named to be followed has a rank below those met
     /// before it was queued, so the ranks are not in order.
@@ -67,7 +67,7 @@ pub struct Reach {
     /// How many of `level` have been handed out.
     handed: usize,
     /// Handed out and not answered yet.
-    out: usize,
+    unanswered: usize,
     /// The level after this one, as the answers make it.
     next: Vec<ObjectId>,
     next_ranks: Vec<u32>,
@@ -95,7 +95,7 @@ enum Phase {
 
 /// What a step hands out, before it is borrowed from the level.
 enum Next {
-    Look(usize, usize),
+    Look { start: usize, end: usize },
     Wait,
     Done,
 }
@@ -121,12 +121,12 @@ impl Reach {
             phase: Phase::Tips,
             seen,
             marks: Marks(Vec::new()),
-            left: sorted.len(),
+            targets_unmet: sorted.len(),
             targets: sorted,
             level: Vec::new(),
             ranks: Vec::new(),
             handed: 0,
-            out: 0,
+            unanswered: 0,
             next: Vec::new(),
             next_ranks: Vec::new(),
             names: Vec::new(),
@@ -163,7 +163,7 @@ impl Reach {
     /// [`Scope::Everything`]: everything every ref reaches is kept, so every ref is read.
     fn all_met(&self) -> bool {
         match self.scope {
-            Scope::History => self.left == 0,
+            Scope::History => self.targets_unmet == 0,
             Scope::Everything => false,
         }
     }
@@ -208,7 +208,7 @@ impl Reach {
         match self.broken_by(next)? {
             Next::Wait => Ok(Ask::Wait),
             Next::Done => Ok(Ask::Done),
-            Next::Look(start, end) => {
+            Next::Look { start, end } => {
                 if let Some(ids) = self.level.get(start..end) {
                     return Ok(Ask::Look(ids));
                 }
@@ -351,7 +351,7 @@ impl Reach {
             &mut self.seen,
             &mut self.marks,
             &self.targets,
-            &mut self.left,
+            &mut self.targets_unmet,
             page,
             Some((&mut self.level, &mut self.ranks)),
         )?;
@@ -381,7 +381,7 @@ impl Reach {
                 break;
             }
 
-            if self.out > 0 {
+            if self.unanswered > 0 {
                 return Ok(Next::Wait);
             }
 
@@ -412,9 +412,9 @@ impl Reach {
         }
 
         self.handed = end;
-        self.out = self.out.checked_add(count).ok_or(broken)?;
+        self.unanswered = self.unanswered.checked_add(count).ok_or(broken)?;
 
-        Ok(Next::Look(start, end))
+        Ok(Next::Look { start, end })
     }
 
     /// The answer's work.
@@ -474,8 +474,8 @@ impl Reach {
             Mark::Met | Mark::Queued | Mark::Answered => return Err(unasked),
         }
 
-        self.out = self
-            .out
+        self.unanswered = self
+            .unanswered
             .checked_sub(1)
             .ok_or(WalkError::Invariant("more answers than ids out"))?;
 
@@ -519,7 +519,7 @@ impl Reach {
             &mut self.seen,
             &mut self.marks,
             &self.targets,
-            &mut self.left,
+            &mut self.targets_unmet,
             &self.follow,
             Some((&mut self.next, &mut self.next_ranks)),
         )?;
@@ -527,7 +527,7 @@ impl Reach {
             &mut self.seen,
             &mut self.marks,
             &self.targets,
-            &mut self.left,
+            &mut self.targets_unmet,
             &self.meet,
             None,
         )
@@ -551,7 +551,7 @@ fn meet(
     seen: &mut IdMap,
     marks: &mut Marks,
     targets: &[ObjectId],
-    left: &mut usize,
+    targets_unmet: &mut usize,
     ids: &[ObjectId],
     queue: Option<(&mut Vec<ObjectId>, &mut Vec<u32>)>,
 ) -> Result<(), WalkError> {
@@ -565,7 +565,7 @@ fn meet(
 
     for id in seen.insert(ids)? {
         if targets.binary_search(id).is_ok() {
-            *left = left
+            *targets_unmet = targets_unmet
                 .checked_sub(1)
                 .ok_or(WalkError::Invariant("a target met twice"))?;
         }
@@ -645,7 +645,9 @@ enum Mark {
 struct Marks(Vec<u64>);
 
 impl Marks {
-    const PER_WORD: usize = 32;
+    const BITS: usize = 2;
+    const MASK: u64 = 0b11;
+    const PER_WORD: usize = 64 / Self::BITS;
 
     /// Room and a mark ([`Mark::Met`]) for every rank below `len`.
     fn grow(&mut self, budget: &mut Budget, len: usize) -> Result<(), WalkError> {
@@ -663,9 +665,8 @@ impl Marks {
     fn place(rank: u32) -> Result<(usize, u32), WalkError> {
         let broken = WalkError::Invariant("a rank past a usize");
         let rank = usize::try_from(rank).map_err(|_| broken)?;
-        // Below 64, two bits a mark.
         let shift = (rank % Self::PER_WORD)
-            .checked_mul(2)
+            .checked_mul(Self::BITS)
             .and_then(|s| u32::try_from(s).ok())
             .ok_or(broken)?;
 
@@ -690,7 +691,7 @@ impl Marks {
             .ok_or(WalkError::Invariant("a rank with no mark"))?
             .checked_shr(shift)
             .unwrap_or(0)
-            & 0b11;
+            & Self::MASK;
 
         Ok(match bits {
             0 => Mark::Met,
@@ -713,7 +714,7 @@ impl Marks {
             .get_mut(word)
             .ok_or(WalkError::Invariant("a rank with no mark"))?;
 
-        *word = (*word & !(0b11u64 << shift)) | (bits << shift);
+        *word = (*word & !(Self::MASK << shift)) | (bits << shift);
 
         Ok(())
     }
