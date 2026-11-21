@@ -5,6 +5,7 @@
 //      names is whole (refs.ts, connected.ts). The objects a move checked leave quarantine.
 // What the push stored that no ref reached stays in quarantine, which nothing reads, until gc
 // deletes it. A crash between the steps leaves the same: Repository.needsGc sees it on start.
+import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
 import type { Db, NewObject } from "./db.js";
 import { LimitError } from "./errors.js";
@@ -120,7 +121,7 @@ export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[
  */
 export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<Uint8Array>): Promise<RefChange[]> {
   const max = ctx.limits.maxPushBytes;
-  const parts: Buffer[] = [];
+  const parts = new BodyBytes(max);
   let n = 0;
 
   for await (const chunk of chunks) {
@@ -128,10 +129,10 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
 
     if (n > max) throw new LimitError(`the request is over the limit of ${max / 2 ** 20} MiB`);
 
-    parts.push(Buffer.from(chunk));
+    parts.append(chunk);
   }
 
-  const { refs, pack } = parseBundle(Buffer.concat(parts));
+  const { refs, pack } = parseBundle(parts.bytes());
   const moves = [...refs].map(([name, to]) => ({ name, expect: null, to }));
 
   checkMoves(moves, ctx.limits.maxRefBytes);

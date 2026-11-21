@@ -1,5 +1,6 @@
 // The file API's writes: a commit of changed paths on top of a branch, in one transaction that
 // moves the branch only if it is still where it was read.
+import { types } from "node:util";
 import type { Tx } from "./db.js";
 import { ConflictError, InputError, LimitError } from "./errors.js";
 import { MAX_PATH, type PathKey, commitAt, keyOf, validPath } from "./files.js";
@@ -113,7 +114,7 @@ export async function writeCommit(tx: Tx, branch: string, c: CommitInput, max: n
   if (c.expect !== undefined && c.expect !== current) throw new ConflictError(branch, c.expect, current);
 
   const changes = Object.entries(c.changes).map(([path, content]): [PathKey, Content | null] => [keyOf(path), content]);
-  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", content instanceof Uint8Array ? content : Buffer.from(content)), max);
+  const tree = await editTree(tx, current ? (await commitAt(tx, current)).commit.tree : null, changes, (content) => putObject(tx, "blob", types.isUint8Array(content) && !types.isSharedArrayBuffer(content.buffer) ? content : Buffer.from(content)), max);
   const who = c.author ?? GROVE;
 
   const commit: Commit = {

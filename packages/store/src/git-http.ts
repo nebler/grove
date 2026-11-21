@@ -19,6 +19,7 @@
 //      and moves the refs (receive.ts); the answer is git's report-status.
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { BodyBytes } from "./body.js";
 import { InputError, LimitError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
 import { type Meter, fetchMeter, pushMeter } from "./meter.js";
@@ -128,7 +129,7 @@ interface Body {
 async function readBody(req: Request, max: number, drain: boolean): Promise<Body> {
   if (req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip") return gunzipBody(req, max);
 
-  const parts: Buffer[] = [];
+  const parts = new BodyBytes(max);
   let n = 0;
   let tooLarge = false;
 
@@ -140,14 +141,14 @@ async function readBody(req: Request, max: number, drain: boolean): Promise<Body
     if (!tooLarge) {
       const fit = Math.min(chunk.length, max - (n - chunk.length));
 
-      parts.push(Buffer.from(chunk.subarray(0, fit)));
+      parts.append(chunk.subarray(0, fit));
       tooLarge = fit < chunk.length;
     }
 
     if (tooLarge && (!drain || n > 2 * max)) break;
   }
 
-  return { body: Buffer.concat(parts), tooLarge };
+  return { body: parts.bytes(), tooLarge };
 }
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
