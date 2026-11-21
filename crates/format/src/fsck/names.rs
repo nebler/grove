@@ -186,27 +186,33 @@ fn after_backslashes(name: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter_map(|(i, _)| name.get(i.checked_add(1)?..))
 }
 
-fn plain(name: &[u8]) -> bool {
-    let c = name.first().copied().unwrap_or(b'.');
+const GITMODULES_NTFS_SHORT_PREFIX: &[u8; 6] = b"gi7eba";
+const GITATTRIBUTES_NTFS_SHORT_PREFIX: &[u8; 6] = b"gi7d29";
 
-    c != b'.' && c != b'~' && c | 0x20 != b'g' && c < 0x80 && !name.contains(&b'\\')
+fn no_spelling_can_match(name: &[u8]) -> bool {
+    let first = name.first().copied().unwrap_or(b'.');
+    let may_begin_a_spelling =
+        first == b'.' || first == b'~' || first.eq_ignore_ascii_case(&b'g') || !first.is_ascii();
+
+    !may_begin_a_spelling && !name.contains(&b'\\')
 }
 
 pub fn is_dot_git(name: &[u8]) -> bool {
-    !plain(name)
+    !no_spelling_can_match(name)
         && (is_hfs_dot(name, b"git")
             || is_ntfs_dot_git(name)
             || after_backslashes(name).any(is_ntfs_dot_git))
 }
 
 pub fn is_dot_gitmodules(name: &[u8]) -> bool {
-    let ntfs = |part: &[u8]| is_ntfs_dot(part, b"gitmodules", b"gi7eba");
+    let ntfs = |part: &[u8]| is_ntfs_dot(part, b"gitmodules", GITMODULES_NTFS_SHORT_PREFIX);
 
-    !plain(name)
+    !no_spelling_can_match(name)
         && (is_hfs_dot(name, b"gitmodules") || ntfs(name) || after_backslashes(name).any(ntfs))
 }
 
 pub fn is_dot_gitattributes(name: &[u8]) -> bool {
-    !plain(name)
-        && (is_hfs_dot(name, b"gitattributes") || is_ntfs_dot(name, b"gitattributes", b"gi7d29"))
+    !no_spelling_can_match(name)
+        && (is_hfs_dot(name, b"gitattributes")
+            || is_ntfs_dot(name, b"gitattributes", GITATTRIBUTES_NTFS_SHORT_PREFIX))
 }

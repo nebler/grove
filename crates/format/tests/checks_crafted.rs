@@ -1888,3 +1888,11 @@ fn a_trees_check_within_a_room_refuses_names_past_it_before_it_holds_them() {
         ]
     );
 }
+
+#[test]
+fn a_gitattributes_after_a_backslash_is_not_one_though_a_gitmodules_or_git_there_is_as_in_git_fsck()
+{
+    assert!(!is_dot_gitattributes(b"a\\.gitattributes"));
+    assert!(is_dot_gitmodules(b"a\\.gitmodules"));
+    assert!(is_dot_git(b"a\\.git"));
+}

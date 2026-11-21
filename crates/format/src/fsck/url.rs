@@ -78,7 +78,13 @@ fn escapes_ok(part: &[u8]) -> bool {
     })
 }
 
-fn dots(mut segment: &[u8]) -> Option<u8> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DotSegment {
+    Current,
+    Parent,
+}
+
+fn dot_segment(mut segment: &[u8]) -> Option<DotSegment> {
     let mut count = 0u8;
 
     while !segment.is_empty() {
@@ -86,10 +92,14 @@ fn dots(mut segment: &[u8]) -> Option<u8> {
             [b'.', rest @ ..] | [b'%', b'2', b'e' | b'E', rest @ ..] => rest,
             _ => return None,
         };
-        count = count.checked_add(1).filter(|&n| n <= 2)?;
+        count = count.checked_add(1)?;
     }
 
-    Some(count)
+    match count {
+        1 => Some(DotSegment::Current),
+        2 => Some(DotSegment::Parent),
+        _ => None,
+    }
 }
 
 fn port_ok(scheme: &[u8], port: &[u8]) -> bool {
@@ -176,7 +186,7 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
             .unwrap_or(tail.len()),
     );
     let mut depth = 0usize;
-    let mut newline_at: Option<usize> = None;
+    let mut lowest_level_with_a_newline: Option<usize> = None;
 
     for segment in path
         .strip_prefix(b"/")
@@ -187,18 +197,19 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
             return false;
         }
 
-        match dots(segment) {
-            Some(1) => {}
-            Some(2) => match depth.checked_sub(1) {
+        match dot_segment(segment) {
+            Some(DotSegment::Current) => {}
+            Some(DotSegment::Parent) => match depth.checked_sub(1) {
                 Some(up) => {
                     depth = up;
-                    newline_at = newline_at.filter(|&at| at < depth);
+                    lowest_level_with_a_newline =
+                        lowest_level_with_a_newline.filter(|&at| at < depth);
                 }
                 None => return false,
             },
-            Some(_) | None => {
-                if newline_at.is_none() && has_newline(segment) {
-                    newline_at = Some(depth);
+            None => {
+                if lowest_level_with_a_newline.is_none() && has_newline(segment) {
+                    lowest_level_with_a_newline = Some(depth);
                 }
 
                 #[expect(
@@ -212,5 +223,5 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
         }
     }
 
-    escapes_ok(query) && newline_at.is_none() && !has_newline(query)
+    escapes_ok(query) && lowest_level_with_a_newline.is_none() && !has_newline(query)
 }
