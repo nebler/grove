@@ -113,7 +113,7 @@ export async function deleteMeta(d: Db, k: string) {
 }
 
 /** Records, durably, that objects no ref reaches may be stored; a gc that completes clears it. */
-export async function markGcNeeded(d: Db) {
+export async function markGcNeeded(d: Tx) {
   await setMeta(d, "gcNeeded", "1");
 }
 
@@ -141,7 +141,7 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 }
 
 /** Empties every table, then runs `after` in the same transaction. */
-export async function clearAll(d: Db, after: (tx: Db) => Promise<void>) {
+export async function clearAll(d: Db, after: (tx: Tx) => Promise<void>) {
   await d.transaction(async (tx) => {
     for (const table of ["objects", "deltas", "quarantine", "parents", "special", "refs", "meta"]) await tx.run(`DELETE FROM ${table}`);
 
@@ -165,7 +165,7 @@ export async function readSettings(d: Db): Promise<Settings> {
   return { defaultBranch: (await d.meta("defaultBranch")) ?? "main", readOnly: (await d.meta("readOnly")) === "1" };
 }
 
-export async function writeSettings(d: Db, s: Partial<Settings>) {
+export async function writeSettings(d: Tx, s: Partial<Settings>) {
   if (s.defaultBranch !== undefined) await setMeta(d, "defaultBranch", s.defaultBranch);
 
   if (s.readOnly !== undefined) await setMeta(d, "readOnly", s.readOnly ? "1" : "0");

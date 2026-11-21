@@ -3,7 +3,7 @@
 // `walk::Reach` through `addon.ts`.
 import { FIRST_ANSWER_BUFFER_BYTES, READ_BATCH_IDS, RUN_BYTES, WALK_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
-import { type Addon, addon, closeAfterError, walksOf } from "./addon.js";
+import { type Addon, addon, withHandle, walksOf } from "./addon.js";
 import { decompress } from "./zlib.js";
 
 /** Which of `targets` the refs reach. */
@@ -151,9 +151,8 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
 
     const walk = newWalk({ maxBytes }, packed(targets));
     const close = () => walk.close();
-    let failing = false;
 
-    try {
+    return withHandle(close, async () => {
       for await (const page of d.refPages()) {
         if (walk.tips(packed(page.map((r) => r.oid)))) break;
       }
@@ -189,13 +188,7 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
       counted?.(walk.work());
 
       return new Set(targets.filter((_, k) => flags[k] === 1));
-    } catch (e) {
-      failing = true;
-      throw e;
-    } finally {
-      if (failing) closeAfterError(close);
-      else close();
-    }
+    });
   };
 }
 

@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
-import { addon, hashObject, translated } from "../src/format/addon.js";
+import { addon, hashObject, translated, withHandle } from "../src/format/addon.js";
 import { coreLimits, ingestPack, rustIngestPack } from "../src/format/ingest.js";
 import * as requestReaders from "../src/format/requests.js";
 import { type AdvertisedRef, FLUSH, type Head, type Requests, advertisement, rustRequests } from "../src/format/requests.js";
@@ -25,6 +25,21 @@ function failedStart(hook: string) {
 
   return { status: out.status, stdout: out.stdout, stderr: out.stderr };
 }
+
+test("a handle closes once and the operation's error takes precedence over a close error", async () => {
+  const operationError = new Error("operation failed");
+  const closeError = new Error("close failed");
+  let closes = 0;
+
+  const close = () => {
+    closes++;
+    throw closeError;
+  };
+
+  await assert.rejects(withHandle(close, async () => { throw operationError; }), (error) => error === operationError);
+  await assert.rejects(withHandle(close, () => "done"), (error) => error === closeError);
+  assert.equal(closes, 2);
+});
 
 describe("loading the Node addon at start", () => {
   test("loads cleanly when the addon is built", () => {

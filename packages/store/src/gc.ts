@@ -9,9 +9,9 @@
 // A crash between steps leaves gcNeeded or quarantine for the next gc, which starts over.
 import { GC_DELETE_BATCH_BYTES, GC_DELETE_BATCH_ROWS, GC_PAGE_ROWS, GC_PLAN_BYTES, READ_BATCH_IDS } from "./limits.js";
 import { publish } from "./connected.js";
-import { Db } from "./db.js";
+import { Db, type Tx } from "./db.js";
 import { LimitError } from "./errors.js";
-import { closeAfterError } from "./format/addon.js";
+import { withHandle } from "./format/addon.js";
 import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
 import type { ObjectType } from "./format/objects.js";
 import { unmetered } from "./meter.js";
@@ -99,7 +99,7 @@ async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promis
   const marking: Marking = await chosen(d);
   const plan = new GcPlan(maxPlanBytes);
 
-  try {
+  return withHandle(() => marking.close(), async () => {
     for await (const page of pages(sql, PAGES.objects)) {
       const verdicts = marking.objects(page.map((r): Stored => ({ oid: r.oid, type: r.type })));
 
@@ -129,14 +129,9 @@ async function mark(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promis
 
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
-  } catch (e) {
-    closeAfterError(() => marking.close());
-    throw e;
-  }
 
-  marking.close();
-
-  return plan;
+    return plan;
+  });
 }
 
 function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
@@ -162,7 +157,7 @@ function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
   if (batch.length) yield batch;
 }
 
-async function quarantine(d: Db, oids: string[]) {
+async function quarantine(d: Tx, oids: string[]) {
   for (const part of chunks(oids, READ_BATCH_IDS)) {
     await d.run(`INSERT OR IGNORE INTO quarantine (oid) SELECT oid FROM objects WHERE oid IN (${marks(part.length)})`, ...part);
   }

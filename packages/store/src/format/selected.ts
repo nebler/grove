@@ -4,7 +4,7 @@
 import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
 import { type Db } from "../db.js";
 import { chunks } from "../sql.js";
-import { type Addon, addon, closeAfterError, selectsOf } from "./addon.js";
+import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
@@ -142,7 +142,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
       }
     };
 
-    try {
+    return withHandle(close, async (keepOpen) => {
       const answers = new Answers(walk);
 
       for (let ask = walk.step(READ_BATCH_IDS); ask !== "done"; ask = walk.step(READ_BATCH_IDS)) {
@@ -173,7 +173,7 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         plan.answer(Buffer.from(ids.map((id) => id + (bases.get(id) ?? NO_BASE)).join(""), "latin1"));
       }
 
-      return {
+      const planned: Planned = {
         objects: plan.objects(),
         deltas: plan.deltas(),
         *parts() {
@@ -189,10 +189,11 @@ export function rustSelected(newSelect: NewSelect, counted?: (work: number) => v
         },
         close,
       };
-    } catch (e) {
-      closeAfterError(close);
-      throw e;
-    }
+
+      keepOpen();
+
+      return planned;
+    });
   };
 }
 

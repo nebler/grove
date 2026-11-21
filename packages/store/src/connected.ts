@@ -12,7 +12,7 @@
 // found whole by an earlier move, so the walk stops there, as git's stops at what the refs reach.
 // Every body the check walks is charged to the request's meter.
 import { PUSHED_BODY_BYTES, READ_BATCH_IDS } from "./limits.js";
-import { type Db, putParents } from "./db.js";
+import { type Tx, putParents } from "./db.js";
 import type { SpecialFile } from "./format/addon.js";
 import type { CheckStore, Want } from "./format/checked.js";
 import type { ObjectType } from "./format/objects.js";
@@ -63,7 +63,7 @@ const RUST_VERDICTS = "rust";
  * Ensures `special` holds Rust verdicts: unless `meta.verdictsBy` is already `"rust"`, clears
  * stale verdicts from older versions and records `"rust"` in this transaction.
  */
-async function ensureRustVerdicts(d: Db) {
+async function ensureRustVerdicts(d: Tx) {
   if ((await d.meta(VERDICTS_BY)) === RUST_VERDICTS) return;
 
   await d.run("DELETE FROM special");
@@ -71,7 +71,7 @@ async function ensureRustVerdicts(d: Db) {
 }
 
 /** What a check reads and keeps, through `d` (and its meter) and the push's own objects `pushed`. */
-export function storeOf(d: Db, pushed?: PushedObjects): CheckStore {
+export function storeOf(d: Tx, pushed?: PushedObjects): CheckStore {
   let settled = false;
 
   return {
@@ -99,7 +99,7 @@ export function storeOf(d: Db, pushed?: PushedObjects): CheckStore {
 }
 
 /** Takes objects a ref move found whole out of quarantine: from now on fetches and reads by id may name them. */
-export async function publish(d: Db, oids: string[], parents: Iterable<[string, string][]>) {
+export async function publish(d: Tx, oids: string[], parents: Iterable<[string, string][]>) {
   for (const rows of parents) await putParents(d, rows);
 
   for (const part of chunks(oids, READ_BATCH_IDS)) await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);

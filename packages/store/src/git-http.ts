@@ -46,6 +46,14 @@ export interface GitHttpResult {
 
 type Service = "git-upload-pack" | "git-receive-pack";
 
+interface GitHttpRepository extends Pick<Repository, "admission" | "limits" | "settings"> {
+  refs(meter: Meter): ReturnType<Repository["refs"]>;
+  peelMany(oids: string[], meter: Meter): ReturnType<Repository["peelMany"]>;
+  have(haves: string[], meter: Meter): ReturnType<Repository["have"]>;
+  send(wants: string[], common: string[], options: SendOptions, meter: Meter, admitted?: Release): Promise<PackStream>;
+  receive(pack: Buffer, moves: RefMove[], meter: Meter): Promise<ReceiveResult>;
+}
+
 function serviceOf(url: URL): { service: Service; advertisement: boolean } | null {
   const advertisement = url.pathname.endsWith("/info/refs");
   const name = advertisement ? url.searchParams.get("service") : url.pathname.slice(url.pathname.lastIndexOf("/") + 1);
@@ -96,7 +104,7 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
  * The refs, read with a fetch's allowance for either service. Protocol v2's lists none: ls-refs
  * does. A fetch's lists each annotated tag's peeled object too, as git's upload-pack does.
  */
-async function advertisementOf(repo: Repository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
+async function advertisementOf(repo: GitHttpRepository, service: Service, defaultBranch: string, v2: boolean): Promise<Response> {
   const meter = fetchMeter();
   const refs = v2 && service === "git-upload-pack" ? new Map<string, string>() : await repo.refs(meter);
   const listed: AdvertisedRef[] = [];
@@ -264,7 +272,7 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
 
 // Fetch.
 
-async function fetchPack(repo: Repository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
+async function fetchPack(repo: GitHttpRepository, request: Request, defaultBranch: string, v2: boolean): Promise<GitHttpResult> {
   const admission = repo.admission;
 
   if (!admission) {
@@ -308,7 +316,7 @@ async function fetchPack(repo: Repository, request: Request, defaultBranch: stri
 
 /** A fetch: protocol v2's `ls-refs` or `fetch`, or v0/v1's wants and done. A want no ref reaches gets git's ERR line. */
 export async function uploadPack(
-  repo: Repository,
+  repo: GitHttpRepository,
   body: Buffer,
   defaultBranch: string,
   v2: boolean,
@@ -330,7 +338,7 @@ export async function uploadPack(
 
 /** Protocol v2: `command=ls-refs` or `command=fetch`, or a flush alone, which is answered with nothing. */
 async function uploadPackV2(
-  repo: Repository,
+  repo: GitHttpRepository,
   body: Buffer,
   defaultBranch: string,
   meter: Meter,
@@ -368,7 +376,7 @@ const sendOptions = (request: Fetch): SendOptions => ({
 });
 
 /** `ls-refs`: the refs, HEAD as a symref, and peeled tags if asked. Which refs it asks for is answered for all of them at once. */
-async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls-refs" }>, defaultBranch: string, meter: Meter): Promise<Response> {
+async function lsRefs(repo: GitHttpRepository, request: Extract<FetchV2, { command: "ls-refs" }>, defaultBranch: string, meter: Meter): Promise<Response> {
   const refs = await repo.refs(meter);
   const names = [...refs.keys()];
   const [head, ...wanted] = request.prefixes.wanted(["HEAD", ...names]);
@@ -401,7 +409,7 @@ async function lsRefs(repo: Repository, request: Extract<FetchV2, { command: "ls
 }
 
 /** Protocol v0/v1 (old clients): no negotiation, so the whole history the wants reach is sent. None at all is answered with nothing, as git answers it. */
-async function uploadPackV1(repo: Repository, body: Buffer, meter: Meter, takeAdmit?: () => Release): Promise<Response> {
+async function uploadPackV1(repo: GitHttpRepository, body: Buffer, meter: Meter, takeAdmit?: () => Release): Promise<Response> {
   const { wants, negotiation, ofsDelta, framing } = readFetchV1(body, meter);
 
   if (negotiation === "absent") return bytes(Buffer.alloc(0), UPLOAD_RESULT);
@@ -518,7 +526,7 @@ async function discardBody(req: Request, cap: number, deadlineMs: number): Promi
   }
 }
 
-async function receivePackBody(repo: Repository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
+async function receivePackBody(repo: GitHttpRepository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
   const meter = pushMeter();
   const { body, tooLarge } = await readBody(request, repo.limits.maxPushBytes, true, deadline);
   let pushed;
@@ -544,7 +552,7 @@ async function receivePackBody(repo: Repository, request: Request, deadline?: Bo
   return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
 }
 
-async function receivePack(repo: Repository, request: Request): Promise<GitHttpResult> {
+async function receivePack(repo: GitHttpRepository, request: Request): Promise<GitHttpResult> {
   const admission = repo.admission;
 
   if (!admission) return receivePackBody(repo, request);

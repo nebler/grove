@@ -155,3 +155,19 @@ export function closeAfterError(close: () => void): void {
     // The first error stands.
   }
 }
+
+export async function withHandle<T>(close: () => void, use: (keepOpen: () => void) => T | Promise<T>): Promise<T> {
+  let transferred = false;
+  let result: T;
+
+  try {
+    result = await use(() => { transferred = true; });
+  } catch (error) {
+    closeAfterError(close);
+    throw error;
+  }
+
+  if (!transferred) close();
+
+  return result;
+}

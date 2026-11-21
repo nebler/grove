@@ -4,7 +4,7 @@
 // alone while it marks, so the database the walk read is the one the verdicts are asked of.
 import { GC_WALK_BYTES, READ_BATCH_IDS } from "../limits.js";
 import type { Db } from "../db.js";
-import { addon, closeAfterError, walksOf } from "./addon.js";
+import { addon, walksOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
@@ -79,7 +79,7 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
   return async (d) => {
     const walk = newWalk({ maxBytes }, packed([]), "everything");
 
-    try {
+    return withHandle(() => walk.close(), async (keepOpen) => {
       for await (const page of d.refPages()) walk.tips(packed(page.map((r) => r.oid)));
 
       const answers = new Answers(walk);
@@ -108,17 +108,16 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
 
         answers.end();
       }
-    } catch (e) {
-      closeAfterError(() => walk.close());
-      throw e;
-    }
 
-    return {
-      objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${BYTE[o.type]}`).join(""), "latin1")), page.length),
-      ids: (oids) => verdictsOf(walk.reached(packed(oids)), oids.length),
-      // The work read last, once gc has asked every page: the core counts each verdict too.
-      close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
-    };
+      keepOpen();
+
+      return {
+        objects: (page) => verdictsOf(walk.mark(Buffer.from(page.map((o) => `${o.oid}${BYTE[o.type]}`).join(""), "latin1")), page.length),
+        ids: (oids) => verdictsOf(walk.reached(packed(oids)), oids.length),
+        // The work read last, once gc has asked every page: the core counts each verdict too.
+        close: () => closeAll([() => counted?.(walk.work()), () => walk.close()]),
+      };
+    });
   };
 }
 

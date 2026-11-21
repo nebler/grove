@@ -26,7 +26,7 @@ async function checkRoot(d: Db, root: Want, pushed?: PushedObjects) {
   const c = checks();
 
   try {
-    return await c.check(storeOf(d, pushed), root, null);
+    return await d.transaction((tx) => c.check(storeOf(tx, pushed), root, null));
   } finally {
     c.close();
   }

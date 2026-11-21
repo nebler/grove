@@ -8,7 +8,7 @@
 // No gc runs until the pack is sent: Repository.send holds its share of the lock until then.
 import { type Db, runs } from "./db.js";
 import { InputError } from "./errors.js";
-import { closeAfterError } from "./format/addon.js";
+import { withHandle } from "./format/addon.js";
 import type { PackEntry } from "./format/pack.js";
 import { packStream } from "./format/pack-write.js";
 import { type Entry, selected } from "./format/selected.js";
@@ -44,14 +44,15 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
   const planned = await selected(d, wants, common, { includeTag: opts.includeTag ?? false, thin: opts.thin });
 
   // From here the plan is open: whatever fails before the stream is handed back closes it.
-  try {
+  return withHandle(planned.close, (keepOpen) => {
     log.info("fetch planned", { objects: planned.objects, deltas: planned.deltas, common: common.length, ms: Math.round(performance.now() - t) });
 
-    return { objects: planned.objects, deltas: planned.deltas, chunks: endsOnReturn(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
-  } catch (e) {
-    closeAfterError(planned.close);
-    throw e;
-  }
+    const pack = { objects: planned.objects, deltas: planned.deltas, chunks: endsOnReturn(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
+
+    keepOpen();
+
+    return pack;
+  });
 }
 
 /**

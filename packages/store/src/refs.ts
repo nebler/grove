@@ -2,8 +2,9 @@
 // a move lands only on a whole graph (format/checked.ts; connected.ts reads and keeps what it needs).
 import { MAX_REF_NAME_BYTES } from "./limits.js";
 import { type PushedObjects, publish, storeOf } from "./connected.js";
-import type { Db } from "./db.js";
+import type { Tx } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
+import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { ZERO } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
@@ -53,7 +54,7 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
 }
 
 /** Why `m` can't move now, or what checking its target found. A branch must name a commit. */
-async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks): Promise<Checked> {
+async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks): Promise<Checked> {
   if (!validRefName(m.name, m.to === null)) return { ok: false, reason: "invalid ref name" };
 
   if (current !== m.expect) return { ok: false, reason: "stale info (ref moved)" };
@@ -79,12 +80,12 @@ async function checkMove(tx: Db, m: RefMove, current: string | null, pushed: Pus
  * The moves' checks share one graph, so each object is walked once (format/checked.ts), and are
  * closed when the call ends, however it ends.
  */
-export async function moveRefs(tx: Db, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks): Promise<RefResult[]> {
+export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
   const graph = newChecks();
   let orphans = false;
 
-  try {
+  await withHandle(() => graph.close(), async () => {
     for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
       const current = await tx.ref(m.name);
       const r = await checkMove(tx, m, current, pushed, graph);
@@ -103,19 +104,7 @@ export async function moveRefs(tx: Db, moves: RefMove[], pushed?: PushedObjects,
 
       results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
     }
-  } catch (e) {
-    // The call fails, and its transaction is rolled back: the checks are freed, and the error stands.
-    try {
-      graph.close();
-    } catch {
-      // The first error stands.
-    }
-
-    throw e;
-  }
-
-  // A check that cannot be closed fails the call: its transaction is rolled back, and no ref moves.
-  graph.close();
+  });
 
   if (orphans) await markGcNeeded(tx);
 

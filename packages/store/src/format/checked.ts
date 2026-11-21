@@ -14,7 +14,7 @@ import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
 import { type Sized } from "../db.js";
 import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
-import { type Addon, type SpecialFile, addon, checksOf, rustCall } from "./addon.js";
+import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packed, unpacked } from "./reached.js";
 
@@ -296,11 +296,7 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
           // A check that threw is broken: closed, and the next root has a new one. One that
           // panicked throws at its closing too: the error that came first stands, and refuses
           // this move alone.
-          try {
-            closed();
-          } catch {
-            // Nothing more to do with it.
-          }
+          closeAfterError(closed);
 
           return e.error instanceof LimitError ? { ok: false, reason: e.error.message } : { ok: false, reason: `the check could not finish (${codeOf(e.error)})` };
         }
