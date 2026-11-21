@@ -10,7 +10,6 @@ import { addon, checksOf, hashObject, selectsOf, walksOf } from "../src/format/a
 import { rustChecks } from "../src/format/checked.js";
 import { rustMark } from "../src/format/marked.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
-import { rustReached } from "../src/format/reached.js";
 import { rustSelected } from "../src/format/selected.js";
 import { collectGarbage } from "../src/gc.js";
 import { fetchMeter, pushMeter } from "../src/meter.js";
