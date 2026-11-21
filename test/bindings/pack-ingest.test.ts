@@ -584,6 +584,13 @@ const MAX = binding.MAX_SIZE;
       for (const [what, fn, want] of cases) assert.deepEqual(thrownBy(fn), want, what);
     });
 
+    test("a step handed other bytes than the pack it was made with throws pack.other_pack, blamed on the host, and the read stays refused", () => {
+      const reader = ingest(pack);
+      const other = { code: "pack.other_pack", blame: "host", isLimit: false, message: "a step was handed other bytes than the pack it reads" };
+
+      assert.deepEqual([thrownBy(() => reader.step(pack.subarray(0, pack.length - 1), MAX)), thrownBy(() => reader.step(pack, MAX))], [other, other]);
+    });
+
     test("a zlib error carries its cause's code", () => {
       // The first entry's stream, its first byte past the header changed: not zlib.
       const bad = Buffer.from(pack.subarray(0, pack.length - 20));
