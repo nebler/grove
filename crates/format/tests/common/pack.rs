@@ -23,7 +23,7 @@ pub(crate) enum Entry<'a> {
 }
 
 pub(crate) fn write_pack(entries: &[Entry<'_>], ofs: bool) -> Vec<u8> {
-    let mut out = b"PACK".to_vec();
+    let mut out = Vec::from(b"PACK");
     let mut offsets: BTreeMap<ObjectId, usize> = BTreeMap::new();
 
     out.extend(2u32.to_be_bytes());

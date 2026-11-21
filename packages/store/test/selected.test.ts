@@ -118,10 +118,12 @@ describe("the choice of what a fetch sends", () => {
 it("splits the first fetch plan into parts of at most 400 entries", async () => {
   const sql = memorySql();
   const repo = await newRepo(sql);
+
   const { commit } = await repo.commit({
     changes: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`f${i}`, String(i)])),
     message: "500 files",
   });
+
   const plan = await rustSelected(selectsOf(addon), () => {})(fetchDb(sql), [commit], [], { includeTag: false, thin: false });
 
   try {

@@ -36,6 +36,7 @@ async function scheduleGc(c: UpkeepCtx, ms: number) {
 
   const prior = c.state.gcId;
 
+  // The previous alarm still covers GC if scheduling its replacement fails.
   c.state.gcId = await c.schedule.after(ms, "gc");
   c.state.gcAt = Date.now() + ms;
 

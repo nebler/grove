@@ -1,25 +1,28 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { type Server, type ServerResponse, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { it } from "node:test";
 import { proxyHttp } from "../src/proxy.js";
 
 async function url(server: Server): Promise<string> {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const address = server.address();
 
-  assert.ok(address && typeof address !== "string");
+  // SAFETY: the server listens on a TCP port, which returns an AddressInfo.
+  const address = server.address() as AddressInfo;
 
   return `http://127.0.0.1:${address.port}`;
 }
 
 async function streaming(test: (reader: ReadableStreamDefaultReader<Uint8Array>, upstream: ServerResponse) => Promise<void>) {
   const arrived = Promise.withResolvers<ServerResponse>();
+
   const origin = createServer((_req, res) => {
     res.writeHead(200).write("first chunk");
     arrived.resolve(res);
   });
+
   const target = await url(origin);
   const front = createServer((req, res) => proxyHttp(req, res, target, {}, () => res.destroy()));
 

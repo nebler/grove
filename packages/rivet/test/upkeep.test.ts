@@ -14,6 +14,7 @@ it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", asy
 
   const alarms = new Map<string, number>();
   let next = 0;
+
   const context = {
     state: { gcAt: 0 },
     schedule: {

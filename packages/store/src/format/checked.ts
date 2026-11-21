@@ -244,7 +244,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
 
   const refusal = check.refusal();
 
-  let checked: Checked = { ok: false, reason: refusal ?? "" };
+  let checked: Checked;
 
   if (refusal === null) {
     const count = check.parentCount();
@@ -256,6 +256,8 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
       parents: parentPages(check, count),
       oldReached: old === null || check.reached(packed([old]))[0] === 1,
     };
+  } else {
+    checked = { ok: false, reason: refusal };
   }
 
   // Only once every call into the check has returned: a check that failed keeps nothing.
