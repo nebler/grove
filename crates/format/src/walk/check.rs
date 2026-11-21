@@ -57,8 +57,8 @@ struct Node {
     id: ObjectId,
     state: State,
     judged: PackedJudged,
-    first: u32,
-    count: u32,
+    first_edge: u32,
+    edge_count: u32,
     reached_by: u32,
     special: SpecialIndex,
 }
@@ -78,6 +78,15 @@ struct ParentRow {
     parent: NodeIndex,
 }
 
+impl ParentRow {
+    fn root(commit: NodeIndex) -> Self {
+        Self {
+            commit,
+            parent: commit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Queued,
@@ -89,7 +98,7 @@ enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Judged {
     Unsettled,
-    Open,
+    OnPath,
     Whole,
     Refused(RefusalIndex),
 }
@@ -99,14 +108,14 @@ struct PackedJudged(u32);
 
 impl PackedJudged {
     const UNSETTLED: Self = Self(0);
-    const OPEN: Self = Self(1);
+    const ON_PATH: Self = Self(1);
     const WHOLE: Self = Self(2);
     const FIRST_REFUSAL: u32 = 3;
 
     fn get(self) -> Judged {
         match self {
             Self::UNSETTLED => Judged::Unsettled,
-            Self::OPEN => Judged::Open,
+            Self::ON_PATH => Judged::OnPath,
             Self::WHOLE => Judged::Whole,
             #[expect(
                 clippy::arithmetic_side_effects,
@@ -119,7 +128,7 @@ impl PackedJudged {
     fn new(judged: Judged, max: usize) -> Result<Self, WalkError> {
         match judged {
             Judged::Unsettled => Ok(Self::UNSETTLED),
-            Judged::Open => Ok(Self::OPEN),
+            Judged::OnPath => Ok(Self::ON_PATH),
             Judged::Whole => Ok(Self::WHOLE),
             Judged::Refused(RefusalIndex(r)) => r
                 .checked_add(Self::FIRST_REFUSAL)
@@ -173,7 +182,7 @@ impl Edge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Frame {
     node: NodeIndex,
-    next_name: u32,
+    current_name: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +357,14 @@ fn node_mut(nodes: &mut [Node], NodeIndex(i): NodeIndex) -> Result<&mut Node, Wa
         .ok_or(WalkError::Invariant("a node that is not there"))
 }
 
+fn commit_parents(names: &[Edge]) -> Result<&[Edge], WalkError> {
+    let (_tree, parents) = names
+        .split_first()
+        .ok_or(WalkError::Invariant("commit without tree"))?;
+
+    Ok(parents)
+}
+
 fn special(specials: &[SpecialBlob], SpecialIndex(i): SpecialIndex) -> Option<&SpecialBlob> {
     specials.get(usize::try_from(i).ok()?)
 }
@@ -357,6 +374,22 @@ fn special_mut(
     SpecialIndex(i): SpecialIndex,
 ) -> Option<&mut SpecialBlob> {
     specials.get_mut(usize::try_from(i).ok()?)
+}
+
+fn is_settled_or_not_there(n: &Node) -> bool {
+    match (n.state, n.judged.get()) {
+        (State::Found { .. }, Judged::Unsettled | Judged::OnPath) => false,
+        (State::Found { .. }, Judged::Whole | Judged::Refused(_))
+        | (State::Queued | State::Out | State::Missing, _) => true,
+    }
+}
+
+fn must_be_settled_first(child: &Node) -> bool {
+    match (child.state, child.judged.get()) {
+        (State::Found { .. }, Judged::Unsettled) => true,
+        (State::Queued | State::Out | State::Missing, _)
+        | (State::Found { .. }, Judged::OnPath | Judged::Whole | Judged::Refused(_)) => false,
+    }
 }
 
 fn name_problem(named: &Node, named_as: Option<ObjectType>) -> Result<Option<Stored>, WalkError> {
@@ -556,6 +589,17 @@ impl Check {
         self.ids.bytes()
     }
 
+    fn special_place_this_root_gave(
+        &self,
+        blob: NodeIndex,
+    ) -> Result<Option<SpecialIndex>, WalkError> {
+        let held = node(&self.nodes, blob)?.special;
+
+        Ok(special(&self.specials, held)
+            .filter(|s| s.node == blob)
+            .map(|_| held))
+    }
+
     fn node_of(&self, id: &ObjectId) -> Option<NodeIndex> {
         self.ids.get(id).map(NodeIndex)
     }
@@ -619,8 +663,8 @@ impl Check {
                 id,
                 state: State::Queued,
                 judged: PackedJudged::UNSETTLED,
-                first: 0,
-                count: 0,
+                first_edge: 0,
+                edge_count: 0,
                 reached_by: 0,
                 special: SpecialIndex(0),
             });
@@ -826,8 +870,8 @@ impl Check {
 
         let n = node_mut(&mut self.nodes, at)?;
 
-        n.first = first;
-        n.count = count;
+        n.first_edge = first;
+        n.edge_count = count;
 
         match read {
             Read::Tree => self.meet_specials(at, body),
@@ -844,10 +888,9 @@ impl Check {
             let blob = self.node_of(&file.id).ok_or(WalkError::Invariant(
                 "a special file not among the tree's names",
             ))?;
-            let held = node(&self.nodes, blob)?.special;
-            let place_of = match special(&self.specials, held) {
-                Some(s) if s.node == blob => held,
-                Some(_) | None => {
+            let place_of = match self.special_place_this_root_gave(blob)? {
+                Some(held) => held,
+                None => {
                     let fresh = SpecialIndex(place(self.specials.len(), max)?);
 
                     self.ids.budget().reserve(&mut self.specials, 1)?;
@@ -1047,7 +1090,7 @@ impl Check {
                 (Said::Refused(r), Judged::Unsettled) => {
                     tree.judged = PackedJudged::new(Judged::Refused(r), self.limits.max_bytes)?;
                 }
-                (Said::Refused(_), Judged::Open | Judged::Whole | Judged::Refused(_))
+                (Said::Refused(_), Judged::OnPath | Judged::Whole | Judged::Refused(_))
                 | (Said::Met | Said::Out | Said::Whole, _) => {}
             }
         }
@@ -1069,7 +1112,7 @@ impl Check {
             None => match root.judged.get() {
                 Judged::Whole => Outcome::Whole,
                 Judged::Refused(r) => Outcome::Refused(r),
-                Judged::Unsettled | Judged::Open => {
+                Judged::Unsettled | Judged::OnPath => {
                     return Err(WalkError::Invariant("a root not settled"));
                 }
             },
@@ -1085,77 +1128,91 @@ impl Check {
     }
 
     fn settle(&mut self, start: NodeIndex) -> Result<(), WalkError> {
-        let broken = WalkError::Invariant("a name past the names");
         let max = self.limits.max_bytes;
 
         self.frames.clear();
         self.ids.budget().reserve(&mut self.frames, 1)?;
         self.frames.push(Frame {
             node: start,
-            next_name: 0,
+            current_name: 0,
         });
 
         while let Some(&frame) = self.frames.last() {
             let n = *node(&self.nodes, frame.node)?;
-            let done = match (n.state, n.judged.get()) {
-                (State::Found { .. }, Judged::Unsettled | Judged::Open) => false,
-                (State::Found { .. }, Judged::Whole | Judged::Refused(_))
-                | (State::Queued | State::Out | State::Missing, _) => true,
-            };
 
-            if done {
+            if is_settled_or_not_there(&n) {
                 self.frames.pop();
                 self.count(1)?;
                 continue;
             }
 
-            if frame.next_name == n.count {
+            if frame.current_name == n.edge_count {
                 node_mut(&mut self.nodes, frame.node)?.judged =
                     PackedJudged::new(Judged::Whole, max)?;
                 continue;
             }
 
-            node_mut(&mut self.nodes, frame.node)?.judged = PackedJudged::new(Judged::Open, max)?;
+            node_mut(&mut self.nodes, frame.node)?.judged = PackedJudged::new(Judged::OnPath, max)?;
 
-            let at = n.first.checked_add(frame.next_name).ok_or(broken)?;
-            let edge = *self.edges.get(index(at)?).ok_or(broken)?;
-            let child = *node(&self.nodes, edge.node())?;
-            let problem = name_problem(&child, Some(edge.named_as()))?;
-            let below = match (problem, child.state, child.judged.get()) {
-                (None, State::Found { .. }, Judged::Unsettled) => true,
-                (Some(_), _, _)
-                | (None, State::Queued | State::Out | State::Missing, _)
-                | (None, State::Found { .. }, Judged::Open | Judged::Whole | Judged::Refused(_)) => {
-                    false
-                }
-            };
+            let (child_at, child, problem) = self.name_of(&n, frame.current_name)?;
 
-            if below {
+            if problem.is_none() && must_be_settled_first(&child) {
                 self.ids.budget().reserve(&mut self.frames, 1)?;
                 self.frames.push(Frame {
-                    node: edge.node(),
-                    next_name: 0,
+                    node: child_at,
+                    current_name: 0,
                 });
                 continue;
             }
 
             self.count(1)?;
+            self.move_to_next_name()?;
+            self.carry_up_the_verdict_of(frame.node, &child, problem)?;
+        }
 
-            if let Some(top) = self.frames.last_mut() {
-                top.next_name = top.next_name.checked_add(1).ok_or(broken)?;
-            }
+        Ok(())
+    }
 
-            let verdict = match (problem, child.judged.get()) {
-                (Some(problem), _) => Some(self.refuse(problem)?),
-                (None, Judged::Refused(r)) => Some(r),
-                (None, Judged::Open) => return Err(WalkError::Cycle { id: child.id }),
-                (None, Judged::Unsettled | Judged::Whole) => None,
-            };
+    fn name_of(&self, n: &Node, name: u32) -> Result<(NodeIndex, Node, Option<Stored>), WalkError> {
+        let broken = WalkError::Invariant("a name past the names");
+        let at = n.first_edge.checked_add(name).ok_or(broken)?;
+        let edge = *self.edges.get(index(at)?).ok_or(broken)?;
+        let child = *node(&self.nodes, edge.node())?;
+        let problem = name_problem(&child, Some(edge.named_as()))?;
 
-            if let Some(r) = verdict {
-                node_mut(&mut self.nodes, frame.node)?.judged =
-                    PackedJudged::new(Judged::Refused(r), max)?;
-            }
+        Ok((edge.node(), child, problem))
+    }
+
+    fn move_to_next_name(&mut self) -> Result<(), WalkError> {
+        let top = self
+            .frames
+            .last_mut()
+            .ok_or(WalkError::Invariant("a name settled with no frame"))?;
+
+        top.current_name = top
+            .current_name
+            .checked_add(1)
+            .ok_or(WalkError::Invariant("a name past the names"))?;
+
+        Ok(())
+    }
+
+    fn carry_up_the_verdict_of(
+        &mut self,
+        parent: NodeIndex,
+        child: &Node,
+        problem: Option<Stored>,
+    ) -> Result<(), WalkError> {
+        let verdict = match (problem, child.judged.get()) {
+            (Some(problem), _) => Some(self.refuse(problem)?),
+            (None, Judged::Refused(r)) => Some(r),
+            (None, Judged::OnPath) => return Err(WalkError::Cycle { id: child.id }),
+            (None, Judged::Unsettled | Judged::Whole) => None,
+        };
+
+        if let Some(r) = verdict {
+            node_mut(&mut self.nodes, parent)?.judged =
+                PackedJudged::new(Judged::Refused(r), self.limits.max_bytes)?;
         }
 
         Ok(())
@@ -1198,7 +1255,7 @@ impl Check {
                 quarantined: false,
             };
 
-            let (id, first, count) = (n.id, index(n.first)?, index(n.count)?);
+            let (id, first, count) = (n.id, index(n.first_edge)?, index(n.edge_count)?);
             let end = first
                 .checked_add(count)
                 .ok_or(WalkError::Invariant("names past the address space"))?;
@@ -1213,18 +1270,13 @@ impl Check {
             self.stack.extend(names.iter().map(|e| e.node()));
 
             if kind == ObjectType::Commit {
-                let parents = names
-                    .get(1..)
-                    .ok_or(WalkError::Invariant("commit without tree"))?;
+                let parents = commit_parents(names)?;
 
                 self.ids
                     .budget()
                     .reserve(&mut self.parents, parents.len().max(1))?;
                 if parents.is_empty() {
-                    self.parents.push(ParentRow {
-                        commit: at,
-                        parent: at,
-                    });
+                    self.parents.push(ParentRow::root(at));
                 } else {
                     self.parents.extend(parents.iter().map(|parent| ParentRow {
                         commit: at,
