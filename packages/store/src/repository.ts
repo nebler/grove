@@ -104,6 +104,7 @@ export class Repository {
   readonly #hooks: Hooks;
   readonly limits: Limits;
   readonly #lock = new Lock();
+  #gcDeferred = false;
   readonly #idleMs: number;
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
@@ -424,14 +425,17 @@ export class Repository {
       (await this.#unmetered().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0);
   }
 
-  /**
-   * Collects with exclusive access. New readers can join active requests during the grace
-   * period. In the final second they queue, giving gc a chance to acquire the lock.
-   */
+  /** Collects with exclusive access. A deferred attempt gives its retry priority. */
   async gc(): Promise<GcOutcome> {
-    const release = await this.#lock.alone(GC_WAIT_MS, GC_GRACE_MS);
+    const release = await this.#lock.alone(GC_WAIT_MS, this.#gcDeferred ? 0 : GC_GRACE_MS);
 
-    if (release === null) return { deferred: "requests under way" };
+    if (release === null) {
+      this.#gcDeferred = true;
+
+      return { deferred: "requests under way" };
+    }
+
+    this.#gcDeferred = false;
 
     try {
       return await collectGarbage(this.#sql, this.#log);

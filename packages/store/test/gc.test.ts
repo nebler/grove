@@ -123,6 +123,57 @@ describe("Repository: crashes and gc", () => {
     assert.deepEqual(order, ["early", "gc", "late"]);
   });
 
+  it("gc gets priority on retry during overlapping two-second reads", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const sql = memorySql();
+    let started = 0;
+
+    const repo = await newRepo({
+      execute: async (query, ...params) => {
+        if (query === "SELECT v FROM meta WHERE k = ?" && params[0] === "defaultBranch") {
+          started++;
+          await new Promise((resolve) => setTimeout(resolve, 2_000));
+        }
+
+        return sql.execute(query, ...params);
+      },
+      transaction: (fn) => sql.transaction(fn),
+    });
+
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    const reads = [repo.settings()];
+
+    await flush();
+
+    const first = repo.gc();
+
+    for (let ms = 500; ms < 14_000; ms += 500) {
+      t.mock.timers.tick(500);
+      reads.push(repo.settings());
+      await flush();
+      assert.equal(started, reads.length, `read admitted at ${ms} ms`);
+    }
+
+    t.mock.timers.tick(1_500);
+    await flush();
+    assert.deepEqual(await first, { deferred: "requests under way" });
+
+    const retry = repo.gc();
+    const late = repo.settings();
+
+    await flush();
+    assert.equal(started, reads.length, "the retry queues the next read");
+
+    t.mock.timers.tick(500);
+    await flush();
+    assert.ok("deleted" in await retry);
+
+    t.mock.timers.tick(2_000);
+    await Promise.all([...reads, late]);
+    assert.equal(started, reads.length + 1);
+  });
+
   it("a writer waiting behind gc still queues later reads", async () => {
     const lock = new Lock();
     const fetch = await lock.share();
