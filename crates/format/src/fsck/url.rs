@@ -124,34 +124,63 @@ fn port_ok(scheme: &[u8], port: &[u8]) -> bool {
 }
 
 fn normalizes_without_newline(url: &[u8]) -> bool {
+    let Some((scheme, rest)) = scheme_and_rest(url) else {
+        return false;
+    };
+    let Some(rest) = without_user(rest) else {
+        return false;
+    };
+    let (host_port, tail) = rest.split_at(rest.iter().position(is_delimiter).unwrap_or(rest.len()));
+
+    if !host_and_port_ok(scheme, host_port) {
+        return false;
+    }
+
+    let (path, query) = tail.split_at(
+        tail.iter()
+            .position(|&c| c == b'?' || c == b'#')
+            .unwrap_or(tail.len()),
+    );
+
+    path_ok(path) && escapes_ok(query) && !has_newline(query)
+}
+
+fn is_delimiter(c: &u8) -> bool {
+    b"/?#".contains(c)
+}
+
+fn scheme_and_rest(url: &[u8]) -> Option<(&[u8], &[u8])> {
     let scheme_len = url
         .iter()
         .take_while(|&&c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
         .count();
     let (scheme, after_scheme) = url.split_at(scheme_len);
-    let Some(rest) = after_scheme.strip_prefix(b"://") else {
-        return false;
-    };
+    let rest = after_scheme.strip_prefix(b"://")?;
 
-    if !scheme.first().is_some_and(u8::is_ascii_alphabetic) {
-        return false;
-    }
+    scheme
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        .then_some((scheme, rest))
+}
 
-    let delimiter = |c: &u8| b"/?#".contains(c);
-    let slash = rest.iter().position(delimiter).unwrap_or(rest.len());
-    let rest = match rest.iter().position(|&c| c == b'@') {
+fn without_user(rest: &[u8]) -> Option<&[u8]> {
+    let slash = rest.iter().position(is_delimiter).unwrap_or(rest.len());
+
+    match rest.iter().position(|&c| c == b'@') {
         Some(at) if at < slash => {
             let (user, from_at) = rest.split_at(at);
 
             if !escapes_ok(user) || has_newline(user) {
-                return false;
+                return None;
             }
 
-            from_at.get(1..).unwrap_or_default()
+            Some(from_at.get(1..).unwrap_or_default())
         }
-        Some(_) | None => rest,
-    };
-    let (host_port, tail) = rest.split_at(rest.iter().position(delimiter).unwrap_or(rest.len()));
+        Some(_) | None => Some(rest),
+    }
+}
+
+fn host_and_port_ok(scheme: &[u8], host_port: &[u8]) -> bool {
     let no_host = host_port.first().is_none_or(|&c| c == b':');
 
     if no_host && !scheme.eq_ignore_ascii_case(b"file") {
@@ -169,22 +198,12 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
         Some(_) | None => (host_port, None),
     };
 
-    if !host
-        .iter()
+    host.iter()
         .all(|&c| c.is_ascii_alphanumeric() || b"._[:]-".contains(&c))
-    {
-        return false;
-    }
+        && !port.is_some_and(|port| !port_ok(scheme, port) || (no_host && !port.is_empty()))
+}
 
-    if port.is_some_and(|port| !port_ok(scheme, port) || (no_host && !port.is_empty())) {
-        return false;
-    }
-
-    let (path, query) = tail.split_at(
-        tail.iter()
-            .position(|&c| c == b'?' || c == b'#')
-            .unwrap_or(tail.len()),
-    );
+fn path_ok(path: &[u8]) -> bool {
     let mut depth = 0usize;
     let mut lowest_level_with_a_newline: Option<usize> = None;
 
@@ -223,5 +242,5 @@ fn normalizes_without_newline(url: &[u8]) -> bool {
         }
     }
 
-    escapes_ok(query) && lowest_level_with_a_newline.is_none() && !has_newline(query)
+    lowest_level_with_a_newline.is_none()
 }
