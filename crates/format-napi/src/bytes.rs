@@ -7,9 +7,20 @@ use napi::{
     Env, Error, JsArrayBufferValue, JsTypedArray, JsTypedArrayValue, Result, Status, TypedArrayType,
 };
 
-/// Borrows a Uint8Array from JavaScript for this call. The closure cannot run JavaScript,
-/// which could detach its buffer. Use JsTypedArray to avoid an allocation for each argument.
-/// The loader excludes SharedArrayBuffer because napi-rs 2 cannot distinguish it here.
+/// Runs `call` on the bytes of `array`, a `Uint8Array` (a Node `Buffer` too), where JavaScript
+/// holds them: they are only ours until this call returns, and nothing keeps them. Nothing that
+/// can run JavaScript may happen in `call` (JavaScript could detach the buffer under the slice),
+/// so what it returns is `Send`, which none of napi's `Js` values (`JsObject`, `JsString`, ...) is,
+/// each holding V8's raw pointers: `call` runs the core and returns Rust values, and the caller
+/// makes JavaScript values of them after. The bound does not catch everything: napi's `Error`
+/// is `Send` all the same, so `call` returns no napi `Result`. Read through
+/// napi's `JsTypedArray`, which allocates nothing in Rust (its `Uint8Array` allocates an `Arc` for
+/// each argument). A typed array of another kind is refused as napi's own glue
+/// refuses an argument of the wrong type, with its status (`InvalidArg`) and no `blame`.
+///
+/// One over a `SharedArrayBuffer` is not refused here: napi-rs 2 cannot tell its buffer from an
+/// `ArrayBuffer` (Node 24's `napi_get_arraybuffer_info` reads either), so the loader, `index.js`,
+/// refuses it before the addon is called.
 pub(crate) fn read<T: Send>(array: JsTypedArray, call: impl FnOnce(&[u8]) -> T) -> Result<T> {
     let view = View::of(array)?;
 
