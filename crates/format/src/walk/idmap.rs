@@ -13,11 +13,11 @@
 //! SHA-1s are. Ids ground to share their first bits all land in one stretch, whose search is
 //! the binary search of the whole run there would be without the table.
 //!
-//! Why runs and not a hash table or a B-tree: a pusher chooses ids (grinding the bits a hash
-//! table's slot comes from costs seconds), so a hash table's worst case is theirs to pick,
-//! while a sorted run's search costs at most a binary search whatever the ids are. And the
-//! standard library cannot grow a B-tree without aborting when memory runs out; a vector it
-//! can. A lookup is a search in each run, an insert costs O(log n) moves an id, amortized.
+//! Each slot takes 24 bytes, and vector capacity is reserved fallibly and counted against the
+//! walk's limit. Lookup costs at most a binary search per run regardless of id distribution.
+//! It does not depend on the random key that protects the standard HashMap from hash flooding.
+//! The standard B-tree does not offer fallible growth. Insertion moves O(log n) slots per id,
+//! amortized.
 
 use super::{Budget, Limits, WalkError, bytes_of};
 use crate::object::ObjectId;

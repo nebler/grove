@@ -14,7 +14,7 @@ allow-dbg-in-tests = true
 # #[derive(Clone)], and an exception cannot be scoped to the calls written by hand.
 
 disallowed-types = [
-    { path = "std::collections::HashMap", reason = "its order is not behaviour to rely on, and ids a pusher picks are its keys: use BTreeMap" },
+    { path = "std::collections::HashMap", reason = "keep iteration deterministic: use BTreeMap" },
     { path = "std::collections::HashSet", reason = "its order is not behaviour to rely on, and ids a pusher picks are its keys: use BTreeSet" },
 ]
 
