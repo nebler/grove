@@ -3,10 +3,11 @@
 // With RIVET_ENDPOINT (http://<namespace>:<token>@host:6420) the node joins that control plane,
 // such as a self-hosted rivetdev/engine; without it RivetKit starts a local engine for development.
 import { writeSync } from "node:fs";
-import { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse, createServer, request } from "node:http";
+import { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse, createServer } from "node:http";
 import { AddonLoadError } from "grove-store/errors";
 import { RivetError } from "rivetkit";
 import { createClient } from "rivetkit/client";
+import { proxyHttp } from "./proxy.js";
 
 // The registry loads the addon before either listener starts.
 const { registry } = await import("./registry.js").catch((e) => {
@@ -30,7 +31,6 @@ const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
 // Git's three paths only: the rest of a repo actor's onRequest (a clone's bundle) stays behind Rivet's gateway.
 const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(?:\?(.*))?$/;
 const FORWARDED = ["content-type", "content-encoding", "git-protocol", "accept"];
-const DROPPED = new Set(["content-length", "transfer-encoding", "connection"]);
 
 type Client = ReturnType<typeof createClient<typeof registry>>;
 
@@ -90,19 +90,7 @@ async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) 
 
   const target = `${ENGINE}/gateway/${encodeURIComponent(actor)}/request${path}?${params}`;
 
-  const upstream = request(target, { method: req.method ?? "GET", headers: forwardedHeaders(req) }, (up) => {
-    const headers: OutgoingHttpHeaders = {};
-
-    for (const [k, v] of Object.entries(up.headers)) {
-      if (v !== undefined && !DROPPED.has(k)) headers[k] = v;
-    }
-
-    res.writeHead(up.statusCode ?? 502, headers);
-    up.pipe(res);
-  });
-
-  upstream.on("error", (e) => fail(res, e));
-  req.pipe(upstream);
+  proxyHttp(req, res, target, forwardedHeaders(req), (error) => fail(res, error));
 }
 
 registry.start();
