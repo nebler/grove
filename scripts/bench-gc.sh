@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# gc over a store of about 200,000 objects (packages/store/scripts/gc-bench.ts says how). Builds
-# the release addon (a debug build makes the walk much slower), makes the store once, then runs
-# three times in fresh processes. Prints, for each run: gc's wall time; the objects it kept and
-# deleted; and what the heap held as gc paged the objects, after a forced collection, above the
-# same before gc. And, once, in a process of its own, the walk's own bytes at their largest, which
-# that heap does not hold. On the machine it runs on; nothing else. It ends by building the debug
-# addon again, which the tests expect beside the sources, where the release build went.
 set -euo pipefail
 case "${1:-}" in
   -h|--help) echo "usage: scripts/bench-gc.sh (benchmarks gc over 50,000 commits)"; exit 0 ;;

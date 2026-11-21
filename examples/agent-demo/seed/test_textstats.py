@@ -2,7 +2,6 @@ import unittest
 
 from textstats import reading_time, top_words
 
-
 class TopWords(unittest.TestCase):
     def test_counts_and_order(self):
         self.assertEqual(top_words("b a b c a b", 2), [("b", 3), ("a", 2)])
@@ -26,7 +25,6 @@ class TopWords(unittest.TestCase):
     def test_digits(self):
         self.assertEqual(top_words("route 66 and 66", 1), [("66", 2)])
 
-
 class ReadingTime(unittest.TestCase):
     def test_rounds_up(self):
         self.assertEqual(reading_time("w " * 201), "2 min")
@@ -46,7 +44,6 @@ class ReadingTime(unittest.TestCase):
     def test_bad_wpm(self):
         with self.assertRaises(ValueError):
             reading_time("hi", wpm=0)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,5 @@
 """Small text statistics. Two functions are left to implement."""
 
-
 def top_words(text: str, n: int) -> list[tuple[str, int]]:
     """The n most frequent words in text, as (word, count), most frequent first.
 
@@ -9,7 +8,6 @@ def top_words(text: str, n: int) -> list[tuple[str, int]]:
     alphabetically. n <= 0 gives [].
     """
     raise NotImplementedError
-
 
 def reading_time(text: str, wpm: int = 200) -> str:
     """How long text takes to read at wpm words per minute, as "N min" (rounded up,
