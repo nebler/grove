@@ -120,8 +120,8 @@ bytes, or, where one query sizes and reads objects (`#one`, `lookUp`, `lookUpToS
 returns a body only if it fits what the meter has left and the method charges it then. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
-push share one walk (`Checks`, `format/checked.ts`), and a fetch reads each commit once and bounds its
-negotiation once (`format/reached.ts`). Public methods check their arguments (lengths, counts,
+push share one walk (`Checks`, `format/checked.ts`). Each fetch walk visits a given commit once,
+and the fetch meter bounds the combined work of negotiation and selection. Public methods check their arguments (lengths, counts,
 safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
 (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
 (`limits.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"

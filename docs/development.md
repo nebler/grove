@@ -99,7 +99,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
 
 ### A push's pack (`format/ingest.ts`)
 
-`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB, a store transaction's worth (`receive.ts`'s `BATCH_BYTES`). A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
+`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB or one larger object. The store's `STEP_BYTES` and `PUSH_BATCH_BYTES` are both 8 MiB. A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
 
 The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
 
@@ -141,16 +141,16 @@ Every core error carries `blame` (`CodedError`):
 
 1. No walk and no ref read for no targets.
 2. Pages of refs (2,000 a query), until the walk reports every target reached.
-3. Steps of 400 ids (`READ_BATCH`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
+3. Steps of 400 ids (`READ_BATCH_IDS`), looked up by `lookUpCommitsAndTags`, charged to `reach` in order up to the first that does not fit, bodies inflated in Node's zlib and handed to `walk.answer` via `Answers` in runs up to `RUN_BYTES` (8 MiB), then `Spent` or `Missing`.
 4. Bounded by `WALK_BYTES` (64 MiB: 2.51M ids in a line, 1.27M with 8 parents each, 1.02M refs). Past it, `walk.too_large` refuses the fetch as a `LimitError`.
 
 ### A fetch's selection and plan (`format/selected.ts`)
 
 `selected` drives `SelectWalk` and `PlanWalk` (`walk.plan(thin)` takes the finished selection):
 
-1. Steps of 400 ids (`READ_BATCH`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
-2. `PlanWalk` asks delta bases 4,096 ids at a query (`BASES_BATCH`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH`) as `send.ts` streams the pack.
-3. `send` wraps the stream in `endsOnReturn` (`lock.ts`) so the plan is closed on completion, error, early return, or idle abort.
+1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
+2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack.
+3. `send` wraps the stream in `closeOnStreamEnd` (`stream.ts`) so the plan is closed on completion, error, early return, or idle abort.
 4. Bounded by `SELECT_BYTES` (256 MiB). Corrupt or inconsistent stored data refuses the fetch (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`, `walk.absent`, `walk.file_and_tree`, `walk.partial`).
 
 ### gc's marking (`format/marked.ts`)
