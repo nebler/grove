@@ -186,14 +186,12 @@ fn after_backslashes(name: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter_map(|(i, _)| name.get(i.checked_add(1)?..))
 }
 
-/// Whether no spelling above can match, found without walking the name. HFS+'s begin with `.`
 fn plain(name: &[u8]) -> bool {
     let c = name.first().copied().unwrap_or(b'.');
 
     c != b'.' && c != b'~' && c | 0x20 != b'g' && c < 0x80 && !name.contains(&b'\\')
 }
 
-/// Whether git reads `name` as `.git` (fsck's `hasDotgit`): as HFS+ or NTFS read it, the latter
 pub fn is_dot_git(name: &[u8]) -> bool {
     !plain(name)
         && (is_hfs_dot(name, b"git")

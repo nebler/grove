@@ -23,8 +23,6 @@ fn relative(url: &[u8]) -> bool {
     )
 }
 
-/// Whether `url_decode` makes a newline of `url`: a newline byte, or a `%0a` escape. The
-/// decoder copies what is before the first colon as it is, so an escape there stays an escape.
 fn decodes_to_newline(url: &[u8]) -> bool {
     let decoded_from = url.iter().position(|&c| c == b':').unwrap_or(0);
 
@@ -57,7 +55,6 @@ fn leading_dots(mut url: &[u8]) -> (bool, &[u8]) {
     }
 }
 
-/// git's `url_to_curl_url`: the URL git would hand to curl, if it would. It borrows from `url`.
 fn curl_url(url: &[u8]) -> Option<&[u8]> {
     for transport in [&b"http::"[..], b"https::", b"ftp::", b"ftps::"] {
         if let Some(rest) = url.strip_prefix(transport) {
