@@ -130,22 +130,37 @@ fn strip_folded<'a>(name: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
     eq_folded(start, word).then_some(rest)
 }
 
-fn is_ntfs_dot(name: &[u8], word: &[u8], hash: &[u8; 6]) -> bool {
+const SHORT_NAME_LEN: usize = 8;
+const SHORT_NAME_PREFIX_LEN: usize = 6;
+const FIRST_SHORT_NAMES_OF_A_PREFIX: std::ops::RangeInclusive<u8> = b'1'..=b'4';
+const HASHED_SHORT_NAMES: std::ops::RangeInclusive<u8> = b'1'..=b'9';
+
+fn is_ntfs_dot(name: &[u8], word: &[u8], hash: &[u8; SHORT_NAME_PREFIX_LEN]) -> bool {
     if let [b'.', rest @ ..] = name
         && let Some(after) = strip_folded(rest, word)
     {
         return only_spaces_and_periods(after, b":");
     }
 
-    if let Some([b'~', b'1'..=b'4', after @ ..]) = strip_folded(name, word.get(..6).unwrap_or(word))
-    {
-        return only_spaces_and_periods(after, b":");
-    }
+    is_short_name_of_its_first_letters(name, word) || is_hashed_short_name(name, hash)
+}
 
+fn is_short_name_of_its_first_letters(name: &[u8], word: &[u8]) -> bool {
+    let prefix = word.get(..SHORT_NAME_PREFIX_LEN).unwrap_or(word);
+
+    match strip_folded(name, prefix) {
+        Some([b'~', n, after @ ..]) if FIRST_SHORT_NAMES_OF_A_PREFIX.contains(n) => {
+            only_spaces_and_periods(after, b":")
+        }
+        Some(_) | None => false,
+    }
+}
+
+fn is_hashed_short_name(name: &[u8], hash: &[u8; SHORT_NAME_PREFIX_LEN]) -> bool {
     let mut saw_tilde = false;
     let mut i: usize = 0;
 
-    while i < 8 {
+    while i < SHORT_NAME_LEN {
         let c = at(name, i);
 
         if c == 0 {
@@ -160,13 +175,16 @@ fn is_ntfs_dot(name: &[u8], word: &[u8], hash: &[u8; 6]) -> bool {
             #[expect(clippy::arithmetic_side_effects, reason = "i is under 8")]
             let digit = i + 1;
 
-            if !(b'1'..=b'9').contains(&at(name, digit)) {
+            if !HASHED_SHORT_NAMES.contains(&at(name, digit)) {
                 return false;
             }
 
             i = digit;
             saw_tilde = true;
-        } else if i >= 6 || c & 0x80 != 0 || hash.get(i) != Some(&c.to_ascii_lowercase()) {
+        } else if i >= SHORT_NAME_PREFIX_LEN
+            || !c.is_ascii()
+            || hash.get(i) != Some(&c.to_ascii_lowercase())
+        {
             return false;
         }
 
@@ -186,8 +204,8 @@ fn after_backslashes(name: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter_map(|(i, _)| name.get(i.checked_add(1)?..))
 }
 
-const GITMODULES_NTFS_SHORT_PREFIX: &[u8; 6] = b"gi7eba";
-const GITATTRIBUTES_NTFS_SHORT_PREFIX: &[u8; 6] = b"gi7d29";
+const GITMODULES_NTFS_SHORT_PREFIX: &[u8; SHORT_NAME_PREFIX_LEN] = b"gi7eba";
+const GITATTRIBUTES_NTFS_SHORT_PREFIX: &[u8; SHORT_NAME_PREFIX_LEN] = b"gi7d29";
 
 fn no_spelling_can_match(name: &[u8]) -> bool {
     let first = name.first().copied().unwrap_or(b'.');
