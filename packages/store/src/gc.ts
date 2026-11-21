@@ -170,6 +170,7 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
 
   const steps: ((tx: Db) => Promise<void>)[] = [
     ...chunks([...dead.keys()], MOVE_ROWS).map((part) => (tx: Db) => quarantine(tx, part)),
+    // Selection follows the parents in each commit's body even when the index has no rows for it.
     ...chunks(toPublish, MOVE_ROWS).map((part) => (tx: Db) => publish(tx, part, [])),
     ...deleteBatches(dead).map((b) => async (tx: Db) => {
       for (const table of ["objects", "deltas", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(b.length)})`, ...b);
