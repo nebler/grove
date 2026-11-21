@@ -3,6 +3,12 @@
 # Usage: scripts/e2e.sh        (BIG=1 also pushes and clones expressjs/express)
 # The instance: GROVE_CONTAINER (grove), GROVE_PORT (8787, the front door).
 set -uo pipefail
+case "${1:-}" in
+  -h|--help)
+    echo "usage: scripts/e2e.sh"
+    echo "env: GROVE_CONTAINER=grove GROVE_PORT=8787 BIG=0"
+    exit 0 ;;
+esac
 C=${GROVE_CONTAINER:-grove}
 P=${GROVE_PORT:-8787}
 W=$(mktemp -d /tmp/grove-e2e.XXXX)

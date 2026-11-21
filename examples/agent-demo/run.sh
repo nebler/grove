@@ -7,6 +7,13 @@
 #   ssh -f -N -L 18787:127.0.0.1:8787 root@<server>
 # Usage: examples/agent-demo/run.sh [N]
 set -uo pipefail
+case "${1:-}" in
+  -h|--help)
+    echo "usage: GROVE_HOST=root@<server> examples/agent-demo/run.sh [N]"
+    echo "requires an SSH tunnel: ssh -f -N -L 18787:127.0.0.1:8787 root@<server>"
+    echo "env: GROVE_LOCAL=http://127.0.0.1:18787 AGENT_MODEL=haiku AGENT_SECONDS=300"
+    exit 0 ;;
+esac
 N=${1:-3}
 HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 LOCAL=${GROVE_LOCAL:-http://127.0.0.1:18787}
@@ -28,7 +35,7 @@ remote() { echo "$1" | sed "s#^http://127.0.0.1:8787#$LOCAL#; s#://#://x:$2@#"; 
 # Runs a command for at most $1 seconds (macOS has no `timeout`).
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 
-curl -s -o /dev/null "$LOCAL/" || { echo "no tunnel to grove at $LOCAL (see the header)"; exit 1; }
+curl -s -o /dev/null "$LOCAL/" || { echo "no tunnel to grove at $LOCAL; start one with: ssh -f -N -L 18787:127.0.0.1:8787 $HOST" >&2; exit 1; }
 say "run $RUN: $N agents ($MODEL), namespace $NS"
 
 # 1. The seed repo: a small module with a failing test suite.

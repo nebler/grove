@@ -18,6 +18,10 @@ CLI=${CONTAINER_CLI:-$(command -v docker >/dev/null && echo docker || echo podma
 cd "$(dirname "$0")/.."
 
 case "${1:-}" in
+  -h|--help)
+    echo "usage: scripts/quickstart.sh up | api <target> <action> [args...] | logs | down"
+    echo "env: GROVE_QS_PORT=8787 GROVE_QS_RUST_IMAGE CONTAINER_CLI"
+    exit 0 ;;
   up)
     if "$CLI" container inspect "$NAME" >/dev/null 2>&1; then
       echo "$NAME already exists; run scripts/quickstart.sh down first" >&2

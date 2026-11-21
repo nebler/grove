@@ -5,6 +5,12 @@
 # Any container other than `grove` gets its own network namespace (its engine's ports stay inside)
 # and publishes only the front door, on 127.0.0.1:$GROVE_PORT.
 set -euo pipefail
+case "${1:-}" in
+  -h|--help)
+    echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]"
+    echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
+    exit 0 ;;
+esac
 HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 NAME=${GROVE_CONTAINER:-grove}
 DIR=${GROVE_DIR:-/root/grove}
@@ -63,4 +69,5 @@ case "${1:-restart}" in
       echo $NAME up $WHERE" ;;
   logs) ssh "$HOST" "podman logs --tail ${2:-50} $NAME" ;;
   sh) shift; ssh "$HOST" "cd $DIR && GROVE_CONTAINER=$NAME GROVE_DIR=$DIR GROVE_PORT=$PORT $*" ;;
+  *) echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]" >&2; exit 2 ;;
 esac

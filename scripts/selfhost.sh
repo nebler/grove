@@ -5,6 +5,12 @@
 # The admin token is generated on the server and never leaves it (/root/rivet-cp/token, mode 600).
 # Usage: GROVE_HOST=root@<server> scripts/selfhost.sh. Then: SELFHOST=1 scripts/dev.sh   (grove joins as a node)
 set -euo pipefail
+case "${1:-}" in
+  -h|--help)
+    echo "usage: GROVE_HOST=root@<server> scripts/selfhost.sh"
+    echo "env: RIVET_ENGINE_VERSION=3.1.1"
+    exit 0 ;;
+esac
 HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
 VERSION=${RIVET_ENGINE_VERSION:-3.1.1}
 ssh "$HOST" VERSION="$VERSION" 'bash -s' <<'REMOTE'

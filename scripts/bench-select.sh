@@ -7,6 +7,9 @@
 # forced collection; and once, apart, the selection's own bytes at their largest, which that heap
 # does not hold. It ends by building the debug addon again.
 set -euo pipefail
+case "${1:-}" in
+  -h|--help) echo "usage: scripts/bench-select.sh (benchmarks fetch select/plan over 51,000 commits; macOS /usr/bin/time -l)"; exit 0 ;;
+esac
 cd "$(dirname "$0")/.."
 
 scripts/build-addon.sh --release

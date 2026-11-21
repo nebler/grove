@@ -6,6 +6,9 @@
 # each row makes them afresh (idmap_bench.mjs says why). On the machine it runs on; nothing
 # else.
 set -euo pipefail
+case "${1:-}" in
+  -h|--help) echo "usage: scripts/bench-idmap.sh (benchmarks Rust IdMap vs Node Set)"; exit 0 ;;
+esac
 cd "$(dirname "$0")/.."
 
 echo "Rust IdMap"

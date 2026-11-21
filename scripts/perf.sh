@@ -16,6 +16,12 @@
 # PERF_OUT (/tmp/grove-perf-<time>). RUNS (5), BIG_RUNS (5: first pushes), SLEEP_RUNS (3),
 # CONC (10 clones at once), CONC_RUNS (3), IDLE (45 s: RivetKit sleeps an actor after 30 s idle).
 set -uo pipefail
+case "${1:-}" in
+  -h|--help)
+    echo "usage: scripts/perf.sh [measure|profile|memory|table DIR|clean]"
+    echo "env: GROVE_CONTAINER GROVE_PORT GROVE_DIR GIT_CONTAINER GIT_PORT PERF_REPO PERF_BRANCH PERF_OUT RUNS BIG_RUNS SLEEP_RUNS CONC CONC_RUNS IDLE"
+    exit 0 ;;
+esac
 C=${GROVE_CONTAINER:-grove}
 P=${GROVE_PORT:-8787}
 DATA=${GROVE_DIR:-$PWD}/data

@@ -18,6 +18,7 @@ fi
 OUT=grove-format.node
 
 case "${1:-}" in
+  -h|--help) echo "usage: scripts/build-addon.sh [--release | --counting]"; exit 0 ;;
   "") PROFILE=debug; cargo build -p grove-format-napi ;;
   --release) PROFILE=release; cargo build -p grove-format-napi --release ;;
   --counting) PROFILE=debug; OUT=grove-format-counting.node; cargo build -p grove-format-napi --features counting ;;
