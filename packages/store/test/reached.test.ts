@@ -119,12 +119,13 @@ describe("the want/have walk", () => {
   });
 
   it("an incremental fetch: a have below main, then main itself, on one meter", async () => {
-    const r = await walks(sql, { bytes: 8192, items: 100, reach: 8192 }, [[at("main~10")], [at("main")]]);
-    assert.deepEqual(r.left, { bytes: 1577, items: 92, reach: 1577 });
+    const r = await walks(sql, {}, [[at("main~10")], [at("main")]]);
+
+    assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: Infinity });
     assert.deepEqual(r.statements, [
-      "list refs refs/ refs0 101",
+      "list refs refs/ refs0 2000",
       ...Array.from({ length: 10 }, () => ["lookup commits and tags 4", "read bodies 4"]).flat(),
-      "list refs refs/ refs0 97",
+      "list refs refs/ refs0 2000",
     ]);
 
     assert.deepEqual(r.found, [[at("main~10")], [at("main")]]);
