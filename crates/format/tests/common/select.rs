@@ -239,14 +239,14 @@ impl Store {
             (Asked::Look(_), ObjectType::Commit) => Found::Body(Read::Commit, body),
             (Asked::Look(_), ObjectType::Tag) => Found::Body(Read::Tag, body),
             (Asked::Look(_), ObjectType::Tree | ObjectType::Blob) => Found::Unread(*kind),
-            // eachOfType(.., "commit").
+            // lookUpOfType(.., "commit"), then objects.
             (Asked::Commits(_), ObjectType::Commit) => Found::Body(Read::Commit, body),
-            // eachObject: every type but blobs.
+            // lookUp, then objects for every type except blobs.
             (Asked::Trees(_), ObjectType::Tree) => Found::Body(Read::Tree, body),
             (Asked::Trees(_), ObjectType::Commit) => Found::Body(Read::Commit, body),
             (Asked::Trees(_), ObjectType::Tag) => Found::Body(Read::Tag, body),
             (Asked::Trees(_), ObjectType::Blob) => Found::Unread(ObjectType::Blob),
-            // eachOfType(.., "tag").
+            // lookUpOfType(.., "tag"), then objects.
             (Asked::Tags(_), ObjectType::Tag) => Found::Body(Read::Tag, body),
             (Asked::Commits(_), _) | (Asked::Tags(_), _) => Found::Missing,
             (Asked::Expand(_) | Asked::TagRefs, _) => panic!("no ids to answer for {ask:?}"),
