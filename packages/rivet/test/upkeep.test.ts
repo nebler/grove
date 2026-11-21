@@ -1,22 +1,16 @@
 import assert from "node:assert/strict";
-import { it } from "node:test";
-import { Repository } from "grove-store";
+import { it, type TestContext } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { Repository, type GcOutcome } from "grove-store";
 import { memorySql } from "grove-store/testing";
-import { GC_SOON_MS, type UpkeepCtx, gcIfNeeded } from "../src/upkeep.js";
+import { GC_SOON_MS, type UpkeepCtx, gcIfNeeded, runGc } from "../src/upkeep.js";
 
-it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {
-  const repo = new Repository(memorySql());
-
-  await repo.init({ defaultBranch: "main" });
-  const { commit } = await repo.commit({ changes: { a: "a" }, message: "m" });
-
-  await repo.updateRefs([{ name: "refs/heads/main", expect: commit, to: null }]);
-
+function upkeep(state: UpkeepCtx["state"] = { gcAt: 0 }) {
   const alarms = new Map<string, { ms: number; action: string }>();
   let next = 0;
 
-  const context = {
-    state: { gcAt: 0 },
+  const context: UpkeepCtx = {
+    state,
     schedule: {
       after: async (ms: number, action: string) => {
         const id = String(++next);
@@ -29,9 +23,142 @@ it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", asy
       cancel: async (id: string) => alarms.delete(id),
     },
     broadcast: () => {},
-  } satisfies UpkeepCtx;
+  };
+
+  return { context, alarms };
+}
+
+async function repoNeedingGc(repo = new Repository(memorySql())) {
+  await repo.init({ defaultBranch: "main" });
+  const { commit: tip } = await repo.commit({ changes: { a: "a" }, message: "m" });
+  const { commit: gone } = await repo.commit({ branch: "gone", changes: { b: "b" }, message: "gone" });
+
+  await repo.updateRefs([{ name: "refs/heads/gone", expect: gone, to: null }]);
+
+  return { repo, tip };
+}
+
+function assertCollected(outcome: GcOutcome) {
+  assert.ok("ms" in outcome, JSON.stringify(outcome));
+
+  const { ms, ...counts } = outcome;
+
+  assert.ok(Number.isSafeInteger(ms) && ms >= 0);
+  assert.deepEqual(counts, { reachable: 3, deleted: 3 });
+}
+
+it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {
+  const { repo } = await repoNeedingGc();
+  const { context, alarms } = upkeep();
 
   await gcIfNeeded(context, repo, 600_000);
   await gcIfNeeded({ ...context, state: { ...context.state } }, repo, GC_SOON_MS);
   assert.deepEqual([...alarms], [["2", { ms: GC_SOON_MS, action: "gc" }]]);
+});
+
+it("Rivet's brief retries hold reads for at most one second during a ten-minute fetch", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { repo, tip } = await repoNeedingGc(new Repository(memorySql(), { streamIdleMs: 600_001 }));
+  const { context, alarms } = upkeep();
+  const { chunks } = await repo.send([tip], [], { ofs: true, thin: false });
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const start = Date.now();
+
+    alarms.clear();
+    const collecting = runGc(context, repo);
+    let read: { text: string | null; waited: number } | undefined;
+
+    const reading = repo.read("main", "a").then((file) => {
+      read = { text: file === null ? null : Buffer.from(file).toString(), waited: Date.now() - start };
+    });
+
+    t.mock.timers.tick(1_000);
+    await nextTurn();
+    assert.deepEqual(read, { text: "a", waited: 1_000 });
+    assert.deepEqual(await collecting, { deferred: "requests under way" });
+    await reading;
+    assert.deepEqual([...alarms.values()], [{ ms: 60_000, action: "gc" }]);
+    t.mock.timers.tick(attempt === 9 ? 50_000 : 60_000);
+  }
+
+  assert.equal(Date.now(), 600_000);
+  await chunks.return(undefined);
+  t.mock.timers.tick(10_000);
+  alarms.clear();
+  assertCollected(await runGc(context, repo));
+  assert.equal(await repo.needsGc(), false);
+});
+
+async function gcOnWake(t: TestContext, sql: ReturnType<typeof memorySql>, tip: string, wake: ReturnType<typeof upkeep>) {
+  const repo = new Repository(sql);
+  const { context, alarms } = wake;
+
+  context.state = structuredClone(context.state);
+  await gcIfNeeded(context, repo, GC_SOON_MS);
+  assert.deepEqual([...alarms.values()], [{ ms: 1_000, action: "gc" }]);
+  const { chunks } = await repo.send([tip], [], { ofs: true, thin: false });
+
+  t.mock.timers.tick(1_000);
+  alarms.clear();
+  const collecting = runGc(context, repo);
+
+  t.mock.timers.tick(1_000);
+  await nextTurn();
+  t.mock.timers.tick(3_000);
+  await chunks.return(undefined);
+
+  return collecting;
+}
+
+it("gc gets the full wait after 60 deferrals across wakes 45 seconds apart", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const sql = memorySql();
+  const { repo, tip } = await repoNeedingGc(new Repository(sql));
+  const wake = upkeep();
+
+  for (let i = 0; i < 60; i++) {
+    assert.deepEqual(await gcOnWake(t, sql, tip, wake), { deferred: "requests under way" });
+    assert.deepEqual([...wake.alarms.values()], [{ ms: 60_000, action: "gc" }]);
+    t.mock.timers.tick(40_000);
+  }
+
+  assertCollected(await gcOnWake(t, sql, tip, wake));
+  assert.equal(Date.now(), 45 * 60_000 + 5_000);
+  assert.deepEqual([...wake.alarms], []);
+  assert.equal(await repo.needsGc(), false);
+});
+
+it("a successful gc resets Rivet's deferral count", async () => {
+  const { repo } = await repoNeedingGc();
+  const { context } = upkeep({ gcAt: 1, gcDeferrals: 60 });
+
+  await runGc(context, repo);
+  assert.deepEqual(context.state, { gcAt: 0, gcDeferrals: 0 });
+});
+
+it("a collection error preserves Rivet's deferral count for the next deferral", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const repo = new Repository(memorySql());
+  const { context } = upkeep({ gcAt: 1, gcDeferrals: 59 });
+  const error = new Error("disk I/O error");
+  const gc = t.mock.method(repo, "gc", async () => { throw error; });
+
+  await assert.rejects(runGc(context, repo), error);
+  assert.deepEqual(context.state, { gcAt: 0, gcDeferrals: 59 });
+
+  gc.mock.mockImplementation(async () => ({ deferred: "requests under way" }));
+  assert.deepEqual(await runGc(context, repo), { deferred: "requests under way" });
+  assert.deepEqual(context.state, { gcAt: 60_000, gcDeferrals: 60 });
+});
+
+it("an older actor without a deferral count starts with the brief wait", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const repo = new Repository(memorySql());
+  const { context } = upkeep({ gcAt: 1 });
+  const gc = t.mock.method(repo, "gc", async () => ({ deferred: "requests under way" }));
+
+  assert.deepEqual(await runGc(context, repo), { deferred: "requests under way" });
+  assert.deepEqual(gc.mock.calls.map((call) => call.arguments), [[1_000]]);
+  assert.deepEqual(context.state, { gcAt: 60_000, gcDeferrals: 1 });
 });

@@ -92,7 +92,7 @@ const uses: [string, (chunks: AsyncGenerator<Buffer>, sql: Sql) => Promise<void>
 
 /**
  * Whether the share is free: a gc that waits for a held
- * share would wait GC_WAIT_MS and come back deferred, far past this test's patience for it.
+ * share would wait GC_DEFAULT_WAIT_MS and come back deferred, far past this test's patience for it.
  */
 async function freed(repo: Repository) {
   const gc = await Promise.race([repo.gc(), new Promise<{ deferred: string }>((resolve) => setTimeout(() => resolve({ deferred: "still waiting after a second" }), 1000).unref())]);

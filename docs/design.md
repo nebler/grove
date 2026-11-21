@@ -76,19 +76,26 @@ method to the end; a fetch keeps its share until its pack is read to the end, fa
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
 nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
 
-At first, gc waits up to 1 s for the lock. A request queued behind a waiting gc spends at most 1 s
-behind that attempt. On timeout, gc leaves the queue and returns "deferred" with the database as it
-was. After 60 consecutive deferrals, about an hour at Rivet's 60 s retry interval, each attempt
-gets the previous 15 s wait in the same queue. A successful gc resets the count. A collection
-error preserves it. Restarting or sleeping also resets the in-memory count. The durable `gcNeeded`
-mark and quarantine still tell the host when to retry. A gc that could have got the lock after
-1 to 15 s may now be put off for about an hour before it gets the full wait again. Collecting those
-objects can wait.
+`Repository.gc` accepts a lock wait and defaults to 15 s. That leaves time for collection inside
+the host's action timeout. Rivet starts with a 1 s wait to limit how long readers queue behind an
+attempt that cannot get the lock promptly. On timeout, gc leaves the queue and returns "deferred"
+without writing to the database. After 60 deferrals since the last successful gc, Rivet asks for
+the full 15 s wait. The count lives in durable actor state and survives sleep. A collection error
+preserves the count. Rivet retries after 60 s. On wake it brings any needed gc forward to recover
+quarantined objects promptly. At the regular retry interval, a steady stream of 2 to 10 s clones
+can put off collection for about an hour where the full wait would have collected on the first
+try. A reader queued behind a waiting gc spends up to 1 s there in the brief phase and up to 15 s
+in the full phase. Once gc acquires the lock, the reader waits for collection to finish.
 
-*Tests:* `gc.test.ts` covers both waits, the reset on success, and concurrent reads and pushes.
-"A fetch planned before its branch is deleted still sends its whole pack" (`reads.test.ts`); "gc waits for a fetch under way"
-and "a fetch whose pack nobody reads is aborted" (`gc.test.ts`); that gc isn't starved, e2e "a gc
-among 40 clones collects the deleted branch". What gc keeps is what `git rev-list --objects --all`
+*Tests:* "gc defers at the requested wait and releases a queued read without changing the database"
+and "gc waits the full 15 seconds by default" (`gc.test.ts`).
+"gc gets the full wait after 60 deferrals across wakes 45 seconds apart" (`upkeep.test.ts`).
+"a fetch planned before its branch is deleted still sends its whole pack; the gc waiting for it
+then collects the branch" (`reads.test.ts`).
+"gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed"
+and "a fetch whose pack nobody reads is aborted after its idle limit and frees its share"
+(`gc.test.ts`).
+What gc keeps is what `git rev-list --objects --all`
 lists and what it deletes what `git fsck --unreachable` finds, through each marking, and a marking
 that fails leaves every table as it was (`marked.test.ts`; `walk_reach.rs` for the core); e2e "gc
 deletes the deleted branch's commit, tree and file, and nothing a tag reaches".
@@ -227,8 +234,9 @@ that returns a body whole (`read`, `readBlob`, `readCommit`, `readTree`) 64 MiB,
 stored size before it is inflated, and the commits one `log` returns 64 MiB of characters together, so up to three times that as
 bytes (both
 MEMORY_LIMIT in grove-artifacts); a
-`.gitmodules` 1 MiB and sent delta chains 50 deep. A gc waits 1 s for the lock, or 15 s after 60
-deferrals. A pack goes unread for at most 30 s before it is aborted.
+`.gitmodules` 1 MiB and sent delta chains 50 deep. The default gc lock wait is 15 s. Rivet uses 1 s
+until 60 deferrals since the last successful gc. A pack goes unread for at most 30 s before it is
+aborted.
 
 ## Known limits
 

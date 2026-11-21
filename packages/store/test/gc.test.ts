@@ -3,11 +3,9 @@ import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock, heldUntilRead } from "../src/lock.js";
-import { Repository, type GcOutcome } from "../src/repository.js";
+import type { GcOutcome, Repository } from "../src/repository.js";
 import { fetchInto, newRepo, push, source, text } from "./repos.js";
-import { gated, memorySql, spied } from "./sqlite.js";
-
-const HOST_RETRY_MS = 60_000;
+import { gated, memorySql } from "./sqlite.js";
 
 describe("Repository: crashes and gc", () => {
   it("a push killed between its objects and its refs: its objects wait in quarantine; a restart sees them and its gc clears them", async () => {
@@ -168,11 +166,8 @@ describe("Repository: crashes and gc", () => {
   });
 });
 
-async function busyRepo(sql = memorySql()) {
-  const repo = new Repository(sql, { streamIdleMs: 2 * 60 * 60_000 });
-
-  await repo.init({ defaultBranch: "main" });
-
+async function busyRepo() {
+  const repo = await newRepo();
   const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
   const { commit: gone } = await repo.commit({ branch: "gone", changes: { g: "g" }, message: "gone" });
   const { chunks } = await repo.send([main], [], { ofs: true, thin: false });
@@ -182,10 +177,10 @@ async function busyRepo(sql = memorySql()) {
   return { repo, main, gone, chunks };
 }
 
-async function expectDeferral(t: TestContext, repo: Repository, ms: number) {
+async function expectDeferral(t: TestContext, repo: Repository, ms: number, waitMs?: number) {
   const start = Date.now();
   let outcome: GcOutcome | undefined;
-  const gc = repo.gc().then((result) => { outcome = result; });
+  const gc = repo.gc(waitMs).then((result) => { outcome = result; });
   let read: { file: string | null; waited: number } | undefined;
   const reading = repo.read("main", "a").then((file) => { read = { file: text(file), waited: Date.now() - start }; });
 
@@ -211,78 +206,30 @@ function assertCollected(outcome: GcOutcome, expected: { reachable: number; dele
 }
 
 describe("Repository: gc lock wait", () => {
-  it("reads wait at most one second per gc attempt during a ten-minute fetch, then gc runs on retry", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  it("gc defers at the requested wait and releases a queued read without changing the database", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const { repo, gone, chunks } = await busyRepo();
-    const start = Date.now();
 
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await expectDeferral(t, repo, 1_000);
-      assert.equal(await repo.typeOf(gone), "commit");
-      assert.equal(await repo.needsGc(), true);
-      t.mock.timers.tick(attempt === 9 ? 50_000 : HOST_RETRY_MS);
-    }
-
-    assert.equal(Date.now() - start, 600_000);
+    await expectDeferral(t, repo, 250, 250);
+    assert.equal(await repo.typeOf(gone), "commit");
+    assert.equal(await repo.needsGc(), true);
     await chunks.return(undefined);
-    t.mock.timers.tick(10_000);
     assertCollected(await repo.gc(), { reachable: 3, deleted: 3 });
     assert.equal(await repo.needsGc(), false);
   });
 
-  it("after 60 deferrals gc waits 15 seconds and takes the lock when the fetch ends during that wait", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  it("gc waits the full 15 seconds by default", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const { repo, chunks } = await busyRepo();
 
-    for (let attempt = 0; attempt < 60; attempt++) {
-      await expectDeferral(t, repo, 1_000);
-      t.mock.timers.tick(HOST_RETRY_MS);
-    }
-
     await expectDeferral(t, repo, 15_000);
-    t.mock.timers.tick(HOST_RETRY_MS);
-    const gc = repo.gc();
-
-    t.mock.timers.tick(14_999);
     await chunks.return(undefined);
-    assertCollected(await gc, { reachable: 3, deleted: 3 });
-  });
-
-  it("a failed gc preserves the deferral count and a successful gc resets it", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
-
-    let fail = false;
-
-    const sql = spied(memorySql(), (query) => {
-      if (fail && query.startsWith("SELECT oid AS k, oid, size, type FROM objects")) throw new Error("disk I/O error");
-    });
-
-    const { repo, main, chunks } = await busyRepo(sql);
-
-    for (let attempt = 0; attempt < 60; attempt++) await expectDeferral(t, repo, 1_000);
-
-    await chunks.return(undefined);
-    fail = true;
-    await assert.rejects(repo.gc(), /disk I\/O error/);
-    assert.equal(await repo.needsGc(), true);
-    fail = false;
-
-    const afterFailure = await repo.send([main], [], { ofs: true, thin: false });
-
-    await expectDeferral(t, repo, 15_000);
-    await afterFailure.chunks.return(undefined);
-    assertCollected(await repo.gc(), { reachable: 3, deleted: 3 });
-
-    const afterSuccess = await repo.send([main], [], { ofs: true, thin: false });
-
-    await expectDeferral(t, repo, 1_000);
-    await afterSuccess.chunks.return(undefined);
   });
 
   it("gc takes the lock on its first attempt when the fetch ends within one second", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const { repo, gone, chunks } = await busyRepo();
-    const gc = repo.gc();
+    const gc = repo.gc(1_000);
     const read = repo.typeOf(gone);
 
     t.mock.timers.tick(500);
@@ -367,14 +314,17 @@ describe("Repository: gc excludes other requests", () => {
     }
   });
 
-  it("a ref deletion queued while gc waits leaves gcNeeded set for the next collection", async () => {
+  it("a ref deletion queued while gc waits leaves gcNeeded set for the next collection", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const { repo, main, chunks } = await busyRepo();
     const gc = repo.gc();
-    const dropping = repo.updateRefs([{ name: "refs/heads/main", expect: main, to: null }]);
+    const name = "refs/heads/main";
+    const dropping = repo.updateRefs([{ name, expect: main, to: null }]);
+    const change = { name, from: main, to: null };
 
     await chunks.return(undefined);
     assertCollected(await gc, { reachable: 3, deleted: 3 });
-    assert.deepEqual((await dropping).moved, [{ name: "refs/heads/main", from: main, to: null }]);
+    assert.deepEqual(await dropping, { results: [{ name, ok: true, change }], moved: [change] });
     assert.deepEqual(await repo.refs(), new Map());
     assert.equal(await repo.typeOf(main), "commit");
     assert.equal(await repo.needsGc(), true);
