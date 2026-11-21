@@ -162,15 +162,22 @@ Every core error carries `blame` (`CodedError`):
 3. The Rust walk has a 256 MiB cap (`GC_WALK_BYTES`, about 8 million objects). The pending changes keep packed IDs and sizes in JavaScript under a separate 256 MiB cap.
 4. Fails closed before any write: corrupt objects (`walk.bad_*`), a stored commit/tree/tag named only as a file (`walk.unfollowed`), or hitting `GC_WALK_BYTES` (`walk.too_large`) abort gc leaving every table and `gcNeeded` unchanged. A `defaultBranchOnly` fork or clone runs gc during `seal` and fails its make if gc refuses.
 
+### Packed walk answers
+
+The store sends each walk answer as a 40-byte hexadecimal object ID followed by a code. A
+body answer carries an eight-byte little-endian length before the inflated body. In a check's
+parent rows, a root commit's parent field carries the root's own ID. The store converts that
+field to an empty parent in the SQL index.
+
 ### A push's check (`format/checked.ts`)
 
 `checks` drives `CheckWalk` for `refs.ts`'s `moveRefs`:
 
 1. One `CheckWalk` per `moveRefs` call, created at the first root and closed on every path.
 2. Steps up to 400 ids at a time: pushed objects in memory are charged and answered immediately; others wait until `step` returns `wait` and are looked up 400 at a time (`lookUpForCheck`), with quarantined commits/trees/tags read into `Answers`.
-3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); new verdicts are written once the check completes, even when it returns a refusal.
+3. Special files (`.gitmodules`, `.gitattributes`) are answered from kept verdicts in `special` or judged from their blobs (`judge`); the store writes new verdicts only after every call into the core has returned. A check that errors keeps no verdicts. A check that completes with a refusal can still keep them.
 4. **Compatibility with older stores (`verdictsBy`):** `connected.ts` keeps a `meta` key `verdictsBy` set to `"rust"`. Before the first special-file verdict lookup of a push on a store whose `verdictsBy` is absent or not `"rust"` (written by older versions that ran the former TypeScript format layer), it clears `special` and writes `verdictsBy = "rust"` inside the push's transaction so old verdicts are never trusted and a failed push leaves the store untouched.
-5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). Past the meter, the graph is forgotten and the move refused; past `CHECK_BYTES` or on a walk error, the move is refused, the check closed, and a fresh check made for the next move.
+5. Bounded by `CHECK_BYTES` (64 MiB; 100,001 objects and 1,001,000 names settled within 15.6 MiB). When the store meter runs out, the core handle remains valid and forgets the graph. A core error can leave the handle unusable, so the driver closes it and opens a fresh check for the next move. Both failures refuse the current move.
 
 ## Where grove differs from git
 
