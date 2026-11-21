@@ -285,13 +285,13 @@ const name = "napi";
 
       // SAFETY, for every `as never` below: the type says which scopes JavaScript may pass; each passes one it may not.
       const cases: [string, () => void, Thrown][] = [
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope of no name", () => void new binding.ReachWalk(WIDE, packed([]), "all" as never), badScope],
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope in capitals", () => void new binding.ReachWalk(WIDE, packed([]), "Everything" as never), badScope],
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope far too long, after the limits", () => void new binding.ReachWalk({ maxBytes: -1 }, packed([]), "everything".repeat(1000) as never), { code: code("bad_number"), blame: "host", isLimit: false, message: "maxBytes must be a whole number from 0 to 2^53 - 1 that its field holds" }],
-        // SAFETY: as above.
+        // SAFETY: passing an invalid scope at runtime to verify addon refusal.
         ["a scope far too long", () => void new binding.ReachWalk(WIDE, packed([]), "everything".repeat(1000) as never), badScope],
         ["a tree past the limit", () => everything([ID("7")], { maxBytes: 4096 }).walk.answer(body(ID("7"), "r", treeBody(...wide))), { code: "walk.too_large", blame: "limit", isLimit: true, message: "the walk would hold over 4096 bytes" }],
         ["a tree cut short", () => everything([ID("7")]).walk.answer(body(ID("7"), "r", Buffer.from("40000 d\0ab"))), { code: "walk.bad_tree", causeCode: "object.truncated_tree", blame: "input", isLimit: false, message: `tree ${ID("7")}: truncated tree entry at 0` }],

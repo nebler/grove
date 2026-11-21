@@ -412,8 +412,7 @@ describe(`${name}: errors for requests`, () => {
         ]),
         counters.map(([what]) => [what, wrong, wrong, `${code("bad_number")}, host`]),
       );
-      // Undefined and null are no counter. SAFETY: the type says what JavaScript may pass; null
-      // is what it may not.
+      // SAFETY: passing null for optional counted to verify it is treated as omitted.
       assert.deepEqual([thrown(() => binding.readPush(ANY, push, undefined)), thrown(() => binding.readPush(ANY, push, null as never))], ["nothing thrown", "nothing thrown"]);
     });
 

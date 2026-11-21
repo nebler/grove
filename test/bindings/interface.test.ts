@@ -78,78 +78,77 @@ describe("napi: the interface", () => {
     // [case, the call, its code, napi's message]
     // SAFETY, for every `as never` below: the types say what JavaScript may pass; each call passes what it may not.
     const calls: [string, () => void, string, string][] = [
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a kind that is a number", () => api.hashObject(7 as never, Buffer.alloc(1)), "StringExpected", toString("Number 7 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["bytes that are a string", () => api.hashObject("blob", "x" as never), "InvalidArg", ""],
-      // SAFETY: as above.
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a special file that is a number", () => new api.CheckWalk({ maxBytes: 1 }).judge(Buffer.alloc(40), 7 as never, Buffer.alloc(1)), "StringExpected", toString("Number 7 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["no bytes", () => api.isDotGit(undefined as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["limits that are a number", () => new api.PackIngest(5 as never, Buffer.alloc(0)), "InvalidArg", "Missing field `maxPackBytes`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["limits without their fields", () => new api.PackIngest({} as never, Buffer.alloc(0)), "InvalidArg", "Missing field `maxPackBytes`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a limit that is missing", () => new api.PackIngest({ ...limits, maxObjects: undefined as never }, Buffer.alloc(0)), "InvalidArg", "Missing field `maxObjects`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a limit that is a string", () => new api.PackIngest({ ...limits, maxObjects: "1" as never }, Buffer.alloc(0)), "NumberExpected", "Failed to convert napi value String into rust type `f64` on PackLimits.maxObjects"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a budget that is a string", () => reader().step(Buffer.alloc(0), "1" as never), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a base's kind that is a number", () => reader().giveBase(7 as never, Buffer.alloc(0)), "StringExpected", toString("Number 7 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a bound that is a number", () => api.readPush(5 as never, flush), "InvalidArg", "Missing field `lines`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a bound without its fields", () => api.readFetchV2({} as never, flush), "InvalidArg", "Missing field `lines`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a bound's bytes that are missing", () => api.readFetchV1({ lines: 1 } as never, flush), "InvalidArg", "Missing field `bytes`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a bound's lines that are a string", () => api.refsWanted({ ...bound, lines: "1" as never }, flush, Buffer.alloc(0)), "NumberExpected", "Failed to convert napi value String into rust type `f64` on Bound.lines"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a body that is a string", () => api.readPush(bound, "x" as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a counter that is a number", () => api.readPush(bound, flush, 5 as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a counter that is a Float32Array", () => api.readFetchV2(bound, flush, new Float32Array(2) as never), "InvalidArg", "expected a Float64Array of two"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["names that are a string", () => api.refsWanted(bound, flush, "HEAD\0" as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["deleting that is a number", () => api.validRefName(Buffer.from("refs/heads/a"), 1 as never), "BooleanExpected", "Failed to convert napi value into rust type `bool`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a service that is a number", () => api.advertisement(5 as never, false, head, Buffer.alloc(0)), "StringExpected", toString("Number 5 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a walk's scope that is a number", () => new api.ReachWalk({ maxBytes: 1 }, Buffer.alloc(0), 5 as never), "StringExpected", toString("Number 5 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["stored objects to mark that are a string", () => new api.ReachWalk({ maxBytes: 1 }, Buffer.alloc(0), "everything").mark("x" as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a check's root that is a string", () => new api.CheckWalk({ maxBytes: 1 }).root("x" as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a check's root's type that is a number", () => new api.CheckWalk({ maxBytes: 1 }).root(Buffer.alloc(40), 5 as never), "StringExpected", toString("Number 5 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a check's special file that is a number", () => new api.CheckWalk({ maxBytes: 1 }).kept(Buffer.alloc(40), 5 as never), "StringExpected", toString("Number 5 ")],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a check's blob that is a string", () => new api.CheckWalk({ maxBytes: 1 }).judge(Buffer.alloc(40), "gitmodules", "x" as never), "InvalidArg", ""],
       // A kept verdict is no problem only where it is null or undefined.
       ...([["x", ""], [5, ""], [{}, ""], [new Uint16Array(1), "expected a Uint8Array"], [new DataView(new ArrayBuffer(1)), ""]] as const).map(([problem, message]): [string, () => void, string, string] => [
         `a check's kept problem that is ${Object.prototype.toString.call(problem)}`,
-        // SAFETY: as above.
+        // SAFETY: passing an invalid runtime type to verify napi refusal.
         () => new api.CheckWalk({ maxBytes: 1 }).kept(Buffer.alloc(40), "gitmodules", problem as never),
         "InvalidArg",
         message,
       ]),
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a check's limits without their field", () => new api.CheckWalk({} as never), "InvalidArg", "Missing field `maxBytes`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["v2 that is a number", () => api.advertisement("git-upload-pack", 1 as never, head, Buffer.alloc(0)), "BooleanExpected", "Failed to convert napi value into rust type `bool`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["refs that are a string", () => api.advertisement("git-upload-pack", false, head, "x" as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["data to frame that is a string", () => api.pkt("x" as never), "InvalidArg", ""],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a band that is a string", () => api.sideband("1" as never, Buffer.from("x"), 6), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
-      // SAFETY: as above.
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a packet size that is a string", () => api.sideband(1, Buffer.from("x"), "6" as never), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
     ];
 
