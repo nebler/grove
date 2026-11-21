@@ -55,10 +55,26 @@ The push check supplies validated parent IDs when a commit leaves quarantine. Th
 
 A checkout runs whatever addon is beside it. Nothing checks that it was built from the crates as they are. After a change under `crates/`, build it again (`scripts/dev.sh` always does, on the server).
 
-- `scripts/build-addon.sh [--release]` builds the addon with `cargo` alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it.
+- `scripts/build-addon.sh [--release]` builds the addon with `cargo` alone (no Node needed) and copies it to `crates/format-napi/grove-format.node`, where its loader finds it. `pnpm --filter grove-format-napi build` runs it. It removes the previous `.node` file before copying because macOS kills a process that loads a signed dynamic library overwritten in place.
 - `scripts/build-addon.sh --counting` builds a debug addon with feature `counting`, whose Rust allocations are counted, to `crates/format-napi/grove-format-counting.node`. It is for one test (`crates/format-napi/test/allocations.test.ts`). It leaves the ordinary addon as it is. `cargo clippy -p grove-format-napi --all-targets --features counting` lints it.
 - The `.node` files are not committed.
-- On the server, `scripts/dev.sh` builds the release addon in a `rust:1.99.1-slim-bookworm` container before restarting grove.
+- On the server, `scripts/dev.sh` builds the release addon in a `rust:1.99.1-slim-bookworm` container (matching `node:22-bookworm-slim`'s glibc, with `RUSTUP_TOOLCHAIN=1.99.1` so rustup skips extra targets) before restarting grove, and excludes `target` and `*.node` from `rsync` so local builds never overwrite the server's cache.
+
+### Addon wire formats and safety contracts
+
+Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust never iterates JavaScript arrays of strings:
+
+- **Packed IDs:** 40 lowercase ASCII hex digits per object ID, concatenated with no separator.
+- **Walk answers (`ReachWalk`, `CheckWalk`, `SelectWalk`):** each record starts with a 40-byte hex ID and a 1-byte tag: `m` (missing), `s` (budget spent; `ReachWalk` only), `b` (unread blob; `ReachWalk` and `CheckWalk`), `u` + 1-byte type (`c`/`r`/`t`/`b`, unread typed object; `SelectWalk`), `w` + 1-byte type (known whole out of quarantine; `CheckWalk`), or `c`/`r`/`t` followed by an 8-byte little-endian body length and raw inflated body bytes. The entire buffer is validated before any answer is delivered to the core.
+- **Stored objects (`ReachWalk.mark`) and special files (`CheckWalk.specials`):** 41-byte records — 40-byte hex ID plus 1-byte object type (`c`/`r`/`t`/`b`) or special-file kind (`m` for `.gitmodules`, `a` for `.gitattributes`).
+- **Pairs (`CheckWalk.parents`, `PlanWalk.answer`, `PlanWalk.entries`):** 80-byte records — two 40-byte hex IDs, with 40 ASCII `0` bytes for no base in `PlanWalk`.
+- **Advertisements and ref matching (`advertisement`, `refsWanted`):** `head` is a 40-byte hex ID (40 zeros if unborn) followed by the UTF-8 symref target; `refs` is a sequence of `oid` (40 hex) + `peeled` (40 hex, zeros if none) + ref name + NUL; `names` for `refsWanted` is NUL-terminated ref names, returning 1 byte (`1`/`0`) per name.
+- **Safety and N-API invariants:**
+  - Options objects (`limits`, `bound`) precede byte buffers in exported signatures because napi-rs converts arguments left to right and a hostile getter on an options object can detach an `ArrayBuffer`; taking the buffer after options ensures no JavaScript runs between borrowing the slice and completing the Rust call.
+  - `PlanWalk` has no constructor and is returned only by `SelectWalk.plan(thin)` because napi-rs 2 unwraps class arguments without verifying their runtime class.
+  - `crates/format-napi/index.js` guards every byte-taking export with `types.isSharedArrayBuffer` (rejecting shared buffers with `napi.shared_buffer`) and `TypedArray.prototype.keys` on `Uint8Array` views (rejecting Node 26 resized-out-of-bounds views whose `byteLength` reports 0 while N-API still exposes the pre-resize length).
+  - If a hostile `Object.prototype.code` setter throws while napi-rs builds its own argument-conversion error, napi-rs's debug assertion aborts a debug build (release returns `PendingException`).
+  - **Addon allocations outside the core** (checked by `crates/format-napi/test/allocations.test.ts` under `--counting`): each transferred non-empty `Vec<u8>` allocates a 16-byte napi box; retained handles allocate a box, finalizer cell, and instance-map entry until collected; request readers allocate C strings for `Bound` field names and the service name plus fallibly reserved command, ref, and flag vectors; object IDs and static type names allocate no Rust heap strings.
 
 ## Checks
 
