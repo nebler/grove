@@ -16,7 +16,7 @@ import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import { Answers, packIds, unpackIds } from "./walk-wire.js";
+import { Answers, OID_HEX_BYTES, packIds, unpackIds } from "./walk-wire.js";
 
 export interface Want {
   oid: string;
@@ -109,12 +109,26 @@ function guarded(check: Check): Check {
   };
 }
 
+const SPECIAL_FILE_RECORD_BYTES = OID_HEX_BYTES + 1;
+const GITMODULES_CODE = "m";
+const ROOT_COMMIT_PARENT = "";
+
+interface SpecialVerdict {
+  oid: string;
+  kind: SpecialFile;
+  problem: string | null;
+}
+
 /** The special files a check handed out: each blob and name, in the order handed out. */
 function specialsOf(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }[] {
   const text = Buffer.from(packedFiles.buffer, packedFiles.byteOffset, packedFiles.byteLength).toString("latin1");
   const out: { oid: string; kind: SpecialFile }[] = [];
 
-  for (let at = 0; at < text.length; at += 41) out.push({ oid: text.slice(at, at + 40), kind: text[at + 40] === "m" ? "gitmodules" : "gitattributes" });
+  for (let at = 0; at < text.length; at += SPECIAL_FILE_RECORD_BYTES) {
+    const kindAt = at + OID_HEX_BYTES;
+
+    out.push({ oid: text.slice(at, kindAt), kind: text[kindAt] === GITMODULES_CODE ? "gitmodules" : "gitattributes" });
+  }
 
   return out;
 }
@@ -129,10 +143,78 @@ function* parentPages(check: Check, count: number): Generator<[string, string][]
       const oid = ids[i]!;
       const parent = ids[i + 1]!;
 
-      rows.push([oid, oid === parent ? "" : parent]);
+      rows.push([oid, oid === parent ? ROOT_COMMIT_PARENT : parent]);
     }
 
     yield rows;
+  }
+}
+
+function answerPushedIds(store: CheckStore, answers: Answers, oids: string[], pendingLookup: string[]): void {
+  for (const oid of oids) {
+    const pushed = store.pushed(oid);
+
+    // Not pushed, or pushed but its body didn't fit in memory: looked up when the walk waits.
+    if (!pushed || (pushed.type !== "blob" && !pushed.data)) pendingLookup.push(oid);
+    else if (!pushed.data) answers.blob(oid);
+    else {
+      store.charge(pushed.data.length);
+      answers.body(oid, pushed.type, pushed.data);
+    }
+  }
+
+  answers.flush();
+}
+
+async function answerStoredIds(store: CheckStore, answers: Answers, oids: string[]): Promise<void> {
+  for (const part of chunks(oids, READ_BATCH_IDS)) {
+    const found = new Map((await store.lookUp(part)).map((object) => [object.oid, object]));
+    const bodies: Sized[] = [];
+
+    for (const oid of part) {
+      const object = found.get(oid);
+
+      if (!object) answers.missing(oid);
+      else if (!object.quarantined) answers.whole(oid, object.type);
+      else if (object.type === "blob") answers.blob(oid);
+      else bodies.push(object);
+    }
+
+    const bodiesRead = new Set<string>();
+
+    for await (const o of store.bodies(bodies)) {
+      answers.body(o.oid, o.type, o.data);
+      bodiesRead.add(o.oid);
+    }
+
+    // One gone between the lookup and its reading: nothing below it was read, so it is missing.
+    for (const s of bodies) if (!bodiesRead.has(s.oid)) answers.missing(s.oid);
+
+    answers.flush();
+  }
+}
+
+async function answerSpecialFiles(check: Check, store: CheckStore, verdicts: SpecialVerdict[]): Promise<void> {
+  const files = specialsOf(check.specials());
+  const saved = await store.verdicts([...new Set(files.map((f) => f.oid))]);
+  // The bytes of the last blob read, read once for both its names, which come one after another.
+  let lastBlob: { oid: string; data: Buffer | null } | undefined;
+
+  for (const f of files) {
+    const verdict = saved.get(`${f.oid} ${f.kind}`);
+    const id = packIds([f.oid]);
+
+    if (verdict !== undefined) {
+      check.kept(id, f.kind, verdict === null ? undefined : Buffer.from(verdict, "utf8"));
+      continue;
+    }
+
+    if (lastBlob?.oid !== f.oid) lastBlob = { oid: f.oid, data: await store.blob(f.oid) };
+
+    // The walk found it there, in this transaction.
+    if (lastBlob.data === null) throw new Error(`${f.oid}: a special file's blob the check found is not stored`);
+
+    verdicts.push({ oid: f.oid, kind: f.kind, problem: check.judge(id, f.kind, lastBlob.data) });
   }
 }
 
@@ -144,83 +226,18 @@ function* parentPages(check: Check, count: number): Generator<[string, string][]
  * answered from the verdicts kept, or their bytes. What the check says to keep is written once the
  * root is settled, and not for a check that failed.
  */
-async function rustCheck(check: Check, store: CheckStore, root: Want, old: string | null): Promise<Checked> {
+async function checkRoot(check: Check, store: CheckStore, root: Want, old: string | null): Promise<Checked> {
   check.root(packIds([root.oid]), root.type ?? undefined);
 
   // One per root: its buffer grows to what a step's records need, up to RUN_BYTES.
   const answers = new Answers(check);
-  const held: string[] = [];
-  const keep: [string, SpecialFile, string | null][] = [];
+  const pendingLookup: string[] = [];
+  const newVerdicts: SpecialVerdict[] = [];
 
   for (let ask = check.step(READ_BATCH_IDS); ask !== "settled"; ask = check.step(READ_BATCH_IDS)) {
-    if (ask instanceof Uint8Array) {
-      for (const oid of unpackIds(ask)) {
-        const p = store.pushed(oid);
-
-        // Not pushed, or pushed but its body didn't fit in memory: looked up when the walk waits.
-        if (!p || (p.type !== "blob" && !p.data)) held.push(oid);
-        else if (!p.data) answers.blob(oid);
-        else {
-          store.charge(p.data.length);
-          answers.body(oid, p.type, p.data);
-        }
-      }
-
-      answers.flush();
-      continue;
-    }
-
-    if (ask === "wait") {
-      for (const part of chunks(held.splice(0), READ_BATCH_IDS)) {
-        const found = new Map((await store.lookUp(part)).map((s) => [s.oid, s]));
-        const bodies: Sized[] = [];
-
-        for (const oid of part) {
-          const s = found.get(oid);
-
-          if (!s) answers.missing(oid);
-          else if (!s.quarantined) answers.whole(oid, s.type);
-          else if (s.type === "blob") answers.blob(oid);
-          else bodies.push(s);
-        }
-
-        const read = new Set<string>();
-
-        for await (const o of store.bodies(bodies)) {
-          answers.body(o.oid, o.type, o.data);
-          read.add(o.oid);
-        }
-
-        // One gone between the lookup and its reading: nothing below it was read, so it is missing.
-        for (const s of bodies) if (!read.has(s.oid)) answers.missing(s.oid);
-
-        answers.flush();
-      }
-
-      continue;
-    }
-
-    const files = specialsOf(check.specials());
-    const kept = await store.verdicts([...new Set(files.map((f) => f.oid))]);
-    // The bytes of the last blob read, read once for both its names, which come one after another.
-    let read: { oid: string; data: Buffer | null } | undefined;
-
-    for (const f of files) {
-      const verdict = kept.get(`${f.oid} ${f.kind}`);
-      const id = packIds([f.oid]);
-
-      if (verdict !== undefined) {
-        check.kept(id, f.kind, verdict === null ? undefined : Buffer.from(verdict, "utf8"));
-        continue;
-      }
-
-      if (read?.oid !== f.oid) read = { oid: f.oid, data: await store.blob(f.oid) };
-
-      // The walk found it there, in this transaction.
-      if (read.data === null) throw new Error(`${f.oid}: a special file's blob the check found is not stored`);
-
-      keep.push([f.oid, f.kind, check.judge(id, f.kind, read.data)]);
-    }
+    if (ask instanceof Uint8Array) answerPushedIds(store, answers, unpackIds(ask), pendingLookup);
+    else if (ask === "wait") await answerStoredIds(store, answers, pendingLookup.splice(0));
+    else await answerSpecialFiles(check, store, newVerdicts);
   }
 
   const refusal = check.refusal();
@@ -242,7 +259,7 @@ async function rustCheck(check: Check, store: CheckStore, root: Want, old: strin
   }
 
   // Only once every call into the check has returned: a check that failed keeps nothing.
-  for (const [oid, kind, problem] of keep) await store.keep(oid, kind, problem);
+  for (const { oid, kind, problem } of newVerdicts) await store.keep(oid, kind, problem);
 
   return checked;
 }
@@ -282,7 +299,7 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
         check ??= guarded(newCheck({ maxBytes }));
 
         try {
-          return await rustCheck(check, store, root, old);
+          return await checkRoot(check, store, root, old);
         } catch (e) {
           if (e instanceof LimitError) {
             // The meter ran out: the check is whole, and forgets what it met.
