@@ -68,6 +68,7 @@ A checkout runs whatever addon is beside it. Nothing checks that it was built fr
   - The unit tests include the addon interface suite (`test/bindings`) and `crates/format-napi/test`. The allocation count test (`crates/format-napi/test/allocations.test.ts`) skips until `scripts/build-addon.sh --counting` has built its addon.
   - `pnpm --filter grove-format-napi test` runs `test/bindings` and `crates/format-napi/test` alone.
 - **`cargo test`:** the Rust crates. [What the core, `crates/format`, holds](#what-the-core-holds) is listed below. The core's tests run real git as the oracle. Four regression vector fixtures in `crates/format/tests/` (`git-deltas.bin`, `check-vectors.bin`, `connect-vectors.bin`, `select-vectors.bin`) are frozen fixtures kept as checked-in binary files and replayed directly by their tests.
+  - `crates/format-alloc-tests` refuses allocations on request, through the one `unsafe` in grove's Rust, its `GlobalAlloc`. It is sound because every allocation it makes is the system allocator's, with the layout it was asked for, or none (a null pointer, which `alloc` may return to say it failed), and every deallocation goes back to the system allocator with the layout it was made with; the default `realloc` and `alloc_zeroed` call `alloc`, so they are refused alike.
 - **32 bits and the lints:**
   - `cargo fmt --check` checks formatting across all crates.
   - `cargo clippy --all-targets` holds the crates to the lints in `Cargo.toml`.
