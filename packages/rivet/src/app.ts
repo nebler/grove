@@ -28,15 +28,15 @@ export const STORE_ERRORS = { conflict: ConflictError, busy: BusyError, limit: L
 // `busy` before `limit`: a BusyError is a LimitError too, and the first match names it.
 export const STORE_CODES = ["conflict", "busy", "limit", "invalid_input", "not_found", "read_only"] as const;
 
-const codeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
+const storeErrorCodeOf = (e: Error) => STORE_CODES.find((code) => e instanceof STORE_ERRORS[code]) ?? null;
 
 /** Runs an action; the store's errors reach the caller as UserErrors with their code, a conflict with where the ref is. */
-async function call<T>(fn: () => Promise<T>): Promise<T> {
+async function runStoreAction<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
     const err = e instanceof Error ? e : new Error(String(e));
-    const code = codeOf(err);
+    const code = storeErrorCodeOf(err);
 
     if (code === null) throw err;
 
@@ -58,12 +58,12 @@ export interface WireCommit extends Omit<CommitInput, "changes"> {
   bytes: Record<string, string>;
 }
 
-function commitInput(w: WireCommit): CommitInput {
-  const { bytes, ...c } = w;
-  const files = Object.entries(bytes).map(([path, base64]): [string, Uint8Array] => [path, Buffer.from(base64, "base64")]);
+function decodeWireCommit(wire: WireCommit): CommitInput {
+  const { bytes, ...commit } = wire;
+  const binaryEntries = Object.entries(bytes).map(([path, base64]): [string, Uint8Array] => [path, Buffer.from(base64, "base64")]);
 
   // fromEntries defines each path as a key, `__proto__` too, where assigning it would set the prototype.
-  return { ...c, changes: Object.fromEntries([...Object.entries(w.changes), ...files]) };
+  return { ...commit, changes: Object.fromEntries([...Object.entries(wire.changes), ...binaryEntries]) };
 }
 
 interface Vars {
@@ -88,15 +88,15 @@ export function appActor(admission: Admission) {
     onWake: (c) => gcIfNeeded(c, repoOf(c), GC_SOON_MS),
     actions: {
       // Not `resolve`: a handle's own resolve() gives the actor's id.
-      resolveRef: (c, ref: string) => call(() => repoOf(c).resolve(ref)),
+      resolveRef: (c, ref: string) => runStoreAction(() => repoOf(c).resolve(ref)),
       /** The app's three branches (APP_REFS, in order) from one read: what they were together, for a remix's comparison. */
-      appRefs: (c) => call(async () => {
+      appRefs: (c) => runStoreAction(async () => {
         const all = await repoOf(c).refs();
 
         return APP_REFS.map((ref) => all.get(ref) ?? null);
       }),
-      commit: (c, input: WireCommit) => call(async () => {
-        const result = await repoOf(c).commit(commitInput(input));
+      commit: (c, input: WireCommit) => runStoreAction(async () => {
+        const result = await repoOf(c).commit(decodeWireCommit(input));
 
         // Sent only after the commit is durable, so a listener never sees a change a rollback undid.
         announce(c, [result.moved]);
@@ -104,7 +104,7 @@ export function appActor(admission: Admission) {
 
         return result;
       }),
-      updateRefs: (c, moves: RefMove[]) => call(async () => {
+      updateRefs: (c, moves: RefMove[]) => runStoreAction(async () => {
         const result = await repoOf(c).updateRefs(moves);
 
         announce(c, result.moved);
@@ -113,18 +113,18 @@ export function appActor(admission: Admission) {
         return result;
       }),
       /** A file's bytes, as base64 (WireCommit says why). */
-      read: (c, ref: string, path: string) => call(async () => {
+      read: (c, ref: string, path: string) => runStoreAction(async () => {
         const data = await repoOf(c).read(ref, path);
 
         return data === null ? null : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
       }),
       /** grove-releases' walks, here so each is one call: whether `oid` is on `branch` (HISTORY_DEPTH back), and a commit's files. */
-      inHistory: (c, branch: string, oid: string) => call(() => inHistory(repoOf(c), branch, oid)),
-      files: (c, commit: string) => call(() => filesAt(repoOf(c), commit)),
-      log: (c, ref: string, opts: { limit?: number; offset?: number }) => call(() => repoOf(c).log(ref, opts)),
-      diff: (c, from: string, to: string) => call(() => repoOf(c).diff(from, to)),
+      inHistory: (c, branch: string, oid: string) => runStoreAction(() => inHistory(repoOf(c), branch, oid)),
+      files: (c, commit: string) => runStoreAction(() => filesAt(repoOf(c), commit)),
+      log: (c, ref: string, opts: { limit?: number; offset?: number }) => runStoreAction(() => repoOf(c).log(ref, opts)),
+      diff: (c, from: string, to: string) => runStoreAction(() => repoOf(c).diff(from, to)),
       /** Deletes objects no ref reaches; runs on a schedule after a write that may have left some. */
-      gc: (c) => call(() => runGc(c, repoOf(c))),
+      gc: (c) => runStoreAction(() => runGc(c, repoOf(c))),
     },
   });
 }

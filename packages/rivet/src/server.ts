@@ -41,18 +41,18 @@ const PORT = Number(process.env.GROVE_PORT ?? 8787);
 const LISTEN = process.env.GROVE_LISTEN ?? "127.0.0.1";
 
 // Git's three paths only: the rest of a repo actor's onRequest (a clone's bundle) stays behind Rivet's gateway.
-const ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(?:\?(.*))?$/;
-const FORWARDED = ["content-type", "content-encoding", "git-protocol", "accept"];
+const GIT_HTTP_ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*?)\.git(\/info\/refs|\/git-upload-pack|\/git-receive-pack)(?:\?(.*))?$/;
+const FORWARDED_REQUEST_HEADERS = ["content-type", "content-encoding", "git-protocol", "accept"];
 
 type Client = ReturnType<typeof createClient<Registry>>;
 
 function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
   const headers: OutgoingHttpHeaders = {};
 
-  for (const h of FORWARDED) {
-    const v = req.headers[h];
+  for (const name of FORWARDED_REQUEST_HEADERS) {
+    const value = req.headers[name];
 
-    if (v !== undefined) headers[h] = v;
+    if (value !== undefined) headers[name] = value;
   }
 
   // Rivet's gateway reads Authorization as its own token, so git's credentials travel under another name.
@@ -62,17 +62,17 @@ function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
 }
 
 // The namespace's ArtifactsError codes, as HTTP statuses; anything else is a 502 with a fixed body.
-const STATUS = new Map([["INVALID_REPO_NAME", 400], ["INVALID_INPUT", 400], ["CREATE_IN_PROGRESS", 409], ["FORK_IN_PROGRESS", 409], ["IMPORT_IN_PROGRESS", 409]]);
+const ARTIFACTS_HTTP_STATUS = new Map([["INVALID_REPO_NAME", 400], ["INVALID_INPUT", 400], ["CREATE_IN_PROGRESS", 409], ["FORK_IN_PROGRESS", 409], ["IMPORT_IN_PROGRESS", 409]]);
 
-function statusOf(e: Error): number {
+function httpStatusForError(e: Error): number {
   // RivetKit's own "not found" (an actor or namespace nobody made) has codes of its own.
   if (/not.found/i.test(RivetError.isRivetError(e) ? e.code : "") || /not.found/i.test(e.message)) return 404;
 
-  return (RivetError.isRivetError(e) ? STATUS.get(e.code) : undefined) ?? 502;
+  return (RivetError.isRivetError(e) ? ARTIFACTS_HTTP_STATUS.get(e.code) : undefined) ?? 502;
 }
 
-function fail(res: ServerResponse, e: Error) {
-  const status = statusOf(e);
+function sendErrorResponse(res: ServerResponse, e: Error) {
+  const status = httpStatusForError(e);
 
   if (status === 502) console.error("front door: request failed", e);
 
@@ -81,28 +81,28 @@ function fail(res: ServerResponse, e: Error) {
 }
 
 /** Streams one git request to its repo's actor through Rivet's gateway, both ways. */
-async function proxy(client: Client, req: IncomingMessage, res: ServerResponse) {
-  const m = ROUTE.exec(req.url ?? "");
+async function routeGitRequest(client: Client, req: IncomingMessage, res: ServerResponse) {
+  const match = GIT_HTTP_ROUTE.exec(req.url ?? "");
 
-  if (!m) {
+  if (!match) {
     res.writeHead(404).end("not found\n");
 
     return;
   }
 
-  const [, ns = "", name = "", path = "", query = ""] = m;
+  const [, ns = "", name = "", path = "", query = ""] = match;
   // A repo's actor is keyed by its incarnation, which only the namespace knows. `get`, not
   // getOrCreate: an anonymous request for a namespace nobody made answers 404 and makes nothing.
-  const actor = await client.repo.get([ns, await client.namespace.get([ns]).repoId(name)]).resolve();
+  const actorId = await client.repo.get([ns, await client.namespace.get([ns]).repoId(name)]).resolve();
   // Only git's own parameter goes on: the gateway's (rvt-*) are ours to set.
   const service = new URLSearchParams(query).get("service");
-  const params = new URLSearchParams({ "rvt-namespace": RIVET_NAMESPACE, "rvt-token": ENGINE_TOKEN });
+  const gatewayParams = new URLSearchParams({ "rvt-namespace": RIVET_NAMESPACE, "rvt-token": ENGINE_TOKEN });
 
-  if (service !== null) params.set("service", service);
+  if (service !== null) gatewayParams.set("service", service);
 
-  const target = `${ENGINE}/gateway/${encodeURIComponent(actor)}/request${path}?${params}`;
+  const target = `${ENGINE}/gateway/${encodeURIComponent(actorId)}/request${path}?${gatewayParams}`;
 
-  proxyHttp(req, res, target, forwardedHeaders(req), (error) => fail(res, error));
+  proxyHttp(req, res, target, forwardedHeaders(req), (error) => sendErrorResponse(res, error));
 }
 
 registry.start();
@@ -110,6 +110,6 @@ registry.start();
 const client = createClient<Registry>(process.env.RIVET_ENDPOINT ?? ENGINE);
 
 createServer((req, res) => {
-  proxy(client, req, res).catch((e: Error) => fail(res, e));
+  routeGitRequest(client, req, res).catch((e: Error) => sendErrorResponse(res, e));
 })
   .listen(PORT, LISTEN, () => console.log(`grove: git on http://${LISTEN}:${PORT}/<namespace>/<repo>.git`));

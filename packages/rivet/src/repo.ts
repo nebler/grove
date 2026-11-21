@@ -58,25 +58,121 @@ function repoOf(c: RepoCtx, admission: Admission): Repository {
   return c.vars.repo;
 }
 
-function credentials(req: Request): string | null {
-  const h = req.headers.get("x-grove-authorization") ?? "";
+const REPO_ACTION_TIMEOUT_MS = 10 * 60_000;
+const ERROR_TEXT_LIMIT = 300;
 
-  if (h.startsWith("Bearer ")) return h.slice(7);
+function extractBearerOrBasicToken(req: Request): string | null {
+  const header = req.headers.get("x-grove-authorization") ?? "";
 
-  if (!h.startsWith("Basic ")) return null;
+  if (header.startsWith("Bearer ")) return header.slice(7);
 
-  const s = Buffer.from(h.slice(6), "base64").toString();
+  if (!header.startsWith("Basic ")) return null;
 
-  return s.slice(s.indexOf(":") + 1);
+  const decoded = Buffer.from(header.slice(6), "base64").toString();
+
+  return decoded.slice(decoded.indexOf(":") + 1);
 }
 
 const NO_ACCESS: Access = { read: false, write: false };
+
+async function handleBundleRequest(repo: Repository): Promise<Response> {
+  try {
+    return new Response(asyncGeneratorToReadableStream(await repo.bundle()));
+  } catch (e) {
+    if (e instanceof BusyError) return new Response(e.message, { status: 503 });
+
+    throw e;
+  }
+}
+
+interface CloneAdmissions {
+  admission: Admission;
+  cloneGate: Admission;
+  pushBytes: number;
+  cloneBytes: number;
+}
+
+async function handleCloneRequest(
+  repo: Repository,
+  ns: string,
+  from: string,
+  client: RepoRequestClient,
+  admissions: CloneAdmissions,
+): Promise<Response> {
+  const { admission, cloneGate, pushBytes, cloneBytes } = admissions;
+  const deadline = Date.now() + admission.cloneWaitMs;
+  const releaseGate = await cloneGate.enter(cloneBytes, admission.cloneWaitMs);
+
+  if (releaseGate === null) return new Response("server busy, try again", { status: 503 });
+
+  try {
+    const releasePush = await admission.enter(pushBytes, Math.max(0, deadline - Date.now()));
+
+    if (releasePush === null) return new Response("server busy, try again", { status: 503 });
+
+    try {
+      const res = await client.repo.get([ns, from]).fetch("/bundle");
+
+      if (res.status === 503) return new Response(await res.text(), { status: 503 });
+
+      if (!res.ok || !res.body) throw new Error(`bundle of ${from}: ${res.status} ${(await res.text()).slice(0, ERROR_TEXT_LIMIT)}`);
+
+      try {
+        // Reading it stops at the cap, which cancels the source's stream and frees its share.
+        await repo.unbundle(res.body, releasePush);
+      } catch (e) {
+        if (e instanceof LimitError) return new Response(e.message, { status: 413 });
+
+        throw e;
+      } finally {
+        await res.body.cancel().catch(() => undefined);
+      }
+
+      return new Response(null, { status: 204 });
+    } finally {
+      releasePush();
+    }
+  } finally {
+    releaseGate();
+  }
+}
+
+async function handleGitHttpRequest(
+  c: RepoCtx,
+  repo: Repository,
+  req: Request,
+  pathname: string,
+  ns: string,
+  id: string,
+  client: RepoRequestClient,
+): Promise<Response> {
+  const token = extractBearerOrBasicToken(req);
+  const access = token ? await client.namespace.get([ns]).checkToken(id, token) : null;
+
+  try {
+    const { response, push } = await gitHttp(repo, req, access ?? NO_ACCESS);
+
+    if (push?.moved.length) {
+      announce(c, push.moved);
+      // The namespace shows it as lastPushAt, so listing repos wakes none of them. The push
+      // landed whatever this does: a failure costs only a stale lastPushAt.
+      await client.namespace.get([ns]).pushed(id, new Date().toISOString())
+        .catch((e: Error) => actorLog(c.key).warn("lastPushAt not recorded", { error: e.message }));
+    }
+
+    return response;
+  } finally {
+    // A push that threw, too: what it stored waits in quarantine.
+    if (pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c, repo);
+  }
+}
 
 export function repoRequestHandler(admission: Admission) {
   const fetchBytes = worstCase("fetch", LIMITS);
   const pushBytes = worstCase("push", LIMITS);
   const cloneBytes = fetchBytes + pushBytes;
   const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes));
+  const cloneAdmissions: CloneAdmissions = { admission, cloneGate, pushBytes, cloneBytes };
   const repoFor = (c: RepoCtx) => repoOf(c, admission);
 
   return async (c: RepoCtx, req: Request, client: RepoRequestClient): Promise<Response> => {
@@ -86,76 +182,13 @@ export function repoRequestHandler(admission: Admission) {
     // A fork past Rivet's depth is a clone: the new repo (/clone) pulls the source's bundle
     // (/bundle). Only Rivet's gateway, which takes the engine's token, reaches these paths: the
     // front door forwards git's paths alone.
-    if (url.pathname.endsWith("/bundle")) {
-      const repo = repoFor(c);
-
-      try {
-        return new Response(streamOf(await repo.bundle()));
-      } catch (e) {
-        if (e instanceof BusyError) return new Response(e.message, { status: 503 });
-
-        throw e;
-      }
-    }
+    if (url.pathname.endsWith("/bundle")) return handleBundleRequest(repoFor(c));
 
     if (url.pathname.endsWith("/clone")) {
-      const from = url.searchParams.get("from") ?? "";
-      const deadline = Date.now() + admission.cloneWaitMs;
-      const releaseGate = await cloneGate.enter(cloneBytes, admission.cloneWaitMs);
-
-      if (releaseGate === null) return new Response("server busy, try again", { status: 503 });
-
-      try {
-        const releasePush = await admission.enter(pushBytes, Math.max(0, deadline - Date.now()));
-
-        if (releasePush === null) return new Response("server busy, try again", { status: 503 });
-
-        try {
-          const res = await client.repo.get([ns, from]).fetch("/bundle");
-
-          if (res.status === 503) return new Response(await res.text(), { status: 503 });
-
-          if (!res.ok || !res.body) throw new Error(`bundle of ${from}: ${res.status} ${(await res.text()).slice(0, 300)}`);
-
-          try {
-            // Reading it stops at the cap, which cancels the source's stream and frees its share.
-            await repoFor(c).unbundle(res.body, releasePush);
-          } catch (e) {
-            if (e instanceof LimitError) return new Response(e.message, { status: 413 });
-
-            throw e;
-          } finally {
-            await res.body.cancel().catch(() => undefined);
-          }
-
-          return new Response(null, { status: 204 });
-        } finally {
-          releasePush();
-        }
-      } finally {
-        releaseGate();
-      }
+      return handleCloneRequest(repoFor(c), ns, url.searchParams.get("from") ?? "", client, cloneAdmissions);
     }
 
-    const token = credentials(req);
-    const access = token ? await client.namespace.get([ns]).checkToken(id, token) : null;
-
-    try {
-      const { response, push } = await gitHttp(repoFor(c), req, access ?? NO_ACCESS);
-
-      if (push?.moved.length) {
-        announce(c, push.moved);
-        // The namespace shows it as lastPushAt, so listing repos wakes none of them. The push
-        // landed whatever this does: a failure costs only a stale lastPushAt.
-        await client.namespace.get([ns]).pushed(id, new Date().toISOString())
-          .catch((e: Error) => actorLog(c.key).warn("lastPushAt not recorded", { error: e.message }));
-      }
-
-      return response;
-    } finally {
-      // A push that threw, too: what it stored waits in quarantine.
-      if (url.pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c, repoFor(c));
-    }
+    return handleGitHttpRequest(c, repoFor(c), req, url.pathname, ns, id, client);
   };
 }
 
@@ -167,7 +200,7 @@ export function repoActor(admission: Admission) {
     // RivetKit's action timeout (60 s by default) bounds onRequest too. A clone's first read of a
     // source 16 forks deep goes through the fork chain: planning express's pack took 59 s on the
     // VPS. Ten minutes, as the namespace's fork action that waits for it.
-    options: { actionTimeout: 10 * 60_000 },
+    options: { actionTimeout: REPO_ACTION_TIMEOUT_MS },
     state: { gcAt: 0, gcDeferrals: 0 },
     createVars: (): Vars => ({ repo: null, pauseArmed: false }),
     db: db({ onMigrate: (d) => new Repository(d).migrate() }),
@@ -250,7 +283,7 @@ export function repoActor(admission: Admission) {
   });
 }
 
-function streamOf(chunks: AsyncGenerator<Buffer>): ReadableStream<Uint8Array> {
+function asyncGeneratorToReadableStream(chunks: AsyncGenerator<Buffer>): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     async pull(ctl) {
       const { value, done } = await chunks.next();

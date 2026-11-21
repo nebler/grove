@@ -6,7 +6,7 @@ import type { Hooks, Log } from "grove-store";
 export const testHooksOn = process.env.GROVE_TEST_HOOKS === "1";
 
 // Long enough for the test to kill the process; a pause that outlives it lets the push go on.
-const PAUSE_MS = 60_000;
+const TEST_PAUSE_TIMEOUT_MS = 60_000;
 
 /** Hooks that pause the first push after `arm.pauseArmed` is set, after its first object batch. */
 export function pauseHooks(arm: { pauseArmed: boolean }, log: Log): Hooks {
@@ -18,7 +18,7 @@ export function pauseHooks(arm: { pauseArmed: boolean }, log: Log): Hooks {
 
       arm.pauseArmed = false;
       log.warn("PAUSED after a batch", { objects: n });
-      await new Promise((r) => setTimeout(r, PAUSE_MS));
+      await new Promise((r) => setTimeout(r, TEST_PAUSE_TIMEOUT_MS));
     },
   };
 }
