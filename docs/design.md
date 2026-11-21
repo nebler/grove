@@ -130,10 +130,20 @@ memory, refused before it is trusted".
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
 | `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy` |
 
-Bodies are read back as `hex(z)`: RivetKit 3.1.1 returns a BLOB as a JS array of numbers. On Rivet, `sqlite-settings.ts` checks RivetKit 3.1.1's undocumented `RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES` setting on first wake and warns if ignored; `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across its JavaScript and native layers; and `server.ts` moves `Authorization` to `x-grove-authorization` (Rivet's gateway consumes `Authorization` as its own token) and strips query parameters other than `service` so clients cannot inject `rvt-*` parameters.
+Bodies are read back as `hex(z)`: RivetKit 3.1.1 returns a BLOB as a JS array of numbers.
 
 A namespace (grove-artifacts) is another database: `repos` (name, incarnation id, state, lease),
 `tokens` (hashes only, per incarnation) and `doomed` (tombstones to destroy).
+
+### Rivet host (`grove-rivet`)
+
+- `sqlite-settings.ts` checks RivetKit 3.1.1's undocumented
+  `RIVETKIT_SQLITE_OPT_VFS_PAGE_CACHE_CAPACITY_PAGES` setting on first wake and warns if ignored.
+- `grove-rivet` writes logfmt directly to stdout because RivetKit 3.1.1 shares one log level across
+  its JavaScript and native layers.
+- `server.ts` moves `Authorization` to `x-grove-authorization` (Rivet's gateway consumes
+  `Authorization` as its own token) and strips query parameters other than `service` so clients
+  cannot inject `rvt-*` parameters.
 
 ## The paths
 
@@ -150,7 +160,9 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
    (`format/checked.ts`) walks the push's own commits and trees in memory and reads the rest back,
    on one graph that all the moves share, so each object is walked once; the objects a landing move
-   found whole leave quarantine. The answer is git's report-status; the host broadcasts what moved.
+   found whole leave quarantine. The answer is git's report-status; the host broadcasts what moved
+   only after the commit or ref-update transaction is durable, so a listener never sees a change a
+   rollback undid.
 
 **Fetch** (`git clone`, `git fetch`)
 1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
@@ -387,9 +399,10 @@ or values whose byte count overflows safe integers).
 and remix. It uses only the store's direct calls (`commit`, `read`, `log`, `resolve`,
 `updateRefs`, `diff`), and two walks a host runs where the repository is, so that each is one call
 (on Rivet, an app actor action): whether a commit is on a branch (`inHistory`, at most 10,000
-commits back from the tip, `HISTORY_DEPTH`) and a commit's files (`files`). On Rivet each app is one `app` actor keyed by its id (grove-rivet `app.ts`, naming its ref lookup `resolveRef` because Rivet actor handles reserve `resolve()` for the actor ID, and encoding binary commit files as base64 in `WireCommit`),
-with no git HTTP and nothing of grove-artifacts: no namespace, tokens, names or error codes.
-`releases.ts` is the host (`RivetHost`) and the watch (`RivetWatch`); `LocalWatch` wraps each callback per subscription so the same function can subscribe twice and unsubscribe independently. An app id is Dynamic Apps'
+commits back from the tip, `HISTORY_DEPTH`) and a commit's files (`files`). On Rivet each app is
+one `app` actor keyed by its id (grove-rivet `app.ts`), with no git HTTP and nothing of
+grove-artifacts: no namespace, tokens, names or error codes. `releases.ts` is the host (`RivetHost`)
+and the watch (`RivetWatch`). An app id is Dynamic Apps'
 own rule: a lowercase letter or digit, then lowercase letters, digits and `-`, at most 63.
 
 An app is one repository with three branches:
