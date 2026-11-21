@@ -4,7 +4,6 @@ import { chunks } from "../sql.js";
 import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, packIds, unpackIds } from "./walk-wire.js";
-import { decompress } from "./zlib.js";
 
 
 export interface Entry {
@@ -75,7 +74,7 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const answered = new Set<string>();
 
   for await (const o of d.objects(found.filter((s) => read(s.type)))) {
-    answers.body(o.oid, o.type, decompress(o.z, o.size));
+    answers.storedBody(o);
     answered.add(o.oid);
   }
 

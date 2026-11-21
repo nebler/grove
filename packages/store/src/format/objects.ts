@@ -70,23 +70,23 @@ export function parseCommit(data: Uint8Array): Commit {
   const { lines, body } = headerOf(data);
   const c: Commit = { tree: "", parents: [], author: "", committer: "", message: text(body) };
   const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  let i = 0;
-  let at = 0;
+  let lineIndex = 0;
+  let lineStartBytes = 0;
 
-  const id = (key: number) => {
-    const line = lines[i++] ?? "";
-    const v = b.toString("latin1", at + key, at + line.length);
+  const copyObjectIdFromBytes = (fieldBytes: number) => {
+    const line = lines[lineIndex++] ?? "";
+    const id = b.toString("latin1", lineStartBytes + fieldBytes, lineStartBytes + line.length);
 
-    at += line.length + 1;
+    lineStartBytes += line.length + 1;
 
-    return v;
+    return id;
   };
 
-  if (lines[0]?.startsWith("tree ")) c.tree = id(5);
+  if (lines[0]?.startsWith("tree ")) c.tree = copyObjectIdFromBytes("tree ".length);
 
-  while (lines[i]?.startsWith("parent ") === true) c.parents.push(id(7));
+  while (lines[lineIndex]?.startsWith("parent ") === true) c.parents.push(copyObjectIdFromBytes("parent ".length));
 
-  for (const line of lines.slice(i)) {
+  for (const line of lines.slice(lineIndex)) {
     if (!c.author && line.startsWith("author ")) c.author = text(line.slice(7));
     else if (!c.committer && line.startsWith("committer ")) c.committer = text(line.slice(10));
   }

@@ -4,7 +4,6 @@ import { addon, walksOf, withHandle } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { type NewWalk } from "./reached.js";
 import { Answers, OBJECT_TYPE_CODE, packIds, unpackIds } from "./walk-wire.js";
-import { decompress } from "./zlib.js";
 
 export type Verdict = "live" | "dead";
 
@@ -73,7 +72,7 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
         }
 
         for await (const o of d.objects(found.filter((s) => s.type !== "blob"))) {
-          answers.body(o.oid, o.type, decompress(o.z, o.size));
+          answers.storedBody(o);
           answered.add(o.oid);
         }
 

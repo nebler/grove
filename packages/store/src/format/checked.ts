@@ -4,7 +4,7 @@ import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
 import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import { Answers, OID_HEX_BYTES, packIds, unpackIds } from "./walk-wire.js";
+import { Answers, OID_HEX_BYTES, type WalkBodyType, packIds, unpackIds } from "./walk-wire.js";
 
 export interface Want {
   oid: string;
@@ -17,7 +17,7 @@ export interface CheckStore {
   pushed(oid: string): { type: ObjectType; data?: Buffer } | undefined;
   charge(bytes: number): void;
   lookUp(oids: string[]): Promise<Sized[]>;
-  bodies(items: Sized[]): AsyncIterable<{ oid: string; type: ObjectType; data: Buffer }>;
+  bodies(items: Sized[]): AsyncIterable<{ oid: string; type: WalkBodyType; data: Buffer }>;
   verdicts(oids: string[]): Promise<Map<string, string | null>>;
   blob(oid: string): Promise<Buffer | null>;
   keep(oid: string, kind: SpecialFile, problem: string | null): Promise<void>;
@@ -36,7 +36,7 @@ export type Check = InstanceType<Addon["CheckWalk"]>;
 
 export type NewCheck = (limits: { maxBytes: number }) => Check;
 
-class CheckFailed extends Error {
+class CoreCheckFailed extends Error {
   constructor(readonly error: Error) {
     super(error.message, { cause: error });
   }
@@ -47,7 +47,7 @@ function guarded(check: Check): Check {
     try {
       return rustCall(f);
     } catch (e) {
-      throw new CheckFailed(e instanceof Error ? e : new Error(String(e)));
+      throw new CoreCheckFailed(e instanceof Error ? e : new Error(String(e)));
     }
   };
 
@@ -112,8 +112,9 @@ function answerPushedIds(store: CheckStore, answers: Answers, oids: string[], pe
   for (const oid of oids) {
     const pushed = store.pushed(oid);
 
-    if (!pushed || (pushed.type !== "blob" && !pushed.data)) pendingLookup.push(oid);
-    else if (!pushed.data) answers.blob(oid);
+    if (!pushed) pendingLookup.push(oid);
+    else if (pushed.type === "blob") answers.blob(oid);
+    else if (!pushed.data) pendingLookup.push(oid);
     else {
       store.charge(pushed.data.length);
       answers.body(oid, pushed.type, pushed.data);
@@ -214,7 +215,7 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
   return () => {
     let check: Check | undefined;
 
-    const closed = () => {
+    const closeCheck = () => {
       const c = check;
 
       check = undefined;
@@ -241,9 +242,9 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
             return { ok: false, reason: e.message };
           }
 
-          if (!(e instanceof CheckFailed)) throw e;
+          if (!(e instanceof CoreCheckFailed)) throw e;
 
-          closeAfterError(closed);
+          closeAfterError(closeCheck);
 
           return e.error instanceof LimitError ? { ok: false, reason: e.error.message } : { ok: false, reason: `the check could not finish (${codeOf(e.error)})` };
         }
@@ -251,7 +252,7 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
       forget: () => {
         check?.forget();
       },
-      close: closed,
+      close: closeCheck,
     };
   };
 }

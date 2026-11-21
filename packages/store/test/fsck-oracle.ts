@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { type SpecialFile, addon, hashObject } from "../src/format/addon.js";
 import type { ObjectType } from "../src/format/objects.js";
-import { Answers, packIds } from "../src/format/walk-wire.js";
+import { Answers, type WalkBodyType, packIds } from "../src/format/walk-wire.js";
 import { TYPE_NUM } from "../src/format/pack.js";
 import { Repository } from "../src/repository.js";
 import { Git } from "./oracle.js";
@@ -111,7 +111,7 @@ export async function disagreements(template: Git, b: Base, cases: [string, Judg
   return out;
 }
 
-export function objectProblem(type: ObjectType, data: Buffer): string | null {
+export function objectProblem(type: WalkBodyType, data: Buffer): string | null {
   const oid = hashObject(type, data);
   const walk = new addon.CheckWalk({ maxBytes: 64 << 20 });
 

@@ -67,12 +67,12 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
 
       let metered = 0;
 
-      const charged = <T>(call: () => T, given = false): T => {
+      const charged = <T>(call: () => T, charge: "fromReader" | "alreadyChargedByLookup" = "fromReader"): T => {
         const result = outcome(() => readerCall(call));
         const now = outcome(() => readerCall(() => reader.charged()));
 
         if (!now.threw) {
-          if (!given) meter.charge("bytes", now.value - metered);
+          if (charge === "fromReader") meter.charge("bytes", now.value - metered);
 
           metered = now.value;
         }
@@ -101,7 +101,7 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
         if ("need" in next) {
           const base = await lookup(next.need);
 
-          if (base) charged(() => reader.giveBase(base.type, base.data), true);
+          if (base) charged(() => reader.giveBase(base.type, base.data), "alreadyChargedByLookup");
           else charged(() => reader.noBase());
         }
       }

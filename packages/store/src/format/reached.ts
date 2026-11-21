@@ -2,7 +2,6 @@ import { READ_BATCH_IDS, WALK_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
 import { type Addon, addon, withHandle, walksOf } from "./addon.js";
 import { Answers, packIds, unpackIds } from "./walk-wire.js";
-import { decompress } from "./zlib.js";
 
 export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
 
@@ -36,7 +35,7 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
         const answered = new Set<string>();
 
         for await (const o of d.objects(i >= 0 ? found.slice(0, i) : found)) {
-          answers.body(o.oid, o.type, decompress(o.z, o.size));
+          answers.storedBody(o);
           answered.add(o.oid);
         }
 
