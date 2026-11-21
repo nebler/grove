@@ -8,8 +8,8 @@ use super::plan::{Plan, SendPlace};
 use super::{Budget, Found, Limits, Read, Scope, WalkError};
 use crate::object::{self, Link, ObjectError, ObjectId, ObjectType};
 use table::{
-    BORDER, COMMIT_READ, Graph, HAD, HANDED_OUT, KNOWN, LISTED, MET_BY_WANTS, NamedAs, Rank, SENT,
-    TAG_READ, index,
+    BORDER, COMMIT_READ, Graph, HAD, HANDED_OUT, KNOWN, LISTED, MET_BY_WANTS, NamedAs, PlanParts,
+    Rank, SENT, TAG_READ, index,
 };
 
 pub struct Select {
@@ -34,8 +34,7 @@ enum Phase {
     Round,
     Expand { asked: bool },
     Border,
-    Known,
-    Sent,
+    Trees(TreeWalk),
     TagRefs { asked: bool },
     Tags,
     Done,
@@ -60,7 +59,8 @@ struct History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WantsWalk {
     Going,
-    Ended { oldest: Option<u64> },
+    EndedSending { oldest_sent: u64 },
+    EndedSendingNoCommit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,11 @@ struct CommitRecord {
     time: u64,
     parents_at: u32,
     parent_count: u32,
+}
+
+enum RoundEnd {
+    HistoryDone,
+    AnotherRound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,13 +171,12 @@ impl Select {
                 match (self.phase, ids) {
                     (Phase::Round, Some(ids)) => Ok(SelectStep::Look(ids)),
                     (Phase::Border, Some(ids)) => Ok(SelectStep::Commits(ids)),
-                    (Phase::Known | Phase::Sent, Some(ids)) => Ok(SelectStep::Trees(ids)),
+                    (Phase::Trees(_), Some(ids)) => Ok(SelectStep::Trees(ids)),
                     (Phase::Tags, Some(ids)) => Ok(SelectStep::Tags(ids)),
                     (
                         Phase::Round
                         | Phase::Border
-                        | Phase::Known
-                        | Phase::Sent
+                        | Phase::Trees(_)
                         | Phase::Tags
                         | Phase::Expand { .. }
                         | Phase::TagRefs { .. }
@@ -228,7 +232,12 @@ impl Select {
             send_order: list,
             ..
         } = self;
-        let (mut ids, flags, mut places, work) = graph.into_parts();
+        let PlanParts {
+            mut ids,
+            flags,
+            slots_to_reuse_as_places: mut places,
+            work,
+        } = graph.into_plan_parts();
 
         for (place, &f) in places.iter_mut().zip(&flags) {
             *place = if f.has(KNOWN) {
@@ -271,8 +280,7 @@ impl Select {
             Phase::Round
             | Phase::Expand { .. }
             | Phase::Border
-            | Phase::Known
-            | Phase::Sent
+            | Phase::Trees(_)
             | Phase::TagRefs { .. }
             | Phase::Tags
             | Phase::Done => Ok(()),
@@ -286,8 +294,7 @@ impl Select {
             Phase::Round
             | Phase::Expand { .. }
             | Phase::Border
-            | Phase::Known
-            | Phase::Sent
+            | Phase::Trees(_)
             | Phase::TagRefs { .. }
             | Phase::Tags => Err(WalkError::Unfinished),
         }
@@ -318,7 +325,7 @@ impl Select {
                 Phase::Expand { asked: true } | Phase::TagRefs { asked: true } => {
                     return Ok(Next::Wait);
                 }
-                Phase::Round | Phase::Border | Phase::Known | Phase::Sent | Phase::Tags => {
+                Phase::Round | Phase::Border | Phase::Trees(_) | Phase::Tags => {
                     if self.handed < self.level.len() {
                         return self.hand_out(max_ids);
                     }
@@ -355,16 +362,13 @@ impl Select {
         self.handed = 0;
 
         match self.phase {
-            Phase::Round => {
-                if self.history.finish_round(&mut self.graph)? {
-                    self.end_history()
-                } else {
-                    self.begin_round()
-                }
-            }
-            Phase::Border => self.begin_known(),
-            Phase::Known if self.next.is_empty() => self.begin_sent(),
-            Phase::Sent if self.next.is_empty() => {
+            Phase::Round => match self.history.finish_round(&mut self.graph)? {
+                RoundEnd::HistoryDone => self.end_history(),
+                RoundEnd::AnotherRound => self.begin_round(),
+            },
+            Phase::Border => self.begin_trees_the_client_has(),
+            Phase::Trees(TreeWalk::ClientHas) if self.next.is_empty() => self.begin_trees_to_send(),
+            Phase::Trees(TreeWalk::ToSend) if self.next.is_empty() => {
                 self.level.clear();
 
                 if self.include_tag {
@@ -374,7 +378,7 @@ impl Select {
                     self.finish()
                 }
             }
-            Phase::Known | Phase::Sent => {
+            Phase::Trees(_) => {
                 std::mem::swap(&mut self.level, &mut self.next);
                 self.next.clear();
                 Ok(())
@@ -394,15 +398,19 @@ impl Select {
         h.want_next.clear();
 
         if h.want_round.is_empty() && h.wants == WantsWalk::Going {
-            h.wants = WantsWalk::Ended {
-                oldest: h.oldest_sent(g)?,
+            h.wants = match h.oldest_sent(g)? {
+                Some(oldest_sent) => WantsWalk::EndedSending { oldest_sent },
+                None => WantsWalk::EndedSendingNoCommit,
             };
         }
 
         h.have_round.clear();
 
-        if h.wants != (WantsWalk::Ended { oldest: None }) {
-            std::mem::swap(&mut h.have_round, &mut h.have_next);
+        match h.wants {
+            WantsWalk::Going | WantsWalk::EndedSending { .. } => {
+                std::mem::swap(&mut h.have_round, &mut h.have_next);
+            }
+            WantsWalk::EndedSendingNoCommit => {}
         }
 
         h.have_next.clear();
@@ -507,7 +515,7 @@ impl Select {
         Ok(())
     }
 
-    fn begin_known(&mut self) -> Result<(), WalkError> {
+    fn begin_trees_the_client_has(&mut self) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
         g.meet(&self.next)?;
@@ -526,12 +534,12 @@ impl Select {
         }
 
         self.next.clear();
-        self.phase = Phase::Known;
+        self.phase = Phase::Trees(TreeWalk::ClientHas);
 
         Ok(())
     }
 
-    fn begin_sent(&mut self) -> Result<(), WalkError> {
+    fn begin_trees_to_send(&mut self) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
         g.meet(&self.roots)?;
@@ -551,7 +559,7 @@ impl Select {
 
         g.budget().free(std::mem::take(&mut self.roots))?;
         self.next.clear();
-        self.phase = Phase::Sent;
+        self.phase = Phase::Trees(TreeWalk::ToSend);
 
         Ok(())
     }
@@ -622,15 +630,12 @@ impl Select {
                 Ok(())
             }
             (Phase::Border, _, _) => Ok(()),
-            (Phase::Known, Some(body), Some(ObjectType::Tree)) => {
-                self.read_tree(id, body, TreeWalk::ClientHas)
+            (Phase::Trees(walk), Some(body), Some(ObjectType::Tree)) => {
+                self.read_tree(id, body, walk)
             }
-            (Phase::Known, _, _) => Ok(()),
-            (Phase::Sent, Some(body), Some(ObjectType::Tree)) => {
-                self.read_tree(id, body, TreeWalk::ToSend)
-            }
-            (Phase::Sent, _, None) => Err(WalkError::Absent { id }),
-            (Phase::Sent, _, Some(_)) => Err(WalkError::Partial { id }),
+            (Phase::Trees(TreeWalk::ClientHas), _, _) => Ok(()),
+            (Phase::Trees(TreeWalk::ToSend), _, None) => Err(WalkError::Absent { id }),
+            (Phase::Trees(TreeWalk::ToSend), _, Some(_)) => Err(WalkError::Partial { id }),
             (Phase::Tags, Some(body), Some(ObjectType::Tag)) => self.read_followed(id, rank, body),
             (Phase::Tags, _, _) => Ok(()),
             (Phase::Expand { .. } | Phase::TagRefs { .. } | Phase::Done | Phase::Broken, _, _) => {
@@ -719,8 +724,7 @@ impl Select {
             | Phase::TagRefs { asked: false }
             | Phase::Round
             | Phase::Border
-            | Phase::Known
-            | Phase::Sent
+            | Phase::Trees(_)
             | Phase::Tags
             | Phase::Done
             | Phase::Broken => Err(WalkError::UnaskedPage),
@@ -770,25 +774,41 @@ impl History {
         Ok(())
     }
 
-    fn finish_round(&mut self, g: &mut Graph) -> Result<bool, WalkError> {
-        if let WantsWalk::Ended {
-            oldest: Some(bound),
-        } = self.wants
-        {
-            let mut older = true;
+    fn finish_round(&mut self, g: &mut Graph) -> Result<RoundEnd, WalkError> {
+        if self.haves_all_older_than_what_is_sent(g)? {
+            return Ok(RoundEnd::HistoryDone);
+        }
 
-            for &c in &self.have_round {
-                if time(&self.commits, g, c)? >= bound {
-                    older = false;
-                    break;
-                }
-            }
+        self.mark_had_below_the_have_round(g)?;
+        self.want_next.clear();
 
-            if older {
-                return Ok(true);
+        for at in 0..self.want_round.len() {
+            let o = *self
+                .want_round
+                .get(at)
+                .ok_or(WalkError::Invariant("a round shorter than it was"))?;
+
+            self.advance_wants_past(g, o)?;
+        }
+
+        Ok(RoundEnd::AnotherRound)
+    }
+
+    fn haves_all_older_than_what_is_sent(&self, g: &Graph) -> Result<bool, WalkError> {
+        let WantsWalk::EndedSending { oldest_sent } = self.wants else {
+            return Ok(false);
+        };
+
+        for &c in &self.have_round {
+            if time(&self.commits, g, c)? >= oldest_sent {
+                return Ok(false);
             }
         }
 
+        Ok(true)
+    }
+
+    fn mark_had_below_the_have_round(&mut self, g: &mut Graph) -> Result<(), WalkError> {
         self.stack.clear();
 
         for &c in self.have_round.iter().rev() {
@@ -800,50 +820,57 @@ impl History {
             }
         }
 
-        self.mark_had(g)?;
-        self.want_next.clear();
+        self.mark_had(g)
+    }
 
-        for &o in &self.want_round {
-            let flags = g.flags(o)?;
+    fn advance_wants_past(&mut self, g: &mut Graph, o: Rank) -> Result<(), WalkError> {
+        let flags = g.flags(o)?;
 
-            if flags.has(HAD) {
-                continue;
-            }
-
-            let kind = if flags.has(COMMIT_READ) {
-                Some(ObjectType::Commit)
-            } else {
-                flags.kind()
-            };
-            let Some(kind) = kind else {
-                g.budget().reserve(&mut self.absent, 1)?;
-                self.absent.push(o);
-                continue;
-            };
-
-            g.set(o, MET_BY_WANTS)?;
-            g.budget().reserve(&mut self.met, 1)?;
-            self.met.push(o);
-            g.count(1)?;
-
-            match kind {
-                ObjectType::Commit => {
-                    let ps = parents(&self.parents, record(&self.commits, g, o)?)?;
-
-                    g.budget().reserve(&mut self.want_next, ps.len())?;
-                    self.want_next.extend_from_slice(ps);
-                }
-                ObjectType::Tag => {
-                    let target = g.rank(&g.target(o)?)?;
-
-                    g.budget().reserve(&mut self.want_next, 1)?;
-                    self.want_next.push(target);
-                }
-                ObjectType::Tree | ObjectType::Blob => {}
-            }
+        if flags.has(HAD) {
+            return Ok(());
         }
 
-        Ok(false)
+        let kind = if flags.has(COMMIT_READ) {
+            Some(ObjectType::Commit)
+        } else {
+            flags.kind()
+        };
+        let Some(kind) = kind else {
+            g.budget().reserve(&mut self.absent, 1)?;
+            self.absent.push(o);
+            return Ok(());
+        };
+
+        g.set(o, MET_BY_WANTS)?;
+        g.budget().reserve(&mut self.met, 1)?;
+        self.met.push(o);
+        g.count(1)?;
+        self.queue_what_a_want_names(g, o, kind)
+    }
+
+    fn queue_what_a_want_names(
+        &mut self,
+        g: &mut Graph,
+        o: Rank,
+        kind: ObjectType,
+    ) -> Result<(), WalkError> {
+        match kind {
+            ObjectType::Commit => {
+                let ps = parents(&self.parents, record(&self.commits, g, o)?)?;
+
+                g.budget().reserve(&mut self.want_next, ps.len())?;
+                self.want_next.extend_from_slice(ps);
+            }
+            ObjectType::Tag => {
+                let target = g.rank(&g.target(o)?)?;
+
+                g.budget().reserve(&mut self.want_next, 1)?;
+                self.want_next.push(target);
+            }
+            ObjectType::Tree | ObjectType::Blob => {}
+        }
+
+        Ok(())
     }
 
     fn mark_had(&mut self, g: &mut Graph) -> Result<(), WalkError> {
@@ -930,7 +957,7 @@ impl History {
             parent_count: u32::try_from(self.parent_ids.len()).map_err(|_| too_large)?,
         };
 
-        g.set_slot(rank, self.commits.len())?;
+        g.set_commit_record_index(rank, self.commits.len())?;
         g.budget().reserve(&mut self.commits, 1)?;
         self.commits.push(record);
         g.set(rank, COMMIT_READ)?;
@@ -954,7 +981,7 @@ fn send(
 
 fn record(commits: &[CommitRecord], g: &Graph, rank: Rank) -> Result<CommitRecord, WalkError> {
     commits
-        .get(g.slot(rank)?)
+        .get(g.commit_record_index(rank)?)
         .copied()
         .ok_or(WalkError::Invariant("a commit read with no record"))
 }

@@ -177,7 +177,7 @@ impl Graph {
         Ok(())
     }
 
-    pub(super) fn slot(&self, rank: Rank) -> Result<usize, WalkError> {
+    fn slot(&self, rank: Rank) -> Result<usize, WalkError> {
         let slot = self
             .slots
             .get(rank.index()?)
@@ -187,7 +187,7 @@ impl Graph {
         index(slot)
     }
 
-    pub(super) fn set_slot(&mut self, rank: Rank, len: usize) -> Result<(), WalkError> {
+    fn set_slot(&mut self, rank: Rank, len: usize) -> Result<(), WalkError> {
         let slot = u32::try_from(len)
             .ok()
             .filter(|&s| s != NO_SLOT)
@@ -199,6 +199,22 @@ impl Graph {
             .ok_or(WalkError::Invariant("a rank with no slot"))? = slot;
 
         Ok(())
+    }
+
+    pub(super) fn commit_record_index(&self, rank: Rank) -> Result<usize, WalkError> {
+        self.slot(rank)
+    }
+
+    pub(super) fn set_commit_record_index(
+        &mut self,
+        rank: Rank,
+        index: usize,
+    ) -> Result<(), WalkError> {
+        self.set_slot(rank, index)
+    }
+
+    fn tag_target_index(&self, rank: Rank) -> Result<usize, WalkError> {
+        self.slot(rank)
     }
 
     pub(super) fn named(
@@ -234,11 +250,11 @@ impl Graph {
         self.meet(&[target])?;
 
         if flags.has(TAG_READ) {
-            let slot = self.slot(rank)?;
+            let at = self.tag_target_index(rank)?;
 
             *self
                 .targets
-                .get_mut(slot)
+                .get_mut(at)
                 .ok_or(WalkError::Invariant("a tag with no target"))? = target;
 
             return Ok(());
@@ -253,7 +269,7 @@ impl Graph {
 
     pub(super) fn target(&self, rank: Rank) -> Result<ObjectId, WalkError> {
         self.targets
-            .get(self.slot(rank)?)
+            .get(self.tag_target_index(rank)?)
             .copied()
             .ok_or(WalkError::Invariant("a tag read with no target"))
     }
@@ -336,9 +352,21 @@ impl Graph {
         }
     }
 
-    pub(super) fn into_parts(self) -> (IdMap, Vec<Flags>, Vec<u32>, u64) {
-        (self.ids, self.flags, self.slots, self.work)
+    pub(super) fn into_plan_parts(self) -> PlanParts {
+        PlanParts {
+            ids: self.ids,
+            flags: self.flags,
+            slots_to_reuse_as_places: self.slots,
+            work: self.work,
+        }
     }
+}
+
+pub(super) struct PlanParts {
+    pub(super) ids: IdMap,
+    pub(super) flags: Vec<Flags>,
+    pub(super) slots_to_reuse_as_places: Vec<u32>,
+    pub(super) work: u64,
 }
 
 pub struct Known<'a> {
