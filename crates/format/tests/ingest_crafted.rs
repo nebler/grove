@@ -62,11 +62,17 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     let pack = write_pack(&entries, false);
     let [a, b, t, c] = made.map(|(kind, data)| hash(kind, data));
     let batches = |budget| ingest_all(&pack, &BTreeMap::new(), budget).unwrap().batches;
+    let blob_cost = |stream: usize, inflated: usize| stream + inflated;
+    let tree_cost = |stream: usize, inflated: usize| stream + inflated + inflated;
+    let (cost_a, cost_b, cost_c) = (blob_cost(100, 89), blob_cost(200, 189), blob_cost(300, 289));
+    let cost_t = tree_cost(40, 29);
+    let over_b_alone_under_a_and_b = 400;
 
     assert_eq!(
         streams.iter().map(Vec::len).collect::<Vec<_>>(),
         [100, 200, 40, 300]
     );
+    assert_eq!((cost_a, cost_b, cost_t, cost_c), (189, 389, 98, 589));
     assert_eq!(
         batches(1),
         [
@@ -79,7 +85,7 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     );
     assert_eq!(batches(usize::MAX), [(vec![a, b, t, c], Next::Done(4))]);
     assert_eq!(
-        batches(589),
+        batches(cost_c),
         [
             (vec![a, b], Next::More),
             (vec![t], Next::More),
@@ -88,7 +94,7 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
         ]
     );
     assert_eq!(
-        batches(400),
+        batches(over_b_alone_under_a_and_b),
         [
             (vec![a], Next::More),
             (vec![b], Next::More),
@@ -98,7 +104,7 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
         ]
     );
     assert_eq!(
-        batches(487),
+        batches(cost_b + cost_t),
         [
             (vec![a], Next::More),
             (vec![b, t], Next::More),
