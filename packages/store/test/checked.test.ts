@@ -186,6 +186,19 @@ const BAD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = -x\n';
 
 const branch = (name: string, to: string, expect: string | null = null): RefMove => ({ name: `refs/heads/${name}`, expect, to });
 
+it("keeps each pushed body once without copying it", () => {
+  const first = Buffer.from("first");
+  const second = Buffer.from("second");
+  const pushed = new PushedObjects(first.length + second.length);
+
+  pushed.add(nothing(1), "commit", first);
+  pushed.add(nothing(1), "commit", first);
+  pushed.add(nothing(2), "tree", second);
+
+  assert.equal(pushed.get(nothing(1))?.data, first);
+  assert.equal(pushed.get(nothing(2))?.data, second);
+});
+
 describe("a push's check", () => {
   it("a clone-sized first push, from git: every move whole, every object reached out of quarantine", { timeout: 60_000 }, async () => {
     const git = new Git();

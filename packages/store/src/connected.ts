@@ -41,12 +41,13 @@ export class PushedObjects {
   }
 
   add(oid: string, type: ObjectType, data: Buffer) {
+    if (this.#objects.has(oid)) return;
+
     const keep = type !== "blob" && this.#bytes + data.length <= this.#most;
 
     if (keep) this.#bytes += data.length;
 
-    // A slice of zlib's output would pin the whole buffer: copied to its size.
-    this.#objects.set(oid, keep ? { type, data: Buffer.from(data) } : { type });
+    this.#objects.set(oid, keep ? { type, data } : { type });
   }
 
   get(oid: string): { type: ObjectType; data?: Buffer } | undefined {
