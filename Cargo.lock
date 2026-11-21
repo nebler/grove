@@ -130,7 +130,6 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
- "sha1",
 ]
 
 [[package]]
