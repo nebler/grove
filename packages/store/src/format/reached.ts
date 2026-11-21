@@ -18,7 +18,8 @@ export type Reached = (d: Db, targets: string[]) => Promise<Set<string>>;
  */
 export const WALK_BYTES = 64 << 20;
 
-export type Walk = InstanceType<Addon["ReachWalk"]>;
+type BindingWalk = InstanceType<Addon["ReachWalk"]>;
+export type Walk = { [Method in keyof BindingWalk]: BindingWalk[Method] };
 
 /** A walk over history (a fetch's, here) or over everything (gc's, in marked.ts). */
 export type NewWalk = (limits: { maxBytes: number }, targets: Uint8Array, scope?: "history" | "everything") => Walk;
@@ -153,7 +154,7 @@ function record(out: Buffer, at: number, oid: string, type: string, data: Buffer
  * or else `Missing` for every id the query did not return or `d.objects` left out. `counted` is
  * told the walk's work once it is done.
  */
-export function rustReached(newWalk: NewWalk, counted: (work: number) => void, maxBytes = WALK_BYTES): Reached {
+export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, maxBytes = WALK_BYTES): Reached {
   return async (d, targets) => {
     if (!targets.length) return new Set();
 
@@ -194,7 +195,7 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
 
       const flags = walk.reached(packed(targets));
 
-      counted(walk.work());
+      counted?.(walk.work());
 
       return new Set(targets.filter((_, k) => flags[k] === 1));
     } catch (e) {
@@ -207,13 +208,4 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
   };
 }
 
-/** The work of every fetch walk this process has finished: a test's count of what the Rust did, which V8 cannot see. */
-let walked = 0;
-
-/** What the fetch walks have done so far in this process (`walk::Reach::work`). */
-export const walkWork = () => walked;
-
-/** Which of `targets` the refs reach. */
-export const reached: Reached = rustReached(walksOf(addon), (work) => {
-  walked += work;
-});
+export const reached: Reached = rustReached(walksOf(addon));

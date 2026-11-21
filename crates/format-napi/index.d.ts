@@ -28,17 +28,11 @@ export const MAX_SIZE: number;
 /** The id of an object of type `kind` with content `data`: 40 lowercase hex digits. */
 export function hashObject(kind: Kind, data: Uint8Array): string;
 
-/** Checks a commit, tree or tag as `git fsck --strict` does; throws the first problem (codes `fsck.*`). A blob passes. */
-export function checkObject(kind: Kind, data: Uint8Array): void;
 
 /** The packed parent ids of a legacy stored commit. */
 export function commitParents(data: Uint8Array): Uint8Array;
 
-/** The blobs a tree names `.gitmodules` or `.gitattributes` (as any filesystem reads those names), and not as links. The addon throws `napi.out_of_memory`, blamed on the host, if their list cannot be held. */
-export function specialFiles(tree: Uint8Array): { id: string; kind: "gitmodules" | "gitattributes" }[];
 
-/** Checks `blob` as the special file `kind`; throws the first problem. */
-export function checkSpecial(kind: "gitmodules" | "gitattributes", blob: Uint8Array): void;
 
 /** Whether a filesystem reads `name` as `.git`. */
 export function isDotGit(name: Uint8Array): boolean;
@@ -388,12 +382,6 @@ export class SelectWalk {
   answer(answers: Uint8Array): void;
   /** A page of the answer to `expand` (the ancestors' rows, in order) or to `tagRefs` (packed ids); `last` for the last, which may be empty. */
   page(ids: Uint8Array, last: boolean): void;
-  /** What the fetch sends, each once, packed, in order. Only once a step has said `"done"` (else `walk.unfinished`). */
-  selected(): Uint8Array;
-  /** The trees and blobs the client has, packed, in the order of the ids: what a thin pack's deltas may use as bases. Only once done. */
-  known(): Uint8Array;
-  /** How many ids `selected` and `known` would give, as two numbers, without copying them out. Only once done. */
-  counts(): Float64Array;
   /**
    * The plan of the pack of what was selected, a thin pack's where `thin`, which takes the selection: from then on it is closed
    * (`napi.closed`). A selection not done throws `walk.unfinished` and is kept; one a plan cannot be made of (`walk.too_large`) is thrown away,

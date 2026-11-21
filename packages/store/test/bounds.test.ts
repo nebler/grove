@@ -7,7 +7,6 @@ import { randomBytes } from "node:crypto";
 import { PushedObjects, storeOf } from "../src/connected.js";
 import { type Db, RUN_BYTES } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
-import { fsckObject, specialFileProblem } from "../src/format/addon.js";
 import { type Want, checks } from "../src/format/checked.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
@@ -16,6 +15,7 @@ import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { uploadPack } from "../src/git-http.js";
 import { fetchMeter } from "../src/meter.js";
+import { objectProblem, specialFileProblem } from "./fsck-oracle.js";
 import { dbOf, fetchInto, meterOf, newRepo, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
@@ -124,7 +124,7 @@ describe("CPU bounds", () => {
   it("a commit's date of 16 million digits is refused in one pass", { timeout: 20_000 }, () => {
     const commit = Buffer.from(`tree ${"1".repeat(40)}\nauthor a <a> ${"9".repeat(16e6)} +0000\ncommitter a <a> 0 +0000\n\nx\n`);
 
-    assert.equal(fsckObject("commit", commit), "date out of range");
+    assert.equal(objectProblem("commit", commit), "date out of range");
   });
 
   it("a new ref's place is checked by lookups, not by reading every ref: 2,000 new among 30,000", async () => {

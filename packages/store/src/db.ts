@@ -269,16 +269,6 @@ export class Db {
     }
   }
 
-  /** The stored commits, trees and tags of `oids`, read a batch at a time. */
-  async* eachObject(oids: string[]): AsyncGenerator<StoredObject> {
-    for (const part of chunks(oids, READ_BATCH)) yield* this.objects((await this.lookUp(part)).filter((s) => s.type !== "blob"));
-  }
-
-  /** As `eachObject`, only those of `type` (a commit or a tag). */
-  async* eachOfType(oids: string[], type: "commit" | "tag"): AsyncGenerator<StoredObject> {
-    for (const part of chunks(oids, READ_BATCH)) yield* this.objects(await this.lookUpOfType(part, type));
-  }
-
   /** The stored deltas of `items`, a run its caller sized by their stored sizes, charged before it is read. */
   async deltas(items: { oid: string; stored: number }[]): Promise<Map<string, StoredDelta>> {
     const out = new Map<string, StoredDelta>();

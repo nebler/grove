@@ -72,9 +72,7 @@
 //! pack's objects; for each non-empty byte vector it hands out, a box of 16 bytes
 //! (`Env::create_arraybuffer_with_data`; up to three an object, so a batch's are bounded by its
 //! objects, which its budget bounds), freed with the vector when V8 collects its `ArrayBuffer`;
-//! for `specialFiles`, the list of a tree's special files, grown fallibly one entry a special
-//! file (so bounded by the tree's entries) and freed before the call returns; for each reading
-//! of a request, a C string of each of the two names it reads of a [`Bound`](requests::Bound); for `readPush`, the
+//! for each reading of a request, a C string of each of the two names it reads of a [`Bound`](requests::Bound); for `readPush`, the
 //! list of its commands (reserved at once, fallibly: the core's list bounds it), each name and the
 //! capabilities copied into a vector of their own length, fallibly, and moved out; for
 //! `refsWanted`, a byte a name, reserved at once, fallibly, and moved out; for `advertisement`, a
@@ -119,11 +117,9 @@ mod tests {
     use super::*;
     use crate::errors::Fault;
     use crate::kept::{Called, Failed, Refusal, State};
-    use crate::objects::special_list;
     use crate::pack::{Told, guarded, told};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
-    use grove_format::fsck::{Special, SpecialFile};
     use grove_format::object::{ObjectId, ObjectType};
     use grove_format::pack::{Ingest, Limits};
     use grove_format::pktline;
@@ -307,45 +303,6 @@ mod tests {
                 whole: false,
                 delta: Some((*b"b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", 12.0)),
             }
-        );
-    }
-
-    #[test]
-    fn a_trees_special_files_are_all_listed_before_one_is_handed_on_and_no_room_is_out_of_memory() {
-        use grove_format::object::ObjectId;
-        use grove_format_alloc_tests::refusing;
-
-        // Three special files among other entries, written as a tree's bytes.
-        let entries: [(&str, &[u8], u8); 5] = [
-            ("100644", b".gitattributes", 1),
-            ("100644", b"a", 2),
-            ("100644", b".GITMODULES", 3),
-            ("40000", b"b", 4),
-            ("100644", b"gitmod~1", 5),
-        ];
-        let mut tree = Vec::new();
-
-        for (mode, name, id) in entries {
-            tree.extend([mode.as_bytes(), b" ", name, b"\0", &[id; 20]].concat());
-        }
-
-        let file = |id, kind| SpecialFile {
-            id: ObjectId([id; 20]),
-            kind,
-        };
-
-        // The whole list is a value of its own: the borrow of the tree has ended when it returns.
-        assert_eq!(
-            special_list(&tree),
-            Ok(vec![
-                file(1, Special::Gitattributes),
-                file(3, Special::Gitmodules),
-                file(5, Special::Gitmodules),
-            ])
-        );
-        assert_eq!(
-            refusing(1, 0, || special_list(&tree)),
-            Err(Fault::OutOfMemory)
         );
     }
 

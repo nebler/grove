@@ -99,10 +99,3 @@ pub(crate) fn special_of(name: &str) -> StdResult<Special, Fault> {
         _ => Err(Fault::BadSpecial),
     }
 }
-
-pub(crate) fn special_name(kind: Special) -> &'static str {
-    match kind {
-        Special::Gitmodules => "gitmodules",
-        Special::Gitattributes => "gitattributes",
-    }
-}

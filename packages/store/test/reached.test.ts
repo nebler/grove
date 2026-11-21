@@ -9,12 +9,13 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { Db, RUN_BYTES } from "../src/db.js";
 import { InputError, LimitError } from "../src/errors.js";
-import { addon, fsckObject, walksOf } from "../src/format/addon.js";
+import { addon, walksOf } from "../src/format/addon.js";
 import { encodeCommit, encodeTree } from "../src/format/objects.js";
 import { type Reached, WALK_BYTES, rustReached } from "../src/format/reached.js";
 import type { Allowance } from "../src/meter.js";
 import type { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
+import { objectProblem } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
@@ -456,11 +457,11 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
     for (const other of others) {
       const { sql: otherSql, first: f } = await withBad("tag", other);
 
-      verdicts.push({ git: gitsVerdict("tag", other), push: fsckObject("tag", other) !== null, walk: await walkedDirectly(otherSql, f) });
+      verdicts.push({ git: gitsVerdict("tag", other), push: objectProblem("tag", other) !== null, walk: await walkedDirectly(otherSql, f) });
     }
 
     assert.deepEqual(
-      { git: gitsVerdict("tag", body), push: fsckObject("tag", body) !== null, grove: await fetched(repo, first) },
+      { git: gitsVerdict("tag", body), push: objectProblem("tag", body) !== null, grove: await fetched(repo, first) },
       { git: "fatal: bad object refs/tags/bad", push: true, grove: `refused: walk.bad_tag: tag ${bad}: no object and type lines` },
     );
     assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walk: "refused: walk.bad_tag" })));
@@ -506,9 +507,9 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
     assert.deepEqual(
       {
         git: gitLists("commit", upperCommit),
-        push: fsckObject("commit", upperCommit(commit)) !== null,
+        push: objectProblem("commit", upperCommit(commit)) !== null,
         grove: await fetched(repo, commit),
-        tag: { git: gitLists("tag", upperTag), push: fsckObject("tag", upperTag(commit)) !== null, walk: await walkedDirectly(tagged.sql, tagged.commit) },
+        tag: { git: gitLists("tag", upperTag), push: objectProblem("tag", upperTag(commit)) !== null, walk: await walkedDirectly(tagged.sql, tagged.commit) },
       },
       {
         git: ["the bad object", "the commit"],
@@ -529,11 +530,11 @@ describe("unusual stored data in the want/have walk, judged by git", () => {
     for (const other of others) {
       const { sql: otherSql, first: f } = await withBad("commit", other);
 
-      verdicts.push({ git: gitsVerdict("commit", other), push: fsckObject("commit", other) !== null, walk: await walkedDirectly(otherSql, f) });
+      verdicts.push({ git: gitsVerdict("commit", other), push: objectProblem("commit", other) !== null, walk: await walkedDirectly(otherSql, f) });
     }
 
     assert.deepEqual(
-      { git: gitsVerdict("commit", body), push: fsckObject("commit", body) !== null, grove: await fetched(repo, first) },
+      { git: gitsVerdict("commit", body), push: objectProblem("commit", body) !== null, grove: await fetched(repo, first) },
       { git: "fatal: bad object refs/tags/bad", push: true, grove: `refused: walk.bad_commit: commit ${bad}: commit with a bad tree or parent line at 46` },
     );
     assert.deepEqual(verdicts, others.map(() => ({ git: "fatal: bad object refs/tags/bad", push: true, walk: "refused: walk.bad_commit" })));

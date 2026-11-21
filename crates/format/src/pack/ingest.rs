@@ -352,15 +352,6 @@ impl Ingest {
         }
     }
 
-    /// The length of the copy of the pack this read holds: 0 once the read has ended and the
-    /// reader is dropped.
-    pub fn pack_len(&self) -> usize {
-        match &self.state {
-            State::Reading { reader, .. } => reader.pack().len(),
-            State::Ended { .. } => 0,
-        }
-    }
-
     /// Heap bytes retained between calls, including the copy of the pack, index, queues, base
     /// bodies and the object carried into the next batch. The base map's nodes are excluded.
     /// Returns `None` if the sum exceeds the address space.

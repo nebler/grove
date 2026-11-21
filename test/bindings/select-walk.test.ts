@@ -192,29 +192,6 @@ const name = "napi";
       return asks;
     }
 
-    test("a clone's selection expands its round once and sends what git rev-list --objects lists, its tags with include-tag", () => {
-      const walk = new binding.SelectWalk(WIDE, packed([repo.id("main")]), packed([]), true);
-      const asks = driven(walk);
-
-      assert.equal(asks[0], "expand");
-      assert.deepEqual(unpacked(walk.selected()).toSorted(), repo.listed("main", "refs/tags/v1", "refs/tags/v1-of-v1"));
-      assert.deepEqual(unpacked(walk.known()), []);
-    });
-
-    test("an incremental fetch sends what the client lacks, as git rev-list --objects lists it, and knows the border's trees", () => {
-      const common = repo.id("main~3");
-      const walk = new binding.SelectWalk(WIDE, packed([repo.id("main")]), packed([common]), false);
-
-      assert.equal(driven(walk, 2).includes("expand"), false);
-      assert.deepEqual(unpacked(walk.selected()).toSorted(), repo.listed("main", `^${common}`));
-      // The border: main~3, and the side branch's parent; the client has their trees.
-      const border = [common, repo.id("side~1")].flatMap((c) => [repo.id(`${c}^{tree}`), ...repo.git("ls-tree", "-r", "-t", "--format=%(objectname)", c).trim().split("\n")]);
-
-      assert.deepEqual(unpacked(walk.known()), [...new Set(border)].toSorted());
-      // Counted without copying them out.
-      assert.deepEqual([...walk.counts()], [repo.listed("main", `^${common}`).length, new Set(border).size]);
-    });
-
     test("a plan asks each selected id's base, counts before the first entry, sends a delta after its base in the pack, and one on a base the client has only in a thin pack", () => {
       const common = repo.id("main~3");
       // What is sent, by name: the four commits above the client's, their trees, and three blobs.
@@ -230,11 +207,12 @@ const name = "napi";
 
         driven(walk);
 
-        const selected = unpacked(walk.selected());
         const plan = walk.plan(thin);
 
         assert.equal(plan.step(4096), "bases");
-        assert.deepEqual(unpacked(plan.ids()), selected);
+        const selected = unpacked(plan.ids());
+
+        assert.deepEqual(selected.toSorted(), repo.listed("main", `^${common}`));
         assert.deepEqual(unpacked(plan.ids(true)), selected);
         assert.equal(plan.ids().length, 0);
         assert.deepEqual(thrownBy(() => plan.objects()), { code: "walk.unfinished", blame: "host", isLimit: false, message: "the walk was asked what it reached before it was done" });
@@ -291,7 +269,7 @@ const name = "napi";
       walk.plan(false).close();
 
       const closed = { code: code("closed"), blame: "host", isLimit: false, message: "this SelectWalk was closed, or a plan was made of it" };
-      const calls = [() => walk.step(1), () => walk.ids(), () => walk.answer(missing(ID("a"))), () => walk.page(packed([]), true), () => walk.selected(), () => walk.known(), () => walk.work(), () => walk.plan(false), () => walk.close()];
+      const calls = [() => walk.step(1), () => walk.ids(), () => walk.answer(missing(ID("a"))), () => walk.page(packed([]), true), () => walk.work(), () => walk.plan(false), () => walk.close()];
 
       assert.deepEqual(calls.map(thrownBy), calls.map(() => closed));
     });

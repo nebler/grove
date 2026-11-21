@@ -258,7 +258,7 @@ const codeOf = (e: Error) => ("code" in e ? String(e.code) : "none");
  * and a new one made for the next root; an error of the storage is thrown as it is, and fails the
  * call. `counted` is told each check's work as it is closed.
  */
-export function rustChecks(newCheck: NewCheck, counted: (work: number) => void, maxBytes = CHECK_BYTES): NewChecks {
+export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void, maxBytes = CHECK_BYTES): NewChecks {
   return () => {
     let check: Check | undefined;
 
@@ -271,7 +271,7 @@ export function rustChecks(newCheck: NewCheck, counted: (work: number) => void, 
       if (!c) return;
 
       try {
-        counted(c.work());
+        counted?.(c.work());
       } finally {
         c.close();
       }
@@ -313,13 +313,4 @@ export function rustChecks(newCheck: NewCheck, counted: (work: number) => void, 
   };
 }
 
-/** The work of every push check this process has closed, which V8 cannot see. */
-let checkedWork = 0;
-
-/** What the push checks have done so far in this process (`walk::Check::work`). */
-export const checkWork = () => checkedWork;
-
-/** A push's checks before its refs move. */
-export const checks: NewChecks = rustChecks(checksOf(addon), (work) => {
-  checkedWork += work;
-});
+export const checks: NewChecks = rustChecks(checksOf(addon));

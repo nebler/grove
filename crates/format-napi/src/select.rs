@@ -6,15 +6,15 @@
 //! bases and entries cross is in `index.d.ts`. Beside the core it allocates, fallibly, the ids
 //! decoded for a call, the ids a step hands out, and what it copies out.
 
-use super::bytes::{bytes, read, read_two};
+use super::bytes::{read, read_two};
 use super::errors::{Fault, thrown, unwound};
 use super::kept::{Held, Kept, Refusal, refusing};
 use super::plan::PlanWalk;
-use super::values::{js_number, js_size, key, size};
+use super::values::{js_number, key, size};
 use super::walk::{ID_HEX, WalkLimits, hex_of, ids_of};
 use grove_format::object::{ObjectId, ObjectType};
 use grove_format::walk::{Found, Limits, Page, Reach, Read, Select, SelectStep, WalkError};
-use napi::bindgen_prelude::{Float64Array, ObjectFinalize};
+use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, JsNumber, JsString, JsTypedArray, Result};
 use napi_derive::napi;
 
@@ -135,50 +135,11 @@ impl SelectWalk {
         })
     }
 
-    /// What the fetch sends, packed, in order; once a step has said `done`.
-    #[napi]
-    pub fn selected(&self, env: Env) -> Result<JsTypedArray> {
-        unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let ids = self
-                .kept
-                .call(env, &mut state, |w| Ok(hex_of(w.select.selected()?)?))?;
-
-            bytes(env, ids)
-        })
-    }
-
-    /// The trees and blobs the client has, packed, in the order of the ids; once done.
-    #[napi]
-    pub fn known(&self, env: Env) -> Result<JsTypedArray> {
-        unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let ids = self.kept.call(env, &mut state, |w| known_of(&w.select))?;
-
-            bytes(env, ids)
-        })
-    }
-
     /// The plan of the pack of what was selected, a thin pack's where `thin`, which takes the
     /// selection once a step has said `done`: from then on it is closed, and V8 is told so.
     #[napi]
     pub fn plan(&self, env: Env, thin: bool) -> Result<PlanWalk> {
         unwound(env, || PlanWalk::of(env, self, thin))
-    }
-
-    /// How many ids `selected` and `known` would copy out, as two numbers, without copying
-    /// them; once done.
-    #[napi]
-    pub fn counts(&self, env: Env) -> Result<Float64Array> {
-        unwound(env, || {
-            let mut state = self.kept.entered(env)?;
-            let (selected, known) = self.kept.call(env, &mut state, |w| {
-                Ok((w.select.selected()?.len(), w.select.known()?.count()))
-            })?;
-            let number = |n: usize| js_size(n, "a count").map_err(|e| thrown(env, &e));
-
-            Ok(Float64Array::new(vec![number(selected)?, number(known)?]))
-        })
     }
 
     /// The work the selection has done ([`Select::work`]).
@@ -259,24 +220,6 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Ref
     w.handed = hex_of(ids)?;
 
     Ok(name)
-}
-
-/// The known ids, packed: counted first, so that the room is reserved at once.
-fn known_of(select: &Select) -> StdResult<Vec<u8>, Refusal> {
-    let len = select
-        .known()?
-        .count()
-        .checked_mul(ID_HEX)
-        .ok_or(Fault::OutOfMemory)?;
-    let mut out = Vec::new();
-
-    out.try_reserve_exact(len).map_err(|_| Fault::OutOfMemory)?;
-
-    for id in select.known()? {
-        out.extend_from_slice(&id.hex());
-    }
-
-    Ok(out)
 }
 
 /// Gives the selection every answer packed in `packed`, once the whole buffer has been read and

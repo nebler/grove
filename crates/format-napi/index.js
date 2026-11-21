@@ -59,9 +59,6 @@ function unshared(bytes) {
 export const MAX_SIZE = addon.MAX_SIZE;
 export const hashObject = (kind, data) => addon.hashObject(kind, unshared(data));
 export const commitParents = (data) => addon.commitParents(unshared(data));
-export const checkObject = (kind, data) => addon.checkObject(kind, unshared(data));
-export const specialFiles = (tree) => addon.specialFiles(unshared(tree));
-export const checkSpecial = (kind, blob) => addon.checkSpecial(kind, unshared(blob));
 export const isDotGit = (name) => addon.isDotGit(unshared(name));
 export const readPush = (bound, body, counted) => addon.readPush(bound, unshared(body), unshared(counted));
 export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unshared(body), unshared(counted));

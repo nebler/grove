@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import { InputError, LimitError } from "../src/errors.js";
-import { addon, fsckObject, hashObject, walksOf } from "../src/format/addon.js";
+import { addon, hashObject, walksOf } from "../src/format/addon.js";
 import { GC_WALK_BYTES, type Mark, mark, rustMark } from "../src/format/marked.js";
 import type { ObjectType } from "../src/format/objects.js";
 import type { NewWalk } from "../src/format/reached.js";
@@ -15,6 +15,7 @@ import { collectGarbage } from "../src/gc.js";
 import type { Log } from "../src/seams.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { type GcOutcome, Repository } from "../src/repository.js";
+import { objectProblem } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack } from "./packs.js";
 import { fetchInto, newRepo, stored } from "./repos.js";
@@ -331,7 +332,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
       await ref(c);
       assert.deepEqual(
-        { git: gitLists(objects, [c]), push: fsckObject("tree", treeOf([[mode, "d", d]])), grove: await outcome(sql, repo, [d, f]) },
+        { git: gitLists(objects, [c]), push: objectProblem("tree", treeOf([[mode, "d", d]])), grove: await outcome(sql, repo, [d, f]) },
         { git: [c, t, d, f].toSorted(), push: mode === "040000" ? "zero-padded mode" : "bad mode", grove: [true, true] },
         mode,
       );
@@ -363,7 +364,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     await ref(bad);
     assert.deepEqual(
-      { git: gitLists(objects, [bad]), push: fsckObject("tag", body) !== null, grove: await outcome(sql, repo, [bad, gone]) },
+      { git: gitLists(objects, [bad]), push: objectProblem("tag", body) !== null, grove: await outcome(sql, repo, [bad, gone]) },
       { git: "refuses", push: true, grove: "refused: walk.bad_tag" },
     );
 
@@ -377,7 +378,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     await other.ref(tag);
     assert.deepEqual(
-      { git: gitLists(other.objects, [tag]), push: fsckObject("tag", bogus), grove: await outcome(other.sql, other.repo, [tag, c, t, f]) },
+      { git: gitLists(other.objects, [tag]), push: objectProblem("tag", bogus), grove: await outcome(other.sql, other.repo, [tag, c, t, f]) },
       { git: "refuses", push: "missing or bad type line", grove: "refused: walk.bad_tag" },
     );
   });
@@ -398,7 +399,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     await ref(bad);
     assert.deepEqual(
-      { git: gitLists(objects, [bad]), push: fsckObject("commit", first) !== null, grove: await outcome(sql, repo, [bad, gone]) },
+      { git: gitLists(objects, [bad]), push: objectProblem("commit", first) !== null, grove: await outcome(sql, repo, [bad, gone]) },
       { git: "refuses", push: true, grove: "refused: walk.bad_commit" },
     );
 
@@ -423,7 +424,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     await ref(bad);
     assert.deepEqual(
-      { git: gitLists(objects, [bad]), push: fsckObject("commit", body) !== null, grove: await outcome(sql, repo, [bad, gone]) },
+      { git: gitLists(objects, [bad]), push: objectProblem("commit", body) !== null, grove: await outcome(sql, repo, [bad, gone]) },
       { git: "refuses", push: true, grove: "refused: walk.bad_commit" },
     );
   });
@@ -437,7 +438,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     await ref(child);
     assert.deepEqual(
-      { git: gitLists(objects, [child]), push: fsckObject("commit", body) !== null, grove: await outcome(sql, repo, [child, parent]) },
+      { git: gitLists(objects, [child]), push: objectProblem("commit", body) !== null, grove: await outcome(sql, repo, [child, parent]) },
       { git: [tree, parent, child].toSorted(), push: true, grove: [true, true] },
     );
 
@@ -452,7 +453,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
       await other.ref(tip);
       assert.deepEqual(
-        { git: gitLists(other.objects, [tip]), push: at === "commit" ? fsckObject("commit", commitOf(`tree ${t.toUpperCase()}`)) : fsckObject("tag", tagBody), grove: await outcome(other.sql, other.repo, below) },
+        { git: gitLists(other.objects, [tip]), push: at === "commit" ? objectProblem("commit", commitOf(`tree ${t.toUpperCase()}`)) : objectProblem("tag", tagBody), grove: await outcome(other.sql, other.repo, below) },
         { git: [tip, ...below].toSorted(), push: at === "commit" ? "bad tree line" : "missing or bad object line", grove: at === "commit" ? [true, true] : [true, true, true] },
         at,
       );
@@ -504,7 +505,7 @@ describe("gc's marking on unusual stored data, judged by git", () => {
 
     await ref(c);
     assert.deepEqual(
-      { git: gitLists(objects, [c]), push: fsckObject("tree", body) !== null, grove: await outcome(sql, repo, [f, gone]) },
+      { git: gitLists(objects, [c]), push: objectProblem("tree", body) !== null, grove: await outcome(sql, repo, [f, gone]) },
       { git: "refuses", push: true, grove: "refused: walk.bad_tree" },
     );
   });

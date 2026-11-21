@@ -129,7 +129,7 @@ function entriesOf(packedEntries: Uint8Array): Entry[] {
  * stream calls where it ends, fails or is returned; a fetch that fails before is closed here.
  * `counted` is told the work done once it is closed.
  */
-export function rustSelected(newSelect: NewSelect, counted: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
+export function rustSelected(newSelect: NewSelect, counted?: (work: number) => void, { maxBytes = SELECT_BYTES } = {}): Selected {
   return async (d, wants, common, { includeTag, thin }) => {
     const walk = newSelect({ maxBytes }, packed(wants), packed(common), includeTag);
     // What is to be freed: the selection, then the plan made of it (which takes it), or nothing
@@ -144,7 +144,7 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
       if (held === undefined) return;
 
       try {
-        counted(held.work());
+        counted?.(held.work());
       } finally {
         held.close();
       }
@@ -203,13 +203,4 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
   };
 }
 
-/** The work of every selection and plan this process has closed, which V8 cannot see. */
-let selectedWork = 0;
-
-/** What the fetch selections and plans have done so far in this process (`walk::Plan::work`). */
-export const selectWork = () => selectedWork;
-
-/** A fetch's choice and plan. */
-export const selected: Selected = rustSelected(selectsOf(addon), (work) => {
-  selectedWork += work;
-});
+export const selected: Selected = rustSelected(selectsOf(addon));

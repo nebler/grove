@@ -71,34 +71,9 @@ export function rustCall<T>(call: () => T): T {
 /** A view of `bytes` as a Buffer, not a copy. */
 export const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-/** A check through the addon: the problem's text, or null; memory or a panic is thrown, never a problem. */
-function rustProblem(check: () => void): string | null {
-  try {
-    check();
-
-    return null;
-  } catch (e) {
-    const error = translated(e instanceof Error ? e : new Error(String(e)));
-
-    if (error instanceof InputError) return error.message;
-
-    throw error;
-  }
-}
-
-/** The SHA-1 id of a git object of type `kind` with content `data`. */
+/** The ID Git gives this object. */
 export function hashObject(kind: ObjectType, data: Uint8Array): string {
   return rustCall(() => addon.hashObject(kind, data));
-}
-
-/** Why a commit, tree or tag is not well formed by `git fsck --strict`'s rules, or null. */
-export function fsckObject(type: ObjectType, data: Buffer): string | null {
-  return rustProblem(() => addon.checkObject(type, data));
-}
-
-/** What a .gitmodules or .gitattributes says that git refuses, or null. */
-export function specialFileProblem(kind: SpecialFile, blob: Buffer): string | null {
-  return rustProblem(() => addon.checkSpecial(kind, blob));
 }
 
 /** Whether a filesystem reads `name` as `.git`. */

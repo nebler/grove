@@ -93,7 +93,7 @@ describe("napi's own errors, for an argument of the wrong type", () => {
     const calls: (() => void)[] = [
       () => void Reflect.construct(addon.PackIngest, [limits, new Uint16Array(4)]),
       () => void Reflect.construct(addon.PackIngest, [missing, new Uint8Array()]),
-      () => addon.checkObject(JSON.parse("5"), new Uint8Array()),
+      () => void addon.hashObject(JSON.parse("5"), new Uint8Array()),
     ];
 
     const seen = calls.map((call) => {

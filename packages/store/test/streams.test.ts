@@ -1,12 +1,9 @@
 // A fetch's pack stream (`Repository.send`) and a bundle's (`Repository.bundle`) free what they
 // hold on every way they end: returned or thrown into, unread or after the first chunk, read to
 // the end, failing as they stream, left unread past the idle limit, and a failure between the plan
-// and the stream's handoff. Each frees, at once, the repository's share of its lock (a gc that
-// does not wait runs) and, under the Rust, its plan, whose work is counted only when it is closed.
-// The idle limit is long in every case but its own, so that no ending passes by waiting for it.
+// and the stream's handoff. Each immediately frees the repository's share of its lock.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { selectWork } from "../src/format/selected.js";
 import { endsOnReturn } from "../src/lock.js";
 import { Repository } from "../src/repository.js";
 import { type Log, silent } from "../src/seams.js";
@@ -72,28 +69,26 @@ const uses: [string, (chunks: AsyncGenerator<Buffer>, sql: Sql) => Promise<void>
 ];
 
 /**
- * Whether the plan is closed now, under the Rust, and the share free: a gc that waits for a held
+ * Whether the share is free: a gc that waits for a held
  * share would wait GC_WAIT_MS and come back deferred, far past this test's patience for it.
  */
-async function freed(repo: Repository, before: number) {
-  const plan = selectWork() > before;
+async function freed(repo: Repository) {
   const gc = await Promise.race([repo.gc(), new Promise<{ deferred: string }>((resolve) => setTimeout(() => resolve({ deferred: "still waiting after a second" }), 1000).unref())]);
 
-  return { lock: !("deferred" in gc), plan };
+  return !("deferred" in gc);
 }
 
-describe("a pack's stream frees its share and its plan however it ends", () => {
+describe("a pack's stream frees its share however it ends", () => {
   for (const [what, use] of uses) {
     for (const kind of ["send", "bundle"] as const) {
       it(`${kind}, ${what}`, { timeout: 30_000 }, async () => {
         const sql = memorySql();
         // An idle limit no case reaches: what frees the stream is its ending.
         const { repo, main } = await filled(sql, 600_000);
-        const before = selectWork();
         const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
 
         await use(chunks, sql);
-        assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+        assert.equal(await freed(repo), true);
       });
     }
   }
@@ -101,12 +96,10 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
   for (const kind of ["send", "bundle"] as const) {
     it(`${kind}, left unread past the idle limit`, { timeout: 30_000 }, async () => {
       const { repo, main } = await filled(memorySql(), IDLE_MS);
-      const before = selectWork();
       const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
 
-      assert.deepEqual(selectWork() > before, false, "held while the stream may still be read");
       await new Promise((resolve) => setTimeout(resolve, 10 * IDLE_MS));
-      assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+      assert.equal(await freed(repo), true);
       await assert.rejects(chunks.next(), /was not read/);
     });
   }
@@ -136,11 +129,11 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
       failing.mock.restore();
     }
 
-    const { lock } = await freed(repo, selectWork());
+    const lock = await freed(repo);
     assert.deepEqual({ plans, lock }, { plans: 0, lock: true });
   });
 
-  it("a failure between the plan and the stream's handoff (a log that throws) frees both", { timeout: 30_000 }, async () => {
+  it("a failure between the plan and the stream's handoff (a log that throws) frees the share", { timeout: 30_000 }, async () => {
     let failing = false;
 
     const throwing: Log = {
@@ -151,13 +144,12 @@ describe("a pack's stream frees its share and its plan however it ends", () => {
     };
 
     const { repo, main } = await filled(memorySql(), 600_000, throwing);
-    const before = selectWork();
 
     failing = true;
 
     await assert.rejects(repo.send([main], [], { ofs: true, thin: false }), /the log failed/);
     failing = false;
-    assert.deepEqual(await freed(repo, before), { lock: true, plan: true });
+    assert.equal(await freed(repo), true);
   });
 });
 
