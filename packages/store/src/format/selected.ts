@@ -196,20 +196,13 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         objects: plan.objects(),
         deltas: plan.deltas(),
         *parts() {
-          let held = first;
+          yield* chunks(first, READ_BATCH);
 
           for (let ask = plan.step(READ_BATCH); ask !== "done"; ask = plan.step(READ_BATCH)) {
             if (ask !== "send") throw new Error(`the plan asks for ${ask} once made`);
 
-            held.push(...entriesOf(plan.entries()));
-
-            while (held.length >= READ_BATCH) {
-              yield held.slice(0, READ_BATCH);
-              held = held.slice(READ_BATCH);
-            }
+            yield entriesOf(plan.entries());
           }
-
-          if (held.length) yield held;
 
           close();
         },
