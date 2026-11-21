@@ -3,7 +3,7 @@
 // entries a part at a time as `send.ts` streams the pack.
 import { BASES_BATCH, type Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
-import { addon, selectsOf } from "./addon.js";
+import { addon, closeAfterError, selectsOf } from "./addon.js";
 import { Answers, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
 
@@ -170,8 +170,6 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         await answer(d, walk, ask, answers);
       }
 
-      // The selection stays open until its plan exists: a plan that cannot be made leaves it to
-      // be closed (the binding throws one away that the plan took, and closing it then succeeds).
       const plan = walk.plan(thin);
 
       open = plan;
@@ -209,7 +207,7 @@ export function rustSelected(newSelect: NewSelect, counted: (work: number) => vo
         close,
       };
     } catch (e) {
-      close();
+      closeAfterError(close);
       throw e;
     }
   };

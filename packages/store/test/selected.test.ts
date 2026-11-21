@@ -153,6 +153,22 @@ describe("the choice past its memory", () => {
   });
 });
 
+it("preserves a limit refusal when making the plan consumes the selection", async () => {
+  const sql = memorySql();
+  const repo = await newRepo(sql);
+  const changes: Record<string, string> = {};
+
+  for (let directory = 0; directory < 200; directory++) {
+    for (let file = 0; file < 20; file++) changes[`${"a/".repeat(directory + 1)}f${file}`] = String(directory * 20 + file);
+  }
+
+  const { commit } = await repo.commit({ changes, message: "a deep tree" });
+  const select = rustSelected(selectsOf(addon), () => {}, { maxBytes: 310_000 });
+
+  await assert.rejects(select(fetchDb(sql), [commit], [], { includeTag: false, thin: false }), (error: unknown) =>
+    error instanceof LimitError && "code" in error && error.code === "walk.too_large");
+});
+
 describe("the driver frees its selection and its plan", () => {
   it("on every path: read to the end, closed unread or part read, a commit it cannot read, a database error in the selection or in the bases, and a plan that cannot be made", async () => {
     const sql = memorySql();

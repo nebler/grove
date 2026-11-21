@@ -180,3 +180,12 @@ export const selectsOf =
       },
     };
   };
+
+/** Releases a handle without replacing the error already being reported. */
+export function closeAfterError(close: () => void): void {
+  try {
+    close();
+  } catch {
+    // The first error stands.
+  }
+}

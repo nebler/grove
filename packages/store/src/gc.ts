@@ -15,7 +15,8 @@
 // mark or the quarantine for the next gc, which starts over.
 import { publish } from "./connected.js";
 import { Db } from "./db.js";
-import { type Mark, type Marking, type Stored, closeAfterError, mark as chosenMark } from "./format/marked.js";
+import { closeAfterError } from "./format/addon.js";
+import { type Mark, type Marking, type Stored, mark as chosenMark } from "./format/marked.js";
 import type { ObjectType } from "./format/objects.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
@@ -122,7 +123,7 @@ async function mark(sql: Sql, d: Db, chosen: Mark): Promise<Marked> {
 
     marked = { reachable, dead, toPublish };
   } catch (e) {
-    closeAfterError([() => marking.close()]);
+    closeAfterError(() => marking.close());
     throw e;
   }
 

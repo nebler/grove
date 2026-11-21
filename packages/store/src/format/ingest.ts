@@ -3,7 +3,7 @@
 // closing of the reader on every path.
 import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
-import { type Addon, NO_LIMIT_BYTES, addon, asBuffer, bytesLimit, objectsLimit, rustCall } from "./addon.js";
+import { type Addon, NO_LIMIT_BYTES, addon, asBuffer, bytesLimit, closeAfterError, objectsLimit, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import type { StoredDelta, StoredObject } from "./pack.js";
 
@@ -88,6 +88,8 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
     };
 
     const reader = readerCall(() => new binding.PackIngest(coreLimits(limits, meter), pack));
+    const close = () => readerCall(() => reader.close());
+    let failing = false;
 
     try {
       await yielded();
@@ -137,8 +139,12 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
           else charged(() => reader.noBase());
         }
       }
+    } catch (e) {
+      failing = true;
+      throw e;
     } finally {
-      readerCall(() => reader.close());
+      if (failing) closeAfterError(close);
+      else close();
     }
   };
 }

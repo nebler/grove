@@ -358,14 +358,8 @@ fn chains_of_any_length_cost_work_linear_in_the_objects() {
     assert_eq!(c - b, b - a);
 }
 
-// A plan holds what it keeps of the selection (the ids, their places, what is sent) and a
-// few bytes an object beside: less than the selection held as it walked its trees. So under
-// a limit the selection fits, the plan fits too, at each of its stages (its records, the
-// thin bases, the chains and the order, the entries handed out), and a limit too small is
-// refused by the selection. Each of the plan's own allocations refused is out of memory:
-// `crates/format-alloc-tests`.
 #[test]
-fn a_plan_made_from_a_selection_within_its_limit_stays_within_it_to_its_last_entry() {
+fn this_delta_chain_fits_a_plan_at_every_limit_that_fits_its_selection() {
     // The client has C1 and its blob K; C2 sends 60 blobs, a chain of deltas on K.
     let mut store = Store::default();
     let known = store.blob("known");

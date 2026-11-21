@@ -4,7 +4,7 @@
 // alone while it marks, so the database the walk read is the one the verdicts are asked of.
 import type { Db } from "../db.js";
 import { READ_BATCH, chunks } from "../sql.js";
-import { addon, walksOf } from "./addon.js";
+import { addon, closeAfterError, walksOf } from "./addon.js";
 import type { ObjectType } from "./objects.js";
 import { Answers, type NewWalk, packed, unpacked } from "./reached.js";
 import { decompress } from "./zlib.js";
@@ -57,18 +57,6 @@ export function closeAll(closes: (() => void)[]): void {
   }
 
   if (failed) throw failed.error;
-}
-
-/**
- * Runs every one of `closes`, whatever each throws, for a caller that throws the error that stopped
- * the marking next: what a close throws never hides it.
- */
-export function closeAfterError(closes: (() => void)[]): void {
-  try {
-    closeAll(closes);
-  } catch {
-    // The caller's error, which came first, stands.
-  }
 }
 
 /** A stored object to mark, as index.d.ts packs it: its id and its type's byte. */
@@ -136,7 +124,7 @@ export function rustMark(newWalk: NewWalk, counted: (work: number) => void, maxB
         answers.end();
       }
     } catch (e) {
-      closeAfterError([() => walk.close()]);
+      closeAfterError(() => walk.close());
       throw e;
     }
 

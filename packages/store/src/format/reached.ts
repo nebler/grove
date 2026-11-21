@@ -3,7 +3,7 @@
 // `walk::Reach` through `addon.ts`.
 import type { Db } from "../db.js";
 import { READ_BATCH, RUN_BYTES } from "../sql.js";
-import { addon, walksOf } from "./addon.js";
+import { addon, closeAfterError, walksOf } from "./addon.js";
 import { decompress } from "./zlib.js";
 
 /** Which of `targets` the refs reach. */
@@ -170,6 +170,8 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
     if (!targets.length) return new Set();
 
     const walk = newWalk({ maxBytes }, packed(targets));
+    const close = () => walk.close();
+    let failing = false;
 
     try {
       for await (const page of d.refPages()) {
@@ -207,8 +209,12 @@ export function rustReached(newWalk: NewWalk, counted: (work: number) => void, m
       counted(walk.work());
 
       return new Set(targets.filter((_, k) => flags[k] === 1));
+    } catch (e) {
+      failing = true;
+      throw e;
     } finally {
-      walk.close();
+      if (failing) closeAfterError(close);
+      else close();
     }
   };
 }
