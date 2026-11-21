@@ -123,6 +123,28 @@ describe("Admission", () => {
     assert.throws(() => new Repository(memorySql(), { admission }), /maxPushBytes/);
     assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxPushBytes: Infinity } }), /maxPushBytes/);
     assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxRefBytes: Infinity } }), /maxRefBytes/);
+    assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxObjects: Infinity } }), /maxObjects/);
+  });
+
+  it("counts a push's body once up to the size held in one buffer, and twice past it", () => {
+    const rest = worstCase("push", { ...PROD_LIMITS, maxPushBytes: 0 });
+
+    assert.equal(worstCase("push", { ...PROD_LIMITS, maxPushBytes: 64 << 20 }), rest + (64 << 20));
+    assert.equal(worstCase("push", { ...PROD_LIMITS, maxPushBytes: 65 << 20 }), rest + 2 * (65 << 20));
+  });
+
+  it("a gc waits for the budget no longer than the wait it was given", async () => {
+    const admission = new Admission(worstCase("gc", TEST_LIMITS), { gcWaitMs: 60_000 });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+    const held = await admission.enter(admission.budget, 100);
+    const began = Date.now();
+
+    assert.ok(held);
+    assert.deepEqual(await repo.gc(20), { deferred: "memory budget" });
+    assert.ok(Date.now() - began < 5_000, "the brief wait, not the budget's own 60 s");
+    held();
   });
 
   it("enforces strict FIFO order, all or nothing", async () => {

@@ -496,7 +496,7 @@ export class Repository {
    * cannot get the lock before its wait expires.
    */
   async gc(waitMs = GC_WAIT_MS): Promise<GcOutcome> {
-    const admit = this.admission ? await this.admission.enter(worstCase("gc", this.limits), this.admission.gcWaitMs) : undefined;
+    const admit = this.admission ? await this.admission.enter(worstCase("gc", this.limits), Math.min(waitMs, this.admission.gcWaitMs)) : undefined;
 
     if (admit === null) return { deferred: "memory budget" };
 

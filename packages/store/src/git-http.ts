@@ -206,7 +206,7 @@ async function readBody(req: Request, max: number, drain: boolean, deadline?: Bo
 
 /** A gzipped body, gunzipped as it streams: both its compressed bytes and what they make must stay within `max`. */
 async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): Promise<Body> {
-  const parts: Buffer[] = [];
+  const parts = new BodyBytes(max);
   let wire = 0;
   let out = 0;
   let tooLarge = false;
@@ -243,7 +243,7 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
 
           out += c.length;
 
-          if (fit) parts.push(c.subarray(0, fit));
+          if (fit) parts.append(c.subarray(0, fit));
 
           if (fit < c.length) throw new LimitError("body over the limit");
         }
@@ -254,12 +254,12 @@ async function gunzipBody(req: Request, max: number, deadline?: BodyDeadline): P
 
     // What was gunzipped within the limit is kept, as a plain body's is: a push's commands come
     // first, so the refusal can still name its refs.
-    if (tooLarge || e instanceof LimitError) return { body: Buffer.concat(parts), tooLarge: true };
+    if (tooLarge || e instanceof LimitError) return { body: parts.bytes(), tooLarge: true };
 
     throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  return { body: Buffer.concat(parts), tooLarge };
+  return { body: parts.bytes(), tooLarge };
 }
 
 // Fetch.

@@ -76,8 +76,9 @@ method to the end; a fetch keeps its share until its pack is read to the end, fa
 goes unread for 30 s. gc (and a seal, and `clear`) takes it alone, so while gc marks and deletes,
 nothing moves a ref, stores or reads. The lock serves waiters in arrival order.
 
-`Repository.gc` accepts a lock wait and defaults to 15 s. That leaves time for collection inside
-the host's action timeout. Rivet starts with a 1 s wait to limit how long readers queue behind an
+`Repository.gc` accepts a wait and defaults to 15 s. Under a process budget the same wait bounds
+its admission first and then the lock, so the full wait is at most 30 s, half the host's 60 s
+action timeout, and the brief one at most 2 s. Rivet starts with a 1 s wait to limit how long readers queue behind an
 attempt that cannot get the lock promptly. On timeout, gc leaves the queue and returns "deferred"
 without writing to the database. After 60 deferrals since the last successful gc, Rivet asks for
 the full 15 s wait. The count lives in durable actor state and survives sleep. A collection error
@@ -257,12 +258,15 @@ aborted.
 One `Admission` (`packages/store/src/admission.ts`) per process bounds concurrent memory-heavy work
 across all repositories (`RepositoryOptions.admission`; omitted means no admission control and
 identical execution order). Constructing a `Repository` with an `Admission` requires finite
-`limits.maxPushBytes` and `limits.maxRefBytes` so every reservation is an upper bound. Each
+`limits.maxPushBytes`, `limits.maxRefBytes` and `limits.maxObjects` so every reservation is an upper
+bound (the pack reader's index, some 60 bytes an object, fits the step and batch share at 50,000
+objects). Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
 `maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES`
-(336 MiB under Cloudflare's 64 MiB push limit: the pack is held once, since the reader keeps no
-copy of it); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+(336 MiB under Cloudflare's 64 MiB push limit: the pack is held once, plain or gunzipped, since
+the reader keeps no copy of it; a limit over 64 MiB counts the body twice, because such a body is
+gathered in parts and then joined); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -296,8 +300,10 @@ timeout. A stream returned unread also releases its reservation.
 
 - The admission decision takes up to 10 s for HTTP pushes, HTTP fetches, direct `send` calls, and
   file-API writes. The limit is 25 s for each clone wait described above, direct `bundle` and
-  `unbundle` calls, and `defaultBranchOnly` seals. GC waits up to 15 s for admission and then up to
-  15 s for the repository lock before returning a deferral. Body reading, repository lock waits,
+  `unbundle` calls, and `defaultBranchOnly` seals. GC waits for admission and then for the
+  repository lock, each for the wait its caller gave (1 s in Rivet's brief phase, 15 s in the full
+  one), before returning a deferral, so a brief gc does not hold the budget's queue for longer than
+  it holds the lock's. Body reading, repository lock waits,
   and answering the request follow admission.
 - An admitted HTTP request has a total body-read deadline. A fetch has 10 s for up to 8 MiB. A push
   has 8 minutes, enough for a 64 MiB pack at about 1.12 Mbit/s (137 KiB/s).

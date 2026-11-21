@@ -6,6 +6,7 @@ import { WALK_BYTES } from "./format/reached.js";
 import { SELECT_BYTES } from "./format/selected.js";
 import { PLAN_BYTES } from "./gc.js";
 import { BATCH_BYTES } from "./receive.js";
+import { MAX_RESERVATION } from "./body.js";
 import type { Limits } from "./seams.js";
 import { RUN_BYTES } from "./sql.js";
 
@@ -16,8 +17,9 @@ export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs" | 
 /** The most a fetch's body may hold: its wants and haves, a few MiB even for a repository with many refs. */
 export const NEGOTIATION_BYTES = 8 << 20;
 
-// How long gc waits for the requests under way before it answers "deferred": well inside a host's
-// action timeout (RivetKit's default is 60 s), so gc itself has the rest.
+// How long gc waits before it answers "deferred", at most: for the budget first, then for the
+// requests under way. Together that is half a host's action timeout (RivetKit's default is 60 s),
+// so gc itself has the rest.
 export const GC_WAIT_MS = 15_000;
 
 const REQUEST_WAIT_MS = 10_000;
@@ -50,14 +52,21 @@ export function checkAdmissionLimits(limits: Limits): void {
   if (!Number.isFinite(limits.maxRefBytes) || limits.maxRefBytes < 0) {
     throw new RangeError(`admission requires a finite non-negative limits.maxRefBytes, got ${limits.maxRefBytes}`);
   }
+
+  if (!Number.isFinite(limits.maxObjects) || limits.maxObjects < 0) {
+    throw new RangeError(`admission requires a finite non-negative limits.maxObjects, got ${limits.maxObjects}`);
+  }
 }
+
+// A body within MAX_RESERVATION is held in one buffer; a larger one is gathered in parts and then joined, so it is held twice.
+const bodyBytes = (max: number) => (max <= MAX_RESERVATION ? max : 2 * max);
 
 export function worstCase(kind: AdmissionKind, limits: Limits): number {
   checkAdmissionLimits(limits);
 
   switch (kind) {
     case "push":
-      return limits.maxPushBytes + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
+      return bodyBytes(limits.maxPushBytes) + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + BATCH_BYTES;
     case "fetch":
       return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":

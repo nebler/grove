@@ -60,7 +60,7 @@ function makeRepoCtx(id: string, sql: Sql): RepoCtx {
     db: sql,
     vars: { repo: null, pauseArmed: false },
     key: ["ns", id],
-    state: { gcAt: 0 },
+    state: { gcAt: 0, gcDeferrals: 0 },
     schedule: {
       after: () => Promise.resolve("a1"),
       cancel: () => Promise.resolve(true),
