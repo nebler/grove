@@ -135,12 +135,8 @@ class CompressedInput {
     }
   }
 
-  async rethrowReadTimeout(): Promise<void> {
-    try {
-      await this.#pending;
-    } catch (error) {
-      if (error instanceof BodyTimeoutError) throw error;
-    }
+  pendingRead(): Promise<Uint8Array | undefined> | undefined {
+    return this.#pending;
   }
 
   cancel(): void {
@@ -153,17 +149,30 @@ class CompressedInput {
   }
 }
 
+export async function rejectGzipRead(pipelineError: Error, pendingRead: Promise<Uint8Array | undefined> | undefined): Promise<never> {
+  try {
+    await pendingRead;
+  } catch (readError) {
+    if (readError instanceof BodyTimeoutError) throw readError;
+  }
+
+  if (pipelineError instanceof BodyTimeoutError) throw pipelineError;
+
+  throw new InputError(`the body isn't gzip: ${pipelineError.message}`);
+}
+
 type GzipEnding = "complete" | "inflatedLimit" | "wireLimit";
 
 async function inflateWithinLimit(input: CompressedInput, output: BodyBytes, maxBytes: number, drainAllowed: boolean): Promise<GzipEnding> {
-  let ending: GzipEnding = "complete";
+  let ending: "complete" | "inflatedLimit" = "complete";
   let remainingBytes = maxBytes;
+  const leaveInputOpenForDrain = () => drainAllowed && ending === "inflatedLimit";
 
   try {
     await pipeline(
       async function* (options?: { signal: AbortSignal }) {
         options?.signal.addEventListener("abort", () => {
-          if (ending !== "inflatedLimit" || !drainAllowed) input.cancel();
+          if (!leaveInputOpenForDrain()) input.cancel();
         }, { once: true });
 
         while (ending === "complete" && !input.overLimit) {
@@ -195,11 +204,10 @@ async function inflateWithinLimit(input: CompressedInput, output: BodyBytes, max
 
     if (!input.overLimit) {
       input.cancel();
-      await input.rethrowReadTimeout();
 
-      if (error instanceof BodyTimeoutError) throw error;
+      const pipelineError = error instanceof Error ? error : new Error(String(error));
 
-      throw new InputError(`the body isn't gzip: ${error instanceof Error ? error.message : String(error)}`);
+      return rejectGzipRead(pipelineError, input.pendingRead());
     }
   }
 

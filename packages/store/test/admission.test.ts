@@ -11,7 +11,7 @@ import { Admission, minBudget, worstCase } from "../src/admission.js";
 import { BusyError, LimitError } from "../src/errors.js";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
 import { type GitHttpResult, gitHttp } from "../src/git-http.js";
-import { readBody } from "../src/http-body.js";
+import { BodyTimeoutError, readBody, rejectGzipRead } from "../src/http-body.js";
 import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
 import { type Sql } from "../src/sql.js";
@@ -761,7 +761,57 @@ describe("store admission across shared repositories", () => {
     assert.deepEqual([response.status, events, admission.used], [413, ["body ended"], 0]);
   });
 
-  for (const tail of ["stall", "error", "wire limit", "no deadline"] as const) {
+  it("waits for the deadline after draining a gzip tail and still answers HTTP 413", { timeout: 5000 }, async () => {
+    const fetchBodyMs = 750;
+    const admission = new Admission(worstCase("fetch", TEST_LIMITS), { fetchBodyMs });
+    const repo = new Repository(memorySql(), { limits: TEST_LIMITS, admission });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const oversized = gzipSync(Buffer.alloc(NEGOTIATION_BYTES + 1));
+    const events: string[] = [];
+    let sentTail = false;
+
+    const body = new ReadableStream<Uint8Array>({
+      start(ctl) {
+        ctl.enqueue(oversized);
+      },
+      async pull(ctl) {
+        if (sentTail) {
+          events.push("stalled after tail");
+
+          return new Promise<void>(() => {});
+        }
+
+        await pause(100);
+        sentTail = true;
+        events.push("sent tail");
+        ctl.enqueue(Buffer.alloc(256));
+      },
+      cancel() {
+        events.push("cancelled");
+      },
+    }, { highWaterMark: 0 });
+
+    // SAFETY: Node requires duplex: "half" for a streaming Request body.
+    const request = new Request("http://x/r.git/git-upload-pack", {
+      method: "POST", body, duplex: "half", headers: { "content-encoding": "gzip" },
+    } as RequestInit);
+
+    const started = performance.now();
+    const { response } = await gitHttp(repo, request, RW);
+
+    assert.ok(performance.now() - started >= fetchBodyMs - 10, "the tail waits for the body deadline");
+    assert.deepEqual([response.status, events, admission.used], [413, ["sent tail", "stalled after tail", "cancelled"], 0]);
+  });
+
+  it("reports a pending body deadline even if the gzip pipeline reports malformed data", async () => {
+    const deadline = new BodyTimeoutError("request body timed out");
+
+    await assert.rejects(rejectGzipRead(new Error("incorrect header check"), Promise.reject(deadline)), (error) => error === deadline);
+  });
+
+  for (const tail of ["error", "wire limit", "no deadline"] as const) {
     it(`keeps the gzip refusal when the compressed tail hits ${tail}`, { timeout: 5000 }, async () => {
       const maxBytes = 32 << 10;
       const kept = Buffer.alloc(maxBytes, 0x61);
@@ -773,7 +823,7 @@ describe("store admission across shared repositories", () => {
           ctl.enqueue(compressed);
         },
         async pull(ctl) {
-          if (tail === "stall" || tail === "no deadline") return new Promise<void>(() => {});
+          if (tail === "no deadline") return new Promise<void>(() => {});
 
           await pause(100);
           events.push(tail);
