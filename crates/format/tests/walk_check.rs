@@ -299,7 +299,7 @@ fn a_whole_push_asks_for_the_last_named_object_first() {
 }
 
 #[test]
-fn with_one_id_a_step_the_asks_are_walkgraphs_one_by_one() {
+fn with_one_id_a_step_the_walk_reads_cached_objects_depth_first() {
     let store = example();
     let mut check = Check::new(NO_LIMIT);
 
