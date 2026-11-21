@@ -8,14 +8,18 @@ use super::{
     Reader, SIZE_BYTES, TRAILER, bytes_of, number_type,
 };
 use crate::delta;
-use crate::object::ObjectId;
+use crate::object::{ObjectId, ObjectType, object_digest};
 use crate::zlib;
 use flate2::Decompress;
 use sha1::{Digest, Sha1};
 
 impl Reader {
     /// The first pass over `pack`, the reader's own copy: its header, checksum and entries.
-    pub(super) fn first_pass(pack: Vec<u8>, limits: Limits) -> Result<Self, Refused> {
+    pub(super) fn first_pass(
+        pack: Vec<u8>,
+        limits: Limits,
+        hash_blobs: bool,
+    ) -> Result<Self, Refused> {
         let mut budget = Budget {
             charged: 0,
             max: limits.max_total_bytes,
@@ -25,7 +29,8 @@ impl Reader {
             Ok((0, Vec::new()))
         } else {
             check_header(&pack, &limits).and_then(|count| {
-                index(&pack, count, &limits, &mut budget).map(|entries| (count, entries))
+                index(&pack, count, &limits, &mut budget, hash_blobs)
+                    .map(|entries| (count, entries))
             })
         };
         let refused = |error| Refused {
@@ -96,6 +101,7 @@ fn index(
     count: u32,
     limits: &Limits,
     budget: &mut Budget,
+    hash_blobs: bool,
 ) -> Result<Vec<Indexed>, ReadError> {
     // Entries end before the trailer: nothing of an entry is read from the checksum.
     let (body, _) = pack
@@ -139,10 +145,21 @@ fn index(
         let stream = body.get(header.start..).ok_or(ReadError::Invariant(
             "an entry's stream starting past the pack",
         ))?;
-        // Only deltas need any inflated bytes: their two size varints take at most 20.
         let mut head = [0; 20];
+        let mut kind = header.kind;
         let used = match header.kind {
-            Kind::Whole(_) => zlib::measure_head(&mut decoder, stream, size, &mut []),
+            Kind::Whole(ObjectType::Blob, _) if hash_blobs => {
+                let mut sha = object_digest(ObjectType::Blob, size);
+                let used = zlib::measure_chunks(&mut decoder, stream, size, |data| {
+                    sha.update(data);
+                    Ok(())
+                });
+
+                kind = Kind::Whole(ObjectType::Blob, Some(ObjectId(sha.finalize().into())));
+                used
+            }
+            Kind::Whole(..) => zlib::measure_chunks(&mut decoder, stream, size, |_| Ok(())),
+            // A delta's two size varints take at most 20 bytes.
             Kind::OfsDelta(_) | Kind::RefDelta(_) => {
                 zlib::measure_head(&mut decoder, stream, size, &mut head)
             }
@@ -173,7 +190,7 @@ fn index(
         })?;
         entries.push(Indexed {
             offset: at,
-            kind: header.kind,
+            kind,
             size,
             start: header.start,
             end,
@@ -255,7 +272,10 @@ fn read_entry_header(body: &[u8], offset: usize) -> Result<EntryHeader, ReadErro
             Kind::OfsDelta(base)
         }
         REF_DELTA => Kind::RefDelta(ObjectId(bytes.take_id()?)),
-        _ => Kind::Whole(number_type(number).ok_or(ReadError::BadType { number, offset })?),
+        _ => Kind::Whole(
+            number_type(number).ok_or(ReadError::BadType { number, offset })?,
+            None,
+        ),
     };
 
     Ok(EntryHeader {

@@ -203,7 +203,7 @@ const SCRATCH: usize = 32 << 10;
 /// As [`inflate`]'s, but for [`ZlibError::OutOfMemory`], which it never returns: it allocates
 /// nothing but `flate2`'s fixed working memory.
 pub fn measure(input: &[u8], size: usize) -> Result<usize, ZlibError> {
-    measure_head(&mut Decompress::new(true), input, size, &mut [])
+    measure_chunks(&mut Decompress::new(true), input, size, |_| Ok(()))
 }
 
 /// As `measure`, copying the start of the output into `head`.
@@ -211,7 +211,25 @@ pub(crate) fn measure_head(
     z: &mut Decompress,
     input: &[u8],
     size: usize,
-    head: &mut [u8],
+    mut head: &mut [u8],
+) -> Result<usize, ZlibError> {
+    measure_chunks(z, input, size, |chunk| {
+        let len = chunk.len().min(head.len());
+        let (dest, remaining) = std::mem::take(&mut head)
+            .split_at_mut_checked(len)
+            .ok_or(ZlibError::Invariant)?;
+        head = remaining;
+        dest.copy_from_slice(chunk.get(..len).ok_or(ZlibError::Invariant)?);
+        Ok(())
+    })
+}
+
+/// As `measure`, visiting the chunks of output while they are in the scratch buffer.
+pub(crate) fn measure_chunks(
+    z: &mut Decompress,
+    input: &[u8],
+    size: usize,
+    mut visit: impl FnMut(&[u8]) -> Result<(), ZlibError>,
 ) -> Result<usize, ZlibError> {
     z.reset(true);
     let mut scratch = [0u8; SCRATCH];
@@ -240,20 +258,11 @@ pub(crate) fn measure_head(
             return Err(ZlibError::TooLarge { size });
         }
 
-        if let Some(head) = usize::try_from(before.1)
-            .ok()
-            .and_then(|start| head.get_mut(start..))
-            .filter(|head| !head.is_empty())
-        {
-            let written = made
-                .checked_sub(before.1)
-                .and_then(|len| usize::try_from(len).ok())
-                .ok_or(ZlibError::Invariant)?;
-            let len = written.min(head.len());
-            head.get_mut(..len)
-                .ok_or(ZlibError::Invariant)?
-                .copy_from_slice(out.get(..len).ok_or(ZlibError::Invariant)?);
-        }
+        let written = made
+            .checked_sub(before.1)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(ZlibError::Invariant)?;
+        visit(out.get(..written).ok_or(ZlibError::Invariant)?)?;
 
         if status == Status::StreamEnd {
             if made != size_out {

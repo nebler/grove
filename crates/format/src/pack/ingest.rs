@@ -40,6 +40,7 @@
 //! whose host frees the [`Ingest`] itself only when it gets round to it (a garbage collector)
 //! holds the pack no longer than the reading.
 
+use super::read::ReadStep;
 use super::read::Refused;
 use super::{Encoding, Limits, Object, ReadError, Reader, Step};
 use crate::object::{ObjectId, ObjectType};
@@ -173,7 +174,7 @@ impl Content {
 
 impl Ingested {
     /// What it costs a batch: its compressed bytes, its delta's, and its inflated size.
-    /// Even a blob whose body is dropped costs what inflating it did. A delta's result also
+    /// The inflated size also counts for a blob whose body was only read during indexing. A delta's result also
     /// costs the buffer it was deflated into, held while its stream is copied to exact size.
     /// The delta's instructions are freed once applied and are charged to the read's total.
     /// Returns `None` if the sum exceeds the address space.
@@ -280,7 +281,7 @@ impl Ingest {
     /// first pass had cost before it refused, so that a caller debits the work done whether the
     /// pack was read or refused.
     pub fn new(pack: &[u8], limits: Limits) -> Self {
-        let state = match Reader::new_charged(pack, limits) {
+        let state = match Reader::new_charged(pack, limits, true) {
             Ok(reader) => State::Reading { reader, held: None },
             Err(Refused { error, charged }) => State::Ended {
                 end: Err(IngestError::Read(error)),
@@ -425,15 +426,22 @@ impl Ingest {
         loop {
             let object = match held.take() {
                 Some(object) => object,
-                None => match reader.next()? {
-                    Step::Object(object) => Self::ingested(reader, object)?,
-                    Step::NeedBase(id) => {
+                None => match reader.next_ingest()? {
+                    ReadStep::WholeBlob { id, size, z } => Ingested {
+                        id,
+                        size,
+                        z: Self::copied(reader, z, id)?,
+                        arrival: Arrival::Whole,
+                        content: Content::Blob,
+                    },
+                    ReadStep::Full(Step::Object(object)) => Self::ingested(reader, object)?,
+                    ReadStep::Full(Step::NeedBase(id)) => {
                         return Ok(Batch {
                             objects,
                             next: Next::NeedBase(id),
                         });
                     }
-                    Step::Done(count) => {
+                    ReadStep::Full(Step::Done(count)) => {
                         return Ok(Batch {
                             objects,
                             next: Next::Done(count),

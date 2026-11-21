@@ -962,6 +962,33 @@ fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so(
 }
 
 #[test]
+fn an_ingested_blob_without_deltas_does_not_hold_its_inflated_body() {
+    let data = vec![0; 32 << 20];
+    let z = deflate(&data).unwrap();
+    let id = hash(ObjectType::Blob, &data);
+    let pack = write_pack(
+        &[PackEntry::Whole {
+            id,
+            kind: ObjectType::Blob,
+            size: data.len(),
+            z: &z,
+        }],
+        true,
+    );
+    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+    let (batch, count) = counting(|| ingest.step(usize::MAX).unwrap());
+    let [object] = &batch.objects[..] else {
+        panic!("expected one blob")
+    };
+
+    assert_eq!(
+        (object.id, object.size, &object.z, &object.content),
+        (id, data.len(), &z, &pack::Content::Blob)
+    );
+    assert!(count.peak < 128 << 10, "{count:?}");
+}
+
+#[test]
 fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
     // On an empty base, 1 MiB inserted: a delta of more than 1 MiB, its stream larger still.
     let (made, pack, delta_z) = delta_inserting(b"", 0, &incompressible(1 << 20));

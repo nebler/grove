@@ -6,7 +6,8 @@
 //! [`Limits::max_total_bytes`]. Nothing is kept of what it inflates: it learns each stream's
 //! length and checks the sizes against the limits, so a pack over them is refused before any
 //! object is handed on. The output goes through a small buffer. Only the prefix containing a
-//! delta's two sizes is used.
+//! delta's two sizes is used. For ingestion, whole blobs are hashed as they pass through, so
+//! a blob with no waiting deltas can reuse its stream without a second inflate.
 //!
 //! The second pass, driven by [`Reader::next`], resolves every object, deltas against their
 //! bases, as soon as its base is resolved. A delta whose base comes later waits, filed under that
@@ -140,6 +141,16 @@ pub enum Step {
     Done(u32),
 }
 
+/// The ingest path can store a whole blob from its original stream and indexed id.
+pub(super) enum ReadStep {
+    Full(Step),
+    WholeBlob {
+        id: ObjectId,
+        size: usize,
+        z: Range<usize>,
+    },
+}
+
 /// An object of the pack. Its content is the caller's: the reader hands it over and keeps no
 /// copy of it, but for a base that deltas still need. It cannot be cloned: a copy of its bytes
 /// is the caller's to make, where the caller can say what happens when there is no room.
@@ -175,7 +186,7 @@ pub struct Delta {
 /// What an entry is: a whole object, or a delta and where its base is.
 #[derive(Debug, Clone, Copy)]
 enum Kind {
-    Whole(ObjectType),
+    Whole(ObjectType, Option<ObjectId>),
     /// The offset in the pack of the base's entry.
     OfsDelta(usize),
     RefDelta(ObjectId),
@@ -207,7 +218,7 @@ impl Indexed {
     /// What this entry's base is known by, for a delta.
     fn base(&self) -> Option<Key> {
         match self.kind {
-            Kind::Whole(_) => None,
+            Kind::Whole(..) => None,
             Kind::OfsDelta(offset) => Some(Key::Offset(offset)),
             Kind::RefDelta(id) => Some(Key::Id(id)),
         }
@@ -315,19 +326,23 @@ impl Reader {
     /// of it, cannot be had. A pack over [`Limits::max_pack_bytes`] is refused before anything
     /// else is looked at, its copy included.
     pub fn new(pack: &[u8], limits: Limits) -> Result<Self, ReadError> {
-        Self::new_charged(pack, limits).map_err(|refused| refused.error)
+        Self::new_charged(pack, limits, false).map_err(|refused| refused.error)
     }
 
     /// [`Reader::new`], which on a refusal also says what the first pass had charged to
     /// [`Limits::max_total_bytes`] by then ([`Refused`]).
-    pub(crate) fn new_charged(pack: &[u8], limits: Limits) -> Result<Self, Refused> {
+    pub(super) fn new_charged(
+        pack: &[u8],
+        limits: Limits,
+        hash_blobs: bool,
+    ) -> Result<Self, Refused> {
         // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
         within_pack_limit(pack.len() as u64, &limits)?;
 
         // Copied first, and only the copy read from here on: what is checked is what is kept.
         let pack = copy(pack, None).map_err(|error| Refused { error, charged: 0 })?;
 
-        Self::first_pass(pack, limits)
+        Self::first_pass(pack, limits, hash_blobs)
     }
 
     /// The next step: an object, a base to ask the caller for, or the end.
@@ -341,6 +356,15 @@ impl Reader {
         reason = "not an iterator: a step may be a question the caller answers before the next"
     )]
     pub fn next(&mut self) -> Result<Step, ReadError> {
+        self.sticky(|reader| match reader.step()? {
+            ReadStep::Full(step) => Ok(step),
+            ReadStep::WholeBlob { .. } => {
+                Err(ReadError::Invariant("a reader step omitted a blob body"))
+            }
+        })
+    }
+
+    pub(super) fn next_ingest(&mut self) -> Result<ReadStep, ReadError> {
         self.sticky(Self::step)
     }
 

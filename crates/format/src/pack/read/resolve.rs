@@ -2,22 +2,24 @@
 
 use super::bases::Base;
 use super::errors::{ReadError, delta_error, zlib_error};
-use super::{At, Delta, Encoding, Indexed, Key, Kind, Object, Reader, Step, bytes_of, copy};
+use super::{
+    At, Delta, Encoding, Indexed, Key, Kind, Object, ReadStep, Reader, Step, bytes_of, copy,
+};
 use crate::delta;
-use crate::object::hash;
+use crate::object::{ObjectType, hash};
 use crate::zlib;
 
 impl Reader {
-    pub(super) fn step(&mut self) -> Result<Step, ReadError> {
+    pub(super) fn step(&mut self) -> Result<ReadStep, ReadError> {
         loop {
             // A question not answered yet is asked again.
             if let Some(id) = self.asked {
-                return Ok(Step::NeedBase(id));
+                return Ok(ReadStep::Full(Step::NeedBase(id)));
             }
 
             // Phase 1, first whenever it has anything: resolve an entry whose base is held.
             if let Some(index) = self.ready.pop() {
-                return self.resolve(index).map(Step::Object);
+                return self.resolve(index);
             }
 
             // Phase 2, the second pass, in the pack's order: an entry is ready now if its base
@@ -55,7 +57,7 @@ impl Reader {
 
                 let named = match e.kind {
                     Kind::RefDelta(id) => Some(id),
-                    Kind::Whole(_) | Kind::OfsDelta(_) => None,
+                    Kind::Whole(..) | Kind::OfsDelta(_) => None,
                 };
 
                 if let Some(id) = named
@@ -103,7 +105,7 @@ impl Reader {
                 });
             }
 
-            return Ok(Step::Done(self.count));
+            return Ok(ReadStep::Full(Step::Done(self.count)));
         }
     }
 
@@ -134,10 +136,21 @@ impl Reader {
 
     /// Resolves the entry at `index`, whose base is held if it is a delta; holds what it makes
     /// if deltas will need it, and readies the deltas that were waiting for it.
-    fn resolve(&mut self, index: u32) -> Result<Object, ReadError> {
+    fn resolve(&mut self, index: u32) -> Result<ReadStep, ReadError> {
         let e = self
             .entry(index)
             .ok_or(ReadError::Invariant("an entry readied past the entries"))?;
+        if let Kind::Whole(ObjectType::Blob, Some(id)) = e.kind
+            && !self.bases.wants(Key::Offset(e.offset))
+            && !self.bases.wants(Key::Id(id))
+        {
+            return Ok(ReadStep::WholeBlob {
+                id,
+                size: e.size,
+                z: e.start..e.end,
+            });
+        }
+
         // The first pass found the stream within the pack, so the range is there.
         let z = self
             .pack
@@ -149,8 +162,8 @@ impl Reader {
             .map_err(|error| zlib_error(e.offset, error))?
             .data;
         let object = match e.kind {
-            Kind::Whole(kind) => Object {
-                id: hash(kind, &inflated),
+            Kind::Whole(kind, id) => Object {
+                id: id.unwrap_or_else(|| hash(kind, &inflated)),
                 kind,
                 data: inflated,
                 encoding: Some(Encoding::Whole(e.start..e.end)),
@@ -194,7 +207,7 @@ impl Reader {
             self.wake(key, at)?;
         }
 
-        Ok(object)
+        Ok(ReadStep::Full(Step::Object(object)))
     }
 
     /// The object the delta `e` makes from the base held under `key`.

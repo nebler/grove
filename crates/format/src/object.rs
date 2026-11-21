@@ -264,9 +264,17 @@ impl crate::CodedError for ObjectError {
 /// assert_eq!(empty.to_hex(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
 /// ```
 pub fn hash(kind: ObjectType, data: &[u8]) -> ObjectId {
+    let mut sha = object_digest(kind, data.len());
+
+    sha.update(data);
+    ObjectId(sha.finalize().into())
+}
+
+/// The digest of an object's header, ready to take the body in pieces.
+pub(crate) fn object_digest(kind: ObjectType, len: usize) -> Sha1 {
     let mut sha = Sha1::new();
     // `usize` is at most 64 bits on every target Rust has, so this cast loses nothing.
-    let size = decimal(data.len() as u64);
+    let size = decimal(len as u64);
     // The size without its leading zeros, but for a size of 0 itself.
     let mut digits = &size[..];
 
@@ -281,9 +289,8 @@ pub fn hash(kind: ObjectType, data: &[u8]) -> ObjectId {
     sha.update(b" ");
     sha.update(digits);
     sha.update(b"\0");
-    sha.update(data);
 
-    ObjectId(sha.finalize().into())
+    sha
 }
 
 /// `n` in decimal, as all the 20 digits a `u64` can take, with leading zeros, in an array:
