@@ -12,7 +12,7 @@ mod errors;
 mod index;
 mod resolve;
 
-pub const BASE_BYTES: usize = 128 << 20;
+pub const BASE_BYTES: usize = 256 << 20;
 
 const SIZE_BYTES: u32 = 9;
 
@@ -57,11 +57,22 @@ pub enum Step {
 
 pub(super) enum ReadStep {
     Full(Step),
+    Resolved {
+        object: Object,
+        entry: Range<usize>,
+        base: Option<DeltaBase>,
+    },
     WholeBlob {
         id: ObjectId,
         size: usize,
-        z: Range<usize>,
+        entry: Range<usize>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaBase {
+    At(usize),
+    Id(ObjectId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -150,6 +161,7 @@ impl Reader {
     pub fn next(&mut self, pack: &[u8]) -> Result<Step, ReadError> {
         self.sticky(|reader| match reader.step(pack, &mut None)? {
             ReadStep::Full(step) => Ok(step),
+            ReadStep::Resolved { object, .. } => Ok(Step::Object(object)),
             ReadStep::WholeBlob { .. } => {
                 Err(ReadError::Invariant("a reader step omitted a blob body"))
             }
@@ -210,6 +222,10 @@ impl Reader {
         self.bases.peak
     }
 
+    pub(super) fn count(&self) -> u32 {
+        self.count
+    }
+
     pub fn give_base(&mut self, kind: ObjectType, data: &[u8]) -> Result<(), ReadError> {
         self.sticky(|reader| reader.take_base(kind, data))
     }
@@ -223,6 +239,7 @@ impl Reader {
             kind,
             id,
             data: copy(data, Some(At::Base(id)))?,
+            entry: None,
         };
 
         self.keep_base(base)
@@ -297,7 +314,7 @@ impl Checked {
     }
 }
 
-fn bytes_of<T>(len: usize) -> usize {
+pub(super) fn bytes_of<T>(len: usize) -> usize {
     len.saturating_mul(size_of::<T>())
 }
 

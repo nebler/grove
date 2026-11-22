@@ -2,9 +2,8 @@
 
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Arrival, Batch, Content, Encoding, Ingest, IngestError, Limits, Next, ReadError, Reader, Step,
+    Batch, Content, DeltaBase, Ingest, IngestError, Limits, Next, ReadError, Reader, Step,
 };
-use grove_format::zlib;
 use libfuzzer_sys::fuzz_target;
 use sha1::{Digest, Sha1};
 
@@ -48,14 +47,7 @@ fn answer(answers: u8, asked: u32, id: ObjectId) -> Option<Vec<u8>> {
     }
 }
 
-type Kept = (
-    ObjectId,
-    ObjectType,
-    usize,
-    Option<Vec<u8>>,
-    Option<(ObjectId, usize, Vec<u8>)>,
-    Option<Vec<u8>>,
-);
+type Kept = (ObjectId, ObjectType, usize, Option<Vec<u8>>);
 
 fn by_reader(
     pack: &[u8],
@@ -72,14 +64,9 @@ fn by_reader(
     loop {
         match reader.next(pack) {
             Ok(Step::Object(o)) => {
-                let (z, delta) = match o.encoding {
-                    Some(Encoding::Whole(z)) => (Some(pack[z].to_vec()), None),
-                    Some(Encoding::Delta(d)) => (None, Some((d.base, d.size, pack[d.z].to_vec()))),
-                    None => (None, None),
-                };
                 let data = (o.kind != ObjectType::Blob).then(|| o.data.clone());
 
-                kept.push((o.id, o.kind, o.data.len(), z, delta, data));
+                kept.push((o.id, o.kind, o.data.len(), data));
             }
             Ok(Step::NeedBase(id)) => {
                 let answered = match answer(answers, asked, id) {
@@ -125,25 +112,17 @@ fn by_ingest(
         );
 
         for o in objects {
-            let z = match &o.arrival {
-                Arrival::Whole => Some(o.z.clone()),
-                Arrival::Delta(_) | Arrival::OwnBase => None,
-            };
             let data = o.content.data().map(<[u8]>::to_vec);
 
             assert_eq!(o.content.data().is_none(), o.content == Content::Blob);
+            assert!(12 <= o.entry.start && o.entry.start < o.entry.end);
+            assert!(o.entry.end <= pack.len() - TRAILER);
 
-            let inflated = zlib::inflate(&o.z, o.size).unwrap();
+            if let Some(DeltaBase::At(at)) = o.base {
+                assert!(12 <= at && at < pack.len() - TRAILER && at != o.entry.start);
+            }
 
-            assert_eq!(inflated.used, o.z.len());
-            assert_eq!(hash(o.content.kind(), &inflated.data), o.id);
-
-            let delta = match o.arrival {
-                Arrival::Delta(d) => Some((d.base, d.size, d.z)),
-                Arrival::Whole | Arrival::OwnBase => None,
-            };
-
-            kept.push((o.id, o.content.kind(), o.size, z, delta, data));
+            kept.push((o.id, o.content.kind(), o.size, data));
         }
 
         match next {
@@ -195,9 +174,15 @@ fuzz_target!(|input: &[u8]| {
     assert!(ingested.len() <= alone.len());
 
     assert_eq!(ingested[..], alone[..ingested.len()]);
-    assert_eq!(ingest_ended, ended.map_err(IngestError::Read));
 
-    if ended.is_ok() {
-        assert_eq!(ingested.len(), alone.len());
+    match ingest_ended {
+        Err(IngestError::Duplicate(id)) => assert!(alone.iter().any(|k| k.0 == id)),
+        _ => {
+            assert_eq!(ingest_ended, ended.map_err(IngestError::Read));
+
+            if ended.is_ok() {
+                assert_eq!(ingested.len(), alone.len());
+            }
+        }
     }
 });

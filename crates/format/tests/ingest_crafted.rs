@@ -13,22 +13,13 @@ mod common;
 
 use common::{Entry, ingest_all, write_pack};
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Arrival, At, Batch, Content, Ingest, IngestError, Ingested, Limits, Next, ReadError,
-    StoredDelta,
+    At, Batch, Content, DeltaBase, Ingest, IngestError, Ingested, Limits, Next, ReadError,
 };
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-
-fn inflated(z: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-
-    ZlibDecoder::new(z).read_to_end(&mut out).unwrap();
-    out
-}
+use std::io::Write;
 
 fn stored(data: &[u8]) -> Vec<u8> {
     let mut z = ZlibEncoder::new(Vec::new(), Compression::none());
@@ -62,21 +53,9 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     let pack = write_pack(&entries, false);
     let [a, b, t, c] = made.map(|(kind, data)| hash(kind, data));
     let batches = |budget| ingest_all(&pack, &BTreeMap::new(), budget).unwrap().batches;
-    let whole_cost = |stream: usize, inflated: usize| stream + inflated;
-    let (cost_a, cost_b, cost_c) = (
-        whole_cost(100, 89),
-        whole_cost(200, 189),
-        whole_cost(300, 289),
-    );
-    let cost_t = whole_cost(40, 29);
-    let over_b_alone_under_b_and_t = 400;
-    let over_b_and_t_under_a_and_b = 487;
+    let record = size_of::<Ingested>();
+    let cost_t = record + 29;
 
-    assert_eq!(
-        streams.iter().map(Vec::len).collect::<Vec<_>>(),
-        [100, 200, 40, 300]
-    );
-    assert_eq!((cost_a, cost_b, cost_t, cost_c), (189, 389, 69, 589));
     assert_eq!(
         batches(1),
         [
@@ -89,109 +68,91 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     );
     assert_eq!(batches(usize::MAX), [(vec![a, b, t, c], Next::Done(4))]);
     assert_eq!(
-        batches(cost_c),
+        batches(2 * record),
         [
             (vec![a, b], Next::More),
             (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
+            (vec![c], Next::Done(4)),
         ]
     );
     assert_eq!(
-        batches(over_b_alone_under_b_and_t),
+        batches(record + cost_t),
         [
-            (vec![a], Next::More),
-            (vec![b], Next::More),
-            (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
-        ]
-    );
-    assert_eq!(
-        batches(over_b_and_t_under_a_and_b),
-        [
-            (vec![a], Next::More),
-            (vec![b, t], Next::More),
-            (vec![c], Next::More),
+            (vec![a, b], Next::More),
+            (vec![t, c], Next::More),
             (vec![], Next::Done(4)),
         ]
     );
 }
 
 #[test]
-fn a_blob_that_inflates_far_beyond_its_stream_costs_a_batch_its_inflated_size() {
-    let zeros = vec![0; 1 << 20];
-    let z = grove_format::zlib::deflate(&zeros).unwrap();
-    let blob = Entry::Whole {
-        id: hash(ObjectType::Blob, &zeros),
-        kind: ObjectType::Blob,
-        size: zeros.len(),
-        z: &z,
-    };
-    let pack = write_pack(&[blob; 4], false);
-    let id = hash(ObjectType::Blob, &zeros);
-    let read = ingest_all(&pack, &BTreeMap::new(), 64 << 10).unwrap();
-
-    assert!(4 * z.len() < 64 << 10, "{} bytes of stream", z.len());
-    assert_eq!(
-        read.batches,
-        [
-            (vec![id], Next::More),
-            (vec![id], Next::More),
-            (vec![id], Next::More),
-            (vec![id], Next::More),
-            (vec![], Next::Done(4)),
-        ]
-    );
-}
-
-#[test]
-fn a_delta_that_makes_its_own_base_says_so_and_keeps_its_object_deflated() {
+fn a_delta_that_makes_its_own_base_is_an_object_twice_in_the_pack_as_git_index_pack_strict_says() {
     let base = b"hello".to_vec();
     let id = hash(ObjectType::Blob, &base);
     let delta = [5, 5, 0x90, 5];
     let (zb, zd) = (stored(&base), stored(&delta));
-    let pack = write_pack(
-        &[
-            Entry::Whole {
-                id,
-                kind: ObjectType::Blob,
-                size: base.len(),
-                z: &zb,
-            },
-            Entry::Delta {
-                id,
-                base: id,
-                size: delta.len(),
-                z: &zd,
-            },
-        ],
-        false,
-    );
-    let read = ingest_all(&pack, &BTreeMap::new(), usize::MAX).unwrap();
-    let seen: Vec<_> = read
-        .objects
-        .iter()
-        .map(|o| (o.id, &o.arrival, inflated(&o.z)))
-        .collect();
+    let whole = Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size: base.len(),
+        z: &zb,
+    };
+    let on_itself = Entry::Delta {
+        id,
+        base: id,
+        size: delta.len(),
+        z: &zd,
+    };
+    let in_pack = write_pack(&[whole, on_itself], false);
+    let thin = write_pack(&[on_itself], false);
+    let outside: BTreeMap<_, _> = [(id, (ObjectType::Blob, base.clone()))].into();
 
     assert_eq!(
-        seen,
-        [
-            (id, &Arrival::Whole, base.clone()),
-            (id, &Arrival::OwnBase, base.clone())
-        ]
+        ingest_all(&in_pack, &BTreeMap::new(), usize::MAX).err(),
+        Some(IngestError::Duplicate(id))
     );
-    assert_eq!(read.objects[0].z, zb);
+    assert_eq!(
+        ingest_all(&thin, &outside, usize::MAX).err(),
+        Some(IngestError::Duplicate(id))
+    );
+    assert_eq!(
+        common::Git::new()
+            .index_pack_strict(&in_pack)
+            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
+        Err(true)
+    );
+}
+
+#[test]
+fn a_pack_that_holds_an_object_twice_is_refused_as_git_index_pack_strict_refuses_it() {
+    let blob = b"twice".to_vec();
+    let id = hash(ObjectType::Blob, &blob);
+    let z = stored(&blob);
+    let entry = Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size: blob.len(),
+        z: &z,
+    };
+    let pack = write_pack(&[entry, entry], false);
+
+    assert_eq!(
+        ingest_all(&pack, &BTreeMap::new(), usize::MAX).err(),
+        Some(IngestError::Duplicate(id))
+    );
+    assert_eq!(
+        common::Git::new()
+            .index_pack_strict(&pack)
+            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
+        Err(true)
+    );
 }
 
 #[test]
 fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
     let tree = [&b"100644 a\0"[..], &[7; 20]].concat();
-    let base = vec![b'a'; 1000];
-    let id = hash(ObjectType::Blob, &base);
-    let delta = common::append_delta(1000, b"b");
-    let (zt, zb, zd) = (stored(&tree), stored(&base), stored(&delta));
+    let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n".to_vec();
+    let (zt, zc) = (stored(&tree), stored(&commit));
     let pack = write_pack(
         &[
             Entry::Whole {
@@ -201,16 +162,10 @@ fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
                 z: &zt,
             },
             Entry::Whole {
-                id,
-                kind: ObjectType::Blob,
-                size: base.len(),
-                z: &zb,
-            },
-            Entry::Delta {
-                id: hash(ObjectType::Blob, &[&base[..], b"b"].concat()),
-                base: id,
-                size: delta.len(),
-                z: &zd,
+                id: hash(ObjectType::Commit, &commit),
+                kind: ObjectType::Commit,
+                size: commit.len(),
+                z: &zc,
             },
         ],
         false,
@@ -219,23 +174,17 @@ fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
     let spare: Vec<usize> = read
         .objects
         .iter()
-        .flat_map(|o| {
-            let data = o.content.data().map(|_| match &o.content {
-                Content::Commit(d) | Content::Tree(d) | Content::Tag(d) => d.capacity() - d.len(),
-                Content::Blob => 0,
-            });
-            let delta = o.arrival.kept().map(|d| d.z.capacity() - d.z.len());
-
-            [Some(o.z.capacity() - o.z.len()), data, delta]
+        .map(|o| match &o.content {
+            Content::Commit(d) | Content::Tree(d) | Content::Tag(d) => d.capacity() - d.len(),
+            Content::Blob => usize::MAX,
         })
-        .flatten()
         .collect();
 
-    assert_eq!(spare, [0, 0, 0, 0, 0]);
+    assert_eq!(spare, [0, 0]);
 }
 
 #[test]
-fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
+fn a_whole_entry_and_a_delta_are_located_by_their_range_and_a_delta_names_its_bases_entry() {
     let base = b"hello".to_vec();
     let id = hash(ObjectType::Blob, &base);
     let made = b"hello, world".to_vec();
@@ -259,35 +208,25 @@ fn a_whole_entry_keeps_its_stream_as_the_pack_has_it_and_a_delta_its_own() {
         false,
     );
     let read = ingest_all(&pack, &BTreeMap::new(), usize::MAX).unwrap();
-    let [whole, from_delta] = &read.objects[..] else {
-        panic!("{} objects", read.objects.len());
-    };
 
     assert_eq!(
-        whole,
-        &Ingested {
-            id,
-            size: 5,
-            z: zb,
-            arrival: Arrival::Whole,
-            content: Content::Blob,
-        }
-    );
-    assert_eq!(
-        (
-            from_delta.size,
-            &from_delta.arrival,
-            inflated(&from_delta.z)
-        ),
-        (
-            12,
-            &Arrival::Delta(StoredDelta {
-                base: id,
-                size: delta.len(),
-                z: zd
-            }),
-            made
-        )
+        read.objects,
+        [
+            Ingested {
+                id,
+                size: 5,
+                entry: 12..29,
+                base: None,
+                content: Content::Blob,
+            },
+            Ingested {
+                id: hash(ObjectType::Blob, &made),
+                size: 12,
+                entry: 29..73,
+                base: Some(DeltaBase::At(12)),
+                content: Content::Blob,
+            },
+        ]
     );
 }
 
@@ -353,15 +292,22 @@ fn after_an_error_every_call_returns_it_again() {
 #[test]
 fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends() {
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
-    let z = stored(&delta);
+    let other = [5, 12, 0x90, 5, 7, b',', b' ', b'W', b'o', b'r', b'l', b'd'];
+    let (z, other_z) = (stored(&delta), stored(&other));
     let base = hash(ObjectType::Blob, b"hello");
-    let on_hello = Entry::Delta {
-        id: hash(ObjectType::Blob, b"hello, world"),
+    let on_hello = |id, z| Entry::Delta {
+        id,
         base,
         size: delta.len(),
-        z: &z,
+        z,
     };
-    let pack = write_pack(&[on_hello, on_hello], false);
+    let pack = write_pack(
+        &[
+            on_hello(hash(ObjectType::Blob, b"hello, world"), &z),
+            on_hello(hash(ObjectType::Blob, b"hello, World"), &other_z),
+        ],
+        false,
+    );
     let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
     let mut peaks = vec![ingest.peak_base_bytes()];
 

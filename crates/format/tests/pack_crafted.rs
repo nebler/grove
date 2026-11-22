@@ -175,8 +175,8 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
 }
 
 #[test]
-fn refuses_delta_bases_over_128_mib_held_at_once() {
-    let size = 30 << 20;
+fn refuses_delta_bases_over_256_mib_held_at_once() {
+    let size = 60 << 20;
     let blob = deflate(&vec![0; size]).unwrap();
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let z = deflate(&delta).unwrap();
@@ -203,9 +203,9 @@ fn refuses_delta_bases_over_128_mib_held_at_once() {
 
     let pack = write_pack(&entries, true);
 
-    let fifth = 12 + 4 * (4 + blob.len());
+    let fifth = 12 + 4 * (5 + blob.len());
 
-    assert_eq!(BASE_BYTES, 128 << 20);
+    assert_eq!(BASE_BYTES, 256 << 20);
     assert_eq!(
         read_all(&pack, &BTreeMap::new(), base_bound(BASE_BYTES)).err(),
         Some(ReadError::BasesTooLarge {

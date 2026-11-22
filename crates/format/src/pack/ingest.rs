@@ -1,10 +1,8 @@
-use super::read::ReadStep;
-use super::read::Refused;
-use super::{Encoding, Limits, Object, ReadError, Reader, Step};
+use super::read::{DeltaBase, ReadStep, Refused, bytes_of};
+use super::{Limits, Object, ReadError, Reader, Step};
 use crate::object::{ObjectId, ObjectType};
-use crate::zlib::{self, ZlibError};
-use flate2::Compress;
 use std::fmt;
+use std::ops::Range;
 
 pub struct Ingest {
     state: State,
@@ -18,6 +16,7 @@ enum State {
     Reading {
         reader: Reader,
         held: Option<Ingested>,
+        ids: Vec<ObjectId>,
     },
     Ended {
         end: Result<u32, IngestError>,
@@ -43,32 +42,9 @@ pub enum Next {
 pub struct Ingested {
     pub id: ObjectId,
     pub size: usize,
-    pub z: Vec<u8>,
-    pub arrival: Arrival,
+    pub entry: Range<usize>,
+    pub base: Option<DeltaBase>,
     pub content: Content,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Arrival {
-    Whole,
-    Delta(StoredDelta),
-    OwnBase,
-}
-
-impl Arrival {
-    pub fn kept(&self) -> Option<&StoredDelta> {
-        match self {
-            Self::Delta(d) => Some(d),
-            Self::Whole | Self::OwnBase => None,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct StoredDelta {
-    pub base: ObjectId,
-    pub size: usize,
-    pub z: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,6 +56,15 @@ pub enum Content {
 }
 
 impl Content {
+    fn of(kind: ObjectType, data: Vec<u8>) -> Self {
+        match kind {
+            ObjectType::Blob => Self::Blob,
+            ObjectType::Commit => Self::Commit(data),
+            ObjectType::Tree => Self::Tree(data),
+            ObjectType::Tag => Self::Tag(data),
+        }
+    }
+
     pub fn kind(&self) -> ObjectType {
         match self {
             Self::Blob => ObjectType::Blob,
@@ -99,24 +84,14 @@ impl Content {
 
 impl Ingested {
     pub fn bytes(&self) -> Option<usize> {
-        let delta = self.arrival.kept().map_or(0, |d| d.z.len());
-        let deflating = match self.arrival {
-            Arrival::Whole => 0,
-            Arrival::Delta(_) | Arrival::OwnBase => zlib::deflate_bound(self.size)?,
-        };
-
-        self.z
-            .len()
-            .checked_add(delta)?
-            .checked_add(self.size)?
-            .checked_add(deflating)
+        size_of::<Self>().checked_add(self.content.data().map_or(0, <[u8]>::len))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestError {
     Read(ReadError),
-    Deflate { id: ObjectId, error: ZlibError },
+    Duplicate(ObjectId),
     OutOfMemory { size: usize, id: ObjectId },
 }
 
@@ -124,7 +99,7 @@ impl IngestError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Read(error) => error.code(),
-            Self::Deflate { .. } => "ingest.deflate",
+            Self::Duplicate(_) => "ingest.duplicate",
             Self::OutOfMemory { .. } => "ingest.out_of_memory",
         }
     }
@@ -140,7 +115,7 @@ impl fmt::Display for IngestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(error) => error.fmt(f),
-            Self::Deflate { id, error } => write!(f, "object {id}: {error}"),
+            Self::Duplicate(id) => write!(f, "the object {id} appears twice in the pack"),
             Self::OutOfMemory { size, id } => {
                 write!(f, "no memory for {size} bytes, for the object {id}")
             }
@@ -152,8 +127,7 @@ impl std::error::Error for IngestError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Read(error) => error.source(),
-            Self::Deflate { error, .. } => Some(error),
-            Self::OutOfMemory { .. } => None,
+            Self::Duplicate(_) | Self::OutOfMemory { .. } => None,
         }
     }
 }
@@ -166,15 +140,15 @@ impl crate::CodedError for IngestError {
     fn cause_code(&self) -> Option<&'static str> {
         match self {
             Self::Read(error) => crate::CodedError::cause_code(error),
-            Self::Deflate { error, .. } => Some(error.code()),
-            Self::OutOfMemory { .. } => None,
+            Self::Duplicate(_) | Self::OutOfMemory { .. } => None,
         }
     }
 
     fn blame(&self) -> crate::Blame {
         match self {
             Self::Read(error) => crate::CodedError::blame(error),
-            Self::Deflate { .. } | Self::OutOfMemory { .. } => crate::Blame::Host,
+            Self::Duplicate(_) => crate::Blame::Input,
+            Self::OutOfMemory { .. } => crate::Blame::Host,
         }
     }
 }
@@ -182,7 +156,18 @@ impl crate::CodedError for IngestError {
 impl Ingest {
     pub fn new(pack: &[u8], limits: Limits) -> Self {
         let state = match Reader::new_charged(pack, limits, true) {
-            Ok(reader) => State::Reading { reader, held: None },
+            Ok(reader) => match room_for_ids(&reader) {
+                Ok(ids) => State::Reading {
+                    reader,
+                    held: None,
+                    ids,
+                },
+                Err(error) => State::Ended {
+                    end: Err(IngestError::Read(error)),
+                    charged: reader.charged(),
+                    peak_base_bytes: 0,
+                },
+            },
             Err(Refused { error, charged }) => State::Ended {
                 end: Err(IngestError::Read(error)),
                 charged,
@@ -195,7 +180,7 @@ impl Ingest {
 
     pub fn step(&mut self, pack: &[u8], budget: usize) -> Result<Batch, IngestError> {
         let result = match &mut self.state {
-            State::Reading { reader, held } => Self::batch(pack, reader, held, budget),
+            State::Reading { reader, held, ids } => Self::batch(pack, reader, held, ids, budget),
             State::Ended { end, .. } => {
                 return end.map(|count| Batch {
                     objects: Vec::new(),
@@ -245,16 +230,14 @@ impl Ingest {
 
     pub fn bytes(&self) -> Option<usize> {
         match &self.state {
-            State::Reading { reader, held } => {
-                let bytes = reader.bytes()?;
+            State::Reading { reader, held, ids } => {
+                let bytes = reader
+                    .bytes()?
+                    .checked_add(ids.capacity().checked_mul(size_of::<ObjectId>())?)?;
 
-                if let Some(object) = held {
-                    bytes
-                        .checked_add(object.z.capacity())?
-                        .checked_add(object.arrival.kept().map_or(0, |d| d.z.capacity()))?
-                        .checked_add(object.content.data().map_or(0, <[u8]>::len))
-                } else {
-                    Some(bytes)
+                match held {
+                    Some(object) => bytes.checked_add(object.bytes()?),
+                    None => Some(bytes),
                 }
             }
             State::Ended { .. } => Some(0),
@@ -292,6 +275,7 @@ impl Ingest {
         pack: &[u8],
         reader: &mut Reader,
         held: &mut Option<Ingested>,
+        ids: &mut Vec<ObjectId>,
         budget: usize,
     ) -> Result<Batch, IngestError> {
         let mut objects: Vec<Ingested> = Vec::new();
@@ -300,35 +284,48 @@ impl Ingest {
         reader.check_pack(pack)?;
 
         let mut decoder = None;
-        let mut encoder = None;
 
         loop {
             let object = match held.take() {
                 Some(object) => object,
-                None => match reader.next_ingest(pack, &mut decoder)? {
-                    ReadStep::WholeBlob { id, size, z } => Ingested {
-                        id,
-                        size,
-                        z: copied(pack, z, id)?,
-                        arrival: Arrival::Whole,
-                        content: Content::Blob,
-                    },
-                    ReadStep::Full(Step::Object(object)) => {
-                        Self::ingested(pack, object, &mut encoder)?
-                    }
-                    ReadStep::Full(Step::NeedBase(id)) => {
-                        return Ok(Batch {
-                            objects,
-                            next: Next::NeedBase(id),
-                        });
-                    }
-                    ReadStep::Full(Step::Done(count)) => {
-                        return Ok(Batch {
-                            objects,
-                            next: Next::Done(count),
-                        });
-                    }
-                },
+                None => {
+                    let object = match reader.next_ingest(pack, &mut decoder)? {
+                        ReadStep::WholeBlob { id, size, entry } => Ingested {
+                            id,
+                            size,
+                            entry,
+                            base: None,
+                            content: Content::Blob,
+                        },
+                        ReadStep::Resolved {
+                            object,
+                            entry,
+                            base,
+                        } => Self::ingested(object, entry, base)?,
+                        ReadStep::Full(Step::Object(_)) => {
+                            return Err(IngestError::Read(ReadError::Invariant(
+                                "a reader step gave an object without its entry",
+                            )));
+                        }
+                        ReadStep::Full(Step::NeedBase(id)) => {
+                            return Ok(Batch {
+                                objects,
+                                next: Next::NeedBase(id),
+                            });
+                        }
+                        ReadStep::Full(Step::Done(count)) => {
+                            no_duplicates(ids)?;
+
+                            return Ok(Batch {
+                                objects,
+                                next: Next::Done(count),
+                            });
+                        }
+                    };
+
+                    remember(ids, object.id)?;
+                    object
+                }
             };
             let total = object
                 .bytes()
@@ -368,96 +365,58 @@ impl Ingest {
     }
 
     fn ingested(
-        pack: &[u8],
         object: Object,
-        encoder: &mut Option<Compress>,
+        entry: Range<usize>,
+        base: Option<DeltaBase>,
     ) -> Result<Ingested, IngestError> {
-        let Object {
-            id,
-            kind,
-            data,
-            encoding,
-        } = object;
-        let size = data.len();
-        let (z, arrival) = match encoding {
-            Some(Encoding::Whole(z)) => (copied(pack, z, id)?, Arrival::Whole),
-            Some(Encoding::Delta(d)) => {
-                let delta = StoredDelta {
-                    base: d.base,
-                    size: d.size,
-                    z: copied(pack, d.z, id)?,
-                };
+        let Object { id, kind, data, .. } = object;
 
-                (
-                    deflated(encoder.get_or_insert_with(zlib::compressor), &data, id)?,
-                    Arrival::Delta(delta),
-                )
-            }
-            None => (
-                deflated(encoder.get_or_insert_with(zlib::compressor), &data, id)?,
-                Arrival::OwnBase,
-            ),
-        };
-        let content = match kind {
-            ObjectType::Blob => Content::Blob,
-            ObjectType::Commit => Content::Commit(data),
-            ObjectType::Tree => Content::Tree(data),
-            ObjectType::Tag => Content::Tag(data),
-        };
+        if base == Some(DeltaBase::Id(id)) {
+            return Err(IngestError::Duplicate(id));
+        }
 
         Ok(Ingested {
             id,
-            size,
-            z,
-            arrival,
-            content,
+            size: data.len(),
+            entry,
+            base,
+            content: Content::of(kind, data),
         })
     }
 }
 
-fn copied(pack: &[u8], z: std::ops::Range<usize>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
-    let len = z.len();
-    let bytes = pack.get(z).ok_or(IngestError::Read(ReadError::Invariant(
-        "an encoding's range outside the pack",
-    )))?;
-    let mut out = Vec::new();
+fn room_for_ids(reader: &Reader) -> Result<Vec<ObjectId>, ReadError> {
+    let count = usize::try_from(reader.count()).unwrap_or(usize::MAX);
+    let mut ids = Vec::new();
 
-    out.try_reserve_exact(len)
-        .map_err(|_| IngestError::OutOfMemory { size: len, id })?;
-    out.extend_from_slice(bytes);
+    ids.try_reserve_exact(count)
+        .map_err(|_| ReadError::OutOfMemory {
+            size: bytes_of::<ObjectId>(count),
+            at: None,
+        })?;
 
-    Ok(out)
+    Ok(ids)
 }
 
-fn with_no_spare_capacity(bytes: Vec<u8>, id: ObjectId) -> Result<Vec<u8>, IngestError> {
-    if bytes.capacity() == bytes.len() {
-        return Ok(bytes);
+fn remember(ids: &mut Vec<ObjectId>, id: ObjectId) -> Result<(), IngestError> {
+    if ids.len() == ids.capacity() {
+        return Err(IngestError::Read(ReadError::Invariant(
+            "more objects than the pack counts",
+        )));
     }
 
-    let mut out = Vec::new();
+    ids.push(id);
 
-    out.try_reserve_exact(bytes.len())
-        .map_err(|_| IngestError::OutOfMemory {
-            size: bytes.len(),
-            id,
-        })?;
-    out.extend_from_slice(&bytes);
-
-    Ok(out)
+    Ok(())
 }
 
-fn deflated(encoder: &mut Compress, data: &[u8], id: ObjectId) -> Result<Vec<u8>, IngestError> {
-    let z = zlib::deflate_with(encoder, data).map_err(|error| match error {
-        ZlibError::OutOfMemory { size } => IngestError::OutOfMemory { size, id },
-        ZlibError::Corrupt
-        | ZlibError::Truncated
-        | ZlibError::TooLarge { .. }
-        | ZlibError::WrongSize { .. }
-        | ZlibError::Deflate
-        | ZlibError::Invariant => IngestError::Deflate { id, error },
-    })?;
+fn no_duplicates(ids: &mut [ObjectId]) -> Result<(), IngestError> {
+    ids.sort_unstable();
 
-    with_no_spare_capacity(z, id)
+    match ids.windows(2).find(|pair| pair.first() == pair.get(1)) {
+        Some([id, ..]) => Err(IngestError::Duplicate(*id)),
+        Some([]) | None => Ok(()),
+    }
 }
 
 fn push(objects: &mut Vec<Ingested>, object: Ingested) -> Result<(), IngestError> {

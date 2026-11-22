@@ -1,8 +1,10 @@
 mod ingest;
 mod read;
 
-pub use ingest::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Next, StoredDelta};
-pub use read::{At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step};
+pub use ingest::{Batch, Content, Ingest, IngestError, Ingested, Next};
+pub use read::{
+    At, BASE_BYTES, Delta, DeltaBase, Encoding, Limits, Object, ReadError, Reader, Step,
+};
 
 use crate::object::ObjectType;
 

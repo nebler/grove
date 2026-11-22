@@ -7,6 +7,7 @@ pub(super) struct Base {
     pub(super) kind: ObjectType,
     pub(super) id: ObjectId,
     pub(super) data: Vec<u8>,
+    pub(super) entry: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
