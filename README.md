@@ -1,7 +1,7 @@
 # grove
 
-grove is built on one primitive, [`grove-store`](packages/store/README.md): a file store with history that lives in one SQL database.
-An agent writes files, commits them, reads any version back, sees the log and what changed, and forks the whole store by copying its database. A compare-and-set on every branch move keeps concurrent writers from overwriting each other.
+grove is built on one primitive, [`grove-store`](packages/store/README.md): a file store with history that lives in one SQLite database.
+An agent writes files, commits them, reads earlier versions back, sees the log and what changed, and forks the whole store by taking a consistent copy of its database. Every branch move is compare-and-set: a writer that names the tip it built on (`expect`) cannot overwrite a commit it did not see, and gets a conflict to retry instead.
 It keeps everything in git's formats, so a git client can clone from it and push to it, but nothing needs git to use it.
 
 Two things are built on it: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
@@ -15,16 +15,16 @@ scripts/build-addon.sh
 npx tsx examples/workspace/workspace.ts
 ```
 
-[The example](examples/workspace/workspace.ts) makes a workspace on a SQLite file, commits, reads, changes a file, prints the log and a diff, races two writers on one branch, and forks the workspace.
+[The example](examples/workspace/workspace.ts) makes a workspace on a SQLite file, commits, reads, changes a file, prints the log and a diff, races two writers on one branch, and forks the workspace with `VACUUM INTO`.
 [Its README](packages/store/README.md) gives the API, what the store guarantees, what it needs from its host, and what it does not do.
 
-On an Apple M4 Pro with a project of 10,000 files (79 MiB), committing the first tree took 2.7 s, a commit of a few files 5 ms, reading a file 0.2 ms, `log` of 50 commits 1.6 ms, and a fork (a copy-on-write clone of the 37 MiB file) 5 ms. [Method, every figure and the weak spots](docs/perf.md#the-store-as-an-agents-workspace-2026-11-22-cb05026).
+On an Apple M4 Pro shared with other work, with a project of 10,000 files (79 MiB), medians over three runs of the benchmark: committing the first tree took 1.40 to 1.62 s, a commit of 1 to 5 files 3.7 to 4.1 ms, reading a small file 0.22 to 0.23 ms, and `log` of 50 commits 1.19 to 1.25 ms. A fork by copy-on-write clone of the 38.5 MiB file took 3.7 to 5.3 ms, most of it starting `cp`, and the first commit on the clone then took 25 to 28 ms; `VACUUM INTO`, the copy the example makes, took 107 to 179 ms. [Method, every figure and the weak spots](docs/perf.md#the-store-as-an-agents-workspace-2026-11-22-cdf61fd).
 
-- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQL. Ref moves use compare-and-set. It does not depend on Rivet.
+- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQLite. Ref moves use compare-and-set. It does not depend on Rivet.
 
 ## The Artifacts API on Rivet
 
-grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
+Here grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
 An agent's repository can be forked in about 150 ms.
 
 - [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.

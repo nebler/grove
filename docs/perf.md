@@ -7,59 +7,62 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
-## The store as an agent's workspace (2026-11-22, `cb05026`)
+## The store as an agent's workspace (2026-11-22, `cdf61fd`)
 
-`pnpm --filter grove-store bench:workspace` (`packages/store/scripts/workspace-bench.ts`), with the release addon: the store alone, with no git transport and no actor, on a `node:sqlite` file in a temp directory through the example's adapter (`examples/workspace/sqlite.ts`).
+`pnpm --filter grove-store bench:workspace` (`packages/store/scripts/workspace-bench.ts`), with the release addon: the store alone, with no git transport and no actor, on a `node:sqlite` file in a temp directory through the example's adapter (`examples/workspace/sqlite.ts`, rollback-journal mode).
 The first tree is 10,000 files, 79.2 MiB in all: most 1 to 8 KiB, 303 of 100 KiB, one of 4 MiB and one of 3 MiB.
-Then 1,000 commits each change 1 to 5 small files.
+Then 1,000 commits each change 1 to 5 small files, the count drawn once a commit (3.04 files on average).
 Apple M4 Pro (12 cores, 24 GiB), macOS 26.6.1, APFS, Node v24.22.0.
-The Mac was shared with other builds the whole time (load average 9 to 48), so the table is the quietest of six runs (21 s; the others took 26 to 108 s for 17 to 21 s of CPU), and the last column gives the range of the medians over all six.
-Each figure is a median, with the fastest and slowest sample and their count.
+The Mac was shared with other work (load average 9 to 12). The second column is the first of three runs (17 to 18 s each); the third gives the range of that row's figure over all three.
+A timed row says its statistic: a median of n samples with the fastest and slowest, where the median of an even n is the mean of the two middle samples; `n=1` is a single timing.
 
-| What | Median (min to max, n) | Medians over 6 runs | For an agent |
+| What | First run | Over 3 runs | For an agent |
 |---|---|---|---|
-| Commit a first tree of 10,000 files | 2,688 ms (2,042 to 2,940, n=3) | 1.9 to 9.2 s | Importing a project takes seconds, once. |
-| A commit of 1 to 5 files, the first 100 | 4.67 ms (2.56 to 14, n=100) | 4.7 to 27 ms | A commit costs about as much as writing the files. |
-| A commit of 1 to 5 files, the last 100 | 4.06 ms (2.10 to 8.89, n=100) | 4.1 to 11 ms | History does not slow commits: the 1,000th costs what the first did. |
-| A commit of 1 to 5 files, all 1,000 | 5.17 ms (2.07 to 26, n=1000) | 5.2 to 14 ms | About 200 commits a second from one writer. |
-| Read a small file by path at the tip | 0.22 ms (0.19 to 0.87, n=50) | 0.22 to 0.66 ms | Reads cost what a local file read costs. |
-| Read a small file by path, 500 commits back | 0.19 ms (0.17 to 0.36, n=50) | 0.19 to 0.40 ms | An old commit reads as fast as the tip, given its id. |
-| Read the 4 MiB file at the tip | 11 ms (8.43 to 16, n=10) | 11 to 79 ms | Large files cost their size: about 360 MiB/s. |
-| List a directory of 20 files | 0.21 ms (0.18 to 0.64, n=50) | 0.21 to 0.50 ms | Browsing is free. |
-| List the root | 0.09 ms (0.09 to 0.21, n=50) | 0.09 to 0.23 ms | |
-| `stat` a file | 0.24 ms (0.21 to 0.44, n=50) | 0.24 to 0.58 ms | Checking a file's size or id is as cheap as listing. |
-| `log` of 50 commits | 1.61 ms (1.42 to 2.31, n=20) | 1.6 to 5.3 ms | Recent history is cheap. |
-| `log` of 50 commits, offset 500 | 16 ms (13 to 23, n=20) | 16 to 149 ms | Paging back costs every commit skipped: bad, see below. |
-| `diff` of the tip and 100 commits back (241 paths) | 23 ms (17 to 36, n=20) | 23 to 161 ms | It grows with the directories that changed, not with the tree. |
-| `Db.ancestors` of the tip (1,001 ids, one query) | 1.79 ms (1.59 to 4.50, n=20) | 1.8 to 3.2 ms | Not on a workspace's path; see below. |
-| Fork: clone the 37.3 MiB file with `cp -c` | 5.04 ms (3.35 to 8.15, n=5) | 4.2 to 92 ms | A fork is a clone of the file: nothing is copied until written. |
-| Fork: copy the file with `copyFileSync` | 58 ms (48 to 78, n=5) | 58 to 175 ms | Node copies every byte on macOS: grows with the database. |
-| Fork: the first commit on the fork | 33 ms (17 to 36, n=5) | 33 to 78 ms | The fork's first write pays for the copy-on-write. |
-| Fork: the next commit on the original | 5.76 ms (5.07 to 16, n=5) | 5.8 to 15 ms | The original is not slowed by being forked. |
-| The database file at the end | 37.3 MiB, 0 pages free | | 1,006 commits' 21,197 objects: 95 MiB, 29.5 MiB compressed. |
-| gc after deleting a branch of 100 commits | 256 ms, 1,094 objects deleted | 256 to 2,418 ms | Throwing away a failed attempt is cheap, but see below for the file. |
-| The file before and after that gc | 38.3 MiB, then 38.4 MiB, 257 pages free | | gc frees pages inside the file; the file does not shrink. |
-| SQLite's `VACUUM` after it (outside the store) | 299 ms, 37.2 MiB | 299 to 2,021 ms | The host shrinks the file when it wants the space back. |
-| A commit of 60,000 files under Artifacts' limits | accepted, 3,652 ms, 60,102 objects | 3.6 to 16 s | A push of these objects would be refused at 50,000: see below. |
-| Peak RSS of the process | 507 MiB after the first tree, 579 MiB at the end | 494 to 634 MiB | The benchmark holds its 79 MiB tree throughout; see below. |
+| Commit a first tree of 10,000 files | 1,432 ms (1,245 to 1,686, n=3) | 1.40 to 1.62 s | Importing a project takes about a second and a half, once. |
+| A commit of 1 to 5 files, the first 100 | 4.20 ms (2.08 to 24, n=100) | 3.5 to 4.2 ms | |
+| A commit of 1 to 5 files, the last 100 | 3.79 ms (1.92 to 14, n=100) | 3.8 to 4.5 ms | Over these 1,000 commits the cost did not grow; an ordinary commit reads no history. |
+| A commit of 1 to 5 files, all 1,000 | 4.11 ms (1.92 to 28, n=1000) | 3.7 to 4.1 ms | About 240 commits a second from one writer. |
+| Read a small file by path at the tip | 0.22 ms (0.18 to 0.96, n=50) | 0.22 to 0.23 ms | Thousands of reads a second. |
+| Read a small file by path, 500 commits back | 0.20 ms (0.17 to 0.37, n=50) | 0.20 to 0.21 ms | An old commit reads as fast as the tip, given its id. |
+| Read the 4 MiB file at the tip | 10 ms (7.68 to 20, n=10) | 9.5 to 12 ms | About 400 MiB/s. |
+| List a directory of 20 files | 0.19 ms (0.16 to 0.53, n=50) | 0.19 ms | About 0.2 ms a directory. |
+| List the root | 0.08 ms (0.07 to 0.18, n=50) | 0.08 ms | |
+| `stat` a file | 0.19 ms (0.17 to 0.44, n=50) | 0.19 to 0.21 ms | As cheap as a listing. |
+| `log` of 50 commits | 1.21 ms (1.12 to 1.59, n=20) | 1.19 to 1.25 ms | Recent history is cheap. |
+| `log` of 50 commits, offset 500 | 15 ms (13 to 22, n=20) | 14 to 17 ms | Paging back costs every commit skipped: see below. |
+| `diff` of the tip and 100 commits back (294 paths) | 22 ms (20 to 28, n=20) | 22 to 24 ms | It skips subtrees that did not change and reads every entry of each directory that did. |
+| `Db.ancestors` of the tip (1,001 ids, one query) | 1.46 ms (1.40 to 1.72, n=20) | 1.4 to 1.9 ms | Not on a workspace's path; see below. |
+| Fork: clone the 38.5 MiB file with `cp -c` | 3.66 ms (3.04 to 4.18, n=5) | 3.7 to 5.3 ms | Mostly the cost of starting `cp`: the next row. |
+| Fork: `cp -c` of an empty file | 3.78 ms (3.65 to 4.15, n=5) | 3.8 to 6.3 ms | Starting `/bin/cp`, with nothing to clone. |
+| Fork: copy the file with `copyFileSync` | 44 ms (32 to 174, n=5) | 42 to 60 ms | Node copies every byte on macOS: grows with the database. |
+| Fork: `VACUUM INTO` a new file | 107 ms (78 to 136, n=5) | 107 to 179 ms | The safe copy in any journal mode (what the example does): it rewrites the database. |
+| Fork: the first commit on the clone | 25 ms (18 to 45, n=5) | 25 to 28 ms | The clone's first write pays for its copy-on-write. |
+| Fork: the next commit on the original, after each fork | 5.73 ms (3.28 to 7.14, n=5) | 5.7 to 9.2 ms | |
+| The database file at the end | 38.5 MiB, 0 pages free | the same | 1,006 commits' 22,669 objects: 97.7 MiB, 30.5 MiB compressed. |
+| gc after deleting a branch of 100 commits | 312 ms (n=1), 1,291 objects deleted | 275 to 447 ms | Throwing away a failed attempt costs a fraction of a second. |
+| The file before and after that gc | 39.7 MiB, then 39.8 MiB, 309 pages free | the same | gc frees pages inside the file; the file does not shrink. |
+| SQLite's `VACUUM` after it (outside the store) | 325 ms (n=1), 38.4 MiB | 325 to 463 ms | The host shrinks the file when it wants the space back. |
+| A commit of 60,000 files under Artifacts' limits, in its own process | accepted, 3,139 ms (n=1), 60,102 objects | 3.1 to 4.1 s | A push of these objects would be refused at 50,000: see below. |
+| That process's peak RSS | 111 MiB before the commit, 368 MiB after | 344 to 381 MiB after | |
+| Peak RSS of the benchmark's own process | 164 MiB holding the first tree, before any commit; 511 MiB after the first trees; 513 MiB at the end | 513 to 567 MiB at the end | The benchmark keeps its 79 MiB tree to the end; see below for the commit's share. |
 
-What the weak figures come from (measured with a CPU profile and by counting the statements each call runs, through `spied` from `test/sqlite.ts`, in scripts not kept):
+What the weak figures come from, measured with a CPU profile and by counting the statements each call runs (through `spied` from `test/sqlite.ts`, in scripts not kept). These probes used their own trees and changes, not the benchmark's workload:
 
 - **The first tree: one statement pair for each object.** Committing 10,000 files ran 21,172 statements, 21,107 of them single-row `INSERT`s: `writeCommit` (`commit.ts`) stores each blob and tree with its own `putObject`, which runs `Tx.putObjects` with one row (a quarantine insert, then an object insert), though `putObjects` takes 200 rows a statement. In a profile of 10,000 files of 4.5 KiB (842 ms), SQLite running statements took 199 ms, preparing them 115 ms (the adapter prepares every statement anew), the addon's native code about 50 ms, and V8's garbage collection 48 ms. I would collect a commit's new blobs and trees and write them through `putObjects` in batches, as a push does, and cache prepared statements in the adapter.
-- **Peak memory during the first tree: about three times its size.** A commit of an 80 MiB tree raised a process from 104 to 345 MiB of RSS. When the commit returned, `process.memoryUsage().arrayBuffers` was 119 MiB, and a tick later 0: the extra was each blob's `Buffer` copy and its compressed body, garbage that V8 freed only after the commit. With `node:sqlite` every call is synchronous, so the transaction never yields to let a collection run. The live data is the input itself. Writing in batches, as above, would let each batch's buffers die before the next.
-- **A small commit: about 40 statements and a sync.** A commit of 2 files ran 40 statements (19 inserts: two for each new blob, tree and commit; 7 object reads; 6 lookups for the check). In a profile of 300 such commits (4 ms each), statements took 1.4 ms each, `BEGIN` and `COMMIT` 1.1 ms (the commit's write to disk), and preparing 0.3 ms. Nothing in it grows with history.
+- **Peak memory during the first tree: about three times its size.** A commit of an 80 MiB tree raised a process from 104 to 345 MiB of RSS. When the commit returned, `process.memoryUsage().arrayBuffers` was 119 MiB, and after a timer tick and a forced collection, 0. That much is measured. The likely reading: most of it was each blob's `Buffer` copy and its compressed body, which nothing held after the commit. Whether writing in batches would let them be freed sooner is untested.
+- **A small commit: about 40 statements and a sync.** A commit of 2 files ran 40 statements (19 inserts: two for each new blob, tree and commit; 7 object reads; 6 lookups for the check). In a profile of 300 such commits (4 ms each), running statements took 1.4 ms of each commit, `BEGIN` and `COMMIT` 1.1 ms (the commit's write to disk), and preparing 0.3 ms. An ordinary commit reads its branch's tip and the trees on the changed paths, never older history.
 - **`log` with an offset: one query for each commit skipped.** `log` (`history.ts`) walks first parents and reads and inflates every commit it skips: 50 commits at offset 500 ran 552 queries. The `parents` index could skip them in one recursive query, as `Db.ancestors` does, but it does not record which parent is first (its key is `(oid, parent)`), so it would need the parent's position.
-- **`Db.ancestors`: the whole history in one result.** It is not on a workspace's path: only a fetch's selection calls it (`format/selected.ts`), which splits the result into pages after the query has returned all of it. Its only bound is the meter: 100 bytes charged an id, so up to about 43 million ids under a fetch's 4 GiB. Over 1,001 commits it cost 1.8 ms. I would bound the query by the walk's own budget, or read it in rounds of levels, so a long history is never held in one result.
-- **`diff`: one query for each tree that differs.** 241 paths 100 commits apart ran 209 queries. It is fine at this size and grows with what changed.
+- **`Db.ancestors`: the whole history in one result.** It is not on a workspace's path: only a fetch's selection calls it (`format/selected.ts`), which splits the result into pages after the query has returned all of it. Its `LIMIT` comes from the meter: 100 bytes charged an id, so up to about 43 million ids under a fetch's 4 GiB. Over 1,001 commits it cost 1.5 ms. I would bound the query by the walk's own budget, or read it in rounds of levels, so a long history is never held in one result.
+- **`diff`: one query for each tree that differs.** 241 paths 100 commits apart (an earlier workload) ran 209 queries. `diffTrees` skips subtrees whose ids match and reads every entry of each directory whose id differs, so a one-file change in a wide directory costs that directory's width.
 - **The 4 MiB read.** The query returns the compressed body as hex (RivetKit returns a BLOB as an array of numbers, "Storage" in design.md), so the bytes cross twice their size and are decoded before they are inflated.
-- **The fork's first commit.** A new connection on the same file is not slower (3.1 ms against 3.2 ms, measured once); the first commit on a cloned file is (13.5 ms, then 4.3 ms). APFS gives the clone its own blocks as they are written, and the new file's pages are not yet in the cache. That is the shape of Rivet's fork too: the cost moves to the first touch. Node's `copyFileSync` with `COPYFILE_FICLONE` copies every byte on macOS (libuv clones only on Linux; `COPYFILE_FICLONE_FORCE` fails with `ENOSYS`), so the benchmark clones with `cp -c`.
-- **gc does not give space back.** It deleted 1,094 objects and left 257 free pages (1 MiB) inside a file that grew by 0.1 MiB. Later writes reuse those pages. Only `VACUUM` shrinks the file, and it rewrites the whole database (0.3 s here). I would leave that to the host, or create the database with `auto_vacuum = INCREMENTAL` and have gc run `incremental_vacuum`.
-- **`commit` counts no objects.** `checkCommit` (`commit.ts`) charges a commit's bytes against `maxPushBytes` and each file against `maxFileBytes`, but never compares the number of new objects with `maxObjects`. Under Artifacts' limits, a commit of 60,000 one-line files was accepted (60,102 objects, 3.6 s), where a push of the same objects is refused at 50,000. I would count the blobs and trees `editTree` writes against `maxObjects`.
+- **The fork.** `cp -c` of 38.5 MiB took about what `cp -c` of an empty file did, so the clone itself costs little next to starting the process. A new connection on the same file is not slower (3.1 ms against 3.2 ms, measured once); the first commit on a cloned file is. APFS gives the clone its own blocks as they are written, and the new file's pages are not yet in the cache. That is the shape of Rivet's fork too: the cost moves to the first touch. Node's `copyFileSync` with `COPYFILE_FICLONE` copies every byte on macOS (libuv clones only on Linux; `COPYFILE_FICLONE_FORCE` fails with `ENOSYS`). A copy of the file alone is a fork only in rollback-journal mode: in WAL mode, committed pages not yet checkpointed are in the `-wal` file and the copy loses them. `VACUUM INTO` is safe in either mode, at the cost of rewriting the database.
+- **gc does not give space back.** It deleted 1,291 objects and left 309 free pages (1.2 MiB) inside a file that grew by 0.1 MiB. Later writes reuse those pages. Only `VACUUM` shrinks the file, and it rewrites the whole database. I would leave that to the host, or create the database with `auto_vacuum = INCREMENTAL` and have gc run `incremental_vacuum`.
+- **`commit` counts no objects.** `checkCommit` (`commit.ts`) charges a commit's bytes against `maxPushBytes` and each file against `maxFileBytes`, but never compares the number of new objects with `maxObjects`. Under Artifacts' limits, a commit of 60,000 one-line files was accepted (60,102 objects), where a push of the same objects is refused at 50,000. I would count the blobs and trees `editTree` writes against `maxObjects`.
 
 What using the API this way showed missing or awkward (not changed here):
 
 - With the default limits (`unlimited`), a commit of a 70 MiB file is accepted, but `read` and `readBlob` refuse it ("the request inflates to over 64 MiB"): nothing can read the file back through the file API.
-- A commit's time is always the time of the call, so the same changes never give the same id. The example's test has to blank the ids out.
+- A commit's time is the time of the call in whole seconds, so the same changes give different ids in different seconds, and the same id within one. The example's test blanks the ids out.
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 

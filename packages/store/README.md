@@ -1,7 +1,7 @@
 # grove-store
 
-grove-store is a file store with history that lives in one SQL database.
-You write files and commit them to branches, read any file at any commit, list the log, see what changed between two commits, and fork the whole store by copying its database.
+grove-store is a file store with history that lives in one SQLite database.
+You write files and commit them to branches, read files back at any commit (within the read limits below), list the log, see what changed between two commits, and fork the whole store by taking a consistent copy of its database.
 It keeps everything in git's own formats and hashes, so a git client can also clone from it and push to it.
 
 ## Example
@@ -13,11 +13,11 @@ scripts/build-addon.sh
 npx tsx examples/workspace/workspace.ts
 ```
 
-It makes a workspace, commits files, reads one back, changes it, prints the log and a diff, races two writers on one branch (one lands, the other gets a `ConflictError` and retries on the new tip), then forks the workspace by copying the file and shows the two copies diverge.
+It makes a workspace, commits files, reads one back, changes it, prints the log and a diff, races two writers that both name the same `expect` (one lands, the other gets a `ConflictError` and retries on the new tip), then forks the workspace with SQLite's `VACUUM INTO` and shows the two copies diverge.
 In short:
 
 ```ts
-const ws = new Repository(sqliteFile("workspace.db"));
+const ws = new Repository(sqliteFile("workspace.db").sql);
 
 await ws.init({ defaultBranch: "main" });
 
@@ -29,7 +29,7 @@ await ws.log("main");
 await ws.diff(first.commit, second.commit);
 ```
 
-`sqliteFile` is the 40-line adapter in [`examples/workspace/sqlite.ts`](../../examples/workspace/sqlite.ts). A test runs the example and checks its whole output (`test/workspace-example.test.ts`).
+`sqliteFile` is the 49-line adapter in [`examples/workspace/sqlite.ts`](../../examples/workspace/sqlite.ts). A test runs the example and checks its whole output (`test/workspace-example.test.ts`).
 
 ## API
 
@@ -37,27 +37,27 @@ Everything is a method of `Repository` unless it says otherwise. A `ref` is a br
 
 | Group | Call | What it does |
 |---|---|---|
-| files | `commit({ branch?, expect?, changes, message, author? })` | Writes `changes` (path to text, bytes, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` (a commit id, or `null` for a new branch) it lands only if the branch is still there; otherwise it throws `ConflictError`. Returns the commit id and the ref change. |
+| files | `commit({ branch?, expect?, changes, message, author? })` | Writes `changes` (path to text, bytes, or `null` to delete) as one new commit on `branch` (the default branch if left out). With `expect` it lands only if the branch's tip is still that commit id (`null`: only if the branch does not exist yet); otherwise it throws `ConflictError`. Without `expect` it lands on whatever the tip is when its transaction runs, so it can build on, and overwrite, a commit its caller never saw. Returns the commit id and the ref change. |
 | files | `read(ref, path)` | The file's bytes, or `null` if there is no file there. |
 | files | `stat(ref, path)` | `{ mode, oid, size }` of a file or directory, or `null`. |
 | files | `list(ref, path)` | The entries of a directory (`""` is the root); `[]` if it is not one. |
 | files | `filePaths(ref, dir?)` | Every file path under a directory. |
 | files | `readBlob(oid)`, `readTree(oid)`, `typeOf(oid)` | Objects by id. |
 | refs | `refs()` | Every ref and the id it points at. |
-| refs | `resolve(ref)` | The commit id a ref names, or `null`. |
+| refs | `resolve(ref)` | The id a ref names, through any annotated tags, or `null`: a commit for a branch, any object for a tag. Given an id, it returns it only if it is a commit. |
 | refs | `updateRefs(moves)` | Creates, moves and deletes refs. Each move names where the ref must be now (`expect`) and lands or is refused on its own. |
 | refs | `validRefName`, `fullRef` | Functions: is a name a valid ref; `main` to `refs/heads/main`. |
 | history | `log(ref, { limit?, offset? })` | Commits along first parents, newest first: 20 by default, at most 1,000. |
 | history | `diff(from, to)` | Which paths were added, deleted or modified between two commits. It names paths; it does not compare lines. |
 | history | `readCommit(oid)`, `hasFirstParent(ref, oid, limit)` | A commit by id; whether a commit is on a ref's first-parent line within `limit` steps. |
-| git transport | `gitHttp(repo, request, access)` | Function: answers a git smart HTTP `Request` (clone, fetch, push) with a `Response`. |
+| git transport | `gitHttp(repo, request, access)` | Function: answers a git smart HTTP `Request` (clone, fetch, push) with `{ response, push? }`, the `Response` and, for a push, its result. |
 | git transport | `receive`, `send`, `have`, `peel`, `peelMany` | The pieces `gitHttp` uses: store a pushed pack and move refs; build a pack for a fetch. |
 | git transport | `bundle()`, `unbundle(stream)` | Write the whole repository as a git bundle; read one into a repository that has none of its refs. |
 | upkeep | `init({ defaultBranch, readOnly? })`, `migrate()` | Create the tables and settings (safe to call again); bring an older database's tables up to date. |
 | upkeep | `settings()`, `seal({ readOnly, defaultBranchOnly })` | Read the settings; make the repository read-only, drop every ref but the default branch, or both. |
 | upkeep | `needsGc()`, `gc(waitMs?)` | Whether a ref that moved or was deleted, or a write that failed, may have left objects to collect; collect them. |
 | upkeep | `metrics()`, `clear()` | Count objects and bytes; empty the repository for good. |
-| upkeep | `Admission`, `minBudget`, `worstCase` | A memory budget shared by the repositories of one process. |
+| upkeep | `Admission`, `minBudget`, `worstCase` | A class and two functions: a memory budget shared by the repositories of one process. |
 
 Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved), `InputError` (a bad argument), `LimitError` and `BusyError` (over a limit, or the budget is full), `NotFoundError` (no commit at a ref `diff` was given), `ReadOnlyError`.
 
@@ -69,21 +69,26 @@ Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved)
 2. Every ref move is compare-and-set.
 3. A crash leaves a repository that is correct as it is, or that the next start cleans up.
 4. gc never deletes an object a ref reaches, or that a request under way needs.
-5. Work done for untrusted input is bounded.
+5. Work done for untrusted input is bounded, by the budgets under Limits.
 
 ## What it needs from its host
 
-- **A `Sql`** ([`src/sql.ts`](src/sql.ts)): `execute(sql, ...params)` returns rows as objects keyed by column; `transaction(fn)` runs `fn` with a handle whose statements apply all together or not at all. Transactions run one at a time, and a statement outside one waits for the open one to finish. Parameters include `Uint8Array`. The store creates its own tables.
+- **A `Sql` that speaks SQLite** ([`src/sql.ts`](src/sql.ts)). The store's statements use SQLite's dialect: `WITHOUT ROWID` tables, `INSERT OR IGNORE` and `INSERT OR REPLACE`, `ON CONFLICT ... DO UPDATE`, `json_each`, `sqlite_master`, `hex()` and `substr()` on BLOBs, the two-argument scalar `max()`, `WITH RECURSIVE`, and `SELECT column1 FROM (VALUES ...)`. The store creates its own tables.
+- **What the `Sql` must do.** `execute(sql, ...params)` returns rows as objects keyed by column, with integers as JavaScript numbers, not `bigint`. Parameters include `Uint8Array`. `transaction(fn)` runs `fn` with a handle whose statements apply all together or not at all. Transactions run one at a time. A statement outside one waits for the open one to finish, runs on its own, and is seen in the order the caller awaits it.
 - **One `Repository` per database at a time.** Its lock, which keeps gc away from reads and writes, lives in memory.
 - **The Rust addon** (`grove-format-napi`), built with `scripts/build-addon.sh`. A start without it fails at once.
-- **A fork is the host's.** The store has no fork call: a fork is a copy of the database taken while no transaction is open, and a new `Repository` on the copy. With SQLite that is a copy of the file. On Rivet a repository is one actor, and a fork is the actor's copy-on-write fork, so nothing is copied at the time of the fork ([grove-rivet](../rivet/src/registry.ts)).
+- **A fork is the host's.** The store has no fork call: a fork is a consistent copy of the database and a new `Repository` on the copy. With SQLite, `VACUUM INTO` gives one in any journal mode (the example uses it); a copy of the file alone is safe only in rollback-journal mode with no transaction open, or in WAL mode after `PRAGMA wal_checkpoint(TRUNCATE)` with nothing writing until the copy ends, since committed pages not yet checkpointed are in the `-wal` file. On Rivet a repository is one actor, and a fork is the actor's copy-on-write fork, so nothing is copied at the time of the fork ([grove-rivet](../rivet/src/registry.ts)).
 
 ## Limits
 
-- By default (`unlimited`) a commit and a file have no size limit. A host sets `limits` (`maxPushBytes`, `maxObjects`, `maxFileBytes`, `maxRefBytes`) in `RepositoryOptions`; grove's Artifacts layer uses 64 MiB, 50,000 objects and 32 MiB a file. `maxObjects` applies to pushes, not to `commit`.
-- One call reads at most 1 GiB and 262,144 items (tree entries, commits, ids); `read` and `readBlob` return at most 64 MiB, so a larger file can be committed but not read back through them.
-- A path and a ref name are at most 4,096 bytes. A path has no empty, `.` or `..` part, no NUL, and no part git would take for `.git`.
-- A commit's author is also its committer, its time is the time of the call in UTC, and the default author is `grove <grove@localhost>`.
+- **Set by the host.** The `limits` of `RepositoryOptions` (`maxPushBytes`, `maxObjects`, `maxFileBytes`, `maxRefBytes`) default to `unlimited`, every one Infinity, so by default a commit, a file, a push and its ref commands have no size limit of their own. grove's Artifacts layer passes 64 MiB, 50,000 objects, 32 MiB a file and 1 MiB of ref commands. `maxObjects` applies to pushes, not to `commit`.
+- **Always on: each call's budget** ([`src/meter.ts`](src/meter.ts), [`src/limits.ts`](src/limits.ts)).
+  - `read`, `readBlob`, `readTree` and `readCommit`: 64 MiB read and inflated. `read` charges the commit and every tree on the path as well as the file, so the most a file can be is 64 MiB less what that commit and those trees take; a larger file can be committed but not read back.
+  - `commit`, `updateRefs`, `refs`, `resolve`, `stat`, `list`, `filePaths`, `log`, `diff` and the other calls: 1 GiB and 262,144 items (tree entries, commits, ids). A commit's check also holds at most 64 MiB of walk state. `log` returns at most 1,000 commits whose text comes to at most 64 MiB of characters.
+  - A push (`receive`, `unbundle`): 1 GiB and 262,144 items. A fetch (`send`, `have`, `bundle`): 4 GiB, 1,048,576 items, and 256 MiB of commits and tags searched.
+  - `gc` and `seal` hold at most 256 MiB of walk state and 256 MiB of pending changes; `migrate` and `clear` are not metered.
+- **Paths and names.** A path and a ref name are at most 4,096 bytes. A path that `commit` writes has no empty, `.` or `..` part, no NUL, and no part git would take for `.git`. A read splits its path at `/`, ignores empty parts, and looks each part up by name, so `a//b` reads `a/b`.
+- A commit's author is also its committer, its time is the time of the call in whole seconds, UTC, and the default author is `grove <grove@localhost>`.
 - gc frees pages inside the database; the file does not shrink until the host runs SQLite's `VACUUM`.
 - Every limit and its reason: [docs/design.md](../../docs/design.md#limits). Measurements of the store used as a workspace: [docs/perf.md](../../docs/perf.md).
 
