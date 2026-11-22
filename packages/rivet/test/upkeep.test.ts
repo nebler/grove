@@ -49,34 +49,45 @@ function assertCollected(outcome: GcOutcome) {
   assert.deepEqual(counts, { reachable: 3, deleted: 3 });
 }
 
-it("both actors schedule collection when a file commit leaves objects in quarantine", async () => {
-  const admission = new Admission(2 ** 30);
-  const repoActions = repoActor(admission).config.actions;
-  const appActions = appActor(admission).config.actions;
+for (const schedulerFails of [false, true]) {
+  const title = schedulerFails
+    ? "both actors preserve a refused commit when scheduling collection also fails"
+    : "both actors schedule collection when a file commit leaves objects in quarantine";
 
-  assert.ok(repoActions && appActions);
+  it(title, async () => {
+    const admission = new Admission(2 ** 30);
+    const repoActions = repoActor(admission).config.actions;
+    const appActions = appActor(admission).config.actions;
 
-  const repoCommit = repoActions.commit;
-  const appCommit = appActions.commit;
+    assert.ok(repoActions && appActions);
 
-  for (const commit of [repoCommit, appCommit]) {
-    const db = memorySql();
-    const repo = new Repository(db);
-    const { context, alarms } = upkeep();
-    const ctx = { ...context, key: ["test"], db, vars: { repo, pauseArmed: false } };
+    const repoCommit = repoActions.commit;
+    const appCommit = appActions.commit;
 
-    await repo.init({ defaultBranch: "main" });
+    for (const commit of [repoCommit, appCommit]) {
+      const db = memorySql();
+      const repo = new Repository(db);
+      const { context, alarms } = upkeep();
 
-    const input = { changes: { ".gitmodules": '[submodule "../../x"]\npath = x\nurl = https://x/y\n' }, bytes: {}, message: "refused" };
+      const schedule = schedulerFails
+        ? { ...context.schedule, after: () => Promise.reject(new Error("scheduler unavailable")) }
+        : context.schedule;
 
-    // SAFETY: the fake supplies every context field either commit action reads.
-    const fake = ctx as typeof ctx & Parameters<typeof repoCommit>[0] & Parameters<typeof appCommit>[0];
+      const ctx = { ...context, schedule, key: ["test"], db, vars: { repo, pauseArmed: false } };
 
-    await assert.rejects(commit(fake, input), /commit refused/);
-    assert.equal(await repo.needsGc(), true);
-    assert.deepEqual([...alarms.values()].map(({ action }) => action), ["gc"]);
-  }
-});
+      await repo.init({ defaultBranch: "main" });
+
+      const input = { changes: { ".gitmodules": '[submodule "../../x"]\npath = x\nurl = https://x/y\n' }, bytes: {}, message: "refused" };
+
+      // SAFETY: the fake supplies every context field either commit action reads.
+      const fake = ctx as typeof ctx & Parameters<typeof repoCommit>[0] & Parameters<typeof appCommit>[0];
+
+      await assert.rejects(commit(fake, input), /commit refused/);
+      assert.equal(await repo.needsGc(), true);
+      assert.deepEqual([...alarms.values()].map(({ action }) => action), schedulerFails ? [] : ["gc"]);
+    }
+  });
+}
 
 it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {
   const { repo } = await repoNeedingGc();

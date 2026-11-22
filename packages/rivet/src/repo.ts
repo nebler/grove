@@ -12,7 +12,7 @@ import { actorLog } from "./log.js";
 import type { Registry } from "./registry.js";
 import { checkPageCache } from "./sqlite-settings.js";
 import { pauseHooks, testHooksOn } from "./test-hooks.js";
-import { GC_SOON_MS, type UpkeepCtx, announce, gcIfNeeded, runGc } from "./upkeep.js";
+import { GC_SOON_MS, type UpkeepCtx, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
 
 export interface RepoInput {
   defaultBranch: string;
@@ -154,7 +154,7 @@ async function handleGitHttpRequest(
 
     return response;
   } finally {
-    if (pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c, repo);
+    if (pathname.endsWith("/git-receive-pack")) await gcAfterWrite(c, repo, actorLog(c.key));
   }
 }
 
@@ -219,7 +219,7 @@ export function repoActor(admission: Admission) {
 
           return result;
         } finally {
-          await gcIfNeeded(c, repo);
+          await gcAfterWrite(c, repo, actorLog(c.key));
         }
       }),
       updateRefs: (c, moves: RefMove[]) => action(async () => {

@@ -5,7 +5,7 @@ import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { actorLog } from "./log.js";
-import { GC_SOON_MS, announce, gcIfNeeded, runGc } from "./upkeep.js";
+import { GC_SOON_MS, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
 
 export const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
 
@@ -78,7 +78,7 @@ export function appActor(admission: Admission) {
 
           return result;
         } finally {
-          await gcIfNeeded(c, repo);
+          await gcAfterWrite(c, repo, actorLog(["app", ...c.key]));
         }
       }),
       updateRefs: (c, moves: RefMove[]) => runStoreAction(async () => {
