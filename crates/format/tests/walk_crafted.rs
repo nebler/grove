@@ -136,7 +136,7 @@ fn over_everything_a_commit_names_its_tree_then_its_parents() {
 }
 
 #[test]
-fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule_to_meet() {
+fn a_tree_names_its_directories_to_ask_for_and_meets_blobs_except_canonical_gitlinks() {
     let mut reach = walk(Scope::Everything, &[], T);
     let odd = |n| ObjectId([n; 20]);
     let body = tree(&[
@@ -158,7 +158,7 @@ fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule
     finish(&mut reach, &[A, B]);
     assert_eq!(
         reached(&reach, &[C, D, E, odd(3), odd(1), odd(4), odd(5), odd(2)]),
-        [true, true, true, true, false, false, false, true]
+        [true, true, true, true, false, true, true, true]
     );
 }
 
