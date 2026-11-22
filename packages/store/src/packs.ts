@@ -1,4 +1,4 @@
-import { CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS } from "./limits.js";
+import { CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import type { ObjectType } from "./format/objects.js";
@@ -25,14 +25,13 @@ export interface NewEntry {
   base: string | null;
 }
 
-export class Chunks {
+class Lru {
   readonly #held = new Map<string, Buffer>();
   #bytes = 0;
 
-  constructor(readonly maxBytes = CHUNK_CACHE_BYTES) {}
+  constructor(readonly maxBytes: number) {}
 
-  get(pack: number, seq: number): Buffer | undefined {
-    const key = `${pack}:${seq}`;
+  get(key: string): Buffer | undefined {
     const z = this.#held.get(key);
 
     if (z) {
@@ -43,9 +42,7 @@ export class Chunks {
     return z;
   }
 
-  put(pack: number, seq: number, z: Buffer) {
-    const key = `${pack}:${seq}`;
-
+  put(key: string, z: Buffer) {
     if (this.#held.has(key) || z.length > this.maxBytes) return;
 
     this.#held.set(key, z);
@@ -58,6 +55,11 @@ export class Chunks {
       this.#bytes -= held.length;
     }
   }
+}
+
+export class PackCache {
+  readonly chunks = new Lru(CHUNK_CACHE_BYTES);
+  readonly objects = new Lru(OBJECT_CACHE_BYTES);
 }
 
 export async function newPack(d: Db, pack: Buffer): Promise<number> {
@@ -162,12 +164,12 @@ type BaseRow = { oid: string; pack: number | null; at: number | null; len: numbe
 export class PackReader {
   readonly #sql: Sql;
   readonly #meter: Meter;
-  readonly #chunks: Chunks;
+  readonly #cache: PackCache;
 
-  constructor(sql: Sql, meter: Meter, chunks: Chunks) {
+  constructor(sql: Sql, meter: Meter, cache: PackCache) {
     this.#sql = sql;
     this.#meter = meter;
-    this.#chunks = chunks;
+    this.#cache = cache;
   }
 
   async entries(list: Packed[]): Promise<Buffer[]> {
@@ -217,7 +219,7 @@ export class PackReader {
 
       if (pack === undefined || seq === undefined) continue;
 
-      const z = this.#chunks.get(pack, seq);
+      const z = this.#cache.chunks.get(k);
 
       if (z) held.set(k, z);
       else if (missing.has(pack)) missing.get(pack)?.push(seq);
@@ -234,7 +236,7 @@ export class PackReader {
         const z = Buffer.from(r.hex, "hex");
 
         held.set(keyOf(pack, r.seq), z);
-        this.#chunks.put(pack, r.seq, z);
+        this.#cache.chunks.put(keyOf(pack, r.seq), z);
       }
     }
 
@@ -273,18 +275,30 @@ export class PackReader {
     const nodes = new Map<string, Node>();
     let frontier: string[] = [];
 
+    const cached = (k: string) => this.#cache.objects.get(k);
+
     for (const t of targets) {
       const k = keyOf(t.packed.pack, t.packed.at);
+      const data = cached(k);
 
-      if (!nodes.has(k)) frontier.push(k);
+      if (!nodes.has(k) && !data) frontier.push(k);
 
-      nodes.set(k, { packed: t.packed, size: t.size, waiting: 0, kept: true });
+      nodes.set(k, data ? { packed: t.packed, size: t.size, data, waiting: 0, kept: true } : { packed: t.packed, size: t.size, waiting: 0, kept: true });
     }
 
     while (frontier.length) {
       const level = frontier.map((k) => nodes.get(k) ?? missingNode(k));
       const read = await this.entries(level.map((n) => n.packed));
       const atBase = new Map<string, { pack: number; at: number }>();
+
+      const cachedBase = (k: string) => {
+        const data = cached(k);
+
+        if (data) nodes.set(k, { packed: { pack: 0, at: 0, len: 0, baseAt: null, base: null }, size: data.length, data, waiting: 0, kept: true });
+
+        return data !== undefined;
+      };
+
       const byId: { node: Node; base: string }[] = [];
 
       for (const [i, n] of level.entries()) {
@@ -302,7 +316,7 @@ export class PackReader {
 
       frontier = [];
 
-      for (const row of await this.#rowsAt([...atBase.values()])) {
+      for (const row of await this.#rowsAt([...atBase.values()].filter((a) => !cachedBase(keyOf(a.pack, a.at))))) {
         const k = keyOf(row.pack ?? 0, row.at ?? 0);
 
         if (nodes.has(k)) continue;
@@ -331,7 +345,7 @@ export class PackReader {
 
         node.base = keyOf(row.pack ?? 0, row.at ?? 0);
 
-        if (!nodes.has(node.base)) {
+        if (!nodes.has(node.base) && !cachedBase(node.base)) {
           nodes.set(node.base, { packed: packedOf(row), size: row.size, waiting: 0, kept: false });
           frontier.push(node.base);
         }
@@ -366,6 +380,7 @@ export class PackReader {
       if (!isDelta(head.code)) {
         this.#meter.charge("bytes", n.size);
         n.data = decompress(entry.subarray(head.payload), n.size);
+        this.#keep(k, n.data);
         continue;
       }
 
@@ -386,11 +401,16 @@ export class PackReader {
       if (data.length !== n.size) throw new Error(`the delta at ${n.packed.at} of pack ${n.packed.pack} makes ${data.length} bytes, not ${n.size}`);
 
       n.data = data;
+      this.#keep(k, data);
 
       if (--base.waiting === 0 && !base.kept) base.data = undefined;
     }
 
     return nodes.get(key)?.data ?? missingNode(key);
+  }
+
+  #keep(k: string, data: Buffer) {
+    if (data.length <= CACHED_OBJECT_BYTES && !k.startsWith("loose:")) this.#cache.objects.put(k, data);
   }
 
   async #rowsAt(at: { pack: number; at: number }[]): Promise<BaseRow[]> {

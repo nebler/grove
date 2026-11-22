@@ -4,7 +4,7 @@ import type { ObjectType, WalkBodyType } from "./format/objects.js";
 import { type PackEntry, type StoredDelta, type StoredObject, TYPE_NUM } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
-import { Chunks, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
+import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
 
@@ -50,10 +50,8 @@ type CandidateRow = {
   pack: number | null; at: number | null; baseAt: number | null; base: string | null; compressedHex: string | null;
 };
 
-const candidates = (types: string) => `SELECT oid, type, size, length(z) AS stored, oid IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank,
-    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base,
-    CASE WHEN ?1 AND type <> 'blob' AND length(z) <= ${INLINE_OBJECT_BYTES} AND max(length(z), size) <= ?2
-      AND (NOT ?3 OR oid IN (SELECT oid FROM quarantine)) THEN hex(z) END AS compressedHex
+const candidates = (types: string, inline: string) => `SELECT oid, type, size, length(z) AS stored, oid IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank,
+    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ${inline} THEN hex(z) END AS compressedHex
     FROM objects WHERE oid IN (SELECT value FROM json_each(?4))${types}
   UNION ALL
   SELECT lower(hex(l.oid)), l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN lower(hex(l.oid)) IN (SELECT oid FROM quarantine) ELSE 1 END,
@@ -61,8 +59,14 @@ const candidates = (types: string) => `SELECT oid, type, size, length(z) AS stor
     FROM located l JOIN packs p ON p.id = l.pack
     WHERE l.oid IN (SELECT unhex(value) FROM json_each(?4)) AND (p.state = 'live' OR (?3 AND (p.state = 'dead' OR p.id = ?5)))${types.replace("type", "l.type")}`;
 
-const CANDIDATES = candidates("");
-const COMMIT_AND_TAG_CANDIDATES = candidates(" AND type IN ('commit', 'tag')");
+const SMALL_WALK_BODY = `?1 AND type <> 'blob' AND length(z) <= ${INLINE_OBJECT_BYTES} AND max(length(z), size) <= ?2 AND (NOT ?3 OR oid IN (SELECT oid FROM quarantine))`;
+const CANDIDATES = candidates("", SMALL_WALK_BODY);
+const COMMIT_AND_TAG_CANDIDATES = candidates(" AND type IN ('commit', 'tag')", SMALL_WALK_BODY);
+
+const PACKED_BODY = `SELECT ?1 AS oid, l.type, l.size, l.len AS stored, CASE WHEN p.state = 'live' THEN ?1 IN (SELECT oid FROM quarantine) ELSE 1 END AS quarantined,
+    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END AS rank, l.pack, l.at, l.base_at AS baseAt, nullif(lower(hex(l.base)), '') AS base, NULL AS compressedHex
+    FROM located l JOIN packs p ON p.id = l.pack
+    WHERE l.oid = unhex(?1) AND (p.state = 'live' OR (?2 AND (p.state = 'dead' OR p.id = ?3)))`;
 
 const earlier = (a: CandidateRow, b: CandidateRow) =>
   a.rank !== b.rank ? a.rank < b.rank : (a.pack ?? 0) !== (b.pack ?? 0) ? (a.pack ?? 0) < (b.pack ?? 0) : (a.at ?? 0) < (b.at ?? 0);
@@ -118,18 +122,18 @@ function refPrefixRangeEnd(prefix: string): string {
 export class Db {
   readonly #sql: Sql;
   readonly meter: Meter;
-  readonly chunks: Chunks;
+  readonly cache: PackCache;
   readonly #packs: PackReader;
 
-  constructor(sql: Sql, meter: Meter, chunks = new Chunks()) {
+  constructor(sql: Sql, meter: Meter, cache = new PackCache()) {
     this.#sql = sql;
     this.meter = meter;
-    this.chunks = chunks;
-    this.#packs = new PackReader(sql, meter, chunks);
+    this.cache = cache;
+    this.#packs = new PackReader(sql, meter, cache);
   }
 
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
-    return this.#sql.transaction((tx) => fn(new Tx(tx, this.meter, this.chunks)));
+    return this.#sql.transaction((tx) => fn(new Tx(tx, this.meter, this.cache)));
   }
 
   async #candidates(oids: string[], visible: Visible, maxInlineBytes = 0, query = CANDIDATES): Promise<CandidateRow[]> {
@@ -150,12 +154,18 @@ export class Db {
   }
 
   async #body(oid: string, visible: Visible, published: boolean): Promise<GitObject | null> {
-    const loose = await this.#one(`SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS compressedHex FROM objects
-      WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, oid);
+    const [loose] = await this.#sql.execute<{ type: ObjectType; size: number; stored: number; compressedHex: string | null }>(
+      `SELECT type, size, length(z) AS stored, CASE WHEN max(length(z), size) <= ? THEN hex(z) END AS compressedHex FROM objects
+      WHERE oid = ?${published ? " AND oid NOT IN (SELECT oid FROM quarantine)" : ""}`, this.#sqlBytes(), oid);
 
-    if (loose) return loose;
+    if (loose) {
+      this.meter.charge("bytes", inflatedCost(loose));
 
-    const [found] = await this.#candidates([oid], visible);
+      return { type: loose.type, data: decompress(Buffer.from(loose.compressedHex ?? "", "hex"), loose.size) };
+    }
+
+    const own = visible === "stored" ? null : visible.check ?? null;
+    const [found] = canonical(await this.#sql.execute<CandidateRow>(PACKED_BODY, oid, Number(visible !== "stored"), own));
     const packed = found && !(published && found.quarantined) ? packedOf(found) : undefined;
 
     if (!found || !packed) return null;
@@ -271,16 +281,6 @@ export class Db {
       FROM objects WHERE oid IN (${marks(oids.length)})`, TAG_COMPRESSED_PREFIX_BYTES, ...oids);
 
     return new Map(rows.map(({ oid, compressedHex }) => [oid, compressedHex]));
-  }
-
-  async #one(query: string, oid: string): Promise<GitObject | null> {
-    const [r] = await this.#sql.execute<{ type: ObjectType; size: number; stored: number; compressedHex: string | null }>(query, this.#sqlBytes(), oid);
-
-    if (!r) return null;
-
-    this.meter.charge("bytes", inflatedCost(r));
-
-    return { type: r.type, data: decompress(Buffer.from(r.compressedHex ?? "", "hex"), r.size) };
   }
 
   lookUp(oids: string[]): Promise<Sized[]> {

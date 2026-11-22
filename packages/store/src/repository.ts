@@ -8,7 +8,7 @@ import { type ObjectType, type TreeEntry, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock } from "./lock.js";
-import { Chunks } from "./packs.js";
+import { PackCache } from "./packs.js";
 import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
@@ -88,7 +88,7 @@ export class Repository {
   readonly limits: Limits;
   readonly admission: Admission | undefined;
   readonly #lock = new Lock();
-  readonly #chunks = new Chunks();
+  readonly #cache = new PackCache();
   readonly #idleMs: number;
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
@@ -128,11 +128,11 @@ export class Repository {
   }
 
   #request<T>(meter: Meter, fn: (d: Db) => Promise<T>): Promise<T> {
-    return this.#shared(() => fn(new Db(this.#sql, meter, this.#chunks)));
+    return this.#shared(() => fn(new Db(this.#sql, meter, this.#cache)));
   }
 
   #unmetered(): Db {
-    return new Db(this.#sql, unmetered(), this.#chunks);
+    return new Db(this.#sql, unmetered(), this.#cache);
   }
 
   async #alone<T>(fn: () => Promise<T>): Promise<T> {
@@ -358,7 +358,7 @@ export class Repository {
       const release = await this.#lock.share();
 
       try {
-        const pack = await send(new Db(this.#sql, meter, this.#chunks), this.#log, want, common, opts);
+        const pack = await send(new Db(this.#sql, meter, this.#cache), this.#log, want, common, opts);
         const free = admit;
         const releaseStream = free ? () => { release(); free(); } : release;
 
@@ -381,7 +381,7 @@ export class Repository {
       const release = await this.#lock.share();
 
       try {
-        const d = new Db(this.#sql, fetchMeter(), this.#chunks);
+        const d = new Db(this.#sql, fetchMeter(), this.#cache);
         const refs = await d.refs();
         const head = bundleHead(refs);
         const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
