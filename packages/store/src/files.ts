@@ -189,6 +189,8 @@ export async function listTree(d: Db, oid: string): Promise<TreeEntry[]> {
 }
 
 export function validPath(path: string): boolean {
+  if (!path.isWellFormed()) return false;
+
   const parts = path.split("/");
 
   return parts.every((p) => p !== "" && p !== "." && p !== ".." && !p.includes("\0") && !isDotGit(Buffer.from(p, "utf8")));
