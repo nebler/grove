@@ -18,6 +18,14 @@ export function sqliteFile(path: string): SqliteFile {
     transaction: (fn) => fn(inTransaction),
   };
 
+  const rollBack = () => {
+    try {
+      db.exec("ROLLBACK");
+    } catch (e) {
+      if (!(e instanceof Error && e.message.includes("no transaction is active"))) throw e;
+    }
+  };
+
   const oneAtATime = <T>(step: () => Promise<T>): Promise<T> => {
     const done = queue.then(step);
 
@@ -38,7 +46,7 @@ export function sqliteFile(path: string): SqliteFile {
 
         return result;
       } catch (e) {
-        if (db.isTransaction) db.exec("ROLLBACK");
+        rollBack();
 
         throw e;
       }
