@@ -360,9 +360,9 @@ it("holds offsets only for objects used as bases in the pack", async (t) => {
 
     yield { ...first, isBase: withDelta };
 
-    for (const oid of wholeIds) yield { ...first, oid };
+    for (const oid of wholeIds) yield { ...first, oid, isBase: false };
 
-    if (withDelta) yield { oid: delta, base, size: 0, z: Buffer.alloc(0) };
+    if (withDelta) yield { oid: delta, base, size: 0, z: Buffer.alloc(0), isBase: false };
   }
 
   for await (const _chunk of packStream(4097, entries(false), true)) {}
@@ -377,8 +377,8 @@ it("holds offsets only for objects used as bases in the pack", async (t) => {
 it("streams the compressed body as the original buffer", async () => {
   const z = deflateSync(Buffer.from("hello"));
 
-  async function* entries(): AsyncGenerator<PackEntry> {
-    yield { oid: hashObject("blob", Buffer.from("hello")), type: "blob", size: 5, z };
+  async function* entries() {
+    yield { oid: hashObject("blob", Buffer.from("hello")), type: "blob" as const, size: 5, z, isBase: false };
   }
 
   const sections: Buffer[] = [];
