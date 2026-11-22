@@ -107,12 +107,19 @@ fn cases() -> Vec<Case> {
         let (include_tag, thin) = (r.byte() == 1, r.byte() == 1);
         let selected = r.ids();
         let known = r.ids();
-        let plan = (0..r.count())
+        let mut plan: Vec<_> = (0..r.count())
             .map(|_| Entry {
                 id: r.id(),
                 base: r.maybe_id(),
+                is_base: false,
             })
             .collect();
+        let bases: BTreeSet<_> = plan.iter().filter_map(|entry| entry.base).collect();
+
+        for entry in &mut plan {
+            entry.is_base = bases.contains(&entry.id);
+        }
+
         let deltas = r.count();
         let lookups = (0..r.count()).map(|_| (r.byte(), r.ids())).collect();
 

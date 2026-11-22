@@ -257,6 +257,23 @@ fn a_gitlink_names_nothing_to_send() {
 }
 
 #[test]
+fn a_zero_padded_gitlink_names_nothing_to_send() {
+    let mut store = Store::default();
+    let other = ObjectId([0x5e; 20]);
+    let tree = store.tree(&[("0160000", "sub", other)]);
+    assert_eq!(
+        grove_format::fsck::check(ObjectType::Tree, &store.objects[&tree].1),
+        Err(grove_format::fsck::FsckError::ZeroPaddedMode { offset: 0 })
+    );
+    let commit = store.commit(tree, &[], 1);
+
+    assert_eq!(
+        store.select(&[commit], &[], false).unwrap().selected,
+        [commit, tree]
+    );
+}
+
+#[test]
 fn a_tree_the_client_has_is_neither_sent_nor_read_again() {
     let mut store = Store::default();
     let s = store.blob("s");

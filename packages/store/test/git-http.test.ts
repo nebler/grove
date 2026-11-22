@@ -5,7 +5,7 @@ import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
-import { type Access, type GitHttpResult, gitHttp, uploadPack } from "../src/git-http.js";
+import { type Access, type GitHttpResult, byteView, gitHttp, uploadPack } from "../src/git-http.js";
 import { Meter } from "../src/meter.js";
 import { tooLargePush } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
@@ -50,6 +50,31 @@ async function answer(res: ServerResponse, { response }: GitHttpResult) {
 it("reports fractional and large push limits in MiB", () => {
   assert.deepEqual([tooLargePush([], 512 << 10).unpack, tooLargePush([], 2 ** 31).unpack],
     ["push is over the limit of 0.5 MiB", "push is over the limit of 2048 MiB"]);
+});
+
+it("only a complete version option selects protocol v2", async () => {
+  const repo = new Repository(memorySql());
+
+  await repo.init({ defaultBranch: "main" });
+
+  const advertised: boolean[] = [];
+
+  for (const header of ["version=20", "xversion=2", "version=0:version=2:version=20"]) {
+    const request = new Request("http://localhost/info/refs?service=git-upload-pack", { headers: { "git-protocol": header } });
+    const { response } = await gitHttp(repo, request, { read: true, write: false });
+
+    advertised.push((await response.text()).includes("000eversion 2\n"));
+  }
+
+  assert.deepEqual(advertised, [false, false, true]);
+});
+
+it("the response byte view shares the backing store and span of the buffer", () => {
+  const body = Buffer.from("beforePAYLOADafter").subarray(6, 13);
+  const view = byteView(body);
+
+  assert.equal(view.buffer, body.buffer);
+  assert.deepEqual([view.byteOffset, view.byteLength, Buffer.from(view).toString()], [body.byteOffset, 7, "PAYLOAD"]);
 });
 
 describe("gitHttp, with git as the client", () => {

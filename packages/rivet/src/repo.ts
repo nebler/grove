@@ -12,7 +12,7 @@ import { actorLog } from "./log.js";
 import type { Registry } from "./registry.js";
 import { checkPageCache } from "./sqlite-settings.js";
 import { pauseHooks, testHooksOn } from "./test-hooks.js";
-import { GC_SOON_MS, type UpkeepCtx, announce, gcIfNeeded, runGc } from "./upkeep.js";
+import { GC_SOON_MS, type UpkeepCtx, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
 
 export interface RepoInput {
   defaultBranch: string;
@@ -154,7 +154,7 @@ async function handleGitHttpRequest(
 
     return response;
   } finally {
-    if (pathname.endsWith("/git-receive-pack")) await gcIfNeeded(c, repo);
+    if (pathname.endsWith("/git-receive-pack")) await gcAfterWrite(c, repo, actorLog(c.key));
   }
 }
 
@@ -210,18 +210,24 @@ export function repoActor(admission: Admission) {
         };
       }),
       commit: (c, input: CommitInput) => action(async () => {
-        const result = await repoFor(c).commit(commitInput(input));
+        const repo = repoFor(c);
 
-        announce(c, [result.moved]);
-        await gcIfNeeded(c, repoFor(c));
+        try {
+          const result = await repo.commit(commitInput(input));
 
-        return result;
+          announce(c, [result.moved]);
+
+          return result;
+        } finally {
+          await gcAfterWrite(c, repo, actorLog(c.key));
+        }
       }),
       updateRefs: (c, moves: RefMove[]) => action(async () => {
-        const result = await repoFor(c).updateRefs(refMoves(moves));
+        const repo = repoFor(c);
+        const result = await repo.updateRefs(refMoves(moves));
 
         announce(c, result.moved);
-        await gcIfNeeded(c, repoFor(c));
+        await gcAfterWrite(c, repo, actorLog(c.key));
 
         return result;
       }),
@@ -240,8 +246,10 @@ export function repoActor(admission: Admission) {
       artifactsReadFile: (c, args: FileArgs) => action(async () => readFile(repoFor(c), fileArgs(args))),
       gc: (c) => action(() => runGc(c, repoFor(c))),
       seal: (c, policy: ForkPolicy) => action(async () => {
-        await applyForkPolicy(repoFor(c), forkPolicy(policy));
-        await gcIfNeeded(c, repoFor(c), GC_SOON_MS);
+        const repo = repoFor(c);
+
+        await applyForkPolicy(repo, forkPolicy(policy));
+        await gcAfterWrite(c, repo, actorLog(c.key), GC_SOON_MS);
       }),
       armPause: (c) => action(async () => {
         if (!testHooksOn) throw new Error("test hooks are off");

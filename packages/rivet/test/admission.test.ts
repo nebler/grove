@@ -99,6 +99,29 @@ async function emptyRepo(sql: Sql): Promise<void> {
   await new Repository(sql, { limits: LIMITS }).init({ defaultBranch: "main" });
 }
 
+it("a Git push keeps its error when scheduling collection also fails", async (t) => {
+  const sql = memorySql();
+  const repo = new Repository(sql);
+  const ctx = makeRepoCtx("repo", sql);
+  const handle = repoRequestHandler(new Admission(2 ** 30));
+  const failure = new Error("could not read repository settings");
+
+  const request = new Request("http://localhost/git-receive-pack", {
+    method: "POST", headers: { "x-grove-authorization": "Bearer token" },
+  });
+
+  const client = makeClient(() => Promise.reject(new Error("unexpected clone")));
+
+  client.namespace.get = () => ({ checkToken: async () => ({ read: true, write: true }), pushed: async () => {} });
+  ctx.vars.repo = repo;
+  ctx.schedule.after = async () => { throw new Error("scheduler unavailable"); };
+
+  t.mock.method(repo, "settings", async () => { throw failure; });
+  t.mock.method(repo, "needsGc", async () => true);
+
+  await assert.rejects(handle(ctx, request, client), failure);
+});
+
 describe("rivet process admission", () => {
   it("parses GROVE_REQUEST_MEMORY_MIB with a default for an 8 GB host and refuses values below the largest request", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);

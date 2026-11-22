@@ -8,7 +8,7 @@ import { OID_RAW_BYTES, type ObjectType } from "./format/objects.js";
 import { unmetered } from "./meter.js";
 import type { Log } from "./seams.js";
 import { type Sql, chunks, marks } from "./sql.js";
-import { deleteMeta } from "./storage.js";
+import { deleteMeta, markGcNeeded } from "./storage.js";
 
 export interface GcResult {
   reachable: number;
@@ -20,6 +20,8 @@ const PAGES = {
   objects: "SELECT oid AS k, oid, size, type FROM objects WHERE oid > ? ORDER BY oid LIMIT ?",
   deltas: `SELECT oid AS k, oid, size FROM deltas WHERE oid > ? AND NOT EXISTS
     (SELECT 1 FROM objects WHERE objects.oid = deltas.oid) ORDER BY oid LIMIT ?`,
+  danglingDeltas: `SELECT oid AS k, oid, size FROM deltas WHERE oid > ? AND NOT EXISTS
+    (SELECT 1 FROM objects WHERE objects.oid = deltas.base) ORDER BY oid LIMIT ?`,
   quarantine: `SELECT oid AS k, oid, 0 AS size FROM quarantine WHERE oid > ? ORDER BY oid LIMIT ?`,
 };
 
@@ -118,24 +120,30 @@ async function planCollection(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: numbe
   });
 }
 
-function* deleteBatches(dead: DeadPage[]): Generator<string[]> {
+function* deadRows(dead: DeadPage[]): Generator<{ oid: string; size: number }> {
+  for (const { oids, sizes } of dead) {
+    for (const [i, size] of sizes.entries()) {
+      const at = i * OID_RAW_BYTES;
+
+      yield { oid: oids.toString("hex", at, at + OID_RAW_BYTES), size };
+    }
+  }
+}
+
+function* deleteBatches(rows: Iterable<{ oid: string; size: number }>): Generator<string[]> {
   let batch: string[] = [];
   let size = 0;
 
-  for (const { oids, sizes } of dead) {
-    for (const [i, n] of sizes.entries()) {
-      const at = i * OID_RAW_BYTES;
+  for (const { oid, size: n } of rows) {
+    if (batch.length && (size + n > GC_DELETE_BATCH_BYTES || batch.length >= GC_DELETE_BATCH_ROWS)) {
+      yield batch;
 
-      if (batch.length && (size + n > GC_DELETE_BATCH_BYTES || batch.length >= GC_DELETE_BATCH_ROWS)) {
-        yield batch;
-
-        batch = [];
-        size = 0;
-      }
-
-      batch.push(oids.toString("hex", at, at + OID_RAW_BYTES));
-      size += n;
+      batch = [];
+      size = 0;
     }
+
+    batch.push(oid);
+    size += n;
   }
 
   if (batch.length) yield batch;
@@ -152,14 +160,22 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
   const d = new Db(sql, unmetered());
   const { reachable, deleted, dead, live } = await planCollection(sql, d, chosen, maxPlanBytes);
 
+  if (dead.length) await d.transaction(markGcNeeded);
+
   for (const { oids } of dead) await d.transaction((tx) => quarantine(tx, ids(oids)));
 
   for (const page of live) await d.transaction((tx) => publish(tx, ids(page), []));
 
-  for (const batch of deleteBatches(dead)) {
+  for (const batch of deleteBatches(deadRows(dead))) {
     await d.transaction(async (tx) => {
       for (const table of ["objects", "deltas", "quarantine", "parents", "special"]) await tx.run(`DELETE FROM ${table} WHERE oid IN (${marks(batch.length)})`, ...batch);
     });
+  }
+
+  for await (const page of pages(sql, PAGES.danglingDeltas)) {
+    for (const batch of deleteBatches(page)) {
+      await d.transaction((tx) => tx.run(`DELETE FROM deltas WHERE oid IN (${marks(batch.length)})`, ...batch));
+    }
   }
 
   await d.transaction((tx) => deleteMeta(tx, "gcNeeded"));

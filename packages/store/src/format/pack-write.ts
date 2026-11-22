@@ -40,7 +40,7 @@ function packEntryHeader(o: PackEntry, offsets: Map<string, number> | undefined,
   return Buffer.concat([entryHeader(REF_DELTA, o.size), Buffer.from(o.base, "hex")]);
 }
 
-export async function* packStream(count: number, entries: AsyncIterable<PackEntry>, ofs = true): AsyncGenerator<Buffer> {
+export async function* packStream(count: number, entries: AsyncIterable<PackEntry & { isBase: boolean }>, ofs = true): AsyncGenerator<Buffer> {
   const sha = createHash("sha1");
   const header = Buffer.alloc(12);
 
@@ -50,14 +50,14 @@ export async function* packStream(count: number, entries: AsyncIterable<PackEntr
   sha.update(header);
   yield header;
 
-  const offsets = ofs ? new Map<string, number>() : undefined;
+  let offsets: Map<string, number> | undefined;
   let pos = 12;
   let n = 0;
 
   for await (const o of entries) {
     const h = packEntryHeader(o, offsets, pos);
 
-    offsets?.set(o.oid, pos);
+    if (ofs && o.isBase) (offsets ??= new Map()).set(o.oid, pos);
     sha.update(h);
     sha.update(o.z);
     pos += h.length + o.z.length;

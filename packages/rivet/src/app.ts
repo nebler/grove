@@ -5,7 +5,7 @@ import { filesAt, inHistory } from "grove-releases";
 import { UserError, actor } from "rivetkit";
 import { db } from "rivetkit/db";
 import { actorLog } from "./log.js";
-import { GC_SOON_MS, announce, gcIfNeeded, runGc } from "./upkeep.js";
+import { GC_SOON_MS, announce, gcAfterWrite, gcIfNeeded, runGc } from "./upkeep.js";
 
 export const LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 10 << 20, maxRefBytes: 1 << 20 };
 
@@ -69,18 +69,24 @@ export function appActor(admission: Admission) {
         return APP_REFS.map((ref) => all.get(ref) ?? null);
       }),
       commit: (c, input: WireCommit) => runStoreAction(async () => {
-        const result = await repoOf(c).commit(decodeWireCommit(input));
+        const repo = repoOf(c);
 
-        announce(c, [result.moved]);
-        await gcIfNeeded(c, repoOf(c));
+        try {
+          const result = await repo.commit(decodeWireCommit(input));
 
-        return result;
+          announce(c, [result.moved]);
+
+          return result;
+        } finally {
+          await gcAfterWrite(c, repo, actorLog(["app", ...c.key]));
+        }
       }),
       updateRefs: (c, moves: RefMove[]) => runStoreAction(async () => {
-        const result = await repoOf(c).updateRefs(moves);
+        const repo = repoOf(c);
+        const result = await repo.updateRefs(moves);
 
         announce(c, result.moved);
-        await gcIfNeeded(c, repoOf(c));
+        await gcAfterWrite(c, repo, actorLog(["app", ...c.key]));
 
         return result;
       }),

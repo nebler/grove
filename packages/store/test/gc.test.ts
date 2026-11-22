@@ -4,7 +4,8 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { Lock } from "../src/lock.js";
 import { releaseOnStreamEndOrIdle } from "../src/stream.js";
 import type { GcOutcome, Repository } from "../src/repository.js";
-import { fetchInto, newRepo, push, source, text } from "./repos.js";
+import { Git } from "./oracle.js";
+import { fetchInto, newRepo, push, source, stored, text } from "./repos.js";
 import { gated, memorySql } from "./sqlite.js";
 
 describe("Repository: crashes and gc", () => {
@@ -62,6 +63,48 @@ describe("Repository: crashes and gc", () => {
       assert.equal(await failing.needsGc(), true);
       assert.ok("deleted" in (await failing.gc()));
       assert.equal(await failing.needsGc(), false);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("gc keeps blobs that the file API reads through noncanonical gitlink modes", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const modes = ["160000", "0160000", "160644"];
+    const entries: Buffer[] = [];
+
+    try {
+      for (const [i, mode] of modes.entries()) {
+        const name = `sub${i}`;
+
+        git.write(name, name);
+
+        const blob = git.run("hash-object", "-w", name);
+
+        entries.push(Buffer.from(`${mode} ${name}\0`), Buffer.from(blob, "hex"));
+      }
+
+      git.write("legacy-tree", Buffer.concat(entries));
+
+      const tree = git.run("hash-object", "-w", "--literally", "-t", "tree", "legacy-tree");
+      const commit = git.run("commit-tree", tree, "-m", "legacy");
+
+      for (const [oid, { type, data }] of git.objects()) assert.equal(await stored(sql, type, data), oid);
+
+      await sql.execute("DELETE FROM quarantine");
+      await sql.execute("INSERT INTO refs (name, oid) VALUES ('refs/heads/main', ?)", commit);
+
+      const read = () => Promise.all(modes.map(async (_, i) => text(await repo.read("main", `sub${i}`))));
+
+      assert.deepEqual(await read(), [null, "sub1", "sub2"]);
+
+      const gc = await repo.gc();
+
+      assert.deepEqual(await read(), [null, "sub1", "sub2"]);
+      assert.ok("deleted" in gc);
+      assert.deepEqual({ reachable: gc.reachable, deleted: gc.deleted }, { reachable: 4, deleted: 1 });
     } finally {
       git.remove();
     }

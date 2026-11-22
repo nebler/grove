@@ -211,7 +211,7 @@ const name = "napi";
           assert.deepEqual(plan.entries(true), batch);
           assert.equal(plan.entries().length, 0);
 
-          for (const e of Buffer.from(batch).toString("latin1").match(/.{80}/g) ?? []) entries.push(`${nameOf(e.slice(0, 40))} on ${nameOf(e.slice(40))}`);
+          for (const e of Buffer.from(batch).toString("latin1").match(/.{81}/g) ?? []) entries.push(`${nameOf(e.slice(0, 40))} on ${nameOf(e.slice(40, 80))}${e[80] === "1" ? " (base)" : ""}`);
         }
 
         plan.close();
@@ -228,7 +228,7 @@ const name = "napi";
         "main~1^{tree} on -",
         "side^{tree} on -",
         "main~2^{tree} on -",
-        "main:f2.txt on -",
+        "main:f2.txt on - (base)",
         "main:f1.txt on main:f2.txt",
         side,
       ];

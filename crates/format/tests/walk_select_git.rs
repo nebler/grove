@@ -154,6 +154,41 @@ fn ids(git: &Git, revs: &[&str]) -> Vec<ObjectId> {
 }
 
 #[test]
+fn stored_non_file_modes_are_skipped_as_git_skips_them() {
+    let git = Git::new();
+    let body = [
+        b"0160000 sub\0".as_slice(),
+        &[0x5e; 20],
+        b"160644 sub2\0",
+        &[0x5f; 20],
+        b"140000 sub3\0",
+        &[0x60; 20],
+        b"777 sub4\0",
+        &[0x61; 20],
+    ]
+    .concat();
+    git.write("tree", &body);
+    let tree = git.run(&["hash-object", "-w", "--literally", "-t", "tree", "tree"]);
+    let commit = git.run(&["commit-tree", &tree, "-m", "gitlink"]);
+    git.run(&["update-ref", "refs/heads/main", &commit]);
+
+    let strict = git.output(b"", &["fsck", "--strict"], &[]);
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("zeroPaddedFilemode"));
+    assert_eq!(
+        grove_format::fsck::check(ObjectType::Tree, &body),
+        Err(grove_format::fsck::FsckError::ZeroPaddedMode { offset: 0 })
+    );
+
+    let store = store_of(&git);
+    let selected = store.select(&[git.id("main")], &[], false).unwrap();
+    assert_eq!(
+        selected.selected.into_iter().collect::<BTreeSet<_>>(),
+        rev_list(&git, &[commit])
+    );
+}
+
+#[test]
 fn a_selection_sends_what_git_would_and_at_most_what_the_wants_reach() {
     let git = history();
     let store = store_of(&git);

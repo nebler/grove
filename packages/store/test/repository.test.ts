@@ -72,7 +72,7 @@ describe("Repository: files", () => {
   it("refuses paths a commit can't write and files over the limit", async () => {
     const repo = await newRepo();
 
-    for (const path of ["../x", "/abs", "a//b", ".git/config", "a/./b"]) {
+    for (const path of ["../x", "/abs", "a//b", ".git/config", "a/./b", "bad\ud800", "bad\ud801"]) {
       await assert.rejects(repo.commit({ changes: { [path]: "x" }, message: "x" }), InputError, path);
     }
 

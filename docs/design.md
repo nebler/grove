@@ -67,9 +67,11 @@ deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes rac
 Recovery restarts work; it never resumes it. A push stores its objects, then moves its refs: a crash
 between leaves objects in quarantine, which nothing reads and `needsGc` reports on the next start. gc
 puts all dead objects back into quarantine before deleting any. A crash during deletion then
-leaves no published object whose dependencies GC has removed. A make (create, fork, clone) that fails, or
-whose runner dies, is abandoned: its incarnation becomes a tombstone and is destroyed, and a retry
-starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). Both hosts run one recovery,
+leaves no published object whose dependencies GC has removed. If the plan contains deletions, GC
+sets `gcNeeded` before deleting those rows. GC removes deltas whose bases are gone before clearing
+the marker, so wake recovery finds deltas left by an interrupted deletion. A make (create,
+fork, clone) that fails or loses its runner is abandoned. Its incarnation becomes a tombstone
+and is destroyed. A retry starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). Both hosts run one recovery,
 `finishDeletes`: it destroys every tombstone `doomed` names, and `doomed` first makes a tombstone of
 every make whose lease lapsed. *Tests:* "a push killed between its objects and its refs"
 (`gc.test.ts`); "whichever of its transactions fails" for gc and a push (`batches.test.ts`); "a
@@ -117,10 +119,13 @@ then collects the branch" (`reads.test.ts`).
 "gc waits for a fetch under way, and requests that come after the gc wait for it, then succeed"
 and "a fetch whose pack nobody reads is aborted after its idle limit and frees its share"
 (`gc.test.ts`).
-What gc keeps is what `git rev-list --objects --all`
-lists and what it deletes what `git fsck --unreachable` finds, through each marking, and a marking
-that fails leaves every table as it was (`marked.test.ts`; `walk_reach.rs` for the core); e2e "gc
-deletes the deleted branch's commit, tree and file, and nothing a tag reaches".
+For well-formed trees, gc keeps what `git rev-list --objects --all` lists and deletes what
+`git fsck --unreachable` finds. For legacy gitlinks, GC and the file API's `read` skip the
+exact mode `160000`. GC keeps blobs that `read` serves under other spellings, including
+`0160000` and `160644`. Fetch skips the entries Git treats as gitlinks. A marking that fails
+leaves every table as it was (`marked.test.ts`, `walk_reach.rs`).
+The e2e test "gc deletes the deleted branch's commit, tree and file, and nothing a tag reaches"
+checks the result of collection.
 
 **5. Work done for untrusted input is bounded, and the bound is enforced in one place.** Each
 request gets one `Meter` (`meter.ts`), made at the door: `gitHttp` makes a push's or a fetch's and
@@ -308,7 +313,7 @@ depend on the order of the changes.
 |---|---|---|
 | a push's object batches | objects in quarantine, no ref moved | `needsGc` on start; gc 1 s after the wake. git's retry pushes again |
 | a push's ref transaction | nothing of it (all or nothing) | the objects wait in quarantine, as above |
-| a file-API commit, `updateRefs` | nothing (one transaction) | none |
+| a file-API commit, `updateRefs` | an interrupted transaction rolls back. A file commit refused by the push check can leave objects in quarantine | the commit action schedules gc even when it throws. After a crash, `needsGc` brings collection forward on wake |
 | a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
 | a gc step | some dead back in quarantine, some deleted; the mark | the next gc marks again from what is stored and finishes |
 | a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
@@ -426,6 +431,9 @@ the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly
 `Admission` before taking the repository lock for the reserved work and releases the lock first.
 This order prevents a deadlock between the repository lock and admission. Strict FIFO prevents
 later requests from overtaking `gc`.
+
+The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
+nearly one offset per object when a pack consists of deep delta chains.
 
 **Clones in one process and across two processes.** A clone takes a slot in the process's clone
 gate before it reserves its push share. The gate charges each clone `fetch + push` against

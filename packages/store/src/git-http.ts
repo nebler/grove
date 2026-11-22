@@ -56,7 +56,7 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
     return { response: text(readOnly ? "repository is read-only" : "token is read-only", 403) };
   }
 
-  const v2 = (request.headers.get("git-protocol") ?? "").includes("version=2");
+  const v2 = (request.headers.get("git-protocol") ?? "").split(":").includes("version=2");
 
   try {
     if (advertisement) return { response: await advertisementOf(repo, service, defaultBranch, v2) };
@@ -83,7 +83,7 @@ async function advertisementOf(repo: GitHttpRepository, service: Service, defaul
 
   const target = fullRef(defaultBranch);
 
-  return new Response(new Uint8Array(advertisement(service, listed, { target, id: refs.get(target) ?? null }, v2)), {
+  return new Response(byteView(advertisement(service, listed, { target, id: refs.get(target) ?? null }, v2)), {
     headers: { "content-type": `application/x-${service}-advertisement`, "cache-control": "no-cache" },
   });
 }
@@ -379,6 +379,13 @@ function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
 const UPLOAD_RESULT = "application/x-git-upload-pack-result";
 const RECEIVE_RESULT = "application/x-git-receive-pack-result";
 
-const bytes = (b: Buffer, type: string) => new Response(new Uint8Array(b), { headers: { "content-type": type } });
+export function byteView(b: Buffer): Uint8Array<ArrayBuffer> {
+  // SAFETY: response buffers come from the addon or Node Buffer constructors backed by ArrayBuffer.
+  const buffer = b.buffer as ArrayBuffer;
+
+  return new Uint8Array(buffer, b.byteOffset, b.byteLength);
+}
+
+const bytes = (b: Buffer, type: string) => new Response(byteView(b), { headers: { "content-type": type } });
 
 const text = (body: string, status: number, headers: Record<string, string> = {}) => new Response(`${body}\n`, { status, headers });

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Repository, type GcOutcome } from "grove-store";
+import { Admission, Repository, type GcOutcome } from "grove-store";
 import { memorySql } from "grove-store/testing";
-import { GC_SOON_MS, type UpkeepCtx, gcIfNeeded, runGc } from "../src/upkeep.js";
+import { appActor } from "../src/app.js";
+import { repoActor } from "../src/repo.js";
+import { type BranchMoved, GC_SOON_MS, type UpkeepCtx, gcIfNeeded, runGc } from "../src/upkeep.js";
 
 function upkeep(state: UpkeepCtx["state"] = { gcAt: 0 }) {
   const alarms = new Map<string, { ms: number; action: string }>();
@@ -46,6 +48,134 @@ function assertCollected(outcome: GcOutcome) {
   assert.ok(Number.isSafeInteger(ms) && ms >= 0);
   assert.deepEqual(counts, { reachable: 3, deleted: 3 });
 }
+
+for (const schedulerFails of [false, true]) {
+  const title = schedulerFails
+    ? "both actors preserve a refused commit when scheduling collection also fails"
+    : "both actors schedule collection when a file commit leaves objects in quarantine";
+
+  it(title, async () => {
+    const admission = new Admission(2 ** 30);
+    const repoActions = repoActor(admission).config.actions;
+    const appActions = appActor(admission).config.actions;
+
+    assert.ok(repoActions && appActions);
+
+    const repoCommit = repoActions.commit;
+    const appCommit = appActions.commit;
+
+    for (const commit of [repoCommit, appCommit]) {
+      const db = memorySql();
+      const repo = new Repository(db);
+      const { context, alarms } = upkeep();
+
+      const schedule = schedulerFails
+        ? { ...context.schedule, after: () => Promise.reject(new Error("scheduler unavailable")) }
+        : context.schedule;
+
+      const ctx = { ...context, schedule, key: ["test"], db, vars: { repo, pauseArmed: false } };
+
+      await repo.init({ defaultBranch: "main" });
+
+      const input = { changes: { ".gitmodules": '[submodule "../../x"]\npath = x\nurl = https://x/y\n' }, bytes: {}, message: "refused" };
+
+      // SAFETY: the fake supplies every context field either commit action reads.
+      const fake = ctx as typeof ctx & Parameters<typeof repoCommit>[0] & Parameters<typeof appCommit>[0];
+
+      await assert.rejects(commit(fake, input), /commit refused/);
+      assert.equal(await repo.needsGc(), true);
+      assert.deepEqual([...alarms.values()].map(({ action }) => action), schedulerFails ? [] : ["gc"]);
+    }
+  });
+}
+
+function failedScheduler(repo: Repository, db: ReturnType<typeof memorySql>) {
+  const { context } = upkeep();
+  const attempted: { delay: number; action: string }[] = [];
+  const moved: BranchMoved[] = [];
+
+  const schedule = {
+    ...context.schedule,
+    after: async (delay: number, action: string) => {
+      attempted.push({ delay, action });
+      throw new Error("scheduler unavailable");
+    },
+  };
+
+  const broadcast: UpkeepCtx["broadcast"] = (_, event) => { moved.push(event); };
+  const ctx = { ...context, schedule, broadcast, db, key: ["test"], vars: { repo, pauseArmed: false } };
+
+  return { ctx, attempted, moved };
+}
+
+it("both actors return committed ref moves even if scheduling GC fails", async () => {
+  const admission = new Admission(2 ** 30);
+  const repoActions = repoActor(admission).config.actions;
+  const appActions = appActor(admission).config.actions;
+
+  assert.ok(repoActions && appActions);
+
+  const repoUpdate = repoActions.updateRefs;
+  const appUpdate = appActions.updateRefs;
+
+  for (const update of [repoUpdate, appUpdate]) {
+    const db = memorySql();
+    const repo = new Repository(db);
+    const { ctx, attempted, moved } = failedScheduler(repo, db);
+
+    await repo.init({ defaultBranch: "main" });
+
+    const { commit } = await repo.commit({ branch: "gone", changes: { a: "a" }, message: "gone" });
+    const change = { name: "refs/heads/gone", from: commit, to: null };
+
+    // SAFETY: the fake supplies every context field either ref action reads.
+    const fake = ctx as typeof ctx & Parameters<typeof repoUpdate>[0] & Parameters<typeof appUpdate>[0];
+    const result = await update(fake, [{ name: change.name, expect: commit, to: null }]);
+
+    assert.deepEqual(result, { results: [{ name: change.name, ok: true, change }], moved: [change] });
+    assert.deepEqual(moved, [{ branch: change.name, from: commit, to: null }]);
+    assert.deepEqual(await repo.refs(), new Map());
+    assert.deepEqual(attempted.map(({ action }) => action), ["gc"]);
+    assert.equal(await repo.needsGc(), true);
+  }
+});
+
+it("the seal stays successful when its prompt GC alarm fails", async () => {
+  const db = memorySql();
+  const { repo } = await repoNeedingGc(new Repository(db));
+  const { ctx, attempted } = failedScheduler(repo, db);
+  const actions = repoActor(new Admission(2 ** 30)).config.actions;
+
+  assert.ok(actions);
+
+  // SAFETY: the fake supplies every context field the seal action reads.
+  const fake = ctx as typeof ctx & Parameters<typeof actions.seal>[0];
+
+  assert.equal(await actions.seal(fake, { readOnly: true, defaultBranchOnly: false }), undefined);
+  assert.deepEqual(await repo.settings(), { defaultBranch: "main", readOnly: true });
+  assert.deepEqual(attempted, [{ delay: GC_SOON_MS, action: "gc" }]);
+  assert.equal(await repo.needsGc(), true);
+});
+
+it("a committed file change stays successful when its GC alarm fails", async () => {
+  const db = memorySql();
+  const { repo, tip } = await repoNeedingGc(new Repository(db));
+  const { ctx, attempted, moved } = failedScheduler(repo, db);
+  const actions = repoActor(new Admission(2 ** 30)).config.actions;
+
+  assert.ok(actions);
+
+  // SAFETY: the fake supplies every context field the commit action reads.
+  const fake = ctx as typeof ctx & Parameters<typeof actions.commit>[0];
+  const { commit, moved: change } = await actions.commit(fake, { changes: { a: "updated" }, message: "next" });
+
+  assert.deepEqual(change, { name: "refs/heads/main", from: tip, to: commit });
+  assert.deepEqual(moved, [{ branch: "refs/heads/main", from: tip, to: commit }]);
+  assert.deepEqual(await repo.refs(), new Map([["refs/heads/main", commit]]));
+  assert.deepEqual(await repo.read("main", "a"), Buffer.from("updated"));
+  assert.deepEqual(attempted.map(({ action }) => action), ["gc"]);
+  assert.equal(await repo.needsGc(), true);
+});
 
 it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {
   const { repo } = await repoNeedingGc();

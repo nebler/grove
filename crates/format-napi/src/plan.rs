@@ -1,10 +1,11 @@
 use super::bytes::with_borrowed_bytes;
 use super::errors::{Fault, catching_panics, thrown};
 use super::handle::{
-    ByteCountOverflow, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal, run_refusable,
+    ByteCountOverflow, CallError, CallOutcome, HandleCell, HandleState, ManagedHandle, Refusal,
+    run_refusable,
 };
 use super::select::{SelectWalk, Selecting};
-use super::values::{js_number, js_size, key, size};
+use super::values::{js_number, js_size, size};
 use super::walk::{ID_HEX_LEN, hex_of, valid_hex};
 use grove_format::object::ObjectId;
 use grove_format::walk::{Entry, Plan, PlanStep};
@@ -16,6 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 type StdResult<T, E> = std::result::Result<T, E>;
 
 const PAIR_RECORD_LEN: usize = 2 * ID_HEX_LEN;
+const ENTRY_RECORD_LEN: usize = PAIR_RECORD_LEN + 1;
 
 const NO_BASE: [u8; ID_HEX_LEN] = [b'0'; ID_HEX_LEN];
 
@@ -37,7 +39,8 @@ enum Handed {
 
 impl ManagedHandle for Planning {
     const CLASS: &'static str = "PlanWalk";
-    const POISONED: Fault = Fault::Poisoned("this PlanWalk panicked before, and was thrown away");
+    const POISONED: Fault =
+        Fault::Poisoned("this PlanWalk panicked or lost a batch before, and was thrown away");
 
     fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
         let handed = match &self.handed {
@@ -74,12 +77,7 @@ impl PlanWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
         catching_panics(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.handle.borrow_mut_or_busy(env)?;
-            let name = self
-                .handle
-                .call(env, &mut state, |w| plan_step(w, max_ids))?;
-
-            key(env, name)
+            self.handle.step(env, |w| plan_step(w, max_ids))
         })
     }
 
@@ -186,16 +184,16 @@ fn planned(state: &mut HandleState<Selecting>, thin: bool) -> CallOutcome<Plan> 
     }
 }
 
-fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, Refusal> {
+fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, CallError<Fault>> {
     w.handed = Handed::Nothing;
 
-    match w.plan.step(max_ids)? {
+    match w.plan.step(max_ids).map_err(Refusal::Walk)? {
         PlanStep::Bases(ids) => {
-            w.handed = Handed::Ids(hex_of(ids)?);
+            w.handed = Handed::Ids(hex_of(ids).map_err(CallError::OutputLost)?);
             Ok("bases")
         }
         PlanStep::Send(entries) => {
-            w.handed = Handed::Entries(entries_of(entries)?);
+            w.handed = Handed::Entries(entries_of(entries).map_err(CallError::OutputLost)?);
             Ok("send")
         }
         PlanStep::Wait => Ok("wait"),
@@ -206,7 +204,7 @@ fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, Refusa
 fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
     let len = entries
         .len()
-        .checked_mul(PAIR_RECORD_LEN)
+        .checked_mul(ENTRY_RECORD_LEN)
         .ok_or(Fault::OutOfMemory)?;
     let mut out = Vec::new();
 
@@ -215,6 +213,7 @@ fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
     for e in entries {
         out.extend_from_slice(&e.id.hex());
         out.extend_from_slice(&e.base.map_or(NO_BASE, |b| b.hex()));
+        out.push(if e.is_base { b'1' } else { b'0' });
     }
 
     Ok(out)
@@ -269,13 +268,18 @@ mod tests {
         assert_eq!(pair(&delta), Some((A, Some(B))));
         assert_eq!(
             entries_of(&[
-                Entry { id: A, base: None },
+                Entry {
+                    id: A,
+                    base: None,
+                    is_base: true
+                },
                 Entry {
                     id: B,
-                    base: Some(A)
+                    base: Some(A),
+                    is_base: false,
                 }
             ]),
-            Ok([whole, [B.hex(), A.hex()].concat().try_into().unwrap()].concat())
+            Ok([whole.as_slice(), b"1", &B.hex(), &A.hex(), b"0"].concat())
         );
 
         let mut upper = delta;
@@ -285,8 +289,7 @@ mod tests {
         assert_eq!(pair(&upper), None);
     }
 
-    #[test]
-    fn a_plan_wait_step_drops_previous_handed_buffer_capacity() {
+    fn ready_to_ask_bases() -> Planning {
         use grove_format::walk::{Found, Limits, Page, Read, Select, SelectStep};
 
         let commit = format!(
@@ -322,10 +325,62 @@ mod tests {
             }
         }
 
-        let mut w = Planning {
+        Planning {
             plan: select.plan(false).unwrap(),
             handed: Handed::Nothing,
-        };
+        }
+    }
+
+    #[test]
+    fn a_plan_that_cannot_pack_its_step_is_thrown_away() {
+        use crate::handle::run_or_poison;
+        use grove_format_alloc_tests::refusing;
+
+        let mut state = HandleState::Open(ready_to_ask_bases());
+        let refused = refusing(2 * ID_HEX_LEN, 0, || {
+            run_or_poison(&mut state, |w| plan_step(w, 400))
+        });
+
+        assert_eq!(
+            refused,
+            CallOutcome::Returned(Err(CallError::OutputLost(Fault::OutOfMemory)))
+        );
+        assert_eq!(
+            run_or_poison(&mut state, |w| plan_step(w, 400)),
+            CallOutcome::Poisoned
+        );
+    }
+
+    #[test]
+    fn a_plan_that_cannot_pack_its_send_entries_is_thrown_away() {
+        use crate::handle::run_or_poison;
+        use grove_format_alloc_tests::refusing;
+
+        let mut w = ready_to_ask_bases();
+
+        assert_eq!(plan_step(&mut w, 2), Ok("bases"));
+        w.plan.answer(A, None).unwrap();
+        w.plan.answer(B, None).unwrap();
+        assert_eq!(plan_step(&mut w, 1), Ok("send"));
+
+        let mut state = HandleState::Open(w);
+        let refused = refusing(ENTRY_RECORD_LEN, 0, || {
+            run_or_poison(&mut state, |w| plan_step(w, 1))
+        });
+
+        assert_eq!(
+            refused,
+            CallOutcome::Returned(Err(CallError::OutputLost(Fault::OutOfMemory)))
+        );
+        assert_eq!(
+            run_or_poison(&mut state, |w| plan_step(w, 1)),
+            CallOutcome::Poisoned
+        );
+    }
+
+    #[test]
+    fn a_plan_wait_step_drops_previous_handed_buffer_capacity() {
+        let mut w = ready_to_ask_bases();
 
         assert_eq!(plan_step(&mut w, 400), Ok("bases"));
         assert!(

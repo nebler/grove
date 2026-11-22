@@ -136,7 +136,7 @@ fn over_everything_a_commit_names_its_tree_then_its_parents() {
 }
 
 #[test]
-fn a_tree_names_its_directories_to_ask_for_and_every_other_entry_but_a_submodule_to_meet() {
+fn a_tree_names_its_directories_to_ask_for_and_meets_blobs_except_canonical_gitlinks() {
     let mut reach = walk(Scope::Everything, &[], T);
     let odd = |n| ObjectId([n; 20]);
     let body = tree(&[
