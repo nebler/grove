@@ -585,6 +585,34 @@ async function dump(sql: Sql): Promise<string[]> {
   return out;
 }
 
+it("a check's parent rows survive reuse of its handle", async () => {
+  const o = new Objects();
+  const tree = o.tree([]);
+  const first = o.commit(tree, [], "pushed", "first\n");
+  const second = o.commit(tree, [], "pushed", "second\n");
+  const check = rustChecks(checksOf(addon))();
+
+  const store = {
+    pushed: (oid: string) => o.all.get(oid),
+    charge() {},
+    lookUp: async () => [],
+    bodies: async function* () {},
+    verdicts: async () => new Map<string, string | null>(),
+    blob: async () => null,
+    keep: async () => {},
+  };
+
+  try {
+    const left = await check.check(store, { oid: first, type: "commit" }, null);
+    const right = await check.check(store, { oid: second, type: "commit" }, null);
+
+    assert.ok(left.ok && right.ok);
+    assert.deepEqual([[...left.parents], [...right.parents]], [[[[first, ""]]], [[[second, ""]]]]);
+  } finally {
+    check.close();
+  }
+});
+
 type Variant = { old?: boolean; kept?: boolean };
 
 describe("the check fails closed", () => {
