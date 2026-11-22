@@ -5,7 +5,7 @@ pub use table::Known;
 
 use super::names::{self, How, Name};
 use super::plan::{Plan, SendPlace};
-use super::{Budget, Found, Limits, Read, Scope, WalkError};
+use super::{Budget, Found, Limits, Read, WalkError};
 use crate::object::{self, Link, ObjectError, ObjectId, ObjectType};
 use table::{
     BORDER, COMMIT_READ, Graph, HAD, HANDED_OUT, KNOWN, LISTED, MET_BY_WANTS, NamedAs, PlanParts,
@@ -677,14 +677,7 @@ impl Select {
     fn read_tree(&mut self, id: ObjectId, body: &[u8], walk: TreeWalk) -> Result<(), WalkError> {
         let g = &mut self.graph;
 
-        names::names(
-            id,
-            Read::Tree,
-            body,
-            Scope::Everything,
-            &mut self.names,
-            g.budget(),
-        )?;
+        names::fetch_tree(id, body, &mut self.names, g.budget())?;
         g.count(self.names.len())?;
         self.named.clear();
         g.budget().reserve(&mut self.named, self.names.len())?;

@@ -154,13 +154,17 @@ fn ids(git: &Git, revs: &[&str]) -> Vec<ObjectId> {
 }
 
 #[test]
-fn stored_noncanonical_gitlink_modes_are_skipped_as_git_skips_them() {
+fn stored_non_file_modes_are_skipped_as_git_skips_them() {
     let git = Git::new();
     let body = [
         b"0160000 sub\0".as_slice(),
         &[0x5e; 20],
         b"160644 sub2\0",
         &[0x5f; 20],
+        b"140000 sub3\0",
+        &[0x60; 20],
+        b"777 sub4\0",
+        &[0x61; 20],
     ]
     .concat();
     git.write("tree", &body);

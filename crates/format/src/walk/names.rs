@@ -40,7 +40,7 @@ pub(super) fn names(
         }
         Read::Tree => match scope {
             Scope::History => Ok(()),
-            Scope::Everything => tree(id, body, out, budget),
+            Scope::Everything => tree(id, body, out, budget, UnknownMode::KeepAsBlob),
         },
     }
 }
@@ -82,18 +82,37 @@ fn commit(
     }
 }
 
+pub(super) fn fetch_tree(
+    id: ObjectId,
+    body: &[u8],
+    out: &mut Vec<Name>,
+    budget: &mut Budget,
+) -> Result<(), WalkError> {
+    out.clear();
+    tree(id, body, out, budget, UnknownMode::Skip)
+}
+
+#[derive(PartialEq, Eq)]
+enum UnknownMode {
+    KeepAsBlob,
+    Skip,
+}
+
 fn tree(
     id: ObjectId,
     body: &[u8],
     out: &mut Vec<Name>,
     budget: &mut Budget,
+    unknown: UnknownMode,
 ) -> Result<(), WalkError> {
     for entry in object::entries(body) {
         let entry = entry.map_err(|error| WalkError::BadTree { id, error })?;
         let mode = object::type_bits(entry.mode);
         let (how, named_as) = if mode == 0o040000 {
             (How::Ask, ObjectType::Tree)
-        } else if mode == 0o160000 {
+        } else if mode == 0o160000
+            || (unknown == UnknownMode::Skip && !matches!(mode, 0o100000 | 0o120000))
+        {
             continue;
         } else {
             (How::Meet, ObjectType::Blob)
