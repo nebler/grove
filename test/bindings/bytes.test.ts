@@ -110,23 +110,35 @@ describe("napi: the bytes of a Uint8Array", () => {
       );
     });
 
-    test("a getter that resizes the buffer out of bounds makes the view invalid", () => {
-      const buffer = new ArrayBuffer(8, { maxByteLength: 8 });
-      const body = new Uint8Array(buffer, 4, 4);
+    const getterCases: [string, (bytes: Uint8Array, read: (value: number) => number) => void][] = [
+      ["readPush", (bytes, read) => void api.readPush({ lines: 10, get bytes() { return read(100); } }, bytes)],
+      ["readFetchV1", (bytes, read) => void api.readFetchV1({ lines: 10, get bytes() { return read(100); } }, bytes)],
+      ["readFetchV2", (bytes, read) => void api.readFetchV2({ lines: 10, get bytes() { return read(100); } }, bytes)],
+      ["refsWanted", (bytes, read) => void api.refsWanted({ lines: 10, get bytes() { return read(100); } }, Buffer.from("0014command=ls-refs\n0000"), bytes)],
+      ["PackIngest", (bytes, read) => new api.PackIngest({ ...wide, get maxPackBytes() { return read(wide.maxPackBytes); } }, bytes).close()],
+      ["ReachWalk", (bytes, read) => new api.ReachWalk({ get maxBytes() { return read(100); } }, bytes, "everything").close()],
+      ["SelectWalk wants", (bytes, read) => new api.SelectWalk({ get maxBytes() { return read(100); } }, bytes, Buffer.alloc(0), false).close()],
+      ["SelectWalk common", (bytes, read) => new api.SelectWalk({ get maxBytes() { return read(100); } }, Buffer.alloc(0), bytes, false).close()],
+      ["readPush with callable options", (bytes, read) => {
+        const bound = Object.assign(() => {}, { lines: 10, bytes: 100 });
 
-      const bound = {
-        lines: 10,
-        get bytes() {
+        Object.defineProperty(bound, "bytes", { get: () => read(100) });
+        void api.readPush(bound, bytes);
+      }],
+    ];
+
+    for (const [name, call] of getterCases) {
+      test(`${name} rejects a view an options getter resizes out of bounds`, () => {
+        const buffer = new ArrayBuffer(8, { maxByteLength: 8 });
+        const bytes = new Uint8Array(buffer, 4, 4);
+
+        assert.deepEqual(answerOf(() => call(bytes, (value) => {
           buffer.resize(2);
 
-          return 100;
-        },
-      };
-
-      assert.deepEqual(answerOf(() => void api.readPush(bound, body)), {
-        code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer",
+          return value;
+        })), { code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer" });
       });
-    });
+    }
 
     test("a thousand rounds of them leave the binding as it was: a reader made before reads its pack after", () => {
       const kept = new api.PackIngest(one, Buffer.alloc(0));
