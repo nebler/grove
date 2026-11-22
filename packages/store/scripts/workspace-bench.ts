@@ -260,7 +260,7 @@ async function bench() {
   report(`a commit of ${OVER_OBJECTS} files under Artifacts' limits (50,000 objects a push), in its own process`,
     `accepted, ${once(Number(over.took))}, ${Number(over.objects)} objects; that process's peak RSS ${String(over.before)} MiB before the commit, ${String(over.after)} MiB after`);
 
-  console.log(`\n| what | median (min to max, n) | peak RSS so far |\n|---|---|---|`);
+  console.log(`\n| what | figure (a timing says its statistic) | peak RSS so far |\n|---|---|---|`);
 
   for (const [what, value, rss] of rows) console.log(`| ${what} | ${value} | ${rss} |`);
 

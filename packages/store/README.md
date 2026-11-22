@@ -6,7 +6,7 @@ It keeps everything in git's own formats and hashes, so a git client can also cl
 
 ## Example
 
-[`examples/workspace/workspace.ts`](../../examples/workspace/workspace.ts) runs against a SQLite file with Node's `node:sqlite`, with no server and no git client:
+[`examples/workspace/workspace.ts`](../../examples/workspace/workspace.ts) runs against a SQLite file with Node's `node:sqlite`, with no server and no git client. It needs a Node with `node:sqlite` and no flag, as the repository's tests do: 22.13 or later (it was run on 22.22, 23.10, 24.22 and 26.13; Node 20 has no `node:sqlite`).
 
 ```sh
 scripts/build-addon.sh
@@ -73,20 +73,22 @@ Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved)
 
 ## What it needs from its host
 
-- **A `Sql` that speaks SQLite** ([`src/sql.ts`](src/sql.ts)). The store's statements use SQLite's dialect: `WITHOUT ROWID` tables, `INSERT OR IGNORE` and `INSERT OR REPLACE`, `ON CONFLICT ... DO UPDATE`, `json_each`, `sqlite_master`, `hex()` and `substr()` on BLOBs, the two-argument scalar `max()`, `WITH RECURSIVE`, and `SELECT column1 FROM (VALUES ...)`. The store creates its own tables.
+- **A `Sql` that speaks SQLite** ([`src/sql.ts`](src/sql.ts)). The store's statements use SQLite's dialect: `WITHOUT ROWID` tables, `INSERT OR IGNORE` and `INSERT OR REPLACE`, `ON CONFLICT ... DO UPDATE`, `json_each`, `sqlite_master`, `hex()`, `substr()` and `length()` on BLOBs, the two-argument scalar `max()`, `WITH RECURSIVE` with a bound `LIMIT ?` inside it, `SELECT column1 FROM (VALUES ...)`, and up to 800 parameters in one statement. The store creates its own tables.
 - **What the `Sql` must do.** `execute(sql, ...params)` returns rows as objects keyed by column, with integers as JavaScript numbers, not `bigint`. Parameters include `Uint8Array`. `transaction(fn)` runs `fn` with a handle whose statements apply all together or not at all. Transactions run one at a time. A statement outside one waits for the open one to finish, runs on its own, and is seen in the order the caller awaits it.
 - **One `Repository` per database at a time.** Its lock, which keeps gc away from reads and writes, lives in memory.
 - **The Rust addon** (`grove-format-napi`), built with `scripts/build-addon.sh`. A start without it fails at once.
-- **A fork is the host's.** The store has no fork call: a fork is a consistent copy of the database and a new `Repository` on the copy. With SQLite, `VACUUM INTO` gives one in any journal mode (the example uses it); a copy of the file alone is safe only in rollback-journal mode with no transaction open, or in WAL mode after `PRAGMA wal_checkpoint(TRUNCATE)` with nothing writing until the copy ends, since committed pages not yet checkpointed are in the `-wal` file. On Rivet a repository is one actor, and a fork is the actor's copy-on-write fork, so nothing is copied at the time of the fork ([grove-rivet](../rivet/src/registry.ts)).
+- **A fork is the host's.** The store has no fork call: a fork is a consistent copy of the database and a new `Repository` on the copy. With SQLite, `VACUUM INTO` gives one in any journal mode (the example uses it); a copy of the file alone is safe only if nothing writes from before the copy starts until it ends, and then only in rollback-journal mode, or in WAL mode after a `PRAGMA wal_checkpoint(TRUNCATE)` that returned `busy` = 0. Committed pages not yet checkpointed are in the `-wal` file, and the checkpoint reports `busy` = 1 without failing while another connection holds a read snapshot: a copy made then is corrupt. On Rivet a repository is one actor, and a fork is the actor's copy-on-write fork, so nothing is copied at the time of the fork ([grove-rivet](../rivet/src/registry.ts)).
 
 ## Limits
 
 - **Set by the host.** The `limits` of `RepositoryOptions` (`maxPushBytes`, `maxObjects`, `maxFileBytes`, `maxRefBytes`) default to `unlimited`, every one Infinity, so by default a commit, a file, a push and its ref commands have no size limit of their own. grove's Artifacts layer passes 64 MiB, 50,000 objects, 32 MiB a file and 1 MiB of ref commands. `maxObjects` applies to pushes, not to `commit`.
-- **Always on: each call's budget** ([`src/meter.ts`](src/meter.ts), [`src/limits.ts`](src/limits.ts)).
-  - `read`, `readBlob`, `readTree` and `readCommit`: 64 MiB read and inflated. `read` charges the commit and every tree on the path as well as the file, so the most a file can be is 64 MiB less what that commit and those trees take; a larger file can be committed but not read back.
-  - `commit`, `updateRefs`, `refs`, `resolve`, `stat`, `list`, `filePaths`, `log`, `diff` and the other calls: 1 GiB and 262,144 items (tree entries, commits, ids). A commit's check also holds at most 64 MiB of walk state. `log` returns at most 1,000 commits whose text comes to at most 64 MiB of characters.
-  - A push (`receive`, `unbundle`): 1 GiB and 262,144 items. A fetch (`send`, `have`, `bundle`): 4 GiB, 1,048,576 items, and 256 MiB of commits and tags searched.
-  - `gc` and `seal` hold at most 256 MiB of walk state and 256 MiB of pending changes; `migrate` and `clear` are not metered.
+- **Each call's default budget** ([`src/meter.ts`](src/meter.ts); every figure and its reason in [`src/limits.ts`](src/limits.ts) and [docs/design.md](../../docs/design.md#limits)). `refs`, `peel`, `have`, `send` and `receive` take a caller's meter in its place, and `peelMany` requires one.
+  - `read`, `readBlob`, `readTree` and `readCommit`: 64 MiB read and inflated, and 262,144 items. `read` charges the commit and every tree on the path as well as the file, so the most a file can be is 64 MiB less what that commit and those trees take; a larger file can be committed but not read back.
+  - `commit`, `updateRefs`, `refs`, `resolve`, `stat`, `list`, `filePaths`, `log`, `hasFirstParent`, `diff`, `typeOf` and `peel`: 1 GiB and 262,144 items (tree entries, commits, ids). `log` returns at most 1,000 commits whose text comes to at most 64 MiB of characters.
+  - Every ref move (`commit`, `updateRefs`, `receive`, `unbundle`) checks what it points at with at most 64 MiB of walk state.
+  - A push (`receive`, `unbundle`): 1 GiB and 262,144 items, and at most 128 MiB of delta bases held at once.
+  - A fetch (`send`, `have`, `bundle`): 4 GiB, 1,048,576 items, 256 MiB of commits and tags searched, 64 MiB of walk state and 256 MiB for choosing what to send. A negotiation through `gitHttp` is at most 8 MiB, and `have` looks at its first 256 distinct ids.
+  - `gc` and `seal` hold at most 256 MiB of walk state and 256 MiB of pending changes. `init`, `migrate`, `settings`, `needsGc`, `metrics` and `clear` are not metered.
 - **Paths and names.** A path and a ref name are at most 4,096 bytes. A path that `commit` writes has no empty, `.` or `..` part, no NUL, and no part git would take for `.git`. A read splits its path at `/`, ignores empty parts, and looks each part up by name, so `a//b` reads `a/b`.
 - A commit's author is also its committer, its time is the time of the call in whole seconds, UTC, and the default author is `grove <grove@localhost>`.
 - gc frees pages inside the database; the file does not shrink until the host runs SQLite's `VACUUM`.
