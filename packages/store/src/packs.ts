@@ -1,4 +1,4 @@
-import { CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES } from "./limits.js";
+import { RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import type { ObjectType } from "./format/objects.js";
@@ -159,7 +159,14 @@ interface Node {
 
 const keyOf = (pack: number, at: number) => `${pack}:${at}`;
 
-type BaseRow = { oid: string; pack: number | null; at: number | null; len: number | null; size: number; baseAt: number | null; base: string | null; compressedHex: string | null };
+const ASKED = "(SELECT DISTINCT value FROM json_each(?))";
+
+export const firstLivePack = (id: string, check: boolean) => `(SELECT c.pack FROM located c JOIN packs cp ON cp.id = c.pack
+    WHERE c.oid = ${id} AND ${check ? "(cp.state = 'live' OR (? AND (cp.state = 'dead' OR cp.id = ?)))" : "cp.state = 'live'"}
+    ORDER BY cp.state <> 'live', c.pack LIMIT 1)`;
+
+
+type BaseRow = { oid: string; pack: number | null; at: number | null; len: number | null; size: number; stored: number; baseAt: number | null; base: string | null };
 
 export class PackReader {
   readonly #sql: Sql;
@@ -326,19 +333,19 @@ export class PackReader {
       }
 
       const bases = await this.#basesById([...new Set(byId.map((b) => b.base))]);
+      const loose = await this.#looseBodies([...bases.values()].filter((r) => r.pack === null && !nodes.has(`loose:${r.oid}`)));
 
       for (const { node, base } of byId) {
         const row = bases.get(base);
 
         if (!row) throw new Error(`the delta at ${node.packed.at} of pack ${node.packed.pack} lacks its base ${base}`);
 
-        if (row.compressedHex !== null) {
+        if (row.pack === null) {
           node.base = `loose:${base}`;
 
-          if (!nodes.has(node.base)) {
-            this.#meter.charge("bytes", row.size);
-            nodes.set(node.base, { packed: node.packed, size: row.size, data: decompress(Buffer.from(row.compressedHex, "hex"), row.size), waiting: 0, kept: true });
-          }
+          const data = loose.get(base);
+
+          if (data) nodes.set(node.base, { packed: node.packed, size: row.size, data, waiting: 0, kept: true });
 
           continue;
         }
@@ -425,30 +432,53 @@ export class PackReader {
   }
 
   async #basesById(ids: string[]): Promise<Map<string, BaseRow>> {
-    const out = new Map<string, BaseRow>();
+    if (!ids.length) return new Map();
 
-    if (!ids.length) return out;
+    const asked = JSON.stringify(ids);
 
-    const json = JSON.stringify(ids);
-
-    const rows = await this.#sql.execute<BaseRow>(`SELECT oid, NULL AS pack, NULL AS at, NULL AS len, size, NULL AS baseAt, NULL AS base, hex(z) AS compressedHex
-        FROM objects WHERE oid IN (SELECT value FROM json_each(?))
+    const rows = await this.#sql.execute<BaseRow>(`SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base
+        FROM ${ASKED} j JOIN objects o ON o.oid = j.value
       UNION ALL
-      SELECT lower(hex(l.oid)), l.pack, l.at, l.len, l.size, l.base_at, nullif(lower(hex(l.base)), ''), NULL
-        FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.oid IN (SELECT unhex(value) FROM json_each(?))`, json, json);
+      SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END
+        FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) AND l.pack = ${firstLivePack("l.oid", false)}
+        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)`, asked, asked);
+
+    return new Map(rows.map((r) => [r.oid, r]));
+  }
+
+  async #looseBodies(rows: BaseRow[]): Promise<Map<string, Buffer>> {
+    const out = new Map<string, Buffer>();
+    let run: BaseRow[] = [];
+    let bytes = 0;
+
+    const read = async () => {
+      if (!run.length) return;
+
+      this.#meter.charge("bytes", bytes);
+
+      const bodies = await this.#sql.execute<{ oid: string; hex: string }>("SELECT oid, hex(z) AS hex FROM objects WHERE oid IN (SELECT value FROM json_each(?))", JSON.stringify(run.map((r) => r.oid)));
+      const sizes = new Map(run.map((r) => [r.oid, r.size]));
+
+      for (const b of bodies) out.set(b.oid, decompress(Buffer.from(b.hex, "hex"), sizes.get(b.oid) ?? 0));
+
+      run = [];
+      bytes = 0;
+    };
 
     for (const r of rows) {
-      const kept = out.get(r.oid);
+      const cost = Math.max(r.stored, r.size);
 
-      if (!kept || (kept.compressedHex === null && (r.compressedHex !== null || before(r, kept)))) out.set(r.oid, r);
+      if (run.length && bytes + cost > RUN_BYTES) await read();
+
+      run.push(r);
+      bytes += cost;
     }
+
+    await read();
 
     return out;
   }
 }
-
-const before = (a: { pack: number | null; at: number | null }, b: { pack: number | null; at: number | null }) =>
-  (a.pack ?? 0) < (b.pack ?? 0) || ((a.pack ?? 0) === (b.pack ?? 0) && (a.at ?? 0) < (b.at ?? 0));
 
 const packedOf = (r: BaseRow): Packed => ({ pack: r.pack ?? 0, at: r.at ?? 0, len: r.len ?? 0, baseAt: r.baseAt, base: r.base });
 
