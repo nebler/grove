@@ -73,7 +73,8 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
       }
 
       await publish(tx, r.checked, r.parents);
-      checked.push(...r.checked);
+
+      for (const oid of r.checked) checked.push(oid);
 
       if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
       else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);

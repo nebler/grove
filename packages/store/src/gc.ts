@@ -137,10 +137,11 @@ class GcPlan {
   entries(side: "dead" | "doomed", entries: Entry[]) {
     this.#spend(entries.length * PLANNED_ENTRY_BYTES);
 
-    if (side === "dead") {
-      this.deadEntries.push(...entries);
-      this.deleted += entries.length;
-    } else this.doomed.push(...entries);
+    const into = side === "dead" ? this.deadEntries : this.doomed;
+
+    for (const e of entries) into.push(e);
+
+    if (side === "dead") this.deleted += entries.length;
   }
 }
 

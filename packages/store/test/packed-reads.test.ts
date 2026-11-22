@@ -4,7 +4,9 @@ import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
 import { hashObject } from "../src/format/addon.js";
+import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
+import { moveRefs } from "../src/refs.js";
 import { PackReader } from "../src/packs.js";
 import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
@@ -143,5 +145,32 @@ describe("reads of packed objects", () => {
       PackReader.prototype.entries = original;
       git.remove();
     }
+  });
+
+  it("a ref move whose check publishes 200,000 objects lands, as one of the largest pushes does", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+
+    const checked = Array.from({ length: 200_000 }, (_, i) => i.toString(16).padStart(40, "0"));
+    const tip = checked[0] ?? "";
+    const checks: NewChecks = () => ({ check: async () => ({ ok: true, checked, parents: [], oldReached: true }), forget: () => {}, close: () => {} });
+
+    const results = await dbOf(sql).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: tip }], undefined, checks));
+
+    assert.deepEqual(results.map((r) => r.ok), [true]);
+  });
+
+  it("gc plans a live pack of 200,000 dead entries and deletes them all", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+    await sql.execute("INSERT INTO packs (state, bytes) VALUES ('live', 0)");
+    await sql.execute(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+      INSERT INTO located (pack, at, oid, type, size, len) SELECT 1, 12 + 10 * i, unhex(printf('%040x', i)), 'blob', 1, 10 FROM n`);
+
+    const gc = await collectGarbage(sql, silent);
+
+    assert.deepEqual([gc.reachable, gc.deleted, (await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located")).map((r) => r.n)], [0, 200_000, [0]]);
   });
 });
