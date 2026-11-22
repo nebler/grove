@@ -64,6 +64,21 @@ async function* entryPages(sql: Sql, pack: number): AsyncGenerator<EntryRow[]> {
   }
 }
 
+async function* packPages(sql: Sql): AsyncGenerator<{ id: number; state: string; rows: number }[]> {
+  let after = 0;
+
+  for (;;) {
+    const page = await sql.execute<{ id: number; state: string; rows: number }>(
+      "SELECT id, state, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs WHERE id > ? ORDER BY id LIMIT ?", after, GC_PAGE_ROWS);
+
+    yield page;
+
+    if (page.length < GC_PAGE_ROWS) return;
+
+    after = page.at(-1)?.id ?? after;
+  }
+}
+
 const PLAN_PAGE_OVERHEAD_BYTES = 256;
 const PLANNED_ENTRY_BYTES = 64;
 
@@ -214,12 +229,15 @@ async function planCollection(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: numbe
       plan.add("dead", page.filter((_, i) => verdicts[i] === "dead"));
     }
 
-    for (const { id, state, rows } of await sql.execute<{ id: number; state: string; rows: number }>(
-      "SELECT id, state, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows FROM packs ORDER BY id")) {
-      if (state === "live") await planPack(sql, marking, plan, id);
-      else {
-        plan.idlePacks.push(id);
-        plan.deleted += rows;
+    for await (const page of packPages(sql)) {
+      plan.hold(page.length);
+
+      for (const { id, state, rows } of page) {
+        if (state === "live") await planPack(sql, marking, plan, id);
+        else {
+          plan.idlePacks.push(id);
+          plan.deleted += rows;
+        }
       }
     }
 
