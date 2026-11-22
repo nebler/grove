@@ -1,9 +1,9 @@
 import { RUN_BYTES } from "../src/limits.js";
+import { Db } from "../src/db.js";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { PushedObjects, storeOf } from "../src/connected.js";
-import { type Db } from "../src/db.js";
 import { LimitError } from "../src/errors.js";
 import { type Want, checks } from "../src/format/checked.js";
 import { type Commit, TREE_MODE, ZERO, encodeCommit, encodeTree } from "../src/format/objects.js";
@@ -12,7 +12,7 @@ import { gitHttp } from "../src/git-http.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { uploadPack } from "../src/git-http.js";
-import { fetchMeter } from "../src/meter.js";
+import { fetchMeter, unmetered } from "../src/meter.js";
 import { objectProblem, specialFileProblem } from "./fsck-oracle.js";
 import { dbOf, fetchInto, meterOf, newRepo, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
@@ -243,4 +243,27 @@ describe("CPU bounds", () => {
       git.remove();
     }
   });
+});
+
+it("unmetered database reads bind finite numbers", async () => {
+  const inner = memorySql();
+  const repo = await newRepo(inner);
+  const { commit } = await repo.commit({ changes: { a: "a" }, message: "main" });
+
+  const sql: Sql = {
+    execute: (query, ...params) => {
+      assert.ok(!params.includes(Infinity) && !params.includes(-Infinity) && !params.includes(NaN));
+
+      return inner.execute(query, ...params);
+    },
+    transaction: (fn) => inner.transaction(fn),
+  };
+
+  const d = new Db(sql, unmetered());
+
+  assert.deepEqual(await d.ancestors([commit]), [commit]);
+  assert.deepEqual(await d.object("2e65efe2a145dda7ee51d1741299f848e5bf752e"), { type: "blob", data: Buffer.from("a") });
+  const [row] = await d.lookUp([commit]);
+
+  assert.ok(row?.z);
 });

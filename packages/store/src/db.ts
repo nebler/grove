@@ -152,7 +152,7 @@ export class Db {
   }
 
   async #one(query: string, oid: string): Promise<GitObject | null> {
-    const [r] = await this.#sql.execute<{ type: ObjectType; size: number; stored: number; compressedHex: string | null }>(query, this.meter.left("bytes"), oid);
+    const [r] = await this.#sql.execute<{ type: ObjectType; size: number; stored: number; compressedHex: string | null }>(query, this.#sqlBytes(), oid);
 
     if (!r) return null;
 
@@ -190,7 +190,11 @@ export class Db {
   #inlineBytesPerId(ids: number): number {
     if (ids > READ_BATCH_IDS) throw new RangeError(`one inline lookup takes at most ${READ_BATCH_IDS} ids`);
 
-    return Math.floor(this.meter.left("bytes") / READ_BATCH_IDS);
+    return Math.floor(this.#sqlBytes() / READ_BATCH_IDS);
+  }
+
+  #sqlBytes(): number {
+    return Math.min(Number.MAX_SAFE_INTEGER, this.meter.left("bytes"));
   }
 
   async #sized(query: string, ...params: SqlValue[]): Promise<Sized[]> {
@@ -363,7 +367,7 @@ export class Db {
   }
 
   async ancestors(oids: string[]): Promise<string[]> {
-    const most = Math.floor(this.meter.left("bytes") / PARENT_INDEX_ID_COST_BYTES) + 1;
+    const most = Math.floor(this.#sqlBytes() / PARENT_INDEX_ID_COST_BYTES) + 1;
 
     const rows = await this.#sql.execute<{ oid: string }>(
       `WITH RECURSIVE walk(oid) AS (SELECT value FROM json_each(?) UNION SELECT p.parent FROM parents p JOIN walk w ON p.oid = w.oid LIMIT ?)
