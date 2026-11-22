@@ -4,7 +4,7 @@ The direct Node workflow and check instructions previously in the README.
 
 ## Run directly with Node
 
-Needs Node 22+, pnpm and Rust (`cargo`). Build the Rust Node addon first; without `RIVET_ENDPOINT`, RivetKit starts a local engine.
+Needs Node 22, 23 or 24 (`node:sqlite` backs the tests; the store's queries use plain `?` parameters, since Node 23's `node:sqlite` mishandles a numbered one used twice), pnpm and Rust (`cargo`). The store's tests pass on Node 22.23.5, 23.11.1 and 24.22.0, and its stored-pack tests on 23.10.0; the server image is Node 22. Build the Rust Node addon first; without `RIVET_ENDPOINT`, RivetKit starts a local engine.
 
 ```sh
 pnpm install

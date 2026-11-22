@@ -196,18 +196,22 @@ fast as bound parameters. A pack's id is `AUTOINCREMENT`, never reused, because 
 its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each).
 
 An object can be stored more than once: loose and packed, or in two packs, when a push resends what
-the store has. Every read takes one row for an id: the loose one, else the oldest live pack's first
-entry (`canonical`, `db.ts`). A pack never holds an object twice (the reader refuses such a pack, as
+the store has. Every read takes one row for an id: the loose one, else the oldest live pack's entry,
+chosen in SQL (`firstLivePack`, `packs.ts`), so however many pushes stored an object again, a lookup
+hands JavaScript one row for it. A pack never holds an object twice (the reader refuses such a pack, as
 `git index-pack --strict` does), so within a pack an id is one entry and the reader's order of
 resolving gives an order of bases; a base outside the pack was published before the pack came, so
 it is loose or in an older pack. Following bases therefore only goes back, loose objects are whole,
 and no chain loops. `PackReader` (`packs.ts`) resolves a batch of entries a level at a time: one
-query for the base entries of a level's deltas, one for its bases named by id, chunks read 8 MiB at a
-time through the cache, an entry over 1 MiB read on its own past the cache; it inflates each entry in
+query for the base entries of a level's deltas, one for its bases named by id (a loose base's size
+first, its bytes after, in runs the meter has admitted), chunks read 8 MiB at a time through the
+cache, an entry over 1 MiB read on its own past the cache; it inflates each entry in
 Node's zlib and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
 on the object asked for, not on its bases. It charges the meter for each chunk it reads and each
 body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
+The walks read the cache's buffers as they are; a public read (`read`, `readBlob`) hands its caller a
+copy, so a caller that edits what it was given changes no later read.
 
 Every host's `Sql` implementation runs transactions one at a time. Standalone statements wait
 for an open transaction to finish, run atomically, and are seen in the order the caller awaits
@@ -271,7 +275,8 @@ and tells the pusher that the pack could not be stored.
    (`format/selected.ts`: the commits the client lacks, walked down to where they meet its history, then
    the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
    each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query finds
-   where each is stored; a packed entry's stream is sent as it is, whole or as the delta it arrived
+   where each is stored, then runs of at most 8 MiB of stored bytes (or one larger object) in the
+   plan's order, each read and sent before the next is read; a packed entry's stream is sent as it is, whole or as the delta it arrived
    as, unless the plan sends a packed delta whole (its base is neither sent nor the client's, or its
    chain is past 50), when it is resolved and deflated; loose objects and their old deltas come as
    before, one query for the objects and one for the deltas bring the small ones' bytes, the larger
