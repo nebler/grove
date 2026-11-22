@@ -120,8 +120,8 @@ then collects the branch" (`reads.test.ts`).
 and "a fetch whose pack nobody reads is aborted after its idle limit and frees its share"
 (`gc.test.ts`).
 For well-formed trees, gc keeps what `git rev-list --objects --all` lists and deletes what
-`git fsck --unreachable` finds. In legacy trees, GC and the file API skip gitlinks whose mode
-is exactly `160000`. GC keeps blobs the file API can read under other spellings, including
+`git fsck --unreachable` finds. For legacy gitlinks, GC and the file API's `read` skip the
+exact mode `160000`. GC keeps blobs that `read` serves under other spellings, including
 `0160000` and `160644`. Fetch skips the entries Git treats as gitlinks. A marking that fails
 leaves every table as it was (`marked.test.ts`, `walk_reach.rs`).
 The e2e test "gc deletes the deleted branch's commit, tree and file, and nothing a tag reaches"
