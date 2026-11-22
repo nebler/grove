@@ -86,69 +86,6 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
 }
 
 #[test]
-fn a_delta_that_makes_its_own_base_is_an_object_twice_in_the_pack_as_git_index_pack_strict_says() {
-    let base = b"hello".to_vec();
-    let id = hash(ObjectType::Blob, &base);
-    let delta = [5, 5, 0x90, 5];
-    let (zb, zd) = (stored(&base), stored(&delta));
-    let whole = Entry::Whole {
-        id,
-        kind: ObjectType::Blob,
-        size: base.len(),
-        z: &zb,
-    };
-    let on_itself = Entry::Delta {
-        id,
-        base: id,
-        size: delta.len(),
-        z: &zd,
-    };
-    let in_pack = write_pack(&[whole, on_itself], false);
-    let thin = write_pack(&[on_itself], false);
-    let outside: BTreeMap<_, _> = [(id, (ObjectType::Blob, base.clone()))].into();
-
-    assert_eq!(
-        ingest_all(&in_pack, &BTreeMap::new(), usize::MAX).err(),
-        Some(IngestError::Duplicate(id))
-    );
-    assert_eq!(
-        ingest_all(&thin, &outside, usize::MAX).err(),
-        Some(IngestError::Duplicate(id))
-    );
-    assert_eq!(
-        common::Git::new()
-            .index_pack_strict(&in_pack)
-            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
-        Err(true)
-    );
-}
-
-#[test]
-fn a_pack_that_holds_an_object_twice_is_refused_as_git_index_pack_strict_refuses_it() {
-    let blob = b"twice".to_vec();
-    let id = hash(ObjectType::Blob, &blob);
-    let z = stored(&blob);
-    let entry = Entry::Whole {
-        id,
-        kind: ObjectType::Blob,
-        size: blob.len(),
-        z: &z,
-    };
-    let pack = write_pack(&[entry, entry], false);
-
-    assert_eq!(
-        ingest_all(&pack, &BTreeMap::new(), usize::MAX).err(),
-        Some(IngestError::Duplicate(id))
-    );
-    assert_eq!(
-        common::Git::new()
-            .index_pack_strict(&pack)
-            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
-        Err(true)
-    );
-}
-
-#[test]
 fn every_vector_an_object_hands_on_has_a_capacity_of_its_length() {
     let tree = [&b"100644 a\0"[..], &[7; 20]].concat();
     let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n".to_vec();

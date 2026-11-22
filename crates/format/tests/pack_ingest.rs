@@ -12,9 +12,10 @@
 mod common;
 
 use common::{
-    Git, IngestAll, NO_LIMITS, Objects, ReadAll, history_with_deltas, ingest_all, read_all,
+    Entry, Git, IngestAll, NO_LIMITS, Objects, ReadAll, history_with_deltas, ingest_all, read_all,
+    write_pack,
 };
-use grove_format::object::{ObjectId, ObjectType};
+use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{DeltaBase, IngestError, Next, ReadError};
 use std::collections::BTreeMap;
 
@@ -273,4 +274,74 @@ fn hands_on_the_objects_the_reader_alone_does_in_its_order_whatever_the_budget()
             assert_eq!(as_reader_gives(&read), reader_gives(&alone), "{budget}");
         }
     }
+}
+
+fn stored(data: &[u8]) -> Vec<u8> {
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+
+    std::io::Write::write_all(&mut z, data).unwrap();
+    z.finish().unwrap()
+}
+
+#[test]
+fn a_delta_that_makes_its_own_base_is_an_object_twice_in_the_pack_as_git_index_pack_strict_says() {
+    let base = b"hello".to_vec();
+    let id = hash(ObjectType::Blob, &base);
+    let delta = [5, 5, 0x90, 5];
+    let (zb, zd) = (stored(&base), stored(&delta));
+    let whole = Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size: base.len(),
+        z: &zb,
+    };
+    let on_itself = Entry::Delta {
+        id,
+        base: id,
+        size: delta.len(),
+        z: &zd,
+    };
+    let in_pack = write_pack(&[whole, on_itself], false);
+    let thin = write_pack(&[on_itself], false);
+    let outside: BTreeMap<_, _> = [(id, (ObjectType::Blob, base.clone()))].into();
+
+    assert_eq!(
+        ingest_all(&in_pack, &BTreeMap::new(), usize::MAX).err(),
+        Some(IngestError::Duplicate(id))
+    );
+    assert_eq!(
+        ingest_all(&thin, &outside, usize::MAX).err(),
+        Some(IngestError::Duplicate(id))
+    );
+    assert_eq!(
+        Git::new()
+            .index_pack_strict(&in_pack)
+            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
+        Err(true)
+    );
+}
+
+#[test]
+fn a_pack_that_holds_an_object_twice_is_refused_as_git_index_pack_strict_refuses_it() {
+    let blob = b"twice".to_vec();
+    let id = hash(ObjectType::Blob, &blob);
+    let z = stored(&blob);
+    let entry = Entry::Whole {
+        id,
+        kind: ObjectType::Blob,
+        size: blob.len(),
+        z: &z,
+    };
+    let pack = write_pack(&[entry, entry], false);
+
+    assert_eq!(
+        ingest_all(&pack, &BTreeMap::new(), usize::MAX).err(),
+        Some(IngestError::Duplicate(id))
+    );
+    assert_eq!(
+        Git::new()
+            .index_pack_strict(&pack)
+            .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
+        Err(true)
+    );
 }

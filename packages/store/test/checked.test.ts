@@ -784,7 +784,7 @@ describe("the check fails closed", () => {
     assert.deepEqual(counts, { made: 1, closed: 1 });
   });
 
-  for (const statement of ["SELECT oid, type, size, length(z) AS stored, oid IN", "SELECT oid, type, size, hex(z)", READ_BY, FORGET, "INSERT INTO meta", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
+  for (const statement of ["SELECT j.value AS oid, o.type", "SELECT oid, type, size, hex(z)", READ_BY, FORGET, "INSERT INTO meta", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
     it(`a database error at ${statement}: the push fails, the database is as it was, and every check is closed`, async () => {
       const { newCheck, counts } = counting(checksOf(addon));
 

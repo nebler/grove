@@ -50,17 +50,24 @@ type CandidateRow = {
   pack: number | null; at: number | null; baseAt: number | null; base: string | null; compressedHex: string | null;
 };
 
-const candidates = (types: string, inline: string) => `SELECT oid, type, size, length(z) AS stored, oid IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank,
-    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ${inline} THEN hex(z) END AS compressedHex
-    FROM objects WHERE oid IN (SELECT value FROM json_each(?4))${types}
+const candidates = (types: string, inline: string) => `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored,
+    j.value IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank, NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ${inline} THEN hex(o.z) END AS compressedHex
+    FROM json_each(?4) j JOIN objects o ON o.oid = j.value${types.replace("type", "o.type")}
   UNION ALL
-  SELECT lower(hex(l.oid)), l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN lower(hex(l.oid)) IN (SELECT oid FROM quarantine) ELSE 1 END,
-    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, nullif(lower(hex(l.base)), ''), NULL
-    FROM located l JOIN packs p ON p.id = l.pack
-    WHERE l.oid IN (SELECT unhex(value) FROM json_each(?4)) AND (p.state = 'live' OR (?3 AND (p.state = 'dead' OR p.id = ?5)))${types.replace("type", "l.type")}`;
+  SELECT j.value, l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN j.value IN (SELECT oid FROM quarantine) ELSE 1 END,
+    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL
+    FROM json_each(?4) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack
+    WHERE (p.state = 'live' OR (?3 AND (p.state = 'dead' OR p.id = ?5)))${types.replace("type", "l.type")}`;
 
-const SMALL_WALK_BODY = `?1 AND type <> 'blob' AND length(z) <= ${INLINE_OBJECT_BYTES} AND max(length(z), size) <= ?2 AND (NOT ?3 OR oid IN (SELECT oid FROM quarantine))`;
+const SMALL_WALK_BODY = `?1 AND o.type <> 'blob' AND length(o.z) <= ${INLINE_OBJECT_BYTES} AND max(length(o.z), o.size) <= ?2 AND (NOT ?3 OR j.value IN (SELECT oid FROM quarantine))`;
 const CANDIDATES = candidates("", SMALL_WALK_BODY);
+
+const STORED = `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored, 0 AS quarantined, 0 AS rank,
+    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, NULL AS compressedHex FROM json_each(?1) j JOIN objects o ON o.oid = j.value
+  UNION ALL
+  SELECT j.value, l.type, l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL
+    FROM json_each(?1) j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'`;
+
 const COMMIT_AND_TAG_CANDIDATES = candidates(" AND type IN ('commit', 'tag')", SMALL_WALK_BODY);
 
 const PACKED_BODY = `SELECT ?1 AS oid, l.type, l.size, l.len AS stored, CASE WHEN p.state = 'live' THEN ?1 IN (SELECT oid FROM quarantine) ELSE 1 END AS quarantined,
@@ -342,7 +349,7 @@ export class Db {
   async toSend(oids: string[]): Promise<Map<string, Sendable>> {
     const out = new Map<string, Sendable>();
 
-    for (const r of await this.#candidates(oids, "stored")) {
+    for (const r of canonical(await this.#sql.execute<CandidateRow>(STORED, JSON.stringify(oids)))) {
       const packed = packedOf(r);
 
       out.set(r.oid, packed ? { oid: r.oid, type: r.type, size: r.size, stored: r.stored, packed } : { oid: r.oid, type: r.type, size: r.size, stored: r.stored });
