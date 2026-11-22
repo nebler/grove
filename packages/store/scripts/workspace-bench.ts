@@ -1,0 +1,230 @@
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sqliteFile } from "../../../examples/workspace/sqlite.js";
+import { Db } from "../src/db.js";
+import { Repository } from "../src/repository.js";
+import { fetchMeter } from "../src/meter.js";
+import type { Limits } from "../src/seams.js";
+import type { Sql } from "../src/sql.js";
+
+const FILES = 10_000;
+const COMMITS = 1_000;
+const FIRST_TREE_RUNS = 3;
+const SAMPLES = 50;
+const FORKS = 5;
+const SCRATCH_COMMITS = 100;
+const ARTIFACTS_LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+const OVER_OBJECTS = 60_000;
+
+const dir = mkdtempSync(join(tmpdir(), "workspace-bench-"));
+const started = performance.now();
+const rows: string[][] = [];
+let seed = 1;
+
+function random(): number {
+  seed = (seed + 0x6d2b79f5) | 0;
+
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+
+  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+}
+
+const below = (n: number) => Math.floor(random() * n);
+const WORDS = ["const", "return", "value", "items", "await", "function", "string", "length", "index", "export", "import", "result", "error", "count", "path", "=", "(", ")", "{", "}", ";", "if", "for", "of"];
+const POOL = Array.from({ length: 20_000 }, (_, i) => (i % 12 === 11 ? "\n" : `${WORDS[below(WORDS.length)]} `)).join("");
+
+function content(bytes: number, tag: string): string {
+  const head = `// ${tag} ${random()}\n`;
+  let body = "";
+
+  while (body.length < bytes) body += POOL.slice(below(POOL.length / 2));
+
+  return head + body.slice(0, Math.max(0, bytes - head.length));
+}
+
+const pathOf = (i: number) => `src/pkg${i % 50}/mod${Math.floor(i / 50) % 10}/file${i}.ts`;
+const sizeOf = (i: number) => (i === 0 ? 4 << 20 : i === 1 ? 3 << 20 : i % 33 === 0 ? 100 << 10 : 1024 + below(7 * 1024));
+const smallFile = () => pathOf(2 + below(FILES - 2));
+
+function firstTree() {
+  const changes: Record<string, string> = {};
+
+  for (let i = 0; i < FILES; i++) changes[pathOf(i)] = content(sizeOf(i), `file ${i}`);
+
+  return changes;
+}
+
+function smallChange(n: number) {
+  const changes: Record<string, string> = {};
+
+  for (let k = 0; k < 1 + below(5); k++) changes[smallFile()] = content(1024 + below(7 * 1024), `change ${n}`);
+
+  return changes;
+}
+
+async function ms<T>(fn: () => Promise<T>): Promise<number> {
+  const t = performance.now();
+
+  await fn();
+
+  return performance.now() - t;
+}
+
+async function samples<T>(n: number, fn: () => Promise<T>): Promise<number[]> {
+  const out: number[] = [];
+
+  for (let i = 0; i < n; i++) out.push(await ms(fn));
+
+  return out;
+}
+
+const fixed = (n: number) => (n < 10 ? n.toFixed(2) : n.toFixed(0));
+
+function spread(times: number[]): string {
+  const sorted = times.toSorted((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] ?? NaN;
+
+  return `${fixed(median)} ms (${fixed(sorted[0] ?? NaN)} to ${fixed(sorted.at(-1) ?? NaN)}, n=${sorted.length})`;
+}
+
+const peakMiB = () => (process.resourceUsage().maxRSS / 1024).toFixed(0);
+const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
+
+function report(what: string, value: string) {
+  rows.push([what, value, `${peakMiB()} MiB`]);
+  console.log(`${what}: ${value} (peak RSS ${peakMiB()} MiB)`);
+}
+
+async function pages(sql: Sql): Promise<string> {
+  const [r] = await sql.execute<{ pages: number; free: number; size: number }>(`SELECT (SELECT page_count FROM pragma_page_count()) AS pages,
+    (SELECT freelist_count FROM pragma_freelist_count()) AS free, (SELECT page_size FROM pragma_page_size()) AS size`);
+
+  return `${r?.pages ?? NaN} pages of ${r?.size ?? NaN} bytes, ${r?.free ?? NaN} of them free`;
+}
+
+async function workspace(name: string, limits?: Limits): Promise<{ repo: Repository; sql: Sql; file: string }> {
+  const file = join(dir, name);
+  const sql = sqliteFile(file);
+  const repo = new Repository(sql, limits ? { limits } : {});
+
+  await repo.init({ defaultBranch: "main" });
+
+  return { repo, sql, file };
+}
+
+try {
+  const tree = firstTree();
+  const treeBytes = Object.values(tree).reduce((n, s) => n + s.length, 0);
+  const firstTimes: number[] = [];
+
+  for (let run = 0; run < FIRST_TREE_RUNS; run++) {
+    const { repo, file } = await workspace(`first-${run}.db`);
+
+    firstTimes.push(await ms(() => repo.commit({ expect: null, message: "first tree", changes: tree })));
+    rmSync(file);
+  }
+
+  report(`commit a first tree of ${FILES} files, ${mib(treeBytes)}`, spread(firstTimes));
+
+  const { repo, sql, file } = await workspace("bench.db");
+  const tips = [(await repo.commit({ expect: null, message: "first tree", changes: tree })).commit];
+  const commitTimes: number[] = [];
+
+  for (let n = 1; n <= COMMITS; n++) {
+    const changes = smallChange(n);
+    const expect = tips.at(-1) ?? null;
+
+    commitTimes.push(await ms(async () => tips.push((await repo.commit({ expect, message: `change ${n}`, changes })).commit)));
+  }
+
+  report(`a commit of 1 to 5 files, the first 100 of ${COMMITS}`, spread(commitTimes.slice(0, 100)));
+  report(`a commit of 1 to 5 files, the last 100 of ${COMMITS}`, spread(commitTimes.slice(-100)));
+  report(`a commit of 1 to 5 files, all ${COMMITS}`, spread(commitTimes));
+
+  const tip = tips.at(-1) ?? "";
+  const back500 = tips.at(-501) ?? "";
+  const back100 = tips.at(-101) ?? "";
+
+  report("read a small file by path at the tip", spread(await samples(SAMPLES, () => repo.read("main", smallFile()))));
+  report("read a small file by path, 500 commits back", spread(await samples(SAMPLES, () => repo.read(back500, smallFile()))));
+  report("read the 4 MiB file at the tip", spread(await samples(10, () => repo.read("main", pathOf(0)))));
+  report("list a directory of 20 files", spread(await samples(SAMPLES, () => repo.list("main", `src/pkg${below(50)}/mod${below(10)}`))));
+  report("list the root", spread(await samples(SAMPLES, () => repo.list("main", ""))));
+  report("stat a file", spread(await samples(SAMPLES, () => repo.stat("main", smallFile()))));
+  report("log of 50 commits", spread(await samples(20, () => repo.log("main", { limit: 50 }))));
+  report("log of 50 commits, 500 back (offset)", spread(await samples(20, () => repo.log("main", { limit: 50, offset: 500 }))));
+
+  const changed = (await repo.diff(back100, tip)).length;
+
+  report(`diff of the tip and 100 commits back (${changed} paths)`, spread(await samples(20, () => repo.diff(back100, tip))));
+
+  const history = await new Db(sql, fetchMeter()).ancestors([tip]);
+
+  report(`Db.ancestors of the tip, one query (${history.length} ids)`, spread(await samples(20, () => new Db(sql, fetchMeter()).ancestors([tip]))));
+
+  const cloneTimes: number[] = [];
+  const copyTimes: number[] = [];
+  const forkFirst: number[] = [];
+  const originalFirst: number[] = [];
+
+  for (let f = 0; f < FORKS; f++) {
+    const cloned = join(dir, `fork-${f}.db`);
+    const copied = join(dir, `copy-${f}.db`);
+
+    cloneTimes.push(await ms(async () => execFileSync("cp", [process.platform === "darwin" ? "-c" : "--reflink=auto", file, cloned])));
+    copyTimes.push(await ms(async () => copyFileSync(file, copied)));
+    rmSync(copied);
+
+    const fork = new Repository(sqliteFile(cloned));
+    const base = tips.at(-1) ?? null;
+
+    forkFirst.push(await ms(() => fork.commit({ expect: base, message: `fork ${f}`, changes: smallChange(f) })));
+    originalFirst.push(await ms(async () => tips.push((await repo.commit({ expect: base, message: `after fork ${f}`, changes: smallChange(f) })).commit)));
+    rmSync(cloned);
+  }
+
+  report(`fork: clone the database file (${mib(statSync(file).size)}) with cp, copy-on-write`, spread(cloneTimes));
+  report("fork: copy the database file with copyFileSync", spread(copyTimes));
+  report("fork: the first commit on the fork", spread(forkFirst));
+  report("fork: the next commit on the original", spread(originalFirst));
+  report("database file at the end", `${mib(statSync(file).size)}, ${await pages(sql)}`);
+  report("objects stored", JSON.stringify(await repo.metrics()));
+
+  const scratch = await repo.updateRefs([{ name: "refs/heads/scratch", expect: null, to: tips.at(-1) ?? "" }]);
+  let at = scratch.moved[0]?.to ?? null;
+
+  for (let n = 0; n < SCRATCH_COMMITS; n++) at = (await repo.commit({ branch: "scratch", expect: at, message: `scratch ${n}`, changes: smallChange(n) })).commit;
+
+  const before = statSync(file).size;
+
+  await repo.updateRefs([{ name: "refs/heads/scratch", expect: at, to: null }]);
+
+  const gc = await repo.gc();
+
+  report(`gc after deleting a branch of ${SCRATCH_COMMITS} commits`, `${JSON.stringify(gc)}; file ${mib(before)} before, ${mib(statSync(file).size)} after, ${await pages(sql)}`);
+
+  const vacuum = await ms(() => sql.execute("VACUUM"));
+
+  report("VACUUM after that gc (outside the store)", `${fixed(vacuum)} ms; file ${mib(statSync(file).size)}`);
+
+  const { repo: capped } = await workspace("over.db", ARTIFACTS_LIMITS);
+  const many: Record<string, string> = {};
+
+  for (let i = 0; i < OVER_OBJECTS; i++) many[`d${i % 100}/f${i}`] = `${i}\n`;
+
+  const overMs = await ms(() => capped.commit({ expect: null, message: "many files", changes: many }));
+
+  report(`a commit of ${OVER_OBJECTS} files under Artifacts' limits (50,000 objects a push)`, `accepted in ${fixed(overMs)} ms, ${(await capped.metrics()).objects} objects`);
+
+  console.log(`\n| what | median (min to max, n) | peak RSS so far |\n|---|---|---|`);
+
+  for (const [what, value, rss] of rows) console.log(`| ${what} | ${value} | ${rss} |`);
+
+  console.log(`\nNode ${process.version}; ${((performance.now() - started) / 1000).toFixed(0)} s in all`);
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
