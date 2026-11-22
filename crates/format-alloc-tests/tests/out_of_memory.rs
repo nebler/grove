@@ -1305,7 +1305,7 @@ fn a_bodys_lines_and_what_they_ask_that_it_cannot_hold_are_out_of_memory() {
 }
 
 #[test]
-fn an_advertisement_it_cannot_hold_is_out_of_memory() {
+fn an_advertisement_reserves_its_exact_length_or_reports_out_of_memory() {
     let names: Vec<String> = (0..2000)
         .map(|i| format!("refs/heads/branch-{i:04}"))
         .collect();
@@ -1321,9 +1321,14 @@ fn an_advertisement_it_cannot_hold_is_out_of_memory() {
         target: b"refs/heads/main",
         id: None,
     };
-    let written = request::advertisement(Service::UploadPack, &refs, head, false);
+    let (written, count) =
+        counting(|| request::advertisement(Service::UploadPack, &refs, head, false));
 
-    assert_eq!(written.as_ref().map(Vec::len), Ok(136_118));
+    assert_eq!(
+        written.as_ref().map(|out| (out.len(), out.capacity())),
+        Ok((136_118, 136_118))
+    );
+    assert_eq!(count.allocated, 136_118);
     assert_eq!(
         refusing(64 << 10, 0, || request::advertisement(
             Service::UploadPack,

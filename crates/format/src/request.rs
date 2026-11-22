@@ -830,10 +830,30 @@ pub fn advertisement(
     head: Head<'_>,
     v2: bool,
 ) -> Result<Vec<u8>, PktError> {
-    let mut out = Vec::new();
+    let mut measured = pktline::LineWriter { out: None, len: 0 };
+    advertise_lines(&mut measured, service, refs, head, v2)?;
 
-    pktline::push_line(&mut out, &[b"# service=", service.name().as_bytes()], &[])?;
-    flush(&mut out)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(measured.len)
+        .map_err(|_| PktError::OutOfMemory)?;
+    let mut writing = pktline::LineWriter {
+        out: Some(&mut out),
+        len: 0,
+    };
+    advertise_lines(&mut writing, service, refs, head, v2)?;
+
+    Ok(out)
+}
+
+fn advertise_lines(
+    out: &mut pktline::LineWriter<'_>,
+    service: Service,
+    refs: &[AdvertisedRef<'_>],
+    head: Head<'_>,
+    v2: bool,
+) -> Result<(), PktError> {
+    out.push_line(&[b"# service=", service.name().as_bytes()], &[])?;
+    out.flush()?;
 
     let fetch = match service {
         Service::UploadPack => true,
@@ -841,15 +861,15 @@ pub fn advertisement(
     };
 
     if v2 && fetch {
-        pktline::push_line(&mut out, &[b"version 2"], &[])?;
+        out.push_line(&[b"version 2"], &[])?;
 
         for capability in UPLOAD_PACK_V2 {
-            pktline::push_line(&mut out, &[capability], &[])?;
+            out.push_line(&[capability], &[])?;
         }
 
-        flush(&mut out)?;
+        out.flush()?;
 
-        return Ok(out);
+        return Ok(());
     }
 
     let [a, b, c] = if fetch { UPLOAD_PACK_V1 } else { RECEIVE_PACK };
@@ -860,40 +880,30 @@ pub fn advertisement(
     let mut rest = capabilities;
 
     if fetch && let Some(id) = head.id {
-        ref_line(&mut out, id, b"HEAD", b"", std::mem::take(&mut rest))?;
+        ref_line(out, id, b"HEAD", b"", std::mem::take(&mut rest))?;
     }
 
     for r in refs {
-        ref_line(&mut out, r.id, r.name, b"", std::mem::take(&mut rest))?;
+        ref_line(out, r.id, r.name, b"", std::mem::take(&mut rest))?;
 
         if fetch && let Some(peeled) = r.peeled {
-            ref_line(&mut out, peeled, r.name, b"^{}", &[])?;
+            ref_line(out, peeled, r.name, b"^{}", &[])?;
         }
     }
 
     if !rest.is_empty() {
-        ref_line(&mut out, ObjectId::ZERO, b"capabilities^{}", b"", rest)?;
+        ref_line(out, ObjectId::ZERO, b"capabilities^{}", b"", rest)?;
     }
 
-    flush(&mut out)?;
-
-    Ok(out)
+    out.flush()
 }
 
 fn ref_line(
-    out: &mut Vec<u8>,
+    out: &mut pktline::LineWriter<'_>,
     id: ObjectId,
     name: &[u8],
     suffix: &[u8],
     capabilities: &[&[&[u8]]],
 ) -> Result<(), PktError> {
-    pktline::push_line(out, &[&id.hex(), b" ", name, suffix], capabilities)
-}
-
-fn flush(out: &mut Vec<u8>) -> Result<(), PktError> {
-    out.try_reserve(pktline::FLUSH.len())
-        .map_err(|_| PktError::OutOfMemory)?;
-    out.extend_from_slice(pktline::FLUSH);
-
-    Ok(())
+    out.push_line(&[&id.hex(), b" ", name, suffix], capabilities)
 }

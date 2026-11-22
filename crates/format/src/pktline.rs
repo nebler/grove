@@ -341,52 +341,86 @@ pub fn sideband_packets(band: u8, data: &[u8], packet: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-pub(crate) fn push_line(
-    out: &mut Vec<u8>,
-    parts: &[&[u8]],
-    capabilities: &[&[&[u8]]],
-) -> Result<(), PktError> {
-    let overflow = PktError::Invariant("a line's parts past usize");
-    let sum = |parts: &[&[u8]]| {
-        parts
-            .iter()
-            .try_fold(0usize, |n, part| n.checked_add(part.len()))
-    };
-    let mut len = sum(parts).ok_or(overflow)?;
+pub(crate) struct LineWriter<'a> {
+    pub(crate) out: Option<&'a mut Vec<u8>>,
+    pub(crate) len: usize,
+}
 
-    for capability in capabilities {
-        len = sum(capability)
-            .and_then(|n| n.checked_add(1))
-            .and_then(|n| n.checked_add(len))
-            .ok_or(overflow)?;
+impl LineWriter<'_> {
+    fn count(&mut self, bytes: usize) -> Result<(), PktError> {
+        self.len = self.len.checked_add(bytes).ok_or(PktError::OutOfMemory)?;
+
+        if let Some(out) = &self.out
+            && self.len > out.capacity()
+        {
+            return Err(PktError::Invariant(
+                "the lines exceeded their measured length",
+            ));
+        }
+
+        Ok(())
     }
 
-    len = len.checked_add(1).ok_or(overflow)?;
+    pub(crate) fn flush(&mut self) -> Result<(), PktError> {
+        self.count(FLUSH.len())?;
 
-    if len > MAX_PAYLOAD {
-        return Err(PktError::TooLong { len: len as u64 });
+        if let Some(out) = self.out.as_deref_mut() {
+            out.extend_from_slice(FLUSH);
+        }
+
+        Ok(())
     }
 
-    let total = len.checked_add(LENGTH_BYTES).ok_or(overflow)?;
+    pub(crate) fn push_line(
+        &mut self,
+        parts: &[&[u8]],
+        capabilities: &[&[&[u8]]],
+    ) -> Result<(), PktError> {
+        let overflow = PktError::Invariant("a line's parts past usize");
+        let sum = |parts: &[&[u8]]| {
+            parts
+                .iter()
+                .try_fold(0usize, |n, part| n.checked_add(part.len()))
+        };
+        let mut len = sum(parts).ok_or(overflow)?;
 
-    out.try_reserve(total).map_err(|_| PktError::OutOfMemory)?;
-    out.extend_from_slice(&length(total)?);
+        for capability in capabilities {
+            len = sum(capability)
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_add(len))
+                .ok_or(overflow)?;
+        }
 
-    for part in parts {
-        out.extend_from_slice(part);
-    }
+        len = len.checked_add(1).ok_or(overflow)?;
 
-    for (i, capability) in capabilities.iter().enumerate() {
-        out.push(if i == 0 { 0 } else { b' ' });
+        if len > MAX_PAYLOAD {
+            return Err(PktError::TooLong { len: len as u64 });
+        }
 
-        for part in *capability {
+        let total = len.checked_add(LENGTH_BYTES).ok_or(overflow)?;
+
+        self.count(total)?;
+        let Some(out) = self.out.as_deref_mut() else {
+            return Ok(());
+        };
+        out.extend_from_slice(&length(total)?);
+
+        for part in parts {
             out.extend_from_slice(part);
         }
+
+        for (i, capability) in capabilities.iter().enumerate() {
+            out.push(if i == 0 { 0 } else { b' ' });
+
+            for part in *capability {
+                out.extend_from_slice(part);
+            }
+        }
+
+        out.push(b'\n');
+
+        Ok(())
     }
-
-    out.push(b'\n');
-
-    Ok(())
 }
 
 #[cfg(test)]
