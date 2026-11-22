@@ -14,6 +14,7 @@
     "grove-format-napi": "workspace:*"
   },
   "scripts": {
-    "test": "tsx --test 'test/**/*.test.ts'"
+    "test": "tsx --test 'test/**/*.test.ts'",
+    "bench:workspace": "node --disable-warning=ExperimentalWarning --import tsx scripts/workspace-bench.ts"
   }
 }
