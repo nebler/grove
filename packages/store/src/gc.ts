@@ -92,6 +92,10 @@ class GcPlan {
 
   constructor(readonly maxBytes: number) {}
 
+  hold(rows: number) {
+    this.#spend(rows * PLANNED_ENTRY_BYTES);
+  }
+
   #spend(bytes: number) {
     this.#bytes += bytes;
 
@@ -142,6 +146,8 @@ async function planPack(sql: Sql, marking: Marking, plan: GcPlan, pack: number) 
     const verdicts = marking.objects(page.map((r): Stored => ({ oid: r.oid, type: r.type })));
     const outside = page.filter((r) => r.base !== null);
     const baseVerdicts = marking.ids(outside.map((r) => r.base ?? ""));
+
+    plan.hold(page.length);
 
     for (const [i, r] of page.entries()) {
       rows.push({ pack, ...r });

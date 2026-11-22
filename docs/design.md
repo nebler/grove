@@ -560,7 +560,8 @@ direct `Repository` read/lookup calls (`refs`, `resolve`, `peel`, `peelMany`, `h
 `filePaths`, `hasFirstParent`), direct `Repository.receive` calls outside `gitHttp`, and memory
 held outside the store: Rivet's layer (SQLite page caches at 4 MiB per awake actor, ~150 MiB of
 native memory per recently-pushed actor until it sleeps, outgoing response stream buffers, and
-decoded 32 MiB RPC messages), the separate Rivet engine process, Node/V8 baseline memory, and
+decoded 32 MiB RPC messages), a repository's chunks and resolved objects (`PackCache`, 16 MiB an awake
+repository), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
 to leave ~5 GiB of headroom on an 8 GB server, refusing values below 1,014 MiB so one clone fits in the gate and leaves a fetch share free,
