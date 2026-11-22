@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sqliteFile } from "../../../examples/workspace/sqlite.js";
+import { type SqliteFile, sqliteFile } from "../../../examples/workspace/sqlite.js";
 import { Db } from "../src/db.js";
 import { Repository } from "../src/repository.js";
 import { fetchMeter } from "../src/meter.js";
@@ -21,6 +21,8 @@ const OVER_OBJECTS = 60_000;
 const dir = mkdtempSync(join(tmpdir(), "workspace-bench-"));
 const started = performance.now();
 const rows: string[][] = [];
+const open: SqliteFile[] = [];
+let changedPaths = 0;
 let seed = 1;
 
 function random(): number {
@@ -60,8 +62,11 @@ function firstTree() {
 
 function smallChange(n: number) {
   const changes: Record<string, string> = {};
+  const count = 1 + below(5);
 
-  for (let k = 0; k < 1 + below(5); k++) changes[smallFile()] = content(1024 + below(7 * 1024), `change ${n}`);
+  for (let k = 0; k < count; k++) changes[smallFile()] = content(1024 + below(7 * 1024), `change ${n}`);
+
+  changedPaths += Object.keys(changes).length;
 
   return changes;
 }
@@ -86,11 +91,13 @@ const fixed = (n: number) => (n < 10 ? n.toFixed(2) : n.toFixed(0));
 
 function spread(times: number[]): string {
   const sorted = times.toSorted((a, b) => a - b);
-  const median = sorted[Math.floor(sorted.length / 2)] ?? NaN;
+  const middle = sorted.length / 2;
+  const median = sorted.length % 2 ? sorted[Math.floor(middle)] ?? NaN : ((sorted[middle - 1] ?? NaN) + (sorted[middle] ?? NaN)) / 2;
 
   return `${fixed(median)} ms (${fixed(sorted[0] ?? NaN)} to ${fixed(sorted.at(-1) ?? NaN)}, n=${sorted.length})`;
 }
 
+const once = (ms: number) => `${fixed(ms)} ms (n=1)`;
 const peakMiB = () => (process.resourceUsage().maxRSS / 1024).toFixed(0);
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
@@ -106,9 +113,17 @@ async function pages(sql: Sql): Promise<string> {
   return `${r?.pages ?? NaN} pages of ${r?.size ?? NaN} bytes, ${r?.free ?? NaN} of them free`;
 }
 
+function opened(file: string): Sql {
+  const f = sqliteFile(file);
+
+  open.push(f);
+
+  return f.sql;
+}
+
 async function workspace(name: string, limits?: Limits): Promise<{ repo: Repository; sql: Sql; file: string }> {
   const file = join(dir, name);
-  const sql = sqliteFile(file);
+  const sql = opened(file);
   const repo = new Repository(sql, limits ? { limits } : {});
 
   await repo.init({ defaultBranch: "main" });
@@ -116,16 +131,29 @@ async function workspace(name: string, limits?: Limits): Promise<{ repo: Reposit
   return { repo, sql, file };
 }
 
-try {
+async function overObjects() {
+  const { repo } = await workspace("over.db", ARTIFACTS_LIMITS);
+  const many: Record<string, string> = {};
+
+  for (let i = 0; i < OVER_OBJECTS; i++) many[`d${i % 100}/f${i}`] = `${i}\n`;
+
+  const before = peakMiB();
+  const took = await ms(() => repo.commit({ expect: null, message: "many files", changes: many }));
+
+  console.log(JSON.stringify({ took, objects: (await repo.metrics()).objects, before, after: peakMiB() }));
+}
+
+async function bench() {
   const tree = firstTree();
   const treeBytes = Object.values(tree).reduce((n, s) => n + s.length, 0);
   const firstTimes: number[] = [];
 
+  report(`the process holding the first tree, before any commit`, mib(treeBytes));
+
   for (let run = 0; run < FIRST_TREE_RUNS; run++) {
-    const { repo, file } = await workspace(`first-${run}.db`);
+    const { repo } = await workspace(`first-${run}.db`);
 
     firstTimes.push(await ms(() => repo.commit({ expect: null, message: "first tree", changes: tree })));
-    rmSync(file);
   }
 
   report(`commit a first tree of ${FILES} files, ${mib(treeBytes)}`, spread(firstTimes));
@@ -134,6 +162,8 @@ try {
   const tips = [(await repo.commit({ expect: null, message: "first tree", changes: tree })).commit];
   const commitTimes: number[] = [];
 
+  changedPaths = 0;
+
   for (let n = 1; n <= COMMITS; n++) {
     const changes = smallChange(n);
     const expect = tips.at(-1) ?? null;
@@ -141,6 +171,7 @@ try {
     commitTimes.push(await ms(async () => tips.push((await repo.commit({ expect, message: `change ${n}`, changes })).commit)));
   }
 
+  report(`files changed a commit, on average over ${COMMITS}`, (changedPaths / COMMITS).toFixed(2));
   report(`a commit of 1 to 5 files, the first 100 of ${COMMITS}`, spread(commitTimes.slice(0, 100)));
   report(`a commit of 1 to 5 files, the last 100 of ${COMMITS}`, spread(commitTimes.slice(-100)));
   report(`a commit of 1 to 5 files, all ${COMMITS}`, spread(commitTimes));
@@ -167,29 +198,40 @@ try {
   report(`Db.ancestors of the tip, one query (${history.length} ids)`, spread(await samples(20, () => new Db(sql, fetchMeter()).ancestors([tip]))));
 
   const cloneTimes: number[] = [];
+  const cpStartTimes: number[] = [];
   const copyTimes: number[] = [];
+  const vacuumIntoTimes: number[] = [];
   const forkFirst: number[] = [];
   const originalFirst: number[] = [];
+  const empty = join(dir, "empty");
+
+  copyFileSync("/dev/null", empty);
 
   for (let f = 0; f < FORKS; f++) {
     const cloned = join(dir, `fork-${f}.db`);
     const copied = join(dir, `copy-${f}.db`);
+    const vacuumed = join(dir, `vacuumed-${f}.db`);
+    const cp = process.platform === "darwin" ? "-c" : "--reflink=auto";
 
-    cloneTimes.push(await ms(async () => execFileSync("cp", [process.platform === "darwin" ? "-c" : "--reflink=auto", file, cloned])));
+    cpStartTimes.push(await ms(async () => execFileSync("cp", [cp, empty, `${empty}-${f}`])));
+    cloneTimes.push(await ms(async () => execFileSync("cp", [cp, file, cloned])));
     copyTimes.push(await ms(async () => copyFileSync(file, copied)));
+    vacuumIntoTimes.push(await ms(() => sql.execute("VACUUM INTO ?", vacuumed)));
     rmSync(copied);
+    rmSync(vacuumed);
 
-    const fork = new Repository(sqliteFile(cloned));
+    const fork = new Repository(opened(cloned));
     const base = tips.at(-1) ?? null;
 
     forkFirst.push(await ms(() => fork.commit({ expect: base, message: `fork ${f}`, changes: smallChange(f) })));
     originalFirst.push(await ms(async () => tips.push((await repo.commit({ expect: base, message: `after fork ${f}`, changes: smallChange(f) })).commit)));
-    rmSync(cloned);
   }
 
   report(`fork: clone the database file (${mib(statSync(file).size)}) with cp, copy-on-write`, spread(cloneTimes));
+  report("fork: cp of an empty file (starting cp)", spread(cpStartTimes));
   report("fork: copy the database file with copyFileSync", spread(copyTimes));
-  report("fork: the first commit on the fork", spread(forkFirst));
+  report("fork: VACUUM INTO a new file", spread(vacuumIntoTimes));
+  report("fork: the first commit on the clone", spread(forkFirst));
   report("fork: the next commit on the original", spread(originalFirst));
   report("database file at the end", `${mib(statSync(file).size)}, ${await pages(sql)}`);
   report("objects stored", JSON.stringify(await repo.metrics()));
@@ -205,26 +247,30 @@ try {
 
   const gc = await repo.gc();
 
-  report(`gc after deleting a branch of ${SCRATCH_COMMITS} commits`, `${JSON.stringify(gc)}; file ${mib(before)} before, ${mib(statSync(file).size)} after, ${await pages(sql)}`);
+  if (!("ms" in gc)) throw new Error(`gc was deferred: ${gc.deferred}`);
+
+  report(`gc after deleting a branch of ${SCRATCH_COMMITS} commits`, `${once(gc.ms)}, ${gc.deleted} objects deleted; file ${mib(before)} before, ${mib(statSync(file).size)} after, ${await pages(sql)}`);
 
   const vacuum = await ms(() => sql.execute("VACUUM"));
 
-  report("VACUUM after that gc (outside the store)", `${fixed(vacuum)} ms; file ${mib(statSync(file).size)}`);
+  report("VACUUM after that gc (outside the store)", `${once(vacuum)}; file ${mib(statSync(file).size)}`);
 
-  const { repo: capped } = await workspace("over.db", ARTIFACTS_LIMITS);
-  const many: Record<string, string> = {};
+  const over = JSON.parse(execFileSync(process.execPath, [...process.execArgv, process.argv[1] ?? "", "over"], { encoding: "utf8" }));
 
-  for (let i = 0; i < OVER_OBJECTS; i++) many[`d${i % 100}/f${i}`] = `${i}\n`;
-
-  const overMs = await ms(() => capped.commit({ expect: null, message: "many files", changes: many }));
-
-  report(`a commit of ${OVER_OBJECTS} files under Artifacts' limits (50,000 objects a push)`, `accepted in ${fixed(overMs)} ms, ${(await capped.metrics()).objects} objects`);
+  report(`a commit of ${OVER_OBJECTS} files under Artifacts' limits (50,000 objects a push), in its own process`,
+    `accepted, ${once(Number(over.took))}, ${Number(over.objects)} objects; that process's peak RSS ${String(over.before)} MiB before the commit, ${String(over.after)} MiB after`);
 
   console.log(`\n| what | median (min to max, n) | peak RSS so far |\n|---|---|---|`);
 
   for (const [what, value, rss] of rows) console.log(`| ${what} | ${value} | ${rss} |`);
 
   console.log(`\nNode ${process.version}; ${((performance.now() - started) / 1000).toFixed(0)} s in all`);
+}
+
+try {
+  await (process.argv[2] === "over" ? overObjects() : bench());
 } finally {
+  for (const f of open) f.close();
+
   rmSync(dir, { recursive: true, force: true });
 }
