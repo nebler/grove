@@ -197,8 +197,8 @@ its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each).
 
 An object can be stored more than once: loose and packed, or in two packs, when a push resends what
 the store has. Every read takes one row for an id: the loose one, else the oldest live pack's entry,
-chosen in SQL (`firstLivePack`, `packs.ts`), so however many pushes stored an object again, a lookup
-hands JavaScript one row for it. A pack never holds an object twice (the reader refuses such a pack, as
+chosen in SQL with `min()` and `GROUP BY`, whose bare columns SQLite takes from the row `min()`
+chose, so however many pushes stored an object again, a lookup hands JavaScript one row for it. A pack never holds an object twice (the reader refuses such a pack, as
 `git index-pack --strict` does), so within a pack an id is one entry and the reader's order of
 resolving gives an order of bases; a base outside the pack was published before the pack came, so
 it is loose or in an older pack. Following bases therefore only goes back, loose objects are whole,
