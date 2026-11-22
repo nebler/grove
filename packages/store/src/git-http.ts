@@ -379,7 +379,7 @@ function report(r: ReceiveResult, unnamed: PushCommand[]): Response {
 const UPLOAD_RESULT = "application/x-git-upload-pack-result";
 const RECEIVE_RESULT = "application/x-git-receive-pack-result";
 
-function byteView(b: Buffer): Uint8Array<ArrayBuffer> {
+export function byteView(b: Buffer): Uint8Array<ArrayBuffer> {
   // SAFETY: response buffers come from the addon or Node Buffer constructors backed by ArrayBuffer.
   const buffer = b.buffer as ArrayBuffer;
 

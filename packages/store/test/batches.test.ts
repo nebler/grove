@@ -86,16 +86,20 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     assert.ok(failed >= 12, `${failed} boundaries`);
   });
 
-  it("gc removes a live object's delta with a dead base whichever transaction fails", async () => {
+  it("gc removes both batches of dangling deltas whichever transaction fails", async () => {
+    const atFailure: { marker: number; quarantined: number; deltas: number }[] = [];
+
     const failed = await failAtEach(async () => {
       const { sql, arm } = killable();
       const repo = await newRepo(sql);
-      const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
-      const { commit: branch } = await repo.commit({ branch: "gone", changes: { a: "b" }, message: "gone" });
-      const oid = "2e65efe2a145dda7ee51d1741299f848e5bf752e";
+      const changes = Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`f${i}`, `live ${i}`]));
+      const { commit: main } = await repo.commit({ changes, message: "main" });
       const base = "63d8dbd40c23542e740659a7168a0ce3138ea748";
 
-      await sql.execute("INSERT INTO deltas (oid, base, size, z) VALUES (?, ?, 0, X'')", oid, base);
+      await sql.execute("INSERT INTO deltas (oid, base, size, z) SELECT oid, ?, 0, X'' FROM objects WHERE type = 'blob'", base);
+
+      const { commit: branch } = await repo.commit({ branch: "gone", changes: { a: "b" }, message: "gone" });
+
       await repo.updateRefs([{ name: "refs/heads/gone", expect: branch, to: null }]);
       await sql.execute("INSERT INTO quarantine (oid) VALUES (?)", base);
       await sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
@@ -106,6 +110,13 @@ describe("multi-batch steps resume after a failure between any two batches", () 
           try {
             assert.ok("deleted" in await repo.gc());
           } catch (e) {
+            const [state] = await sql.execute<{ marker: number; quarantined: number; deltas: number }>(`SELECT
+              (SELECT count(*) FROM meta WHERE k = 'gcNeeded') AS marker,
+              (SELECT count(*) FROM quarantine) AS quarantined,
+              (SELECT count(*) FROM deltas) AS deltas`);
+
+            assert.ok(state);
+            atFailure.push({ ...state });
             assert.equal(await repo.needsGc(), true);
             throw e;
           }
@@ -118,7 +129,15 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       };
     });
 
-    assert.ok(failed >= 3);
+    assert.equal(failed, 6);
+    assert.deepEqual(atFailure, [
+      { marker: 0, quarantined: 1, deltas: 501 },
+      { marker: 1, quarantined: 1, deltas: 501 },
+      { marker: 1, quarantined: 3, deltas: 501 },
+      { marker: 1, quarantined: 0, deltas: 501 },
+      { marker: 1, quarantined: 0, deltas: 1 },
+      { marker: 1, quarantined: 0, deltas: 0 },
+    ]);
   });
 
   it("a push of several object batches: git's retry lands it whichever transaction failed, and gc then deletes nothing", async () => {

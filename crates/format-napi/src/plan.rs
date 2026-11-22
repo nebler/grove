@@ -352,6 +352,33 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_that_cannot_pack_its_send_entries_is_thrown_away() {
+        use crate::handle::run_or_poison;
+        use grove_format_alloc_tests::refusing;
+
+        let mut w = ready_to_ask_bases();
+
+        assert_eq!(plan_step(&mut w, 2), Ok("bases"));
+        w.plan.answer(A, None).unwrap();
+        w.plan.answer(B, None).unwrap();
+        assert_eq!(plan_step(&mut w, 1), Ok("send"));
+
+        let mut state = HandleState::Open(w);
+        let refused = refusing(ENTRY_RECORD_LEN, 0, || {
+            run_or_poison(&mut state, |w| plan_step(w, 1))
+        });
+
+        assert_eq!(
+            refused,
+            CallOutcome::Returned(Err(CallError::OutputLost(Fault::OutOfMemory)))
+        );
+        assert_eq!(
+            run_or_poison(&mut state, |w| plan_step(w, 1)),
+            CallOutcome::Poisoned
+        );
+    }
+
+    #[test]
     fn a_plan_wait_step_drops_previous_handed_buffer_capacity() {
         let mut w = ready_to_ask_bases();
 

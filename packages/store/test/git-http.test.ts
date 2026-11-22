@@ -5,7 +5,7 @@ import { after, before, describe, it } from "node:test";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { DELIM, FLUSH, pkt } from "../src/format/requests.js";
-import { type Access, type GitHttpResult, gitHttp, uploadPack } from "../src/git-http.js";
+import { type Access, type GitHttpResult, byteView, gitHttp, uploadPack } from "../src/git-http.js";
 import { Meter } from "../src/meter.js";
 import { tooLargePush } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
@@ -69,21 +69,12 @@ it("only a complete version option selects protocol v2", async () => {
   assert.deepEqual(advertised, [false, false, true]);
 });
 
-it("non-streamed Git responses do not copy their buffers into byte arrays", async (t) => {
-  const repo = new Repository(memorySql());
-  const access = { read: true, write: false };
-  const info = new Request("http://localhost/info/refs?service=git-upload-pack");
-  const body = Buffer.concat([pkt("command=ls-refs\n"), FLUSH]);
-  const refs = new Request("http://localhost/git-upload-pack", { method: "POST", headers: { "git-protocol": "version=2" }, body });
+it("the response byte view shares the backing store and span of the buffer", () => {
+  const body = Buffer.from("beforePAYLOADafter").subarray(6, 13);
+  const view = byteView(body);
 
-  await repo.init({ defaultBranch: "main" });
-
-  const arrays = t.mock.method(globalThis, "Uint8Array");
-  const advertisement = await gitHttp(repo, info, access);
-  const listed = await gitHttp(repo, refs, access);
-
-  assert.deepEqual([advertisement.response.status, listed.response.status], [200, 200]);
-  assert.equal(arrays.mock.calls.filter(({ arguments: args }) => Buffer.isBuffer(Array.from(args)[0])).length, 0);
+  assert.equal(view.buffer, body.buffer);
+  assert.deepEqual([view.byteOffset, view.byteLength, Buffer.from(view).toString()], [body.byteOffset, 7, "PAYLOAD"]);
 });
 
 describe("gitHttp, with git as the client", () => {
