@@ -86,6 +86,41 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     assert.ok(failed >= 12, `${failed} boundaries`);
   });
 
+  it("gc removes a live object's delta with a dead base whichever transaction fails", async () => {
+    const failed = await failAtEach(async () => {
+      const { sql, arm } = killable();
+      const repo = await newRepo(sql);
+      const { commit: main } = await repo.commit({ changes: { a: "a" }, message: "main" });
+      const { commit: branch } = await repo.commit({ branch: "gone", changes: { a: "b" }, message: "gone" });
+      const oid = "2e65efe2a145dda7ee51d1741299f848e5bf752e";
+      const base = "63d8dbd40c23542e740659a7168a0ce3138ea748";
+
+      await sql.execute("INSERT INTO deltas (oid, base, size, z) VALUES (?, ?, 0, X'')", oid, base);
+      await repo.updateRefs([{ name: "refs/heads/gone", expect: branch, to: null }]);
+      await sql.execute("INSERT INTO quarantine (oid) VALUES (?)", base);
+      await sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
+
+      return {
+        arm,
+        run: async () => {
+          try {
+            assert.ok("deleted" in await repo.gc());
+          } catch (e) {
+            assert.equal(await repo.needsGc(), true);
+            throw e;
+          }
+        },
+        check: async () => {
+          assert.deepEqual(await sql.execute("SELECT oid, base FROM deltas"), []);
+          assert.deepEqual(await repo.refs(), new Map([["refs/heads/main", main]]));
+          assert.equal(await repo.needsGc(), false);
+        },
+      };
+    });
+
+    assert.ok(failed >= 3);
+  });
+
   it("a push of several object batches: git's retry lands it whichever transaction failed, and gc then deletes nothing", async () => {
     const git = new Git();
 

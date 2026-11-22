@@ -67,7 +67,9 @@ deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes rac
 Recovery restarts work; it never resumes it. A push stores its objects, then moves its refs: a crash
 between leaves objects in quarantine, which nothing reads and `needsGc` reports on the next start. gc
 puts all dead objects back into quarantine before deleting any. A crash during deletion then
-leaves no published object whose dependencies GC has removed. A make (create, fork, clone) that fails, or
+leaves no published object whose dependencies GC has removed. GC sets `gcNeeded` before it deletes anything in the plan. It then
+removes deltas whose bases are gone before clearing the marker, so wake recovery finds deltas
+left by an interrupted deletion. A make (create, fork, clone) that fails, or
 whose runner dies, is abandoned: its incarnation becomes a tombstone and is destroyed, and a retry
 starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). Both hosts run one recovery,
 `finishDeletes`: it destroys every tombstone `doomed` names, and `doomed` first makes a tombstone of
