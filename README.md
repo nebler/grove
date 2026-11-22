@@ -1,24 +1,40 @@
 # grove
 
-grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database.
-It adds Cloudflare's Artifacts API and a release store for Rivet's Dynamic Apps.
-An agent's repository can be forked in about 150 ms, and an app's source and deployed release can be remixed or rolled back without a rebuild.
+grove is built on one primitive, [`grove-store`](packages/store/README.md): a file store with history that lives in one SQL database.
+An agent writes files, commits them, reads any version back, sees the log and what changed, and forks the whole store by copying its database. A compare-and-set on every branch move keeps concurrent writers from overwriting each other.
+It keeps everything in git's formats, so a git client can clone from it and push to it, but nothing needs git to use it.
+
+Two things are built on it: Cloudflare's Artifacts API, where each repository is a Rivet actor's SQLite database, and a release store for Rivet's Dynamic Apps.
 
 Independent project, with no affiliation with Rivet or Cloudflare.
 
-## Notes from building on Rivet
+## The store
 
-1. [With 32 MiB limits, a 16 MiB argument costs +674 MiB client RSS; results pass at 11.9 MiB and fail at 12 MiB in the gateway.](docs/rivet-notes.md#action-bytes-cost-memory-and-hit-several-limits)
-2. [Raw requests share the action timeout; the handler keeps running unless it acts on its request signal.](docs/rivet-notes.md#raw-requests-share-the-action-timeout)
-3. [Unreachable engine metadata retries forever without cancellation; an absent actor connection stops.](docs/rivet-notes.md#unreachable-engine-metadata-retries-without-end)
-4. [Open connections keep actors awake; the hibernation option makes no difference in the probe.](docs/rivet-notes.md#open-connections-keep-actors-awake)
-5. [Request external memory remains until sleep; storing the body also raises engine memory.](docs/rivet-notes.md#request-memory-remains-until-sleep)
-6. [Forks can need a 100 ms transition retry, stop at depth 16, and show slower first reads with depth.](docs/rivet-notes.md#forks-need-transition-retries-and-stop-at-depth-16)
-7. [The client fetch wrapper buffers stream bodies; the gateway streams into the actor.](docs/rivet-notes.md#the-client-fetch-wrapper-buffers-stream-bodies)
+```sh
+scripts/build-addon.sh
+npx tsx examples/workspace/workspace.ts
+```
 
-Each finding has a script in [repros/](repros/README.md).
+[The example](examples/workspace/workspace.ts) makes a workspace on a SQLite file, commits, reads, changes a file, prints the log and a diff, races two writers on one branch, and forks the workspace.
+[Its README](packages/store/README.md) gives the API, what the store guarantees, what it needs from its host, and what it does not do.
 
-## Measurements
+On an Apple M4 Pro with a project of 10,000 files (79 MiB), committing the first tree took 2.7 s, a commit of a few files 5 ms, reading a file 0.2 ms, `log` of 50 commits 1.6 ms, and a fork (a copy-on-write clone of the 37 MiB file) 5 ms. [Method, every figure and the weak spots](docs/perf.md#the-store-as-an-agents-workspace-2026-11-22-cb05026).
+
+- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQL. Ref moves use compare-and-set. It does not depend on Rivet.
+
+## The Artifacts API on Rivet
+
+grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
+An agent's repository can be forked in about 150 ms.
+
+- [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
+- [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
+
+The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own Cloudflare-compatible runtime, on a branch that has not been submitted.
+
+### Measurements
+
+Measured on 2026-11-18 at `a650156`, before the current code; they are being rerun.
 
 | Operation | grove | Plain git |
 |---|---|---|
@@ -32,9 +48,9 @@ The fork took about 145 ms for those 32,576 objects using Rivet's copy-on-write 
 Past 16 levels, a size-capped copy replaces the repository fork.
 
 The process holds about 430 MiB after a whole-repository push; a heap profile puts grove's own live data at about 10 MiB.
-About 150 MiB is native memory released when the actor sleeps; its allocation site was not identified. [Memory measurements](docs/perf.md#where-the-memory-is-2026-11-18).
+About 150 MiB is native memory released when the actor sleeps; its allocation site was not identified. [Memory measurements](docs/perf.md#where-the-memory-is-2026-11-18) (also 2026-11-18).
 
-## Try it
+### Try it
 
 From a checkout, with Docker or Podman and a configured git identity.
 Set `TOKEN` to the create result's token before cloning. The empty clone is expected.
@@ -53,14 +69,23 @@ scripts/quickstart.sh api demo/hello-fork read main README.md
 The last command prints `hello from grove`. [Quickstart and cleanup](docs/quickstart.md).
 To run directly from a checkout without containers, build the Rust Node addon first with `scripts/build-addon.sh` ([development and checks](docs/development.md#run-directly-with-node)).
 
-## How it is built
+### Notes from building on Rivet
 
-- [`grove-store`](packages/store/src/index.ts) keeps objects, refs, files, history, packs and garbage collection on SQL. Ref moves use compare-and-set. It does not depend on Rivet.
-- [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
-- [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
+1. [With 32 MiB limits, a 16 MiB argument costs +674 MiB client RSS; results pass at 11.9 MiB and fail at 12 MiB in the gateway.](docs/rivet-notes.md#action-bytes-cost-memory-and-hit-several-limits)
+2. [Raw requests share the action timeout; the handler keeps running unless it acts on its request signal.](docs/rivet-notes.md#raw-requests-share-the-action-timeout)
+3. [Unreachable engine metadata retries forever without cancellation; an absent actor connection stops.](docs/rivet-notes.md#unreachable-engine-metadata-retries-without-end)
+4. [Open connections keep actors awake; the hibernation option makes no difference in the probe.](docs/rivet-notes.md#open-connections-keep-actors-awake)
+5. [Request external memory remains until sleep; storing the body also raises engine memory.](docs/rivet-notes.md#request-memory-remains-until-sleep)
+6. [Forks can need a 100 ms transition retry, stop at depth 16, and show slower first reads with depth.](docs/rivet-notes.md#forks-need-transition-retries-and-stop-at-depth-16)
+7. [The client fetch wrapper buffers stream bodies; the gateway streams into the actor.](docs/rivet-notes.md#the-client-fetch-wrapper-buffers-stream-bodies)
+
+Each finding has a script in [repros/](repros/README.md).
+
+## Releases for Dynamic Apps
+
+An app's source and deployed release can be remixed or rolled back without a rebuild.
+
 - [`grove-releases`](packages/releases/src/index.ts) keeps source, release history and the active release as git branches. Remix forks an app's actor; rollback moves its active ref. Events tell Dynamic Apps to reload. [The demo](demo/dynamic-apps/) uses this package.
-
-The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own Cloudflare-compatible runtime, on a branch that has not been submitted.
 
 ## What it does not do
 
