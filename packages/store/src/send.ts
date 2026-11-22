@@ -1,4 +1,4 @@
-import { type Db, runs } from "./db.js";
+import { type Db, type Sendable, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import type { PackEntry } from "./format/pack.js";
@@ -43,35 +43,30 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
 async function* entriesOf(d: Db, parts: Iterable<Entry[]>): AsyncGenerator<PackEntry & { isBase: boolean }> {
   for (const part of parts) {
     const found = await d.toSend(part.map((e) => e.oid));
-    const loose = part.filter((e) => !found.get(e.oid)?.packed);
+    const bases = new Map(part.map((e) => [e.oid, e.base]));
 
-    const packed = part.flatMap((e) => {
-      const f = found.get(e.oid);
+    for (const run of runs(part, (e) => found.get(e.oid)?.stored ?? 0)) {
+      const ready = await readyToSend(d, run, found, bases);
 
-      return f?.packed ? [f] : [];
-    });
-
-    const objects = await d.lookUpToSend("objects", loose.flatMap((e) => (e.base === undefined ? [e.oid] : [])));
-    const deltas = await d.lookUpToSend("deltas", loose.flatMap((e) => (e.base === undefined ? [] : [e.oid])));
-    const ready = new Map<string, PackEntry>([...objects.ready, ...deltas.ready].map((e) => [e.oid, e]));
-    const later = new Map([...objects.later, ...deltas.later].map((s) => [s.oid, s]));
-    const plan = new Map(part.map((e) => [e.oid, e]));
-
-    for await (const e of d.packedToSend(packed, new Map(part.map((p) => [p.oid, p.base])))) ready.set(e.oid, e);
-
-    for (const run of runs(part.map((e) => e.oid), (o) => later.get(o)?.stored ?? 0)) {
-      const large = run.flatMap((o) => later.get(o) ?? []);
-
-      for await (const o of d.objectsToSend(large.filter((s) => plan.get(s.oid)?.base === undefined))) ready.set(o.oid, o);
-
-      for (const [oid, delta] of await d.deltas(large.filter((s) => plan.get(s.oid)?.base !== undefined))) ready.set(oid, { oid, ...delta });
-
-      for (const oid of run) {
-        yield { ...(ready.get(oid) ?? missing(oid)), isBase: plan.get(oid)?.isBase ?? false };
-        ready.delete(oid);
-      }
+      for (const e of run) yield { ...(ready.get(e.oid) ?? missing(e.oid)), isBase: e.isBase };
     }
   }
+}
+
+async function readyToSend(d: Db, run: Entry[], found: Map<string, Sendable>, bases: Map<string, string | undefined>): Promise<Map<string, PackEntry>> {
+  const loose = run.filter((e) => !found.get(e.oid)?.packed);
+  const packed = run.flatMap((e) => found.get(e.oid)?.packed ? [found.get(e.oid) ?? missing(e.oid)] : []);
+  const objects = await d.lookUpToSend("objects", loose.flatMap((e) => (e.base === undefined ? [e.oid] : [])));
+  const deltas = await d.lookUpToSend("deltas", loose.flatMap((e) => (e.base === undefined ? [] : [e.oid])));
+  const ready = new Map<string, PackEntry>([...objects.ready, ...deltas.ready].map((e) => [e.oid, e]));
+
+  for await (const o of d.objectsToSend(objects.later)) ready.set(o.oid, o);
+
+  for (const [oid, delta] of await d.deltas(deltas.later)) ready.set(oid, { oid, ...delta });
+
+  for await (const e of d.packedToSend(packed, bases)) ready.set(e.oid, e);
+
+  return ready;
 }
 
 const missing = (oid: string): never => {
