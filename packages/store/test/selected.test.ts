@@ -17,16 +17,15 @@ async function chosen(sql: Sql, select: Selected, wants: string[], common: strin
 
   const recording: Sql = {
     execute: (query, ...params) => {
-      const width = query.match(/WHERE oid IN \(([?, ]+)\)/)?.[1]?.split(",").length;
-
-      const operation = query.includes("AND type = ?") ? `lookup ${String(params.at(-1))}`
+      const operation = query.includes("AS quarantined, 0 AS rank") ? `lookup objects ${String(JSON.parse(String(params[3])).length)}`
         : query.startsWith("WITH RECURSIVE") ? "expand parents"
         : query.includes("FROM refs") ? "list tags"
-        : query.includes("FROM deltas") ? "lookup bases"
-        : query.includes("hex(z) AS compressedHex") ? "read bodies"
-        : query.includes("FROM objects") ? "lookup objects" : query;
+        : query.includes("FROM deltas") || query.startsWith("SELECT j.key AS i") ? "lookup bases"
+        : query.includes("FROM pack_chunks") ? "read chunks"
+        : query.includes("JOIN located l ON l.pack = j.value") ? "read bases"
+        : query.includes("hex(z) AS compressedHex") ? "read bodies" : query;
 
-      statements.push(width === undefined ? operation : `${operation} ${width}`);
+      statements.push(operation);
 
       return sql.execute(query, ...params);
     },
@@ -66,18 +65,19 @@ describe("the choice of what a fetch sends", () => {
 
   after(() => git.remove());
 
-  const incremental = [...Array<string>(10).fill("lookup objects 2"), ...Array<string>(12).fill("lookup objects 1"), "lookup objects 10"];
-  const tags = ["list tags", "lookup tag 2", "lookup tag 1"];
+  const incremental = ["lookup objects 2", "read chunks", ...Array<string>(9).fill("lookup objects 2"), ...Array<string>(12).fill("lookup objects 1"), "lookup objects 10"];
+  const tags = ["list tags", "lookup objects 2", "lookup objects 1"];
+  const chunk = 256 << 10;
 
   const cases = [
-    { what: "a clone with include-tag", want: "main", have: [], includeTag: true, thin: false, objects: 94, deltas: 29, bytes: 67_098_364, items: 99_998,
-      statements: ["expand parents", "lookup objects 30", "lookup objects 30", "lookup objects 1", ...tags, "lookup bases"] },
-    { what: "a thin incremental fetch", want: "main", have: ["main~10"], includeTag: false, thin: true, objects: 30, deltas: 9, bytes: 67_102_970, items: 100_000,
-      statements: [...incremental, "lookup bases"] },
-    { what: "a non-thin incremental fetch with include-tag", want: "main", have: ["main~10"], includeTag: true, thin: false, objects: 32, deltas: 9, bytes: 67_102_758, items: 99_998,
-      statements: [...incremental, ...tags, "lookup bases"] },
-    { what: "a fetch of what the client has", want: "main~12", have: ["main~3"], includeTag: false, thin: true, objects: 0, deltas: 0, bytes: 67_105_805, items: 100_000,
-      statements: Array<string>(9).fill("lookup objects 2") },
+    { what: "a clone with include-tag", want: "main", have: [], includeTag: true, thin: false, objects: 94, deltas: 29, bytes: (64 << 20) - chunk - 10_240, items: 99_998,
+      statements: ["expand parents", "lookup objects 30", "read chunks", "lookup objects 30", "lookup objects 1", ...tags, "lookup objects 94", "lookup bases"] },
+    { what: "a thin incremental fetch", want: "main", have: ["main~10"], includeTag: false, thin: true, objects: 30, deltas: 9, bytes: (64 << 20) - chunk - 5_793, items: 100_000,
+      statements: [...incremental, "lookup objects 30", "lookup bases"] },
+    { what: "a non-thin incremental fetch with include-tag", want: "main", have: ["main~10"], includeTag: true, thin: false, objects: 32, deltas: 9, bytes: (64 << 20) - chunk - 6_005, items: 99_998,
+      statements: [...incremental, ...tags, "lookup objects 32", "lookup bases"] },
+    { what: "a fetch of what the client has", want: "main~12", have: ["main~3"], includeTag: false, thin: true, objects: 0, deltas: 0, bytes: (64 << 20) - chunk - 3_059, items: 100_000,
+      statements: ["lookup objects 2", "read chunks", ...Array<string>(8).fill("lookup objects 2")] },
   ];
 
   const ids = (output: string): string[] => output.match(/^[0-9a-f]{40}(?= |$)/gm) ?? [];
@@ -139,7 +139,7 @@ it("answers a tree that disappears after lookup as missing", async () => {
     execute: async <R extends Row>(query: string, ...params: SqlValue[]): Promise<R[]> => {
       const rows = await sql.execute<R>(query, ...params);
 
-      if (query.includes("CASE WHEN type <> 'blob'") && params.includes(tree)) {
+      if (query.includes("AS quarantined, 0 AS rank") && String(params[3]).includes(tree)) {
         await sql.execute("DELETE FROM objects WHERE oid = ?", tree);
 
         return rows.map((row) => row.oid === tree ? { ...row, compressedHex: null } : row);

@@ -23,7 +23,7 @@ async function checkRoot(d: Db, root: Want, pushed?: PushedObjects) {
   const c = checks();
 
   try {
-    return await d.transaction((tx) => c.check(storeOf(tx, pushed), root, null));
+    return await d.transaction((tx) => c.check(storeOf(tx, pushed, new Map()), root, null));
   } finally {
     c.close();
   }

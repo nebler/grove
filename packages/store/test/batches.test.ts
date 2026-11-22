@@ -140,7 +140,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     ]);
   });
 
-  it("a push of several object batches: git's retry lands it whichever transaction failed, and gc then deletes nothing", async () => {
+  it("a push of several object batches: git's retry lands it whichever transaction failed, and gc then deletes the abandoned copy alone", async () => {
     const git = new Git();
 
     try {
@@ -162,9 +162,11 @@ describe("multi-batch steps resume after a failure between any two batches", () 
             if (r.unpack !== "ok") throw new Error(`killed: ${r.unpack}`);
           },
           check: async () => {
+            const [abandoned] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located l JOIN packs p ON p.id = l.pack WHERE p.state <> 'live'");
             const gc = await repo.gc();
 
-            assert.ok("deleted" in gc && gc.deleted === 0, JSON.stringify(gc));
+            assert.ok("deleted" in gc && gc.deleted === abandoned?.n, JSON.stringify(gc));
+            assert.deepEqual((await sql.execute<{ state: string }>("SELECT state FROM packs")).map((p) => p.state), ["live"]);
             assert.equal((await repo.metrics()).objects, 5);
             git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
           },

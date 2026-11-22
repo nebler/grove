@@ -73,7 +73,7 @@ function pack(): Buffer {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-test("a step of 303 objects allocates in Rust, beside the core, one box of 16 bytes for each of the 306 byte vectors it hands out, and nothing else", { skip }, () => {
+test("a step of 303 objects allocates in Rust, beside the core, one box of 16 bytes for each of the byte vectors it hands out, and nothing else", { skip }, () => {
   if (!addon) return;
 
   const bytes = pack();
@@ -84,15 +84,15 @@ test("a step of 303 objects allocates in Rust, beside the core, one box of 16 by
 
     const batch: Batch = reader.step(bytes, MAX);
     const count = addon.recount();
-    const vectors = batch.objects.flatMap((o) => [o.body, o.delta?.body, o.data]).filter((b) => b !== undefined && b.length > 0);
+    const vectors = batch.objects.flatMap((o) => (o.data === undefined || o.data.length === 0 ? [] : [o.data]));
 
-    assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { done: 303 }, vectors: 306, allocated: 306 * 16 });
+    assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { done: 303 }, vectors: 2, allocated: 2 * 16 });
   } finally {
     reader.close();
   }
 });
 
-test("a reader of a pack of 303 objects holds its index and no copy of the pack", { skip }, () => {
+test("a reader of a pack of 303 objects holds its index and the ids it has read, at most 112 bytes an entry, and no copy of the pack", { skip }, () => {
   if (!addon) return;
 
   const bytes = pack();
@@ -105,7 +105,7 @@ test("a reader of a pack of 303 objects holds its index and no copy of the pack"
   const held = count.allocated - count.freed;
 
   reader.close();
-  assert.ok(held >= 303 * 56 && held < bytes.length, `${held} bytes held, a pack of ${bytes.length}`);
+  assert.ok(held >= 303 * (56 + 20) && held <= 303 * 112, `${held} bytes held, a pack of ${bytes.length}`);
 });
 
 test("taking a 400-id batch allocates only the box for the handed-off vector", { skip }, () => {

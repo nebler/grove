@@ -59,12 +59,14 @@ export const hashObject = (kind, data) => addon.hashObject(kind, unsharedInBound
 export const commitParents = (data) => addon.commitParents(unsharedInBounds(data));
 export const isDotGit = (name) => addon.isDotGit(unsharedInBounds(name));
 export const tagTarget = (z, cut) => addon.tagTarget(unsharedInBounds(z), cut);
+
 export const applyDelta = (base, delta, max) => {
   unshared(base);
   unshared(delta);
 
   return addon.applyDelta(inBounds(base), inBounds(delta), max);
 };
+
 export const readPush = (bound, body, counted) => readRequest(addon.readPush, bound, body, counted);
 export const readFetchV2 = (bound, body, counted) => readRequest(addon.readFetchV2, bound, body, counted);
 export const refsWanted = (bound, body, names) => readRequest(addon.refsWanted, bound, body, names);

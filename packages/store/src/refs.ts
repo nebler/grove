@@ -1,5 +1,5 @@
 import { MAX_REF_NAME_BYTES } from "./limits.js";
-import { type PushedObjects, publish, storeOf } from "./connected.js";
+import { type PushedObjects, publish, publishPacks, storeOf } from "./connected.js";
 import type { Tx } from "./db.js";
 import { InputError, LimitError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
@@ -38,7 +38,7 @@ export function checkMoves(moves: RefMove[], maxBytes: number) {
   }
 }
 
-async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks): Promise<Checked> {
+async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: PushedObjects | undefined, graph: Checks, unpublished: Map<string, number>): Promise<Checked> {
   if (!validRefName(m.name, m.to === null)) return { ok: false, reason: "invalid ref name" };
 
   if (current !== m.expect) return { ok: false, reason: "stale info (ref moved)" };
@@ -52,18 +52,20 @@ async function checkMove(tx: Tx, m: RefMove, current: string | null, pushed: Pus
     if (clash !== null) return { ok: false, reason: `conflicts with ${clash}` };
   }
 
-  return graph.check(storeOf(tx, pushed), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
+  return graph.check(storeOf(tx, pushed, unpublished), { oid: m.to, type: m.name.startsWith("refs/heads/") ? "commit" : null }, current);
 }
 
 export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects, newChecks: NewChecks = checks): Promise<RefResult[]> {
   const results = new Map<RefMove, RefResult>();
   const graph = newChecks();
+  const checked: string[] = [];
+  const unpublished = new Map<string, number>();
   let orphans = false;
 
   await withHandle(() => graph.close(), async () => {
     for (const m of [...moves.filter((x) => x.to === null), ...moves.filter((x) => x.to !== null)]) {
       const current = await tx.ref(m.name);
-      const r = await checkMove(tx, m, current, pushed, graph);
+      const r = await checkMove(tx, m, current, pushed, graph, unpublished);
 
       if (!r.ok) {
         results.set(m, { name: m.name, ok: false, reason: r.reason });
@@ -71,6 +73,7 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
       }
 
       await publish(tx, r.checked, r.parents);
+      checked.push(...r.checked);
 
       if (m.to === null) await tx.run("DELETE FROM refs WHERE name = ?", m.name);
       else await tx.run("INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid", m.name, m.to);
@@ -80,6 +83,8 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
       results.set(m, { name: m.name, ok: true, change: { name: m.name, from: current, to: m.to } });
     }
   });
+
+  await publishPacks(tx, checked, pushed, unpublished);
 
   if (orphans) await markGcNeeded(tx);
 

@@ -8,6 +8,7 @@ import { type ObjectType, type TreeEntry, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
 import { type GcResult, collectGarbage } from "./gc.js";
 import { Lock } from "./lock.js";
+import { Chunks } from "./packs.js";
 import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
@@ -87,6 +88,7 @@ export class Repository {
   readonly limits: Limits;
   readonly admission: Admission | undefined;
   readonly #lock = new Lock();
+  readonly #chunks = new Chunks();
   readonly #idleMs: number;
 
   constructor(sql: Sql, opts: RepositoryOptions = {}) {
@@ -126,11 +128,11 @@ export class Repository {
   }
 
   #request<T>(meter: Meter, fn: (d: Db) => Promise<T>): Promise<T> {
-    return this.#shared(() => fn(new Db(this.#sql, meter)));
+    return this.#shared(() => fn(new Db(this.#sql, meter, this.#chunks)));
   }
 
   #unmetered(): Db {
-    return new Db(this.#sql, unmetered());
+    return new Db(this.#sql, unmetered(), this.#chunks);
   }
 
   async #alone<T>(fn: () => Promise<T>): Promise<T> {
@@ -356,7 +358,7 @@ export class Repository {
       const release = await this.#lock.share();
 
       try {
-        const pack = await send(new Db(this.#sql, meter), this.#log, want, common, opts);
+        const pack = await send(new Db(this.#sql, meter, this.#chunks), this.#log, want, common, opts);
         const free = admit;
         const releaseStream = free ? () => { release(); free(); } : release;
 
@@ -379,7 +381,7 @@ export class Repository {
       const release = await this.#lock.share();
 
       try {
-        const d = new Db(this.#sql, fetchMeter());
+        const d = new Db(this.#sql, fetchMeter(), this.#chunks);
         const refs = await d.refs();
         const head = bundleHead(refs);
         const pack = await send(d, this.#log, [...new Set(refs.values())], [], { ofs: true, thin: false });
@@ -423,7 +425,8 @@ export class Repository {
 
   needsGc(): Promise<boolean> {
     return this.#shared(async () =>
-      (await this.#unmetered().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0);
+      (await this.#unmetered().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0
+      || (await this.#sql.execute("SELECT 1 FROM packs WHERE state <> 'live' LIMIT 1")).length > 0);
   }
 
   async gc(waitMs = GC_WAIT_MS): Promise<GcOutcome> {

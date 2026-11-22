@@ -31,7 +31,7 @@ describe("Repository: crashes and gc", () => {
 
       void push(git, dying, ["main"]);
       await atHook;
-      assert.ok((await sql.execute("SELECT 1 FROM quarantine")).length > 0);
+      assert.deepEqual((await sql.execute<{ state: string }>("SELECT state FROM packs ORDER BY id")).map((p) => p.state), ["live", "quarantine"]);
 
       const restarted = await newRepo(sql);
 
@@ -41,7 +41,7 @@ describe("Repository: crashes and gc", () => {
 
       const gc = await restarted.gc();
 
-      assert.ok("deleted" in gc && gc.deleted === 3, JSON.stringify(gc));
+      assert.ok("deleted" in gc && gc.deleted === git.run("rev-list", "--objects", "main").split("\n").length, JSON.stringify(gc));
       assert.equal(await restarted.needsGc(), false);
 
       const main1 = git.run("rev-parse", "main~1");
@@ -346,7 +346,7 @@ describe("Repository: gc excludes other requests", () => {
 
       assert.deepEqual(await receive, { unpack: "ok", moved: [change], results: [{ name: change.name, ok: true, change }] });
       assert.deepEqual(outcome, { deferred: "requests under way" });
-      assertCollected(await repo.gc(), { reachable: 9, deleted: 0 });
+      assertCollected(await repo.gc(), { reachable: 10, deleted: 0 });
       git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
     } finally {
       git.remove();

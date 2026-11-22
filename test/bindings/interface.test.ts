@@ -27,6 +27,7 @@ describe("napi: the interface", () => {
       "ReachWalk",
       "SelectWalk",
       "advertisement",
+      "applyDelta",
       "commitParents",
       "hashObject",
       "isDotGit",

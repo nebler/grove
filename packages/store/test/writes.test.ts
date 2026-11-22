@@ -6,13 +6,12 @@ import { describe, it } from "node:test";
 import { LimitError, ReadOnlyError } from "../src/errors.js";
 import { addon } from "../src/format/addon.js";
 import { parseCommit } from "../src/format/objects.js";
-import { decompress } from "../src/format/zlib.js";
 import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import { unlimited } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { newRepo, push, source, stored, text } from "./repos.js";
+import { dbOf, newRepo, push, source, stored, text } from "./repos.js";
 import { failing, memorySql, spied } from "./sqlite.js";
 
 const JS_BYTES = 16 << 20;
@@ -209,7 +208,9 @@ describe("writes", () => {
   });
 
   it("no object is ever stored outside quarantine: a push refused, a commit refused, and either one whose quarantine insert fails", async () => {
-    const outside = (sql: Sql) => sql.execute("SELECT oid FROM objects WHERE oid NOT IN (SELECT oid FROM quarantine)");
+    const outside = (sql: Sql) => sql.execute(`SELECT oid FROM objects WHERE oid NOT IN (SELECT oid FROM quarantine)
+      UNION SELECT lower(hex(l.oid)) FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE lower(hex(l.oid)) NOT IN (SELECT oid FROM quarantine)`);
+
     const git = source();
 
     try {
@@ -219,7 +220,7 @@ describe("writes", () => {
       const r = await repo.receive(git.pack(["main"], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: tree }]);
 
       assert.equal(r.results[0]?.ok, false);
-      assert.ok((await sql.execute("SELECT 1 FROM objects")).length > 5);
+      assert.ok((await sql.execute("SELECT 1 FROM located")).length > 5);
       assert.deepEqual(await outside(sql), []);
       assert.deepEqual(await sql.execute("SELECT oid FROM parents"), []);
 
@@ -240,15 +241,16 @@ describe("writes", () => {
       assert.ok((await sql2.execute("SELECT 1 FROM objects")).length > 0);
       assert.deepEqual(await outside(sql2), []);
 
-      for (const write of [(x: Repository) => push(git, x, ["main"]), (x: Repository) => x.commit({ changes: { a: "a" }, message: "a" })]) {
+      for (const [write, quarantining] of [[(x: Repository) => push(git, x, ["main"]), "INSERT INTO packs"], [(x: Repository) => x.commit({ changes: { a: "a" }, message: "a" }), "INSERT OR IGNORE INTO quarantine"]] as const) {
         const inner = memorySql();
-        const broken = await newRepo(failing(inner, "INSERT OR IGNORE INTO quarantine"));
+        const broken = await newRepo(failing(inner, quarantining));
 
         await write(broken).catch(() => undefined);
-        assert.deepEqual(await inner.execute("SELECT oid FROM objects"), []);
+        assert.deepEqual(await outside(inner), []);
+        assert.deepEqual(await inner.execute("SELECT oid FROM objects UNION ALL SELECT oid FROM located"), []);
       }
 
-      const told = await push(git, await newRepo(failing(memorySql(), "INSERT OR IGNORE INTO quarantine")), ["main"]);
+      const told = await push(git, await newRepo(failing(memorySql(), "INSERT INTO packs")), ["main"]);
 
       assert.equal(told.unpack, UNSTORED);
       assert.ok(!JSON.stringify(told).includes("disk I/O"), JSON.stringify(told));
@@ -259,13 +261,16 @@ describe("writes", () => {
 
   it("the parents index never disagrees with the commits: after a push, a file-API commit, a clone by bundle, a gc, and migrate's filling", async () => {
     const agrees = async (sql: Sql) => {
-      const commits = await sql.execute<{ oid: string; size: number; z: Uint8Array }>("SELECT oid, size, z FROM objects WHERE type = 'commit'");
+      const commits = await sql.execute<{ oid: string }>(`SELECT oid FROM objects WHERE type = 'commit'
+        UNION SELECT lower(hex(l.oid)) FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live' WHERE l.type = 'commit'`);
 
-      const want = commits.flatMap((c) => {
-        const ps = parseCommit(decompress(Buffer.from(c.z), c.size)).parents;
+      const want: string[] = [];
 
-        return (ps.length ? ps : [""]).map((p) => `${c.oid} ${p}`);
-      });
+      for (const c of commits) {
+        const ps = parseCommit((await dbOf(sql).object(c.oid))?.data ?? Buffer.alloc(0)).parents;
+
+        want.push(...(ps.length ? ps : [""]).map((p) => `${c.oid} ${p}`));
+      }
 
       const index = (await sql.execute<{ oid: string; parent: string }>("SELECT oid, parent FROM parents")).map((r) => `${r.oid} ${r.parent}`);
 

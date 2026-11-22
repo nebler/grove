@@ -28,8 +28,10 @@ interface Walked {
 const logging = (sql: Sql, log: string[]): Sql => ({
   execute: (query, ...params) => {
     if (query.includes("FROM refs")) log.push(`list refs ${params.join(" ")}`);
-    else if (query.includes("type IN ('commit', 'tag')")) log.push(`lookup commits and tags ${params.length}`);
+    else if (query.includes("AS quarantined, 0 AS rank")) log.push(`lookup ${JSON.parse(String(params[3])).length}`);
     else if (query.startsWith("SELECT oid, type, size, hex(z)")) log.push(`read bodies ${params.length}`);
+    else if (query.includes("FROM pack_chunks")) log.push("read chunks");
+    else if (query.includes("JOIN located l ON l.pack = j.value")) log.push("read bases");
     else log.push(query);
 
     return sql.execute(query, ...params);
@@ -113,11 +115,12 @@ describe("the want/have walk", () => {
     const r = await walks(sql, {}, [[at("main~10")], [at("main")]]);
 
     assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: Infinity });
-    assert.deepEqual(r.statements, [
+    assert.deepEqual(r.statements.filter((s) => !s.startsWith("read")), [
       "list refs refs/ refs0 2000",
-      ...Array.from({ length: 10 }, () => ["lookup commits and tags 4", "read bodies 4"]).flat(),
+      ...Array.from({ length: 10 }, () => "lookup 4"),
       "list refs refs/ refs0 2000",
     ]);
+    assert.equal(r.statements.filter((s) => s === "read chunks").length, 1);
 
     assert.deepEqual(r.found, [[at("main~10")], [at("main")]]);
   });
@@ -134,7 +137,7 @@ describe("the want/have walk", () => {
 
     assert.deepEqual(r.found, [[]]);
     assert.ok(r.work > 4 + 66, String(r.work));
-    assert.deepEqual([r.statements.some((q) => q.startsWith("list refs")), r.statements.some((q) => q.startsWith("lookup commits and tags"))], [true, true]);
+    assert.deepEqual([r.statements.some((q) => q.startsWith("list refs")), r.statements.some((q) => q.startsWith("lookup"))], [true, true]);
   });
 
   it("a tag of a tag: the inner tag, which no ref names, and its commit, which no branch has", async () => {
@@ -246,8 +249,8 @@ describe("the want/have walk over a level of 1,000 refs", () => {
     assert.deepEqual(r.left, { bytes: Infinity, items: Infinity, reach: 55 });
     assert.deepEqual(r.statements, [
       "list refs refs/ refs0 2000",
-      "lookup commits and tags 400", "read bodies 400",
-      "lookup commits and tags 400", "read bodies 100",
+      "lookup 400", "read bodies 400",
+      "lookup 400", "read bodies 100",
     ]);
   });
 });
@@ -314,8 +317,8 @@ describe("a step of large commits", () => {
     }, () => {});
 
     class Watched extends Db {
-      override async *objects(...items: Parameters<Db["objects"]>) {
-        for await (const o of super.objects(...items)) {
+      override async *bodies(...items: Parameters<Db["bodies"]>) {
+        for await (const o of super.bodies(...items)) {
           events.push("body");
           yield o;
         }

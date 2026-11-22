@@ -49,7 +49,7 @@ async function dump(sql: Sql): Promise<string[]> {
 }
 
 async function storedIds(sql: Sql): Promise<string[]> {
-  return (await sql.execute<{ oid: string }>("SELECT oid FROM objects ORDER BY oid")).map((r) => r.oid);
+  return (await sql.execute<{ oid: string }>("SELECT oid FROM objects UNION SELECT lower(hex(oid)) FROM located ORDER BY 1")).map((r) => r.oid);
 }
 
 const listed = (git: Git, ...args: string[]) =>
@@ -792,7 +792,7 @@ describe("the marking's driver", () => {
 
     const spying: Sql = {
       execute: (query, ...params) => {
-        if (query.startsWith("SELECT oid, type, size, length(z) AS stored,")) lookups.push(params.slice(1).map(String));
+        if (query.includes("AS quarantined, 0 AS rank")) lookups.push(JSON.parse(String(params[3])));
 
         return sql.execute(query, ...params);
       },
