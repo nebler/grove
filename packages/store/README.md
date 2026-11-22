@@ -86,7 +86,7 @@ Errors are classes you can test with `instanceof`: `ConflictError` (a ref moved)
   - `read`, `readBlob`, `readTree` and `readCommit`: 64 MiB read and inflated, and 262,144 items. `read` charges the commit and every tree on the path as well as the file, so the most a file can be is 64 MiB less what that commit and those trees take; a larger file can be committed but not read back.
   - `commit`, `updateRefs`, `refs`, `resolve`, `stat`, `list`, `filePaths`, `log`, `hasFirstParent`, `diff`, `typeOf` and `peel`: 1 GiB and 262,144 items (tree entries, commits, ids). `log` returns at most 1,000 commits whose text comes to at most 64 MiB of characters.
   - Every ref move (`commit`, `updateRefs`, `receive`, `unbundle`) checks what it points at with at most 64 MiB of walk state.
-  - A push (`receive`, `unbundle`): 1 GiB and 262,144 items, and at most 128 MiB of delta bases held at once.
+  - A push (`receive`, `unbundle`): 1 GiB and 262,144 items, and at most 256 MiB of delta bases held at once.
   - A fetch (`send`, `have`, `bundle`): 4 GiB, 1,048,576 items, 256 MiB of commits and tags searched, 64 MiB of walk state and 256 MiB for choosing what to send. A negotiation through `gitHttp` is at most 8 MiB, and `have` looks at its first 256 distinct ids.
   - `gc` and `seal` hold at most 256 MiB of walk state and 256 MiB of pending changes. `init`, `migrate`, `settings`, `needsGc`, `metrics` and `clear` are not metered.
 - **Paths and names.** A path and a ref name are at most 4,096 bytes. A path that `commit` writes has no empty, `.` or `..` part, no NUL, and no part git would take for `.git`. A read splits its path at `/`, ignores empty parts, and looks each part up by name, so `a//b` reads `a/b`.
