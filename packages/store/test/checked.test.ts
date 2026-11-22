@@ -585,14 +585,8 @@ async function dump(sql: Sql): Promise<string[]> {
   return out;
 }
 
-it("a check's parent rows survive reuse of its handle", async () => {
-  const o = new Objects();
-  const tree = o.tree([]);
-  const first = o.commit(tree, [], "pushed", "first\n");
-  const second = o.commit(tree, [], "pushed", "second\n");
-  const check = rustChecks(checksOf(addon))();
-
-  const store = {
+function pushedStore(o: Objects) {
+  return {
     pushed: (oid: string) => o.all.get(oid),
     charge() {},
     lookUp: async () => [],
@@ -601,13 +595,59 @@ it("a check's parent rows survive reuse of its handle", async () => {
     blob: async () => null,
     keep: async () => {},
   };
+}
+
+it("parent pages from a reused check throw before reading another root's rows", async () => {
+  const o = new Objects();
+  const tree = o.tree([]);
+  const first = o.commit(tree, [], "pushed", "first\n");
+  const second = o.commit(tree, [], "pushed", "second\n");
+  const check = rustChecks(checksOf(addon))();
+  const store = pushedStore(o);
 
   try {
     const left = await check.check(store, { oid: first, type: "commit" }, null);
     const right = await check.check(store, { oid: second, type: "commit" }, null);
 
     assert.ok(left.ok && right.ok);
-    assert.deepEqual([[...left.parents], [...right.parents]], [[[[first, ""]]], [[[second, ""]]]]);
+    assert.throws(() => [...left.parents], /parent rows belong to an earlier check/);
+    assert.deepEqual([...right.parents], [[[second, ""]]]);
+  } finally {
+    check.close();
+  }
+});
+
+it("a check with thousands of parent rows reads at most 32,000 packed bytes at once", async (t) => {
+  const o = new Objects();
+  const tree = o.tree([]);
+  const parents = Array.from({ length: 1_200 }, (_, i) => o.commit(tree, [], "pushed", `parent ${i}\n`));
+  const tip = o.commit(tree, parents);
+  const bytes: number[] = [];
+  const check = rustChecks((limits) => {
+    const walk = checksOf(addon)(limits);
+    const read = walk.parents.bind(walk);
+
+    t.mock.method(walk, "parents", (start: number, limit: number) => {
+      const page = read(start, limit);
+
+      bytes.push(page.byteLength);
+
+      return page;
+    });
+
+    return walk;
+  })();
+
+  try {
+    const result = await check.check(pushedStore(o), { oid: tip, type: "commit" }, null);
+
+    assert.ok(result.ok);
+
+    let rows = 0;
+
+    for (const page of result.parents) rows += page.length;
+
+    assert.deepEqual({ rows, bytes }, { rows: 2_400, bytes: [32_000, 32_000, 32_000, 32_000, 32_000, 32_000] });
   } finally {
     check.close();
   }

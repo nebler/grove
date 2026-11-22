@@ -2,7 +2,7 @@ import { CHECK_BYTES, PARENT_ROW_BYTES, READ_BATCH_IDS } from "../limits.js";
 import { ROOT_COMMIT_PARENT, type Sized, type SizedForCheck } from "../db.js";
 import { LimitError } from "../errors.js";
 import { chunks } from "../sql.js";
-import { type Addon, type SpecialFile, addon, asBuffer, checksOf, closeAfterError, rustCall } from "./addon.js";
+import { type Addon, type SpecialFile, addon, checksOf, closeAfterError, rustCall } from "./addon.js";
 import { OID_HEX_BYTES, type ObjectType, type WalkBodyType } from "./objects.js";
 import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
@@ -90,12 +90,11 @@ function specialsOf(packedFiles: Uint8Array): { oid: string; kind: SpecialFile }
   return out;
 }
 
-function* parentPages(packed: Uint8Array): Generator<[string, string][]> {
-  const bytes = asBuffer(packed);
-  const pageBytes = READ_BATCH_IDS * 2 * OID_HEX_BYTES;
+function* parentPages(check: Check, count: number, isCurrent: () => boolean): Generator<[string, string][]> {
+  for (let start = 0; start < count; start += READ_BATCH_IDS) {
+    if (!isCurrent()) throw new Error("parent rows belong to an earlier check");
 
-  for (let start = 0; start < bytes.length; start += pageBytes) {
-    const ids = unpackIds(bytes.subarray(start, start + pageBytes));
+    const ids = unpackIds(check.parents(start, READ_BATCH_IDS));
     const rows: [string, string][] = [];
 
     for (let i = 0; i < ids.length; i += 2) {
@@ -174,7 +173,7 @@ async function answerSpecialFiles(check: Check, store: CheckStore, verdicts: Spe
   }
 }
 
-async function checkRoot(check: Check, store: CheckStore, root: Want, old: string | null): Promise<Checked> {
+async function checkRoot(check: Check, store: CheckStore, root: Want, old: string | null, isCurrent: () => boolean): Promise<Checked> {
   check.root(packIds([root.oid]), root.type ?? undefined);
 
   const answers = new Answers(check);
@@ -198,7 +197,7 @@ async function checkRoot(check: Check, store: CheckStore, root: Want, old: strin
     checked = {
       ok: true,
       checked: unpackIds(check.checked()),
-      parents: count === 0 ? [] : parentPages(check.parents(0, count)),
+      parents: parentPages(check, count, isCurrent),
       oldReached: old === null || check.reached(packIds([old]))[0] === 1,
     };
   } else {
@@ -215,11 +214,13 @@ const codeOf = (e: Error) => ("code" in e ? String(e.code) : "none");
 export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void, maxBytes = CHECK_BYTES): NewChecks {
   return () => {
     let check: Check | undefined;
+    let generation = Symbol();
 
     const closeCheck = () => {
       const c = check;
 
       check = undefined;
+      generation = Symbol();
 
       if (!c) return;
 
@@ -232,10 +233,13 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
 
     return {
       async check(store, root, old) {
+        const current = Symbol();
+
+        generation = current;
         check ??= guarded(newCheck({ maxBytes }));
 
         try {
-          return await checkRoot(check, store, root, old);
+          return await checkRoot(check, store, root, old, () => generation === current);
         } catch (e) {
           if (e instanceof LimitError) {
             check.forget();
@@ -251,6 +255,7 @@ export function rustChecks(newCheck: NewCheck, counted?: (work: number) => void,
         }
       },
       forget: () => {
+        generation = Symbol();
         check?.forget();
       },
       close: closeCheck,
