@@ -1,15 +1,17 @@
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConflictError, Repository } from "../../packages/store/src/index.js";
-import { sqliteFile } from "./sqlite.js";
+import { type SqliteFile, sqliteFile } from "./sqlite.js";
 
 const dir = mkdtempSync(join(tmpdir(), "workspace-"));
 const text = (bytes: Uint8Array | null) => Buffer.from(bytes ?? []).toString("utf8");
 const short = (oid: string) => oid.slice(0, 7);
+const original = sqliteFile(join(dir, "workspace.db"));
+let forked: SqliteFile | undefined;
 
 try {
-  const ws = new Repository(sqliteFile(join(dir, "workspace.db")));
+  const ws = new Repository(original.sql);
 
   await ws.init({ defaultBranch: "main" });
 
@@ -38,27 +40,28 @@ try {
 
   await ws.updateRefs([{ name: "refs/heads/try", expect: null, to: second.commit }]);
 
-  const writers = await Promise.allSettled([
-    ws.commit({ branch: "try", expect: second.commit, message: "Try a shorter plan", changes: { "plan.md": "Read.\n" } }),
-    ws.commit({ branch: "try", expect: second.commit, message: "Try a longer plan", changes: { "plan.md": "Monday: read\nTuesday: write\n" } }),
-  ]);
+  const edits = [
+    { message: "Plan Tuesday", changes: { "plan.md": "Monday: read\nTuesday: write\n" } },
+    { message: "Add a todo", changes: { "notes/todo.md": "- read the paper\n- write the summary\n- ask for a review\n" } },
+  ];
 
-  for (const w of writers) {
-    if (w.status === "fulfilled") console.log(`try: one writer landed ${short(w.value.commit)}`);
-    else if (w.reason instanceof ConflictError) console.log(`try: the other was refused, ${w.reason.ref} had moved`);
-    else throw w.reason;
-  }
+  const tried = await Promise.allSettled(edits.map((e) => ws.commit({ branch: "try", expect: second.commit, ...e })));
+  const refused = edits.filter((_, i) => tried[i]?.status === "rejected");
 
-  const tip = await ws.resolve("try");
-  const retried = await ws.commit({ branch: "try", expect: tip, message: "Try a longer plan", changes: { "plan.md": "Monday: read\nTuesday: write\n" } });
+  for (const t of tried) if (t.status === "rejected" && !(t.reason instanceof ConflictError)) throw t.reason;
 
-  console.log(`try: retried on the new tip, ${short(retried.commit)}; plan.md has ${text(await ws.read("try", "plan.md")).split("\n").length - 1} lines`);
+  console.log(`try: ${edits.length - refused.length} writer landed, ${refused.length} was refused because refs/heads/try had moved`);
 
-  copyFileSync(join(dir, "workspace.db"), join(dir, "fork.db"));
+  for (const e of refused) await ws.commit({ branch: "try", expect: await ws.resolve("try"), ...e });
 
-  console.log("forked: copied the database file (on Rivet, the actor's fork, which copies on write)");
+  console.log(`try: after the retry, plan.md has ${text(await ws.read("try", "plan.md")).split("\n").length - 1} lines and notes/todo.md has ${text(await ws.read("try", "notes/todo.md")).split("\n").length - 1}`);
 
-  const fork = new Repository(sqliteFile(join(dir, "fork.db")));
+  await original.sql.execute("VACUUM INTO ?", join(dir, "fork.db"));
+  console.log("forked: VACUUM INTO wrote a consistent copy of the database (on Rivet, the actor's fork, which copies on write)");
+
+  forked = sqliteFile(join(dir, "fork.db"));
+
+  const fork = new Repository(forked.sql);
 
   await ws.commit({ expect: second.commit, message: "Original goes on", changes: { "plan.md": "Monday: read\nWednesday: rest\n" } });
   await fork.commit({ expect: second.commit, message: "Fork goes its own way", changes: { "plan.md": "Monday: write\n" } });
@@ -69,5 +72,7 @@ try {
     console.log(`${name}: plan.md says "${text(await repo.read("main", "plan.md")).trim().replaceAll("\n", " / ")}"; ${history}`);
   }
 } finally {
+  forked?.close();
+  original.close();
   rmSync(dir, { recursive: true, force: true });
 }

@@ -1,7 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import type { Row, Sql, SqlValue } from "../../packages/store/src/index.js";
 
-export function sqliteFile(path: string): Sql {
+export interface SqliteFile {
+  sql: Sql;
+  close(): void;
+}
+
+export function sqliteFile(path: string): SqliteFile {
   const db = new DatabaseSync(path);
   let queue: Promise<void> = Promise.resolve();
 
@@ -21,7 +26,7 @@ export function sqliteFile(path: string): Sql {
     return done;
   };
 
-  return {
+  const sql: Sql = {
     execute: (query, ...params) => oneAtATime(async () => run(query, params)),
     transaction: (fn) => oneAtATime(async () => {
       db.exec("BEGIN");
@@ -33,9 +38,12 @@ export function sqliteFile(path: string): Sql {
 
         return result;
       } catch (e) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
+
         throw e;
       }
     }),
   };
+
+  return { sql, close: () => db.close() };
 }
