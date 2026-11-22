@@ -34,20 +34,24 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-Measured on 2026-11-18 at `a650156`, before the current code; they are being rerun.
+Measured on 2026-11-22 at `a6f997d`.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| Actor fork | 145 ms | No equivalent |
-| Clone, awake / asleep | 3.3 s / 9.3 s | 0.66 s |
-| Whole-repository push | 8.8 s | 1.00 s |
+| Actor fork | 146 ms | No equivalent |
+| Clone, awake / asleep | 2.8 s / 9.0 s | 0.63 s |
+| Whole-repository push | 6.5 s | 0.96 s |
+| Fetch of one new commit | 138 ms | 60 ms |
+| Push of one small commit | 118 ms | 69 ms |
 
-VPS, 4 vCPU arm64, 8 GB; expressjs/express, 32,576 objects, 9.9 MiB pack; `a650156`. [Method, ranges and other measurements](docs/perf.md#now-2026-11-18-commit-a650156).
+VPS, 4 vCPU arm64, 8 GB; expressjs/express, 32,576 objects, 9.9 MiB pack; medians of 5 runs (3 for the clone asleep). [Method, the whole table and a much larger repository](docs/perf.md#the-rerun-2026-11-22-a6f997d).
 
-The fork took about 145 ms for those 32,576 objects using Rivet's copy-on-write actor fork, which copies nothing at fork time; the cost moves to the first read through a chain of forks.
+grove's default limits refuse a repository the size of cloudflare/workerd (94 MiB pack, 175,319 objects). With three limits raised on a test instance, its push took 87 s against git's 8.7 s and its clone 17 s against 6.5 s.
+
+The fork took about 146 ms for those 32,576 objects using Rivet's copy-on-write actor fork, which copies nothing at fork time; the cost moves to the first read through a chain of forks.
 Past 16 levels, a size-capped copy replaces the repository fork.
 
-The process holds about 430 MiB after a whole-repository push; a heap profile puts grove's own live data at about 10 MiB.
+The process holds about 350 MiB after a whole-repository push (430 MiB on 2026-11-18, when a heap profile was taken); that profile puts grove's own live data at about 10 MiB.
 About 150 MiB is native memory released when the actor sleeps; its allocation site was not identified. [Memory measurements](docs/perf.md#where-the-memory-is-2026-11-18) (also 2026-11-18).
 
 ### Try it

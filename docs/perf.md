@@ -66,6 +66,64 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## The rerun (2026-11-22, `a6f997d`)
+
+The same method as every run since the first ("How it was measured" below): an isolated instance
+(`grove-perf`, its own engine, 1,500 MiB, test hooks off) beside plain git over HTTP on the same
+VPS (4 vCPU arm64, 8 GB), expressjs/express (32,576 objects, 9.9 MiB pack), medians of 5 runs,
+3 for the clone asleep and for 10 clones at once. Load at the start 1.4.
+
+| What | grove | plain git | grove / git |
+|---|---|---|---|
+| Push, whole repository | 6,513 ms | 962 ms | 6.8x |
+| Push: storing objects (log) | 5,467 ms | | |
+| Push, one small commit | 118 ms | 69 ms | 1.7x |
+| Clone, awake | 2,804 ms | 634 ms | 4.4x |
+| Clone: planning the pack (log) | 1,026 ms | | |
+| Clone, asleep | 8,992 ms | | |
+| 10 clones at once: total | 20,152 ms | 2,984 ms | 6.8x |
+| 10 clones at once: peak memory | 1,268 MiB | 21 MiB | 60x |
+| Fetch, one new commit | 138 ms | 60 ms | 2.3x |
+| ls-remote | 86 ms | 39 ms | 2.2x |
+| Fork (server's forkMs) | 146 ms | | |
+| Fork (api call, wall) | 1,681 ms | | |
+| Memory after a push: process | 352 MiB | | |
+| Disk: objects and deltas (logical) | 55 MiB | 10 MiB | 5.5x |
+| Disk: data dir growth | 124 MiB | | |
+
+Against the run at `a650156` below: the whole push 8.8 s to 6.5 s, the clone awake 3.3 s to
+2.8 s, the process after a push 430 MiB to 352 MiB.
+
+### A repository of cloudflare/workerd's size (2026-11-22, `a6f997d`, three limits raised)
+
+cloudflare/workerd's `main`: a 94 MiB pack of 175,319 objects, 72 MiB as a bare repository. grove
+refuses it as it stands, at each of three limits in turn: the push's 64 MiB, its 50,000 objects,
+and the 1 GiB a push may inflate to (`PUSH_BYTES`). The figures below are from a test instance
+with those raised to 128 MiB, 250,000 objects and 8 GiB, and nothing else changed; one push, 3
+runs of the small operations, 4 clones at once.
+
+| What | grove | plain git | grove / git |
+|---|---|---|---|
+| Push, whole repository (n=1) | 87,392 ms | 8,689 ms | 10x |
+| Push: storing objects (log, n=1) | 73,356 ms | | |
+| Push, one small commit | 130 ms | 85 ms | 1.5x |
+| Clone, awake | 17,311 ms | 6,493 ms | 2.7x |
+| Clone: planning the pack (log) | 5,886 ms | | |
+| Clone, asleep (n=1) | 109,259 ms | | |
+| 4 clones at once: total (n=1) | 52,906 ms | 15,127 ms | 3.5x |
+| 4 clones at once: peak memory (n=1) | 1,461 MiB | 16 MiB | 91x |
+| Fetch, one new commit | 176 ms | 79 ms | 2.2x |
+| ls-remote | 104 ms | 39 ms | 2.7x |
+| Fork (server's forkMs) | 1,746 ms | | |
+| Memory after a push: process (n=1) | 658 MiB | | |
+| Disk: objects and deltas (logical) | 713 MiB | 73 MiB | 9.8x |
+| Disk: data dir growth | 2,866 MiB | | |
+
+What it shows: the small operations stay within 1.5x to 2.7x of git at this size, while
+everything that touches every object does not. 73 of the push's 87 s are storing objects; each
+object is kept whole in its own row, which is also the tenfold disk. The clone asleep reads all of
+it back through the actor's cold storage.
+
 ## Now (2026-11-18, commit a650156)
 
 Measured through the former TypeScript format layer, the only one then. The Rust core, now the
