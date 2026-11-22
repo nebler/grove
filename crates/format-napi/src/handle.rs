@@ -1,9 +1,10 @@
 use super::StdResult;
 use super::bytes::{into_js_uint8_array, try_copy_bytes};
 use super::errors::{Fault, thrown};
+use super::values::key;
 use grove_format::pack::IngestError;
 use grove_format::walk::WalkError;
-use napi::{Env, Error, JsTypedArray, Result};
+use napi::{Env, Error, JsString, JsTypedArray, Result};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -124,6 +125,21 @@ impl<W: ManagedHandle> HandleCell<W> {
         let outcome = run_refusable(state, call);
 
         self.finish_call(env, state, outcome)
+    }
+
+    pub(super) fn step(
+        &self,
+        env: Env,
+        call: impl FnOnce(&mut W) -> StdResult<&'static str, CallError<Fault>>,
+    ) -> Result<JsString> {
+        let mut state = self.borrow_mut_or_busy(env)?;
+        let outcome = run_or_poison(&mut state, |inner| match call(inner) {
+            Ok(name) => key(env, name).map_err(CallError::OutputLost),
+            Err(CallError::Refused(e)) => Err(CallError::Refused(e)),
+            Err(CallError::OutputLost(e)) => Err(CallError::OutputLost(thrown(env, &e))),
+        });
+
+        self.finish_call(env, &mut state, outcome)
     }
 
     pub(super) fn packed(

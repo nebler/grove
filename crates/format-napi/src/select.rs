@@ -1,8 +1,10 @@
 use super::bytes::{with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{Fault, catching_panics, thrown};
-use super::handle::{ByteCountOverflow, HandleCell, ManagedHandle, Refusal, run_refusable};
+use super::handle::{
+    ByteCountOverflow, CallError, HandleCell, ManagedHandle, Refusal, run_refusable,
+};
 use super::plan::PlanWalk;
-use super::values::{js_number, key, size};
+use super::values::{js_number, size};
 use super::walk::{
     Answer, AnswerTag, ID_HEX_LEN, ParsedAnswer, WalkLimits, hex_of, ids_of, read_answers,
     read_body_answer, read_object_type,
@@ -26,7 +28,8 @@ pub(super) struct Selecting {
 
 impl ManagedHandle for Selecting {
     const CLASS: &'static str = "SelectWalk";
-    const POISONED: Fault = Fault::Poisoned("this SelectWalk panicked before, and was thrown away");
+    const POISONED: Fault =
+        Fault::Poisoned("this SelectWalk panicked or lost a batch before, and was thrown away");
     const CLOSED: Fault = Fault::SelectionTaken;
 
     fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
@@ -70,12 +73,7 @@ impl SelectWalk {
     pub fn step(&self, env: Env, max_ids: f64) -> Result<JsString> {
         catching_panics(env, || {
             let max_ids = size(max_ids, "maxIds").map_err(|e| thrown(env, &e))?;
-            let mut state = self.handle.borrow_mut_or_busy(env)?;
-            let name = self
-                .handle
-                .call(env, &mut state, |w| select_step(w, max_ids))?;
-
-            key(env, name)
+            self.handle.step(env, |w| select_step(w, max_ids))
         })
     }
 
@@ -180,10 +178,10 @@ fn whole_ids(packed: &[u8]) -> StdResult<usize, Fault> {
     }
 }
 
-fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Refusal> {
+fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, CallError<Fault>> {
     w.handed = Vec::new();
 
-    let (name, ids) = match w.select.step(max_ids)? {
+    let (name, ids) = match w.select.step(max_ids).map_err(Refusal::Walk)? {
         SelectStep::Look(ids) => ("look", ids),
         SelectStep::Expand(ids) => ("expand", ids),
         SelectStep::Commits(ids) => ("commits", ids),
@@ -194,7 +192,7 @@ fn select_step(w: &mut Selecting, max_ids: usize) -> StdResult<&'static str, Ref
         SelectStep::Done => return Ok("done"),
     };
 
-    w.handed = hex_of(ids)?;
+    w.handed = hex_of(ids).map_err(CallError::OutputLost)?;
 
     Ok(name)
 }
@@ -236,7 +234,7 @@ mod tests {
     #![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 
     use super::*;
-    use crate::handle::{CallError, CallOutcome, HandleState};
+    use crate::handle::{CallOutcome, HandleState, run_or_poison};
     use crate::walk::Answers;
     use grove_format::object::{ObjectId, ObjectType};
 
@@ -341,6 +339,29 @@ mod tests {
         assert_eq!(select_step(&mut w, 400), Ok("wait"));
         assert_eq!((w.handed.len(), w.handed.capacity()), (0, 0));
         assert_eq!(w.held_bytes(), Ok(w.select.bytes()));
+    }
+
+    #[test]
+    fn a_selection_that_cannot_pack_its_step_is_thrown_away() {
+        use grove_format_alloc_tests::refusing;
+
+        let walk = Selecting {
+            select: selection(&hex(A), b"", false, Limits { max_bytes: 1 << 20 }).unwrap(),
+            handed: Vec::new(),
+        };
+        let mut state = HandleState::Open(walk);
+        let refused = refusing(ID_HEX_LEN, 0, || {
+            run_or_poison(&mut state, |w| select_step(w, 1))
+        });
+
+        assert_eq!(
+            refused,
+            CallOutcome::Returned(Err(CallError::OutputLost(Fault::OutOfMemory)))
+        );
+        assert_eq!(
+            run_or_poison(&mut state, |w| select_step(w, 1)),
+            CallOutcome::Poisoned
+        );
     }
 
     #[test]
