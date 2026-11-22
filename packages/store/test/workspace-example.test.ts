@@ -23,7 +23,7 @@ test("the workspace example runs and prints its whole story", () => {
       "try: one writer landed <id>",
       "try: the other was refused, refs/heads/try had moved",
       "try: retried on the new tip, <id>; plan.md has 2 lines",
-      "forked: copied the database file, copy-on-write where the file system can (on Rivet, the actor's fork)",
+      "forked: copied the database file (on Rivet, the actor's fork, which copies on write)",
       "original: plan.md says \"Monday: read / Wednesday: rest\"; Original goes on < Plan the week < Start the notes",
       "fork: plan.md says \"Monday: write\"; Fork goes its own way < Plan the week < Start the notes",
       "",

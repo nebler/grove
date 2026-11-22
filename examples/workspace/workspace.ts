@@ -1,4 +1,4 @@
-import { constants, copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConflictError, Repository } from "../../packages/store/src/index.js";
@@ -54,9 +54,9 @@ try {
 
   console.log(`try: retried on the new tip, ${short(retried.commit)}; plan.md has ${text(await ws.read("try", "plan.md")).split("\n").length - 1} lines`);
 
-  copyFileSync(join(dir, "workspace.db"), join(dir, "fork.db"), constants.COPYFILE_FICLONE);
+  copyFileSync(join(dir, "workspace.db"), join(dir, "fork.db"));
 
-  console.log("forked: copied the database file, copy-on-write where the file system can (on Rivet, the actor's fork)");
+  console.log("forked: copied the database file (on Rivet, the actor's fork, which copies on write)");
 
   const fork = new Repository(sqliteFile(join(dir, "fork.db")));
 
