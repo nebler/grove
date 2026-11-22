@@ -17,6 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 type StdResult<T, E> = std::result::Result<T, E>;
 
 const PAIR_RECORD_LEN: usize = 2 * ID_HEX_LEN;
+const ENTRY_RECORD_LEN: usize = PAIR_RECORD_LEN + 1;
 
 const NO_BASE: [u8; ID_HEX_LEN] = [b'0'; ID_HEX_LEN];
 
@@ -203,7 +204,7 @@ fn plan_step(w: &mut Planning, max_ids: usize) -> StdResult<&'static str, CallEr
 fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
     let len = entries
         .len()
-        .checked_mul(PAIR_RECORD_LEN)
+        .checked_mul(ENTRY_RECORD_LEN)
         .ok_or(Fault::OutOfMemory)?;
     let mut out = Vec::new();
 
@@ -212,6 +213,7 @@ fn entries_of(entries: &[Entry]) -> StdResult<Vec<u8>, Fault> {
     for e in entries {
         out.extend_from_slice(&e.id.hex());
         out.extend_from_slice(&e.base.map_or(NO_BASE, |b| b.hex()));
+        out.push(if e.is_base { b'1' } else { b'0' });
     }
 
     Ok(out)
@@ -266,13 +268,18 @@ mod tests {
         assert_eq!(pair(&delta), Some((A, Some(B))));
         assert_eq!(
             entries_of(&[
-                Entry { id: A, base: None },
+                Entry {
+                    id: A,
+                    base: None,
+                    is_base: true
+                },
                 Entry {
                     id: B,
-                    base: Some(A)
+                    base: Some(A),
+                    is_base: false,
                 }
             ]),
-            Ok([whole, [B.hex(), A.hex()].concat().try_into().unwrap()].concat())
+            Ok([whole.as_slice(), b"1", &B.hex(), &A.hex(), b"0"].concat())
         );
 
         let mut upper = delta;

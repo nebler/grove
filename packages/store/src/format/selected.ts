@@ -2,13 +2,14 @@ import { inflateWalkBody } from "../storage.js";
 import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
 import { chunks } from "../sql.js";
-import { type Addon, addon, selectsOf, withHandle } from "./addon.js";
-import { type ObjectType, ZERO, isOid } from "./objects.js";
+import { type Addon, addon, asBuffer, selectsOf, withHandle } from "./addon.js";
+import { OID_HEX_BYTES, type ObjectType, ZERO, isOid } from "./objects.js";
 import { Answers, packIds, unpackIds } from "./walk-wire.js";
 
 export interface Entry {
   oid: string;
   base: string | undefined;
+  isBase: boolean;
 }
 
 export interface Planned {
@@ -92,7 +93,15 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
 function entriesOf(packedEntries: Uint8Array): Entry[] {
   const out: Entry[] = [];
 
-  for (const [oid = "", base = ""] of chunks(unpackIds(packedEntries), 2)) out.push({ oid, base: base === ZERO ? undefined : base });
+  const text = asBuffer(packedEntries).toString("latin1");
+
+  for (let at = 0; at < text.length; at += 2 * OID_HEX_BYTES + 1) {
+    const baseAt = at + OID_HEX_BYTES;
+    const flagAt = baseAt + OID_HEX_BYTES;
+    const base = text.slice(baseAt, flagAt);
+
+    out.push({ oid: text.slice(at, baseAt), base: base === ZERO ? undefined : base, isBase: text[flagAt] === "1" });
+  }
 
   return out;
 }

@@ -290,8 +290,10 @@ function entriesBasesFirst(got: Ingested, useDeltas: boolean): PackEntry[] {
 async function collect(count: number, entries: PackEntry[], ofs: boolean): Promise<Buffer> {
   const parts: Buffer[] = [];
 
+  const bases = new Set(entries.flatMap((e) => ("base" in e ? [e.base] : [])));
+
   async function* each() {
-    yield* entries;
+    for (const entry of entries) yield { ...entry, isBase: bases.has(entry.oid) };
   }
 
   for await (const chunk of packStream(count, each(), ofs)) parts.push(chunk);
@@ -337,6 +339,39 @@ describe("entries that lie about their size", () => {
   it("refuses a header over the per-file limit before inflating anything", async () => {
     await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits, meterOf()), LimitError);
   });
+});
+
+it("holds offsets only for objects used as bases in the pack", async (t) => {
+  const held: [string, number][] = [];
+  const base = "a".repeat(40);
+  const delta = "b".repeat(40);
+  const set = Map.prototype.set;
+  const wholeIds = Array.from({ length: 4096 }, (_, i) => i.toString(16).padStart(40, "0"));
+  const ids = new Set([base, delta, ...wholeIds]);
+
+  t.mock.method(Map.prototype, "set", function (this: Map<string, number>, key: string, value: number) {
+    if (ids.has(key)) held.push([key, value]);
+
+    return set.call(this, key, value);
+  });
+
+  async function* entries(withDelta: boolean) {
+    const first: PackEntry = { oid: base, type: "blob", size: 0, z: Buffer.alloc(0) };
+
+    yield { ...first, isBase: withDelta };
+
+    for (const oid of wholeIds) yield { ...first, oid };
+
+    if (withDelta) yield { oid: delta, base, size: 0, z: Buffer.alloc(0) };
+  }
+
+  for await (const _chunk of packStream(4097, entries(false), true)) {}
+
+  const withoutDeltas = held.splice(0).length;
+
+  for await (const _chunk of packStream(4098, entries(true), true)) {}
+
+  assert.deepEqual([withoutDeltas, held], [0, [[base, 12]]]);
 });
 
 it("streams the compressed body as the original buffer", async () => {

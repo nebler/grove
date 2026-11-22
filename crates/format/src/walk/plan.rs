@@ -83,6 +83,7 @@ const DEPTH_OF_A_DELTA_ON_A_BASE_THE_CLIENT_HAS: u8 = 1;
 
 const NOT_PLACED: u8 = 0;
 const PLACED: u8 = 1;
+const USED_AS_BASE: u8 = 2;
 
 pub struct Plan {
     state: State,
@@ -114,6 +115,7 @@ struct Made {
     bases: Vec<PackedBase>,
     thin: Vec<ThinBase>,
     order: Vec<u32>,
+    placed: Vec<u8>,
     handed: usize,
     deltas: usize,
     entries: Vec<Entry>,
@@ -123,6 +125,7 @@ struct Made {
 pub struct Entry {
     pub id: ObjectId,
     pub base: Option<ObjectId>,
+    pub is_base: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,21 +385,24 @@ impl Plan {
         )?;
 
         let mut order = Vec::new();
+        let mut placed = depths;
 
         budget.reserve_exact(&mut order, list.len())?;
         order_each_base_before_its_deltas(
             &mut budget,
             &bases,
-            &mut depths,
+            &mut placed,
             &mut chain,
             &mut order,
             &mut self.work,
         )?;
         budget.free(chain)?;
-        budget.free(depths)?;
         thin.sort_unstable_by_key(|thin| thin.place);
 
         let deltas = bases.iter().filter(|&&b| b != PackedBase::WHOLE).count();
+        if deltas == 0 {
+            budget.free(std::mem::take(&mut placed))?;
+        }
 
         self.state = State::Made(Made {
             budget,
@@ -404,6 +410,7 @@ impl Plan {
             bases,
             thin,
             order,
+            placed,
             handed: 0,
             deltas,
             entries: Vec::new(),
@@ -450,7 +457,12 @@ impl Made {
             ),
         };
 
-        Ok(Entry { id, base })
+        let is_base = self
+            .placed
+            .get(at)
+            .is_some_and(|mark| mark & USED_AS_BASE != 0);
+
+        Ok(Entry { id, base, is_base })
     }
 }
 
@@ -545,7 +557,7 @@ fn order_each_base_before_its_deltas(
         while let Some(place) = cur {
             let at = index(place)?;
 
-            if *placed.get(at).ok_or(broken)? == PLACED {
+            if *placed.get(at).ok_or(broken)? & PLACED != 0 {
                 break;
             }
 
@@ -559,12 +571,15 @@ fn order_each_base_before_its_deltas(
 
             cur = match bases.get(at).ok_or(broken)?.get() {
                 BaseOf::Whole | BaseOf::Thin => None,
-                BaseOf::Place(base) => Some(base),
+                BaseOf::Place(base) => {
+                    *placed.get_mut(index(base)?).ok_or(broken)? |= USED_AS_BASE;
+                    Some(base)
+                }
             };
         }
 
         for &place in chain.iter().rev() {
-            *placed.get_mut(index(place)?).ok_or(broken)? = PLACED;
+            *placed.get_mut(index(place)?).ok_or(broken)? |= PLACED;
 
             if order.len() >= order.capacity() {
                 return Err(WalkError::Invariant("a place placed twice"));

@@ -32,7 +32,7 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
   return withHandle(planned.close, (keepOpen) => {
     log.info("fetch planned", { objects: planned.objects, deltas: planned.deltas, common: common.length, ms: Math.round(performance.now() - t) });
 
-    const pack = { objects: planned.objects, deltas: planned.deltas, chunks: closeOnStreamEnd(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs), planned.close) };
+    const pack = { objects: planned.objects, deltas: planned.deltas, chunks: closeOnStreamEnd(() => packStream(planned.objects, entriesOf(d, planned.parts()), opts.ofs && planned.deltas > 0), planned.close) };
 
     keepOpen();
 
@@ -40,23 +40,23 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
   });
 }
 
-async function* entriesOf(d: Db, parts: Iterable<Entry[]>): AsyncGenerator<PackEntry> {
+async function* entriesOf(d: Db, parts: Iterable<Entry[]>): AsyncGenerator<PackEntry & { isBase: boolean }> {
   for (const part of parts) {
     const objects = await d.lookUpToSend("objects", part.flatMap((e) => (e.base === undefined ? [e.oid] : [])));
     const deltas = await d.lookUpToSend("deltas", part.flatMap((e) => (e.base === undefined ? [] : [e.oid])));
     const ready = new Map([...objects.ready, ...deltas.ready].map((e) => [e.oid, e]));
     const later = new Map([...objects.later, ...deltas.later].map((s) => [s.oid, s]));
-    const base = new Map(part.map((e) => [e.oid, e.base]));
+    const plan = new Map(part.map((e) => [e.oid, e]));
 
     for (const run of runs(part.map((e) => e.oid), (o) => later.get(o)?.stored ?? 0)) {
       const large = run.flatMap((o) => later.get(o) ?? []);
 
-      for await (const o of d.objectsToSend(large.filter((s) => base.get(s.oid) === undefined))) ready.set(o.oid, o);
+      for await (const o of d.objectsToSend(large.filter((s) => plan.get(s.oid)?.base === undefined))) ready.set(o.oid, o);
 
-      for (const [oid, delta] of await d.deltas(large.filter((s) => base.get(s.oid) !== undefined))) ready.set(oid, { oid, ...delta });
+      for (const [oid, delta] of await d.deltas(large.filter((s) => plan.get(s.oid)?.base !== undefined))) ready.set(oid, { oid, ...delta });
 
       for (const oid of run) {
-        yield ready.get(oid) ?? missing(oid);
+        yield { ...(ready.get(oid) ?? missing(oid)), isBase: plan.get(oid)?.isBase ?? false };
         ready.delete(oid);
       }
     }

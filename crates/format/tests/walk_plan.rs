@@ -101,23 +101,28 @@ fn a_loop_of_deltas_goes_with_one_link_whole_and_a_delta_on_itself_goes_whole() 
         [
             Entry {
                 id: commit,
-                base: None
+                base: None,
+                is_base: false,
             },
             Entry {
                 id: tree,
-                base: None
+                base: None,
+                is_base: false,
             },
             Entry {
                 id: ids[1],
-                base: None
+                base: None,
+                is_base: true,
             },
             Entry {
                 id: ids[0],
-                base: Some(ids[1])
+                base: Some(ids[1]),
+                is_base: false,
             },
             Entry {
                 id: ids[2],
-                base: None
+                base: None,
+                is_base: false,
             },
         ]
     );
@@ -168,13 +173,19 @@ fn a_base_the_client_has_is_kept_in_a_thin_pack_alone_and_any_other_not_sent_nev
             [
                 Entry {
                     id: c[1],
-                    base: None
+                    base: None,
+                    is_base: false,
                 },
                 Entry {
                     id: t[1],
-                    base: None
+                    base: None,
+                    is_base: false,
                 },
-                Entry { id: b[1], base },
+                Entry {
+                    id: b[1],
+                    base,
+                    is_base: false
+                },
             ],
             "{thin}"
         );
@@ -241,15 +252,18 @@ fn bases_are_asked_in_the_selections_order_and_the_counts_wait_for_the_last_answ
         PlanStep::Send(&[
             Entry {
                 id: commit,
-                base: None
+                base: None,
+                is_base: false,
             },
             Entry {
                 id: tree,
-                base: None
+                base: None,
+                is_base: false,
             },
             Entry {
                 id: ids[0],
-                base: None
+                base: None,
+                is_base: true,
             },
         ])
     );
@@ -258,11 +272,13 @@ fn bases_are_asked_in_the_selections_order_and_the_counts_wait_for_the_last_answ
         PlanStep::Send(&[
             Entry {
                 id: ids[1],
-                base: None
+                base: None,
+                is_base: false,
             },
             Entry {
                 id: ids[2],
-                base: Some(ids[0])
+                base: Some(ids[0]),
+                is_base: false,
             },
         ])
     );

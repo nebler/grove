@@ -67,7 +67,8 @@ Data crossing `crates/format-napi` uses packed `Uint8Array` buffers so Rust neve
 - **Packed IDs:** 40 lowercase ASCII hex digits per object ID, concatenated with no separator.
 - **Walk answers (`ReachWalk`, `CheckWalk`, `SelectWalk`):** each record starts with a 40-byte hex ID and a 1-byte tag: `m` (missing), `s` (budget spent; `ReachWalk` only), `b` (unread blob; `ReachWalk` and `CheckWalk`), `u` + 1-byte type (`c`/`r`/`t`/`b`, unread typed object; `SelectWalk`), `w` + 1-byte type (known whole out of quarantine; `CheckWalk`), or `c`/`r`/`t` followed by an 8-byte little-endian body length and raw inflated body bytes. The entire buffer is validated before any answer is delivered to the core.
 - **Stored objects (`ReachWalk.mark`) and special files (`CheckWalk.specials`):** 41-byte records — 40-byte hex ID plus 1-byte object type (`c`/`r`/`t`/`b`) or special-file kind (`m` for `.gitmodules`, `a` for `.gitattributes`).
-- **Pairs (`CheckWalk.parents`, `PlanWalk.answer`, `PlanWalk.entries`):** 80-byte records — two 40-byte hex IDs, with 40 ASCII `0` bytes for no base in `PlanWalk`. In `CheckWalk.parents`, a root commit (with no parents) pairs with itself.
+- **Pairs (`CheckWalk.parents`, `PlanWalk.answer`):** Two 40-byte hex IDs per record. `PlanWalk.answer` uses 40 ASCII `0` bytes for no base. In `CheckWalk.parents`, a root commit pairs with itself.
+- **Pack entries (`PlanWalk.entries`):** The same ID and base pair, followed by ASCII `1` if another entry uses this object as its base or `0` otherwise.
 - **Advertisements and ref matching (`advertisement`, `refsWanted`):** `head` is a 40-byte hex ID (40 zeros if unborn) followed by the UTF-8 symref target; `refs` is a sequence of `oid` (40 hex) + `peeled` (40 hex, zeros if none) + ref name + NUL; `names` for `refsWanted` is NUL-terminated ref names, returning 1 byte (`1`/`0`) per name.
 - **Tag targets (`tagTarget`):** reads the first 64 inflated bytes of a stored tag stream; returns the 40-hex target OID, `null` if the tag's first two lines name no object and type, or `"more"` if `isPrefixOnly` is true and the prefix ended before those two lines.
 - **Safety and N-API invariants:**
@@ -183,7 +184,7 @@ Every core error carries `blame` (`CodedError`):
 `selected` drives `SelectWalk` and `PlanWalk` (`walk.plan(thin)` takes the finished selection):
 
 1. Steps of 400 ids (`READ_BATCH_IDS`) for `look`, `trees`, `commits`, `tags`, plus `expand` (`d.ancestors` paged 4,096 ids at a time, skipping non-id rows) and `tagRefs` (`d.refPages("refs/tags/")`).
-2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack.
+2. `PlanWalk` asks delta bases 4,096 ids at a query (`DELTA_BASE_BATCH_IDS`), reports `objects` and `deltas` counts before the first entry, and yields entries cut to 400 (`READ_BATCH_IDS`) as `send.ts` streams the pack. The pack writer keeps offsets only for entries flagged as bases and only when the client accepts offset deltas.
 3. `send` wraps the stream in `closeOnStreamEnd` (`stream.ts`) so the plan is closed on completion, error, early return, or idle abort.
 4. Bounded by `SELECT_BYTES` (256 MiB). Corrupt or inconsistent stored data refuses the fetch (`walk.bad_commit`, `walk.bad_tree`, `walk.bad_tag`, `walk.absent`, `walk.file_and_tree`, `walk.partial`).
 
