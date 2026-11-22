@@ -110,6 +110,24 @@ describe("napi: the bytes of a Uint8Array", () => {
       );
     });
 
+    test("a getter that resizes the buffer out of bounds makes the view invalid", () => {
+      const buffer = new ArrayBuffer(8, { maxByteLength: 8 });
+      const body = new Uint8Array(buffer, 4, 4);
+
+      const bound = {
+        lines: 10,
+        get bytes() {
+          buffer.resize(2);
+
+          return 100;
+        },
+      };
+
+      assert.deepEqual(answerOf(() => void api.readPush(bound, body)), {
+        code: "InvalidArg", blame: undefined, message: "a Uint8Array that ends past its buffer",
+      });
+    });
+
     test("a thousand rounds of them leave the binding as it was: a reader made before reads its pack after", () => {
       const kept = new api.PackIngest(one, Buffer.alloc(0));
 

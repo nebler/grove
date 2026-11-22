@@ -24,7 +24,7 @@ function isResizedOutOfBoundsUint8Array(bytes) {
   return false;
 }
 
-function unsharedInBounds(bytes) {
+function unshared(bytes) {
   if (!types.isTypedArray(bytes)) return bytes;
 
   if (types.isSharedArrayBuffer(typedArrayBufferOf(bytes))) {
@@ -35,9 +35,23 @@ function unsharedInBounds(bytes) {
     });
   }
 
-  if (isResizedOutOfBoundsUint8Array(bytes)) throw Object.assign(new Error("a Uint8Array that ends past its buffer"), { code: "InvalidArg" });
+  return bytes;
+}
+
+function inBounds(bytes) {
+  if (types.isTypedArray(bytes) && isResizedOutOfBoundsUint8Array(bytes)) throw Object.assign(new Error("a Uint8Array that ends past its buffer"), { code: "InvalidArg" });
 
   return bytes;
+}
+
+const unsharedInBounds = (bytes) => inBounds(unshared(bytes));
+
+function readRequest(read, bound, body, other) {
+  unshared(body);
+  unshared(other);
+  const options = bound == null ? bound : { lines: bound.lines, bytes: bound.bytes };
+
+  return read(options, inBounds(body), inBounds(other));
 }
 
 export const MAX_SIZE = addon.MAX_SIZE;
@@ -45,10 +59,10 @@ export const hashObject = (kind, data) => addon.hashObject(kind, unsharedInBound
 export const commitParents = (data) => addon.commitParents(unsharedInBounds(data));
 export const isDotGit = (name) => addon.isDotGit(unsharedInBounds(name));
 export const tagTarget = (z, cut) => addon.tagTarget(unsharedInBounds(z), cut);
-export const readPush = (bound, body, counted) => addon.readPush(bound, unsharedInBounds(body), unsharedInBounds(counted));
-export const readFetchV2 = (bound, body, counted) => addon.readFetchV2(bound, unsharedInBounds(body), unsharedInBounds(counted));
-export const refsWanted = (bound, body, names) => addon.refsWanted(bound, unsharedInBounds(body), unsharedInBounds(names));
-export const readFetchV1 = (bound, body, counted) => addon.readFetchV1(bound, unsharedInBounds(body), unsharedInBounds(counted));
+export const readPush = (bound, body, counted) => readRequest(addon.readPush, bound, body, counted);
+export const readFetchV2 = (bound, body, counted) => readRequest(addon.readFetchV2, bound, body, counted);
+export const refsWanted = (bound, body, names) => readRequest(addon.refsWanted, bound, body, names);
+export const readFetchV1 = (bound, body, counted) => readRequest(addon.readFetchV1, bound, body, counted);
 export const validRefName = (name, deleting) => addon.validRefName(unsharedInBounds(name), deleting);
 
 export const advertisement = (service, v2, head, refs) => addon.advertisement(service, v2, unsharedInBounds(head), unsharedInBounds(refs));
@@ -61,7 +75,17 @@ export const DELIM = addon.delim();
 
 export class PackIngest extends addon.PackIngest {
   constructor(limits, pack) {
-    super(limits, unsharedInBounds(pack));
+    unshared(pack);
+
+    const options = limits == null ? limits : {
+      maxPackBytes: limits.maxPackBytes,
+      maxObjectBytes: limits.maxObjectBytes,
+      maxObjects: limits.maxObjects,
+      maxTotalBytes: limits.maxTotalBytes,
+      maxBaseBytes: limits.maxBaseBytes,
+    };
+
+    super(options, inBounds(pack));
   }
 
   step(pack, budget) {
@@ -75,7 +99,10 @@ export class PackIngest extends addon.PackIngest {
 
 export class ReachWalk extends addon.ReachWalk {
   constructor(limits, targets, scope) {
-    super(limits, unsharedInBounds(targets), scope);
+    unshared(targets);
+    const options = limits == null ? limits : { maxBytes: limits.maxBytes };
+
+    super(options, inBounds(targets), scope);
   }
 
   tips(page) {
@@ -125,7 +152,11 @@ class PlanWalk extends addon.PlanWalk {
 
 export class SelectWalk extends addon.SelectWalk {
   constructor(limits, wants, common, includeTag) {
-    super(limits, unsharedInBounds(wants), unsharedInBounds(common), includeTag);
+    unshared(wants);
+    unshared(common);
+    const options = limits == null ? limits : { maxBytes: limits.maxBytes };
+
+    super(options, inBounds(wants), inBounds(common), includeTag);
   }
 
   answer(answers) {
