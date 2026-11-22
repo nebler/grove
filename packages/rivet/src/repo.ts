@@ -223,10 +223,11 @@ export function repoActor(admission: Admission) {
         }
       }),
       updateRefs: (c, moves: RefMove[]) => action(async () => {
-        const result = await repoFor(c).updateRefs(refMoves(moves));
+        const repo = repoFor(c);
+        const result = await repo.updateRefs(refMoves(moves));
 
         announce(c, result.moved);
-        await gcIfNeeded(c, repoFor(c));
+        await gcAfterWrite(c, repo, actorLog(c.key));
 
         return result;
       }),
@@ -245,8 +246,10 @@ export function repoActor(admission: Admission) {
       artifactsReadFile: (c, args: FileArgs) => action(async () => readFile(repoFor(c), fileArgs(args))),
       gc: (c) => action(() => runGc(c, repoFor(c))),
       seal: (c, policy: ForkPolicy) => action(async () => {
-        await applyForkPolicy(repoFor(c), forkPolicy(policy));
-        await gcIfNeeded(c, repoFor(c), GC_SOON_MS);
+        const repo = repoFor(c);
+
+        await applyForkPolicy(repo, forkPolicy(policy));
+        await gcAfterWrite(c, repo, actorLog(c.key), GC_SOON_MS);
       }),
       armPause: (c) => action(async () => {
         if (!testHooksOn) throw new Error("test hooks are off");

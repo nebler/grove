@@ -82,10 +82,11 @@ export function appActor(admission: Admission) {
         }
       }),
       updateRefs: (c, moves: RefMove[]) => runStoreAction(async () => {
-        const result = await repoOf(c).updateRefs(moves);
+        const repo = repoOf(c);
+        const result = await repo.updateRefs(moves);
 
         announce(c, result.moved);
-        await gcIfNeeded(c, repoOf(c));
+        await gcAfterWrite(c, repo, actorLog(["app", ...c.key]));
 
         return result;
       }),

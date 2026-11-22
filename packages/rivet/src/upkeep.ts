@@ -47,9 +47,9 @@ export async function gcIfNeeded(c: UpkeepCtx, repo: Repository, delayMs = GC_DE
   if (await repo.needsGc()) await scheduleGc(c, delayMs);
 }
 
-export async function gcAfterWrite(c: UpkeepCtx, repo: Repository, log: Log) {
+export async function gcAfterWrite(c: UpkeepCtx, repo: Repository, log: Log, delayMs = GC_DELAY_MS) {
   try {
-    await gcIfNeeded(c, repo);
+    await gcIfNeeded(c, repo, delayMs);
   } catch (e) {
     log.warn("could not schedule gc after a write", { error: e instanceof Error ? e.message : String(e) });
   }
