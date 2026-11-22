@@ -56,7 +56,7 @@ export async function gitHttp(repo: Repository, request: Request, access: Access
     return { response: text(readOnly ? "repository is read-only" : "token is read-only", 403) };
   }
 
-  const v2 = (request.headers.get("git-protocol") ?? "").includes("version=2");
+  const v2 = (request.headers.get("git-protocol") ?? "").split(":").includes("version=2");
 
   try {
     if (advertisement) return { response: await advertisementOf(repo, service, defaultBranch, v2) };

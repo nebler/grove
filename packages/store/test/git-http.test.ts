@@ -52,6 +52,23 @@ it("reports fractional and large push limits in MiB", () => {
     ["push is over the limit of 0.5 MiB", "push is over the limit of 2048 MiB"]);
 });
 
+it("only a complete version option selects protocol v2", async () => {
+  const repo = new Repository(memorySql());
+
+  await repo.init({ defaultBranch: "main" });
+
+  const advertised: boolean[] = [];
+
+  for (const header of ["version=20", "xversion=2", "version=0:version=2:version=20"]) {
+    const request = new Request("http://localhost/info/refs?service=git-upload-pack", { headers: { "git-protocol": header } });
+    const { response } = await gitHttp(repo, request, { read: true, write: false });
+
+    advertised.push((await response.text()).includes("000eversion 2\n"));
+  }
+
+  assert.deepEqual(advertised, [false, false, true]);
+});
+
 describe("gitHttp, with git as the client", () => {
   let server: Server;
   let repo: Repository;
