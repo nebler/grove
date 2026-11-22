@@ -34,6 +34,8 @@ export function tagTarget(compressedTagBytes: CompressedObjectBytes, isPrefixOnl
 
 export function isDotGit(nameBytes: Uint8Array): boolean;
 
+export function applyDelta(baseBytes: InflatedObjectBytes, deltaBytes: Uint8Array, maxBytes: number): InflatedObjectBytes;
+
 export interface Bound {
   lines: number;
   bytes: number;
@@ -89,15 +91,14 @@ export interface Batch {
   next: { more: true } | { need: HexOid } | { done: number };
 }
 
-export interface Ingested {
+export type Ingested = {
   id: HexOid;
   kind: Kind;
   size: number;
-  body: CompressedObjectBytes;
-  whole: boolean;
-  delta?: { base: HexOid; size: number; body: CompressedDeltaBytes };
+  at: number;
+  len: number;
   data?: InflatedObjectBytes;
-}
+} & ({} | { baseAt: number } | { baseId: HexOid });
 
 export class PackIngest {
   constructor(limits: PackLimits, packBytes: Uint8Array);

@@ -19,7 +19,7 @@ mod tests {
     use super::*;
     use crate::errors::Fault;
     use crate::handle::{CallError, CallOutcome, HandleState, Refusal};
-    use crate::pack::{ObjectMetadata, object_metadata, run_and_record_charge};
+    use crate::pack::{MetadataBase, ObjectMetadata, object_metadata, run_and_record_charge};
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
     use grove_format::object::{ObjectId, ObjectType};
@@ -148,15 +148,15 @@ mod tests {
     #[test]
     fn what_javascript_is_told_of_a_batchs_objects_is_made_without_an_allocation() {
         use grove_format::object::hash;
-        use grove_format::pack::{Arrival, Content, Ingested, StoredDelta};
+        use grove_format::pack::{Content, DeltaBase, Ingested};
         use grove_format_alloc_tests::counting;
 
         let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nm\n";
         let mut objects = vec![Ingested {
             id: hash(ObjectType::Commit, commit),
             size: commit.len(),
-            z: Vec::new(),
-            arrival: Arrival::Whole,
+            entry: 12..40,
+            base: None,
             content: Content::Commit(commit.to_vec()),
         }];
 
@@ -167,8 +167,8 @@ mod tests {
             objects.push(Ingested {
                 id: hash(ObjectType::Blob, body.as_bytes()),
                 size: body.len(),
-                z: Vec::new(),
-                arrival: Arrival::Whole,
+                entry: 40..50,
+                base: Some(DeltaBase::At(12)),
                 content: Content::Blob,
             });
         }
@@ -176,12 +176,8 @@ mod tests {
         objects.push(Ingested {
             id: hash(ObjectType::Blob, b"hello, world"),
             size: 12,
-            z: Vec::new(),
-            arrival: Arrival::Delta(StoredDelta {
-                base: hash(ObjectType::Blob, b"hello"),
-                size: 12,
-                z: Vec::new(),
-            }),
+            entry: 50..71,
+            base: Some(DeltaBase::Id(hash(ObjectType::Blob, b"hello"))),
             content: Content::Blob,
         });
 
@@ -193,7 +189,7 @@ mod tests {
 
                 seen.0 += 1;
                 seen.1 += usize::from(t.kind == "commit");
-                seen.2 += usize::from(t.delta.is_some());
+                seen.2 += usize::from(matches!(t.base, Some(MetadataBase::Id(_))));
             }
 
             seen
@@ -206,8 +202,11 @@ mod tests {
                 id: *b"8c01d89ae06311834ee4b1fab2f0414d35f01102",
                 kind: "blob",
                 size: 12.0,
-                whole: false,
-                delta: Some((*b"b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0", 12.0)),
+                at: 50.0,
+                len: 21.0,
+                base: Some(MetadataBase::Id(
+                    *b"b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
+                )),
             }
         );
     }

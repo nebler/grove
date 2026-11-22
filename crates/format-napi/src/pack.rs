@@ -6,7 +6,7 @@ use super::handle::{
 };
 use super::values::{index, js_number, js_size, key, kind_of, whole};
 use super::walk::ID_HEX_LEN;
-use grove_format::pack::{Arrival, Batch, Content, Ingest, IngestError, Ingested, Limits, Next};
+use grove_format::pack::{Batch, Content, DeltaBase, Ingest, IngestError, Ingested, Limits, Next};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, Error, JsNumber, JsObject, JsString, JsTypedArray, Result};
 use napi_derive::napi;
@@ -259,11 +259,11 @@ struct IngestedKeys {
     id: JsString,
     kind: JsString,
     size: JsString,
-    body: JsString,
-    whole: JsString,
-    delta: JsString,
+    at: JsString,
+    len: JsString,
+    base_at: JsString,
+    base_id: JsString,
     data: JsString,
-    base: JsString,
 }
 
 impl IngestedKeys {
@@ -272,13 +272,19 @@ impl IngestedKeys {
             id: key(env, "id")?,
             kind: key(env, "kind")?,
             size: key(env, "size")?,
-            body: key(env, "body")?,
-            whole: key(env, "whole")?,
-            delta: key(env, "delta")?,
+            at: key(env, "at")?,
+            len: key(env, "len")?,
+            base_at: key(env, "baseAt")?,
+            base_id: key(env, "baseId")?,
             data: key(env, "data")?,
-            base: key(env, "base")?,
         })
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum MetadataBase {
+    At(f64),
+    Id([u8; ID_HEX_LEN]),
 }
 
 #[derive(Debug, PartialEq)]
@@ -286,13 +292,20 @@ pub(crate) struct ObjectMetadata {
     pub(crate) id: [u8; ID_HEX_LEN],
     pub(crate) kind: &'static str,
     pub(crate) size: f64,
-    pub(crate) whole: bool,
-    pub(crate) delta: Option<([u8; ID_HEX_LEN], f64)>,
+    pub(crate) at: f64,
+    pub(crate) len: f64,
+    pub(crate) base: Option<MetadataBase>,
 }
 
 pub(crate) fn object_metadata(o: &Ingested) -> StdResult<ObjectMetadata, Fault> {
-    let delta = match o.arrival.kept() {
-        Some(d) => Some((d.base.hex(), js_size(d.size, "size")?)),
+    let len = o
+        .entry
+        .end
+        .checked_sub(o.entry.start)
+        .ok_or(Fault::BadNumber { name: "len" })?;
+    let base = match o.base {
+        Some(DeltaBase::At(at)) => Some(MetadataBase::At(js_size(at, "baseAt")?)),
+        Some(DeltaBase::Id(id)) => Some(MetadataBase::Id(id.hex())),
         None => None,
     };
 
@@ -300,8 +313,9 @@ pub(crate) fn object_metadata(o: &Ingested) -> StdResult<ObjectMetadata, Fault> 
         id: o.id.hex(),
         kind: o.content.kind().name(),
         size: js_size(o.size, "size")?,
-        whole: matches!(o.arrival, Arrival::Whole),
-        delta,
+        at: js_size(o.entry.start, "at")?,
+        len: js_size(len, "len")?,
+        base,
     })
 }
 
@@ -312,16 +326,15 @@ fn js_ingested(env: Env, keys: &IngestedKeys, o: Ingested) -> Result<JsObject> {
     out.set_property(keys.id, env.create_string_latin1(&meta.id)?)?;
     out.set_property(keys.kind, key(env, meta.kind)?)?;
     out.set_property(keys.size, env.create_double(meta.size)?)?;
-    out.set_property(keys.body, into_js_uint8_array(env, o.z)?)?;
-    out.set_property(keys.whole, env.get_boolean(meta.whole)?)?;
+    out.set_property(keys.at, env.create_double(meta.at)?)?;
+    out.set_property(keys.len, env.create_double(meta.len)?)?;
 
-    if let (Arrival::Delta(d), Some((base, size))) = (o.arrival, meta.delta) {
-        let mut delta = env.create_object()?;
-
-        delta.set_property(keys.base, env.create_string_latin1(&base)?)?;
-        delta.set_property(keys.size, env.create_double(size)?)?;
-        delta.set_property(keys.body, into_js_uint8_array(env, d.z)?)?;
-        out.set_property(keys.delta, delta)?;
+    match meta.base {
+        Some(MetadataBase::At(at)) => out.set_property(keys.base_at, env.create_double(at)?)?,
+        Some(MetadataBase::Id(id)) => {
+            out.set_property(keys.base_id, env.create_string_latin1(&id)?)?;
+        }
+        None => {}
     }
 
     match o.content {
