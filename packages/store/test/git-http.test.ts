@@ -69,6 +69,23 @@ it("only a complete version option selects protocol v2", async () => {
   assert.deepEqual(advertised, [false, false, true]);
 });
 
+it("non-streamed Git responses do not copy their buffers into byte arrays", async (t) => {
+  const repo = new Repository(memorySql());
+  const access = { read: true, write: false };
+  const info = new Request("http://localhost/info/refs?service=git-upload-pack");
+  const body = Buffer.concat([pkt("command=ls-refs\n"), FLUSH]);
+  const refs = new Request("http://localhost/git-upload-pack", { method: "POST", headers: { "git-protocol": "version=2" }, body });
+
+  await repo.init({ defaultBranch: "main" });
+
+  const arrays = t.mock.method(globalThis, "Uint8Array");
+  const advertisement = await gitHttp(repo, info, access);
+  const listed = await gitHttp(repo, refs, access);
+
+  assert.deepEqual([advertisement.response.status, listed.response.status], [200, 200]);
+  assert.equal(arrays.mock.calls.filter(({ arguments: args }) => Buffer.isBuffer(Array.from(args)[0])).length, 0);
+});
+
 describe("gitHttp, with git as the client", () => {
   let server: Server;
   let repo: Repository;
