@@ -210,12 +210,17 @@ export function repoActor(admission: Admission) {
         };
       }),
       commit: (c, input: CommitInput) => action(async () => {
-        const result = await repoFor(c).commit(commitInput(input));
+        const repo = repoFor(c);
 
-        announce(c, [result.moved]);
-        await gcIfNeeded(c, repoFor(c));
+        try {
+          const result = await repo.commit(commitInput(input));
 
-        return result;
+          announce(c, [result.moved]);
+
+          return result;
+        } finally {
+          await gcIfNeeded(c, repo);
+        }
       }),
       updateRefs: (c, moves: RefMove[]) => action(async () => {
         const result = await repoFor(c).updateRefs(refMoves(moves));

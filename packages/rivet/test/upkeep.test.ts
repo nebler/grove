@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { Repository, type GcOutcome } from "grove-store";
+import { Admission, Repository, type GcOutcome } from "grove-store";
 import { memorySql } from "grove-store/testing";
+import { appActor } from "../src/app.js";
+import { repoActor } from "../src/repo.js";
 import { GC_SOON_MS, type UpkeepCtx, gcIfNeeded, runGc } from "../src/upkeep.js";
 
 function upkeep(state: UpkeepCtx["state"] = { gcAt: 0 }) {
@@ -46,6 +48,35 @@ function assertCollected(outcome: GcOutcome) {
   assert.ok(Number.isSafeInteger(ms) && ms >= 0);
   assert.deepEqual(counts, { reachable: 3, deleted: 3 });
 }
+
+it("both actors schedule collection when a file commit leaves objects in quarantine", async () => {
+  const admission = new Admission(2 ** 30);
+  const repoActions = repoActor(admission).config.actions;
+  const appActions = appActor(admission).config.actions;
+
+  assert.ok(repoActions && appActions);
+
+  const repoCommit = repoActions.commit;
+  const appCommit = appActions.commit;
+
+  for (const commit of [repoCommit, appCommit]) {
+    const db = memorySql();
+    const repo = new Repository(db);
+    const { context, alarms } = upkeep();
+    const ctx = { ...context, key: ["test"], db, vars: { repo, pauseArmed: false } };
+
+    await repo.init({ defaultBranch: "main" });
+
+    const input = { changes: { ".gitmodules": '[submodule "../../x"]\npath = x\nurl = https://x/y\n' }, bytes: {}, message: "refused" };
+
+    // SAFETY: the fake supplies every context field either commit action reads.
+    const fake = ctx as typeof ctx & Parameters<typeof repoCommit>[0] & Parameters<typeof appCommit>[0];
+
+    await assert.rejects(commit(fake, input), /commit refused/);
+    assert.equal(await repo.needsGc(), true);
+    assert.deepEqual([...alarms.values()].map(({ action }) => action), ["gc"]);
+  }
+});
 
 it("replaces the delayed GC alarm when the actor wakes and needs GC sooner", async () => {
   const { repo } = await repoNeedingGc();

@@ -69,12 +69,17 @@ export function appActor(admission: Admission) {
         return APP_REFS.map((ref) => all.get(ref) ?? null);
       }),
       commit: (c, input: WireCommit) => runStoreAction(async () => {
-        const result = await repoOf(c).commit(decodeWireCommit(input));
+        const repo = repoOf(c);
 
-        announce(c, [result.moved]);
-        await gcIfNeeded(c, repoOf(c));
+        try {
+          const result = await repo.commit(decodeWireCommit(input));
 
-        return result;
+          announce(c, [result.moved]);
+
+          return result;
+        } finally {
+          await gcIfNeeded(c, repo);
+        }
       }),
       updateRefs: (c, moves: RefMove[]) => runStoreAction(async () => {
         const result = await repoOf(c).updateRefs(moves);

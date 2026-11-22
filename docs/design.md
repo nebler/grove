@@ -310,7 +310,7 @@ depend on the order of the changes.
 |---|---|---|
 | a push's object batches | objects in quarantine, no ref moved | `needsGc` on start; gc 1 s after the wake. git's retry pushes again |
 | a push's ref transaction | nothing of it (all or nothing) | the objects wait in quarantine, as above |
-| a file-API commit, `updateRefs` | nothing (one transaction) | none |
+| a file-API commit, `updateRefs` | an interrupted transaction rolls back. A file commit refused by the push check can leave objects in quarantine | the commit action schedules gc even when it throws. After a crash, `needsGc` brings collection forward on wake |
 | a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
 | a gc step | some dead back in quarantine, some deleted; the mark | the next gc marks again from what is stored and finishes |
 | a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
