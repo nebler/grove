@@ -178,4 +178,58 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       git.remove();
     }
   });
+
+  it("gc of an amended, force-pushed history, killed at each of its transactions and run again: every live delta stays readable, however far down its chain the dead base was, and the clone is whole", async () => {
+    const git = new Git();
+
+    try {
+      for (let i = 0; i < 12; i++) {
+        const text = Array.from({ length: 3000 + 40 * i }, (_, k) => `line ${k} of a file whose lines are edited one at a time`);
+
+        for (let j = 0; j <= i; j++) text[j * 250] = `edited in version ${j}`;
+
+        git.write("big.txt", `${text.join("\n")}\n`);
+        git.commit(`c${i}`);
+      }
+
+      const first = git.pack(["main"], "--delta-base-offset");
+      const old = git.run("rev-parse", "main");
+
+      git.write("big.txt", "amended\n");
+      git.run("commit", "-q", "-a", "--amend", "-m", "amended");
+
+      const tip = git.run("rev-parse", "main");
+      const second = git.pack(["main", `^${old}~1`], "--delta-base-offset");
+
+      const failed = await failAtEach(async () => {
+        const { sql, arm } = killable();
+        const repo = await newRepo(sql);
+
+        await repo.receive(first, [{ name: "refs/heads/main", expect: null, to: old }]);
+        await repo.receive(second, [{ name: "refs/heads/main", expect: old, to: tip }]);
+
+        return {
+          arm,
+          run: async () => {
+            assert.ok("deleted" in await repo.gc());
+          },
+          check: async () => {
+            assert.equal(await repo.needsGc(), false);
+
+            for (let k = 0; k < 12; k++) {
+              const commit = git.run("rev-parse", `main~${k}`);
+
+              assert.deepEqual(await repo.read(commit, "big.txt"), git.bytes(Buffer.alloc(0), "show", `${commit}:big.txt`), `main~${k}`);
+            }
+
+            git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
+          },
+        };
+      });
+
+      assert.ok(failed >= 4, `${failed} boundaries`);
+    } finally {
+      git.remove();
+    }
+  });
 });
