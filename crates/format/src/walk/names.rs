@@ -90,9 +90,10 @@ fn tree(
 ) -> Result<(), WalkError> {
     for entry in object::entries(body) {
         let entry = entry.map_err(|error| WalkError::BadTree { id, error })?;
-        let (how, named_as) = if object::type_bits(entry.mode) == 0o040000 {
+        let mode = object::type_bits(entry.mode);
+        let (how, named_as) = if mode == 0o040000 {
             (How::Ask, ObjectType::Tree)
-        } else if entry.mode == object::SUBMODULE_MODE {
+        } else if mode == 0o160000 {
             continue;
         } else {
             (How::Meet, ObjectType::Blob)

@@ -216,7 +216,7 @@ impl Store {
                 Some((ObjectType::Tree, body)) => {
                     for e in grove_format::object::entries(body).map_while(Result::ok) {
                         match e.mode {
-                            b"160000" => {}
+                            b"160000" | b"160644" => {}
                             b"40000" | b"040000" => {
                                 as_tree.insert(e.id);
                                 stack.push(e.id);

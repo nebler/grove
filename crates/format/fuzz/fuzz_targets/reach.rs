@@ -269,7 +269,7 @@ fn names_of(kind: ObjectType, mask: u8) -> (Vec<ObjectId>, Vec<ObjectId>) {
             let meet = ids
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| ![0, 2, 4].contains(&(i % 8)))
+                .filter(|(i, _)| ![0, 2, 4, 5].contains(&(i % 8)))
                 .map(|(_, id)| *id)
                 .collect();
 
