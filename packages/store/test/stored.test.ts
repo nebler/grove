@@ -11,7 +11,7 @@ import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, pack } from "./packs.js";
-import { fetchInto, meterOf, newRepo, text } from "./repos.js";
+import { editedVersions, fetchInto, meterOf, newRepo, readsAsGitDoes, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -65,12 +65,71 @@ function judged(git: Git, packs: { bytes: Buffer }[]): void {
 
 const lines = (n: number, last: string) => `${Array.from({ length: n }, (_, i) => `line ${i} of a file that grows a little each commit`).join("\n")}\n${last}\n`;
 
-function version(i: number): string {
-  const text = Array.from({ length: 3000 + 40 * i }, (_, k) => `line ${k} of a file whose lines are edited one at a time`);
+async function stoppingBeforeItsRefs(sql: Sql): Promise<{ repo: Repository; held: Promise<void> }> {
+  const held = Promise.withResolvers<void>();
+  let pause = true;
 
-  for (let j = 0; j <= i; j++) text[j * 250] = `edited in version ${j}`;
+  const repo = new Repository(sql, { limits: LIMITS, hooks: { beforeRefUpdate: async () => {
+    if (!pause) return;
 
-  return `${text.join("\n")}\n`;
+    pause = false;
+    held.resolve();
+    await new Promise<never>(() => {});
+  } } });
+
+  await repo.init({ defaultBranch: "main" });
+
+  return { repo, held: held.promise };
+}
+
+function thinOnFirst(git: Git, content: string) {
+  git.write("big.txt", content);
+
+  const first = git.commit("first");
+
+  git.write("big.txt", lines(401, "other"));
+
+  const other = git.commit("other");
+  const thin = git.pack([other, `^${first}`], "--thin", "--delta-base-offset");
+  const fresh = new Git();
+
+  try {
+    assert.throws(() => fresh.bytes(thin, "index-pack", "--stdin"), "the pack leans on a base outside it");
+  } finally {
+    fresh.remove();
+  }
+
+  return { first, other, thin };
+}
+
+function deepestChainTo(bases: Map<string, string>, dead: string): number {
+  let deepest = 0;
+
+  for (const id of bases.keys()) {
+    let steps = 0;
+
+    for (let at = bases.get(id); at !== undefined; at = bases.get(at)) {
+      steps++;
+
+      if (at === dead) deepest = Math.max(deepest, steps);
+    }
+  }
+
+  return deepest;
+}
+
+async function clonesWhole(repo: Repository, tip: string) {
+  const { url, server } = await served(repo);
+  const clone = new Git();
+
+  try {
+    await clone.runAsync("clone", "-q", "--bare", url, `${clone.dir}/c.git`);
+    await clone.runAsync("-C", `${clone.dir}/c.git`, "fsck", "--full", "--strict", "--no-dangling");
+    assert.equal(await clone.runAsync("-C", `${clone.dir}/c.git`, "rev-parse", "main"), tip);
+  } finally {
+    clone.remove();
+    await new Promise((r) => server.close(r));
+  }
 }
 
 function chains(git: Git, packed: Buffer): Map<string, string> {
@@ -124,40 +183,14 @@ describe("pushes stored as packs", () => {
   it("an object only an unfinished push holds is seen by nobody else: a thin push leaning on it is refused, a file-API commit of it stores its own copy, and once that push has died and gc has run every ref is whole", async () => {
     const git = new Git();
     const sql = memorySql();
-    const held = Promise.withResolvers<void>();
-    let pause = true;
-
-    const repo = new Repository(sql, { limits: LIMITS, hooks: { beforeRefUpdate: async () => {
-      if (!pause) return;
-
-      pause = false;
-      held.resolve();
-      await new Promise<never>(() => {});
-    } } });
-
-    await repo.init({ defaultBranch: "main" });
+    const { repo, held } = await stoppingBeforeItsRefs(sql);
 
     try {
       const content = lines(400, "first");
-
-      git.write("big.txt", content);
-
-      const first = git.commit("first");
-
-      git.write("big.txt", lines(401, "other"));
-
-      const other = git.commit("other");
-      const thin = git.pack([other, `^${first}`], "--thin", "--delta-base-offset");
-      const fresh = new Git();
-
-      try {
-        assert.throws(() => fresh.bytes(thin, "index-pack", "--stdin"), "the pack leans on a base outside it");
-      } finally {
-        fresh.remove();
-      }
+      const { first, other, thin } = thinOnFirst(git, content);
 
       void repo.receive(git.pack([first], "--delta-base-offset"), [{ name: "refs/heads/first", expect: null, to: first }]);
-      await held.promise;
+      await held;
       judged(git, await storedPacks(sql));
 
       const leaning = await repo.receive(thin, [{ name: "refs/heads/other", expect: null, to: other }]);
@@ -165,22 +198,16 @@ describe("pushes stored as packs", () => {
       assert.equal(leaning.results[0]?.ok, false);
 
       const { commit } = await repo.commit({ branch: "file", expect: null, changes: { "big.txt": content }, message: "the same file" });
-      const restarted = new Repository(sql, { limits: LIMITS });
+      const restarted = await newRepo(sql);
 
       assert.equal(await restarted.needsGc(), true);
       assert.ok("deleted" in (await restarted.gc()));
-      assert.deepEqual([...(await restarted.refs()).keys()], ["refs/heads/file"]);
-      assert.equal(text(await restarted.read("file", "big.txt")), content);
 
-      const clone = new Git();
+      const cold = await newRepo(sql);
 
-      try {
-        clone.bytes((await fetchInto(restarted, [commit])).pack, "index-pack", "--strict", "--stdin");
-        clone.run("update-ref", "refs/heads/main", commit);
-        clone.run("fsck", "--full", "--strict", "--no-dangling");
-      } finally {
-        clone.remove();
-      }
+      assert.deepEqual([...(await cold.refs()).keys()], ["refs/heads/file"]);
+      assert.equal(text(await cold.read("file", "big.txt")), content);
+      git.verifyPack((await fetchInto(cold, [commit])).pack, commit);
     } finally {
       git.remove();
     }
@@ -189,63 +216,31 @@ describe("pushes stored as packs", () => {
   it("amended, force-pushed and collected: every live object whose delta chain passes a dead one, however far down, is stored whole first, and git clones and reads all of history", async () => {
     const work = new Git();
     const sql = memorySql();
-    const repo = await newRepo(sql);
-    const { url, server } = await served(repo);
+    const pushed = await served(await newRepo(sql));
 
     try {
-      for (let i = 0; i < 12; i++) {
-        work.write("big.txt", version(i));
-        work.commit(`c${i}`);
-      }
-
-      await work.runAsync("push", "-q", url, "main");
+      editedVersions(work, "big.txt", 12);
+      await work.runAsync("push", "-q", pushed.url, "main");
 
       const dead = work.run("rev-parse", "main:big.txt");
 
-      work.write("big.txt", version(0));
+      work.write("big.txt", "amended\n");
       work.run("commit", "-q", "-a", "--amend", "-m", "amended");
-      await work.runAsync("push", "-q", "--force", url, "main");
+      await work.runAsync("push", "-q", "--force", pushed.url, "main");
 
       const [firstPack] = await storedPacks(sql);
-      const bases = chains(work, firstPack?.bytes ?? Buffer.alloc(0));
 
-      const throughDead = [...bases.keys()].filter((id) => {
-        let steps = 0;
+      assert.ok(deepestChainTo(chains(work, firstPack?.bytes ?? Buffer.alloc(0)), dead) >= 2, "git deltified an older version two steps below the amended one");
 
-        for (let at = bases.get(id); at !== undefined; at = bases.get(at)) {
-          steps++;
-
-          if (at === dead) return steps >= 2;
-        }
-
-        return false;
-      });
-
-      assert.ok(throughDead.length > 0, "git deltified an older version two steps below the amended one");
-
-      const gc = await repo.gc();
+      const gc = await (await newRepo(sql)).gc();
 
       assert.ok("deleted" in gc && gc.deleted > 0, JSON.stringify(gc));
       judged(work, await storedPacks(sql));
-
-      for (let k = 0; k < 12; k++) {
-        const commit = work.run("rev-parse", `main~${k}`);
-
-        assert.equal(text(await repo.read(commit, "big.txt")), work.bytes(Buffer.alloc(0), "show", `${commit}:big.txt`).toString(), `main~${k}`);
-      }
-
-      const clone = new Git();
-
-      try {
-        await clone.runAsync("clone", "-q", "--bare", url, `${clone.dir}/c.git`);
-        await clone.runAsync("-C", `${clone.dir}/c.git`, "fsck", "--full", "--strict", "--no-dangling");
-        assert.equal(await clone.runAsync("-C", `${clone.dir}/c.git`, "rev-parse", "main"), work.run("rev-parse", "main"));
-      } finally {
-        clone.remove();
-      }
+      await readsAsGitDoes(await newRepo(sql), work, "big.txt", 12);
+      await clonesWhole(await newRepo(sql), work.run("rev-parse", "main"));
     } finally {
       work.remove();
-      await new Promise((r) => server.close(r));
+      await new Promise((r) => pushed.server.close(r));
     }
   });
 

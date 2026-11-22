@@ -46,7 +46,7 @@ describe("Repository: crashes and gc", () => {
 
       const main1 = git.run("rev-parse", "main~1");
 
-      git.verifyPack((await fetchInto(restarted, [main1])).pack, main1);
+      git.verifyPack((await fetchInto(await newRepo(sql), [main1])).pack, main1);
     } finally {
       git.remove();
     }
@@ -60,9 +60,16 @@ describe("Repository: crashes and gc", () => {
     try {
       await push(git, await newRepo(sql), ["main=main~1"]);
       await assert.rejects(push(git, failing, ["main"]).then(() => undefined), /database gone/);
-      assert.equal(await failing.needsGc(), true);
-      assert.ok("deleted" in (await failing.gc()));
-      assert.equal(await failing.needsGc(), false);
+
+      const restarted = await newRepo(sql);
+
+      assert.equal(await restarted.needsGc(), true);
+      assert.ok("deleted" in (await restarted.gc()));
+      assert.equal(await (await newRepo(sql)).needsGc(), false);
+
+      const main1 = git.run("rev-parse", "main~1");
+
+      git.verifyPack((await fetchInto(await newRepo(sql), [main1])).pack, main1);
     } finally {
       git.remove();
     }

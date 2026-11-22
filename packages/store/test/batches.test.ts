@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
+import type { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { fetchInto, newRepo, push } from "./repos.js";
+import { editedVersions, fetchInto, newRepo, push, readsAsGitDoes } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const FILES = 4500;
@@ -21,20 +22,23 @@ function killable(committed?: (rows: number) => void) {
 }
 
 interface Case {
+  sql: Sql;
   arm(n: number): void;
-  run(): Promise<void>;
-  check(): Promise<void>;
+  run(repo: Repository): Promise<void>;
+  whole(repo: Repository): Promise<void>;
+  check(repo: Repository): Promise<void>;
 }
 
 async function failAtEach(make: () => Promise<Case>): Promise<number> {
   for (let n = 1; ; n++) {
     const c = await make();
+    const started = await newRepo(c.sql);
     let failed = false;
 
     c.arm(n);
 
     try {
-      await c.run();
+      await c.run(started);
     } catch (e) {
       if (!(e instanceof Error && e.message.includes("killed"))) throw e;
 
@@ -43,9 +47,12 @@ async function failAtEach(make: () => Promise<Case>): Promise<number> {
 
     c.arm(0);
 
-    if (failed) await c.run();
+    if (failed) {
+      await c.whole(await newRepo(c.sql));
+      await c.run(await newRepo(c.sql));
+    }
 
-    await c.check();
+    await c.check(await newRepo(c.sql));
 
     if (!failed) return n - 1;
   }
@@ -69,13 +76,17 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       await repo.updateRefs([{ name: "refs/heads/big", expect: big, to: null }]);
 
       return {
+        sql,
         arm,
-        run: async () => {
+        run: async (repo) => {
           const gc = await repo.gc();
 
           assert.ok("deleted" in gc);
         },
-        check: async () => {
+        whole: async (repo) => {
+          assert.equal((await fetchInto(repo, [main])).objects, 3);
+        },
+        check: async (repo) => {
           assert.equal((await repo.metrics()).objects, 3);
           assert.equal(await repo.needsGc(), false);
           assert.equal((await fetchInto(repo, [main])).objects, 3);
@@ -105,8 +116,9 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       await sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
 
       return {
+        sql,
         arm,
-        run: async () => {
+        run: async (repo) => {
           try {
             assert.ok("deleted" in await repo.gc());
           } catch (e) {
@@ -121,7 +133,10 @@ describe("multi-batch steps resume after a failure between any two batches", () 
             throw e;
           }
         },
-        check: async () => {
+        whole: async (repo) => {
+          assert.equal((await fetchInto(repo, [main])).objects, 503);
+        },
+        check: async (repo) => {
           assert.deepEqual(await sql.execute("SELECT oid, base FROM deltas"), []);
           assert.deepEqual(await repo.refs(), new Map([["refs/heads/main", main]]));
           assert.equal(await repo.needsGc(), false);
@@ -150,18 +165,23 @@ describe("multi-batch steps resume after a failure between any two batches", () 
 
       const failed = await failAtEach(async () => {
         const { sql, arm } = killable();
-        const repo = await newRepo(sql);
+
+        await newRepo(sql);
 
         return {
+          sql,
           arm,
-          run: async () => {
+          run: async (repo) => {
             if ((await repo.refs()).get("refs/heads/main") === tip) return;
 
             const r = await push(git, repo, ["main"]);
 
             if (r.unpack !== "ok") throw new Error(`killed: ${r.unpack}`);
           },
-          check: async () => {
+          whole: async (repo) => {
+            if ((await repo.refs()).get("refs/heads/main") === tip) git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
+          },
+          check: async (repo) => {
             const [abandoned] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located l JOIN packs p ON p.id = l.pack WHERE p.state <> 'live'");
             const gc = await repo.gc();
 
@@ -183,14 +203,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     const git = new Git();
 
     try {
-      for (let i = 0; i < 12; i++) {
-        const text = Array.from({ length: 3000 + 40 * i }, (_, k) => `line ${k} of a file whose lines are edited one at a time`);
-
-        for (let j = 0; j <= i; j++) text[j * 250] = `edited in version ${j}`;
-
-        git.write("big.txt", `${text.join("\n")}\n`);
-        git.commit(`c${i}`);
-      }
+      editedVersions(git, "big.txt", 12);
 
       const first = git.pack(["main"], "--delta-base-offset");
       const old = git.run("rev-parse", "main");
@@ -209,20 +222,16 @@ describe("multi-batch steps resume after a failure between any two batches", () 
         await repo.receive(second, [{ name: "refs/heads/main", expect: old, to: tip }]);
 
         return {
+          sql,
           arm,
-          run: async () => {
-            assert.ok("deleted" in await repo.gc());
+          run: async (fresh) => {
+            assert.ok("deleted" in await fresh.gc());
           },
-          check: async () => {
-            assert.equal(await repo.needsGc(), false);
-
-            for (let k = 0; k < 12; k++) {
-              const commit = git.run("rev-parse", `main~${k}`);
-
-              assert.deepEqual(await repo.read(commit, "big.txt"), git.bytes(Buffer.alloc(0), "show", `${commit}:big.txt`), `main~${k}`);
-            }
-
-            git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
+          whole: (fresh) => readsAsGitDoes(fresh, git, "big.txt", 12),
+          check: async (fresh) => {
+            assert.equal(await fresh.needsGc(), false);
+            await readsAsGitDoes(fresh, git, "big.txt", 12);
+            git.verifyPack((await fetchInto(fresh, [tip])).pack, tip);
           },
         };
       });
