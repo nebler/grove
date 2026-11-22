@@ -617,6 +617,24 @@ it("parent pages from a reused check throw before reading another root's rows", 
   }
 });
 
+for (const invalidate of ["forget", "close"] as const) {
+  it(`parent pages are stale after a check calls ${invalidate}`, async () => {
+    const o = new Objects();
+    const tip = o.commit(o.tree([]));
+    const check = rustChecks(checksOf(addon))();
+
+    try {
+      const result = await check.check(pushedStore(o), { oid: tip, type: "commit" }, null);
+
+      assert.ok(result.ok);
+      check[invalidate]();
+      assert.throws(() => [...result.parents], /parent rows belong to an earlier check/);
+    } finally {
+      check.close();
+    }
+  });
+}
+
 it("a check with thousands of parent rows reads at most 32,000 packed bytes at once", async (t) => {
   const o = new Objects();
   const tree = o.tree([]);
