@@ -4,7 +4,7 @@ import type { ObjectType, WalkBodyType } from "./format/objects.js";
 import { type PackEntry, type StoredDelta, type StoredObject, TYPE_NUM } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
-import { PackCache, type Packed, PackReader, entryHead, firstLivePack, isDelta } from "./packs.js";
+import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
 import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
 
@@ -50,28 +50,33 @@ type CandidateRow = {
   pack: number | null; at: number | null; baseAt: number | null; base: string | null; compressedHex: string | null;
 };
 
-const ASKED = "(SELECT DISTINCT value FROM json_each(?))";
+const ASKED = "json_each(?)";
+
+const OLDEST_LIVE_FIRST = `min((p.state <> 'live') * ${2 ** 32} + l.pack) AS pick`;
 
 const candidates = (types: string, inline: string) => `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored,
     j.value IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank, NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base,
-    CASE WHEN ${inline} THEN hex(o.z) END AS compressedHex
+    CASE WHEN ${inline} THEN hex(o.z) END AS compressedHex, NULL AS pick
     FROM ${ASKED} j JOIN objects o ON o.oid = j.value${types.replace("type", "o.type")}
   UNION ALL
   SELECT j.value, l.type, l.size, l.len, CASE WHEN p.state = 'live' THEN j.value IN (SELECT oid FROM quarantine) ELSE 1 END,
-    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL
-    FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) AND l.pack = ${firstLivePack("l.oid", true)} JOIN packs p ON p.id = l.pack
-    WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)${types.replace("type", "l.type")}`;
+    CASE WHEN p.state = 'live' THEN 1 ELSE 2 END, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL,
+    ${OLDEST_LIVE_FIRST}
+    FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack
+    WHERE (p.state = 'live' OR (? AND (p.state = 'dead' OR p.id = ?)))
+      AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)${types.replace("type", "l.type")}
+    GROUP BY j.value`;
 
 const SMALL_WALK_BODY = `? AND o.type <> 'blob' AND length(o.z) <= ${INLINE_OBJECT_BYTES} AND max(length(o.z), o.size) <= ? AND (NOT ? OR j.value IN (SELECT oid FROM quarantine))`;
 const CANDIDATES = candidates("", SMALL_WALK_BODY);
 const COMMIT_AND_TAG_CANDIDATES = candidates(" AND type IN ('commit', 'tag')", SMALL_WALK_BODY);
 
 const STORED = `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored, 0 AS quarantined, 0 AS rank,
-    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, NULL AS compressedHex FROM ${ASKED} j JOIN objects o ON o.oid = j.value
+    NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, NULL AS compressedHex, NULL AS pick FROM ${ASKED} j JOIN objects o ON o.oid = j.value
   UNION ALL
-  SELECT j.value, l.type, l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL
-    FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) AND l.pack = ${firstLivePack("l.oid", false)}
-    WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)`;
+  SELECT j.value, l.type, l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL, min(l.pack)
+    FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
+    WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value`;
 
 const packedOf = (r: CandidateRow): Packed | undefined =>
   r.pack === null || r.at === null ? undefined : { pack: r.pack, at: r.at, len: r.stored, baseAt: r.baseAt, base: r.base };
@@ -131,7 +136,7 @@ export class Db {
 
     const check = Number(visible !== "stored");
     const own = visible === "stored" ? null : visible.check ?? null;
-    const asked = JSON.stringify(oids);
+    const asked = JSON.stringify([...new Set(oids)]);
 
     return this.#sql.execute<CandidateRow>(query, Number(maxInlineBytes > 0), maxInlineBytes, check, asked, asked, check, own);
   }
@@ -255,13 +260,14 @@ export class Db {
     const prefixesFit = this.meter.left("bytes") >= TAG_COMPRESSED_PREFIX_BYTES * oids.length;
 
     return this.#sql.execute<CandidateRow>(`SELECT oid, 'tag' AS type, size, length(z) AS stored, 0 AS quarantined, 0 AS rank,
-        NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS compressedHex FROM objects
+        NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base, CASE WHEN ? THEN hex(substr(z, 1, ?)) END AS compressedHex, NULL AS pick FROM objects
         WHERE oid IN (${marks(oids.length)}) AND type = 'tag' AND oid NOT IN (SELECT oid FROM quarantine)
       UNION ALL
-      SELECT j.value, 'tag', l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL
-        FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) AND l.pack = ${firstLivePack("l.oid", false)}
-        WHERE l.type = 'tag' AND j.value NOT IN (SELECT oid FROM quarantine) AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)`,
-    Number(prefixesFit), TAG_COMPRESSED_PREFIX_BYTES, ...oids, JSON.stringify(oids));
+      SELECT j.value, 'tag', l.size, l.len, 0, 1, l.pack, l.at, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, NULL, min(l.pack)
+        FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
+        WHERE l.type = 'tag' AND j.value NOT IN (SELECT oid FROM quarantine) AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)
+        GROUP BY j.value`,
+    Number(prefixesFit), TAG_COMPRESSED_PREFIX_BYTES, ...oids, JSON.stringify([...new Set(oids)]));
   }
 
   async #readTagPrefixes(oids: string[]): Promise<Map<string, string>> {
@@ -332,7 +338,7 @@ export class Db {
   async toSend(oids: string[]): Promise<Map<string, Sendable>> {
     const out = new Map<string, Sendable>();
 
-    const asked = JSON.stringify(oids);
+    const asked = JSON.stringify([...new Set(oids)]);
 
     for (const r of await this.#sql.execute<CandidateRow>(STORED, asked, asked)) {
       const packed = packedOf(r);

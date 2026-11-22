@@ -159,12 +159,7 @@ interface Node {
 
 const keyOf = (pack: number, at: number) => `${pack}:${at}`;
 
-const ASKED = "(SELECT DISTINCT value FROM json_each(?))";
-
-export const firstLivePack = (id: string, check: boolean) => `(SELECT c.pack FROM located c JOIN packs cp ON cp.id = c.pack
-    WHERE c.oid = ${id} AND ${check ? "(cp.state = 'live' OR (? AND (cp.state = 'dead' OR cp.id = ?)))" : "cp.state = 'live'"}
-    ORDER BY cp.state <> 'live', c.pack LIMIT 1)`;
-
+const ASKED = "json_each(?)";
 
 type BaseRow = { oid: string; pack: number | null; at: number | null; len: number | null; size: number; stored: number; baseAt: number | null; base: string | null };
 
@@ -436,12 +431,12 @@ export class PackReader {
 
     const asked = JSON.stringify(ids);
 
-    const rows = await this.#sql.execute<BaseRow>(`SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base
-        FROM ${ASKED} j JOIN objects o ON o.oid = j.value
+    const rows = await this.#sql.execute<BaseRow>(`SELECT j.value AS oid, NULL AS pack, NULL AS at, NULL AS len, o.size, length(o.z) AS stored, NULL AS baseAt, NULL AS base,
+        NULL AS pick FROM ${ASKED} j JOIN objects o ON o.oid = j.value
       UNION ALL
-      SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END
-        FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) AND l.pack = ${firstLivePack("l.oid", false)}
-        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value)`, asked, asked);
+      SELECT j.value, l.pack, l.at, l.len, l.size, l.len, l.base_at, CASE WHEN l.base IS NULL THEN NULL ELSE lower(hex(l.base)) END, min(l.pack)
+        FROM ${ASKED} j JOIN located l ON l.oid = unhex(j.value) JOIN packs p ON p.id = l.pack AND p.state = 'live'
+        WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.oid = j.value) GROUP BY j.value`, asked, asked);
 
     return new Map(rows.map((r) => [r.oid, r]));
   }
