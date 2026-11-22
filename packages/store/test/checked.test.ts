@@ -623,6 +623,7 @@ it("a check with thousands of parent rows reads at most 32,000 packed bytes at o
   const parents = Array.from({ length: 1_200 }, (_, i) => o.commit(tree, [], "pushed", `parent ${i}\n`));
   const tip = o.commit(tree, parents);
   const bytes: number[] = [];
+
   const check = rustChecks((limits) => {
     const walk = checksOf(addon)(limits);
     const read = walk.parents.bind(walk);
