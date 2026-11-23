@@ -294,7 +294,7 @@ fn a_copy_of_a_base_given_it_cannot_hold_is_out_of_memory() {
 
 fn read_whole(stream: &mut Stream, pack: &[u8], outside: &[u8]) -> Result<u32, IngestError> {
     let mut rest = pack;
-    let mut answer = |stream: &mut Stream, next| match next {
+    let answer = |stream: &mut Stream, next| match next {
         Next::Read { at, len } => stream.read(&pack[at..at + len]),
         Next::NeedBase(_) => stream.give_base(ObjectType::Blob, outside),
         Next::More | Next::Done(_) => Ok(()),
@@ -963,7 +963,7 @@ fn a_batch_holds_at_most_its_budget_and_one_object_beside_the_stream() {
         );
     }
 
-    assert_eq!(batches, 6);
+    assert_eq!(batches, 5);
     assert_eq!(stream.finish(budget).map(|b| b.next), Ok(Next::Done(16)));
 }
 

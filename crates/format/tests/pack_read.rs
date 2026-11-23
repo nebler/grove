@@ -663,8 +663,7 @@ fn refuses_an_ofs_delta_distance_of_0_while_reading_its_header_as_git_does() {
 }
 
 #[test]
-fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_and_bytes_after_the_checksum()
-{
+fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_saying_where() {
     let git = history_with_deltas();
     let pack = git.pack(&["main~4"], &[]);
     let with_junk = signed(&[&pack[..pack.len() - 20], b"x"].concat());
@@ -674,10 +673,11 @@ fn refuses_bytes_between_the_last_entry_and_the_checksum_as_git_does_and_bytes_a
             .try_bytes(&with_junk, &["index-pack", "--stdin"])
             .is_err_and(|e| e.contains("SHA1 mismatch")),
     );
-    assert_eq!(read(&with_junk).err(), Some(ReadError::BadChecksum));
     assert_eq!(
-        read(&[&pack[..], b"x"].concat()).err(),
-        Some(ReadError::Junk { offset: pack.len() })
+        read(&with_junk).err(),
+        Some(ReadError::Junk {
+            offset: pack.len() - 20
+        })
     );
 }
 

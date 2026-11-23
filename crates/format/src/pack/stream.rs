@@ -9,6 +9,7 @@ use super::rebuild::Rebuild;
 use super::{HEADER, TRAILER};
 use crate::delta;
 use crate::object::{ObjectId, ObjectType, hash, object_digest};
+use crate::zlib::ZlibError;
 use flate2::{Crc, Decompress};
 use sha1::{Digest, Sha1};
 use std::ops::Range;
@@ -168,10 +169,7 @@ enum Part {
         inflating: Inflating,
         crc: Crc,
     },
-    Trailer {
-        got: [u8; TRAILER],
-        len: usize,
-    },
+    Trailer,
     End,
 }
 
@@ -187,6 +185,8 @@ pub(super) struct Open {
     pub(super) counts: Counts,
     sha: Sha1,
     fed: usize,
+    tail: [u8; TRAILER],
+    tail_len: usize,
     pub(super) count: u32,
     part: Part,
     pub(super) entries: Vec<Entry>,
@@ -208,6 +208,8 @@ impl Stream {
                 counts: Counts::default(),
                 sha: Sha1::new(),
                 fed: 0,
+                tail: [0; TRAILER],
+                tail_len: 0,
                 count: 0,
                 part: Part::Header {
                     got: [0; HEADER],
@@ -336,7 +338,7 @@ impl Open {
     fn bytes(&self) -> Option<usize> {
         let part = match &self.part {
             Part::Payload { inflating, .. } => inflating.bytes(),
-            Part::Header { .. } | Part::Head { .. } | Part::Trailer { .. } | Part::End => 0,
+            Part::Header { .. } | Part::Head { .. } | Part::Trailer | Part::End => 0,
         };
 
         bytes_of::<Entry>(self.entries.capacity())?
@@ -401,16 +403,59 @@ impl Open {
             return Err(ReadError::OutOfTurn.into());
         }
 
+        self.within_pack_limit(bytes.len())?;
         self.hand_on_held(out)?;
 
         if let Some(next) = self.run_work(out)? {
             return Ok((0, next));
         }
 
+        let total = self
+            .tail_len
+            .checked_add(bytes.len())
+            .ok_or(ReadError::Invariant("fed past the address space"))?;
+        let Some(mut ahead) = total.checked_sub(TRAILER) else {
+            self.hold_back(bytes)?;
+
+            return Ok((bytes.len(), Next::More));
+        };
+
+        while ahead > 0 && self.tail_len > 0 {
+            if out.full {
+                return Ok((0, Next::More));
+            }
+
+            let tail = self.tail;
+            let part = tail
+                .get(..ahead.min(self.tail_len))
+                .ok_or(ReadError::Invariant("a tail past its room"))?;
+            let (taken, next) = self.take(part, out)?;
+            let left = self
+                .tail_len
+                .checked_sub(taken)
+                .ok_or(ReadError::Invariant("took more than the tail"))?;
+
+            self.tail.copy_within(taken..self.tail_len, 0);
+            self.tail_len = left;
+            ahead = ahead
+                .checked_sub(taken)
+                .ok_or(ReadError::Invariant("took past the tail"))?;
+
+            if let Some(next) = next {
+                return Ok((0, next));
+            }
+        }
+
         let mut used = 0usize;
 
-        while used < bytes.len() && !out.full {
-            let rest = self.within_pack_limit(bytes.get(used..).unwrap_or_default())?;
+        while used < ahead {
+            if out.full {
+                return Ok((used, Next::More));
+            }
+
+            let rest = bytes
+                .get(used..ahead)
+                .ok_or(ReadError::Invariant("fed past the bytes"))?;
             let (taken, next) = self.take(rest, out)?;
 
             used = used
@@ -422,25 +467,43 @@ impl Open {
             }
         }
 
-        Ok((used, Next::More))
+        self.hold_back(bytes.get(used..).unwrap_or_default())?;
+
+        Ok((bytes.len(), Next::More))
     }
 
-    fn within_pack_limit<'a>(&self, rest: &'a [u8]) -> Result<&'a [u8], ReadError> {
-        let max = self.limits.max_pack_bytes;
-        let room = max
-            .checked_sub(self.fed)
-            .ok_or(ReadError::Invariant("fed past the pack's limit"))?;
+    fn hold_back(&mut self, bytes: &[u8]) -> Result<(), ReadError> {
+        let end = self
+            .tail_len
+            .checked_add(bytes.len())
+            .filter(|&end| end <= TRAILER)
+            .ok_or(ReadError::Invariant("held back more than a checksum"))?;
 
-        match rest.get(..room) {
-            Some([]) => Err(ReadError::PackTooLarge {
-                len: (max as u64)
-                    .checked_add(1)
-                    .ok_or(ReadError::Invariant("a pack past 2^64 bytes"))?,
+        self.tail
+            .get_mut(self.tail_len..end)
+            .ok_or(ReadError::Invariant("held back more than a checksum"))?
+            .copy_from_slice(bytes);
+        self.tail_len = end;
+
+        Ok(())
+    }
+
+    fn within_pack_limit(&self, more: usize) -> Result<(), ReadError> {
+        let max = self.limits.max_pack_bytes;
+        let len = self
+            .fed
+            .checked_add(self.tail_len)
+            .and_then(|len| len.checked_add(more))
+            .ok_or(ReadError::Invariant("fed past the address space"))?;
+
+        if len > max {
+            return Err(ReadError::PackTooLarge {
+                len: len as u64,
                 max,
-            }),
-            Some(fits) => Ok(fits),
-            None => Ok(rest),
+            });
         }
+
+        Ok(())
     }
 
     fn took(&mut self, bytes: &[u8], hashed: bool) -> Result<usize, ReadError> {
@@ -470,12 +533,7 @@ impl Open {
                     .map(|taken| (taken, None))
             }
             Part::Payload { .. } => self.take_payload(rest, out),
-            Part::Trailer { got, len } => {
-                let (got, len) = (*got, *len);
-
-                self.take_trailer(rest, got, len).map(|taken| (taken, None))
-            }
-            Part::End => Err(ReadError::Junk { offset: self.fed }.into()),
+            Part::Trailer | Part::End => Err(ReadError::Junk { offset: self.fed }.into()),
         }
     }
 
@@ -536,10 +594,7 @@ impl Open {
 
     fn after_entries(&self, entries: usize) -> Part {
         if u32::try_from(entries).is_ok_and(|n| n == self.count) {
-            Part::Trailer {
-                got: [0; TRAILER],
-                len: 0,
-            }
+            Part::Trailer
         } else {
             Part::Head {
                 at: self.fed,
@@ -690,35 +745,6 @@ impl Open {
         Ok((used, next))
     }
 
-    fn take_trailer(
-        &mut self,
-        rest: &[u8],
-        mut got: [u8; TRAILER],
-        len: usize,
-    ) -> Result<usize, IngestError> {
-        let (n, full) = fill(&mut got, len, rest)?;
-        let taken = self.took(rest.get(..n).unwrap_or_default(), false)?;
-
-        if !full {
-            self.part = Part::Trailer {
-                got,
-                len: len
-                    .checked_add(n)
-                    .ok_or(ReadError::Invariant("a long trailer"))?,
-            };
-
-            return Ok(taken);
-        }
-
-        if std::mem::take(&mut self.sha).finalize().as_slice() != got {
-            return Err(ReadError::BadChecksum.into());
-        }
-
-        self.part = Part::End;
-
-        Ok(taken)
-    }
-
     fn landed(
         &mut self,
         index: u32,
@@ -761,7 +787,8 @@ impl Open {
                     }
                 }
             }
-            (Base::Entry(_) | Base::Id(_), Sink::Keep(_)) => {
+            (Base::Entry(_) | Base::Id(_), Sink::Keep(delta)) => {
+                self.result_size(e.at, &delta)?;
                 self.defer(index)?;
 
                 Ok(None)
@@ -777,15 +804,20 @@ impl Open {
         at: usize,
         delta: &[u8],
     ) -> Result<usize, ReadError> {
-        let head = delta
-            .get(..delta.len().min(delta::SIZES_BYTES))
-            .unwrap_or_default();
-        let size = delta::result_size(head).map_err(|error| delta_error(at, error))?;
-        let size = self.within_object_limit(at, size)?;
+        let size = self.result_size(at, delta)?;
 
         self.charge(size, At::Entry(at))?;
 
         Ok(size)
+    }
+
+    fn result_size(&self, at: usize, delta: &[u8]) -> Result<usize, ReadError> {
+        let head = delta
+            .get(..delta.len().min(delta::SIZES_BYTES))
+            .unwrap_or_default();
+        let size = delta::result_size(head).map_err(|error| delta_error(at, error))?;
+
+        self.within_object_limit(at, size)
     }
 
     fn defer(&mut self, index: u32) -> Result<(), ReadError> {
@@ -906,19 +938,44 @@ impl Open {
         }
 
         if self.finish.is_none() {
-            match self.part {
-                Part::End => self.finish = Some(Finish::new(self)?),
-                Part::Header { len: 0, .. } => return Ok(Next::Done(0)),
-                Part::Header { .. }
-                | Part::Head { .. }
-                | Part::Payload { .. }
-                | Part::Trailer { .. } => {
-                    return Err(ReadError::Truncated { offset: self.fed }.into());
-                }
+            if self.fed == 0 && self.tail_len == 0 {
+                return Ok(Next::Done(0));
             }
+
+            self.ended()?;
+            self.part = Part::End;
+            self.finish = Some(Finish::new(self)?);
         }
 
         self.run_finish(out)
+    }
+
+    fn ended(&mut self) -> Result<(), IngestError> {
+        let fed = self
+            .fed
+            .checked_add(self.tail_len)
+            .ok_or(ReadError::Invariant("fed past the address space"))?;
+
+        if fed < HEADER + TRAILER {
+            return Err(ReadError::NotAPack.into());
+        }
+
+        match &self.part {
+            Part::Trailer if self.tail_len == TRAILER => {
+                if std::mem::take(&mut self.sha).finalize().as_slice() != self.tail {
+                    return Err(ReadError::BadChecksum.into());
+                }
+
+                Ok(())
+            }
+            Part::Head { at, .. } => Err(ReadError::Truncated { offset: *at }.into()),
+            Part::Payload { entry, .. } => {
+                Err(zlib_error(self.entry(*entry)?.at, ZlibError::Truncated).into())
+            }
+            Part::Header { .. } | Part::Trailer | Part::End => {
+                Err(ReadError::Truncated { offset: self.fed }.into())
+            }
+        }
     }
 
     pub(super) fn run_work(&mut self, out: &mut Out) -> Result<Option<Next>, IngestError> {

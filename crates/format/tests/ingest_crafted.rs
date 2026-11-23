@@ -56,7 +56,7 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     let record = size_of::<Ingested>();
     let cost_t = record + 29;
 
-    let the_trailer_then_the_end = [(vec![], Next::More), (vec![], Next::Done(4))];
+    let the_end = [(vec![], Next::Done(4))];
 
     assert_eq!(
         batches(1),
@@ -67,7 +67,7 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
                 (vec![t], Next::More),
                 (vec![c], Next::More),
             ][..],
-            &the_trailer_then_the_end,
+            &the_end,
         ]
         .concat()
     );
@@ -80,15 +80,14 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
         [
             (vec![a, b], Next::More),
             (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
+            (vec![c], Next::Done(4)),
         ]
     );
     assert_eq!(
         batches(record + cost_t),
         [
             &[(vec![a, b], Next::More), (vec![t, c], Next::More)][..],
-            &the_trailer_then_the_end,
+            &the_end,
         ]
         .concat()
     );
@@ -194,13 +193,13 @@ fn an_object_that_does_not_fit_a_batch_is_the_first_the_next_call_hands_on() {
     let budget = size_of::<Ingested>() + 1;
     let mut stream = Stream::new(common::NO_LIMITS);
     let first = stream.feed(&pack, budget).unwrap();
-    let second = stream.feed(&pack[first.used..], budget).unwrap();
+    let second = stream.feed(&[], budget).unwrap();
     let ids = |batch: &Batch| batch.objects.iter().map(|o| o.id).collect::<Vec<_>>();
 
     assert_eq!(ids(&first), [hash(ObjectType::Blob, &a)]);
-    assert_eq!(first.used, pack.len() - 20);
+    assert_eq!(first.used, pack.len());
     assert_eq!(ids(&second), [hash(ObjectType::Blob, &b)]);
-    assert_eq!(second.used, 20);
+    assert_eq!(second.used, 0);
 }
 
 #[test]
@@ -502,14 +501,8 @@ fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
             b"",
             vec![
                 (Seen::Step(vec![], Next::More), 0),
-                (
-                    Seen::Refused(IngestError::Read(ReadError::Truncated { offset: 1 })),
-                    0,
-                ),
-                (
-                    Seen::Refused(IngestError::Read(ReadError::Truncated { offset: 1 })),
-                    0,
-                ),
+                (Seen::Refused(IngestError::Read(ReadError::NotAPack)), 0),
+                (Seen::Refused(IngestError::Read(ReadError::NotAPack)), 0),
             ],
         ),
         (
@@ -532,14 +525,14 @@ fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
                         len: len as u64,
                         max: over,
                     })),
-                    14,
+                    0,
                 ),
                 (
                     Seen::Refused(IngestError::Read(ReadError::PackTooLarge {
                         len: len as u64,
                         max: over,
                     })),
-                    14,
+                    0,
                 ),
             ],
         ),
