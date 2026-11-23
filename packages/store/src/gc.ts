@@ -8,6 +8,7 @@ import { OID_RAW_BYTES, type ObjectType } from "./format/objects.js";
 import { compress } from "./format/zlib.js";
 import { unmetered } from "./meter.js";
 import { deletePack } from "./packs.js";
+import { repack } from "./repack.js";
 import type { Log } from "./seams.js";
 import { type Sql, chunks, marks } from "./sql.js";
 import { deleteMeta, forgetClean, markCleanIfSo, markGcNeeded } from "./storage.js";
@@ -15,6 +16,7 @@ import { deleteMeta, forgetClean, markCleanIfSo, markGcNeeded } from "./storage.
 export interface GcResult {
   reachable: number;
   deleted: number;
+  repacked: number;
   ms: number;
 }
 
@@ -106,10 +108,10 @@ class GcPlan {
   constructor(readonly maxBytes: number) {}
 
   hold(rows: number) {
-    this.#spend(rows * PLANNED_ENTRY_BYTES);
+    this.spend(rows * PLANNED_ENTRY_BYTES);
   }
 
-  #spend(bytes: number) {
+  spend(bytes: number) {
     this.#bytes += bytes;
 
     if (this.#bytes > this.maxBytes) throw new LimitError(`gc's pending changes are over ${this.maxBytes / 2 ** 20} MiB`);
@@ -120,7 +122,7 @@ class GcPlan {
 
     const dead = side === "dead";
 
-    this.#spend(rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES);
+    this.spend(rows.length * (OID_RAW_BYTES + (dead ? Float64Array.BYTES_PER_ELEMENT : 0)) + PLAN_PAGE_OVERHEAD_BYTES);
 
     const oids = Buffer.from(rows.map((row) => row.oid).join(""), "hex");
 
@@ -133,7 +135,7 @@ class GcPlan {
   }
 
   entries(side: "dead" | "doomed" | "copies", entries: Entry[]) {
-    this.#spend(entries.length * PLANNED_ENTRY_BYTES);
+    this.spend(entries.length * PLANNED_ENTRY_BYTES);
 
     const into = side === "dead" ? this.deadEntries : side === "doomed" ? this.doomed : this.copies;
 
@@ -342,14 +344,18 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
 
   for (const pack of [...plan.idlePacks, ...empty.map((p) => p.id)]) await deletePack(d, pack);
 
+  const repacked = await repack(sql, d, (bytes) => plan.spend(bytes), Number(await d.meta("forkedAt") ?? 0));
+
   await d.transaction(async (tx) => {
-    await deleteMeta(tx, "gcNeeded");
+    if (repacked.more) await markGcNeeded(tx);
+    else await deleteMeta(tx, "gcNeeded");
+
     await markCleanIfSo(tx);
   });
 
   const ms = Math.round(performance.now() - t);
 
-  log.info("gc done", { reachable, deleted, ms });
+  log.info("gc done", { reachable, deleted, repacked: repacked.packs, ms });
 
-  return { reachable, deleted, ms };
+  return { reachable, deleted, repacked: repacked.packs, ms };
 }

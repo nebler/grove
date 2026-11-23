@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { editedVersions, fetchInto, newRepo, push, readsAsGitDoes } from "./repos.js";
-import { memorySql } from "./sqlite.js";
+import { clonedAsGitHas, dropSide, editedVersions, fetchInto, livePacks, newRepo, push, readsAsGitDoes, sideBy, smallPushes, storedPack } from "./repos.js";
+import { type MemoryOptions, memorySql } from "./sqlite.js";
 
 const FILES = 4500;
 
-function killable(committed?: (rows: number) => void) {
-  const inner = memorySql(committed ? { committed } : {});
+function killable(opts: MemoryOptions = {}) {
+  const inner = memorySql(opts);
   let left = 0;
 
   const sql: Sql = {
@@ -206,6 +209,46 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       assert.ok(boundaries >= 5, `${boundaries} boundaries`);
     } finally {
       git.remove();
+    }
+  });
+
+  it("gc joining 18 packs, one mostly dead, killed at each of its transactions and run again: a fresh repository clones what git has, and the run that ends leaves one pack git index-pack --strict takes", async () => {
+    const git = new Git();
+    const dir = mkdtempSync(join(tmpdir(), "grove-repack-"));
+
+    try {
+      const built = memorySql();
+      const repo = await newRepo(built);
+
+      await smallPushes(git, repo, 17);
+      await dropSide(git, repo, await sideBy(git, repo, 20_000));
+      await built.execute("VACUUM INTO ?", join(dir, "db"));
+
+      const failed = await failAtEach(async () => {
+        const { sql, arm } = killable({ from: join(dir, "db") });
+
+        return {
+          sql,
+          arm,
+          run: async (fresh) => {
+            assert.ok("repacked" in await fresh.gc());
+          },
+          whole: (fresh) => clonedAsGitHas(fresh, git),
+          check: async (fresh) => {
+            const packs = await livePacks(sql);
+
+            for (const p of packs) git.bytes(await storedPack(sql, p), "index-pack", "--strict", "--fix-thin", "--stdin");
+
+            assert.deepEqual({ packs: packs.length, needsGc: await fresh.needsGc() }, { packs: 1, needsGc: false });
+            await clonedAsGitHas(fresh, git);
+          },
+        };
+      });
+
+      assert.ok(failed >= 60, `${failed} boundaries`);
+    } finally {
+      git.remove();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

@@ -4,8 +4,8 @@ import { type Db, type Sendable, type StoredCopy, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type PackEntry, PACK_HEADER_BYTES, PACK_TRAILER_BYTES, TYPE_NUM } from "./format/pack.js";
-import { entryHeader, ofsBytes, packHeader, packStream } from "./format/pack-write.js";
-import { entryHead } from "./packs.js";
+import { entryHeader, packHeader, packStream } from "./format/pack-write.js";
+import { withDistance } from "./packs.js";
 import { type Entry, selected } from "./format/selected.js";
 import { closeOnStreamEnd } from "./stream.js";
 import { unreachable } from "./select.js";
@@ -181,14 +181,6 @@ function removedBefore(shifts: { at: number; removed: number }[], at: number): n
   }
 
   return shifts[lo - 1]?.removed ?? 0;
-}
-
-function withDistance(entry: Buffer, distance: number): Buffer {
-  let sizeEnd = 1;
-
-  while ((entry[sizeEnd - 1] ?? 0) & 0x80) sizeEnd++;
-
-  return Buffer.concat([entry.subarray(0, sizeEnd), ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
 }
 
 const missing = (oid: string): never => {
