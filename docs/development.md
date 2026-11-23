@@ -112,6 +112,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 - **On a server, with Podman:** set `GROVE_HOST` for SSH and run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh` (which builds the release addon in a Rust container before starting grove). Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server (`BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once).
 - **`scripts/perf.sh`:** compares an isolated instance with plain git. See [the method and rerun instructions](perf.md).
 - **`scripts/bench.sh`:** runs perf.sh, `scripts/sessions.sh` and the workerd-sized run against a quickstart or dev.sh grove, with one summary. See [the benchmarks](benchmarks.md).
+  The benchmark scripts share `scripts/bench-lib.sh` and are clean under `shellcheck`; `scripts/.shellcheckrc` turns off SC2016 and SC2029, because their helpers pass shell text that is meant to expand inside grove's container or here before ssh sends it.
 
 ### What the core holds
 
