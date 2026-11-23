@@ -8,6 +8,8 @@ case "${1:-}" in
     echo "$USAGE"
     echo "restarts grove on the server as GROVE_CONTAINER from this checkout synced into GROVE_DIR, with the test limits workerd needs, then runs scripts/bench.sh there"
     echo "the run creates, replaces and owns that container and that directory: name ones nothing else uses; the main instance's (grove, /root/grove) are refused"
+    echo "the restart also runs throwaway --rm build and install containers, may pull rust:1.99.1-slim-bookworm and node:22-bookworm-slim, and keeps"
+    echo "the cargo registry, target, node_modules and data inside GROVE_DIR; the room check runs after the restart"
     echo "--plan sends bench.sh from this checkout over one ssh and runs its checks there; it syncs, writes and restarts nothing; bench.sh's variables ($(echo "$PASSED" | tr -s '\n ' ' ')) are passed on; GROVE_MEMORY=3g"
     exit 0 ;;
 esac

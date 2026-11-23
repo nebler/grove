@@ -49,6 +49,13 @@ the main instance's names (`grove`, `/root/grove`). With `--plan` it sends bench
 checkout over one ssh and runs its checks against the instance as it stands, and syncs, writes and
 restarts nothing; before the first run, with no instance yet, it stops at "no container".
 
+Besides that container and directory, the full run's restart (`scripts/dev.sh restart`) runs two
+throwaway `--rm` containers to build the addon and install the dependencies, pulls
+`rust:1.99.1-slim-bookworm` and `node:22-bookworm-slim` into Podman's storage if they are not there,
+and writes the cargo registry, `target`, `node_modules` and `data` inside the directory; it starts
+grove only once the install succeeded. These are shared caches and stay; nothing removes them, and
+the room check below runs after them, so the build's own disk is not checked first.
+
 On a laptop, from a checkout with Docker or Podman:
 
 ```sh
@@ -60,9 +67,11 @@ scripts/bench.sh            # all four parts; or name some: git sessions forks c
 `EXPRESS_REPO` and `WORKERD_REPO` are read as they are and must exist; without them bench.sh clones
 the branches' current tips, so a rerun repeats the workloads, not these numbers. It stops before it
 starts if disk, memory, grove's limits, a source or a name it needs (`GIT_CONTAINER`, a namespace) is
-not right. A failed operation or a missing figure makes the run exit 1 and `summary.md` list it;
-once its results directory exists, `summary.md` is written on every exit, an interrupt included; a
-run stopped by its checks before that writes nothing and says why. `BENCH_SMOKE=1` runs one of everything
+not right; a reading it cannot make (a source's size, the free disk, the memory, grove's log) is a
+refusal with its reason, never a guess. A failed operation or a missing figure makes the run exit 1
+and `summary.md` list it, cleanup failures included. `summary.md` is written once the run has made
+its results and work directories, on every exit after that, an interrupt included, unless its own
+disk fails; a run stopped by its checks before that writes nothing and says why. `BENCH_SMOKE=1` runs one of everything
 in a few minutes, figures not to quote.
 
 What a run removes, on success, failure, Ctrl-C or TERM: the repositories it made, found from its
@@ -79,20 +88,23 @@ admission reservation to 320,261,248 bytes instead of 293,061,248 (ten pushes st
 clone's to 873,909,376 instead of 645,382,784, and a commit's to 201,326,592 instead of 134,217,728.
 Of the paths below, only those reservations differ from a grove started without them.
 
-**The room check** asks for what the run will use, from the sources it pushes and the figures
-measured before, not round numbers. Disk: each clone at once the source's checkout plus 2.17 times
+**The room check** estimates what the run will use for the workload measured before, scaled by
+the sizes of the sources it pushes; it is an estimate, not a bound. Sources it has to fetch are
+estimated from their recorded sizes, then measured once fetched and checked again before any part
+runs. Disk, in the work trees' directory (`TMPDIR`): each clone at once the source's checkout plus 2.17 times
 its pack (an Artifacts clone of workerd received a 204 MiB pack for a 94 MiB source pack); each
 whole push 2.83 times the pack in grove's data dir (workerd's push grew it 266 MiB) and 0.78 times
 in plain git's (73 MiB); 373 KiB a session and 133 KiB a fork (the largest measured). Where the
 client and grove's data share a filesystem, the two are summed. Memory: grove's container must be
 allowed the part's measured container anon peak (express 531 MiB, workerd 970 MiB, sessions and
-forks 1,091 MiB, the peak of many.sh with 10 repositories active), and the machine must have that
+forks 1,091 MiB, the peak of many.sh with 10 repositories active; these do not grow with the
+sources or the settings), and the machine must have that
 peak less what the container holds now, plus 21 MiB for plain git and one pack's size for each clone
-at once. On the step 4 server (8 GB, about 5 GB available, about 7 GB of disk free) the full run
-needs at most 1.5 GB of memory on the machine (1.1 GB with 400 MiB already in grove's container)
-and, with workerd's 94 MiB pack, about 0.7 GB beside grove's data and
-four of workerd's checkouts plus 0.8 GB here: it fits unless that checkout is over 1.4 GB, which the
-check measures on the server. `bench-scripts.test.ts` runs the check with those memory and disk
+at once. On the step 4 server (8 GB, about 5 GB available, about 7 GB of disk free) the estimate
+for the full run is 1.1 GB of memory on the machine with 400 MiB already in grove's container and,
+with workerd's 94 MiB pack, about 0.7 GB beside grove's data and four of workerd's checkouts plus
+0.8 GB of work trees: by that estimate it fits if that checkout is under about 1.4 GB, which the check
+measures on the server. `bench-scripts.test.ts` runs the check with those memory and disk
 figures and small sources, and with too little of each.
 
 ## The four parts
@@ -188,6 +200,12 @@ medians of 5: push of one small commit 118 ms (plain git 69), fetch of it 138 ms
 with about 60 MiB in its heaps, and 105 MiB once the actor slept. The engine's process took 60 MiB
 idle and 300 to 480 MiB once a repository was written and read, and kept it when the actor slept.
 These describe that build on express, not the workerd figures above.
+
+**many.sh, 2026-11-22**, the same VPS, commit and container limit not recorded, one run (its
+report is not in this repository): 1,000 repositories of 200 small files each, the data dir growing
+from 158 MiB to 2,523 MiB (2.4 MiB a repository); a container anon peak (200 ms samples) of 1,091 MiB
+with 10 repositories pushed and cloned in a loop and 1,284 MiB with 50. The room check takes 2,500
+KiB a repository and these two peaks from it.
 
 **Cloudflare Artifacts, 2026-11-22**, measured with `scripts/bench-artifacts.sh` from the same VPS over
 the internet (TCP connect 16 ms, TLS ready 44 ms, first byte 73 ms, medians of 5); Artifacts in beta.
