@@ -277,3 +277,40 @@ sleeps. Which allocations make up the retained native memory is not found here.
 
 Question: what holds the request's ArrayBuffers (`external`) after the handler has returned and a GC
 has run, until the actor sleeps?
+
+## 8. A failed serve, and the process after shutdown
+
+`node 08-serve-failure-and-shutdown.mjs`, on macOS (Apple M4 Pro, Node 24.22.0), three runs. Part 1: a
+child awaits `registry.startAndWait()` against a local server that answers `/health` with 200 and
+every other route with 503, with a handler for each outcome, then stays up 40 s. Part 2, on the
+embedded engine: a child starts a registry, makes a client and either calls an action or not,
+disposes it, awaits `registry.shutdown()`; the parent times how long the child lives after that
+resolved, killing it at 60 s, and a child still alive 1 s after shutdown prints
+`process.getActiveResourcesInfo()`. The third run:
+
+```
+engine answers /health, fails the rest: child exited 1 after 30078 ms; its lines: ["HANDLER rejected: __RIVET_ERROR_JSON__:{\"actor\":null,\"code\":\"invalid_state\",\"group\":\"napi\",\"message\":\"Invalid native s","SURVIVED"]
+shutdown, a client made and disposed, no call: exited 6 ms after shutdown resolved
+shutdown, a client made and disposed, no call: still running 54766 ms after shutdown resolved, killed; active resources 1 s after shutdown: PipeWrap,Timeout
+shutdown, a client made and disposed, no call: exited 5 ms after shutdown resolved
+shutdown, a client made and disposed, no call: still running 54679 ms after shutdown resolved, killed; active resources 1 s after shutdown: PipeWrap,Timeout
+shutdown, a client made and disposed, no call: exited 6 ms after shutdown resolved
+shutdown, after one client call, client disposed: exited 2978 ms after shutdown resolved; active resources 1 s after shutdown: PipeWrap
+shutdown, after one client call, client disposed: exited 2813 ms after shutdown resolved; active resources 1 s after shutdown: PipeWrap
+shutdown, after one client call, client disposed: exited 11040 ms after shutdown resolved; active resources 1 s after shutdown: PipeWrap
+```
+
+The first run, before the resource sample was added, ended part 1 with
+`child exited 1 after 30158 ms; its lines: []`. Over the three runs, part 1 ended the child with code 1
+at about 30.1 to 30.2 s every time, twice after its handler had run; the process with an unused client
+was still running when killed in 6 of 15; the one after a call lived 2.8 to 11.3 s after shutdown
+(9 of 9).
+
+The serve promise's `catch` in `#startEnvoy` (`dist/tsup/mod.js:7997-8001`) calls `process.exit(1)`,
+whether `startAndWait()` has rejected by then (its own readiness timeout is 30 s) or not. After
+shutdown, the processes that exit seconds later have nothing active in JavaScript but their stdout
+pipe, so what keeps them alive is, by inference, native; the ones that never exit also have one
+`Timeout` whose owner was not identified. No source for either was found.
+
+Question: could an embedded registry's failed serve reject `startAndWait()` without ending the
+process, and could `shutdown()` release whatever keeps the process alive?

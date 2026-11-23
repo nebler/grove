@@ -94,6 +94,31 @@ Source: `src/client/raw-utils.ts`, `prepareRetryableInit`, buffers streams. `src
 grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/store/src/git-http.ts) chooses to buffer the bounded push body.
 Can the client wrapper send a stream without first buffering it?
 
+## A failed serve ends the process
+
+An engine that answers `/health` but refuses the node pool ends the process with code 1 about 30 s into `startAndWait()`, in 3 of 3 runs; in two, `startAndWait()` had already rejected and its caller had gone on.
+```text
+$ node repros/08-serve-failure-and-shutdown.mjs
+engine answers /health, fails the rest: child exited 1 after 30158 ms; its lines: []
+engine answers /health, fails the rest: child exited 1 after 30201 ms; its lines: ["HANDLER rejected: __RIVET_ERROR_JSON__:{\"actor\":null,\"code\":\"invalid_state\",\"group\":\"napi\",\"message\":\"Invalid native s","SURVIVED"]
+```
+Source: `dist/tsup/mod.js:7997-8001` in rivetkit 3.1.1, `#startEnvoy`: the serve promise's `catch` logs "runtime registry serve errored" and calls `process.exit(1)`; no registry option turns it off.
+grove's `startGrove` cannot catch it, and [development.md](development.md#run-directly-with-node) says so.
+Could an embedded registry reject `startAndWait()` and leave the process to its caller?
+
+## Shutdown can leave the process running
+
+After `registry.shutdown()` resolves, a process that made a client and disposed it without a call stays alive until killed in 6 of 15 runs; after one call, it lives 2.8 to 11.3 s more (9 runs).
+```text
+$ node repros/08-serve-failure-and-shutdown.mjs
+shutdown, a client made and disposed, no call: still running 54766 ms after shutdown resolved, killed; active resources 1 s after shutdown: PipeWrap,Timeout
+shutdown, a client made and disposed, no call: exited 5 ms after shutdown resolved
+shutdown, after one client call, client disposed: exited 11040 ms after shutdown resolved; active resources 1 s after shutdown: PipeWrap
+```
+Source: not found. `process.getActiveResourcesInfo()` 1 s after shutdown lists only the child's stdout pipe (`PipeWrap`) in the processes that exit seconds later, and the pipe and one `Timeout`, whose owner was not identified, in the ones that never exit. That the native runtime holds the first kind is an inference; the second kind has a JavaScript timer left.
+grove's `startGrove` makes its client only for a git request; the workspace demo's in-process test runs with `--test-force-exit`.
+What keeps the process alive after shutdown, and can shutdown release it?
+
 ## Other observations
 
 Observed once, not reproduced in `repros/`. Dynamic Apps observations concern 0.3.2.
