@@ -126,14 +126,14 @@ describe("Admission", () => {
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
     }, {
-      push: 242_729_600,
-      unbundle: 309_838_464,
+      push: 293_061_248,
+      unbundle: 360_170_112,
       fetch: 285_212_672,
       gc: 536_870_912,
       commit: 134_217_728,
       updateRefs: 68_157_440,
-      clone: 595_051_136,
-      minimum: 880_263_808,
+      clone: 645_382_784,
+      minimum: 930_595_456,
     });
   });
 

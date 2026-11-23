@@ -13,7 +13,7 @@ export const WALK_BYTES = 64 << 20;
 export const SELECT_BYTES = 256 << 20;
 export const GC_WALK_BYTES = 256 << 20;
 export const GC_PLAN_BYTES = 256 << 20;
-export const PUSHED_BODY_BYTES = 16 << 20;
+export const PUSHED_BODY_BYTES = 64 << 20;
 export const FIRST_ANSWER_BUFFER_BYTES = 64 << 10;
 export const SINGLE_BODY_BUFFER_BYTES = 64 << 20;
 
