@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
-import type { PackIngest, PackLimits } from "../index.js";
+import type { PackLimits, PackStream } from "../index.js";
 import { entryHead, packOf } from "../../../test/bindings/packs.js";
 
 const built = existsSync(new URL("../grove-format.node", import.meta.url));
@@ -37,9 +37,10 @@ test("tells V8 of the base it holds: 40 readers JavaScript forgets once given a 
   let peak = 0;
 
   for (let i = 0; i < 40; i++) {
-    const reader: PackIngest = new addon.PackIngest(WIDE, pack);
+    const reader: PackStream = new addon.PackStream(WIDE);
 
-    assert.deepEqual(reader.step(pack, MAX).next, { need: id.toString("hex") });
+    reader.feed(pack, MAX);
+    assert.deepEqual(reader.finish(MAX).next, { need: id.toString("hex") });
     reader.giveBase("blob", base);
     await new Promise(setImmediate);
     peak = Math.max(peak, rss() - start);

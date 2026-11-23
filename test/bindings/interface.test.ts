@@ -23,7 +23,7 @@ describe("napi: the interface", () => {
       "DELIM",
       "FLUSH",
       "MAX_SIZE",
-      "PackIngest",
+      "PackStream",
       "ReachWalk",
       "SelectWalk",
       "advertisement",
@@ -51,7 +51,7 @@ describe("napi: the interface", () => {
       return [...out].toSorted();
     };
 
-    assert.deepEqual(methodsOf(api.PackIngest), ["charged", "close", "constructor", "giveBase", "noBase", "peakBaseBytes", "step"]);
+    assert.deepEqual(methodsOf(api.PackStream), ["charged", "close", "constructor", "counts", "feed", "finish", "giveBase", "noBase", "read"]);
     assert.deepEqual(methodsOf(api.ReachWalk), ["answer", "close", "constructor", "mark", "reached", "step", "tips", "work"]);
     assert.deepEqual(methodsOf(api.CheckWalk), ["answer", "checked", "close", "constructor", "forget", "judge", "kept", "parentCount", "parents", "reached", "refusal", "root", "specials", "step", "work"]);
     assert.deepEqual(methodsOf(api.SelectWalk), ["answer", "close", "constructor", "ids", "page", "plan", "step", "work"]);
@@ -64,7 +64,7 @@ describe("napi: the interface", () => {
 
   test("an argument of the wrong type is refused with an Error that has napi's status as its code and no blame, so it is never taken for the pusher's input", () => {
     const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
-    const reader = () => new api.PackIngest(limits, Buffer.alloc(0));
+    const reader = () => new api.PackStream(limits);
     const toString = (what: string) => `Failed to convert JavaScript value \`${what}\` into rust type \`String\``;
     const bound = { lines: 10, bytes: 1000 };
     const flush = Buffer.from("0000");
@@ -80,15 +80,15 @@ describe("napi: the interface", () => {
       // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["no bytes", () => api.isDotGit(undefined as never), "InvalidArg", ""],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
-      ["limits that are a number", () => new api.PackIngest(5 as never, Buffer.alloc(0)), "InvalidArg", "Missing field `maxPackBytes`"],
+      ["limits that are a number", () => new api.PackStream(5 as never), "InvalidArg", "Missing field `maxPackBytes`"],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
-      ["limits without their fields", () => new api.PackIngest({} as never, Buffer.alloc(0)), "InvalidArg", "Missing field `maxPackBytes`"],
+      ["limits without their fields", () => new api.PackStream({} as never), "InvalidArg", "Missing field `maxPackBytes`"],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
-      ["a limit that is missing", () => new api.PackIngest({ ...limits, maxObjects: undefined as never }, Buffer.alloc(0)), "InvalidArg", "Missing field `maxObjects`"],
+      ["a limit that is missing", () => new api.PackStream({ ...limits, maxObjects: undefined as never }), "InvalidArg", "Missing field `maxObjects`"],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
-      ["a limit that is a string", () => new api.PackIngest({ ...limits, maxObjects: "1" as never }, Buffer.alloc(0)), "NumberExpected", "Failed to convert napi value String into rust type `f64` on PackLimits.maxObjects"],
+      ["a limit that is a string", () => new api.PackStream({ ...limits, maxObjects: "1" as never }), "NumberExpected", "Failed to convert napi value String into rust type `f64` on PackLimits.maxObjects"],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
-      ["a budget that is a string", () => reader().step(Buffer.alloc(0), "1" as never), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
+      ["a budget that is a string", () => reader().feed(Buffer.alloc(0), "1" as never), "NumberExpected", "Failed to convert napi value String into rust type `f64`"],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
       ["a base's kind that is a number", () => reader().giveBase(7 as never, Buffer.alloc(0)), "StringExpected", toString("Number 7 ")],
       // SAFETY: passing an invalid runtime type to verify napi refusal.
@@ -152,7 +152,7 @@ describe("napi: the interface", () => {
 
   test("limits that are null throw the engine's TypeError, with no code and no blame", () => {
     // SAFETY: the type says what JavaScript may pass; this passes what it may not.
-    assert.deepEqual(refusal(() => new api.PackIngest(null as never, Buffer.alloc(0))), ["TypeError", "no code", "no blame", "no isLimit", "Cannot convert undefined or null to object"]);
+    assert.deepEqual(refusal(() => new api.PackStream(null as never)), ["TypeError", "no code", "no blame", "no isLimit", "Cannot convert undefined or null to object"]);
   });
 
   test("a bound that is null throws the engine's TypeError, with no code and no blame", () => {

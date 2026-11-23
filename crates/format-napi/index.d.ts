@@ -88,7 +88,14 @@ export interface PackLimits {
 
 export interface Batch {
   objects: Ingested[];
-  next: { more: true } | { need: HexOid } | { done: number };
+  used: number;
+  next: { more: true } | { read: number; len: number } | { need: HexOid } | { done: number };
+}
+
+export interface StreamCounts {
+  peakBaseBytes: number;
+  rereads: number;
+  rereadBytes: number;
 }
 
 export type Ingested = {
@@ -100,13 +107,15 @@ export type Ingested = {
   data?: InflatedObjectBytes;
 } & ({} | { baseAt: number } | { baseId: HexOid });
 
-export class PackIngest {
-  constructor(limits: PackLimits, packBytes: Uint8Array);
-  step(packBytes: Uint8Array, budget: number): Batch;
+export class PackStream {
+  constructor(limits: PackLimits);
+  feed(packBytes: Uint8Array, budget: number): Batch;
+  finish(budget: number): Batch;
+  read(storedPackBytes: Uint8Array): void;
   giveBase(kind: Kind, baseBytes: Uint8Array): void;
   noBase(): void;
   charged(): number;
-  peakBaseBytes(): number;
+  counts(): StreamCounts;
   close(): void;
 }
 

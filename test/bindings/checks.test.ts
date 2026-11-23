@@ -91,7 +91,7 @@ describe(`${name}: names`, () => {
     }
 
     test("changes no answer and no error of giveBase, the requests' readings, the advertisement or the pkt-lines: each reads the bytes before it makes a JavaScript value", () => {
-      const { PackIngest } = binding;
+      const { PackStream } = binding;
 
       const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
       const bound = { lines: 1000, bytes: 1 << 20 };
@@ -102,7 +102,9 @@ describe(`${name}: names`, () => {
       const v1 = Buffer.concat([pkt(`want ${id} side-band-64k\n`), Buffer.from("0000"), pkt("done\n")]);
 
       const calls: [string, Uint8Array, (b: Uint8Array) => Answer | void][] = [
-        ["giveBase, unasked", Buffer.from("hello"), (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
+        ["giveBase, unasked", Buffer.from("hello"), (b) => new PackStream(limits).giveBase("blob", b)],
+        ["read, unasked", Buffer.from("hello"), (b) => new PackStream(limits).read(b)],
+        ["feed, over its limit", Buffer.from("hello"), (b) => new PackStream(limits).feed(b, 1)],
         ["readPush", push, (b) => binding.readPush(bound, b)],
         ["readFetchV2, a fetch", fetch, (b) => binding.readFetchV2(bound, b)],
         ["readFetchV2, an ls-refs", lsRefs, (b) => binding.readFetchV2(bound, b)],
@@ -159,7 +161,7 @@ describe(`${name}: names`, () => {
 
   describe(`${name}: bytes over a SharedArrayBuffer`, () => {
     test("are refused at every export that takes bytes, each of a call's bytes, with the binding's shared_buffer blamed on the host; the same bytes in an ArrayBuffer, or a Buffer, are read", () => {
-      const { PackIngest } = binding;
+      const { PackStream } = binding;
       const limits = { maxPackBytes: 1, maxObjectBytes: 1, maxObjects: 1, maxTotalBytes: 1, maxBaseBytes: 1 };
       const bound = { lines: 1000, bytes: 1 << 20 };
 
@@ -169,8 +171,9 @@ describe(`${name}: names`, () => {
         ["tagTarget", (b) => void binding.tagTarget(b, true)],
         ["applyDelta, its base", (b) => void binding.applyDelta(b, Buffer.from([1, 1, 1, 0x78]), 1)],
         ["applyDelta, its delta", (b) => void binding.applyDelta(Buffer.from([1]), b, 1)],
-        ["new PackIngest", (b) => new PackIngest(limits, b).close()],
-        ["giveBase", (b) => new PackIngest(limits, Buffer.alloc(0)).giveBase("blob", b)],
+        ["feed", (b) => void new PackStream(limits).feed(b, 1)],
+        ["read", (b) => new PackStream(limits).read(b)],
+        ["giveBase", (b) => new PackStream(limits).giveBase("blob", b)],
         ["readPush", (b) => void binding.readPush(bound, b)],
         ["readFetchV2", (b) => void binding.readFetchV2(bound, b)],
         ["refsWanted, its request", (b) => void binding.refsWanted(bound, b, Buffer.alloc(0))],

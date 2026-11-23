@@ -23,22 +23,19 @@ mod tests {
     use crate::requests::{Failure, advertised, pushed, wanted};
     use crate::values::{MAX_SAFE, js_number, whole};
     use grove_format::object::{ObjectId, ObjectType};
-    use grove_format::pack::{Ingest, Limits};
+    use grove_format::pack::{Limits, Stream};
     use grove_format::pktline;
     use grove_format::request::{AdvertisedRef, Service};
     use grove_format::{Blame, CodedError};
 
-    fn open() -> HandleState<Ingest> {
-        HandleState::Open(Ingest::new(
-            b"",
-            Limits {
-                max_pack_bytes: 0,
-                max_object_bytes: 0,
-                max_objects: 0,
-                max_total_bytes: 0,
-                max_base_bytes: 0,
-            },
-        ))
+    fn open() -> HandleState<Stream> {
+        HandleState::Open(Stream::new(Limits {
+            max_pack_bytes: 0,
+            max_object_bytes: 0,
+            max_objects: 0,
+            max_total_bytes: 0,
+            max_base_bytes: 0,
+        }))
     }
 
     #[test]
@@ -46,11 +43,15 @@ mod tests {
         let mut state = open();
         let mut charged = 0;
         let returned: CallOutcome<u64, ()> =
-            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+            run_and_record_charge(&mut state, &mut charged, |stream| {
+                Ok(stream.counts().charged)
+            });
         let panicked: CallOutcome<(), ()> =
             run_and_record_charge(&mut state, &mut charged, |_| panic!("on purpose"));
         let after: CallOutcome<u64, ()> =
-            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+            run_and_record_charge(&mut state, &mut charged, |stream| {
+                Ok(stream.counts().charged)
+            });
 
         assert_eq!(returned, CallOutcome::Returned(Ok(0)));
         assert_eq!(panicked, CallOutcome::Panicked(String::from("on purpose")));
@@ -63,19 +64,23 @@ mod tests {
         let mut state = open();
         let mut charged = 0;
         let refused: CallOutcome<(), &str> =
-            run_and_record_charge(&mut state, &mut charged, |ingest| {
-                ingest
+            run_and_record_charge(&mut state, &mut charged, |stream| {
+                stream
                     .no_base()
                     .map_err(Refusal::Pack)
                     .map_err(CallError::Refused)
             });
         let kept: CallOutcome<u64, &str> =
-            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+            run_and_record_charge(&mut state, &mut charged, |stream| {
+                Ok(stream.counts().charged)
+            });
         let lost: CallOutcome<(), &str> = run_and_record_charge(&mut state, &mut charged, |_| {
             Err(CallError::OutputLost("no room"))
         });
         let after: CallOutcome<u64, &str> =
-            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+            run_and_record_charge(&mut state, &mut charged, |stream| {
+                Ok(stream.counts().charged)
+            });
 
         assert!(matches!(
             refused,
@@ -104,25 +109,25 @@ mod tests {
         let mut seen = Vec::new();
 
         for lose in [
-            |_: &mut Ingest| -> StdResult<(), CallError<&str>> {
+            |_: &mut Stream| -> StdResult<(), CallError<&str>> {
                 Err(CallError::OutputLost("no room"))
             },
-            |_: &mut Ingest| -> StdResult<(), CallError<&str>> { panic!("on purpose") },
+            |_: &mut Stream| -> StdResult<(), CallError<&str>> { panic!("on purpose") },
         ] {
-            let mut state = HandleState::Open(Ingest::new(pack, wide));
+            let mut state = HandleState::Open(Stream::new(wide));
             let mut charged = 0;
             let first: CallOutcome<(), &str> =
                 run_and_record_charge(&mut state, &mut charged, lose);
 
             seen.push((charged, matches!(state, HandleState::Poisoned)));
 
-            state = HandleState::Open(Ingest::new(pack, wide));
+            state = HandleState::Open(Stream::new(wide));
             charged = 0;
 
             let read: CallOutcome<(), &str> =
-                run_and_record_charge(&mut state, &mut charged, |ingest| {
-                    ingest
-                        .step(pack, 1 << 20)
+                run_and_record_charge(&mut state, &mut charged, |stream| {
+                    stream
+                        .feed(pack, 1 << 20)
                         .map(drop)
                         .map_err(Refusal::Pack)
                         .map_err(CallError::Refused)
@@ -142,7 +147,7 @@ mod tests {
             }
         }
 
-        assert_eq!(seen, [(2, true), (2, true), (0, true), (2, true)]);
+        assert_eq!(seen, [(0, true), (2, true), (0, true), (2, true)]);
     }
 
     #[test]
@@ -300,7 +305,9 @@ mod tests {
         let mut state = HandleState::Closed;
         let mut charged = 0;
         let after: CallOutcome<u64, ()> =
-            run_and_record_charge(&mut state, &mut charged, |ingest| Ok(ingest.charged()));
+            run_and_record_charge(&mut state, &mut charged, |stream| {
+                Ok(stream.counts().charged)
+            });
 
         assert_eq!(after, CallOutcome::Closed);
         assert!(matches!(state, HandleState::Closed));
@@ -312,9 +319,9 @@ mod tests {
             Fault::BadNumber { name: "n" },
             Fault::BadKind,
             Fault::BadSpecial,
-            Fault::Poisoned("this PackIngest panicked or lost a batch before, and was thrown away"),
-            Fault::Closed("PackIngest"),
-            Fault::Busy("PackIngest"),
+            Fault::Poisoned("this PackStream panicked or lost a batch before, and was thrown away"),
+            Fault::Closed("PackStream"),
+            Fault::Busy("PackStream"),
             Fault::OutOfMemory,
             Fault::BadService,
             Fault::BadRefs,
