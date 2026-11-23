@@ -500,7 +500,7 @@ export class PackReader {
           if (!nodes.has(k)) add(k, packedOf(row), row.size, false);
         }
 
-        walk = deeper.map((d) => (nodes.has(d.k) ? d.k : noBase(d)));
+        for (const d of deeper) walk.push(nodes.has(d.k) ? d.k : noBase(d));
         deeper = [];
       }
 
