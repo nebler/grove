@@ -323,7 +323,7 @@ mem_step() {
 memory() {
   local main
   HP=$(grove_pid); EPID=$(hpid "$C" rivet-engine)
-  num "$HP" >/dev/null && num "$EPID" >/dev/null || { echo "could not find grove's or the engine's process in $C" >&2; exit 1; }
+  { num "$HP" >/dev/null && num "$EPID" >/dev/null; } || { echo "could not find grove's or the engine's process in $C" >&2; exit 1; }
   tr '\0' '\n' < "/proc/$HP/environ" | grep -q memory.cjs || {
     echo "grove was not started with memory.cjs: restart it with GROVE_ENV=\"-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs\"" >&2; exit 2; }
   GPID=$(podman top "$C" pid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }')
