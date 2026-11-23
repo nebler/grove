@@ -205,8 +205,8 @@ export class Db {
     return this.#body(oid, "stored", true);
   }
 
-  readBack(pack: number, at: number, len: number): Promise<Buffer> {
-    return this.#packs.slice(pack, at, len);
+  packRows(pack: number, first: number, last: number): Promise<{ seq: number; bytes: Buffer }[]> {
+    return this.#packs.rows(pack, first, last);
   }
 
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {

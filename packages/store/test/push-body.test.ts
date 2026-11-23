@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
+import { Db } from "../src/db.js";
 import { FLUSH, pkt } from "../src/format/requests.js";
 import { commandsOf, gitHttp } from "../src/git-http.js";
-import { pushMeter } from "../src/meter.js";
+import { pushMeter, unmetered } from "../src/meter.js";
+import { PackWriter } from "../src/packs.js";
 import { Repository } from "../src/repository.js";
+import type { Sql } from "../src/sql.js";
 import { blobEntry, pack } from "./packs.js";
 import { memorySql } from "./sqlite.js";
 
@@ -80,6 +83,53 @@ describe("a push's body between the socket and the stream", () => {
 
     assert.equal(refused, "ref updates over 1 KiB");
     assert.ok(copied <= 2 * (1024 + 65520), `${copied} bytes copied`);
+  });
+
+  it("keeps a pack's bytes in a buffer of its own, however small the pieces it is handed", async () => {
+    const sql = memorySql();
+
+    await new Repository(sql).init({ defaultBranch: "main" });
+
+    const writer = new PackWriter(new Db(sql, unmetered()));
+    const pieces = Array.from({ length: 100_000 }, () => Uint8Array.of(1));
+
+    for (const piece of pieces) await writer.append(piece);
+
+    for (const piece of pieces) piece.fill(2);
+
+    const id = await writer.end();
+    const [stored] = await sql.execute<{ hex: string }>("SELECT group_concat(hex(z), '') AS hex FROM (SELECT z FROM pack_chunks WHERE pack = ? ORDER BY seq)", id ?? 0);
+
+    assert.deepEqual(Buffer.from(stored?.hex ?? "", "hex"), Buffer.alloc(100_000, 1));
+  });
+
+  it("answers read-backs from the 16 MiB of blocks it holds, the newest written or read, and fetches an older block's row once", async () => {
+    const sql = memorySql();
+
+    await new Repository(sql).init({ defaultBranch: "main" });
+
+    let queries = 0;
+
+    const counted: Sql = {
+      execute: (q, ...p) => {
+        if (/^SELECT .*pack_chunks/s.test(q)) queries++;
+
+        return sql.execute(q, ...p);
+      },
+      transaction: (fn) => sql.transaction(fn),
+    };
+
+    const writer = new PackWriter(new Db(counted, unmetered()));
+    const written = randomBytes(33 << 20);
+
+    for (let at = 0; at < written.length; at += 65536) await writer.append(written.subarray(at, at + 65536));
+
+    const reads = [[(33 << 20) - (4 << 20), 4 << 20], [(17 << 20) + 5, 1000], [100, 1 << 20], [200, 300 << 10], [(1 << 20) - 7, 7]];
+    const seen: [boolean, number][] = [];
+
+    for (const [at = 0, len = 0] of reads) seen.push([(await writer.read(at, len)).equals(written.subarray(at, at + len)), queries]);
+
+    assert.deepEqual(seen, [[true, 0], [true, 0], [true, 1], [true, 1], [true, 1]]);
   });
 
   it("counts a gzip body's own bytes against the limit, though they inflate to little or nothing", async () => {

@@ -268,10 +268,12 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 1. `gitHttp` (`git-http.ts`) reads the ref commands off the front of the body (within 1 MiB, as
    they arrive: it tries to read them each time what it holds has doubled, so a body sent a byte at
    a time costs two readings of it at most), then calls `repo.receive` (`repository.ts`) with the
-   rest of the body as a stream: a share of the lock, a push's meter. The body is not gathered: what
-   is held of it at once is one piece the host handed over and the write batch below. The body
-   counts against 64 MiB as it arrives (`PushBody`, `http-body.ts`); past it the push is refused as
-   over the limit.
+   rest of the body as a stream: a share of the lock, a push's meter. A first piece that holds the
+   commands whole is read where it lies and the pack after them handed on as a view of it; otherwise
+   the commands are copied once, into room for the limit and one pkt-line. The body is not gathered:
+   what is held of it at once is one piece the host handed over and the writer's blocks below. The
+   body counts against 64 MiB as it arrives (`PushBody`, `http-body.ts`), a gzipped body's own bytes
+   as well as what they inflate to; past it the push is refused as over the limit.
 2. `receive` (`receive.ts`) feeds the core's `pack::Stream` (`format/ingest.ts`, through the Rust
    addon) each piece as it comes, 1 MiB at most a call. The stream parses each entry's header,
    inflates its stream, hashes a whole object as it inflates, and resolves a delta at once when its
@@ -517,13 +519,14 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 
 | Store memory limit | Value |
 |---|---|
-| Resolved objects a push's stream keeps as delta bases (`BASE_BYTES`) | 16 MiB, none over half of it; a base let go is read back from the stored pack. Pushing workerd's `main` on this Mac, the chunk slices read were 3,141 at 64 MiB, 3,146 at 32, 3,173 at 16 and 3,387 at 8, the push 7.6 to 7.8 s at each (docs/perf.md) |
+| Resolved objects a push's stream keeps as delta bases (`BASE_BYTES`) | 16 MiB, none over half of it; a base let go is read back from the pack (below). Reading workerd's `main` on this Mac, the stream read back 6,153 entries at 64 MiB, 6,297 at 32, 6,711 at 16 and 7,657 at 8, in 3.1 to 3.2 s at each (docs/perf.md) |
 | Pack index cost per object (`PACK_INDEX_ENTRY_BYTES`) | 136 bytes (the core's 88 an entry, and 48 more for a delta it leaves to the end of the pack, below) |
 | A piece of a push's body fed to the stream at once (`FEED_BYTES`) | 1 MiB, so a host that hands over a large piece still blocks the event loop for at most a batch of it |
 | Objects a push's stream works on at once beside its cache (`PUSH_OBJECTS_IN_FLIGHT`) | 3 of the per-file limit: a delta's instructions, the base it is applied to and its result |
 | Stored pack chunk (`CHUNK_BYTES`) | 256 KiB (Storage, above) |
 | Chunks and resolved objects a repository keeps in memory (`CHUNK_CACHE_BYTES`, `OBJECT_CACHE_BYTES`) | 8 MiB each; an object over 256 KiB is not kept (`CACHED_OBJECT_BYTES`) |
 | Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
+| A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB of 256 KiB blocks, the ones most recently written or read back, none of them dropped before it is stored; a read-back past them fetches the rows it spans and up to 4 in all (`READ_BACK_ROWS`) in one query. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 2 (docs/perf.md) |
 | Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (the commits and trees of a push of the expressjs/express repository are 9 MiB; past it the check reads them back from the stored pack: at 16 MiB workerd's check took 2.75 s on this Mac against 2.2 s at 64, docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | File API whole-object read (`READ_BYTES`) | 64 MiB (twice the file limit so the path's trees fit beside the largest file) |
@@ -595,7 +598,7 @@ size however its bytes were cut into pieces, so the answer does not depend on ho
 fell (the stream fuzz target found that it did).
 
 What a push holds at once, beside the host's own piece of its body: the commands (at most
-`maxRefBytes`); the write batch and its copy into chunk rows (2 × 8 MiB); the stream's index (136
+`maxRefBytes`); the pack's blocks (16 MiB); the stream's index (136
 bytes an object at most), its cache (16 MiB) and the objects it works on (three of the per-file
 limit at most, a few KiB for most pushes); a batch of bodies handed to JavaScript (8 MiB); the bodies
 kept for the check (64 MiB); the check's walk (64 MiB); and one run of bodies the check reads back
@@ -613,7 +616,7 @@ identical execution order). Constructing a `Repository` with an `Admission` requ
 reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
 in strict FIFO order before reading its body or planning work: a push reserves
-`maxRefBytes + 2 × PUSH_BATCH_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES`,
+`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES`,
 what it holds at once (Limits, above): about 279 MiB under Cloudflare's limits, against 469 MiB when
 a push held its body whole, and none of it the body (the stream's index uses about 6.5 MiB at 50,000
 objects). `unbundle`, which still gathers its body whole before it reads the bundle's head, reserves

@@ -27,6 +27,8 @@ export const PUSH_IDLE_TIMEOUT_MS = 30_000;
 export const STREAM_IDLE_MS = 30_000;
 
 export const PUSH_BATCH_BYTES = 8 << 20;
+export const PUSH_HELD_BYTES = 16 << 20;
+export const READ_BACK_ROWS = 4;
 export const PACK_INDEX_ENTRY_BYTES = 136;
 export const PUSH_OBJECTS_IN_FLIGHT = 3;
 export const OBJECT_INSERT_ROWS = 200;

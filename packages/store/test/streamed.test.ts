@@ -171,7 +171,7 @@ describe("a push read as it arrives", () => {
   });
 
   it("charges a read-back before it reads the stored bytes: a meter with no room for one refuses with none read", async () => {
-    const zeros = Buffer.alloc(9 << 20);
+    const zeros = randomBytes(9 << 20);
     const base = blobEntry(zeros);
     const filler = blobEntry(randomBytes(9 << 20));
     const at = 12 + base.reduce((n, b) => n + b.length, 0) + filler.reduce((n, b) => n + b.length, 0);
@@ -186,7 +186,7 @@ describe("a push read as it arrives", () => {
 
       const spied: Sql = {
         execute: (q, ...v) => {
-          if (q.includes("substr(c.z")) reads++;
+          if (/^SELECT .*pack_chunks/s.test(q)) reads++;
 
           return sql.execute(q, ...v);
         },
@@ -200,6 +200,6 @@ describe("a push read as it arrives", () => {
     };
 
     assert.deepEqual(await tried(firstPass + readBack - 1), { unpack: `the request inflates to over ${(firstPass + readBack - 1) / 2 ** 20} MiB`, reads: 0 });
-    assert.deepEqual(await tried(64 << 20), { unpack: "ok", reads: 1 });
+    assert.deepEqual(await tried(64 << 20), { unpack: "ok", reads: 10 });
   });
 });

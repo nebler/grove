@@ -27,7 +27,7 @@ let queue: Promise<unknown> = Promise.resolve();
 const run = <R extends Row>(query: string, params: SqlValue[]): R[] => {
   counts.statements++;
 
-  if (query.includes("substr(c.z")) counts.readBacks++;
+  if (/^SELECT .*pack_chunks/s.test(query)) counts.readBacks++;
 
   // SAFETY: the store names the columns it selects and node:sqlite returns values covered by Row.
   return db.prepare(query).all(...params) as R[];
