@@ -14,6 +14,7 @@ find_cli() {
   return 1
 }
 
+command -v pgrep >/dev/null || { echo "the benchmark scripts need pgrep (procps) to stop the processes they start" >&2; exit 1; }
 if [ -n "${EPOCHREALTIME:-}" ]; then
   now() { local t=${EPOCHREALTIME//[.,]/}; echo $(( t / 1000 )); }
 else

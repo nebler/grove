@@ -63,6 +63,11 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     chmodSync(join(dir, "bin", "curl"), 0o755);
     chmodSync(join(dir, "bin", "bash-without-its-clock"), 0o755);
 
+    if (spawnSync("sh", ["-c", "command -v pgrep"]).status !== 0) {
+      writeFileSync(join(dir, "bin", "pgrep"), `#!/bin/sh\n[ "$1" = -P ] || exit 2\ncat /proc/[0-9]*/stat 2>/dev/null | awk -v p="$2" '{ pid = $1; sub(/.*\\) /, ""); if ($2 == p) { print pid; f = 1 } } END { exit !f }'\n`);
+      chmodSync(join(dir, "bin", "pgrep"), 0o755);
+    }
+
     const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
 
     git("init", "-q", "-b", "master", "src");
@@ -271,7 +276,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     const tip = spawnSync("git", ["-C", join(dir, "src"), "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
 
     const clones = (template: string) => spawnSync("bash", ["-c", `. scripts/bench-lib.sh; W=$(mktemp -d); clones_at_once "$W" "$1" "$2" 2; s=$?; rm -rf "$W"; exit $s`, "x", join(dir, "src"), tip], {
-      cwd: ROOT, encoding: "utf8", env: { ...process.env, GIT_TEMPLATE_DIR: template },
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(), GIT_TEMPLATE_DIR: template },
     });
 
     assert.equal(clones("").status, 0);
@@ -399,9 +404,22 @@ esac
 `);
     chmodSync(cli, 0o755);
 
-    const read = spawnSync("bash", ["-c", `. scripts/bench-lib.sh; CLI=${cli}; C=c; cpu_ms c; anon_mib c; data_kib; mem_available; df_pair "$(printf 'Filesystem 1024-blocks Used Available\\nfake 4398046511104 0 3298534883328 50%% /\\n')"`], { cwd: ROOT, encoding: "utf8" });
+    const read = spawnSync("bash", ["-c", `. scripts/bench-lib.sh; CLI=${cli}; C=c; cpu_ms c; anon_mib c; data_kib; mem_available; df_pair "$(printf 'Filesystem 1024-blocks Used Available\\nfake 4398046511104 0 3298534883328 50%% /\\n')"`], { cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath() } });
 
     assert.equal(read.stdout, "3000000000\n2147483648\n2199023255552\n2199023255\n4294967296 3221225472\n");
+  });
+
+  it("the benchmark scripts refuse to start on a host without pgrep, which they need to stop what they started", () => {
+    const bare = join(dir, "no-pgrep");
+    const date = spawnSync("sh", ["-c", "command -v date"], { encoding: "utf8" }).stdout.trim();
+
+    mkdirSync(bare, { recursive: true });
+    writeFileSync(join(bare, "date"), `#!/bin/sh\nexec ${date} "$@"\n`);
+    chmodSync(join(bare, "date"), 0o755);
+
+    const loaded = spawnSync("/bin/bash", ["-c", ". scripts/bench-lib.sh; echo loaded"], { cwd: ROOT, encoding: "utf8", env: { PATH: bare } });
+
+    assert.deepEqual([loaded.status, loaded.stdout, loaded.stderr], [1, "", "the benchmark scripts need pgrep (procps) to stop the processes they start\n"]);
   });
 
   it("a clock that fails is a missing figure, never a time", async () => {

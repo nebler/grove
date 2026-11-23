@@ -69,7 +69,8 @@ scripts/bench.sh --plan     # what it creates, the disk and memory it needs, how
 scripts/bench.sh            # all four parts; or name some: git sessions forks cloudflare
 ```
 
-`EXPRESS_REPO` and `WORKERD_REPO` are read as they are and must exist; without them bench.sh clones
+The machine bench.sh runs on needs git, curl, awk, pgrep (procps) and bash 5 or perl; a
+script without one stops at once and names it. `EXPRESS_REPO` and `WORKERD_REPO` are read as they are and must exist; without them bench.sh clones
 the branches' current tips, so a rerun repeats the workloads, not these numbers. It stops before it
 starts if disk, memory, grove's limits, a source or a name it needs (`GIT_CONTAINER`, a namespace) is
 not right; a reading it cannot make (a source's size, the free disk, the memory, grove's log) is a
