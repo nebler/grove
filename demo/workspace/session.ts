@@ -1,8 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Registry } from "grove-rivet";
-import type { Engine } from "grove-rivet/start";
 import type { Change, CommitInfo } from "grove-store";
-import { createClient } from "rivetkit/client";
+import type { createClient } from "rivetkit/client";
 import { FORK_PLANS, GOALS, PLANS, type PlanName } from "./agent.js";
 
 const GIT_URL = process.env.GROVE_PUBLIC_URL ?? "http://127.0.0.1:8787";
@@ -13,6 +12,17 @@ const ALL = { limit: 1000 };
 type Client = ReturnType<typeof createClient<Registry>>;
 
 type Repo = ReturnType<Client["repo"]["get"]>;
+
+type NamespaceActor = Pick<ReturnType<Client["namespace"]["getOrCreate"]>, "create" | "fork" | "createToken">;
+
+export interface Actors {
+  namespace(name: string): NamespaceActor;
+  repo(namespace: string, id: string): Repo;
+}
+
+export function actorsOf(client: Client): Actors {
+  return { namespace: (name) => client.namespace.getOrCreate([name]), repo: (namespace, id) => client.repo.get([namespace, id]) };
+}
 
 export class DemoError extends Error {}
 
@@ -61,7 +71,7 @@ export class Session {
   readonly lines: Line[] = [];
   current: Line | null = null;
   forks: Line[] = [];
-  readonly #client: Client;
+  readonly #actors: Actors;
   readonly #stepMs: number;
   readonly #made = new Map<string, { plan: PlanName; step: number }>();
   #rewinds = 0;
@@ -70,8 +80,8 @@ export class Session {
   #queue: Promise<void> = Promise.resolve();
   #last: { key: string; outcome: Promise<Done> } | null = null;
 
-  constructor(engine: Engine, stepMs: number) {
-    this.#client = createClient<Registry>(engine);
+  constructor(actors: Actors, stepMs: number) {
+    this.#actors = actors;
     this.#stepMs = stepMs;
     this.namespace = `ws-${Date.now().toString(36)}`;
   }
@@ -280,11 +290,10 @@ export class Session {
 
   async close(): Promise<void> {
     await Promise.all(this.lines.map((l) => this.#halt(l)));
-    await this.#client.dispose();
   }
 
   #ns() {
-    return this.#client.namespace.getOrCreate([this.namespace]);
+    return this.#actors.namespace(this.namespace);
   }
 
   #session(): Line {
@@ -306,7 +315,7 @@ export class Session {
     url.username = "x";
     url.password = token.plaintext;
 
-    const line: Line = { name, role, repo: this.#client.repo.get([this.namespace, id]), cloneUrl: url.href, plan, next: 0, tip, fork: null, stop: new AbortController(), run: null, error: null };
+    const line: Line = { name, role, repo: this.#actors.repo(this.namespace, id), cloneUrl: url.href, plan, next: 0, tip, fork: null, stop: new AbortController(), run: null, error: null };
 
     return line;
   }

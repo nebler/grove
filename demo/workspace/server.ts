@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
 import { join } from "node:path";
+import type { Registry } from "grove-rivet";
 import { startGrove } from "grove-rivet/start";
-import { type Action, DemoError, type Sent, Session } from "./session.js";
+import { createClient } from "rivetkit/client";
+import { type Action, DemoError, type Sent, Session, actorsOf } from "./session.js";
 
 class BadRequest extends Error {}
 
@@ -11,7 +13,8 @@ const STEP_MS = Number(process.env.STEP_MS ?? 2500);
 const PAGE = readFileSync(join(import.meta.dirname, "page.html"));
 
 const grove = await startGrove(process.env.RIVET_ENDPOINT || undefined, 8787, "127.0.0.1");
-const session = new Session(grove.engine, STEP_MS);
+const client = createClient<Registry>(grove.engine);
+const session = new Session(actorsOf(client), STEP_MS);
 
 await session.start();
 
@@ -63,6 +66,7 @@ async function stop() {
   server.closeAllConnections();
   server.close();
   await session.close();
+  await client.dispose();
   await grove.close();
 }
 
