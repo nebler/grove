@@ -18,7 +18,8 @@ case "$*" in
   "container inspect "*|"image inspect "*) exit 0 ;;
   "logs "*) [ -z "$FAKE_LOGS_DOWN" ] || exit 1; [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
   "rm -f "*|"rmi -f "*) [ -z "$FAKE_RM_FAILS" ]; exit ;;
-  *" exists") for a; do ns=$last; last=$a; done; if grep -qx "$ns" "$FAKE_STATE.ns" 2>/dev/null; then echo true; else echo false; fi; exit 0 ;;
+  *" exists") for a; do ns=$last; last=$a; done; if grep -qx "$ns" "$FAKE_STATE.ns" 2>/dev/null; then echo true; else echo false; fi; exit "\${FAKE_EXISTS_STATUS:-0}" ;;
+  *"api.ts "*" create "*|*"api.ts "*" fork "*) echo '{ "token": "secret-api-token", "forkMs": 5 }'; exit "\${FAKE_API_STATUS:-0}" ;;
   *"many.ts create "*|*"many.ts fork "*)
     set -- $(printf '%s' "$*" | sed 's/.*many\\.ts [a-z]* //')
     echo "$1" >> "$FAKE_STATE.ns"
@@ -37,7 +38,7 @@ case "$*" in
       grep -vx "$ns $n" "$FAKE_STATE" > "$FAKE_STATE.left"; mv "$FAKE_STATE.left" "$FAKE_STATE"; echo "$n deleted 1 -"
     done
     exit $failed ;;
-  *" sampler /tmp/grove-bench-sampling-"*) [ -n "$FAKE_NO_SAMPLES" ] || echo "\${FAKE_ANON-100}"; exit 0 ;;
+  *" sampler /tmp/grove-bench-sampling-"*) [ -n "$FAKE_NO_SAMPLES" ] || echo "\${FAKE_ANON-100}"; [ -z "$FAKE_SAMPLER_FAILS" ] || exit 1; exit 0 ;;
   *"cat /proc/meminfo"*) [ -n "\${FAKE_MEM_AVAILABLE-99999}" ] || exit 1; echo "MemAvailable: $((\${FAKE_MEM_AVAILABLE-99999} * 1024)) kB"; exit 0 ;;
   *"cat /sys/fs/cgroup/memory.max"*) m=\${FAKE_MEM_MAX:-max}; [ "$m" = max ] && echo max || echo $((m * 1048576)); exit 0 ;;
   *"cat /sys/fs/cgroup/memory.stat"*) [ -z "\${FAKE_ANON-100}" ] || echo "anon $((\${FAKE_ANON-100} * 1048576))"; exit 0 ;;
@@ -344,6 +345,94 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(many.status, 2);
   });
 
+  it("a sampler that sends samples and then fails gives no peak: the figure is missing and the run fails", async () => {
+    const out = join(dir, "sess-sampler");
+    const { status } = await run("sessions.sh", ["churn"], { SESSIONS: "1", COMMITS: "1", IDLE: "0", SESS_OUT: out, FAKE_SAMPLER_FAILS: "1" });
+
+    assert.equal(status, 1);
+    assert.match(readFileSync(join(out, "status.txt"), "utf8"), /^missing: container anon peak \(100 ms samples\)$/m);
+  });
+
+  it("a Grove API call that prints a valid answer but fails is a failure: the namespace check refuses, a create is recorded failed and its repository deleted", async () => {
+    const refused = await run("sessions.sh", ["churn"], { SESSIONS: "1", COMMITS: "1", IDLE: "0", SESS_OUT: join(dir, "sess-api"), FAKE_EXISTS_STATUS: "1" });
+
+    assert.equal(refused.status, 2);
+    assert.match(refused.stderr, /grove's API does not answer/);
+
+    const out = join(dir, "perf-api");
+    const made = await run("perf.sh", ["measure"], { SERVERS: "grove", BIG_RUNS: "1", RUNS: "1", CONC: "1", CONC_RUNS: "1", SLEEP_RUNS: "0", PERF_REPO: join(dir, "src"), PERF_OUT: out, FAKE_API_STATUS: "1" });
+
+    assert.equal(made.status, 1);
+    assert.match(readFileSync(join(out, "status.txt"), "utf8"), /^failed: grove create failed, run 1$/m);
+    assert.ok(made.calls.includes("deleting express-1"));
+  });
+
+  it("ref checks fail when git fails, though it printed the expected value", () => {
+    const fakes = join(dir, "lying-git");
+
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "git"), "#!/bin/sh\nprintf 'abc\\trefs/heads/main\\n'\nexit 1\n");
+    chmodSync(join(fakes, "git"), 0o755);
+
+    const check = (fn: string) => spawnSync("bash", ["-c", `. scripts/bench-lib.sh; ${fn}`], { cwd: ROOT, env: { ...process.env, PATH: `${fakes}:${process.env.PATH ?? ""}` } }).status;
+
+    assert.deepEqual(["tracks . abc", "holds . abc", "serves url abc"].map(check), [1, 1, 1]);
+  });
+
+  it("a clock that fails is a missing figure, never a time", async () => {
+    const fakes = join(dir, "broken-perl");
+
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "perl"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(fakes, "perl"), 0o755);
+
+    const timed = spawnSync("/bin/bash", ["-c", ". scripts/bench-lib.sh; t=$(now); echo \"now=$? [$t]\"; m=$(ms_since 5); echo \"since=$? [$m]\""], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${fakes}:${process.env.PATH ?? ""}`, EPOCHREALTIME: "" },
+    });
+
+    assert.equal(timed.stdout, "now=1 []\nsince=1 []\n");
+  });
+
+  it("bench-server.sh checks the server's room before it syncs or builds, refuses without it, and limits the build and install containers' memory", async () => {
+    const fakes = join(dir, "server-fakes");
+    const host = join(dir, "server-host");
+
+    mkdirSync(join(host, "grove-perf"), { recursive: true });
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "ssh"), `#!/bin/sh
+printf '%s\\n' "ssh $*" >> "$FAKE_LOG"
+shift
+case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
+`);
+    writeFileSync(join(fakes, "rsync"), `#!/bin/sh\nprintf '%s\\n' "rsync $*" >> "$FAKE_LOG"\n`);
+    writeFileSync(join(fakes, "podman"), "#!/bin/sh\nexit 1\n");
+
+    for (const tool of ["ssh", "rsync", "podman"]) chmodSync(join(fakes, tool), 0o755);
+
+    const server = (availableMib: number) => {
+      writeFileSync(join(host, `meminfo-${availableMib}`), `MemTotal: 8000000 kB\nMemAvailable: ${availableMib * 1024} kB\n`);
+
+      return {
+        PATH: `${fakes}:${fakeDf(76000, 7000).split(":")[0]}:${process.env.PATH ?? ""}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"),
+        GROVE_PORT: "8793", HOST_MEMINFO: join(host, `meminfo-${availableMib}`), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master",
+      };
+    };
+
+    const short = await run("bench-server.sh", [], server(2000));
+
+    assert.equal(short.status, 1);
+    assert.match(short.stderr, /not enough room to prepare the server: 3072 MiB of memory needed for the build and install containers' limit, 2000 available/);
+    assert.deepEqual(short.calls.map((c) => c.split(" ")[0]), ["ssh"]);
+
+    const room = await run("bench-server.sh", [], server(5000));
+    const builds = room.calls.filter((c) => c.includes("podman run --rm"));
+
+    assert.equal(room.calls[0]?.startsWith("ssh u@h env "), true);
+    assert.equal(room.calls[1]?.startsWith("rsync "), true);
+    assert.equal(builds.length, 2);
+    assert.ok(builds.every((c) => c.includes("--memory 3g")), builds.join("\n"));
+  });
+
   it("dev.sh sh and bench-server.sh refuse a target the caller did not name, and touch nothing", async () => {
     const fakes = join(dir, "remote-fakes");
 
@@ -430,12 +519,14 @@ exec ${real} "$@"
       assert.equal((await run("bench-artifacts.sh", [], env("art-out-2", { MAX_OPS: "86" }))).calls.length, 0);
     });
 
-    it("more slices than first-parent commits stop the sliced run before any push, so no empty commit is ever pushed as a delete", async () => {
-      const { status, calls } = await run("bench-artifacts.sh", [], env("art-slices", { SLICES: "2", RUNS: "1", CONC: "1" }));
+    it("more slices than first-parent commits are refused by the plan, before any request, with --plan too", async () => {
+      for (const args of [[], ["--plan"]]) {
+        const { status, stderr, calls } = await run("bench-artifacts.sh", args, env(`art-slices-${args.length}`, { SLICES: "2", RUNS: "1", CONC: "1" }));
 
-      assert.equal(status, 1);
-      assert.deepEqual(calls.filter((c) => c.includes(" push ")), []);
-      assert.match(readFileSync(join(dir, "art-slices", "status.txt"), "utf8"), /^failed: master has 1 first-parent commits, fewer than SLICES=2$/m);
+        assert.equal(status, 1);
+        assert.deepEqual(calls, []);
+        assert.match(stderr, /could not plan the operations: master has 1 first-parent commits, fewer than SLICES=2/);
+      }
     });
 
     it("a network probe that fails is a failure, not a figure", async () => {

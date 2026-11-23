@@ -64,16 +64,6 @@ NEED_PUSH_BYTES=$((128 << 20)); NEED_OBJECTS=250000; NEED_INFLATED_BYTES=$((8 <<
 LIMITS_COMMAND="GROVE_TEST_MAX_PUSH_BYTES=$NEED_PUSH_BYTES GROVE_TEST_MAX_OBJECTS=$NEED_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES=$NEED_INFLATED_BYTES"
 SAMPLED="100 ms samples of the cgroup's anon memory"
 
-find_cli || exit 1
-if { has git || has cloudflare; } && "$CLI" container inspect "$GC" >/dev/null 2>&1; then
-  echo "a container named $GC exists already; the run removes only what it creates: remove it, or set GIT_CONTAINER to a free name" >&2
-  exit 2
-fi
-for tool in git curl awk; do command -v "$tool" >/dev/null || { echo "bench.sh needs $tool" >&2; exit 1; }; done
-[ -n "${EPOCHREALTIME:-}" ] || command -v perl >/dev/null || { echo "bench.sh needs bash 5 or perl for its clock" >&2; exit 1; }
-curl -s -o /dev/null "http://127.0.0.1:$P/" || { echo "grove does not answer on 127.0.0.1:$P (GROVE_PORT)" >&2; exit 1; }
-[ "$(api bench-probe exists)" = false ] || { echo "grove's API does not answer in $C (scripts/quickstart.sh logs)" >&2; exit 1; }
-
 given_source() {
   local name=$1 path=$2 branch=$3
   [ -z "$path" ] || git -C "$path" rev-parse -q --verify "$branch^{commit}" >/dev/null 2>&1 || {
@@ -126,6 +116,45 @@ plan_part() {
   return 0
 }
 needs "$to_fetch"
+
+mib_of() { case $1 in *[gG]) num "${1%[gG]}" >/dev/null && echo $(( ${1%[gG]} * 1024 )) ;; *[mM]) num "${1%[mM]}" ;; *) return 1 ;; esac; }
+precheck() {
+  local limit build=$((BUILT_MIB + INSTALLED_MIB)) d t avail problems='' img
+  limit=$(mib_of "${GROVE_MEMORY:-}") || { echo "GROVE_MEMORY must be a size such as 3g or 1500m, got '${GROVE_MEMORY:-}'" >&2; exit 2; }
+  [ -d "${GROVE_DIR:-}" ] || [ -d "$(dirname "${GROVE_DIR:-/nonexistent}")" ] || { echo "GROVE_DIR's parent does not exist" >&2; exit 2; }
+  for img in "$RUST_IMAGE:$RUST_IMAGE_MIB" "$NODE_IMAGE:$NODE_IMAGE_MIB"; do
+    podman image exists "${img%:*}" 2>/dev/null || build=$((build + ${img##*:}))
+  done
+  d=$(here_disk "$GROVE_DIR") || { echo "not enough room to prepare the server: could not read the free disk in $(existing "$GROVE_DIR")" >&2; exit 1; }
+  t=$(here_disk "${TMPDIR:-/tmp}") || { echo "not enough room to prepare the server: could not read the free disk in ${TMPDIR:-/tmp}" >&2; exit 1; }
+  { avail=$(awk '$1 == "MemAvailable:" { print int($2 / 1024) }' "${HOST_MEMINFO:-/proc/meminfo}") && num "$avail" >/dev/null; } ||
+    { echo "not enough room to prepare the server: could not read the memory available" >&2; exit 1; }
+  if [ "$d" = "$t" ]; then
+    [ "${d#* }" -ge $((build + need_grove + need_here)) ] || problems="$problems; $((build + need_grove + need_here)) MiB of disk needed for the build, grove's data and the work trees, ${d#* } free"
+  else
+    [ "${d#* }" -ge $((build + need_grove)) ] || problems="$problems; $((build + need_grove)) MiB of disk needed in $(existing "$GROVE_DIR") for the build and grove's data, ${d#* } free"
+    [ "${t#* }" -ge "$need_here" ] || problems="$problems; $need_here MiB of disk needed for work trees in ${TMPDIR:-/tmp}, ${t#* } free"
+  fi
+  [ "$avail" -ge "$limit" ] || problems="$problems; $limit MiB of memory needed for the build and install containers' limit, $avail available"
+  [ "$avail" -ge $((need_peak + need_extra)) ] || problems="$problems; $((need_peak + need_extra)) MiB of memory needed for the run, $avail available"
+  [ "$limit" -ge "$need_peak" ] || problems="$problems; grove's container needs $need_peak MiB, GROVE_MEMORY allows $limit"
+  [ "$limit" -ge "$INSTALL_PEAK_MIB" ] && [ "$limit" -ge "$BUILD_PEAK_MIB" ] ||
+    problems="$problems; the build and install measured $BUILD_PEAK_MIB and $INSTALL_PEAK_MIB MiB, more than GROVE_MEMORY's $limit"
+  [ -z "$problems" ] || { echo "not enough room to prepare the server: ${problems#; }" >&2; exit 1; }
+  echo "the server has room to build, install and run: $build MiB of disk for the build and install, $limit MiB of memory for their containers"
+}
+if [ -n "${BENCH_PRECHECK:-}" ]; then precheck; exit 0; fi
+
+find_cli || exit 1
+if { has git || has cloudflare; } && "$CLI" container inspect "$GC" >/dev/null 2>&1; then
+  echo "a container named $GC exists already; the run removes only what it creates: remove it, or set GIT_CONTAINER to a free name" >&2
+  exit 2
+fi
+for tool in git curl awk; do command -v "$tool" >/dev/null || { echo "bench.sh needs $tool" >&2; exit 1; }; done
+[ -n "${EPOCHREALTIME:-}" ] || command -v perl >/dev/null || { echo "bench.sh needs bash 5 or perl for its clock" >&2; exit 1; }
+curl -s -o /dev/null "http://127.0.0.1:$P/" || { echo "grove does not answer on 127.0.0.1:$P (GROVE_PORT)" >&2; exit 1; }
+{ probe=$(api bench-probe exists) && [ "$probe" = false ]; } || { echo "grove's API does not answer in $C (scripts/quickstart.sh logs)" >&2; exit 1; }
+
 
 log=$("$CLI" logs "$C" 2>&1) || { echo "could not read grove's log ($CLI logs $C)" >&2; exit 1; }
 limits_line=$(printf '%s\n' "$log" | grep '^grove: test limits in effect:' | tail -1)
