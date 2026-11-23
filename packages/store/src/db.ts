@@ -1,4 +1,4 @@
-import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
+import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
 import { tagTarget } from "./format/addon.js";
 import type { ObjectType, WalkBodyType } from "./format/objects.js";
 import { type PackEntry, type StoredDelta, type StoredObject, TYPE_NUM } from "./format/pack.js";
@@ -40,6 +40,21 @@ export interface WalkBody {
   type: WalkBodyType;
   data: Buffer;
 }
+
+export interface StoredPack {
+  id: number;
+  bytes: number;
+  rows: number;
+  count: number;
+}
+
+export interface StoredCopy {
+  objects: number;
+  packs: StoredPack[];
+  lastLoose: number;
+}
+
+export type EntryRow = { at: number; len: number; baseAt: number | null; baseStored: number };
 
 export type Sendable = { oid: string; type: ObjectType; size: number; stored: number; packed?: Packed };
 
@@ -167,7 +182,7 @@ export class Db {
 
     const [data] = await this.#packs.resolve([{ packed, size: found.size }]);
 
-    return data ? { type: found.type, data: Buffer.from(data) } : null;
+    return data ? { type: found.type, data } : null;
   }
 
   protected async writeStatement(query: string, ...params: SqlValue[]): Promise<void> {
@@ -352,7 +367,7 @@ export class Db {
   async *packedToSend(items: Sendable[], bases: Map<string, string | undefined>): AsyncGenerator<PackEntry> {
     for (const run of runs(items, (i) => i.stored)) {
       const located = run.flatMap((i) => (i.packed ? [i.packed] : []));
-      const entries = await this.#packs.entries(located);
+      const entries = await this.#packs.entries(located, true);
 
       for (const [k, i] of run.entries()) {
         const entry = entries[k];
@@ -371,6 +386,66 @@ export class Db {
           if (data) yield { oid: i.oid, type: i.type, size: i.size, z: compress(data) };
         }
       }
+    }
+  }
+
+  storedCopy(wants: string[]): Promise<StoredCopy | undefined> {
+    return this.transaction(async (tx) => {
+      const [state] = await tx.all<{ clean: number; tips: number; wanted: number }>(`SELECT
+          EXISTS (SELECT 1 FROM meta WHERE k = 'clean' AND v = '1') AND NOT EXISTS (SELECT 1 FROM quarantine) AS clean,
+          count(DISTINCT oid) AS tips, count(DISTINCT CASE WHEN oid IN (SELECT value FROM json_each(?)) THEN oid END) AS wanted FROM refs`, JSON.stringify(wants));
+
+      if (!state?.clean || state.tips !== state.wanted) return undefined;
+
+      const [live] = await tx.all<{ n: number }>("SELECT count(*) AS n FROM packs WHERE state = 'live'");
+
+      this.meter.charge("items", live?.n ?? 0);
+
+      const packs = await tx.all<{ id: number; bytes: number; rows: number; head: string }>(`SELECT id, bytes, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows,
+          (SELECT hex(substr(z, 9, 4)) FROM pack_chunks c WHERE c.pack = packs.id AND c.seq = 0) AS head FROM packs WHERE state = 'live' ORDER BY id`);
+
+      const [loose] = await tx.all<{ n: number; last: number }>("SELECT count(*) AS n, coalesce(max(rowid), 0) AS last FROM objects");
+
+      return {
+        objects: packs.reduce((n, p) => n + p.rows, loose?.n ?? 0),
+        packs: packs.map((p) => ({ id: p.id, bytes: p.bytes, rows: p.rows, count: Number.parseInt(p.head, 16) })),
+        lastLoose: loose?.last ?? 0,
+      };
+    });
+  }
+
+  storedBytes(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
+    return this.#packs.bytesBetween(pack, from, to);
+  }
+
+  storedEntries(list: Packed[]): Promise<Buffer[]> {
+    return this.#packs.entries(list, true);
+  }
+
+  async *entryRows(pack: number): AsyncGenerator<EntryRow[]> {
+    for (let after = -1; ;) {
+      const rows = await this.#sql.execute<EntryRow>(`SELECT at, len, base_at AS baseAt,
+          base_at IS NULL OR EXISTS (SELECT 1 FROM located b WHERE b.pack = l.pack AND b.at = l.base_at) AS baseStored
+        FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ?`, pack, after, LOCATED_PAGE_ROWS);
+
+      if (rows.length) yield rows;
+
+      if (rows.length < LOCATED_PAGE_ROWS) return;
+
+      after = rows.at(-1)?.at ?? after;
+    }
+  }
+
+  async *looseUpTo(last: number): AsyncGenerator<StoredObject> {
+    for (let after = 0; ;) {
+      const page = await this.#sql.execute<{ n: number; oid: string; size: number; stored: number }>(
+        "SELECT rowid AS n, oid, size, length(z) AS stored FROM objects WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?", after, last, READ_BATCH_IDS);
+
+      yield* this.#looseObjects(page, (i) => i.stored);
+
+      if (page.length < READ_BATCH_IDS) return;
+
+      after = page.at(-1)?.n ?? after;
     }
   }
 

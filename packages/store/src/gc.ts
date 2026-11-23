@@ -10,7 +10,7 @@ import { unmetered } from "./meter.js";
 import { deletePack } from "./packs.js";
 import type { Log } from "./seams.js";
 import { type Sql, chunks, marks } from "./sql.js";
-import { deleteMeta, markGcNeeded } from "./storage.js";
+import { deleteMeta, forgetClean, markCleanIfSo, markGcNeeded } from "./storage.js";
 
 export interface GcResult {
   reachable: number;
@@ -47,14 +47,16 @@ async function* pages(sql: Sql, query: string): AsyncGenerator<Row[]> {
   }
 }
 
-type EntryRow = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null };
+type EntryRow = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; elsewhere: number };
 
 async function* entryPages(sql: Sql, pack: number): AsyncGenerator<EntryRow[]> {
   let after = -1;
 
   for (;;) {
-    const rows = await sql.execute<EntryRow>(`SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base
-      FROM located WHERE pack = ? AND at > ? ORDER BY at LIMIT ?`, pack, after, GC_PAGE_ROWS);
+    const rows = await sql.execute<EntryRow>(`SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
+        EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(l.oid)))
+          OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = l.oid AND b.pack < l.pack) AS elsewhere
+      FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ?`, pack, after, GC_PAGE_ROWS);
 
     yield rows;
 
@@ -100,6 +102,7 @@ class GcPlan {
   readonly live: Buffer[] = [];
   readonly deadEntries: Entry[] = [];
   readonly doomed: Entry[] = [];
+  readonly copies: Entry[] = [];
   readonly idlePacks: number[] = [];
   reachable = 0;
   deleted = 0;
@@ -134,10 +137,10 @@ class GcPlan {
     } else this.live.push(oids);
   }
 
-  entries(side: "dead" | "doomed", entries: Entry[]) {
+  entries(side: "dead" | "doomed" | "copies", entries: Entry[]) {
     this.#spend(entries.length * PLANNED_ENTRY_BYTES);
 
-    const into = side === "dead" ? this.deadEntries : this.doomed;
+    const into = side === "dead" ? this.deadEntries : side === "doomed" ? this.doomed : this.copies;
 
     for (const e of entries) into.push(e);
 
@@ -156,6 +159,7 @@ function ids(packed: Buffer): string[] {
 async function planPack(sql: Sql, marking: Marking, plan: GcPlan, pack: number) {
   const rows: Entry[] = [];
   const dead = new Set<number>();
+  const copy = new Set<number>();
   const deadBase = new Set<number>();
 
   for await (const page of entryPages(sql, pack)) {
@@ -165,10 +169,11 @@ async function planPack(sql: Sql, marking: Marking, plan: GcPlan, pack: number) 
 
     plan.hold(page.length);
 
-    for (const [i, r] of page.entries()) {
+    for (const [i, { elsewhere, ...r }] of page.entries()) {
       rows.push({ pack, ...r });
 
       if (verdicts[i] === "dead") dead.add(r.at);
+      else if (elsewhere) copy.add(r.at);
     }
 
     for (const [i, r] of outside.entries()) if (baseVerdicts[i] === "dead") deadBase.add(r.at);
@@ -186,7 +191,7 @@ async function planPack(sql: Sql, marking: Marking, plan: GcPlan, pack: number) 
       const known = lost.get(e.at);
 
       if (known !== undefined) fate = known;
-      else if (e !== r && dead.has(e.at)) fate = true;
+      else if (e !== r && (dead.has(e.at) || copy.has(e.at))) fate = true;
       else {
         chain.push(e);
         seen.add(e.at);
@@ -203,13 +208,14 @@ async function planPack(sql: Sql, marking: Marking, plan: GcPlan, pack: number) 
     for (const e of chain) lost.set(e.at, fate);
   };
 
-  for (const r of rows) if (!dead.has(r.at)) fateOf(r);
+  const kept = (r: Entry) => !dead.has(r.at) && !copy.has(r.at);
 
-  const doomed = rows.filter((r) => !dead.has(r.at) && lost.get(r.at) === true);
+  for (const r of rows) if (kept(r)) fateOf(r);
 
-  plan.reachable += rows.length - dead.size;
+  plan.reachable += rows.length - dead.size - copy.size;
   plan.entries("dead", rows.filter((r) => dead.has(r.at)));
-  plan.entries("doomed", doomed);
+  plan.entries("copies", rows.filter((r) => copy.has(r.at)));
+  plan.entries("doomed", rows.filter((r) => kept(r) && lost.get(r.at) === true));
 }
 
 async function planCollection(sql: Sql, d: Db, chosen: Mark, maxPlanBytes: number): Promise<GcPlan> {
@@ -320,7 +326,10 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
   const plan = await planCollection(sql, d, chosen, maxPlanBytes);
   const { reachable, deleted, dead, live } = plan;
 
+  if ((await d.meta("clean")) !== null) await d.transaction(forgetClean);
   await rematerialize(d, plan.doomed);
+
+  for (const batch of deleteBatches(plan.copies)) await d.transaction((tx) => deleteEntries(tx, batch));
 
   if (dead.length || plan.deadEntries.length) await d.transaction(markGcNeeded);
 
@@ -350,7 +359,10 @@ export async function collectGarbage(sql: Sql, log: Log, chosen: Mark = chosenMa
     }
   }
 
-  await d.transaction((tx) => deleteMeta(tx, "gcNeeded"));
+  await d.transaction(async (tx) => {
+    await deleteMeta(tx, "gcNeeded");
+    await markCleanIfSo(tx);
+  });
 
   const ms = Math.round(performance.now() - t);
 

@@ -86,7 +86,7 @@ export async function publish(d: Tx, oids: string[], parents: Iterable<[string, 
   for (const part of chunks(oids, READ_BATCH_IDS)) await d.run(`DELETE FROM quarantine WHERE oid IN (${marks(part.length)})`, ...part);
 }
 
-export async function publishPacks(d: Tx, checked: string[], pushed: PushedObjects | undefined, unpublished: Map<string, number>) {
+export async function publishPacks(d: Tx, checked: string[], pushed: PushedObjects | undefined, unpublished: Map<string, number>): Promise<Set<number>> {
   const own = pushed?.pack;
   const packs = new Set<number>();
 
@@ -110,4 +110,6 @@ export async function publishPacks(d: Tx, checked: string[], pushed: PushedObjec
   for (const pack of packs) await d.run("UPDATE packs SET state = 'live' WHERE id = ?", pack);
 
   if (own !== undefined && !packs.has(own)) await d.run("UPDATE packs SET state = 'dead' WHERE id = ?", own);
+
+  return packs;
 }

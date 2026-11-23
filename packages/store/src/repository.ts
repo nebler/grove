@@ -218,7 +218,7 @@ export class Repository {
     checkRef(ref);
     checkPath(path);
 
-    return this.#request(readMeter(), (d) => readFile(d, ref, path));
+    return copied(await this.#request(readMeter(), (d) => readFile(d, ref, path)));
   }
 
   async stat(ref: string, path: string): Promise<PathStat | null> {
@@ -311,7 +311,7 @@ export class Repository {
   async readBlob(oid: string): Promise<Uint8Array | null> {
     checkOid(oid);
 
-    return this.#request(readMeter(), (d) => blobById(d, oid));
+    return copied(await this.#request(readMeter(), (d) => blobById(d, oid)));
   }
 
   async typeOf(oid: string): Promise<ObjectType | null> {
@@ -457,6 +457,8 @@ export class Repository {
     return this.#shared(() => metricsOf(this.#sql));
   }
 }
+
+const copied = (data: Uint8Array | null) => (data === null ? null : Buffer.from(data));
 
 function withHead(head: Buffer, rest: AsyncGenerator<Buffer>): AsyncGenerator<Buffer> {
   return closeOnStreamEnd(

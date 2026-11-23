@@ -9,12 +9,16 @@ import { memorySql } from "./sqlite.js";
 
 const IDLE_MS = 20;
 
-async function filled(sql: Sql, streamIdleMs: number, log: Log = silent): Promise<{ repo: Repository; main: string }> {
+type Path = "walk" | "stored";
+
+async function filled(sql: Sql, streamIdleMs: number, log: Log = silent, path: Path = "walk"): Promise<{ repo: Repository; main: string }> {
   const repo = new Repository(sql, { streamIdleMs, log });
 
   await repo.init({ defaultBranch: "main" });
 
   for (let i = 0; i < 5; i++) await repo.commit({ changes: { [`f${i}`]: String(i) }, message: String(i) });
+
+  if (path === "walk") await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
   return { repo, main: (await repo.refs()).get("refs/heads/main") ?? "" };
 }
@@ -92,33 +96,37 @@ async function freed(repo: Repository) {
 }
 
 describe("a pack's stream frees its plan and share however it ends", () => {
-  for (const [what, use] of uses) {
+  for (const path of ["walk", "stored"] as const) {
+    const plan = path === "walk" ? 1 : 0;
+
+    for (const [what, use] of uses) {
+      for (const kind of ["send", "bundle"] as const) {
+        it(`${kind} by the ${path} path, ${what}`, { timeout: 30_000 }, async (t) => {
+          const plans = watchPlans(t);
+          const sql = memorySql();
+          const { repo, main } = await filled(sql, 600_000, silent, path);
+          const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
+
+          await use(chunks, sql);
+          assert.equal(await freed(repo), true);
+          assert.deepEqual(plans, { opened: plan, closed: plan });
+        });
+      }
+    }
+
     for (const kind of ["send", "bundle"] as const) {
-      it(`${kind}, ${what}`, { timeout: 30_000 }, async (t) => {
+      it(`${kind} by the ${path} path, left unread past the idle limit`, { timeout: 30_000 }, async (t) => {
         const plans = watchPlans(t);
-        const sql = memorySql();
-        const { repo, main } = await filled(sql, 600_000);
+        const { repo, main } = await filled(memorySql(), IDLE_MS, silent, path);
         const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
 
-        await use(chunks, sql);
+        assert.deepEqual(plans, { opened: plan, closed: 0 });
+        await new Promise((resolve) => setTimeout(resolve, 10 * IDLE_MS));
         assert.equal(await freed(repo), true);
-        assert.deepEqual(plans, { opened: 1, closed: 1 });
+        await assert.rejects(chunks.next(), /was not read/);
+        assert.deepEqual(plans, { opened: plan, closed: plan });
       });
     }
-  }
-
-  for (const kind of ["send", "bundle"] as const) {
-    it(`${kind}, left unread past the idle limit`, { timeout: 30_000 }, async (t) => {
-      const plans = watchPlans(t);
-      const { repo, main } = await filled(memorySql(), IDLE_MS);
-      const chunks = kind === "send" ? (await repo.send([main], [], { ofs: true, thin: false })).chunks : await repo.bundle();
-
-      assert.deepEqual(plans, { opened: 1, closed: 0 });
-      await new Promise((resolve) => setTimeout(resolve, 10 * IDLE_MS));
-      assert.equal(await freed(repo), true);
-      await assert.rejects(chunks.next(), /was not read/);
-      assert.deepEqual(plans, { opened: 1, closed: 1 });
-    });
   }
 
   it("a bundle header failure releases the lock without making a plan", async (t) => {

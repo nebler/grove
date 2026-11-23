@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
+import { CHAIN_ROW_BYTES } from "../src/limits.js";
 import { hashObject } from "../src/format/addon.js";
 import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
@@ -10,11 +11,56 @@ import { moveRefs } from "../src/refs.js";
 import { PackReader } from "../src/packs.js";
 import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
-import { entryHead, pack, varint } from "./packs.js";
-import { dbOf, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
+import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
+import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
 
+function chainOfAppends(deltas: number) {
+  const entries: Buffer[][] = [blobEntry(Buffer.from("a"))];
+  let data = Buffer.from("a");
+
+  for (let i = 0; i < deltas; i++) {
+    const delta = appendDelta(data.length, Buffer.from("b"));
+    const before = entries.at(-1)?.reduce((n, b) => n + b.length, 0) ?? 0;
+
+    entries.push([entryHead(6, delta.length), ofsBytes(before), deflateSync(delta)]);
+    data = Buffer.concat([data, Buffer.from("b")]);
+  }
+
+  const oid = hashObject("blob", data);
+  const tree = Buffer.concat([Buffer.from("100644 f\0"), Buffer.from(oid, "hex")]);
+  const commit = Buffer.from(`tree ${hashObject("tree", tree)}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nchain\n`);
+
+  entries.push([entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, commit.length), deflateSync(commit)]);
+
+  return { packed: pack(entries), oid, data, commit: hashObject("commit", commit) };
+}
+
 describe("reads of packed objects", () => {
+  it("a read that cannot admit a delta chain's index rows refuses before it holds them: none for no allowance, at most what 64 KiB pays for", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { packed, oid, data, commit } = chainOfAppends(1000);
+    const git = new Git();
+    let rows = 0;
+
+    try {
+      git.bytes(packed, "index-pack", "--strict", "--stdin");
+    } finally {
+      git.remove();
+    }
+
+    assert.deepEqual((await repo.receive(packed, [{ name: "refs/heads/main", expect: null, to: commit }])).results.map((r) => r.ok), [true]);
+    assert.deepEqual((await dbOf(sql).object(oid))?.data, data);
+
+    const counting = spied(sql, (q, answer) => (rows += q.includes("WITH RECURSIVE chain") ? answer.length : 0));
+
+    await assert.rejects(dbOf(counting, meterOf({ bytes: 0 })).object(oid), LimitError);
+    assert.equal(rows, 0);
+    await assert.rejects(dbOf(counting, meterOf({ bytes: 64 << 10 })).object(oid), LimitError);
+    assert.ok(rows <= (64 << 10) / CHAIN_ROW_BYTES, `${rows} rows`);
+  });
+
   it("a caller can edit a file it was given without changing what the next read gives", async () => {
     const git = new Git();
     const repo = await newRepo();
@@ -28,7 +74,27 @@ describe("reads of packed objects", () => {
 
       first?.fill(120);
       assert.equal(text(await repo.read("main", "f")), "original\n");
+      (await repo.readBlob(hashObject("blob", Buffer.from("original\n"))))?.fill(120);
       assert.equal(text(await repo.readBlob(hashObject("blob", Buffer.from("original\n")))), "original\n");
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("an internal read of a packed object hands out the cached bytes themselves, with no copy", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      git.write("f", "original\n");
+      git.commit("c");
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const d = dbOf(sql);
+      const oid = hashObject("blob", Buffer.from("original\n"));
+
+      assert.equal((await d.publishedObject(oid))?.data, (await d.publishedObject(oid))?.data);
     } finally {
       git.remove();
     }
@@ -109,6 +175,75 @@ describe("reads of packed objects", () => {
     largest = 0;
     await assert.rejects(dbOf(sql, meterOf({ bytes: 1 << 20 })).object(madeId), LimitError);
     assert.ok(largest < 1 << 20, `a row of ${largest} characters was selected`);
+  });
+
+  it("a read of the oldest of 41 versions, 16 deltas down git's chain, asks for the chain's index rows in one query, where one a level made 16", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    let asked = 0;
+
+    try {
+      editedVersions(git, "f.txt", 41);
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const oldest = git.run("rev-parse", "main~40");
+      const cold = await newRepo(spied(sql, (q) => (asked += Number(q.includes("JOIN located l ON l.pack")))));
+
+      assert.deepEqual(await cold.read(oldest, "f.txt"), git.bytes(Buffer.alloc(0), "show", `${oldest}:f.txt`));
+      assert.equal(asked, 1);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a read of a delta whose base an earlier read left in the object cache asks for no index rows of its chain", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    let asked = 0;
+
+    try {
+      editedVersions(git, "f.txt", 41);
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const cold = await newRepo(spied(sql, (q) => (asked += Number(q.includes("JOIN located l ON l.pack")))));
+      const [newer, older] = [git.run("rev-parse", "main~39"), git.run("rev-parse", "main~40")];
+
+      await cold.read(newer, "f.txt");
+      asked = 0;
+      assert.deepEqual(await cold.read(older, "f.txt"), git.bytes(Buffer.alloc(0), "show", `${older}:f.txt`));
+      assert.equal(asked, 0);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a fetch that walks reads each of its pack's 81 chunks once, in the order they are stored, though the pack holds its blobs far from the walk's order", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    let read = 0;
+
+    try {
+      for (let i = 0; i < 1280; i++) git.write(`f${String(i).padStart(4, "0")}`, randomBytes(16 << 10));
+
+      const tip = git.commit("files");
+      const [commit = "", tree = "", ...blobs] = git.run("rev-list", "--objects", tip).split("\n").map((l) => l.slice(0, 40));
+      const scattered = blobs.map((_, i) => blobs[(i * 37) % blobs.length] ?? "");
+      const packed = git.bytes(Buffer.from(`${[commit, tree, ...scattered].join("\n")}\n`), "pack-objects", "--stdout", "-q");
+
+      assert.equal((await repo.receive(packed, ["main", "other"].map((b) => ({ name: `refs/heads/${b}`, expect: null, to: tip })))).unpack, "ok");
+
+      const cold = await newRepo(spied(sql, (q, rows) => (read += q.includes("pack_chunks") ? rows.filter((r) => "hex" in r).length : 0)));
+      const { pack } = await fetchInto(cold, [tip]);
+
+      git.bytes(pack, "index-pack", "--strict", "--stdin");
+      assert.equal((await sql.execute<{ n: number }>("SELECT count(*) AS n FROM pack_chunks"))[0]?.n, 81);
+      assert.equal(read, 81);
+    } finally {
+      git.remove();
+    }
   });
 
   it("a fetch of large packed blobs reads at most one run of 8 MiB ahead of what it has sent", async () => {

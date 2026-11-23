@@ -1,50 +1,17 @@
 import assert from "node:assert/strict";
-import { type Server, createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { hashObject } from "../src/format/addon.js";
 import { ingestPack } from "../src/format/ingest.js";
-import { gitHttp } from "../src/git-http.js";
 import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, pack } from "./packs.js";
-import { editedVersions, fetchInto, meterOf, newRepo, readsAsGitDoes, text } from "./repos.js";
+import { clonesWhole, editedVersions, fetchInto, meterOf, newRepo, readsAsGitDoes, served, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
-
-async function served(repo: Repository): Promise<{ url: string; server: Server }> {
-  const server = createServer((req, res) => {
-    const parts: Buffer[] = [];
-
-    req.on("data", (c: Buffer) => parts.push(c));
-    req.on("end", () => {
-      const headers = new Headers();
-
-      for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
-
-      const init: RequestInit = req.method === "POST" ? { method: "POST", headers, body: Buffer.concat(parts) } : { method: req.method ?? "GET", headers };
-
-      void gitHttp(repo, new Request(`http://localhost${req.url ?? "/"}`, init), { read: true, write: true }).then(async ({ response }) => {
-        res.writeHead(response.status, Object.fromEntries(response.headers));
-
-        if (response.body) for await (const chunk of response.body) res.write(chunk);
-
-        res.end();
-      });
-    });
-  });
-
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-
-  // SAFETY: a TCP server's address is an AddressInfo once it listens.
-  const { port } = server.address() as AddressInfo;
-
-  return { url: `http://127.0.0.1:${port}/ns/repo.git`, server };
-}
 
 async function storedPacks(sql: Sql): Promise<{ state: string; bytes: Buffer }[]> {
   const packs = await sql.execute<{ id: number; state: string }>("SELECT id, state FROM packs ORDER BY id");
@@ -116,20 +83,6 @@ function deepestChainTo(bases: Map<string, string>, dead: string): number {
   }
 
   return deepest;
-}
-
-async function clonesWhole(repo: Repository, tip: string) {
-  const { url, server } = await served(repo);
-  const clone = new Git();
-
-  try {
-    await clone.runAsync("clone", "-q", "--bare", url, `${clone.dir}/c.git`);
-    await clone.runAsync("-C", `${clone.dir}/c.git`, "fsck", "--full", "--strict", "--no-dangling");
-    assert.equal(await clone.runAsync("-C", `${clone.dir}/c.git`, "rev-parse", "main"), tip);
-  } finally {
-    clone.remove();
-    await new Promise((r) => server.close(r));
-  }
 }
 
 function chains(git: Git, packed: Buffer): Map<string, string> {
