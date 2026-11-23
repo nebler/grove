@@ -49,7 +49,7 @@ case "$CMD" in
     ssh "$HOST" "cd $DIR && mkdir -p .cargo-registry && podman run --rm -e RUSTUP_TOOLCHAIN=1.99.1 -v $DIR:/w -v $DIR/.cargo-registry:/usr/local/cargo/registry -w /w $RUST_IMAGE scripts/build-addon.sh --release"
     ssh "$HOST" "cd $DIR && mkdir -p data && \
       ( [ -d node_modules ] && cmp -s pnpm-lock.yaml .installed || (rm -rf node_modules && podman run --rm -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -v $DIR:/w -w /w $IMAGE sh -c 'corepack enable && pnpm install --frozen-lockfile' >/dev/null && cp pnpm-lock.yaml .installed) ) && \
-      podman rm -f $NAME >/dev/null 2>&1; \
+      podman rm -f --ignore $NAME >/dev/null && \
       podman run -d --name $NAME --memory $MEM $NET -e MALLOC_ARENA_MAX=2 $SQLITE_ENV $ENVFLAG -e GROVE_TEST_HOOKS=$TEST_HOOKS$TEST_LIMITS ${GROVE_ENV:-} -v $DIR:/w -v $DIR/data:/root/.rivetkit -w /w/packages/rivet $IMAGE npx tsx src/server.ts >/dev/null && \
       for i in \$(seq 1 90); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && podman exec $NAME node -e 'fetch(\"http://127.0.0.1:6420/health\").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' 2>/dev/null && break; sleep 1; done; \
       podman logs $NAME 2>/dev/null | grep -q '^grove: git on .*\\.git\$' || { echo \"$NAME did not come up: its log has no start line (scripts/dev.sh logs)\" >&2; exit 1; }; \

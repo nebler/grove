@@ -100,19 +100,24 @@ timed() {
   local m=$1 i=$2 t rc; shift 2
   t=$(now)
   git_op "$@"; rc=$?
+  t=$(ms_since "$t")
   if [ $rc -ne 0 ]; then CHECK=(); rec artifacts "$m failed" "$i" "$rc" exit; return $rc; fi
   if [ "$DRY" = 0 ] && [ ${#CHECK[@]} -gt 0 ] && ! "${CHECK[@]}"; then CHECK=(); rec artifacts "$m, which did not do its work, failed" "$i" 1 exit; return 1; fi
   CHECK=()
-  rec artifacts "$m" "$i" "$(ms_since "$t")" ms
+  rec artifacts "$m" "$i" "$t" ms
 }
 network() {
   local host i
   host=${URL#https://}; host=${host%%/*}
   op 5
   [ "$DRY" = 0 ] || return 0
+  local times
   for i in $(seq 1 5); do
-    curl -s -o /dev/null -w '%{time_connect} %{time_appconnect} %{time_starttransfer}\n' "https://$host/" |
-      awk -v i="$i" '{ printf "network\ttcp connect\t%s\t%d\tms\nnetwork\ttls ready\t%s\t%d\tms\nnetwork\tfirst byte\t%s\t%d\tms\n", i, $1 * 1000, i, $2 * 1000, i, $3 * 1000 }' >> "$OUT/runs.tsv"
+    if times=$(curl -s -o /dev/null -w '%{time_connect} %{time_appconnect} %{time_starttransfer}\n' "https://$host/") && [[ $times =~ ^[0-9.]+\ [0-9.]+\ [0-9.]+$ ]]; then
+      printf '%s\n' "$times" | awk -v i="$i" '{ printf "network\ttcp connect\t%s\t%d\tms\nnetwork\ttls ready\t%s\t%d\tms\nnetwork\tfirst byte\t%s\t%d\tms\n", i, $1 * 1000, i, $2 * 1000, i, $3 * 1000 }' >> "$OUT/runs.tsv"
+    else
+      echo "failed: network probe $i" >> "$OUT/status.txt"
+    fi
   done
 }
 clones() {
@@ -199,16 +204,17 @@ sliced() {
 }
 steps() { if [ -n "$SLICES" ]; then sliced "$1"; else measure; fi; }
 
-plan_file=$(mktemp "${TMPDIR:-/tmp}/artifacts-plan.XXXXXX")
+plan_file=$(mktemp "${TMPDIR:-/tmp}/artifacts-plan.XXXXXX") || { echo "could not make a file for the plan" >&2; exit 1; }
 planned=$( steps "$plan_file" >/dev/null 2>&1; echo "$OPS" )
 rm -f "$plan_file"
+num "$planned" >/dev/null || { echo "could not plan the operations" >&2; exit 1; }
 echo "operations planned: $planned (MAX_OPS=$MAX_OPS)"
 [ "$PLAN_ONLY" = 0 ] || exit 0
 [ "$planned" -le "$MAX_OPS" ] || { echo "stopped before starting: $planned operations planned, over MAX_OPS=$MAX_OPS" >&2; exit 3; }
 
 fresh_dir "$OUT" || exit 2
 umask 077
-W=$(mktemp -d "${TMPDIR:-/tmp}/artifacts-bench.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/artifacts-bench.XXXXXX") || { echo "could not make a work directory" >&2; exit 1; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

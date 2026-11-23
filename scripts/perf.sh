@@ -71,15 +71,15 @@ container() { if [ "$1" = grove ]; then echo "$C"; else echo "$GC"; fi; }
 logline() { "$CLI" logs --since "${2:-60}s" "$C" 2>&1 | grep "msg=\"$1\"" | tail -1; }
 logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 timed() {
-  local s=$1 m=$2 i=$3 t c0 rc; shift 3
+  local s=$1 m=$2 i=$3 t c0 c1 rc; shift 3
   c0=$(cpu_ms "$(container "$s")"); t=$(now)
   limited "$@" >> "$OUT/client.log" 2>&1; rc=$?
-  t=$(ms_since "$t")
+  t=$(ms_since "$t"); c1=$(cpu_ms "$(container "$s")")
   if [ $rc -ne 0 ]; then CHECK=(); rec "$s" "$m failed" "$i" "$rc" exit; return $rc; fi
   if [ ${#CHECK[@]} -gt 0 ] && ! "${CHECK[@]}"; then CHECK=(); rec "$s" "$m, which did not do its work, failed" "$i" 1 exit; return 1; fi
   CHECK=()
   rec "$s" "$m" "$i" "$t" ms
-  rec "$s" "$m, server cpu" "$i" $(( $(cpu_ms "$(container "$s")") - c0 )) ms
+  rec "$s" "$m, server cpu" "$i" "$(delta "$c0" "$c1")" ms
 }
 
 measure_server() {
@@ -164,21 +164,19 @@ measure_server() {
   fi
 
   for i in $(seq 1 "$CONC_RUNS"); do
-    local k t c0 pids=() failed=0
-    git ls-remote "$URL" >/dev/null
+    local c0 res ok
+    git ls-remote "$URL" >/dev/null 2>> "$OUT/client.log" || rec "$s" "ls-remote before the clones at once failed" "$i" 1 exit
     sampler_start "$(container "$s")" "$W/mem"
-    c0=$(cpu_ms "$(container "$s")"); t=$(now)
-    for k in $(seq 1 "$CONC"); do limited git clone -q "$URL" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
-    for k in "${pids[@]}"; do wait "$k"; done
-    t=$(ms_since "$t"); c1=$(cpu_ms "$(container "$s")")
+    c0=$(cpu_ms "$(container "$s")")
+    res=$(CLIENT_LOG="$OUT/client.log" clones_at_once "$W" "$URL" "$TIP" "$CONC"); ok=$?
+    c1=$(cpu_ms "$(container "$s")")
     sampler_stop
-    for k in $(seq 1 "$CONC"); do holds "$W/cc$k" "$TIP" || failed=$((failed + 1)); done
-    if [ $failed = 0 ]; then
-      rec "$s" "$CONC clones at once: total" "$i" "$t" ms
-      rec "$s" "$CONC clones at once, server cpu" "$i" $(( c1 - c0 )) ms
+    if [ $ok = 0 ]; then
+      rec "$s" "$CONC clones at once: total" "$i" "$(printf '%s\n' "$res" | sed -n 's/^ms //p')" ms
+      rec "$s" "$CONC clones at once, server cpu" "$i" "$(delta "$c0" "$c1")" ms
       rec "$s" "$CONC clones at once: container anon peak ($SAMPLED)" "$i" "$(peak_of "$W/mem")" MiB
     else
-      rec "$s" "$CONC clones at once: $failed clones failed" "$i" $failed clones
+      rec "$s" "$CONC clones at once: some clones failed" "$i" "$(printf '%s\n' "$res" | sed -n 's/^failed //p')" clones
     fi
     rm -rf "$W"/cc*
   done
@@ -304,7 +302,7 @@ cmd() {
 host_rss() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { print r " " a }' "/proc/$1/status" 2>/dev/null; }
 sample_engine() { local cg; cg=$(host_cgroup "$C"); while :; do echo "$(host_rss "$HP") $(host_rss "$EPID") $(awk '/^anon / { print int($2 / 1048576) }' "$cg/memory.stat")" >> "$1"; sleep 0.05; done; }
 col_max() { cut -d' ' -f"$2" "$1" | sort -n | tail -1; }
-procs() { echo "grove RSS/anon $(host_rss "$HP" | tr ' ' /) MiB; engine RSS/anon $(host_rss "$EPID" | tr ' ' /) MiB; container anon $(anon_mib "$C") MiB"; }
+procs() { echo "grove RSS/anon $(host_rss "$HP" | tr ' ' /) MiB; engine RSS/anon $(host_rss "$EPID" | tr ' ' /) MiB; container anon $(shown anon_mib "$C") MiB"; }
 mem_step() {
   local label=$1 f=$W/eng sp t; shift
   cmd peak >/dev/null
@@ -313,7 +311,7 @@ mem_step() {
   limited bash -c "$1" >> "$OUT/client.log" 2>&1 || echo "$label: failed" | tee -a "$OUT/memory.txt"
   t=$(ms_since "$t")
   kill "$sp"; wait "$sp" 2>/dev/null
-  { echo "== $label: $t ms (load $(load))"
+  { echo "== $label: $t ms (load $(shown load))"
     echo "grove peak:     $(cmd peak)"
     echo "peaks: grove RSS/anon $(col_max "$f" 1)/$(col_max "$f" 2) MiB; engine RSS/anon $(col_max "$f" 3)/$(col_max "$f" 4) MiB; container anon $(col_max "$f" 5) MiB"
     sleep 5
@@ -364,13 +362,13 @@ case $MODE in
     { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"
       echo "grove: $C ($CLI) on 127.0.0.1:$P, namespace $NS; repository: $SRC ($BRANCH at $(git -C "$SRC" rev-parse --short "$BRANCH"), $(git -C "$SRC" rev-list --count "$BRANCH") commits)"
       echo "runs: SERVERS='$SERVERS' RUNS=$RUNS BIG_RUNS=$BIG_RUNS SLEEP_RUNS=$SLEEP_RUNS CONC=$CONC CONC_RUNS=$CONC_RUNS IDLE=$IDLE"
-      echo "load at start: $(load)"; } | tee "$OUT/notes.txt"
-    ( while :; do echo "$(date +%s) $(load)" >> "$OUT/load.txt"; sleep 10; done ) &
+      echo "load at start: $(shown load)"; } | tee "$OUT/notes.txt"
+    ( while :; do l=$(load) && echo "$(date +%s) $l" >> "$OUT/load.txt"; sleep 10; done ) &
     if [ "$MODE" = profile ]; then profile; exit; fi
     if [ "$MODE" = memory ]; then memory; exit; fi
     if has_server git; then git_up; note "baseline: $("$CLI" exec "$GC" git --version), $("$CLI" exec "$GC" lighttpd -v 2>&1 | head -1)"; fi
     for s in $SERVERS; do measure_server "$s"; done
-    note "load at end: $(load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"
+    note "load at end: $(shown load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"
     table "$OUT" | tee "$OUT/table.md"
     missing
     echo "results: $OUT"

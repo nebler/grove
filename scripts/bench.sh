@@ -87,32 +87,48 @@ source_of() {
 }
 EXPRESS_SRC=$(source_of "${EXPRESS_REPO:-}" express)
 WORKERD_SRC=$(source_of "${WORKERD_REPO:-}" workerd)
-EXPRESS_SIZES=$(sizes "$EXPRESS_SRC" "$EXPRESS_BRANCH" 10 10); EXPRESS_PACK=${EXPRESS_SIZES% *}; EXPRESS_TREE=${EXPRESS_SIZES#* }
-WORKERD_SIZES=$(sizes "$WORKERD_SRC" "$WORKERD_BRANCH" 94 94); WORKERD_PACK=${WORKERD_SIZES% *}; WORKERD_TREE=${WORKERD_SIZES#* }
+measured() {
+  local dir=$1 branch=$2 recorded=$3 v
+  if [ -d "$dir" ]; then
+    v=$(sizes "$dir" "$branch") || { echo "could not measure the size of $dir: git count-objects or ls-tree failed" >&2; return 1; }
+    echo "$v"
+  else
+    echo "$recorded"
+  fi
+}
+EXPRESS_SIZES=$(measured "$EXPRESS_SRC" "$EXPRESS_BRANCH" "10 10") || exit 1
+WORKERD_SIZES=10
+has cloudflare && { WORKERD_SIZES=$(measured "$WORKERD_SRC" "$WORKERD_BRANCH" "94 94") || exit 1; }
 to_fetch=0
-{ [ -n "$EXPRESS_SRC" ] && [ -d "$EXPRESS_SRC" ]; } || to_fetch=$((to_fetch + EXPRESS_PACK))
-has cloudflare && { { [ -n "$WORKERD_SRC" ] && [ -d "$WORKERD_SRC" ]; } || to_fetch=$((to_fetch + WORKERD_PACK)); }
+{ [ -n "$EXPRESS_SRC" ] && [ -d "$EXPRESS_SRC" ]; } || to_fetch=$((to_fetch + ${EXPRESS_SIZES% *}))
+has cloudflare && { { [ -n "$WORKERD_SRC" ] && [ -d "$WORKERD_SRC" ]; } || to_fetch=$((to_fetch + ${WORKERD_SIZES% *})); }
 
-need_here=0; need_grove=0; need_peak=0; need_extra=0; minutes=0
+needs() {
+  local ep=${EXPRESS_SIZES% *} et=${EXPRESS_SIZES#* } wp=${WORKERD_SIZES% *} wt=${WORKERD_SIZES#* }
+  need_here=0; need_grove=0; need_peak=0; need_extra=0; minutes=0
+  has git && plan_part $(( CONC * $(clone_mib "$ep" "$et") )) $(( BIG_RUNS * $(pushed_mib "$ep") )) \
+    "$PEAK_EXPRESS" $(( PEAK_PLAIN_GIT + CONC * ep )) $(( 2 * (BIG_RUNS * 12 + RUNS * 4 + CONC_RUNS * 8) + SLEEP_RUNS * (PERF_IDLE + 2) + 60 ))
+  has sessions && plan_part $(( AT_ONCE * 2 )) $(( SESSIONS * SESSION_KIB / 1024 + 1 )) "$PEAK_SESSIONS" "$AT_ONCE" \
+    $(( SESSIONS * COMMITS * 35 / 100 / AT_ONCE + SESS_IDLE + 60 ))
+  has forks && plan_part $(( 2 * $(clone_mib "$ep" "$et") )) $(( $(pushed_mib "$ep") + FORKS * FORK_KIB / 1024 + 1 )) \
+    "$PEAK_SESSIONS" $(( FORK_AT_ONCE * ep )) $(( FORKS / 20 + FORK_WRITES / FORK_AT_ONCE + 60 ))
+  has cloudflare && plan_part $(( (CF_CONC > 2 ? CF_CONC : 2) * $(clone_mib "$wp" "$wt") )) $(( CF_BIG_RUNS * $(pushed_mib "$wp") )) \
+    "$PEAK_WORKERD" $(( PEAK_PLAIN_GIT + CF_CONC * wp )) \
+    $(( 2 * (CF_BIG_RUNS * 45 + CF_RUNS * 25 + CF_CONC_RUNS * 40) + CF_SLEEP_RUNS * (PERF_IDLE + 10) + 120 ))
+  need_here=$((need_here + $1))
+}
 plan_part() {
   local here=$1 grove=$2 peak=$3 extra=$4 s=$5
   need_grove=$((need_grove + grove)); minutes=$((minutes + (s + 59) / 60))
   [ "$here" -le "$need_here" ] || need_here=$here
   [ "$peak" -le "$need_peak" ] || need_peak=$peak
   [ "$extra" -le "$need_extra" ] || need_extra=$extra
+  return 0
 }
-has git && plan_part $(( CONC * $(clone_mib "$EXPRESS_PACK" "$EXPRESS_TREE") )) $(( BIG_RUNS * $(pushed_mib "$EXPRESS_PACK") )) \
-  "$PEAK_EXPRESS" $(( PEAK_PLAIN_GIT + CONC * EXPRESS_PACK )) $(( 2 * (BIG_RUNS * 12 + RUNS * 4 + CONC_RUNS * 8) + SLEEP_RUNS * (PERF_IDLE + 2) + 60 ))
-has sessions && plan_part $(( AT_ONCE * 2 )) $(( SESSIONS * SESSION_KIB / 1024 + 1 )) "$PEAK_SESSIONS" "$AT_ONCE" \
-  $(( SESSIONS * COMMITS * 35 / 100 / AT_ONCE + SESS_IDLE + 60 ))
-has forks && plan_part $(( 2 * $(clone_mib "$EXPRESS_PACK" "$EXPRESS_TREE") )) $(( $(pushed_mib "$EXPRESS_PACK") + FORKS * FORK_KIB / 1024 + 1 )) \
-  "$PEAK_SESSIONS" $(( FORK_AT_ONCE * EXPRESS_PACK )) $(( FORKS / 20 + FORK_WRITES / FORK_AT_ONCE + 60 ))
-has cloudflare && plan_part $(( (CF_CONC > 2 ? CF_CONC : 2) * $(clone_mib "$WORKERD_PACK" "$WORKERD_TREE") )) $(( CF_BIG_RUNS * $(pushed_mib "$WORKERD_PACK") )) \
-  "$PEAK_WORKERD" $(( PEAK_PLAIN_GIT + CF_CONC * WORKERD_PACK )) \
-  $(( 2 * (CF_BIG_RUNS * 45 + CF_RUNS * 25 + CF_CONC_RUNS * 40) + CF_SLEEP_RUNS * (PERF_IDLE + 10) + 120 ))
-need_here=$((need_here + to_fetch))
+needs "$to_fetch"
 
-limits_line=$("$CLI" logs "$C" 2>&1 | grep '^grove: test limits in effect:' | tail -1)
+log=$("$CLI" logs "$C" 2>&1) || { echo "could not read grove's log ($CLI logs $C)" >&2; exit 1; }
+limits_line=$(printf '%s\n' "$log" | grep '^grove: test limits in effect:' | tail -1)
 limit_of() { echo "$limits_line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 at_least() { local v; v=$(limit_of "$1"); is_count "$v" && [ "$v" -ge "$2" ]; }
 echo "parts:$PARTS"
@@ -126,9 +142,13 @@ echo "it needs, from the sizes of the sources and the peaks measured before (doc
 echo "  grove's container allowed $need_peak MiB, and the machine that much less what the container holds now, plus $need_extra MiB$( [ "$to_fetch" = 0 ] || echo "; $to_fetch MiB of that disk is for the sources")"
 echo "it takes: about $minutes minutes on a 4-vCPU server like docs/benchmarks.md's$( [ "$to_fetch" = 0 ] || echo ", plus fetching the sources"); longer on a laptop"
 problems=
-short=$(room "$(dirname "$OUT")" "$need_here" "$need_grove" "$need_peak" "$need_extra" 2>&1) || problems="$problems\n$short"
+short=$(room "${TMPDIR:-/tmp}" "$need_here" "$need_grove" "$need_peak" "$need_extra" 2>&1) || problems="$problems\n$short"
+free=$(here_free "$(dirname "$OUT")") || free=
+if [ -z "$free" ]; then problems="$problems\n  could not read the free disk for the results in $(existing "$(dirname "$OUT")")"
+elif [ "$free" -lt 10 ]; then problems="$problems\n  10 MiB of disk needed for the results in $(existing "$(dirname "$OUT")"), $free free"; fi
 if [ "$to_fetch" != 0 ] && [ -n "${BENCH_SOURCES:-}" ]; then
-  [ "$(here_free "$BENCH_SOURCES")" -ge "$to_fetch" ] || problems="$problems\n  $to_fetch MiB of disk needed in $BENCH_SOURCES"
+  free=$(here_free "$BENCH_SOURCES") || free=
+  [ -n "$free" ] && [ "$free" -ge "$to_fetch" ] || problems="$problems\n  $to_fetch MiB of disk needed in $BENCH_SOURCES, ${free:-an unreadable amount} free"
 fi
 if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ] && { has git || has cloudflare; }; then
   problems="$problems\n  $C is the main instance; measure another (GROVE_CONTAINER) or set PERF_ON_MAIN=1"
@@ -147,7 +167,7 @@ started=$(now)
 : > "$OUT/status.txt"; : > "$OUT/sources.txt"
 TMP_SOURCES=
 if [ -z "$EXPRESS_SRC" ] || { has cloudflare && [ -z "$WORKERD_SRC" ]; }; then
-  TMP_SOURCES=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench-sources.XXXXXX")
+  TMP_SOURCES=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench-sources.XXXXXX") || { echo "could not make a directory for the sources" | tee -a "$OUT/status.txt" >&2; exit 1; }
   [ -n "$EXPRESS_SRC" ] || EXPRESS_SRC=$TMP_SOURCES/express.git
   [ -n "$WORKERD_SRC" ] || WORKERD_SRC=$TMP_SOURCES/workerd.git
 fi
@@ -192,6 +212,7 @@ summary() {
 }
 on_finish() {
   [ -z "$TMP_SOURCES" ] || rm -rf "$TMP_SOURCES"
+  sed 's/^/cleanup: /' "$W/finish.txt" >> "$OUT/status.txt"
   case $1 in 130|143) echo "interrupted (exit $1)" >> "$OUT/status.txt" ;; esac
   summary > "$OUT/summary.md"
   echo "summary: $OUT/summary.md"
@@ -215,6 +236,13 @@ fetch() {
 }
 fetch express "$EXPRESS_SRC" "$EXPRESS_URL" "$EXPRESS_BRANCH" || { echo "express: could not fetch $EXPRESS_URL ($EXPRESS_BRANCH) into $EXPRESS_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }
 if has cloudflare; then fetch workerd "$WORKERD_SRC" "$WORKERD_URL" "$WORKERD_BRANCH" || { echo "workerd: could not fetch $WORKERD_URL ($WORKERD_BRANCH) into $WORKERD_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }; fi
+if [ "$to_fetch" != 0 ]; then
+  EXPRESS_SIZES=$(measured "$EXPRESS_SRC" "$EXPRESS_BRANCH" -) || { echo "could not measure the size of $EXPRESS_SRC once fetched" | tee -a "$OUT/status.txt" >&2; exit 1; }
+  if has cloudflare; then WORKERD_SIZES=$(measured "$WORKERD_SRC" "$WORKERD_BRANCH" -) || { echo "could not measure the size of $WORKERD_SRC once fetched" | tee -a "$OUT/status.txt" >&2; exit 1; }; fi
+  needs 0
+  short=$(room "${TMPDIR:-/tmp}" "$need_here" "$need_grove" "$need_peak" "$need_extra" 2>&1) ||
+    { printf 'not enough room once the sources were fetched: %s\n' "$(printf '%s\n' "$short" | sed 1d | tr -s '\n ' ' ')" | tee -a "$OUT/status.txt" >&2; exit 1; }
+fi
 
 part_done() {
   local part=$1 rc=$2

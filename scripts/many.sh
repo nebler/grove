@@ -55,14 +55,14 @@ note "  start, no repositories: $(state)"
 have=0
 for step in $STEPS; do
   t=$(now)
-  many create "$NS" r "$have" $((step - have)) 8 | tee "$W/new" | own_created "$NS"
+  many create "$NS" r "$have" $((step - have)) 8 | tee "$W/new" | own_created "$NS" || echo "creates for $step: the command failed" >> "$W/failed"
   awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $3 }' "$W/new" > "$W/cms"
   made=$(wc -l < "$W/cms" | tr -d ' ')
   [ "$made" = $((step - have)) ] || echo "creates: $((step - have - made)) failed" >> "$W/failed"
   note "== $step repositories"
   note "  create $((step - have)): wall $(ms_since "$t") ms, per create p50 $(pct "$W/cms" 50) ms p95 $(pct "$W/cms" 95) ms, failed $((step - have - made))"
   t=$(now); : > "$W/pms"
-  awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $1 }' "$W/new" | xargs -P 8 -L 1 "$HERE/many.sh" _push
+  awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $1 }' "$W/new" | xargs -P 8 -L 1 "$HERE/many.sh" _push || echo "first pushes for $step: xargs exit $?" >> "$W/failed"
   pushed=$(grep -c . "$W/pms")
   [ "$pushed" = "$made" ] || echo "first pushes: $pushed of $made measured" >> "$W/failed"
   note "  first push to each (8 at once): wall $(ms_since "$t") ms, p50 $(pct "$W/pms" 50) ms p95 $(pct "$W/pms" 95) ms, pushed $pushed"
@@ -91,13 +91,13 @@ for n in $LOADS; do
         rm -rf "$W/x$k"
       done ) & pids+=($!)
   done
-  wait "${pids[@]}"
+  for k in "${pids[@]}"; do wait "$k" || echo "a worker with $n active exited $?" >> "$W/failed"; done
   sampler_stop
   peak=$(peak_of "$W/mem")
   [ -n "$peak" ] || echo "missing: container anon peak with $n repositories active" >> "$W/failed"
   cat "$W/lf" >> "$W/failed"
   note "== $n repositories active for $LOAD_S s (push then clone, in a loop)"
-  note "  pushes $(wc -l < "$W/lp" | tr -d ' '): p50 $(pct "$W/lp" 50) ms p95 $(pct "$W/lp" 95) ms; clones $(wc -l < "$W/lc" | tr -d ' '): p50 $(pct "$W/lc" 50) ms p95 $(pct "$W/lc" 95) ms; failed $(wc -l < "$W/lf" | tr -d ' '); container anon peak (100 ms samples) ${peak:-missing} MiB; load $(load)"
+  note "  pushes $(wc -l < "$W/lp" | tr -d ' '): p50 $(pct "$W/lp" 50) ms p95 $(pct "$W/lp" 95) ms; clones $(wc -l < "$W/lc" | tr -d ' '): p50 $(pct "$W/lc" 50) ms p95 $(pct "$W/lc" 95) ms; failed $(wc -l < "$W/lf" | tr -d ' '); container anon peak (100 ms samples) ${peak:-missing} MiB; load $(shown load)"
   rm -rf "$W"/w*
   note "  right after: $(state)"
 done

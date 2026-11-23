@@ -30,20 +30,20 @@ ok() { awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-"' "$@" | wc -l | tr -d 
 for round in $ROUNDS; do
   n=${round%:*}; k=${round#*:}; ns=rate-$RUN_ID-$n-$k
   fresh_namespace "$ns" || exit 2
-  t=$(now); many create "$ns" r 0 "$n" "$k" | tee "$W/out" | own_created "$ns"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
+  t=$(now); many create "$ns" r 0 "$n" "$k" | tee "$W/out" | own_created "$ns" || { echo "round $round: the create command failed"; failed=$((failed + 1)); }; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
   made=$(ok "$W/out"); failed=$((failed + n - made))
   awk '$2 != "-" { print $3 }' "$W/out" > "$W/ms"
   left=$(delete_owned); failed=$((failed + left))
-  echo "1 namespace, $k at once: $made of $n created in $t ms, the client's start included, = $(( made * 1000 / t ))/s; per create p50 $(pct "$W/ms" 50) ms p95 $(pct "$W/ms" 95) ms; load $(load); delete failed $left"
+  echo "1 namespace, $k at once: $made of $n created in $t ms, the client's start included, = $(( made * 1000 / t ))/s; per create p50 $(pct "$W/ms" 50) ms p95 $(pct "$W/ms" 95) ms; load $(shown load); delete failed $left"
 done
 
 pids=()
 for k in $(seq 1 "$NAMESPACES"); do fresh_namespace "rate-$RUN_ID-p$k" || exit 2; done
 t=$(now)
 for k in $(seq 1 "$NAMESPACES"); do many create "rate-$RUN_ID-p$k" r 0 "$PER_NAMESPACE" "$PER_AT_ONCE" | tee "$W/p$k" | own_created "rate-$RUN_ID-p$k" & pids+=($!); done
-wait "${pids[@]}"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
+for k in "${pids[@]}"; do wait "$k" || { echo "parallel creates: a job exited $?"; failed=$((failed + 1)); }; done; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
 made=$(ok "$W"/p*); failed=$((failed + NAMESPACES * PER_NAMESPACE - made))
-echo "$NAMESPACES namespaces, $PER_AT_ONCE at once each: $made of $((NAMESPACES * PER_NAMESPACE)) created in $t ms = $(( made * 1000 / t ))/s; load $(load)"
+echo "$NAMESPACES namespaces, $PER_AT_ONCE at once each: $made of $((NAMESPACES * PER_NAMESPACE)) created in $t ms = $(( made * 1000 / t ))/s; load $(shown load)"
 echo "memory and disk: $(state)"
 left=$(delete_owned); failed=$((failed + left))
 echo "deleted the repositories: $left failed"

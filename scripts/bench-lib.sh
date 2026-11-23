@@ -17,6 +17,7 @@ find_cli() {
 if [ -n "${EPOCHREALTIME:-}" ]; then
   now() { local t=${EPOCHREALTIME//[.,]/}; echo $(( t / 1000 )); }
 else
+  command -v perl >/dev/null || { echo "the benchmark scripts need bash 5 or perl for their clock" >&2; exit 1; }
   now() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 fi
 ms_since() { echo $(( $(now) - $1 )); }
@@ -30,6 +31,17 @@ small_commit() {
 }
 tracks() { [ "$(git -C "$1" rev-parse -q --verify refs/remotes/origin/main)" = "$2" ]; }
 holds() { [ "$(git -C "$1" rev-parse -q --verify HEAD)" = "$2" ]; }
+clones_at_once() {
+  local d=$1 url=$2 tip=$3 n=$4 k t failed=0 pids=() codes=()
+  t=$(now)
+  for k in $(seq 1 "$n"); do limited git clone -q "$url" "$d/cc$k" >> "${CLIENT_LOG:-/dev/null}" 2>&1 & pids+=($!); done
+  for k in $(seq 1 "$n"); do wait "${pids[$((k - 1))]}"; codes+=($?); done
+  t=$(ms_since "$t")
+  for k in $(seq 1 "$n"); do { [ "${codes[$((k - 1))]}" = 0 ] && holds "$d/cc$k" "$tip"; } || failed=$((failed + 1)); done
+  echo "ms $t"
+  echo "failed $failed"
+  [ "$failed" = 0 ]
+}
 serves() { [ "$(git ls-remote "$1" refs/heads/main 2>/dev/null | cut -f1)" = "$2" ]; }
 
 limited() {
@@ -56,9 +68,15 @@ positive() {
 }
 is_count() { case "$1" in ''|*[!0-9]*|0|0?*) return 1 ;; esac; }
 fresh_dir() {
-  if [ -e "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; then echo "$1 exists and is not empty: each run writes a directory of its own" >&2; return 2; fi
-  mkdir -p "$1"
+  local listing
+  if [ -e "$1" ]; then
+    listing=$(ls -A "$1") || { echo "$1 cannot be read" >&2; return 2; }
+    [ -z "$listing" ] || { echo "$1 exists and is not empty: each run writes a directory of its own" >&2; return 2; }
+  fi
+  mkdir -p "$1" || { echo "$1 cannot be made" >&2; return 2; }
 }
+num() { case $1 in ''|*[!0-9]*) return 1 ;; esac; printf '%s\n' "$1"; }
+shown() { "$@" 2>/dev/null || echo unreadable; }
 
 inside() { "$CLI" exec "$1" sh -c "$2"; }
 api() { "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/api.ts "$@" 2>/dev/null | sed '/^level=/d'; }
@@ -70,7 +88,7 @@ fresh_namespace() {
 
 start_work() {
   W=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench.XXXXXX") || exit 1
-  : > "$W/repos"; : > "$W/namespaces"; : > "$W/unlisted"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"
+  : > "$W/repos"; : > "$W/namespaces"; : > "$W/unlisted"; : > "$W/finish.txt"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"
   trap finish EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -138,7 +156,8 @@ sampler_start() {
 }
 peak_of() { sort -n "$1" | tail -1; }
 sampler_stop() {
-  "$CLI" exec "$SAMPLER_C" rm -f "$SAMPLER_MARK"
+  "$CLI" exec "$SAMPLER_C" rm -f "$SAMPLER_MARK" ||
+    { echo "could not stop the memory sampler in $SAMPLER_C; it stops by itself within an hour" >&2; kill "$SAMPLER_PID" 2>/dev/null; }
   wait "$SAMPLER_PID" 2>/dev/null
   awk -v p="$SAMPLER_PID" '$3 != p' "$W/samplers" > "$W/samplers.left"
   mv "$W/samplers.left" "$W/samplers"
@@ -162,70 +181,82 @@ finish() {
   if [ -s "$W/repos" ] || [ -s "$W/namespaces" ]; then
     left=$(delete_owned)
     if [ -s "$W/repos" ]; then
-      echo "could not delete $(grep -c . "$W/repos") repositories this run made: $(awk '{ print $1 "/" $2 }' "$W/repos" | paste -sd ' ' -)" >&2
+      echo "could not delete $(grep -c . "$W/repos") repositories this run made: $(awk '{ print $1 "/" $2 }' "$W/repos" | paste -sd ' ' -)" | tee -a "$W/finish.txt" >&2
     fi
-    [ ! -s "$W/unlisted" ] || echo "could not list what is left in namespaces $(paste -sd ' ' "$W/unlisted"), which this run made" >&2
+    [ ! -s "$W/unlisted" ] || echo "could not list what is left in namespaces $(paste -sd ' ' "$W/unlisted"), which this run made" | tee -a "$W/finish.txt" >&2
     [ "$left" = 0 ] || [ "$status" != 0 ] || status=1
   fi
-  while read -r c; do "$CLI" rm -f "$c" >/dev/null 2>&1 || { echo "could not remove container $c, which this run made: $CLI rm -f $c" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/containers"
-  while read -r c; do "$CLI" rmi -f "$c" >/dev/null 2>&1 || { echo "could not remove image $c, which this run made: $CLI rmi -f $c" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/images"
+  while read -r c; do "$CLI" rm -f "$c" >/dev/null 2>&1 || { echo "could not remove container $c, which this run made: $CLI rm -f $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/containers"
+  while read -r c; do "$CLI" rmi -f "$c" >/dev/null 2>&1 || { echo "could not remove image $c, which this run made: $CLI rmi -f $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/images"
   if declare -F on_finish >/dev/null; then on_finish "$status" || [ "$status" != 0 ] || status=1; fi
   cd / && rm -rf "$W"
   exit "$status"
 }
 
-grove_disk() { inside "$C" 'df -Pk /root/.rivetkit | awk "NR == 2 { print int(\$2 / 1024), int(\$4 / 1024) }"'; }
-here_disk() { df -Pk "$(existing "$1")" | awk 'NR == 2 { print int($2 / 1024), int($4 / 1024) }'; }
 existing() { local d=$1; while [ ! -e "$d" ]; do d=$(dirname "$d"); done; echo "$d"; }
-here_free() { here_disk "$1" | cut -d' ' -f2; }
-mem_available() { inside "$C" 'awk "/^MemAvailable/ { print int(\$2 / 1024) }" /proc/meminfo'; }
-mem_max() { inside "$C" 'm=$(cat /sys/fs/cgroup/memory.max); [ "$m" = max ] && echo max || echo $((m / 1048576))'; }
+df_pair() { local v; v=$(printf '%s\n' "$1" | awk 'NR == 2 { print int($2 / 1024), int($4 / 1024) }'); [[ $v =~ ^[0-9]+\ [0-9]+$ ]] && echo "$v"; }
+grove_disk() { local v; v=$(inside "$C" 'df -Pk /root/.rivetkit') || return 1; df_pair "$v"; }
+here_disk() { local v; v=$(df -Pk "$(existing "$1")") || return 1; df_pair "$v"; }
+here_free() { local v; v=$(here_disk "$1") || return 1; echo "${v#* }"; }
+mem_available() { local v; v=$(inside "$C" 'cat /proc/meminfo') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "MemAvailable:" { print int($2 / 1024) }')"; }
+mem_max() {
+  local v; v=$(inside "$C" 'cat /sys/fs/cgroup/memory.max') || return 1
+  if [ "$v" = max ]; then echo max; else num "$v" >/dev/null && echo $(( v / 1048576 )); fi
+}
 sizes() {
-  local dir=$1 branch=$2 pack=$3 tree=$4
-  if [ -n "$dir" ] && [ -d "$dir" ]; then
-    pack=$(git -C "$dir" count-objects -v | awk '/^(size|size-pack):/ { k += $2 } END { print int(k / 1024) + 1 }')
-    tree=$(git -C "$dir" ls-tree -r -l "$branch" | awk '$4 ~ /^[0-9]+$/ { b += $4 } END { print int(b / 1048576) + 1 }')
-  fi
-  echo "$pack $tree"
+  local dir=$1 branch=$2 objects listing pack tree
+  objects=$(git -C "$dir" count-objects -v) || return 1
+  pack=$(printf '%s\n' "$objects" | awk '$1 == "size:" || $1 == "size-pack:" { k += $2; n++ } END { if (n == 2) print int(k / 1024) + 1 }')
+  listing=$(git -C "$dir" ls-tree -r -l "$branch") || return 1
+  tree=$(printf '%s\n' "$listing" | awk '$4 ~ /^[0-9]+$/ { b += $4 } END { print int(b / 1048576) + 1 }')
+  num "$pack" >/dev/null && num "$tree" >/dev/null && echo "$pack $tree"
 }
 export PEAK_EXPRESS=531 PEAK_WORKERD=970 PEAK_SESSIONS=1091 PEAK_PLAIN_GIT=21 PEAK_MANY=1284 MANY_KIB=2500 SESSION_KIB=373 FORK_KIB=133
 clone_mib() { echo $(( $2 + $1 * 217 / 100 + 1 )); }
 pushed_mib() { echo $(( $1 * (283 + 78) / 100 + 1 )); }
 room() {
-  local dir=$1 here=$2 grove=$3 peak=$4 extra=$5 h g f anon host max problems=
-  h=$(here_disk "$dir"); g=$(grove_disk)
-  [[ $h =~ ^[0-9]+\ [0-9]+$ ]] || { printf "not enough room:\n  could not read the free disk in %s\n" "$(existing "$dir")" >&2; return 1; }
-  [[ $g =~ ^[0-9]+\ [0-9]+$ ]] || { printf "not enough room:\n  could not read the free disk beside grove's data\n" >&2; return 1; }
+  local dir=$1 here=$2 grove=$3 peak=$4 extra=$5 h g f anon avail host max problems=
+  h=$(here_disk "$dir") || { printf "not enough room:\n  could not read the free disk in %s\n" "$(existing "$dir")" >&2; return 1; }
+  g=$(grove_disk) || { printf "not enough room:\n  could not read the free disk beside grove's data\n" >&2; return 1; }
+  anon=$(anon_mib "$C") || { printf "not enough room:\n  could not read the memory grove's container holds\n" >&2; return 1; }
+  avail=$(mem_available) || { printf "not enough room:\n  could not read the memory available on grove's machine\n" >&2; return 1; }
+  max=$(mem_max) || { printf "not enough room:\n  could not read grove's container's memory limit\n" >&2; return 1; }
   if [ "${h% *}" = "${g% *}" ] && [ $(( ${h#* } - ${g#* } )) -le $(( ${h% *} / 100 )) ] && [ $(( ${g#* } - ${h#* } )) -le $(( ${h% *} / 100 )) ]; then
-    f=${h#* }; [ "$f" -ge $((here + grove)) ] || problems="$problems\n  $((here + grove)) MiB of disk needed on the one filesystem here and beside grove's data, $f free"
+    f=${h#* }; [ "$f" -ge $((here + grove)) ] || problems="$problems\n  $((here + grove)) MiB of disk needed on the one filesystem of the work trees and grove's data, $f free"
   else
-    f=${h#* }; [ "${f:-0}" -ge "$here" ] || problems="$problems\n  $here MiB of disk needed in $(existing "$dir"), ${f:-?} free"
-    f=${g#* }; [ "${f:-0}" -ge "$grove" ] || problems="$problems\n  $grove MiB of disk needed beside grove's data, ${f:-?} free"
+    f=${h#* }; [ "${f:-0}" -ge "$here" ] || problems="$problems\n  $here MiB of disk needed for work trees in $(existing "$dir"), $f free"
+    f=${g#* }; [ "${f:-0}" -ge "$grove" ] || problems="$problems\n  $grove MiB of disk needed beside grove's data, $f free"
   fi
-  anon=$(anon_mib "$C"); is_count "$anon" || anon=0
   host=$(( (peak > anon ? peak - anon : 0) + extra ))
-  f=$(mem_available); [ "${f:-0}" -ge "$host" ] || problems="$problems\n  $host MiB of memory needed on grove's machine, ${f:-?} available"
-  max=$(mem_max); [ "$max" = max ] || [ "${max:-0}" -ge "$peak" ] || problems="$problems\n  $peak MiB of memory needed in grove's container at its peak, its limit is ${max:-?}"
+  [ "$avail" -ge "$host" ] || problems="$problems\n  $host MiB of memory needed on grove's machine, $avail available"
+  [ "$max" = max ] || [ "$max" -ge "$peak" ] || problems="$problems\n  $peak MiB of memory needed in grove's container at its peak, its limit is $max"
   [ -z "$problems" ] || { printf "not enough room:%b\n" "$problems" >&2; return 1; }
 }
 
-anon_mib() { inside "$1" 'awk "/^anon / { print int(\$2 / 1048576) }" /sys/fs/cgroup/memory.stat'; }
-cpu_ms() { inside "$1" 'awk "/^usage_usec/ { print int(\$2 / 1000) }" /sys/fs/cgroup/cpu.stat'; }
+anon_mib() { local v; v=$(inside "$1" 'cat /sys/fs/cgroup/memory.stat') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "anon" { print int($2 / 1048576) }')"; }
+cpu_ms() { local v; v=$(inside "$1" 'cat /sys/fs/cgroup/cpu.stat') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "usage_usec" { print int($2 / 1000) }')"; }
 rss_of() {
-  inside "$C" "for p in /proc/[0-9]*; do
+  local v
+  v=$(inside "$C" "for p in /proc/[0-9]*; do
     [ \"\${p#/proc/}\" = \"\$\$\" ] && continue
     case \"\$(tr '\\0' ' ' < \$p/cmdline 2>/dev/null)\" in $1) awk '/^VmRSS/ { print int(\$2 / 1024) }' \$p/status; exit ;; esac
-  done"
+  done") || return 1
+  num "$v"
 }
 grove_rss() { rss_of '*preflight*src/server.ts*'; }
 engine_rss() { rss_of '*rivet-engine*'; }
-data_kib() { inside "$C" 'du -sb /root/.rivetkit | awk "{ print int(\$1 / 1024) }"'; }
-kib_now() { local v; v=$(data_kib); case $v in ''|*[!0-9]*) echo "" ;; *) echo "$v" ;; esac; }
-grown() { local v; v=$(kib_now); if [ -n "$1" ] && [ -n "$v" ]; then echo $(( v - $1 )); fi; }
-load() { inside "$C" 'cut -d" " -f1-3 /proc/loadavg'; }
+data_kib() { local v; v=$(inside "$C" 'du -sb /root/.rivetkit') || return 1; num "$(printf '%s\n' "$v" | awk 'NR == 1 { print int($1 / 1024) }')"; }
+kib_now() { data_kib; }
+grown() { local v; [ -n "$1" ] && v=$(data_kib) && echo $(( v - $1 )); }
+delta() { num "$1" >/dev/null && num "$2" >/dev/null && echo $(( $2 - $1 )); }
+load() { local v; v=$(inside "$C" 'cat /proc/loadavg') || return 1; v=$(printf '%s\n' "$v" | awk 'NF >= 3 { print $1, $2, $3 }'); [ -n "$v" ] && echo "$v"; }
 machine() {
-  inside "$C" 'echo "$(nproc) cpus $(uname -m), $(awk "/^MemTotal/ { print int(\$2 / 1024) }" /proc/meminfo) MiB, container limit $(cat /sys/fs/cgroup/memory.max)"'
+  local v
+  v=$(inside "$C" 'echo "$(nproc) cpus $(uname -m)"; cat /proc/meminfo /sys/fs/cgroup/memory.max') || { echo unreadable; return 0; }
+  echo "$(printf '%s\n' "$v" | awk 'NR == 1 { m = $0 } $1 == "MemTotal:" { t = int($2 / 1024) } END { print m ", " t " MiB" }'), container limit $(shown mem_max) MiB"
 }
 state() {
-  echo "container anon $(anon_mib "$C") MiB, grove process RSS $(grove_rss) MiB, engine process RSS $(engine_rss) MiB, data dir $(k=$(kib_now); echo "${k:+$((k / 1024))}") MiB"
+  local k
+  k=$(data_kib) && k="$((k / 1024)) MiB" || k=unreadable
+  echo "container anon $(shown anon_mib "$C") MiB, grove process RSS $(shown grove_rss) MiB, engine process RSS $(shown engine_rss) MiB, data dir $k"
 }

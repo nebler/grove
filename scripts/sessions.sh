@@ -64,7 +64,7 @@ fi
 find_cli || exit 1
 if [ "$MODE" = churn ]; then room "${TMPDIR:-/tmp}" $((K * 2)) $((N * SESSION_KIB / 1024 + 1)) "$PEAK_SESSIONS" "$K" || exit 1
 else
-  SRC_SIZES=$(sizes "$SRC" "$BRANCH" 10 10)
+  SRC_SIZES=$(sizes "$SRC" "$BRANCH") || { echo "could not measure the size of $SRC: git count-objects or ls-tree failed" >&2; exit 1; }
   room "${TMPDIR:-/tmp}" $((2 * $(clone_mib "${SRC_SIZES% *}" "${SRC_SIZES#* }"))) $(( $(pushed_mib "${SRC_SIZES% *}") + FORKS * FORK_KIB / 1024 + 1 )) \
     "$PEAK_SESSIONS" $((FORK_AT_ONCE * ${SRC_SIZES% *})) || exit 1
 fi
@@ -97,12 +97,12 @@ note "start: $(state)"
 
 if [ "$MODE" = churn ]; then
   note "== session churn: $N sessions, $K at once; each: $COMMITS commits pushed one by one, a fresh clone after every 5th"
-  many create "$NS" r 0 "$N" "$K" | tee "$W/created" | own_created "$NS"
+  many create "$NS" r 0 "$N" "$K" | tee "$W/created" | own_created "$NS" || problem "making the repositories: the command failed"
   ok=$(made repositories "$N" "$W/created")
-  d0=$(kib_now); c0=$(cpu_ms "$C")
+  d0=$(kib_now); c0=$(cpu_ms "$C") || c0=
   sampler_start "$C" "$W/mem"
   t=$(now)
-  created_names repo | xargs -P "$K" -L 1 "$HERE/sessions.sh" _session
+  created_names repo | xargs -P "$K" -L 1 "$HERE/sessions.sh" _session || problem "the session workers failed (xargs exit $?)"
   t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1; sampler_stop; peak=$(peak_of "$W/mem")
   ops=$(( $(wc -l < "$W/push") + $(wc -l < "$W/clone") ))
   failed=$(wc -l < "$W/failed" | tr -d ' ')
@@ -110,7 +110,7 @@ if [ "$MODE" = churn ]; then
   measured "$W/push" $((ok * COMMITS)) "pushes"
   measured "$W/clone" $((ok * (COMMITS / 5))) "clones"
   grew=$(grown "$d0")
-  note "  wall $t ms = $(( ok * 60000 / t )) sessions a minute, $(( ops * 1000 / t )) git operations a second; server cpu $(c1=$(cpu_ms "$C"); [ -n "$c0" ] && [ -n "$c1" ] && echo $(( (c1 - c0) / 1000 )) || echo "?") s; git operations failed $failed"
+  note "  wall $t ms = $(( ok * 60000 / t )) sessions a minute, $(( ops * 1000 / t )) git operations a second; server cpu $(c1=$(cpu_ms "$C") && d=$(delta "$c0" "$c1") && echo $(( d / 1000 )) || echo unreadable) s; git operations failed $failed"
   note "  push: $(pcts "$W/push")"
   note "  clone: $(pcts "$W/clone")"
   note "  container anon peak (100 ms samples) ${peak:-missing} MiB; data dir grew ${grew:-?} KiB"
@@ -130,14 +130,14 @@ if [ "$MODE" = churn ]; then
   fi
 else
   note "== fork fan-out: $BRANCH of $SRC pushed once, forked $FORKS times $K at once, one commit pushed to $FORK_WRITES of the forks $FORK_AT_ONCE at a time"
-  many create "$NS" r 0 1 1 | tee "$W/created" | own_created "$NS"
+  many create "$NS" r 0 1 1 | tee "$W/created" | own_created "$NS" || problem "making the baseline: the command failed"
   [ "$(made repositories 1 "$W/created")" = 1 ] || exit 1
   as_repo "$NS" r0
   s=$(now)
   limited git -C "$SRC" push -q "$(url_of "$NS" r0)" "$BRANCH:refs/heads/main" 2>> "$OUT/client.log" || { problem "the baseline push failed"; exit 1; }
   ms=$(ms_since "$s"); note "  baseline push: $ms ms"; row "baseline push ($(git -C "$SRC" rev-list --count "$BRANCH") commits)" "$ms ms"
   pause 5; d0=$(kib_now); note "  before forks: $(state)"
-  t=$(now); many fork "$NS" f 0 "$FORKS" "$K" r0 | tee "$W/forks" | own_created "$NS" fork; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
+  t=$(now); many fork "$NS" f 0 "$FORKS" "$K" r0 | tee "$W/forks" | own_created "$NS" fork || problem "forking: the command failed"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
   ok=$(made forks "$FORKS" "$W/forks")
   awk '$2 != "-" { print $3 }' "$W/forks" > "$W/fk"; awk '$2 != "-" && $4 != "-" { print $4 }' "$W/forks" > "$W/fks"
   note "  $ok of $FORKS forks in $t ms, $K at once = $(( ok * 1000 / t )) a second"
@@ -151,7 +151,7 @@ else
   note "  after forks: $(state)"
   if limited git clone -q "$(url_of "$NS" r0)" "$W/base" 2>> "$OUT/client.log"; then
     if (cd "$W/base" && echo change > agent.txt && git add agent.txt && git commit -qm agent); then
-      created_names fork | head -n "$FORK_WRITES" | xargs -P "$FORK_AT_ONCE" -L 1 "$HERE/sessions.sh" _fork_push
+      created_names fork | head -n "$FORK_WRITES" | xargs -P "$FORK_AT_ONCE" -L 1 "$HERE/sessions.sh" _fork_push || problem "the fork pushers failed (xargs exit $?)"
     else problem "the commit to push to the forks failed"; fi
   else problem "the clone of the baseline failed"; fi
   writes=$(created_names fork | head -n "$FORK_WRITES" | grep -c .)
