@@ -91,7 +91,8 @@ DR=$R-delta; OUT=$(api $NS create $DR); DT=$(echo "$OUT" | field token)
 git init -q -b main dsrc && (cd dsrc && seq 1 20000 > big.txt && git add -A && git commit -qm v1 && for i in 2 3 4 5; do sed -i "${i}000s/.*/edit $i/" big.txt && git commit -qam v$i; done && git push -q "$(url $DT $DR)" main 2>&1 | tail -1)
 git clone -q "$(url $DT $DR)" dclone 2>&1 | tail -1
 SENT=$(logline "fetch planned"); echo "   server: $SENT"
-check "a file edited 4 times is cloned as deltas, and passes fsck" '[ "$(echo "$SENT" | logfield deltas)" -ge 4 ] && git -C dclone fsck --full --strict >/dev/null 2>&1 && cmp -s dsrc/big.txt dclone/big.txt'
+DELTAS=$(git verify-pack -v dclone/.git/objects/pack/*.idx | awk 'NF == 7' | wc -l | tr -d ' '); echo "   the clone's pack holds $DELTAS deltas"
+check "a file edited 4 times is cloned as deltas, and passes fsck" '[ "$DELTAS" -ge 4 ] && git -C dclone fsck --full --strict >/dev/null 2>&1 && cmp -s dsrc/big.txt dclone/big.txt'
 
 echo "== file API"
 OUT=$(api $NS/$R read main a/b/c/deep.txt)
