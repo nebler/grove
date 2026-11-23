@@ -212,7 +212,10 @@ it is loose or in an older pack. Following bases therefore only goes back, loose
 and no chain loops. `PackReader` (`packs.ts`) resolves a batch of entries: one recursive query
 brings the index rows of their chains of `base_at`, 16 levels an entry a query (`CHAIN_ROWS_PER_ENTRY`,
 so that rows past a base already in the object cache stay few), and one query their bases named by id
-(a loose base's size first, its bytes after, in runs the meter has admitted); then the entries of the
+(a loose base's size first, its bytes after, in runs the meter has admitted). Each index row it keeps
+for a chain, and each base it asks for by id, is charged to the meter first (`CHAIN_ROW_BYTES`, 256
+bytes, about what a row costs in JavaScript), and a query asks for no more rows than the meter has
+left, so a pushed chain of any length is refused before the reader holds it. Then the entries of the
 whole batch are read in one pass in stored order, an entry over 1 MiB on its own past the cache. A
 chunk is read whole into the cache while the cache has room, or when the batch wants more than 8 of
 its entries or 32 KiB of it; otherwise its entries are read with `substr`, so a walk that touches a
@@ -501,7 +504,7 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Fetch reach walk state (`WALK_BYTES`) | 64 MiB |
 | Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
 | Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |
-| Index rows of a delta chain a query (`CHAIN_ROWS_PER_ENTRY`) | 16 an entry asked for |
+| Index rows of a delta chain a query (`CHAIN_ROWS_PER_ENTRY`) | 16 an entry asked for, each charged 256 bytes (`CHAIN_ROW_BYTES`) before it is kept |
 | A chunk read whole rather than in slices (`WHOLE_CHUNK_ENTRIES`, `WHOLE_CHUNK_BYTES`) | more than 8 entries or 32 KiB of it wanted, or room in the chunk cache |
 | Planned objects a fetch's stream sorts into stored order (`SEND_WINDOW_OBJECTS`) | 65,536 |
 | Chunks a clean clone reads a query (`STREAM_READ_CHUNKS`) | 4 (1 MiB) |

@@ -42,6 +42,7 @@ export const DIRECT_READ_CHUNKS = 4;
 export const WHOLE_CHUNK_ENTRIES = 8;
 export const WHOLE_CHUNK_BYTES = CHUNK_BYTES / 8;
 export const CHAIN_ROWS_PER_ENTRY = 16;
+export const CHAIN_ROW_BYTES = 256;
 export const SEND_WINDOW_OBJECTS = 1 << 16;
 export const STREAM_READ_CHUNKS = 4;
 export const LOCATED_INSERT_ROWS = 2000;

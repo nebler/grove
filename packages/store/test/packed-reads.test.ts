@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { LimitError } from "../src/errors.js";
+import { CHAIN_ROW_BYTES } from "../src/limits.js";
 import { hashObject } from "../src/format/addon.js";
 import { type NewChecks } from "../src/format/checked.js";
 import { collectGarbage } from "../src/gc.js";
@@ -10,11 +11,56 @@ import { moveRefs } from "../src/refs.js";
 import { PackReader } from "../src/packs.js";
 import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
-import { entryHead, pack, varint } from "./packs.js";
+import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
 import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
 
+function chainOfAppends(deltas: number) {
+  const entries: Buffer[][] = [blobEntry(Buffer.from("a"))];
+  let data = Buffer.from("a");
+
+  for (let i = 0; i < deltas; i++) {
+    const delta = appendDelta(data.length, Buffer.from("b"));
+    const before = entries.at(-1)?.reduce((n, b) => n + b.length, 0) ?? 0;
+
+    entries.push([entryHead(6, delta.length), ofsBytes(before), deflateSync(delta)]);
+    data = Buffer.concat([data, Buffer.from("b")]);
+  }
+
+  const oid = hashObject("blob", data);
+  const tree = Buffer.concat([Buffer.from("100644 f\0"), Buffer.from(oid, "hex")]);
+  const commit = Buffer.from(`tree ${hashObject("tree", tree)}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nchain\n`);
+
+  entries.push([entryHead(2, tree.length), deflateSync(tree)], [entryHead(1, commit.length), deflateSync(commit)]);
+
+  return { packed: pack(entries), oid, data, commit: hashObject("commit", commit) };
+}
+
 describe("reads of packed objects", () => {
+  it("a read that cannot admit a delta chain's index rows refuses before it holds them: none for no allowance, at most what 64 KiB pays for", async () => {
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    const { packed, oid, data, commit } = chainOfAppends(1000);
+    const git = new Git();
+    let rows = 0;
+
+    try {
+      git.bytes(packed, "index-pack", "--strict", "--stdin");
+    } finally {
+      git.remove();
+    }
+
+    assert.deepEqual((await repo.receive(packed, [{ name: "refs/heads/main", expect: null, to: commit }])).results.map((r) => r.ok), [true]);
+    assert.deepEqual((await dbOf(sql).object(oid))?.data, data);
+
+    const counting = spied(sql, (q, answer) => (rows += q.includes("WITH RECURSIVE chain") ? answer.length : 0));
+
+    await assert.rejects(dbOf(counting, meterOf({ bytes: 0 })).object(oid), LimitError);
+    assert.equal(rows, 0);
+    await assert.rejects(dbOf(counting, meterOf({ bytes: 64 << 10 })).object(oid), LimitError);
+    assert.ok(rows <= (64 << 10) / CHAIN_ROW_BYTES, `${rows} rows`);
+  });
+
   it("a caller can edit a file it was given without changing what the next read gives", async () => {
     const git = new Git();
     const repo = await newRepo();

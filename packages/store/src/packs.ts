@@ -1,4 +1,4 @@
-import { RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, STREAM_READ_CHUNKS } from "./limits.js";
+import { RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import type { ObjectType } from "./format/objects.js";
@@ -487,15 +487,25 @@ export class PackReader {
     if (data.length <= CACHED_OBJECT_BYTES && !k.startsWith("loose:")) this.#cache.objects.put(k, data);
   }
 
-  #chains(from: { pack: number; at: number }[]): Promise<BaseRow[]> {
-    return this.#sql.execute<BaseRow>(`WITH RECURSIVE chain(pack, at) AS (SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j
+  async #chains(from: { pack: number; at: number }[]): Promise<BaseRow[]> {
+    this.#meter.charge("bytes", from.length * CHAIN_ROW_BYTES);
+
+    const most = Math.min(from.length * CHAIN_ROWS_PER_ENTRY, from.length + Math.floor(this.#meter.left("bytes") / CHAIN_ROW_BYTES));
+
+    const rows = await this.#sql.execute<BaseRow>(`WITH RECURSIVE chain(pack, at) AS (SELECT j.value ->> 0, j.value ->> 1 FROM json_each(?) j
         UNION SELECT l.pack, l.base_at FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at WHERE l.base_at IS NOT NULL LIMIT ?)
       SELECT lower(hex(l.oid)) AS oid, l.pack, l.at, l.len, l.size, l.base_at AS baseAt, nullif(lower(hex(l.base)), '') AS base
-      FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at`, JSON.stringify(from.map((a) => [a.pack, a.at])), from.length * CHAIN_ROWS_PER_ENTRY);
+      FROM chain c JOIN located l ON l.pack = c.pack AND l.at = c.at`, JSON.stringify(from.map((a) => [a.pack, a.at])), most);
+
+    this.#meter.charge("bytes", Math.max(0, rows.length - from.length) * CHAIN_ROW_BYTES);
+
+    return rows;
   }
 
   async #basesById(ids: string[]): Promise<Map<string, BaseRow>> {
     if (!ids.length) return new Map();
+
+    this.#meter.charge("bytes", ids.length * CHAIN_ROW_BYTES);
 
     const asked = JSON.stringify(ids);
 
