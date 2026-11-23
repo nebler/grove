@@ -80,7 +80,7 @@ test("the most frequent word comes first", () => {
     },
   },
   {
-    message: "Run the tests with node --test",
+    message: "Add a test script to package.json",
     changes: {
       "package.json": `{\n  "name": "wordfreq",\n  "version": "0.1.0",\n  "type": "module",\n  "main": "src/index.js",\n  "scripts": { "test": "node --test" }\n}\n`,
     },
@@ -104,7 +104,7 @@ const CLI: Step[] = [
   { message: "Read standard input when no file is given", changes: { "bin/wordfreq.js": BIN } },
   {
     message: "Document the command",
-    changes: { "README.md": `${README}\nFrom a shell, the ten most frequent words of a file:\n\n\`\`\`sh\nwordfreq book.txt\n\`\`\`\n` },
+    changes: { "README.md": `${README}\nFrom a shell, the ten most frequent words of a file, or of standard input:\n\n\`\`\`sh\nnode bin/wordfreq.js book.txt\n\`\`\`\n` },
   },
 ];
 
