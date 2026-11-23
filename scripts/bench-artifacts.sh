@@ -41,9 +41,13 @@ rec() {
 }
 hidden() { sed -e 's/"token": *"[^"]*"/"token":"-"/g' -e 's/"plaintext": *"[^"]*"/"plaintext":"-"/g'; }
 cf() {
-  local m=$1 p=$2; shift 2
-  if [ "$DRY" = 1 ]; then echo '{"remote":"https://dry.invalid/r.git","plaintext":"dry"}'; return 0; fi
-  curl -sS --max-time 120 -X "$m" -H @"$W/auth" -H 'Content-Type: application/json' "$API$p" "$@"
+  local m=$1 p=$2 code; shift 2
+  if [ "$DRY" = 1 ]; then echo '{"success":true,"remote":"https://dry.invalid/r.git","plaintext":"dry"}'; return 0; fi
+  : > "$W/body"
+  code=$(curl -sS --max-time 120 -o "$W/body" -w '%{http_code}' -X "$m" -H @"$W/auth" -H 'Content-Type: application/json' "$API$p" "$@" 2>> "$W/curl.err") || code=000
+  cat "$W/body"
+  case $code in 2??) ;; *) return 1 ;; esac
+  grep -q '"success": *true' "$W/body"
 }
 op() {
   OPS=$((OPS + $1))
@@ -51,29 +55,44 @@ op() {
 }
 as_repo_token() { export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $1"; }
 forget() { LIVE=$(echo "$LIVE" | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' '); }
+LEFT=
 cleanup() {
-  local status=$? r
-  trap - EXIT INT TERM
-  for p in $(jobs -p); do kill "$p" 2>/dev/null; done
+  local status=$? r p c
+  trap - EXIT
+  trap '' INT TERM
+  for p in $(jobs -p); do
+    for c in $(frozen_tree "$p"); do kill "$c" 2>/dev/null; kill -CONT "$c" 2>/dev/null; done
+  done
   wait 2>/dev/null
-  for r in $LIVE; do cf DELETE "/$NS/repos/$r" >/dev/null 2>&1 || status=1; done
+  for r in $LIVE; do rmrepo "$r"; done
+  if [ -n "$LEFT" ]; then
+    { echo "could not delete $(echo "$LEFT" | wc -w | tr -d ' ') repositories on Cloudflare Artifacts; they cost money until deleted:"
+      for r in $LEFT; do echo "  curl -X DELETE -H \"Authorization: Bearer \$(cat $CF_TOKEN_FILE)\" $API/$NS/repos/$r"; done; } | tee -a "$OUT/notes.txt" >&2
+    [ "$status" != 0 ] || status=1
+  fi
   [ "$DRY" = 1 ] || echo "operations counted, the deletes reserved for every repository made included: $OPS" | tee -a "$OUT/notes.txt"
   [ -z "$W" ] || { cd / && rm -rf "$W"; }
   exit "$status"
 }
 
 mk() {
-  local out token
+  local out token ok
   op 3
-  out=$(cf POST "/$NS/repos" --data "{\"name\":\"$1\"}")
+  out=$(cf POST "/$NS/repos" --data "{\"name\":\"$1\"}"); ok=$?
   URL=$(echo "$out" | field remote)
-  [ -n "$URL" ] || { echo "create $1 failed: $(echo "$out" | hidden)" >&2; return 1; }
-  LIVE="$LIVE $1"
+  [ -z "$URL" ] || LIVE="$LIVE $1"
+  [ "$ok" = 0 ] && [ -n "$URL" ] || { echo "create $1 failed: $(echo "$out" | hidden)" >&2; return 1; }
   token=$(cf POST "/$NS/tokens" --data "{\"repo\":\"$1\",\"scope\":\"write\",\"ttl\":7200}" | field plaintext)
   [ -n "$token" ] || { echo "no token for $1" >&2; return 1; }
   as_repo_token "$token"
 }
-rmrepo() { cf DELETE "/$NS/repos/$1" >/dev/null; forget "$1"; }
+rmrepo() {
+  forget "$1"
+  [ "$DRY" = 0 ] || return 0
+  cf DELETE "/$NS/repos/$1" > "$W/deleted" && return 0
+  LEFT="$LEFT $1"
+  echo "failed: delete of $1: $(hidden < "$W/deleted" | head -c 300)" >> "$OUT/status.txt"
+}
 git_op() { op 1; [ "$DRY" = 1 ] || limited "$@" >> "$OUT/client.log" 2>&1; }
 timed() {
   local m=$1 i=$2 t rc; shift 2
@@ -101,12 +120,15 @@ clones() {
   done
 }
 forks() {
-  local i t f out
+  local i t f out ok ms
   for i in $(seq 1 "$RUNS"); do
     f=fork-$i-$RANDOM
-    op 2; t=$(now); out=$(cf POST "/$NS/repos/$1/fork" --data "{\"name\":\"$f\"}")
-    if echo "$out" | grep -q '"remote"'; then LIVE="$LIVE $f"; rec artifacts "fork (api call, wall)" "$i" "$(ms_since "$t")" ms; rmrepo "$f"
+    op 2; t=$(now); out=$(cf POST "/$NS/repos/$1/fork" --data "{\"name\":\"$f\"}"); ok=$?
+    ms=$(ms_since "$t")
+    if echo "$out" | grep -q '"remote"'; then LIVE="$LIVE $f"; fi
+    if [ "$ok" = 0 ] && echo "$out" | grep -q '"remote"'; then rec artifacts "fork (api call, wall)" "$i" "$ms" ms
     else rec artifacts "fork failed" "$i" 1 exit; echo "$out" | hidden >> "$OUT/client.log"; fi
+    case " $LIVE " in *" $f "*) rmrepo "$f" ;; esac
   done
 }
 at_once() {
