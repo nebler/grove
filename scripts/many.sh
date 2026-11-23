@@ -12,7 +12,7 @@ case "${1:-}" in
   _push) ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 
 if [ "${1:-}" = _push ]; then
@@ -43,13 +43,15 @@ note() { echo "$*" | tee -a "$OUT/report.txt"; }
 pick() { awk -v k="$1" -v n="$2" 'BEGIN { srand(); while (c < k && c < n) { r = int(rand() * n); if (!(r in s)) { s[r] = 1; c++; print r } } }'; }
 timed_clone() { local s; s=$(now); ( as_repo "$NS" "r$1"; limited git clone -q "$(url_of "$NS" "r$1")" "$W/c" 2>> "$OUT/client.log" ) && ms_since "$s" >> "$2" || echo "r$1 clone" >> "$W/failed"; rm -rf "$W/c"; }
 
-git init -q -b main "$W/small"
-( cd "$W/small" && for c in $(seq 1 20); do
-    for f in $(seq 1 10); do mkdir -p "d$((f % 5))"; head -c 2048 /dev/urandom | base64 > "d$((f % 5))/f$c-$f.txt"; done
-    git add -A && git commit -qm "c$c"
-  done )
+( git init -q -b main "$W/small" && cd "$W/small" || exit 1
+  for c in $(seq 1 20); do
+    for f in $(seq 1 10); do
+      mkdir -p "d$((f % 5))" && head -c 2048 /dev/urandom | base64 > "d$((f % 5))/f$c-$f.txt" || exit 1
+    done
+    git add -A && git commit -qm "c$c" || exit 1
+  done ) || { echo "could not build the small repository to push" >&2; exit 1; }
 { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"; } > "$OUT/notes.txt"
-note "small repository: $(git -C "$W/small" count-objects -v | tr '\n' ' ')"
+note "small repository: $(shown git -C "$W/small" count-objects -v | tr '\n' ' ')"
 note "  start, no repositories: $(state)"
 
 have=0

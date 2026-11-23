@@ -430,6 +430,14 @@ exec ${real} "$@"
       assert.equal((await run("bench-artifacts.sh", [], env("art-out-2", { MAX_OPS: "86" }))).calls.length, 0);
     });
 
+    it("more slices than first-parent commits stop the sliced run before any push, so no empty commit is ever pushed as a delete", async () => {
+      const { status, calls } = await run("bench-artifacts.sh", [], env("art-slices", { SLICES: "2", RUNS: "1", CONC: "1" }));
+
+      assert.equal(status, 1);
+      assert.deepEqual(calls.filter((c) => c.includes(" push ")), []);
+      assert.match(readFileSync(join(dir, "art-slices", "status.txt"), "utf8"), /^failed: master has 1 first-parent commits, fewer than SLICES=2$/m);
+    });
+
     it("a network probe that fails is a failure, not a figure", async () => {
       const { status } = await run("bench-artifacts.sh", [], env("art-probe", { FAKE_PROBE_FAILS: "1" }));
 

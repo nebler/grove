@@ -11,7 +11,7 @@ case "${1:-}" in
     echo "clean removes GIT_CONTAINER and the image whatever made them"
     exit 0 ;;
 esac
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 GC=${GIT_CONTAINER:-grove-perf-git}
 GP=${GIT_PORT:-8794}
@@ -67,6 +67,7 @@ rmrepo() {
     git) "$CLI" exec "$GC" rm -rf "/srv/git/$2.git" ;;
   esac
 }
+git_mib() { local v; v=$("$CLI" exec "$GC" du -sb "/srv/git/$1.git") || return 1; num "$(printf '%s\n' "$v" | awk 'NR == 1 { print int($1 / 1048576) }')"; }
 container() { if [ "$1" = grove ]; then echo "$C"; else echo "$GC"; fi; }
 logline() { "$CLI" logs --since "${2:-60}s" "$C" 2>&1 | grep "msg=\"$1\"" | tail -1; }
 logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
@@ -84,7 +85,7 @@ timed() {
 
 measure_server() {
   local s=$1 i main='' rc c1 TIP=''
-  SRC_TIP=$(git -C "$SRC" rev-parse "$BRANCH^{commit}")
+  SRC_TIP=$(git -C "$SRC" rev-parse "$BRANCH^{commit}") || { echo "failed: reading $BRANCH's tip in $SRC" | tee -a "$OUT/status.txt"; return; }
   echo "== $s"
   for i in $(seq 1 "$BIG_RUNS"); do
     local d0='' g name=express-$i
@@ -103,7 +104,7 @@ measure_server() {
       g=$(grown "$d0"); rec grove "disk: data dir growth" "$i" "${g:+$(( g / 1024 ))}" MiB
     else
       sleep 5
-      rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sb "/srv/git/$name.git" | awk '{ print int($1 / 1048576) }')" MiB
+      rec git "disk: repository as pushed" "$i" "$(git_mib "$name")" MiB
     fi
     rec "$s" "5 s after a push: container anon" "$i" "$(anon_mib "$(container "$s")")" MiB
     if [ -z "$main" ]; then main=$name; else rmrepo "$s" "$name"; fi
@@ -120,7 +121,7 @@ measure_server() {
       CHECK=(holds "$W/c" "$TIP"); timed git "clone, before git gc" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
     done
     "$CLI" exec "$GC" git -C "/srv/git/$main.git" gc -q
-    rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sb "/srv/git/$main.git" | awk '{ print int($1 / 1048576) }')" MiB
+    rec git "disk: repository after git gc" 1 "$(git_mib "$main")" MiB
   fi
 
   for i in $(seq 1 "$RUNS"); do timed "$s" "ls-remote" "$i" git ls-remote "$URL"; done
@@ -369,7 +370,7 @@ case $MODE in
     if has_server git; then git_up; note "baseline: $("$CLI" exec "$GC" git --version), $("$CLI" exec "$GC" lighttpd -v 2>&1 | head -1)"; fi
     for s in $SERVERS; do measure_server "$s"; done
     note "load at end: $(shown load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"
-    table "$OUT" | tee "$OUT/table.md"
+    table "$OUT" | tee "$OUT/table.md" || echo "failed: writing $OUT/table.md" >> "$OUT/status.txt"
     missing
     echo "results: $OUT"
     if [ -s "$OUT/status.txt" ]; then cat "$OUT/status.txt" >&2; exit 1; fi ;;

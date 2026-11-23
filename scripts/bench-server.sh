@@ -19,7 +19,7 @@ if [ "$GROVE_CONTAINER" = grove ] || [ "$GROVE_DIR" = /root/grove ]; then
   exit 2
 fi
 case $GROVE_PORT in ''|*[!0-9]*) echo "$USAGE: GROVE_PORT is a port number" >&2; exit 2 ;; esac
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 export GROVE_HOST GROVE_CONTAINER GROVE_DIR GROVE_PORT
 plan=0
 for a in "$@"; do [ "$a" != --plan ] || plan=1; done

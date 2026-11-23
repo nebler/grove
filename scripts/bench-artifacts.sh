@@ -20,7 +20,7 @@ case "${1:-}" in
   "") ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 SRC=${PERF_REPO:-}; BRANCH=${PERF_BRANCH:-master}
 RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-5}; CONC=${CONC:-10}; CONC_RUNS=${CONC_RUNS:-3}; MAX_OPS=${MAX_OPS:-300}; SLICES=${SLICES:-}
@@ -72,7 +72,7 @@ cleanup() {
     [ "$status" != 0 ] || status=1
   fi
   [ "$DRY" = 1 ] || echo "operations counted, the deletes reserved for every repository made included: $OPS" | tee -a "$OUT/notes.txt"
-  [ -z "$W" ] || { cd / && rm -rf "$W"; }
+  if [ -n "$W" ] && ! { cd / && rm -rf "$W"; }; then echo "could not remove $W, which holds the API token's header: remove it" >&2; status=1; fi
   exit "$status"
 }
 
@@ -148,8 +148,9 @@ at_once() {
     pids=(); failed=0; t=$(now)
     for k in $(seq 1 "$CONC"); do limited git clone -q "$URL" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
     for k in "${pids[@]}"; do wait "$k" || failed=$((failed + 1)); done
-    rec artifacts "$CONC clones at once: total" "$i" "$(ms_since "$t")" ms
-    [ $failed = 0 ] || rec artifacts "$CONC clones at once: $failed clones failed" "$i" $failed clones
+    t=$(ms_since "$t")
+    if [ $failed = 0 ]; then rec artifacts "$CONC clones at once: total" "$i" "$t" ms
+    else rec artifacts "$CONC clones at once: some clones failed" "$i" $failed clones; fi
     rm -rf "$W"/cc*
   done
 }
@@ -189,9 +190,12 @@ measure() {
 sliced() {
   local name=sliced-$RANDOM n k c t0 total=0
   mk "$name" || { rec artifacts "create failed" 1 1 exit; return 1; }
-  git -C "$SRC" rev-list --first-parent --reverse "$BRANCH" > "$1"; n=$(wc -l < "$1")
+  git -C "$SRC" rev-list --first-parent --reverse "$BRANCH" > "$1" || { echo "failed: reading $BRANCH's history" >> "$OUT/status.txt"; rmrepo "$name"; return 1; }
+  n=$(grep -c . "$1")
+  [ "$n" -ge "$SLICES" ] || { echo "failed: $BRANCH has $n first-parent commits, fewer than SLICES=$SLICES" >> "$OUT/status.txt"; rmrepo "$name"; return 1; }
   for k in $(seq 1 "$SLICES"); do
     c=$(sed -n "$((n * k / SLICES))p" "$1")
+    [[ $c =~ ^[0-9a-f]{40}$ ]] || { echo "failed: slice $k of $BRANCH's history" >> "$OUT/status.txt"; rmrepo "$name"; return 1; }
     t0=$(now)
     timed "push, slice of history" "$k" git -C "$SRC" push -q "$URL" "$c:refs/heads/main" || { rmrepo "$name"; return 1; }
     total=$((total + $(ms_since "$t0")))
@@ -218,7 +222,9 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/artifacts-bench.XXXXXX") || { echo "could not mak
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < "$CF_TOKEN_FILE")" > "$W/auth"
+api_token=$(tr -d '\r\n' < "$CF_TOKEN_FILE") && [ -n "$api_token" ] || { echo "$CF_TOKEN_FILE holds no token" >&2; exit 2; }
+printf 'Authorization: Bearer %s\n' "$api_token" > "$W/auth" || { echo "could not write the API token's header" >&2; exit 1; }
+unset api_token
 DRY=0; OPS=0
 : > "$OUT/status.txt"
 { echo "date: $(date -u +%FT%TZ)"; echo "client: $(uname -sm), $(git --version)"
@@ -229,6 +235,6 @@ sort -t$'\t' -k1,1 -k2,2 -k4,4g "$OUT/runs.tsv" | awk -F'\t' '
   function flush() { if (key != "") printf "| %s | %s | %s %s |\n", key, n, (n % 2 ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2), u; n = 0 }
   BEGIN { print "| metric | runs | median |"; print "|---|---|---|" }
   { k = $1 ": " $2; if (k != key) { flush(); key = k }; v[++n] = $4; u = $5 }
-  END { flush() }' | tee "$OUT/table.md"
+  END { flush() }' | tee "$OUT/table.md" || echo "failed: writing $OUT/table.md" >> "$OUT/status.txt"
 echo "results: $OUT"
 [ ! -s "$OUT/status.txt" ] || { cat "$OUT/status.txt" >&2; exit 1; }

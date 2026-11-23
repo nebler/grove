@@ -12,7 +12,7 @@ case "${1:-}" in
   churn|forks|_session|_fork_push) ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 
 running() { [ -f "$W/repos" ]; }
@@ -23,7 +23,7 @@ session() {
   if ! { git init -q -b main "$d" && cd "$d"; }; then echo "$name init" >> "$W/failed"; return; fi
   for c in $(seq 1 "$COMMITS"); do
     running || return 0
-    head -c $((RANDOM % 4000 + 500)) /dev/urandom | base64 > "file$((c % 6)).txt"
+    if ! head -c $((RANDOM % 4000 + 500)) /dev/urandom | base64 > "file$((c % 6)).txt"; then echo "$name write $c" >> "$W/failed"; continue; fi
     if ! { git add -A && git commit -qm "step $c"; }; then echo "$name commit $c" >> "$W/failed"; continue; fi
     s=$(now)
     if limited git push -q "$url" HEAD:main 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/push"; else echo "$name push $c" >> "$W/failed"; fi
@@ -118,7 +118,7 @@ if [ "$MODE" = churn ]; then
   figure "a session's small push, p50 / p99" "$(pct "$W/push" 50)" "$(pct "$W/push" 50) / $(pct "$W/push" 99) ms"
   figure "a session's clone, p50 / p99" "$(pct "$W/clone" 50)" "$(pct "$W/clone" 50) / $(pct "$W/clone" 99) ms"
   figure "container anon peak (100 ms samples)" "$peak" "$peak MiB"
-  figure "disk a session (the data dir's growth)" "$grew" "$(( ${grew:-0} / N )) KiB"
+  figure "disk a session (the data dir's growth)" "$grew" "$([ -z "$grew" ] || echo "$(( grew / N )) KiB")"
   note "  right after: $(state)"; pause "$IDLE"; note "  after $IDLE s idle: $(state)"
   r=$(pick_name repo 7)
   if [ -z "$r" ]; then problem "missing: clone of a session idle for $IDLE s, no session was made"
@@ -135,7 +135,7 @@ else
   as_repo "$NS" r0
   s=$(now)
   limited git -C "$SRC" push -q "$(url_of "$NS" r0)" "$BRANCH:refs/heads/main" 2>> "$OUT/client.log" || { problem "the baseline push failed"; exit 1; }
-  ms=$(ms_since "$s"); note "  baseline push: $ms ms"; row "baseline push ($(git -C "$SRC" rev-list --count "$BRANCH") commits)" "$ms ms"
+  ms=$(ms_since "$s"); note "  baseline push: $ms ms"; row "baseline push ($(shown git -C "$SRC" rev-list --count "$BRANCH") commits)" "$ms ms"
   pause 5; d0=$(kib_now); note "  before forks: $(state)"
   t=$(now); many fork "$NS" f 0 "$FORKS" "$K" r0 | tee "$W/forks" | own_created "$NS" fork || problem "forking: the command failed"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
   ok=$(made forks "$FORKS" "$W/forks")
@@ -147,7 +147,7 @@ else
   row "forks, $K at once, the client's start included" "$ok of $FORKS in $t ms = $(( ok * 1000 / t )) a second"
   figure "a fork's call, $K at once: p50 / slowest" "$(pct "$W/fk" 50)" "$(pct "$W/fk" 50) / $(pct "$W/fk" 100) ms"
   figure "a fork, the server's own time: p50" "$(pct "$W/fks" 50)" "$(pct "$W/fks" 50) ms"
-  figure "disk a fork (the data dir's growth)" "$grew" "$(( ${grew:-0} / FORKS )) KiB"
+  figure "disk a fork (the data dir's growth)" "$grew" "$([ -z "$grew" ] || echo "$(( grew / FORKS )) KiB")"
   note "  after forks: $(state)"
   if limited git clone -q "$(url_of "$NS" r0)" "$W/base" 2>> "$OUT/client.log"; then
     if (cd "$W/base" && echo change > agent.txt && git add agent.txt && git commit -qm agent); then

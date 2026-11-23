@@ -189,7 +189,7 @@ finish() {
   while read -r c; do "$CLI" rm -f "$c" >/dev/null 2>&1 || { echo "could not remove container $c, which this run made: $CLI rm -f $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/containers"
   while read -r c; do "$CLI" rmi -f "$c" >/dev/null 2>&1 || { echo "could not remove image $c, which this run made: $CLI rmi -f $c" | tee -a "$W/finish.txt" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/images"
   if declare -F on_finish >/dev/null; then on_finish "$status" || [ "$status" != 0 ] || status=1; fi
-  cd / && rm -rf "$W"
+  if ! { cd / && rm -rf "$W"; }; then echo "could not remove $W, which holds this run's repository tokens: remove it" >&2; [ "$status" != 0 ] || status=1; fi
   exit "$status"
 }
 
@@ -224,8 +224,8 @@ room() {
   if [ "${h% *}" = "${g% *}" ] && [ $(( ${h#* } - ${g#* } )) -le $(( ${h% *} / 100 )) ] && [ $(( ${g#* } - ${h#* } )) -le $(( ${h% *} / 100 )) ]; then
     f=${h#* }; [ "$f" -ge $((here + grove)) ] || problems="$problems\n  $((here + grove)) MiB of disk needed on the one filesystem of the work trees and grove's data, $f free"
   else
-    f=${h#* }; [ "${f:-0}" -ge "$here" ] || problems="$problems\n  $here MiB of disk needed for work trees in $(existing "$dir"), $f free"
-    f=${g#* }; [ "${f:-0}" -ge "$grove" ] || problems="$problems\n  $grove MiB of disk needed beside grove's data, $f free"
+    f=${h#* }; [ "$f" -ge "$here" ] || problems="$problems\n  $here MiB of disk needed for work trees in $(existing "$dir"), $f free"
+    f=${g#* }; [ "$f" -ge "$grove" ] || problems="$problems\n  $grove MiB of disk needed beside grove's data, $f free"
   fi
   host=$(( (peak > anon ? peak - anon : 0) + extra ))
   [ "$avail" -ge "$host" ] || problems="$problems\n  $host MiB of memory needed on grove's machine, $avail available"

@@ -11,7 +11,7 @@ case "${1:-}" in
   "") ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 ROUNDS=${ROUNDS:-"300:1 500:8 1000:32 1000:128"}; NAMESPACES=${NAMESPACES:-4}; PER_NAMESPACE=${PER_NAMESPACE:-500}; PER_AT_ONCE=${PER_AT_ONCE:-32}
 positive NAMESPACES PER_NAMESPACE PER_AT_ONCE || exit 2

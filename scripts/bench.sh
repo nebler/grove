@@ -28,7 +28,7 @@ help() {
 COMMAND=
 for v in $TUNABLES; do [ -z "${!v+set}" ] || COMMAND="$COMMAND $v=${!v}"; done
 USER_IDLE=${IDLE:-}; USER_OP_TIMEOUT=${OP_TIMEOUT:-}
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 
 PLAN=0; PARTS=
@@ -97,7 +97,7 @@ measured() {
   fi
 }
 EXPRESS_SIZES=$(measured "$EXPRESS_SRC" "$EXPRESS_BRANCH" "10 10") || exit 1
-WORKERD_SIZES=10
+WORKERD_SIZES=
 has cloudflare && { WORKERD_SIZES=$(measured "$WORKERD_SRC" "$WORKERD_BRANCH" "94 94") || exit 1; }
 to_fetch=0
 { [ -n "$EXPRESS_SRC" ] && [ -d "$EXPRESS_SRC" ]; } || to_fetch=$((to_fetch + ${EXPRESS_SIZES% *}))
@@ -232,7 +232,10 @@ fetch() {
   local name=$1 dir=$2 url=$3 branch=$4
   if [ ! -d "$dir" ]; then mkdir -p "$(dirname "$dir")" && limited git clone -q --bare --single-branch -b "$branch" "$url" "$dir" 2>> "$OUT/fetch.log" || return 1; fi
   git -C "$dir" rev-parse -q --verify "$branch^{commit}" >/dev/null 2>&1 || return 1
-  echo "$name: $dir, $branch at $(git -C "$dir" rev-parse --short "$branch"), $(git -C "$dir" rev-list --count "$branch") commits, $(git -C "$dir" rev-list --objects "$branch" | wc -l | tr -d ' ') objects reachable, packs $(git -C "$dir" count-objects -vH | sed -n 's/^size-pack: //p')" | tee -a "$OUT/sources.txt"
+  local tip commits objects pack
+  tip=$(git -C "$dir" rev-parse --short "$branch") && commits=$(git -C "$dir" rev-list --count "$branch") &&
+    objects=$(git -C "$dir" rev-list --objects "$branch") && pack=$(git -C "$dir" count-objects -vH) || return 1
+  echo "$name: $dir, $branch at $tip, $commits commits, $(printf '%s\n' "$objects" | grep -c .) objects reachable, packs $(printf '%s\n' "$pack" | sed -n 's/^size-pack: //p')" | tee -a "$OUT/sources.txt"
 }
 fetch express "$EXPRESS_SRC" "$EXPRESS_URL" "$EXPRESS_BRANCH" || { echo "express: could not fetch $EXPRESS_URL ($EXPRESS_BRANCH) into $EXPRESS_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }
 if has cloudflare; then fetch workerd "$WORKERD_SRC" "$WORKERD_URL" "$WORKERD_BRANCH" || { echo "workerd: could not fetch $WORKERD_URL ($WORKERD_BRANCH) into $WORKERD_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }; fi
