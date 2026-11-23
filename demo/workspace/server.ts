@@ -8,15 +8,37 @@ import { type Action, DemoError, type Sent, Session, actorsOf } from "./session.
 
 class BadRequest extends Error {}
 
-const PORT = Number(process.env.DEMO_PORT ?? 8790);
-const STEP_MS = Number(process.env.STEP_MS ?? 2500);
+function wholeNumber(name: string, fallback: number): number {
+  const value = process.env[name] ?? String(fallback);
+
+  if (!/^\d{1,9}$/.test(value)) {
+    console.error(`${name} must be a whole number, got ${JSON.stringify(value)}`);
+    process.exit(1);
+  }
+
+  return Number(value);
+}
+
+const PORT = wholeNumber("DEMO_PORT", 8790);
+const STEP_MS = wholeNumber("STEP_MS", 2500);
 const PAGE = readFileSync(join(import.meta.dirname, "page.html"));
 
 const grove = await startGrove(process.env.RIVET_ENDPOINT || undefined, 8787, "127.0.0.1");
 const client = createClient<Registry>(grove.engine);
 const session = new Session(actorsOf(client), STEP_MS);
+let stopping: Promise<void> | null = null;
 
-await session.start();
+function stop(): Promise<void> {
+  stopping ??= (async () => {
+    server.closeAllConnections();
+    server.close();
+    await session.close();
+    await client.dispose();
+    await grove.close();
+  })().catch((e: Error) => console.error(`workspace demo: stopping failed: ${e.message}`));
+
+  return stopping;
+}
 
 function sentOf(url: URL): Sent {
   const version = url.searchParams.get("version") ?? "";
@@ -62,14 +84,16 @@ const server = createServer((req, res) => {
   );
 });
 
-async function stop() {
-  server.closeAllConnections();
-  server.close();
-  await session.close();
-  await client.dispose();
-  await grove.close();
+async function failed(what: string, e: Error): Promise<never> {
+  console.error(`workspace demo: ${what}: ${e.message}`);
+  await stop();
+  process.exit(1);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => void stop());
+
+await session.start().catch((e: Error) => failed("the session did not start", e));
+
+server.once("error", (e) => void failed(`port ${PORT}`, e));
 
 server.listen(PORT, "127.0.0.1", () => console.log(`workspace demo: open http://127.0.0.1:${PORT}`));
