@@ -111,6 +111,7 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 - **`scripts/e2e.sh`:** real git and curl against a running instance, including a push stopped at a hook and a server killed during it. The recorded result is [e2e-result.txt](../e2e-result.txt).
 - **On a server, with Podman:** set `GROVE_HOST` for SSH and run `scripts/selfhost.sh` once, then `SELFHOST=1 scripts/dev.sh` (which builds the release addon in a Rust container before starting grove). Run `SELFHOST=1 BIG=1 bash scripts/e2e.sh` from that checkout on the server (`BIG=1` adds expressjs/express; `MANY=1` adds 30 repositories at once).
 - **`scripts/perf.sh`:** compares an isolated instance with plain git. See [the method and rerun instructions](perf.md).
+- **`scripts/bench.sh`:** runs perf.sh, `scripts/sessions.sh` and the workerd-sized run against a quickstart or dev.sh grove, with one summary. See [the benchmarks](benchmarks.md).
 
 ### What the core holds
 

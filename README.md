@@ -34,25 +34,19 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-Measured on 2026-11-22 at `a6f997d`.
+Measured on 2026-11-23 at `e4e2913` on a VPS (4 vCPU arm64, 8 GB), client and servers on the same machine.
 
 | Operation | grove | Plain git |
 |---|---|---|
-| Actor fork | 146 ms | No equivalent |
-| Clone, awake / asleep | 2.8 s / 9.0 s | 0.63 s |
-| Whole-repository push | 6.5 s | 0.96 s |
-| Fetch of one new commit | 138 ms | 60 ms |
-| Push of one small commit | 118 ms | 69 ms |
+| express: whole-repository push | 2.5 s | 1.0 s |
+| express: clone, awake / asleep | 0.71 s / 0.94 s | 0.64 s |
+| express: 10 clones at once | 3.9 s | 3.0 s |
+| workerd: push | 18.0 s | 8.7 s |
+| workerd: clone, awake / asleep | 6.5 s / 7.1 s | 6.5 s |
+| A session's small push, p50 | 266 ms | |
+| Forks a second, 8 at once | 25 | |
 
-VPS, 4 vCPU arm64, 8 GB; expressjs/express, 32,576 objects, 9.9 MiB pack; medians of 5 runs (3 for the clone asleep). [Method, the whole table and a much larger repository](docs/perf.md#the-rerun-2026-11-22-a6f997d).
-
-grove's default limits refuse a repository the size of cloudflare/workerd (94 MiB pack, 175,319 objects). With three limits raised on a test instance, its push took 87 s against git's 8.7 s and its clone 17 s against 6.5 s.
-
-The fork took about 146 ms for those 32,576 objects using Rivet's copy-on-write actor fork, which copies nothing at fork time; the cost moves to the first read through a chain of forks.
-Past 16 levels, a size-capped copy replaces the repository fork.
-
-The process holds about 350 MiB after a whole-repository push (430 MiB on 2026-11-18, when a heap profile was taken); that profile puts grove's own live data at about 10 MiB.
-About 150 MiB is native memory released when the actor sleeps; its allocation site was not identified. [Memory measurements](docs/perf.md#where-the-memory-is-2026-11-18) (also 2026-11-18).
+workerd's figures need three limits raised for a test run. [Each figure's source, Cloudflare's published figures, and the command that reruns them](docs/benchmarks.md).
 
 ### Try it
 
