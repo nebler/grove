@@ -594,6 +594,51 @@ fn hands_on_each_object_with_its_entry_and_base_and_refuses_a_delta_that_makes_o
     );
 }
 
+#[test]
+fn names_the_base_of_a_ref_delta_that_comes_before_it_by_where_the_base_starts() {
+    let x = ObjectId::from_hex(b"c1b0730e0133447badcfd47fd144e254807b06e1").unwrap();
+    let xy = ObjectId::from_hex(b"a08fd8b55a60a839ea1f498332a5db899a07dc99").unwrap();
+    let blob_z = deflate(b"x").unwrap();
+    let to_xy = append_delta(1, b"y");
+    let to_xy_z = deflate(&to_xy).unwrap();
+    let pack = write_pack(
+        &[
+            Entry::Delta {
+                id: xy,
+                base: x,
+                size: to_xy.len(),
+                z: &to_xy_z,
+            },
+            Entry::Whole {
+                id: x,
+                kind: ObjectType::Blob,
+                size: 1,
+                z: &blob_z,
+            },
+        ],
+        false,
+    );
+    let to_xy_at = 12..12 + 21 + to_xy_z.len();
+    let blob_at = to_xy_at.end..to_xy_at.end + 1 + blob_z.len();
+    let ingested = |id, size, entry, base| Ingested {
+        id,
+        size,
+        entry,
+        base,
+        content: Content::Blob,
+    };
+
+    assert_eq!(
+        stream_all(&pack, &BTreeMap::new(), NO_LIMITS, usize::MAX, usize::MAX)
+            .unwrap()
+            .objects,
+        [
+            ingested(x, 1, blob_at.clone(), None),
+            ingested(xy, 2, to_xy_at, Some(DeltaBase::At(blob_at.start))),
+        ]
+    );
+}
+
 #[cfg(target_pointer_width = "64")]
 fn deltas_claiming_2_to_the_55(deltas: usize) -> (Vec<u8>, usize, usize) {
     let blob = deflate(b"x").unwrap();

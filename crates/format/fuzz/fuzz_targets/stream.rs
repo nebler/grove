@@ -35,7 +35,7 @@ fn version(v: usize) -> Vec<u8> {
     text.into_bytes()
 }
 
-fn answer(answers: u8, asked: u32, id: ObjectId) -> Option<Vec<u8>> {
+fn answer(answers: u8, id: ObjectId) -> Option<Vec<u8>> {
     let bases: Vec<(ObjectId, Vec<u8>)> = (0..3)
         .map(version)
         .map(|data| (hash(ObjectType::Blob, &data), data))
@@ -43,7 +43,9 @@ fn answer(answers: u8, asked: u32, id: ObjectId) -> Option<Vec<u8>> {
     let known = bases.iter().find(|(base, _)| *base == id);
     let other = bases.iter().find(|(base, _)| *base != id);
 
-    match ((answers >> (2 * (asked % 4))) & 3, known, other) {
+    let slot = id.0[0] % 4;
+
+    match ((answers >> (2 * slot)) & 3, known, other) {
         (1 | 3, Some((_, data)), _) | (2, _, Some((_, data))) => Some(data.clone()),
         _ => None,
     }
@@ -70,7 +72,6 @@ struct Run<'a> {
     kept: Vec<Kept>,
     given_as: ObjectType,
     answers: u8,
-    asked: u32,
     budget: usize,
 }
 
@@ -94,7 +95,11 @@ impl Run<'_> {
             }
 
             if let Some(DeltaBase::At(at)) = o.base {
-                assert!(12 <= at && at < o.entry.end && at != o.entry.start);
+                assert!(
+                    at != o.entry.start && self.kept.iter().any(|k| k.3.start == at),
+                    "a base at {at} that was not handed on before its delta at {}",
+                    o.entry.start
+                );
             }
 
             let data = o.content.data().map(<[u8]>::to_vec);
@@ -117,15 +122,10 @@ impl Run<'_> {
 
                 self.stream.read(&bytes)
             }
-            Next::NeedBase(id) => {
-                let given = match answer(self.answers, self.asked, id) {
-                    Some(data) => self.stream.give_base(self.given_as, &data),
-                    None => self.stream.no_base(),
-                };
-
-                self.asked += 1;
-                given
-            }
+            Next::NeedBase(id) => match answer(self.answers, id) {
+                Some(data) => self.stream.give_base(self.given_as, &data),
+                None => self.stream.no_base(),
+            },
             Next::More | Next::Done(_) => Ok(()),
         }
     }
@@ -201,7 +201,6 @@ fn read(
         kept: Vec::new(),
         given_as,
         answers,
-        asked: 0,
         budget,
     };
     let end = run.fed(piece).and_then(|()| run.finished());
