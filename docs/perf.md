@@ -7,6 +7,82 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Step 3 of the storage redesign: the streamed push (2026-11-23, this Mac only)
+
+A push is now read as it arrives (`docs/design.md`, "Push"). Measured on this Mac (Apple M4 Pro,
+Node 24.22, git 2.50.1, the release addon, a `node:sqlite` file in a temp directory), not on the
+server: nothing here ran there. The packs are what git pushes for `main` of expressjs/express
+(32,576 objects, 9.5 MiB) and of cloudflare/workerd (132,655 objects, 68.5 MiB, past the push
+meter's 1 GiB, so pushed with a larger meter and no other limit raised), fed 64 KiB at a time.
+
+**The base cache.** `pnpm --filter grove-format-napi bench:ingest` (the core alone, read-backs
+answered from memory):
+
+| cache | express: time, entries read back | workerd: time, entries read back |
+|---|---|---|
+| 8 MiB | 379 ms, 2,640 (0.8 MiB) | 3,174 ms, 7,657 (13.7 MiB) |
+| 16 MiB | 371 ms, 2,599 (0.7 MiB) | 3,117 ms, 6,711 (7.6 MiB) |
+| 32 MiB | 375 ms, 2,547 (0.6 MiB) | 3,082 ms, 6,297 (4.2 MiB) |
+| 64 MiB | 364 ms, 2,388 (0.6 MiB) | 3,067 ms, 6,153 (2.8 MiB) |
+| 256 MiB | 357 ms, 0 (peak 162 MiB) | 3,108 ms, 5,905 (1.6 MiB) |
+| none | 361 ms, 0 (peak 162 MiB) | 3,354 ms, 0 (peak 2,468 MiB) |
+
+In the order git writes a pack, a delta's base is usually an older object of a chain other objects
+have passed since, so a cache of recently used objects catches few more of them as it grows: 256 MiB
+still reads back 94% of what 32 MiB does. Through the store (`pnpm --filter grove-store bench:push`),
+when the writer held only the 8 MiB batch it had not yet written, storing workerd at 8, 16, 32 and 64
+MiB of cache sliced 3,387, 3,173, 3,146 and 3,141 chunks (with the check's slices, at 16 MiB of kept
+bodies), and the push took 7.8, 7.7, 7.6 and 7.6 s. Express's peak RSS grew 100, 124 and 145 MiB at 8, 16 and 32
+MiB, its time 893 to 898 ms at each. With no cache at all, workerd's chains are read back again and
+again until the push passes 8 GiB of inflated bytes and is refused. The cache is 16 MiB.
+
+**What the writer holds for read-backs.** Each read-back that reaches SQLite is a query, which on
+Rivet costs far more than on this Mac. Counting the queries a push sends while storing:
+
+| the writer holds | express | workerd: queries, storing (log) |
+|---|---|---|
+| the batch not yet written (before) | 525 | 3,049, 4,892 ms |
+| a window of the last 8 MiB written | 0 | 2,983, 4,854 ms |
+| a window of the last 16 MiB | 0 | 2,952, 4,888 ms |
+| a window of the last 32 MiB | 0 | 2,817, 4,846 ms |
+| a window of the last 64 MiB | 0 | 0, 4,696 ms |
+| 16 MiB of blocks last written or read, 4 rows a query (chosen) | 0 | 2, 4,620–4,697 ms |
+| the same, 56 blocks and the query's text in the 16 MiB | 0 | 3, 3,087–3,205 ms (the row above, rerun in that session: 2, 3,062–3,065 ms) |
+
+Express's pack is 9.5 MiB, so any window holds nearly all of it. Workerd's read-backs are of bases
+the stream's cache let go, and the cache already holds the ones it used last, so they reach far back
+and a window of recent bytes catches few until it holds the whole pack (64 MiB of a 68.5 MiB pack),
+which is a buffer that grows with the pack. But they fall in few places: the 2,983 that missed the 8
+MiB window fell in 8 of the pack's rows. So the writer keeps one set of 16 MiB of 256 KiB blocks,
+those it is writing and the rows read-backs fetched, and drops the one used longest ago that is
+already stored. That is the 2 × 8 MiB the reservation counted for the batch and its copy before, so
+the reservation is unchanged. Ordering or batching read-backs so one query serves many would need
+the stream to ask for several at once; with 3 left, it isn't worth it.
+
+**The push, against main (`bcef442`, the same method)**, fresh process each run:
+
+| | main | step 3 |
+|---|---|---|
+| express: push | 892–894 ms | 849–864 ms |
+| express: storing (log) | 638–673 ms | 612–627 ms |
+| express: read back from SQLite while storing | | 0 queries |
+| express: heap + external + array buffers, peak over the start | 61 MiB | 54–57 MiB |
+| express: peak RSS of the process | 259 MiB | 263 MiB |
+| workerd: push | 7,325–7,351 ms | 6,776–6,849 ms |
+| workerd: storing (log) | 5,097–5,118 ms | 4,620–4,697 ms |
+| workerd: the check (log) | 2,160–2,203 ms | 2,143 ms |
+| workerd: read back from SQLite while storing | | 3 queries |
+| workerd: heap + external + array buffers, peak over the start | 291 MiB | 145–146 MiB |
+| workerd: peak RSS of the process | 932–950 MiB | 842 MiB |
+
+The addon reports what it holds to V8, so "external" includes the stream's index and cache. Both
+measuring scripts hold the pack and the body they send (twice workerd's 68.5 MiB) for the whole run,
+which the RSS includes. The bodies kept for the check decide workerd's check: at 16 MiB of them it
+took 2.73–2.81 s and the push 7.6 s, at 32 MiB 2.59 s, at 64 MiB 2.2 s, so they stay at 64 MiB.
+Express's RSS is higher than main's though its counted memory is not: the cache churns through
+express's 158 MiB of inflated objects in small allocations, and RSS followed the cache's size
+above. What a server's push costs in time and in RSS through Rivet was not measured.
+
 ## The store as an agent's workspace (2026-11-22, `cdf61fd`)
 
 `pnpm --filter grove-store bench:workspace` (`packages/store/scripts/workspace-bench.ts`), with the release addon: the store alone, with no git transport and no actor, on a `node:sqlite` file in a temp directory through the example's adapter (`examples/workspace/sqlite.ts`, rollback-journal mode).

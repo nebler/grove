@@ -205,6 +205,10 @@ export class Db {
     return this.#body(oid, "stored", true);
   }
 
+  packRows(pack: number, first: number, last: number): Promise<{ seq: number; hex: string }[]> {
+    return this.#packs.rows(pack, first, last);
+  }
+
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
     const found = await this.#publishedTagPrefixes(oids);
     const tags = found.filter((t) => t.pack === null);

@@ -81,10 +81,8 @@ export const sideband = (band, data, packet) => addon.sideband(band, unsharedInB
 export const FLUSH = addon.flush();
 export const DELIM = addon.delim();
 
-export class PackIngest extends addon.PackIngest {
-  constructor(limits, pack) {
-    unshared(pack);
-
+export class PackStream extends addon.PackStream {
+  constructor(limits) {
     const options = limits == null ? limits : {
       maxPackBytes: limits.maxPackBytes,
       maxObjectBytes: limits.maxObjectBytes,
@@ -93,11 +91,15 @@ export class PackIngest extends addon.PackIngest {
       maxBaseBytes: limits.maxBaseBytes,
     };
 
-    super(options, inBounds(pack));
+    super(options);
   }
 
-  step(pack, budget) {
-    return super.step(unsharedInBounds(pack), budget);
+  feed(bytes, budget) {
+    return super.feed(unsharedInBounds(bytes), budget);
+  }
+
+  read(bytes) {
+    return super.read(unsharedInBounds(bytes));
   }
 
   giveBase(kind, data) {

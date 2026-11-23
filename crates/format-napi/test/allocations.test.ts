@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
-import type { Batch, PackIngest, PackLimits } from "../index.js";
+import type { Batch, PackLimits, PackStream } from "../index.js";
 
 interface Count {
   allocated: number;
@@ -13,7 +13,7 @@ interface Count {
 }
 
 interface Counting {
-  PackIngest: new (limits: PackLimits, pack: Uint8Array) => PackIngest;
+  PackStream: new (limits: PackLimits) => PackStream;
   recount(): Count;
   SelectWalk: typeof import("../index.js").SelectWalk;
   readPush: typeof import("../index.js").readPush;
@@ -73,39 +73,23 @@ function pack(): Buffer {
   return Buffer.concat([body, createHash("sha1").update(body).digest()]);
 }
 
-test("a step of 303 objects allocates in Rust, beside the core, one box of 16 bytes for each of the byte vectors it hands out, and nothing else", { skip }, () => {
+test("a feed of 303 objects allocates in Rust, beside the core, one box of 16 bytes for each of the byte vectors it hands out, and nothing else", { skip }, () => {
   if (!addon) return;
 
   const bytes = pack();
-  const reader = new addon.PackIngest(WIDE, bytes);
+  const reader = new addon.PackStream(WIDE);
 
   try {
     addon.recount();
 
-    const batch: Batch = reader.step(bytes, MAX);
+    const batch: Batch = reader.feed(bytes, MAX);
     const count = addon.recount();
     const vectors = batch.objects.flatMap((o) => (o.data === undefined || o.data.length === 0 ? [] : [o.data]));
 
-    assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { done: 303 }, vectors: 2, allocated: 2 * 16 });
+    assert.deepEqual({ objects: batch.objects.length, next: batch.next, vectors: vectors.length, allocated: count.allocated }, { objects: 303, next: { more: true }, vectors: 2, allocated: 2 * 16 });
   } finally {
     reader.close();
   }
-});
-
-test("a reader of a pack of 303 objects holds its index and the ids it has read, at most 112 bytes an entry, and no copy of the pack", { skip }, () => {
-  if (!addon) return;
-
-  const bytes = pack();
-
-  addon.recount();
-
-  const reader = new addon.PackIngest(WIDE, bytes);
-  const count = addon.recount();
-
-  const held = count.allocated - count.freed;
-
-  reader.close();
-  assert.ok(held >= 303 * (56 + 20) && held <= 303 * 112, `${held} bytes held, a pack of ${bytes.length}`);
 });
 
 test("taking a 400-id batch allocates only the box for the handed-off vector", { skip }, () => {

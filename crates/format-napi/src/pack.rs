@@ -6,7 +6,9 @@ use super::handle::{
 };
 use super::values::{index, js_number, js_size, key, kind_of, whole};
 use super::walk::ID_HEX_LEN;
-use grove_format::pack::{Batch, Content, DeltaBase, Ingest, IngestError, Ingested, Limits, Next};
+use grove_format::pack::{
+    Batch, Content, Counts, DeltaBase, IngestError, Ingested, Limits, Next, Stream,
+};
 use napi::bindgen_prelude::ObjectFinalize;
 use napi::{Env, Error, JsNumber, JsObject, JsString, JsTypedArray, Result};
 use napi_derive::napi;
@@ -23,46 +25,44 @@ pub struct PackLimits {
 }
 
 #[napi(custom_finalize)]
-pub struct PackIngest {
-    handle: HandleCell<Ingest>,
+pub struct PackStream {
+    handle: HandleCell<Stream>,
     charged: Cell<u64>,
 }
 
-impl ManagedHandle for Ingest {
-    const CLASS: &'static str = "PackIngest";
-    const BYTES_NAME: &'static str = "the pack's length";
+impl ManagedHandle for Stream {
+    const CLASS: &'static str = "PackStream";
+    const BYTES_NAME: &'static str = "what the stream holds";
     const POISONED: Fault =
-        Fault::Poisoned("this PackIngest panicked or lost a batch before, and was thrown away");
+        Fault::Poisoned("this PackStream panicked or lost a batch before, and was thrown away");
 
     fn held_bytes(&self) -> StdResult<usize, ByteCountOverflow> {
-        Ingest::bytes(self).ok_or(ByteCountOverflow)
+        Stream::bytes(self).ok_or(ByteCountOverflow)
     }
 }
 
 #[napi]
-impl PackIngest {
+impl PackStream {
     #[napi(constructor)]
-    pub fn new(env: Env, limits: PackLimits, pack: JsTypedArray) -> Result<Self> {
+    pub fn new(env: Env, limits: PackLimits) -> Result<Self> {
         catching_panics(env, || {
             let limits = core_limits(&limits).map_err(|e| thrown(env, &e))?;
-            let ingest = with_borrowed_bytes(pack, |pack| Ingest::new(pack, limits))?;
+
             Ok(Self {
-                charged: Cell::new(ingest.charged()),
-                handle: HandleCell::new(env, ingest)?,
+                charged: Cell::new(0),
+                handle: HandleCell::new(env, Stream::new(limits))?,
             })
         })
     }
 
     #[napi]
-    pub fn step(&self, env: Env, pack: JsTypedArray, budget: f64) -> Result<JsObject> {
+    pub fn feed(&self, env: Env, bytes: JsTypedArray, budget: f64) -> Result<JsObject> {
         catching_panics(env, || {
-            let budget = whole(budget, "budget")
-                .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
-                .map_err(|e| thrown(env, &e))?;
+            let budget = budget_of(env, budget)?;
             let mut state = self.handle.borrow_mut_or_busy(env)?;
-            let outcome = with_borrowed_bytes(pack, |pack| {
-                self.run(&mut state, |ingest| {
-                    core_step(ingest, pack, budget)
+            let outcome = with_borrowed_bytes(bytes, |bytes| {
+                self.run(&mut state, |stream| {
+                    core_feed(stream, bytes, budget)
                         .map_err(Refusal::Pack)
                         .map_err(CallError::<Infallible>::Refused)
                 })
@@ -74,13 +74,46 @@ impl PackIngest {
     }
 
     #[napi]
+    pub fn finish(&self, env: Env, budget: f64) -> Result<JsObject> {
+        catching_panics(env, || {
+            let budget = budget_of(env, budget)?;
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = self.run(&mut state, |stream| {
+                core_finish(stream, budget)
+                    .map_err(Refusal::Pack)
+                    .map_err(CallError::<Infallible>::Refused)
+            });
+            let batch = self.handle.finish_call(env, &mut state, outcome)?;
+
+            js_batch(env, batch).map_err(|e| self.handle.poison_on_lost_output(env, &mut state, e))
+        })
+    }
+
+    #[napi]
+    pub fn read(&self, env: Env, bytes: JsTypedArray) -> Result<()> {
+        catching_panics(env, || {
+            let mut state = self.handle.borrow_mut_or_busy(env)?;
+            let outcome = with_borrowed_bytes(bytes, |bytes| {
+                self.run(&mut state, |stream| {
+                    stream
+                        .read(bytes)
+                        .map_err(Refusal::Pack)
+                        .map_err(CallError::<Infallible>::Refused)
+                })
+            })?;
+
+            self.handle.finish_call(env, &mut state, outcome)
+        })
+    }
+
+    #[napi]
     pub fn give_base(&self, env: Env, kind: String, data: JsTypedArray) -> Result<()> {
         catching_panics(env, || {
             let kind = kind_of(&kind).map_err(|e| thrown(env, &e))?;
             let mut state = self.handle.borrow_mut_or_busy(env)?;
             let outcome = with_borrowed_bytes(data, |data| {
-                self.run(&mut state, |ingest| {
-                    ingest
+                self.run(&mut state, |stream| {
+                    stream
                         .give_base(kind, data)
                         .map_err(Refusal::Pack)
                         .map_err(CallError::<Infallible>::Refused)
@@ -94,8 +127,8 @@ impl PackIngest {
     #[napi]
     pub fn no_base(&self, env: Env) -> Result<()> {
         catching_panics(env, || {
-            self.call(env, |ingest| {
-                ingest
+            self.call(env, |stream| {
+                stream
                     .no_base()
                     .map_err(Refusal::Pack)
                     .map_err(CallError::Refused)
@@ -114,14 +147,14 @@ impl PackIngest {
     }
 
     #[napi]
-    pub fn peak_base_bytes(&self, env: Env) -> Result<JsNumber> {
+    pub fn counts(&self, env: Env) -> Result<JsObject> {
         catching_panics(env, || {
             let mut state = self.handle.borrow_mut_or_busy(env)?;
-            let peak = self
+            let counts = self
                 .handle
-                .call(env, &mut state, |ingest| Ok(ingest.peak_base_bytes()))?;
+                .call(env, &mut state, |stream| Ok(stream.counts()))?;
 
-            env.create_double(js_size(peak, "peakBaseBytes").map_err(|e| thrown(env, &e))?)
+            js_counts(env, counts)
         })
     }
 
@@ -133,7 +166,7 @@ impl PackIngest {
     fn call<T>(
         &self,
         env: Env,
-        call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<Error>>,
+        call: impl FnOnce(&mut Stream) -> StdResult<T, CallError<Error>>,
     ) -> Result<T> {
         let mut state = self.handle.borrow_mut_or_busy(env)?;
         let outcome = self.run(&mut state, call);
@@ -143,8 +176,8 @@ impl PackIngest {
 
     fn run<T, E>(
         &self,
-        state: &mut HandleState<Ingest>,
-        call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<E>>,
+        state: &mut HandleState<Stream>,
+        call: impl FnOnce(&mut Stream) -> StdResult<T, CallError<E>>,
     ) -> CallOutcome<T, E> {
         let mut charged = self.charged.get();
         let outcome = run_and_record_charge(state, &mut charged, call);
@@ -155,20 +188,56 @@ impl PackIngest {
     }
 }
 
-impl ObjectFinalize for PackIngest {
+impl ObjectFinalize for PackStream {
     fn finalize(self, env: Env) -> Result<()> {
         self.handle.finalize(env)
     }
 }
 
+fn budget_of(env: Env, budget: f64) -> Result<usize> {
+    whole(budget, "budget")
+        .and_then(|n| usize::try_from(n).map_err(|_| Fault::BadNumber { name: "budget" }))
+        .map_err(|e| thrown(env, &e))
+}
+
+fn js_counts(env: Env, counts: Counts) -> Result<JsObject> {
+    let mut out = env.create_object()?;
+    let numbers = [
+        (
+            "peakBaseBytes",
+            js_size(counts.peak_base_bytes, "peakBaseBytes"),
+        ),
+        ("rereads", js_number(counts.rereads, "rereads")),
+        ("rereadBytes", js_number(counts.reread_bytes, "rereadBytes")),
+    ];
+
+    for (name, n) in numbers {
+        let n = n.map_err(|e| thrown(env, &e))?;
+
+        out.set_property(key(env, name)?, env.create_double(n)?)?;
+    }
+
+    Ok(out)
+}
+
 #[cfg(feature = "counting")]
-fn core_step(ingest: &mut Ingest, pack: &[u8], budget: usize) -> StdResult<Batch, IngestError> {
-    grove_format_alloc_tests::uncounted(|| ingest.step(pack, budget))
+fn core_feed(stream: &mut Stream, bytes: &[u8], budget: usize) -> StdResult<Batch, IngestError> {
+    grove_format_alloc_tests::uncounted(|| stream.feed(bytes, budget))
 }
 
 #[cfg(not(feature = "counting"))]
-fn core_step(ingest: &mut Ingest, pack: &[u8], budget: usize) -> StdResult<Batch, IngestError> {
-    ingest.step(pack, budget)
+fn core_feed(stream: &mut Stream, bytes: &[u8], budget: usize) -> StdResult<Batch, IngestError> {
+    stream.feed(bytes, budget)
+}
+
+#[cfg(feature = "counting")]
+fn core_finish(stream: &mut Stream, budget: usize) -> StdResult<Batch, IngestError> {
+    grove_format_alloc_tests::uncounted(|| stream.finish(budget))
+}
+
+#[cfg(not(feature = "counting"))]
+fn core_finish(stream: &mut Stream, budget: usize) -> StdResult<Batch, IngestError> {
+    stream.finish(budget)
 }
 
 #[cfg(feature = "counting")]
@@ -202,14 +271,14 @@ pub fn recount(env: Env) -> Result<JsObject> {
 }
 
 pub(super) fn run_and_record_charge<T, E>(
-    state: &mut HandleState<Ingest>,
+    state: &mut HandleState<Stream>,
     charged: &mut u64,
-    call: impl FnOnce(&mut Ingest) -> StdResult<T, CallError<E>>,
+    call: impl FnOnce(&mut Stream) -> StdResult<T, CallError<E>>,
 ) -> CallOutcome<T, E> {
-    super::handle::run_or_poison(state, |ingest| {
-        let result = call(ingest);
+    super::handle::run_or_poison(state, |stream| {
+        let result = call(stream);
 
-        *charged = ingest.charged();
+        *charged = stream.counts().charged;
         result
     })
 }
@@ -235,6 +304,13 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
 
     match batch.next {
         Next::More => next.set_property(key(env, "more")?, env.get_boolean(true)?)?,
+        Next::Read { at, len } => {
+            let at = js_size(at, "at").map_err(|e| thrown(env, &e))?;
+            let len = js_size(len, "len").map_err(|e| thrown(env, &e))?;
+
+            next.set_property(key(env, "read")?, env.create_double(at)?)?;
+            next.set_property(key(env, "len")?, env.create_double(len)?)?;
+        }
         Next::NeedBase(id) => {
             next.set_property(key(env, "need")?, env.create_string_latin1(&id.hex())?)?;
         }
@@ -247,9 +323,11 @@ fn js_batch(env: Env, batch: Batch) -> Result<JsObject> {
         objects.set_element(index(env, at)?, js_ingested(env, &keys, o)?)?;
     }
 
+    let used = js_size(batch.used, "used").map_err(|e| thrown(env, &e))?;
     let mut out = env.create_object()?;
 
     out.set_property(key(env, "objects")?, objects)?;
+    out.set_property(key(env, "used")?, env.create_double(used)?)?;
     out.set_property(key(env, "next")?, next)?;
 
     Ok(out)

@@ -12,12 +12,12 @@
 mod common;
 
 use common::{
-    Entry, Git, NO_LIMITS, Objects, ReadAll, blob_chain, history_with_deltas, lying_pack, read,
-    read_all, signed, thin_pack, write_pack,
+    Entry, Git, NO_LIMITS, Objects, ReadAll, blob_chain, entry_stream, history_with_deltas,
+    ingest_all, lying_pack, read, read_all, read_all_in, signed, thin_pack, write_pack,
 };
 use grove_format::delta::DeltaError;
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{At, BASE_BYTES, Encoding, Limits, ReadError, Reader, Step};
+use grove_format::pack::{At, Limits, ReadError};
 use grove_format::zlib::{ZlibError, deflate};
 use std::collections::BTreeMap;
 
@@ -118,8 +118,10 @@ fn refuses_a_bad_checksum_something_that_is_not_a_pack_and_another_version() {
         other
     };
 
+    let last = pack.len() - 1;
+
     assert_eq!(
-        read(&with(40, pack[40] ^ 1)).err(),
+        read(&with(last, pack[last] ^ 1)).err(),
         Some(ReadError::BadChecksum)
     );
     assert_eq!(
@@ -137,7 +139,7 @@ fn refuses_a_bad_checksum_something_that_is_not_a_pack_and_another_version() {
 }
 
 #[test]
-fn checks_every_limit_before_handing_on_any_object() {
+fn checks_each_limit_as_the_bytes_arrive_before_inflating_what_breaks_it() {
     let git = history_with_deltas();
     let pack = git.pack(&["main"], &["--delta-base-offset"]);
     let limits = |max_objects, max_object_bytes, max_total_bytes| Limits {
@@ -147,7 +149,7 @@ fn checks_every_limit_before_handing_on_any_object() {
         max_total_bytes,
         max_base_bytes: usize::MAX,
     };
-    let refused = |limits| Reader::new(&pack, limits).err().unwrap();
+    let refused = |limits| read_all(&pack, &BTreeMap::new(), limits).err().unwrap();
 
     let count = u32::from_be_bytes(pack[8..12].try_into().unwrap());
     let big: u64 = git
@@ -183,7 +185,7 @@ fn checks_every_limit_before_handing_on_any_object() {
 
 #[test]
 fn refuses_an_entry_that_is_not_the_size_its_header_says_as_git_does() {
-    let zlib = |pack: &[u8]| match Reader::new(pack, NO_LIMITS).err() {
+    let zlib = |pack: &[u8]| match read(pack).err() {
         Some(ReadError::Zlib { error, .. }) => error,
         other => panic!("{other:?}"),
     };
@@ -232,21 +234,14 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
         max_object_bytes: 32 << 20,
         max_objects: 50_000,
         max_total_bytes: 1 << 30,
-        max_base_bytes: BASE_BYTES,
+        max_base_bytes: 64 << 10,
     };
-    let levels: Vec<usize> = {
-        let mut reader = Reader::new(&original, limits).unwrap();
-        let mut levels = Vec::new();
-
-        while let Step::Object(o) = reader.next(&original).unwrap() {
-            levels.push(match o.encoding.unwrap() {
-                Encoding::Whole(z) => z.start + 1,
-                Encoding::Delta(d) => d.z.start + 1,
-            });
-        }
-
-        levels
-    };
+    let levels: Vec<usize> = ingest_all(&original, &BTreeMap::new(), usize::MAX)
+        .unwrap()
+        .objects
+        .iter()
+        .map(|o| entry_stream(&original, o.entry.start).0 + 1)
+        .collect();
     let mut seed = 1u64;
     let mut random = |below: usize| {
         seed = seed
@@ -279,7 +274,9 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
 
         let pack = signed(&pack[..pack.len() - 20]);
 
-        match std::panic::catch_unwind(|| read_mutated(&pack, &objects, limits)) {
+        let piece = [1, 7, 4096, usize::MAX][random(4)];
+
+        match std::panic::catch_unwind(|| read_mutated(&pack, &objects, limits, piece)) {
             Ok(true) => read += 1,
             Ok(false) => refused += 1,
             Err(panic) => {
@@ -304,36 +301,16 @@ fn reads_300_mutated_packs_to_objects_that_are_their_ids_or_refuses_them_never_p
     assert!(read > 0 && refused > 0, "{read} read, {refused} refused");
 }
 
-fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits) -> bool {
-    let Ok(mut reader) = Reader::new(pack, limits) else {
+fn read_mutated(pack: &[u8], objects: &Objects, limits: Limits, piece: usize) -> bool {
+    let Ok(read) = read_all_in(pack, objects, limits, piece) else {
         return false;
     };
-    let mut handed_on = 0;
 
-    loop {
-        match reader.next(pack) {
-            Ok(Step::Object(o)) => {
-                assert_eq!(objects.get(&o.id), Some(&(o.kind, o.data)), "{}", o.id);
-                handed_on += 1;
-            }
-            Ok(Step::NeedBase(id)) => {
-                let answered = match objects.get(&id) {
-                    Some((kind, data)) => reader.give_base(*kind, data),
-                    None => reader.no_base(),
-                };
-
-                if answered.is_err() {
-                    assert_eq!(reader.next(pack).err(), answered.err());
-                    return false;
-                }
-            }
-            Ok(Step::Done(count)) => {
-                assert_eq!(handed_on, count);
-                return true;
-            }
-            Err(_) => return false,
-        }
+    for (id, o) in &read.objects {
+        assert_eq!(objects.get(id), Some(&(o.kind, o.data.clone())), "{id}");
     }
+
+    true
 }
 
 fn git_fixes_thin(pack: &[u8], has: &[u8]) -> (Result<(), String>, Git) {
@@ -678,7 +655,7 @@ fn refuses_an_ofs_delta_distance_of_0_while_reading_its_header_as_git_does() {
         "{git:?}"
     );
     assert_eq!(
-        Reader::new(&pack, NO_LIMITS).err(),
+        read(&pack).err(),
         Some(ReadError::DeltaOnItself {
             offset: 13 + blob.len()
         })
@@ -746,6 +723,6 @@ fn refuses_a_pack_over_its_own_length_before_its_checksum_however_little_it_make
         read_all(&pack, &BTreeMap::new(), at).unwrap().order,
         [empty]
     );
-    assert_eq!(Reader::new(&pack, over).err(), refused);
-    assert_eq!(Reader::new(&broken, over).err(), refused);
+    assert_eq!(read_all(&pack, &BTreeMap::new(), over).err(), refused);
+    assert_eq!(read_all(&broken, &BTreeMap::new(), over).err(), refused);
 }

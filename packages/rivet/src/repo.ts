@@ -160,7 +160,7 @@ async function handleGitHttpRequest(
 
 export function repoRequestHandler(admission: Admission) {
   const fetchBytes = worstCase("fetch", LIMITS);
-  const pushBytes = worstCase("push", LIMITS);
+  const pushBytes = worstCase("unbundle", LIMITS);
   const cloneBytes = fetchBytes + pushBytes;
   const cloneGate = new Admission(Math.max(0, admission.budget - fetchBytes));
   const cloneAdmissions: CloneAdmissions = { admission, cloneGate, pushBytes, cloneBytes };

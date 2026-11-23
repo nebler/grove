@@ -1,7 +1,8 @@
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { BodyBytes } from "./body.js";
-import { InputError, LimitError } from "./errors.js";
+import { InputError, LimitError, TooLargeError } from "./errors.js";
 
 interface Body {
   body: Buffer;
@@ -275,5 +276,126 @@ export async function discardBody(req: Request, cap: number, deadlineMs: number)
     stopped = true;
     clearTimeout(timer);
     reader.releaseLock();
+  }
+}
+
+export class PushBody {
+  readonly #wire: AsyncGenerator<Uint8Array>;
+  readonly #max: number;
+  readonly #gzip: boolean;
+  #wireBytes = 0;
+  #ended = false;
+  #over = false;
+
+  constructor(req: Request, maxBytes: number, deadline: BodyDeadline) {
+    this.#wire = req.body ? readRequestChunks(req.body, deadline) : (async function* () {})();
+    this.#max = maxBytes;
+    this.#gzip = req.headers.get("content-encoding")?.trim().toLowerCase() === "gzip";
+  }
+
+  chunks(): AsyncGenerator<Uint8Array> {
+    return this.#gzip ? this.#gunzipped() : this.#plain();
+  }
+
+  get over(): boolean {
+    return this.#over;
+  }
+
+  async drain(chunks: AsyncIterator<Uint8Array>): Promise<void> {
+    try {
+      for (let next = await chunks.next(); !next.done; next = await chunks.next());
+    } catch (e) {
+      if (!(e instanceof TooLargeError)) return;
+    }
+
+    try {
+      while (!this.#ended && this.#wireBytes <= 2 * this.#max) await this.#next();
+    } catch {
+      return;
+    }
+  }
+
+  #tooLarge(): TooLargeError {
+    this.#over = true;
+
+    return new TooLargeError(this.#max);
+  }
+
+  async close(): Promise<void> {
+    await this.#wire.return(undefined);
+  }
+
+  async #next(): Promise<Uint8Array | undefined> {
+    const next = await this.#wire.next();
+
+    if (next.done) {
+      this.#ended = true;
+
+      return undefined;
+    }
+
+    this.#wireBytes += next.value.length;
+
+    return next.value;
+  }
+
+  async *#plain(): AsyncGenerator<Uint8Array> {
+    for (let chunk = await this.#next(); chunk; chunk = await this.#next()) {
+      const over = this.#wireBytes - this.#max;
+
+      if (over > 0) {
+        if (over < chunk.length) yield chunk.subarray(0, chunk.length - over);
+
+        throw this.#tooLarge();
+      }
+
+      yield chunk;
+    }
+  }
+
+  async *#wireUpToMax(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* this.#plain();
+    } catch (e) {
+      if (!(e instanceof TooLargeError)) throw e;
+    }
+  }
+
+  async *#gunzipped(): AsyncGenerator<Uint8Array> {
+    const source = Readable.from(this.#wireUpToMax());
+    const gunzip = createGunzip();
+    let inflated = 0;
+
+    source.on("error", (e) => gunzip.destroy(e));
+    source.pipe(gunzip);
+
+    try {
+      for await (const out of gunzip) {
+        const chunk: Buffer = out;
+
+        inflated += chunk.length;
+
+        const over = inflated - this.#max;
+
+        if (over > 0) {
+          if (over < chunk.length) yield chunk.subarray(0, chunk.length - over);
+
+          throw this.#tooLarge();
+        }
+
+        yield chunk;
+      }
+
+      if (this.#over) throw this.#tooLarge();
+    } catch (e) {
+      if (this.#over) throw new TooLargeError(this.#max);
+
+      if (e instanceof TooLargeError || e instanceof BodyTimeoutError) throw e;
+
+      throw new InputError(`the body isn't gzip: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      source.destroy();
+      gunzip.destroy();
+    }
   }
 }

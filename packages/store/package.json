@@ -15,6 +15,7 @@
   },
   "scripts": {
     "test": "tsx --test 'test/**/*.test.ts'",
-    "bench:workspace": "node --disable-warning=ExperimentalWarning --import tsx scripts/workspace-bench.ts"
+    "bench:workspace": "node --disable-warning=ExperimentalWarning --import tsx scripts/workspace-bench.ts",
+    "bench:push": "node --expose-gc --disable-warning=ExperimentalWarning --import tsx scripts/push-bench.ts"
   }
 }

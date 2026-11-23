@@ -16,7 +16,7 @@ use grove_format::object::{
     parse_commit, parse_tree,
 };
 use grove_format::pack::{
-    self, At, Batch, Ingest, IngestError, Limits, Next, ReadError, Reader, Step,
+    self, At, BASE_BYTES, Batch, IngestError, Limits, Next, ReadError, Stream,
 };
 use grove_format::pktline::{self, Bound, Lines, PktError};
 use grove_format::request::{self, AdvertisedRef, BodyError, Head, RequestError, Service};
@@ -75,75 +75,6 @@ fn delta_on_zeros(size: usize, with_blob: bool) -> (ObjectId, Vec<u8>) {
     (id, pack)
 }
 
-#[test]
-fn a_delta_chain_releases_the_parent_before_copying_the_child() {
-    let base = vec![0; 1 << 20];
-    let child = [&base[..], b"y"].concat();
-    let base_id = hash(ObjectType::Blob, &base);
-    let child_id = hash(ObjectType::Blob, &child);
-    let delta = |size| {
-        let mut delta = [varint(size), varint(base.len() + 1), vec![0x80]].concat();
-
-        for k in 1..16u8 {
-            delta.extend([0x84, k]);
-        }
-
-        delta.extend([1, b'y']);
-        delta
-    };
-    let first = delta(base.len());
-    let second = delta(child.len());
-    let (base_z, first_z, second_z) = (
-        deflate(&base).unwrap(),
-        deflate(&first).unwrap(),
-        deflate(&second).unwrap(),
-    );
-    let pack = write_pack(
-        &[
-            PackEntry::Whole {
-                id: base_id,
-                kind: ObjectType::Blob,
-                size: base.len(),
-                z: &base_z,
-            },
-            PackEntry::Delta {
-                id: child_id,
-                base: base_id,
-                size: first.len(),
-                z: &first_z,
-            },
-            PackEntry::Delta {
-                id: child_id,
-                base: child_id,
-                size: second.len(),
-                z: &second_z,
-            },
-        ],
-        false,
-    );
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-
-    assert!(matches!(reader.next(&pack), Ok(Step::Object(_))));
-    let (step, count) = counting(|| reader.next(&pack));
-    assert!(matches!(step, Ok(Step::Object(o)) if o.data == child));
-    assert!(count.peak < (1 << 20) + (128 << 10), "{count:?}");
-
-    let max = child.len();
-    let mut reader = Reader::new(
-        &pack,
-        Limits {
-            max_base_bytes: max,
-            ..NO_LIMITS
-        },
-    )
-    .unwrap();
-
-    assert!(matches!(reader.next(&pack), Ok(Step::Object(_))));
-    assert!(
-        matches!(reader.next(&pack), Err(ReadError::BasesTooLarge { max: got, .. }) if got == max)
-    );
-}
-
 fn varint(mut n: usize) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -195,15 +126,42 @@ fn an_index_of_entries_it_cannot_hold_is_out_of_memory() {
         z: &z,
     };
     let pack = write_pack(&vec![blob; 4000], true);
-    let read = refusing(128 << 10, 0, || Reader::new(&pack, NO_LIMITS).err());
+    let mut stream = Stream::new(NO_LIMITS);
+    let fed = refusing(128 << 10, 0, || stream.feed(&pack, usize::MAX));
 
     assert_eq!(
-        read,
-        Some(ReadError::OutOfMemory {
-            size: 4000 * 56,
+        fed,
+        Err(IngestError::Read(ReadError::OutOfMemory {
+            size: 4000 * 64,
             at: None
-        })
+        }))
     );
+}
+
+fn feed_and_finish(stream: &mut Stream, pack: &[u8]) -> Result<Next, IngestError> {
+    let mut rest = pack;
+
+    while !rest.is_empty() {
+        let batch = stream.feed(rest, usize::MAX)?;
+
+        rest = &rest[batch.used..];
+
+        if let Next::Read { at, len } = batch.next {
+            stream.read(&pack[at..at + len])?;
+        }
+    }
+
+    finish(stream, pack)
+}
+
+fn finish(stream: &mut Stream, pack: &[u8]) -> Result<Next, IngestError> {
+    loop {
+        match stream.finish(usize::MAX)?.next {
+            Next::Read { at, len } => stream.read(&pack[at..at + len])?,
+            Next::More => {}
+            next @ (Next::NeedBase(_) | Next::Done(_)) => return Ok(next),
+        }
+    }
 }
 
 fn ref_deltas(count: u32, distinct: bool) -> (ObjectId, Vec<u8>) {
@@ -233,81 +191,89 @@ fn ref_deltas(count: u32, distinct: bool) -> (ObjectId, Vec<u8>) {
 }
 
 #[test]
-fn deltas_filed_by_base_it_cannot_hold_are_out_of_memory() {
-    let (_, pack) = ref_deltas(5000, true);
-    let read = refusing(128 << 10, 1, || Reader::new(&pack, NO_LIMITS).err());
+fn deltas_left_to_the_end_it_cannot_hold_are_out_of_memory() {
+    let (_, pack) = ref_deltas(40_000, true);
+    let each = (pack.len() - 12 - 20) / 40_000;
+    let mut stream = Stream::new(NO_LIMITS);
+    let fed = refusing(128 << 10, 2, || stream.feed(&pack, usize::MAX));
 
     assert_eq!(
-        read,
-        Some(ReadError::OutOfMemory {
-            size: 5000 * 32,
-            at: None
-        })
+        fed,
+        Err(IngestError::Read(ReadError::OutOfMemory {
+            size: (16384 + 1) * 4,
+            at: Some(At::Entry(12 + 16384 * each))
+        }))
     );
 }
 
 #[test]
-fn deltas_ready_it_cannot_hold_are_out_of_memory() {
+fn deltas_a_base_given_readies_it_cannot_hold_are_out_of_memory() {
     let (id, pack) = ref_deltas(40_000, false);
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let mut stream = Stream::new(NO_LIMITS);
 
-    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(id)));
+    stream.feed(&pack, usize::MAX).unwrap();
+    assert_eq!(finish(&mut stream, &pack), Ok(Next::NeedBase(id)));
 
     let given = refusing(128 << 10, 0, || {
-        reader.give_base(ObjectType::Blob, b"hello")
+        stream.give_base(ObjectType::Blob, b"hello")
     });
 
     assert_eq!(
         given,
-        Err(ReadError::OutOfMemory {
-            size: 40_000 * 4,
-            at: Some(At::Base(id))
-        })
+        Err(IngestError::Read(ReadError::OutOfMemory {
+            size: (16384 + 1) * 4,
+            at: None
+        }))
     );
 }
 
 #[test]
 fn ids_lacked_it_cannot_hold_are_out_of_memory() {
     let (_, pack) = ref_deltas(5000, true);
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-    let answered = refusing(128 << 10, 0, || {
+    let mut stream = Stream::new(NO_LIMITS);
+
+    stream.feed(&pack, usize::MAX).unwrap();
+
+    let answered = refusing(128 << 10, 1, || {
         loop {
-            match reader.next(&pack) {
-                Ok(Step::NeedBase(_)) => {
-                    if let Err(error) = reader.no_base() {
+            match stream.finish(usize::MAX) {
+                Ok(Batch {
+                    next: Next::NeedBase(_),
+                    ..
+                }) => {
+                    if let Err(error) = stream.no_base() {
                         return Some(error);
                     }
                 }
-                Ok(Step::Object(_) | Step::Done(_)) | Err(_) => return None,
+                Ok(_) | Err(_) => return None,
             }
         }
     });
-
     let mut id = [1; 20];
 
     id[..4].copy_from_slice(&4096u32.to_be_bytes());
     assert_eq!(
         answered,
-        Some(ReadError::OutOfMemory {
+        Some(IngestError::Read(ReadError::OutOfMemory {
             size: 4097 * 20,
             at: Some(At::Base(ObjectId(id)))
-        })
+        }))
     );
 }
 
 #[test]
-fn a_copy_of_a_base_the_pack_makes_it_cannot_hold_is_out_of_memory() {
+fn a_body_it_cannot_hold_as_it_inflates_is_out_of_memory() {
     let size = 256 << 10;
     let (_, pack) = delta_on_zeros(size, true);
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-    let step = refusing(size, 1, || reader.next(&pack));
+    let mut stream = Stream::new(NO_LIMITS);
+    let fed = refusing(size, 0, || stream.feed(&pack, usize::MAX));
 
     assert_eq!(
-        step,
-        Err(ReadError::OutOfMemory {
+        fed,
+        Err(IngestError::Read(ReadError::OutOfMemory {
             size,
             at: Some(At::Entry(12))
-        })
+        }))
     );
 }
 
@@ -315,19 +281,187 @@ fn a_copy_of_a_base_the_pack_makes_it_cannot_hold_is_out_of_memory() {
 fn a_copy_of_a_base_given_it_cannot_hold_is_out_of_memory() {
     let size = 256 << 10;
     let (id, pack) = delta_on_zeros(size, false);
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let mut stream = Stream::new(NO_LIMITS);
     let base = vec![0; size];
 
-    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(id)));
+    stream.feed(&pack, usize::MAX).unwrap();
+    assert_eq!(finish(&mut stream, &pack), Ok(Next::NeedBase(id)));
 
-    let given = refusing(size, 0, || reader.give_base(ObjectType::Blob, &base));
+    let given = refusing(size, 0, || stream.give_base(ObjectType::Blob, &base));
 
-    assert_eq!(
-        given,
-        Err(ReadError::OutOfMemory {
-            size,
-            at: Some(At::Base(id))
+    assert_eq!(given, Err(IngestError::OutOfMemory { size, id }));
+}
+
+fn read_whole(stream: &mut Stream, pack: &[u8], outside: &[u8]) -> Result<u32, IngestError> {
+    let mut rest = pack;
+    let answer = |stream: &mut Stream, next| match next {
+        Next::Read { at, len } => stream.read(&pack[at..at + len]),
+        Next::NeedBase(_) => stream.give_base(ObjectType::Blob, outside),
+        Next::More | Next::Done(_) => Ok(()),
+    };
+
+    while !rest.is_empty() {
+        let batch = stream.feed(rest, 1)?;
+
+        rest = &rest[batch.used..];
+        answer(stream, batch.next)?;
+    }
+
+    loop {
+        let batch = stream.finish(1)?;
+
+        if let Next::Done(count) = batch.next {
+            return Ok(count);
+        }
+
+        answer(stream, batch.next)?;
+    }
+}
+
+#[test]
+fn a_stream_refused_any_allocation_it_makes_is_out_of_memory_from_then_on() {
+    let base = incompressible(4096);
+    let outside = b"outside".to_vec();
+    let on = |base: &[u8], extra: &[u8]| {
+        let delta = [
+            varint(base.len()),
+            varint(base.len() + extra.len()),
+            vec![
+                0x80 | 0x10 | 0x20,
+                base.len() as u8,
+                (base.len() >> 8) as u8,
+            ],
+            vec![extra.len() as u8],
+            extra.to_vec(),
+        ]
+        .concat();
+        let made = [base, extra].concat();
+
+        (delta, made)
+    };
+    let (b_delta, b) = on(&base, b"b");
+    let (c_delta, c) = on(&outside, b"c");
+    let (d_delta, d) = on(&c, b"d");
+    let zs: Vec<Vec<u8>> = [&base, &b_delta, &c_delta, &d_delta]
+        .iter()
+        .map(|data| deflate(data).unwrap())
+        .collect();
+    let delta = |id, base, size, z| PackEntry::Delta { id, base, size, z };
+    let pack = write_pack(
+        &[
+            PackEntry::Whole {
+                id: hash(ObjectType::Blob, &base),
+                kind: ObjectType::Blob,
+                size: base.len(),
+                z: &zs[0],
+            },
+            delta(
+                hash(ObjectType::Blob, &b),
+                hash(ObjectType::Blob, &base),
+                b_delta.len(),
+                &zs[1],
+            ),
+            delta(
+                hash(ObjectType::Blob, &c),
+                hash(ObjectType::Blob, &outside),
+                c_delta.len(),
+                &zs[2],
+            ),
+            delta(
+                hash(ObjectType::Blob, &d),
+                hash(ObjectType::Blob, &c),
+                d_delta.len(),
+                &zs[3],
+            ),
+        ],
+        true,
+    );
+    let no_cache = Limits {
+        max_base_bytes: 0,
+        ..NO_LIMITS
+    };
+    let mut refused = 0;
+
+    for pass in 0.. {
+        let mut stream = Stream::new(no_cache);
+
+        match refusing(1, pass, || read_whole(&mut stream, &pack, &outside)) {
+            Ok(count) => {
+                assert_eq!(count, 4);
+                break;
+            }
+            Err(
+                e @ (IngestError::OutOfMemory { .. }
+                | IngestError::Read(ReadError::OutOfMemory { .. })),
+            ) => {
+                refused += 1;
+                assert_eq!(stream.finish(1), Err(e), "pass {pass}");
+            }
+            Err(e) => panic!("pass {pass}: {e}"),
+        }
+    }
+
+    assert!(refused >= 20, "{refused} allocations refused in turn");
+}
+
+fn peak_fed_in_pieces(blobs: usize) -> usize {
+    let data: Vec<Vec<u8>> = (0..blobs)
+        .map(|i| {
+            let mut b = incompressible(1 << 20);
+
+            b[0] = i as u8;
+            b[1] = (i >> 8) as u8;
+            b
         })
+        .collect();
+    let zs: Vec<Vec<u8>> = data.iter().map(|b| deflate(b).unwrap()).collect();
+    let entries: Vec<PackEntry<'_>> = data
+        .iter()
+        .zip(&zs)
+        .map(|(b, z)| PackEntry::Whole {
+            id: hash(ObjectType::Blob, b),
+            kind: ObjectType::Blob,
+            size: b.len(),
+            z,
+        })
+        .collect();
+    let pack = write_pack(&entries, true);
+    let mut stream = Stream::new(Limits {
+        max_base_bytes: BASE_BYTES,
+        ..NO_LIMITS
+    });
+    let (count, peak) = counting(|| {
+        for piece in pack.chunks(64 << 10) {
+            let mut rest = piece;
+
+            while !rest.is_empty() {
+                let batch = stream.feed(rest, 8 << 20).unwrap();
+
+                rest = &rest[batch.used..];
+            }
+        }
+
+        stream.finish(8 << 20).unwrap().next
+    });
+
+    assert_eq!(count, Next::Done(blobs as u32));
+
+    peak.peak
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn what_a_stream_holds_grows_with_its_index_alone_however_many_bytes_it_is_fed() {
+    let (fewer, more) = (peak_fed_in_pieces(32), peak_fed_in_pieces(96));
+    let index = (96 - 32) * (88 + size_of::<pack::Ingested>());
+
+    assert!(
+        fewer <= BASE_BYTES + (2 << 20),
+        "{fewer} bytes at the peak of 32 MiB"
+    );
+    assert!(
+        more <= fewer + index,
+        "{more} bytes at the peak of 96 MiB against {fewer} of 32"
     );
 }
 
@@ -424,15 +558,18 @@ fn a_pkt_lines_length_is_written_without_an_allocation() {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_new_reader_keeps_at_most_88_bytes_an_entry_and_no_copy_of_the_pack() {
+fn a_stream_keeps_88_bytes_an_entry_8_more_for_a_delta_it_leaves_to_the_end_and_no_copy_of_the_pack()
+ {
     const ENTRIES: u32 = 100_000;
 
     let (_, pack) = ref_deltas(ENTRIES, true);
-    let (_reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+    let mut stream = Stream::new(NO_LIMITS);
+    let (fed, count) = counting(|| stream.feed(&pack, usize::MAX).map(|b| b.used));
     let bookkeeping = count.allocated - count.freed;
 
+    assert_eq!(fed, Ok(pack.len()));
     assert!(
-        bookkeeping <= 88 * ENTRIES as usize,
+        bookkeeping <= (88 + 8) * ENTRIES as usize,
         "{} bytes an entry",
         bookkeeping as f64 / f64::from(ENTRIES)
     );
@@ -440,7 +577,7 @@ fn a_new_reader_keeps_at_most_88_bytes_an_entry_and_no_copy_of_the_pack() {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
+fn at_the_end_a_stream_keeps_at_most_136_bytes_an_entry_for_the_deltas_left_there() {
     const DELTAS: usize = 1000;
 
     let on_empty = [0, 1, 1, b'x'];
@@ -469,25 +606,17 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
     entries.push(delta(absent, &z_absent[..]));
 
     let pack = write_pack(&entries, false);
-    let ((_reader, objects, asked), count) = counting(|| {
-        let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-        let mut objects = 0;
-
-        let asked = loop {
-            match reader.next(&pack).unwrap() {
-                Step::Object(_) => objects += 1,
-                Step::NeedBase(id) => break Some(id),
-                Step::Done(_) => break None,
-            }
-        };
-
-        (reader, objects, asked)
-    });
+    let no_cache = Limits {
+        max_base_bytes: 0,
+        ..NO_LIMITS
+    };
+    let mut stream = Stream::new(no_cache);
+    let (asked, count) = counting(|| feed_and_finish(&mut stream, &pack));
     let bookkeeping = count.allocated - count.freed;
 
-    assert_eq!((objects, asked), (DELTAS + 1, Some(absent)));
+    assert_eq!(asked, Ok(Next::NeedBase(absent)));
     assert!(
-        bookkeeping <= 96 * entries.len(),
+        bookkeeping <= 136 * entries.len(),
         "{} bytes for {} entries",
         bookkeeping,
         entries.len()
@@ -495,52 +624,44 @@ fn a_reader_keeps_at_most_96_bytes_an_entry_once_its_deltas_have_been_ready() {
 }
 
 #[test]
-fn the_first_pass_allocates_nothing_the_size_of_a_whole_entrys_object() {
-    let (_, pack) = delta_on_zeros(32 << 20, true);
-    let (_reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
-
-    assert!(
-        count.allocated < 128 << 10,
-        "{} bytes allocated for a pack of {}",
-        count.allocated,
-        pack.len()
-    );
-}
-
-#[test]
-fn the_first_pass_does_not_hold_the_deltas_instructions() {
-    let (_, pack, _) = delta_inserting(b"", 0, &vec![b'x'; 3 << 20]);
-    let (_reader, count) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
-
-    assert!(count.peak < 128 << 10, "allocated: {count:?}");
-}
-
-#[test]
-fn ingest_reports_the_body_of_a_base_it_keeps_until_its_delta_is_read() {
+fn a_stream_reports_the_body_of_a_base_it_keeps_until_its_delta_is_read() {
     let base = vec![0; 1 << 20];
     let (id, pack) = delta_on_zeros(base.len(), false);
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+    let mut stream = Stream::new(NO_LIMITS);
 
-    assert_eq!(ingest.step(&pack, 0).unwrap().next, Next::NeedBase(id));
-    let before = ingest.bytes().unwrap();
-    ingest.give_base(ObjectType::Blob, &base).unwrap();
-    let with_base = ingest.bytes().unwrap();
+    stream.feed(&pack, usize::MAX).unwrap();
+    assert_eq!(finish(&mut stream, &pack), Ok(Next::NeedBase(id)));
+
+    let before = stream.bytes().unwrap();
+
+    stream.give_base(ObjectType::Blob, &base).unwrap();
+
+    let with_base = stream.bytes().unwrap();
 
     assert!(with_base >= before + base.len(), "{before} to {with_base}");
-    assert_eq!(ingest.step(&pack, usize::MAX).unwrap().next, Next::Done(1));
-    assert_eq!(ingest.bytes(), Some(0));
+    assert_eq!(finish(&mut stream, &pack), Ok(Next::Done(1)));
+    assert_eq!(stream.bytes(), Some(0));
 }
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_reader_of_one_delta_keeps_88_bytes_and_80_more_to_note_the_base_it_lacks() {
+fn a_stream_of_one_delta_keeps_88_bytes_for_it_16_to_leave_it_32_at_the_end_and_80_for_what_it_lacks()
+ {
     let (base, pack) = ref_deltas(1, true);
-    let (mut reader, new) = counting(|| Reader::new(&pack, NO_LIMITS).unwrap());
+    let mut stream = Stream::new(NO_LIMITS);
+    let (fed, feeding) = counting(|| stream.feed(&pack, usize::MAX).map(|b| b.next));
+    let (asked, finishing) = counting(|| stream.finish(usize::MAX).map(|b| b.next));
 
-    assert_eq!(new.allocated - new.freed, 88);
-    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(base)));
+    assert_eq!(
+        (fed, feeding.allocated - feeding.freed),
+        (Ok(Next::More), 88 + 16)
+    );
+    assert_eq!(
+        (asked, finishing.allocated - finishing.freed),
+        (Ok(Next::NeedBase(base)), 32)
+    );
 
-    let (answer, noted) = counting(|| reader.no_base());
+    let (answer, noted) = counting(|| stream.no_base());
 
     assert_eq!(answer, Ok(()));
     assert_eq!((noted.allocated, noted.freed), (80, 0));
@@ -765,43 +886,9 @@ fn a_v1_fetchs_wants_it_cannot_hold_are_out_of_memory() {
     assert_eq!(read, Some(RequestError::OutOfMemory));
 }
 
-fn delta_inserting(base: &[u8], copied: usize, insert: &[u8]) -> (ObjectId, Vec<u8>, usize) {
-    let id = hash(ObjectType::Blob, base);
-    let mut delta = [varint(base.len()), varint(copied + insert.len())].concat();
-
-    if copied > 0 {
-        delta.extend([0x80 | 0x10 | 0x20, copied as u8, (copied >> 8) as u8]);
-    }
-
-    for chunk in insert.chunks(127) {
-        delta.push(chunk.len() as u8);
-        delta.extend_from_slice(chunk);
-    }
-
-    let made = [&base[..copied], insert].concat();
-    let (base_z, delta_z) = (deflate(base).unwrap(), deflate(&delta).unwrap());
-    let entries = [
-        PackEntry::Whole {
-            id,
-            kind: ObjectType::Blob,
-            size: base.len(),
-            z: &base_z,
-        },
-        PackEntry::Delta {
-            id: hash(ObjectType::Blob, &made),
-            base: id,
-            size: delta.len(),
-            z: &delta_z,
-        },
-    ];
-
-    let pack = write_pack(&entries, false);
-
-    (hash(ObjectType::Blob, &made), pack, delta_z.len())
-}
-
 #[test]
-fn an_ingested_blob_without_deltas_holds_neither_its_inflated_body_nor_a_copy_of_its_stream() {
+fn a_blob_larger_than_the_cache_keeps_is_hashed_as_it_inflates_and_neither_it_nor_its_stream_is_held()
+ {
     let data = vec![0; 32 << 20];
     let z = deflate(&data).unwrap();
     let id = hash(ObjectType::Blob, &data);
@@ -814,8 +901,12 @@ fn an_ingested_blob_without_deltas_holds_neither_its_inflated_body_nor_a_copy_of
         }],
         true,
     );
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
-    let (batch, count) = counting(|| ingest.step(&pack, usize::MAX).unwrap());
+    let limits = Limits {
+        max_base_bytes: BASE_BYTES,
+        ..NO_LIMITS
+    };
+    let mut stream = Stream::new(limits);
+    let (batch, count) = counting(|| stream.feed(&pack, usize::MAX).unwrap());
     let [object] = &batch.objects[..] else {
         panic!("expected one blob")
     };
@@ -833,7 +924,7 @@ fn an_ingested_blob_without_deltas_holds_neither_its_inflated_body_nor_a_copy_of
 }
 
 #[test]
-fn a_whole_commits_body_is_allocated_once() {
+fn a_whole_commits_body_is_allocated_once_and_once_more_for_the_cache_that_keeps_it() {
     let data = incompressible(1 << 20);
     let z = deflate(&data).unwrap();
     let id = hash(ObjectType::Commit, &data);
@@ -846,11 +937,26 @@ fn a_whole_commits_body_is_allocated_once() {
         }],
         true,
     );
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+    let no_cache = Limits {
+        max_base_bytes: 0,
+        ..NO_LIMITS
+    };
+    let feed = |limits, allocations| {
+        let mut stream = Stream::new(limits);
 
-    let step = refusing(data.len(), 2, || ingest.step(&pack, usize::MAX)).unwrap();
+        refusing(data.len(), allocations, || stream.feed(&pack, usize::MAX))
+            .map(|mut b| b.objects.remove(0).content)
+    };
 
-    assert_eq!(step.objects[0].content, pack::Content::Commit(data));
+    assert_eq!(feed(no_cache, 1), Ok(pack::Content::Commit(data.clone())));
+    assert_eq!(
+        feed(NO_LIMITS, 1),
+        Err(IngestError::OutOfMemory {
+            size: data.len(),
+            id
+        })
+    );
+    assert_eq!(feed(NO_LIMITS, 2), Ok(pack::Content::Commit(data)));
 }
 
 #[test]
@@ -863,18 +969,18 @@ fn a_batch_it_cannot_hold_is_out_of_memory() {
         z: &z,
     };
     let pack = write_pack(&vec![blob; 20_000], true);
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
-    let step = refusing(128 << 10, 0, || ingest.step(&pack, usize::MAX));
+    let mut stream = Stream::new(NO_LIMITS);
+    let fed = refusing(128 << 10, 2, || stream.feed(&pack, usize::MAX));
 
     assert!(
-        matches!(step, Err(IngestError::OutOfMemory { id, .. }) if id == hash(ObjectType::Blob, b"")),
-        "{step:?}"
+        matches!(fed, Err(IngestError::OutOfMemory { id, .. }) if id == hash(ObjectType::Blob, b"")),
+        "{fed:?}"
     );
 }
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
+fn a_batch_holds_at_most_its_budget_and_one_object_beside_the_stream() {
     let blobs: Vec<Vec<u8>> = (0..16)
         .map(|i| {
             let mut b = incompressible(64 << 10);
@@ -895,30 +1001,31 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
         })
         .collect();
     let pack = write_pack(&entries, true);
-    let one = streams[0].len();
-    let budget = (size_of::<pack::Ingested>() + (64 << 10)) * 7 / 2;
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+    let one = 64 << 10;
+    let budget = (size_of::<pack::Ingested>() + one) * 7 / 2;
+    let mut stream = Stream::new(Limits {
+        max_base_bytes: 0,
+        ..NO_LIMITS
+    });
+    let mut rest = &pack[..];
     let mut batches = 0;
 
-    loop {
-        let (batch, count) = counting(|| ingest.step(&pack, budget).unwrap());
-        let Batch { objects, next } = batch;
-        let bytes: usize = objects.iter().map(|o| o.bytes().unwrap()).sum();
+    while !rest.is_empty() {
+        let (batch, count) = counting(|| stream.feed(rest, budget).unwrap());
+        let bytes: usize = batch.objects.iter().map(|o| o.bytes().unwrap()).sum();
         let held = count.allocated.saturating_sub(count.freed);
 
+        rest = &rest[batch.used..];
         batches += 1;
         assert!(bytes <= budget, "a batch of {bytes} bytes");
         assert!(
             held <= budget + one + 4 * size_of::<pack::Ingested>(),
             "{held} bytes held"
         );
-
-        if let Next::Done(_) = next {
-            break;
-        }
     }
 
-    assert_eq!(batches, 6);
+    assert_eq!(batches, 5);
+    assert_eq!(stream.finish(budget).map(|b| b.next), Ok(Next::Done(16)));
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -953,13 +1060,33 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
         ],
         false,
     );
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
+    let mut stream = Stream::new(NO_LIMITS);
 
-    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
+    let first = stream.feed(&pack, 0).unwrap();
 
-    let (batch, count) = counting(|| ingest.step(&pack, 0).unwrap());
-    let [o] = &batch.objects[..] else {
-        panic!("{} objects", batch.objects.len())
+    assert_eq!(first.objects.len(), 1);
+    assert_eq!(
+        stream.feed(&pack[first.used..], 0).map(|b| b.used),
+        Ok(pack.len() - first.used)
+    );
+
+    let (objects, count) = counting(|| {
+        let mut objects = Vec::new();
+
+        loop {
+            let batch = stream.finish(0).unwrap();
+
+            objects.extend(batch.objects);
+
+            match batch.next {
+                Next::Read { at, len } => stream.read(&pack[at..at + len]).unwrap(),
+                Next::Done(_) => break objects,
+                Next::More | Next::NeedBase(_) => {}
+            }
+        }
+    });
+    let [o] = &objects[..] else {
+        panic!("{} objects", objects.len())
     };
     let flate2 = 128 << 10;
     let counted = o.bytes().unwrap();
@@ -978,7 +1105,7 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
 }
 
 #[test]
-fn a_read_frees_its_reader_on_the_step_that_ends_it_done_or_refused() {
+fn a_stream_frees_what_it_holds_on_the_call_that_ends_it_done_or_refused() {
     let data = incompressible(256 << 10);
     let z = deflate(&data).unwrap();
     let blob = PackEntry::Whole {
@@ -1004,14 +1131,17 @@ fn a_read_frees_its_reader_on_the_step_that_ends_it_done_or_refused() {
         ),
     ] {
         let pack = write_pack(&entries, false);
-        let mut ingest = Ingest::new(&pack, NO_LIMITS);
+        let mut stream = Stream::new(NO_LIMITS);
 
-        assert_eq!(ingest.step(&pack, 0).map(|b| b.next), Ok(Next::More));
+        assert_eq!(
+            stream.feed(&pack, usize::MAX).map(|b| b.used),
+            Ok(pack.len())
+        );
 
-        let held = ingest.bytes().unwrap();
+        let held = stream.bytes().unwrap();
         let (last, count) = counting(|| {
             loop {
-                match ingest.step(&pack, 0) {
+                match stream.finish(0) {
                     Ok(Batch {
                         next: Next::Done(n),
                         ..
@@ -1019,7 +1149,7 @@ fn a_read_frees_its_reader_on_the_step_that_ends_it_done_or_refused() {
                     Ok(Batch {
                         next: Next::NeedBase(_),
                         ..
-                    }) => ingest.no_base().unwrap(),
+                    }) => stream.no_base().unwrap(),
                     Ok(_) => {}
                     Err(error) => break Err(error),
                 }
@@ -1028,7 +1158,7 @@ fn a_read_frees_its_reader_on_the_step_that_ends_it_done_or_refused() {
 
         assert_eq!(last, end);
         assert!(held > 0 && count.freed >= held, "{count:?}, {held} held");
-        assert_eq!(ingest.bytes(), Some(0));
+        assert_eq!(stream.bytes(), Some(0));
     }
 }
 

@@ -50,8 +50,15 @@ describe("napi: the bytes of a Uint8Array", () => {
         1: { get: () => elementsRead.push(1) },
       });
 
-      const reader = new api.PackIngest(one, Buffer.alloc(0));
-      const firstStep = (limits: typeof one, bytes: Uint8Array) => new api.PackIngest(limits, bytes).step(bytes, 1);
+      const reader = new api.PackStream(one);
+
+      const firstStep = (limits: typeof one, bytes: Uint8Array) => {
+        const stream = new api.PackStream(limits);
+
+        stream.feed(bytes, 1);
+
+        return stream.finish(1);
+      };
 
       return [
         ["hi, saying a length of 0", () => api.hashObject("blob", sayingLength("hi", 0)), HI],
@@ -115,7 +122,6 @@ describe("napi: the bytes of a Uint8Array", () => {
       ["readFetchV1", (bytes, read) => void api.readFetchV1({ lines: 10, get bytes() { return read(100); } }, bytes)],
       ["readFetchV2", (bytes, read) => void api.readFetchV2({ lines: 10, get bytes() { return read(100); } }, bytes)],
       ["refsWanted", (bytes, read) => void api.refsWanted({ lines: 10, get bytes() { return read(100); } }, Buffer.from("0014command=ls-refs\n0000"), bytes)],
-      ["PackIngest", (bytes, read) => new api.PackIngest({ ...wide, get maxPackBytes() { return read(wide.maxPackBytes); } }, bytes).close()],
       ["ReachWalk", (bytes, read) => new api.ReachWalk({ get maxBytes() { return read(100); } }, bytes, "everything").close()],
       ["SelectWalk wants", (bytes, read) => new api.SelectWalk({ get maxBytes() { return read(100); } }, bytes, Buffer.alloc(0), false).close()],
       ["SelectWalk common", (bytes, read) => new api.SelectWalk({ get maxBytes() { return read(100); } }, Buffer.alloc(0), bytes, false).close()],
@@ -141,11 +147,11 @@ describe("napi: the bytes of a Uint8Array", () => {
     }
 
     test("a thousand rounds of them leave the binding as it was: a reader made before reads its pack after", () => {
-      const kept = new api.PackIngest(one, Buffer.alloc(0));
+      const kept = new api.PackStream(one);
 
       for (let round = 0; round < 1000; round++) for (const [, call] of rows()) answerOf(call);
 
-      assert.deepEqual([api.hashObject("blob", Buffer.from("x")), kept.step(Buffer.alloc(0), 1)], [X, { objects: [], next: { done: 0 } }]);
+      assert.deepEqual([api.hashObject("blob", Buffer.from("x")), kept.finish(1)], [X, { objects: [], used: 0, next: { done: 0 } }]);
     });
   });
 

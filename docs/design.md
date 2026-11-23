@@ -76,9 +76,10 @@ move of a call lands or is refused on its own; deletions go first. *Tests:* "cre
 deletes branches by compare-and-set" (`repository.test.ts`); e2e "two pushes race on one branch".
 
 **3. A crash leaves a repository that is correct as it is, or that the next start cleans up.**
-Recovery restarts work; it never resumes it. A push stores its pack, then its index rows, then moves
-its refs: a crash between leaves a pack in quarantine, which nothing reads and `needsGc` reports on
-the next start, and which gc deletes whole. gc first stores whole, as loose objects, the live
+Recovery restarts work; it never resumes it. A push writes its pack's chunks as its bytes arrive and
+its index rows as its objects resolve, all under a pack in quarantine, then moves its refs: a push
+that fails before its refs deletes that pack, and a crash at any of its transactions leaves it in
+quarantine, which nothing reads and `needsGc` reports on the next start, and which gc deletes whole. gc first stores whole, as loose objects, the live
 objects whose delta chain reaches an entry it will delete, and only then deletes anything, so a crash
 at any step leaves every live object readable; it puts all dead objects back into quarantine before
 deleting any. A crash during deletion then leaves no published object whose dependencies GC has
@@ -92,7 +93,10 @@ fork, clone) that fails or loses its runner is abandoned. Its incarnation become
 and is destroyed. A retry starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). Both hosts run one recovery,
 `finishDeletes`: it destroys every tombstone `doomed` names, and `doomed` first makes a tombstone of
 every make whose lease lapsed. *Tests:* "a push killed between its objects and its refs"
-(`gc.test.ts`); "whichever of its transactions fails" for gc and a push, and "gc of an amended,
+(`gc.test.ts`); "a streamed push whose process dies at each of its transactions leaves no ref moved and
+a pack gc deletes whole, and git's retry lands" (`batches.test.ts`); "whose body stalls/ends after 10 MiB
+of a pack is refused, its written chunks deleted, and a fresh repository finds nothing of it"
+(`streamed.test.ts`); "whichever of its transactions fails" for gc and a push, and "gc of an amended,
 force-pushed history, killed at each of its transactions and run again" (`batches.test.ts`); "gc
 killed at each of its transactions, with a refused move's objects left in a live pack, never leaves a
 stored copy that sends them" (`clean.test.ts`); "a
@@ -159,13 +163,17 @@ none returns bytes the meter has no room for. A method charges before the query 
 bytes, or, where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`), the
 query returns a body only if it fits what the meter has left and the method charges it then; a
 pack's chunks are charged whole, or a slice of one by its length, before the query that reads them. The pkt-line reader, the pack reader
-and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
+and a push's check, for each body it walks in memory, charge the same meter. The pack reader charges
+each object's size when it reads the object's header, before it inflates a byte of it, and each
+entry it reads back from the stored pack (its size and its stored length) before it asks for the
+bytes, so a meter with no room refuses a read-back with no stored byte read. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Checks`, `format/checked.ts`). Each fetch walk visits a given commit once,
 and the fetch meter bounds the combined work of negotiation and selection. Public methods check their arguments (lengths, counts,
 safe integers) before any work. *Tests:* "every stored byte a query returns was charged first"
 (`limits.test.ts`), the pack bounds (`packs.test.ts`), "arguments checked at the door"
-(`limits.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"
+(`limits.test.ts`); "charges a read-back before it reads the stored bytes" and "refused at a limit as
+its bytes arrive" (`streamed.test.ts`); "a push's check walks each object once" and "a fetch's negotiation is linear"
 (`work.test.ts`, which counts the blocks of code a request runs); e2e "hostile input: bounded in
 memory, refused before it is trusted".
 
@@ -257,30 +265,50 @@ A namespace (grove-artifacts) is another database: `repos` (name, incarnation id
 ## The paths
 
 **Push** (`git push`)
-1. `gitHttp` (`git-http.ts`) reads the body within 64 MiB and the ref commands within 1 MiB, then
-   calls `repo.receive` (`repository.ts`): a share of the lock, a push's meter.
-2. `receive` (`receive.ts`) reads the pack in two passes (`format/ingest.ts`, through the Rust
-   addon): index every entry, then resolve each object as soon as its base is, hashing it and
-   keeping nothing of it but a commit's, tree's or tag's body for the check. Once the first pass has
-   taken the pack (its checksum, its count, its sizes against the limits) the pack goes in as it is,
-   32 chunks a transaction, under a `packs` row in quarantine; a pack the first pass refuses stores
-   nothing. Then one `located` row an object, 2,000 a transaction. Nothing is deflated: step 0 put
-   the deflating of resolved objects at 85% of reading workerd's pack (40.9 s against 6.1 s). The
-   reader keeps no copy of the pack: the store hands it the body it already holds at every step, so
-   a push holds its pack once. Handing over the same, unchanged bytes is the caller's duty. The
-   reader compares only their length and last 20 bytes with the pack it checked, which catches a
-   wrong buffer, not a changed one: it does not hash the pack again at each step.
+1. `gitHttp` (`git-http.ts`) reads the ref commands off the front of the body (within 1 MiB, as
+   they arrive: it tries to read them each time what it holds has doubled, so a body sent a byte at
+   a time costs two readings of it at most), then calls `repo.receive` (`repository.ts`) with the
+   rest of the body as a stream: a share of the lock, a push's meter. A first piece that holds the
+   commands whole is read where it lies and the pack after them handed on as a view of it; otherwise
+   the commands are copied once, into room for the limit and one pkt-line. The body is not gathered:
+   what is held of it at once is one piece the host handed over and the writer's blocks below. The
+   body counts against 64 MiB as it arrives (`PushBody`, `http-body.ts`), a gzipped body's own bytes
+   as well as what they inflate to; past it the push is refused as over the limit.
+2. `receive` (`receive.ts`) feeds the core's `pack::Stream` (`format/ingest.ts`, through the Rust
+   addon) each piece as it comes, 1 MiB at most a call. The stream parses each entry's header,
+   inflates its stream, hashes a whole object as it inflates, and resolves a delta at once when its
+   base is in its cache of resolved objects (16 MiB, below). A base the cache let go is built again
+   from the bytes already fed: the stream asks for them back (`read`) and checks them against the
+   CRC it kept of the entry. A ref-delta, and a delta whose base is one, waits for the end of the
+   pack, where the stream finds its base in the pack or asks for it outside (a thin pack's), in pack
+   order. The bytes the stream took go into the pack as they are (`PackWriter`, `packs.ts`), 32 chunks
+   a transaction under a `packs` row in quarantine, the row made with the first transaction; a read
+   back is answered from the bytes not yet written or from the stored chunks. One `located` row an
+   object, 2,000 a transaction, as objects resolve. Nothing is deflated: step 0 put the deflating of
+   resolved objects at 85% of reading workerd's pack (40.9 s against 6.1 s). The stream holds back
+   the last 20 bytes it was fed until more come or the pack ends, so an entry that runs into the
+   checksum is cut short at that entry and bytes between the last entry and the checksum are junk,
+   as a reader that saw the whole pack says. A push that fails before its refs, for any reason (a
+   limit, a malformed pack, a body cut off or stalled, a duplicate), deletes its pack; one that
+   cannot (a crash) leaves it in quarantine, which gc deletes whole.
 3. One transaction moves the refs (`refs.ts`): for each, compare-and-set, then the push's check
-   (`format/checked.ts`) walks the push's own commits and trees in memory and reads the rest back,
-   on one graph that all the moves share, so each object is walked once; the objects a landing move
-   found whole leave quarantine and their pack goes live (invariant 1), or the pack is marked dead.
-   The answer is Git's report-status. The host broadcasts what moved only after the commit or
-   ref-update transaction is durable, so a listener never sees a change a rollback undid.
+   (`format/checked.ts`) walks the push's own commits and trees in memory (up to
+   `PUSHED_BODY_BYTES` of them) and reads the rest back, on one graph that all the moves share, so
+   each object is walked once; the objects a landing move found whole leave quarantine and their
+   pack goes live (invariant 1), or the pack is marked dead. The answer is Git's report-status. The
+   host broadcasts what moved only after the commit or ref-update transaction is durable, so a
+   listener never sees a change a rollback undid.
 
 Grove keeps the part of an oversized body that fits because a push's ref commands come first.
-It reads a plain oversized push up to twice the limit so Git has time to receive the refusal.
-A plain fetch cancels at the limit. Git matches each report-status line by its ref name, so
-grove keeps that name whole and trims the reason to fit the pkt-line.
+After any refusal it reads the rest of a plain body, up to twice the limit, so Git has time to
+receive the answer, and a body found over the limit there is answered as over the limit, whatever
+the stream refused first; no ref has moved then, since refs move only once the whole body has been
+read and judged. A plain fetch cancels at the limit. Git matches each report-status line by its ref
+name, so grove keeps that name whole and trims the reason to fit the pkt-line.
+
+A push's lock share is held while its body arrives, so a slow pusher keeps gc waiting (gc defers and
+tries again) for as long as the body's deadlines allow: 8 minutes in all and 30 s between reads,
+whether or not a budget admits the push.
 
 Pack storage errors other than limits can reveal SQL or host details. Grove logs the detail
 and tells the pusher that the pack could not be stored.
@@ -453,7 +481,8 @@ depend on the order of the changes.
 
 | Stopped during | Left behind | What happens next |
 |---|---|---|
-| a push's chunks or index rows | a pack in quarantine, some of its chunks and rows; no ref moved | nothing reads it; `needsGc` on start; gc 1 s after the wake deletes it whole. git's retry pushes again |
+| a push's chunks or index rows, as its body arrives | a pack in quarantine, some of its chunks and rows; no ref moved | nothing reads it; `needsGc` on start; gc 1 s after the wake deletes it whole. git's retry pushes again |
+| a push that fails without a crash (a limit, a bad pack, a body cut off or stalled) | nothing: the push deletes its pack before it answers | git's retry pushes again |
 | a push's ref transaction | nothing of it (all or nothing) | the pack waits in quarantine, as above |
 | a file-API commit, `updateRefs` | an interrupted transaction rolls back. A file commit refused by the push check can leave objects in quarantine | the commit action schedules gc even when it throws. After a crash, `needsGc` brings collection forward on wake |
 | a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
@@ -490,12 +519,15 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 
 | Store memory limit | Value |
 |---|---|
-| Pack delta bases held at once (`BASE_BYTES`) | 256 MiB (the reader held 245 MiB of bases for a 175,319-object pack of workerd's history in step 0's measurement on the VPS) |
-| Pack index cost per object (`PACK_INDEX_ENTRY_BYTES`) | 112 bytes (the core's 108, below) |
+| Resolved objects a push's stream keeps as delta bases (`BASE_BYTES`) | 16 MiB, none over half of it; a base let go is read back from the pack (below). Reading workerd's `main` on this Mac, the stream read back 6,153 entries at 64 MiB, 6,297 at 32, 6,711 at 16 and 7,657 at 8, in 3.1 to 3.2 s at each (docs/perf.md) |
+| Pack index cost per object (`PACK_INDEX_ENTRY_BYTES`) | 136 bytes (the core's 88 an entry, and 48 more for a delta it leaves to the end of the pack, below) |
+| A piece of a push's body fed to the stream at once (`FEED_BYTES`) | 1 MiB, so a host that hands over a large piece still blocks the event loop for at most a batch of it |
+| Objects a push's stream works on at once beside its cache (`PUSH_OBJECTS_IN_FLIGHT`) | 3 of the per-file limit: a delta's instructions, the base it is applied to and its result |
 | Stored pack chunk (`CHUNK_BYTES`) | 256 KiB (Storage, above) |
 | Chunks and resolved objects a repository keeps in memory (`CHUNK_CACHE_BYTES`, `OBJECT_CACHE_BYTES`) | 8 MiB each; an object over 256 KiB is not kept (`CACHED_OBJECT_BYTES`) |
 | Pack ingest step (`STEP_BYTES`) and write batch (`PUSH_BATCH_BYTES`) | 8 MiB each |
-| Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (a push of the expressjs/express repository needed about 15 MiB) |
+| A push's pack held in memory (`PUSH_HELD_BYTES`) | 16 MiB: 56 blocks of 256 KiB, the ones most recently written or read back, none of them dropped before it is stored, and room for the text of one query of 4 rows (`READ_BACK_ROWS`), which SQLite answers in hex, twice their bytes. A read-back past them fetches each run of the rows it spans that is stored and not held, with those after it, in queries of at most 4 rows. The stream charges a read-back to the push's meter, before it asks, for the bytes it asks for and what they inflate to, so a meter with no room refuses with nothing read; the writer charges nothing, since the whole rows and the neighbours it fetches are its cache, kept within these 16 MiB. The stream's cache already holds the bases it used last, so a read-back reaches far back, but into few rows: storing workerd, a window of the pack's last 8, 16 or 32 MiB sent 2,983, 2,952 and 2,817 read-backs to SQLite (64 MiB, nearly all of its 68.5 MiB, sent none), and the 2,983 fell in 8 rows; these blocks send 3 (docs/perf.md) |
+| Push bodies kept for the check (`PUSHED_BODY_BYTES`) | 64 MiB (the commits and trees of a push of the expressjs/express repository are 9 MiB; past it the check reads them back from the stored pack: at 16 MiB workerd's check took 2.75 s on this Mac against 2.2 s at 64, docs/perf.md) |
 | Push check state (`CHECK_BYTES`) | 64 MiB (about four times the 15.6 MiB measured) |
 | File API whole-object read (`READ_BYTES`) | 64 MiB (twice the file limit so the path's trees fit beside the largest file) |
 | Distinct haves checked (`MAX_HAVE_IDS`) | 256 (room for recent commits in stateless negotiation; the rest are ignored, which costs only a larger pack) |
@@ -510,7 +542,6 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Chunks a clean clone reads a query (`STREAM_READ_CHUNKS`) | 4 (1 MiB) |
 | GC walk state (`GC_WALK_BYTES`) and pending changes (`GC_PLAN_BYTES`) | 256 MiB each |
 
-A push over the delta base cap gets `unpack the pack's delta bases need over 256 MiB held at once`.
 Whole-object reads test the stored size before inflating the body.
 
 File-API inserts use at most 800 parameters per statement to stay within SQLite's historical
@@ -544,11 +575,15 @@ What a pusher names cannot choose the core's cost: maps keyed by an id are `BTre
 walks' `IdMap`, never a `HashMap`, so lookups stay logarithmic whatever the ids. A walk's records
 are packed small because a push names each object once a name: a check's node is 44 bytes and a
 name 4, whose top two bits hold the type, so it names at most 2^30 nodes, 44 GiB of them, past
-any limit a host sets. After its first pass the pack reader has spent at most 88 bytes an entry
-of its own (56 to index it and 32 to file a delta under its base), and `Ingest` 20 more to note
-each id it hands on, which it sorts at the end to find an object the pack holds twice: 108 in all.
-Its steps add 4 bytes for a delta ready to resolve and 20 for a base the caller lacked, in vectors
-that keep their room and at most double it, so at most 48 bytes a delta, beside a first room of 96.
+any limit a host sets. The pack stream keeps 88 bytes an entry of its own (64 to index it, 24 for
+its id, which it sorts at the end to find an object the pack holds twice), reserved at once for the
+count the header gives, which the caller's object limit has bounded by then. A delta it leaves to
+the end of the pack adds 4 bytes to note it, and at the end 32 to file it under its base and 4 to
+ready it, in vectors that at most double their room: at most 48 bytes a delta, 136 an entry in all.
+A base the caller lacked adds 20. Its cache's map is the one structure that grows infallibly (the
+standard library cannot grow a B-tree fallibly): the cache's byte budget bounds it, each entry
+charged 128 bytes beside its object. The stream also allocates a chain of 4 bytes an entry when it
+builds a base again, which the entries bound.
 No error the core gives repeats a name, a mode or a value from the object it refuses, only
 what is wrong and where, so an error is never as large as the object. A `usize` is at most 64
 bits on every target Rust has, so the core widens one to a `u64` with
@@ -556,22 +591,37 @@ bits on every target Rust has, so the core widens one to a `u64` with
 
 The core deflates nothing a push sends: the store keeps the pack's own streams. It inflates an
 object whose size a pack claims into at most 1 MiB before the stream shows it makes more, so a
-claimed size costs nothing until the bytes are there.
+claimed size costs nothing until the bytes are there; then it reserves the claimed size, which the
+per-file limit has bounded. A read-back reserves the entry's size at once, since the stream inflated
+it before. A stream that makes its whole size and then breaks is refused as making more than its
+size however its bytes were cut into pieces, so the answer does not depend on how the host's pieces
+fell (the stream fuzz target found that it did).
+
+What a push holds at once, beside the host's own piece of its body: the commands (at most
+`maxRefBytes`); the pack's blocks (16 MiB); the stream's index (136
+bytes an object at most), its cache (16 MiB) and the objects it works on (three of the per-file
+limit at most, a few KiB for most pushes); a batch of bodies handed to JavaScript (8 MiB); the bodies
+kept for the check (64 MiB); the check's walk (64 MiB); and one run of bodies the check reads back
+(8 MiB). None of it grows with the pack's bytes: the index grows with its count of objects, which
+the object limit bounds, and the rest has a size of its own. The test "what a stream holds grows
+with its index alone however many bytes it is fed" (`out_of_memory.rs`) feeds 32 and 96 MiB of
+blobs.
 
 ### Process admission budget
 
 One `Admission` (`packages/store/src/admission.ts`) per process bounds concurrent memory-heavy work
 across all repositories (`RepositoryOptions.admission`; omitted means no admission control and
 identical execution order). Constructing a `Repository` with an `Admission` requires finite
-`limits.maxPushBytes`, `limits.maxRefBytes` and `limits.maxObjects` so every reservation is an upper
-bound. Each
+`limits.maxPushBytes`, `limits.maxRefBytes`, `limits.maxObjects` and `limits.maxFileBytes` so every
+reservation is an upper bound. Each
 operation reserves its fixed worst case, computed from the store's limit constants, all or nothing,
-in strict FIFO order before reading its body or planning work: push and `unbundle` reserve
-`maxPushBytes + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + PUSH_BATCH_BYTES`
-(about 469 MiB under Cloudflare's 64 MiB push limit: the pack is held once, plain or gunzipped, since
-the reader keeps no copy of it; a limit over 64 MiB counts the body twice, because such a body is
-gathered in parts and then joined; the reader's index uses about 5.3 MiB at
-50,000 objects); fetch (`POST /git-upload-pack`, `send`, `bundle`)
+in strict FIFO order before reading its body or planning work: a push reserves
+`maxRefBytes + PUSH_HELD_BYTES + PACK_INDEX_ENTRY_BYTES × maxObjects + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT × maxFileBytes + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES`,
+what it holds at once (Limits, above): about 279 MiB under Cloudflare's limits, against 469 MiB when
+a push held its body whole, and none of it the body (the stream's index uses about 6.5 MiB at 50,000
+objects). `unbundle`, which still gathers its body whole before it reads the bundle's head, reserves
+a push's share and the body once up to 64 MiB, twice past it, because such a body is gathered in
+parts and then joined (about 343 MiB); fetch (`POST /git-upload-pack`, `send`, `bundle`)
 reserves `NEGOTIATION_BYTES + max(WALK_BYTES, SELECT_BYTES + RUN_BYTES)` (272 MiB), entering before
 reading the fetch body, releasing when a negotiation-only round or `ls-refs` answers, and handing
 the reservation to the pack stream when `send` runs; `gc` and `defaultBranchOnly` `seal` reserve
@@ -589,12 +639,12 @@ forced collection every 50 chunks, its live JavaScript memory stayed under 8 MiB
 express's and workerd's clones alike.
 
 **Clones in one process and across two processes.** A clone takes a slot in the process's clone
-gate before it reserves its push share. The gate charges each clone `fetch + push` against
-`budget − fetch`. The target reserves `push` in its
+gate before it reserves its unbundle share (`unbundle` above, written `push` here). The gate
+charges each clone `fetch + push` against `budget − fetch`. The target reserves `push` in its
 `Admission` and the source reserves `fetch` in its own `Admission` for `/bundle`, including when
 both repositories share one process.
 
-For `n` clones in the gate, `n ≤ (budget − fetch) / (fetch + push)`. Their push reservations
+For `n` clones in the gate, `n ≤ (budget − fetch) / (fetch + push)`. Their unbundle reservations
 consume at most `n × push`, so `budget − n × push ≥ (n + 1) × fetch`. Without other traffic, that
 covers all `n` local bundles and leaves room for an incoming bundle from another process. At the
 minimum budget, two processes can each hold a push share while serving the other's bundle.
@@ -618,9 +668,12 @@ timeout. A stream returned unread also releases its reservation.
   lock waits, and answering the request follow admission.
 - An admitted HTTP request has a total body-read deadline. A fetch has 10 s for up to 8 MiB. A push
   has 8 minutes, enough for a 64 MiB pack at about 1.12 Mbit/s (137 KiB/s).
-- An admitted HTTP push also has a 30 s idle limit between reads. Either body deadline cancels
-  the input before any ref moves. The handler returns HTTP 408 unless it has already decided an
-  oversized gzip refusal. Without an `Admission`, HTTP body reads have no added deadline. An
+- An HTTP push also has a 30 s idle limit between reads. A push has both deadlines whether or not
+  a budget admits it (the defaults, `PUSH_BODY_TIMEOUT_MS` and `PUSH_IDLE_TIMEOUT_MS`, without one),
+  since its lock share is held while the body arrives. Either body deadline cancels the input before
+  any ref moves, and the push deletes what it wrote of its pack. The handler returns HTTP 408 unless it
+  has already decided an oversized gzip refusal. Without an `Admission`, a fetch body has no added
+  deadline. An
   outgoing pack or bundle stream releases its reservation after 30 s without a read, counting
   from the time it was opened if the client has yet to read it.
 
@@ -644,7 +697,7 @@ decoded 32 MiB RPC messages), a repository's chunks and resolved objects (`PackC
 repository), the separate Rivet engine process, Node/V8 baseline memory, and
 native allocator memory not yet returned to the OS. `grove-rivet` builds one `Admission` when its
 registry starts (`createRegistry`), sized by `GROVE_REQUEST_MEMORY_MIB` (default 3,072 MiB = 3 GiB
-to leave ~5 GiB of headroom on an 8 GB server, refusing values below 1,014 MiB so one clone fits in the gate and leaves a fetch share free,
+to leave ~5 GiB of headroom on an 8 GB server, refusing values below 888 MiB so one clone fits in the gate and leaves a fetch share free,
 or values whose byte count overflows safe integers).
 
 ## Known limits

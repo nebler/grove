@@ -1,75 +1,80 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as addon from "../index.js";
-import { type Sink, rustIngestPack } from "../../../packages/store/src/format/ingest.js";
+import { type PackStore, rustIngestPack } from "../../../packages/store/src/format/ingest.js";
 import { unmetered } from "../../../packages/store/src/meter.js";
 
-const RUNS = 3;
 const STEP_BYTES = 8 << 20;
+const PIECE = 64 << 10;
 const MAX = Number.MAX_SAFE_INTEGER;
-const WIDE = { maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2 ** 32 - 1, maxTotalBytes: MAX, maxBaseBytes: MAX };
+const BUDGETS = [8 << 20, 16 << 20, 32 << 20, 64 << 20, 256 << 20, MAX];
 const NO_LIMITS = { maxObjectBytes: Infinity, maxObjects: Infinity };
 
 const ms = (t: number) => `${t.toFixed(0)} ms`;
 
-function packOf(repository: string, ...flags: string[]): Buffer {
-  return execFileSync("git", ["-C", repository, "pack-objects", "--revs", "--all", "--stdout", "-q", ...flags], { input: "", maxBuffer: 2 ** 31 });
+const mib = (n: number) => (n === MAX ? "no limit" : `${(n / 2 ** 20).toFixed(1)} MiB`);
+
+function packOf(repository: string): Buffer {
+  return execFileSync("git", ["-C", repository, "pack-objects", "--revs", "--all", "--stdout", "-q", "--delta-base-offset"], { input: "", maxBuffer: 2 ** 31 });
 }
 
-function peakBases(pack: Buffer): number {
-  const reader = new addon.PackIngest(WIDE, pack);
+interface Timed {
+  total: number;
+  longest: number;
+  counts: { peakBaseBytes: number; rereads: number; rereadBytes: number };
+}
+
+function direct(pack: Buffer, maxBaseBytes: number): Timed {
+  const start = performance.now();
+  const reader = new addon.PackStream({ maxPackBytes: MAX, maxObjectBytes: MAX, maxObjects: 2 ** 32 - 1, maxTotalBytes: MAX, maxBaseBytes });
+  let longest = 0;
+
+  const timed = <T>(call: () => T): T => {
+    const before = performance.now();
+    const result = call();
+
+    longest = Math.max(longest, performance.now() - before);
+
+    return result;
+  };
+
+  const answer = (next: ReturnType<typeof reader.feed>["next"]) => {
+    if ("read" in next) timed(() => reader.read(pack.subarray(next.read, next.read + next.len)));
+
+    if ("need" in next) throw new Error(`a pack of --all needs ${next.need}`);
+
+    return "read" in next;
+  };
 
   try {
-    while (!("done" in reader.step(pack, STEP_BYTES).next));
+    for (let at = 0; at < pack.length; at += PIECE) {
+      let rest = pack.subarray(at, Math.min(pack.length, at + PIECE));
 
-    return reader.peakBaseBytes();
+      for (let again = true; rest.length || again; ) {
+        const batch = timed(() => reader.feed(rest, STEP_BYTES));
+
+        rest = rest.subarray(batch.used);
+        again = answer(batch.next);
+      }
+    }
+
+    for (let next = timed(() => reader.finish(STEP_BYTES)).next; !("done" in next); next = timed(() => reader.finish(STEP_BYTES)).next) answer(next);
+
+    return { total: performance.now() - start, longest, counts: reader.counts() };
   } finally {
     reader.close();
   }
 }
 
-const mib = (n: number) => `${(n / 2 ** 20).toFixed(1)} MiB`;
-
-interface Timed {
-  total: number;
-  first: number;
-  longest: number;
+function memory(pack: Buffer): PackStore {
+  return { append: async () => {}, read: async (at, len) => pack.subarray(at, at + len) };
 }
 
-function direct(pack: Buffer): Timed {
-  const start = performance.now();
-  const reader = new addon.PackIngest(WIDE, pack);
-  const first = performance.now() - start;
-  let longest = 0;
-
-  for (;;) {
-    const before = performance.now();
-    const { next } = reader.step(pack, STEP_BYTES);
-
-    longest = Math.max(longest, performance.now() - before);
-
-    if ("done" in next) break;
-
-    if ("need" in next) throw new Error(`a pack of --all needs ${next.need}`);
-  }
-
-  return { total: performance.now() - start, first, longest };
+async function* pieces(pack: Buffer): AsyncGenerator<Uint8Array> {
+  for (let at = 0; at < pack.length; at += PIECE) yield pack.subarray(at, at + PIECE);
 }
 
-function yieldingSink(): Sink {
-  let size = 0;
-
-  return async (o) => {
-    size += o.len;
-
-    if (size >= STEP_BYTES) {
-      size = 0;
-      await new Promise(setImmediate);
-    }
-  };
-}
-
-async function longestBlock(read: () => Promise<number>): Promise<number> {
+async function longestBlock(read: () => Promise<{ objects: number }>): Promise<number> {
   let last = performance.now();
   let longest = 0;
   let reading = true;
@@ -97,25 +102,15 @@ const repositories = process.argv.length > 2 ? process.argv.slice(2) : [fileURLT
 for (const repository of repositories) {
   const pack = packOf(repository);
 
-  console.log(`${repository}: a pack of ${(pack.length / 2 ** 20).toFixed(1)} MiB, ${pack.readUInt32BE(8)} objects`);
+  console.log(`${repository}: a pack of ${mib(pack.length)}, ${pack.readUInt32BE(8)} objects, fed ${PIECE >> 10} KiB at a time`);
 
-  const rust: string[] = [];
-  const blocked: string[] = [];
+  for (const budget of BUDGETS) {
+    const r = direct(pack, budget);
 
-  for (let run = 0; run < RUNS; run++) {
-    const r = direct(pack);
-
-    rust.push(`${ms(r.total)} (first pass ${ms(r.first)}, longest step ${ms(r.longest)})`);
+    console.log(`  bases ${mib(budget).padStart(9)}: ${ms(r.total).padStart(8)}, longest call ${ms(r.longest)}, ${r.counts.rereads} entries read back (${mib(r.counts.rereadBytes)}), cache peak ${mib(r.counts.peakBaseBytes)}`);
   }
 
-  for (let run = 0; run < RUNS; run++) {
-    blocked.push(ms(await longestBlock(() => ingest(pack, async () => null, yieldingSink(), NO_LIMITS, unmetered()))));
-  }
+  const blocked = await longestBlock(() => ingest(pieces(pack), memory(pack), async () => null, async () => {}, NO_LIMITS, unmetered()));
 
-  console.log(`  addon       ${rust.join("  ")}`);
-  console.log(`  longest without a yield, as a push reads: ${blocked.join("  ")}`);
-
-  const pushed = packOf(repository, "--delta-base-offset");
-
-  console.log(`  delta bases held at once at most, as git pushes it (${mib(pushed.length)}): ${mib(peakBases(pushed))}; as above: ${mib(peakBases(pack))}`);
+  console.log(`  longest without a yield, as a push reads: ${ms(blocked)}`);
 }

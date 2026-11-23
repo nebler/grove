@@ -1,8 +1,23 @@
-use super::{At, DISTANCE_BYTES, SIZE_BYTES};
+use super::head::{DISTANCE_BYTES, SIZE_BYTES};
 use crate::delta::DeltaError;
 use crate::object::ObjectId;
-use crate::zlib::ZlibError;
 use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    Entry(usize),
+    Base(ObjectId),
+}
+
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Entry(offset) => write!(f, "the entry at {offset}"),
+            Self::Base(id) => write!(f, "the base {id}"),
+        }
+    }
+}
+use crate::zlib::ZlibError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
@@ -53,10 +68,6 @@ pub enum ReadError {
     Junk {
         offset: usize,
     },
-    BasesTooLarge {
-        at: At,
-        max: usize,
-    },
     OutOfMemory {
         size: usize,
         at: Option<At>,
@@ -72,7 +83,11 @@ pub enum ReadError {
         asked: ObjectId,
         given: ObjectId,
     },
-    OtherPack,
+    UnaskedRead,
+    OutOfTurn,
+    ReadBackChanged {
+        offset: usize,
+    },
 }
 
 impl ReadError {
@@ -93,14 +108,15 @@ impl ReadError {
             Self::Zlib { .. } => "pack.zlib",
             Self::Delta { .. } => "pack.delta",
             Self::Junk { .. } => "pack.junk",
-            Self::BasesTooLarge { .. } => "pack.bases_too_large",
             Self::OutOfMemory { .. } => "pack.out_of_memory",
             Self::Invariant(_) => "pack.invariant",
             Self::MissingBase(_) => "pack.missing_base",
             Self::Unresolved { .. } => "pack.unresolved",
             Self::UnaskedBase => "pack.unasked_base",
             Self::WrongBase { .. } => "pack.wrong_base",
-            Self::OtherPack => "pack.other_pack",
+            Self::UnaskedRead => "pack.unasked_read",
+            Self::OutOfTurn => "pack.out_of_turn",
+            Self::ReadBackChanged { .. } => "pack.read_back_changed",
         }
     }
 }
@@ -152,11 +168,6 @@ impl fmt::Display for ReadError {
             Self::Zlib { offset, error } => write!(f, "pack entry at {offset}: {error}"),
             Self::Delta { offset, error } => write!(f, "delta at {offset}: {error}"),
             Self::Junk { offset } => write!(f, "pack has junk at the end, from {offset}"),
-            Self::BasesTooLarge { at, max } => write!(
-                f,
-                "the pack's delta bases need over {} MiB held at once, at {at}",
-                *max as f64 / MIB
-            ),
             Self::OutOfMemory { size, at: Some(at) } => {
                 write!(f, "no memory for {size} bytes, at {at}")
             }
@@ -171,7 +182,12 @@ impl fmt::Display for ReadError {
             Self::WrongBase { asked, given } => {
                 write!(f, "base {asked} was asked for and {given} given")
             }
-            Self::OtherPack => write!(f, "a step was handed other bytes than the pack it reads"),
+            Self::UnaskedRead => write!(f, "bytes were given that were not asked for"),
+            Self::OutOfTurn => write!(f, "a call that does not answer what the reader asked"),
+            Self::ReadBackChanged { offset } => write!(
+                f,
+                "the stored bytes of the entry at {offset} are not the bytes it was read from"
+            ),
         }
     }
 }
@@ -194,14 +210,15 @@ impl std::error::Error for ReadError {
             | Self::ObjectTooLarge { .. }
             | Self::TotalTooLarge { .. }
             | Self::Junk { .. }
-            | Self::BasesTooLarge { .. }
             | Self::OutOfMemory { .. }
             | Self::Invariant(_)
             | Self::MissingBase(_)
             | Self::Unresolved { .. }
             | Self::UnaskedBase
             | Self::WrongBase { .. }
-            | Self::OtherPack => None,
+            | Self::UnaskedRead
+            | Self::OutOfTurn
+            | Self::ReadBackChanged { .. } => None,
         }
     }
 }
@@ -228,14 +245,15 @@ impl crate::CodedError for ReadError {
             | Self::ObjectTooLarge { .. }
             | Self::TotalTooLarge { .. }
             | Self::Junk { .. }
-            | Self::BasesTooLarge { .. }
             | Self::OutOfMemory { .. }
             | Self::Invariant(_)
             | Self::MissingBase(_)
             | Self::Unresolved { .. }
             | Self::UnaskedBase
             | Self::WrongBase { .. }
-            | Self::OtherPack => None,
+            | Self::UnaskedRead
+            | Self::OutOfTurn
+            | Self::ReadBackChanged { .. } => None,
         }
     }
 
@@ -257,13 +275,14 @@ impl crate::CodedError for ReadError {
             Self::PackTooLarge { .. }
             | Self::TooManyObjects { .. }
             | Self::ObjectTooLarge { .. }
-            | Self::TotalTooLarge { .. }
-            | Self::BasesTooLarge { .. } => crate::Blame::Limit,
+            | Self::TotalTooLarge { .. } => crate::Blame::Limit,
             Self::OutOfMemory { .. }
             | Self::Invariant(_)
             | Self::UnaskedBase
             | Self::WrongBase { .. }
-            | Self::OtherPack => crate::Blame::Host,
+            | Self::UnaskedRead
+            | Self::OutOfTurn
+            | Self::ReadBackChanged { .. } => crate::Blame::Host,
         }
     }
 }
@@ -273,11 +292,6 @@ fn input_unless_host(blame: crate::Blame) -> crate::Blame {
         crate::Blame::Host => crate::Blame::Host,
         crate::Blame::Input | crate::Blame::Limit => crate::Blame::Input,
     }
-}
-
-pub(crate) struct Refused {
-    pub(crate) error: ReadError,
-    pub(crate) charged: u64,
 }
 
 pub(super) fn zlib_error(offset: usize, error: ZlibError) -> ReadError {
@@ -310,5 +324,84 @@ pub(super) fn delta_error(offset: usize, error: DeltaError) -> ReadError {
         | DeltaError::CopyOutOfRange
         | DeltaError::ReservedOp
         | DeltaError::WrongSize => ReadError::Delta { offset, error },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestError {
+    Read(ReadError),
+    Duplicate(ObjectId),
+    OutOfMemory { size: usize, id: ObjectId },
+}
+
+impl IngestError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Read(error) => error.code(),
+            Self::Duplicate(_) => "ingest.duplicate",
+            Self::OutOfMemory { .. } => "ingest.out_of_memory",
+        }
+    }
+}
+
+impl From<ReadError> for IngestError {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl fmt::Display for IngestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(error) => error.fmt(f),
+            Self::Duplicate(id) => write!(f, "the object {id} appears twice in the pack"),
+            Self::OutOfMemory { size, id } => {
+                write!(f, "no memory for {size} bytes, for the object {id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IngestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => error.source(),
+            Self::Duplicate(_) | Self::OutOfMemory { .. } => None,
+        }
+    }
+}
+
+impl crate::CodedError for IngestError {
+    fn code(&self) -> &'static str {
+        IngestError::code(self)
+    }
+
+    fn cause_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Read(error) => crate::CodedError::cause_code(error),
+            Self::Duplicate(_) | Self::OutOfMemory { .. } => None,
+        }
+    }
+
+    fn blame(&self) -> crate::Blame {
+        match self {
+            Self::Read(error) => crate::CodedError::blame(error),
+            Self::Duplicate(_) => crate::Blame::Input,
+            Self::OutOfMemory { .. } => crate::Blame::Host,
+        }
+    }
+}
+
+pub(super) fn out_of_memory<T>(len: usize, at: Option<At>) -> ReadError {
+    ReadError::OutOfMemory {
+        size: len.saturating_mul(size_of::<T>()),
+        at,
+    }
+}
+
+pub(super) fn no_room_for_one_more<T>(len: usize, at: Option<At>) -> ReadError {
+    ReadError::OutOfMemory {
+        size: len.saturating_add(1).saturating_mul(size_of::<T>()),
+        at,
     }
 }

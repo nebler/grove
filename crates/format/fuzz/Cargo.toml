@@ -13,15 +13,8 @@ grove-format = { path = ".." }
 sha1 = "0.11"
 
 [[bin]]
-name = "pack"
-path = "fuzz_targets/pack.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "ingest"
-path = "fuzz_targets/ingest.rs"
+name = "stream"
+path = "fuzz_targets/stream.rs"
 test = false
 doc = false
 bench = false

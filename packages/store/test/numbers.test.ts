@@ -4,18 +4,17 @@ import { after, before, describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError } from "../src/errors.js";
 import { hashObject } from "../src/format/addon.js";
-import { ingestPack } from "../src/format/ingest.js";
 import { readFetchV2, validRefName } from "../src/format/requests.js";
 import type { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
 import { type Limits, unlimited } from "../src/seams.js";
 import { type Base, base, gitAccepts, objectProblem, pushAccepts, raw } from "./fsck-oracle.js";
 import { Git } from "./oracle.js";
-import { blobEntry, entryHead, ofsBytes, pack } from "./packs.js";
+import { blobEntry, entryHead, ingestBuffer, ofsBytes, pack } from "./packs.js";
 import { meterOf, newRepo } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
-const ingest = (p: Buffer) => ingestPack(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
+const ingest = (p: Buffer) => ingestBuffer(p, async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 1000 }, meterOf());
 
 type Attempt = () => Promise<void>;
 

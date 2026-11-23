@@ -1,9 +1,9 @@
-import { BASE_BYTES, CHECK_BYTES, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_IDLE_TIMEOUT_MS, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
+import { BASE_BYTES, CHECK_BYTES, CLONE_WAIT_MS, DRAIN_DEADLINE_MS, FETCH_BODY_TIMEOUT_MS, GC_PLAN_BYTES, GC_WAIT_MS, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_HELD_BYTES, PUSH_IDLE_TIMEOUT_MS, PUSH_OBJECTS_IN_FLIGHT, REQUEST_WAIT_MS, RUN_BYTES, SELECT_BYTES, SINGLE_BODY_BUFFER_BYTES, STEP_BYTES, WALK_BYTES } from "./limits.js";
 import type { Limits } from "./seams.js";
 
 export type Release = () => void;
 
-export type AdmissionKind = "push" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
+export type AdmissionKind = "push" | "unbundle" | "fetch" | "gc" | "commit" | "updateRefs" | "clone";
 
 export interface AdmissionOptions {
   requestWaitMs?: number;
@@ -32,6 +32,10 @@ export function checkAdmissionLimits(limits: Limits): void {
   if (!Number.isFinite(limits.maxObjects) || limits.maxObjects < 0) {
     throw new RangeError(`admission requires a finite non-negative limits.maxObjects, got ${limits.maxObjects}`);
   }
+
+  if (!Number.isFinite(limits.maxFileBytes) || limits.maxFileBytes < 0) {
+    throw new RangeError(`admission requires a finite non-negative limits.maxFileBytes, got ${limits.maxFileBytes}`);
+  }
 }
 
 const bodyBytes = (max: number) => (max <= SINGLE_BODY_BUFFER_BYTES ? max : 2 * max);
@@ -41,7 +45,10 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
 
   switch (kind) {
     case "push":
-      return bodyBytes(limits.maxPushBytes) + limits.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + PUSH_BATCH_BYTES;
+      return limits.maxRefBytes + PUSH_HELD_BYTES + limits.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT * limits.maxFileBytes
+        + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES;
+    case "unbundle":
+      return worstCase("push", limits) + bodyBytes(limits.maxPushBytes);
     case "fetch":
       return NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES);
     case "gc":
@@ -51,7 +58,7 @@ export function worstCase(kind: AdmissionKind, limits: Limits): number {
     case "updateRefs":
       return CHECK_BYTES + limits.maxRefBytes;
     case "clone":
-      return worstCase("fetch", limits) + worstCase("push", limits);
+      return worstCase("fetch", limits) + worstCase("unbundle", limits);
   }
 }
 

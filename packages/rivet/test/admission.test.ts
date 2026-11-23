@@ -127,7 +127,7 @@ describe("rivet process admission", () => {
     const minMiB = Math.ceil(minBudget(LIMITS) / 2 ** 20);
 
     assert.equal(DEFAULT_REQUEST_MEMORY_MIB, 3072);
-    assert.equal(minMiB, 1014);
+    assert.equal(minMiB, 888);
     assert.equal(requestMemoryBytes(undefined), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes("   "), 3072 * 2 ** 20);
     assert.equal(requestMemoryBytes(String(minMiB)), minMiB * 2 ** 20);
@@ -276,7 +276,7 @@ describe("repo actor request handler clone admission", () => {
 
   for (const remote of [false, true]) {
     it(`returns 503 when ordinary traffic fills the ${remote ? "remote" : "local"} source bundle's budget`, async () => {
-      const pushCost = worstCase("push", LIMITS);
+      const pushCost = worstCase("unbundle", LIMITS);
       const budget = minBudget(LIMITS);
       const target = new Admission(budget, { cloneWaitMs: 50 });
       const source = remote ? new Admission(budget, { cloneWaitMs: 50 }) : target;
@@ -321,7 +321,7 @@ describe("repo actor request handler clone admission", () => {
 
   it("allows two separate processes at the minimum budget to clone from each other concurrently with a push share at each target", { timeout: 3000 }, async () => {
     const budget = minBudget(LIMITS);
-    const pushCost = worstCase("push", LIMITS);
+    const pushCost = worstCase("unbundle", LIMITS);
     const admissionA = new Admission(budget, { cloneWaitMs: 1000 });
     const admissionB = new Admission(budget, { cloneWaitMs: 1000 });
     const handleA = repoRequestHandler(admissionA);

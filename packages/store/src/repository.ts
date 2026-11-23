@@ -12,7 +12,7 @@ import { PackCache } from "./packs.js";
 import { closeOnStreamEnd, releaseOnStreamEndOrIdle } from "./stream.js";
 import { bundleHead } from "./format/bundle.js";
 import { type Meter, callMeter, fetchMeter, pushMeter, readMeter, unmetered } from "./meter.js";
-import { type ReceiveResult, receive, receiveBundle } from "./receive.js";
+import { type ReceiveResult, bytesOf, receive, receiveBundle } from "./receive.js";
 import { type Change, type CommitInfo, blobById, commitById, diff, hasFirstParent, log, treeById } from "./history.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs, overBytes } from "./refs.js";
 import { type Hooks, type Limits, type Log, silent, unlimited } from "./seams.js";
@@ -399,7 +399,7 @@ export class Repository {
   }
 
   async unbundle(bundle: AsyncIterable<Uint8Array>, admitted?: Release): Promise<RefChange[]> {
-    const entering = admitted ? undefined : this.#enter("push", "clone");
+    const entering = admitted ? undefined : this.#enter("unbundle", "clone");
     const admit = entering ? await entering : admitted;
 
     try {
@@ -413,13 +413,13 @@ export class Repository {
     }
   }
 
-  async receive(pack: Buffer, moves: RefMove[], meter: Meter = pushMeter()): Promise<ReceiveResult> {
+  async receive(pack: Uint8Array | AsyncIterable<Uint8Array>, moves: RefMove[], meter: Meter = pushMeter()): Promise<ReceiveResult> {
     checkMoves(moves, this.limits.maxRefBytes);
 
     return this.#request(meter, async (d) => {
       await checkWritable(d);
 
-      return receive(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack, moves);
+      return receive(d, { log: this.#log, hooks: this.#hooks, limits: this.limits }, pack instanceof Uint8Array ? bytesOf(pack) : pack, moves);
     });
   }
 

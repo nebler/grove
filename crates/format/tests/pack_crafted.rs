@@ -13,21 +13,29 @@ mod common;
 
 use common::{
     Entry, NO_LIMITS, Objects, append_delta, blob_chain, lying_pack, read, read_all, signed,
-    thin_pack, varint, write_pack,
+    stream_all, thin_pack, varint, write_pack,
 };
 use grove_format::CodedError;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    At, BASE_BYTES, Delta, Encoding, Limits, Object, ReadError, Reader, Step,
+    At, BASE_BYTES, Batch, Content, DeltaBase, IngestError, Ingested, Limits, Next, ReadError,
+    Stream,
 };
 use grove_format::zlib::deflate;
 use std::collections::BTreeMap;
 
 #[test]
 fn reads_an_empty_pack_as_no_objects() {
-    let mut reader = Reader::new(&[], NO_LIMITS).unwrap();
+    let mut stream = Stream::new(NO_LIMITS);
 
-    assert_eq!(reader.next(&[]), Ok(Step::Done(0)));
+    assert_eq!(
+        stream.finish(usize::MAX),
+        Ok(Batch {
+            objects: Vec::new(),
+            used: 0,
+            next: Next::Done(0)
+        })
+    );
 }
 
 #[test]
@@ -39,7 +47,7 @@ fn refuses_a_header_over_the_per_file_limit_before_inflating_anything() {
     let pack = lying_pack(4_000_000_000, b"hi");
 
     assert_eq!(
-        Reader::new(&pack, limits).err(),
+        read_all(&pack, &BTreeMap::new(), limits).err(),
         Some(ReadError::ObjectTooLarge {
             offset: 12,
             size: 4_000_000_000,
@@ -175,26 +183,26 @@ fn refuses_an_ofs_delta_whose_base_is_no_entry() {
 }
 
 #[test]
-fn refuses_delta_bases_over_256_mib_held_at_once() {
-    let size = 60 << 20;
-    let blob = deflate(&vec![0; size]).unwrap();
+fn reads_back_the_bases_its_cache_let_go_and_never_holds_more_than_its_budget() {
+    let size = 50_000;
     let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
     let z = deflate(&delta).unwrap();
+    let blobs: Vec<Vec<u8>> = (0..5u8).map(|i| deflate(&vec![i; size]).unwrap()).collect();
     let ids: Vec<ObjectId> = (0..5u8).map(|i| ObjectId([i; 20])).collect();
     let mut entries = Vec::new();
 
-    for &id in &ids {
+    for (id, blob) in ids.iter().zip(&blobs) {
         entries.push(Entry::Whole {
-            id,
+            id: *id,
             kind: ObjectType::Blob,
             size,
-            z: &blob,
+            z: blob,
         });
     }
 
-    for &id in &ids {
+    for (i, &id) in ids.iter().enumerate() {
         entries.push(Entry::Delta {
-            id: ObjectId([0xff; 20]),
+            id: ObjectId([0x10 + i as u8; 20]),
             base: id,
             size: delta.len(),
             z: &z,
@@ -202,34 +210,71 @@ fn refuses_delta_bases_over_256_mib_held_at_once() {
     }
 
     let pack = write_pack(&entries, true);
+    let budget = 5 * (size + 128) / 2;
+    let limits = Limits {
+        max_base_bytes: budget,
+        ..NO_LIMITS
+    };
 
-    let fifth = 12 + 4 * (5 + blob.len());
+    for piece in [1, 4096, usize::MAX] {
+        let read = stream_all(&pack, &BTreeMap::new(), limits, usize::MAX, piece);
 
-    assert_eq!(BASE_BYTES, 256 << 20);
-    assert_eq!(
-        read_all(&pack, &BTreeMap::new(), base_bound(BASE_BYTES)).err(),
-        Some(ReadError::BasesTooLarge {
-            at: At::Entry(fifth),
-            max: BASE_BYTES
-        })
-    );
+        assert!(
+            matches!(read, Err(IngestError::Duplicate(_))),
+            "five deltas that make the same blob"
+        );
+    }
+
+    let unique: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| [&varint(size as u64)[..], &varint(1), &[1, b'a' + i]].concat())
+        .collect();
+    let unique_z: Vec<Vec<u8>> = unique.iter().map(|d| deflate(d).unwrap()).collect();
+
+    for (i, entry) in entries.iter_mut().skip(5).enumerate() {
+        if let Entry::Delta { z, size, .. } = entry {
+            *z = &unique_z[i];
+            *size = unique[i].len();
+        }
+    }
+
+    let pack = write_pack(&entries, true);
+
+    for piece in [1, 4096, usize::MAX] {
+        let read = stream_all(&pack, &BTreeMap::new(), limits, usize::MAX, piece).unwrap();
+
+        assert_eq!(read.objects.len(), 10, "pieces of {piece}");
+        assert_eq!(read.counts.rereads, 5 * 2, "pieces of {piece}");
+        assert!(read.counts.peak_base_bytes <= budget, "pieces of {piece}");
+    }
 }
 
 #[test]
 fn asks_once_for_a_base_two_deltas_need_though_the_caller_lacks_it() {
     let blobs = blob_chain(2);
     let pack = thin_pack(&blobs, &[1, 1]);
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let mut stream = Stream::new(NO_LIMITS);
 
-    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(blobs[0].0)));
-    assert_eq!(reader.no_base(), Ok(()));
-    assert_eq!(reader.next(&pack), Err(ReadError::MissingBase(blobs[0].0)));
+    assert_eq!(
+        stream.feed(&pack, usize::MAX).map(|b| b.next),
+        Ok(Next::More)
+    );
+    assert_eq!(
+        stream.finish(usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(blobs[0].0))
+    );
+    assert_eq!(stream.no_base(), Ok(()));
+    assert_eq!(
+        stream.finish(usize::MAX),
+        Err(IngestError::Read(ReadError::MissingBase(blobs[0].0)))
+    );
 }
 
-fn three_deltas_on_1_mib_bases() -> (Vec<u8>, Objects) {
+fn three_deltas_on_1_mib_bases() -> (Vec<u8>, Objects, usize) {
     let size = 1 << 20;
-    let delta = [&varint(size as u64)[..], &varint(1), &[1, b'x']].concat();
-    let z = deflate(&delta).unwrap();
+    let deltas: Vec<Vec<u8>> = (0..3u8)
+        .map(|i| [&varint(size as u64)[..], &varint(1), &[1, b'a' + i]].concat())
+        .collect();
+    let zs: Vec<Vec<u8>> = deltas.iter().map(|d| deflate(d).unwrap()).collect();
     let bases: Objects = (0..3u8)
         .map(|i| {
             let data = vec![i; size];
@@ -239,36 +284,52 @@ fn three_deltas_on_1_mib_bases() -> (Vec<u8>, Objects) {
         .collect();
     let entries: Vec<Entry<'_>> = bases
         .keys()
-        .map(|&base| Entry::Delta {
-            id: hash(ObjectType::Blob, b"x"),
+        .zip(deltas.iter().zip(&zs))
+        .map(|(&base, (delta, z))| Entry::Delta {
+            id: hash(ObjectType::Blob, &delta[delta.len() - 1..]),
             base,
             size: delta.len(),
-            z: &z,
+            z,
         })
         .collect();
 
-    (write_pack(&entries, false), bases)
+    (
+        write_pack(&entries, false),
+        bases,
+        zs.iter().map(Vec::len).sum(),
+    )
 }
 
 #[test]
-fn counts_the_bases_the_caller_gives_against_the_same_budget() {
-    let (pack, bases) = three_deltas_on_1_mib_bases();
+fn counts_the_bases_the_caller_gives_and_each_read_back_against_the_same_budget() {
+    let (pack, bases, zs) = three_deltas_on_1_mib_bases();
     let limits = |max| Limits {
         max_total_bytes: max,
         ..NO_LIMITS
     };
-
     let first = *bases.keys().next().unwrap();
+    let instructions = 3 * 6;
+    let given = 3 << 20;
+    let read_back = 3 * 6 + zs as u64;
+    let made = 3;
 
     assert_eq!(
-        read_all(&pack, &bases, limits(21)).err(),
+        read_all(&pack, &bases, limits(instructions)).err(),
         Some(ReadError::TotalTooLarge {
             at: At::Base(first),
-            max: 21
+            max: instructions
         })
     );
-    assert!(read_all(&pack, &bases, limits(21 + 3 * (1 << 20))).is_ok());
-    assert_eq!(Reader::new(&pack, NO_LIMITS).unwrap().charged(), 21);
+
+    let all = instructions + given + read_back + made;
+
+    assert!(read_all(&pack, &bases, limits(all)).is_ok());
+    assert!(read_all(&pack, &bases, limits(all - 1)).is_err());
+
+    let mut stream = Stream::new(NO_LIMITS);
+
+    stream.feed(&pack, usize::MAX).unwrap();
+    assert_eq!(stream.counts().charged, instructions);
 }
 
 fn blob_and_delta(size: usize, byte: u8) -> (Vec<u8>, Vec<u8>, (usize, Vec<u8>)) {
@@ -287,7 +348,7 @@ fn base_bound(max_base_bytes: usize) -> Limits {
 }
 
 #[test]
-fn holds_a_base_exactly_at_the_bound_and_refuses_one_byte_more() {
+fn keeps_a_base_of_up_to_half_its_budget_and_reads_back_one_a_byte_larger() {
     let (data, z, delta) = blob_and_delta(1000, 0);
     let id = hash(ObjectType::Blob, &data);
     let pack = write_pack(
@@ -307,107 +368,65 @@ fn holds_a_base_exactly_at_the_bound_and_refuses_one_byte_more() {
         ],
         true,
     );
+    let rereads = |max_base_bytes| {
+        stream_all(
+            &pack,
+            &BTreeMap::new(),
+            base_bound(max_base_bytes),
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap()
+        .counts
+        .rereads
+    };
 
-    assert!(read_all(&pack, &BTreeMap::new(), base_bound(1000)).is_ok());
-    assert_eq!(
-        read_all(&pack, &BTreeMap::new(), base_bound(999)).err(),
-        Some(ReadError::BasesTooLarge {
-            at: At::Entry(12),
-            max: 999
-        })
-    );
+    assert_eq!(rereads(2 * (1000 + 128)), 0);
+    assert_eq!(rereads(2 * (1000 + 128) - 1), 2);
+    assert_eq!(rereads(0), 2);
 }
 
 #[test]
-fn holds_and_counts_a_base_once_for_each_way_it_is_named() {
-    let (data, z, delta) = blob_and_delta(1000, 0);
-    let id = hash(ObjectType::Blob, &data);
-    let made_up = ObjectId([1; 20]);
-    let delta_on = |base| Entry::Delta {
-        id: ObjectId::ZERO,
-        base,
-        size: delta.0,
-        z: &delta.1,
-    };
-    let blob = Entry::Whole {
-        id: made_up,
-        kind: ObjectType::Blob,
-        size: 1000,
-        z: &z,
-    };
-    let pack = write_pack(&[blob, delta_on(made_up), delta_on(id)], true);
-
-    assert!(read_all(&pack, &BTreeMap::new(), base_bound(2000)).is_ok());
-    assert_eq!(
-        read_all(&pack, &BTreeMap::new(), base_bound(1999)).err(),
-        Some(ReadError::BasesTooLarge {
-            at: At::Entry(12),
-            max: 1999
-        })
-    );
-}
-
-#[test]
-fn holds_an_entry_the_pack_holds_twice_once_and_releases_it_once() {
-    let (x, x_z, delta) = blob_and_delta(1000, 0);
-    let (y, y_z, _) = blob_and_delta(1000, 1);
-    let [x_id, y_id] = [&x, &y].map(|data| hash(ObjectType::Blob, data));
-    let whole = |id, z| Entry::Whole {
-        id,
-        kind: ObjectType::Blob,
-        size: 1000,
-        z,
-    };
-    let delta_on = |base| Entry::Delta {
-        id: ObjectId::ZERO,
-        base,
-        size: delta.0,
-        z: &delta.1,
-    };
-    let pack = write_pack(
-        &[
-            whole(x_id, &x_z),
-            whole(x_id, &x_z),
-            delta_on(x_id),
-            delta_on(x_id),
-            whole(y_id, &y_z),
-            delta_on(y_id),
-        ],
-        false,
-    );
-
-    assert!(read_all(&pack, &BTreeMap::new(), base_bound(1000)).is_ok());
-}
-
-#[test]
-fn releases_each_base_after_its_last_delta() {
+fn reads_twelve_deltas_on_30_mib_blobs_past_its_cache_by_reading_each_base_back() {
     let size = 30 << 20;
     let (_, z, delta) = blob_and_delta(size, 0);
     let mut entries = Vec::new();
+    let deltas: Vec<Vec<u8>> = (0..12u8)
+        .map(|i| [&varint(size as u64)[..], &varint(1), &[1, b'a' + i]].concat())
+        .collect();
+    let zs: Vec<Vec<u8>> = deltas.iter().map(|d| deflate(d).unwrap()).collect();
+
+    assert_eq!(delta.0, deltas[0].len());
 
     for i in 0..12u8 {
-        entries.push(Entry::Whole {
+        let blob = Entry::Whole {
             id: ObjectId([i; 20]),
             kind: ObjectType::Blob,
             size,
             z: &z,
-        });
+        };
+
+        entries.push(blob);
         entries.push(Entry::Delta {
             id: ObjectId::ZERO,
             base: ObjectId([i; 20]),
-            size: delta.0,
-            z: &delta.1,
+            size: deltas[usize::from(i)].len(),
+            z: &zs[usize::from(i)],
         });
     }
 
+    let read = stream_all(
+        &write_pack(&entries, true),
+        &BTreeMap::new(),
+        base_bound(BASE_BYTES),
+        usize::MAX,
+        1 << 20,
+    );
+
     assert!(12 * size > BASE_BYTES);
     assert!(
-        read_all(
-            &write_pack(&entries, true),
-            &BTreeMap::new(),
-            base_bound(BASE_BYTES)
-        )
-        .is_ok()
+        matches!(read, Err(IngestError::Duplicate(_))),
+        "the twelve blobs are one"
     );
 }
 
@@ -415,75 +434,118 @@ fn releases_each_base_after_its_last_delta() {
 fn refuses_a_base_that_is_not_the_object_asked_for() {
     let blobs = blob_chain(2);
     let pack = thin_pack(&blobs, &[1]);
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
+    let mut stream = Stream::new(NO_LIMITS);
     let wrong = (ObjectType::Blob, b"z".to_vec());
-
-    let error = Some(ReadError::WrongBase {
+    let error = IngestError::Read(ReadError::WrongBase {
         asked: blobs[0].0,
         given: hash(wrong.0, &wrong.1),
     });
 
-    assert_eq!(reader.next(&pack), Ok(Step::NeedBase(blobs[0].0)));
-    assert_eq!(reader.give_base(wrong.0, &wrong.1).err(), error);
-    assert_eq!(reader.next(&pack).err(), error);
+    stream.feed(&pack, usize::MAX).unwrap();
+    assert_eq!(
+        stream.finish(usize::MAX).map(|b| b.next),
+        Ok(Next::NeedBase(blobs[0].0))
+    );
+    assert_eq!(stream.give_base(wrong.0, &wrong.1), Err(error));
+    assert_eq!(stream.finish(usize::MAX).map(|b| b.next), Err(error));
+}
+
+fn a_delta_read_back_at_once() -> (Vec<u8>, usize, usize) {
+    let blob = deflate(b"x").unwrap();
+    let delta = append_delta(1, b"y");
+    let delta_z = deflate(&delta).unwrap();
+    let pack = write_pack(
+        &[
+            Entry::Whole {
+                id: hash(ObjectType::Blob, b"x"),
+                kind: ObjectType::Blob,
+                size: 1,
+                z: &blob,
+            },
+            Entry::Delta {
+                id: hash(ObjectType::Blob, b"xy"),
+                base: hash(ObjectType::Blob, b"x"),
+                size: delta.len(),
+                z: &delta_z,
+            },
+        ],
+        true,
+    );
+
+    (pack, 13, blob.len())
 }
 
 #[test]
-fn a_step_handed_other_bytes_than_the_pack_checked_fails_the_read_and_blames_the_host() {
-    let blobs = blob_chain(2);
-    let pack = thin_pack(&blobs, &[]);
-    let mut shorter = pack.clone();
-    let mut resigned = pack.clone();
+fn a_read_back_given_other_bytes_than_the_pack_gave_fails_the_read_and_blames_the_host() {
+    let (pack, at, len) = a_delta_read_back_at_once();
+    let asked = Next::Read { at, len };
 
-    shorter.pop();
-    *resigned.last_mut().unwrap() ^= 1;
+    for (answer, error) in [
+        (pack[at..at + len - 1].to_vec(), ReadError::UnaskedRead),
+        (
+            [&pack[at..at + len - 1], &[pack[at + len - 1] ^ 1]].concat(),
+            ReadError::ReadBackChanged { offset: 12 },
+        ),
+    ] {
+        let mut stream = Stream::new(base_bound(0));
 
-    for other in [&shorter[..], &resigned[..], &[]] {
-        let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-
-        assert_eq!(reader.next(other), Err(ReadError::OtherPack));
-        assert_eq!(reader.next(&pack), Err(ReadError::OtherPack));
+        assert_eq!(stream.feed(&pack, usize::MAX).map(|b| b.next), Ok(asked));
+        assert_eq!(stream.read(&answer), Err(IngestError::Read(error)));
+        assert_eq!(stream.feed(&[], usize::MAX), Err(IngestError::Read(error)));
+        assert_eq!(error.blame(), grove_format::Blame::Host);
     }
-
-    assert_eq!(ReadError::OtherPack.blame(), grove_format::Blame::Host);
 }
 
 #[test]
 fn returns_the_same_error_after_an_error_and_done_after_done() {
     let blobs = blob_chain(2);
     let pack = thin_pack(&blobs, &[1]);
-    let mut failed = Reader::new(&pack, NO_LIMITS).unwrap();
+    let mut failed = Stream::new(NO_LIMITS);
 
-    failed.next(&pack).unwrap();
+    failed.feed(&pack, usize::MAX).unwrap();
+    failed.finish(usize::MAX).unwrap();
     failed.no_base().unwrap();
 
-    let error = Some(ReadError::MissingBase(blobs[0].0));
+    let error = IngestError::Read(ReadError::MissingBase(blobs[0].0));
 
-    assert_eq!(failed.next(&pack).err(), error);
-    assert_eq!(failed.next(&pack).err(), error);
-    assert_eq!(failed.no_base().err(), error);
+    assert_eq!(failed.finish(usize::MAX).map(|b| b.next), Err(error));
+    assert_eq!(failed.feed(&pack, usize::MAX).map(|b| b.next), Err(error));
+    assert_eq!(failed.no_base(), Err(error));
 
-    let mut done = Reader::new(&[], NO_LIMITS).unwrap();
+    let mut done = Stream::new(NO_LIMITS);
 
-    assert_eq!(done.next(&[]), Ok(Step::Done(0)));
-    assert_eq!(done.next(&[]), Ok(Step::Done(0)));
+    assert_eq!(done.finish(usize::MAX).map(|b| b.next), Ok(Next::Done(0)));
+    assert_eq!(done.finish(usize::MAX).map(|b| b.next), Ok(Next::Done(0)));
 }
 
 #[test]
-fn refuses_an_answer_when_no_base_was_asked_for() {
-    for answer in [
-        |r: &mut Reader| r.give_base(ObjectType::Blob, b"x"),
-        |r: &mut Reader| r.no_base(),
-    ] {
-        let mut reader = Reader::new(&[], NO_LIMITS).unwrap();
+fn refuses_an_answer_nothing_asked_for_and_a_call_out_of_turn() {
+    let unasked_base = IngestError::Read(ReadError::UnaskedBase);
+    type Answer = fn(&mut Stream) -> Result<(), IngestError>;
 
-        assert_eq!(answer(&mut reader), Err(ReadError::UnaskedBase));
-        assert_eq!(reader.next(&[]), Err(ReadError::UnaskedBase));
+    let answers: [(Answer, IngestError); 3] = [
+        (|s| s.give_base(ObjectType::Blob, b"x"), unasked_base),
+        (|s| s.no_base(), unasked_base),
+        (|s| s.read(b"x"), IngestError::Read(ReadError::UnaskedRead)),
+    ];
+
+    for (answer, error) in answers {
+        let mut stream = Stream::new(NO_LIMITS);
+
+        assert_eq!(answer(&mut stream), Err(error));
+        assert_eq!(stream.finish(usize::MAX).map(|b| b.next), Err(error));
     }
+
+    let (pack, _, _) = a_delta_read_back_at_once();
+    let mut stream = Stream::new(base_bound(0));
+    let out_of_turn = Err(IngestError::Read(ReadError::OutOfTurn));
+
+    stream.feed(&pack, usize::MAX).unwrap();
+    assert_eq!(stream.feed(&[], usize::MAX).map(|b| b.next), out_of_turn);
 }
 
 #[test]
-fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with_nothing() {
+fn hands_on_each_object_with_its_entry_and_base_and_refuses_a_delta_that_makes_one_again() {
     let x = ObjectId::from_hex(b"c1b0730e0133447badcfd47fd144e254807b06e1").unwrap();
     let xy = ObjectId::from_hex(b"a08fd8b55a60a839ea1f498332a5db899a07dc99").unwrap();
     let blob_z = deflate(b"x").unwrap();
@@ -502,42 +564,79 @@ fn hands_on_each_object_with_how_it_arrived_and_a_delta_that_makes_its_base_with
         size: 1,
         z: &blob_z,
     };
-    let pack = write_pack(
+    let two = write_pack(&[blob, delta(xy, &to_xy, &to_xy_z)], true);
+    let three = write_pack(
         &[blob, delta(xy, &to_xy, &to_xy_z), delta(x, &to_x, &to_x_z)],
         true,
     );
-    let mut reader = Reader::new(&pack, NO_LIMITS).unwrap();
-    let steps: Vec<_> = (0..4).map(|_| reader.next(&pack).unwrap()).collect();
-    let blob_at = 13..13 + blob_z.len();
-    let to_xy_at = blob_at.end + 2..blob_at.end + 2 + to_xy_z.len();
-    let object = |id, data: &[u8], encoding| {
-        Step::Object(Object {
-            id,
-            kind: ObjectType::Blob,
-            data: data.to_vec(),
-            encoding,
-        })
+    let blob_at = 12..13 + blob_z.len();
+    let to_xy_at = blob_at.end..blob_at.end + 2 + to_xy_z.len();
+    let ingested = |id, size, entry, base| Ingested {
+        id,
+        size,
+        entry,
+        base,
+        content: Content::Blob,
     };
 
     assert_eq!(
-        steps,
+        stream_all(&two, &BTreeMap::new(), NO_LIMITS, usize::MAX, usize::MAX)
+            .unwrap()
+            .objects,
         [
-            object(x, b"x", Some(Encoding::Whole(blob_at.clone()))),
-            object(
-                xy,
-                b"xy",
-                Some(Encoding::Delta(Delta {
-                    base: x,
-                    size: to_xy.len(),
-                    z: to_xy_at.clone(),
-                })),
-            ),
-            object(x, b"x", None),
-            Step::Done(3),
+            ingested(x, 1, blob_at.clone(), None),
+            ingested(xy, 2, to_xy_at, Some(DeltaBase::At(12))),
         ]
     );
-    assert_eq!(pack[blob_at], blob_z);
-    assert_eq!(pack[to_xy_at], to_xy_z);
+    assert_eq!(
+        stream_all(&three, &BTreeMap::new(), NO_LIMITS, usize::MAX, usize::MAX).err(),
+        Some(IngestError::Duplicate(x))
+    );
+}
+
+#[test]
+fn names_the_base_of_a_ref_delta_that_comes_before_it_by_where_the_base_starts() {
+    let x = ObjectId::from_hex(b"c1b0730e0133447badcfd47fd144e254807b06e1").unwrap();
+    let xy = ObjectId::from_hex(b"a08fd8b55a60a839ea1f498332a5db899a07dc99").unwrap();
+    let blob_z = deflate(b"x").unwrap();
+    let to_xy = append_delta(1, b"y");
+    let to_xy_z = deflate(&to_xy).unwrap();
+    let pack = write_pack(
+        &[
+            Entry::Delta {
+                id: xy,
+                base: x,
+                size: to_xy.len(),
+                z: &to_xy_z,
+            },
+            Entry::Whole {
+                id: x,
+                kind: ObjectType::Blob,
+                size: 1,
+                z: &blob_z,
+            },
+        ],
+        false,
+    );
+    let to_xy_at = 12..12 + 21 + to_xy_z.len();
+    let blob_at = to_xy_at.end..to_xy_at.end + 1 + blob_z.len();
+    let ingested = |id, size, entry, base| Ingested {
+        id,
+        size,
+        entry,
+        base,
+        content: Content::Blob,
+    };
+
+    assert_eq!(
+        stream_all(&pack, &BTreeMap::new(), NO_LIMITS, usize::MAX, usize::MAX)
+            .unwrap()
+            .objects,
+        [
+            ingested(x, 1, blob_at.clone(), None),
+            ingested(xy, 2, to_xy_at, Some(DeltaBase::At(blob_at.start))),
+        ]
+    );
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -570,13 +669,17 @@ fn deltas_claiming_2_to_the_55(deltas: usize) -> (Vec<u8>, usize, usize) {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn reads_a_hostile_pack_under_every_limit_at_its_most_to_an_error_not_a_panic() {
-    let (pack, first, each) = deltas_claiming_2_to_the_55(600);
+    let (pack, first, _) = deltas_claiming_2_to_the_55(600);
+    let limits = Limits {
+        max_total_bytes: 1 << 54,
+        ..NO_LIMITS
+    };
 
     assert_eq!(
-        Reader::new(&pack, NO_LIMITS).err(),
+        read_all(&pack, &BTreeMap::new(), limits).err(),
         Some(ReadError::TotalTooLarge {
-            at: At::Entry(first + 511 * each),
-            max: u64::MAX
+            at: At::Entry(first),
+            max: 1 << 54
         })
     );
 
@@ -619,7 +722,7 @@ fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
         max_objects: 2,
         max_object_bytes: delta.len(),
         max_total_bytes: 1 + 7 + 2,
-        max_base_bytes: 1,
+        max_base_bytes: 2 * (2 + 128),
     };
     let over = [
         Limits {
@@ -636,10 +739,6 @@ fn accepts_a_pack_exactly_at_each_limit_and_refuses_it_one_over() {
         },
         Limits {
             max_total_bytes: at.max_total_bytes - 1,
-            ..at
-        },
-        Limits {
-            max_base_bytes: 0,
             ..at
         },
     ];
@@ -695,9 +794,9 @@ fn writes_a_delta_on_an_earlier_base_as_ofs_or_ref_and_reads_it_back_as_written(
 }
 
 #[test]
-fn a_caller_stores_each_object_and_answers_a_thin_packs_base_from_its_store() {
+fn a_caller_feeds_the_pack_as_it_comes_and_answers_from_what_it_stored() {
     use grove_format::object::{ObjectType, hash};
-    use grove_format::pack::{BASE_BYTES, Limits, Reader, Step};
+    use grove_format::pack::{BASE_BYTES, Limits, Next, Stream};
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
 
@@ -716,26 +815,50 @@ fn a_caller_stores_each_object_and_answers_a_thin_packs_base_from_its_store() {
         max_total_bytes: 1 << 30,
         max_base_bytes: BASE_BYTES,
     };
-    let mut store = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
-    let mut reader = Reader::new(&pack, limits).unwrap();
+    let published = BTreeMap::from([(hello, (ObjectType::Blob, b"hello".to_vec()))]);
+    let mut stored = Vec::new();
+    let mut handed_on = Vec::new();
+    let mut stream = Stream::new(limits);
+    let answer = |stream: &mut Stream, stored: &[u8], next| match next {
+        Next::Read { at, len } => stream.read(&stored[at..at + len]).unwrap(),
+        Next::NeedBase(id) => match published.get(&id) {
+            Some((kind, data)) => stream.give_base(*kind, data).unwrap(),
+            None => stream.no_base().unwrap(),
+        },
+        Next::More | Next::Done(_) => {}
+    };
 
-    loop {
-        match reader.next(&pack).unwrap() {
-            Step::Object(object) => {
-                store.insert(object.id, (object.kind, object.data));
-            }
-            Step::NeedBase(id) => match store.get(&id) {
-                Some((kind, data)) => reader.give_base(*kind, data).unwrap(),
-                None => reader.no_base().unwrap(),
-            },
-            Step::Done(_) => break,
+    for piece in pack.chunks(10) {
+        let mut rest = piece;
+
+        while !rest.is_empty() {
+            let batch = stream.feed(rest, 8 << 20).unwrap();
+
+            stored.extend_from_slice(&rest[..batch.used]);
+            rest = &rest[batch.used..];
+            handed_on.extend(batch.objects.into_iter().map(|o| (o.id, o.base)));
+            answer(&mut stream, &stored, batch.next);
         }
     }
 
-    let id = hash(ObjectType::Blob, b"hello, world");
+    loop {
+        let batch = stream.finish(8 << 20).unwrap();
 
+        handed_on.extend(batch.objects.into_iter().map(|o| (o.id, o.base)));
+
+        if let Next::Done(_) = batch.next {
+            break;
+        }
+
+        answer(&mut stream, &stored, batch.next);
+    }
+
+    assert_eq!(stored, pack);
     assert_eq!(
-        store.get(&id),
-        Some(&(ObjectType::Blob, b"hello, world".to_vec()))
+        handed_on,
+        [(
+            hash(ObjectType::Blob, b"hello, world"),
+            Some(grove_format::pack::DeltaBase::Id(hello))
+        )]
     );
 }

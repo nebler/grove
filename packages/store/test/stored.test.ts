@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { hashObject } from "../src/format/addon.js";
-import { ingestPack } from "../src/format/ingest.js";
 import { UNSTORED } from "../src/receive.js";
 import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { blobEntry, entryHead, pack } from "./packs.js";
+import { blobEntry, entryHead, ingestBuffer, pack } from "./packs.js";
 import { clonesWhole, editedVersions, fetchInto, meterOf, newRepo, readsAsGitDoes, served, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
@@ -217,7 +216,7 @@ describe("pushes stored as packs", () => {
       const refused = await repo.receive(twice, [{ name: "refs/heads/main", expect: null, to: commitId }]);
 
       assert.deepEqual(refused, { unpack: UNSTORED, results: [{ name: "refs/heads/main", ok: false, reason: "unpack failed" }], moved: [] });
-      await assert.rejects(ingestPack(twice, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf()), new RegExp(`the object ${blobId} appears twice in the pack`));
+      await assert.rejects(ingestBuffer(twice, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf()), new RegExp(`the object ${blobId} appears twice in the pack`));
 
       const landed = await repo.receive(once, [{ name: "refs/heads/main", expect: null, to: commitId }]);
 

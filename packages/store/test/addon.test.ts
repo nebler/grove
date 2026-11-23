@@ -4,12 +4,13 @@ import { describe, test } from "node:test";
 import { deflateSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { addon, hashObject, translated, withHandle } from "../src/format/addon.js";
-import { coreLimits, ingestPack, rustIngestPack } from "../src/format/ingest.js";
+import { coreLimits, rustIngestPack } from "../src/format/ingest.js";
 import * as requestReaders from "../src/format/requests.js";
 import { type AdvertisedRef, FLUSH, type Head, type Requests, advertisement, rustRequests } from "../src/format/requests.js";
 import { Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
-import { blobEntry, entryHead, pack } from "./packs.js";
+import { bytesOf } from "../src/receive.js";
+import { blobEntry, entryHead, ingestBuffer, memoryStore, pack } from "./packs.js";
 import { meterOf } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
@@ -106,11 +107,11 @@ describe("a Rust error in the store", () => {
     };
 
     const notAPack = Buffer.from("not a pack at all, not at all, not");
-    const refused = new addon.PackIngest(limits, notAPack);
-    const closed = new addon.PackIngest(limits, Buffer.alloc(0));
+    const refused = new addon.PackStream(limits);
+    const closed = new addon.PackStream(limits);
 
     closed.close();
-    assert.deepEqual([blameOf(() => void refused.step(notAPack, 1)), blameOf(() => void closed.step(Buffer.alloc(0), 1)), blameOf(() => void new addon.PackIngest({ ...limits, maxObjects: 0.5 }, Buffer.alloc(0)))], ["input", "host", "host"]);
+    assert.deepEqual([blameOf(() => void refused.feed(notAPack, 1)), blameOf(() => void closed.feed(Buffer.alloc(0), 1)), blameOf(() => void new addon.PackStream({ ...limits, maxObjects: 0.5 }))], ["input", "host", "host"]);
   });
 });
 
@@ -120,8 +121,9 @@ describe("napi's own errors, for an argument of the wrong type", () => {
     const { maxObjects: _, ...missing } = limits;
 
     const calls: (() => void)[] = [
-      () => void Reflect.construct(addon.PackIngest, [limits, new Uint16Array(4)]),
-      () => void Reflect.construct(addon.PackIngest, [missing, new Uint8Array()]),
+      // SAFETY: passing an invalid runtime type to verify napi refusal.
+      () => void new addon.PackStream(limits).feed(new Uint16Array(4) as never, 1),
+      () => void Reflect.construct(addon.PackStream, [missing]),
       () => void addon.hashObject(JSON.parse("5"), new Uint8Array()),
     ];
 
@@ -157,7 +159,7 @@ describe("the core's limits for a push", () => {
       maxObjectBytes: 32 << 20,
       maxObjects: 50_000,
       maxTotalBytes: (1 << 30) - 100,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 16 << 20,
     });
   });
 
@@ -167,7 +169,7 @@ describe("the core's limits for a push", () => {
       maxObjectBytes: Number.MAX_SAFE_INTEGER,
       maxObjects: 2 ** 32 - 1,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 16 << 20,
     });
   });
 });
@@ -181,13 +183,13 @@ describe("a store's limits past what the core takes", () => {
       maxObjectBytes: Number.MAX_SAFE_INTEGER,
       maxObjects: 2 ** 32 - 1,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
-      maxBaseBytes: 256 << 20,
+      maxBaseBytes: 16 << 20,
     });
   });
 
   test("read a pack through the addon as Infinity does", async () => {
     const stored: string[] = [];
-    const n = await ingestPack(pack([blobEntry(Buffer.from("x\n"))]), async () => null, async (o) => void stored.push(o.oid), huge, meterOf());
+    const n = await ingestBuffer(pack([blobEntry(Buffer.from("x\n"))]), async () => null, async (o) => void stored.push(o.oid), huge, meterOf());
 
     assert.deepEqual({ n, stored }, { n: 1, stored: [hashObject("blob", Buffer.from("x\n"))] });
   });
@@ -220,7 +222,7 @@ describe("a store's limit that is a fraction", () => {
 
 describe("a read through the addon that runs out of the meter", () => {
   test("is a LimitError in the meter's words that keeps the core's code, pack.total_too_large", async () => {
-    const read = ingestPack(pack([blobEntry(Buffer.alloc(100))]), async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf({ bytes: 50 }));
+    const read = ingestBuffer(pack([blobEntry(Buffer.alloc(100))]), async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf({ bytes: 50 }));
 
     await assert.rejects(read, (e) => {
       assert.ok(e instanceof LimitError);
@@ -233,10 +235,10 @@ describe("a read through the addon that runs out of the meter", () => {
 
 describe("what a read through the addon charged, when it cannot be read", () => {
   const failing = (host: Error) => {
-    const Base = addon.PackIngest;
+    const Base = addon.PackStream;
 
     return {
-      PackIngest: class extends Base {
+      PackStream: class extends Base {
         override charged(): number {
           throw host;
         }
@@ -248,7 +250,7 @@ describe("what a read through the addon charged, when it cannot be read", () => 
     const host = Object.assign(new Error("charged could not be read"), { code: "napi.bad_number", blame: "host" });
     const stored: string[] = [];
     const meter = meterOf({ bytes: 100 });
-    const read = rustIngestPack(failing(host))(pack([blobEntry(Buffer.from("x\n"))]), async () => null, async (o) => void stored.push(o.oid), { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter);
+    const read = rustIngestPack(failing(host))(bytesOf(pack([blobEntry(Buffer.from("x\n"))])), memoryStore(), async () => null, async (o) => void stored.push(o.oid), { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter);
 
     await assert.rejects(read, host);
     assert.deepEqual({ stored, left: meter.left("bytes") }, { stored: [], left: 100 });
@@ -257,7 +259,7 @@ describe("what a read through the addon charged, when it cannot be read", () => 
   test("keeps the call's own error when the call failed too: a refused pack is refused as the input's", async () => {
     const host = Object.assign(new Error("charged could not be read"), { code: "napi.bad_number", blame: "host" });
     const malformed = pack([blobEntry(Buffer.from("x\n")), [entryHead(5, 1), deflateSync("y")]]);
-    const read = rustIngestPack(failing(host))(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf({ bytes: 100 }));
+    const read = rustIngestPack(failing(host))(bytesOf(malformed), memoryStore(), async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meterOf({ bytes: 100 }));
 
     await assert.rejects(read, (e) => e instanceof InputError && /bad pack entry type 5/.test(e.message));
   });
@@ -268,7 +270,7 @@ describe("a refused read", () => {
     const malformed = pack([blobEntry(Buffer.from("x\n")), [entryHead(5, 1), deflateSync("y")]]);
     const meter = meterOf({ bytes: 100 });
 
-    await assert.rejects(ingestPack(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter), /bad pack entry type 5/);
+    await assert.rejects(ingestBuffer(malformed, async () => null, async () => {}, { maxObjectBytes: 1 << 20, maxObjects: 10 }, meter), /bad pack entry type 5/);
     assert.equal(meter.left("bytes"), 98);
   });
 });
@@ -348,11 +350,11 @@ describe("ingestPack", () => {
   const limits = { maxObjectBytes: 1 << 20, maxObjects: 10 };
 
   test("closes its reader on every path: read, refused, and the store's lookup or sink throwing", async () => {
-    const made: InstanceType<typeof addon.PackIngest>[] = [];
-    const Base = addon.PackIngest;
+    const made: InstanceType<typeof addon.PackStream>[] = [];
+    const Base = addon.PackStream;
 
     const counting = {
-      PackIngest: class extends Base {
+      PackStream: class extends Base {
         constructor(...args: ConstructorParameters<typeof Base>) {
           super(...args);
           made.push(this);
@@ -370,7 +372,7 @@ describe("ingestPack", () => {
 
     for (const [lookup, sink] of [[found, async () => {}], [async () => null, async () => {}], [async () => { throw failed; }, async () => {}], [found, async () => { throw failed; }]] as const) {
       try {
-        outcomes.push(String(await read(thin, lookup, sink, limits, meterOf())));
+        outcomes.push(String((await read(bytesOf(thin), memoryStore(), lookup, sink, limits, meterOf())).objects));
       } catch (e) {
         outcomes.push(e === failed ? "the store failed" : e instanceof InputError ? "refused" : String(e));
       }
@@ -389,35 +391,58 @@ describe("ingestPack", () => {
     assert.deepEqual({ outcomes, closed }, { outcomes: ["2", "refused", "the store failed", "the store failed"], closed: Array(4).fill("napi.closed") });
   });
 
-  test("a thin pack looks up its base once and charges 26 bytes apart from the lookup", async () => {
+  test("a thin pack looks up its base once and charges its entries, its delta read back and the result apart from the lookup", async () => {
     const base = Buffer.from("hello");
     const baseId = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0";
     const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
-    const thin = pack([blobEntry(blob), [entryHead(7, delta.length), Buffer.from(baseId, "hex"), deflateSync(delta)]]);
+    const z = deflateSync(delta);
+    const thin = pack([blobEntry(blob), [entryHead(7, delta.length), Buffer.from(baseId, "hex"), z]]);
     const meter = meterOf({ bytes: 1 << 20 });
     const reads: string[] = [];
     const objects: string[] = [];
 
-    const count = await ingestPack(thin, async (id) => {
+    const count = await ingestBuffer(thin, async (id) => {
       reads.push(id);
 
       return { type: "blob", data: base };
     }, async (o) => void objects.push(o.oid), limits, meter);
 
+    const entries = 2 + 12;
+    const readBack = 12 + z.length;
+    const result = 12;
+
     assert.deepEqual({ count, reads, objects, left: meter.left("bytes") }, {
       count: 2,
       reads: [baseId],
       objects: ["587be6b4c3f93f93c489c0111bba5596147a26cb", "8c01d89ae06311834ee4b1fab2f0414d35f01102"],
-      left: 1_048_550,
+      left: (1 << 20) - entries - readBack - result,
     });
   });
 
-  test("yields to the event loop after the first pass and after each step", async () => {
+  test("yields to the event loop after each call into the stream that does not end it", async () => {
     const zeros = Buffer.alloc(6 << 20);
     const commitEntry = (data: Buffer) => [entryHead(1, data.length), deflateSync(data)];
     const three = pack([commitEntry(zeros), commitEntry(Buffer.concat([zeros, Buffer.from("1")])), commitEntry(Buffer.concat([zeros, Buffer.from("2")]))]);
+    const Base = addon.PackStream;
+    let calls = 0;
     let turns = 0;
     let reading = true;
+
+    const counting = {
+      PackStream: class extends Base {
+        override feed(bytes: Uint8Array, budget: number) {
+          calls++;
+
+          return super.feed(bytes, budget);
+        }
+
+        override finish(budget: number) {
+          calls++;
+
+          return super.finish(budget);
+        }
+      },
+    };
 
     const tick = () => {
       turns++;
@@ -427,10 +452,10 @@ describe("ingestPack", () => {
 
     setImmediate(tick);
 
-    const n = await ingestPack(three, async () => null, async () => {}, { maxObjectBytes: 8 << 20, maxObjects: 10 }, meterOf());
+    const read = await rustIngestPack(counting)(bytesOf(three), memoryStore(), async () => null, async () => {}, { maxObjectBytes: 8 << 20, maxObjects: 10 }, meterOf());
 
     reading = false;
-    assert.deepEqual({ n, turns }, { n: 3, turns: 4 });
+    assert.deepEqual({ objects: read.objects, calls, turns }, { objects: 3, calls: 3, turns: 2 });
   });
 });
 

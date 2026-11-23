@@ -178,10 +178,6 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             error: DeltaError::ReservedOp,
         },
         ReadError::Junk { offset: 12 },
-        ReadError::BasesTooLarge {
-            at: At::Base(id),
-            max: 1,
-        },
         ReadError::OutOfMemory { size: 1, at: None },
         ReadError::Invariant("what"),
         ReadError::MissingBase(id),
@@ -194,7 +190,9 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             asked: id,
             given: id,
         },
-        ReadError::OtherPack,
+        ReadError::UnaskedRead,
+        ReadError::OutOfTurn,
+        ReadError::ReadBackChanged { offset: 12 },
     ]
     .into_iter()
     .map(|e| {
@@ -214,14 +212,15 @@ fn read_errors() -> Vec<(ReadError, &'static str)> {
             ReadError::Zlib { .. } => "pack.zlib",
             ReadError::Delta { .. } => "pack.delta",
             ReadError::Junk { .. } => "pack.junk",
-            ReadError::BasesTooLarge { .. } => "pack.bases_too_large",
             ReadError::OutOfMemory { .. } => "pack.out_of_memory",
             ReadError::Invariant(_) => "pack.invariant",
             ReadError::MissingBase(_) => "pack.missing_base",
             ReadError::Unresolved { .. } => "pack.unresolved",
             ReadError::UnaskedBase => "pack.unasked_base",
             ReadError::WrongBase { .. } => "pack.wrong_base",
-            ReadError::OtherPack => "pack.other_pack",
+            ReadError::UnaskedRead => "pack.unasked_read",
+            ReadError::OutOfTurn => "pack.out_of_turn",
+            ReadError::ReadBackChanged { .. } => "pack.read_back_changed",
         };
 
         (e, code)
@@ -585,13 +584,12 @@ fn assert_no_source<E: Error>(errors: impl IntoIterator<Item = (E, &'static str)
 }
 
 #[test]
-fn only_the_five_limits_are_limits() {
+fn only_the_four_limits_are_limits() {
     let limits = [
         "pack.too_large",
         "pack.too_many_objects",
         "pack.object_too_large",
         "pack.total_too_large",
-        "pack.bases_too_large",
     ];
 
     for (e, code) in read_errors() {
@@ -695,7 +693,6 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
         "pack.too_many_objects",
         "pack.object_too_large",
         "pack.total_too_large",
-        "pack.bases_too_large",
         "fsck.scratch_too_large",
         "walk.too_large",
     ];
@@ -801,7 +798,9 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.invariant",
         "pack.unasked_base",
         "pack.wrong_base",
-        "pack.other_pack",
+        "pack.unasked_read",
+        "pack.out_of_turn",
+        "pack.read_back_changed",
         "ingest.out_of_memory",
         "fsck.out_of_memory",
         "fsck.invariant",
@@ -828,7 +827,6 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.too_many_objects",
         "pack.object_too_large",
         "pack.total_too_large",
-        "pack.bases_too_large",
         "fsck.scratch_too_large",
         "walk.too_large",
     ];

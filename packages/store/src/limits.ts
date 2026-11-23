@@ -5,8 +5,9 @@ export const REACH_BYTES = 256 << 20;
 export const DEFAULT_METER_ITEMS = 1 << 18;
 export const FETCH_ITEMS = 1 << 20;
 
-export const BASE_BYTES = 256 << 20;
+export const BASE_BYTES = 16 << 20;
 export const STEP_BYTES = 8 << 20;
+export const FEED_BYTES = 1 << 20;
 export const CHECK_BYTES = 64 << 20;
 export const WALK_BYTES = 64 << 20;
 export const SELECT_BYTES = 256 << 20;
@@ -26,7 +27,10 @@ export const PUSH_IDLE_TIMEOUT_MS = 30_000;
 export const STREAM_IDLE_MS = 30_000;
 
 export const PUSH_BATCH_BYTES = 8 << 20;
-export const PACK_INDEX_ENTRY_BYTES = 112;
+export const PUSH_HELD_BYTES = 16 << 20;
+export const READ_BACK_ROWS = 4;
+export const PACK_INDEX_ENTRY_BYTES = 136;
+export const PUSH_OBJECTS_IN_FLIGHT = 3;
 export const OBJECT_INSERT_ROWS = 200;
 
 export const READ_BATCH_IDS = 400;
@@ -69,6 +73,8 @@ export const MAX_REF_NAME_BYTES = 4096;
 export const NEGOTIATION_BYTES = 8 << 20;
 export const MAX_HAVE_IDS = 256;
 export const MAX_PKT_LINE_PAYLOAD_BYTES = 65516;
+export const MAX_PKT_LINE_BYTES = 65520;
+export const PREFIX_FIRST_BYTES = 4 << 10;
 export const SIDEBAND_BATCH_BYTES = 1 << 20;
 export const STATUS_REASON_CHARS = 4096;
 export const UPLOAD_ERROR_CHARS = 1000;

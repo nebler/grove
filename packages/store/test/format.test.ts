@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import { hashObject } from "../src/format/addon.js";
-import { ingestPack } from "../src/format/ingest.js";
 import { encodeCommit, encodeTree, parseCommit, rawEntries } from "../src/format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
 import { type NewEntry, entryHead } from "../src/packs.js";
@@ -14,6 +13,7 @@ import { pkt, sideband } from "../src/format/requests.js";
 import { LimitError } from "../src/errors.js";
 import { Git, type GitObject } from "./oracle.js";
 import { meterOf } from "./repos.js";
+import { ingestBuffer } from "./packs.js";
 
 describe("pkt-line", () => {
   it("encodes a line with its 4-hex-digit length", () => {
@@ -145,7 +145,7 @@ async function ingest(source: Git, pack: Buffer, outside = new Map<string, GitOb
   const got: Ingested = { objects: new Map(), deltas: new Map(), lookups: [] };
   const entries: NewEntry[] = [];
 
-  await ingestPack(pack, async (oid) => {
+  await ingestBuffer(pack, async (oid) => {
     got.lookups.push(oid);
 
     return outside.get(oid) ?? null;
@@ -253,7 +253,7 @@ describe("reading packs git made", () => {
   it("refuses a bad checksum, something that isn't a pack, and a pack version git doesn't write", async () => {
     const pack = git.pack(["main"]);
 
-    pack.writeUInt8(pack.readUInt8(40) ^ 1, 40);
+    pack.writeUInt8(pack.readUInt8(pack.length - 1) ^ 1, pack.length - 1);
     await assert.rejects(ingest(git, pack), /checksum/);
     await assert.rejects(ingest(git, Buffer.from("not a pack at all, not at all, no")), /not a packfile/);
 
@@ -271,8 +271,8 @@ describe("reading packs git made", () => {
       handed++;
     };
 
-    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjectBytes: 1 << 20, maxObjects: 3 }, meterOf()), LimitError);
-    await assert.rejects(ingestPack(pack, async () => null, sink, { maxObjectBytes: 1000, maxObjects: 1000 }, meterOf()), /per file/);
+    await assert.rejects(ingestBuffer(pack, async () => null, sink, { maxObjectBytes: 1 << 20, maxObjects: 3 }, meterOf()), LimitError);
+    await assert.rejects(ingestBuffer(pack, async () => null, sink, { maxObjectBytes: 1000, maxObjects: 1000 }, meterOf()), /per file/);
     assert.equal(handed, 0);
   });
 });
@@ -339,7 +339,7 @@ describe("entries that lie about their size", () => {
   const limits = { maxObjectBytes: 32 << 20, maxObjects: 10 };
 
   it("refuses an entry whose content isn't the size its header says, as git index-pack does", async () => {
-    await assert.rejects(ingestPack(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /zlib stream makes 2 bytes, expected 1000/);
+    await assert.rejects(ingestBuffer(lyingPack(1000, "hi"), async () => null, async () => {}, limits, meterOf()), /zlib stream makes 2 bytes, expected 1000/);
 
     const git = new Git();
 
@@ -351,7 +351,7 @@ describe("entries that lie about their size", () => {
   });
 
   it("refuses a header over the per-file limit before inflating anything", async () => {
-    await assert.rejects(ingestPack(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits, meterOf()), LimitError);
+    await assert.rejects(ingestBuffer(lyingPack(4_000_000_000, "hi"), async () => null, async () => {}, limits, meterOf()), LimitError);
   });
 });
 
@@ -519,7 +519,7 @@ describe("fuzzing pack parsing", () => {
       }
 
       try {
-        await ingestPack(resign(pack), async (oid) => objects.get(oid) ?? null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, meterOf());
+        await ingestBuffer(resign(pack), async (oid) => objects.get(oid) ?? null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, meterOf());
       } catch (e) {
         assert.ok(e instanceof Error, `run ${run}: threw a non-Error ${String(e)}`);
       }
