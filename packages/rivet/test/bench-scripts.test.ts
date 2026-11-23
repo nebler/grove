@@ -456,7 +456,7 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
       writeFileSync(join(host, `meminfo-${availableMib}`), `MemTotal: 8000000 kB\nMemAvailable: ${availableMib * 1024} kB\n`);
 
       return {
-        PATH: onPath(fakes, fakeDf(76000, 7000).split(":")[0]), GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"),
+        PATH: `${fakes}:${fakeDf(76000, 7000)}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"),
         GROVE_PORT: "8793", HOST_MEMINFO: join(host, `meminfo-${availableMib}`), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master",
       };
     };
@@ -492,13 +492,14 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
       writeFileSync(join(dir, `first-plan-meminfo-${availableMib}`), `MemTotal: 8000000 kB\nMemAvailable: ${availableMib * 1024} kB\n`);
 
       return run("bench-server.sh", ["--plan"], {
-        PATH: onPath(fakes, fakeDf(76000, 7000).split(":")[0]), GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: target, GROVE_PORT: "8793",
+        PATH: `${fakes}:${fakeDf(76000, 7000)}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: target, GROVE_PORT: "8793",
         HOST_MEMINFO: join(dir, `first-plan-meminfo-${availableMib}`), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master",
       });
     };
 
     const fits = await plan(5000);
     const short = await plan(2000);
+
     const restart = [
       "the restart (scripts/dev.sh restart) creates or replaces, and keeps:",
       "  container grove-perf, grove with the test limits, under 3072 MiB: not there, created",
