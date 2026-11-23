@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { describe, it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Db } from "../src/db.js";
-import { FLUSH, pkt } from "../src/format/requests.js";
+import { FLUSH, pkt, readPush } from "../src/format/requests.js";
 import { commandsOf, gitHttp } from "../src/git-http.js";
 import { PushBody } from "../src/http-body.js";
 import { pushMeter, unmetered } from "../src/meter.js";
@@ -214,5 +214,47 @@ describe("a push's body between the socket and the stream", () => {
     await chunks.return(undefined);
     await body.close();
     assert.ok(ahead <= 4, `${ahead} pieces taken ahead of what was inflated`);
+  });
+
+  it("reads, a byte at a time, the largest commands the limit admits whole, and refuses one more", async () => {
+    const line = (i: number) => pkt(`${ZERO} ${"1".repeat(40)} refs/heads/r${i}${i === 0 ? "\0report-status" : ""}\n`);
+    const body = (n: number) => Buffer.concat([...Array.from({ length: n }, (_, i) => line(i)), FLUSH]);
+
+    const fits = (n: number) => {
+      try {
+        return readPush(body(n), pushMeter(), 1024).commands.length === n;
+      } catch {
+        return false;
+      }
+    };
+
+    let most = 1;
+
+    while (fits(most + 1)) most++;
+
+    const read = await commandsOf(each(Array.from(body(most), (b) => Uint8Array.of(b))), pushMeter(), 1024);
+    const refused = await commandsOf(each(Array.from(body(most + 1), (b) => Uint8Array.of(b))), pushMeter(), 1024).then(() => "read", (e: Error) => e.message);
+
+    assert.deepEqual([read.pushed.commands.length, read.tail, refused], [most, [], "ref updates over 1 KiB"]);
+  });
+
+  it("lands a body, plain or gzipped, at exactly the limit, and refuses it a byte under", async () => {
+    const sent = pack([blobEntry(randomBytes(64 << 10))]);
+    const last = Buffer.concat([pkt(`${ZERO} ${"1".repeat(40)} refs/tags/t\0report-status\n`), FLUSH]);
+    const plain = Buffer.concat([last, sent]);
+    const zipped = gzipSync(plain);
+    const results: (string | undefined)[] = [];
+
+    for (const [body, gzip, max] of [[plain, false, plain.length], [plain, false, plain.length - 1], [zipped, true, Math.max(plain.length, zipped.length)], [zipped, true, Math.max(plain.length, zipped.length) - 1]] as const) {
+      const repo = new Repository(memorySql(), { limits: { maxPushBytes: max, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 } });
+
+      await repo.init({ defaultBranch: "main" });
+
+      const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", headers: gzip ? { "content-encoding": "gzip" } : {}, body: new Uint8Array(body) });
+
+      results.push((await gitHttp(repo, request, { read: true, write: true })).push?.unpack);
+    }
+
+    assert.deepEqual(results.map((r) => r?.startsWith("push is over the limit") ? "over" : r), ["ok", "over", "ok", "over"]);
   });
 });
