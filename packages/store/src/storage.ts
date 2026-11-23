@@ -1,4 +1,4 @@
-import { READ_BATCH_IDS } from "./limits.js";
+import { CHUNK_WRITE_ROWS, READ_BATCH_IDS } from "./limits.js";
 import { type Body, Db, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
 import { OID_HEX_BYTES, type ObjectType } from "./format/objects.js";
@@ -7,6 +7,8 @@ import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress } from "./format/zlib.js";
 import { unmetered } from "./meter.js";
 import { type Sql } from "./sql.js";
+
+const CHUNKS_TABLE = (name: string) => `CREATE TABLE IF NOT EXISTS ${name} (pack INTEGER NOT NULL, seq INTEGER NOT NULL, z BLOB NOT NULL, PRIMARY KEY (pack, seq))`;
 
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
@@ -17,7 +19,7 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
   "CREATE TABLE IF NOT EXISTS packs (id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL CHECK (state IN ('quarantine', 'live', 'dead')), bytes INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS pack_chunks (pack INTEGER NOT NULL, seq INTEGER NOT NULL, z BLOB NOT NULL, PRIMARY KEY (pack, seq)) WITHOUT ROWID",
+  CHUNKS_TABLE("pack_chunks"),
   `CREATE TABLE IF NOT EXISTS located (pack INTEGER NOT NULL, at INTEGER NOT NULL, oid BLOB NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL,
     len INTEGER NOT NULL, base_at INTEGER, base BLOB, PRIMARY KEY (pack, at)) WITHOUT ROWID`,
   "CREATE INDEX IF NOT EXISTS located_oid ON located (oid)",
@@ -31,8 +33,37 @@ export async function migrate(sql: Sql) {
   for (const table of ["exports", "pinned", "captured"]) await sql.execute(`DROP TABLE IF EXISTS ${table}`);
 
   await indexParents(sql);
+  await chunksWithRowids(sql);
   await sql.execute(`DELETE FROM meta WHERE k IN ('generation', 'refsVersion', 'pushStarted', 'fence', 'sealed', 'sealGc', 'copiedFrom', 'lastPushAt')
     OR k LIKE 'copy:%'`);
+}
+
+async function chunksWithRowids(sql: Sql) {
+  const [table] = await sql.execute<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pack_chunks'");
+
+  if (!table?.sql.includes("WITHOUT ROWID")) return;
+
+  await sql.execute(CHUNKS_TABLE("pack_chunks_moved"));
+
+  for (let moved = true; moved;) {
+    moved = await sql.transaction(async (tx) => {
+      const [first] = await tx.execute<{ pack: number; seq: number }>("SELECT pack, seq FROM pack_chunks ORDER BY pack, seq LIMIT 1");
+
+      if (!first) return false;
+
+      const range = [first.pack, first.seq, first.seq + CHUNK_WRITE_ROWS];
+
+      await tx.execute("INSERT INTO pack_chunks_moved (pack, seq, z) SELECT pack, seq, z FROM pack_chunks WHERE pack = ? AND seq >= ? AND seq < ?", ...range);
+      await tx.execute("DELETE FROM pack_chunks WHERE pack = ? AND seq >= ? AND seq < ?", ...range);
+
+      return true;
+    });
+  }
+
+  await sql.transaction(async (tx) => {
+    await tx.execute("DROP TABLE pack_chunks");
+    await tx.execute("ALTER TABLE pack_chunks_moved RENAME TO pack_chunks");
+  });
 }
 
 async function indexParents(sql: Sql) {
