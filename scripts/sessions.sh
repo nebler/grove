@@ -81,14 +81,14 @@ row() { printf '| %s | %s |\n' "$1" "$2" >> "$OUT/table.md"; }
 problem() { echo "$*" | tee -a "$OUT/status.txt" >&2; }
 made() {
   local kind=$1 n=$2 file=$3 ok
-  ok=$(awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-"' "$file" | wc -l | tr -d ' ')
+  ok=$(awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-"' "$file" | wc -l | tr -d ' ') || { problem "$kind: could not count them"; echo 0; return; }
   awk '{ print $1, ($2 == "-" ? "failed " $3 : "made in " $3 " ms") }' "$file" >> "$OUT/$kind.txt"
   [ "$ok" = "$n" ] || problem "$kind: $((n - ok)) of $n failed"
   echo "$ok"
 }
 created_names() { awk -v ns="$NS" -v k="$1" '$1 == ns && $4 == k { print $2 }' "$W/repos"; }
 figure() { if [ "$2" = "-" ] || [ -z "$2" ]; then problem "missing: $1"; row "$1" missing; else row "$1" "$3"; fi; }
-measured() { local n; n=$(grep -c . "$1"); [ "$n" = "$2" ] || problem "$3: $n of $2 measured"; }
+measured() { local n; n=$(count_lines "$1") || { problem "$3: could not count them"; return; }; [ "$n" = "$2" ] || problem "$3: $n of $2 measured"; }
 pick_name() { local r; r=$(created_names "$1" | sed -n "$2p"); [ -n "$r" ] || r=$(created_names "$1" | head -1); echo "$r"; }
 
 { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"; echo "namespace: $NS"; } > "$OUT/notes.txt"
@@ -154,7 +154,7 @@ else
       created_names fork | head -n "$FORK_WRITES" | xargs -P "$FORK_AT_ONCE" -L 1 "$HERE/sessions.sh" _fork_push || problem "the fork pushers failed (xargs exit $?)"
     else problem "the commit to push to the forks failed"; fi
   else problem "the clone of the baseline failed"; fi
-  writes=$(created_names fork | head -n "$FORK_WRITES" | grep -c .)
+  created_names fork | head -n "$FORK_WRITES" > "$W/writes"; writes=$(count_lines "$W/writes") || { problem "could not count the forks to push to"; writes=0; }
   measured "$W/fpush" "$writes" "pushes to forks"
   [ "$writes" = "$FORK_WRITES" ] || problem "pushes to forks: $writes forks to push to, $FORK_WRITES asked for"
   failed=$(wc -l < "$W/failed" | tr -d ' ')

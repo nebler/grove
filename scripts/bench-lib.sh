@@ -210,7 +210,7 @@ finish() {
   exit "$status"
 }
 
-existing() { local d=$1; while [ ! -e "$d" ]; do d=$(dirname "$d"); done; echo "$d"; }
+existing() { local d=$1 up; while [ ! -e "$d" ]; do up=$(dirname "$d") && [ "$up" != "$d" ] || return 1; d=$up; done; echo "$d"; }
 df_pair() { local v; v=$(printf '%s\n' "$1" | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print int($2 / 1024), int($4 / 1024) }'); [[ $v =~ ^[0-9]+\ [0-9]+$ ]] && echo "$v"; }
 grove_disk() { local v; v=$(inside "$C" 'df -Pk /root/.rivetkit') || return 1; df_pair "$v"; }
 here_disk() { local v; v=$(df -Pk "$(existing "$1")") || return 1; df_pair "$v"; }

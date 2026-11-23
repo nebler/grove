@@ -65,7 +65,7 @@ for step in $STEPS; do
   note "  create $((step - have)): wall $(shown ms_since "$t") ms, per create p50 $(pct "$W/cms" 50) ms p95 $(pct "$W/cms" 95) ms, failed $((step - have - made))"
   t=$(now); : > "$W/pms"
   awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $1 }' "$W/new" | xargs -P 8 -L 1 "$HERE/many.sh" _push || echo "first pushes for $step: xargs exit $?" >> "$W/failed"
-  pushed=$(grep -c . "$W/pms")
+  pushed=$(count_lines "$W/pms") || { echo "first pushes for $step: could not count them" >> "$W/failed"; pushed=0; }
   [ "$pushed" = "$made" ] || echo "first pushes: $pushed of $made measured" >> "$W/failed"
   note "  first push to each (8 at once): wall $(shown ms_since "$t") ms, p50 $(pct "$W/pms" 50) ms p95 $(pct "$W/pms" 95) ms, pushed $pushed"
   have=$step

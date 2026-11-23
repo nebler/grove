@@ -216,7 +216,7 @@ summary() {
   [ ! -f "$OUT/cloudflare/runs.tsv" ] || cf=$(cloudflare_table)
   echo "# grove benchmarks"
   echo
-  sed 's/^/- /' "$OUT/run.txt" 2>/dev/null
+  if [ -s "$OUT/run.txt" ]; then sed 's/^/- /' "$OUT/run.txt"; else echo "- run: not recorded (the run stopped before it wrote run.txt)"; fi
   sed 's/^/- source: /' "$OUT/sources.txt"
   echo "- took: $(t=$(ms_since "${started:-x}" 2>/dev/null) && echo "$(( t / 1000 )) s" || echo unreadable)"
   [ -z "$cf" ] || echo "$cf"

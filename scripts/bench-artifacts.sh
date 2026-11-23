@@ -56,7 +56,7 @@ op() {
   [ "$DRY" = 1 ] || [ "$OPS" -le "$MAX_OPS" ] || { echo "stopped: $OPS operations would pass MAX_OPS=$MAX_OPS" >&2; exit 3; }
 }
 as_repo_token() { export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $1"; }
-forget() { LIVE=$(echo "$LIVE" | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' '); }
+forget() { local r kept=; for r in $LIVE; do [ "$r" = "$1" ] || kept="$kept $r"; done; LIVE=$kept; }
 LEFT=
 cleanup() {
   local status=$? r p c
@@ -192,7 +192,7 @@ sliced() {
   local name=sliced-$RANDOM n k c d t0 total=0
   mk "$name" || { rec artifacts "create failed" 1 1 exit; return 1; }
   git -C "$SRC" rev-list --first-parent --reverse "$BRANCH" > "$1" || { failure "reading $BRANCH's history"; rmrepo "$name"; return 1; }
-  n=$(grep -c . "$1")
+  n=$(count_lines "$1") || { failure "counting $BRANCH's history"; rmrepo "$name"; return 1; }
   [ "$n" -ge "$SLICES" ] || { failure "$BRANCH has $n first-parent commits, fewer than SLICES=$SLICES"; rmrepo "$name"; return 1; }
   for ((k = 1; k <= SLICES; k++)); do
     c=$(sed -n "$((n * k / SLICES))p" "$1")
