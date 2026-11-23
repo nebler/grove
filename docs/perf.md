@@ -142,6 +142,40 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## After step 4 of the storage redesign (2026-11-23, `efe8d0c`)
+
+gc rewrites a pack half of whose bytes are dead and joins more than 16 packs under 1 MiB; the
+`deltas` layout is gone. Same server and scripts; the figures are from the branch at `e4e2913`.
+
+| | step 3 | step 4 |
+|---|---|---|
+| express push, whole repository | 2,446 ms | 2,503 ms |
+| express clone, awake / asleep | 720 / 960 ms | 713 / 942 ms |
+| express: 10 clones at once | 3.9 s | 3.9 s |
+| workerd's size: push | 18,971 ms | 18,043 ms |
+| workerd's size: clone, awake / asleep | 6.7 / 7.1 s | 6.5 / 7.1 s |
+| workerd's size: process after the push | 509 MiB | 524 MiB |
+| a session's small push, p50 / p99 | 303 / 472 ms | 266 / 397 ms |
+| a session's clone, p50 | 240 ms | 235 ms |
+| forks a second, 8 at once | 24 | 25 |
+| disk a session | 204 KiB | 222 KiB |
+
+Nothing on the paths a client waits for changed, and the numbers say so. An earlier run of the same
+step measured 373 KiB of disk a session where this one measured 222: the data dir is the engine's,
+and when it compacts moves that figure more than grove does. What the step buys is measured by
+`pnpm --filter store bench:repack`, on plain SQLite on a Mac:
+
+| after | before gc repacked | after |
+|---|---|---|
+| 100 small pushes | 101 packs, a clone 108 statements | 1 pack, 8 statements |
+| 1,000 small pushes | 1,001 packs, a cold file read refused at 64 MiB | 1 pack after 4 gc runs, the read 87 statements |
+| 50 rounds of 5 commits and an amended force-push | 101 packs, 1.14 MiB | 17 packs, 1.00 MiB |
+| 30 side branches pushed and deleted | 3.22 MiB, 2.77 of it dead | 0.43 MiB |
+| one pack, 30 MiB live and 31 MiB dead | 61.2 MiB | 30.1 MiB, in 170 ms |
+
+Objects the file API writes stay loose: packed, 1,000 commits took 3.80 MiB where they took 4.25, and
+a file read took 0.48 ms where it took 0.19, with log and diff two to three times slower.
+
 ## After step 3 of the storage redesign (2026-11-23, `23fdcb7`)
 
 A push is read as it arrives and nothing a client sends is gathered first. Same server and scripts;
