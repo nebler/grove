@@ -52,7 +52,7 @@ type CandidateRow = {
 
 const ASKED = "json_each(?)";
 
-const OLDEST_LIVE_FIRST = `min((p.state <> 'live') * ${2 ** 32} + l.pack) AS pick`;
+const OLDEST_LIVE_FIRST = `min(CASE WHEN p.state = 'live' THEN l.pack - ${Number.MAX_SAFE_INTEGER} ELSE l.pack END) AS pick`;
 
 const candidates = (types: string, inline: string) => `SELECT j.value AS oid, o.type, o.size, length(o.z) AS stored,
     j.value IN (SELECT oid FROM quarantine) AS quarantined, 0 AS rank, NULL AS pack, NULL AS at, NULL AS baseAt, NULL AS base,

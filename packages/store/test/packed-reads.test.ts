@@ -173,4 +173,17 @@ describe("reads of packed objects", () => {
 
     assert.deepEqual([gc.reachable, gc.deleted, (await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located")).map((r) => r.n)], [0, 200_000, [0]]);
   });
+
+  it("a live pack is preferred to a dead one however far the pack sequence has run", async () => {
+    const sql = memorySql();
+    const oid = "1".repeat(40);
+    const farPack = 2 ** 32 + 2;
+
+    await newRepo(sql);
+    await sql.execute("INSERT INTO packs(id, state, bytes) VALUES (1, 'dead', 0), (?, 'live', 0)", farPack);
+
+    for (const id of [1, farPack]) await sql.execute("INSERT INTO located(pack, at, oid, type, size, len) VALUES (?, 12, unhex(?), 'blob', 3, 10)", id, oid);
+
+    assert.deepEqual((await dbOf(sql).lookUpForCheck([oid])).map((r) => r.packed?.pack), [farPack]);
+  });
 });
