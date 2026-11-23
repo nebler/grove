@@ -95,6 +95,16 @@ function clone(url: string): string {
 
 const messages = (l: Line) => l.commits.map((c) => c.message);
 
+const sentAt = (s: State) => `version=${s.version}&namespace=${s.namespace}&session=${s.session.name}`;
+
+const fork = (s: State) => post(`/fork?${sentAt(s)}&at=${s.session.commits[0]?.oid}`);
+
+const rewind = (s: State, oid: string | undefined) => post(`/continue?${sentAt(s)}&oid=${oid}`);
+
+const keep = (s: State, name: string | undefined) => post(`/keep?${sentAt(s)}&name=${name}`);
+
+const view = (s: State) => ({ session: s.session.name, forks: s.forks.map((f) => f.name) });
+
 async function consistent(): Promise<State> {
   const s = await settled();
   const listed = await client.namespace.get([s.namespace]).list({ limit: 100 });
@@ -157,7 +167,7 @@ describe("the workspace demo", () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
     const old = s.session.commits[3]?.oid;
-    const answers = await Promise.all([post(`/fork?version=${s.version}`), post(`/continue?version=${s.version}&repo=workspace&oid=${old}`)]);
+    const answers = await Promise.all([fork(s), rewind(s, old)]);
 
     assert.deepEqual(answers.map((a) => a.status).sort(), [200, 409]);
     assert.match(answers.find((a) => a.status === 409)?.body.error ?? "", /has changed since/);
@@ -171,11 +181,11 @@ describe("the workspace demo", () => {
   it("the same fork sent twice is one fork, and keeping one while its agents run stops the others", async () => {
     let s = await state();
 
-    if (s.forks.length > 0) assert.equal((await post(`/keep?version=${s.version}&name=${s.forks[0]?.name}`)).status, 200);
+    if (s.forks.length > 0) assert.equal((await keep(s, s.forks[0]?.name)).status, 200);
 
     s = await consistent();
 
-    const twice = await Promise.all([post(`/fork?version=${s.version}`), post(`/fork?version=${s.version}`)]);
+    const twice = await Promise.all([fork(s), fork(s)]);
 
     assert.deepEqual(twice.map((a) => a.status), [200, 200]);
     assert.deepEqual(twice[0]?.body, twice[1]?.body);
@@ -183,7 +193,7 @@ describe("the workspace demo", () => {
     const forked = await state();
 
     assert.equal(forked.forks.length, 3);
-    assert.equal((await post(`/keep?version=${forked.version}&name=${forked.forks[1]?.name}`)).status, 200);
+    assert.equal((await keep(forked, forked.forks[1]?.name)).status, 200);
 
     const kept = await consistent();
 
@@ -192,10 +202,46 @@ describe("the workspace demo", () => {
     assert.deepEqual(messages(kept.session).slice(0, 3), ["Document the command", "Read standard input when no file is given", "Add a wordfreq command"]);
   });
 
+  it("state read while a keep runs pairs each version with the view it was taken at", async () => {
+    const s = await state();
+
+    assert.equal((await fork(s)).status, 200);
+
+    const forked = await state();
+    const kept = forked.forks[1]?.name ?? "";
+    const reads = Promise.all([state(), state(), state()]);
+    const [answer, during] = await Promise.all([keep(forked, kept), reads]);
+
+    assert.equal(answer.status, 200);
+
+    for (const r of during) {
+      assert.deepEqual(view(r), r.version === forked.version ? view(forked) : { session: kept, forks: [] }, `read at version ${r.version}`);
+    }
+
+    await consistent();
+  });
+
+  it("an action naming another repository, another run of the server or an inexact version is refused and changes nothing", async () => {
+    const s = await state();
+    const tip = s.session.commits[0]?.oid;
+    const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
+
+    const answers = await Promise.all([
+      post(`/fork?version=${s.version}&namespace=${s.namespace}&session=${earlier}&at=${tip}`),
+      post(`/fork?version=${s.version}&namespace=ws-another-run&session=${s.session.name}&at=${tip}`),
+      post(`/fork?version=1${"0".repeat(57)}&namespace=${s.namespace}&session=${s.session.name}&at=${tip}`),
+    ]);
+
+    assert.deepEqual(answers.map((a) => a.status), [409, 409, 400]);
+    assert.match(answers[0]?.body.error ?? "", /is not the session/);
+    assert.match(answers[1]?.body.error ?? "", /another run/);
+    assert.deepEqual(await consistent(), s);
+  });
+
   it("a rewind sent against an earlier session is refused and changes nothing", async () => {
     const s = await state();
     const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
-    const stale = await post(`/continue?version=${s.version - 1}&repo=${earlier}&oid=${s.session.commits[4]?.oid}`);
+    const stale = await post(`/continue?version=${s.version - 1}&namespace=${s.namespace}&session=${earlier}&oid=${s.session.commits[4]?.oid}`);
 
     assert.equal(stale.status, 409);
     assert.match(stale.body.error ?? "", /has changed since/);
@@ -206,7 +252,7 @@ describe("the workspace demo", () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
     const to = s.session.commits[4]?.oid;
-    const twice = await Promise.all([1, 2].map(() => post(`/continue?version=${s.version}&repo=${s.session.name}&oid=${to}`)));
+    const twice = await Promise.all([1, 2].map(() => rewind(s, to)));
 
     assert.deepEqual(twice.map((a) => a.status), [200, 200]);
     assert.deepEqual(twice[0]?.body, twice[1]?.body);
