@@ -15,11 +15,12 @@ pub(crate) mod select;
 
 pub(crate) use pack::{Entry, write_pack};
 
+use grove_format::delta;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    Batch, Encoding, Ingest, IngestError, Ingested, Limits, Next, ReadError, Reader, Step,
+    Batch, Counts, DeltaBase, IngestError, Ingested, Limits, Next, ReadError, Stream,
 };
-use grove_format::zlib::deflate;
+use grove_format::zlib::{deflate, inflate};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -384,41 +385,101 @@ pub(crate) fn read_all(
     outside: &BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
     limits: Limits,
 ) -> Result<ReadAll, ReadError> {
-    let mut reader = Reader::new(pack, limits)?;
+    read_all_in(pack, outside, limits, usize::MAX)
+}
+
+pub(crate) fn read_all_in(
+    pack: &[u8],
+    outside: &BTreeMap<ObjectId, (ObjectType, Vec<u8>)>,
+    limits: Limits,
+    piece: usize,
+) -> Result<ReadAll, ReadError> {
+    let streamed = match stream_all(pack, outside, limits, usize::MAX, piece) {
+        Ok(streamed) => streamed,
+        Err(IngestError::Read(error)) => return Err(error),
+        Err(error) => panic!("read_all reads packs with each object once: {error}"),
+    };
     let mut all = ReadAll {
         objects: BTreeMap::new(),
         order: Vec::new(),
-        asked: Vec::new(),
+        asked: streamed.asked,
     };
+    let mut at_offset: BTreeMap<usize, ObjectId> = BTreeMap::new();
 
-    loop {
-        match reader.next(pack)? {
-            Step::Object(o) => {
-                all.order.push(o.id);
-                all.objects.insert(
-                    o.id,
-                    Read {
-                        kind: o.kind,
-                        data: o.data,
-                        arrived: o.encoding.map(|e| match e {
-                            Encoding::Whole(z) => Arrived::Whole(pack[z].to_vec()),
-                            Encoding::Delta(d) => {
-                                Arrived::Delta(d.base, d.size, pack[d.z].to_vec())
-                            }
-                        }),
-                    },
-                );
-            }
-            Step::NeedBase(id) => {
-                all.asked.push(id);
+    for o in streamed.objects {
+        let (stream, size, _) = entry_stream(pack, o.entry.start);
+        let z = pack[stream..o.entry.end].to_vec();
+        let (kind, data, arrived) = match o.base {
+            None => {
+                let kind = o.content.kind();
+                let data = match o.content.data() {
+                    Some(data) => data.to_vec(),
+                    None => inflate(&z, size).unwrap().data,
+                };
 
-                match outside.get(&id) {
-                    Some((kind, data)) => reader.give_base(*kind, data)?,
-                    None => reader.no_base()?,
-                }
+                (kind, data, Arrived::Whole(z))
             }
-            Step::Done(_) => return Ok(all),
+            Some(named) => {
+                let base_id = match named {
+                    DeltaBase::At(at) => at_offset[&at],
+                    DeltaBase::Id(id) => id,
+                };
+                let (kind, base_data) = match all.objects.get(&base_id) {
+                    Some(read) => (read.kind, &read.data),
+                    None => (outside[&base_id].0, &outside[&base_id].1),
+                };
+                let data = match o.content.data() {
+                    Some(data) => data.to_vec(),
+                    None => delta::apply(base_data, &inflate(&z, size).unwrap().data, usize::MAX)
+                        .unwrap(),
+                };
+
+                (kind, data, Arrived::Delta(base_id, size, z))
+            }
+        };
+
+        assert_eq!(hash(kind, &data), o.id);
+        at_offset.insert(o.entry.start, o.id);
+        all.order.push(o.id);
+        all.objects.insert(
+            o.id,
+            Read {
+                kind,
+                data,
+                arrived: Some(arrived),
+            },
+        );
+    }
+
+    Ok(all)
+}
+
+pub(crate) fn entry_stream(pack: &[u8], at: usize) -> (usize, usize, bool) {
+    let mut i = at;
+    let mut c = pack[i];
+    let code = (c >> 4) & 7;
+    let mut size = (c & 15) as usize;
+    let mut shift = 4;
+
+    while c & 0x80 != 0 {
+        i += 1;
+        c = pack[i];
+        size |= ((c & 0x7f) as usize) << shift;
+        shift += 7;
+    }
+
+    i += 1;
+
+    match code {
+        6 => {
+            while pack[i] & 0x80 != 0 {
+                i += 1;
+            }
+
+            (i + 1, size, true)
         }
+        7 => (i + 20, size, true),
+        _ => (i, size, false),
     }
 }
 
@@ -503,6 +564,8 @@ pub(crate) fn thin_pack(blobs: &[(ObjectId, Vec<u8>)], made: &[usize]) -> Vec<u8
 pub(crate) struct IngestAll {
     pub(crate) batches: Vec<(Vec<ObjectId>, Next)>,
     pub(crate) objects: Vec<Ingested>,
+    pub(crate) asked: Vec<ObjectId>,
+    pub(crate) counts: Counts,
 }
 
 pub(crate) fn ingest_all(
@@ -510,26 +573,70 @@ pub(crate) fn ingest_all(
     outside: &Objects,
     budget: usize,
 ) -> Result<IngestAll, IngestError> {
-    let mut ingest = Ingest::new(pack, NO_LIMITS);
+    stream_all(pack, outside, NO_LIMITS, budget, usize::MAX)
+}
+
+pub(crate) fn stream_all(
+    pack: &[u8],
+    outside: &Objects,
+    limits: Limits,
+    budget: usize,
+    piece: usize,
+) -> Result<IngestAll, IngestError> {
+    let mut stream = Stream::new(limits);
     let mut all = IngestAll {
         batches: Vec::new(),
         objects: Vec::new(),
+        asked: Vec::new(),
+        counts: Counts::default(),
+    };
+    let answer = |stream: &mut Stream, all: &mut IngestAll, next: Next| match next {
+        Next::Read { at, len } => stream.read(&pack[at..at + len]),
+        Next::NeedBase(id) => {
+            all.asked.push(id);
+
+            match outside.get(&id) {
+                Some((kind, data)) => stream.give_base(*kind, data),
+                None => stream.no_base(),
+            }
+        }
+        Next::More | Next::Done(_) => Ok(()),
     };
 
+    for part in pack.chunks(piece.max(1)) {
+        let mut rest = part;
+
+        loop {
+            let Batch {
+                objects,
+                used,
+                next,
+            } = stream.feed(rest, budget)?;
+
+            all.batches
+                .push((objects.iter().map(|o| o.id).collect(), next));
+            all.objects.extend(objects);
+            rest = &rest[used..];
+            answer(&mut stream, &mut all, next)?;
+
+            if rest.is_empty() && next == Next::More {
+                break;
+            }
+        }
+    }
+
     loop {
-        let Batch { objects, next } = ingest.step(pack, budget)?;
+        let Batch { objects, next, .. } = stream.finish(budget)?;
 
         all.batches
             .push((objects.iter().map(|o| o.id).collect(), next));
         all.objects.extend(objects);
+        answer(&mut stream, &mut all, next)?;
 
-        match next {
-            Next::More => {}
-            Next::NeedBase(id) => match outside.get(&id) {
-                Some((kind, data)) => ingest.give_base(*kind, data)?,
-                None => ingest.no_base()?,
-            },
-            Next::Done(_) => return Ok(all),
+        if let Next::Done(_) = next {
+            all.counts = stream.counts();
+
+            return Ok(all);
         }
     }
 }

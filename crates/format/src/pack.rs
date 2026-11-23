@@ -1,12 +1,21 @@
-mod ingest;
-mod read;
+mod cache;
+mod errors;
+mod finish;
+mod head;
+mod inflate;
+mod rebuild;
+mod stream;
 
-pub use ingest::{Batch, Content, Ingest, IngestError, Ingested, Next};
-pub use read::{
-    At, BASE_BYTES, Delta, DeltaBase, Encoding, Limits, Object, ReadError, Reader, Step,
+pub use errors::{At, IngestError, ReadError};
+pub use stream::{
+    BASE_BYTES, Batch, Content, Counts, DeltaBase, Ingested, Limits, Next, READ_BYTES, Stream,
 };
 
 use crate::object::ObjectType;
+
+const HEADER: usize = 12;
+
+const TRAILER: usize = 20;
 
 const OFS_DELTA: u8 = 6;
 

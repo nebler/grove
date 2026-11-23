@@ -39,7 +39,7 @@ seed_pack() {
   seed() {
     local name=$1 answers=$2
     shift 2
-    { printf '\001'; printf "\\$answers"; git -C "$REPO" pack-objects --stdout -q "$@"; } > "$corpus/$name"
+    { printf '\001'; printf "\\$answers"; printf '\004'; git -C "$REPO" pack-objects --stdout -q "$@"; } > "$corpus/$name"
   }
 
   echo main | seed whole-ofs "$no_base" --revs --delta-base-offset
@@ -91,7 +91,7 @@ run() {
 
   if [ ! -d "$corpus" ]; then
     case $target in
-      pack | ingest) seed_pack "$corpus" ;;
+      stream) seed_pack "$corpus" ;;
       parsers) seed_parsers ;;
       checks) seed_checks ;;
       reach | check | select) mkdir -p "$corpus" ;;
@@ -103,7 +103,7 @@ run() {
 }
 
 case $TARGET in
-  all) for t in pack ingest parsers checks reach check select; do run "$t"; done ;;
-  pack | ingest | parsers | checks | reach | check | select) run "$TARGET" ;;
-  *) echo "fuzz.sh: no target $TARGET (pack, ingest, parsers, checks, reach, check, select or all)" >&2; exit 2 ;;
+  all) for t in stream parsers checks reach check select; do run "$t"; done ;;
+  stream | parsers | checks | reach | check | select) run "$TARGET" ;;
+  *) echo "fuzz.sh: no target $TARGET (stream, parsers, checks, reach, check, select or all)" >&2; exit 2 ;;
 esac

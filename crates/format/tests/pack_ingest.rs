@@ -12,11 +12,13 @@
 mod common;
 
 use common::{
-    Entry, Git, IngestAll, NO_LIMITS, Objects, ReadAll, history_with_deltas, ingest_all, read_all,
+    Entry, Git, IngestAll, NO_LIMITS, Objects, history_with_deltas, ingest_all, stream_all,
     write_pack,
 };
 use grove_format::object::{ObjectId, ObjectType, hash};
-use grove_format::pack::{DeltaBase, IngestError, Next, ReadError};
+use grove_format::pack::{DeltaBase, IngestError, Limits, Next, ReadError, Stream};
+use grove_format::zlib::ZlibError;
+use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
 type Kept = (
@@ -132,14 +134,7 @@ fn reads_a_thin_pack_with_its_bases_given_and_names_each_base_outside_it_by_id()
     let objects = git.objects();
     let thin = git.pack(&["main", "^main~1"], &["--thin"]);
     let read = ingest_all(&thin, &objects, 8 << 20).unwrap();
-    let asked: Vec<ObjectId> = read
-        .batches
-        .iter()
-        .filter_map(|(_, next)| match next {
-            Next::NeedBase(id) => Some(*id),
-            Next::More | Next::Done(_) => None,
-        })
-        .collect();
+    let asked = read.asked.clone();
     let in_pack: Vec<ObjectId> = read.objects.iter().map(|o| o.id).collect();
 
     assert!(!asked.is_empty());
@@ -230,48 +225,118 @@ fn refuses_a_thin_pack_whose_base_is_withheld_naming_the_first_one_asked_for() {
     );
 }
 
-type Handed = (ObjectId, ObjectType, Option<Vec<u8>>);
+type Handed = (
+    ObjectId,
+    ObjectType,
+    usize,
+    Option<DeltaBase>,
+    Option<Vec<u8>>,
+);
 
-fn as_reader_gives(read: &IngestAll) -> Vec<Handed> {
+fn handed(read: &IngestAll) -> Vec<Handed> {
     read.objects
         .iter()
-        .map(|o| (o.id, o.content.kind(), o.content.data().map(<[u8]>::to_vec)))
-        .collect()
-}
-
-fn reader_gives(read: &ReadAll) -> Vec<Handed> {
-    read.order
-        .iter()
-        .map(|id| {
-            let o = &read.objects[id];
-
+        .map(|o| {
             (
-                *id,
-                o.kind,
-                (o.kind != ObjectType::Blob).then(|| o.data.clone()),
+                o.id,
+                o.content.kind(),
+                o.size,
+                o.base,
+                o.content.data().map(<[u8]>::to_vec),
             )
         })
         .collect()
 }
 
-#[test]
-fn hands_on_the_objects_the_reader_alone_does_in_its_order_whatever_the_budget() {
-    let git = history_with_deltas();
-    let objects = git.objects();
-    let packs = [
+fn git_packs(git: &Git) -> [Vec<u8>; 4] {
+    [
         git.pack(&["main", "v1"], &["--window=0"]),
         git.pack(&["main", "v1"], &["--delta-base-offset"]),
         git.pack(&["main", "v1"], &[]),
         git.pack(&["main", "^main~1"], &["--thin"]),
-    ];
+    ]
+}
 
-    for pack in &packs {
-        let alone = read_all(pack, &objects, NO_LIMITS).unwrap();
+const SMALL_CACHE: Limits = Limits {
+    max_base_bytes: 16 << 10,
+    ..NO_LIMITS
+};
 
-        for budget in [0, 1, 4096, usize::MAX] {
-            let read = ingest_all(pack, &objects, budget).unwrap();
+#[test]
+fn hands_on_the_same_objects_in_the_same_order_whatever_the_budget_the_pieces_and_the_cache() {
+    let git = history_with_deltas();
+    let objects = git.objects();
 
-            assert_eq!(as_reader_gives(&read), reader_gives(&alone), "{budget}");
+    for pack in &git_packs(&git) {
+        let whole = handed(&ingest_all(pack, &objects, usize::MAX).unwrap());
+
+        for (budget, piece, limits) in [
+            (0, usize::MAX, NO_LIMITS),
+            (1, 1, NO_LIMITS),
+            (4096, 1, SMALL_CACHE),
+            (usize::MAX, 1, SMALL_CACHE),
+            (usize::MAX, 4096, SMALL_CACHE),
+            (usize::MAX, usize::MAX, SMALL_CACHE),
+        ] {
+            let read = stream_all(pack, &objects, limits, budget, piece).unwrap();
+
+            assert_eq!(handed(&read), whole, "{budget} {piece} {limits:?}");
+        }
+    }
+}
+
+#[test]
+fn a_pack_cut_anywhere_into_two_pieces_hands_on_what_it_does_whole() {
+    let git = history_with_deltas();
+    let objects = git.objects();
+    let pack = git.pack(&["main~3"], &["--delta-base-offset"]);
+    let whole = handed(&ingest_all(&pack, &objects, usize::MAX).unwrap());
+
+    for cut in 0..=pack.len() {
+        for limits in [NO_LIMITS, SMALL_CACHE] {
+            let mut stream = Stream::new(limits);
+            let mut stored = Vec::new();
+            let mut objects_seen = Vec::new();
+
+            for part in [&pack[..cut], &pack[cut..]] {
+                let mut rest = part;
+
+                loop {
+                    let batch = stream.feed(rest, usize::MAX).unwrap();
+
+                    stored.extend_from_slice(&rest[..batch.used]);
+                    rest = &rest[batch.used..];
+                    objects_seen.extend(batch.objects);
+
+                    match batch.next {
+                        Next::Read { at, len } => stream.read(&stored[at..at + len]).unwrap(),
+                        Next::More if rest.is_empty() => break,
+                        Next::More => {}
+                        Next::NeedBase(_) | Next::Done(_) => panic!("{:?}", batch.next),
+                    }
+                }
+            }
+
+            loop {
+                let batch = stream.finish(usize::MAX).unwrap();
+
+                objects_seen.extend(batch.objects);
+
+                match batch.next {
+                    Next::Read { at, len } => stream.read(&stored[at..at + len]).unwrap(),
+                    Next::Done(_) => break,
+                    Next::More | Next::NeedBase(_) => panic!("{:?}", batch.next),
+                }
+            }
+
+            let read = IngestAll {
+                batches: Vec::new(),
+                objects: objects_seen,
+                asked: Vec::new(),
+                counts: stream.counts(),
+            };
+
+            assert_eq!(handed(&read), whole, "cut at {cut}");
         }
     }
 }
@@ -340,4 +405,29 @@ fn a_pack_that_holds_an_object_twice_is_refused_as_git_index_pack_strict_refuses
             .map_err(|e| e.contains(&format!("The same object {id} appears twice"))),
         Err(true)
     );
+}
+
+#[test]
+fn a_stream_that_makes_more_than_its_size_and_then_breaks_is_refused_alike_however_it_is_cut() {
+    let found = std::fs::read("tests/stream-cut-zlib.bin").unwrap();
+    let body = &found[3..found.len() - 20];
+    let pack = [body, &Sha1::digest(body)[..]].concat();
+    let limits = Limits {
+        max_pack_bytes: 12 << 10,
+        max_object_bytes: 64 << 10,
+        max_objects: 64,
+        max_total_bytes: 1 << 20,
+        max_base_bytes: 1 << 10,
+    };
+    let ended = |piece| {
+        stream_all(&pack, &BTreeMap::new(), limits, usize::MAX, piece)
+            .err()
+            .unwrap()
+    };
+    let too_large = IngestError::Read(ReadError::Zlib {
+        offset: 141,
+        error: ZlibError::TooLarge { size: 65 },
+    });
+
+    assert_eq!([ended(usize::MAX), ended(1)], [too_large, too_large]);
 }

@@ -155,23 +155,6 @@ pub fn measure(input: &[u8], size: usize) -> Result<usize, ZlibError> {
     measure_chunks(&mut Decompress::new(true), input, size, |_| Ok(()))
 }
 
-pub(crate) fn measure_head(
-    z: &mut Decompress,
-    input: &[u8],
-    size: usize,
-    mut head: &mut [u8],
-) -> Result<usize, ZlibError> {
-    measure_chunks(z, input, size, |chunk| {
-        let len = chunk.len().min(head.len());
-        let (dest, remaining) = std::mem::take(&mut head)
-            .split_at_mut_checked(len)
-            .ok_or(ZlibError::Invariant)?;
-        head = remaining;
-        dest.copy_from_slice(chunk.get(..len).ok_or(ZlibError::Invariant)?);
-        Ok(())
-    })
-}
-
 pub(crate) fn measure_chunks(
     z: &mut Decompress,
     input: &[u8],

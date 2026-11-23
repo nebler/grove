@@ -16,7 +16,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use grove_format::object::{ObjectId, ObjectType, hash};
 use grove_format::pack::{
-    At, Batch, Content, DeltaBase, Ingest, IngestError, Ingested, Limits, Next, ReadError,
+    At, Batch, Content, DeltaBase, IngestError, Ingested, Limits, Next, ReadError, Stream,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -56,32 +56,41 @@ fn each_budget_makes_the_batches_the_objects_costs_add_up_to() {
     let record = size_of::<Ingested>();
     let cost_t = record + 29;
 
+    let the_trailer_then_the_end = [(vec![], Next::More), (vec![], Next::Done(4))];
+
     assert_eq!(
         batches(1),
         [
-            (vec![a], Next::More),
-            (vec![b], Next::More),
-            (vec![t], Next::More),
-            (vec![c], Next::More),
-            (vec![], Next::Done(4)),
+            &[
+                (vec![a], Next::More),
+                (vec![b], Next::More),
+                (vec![t], Next::More),
+                (vec![c], Next::More),
+            ][..],
+            &the_trailer_then_the_end,
         ]
+        .concat()
     );
-    assert_eq!(batches(usize::MAX), [(vec![a, b, t, c], Next::Done(4))]);
+    assert_eq!(
+        batches(usize::MAX),
+        [(vec![a, b, t, c], Next::More), (vec![], Next::Done(4))]
+    );
     assert_eq!(
         batches(2 * record),
         [
             (vec![a, b], Next::More),
             (vec![t], Next::More),
-            (vec![c], Next::Done(4)),
+            (vec![c], Next::More),
+            (vec![], Next::Done(4)),
         ]
     );
     assert_eq!(
         batches(record + cost_t),
         [
-            (vec![a, b], Next::More),
-            (vec![t, c], Next::More),
-            (vec![], Next::Done(4)),
+            &[(vec![a, b], Next::More), (vec![t, c], Next::More)][..],
+            &the_trailer_then_the_end,
         ]
+        .concat()
     );
 }
 
@@ -168,7 +177,7 @@ fn a_whole_entry_and_a_delta_are_located_by_their_range_and_a_delta_names_its_ba
 }
 
 #[test]
-fn a_step_that_only_hands_out_the_object_held_back_still_refuses_other_bytes() {
+fn an_object_that_does_not_fit_a_batch_is_the_first_the_next_call_hands_on() {
     let (a, b) = (vec![b'a'; 89], vec![b'b'; 189]);
     let streams = [stored(&a), stored(&b)];
     let entries: Vec<Entry<'_>> = [&a, &b]
@@ -182,20 +191,16 @@ fn a_step_that_only_hands_out_the_object_held_back_still_refuses_other_bytes() {
         })
         .collect();
     let pack = write_pack(&entries, false);
-    let mut other = pack.clone();
+    let budget = size_of::<Ingested>() + 1;
+    let mut stream = Stream::new(common::NO_LIMITS);
+    let first = stream.feed(&pack, budget).unwrap();
+    let second = stream.feed(&pack[first.used..], budget).unwrap();
+    let ids = |batch: &Batch| batch.objects.iter().map(|o| o.id).collect::<Vec<_>>();
 
-    other.pop();
-
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
-
-    assert_eq!(
-        ingest.step(&pack, 1).map(|batch| batch.objects.len()),
-        Ok(1)
-    );
-    assert_eq!(
-        ingest.step(&other, 1),
-        Err(IngestError::Read(ReadError::OtherPack))
-    );
+    assert_eq!(ids(&first), [hash(ObjectType::Blob, &a)]);
+    assert_eq!(first.used, pack.len() - 20);
+    assert_eq!(ids(&second), [hash(ObjectType::Blob, &b)]);
+    assert_eq!(second.used, 20);
 }
 
 #[test]
@@ -212,22 +217,28 @@ fn after_an_error_every_call_returns_it_again() {
         }],
         false,
     );
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+    let mut stream = Stream::new(common::NO_LIMITS);
     let missing = IngestError::Read(ReadError::MissingBase(base));
 
     assert_eq!(
-        ingest.step(&pack, usize::MAX).map(|b| b.next),
+        stream.feed(&pack, usize::MAX).map(|b| b.next),
+        Ok(Next::More)
+    );
+    assert_eq!(
+        stream.finish(usize::MAX).map(|b| b.next),
         Ok(Next::NeedBase(base))
     );
-    assert_eq!(ingest.no_base(), Ok(()));
-    assert_eq!(ingest.step(&pack, usize::MAX), Err(missing));
-    assert_eq!(ingest.step(&pack, usize::MAX), Err(missing));
-    assert_eq!(ingest.no_base(), Err(missing));
-    assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Err(missing));
+    assert_eq!(stream.no_base(), Ok(()));
+    assert_eq!(stream.finish(usize::MAX), Err(missing));
+    assert_eq!(stream.finish(usize::MAX), Err(missing));
+    assert_eq!(stream.feed(&pack, usize::MAX), Err(missing));
+    assert_eq!(stream.no_base(), Err(missing));
+    assert_eq!(stream.give_base(ObjectType::Blob, b"hello"), Err(missing));
+    assert_eq!(stream.read(b"x"), Err(missing));
 }
 
 #[test]
-fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends() {
+fn the_peak_of_bases_held_is_the_most_the_cache_held_at_once_and_stays_once_the_read_ends() {
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
     let other = [5, 12, 0x90, 5, 7, b',', b' ', b'W', b'o', b'r', b'l', b'd'];
     let (z, other_z) = (stored(&delta), stored(&other));
@@ -245,26 +256,35 @@ fn the_peak_of_bases_held_is_the_most_held_at_once_and_stays_once_the_read_ends(
         ],
         false,
     );
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
-    let mut peaks = vec![ingest.peak_base_bytes()];
+    let mut stream = Stream::new(common::NO_LIMITS);
+    let mut peaks = vec![stream.counts().peak_base_bytes];
+    let slot = 128;
 
+    stream.feed(&pack, usize::MAX).unwrap();
     assert_eq!(
-        ingest.step(&pack, usize::MAX).map(|b| b.next),
+        stream.finish(usize::MAX).map(|b| b.next),
         Ok(Next::NeedBase(base))
     );
-    assert_eq!(ingest.give_base(ObjectType::Blob, b"hello"), Ok(()));
-    peaks.push(ingest.peak_base_bytes());
-    assert_eq!(
-        ingest.step(&pack, usize::MAX).map(|b| b.next),
-        Ok(Next::Done(2))
-    );
-    peaks.push(ingest.peak_base_bytes());
+    assert_eq!(stream.give_base(ObjectType::Blob, b"hello"), Ok(()));
+    peaks.push(stream.counts().peak_base_bytes);
 
-    assert_eq!(peaks, [0, 5, 5]);
+    loop {
+        let batch = stream.finish(usize::MAX).unwrap();
+
+        match batch.next {
+            Next::Read { at, len } => stream.read(&pack[at..at + len]).unwrap(),
+            Next::Done(_) => break,
+            Next::More | Next::NeedBase(_) => panic!("{:?}", batch.next),
+        }
+    }
+
+    peaks.push(stream.counts().peak_base_bytes);
+
+    assert_eq!(peaks, [0, 5 + slot, 5 + 12 + 12 + 3 * slot]);
 }
 
 #[test]
-fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it_read() {
+fn a_pack_refused_at_an_entry_charges_what_it_read_before() {
     let body = [
         &b"PACK\0\0\0\x02\0\0\0\x02"[..],
         &[0x32],
@@ -273,19 +293,18 @@ fn a_pack_refused_in_the_first_pass_is_the_first_steps_error_and_charges_what_it
         &stored(b"y"),
     ]
     .concat();
-    let mut ingest = Ingest::new(&common::signed(&body), common::NO_LIMITS);
+    let mut stream = Stream::new(common::NO_LIMITS);
     let bad = IngestError::Read(ReadError::BadType {
         number: 5,
         offset: 12 + 1 + 13,
     });
 
-    assert_eq!(ingest.charged(), 2);
-    assert_eq!(ingest.step(&common::signed(&body), usize::MAX), Err(bad));
-    assert_eq!(ingest.charged(), 2);
+    assert_eq!(stream.feed(&common::signed(&body), usize::MAX), Err(bad));
+    assert_eq!(stream.counts().charged, 2);
 }
 
 #[test]
-fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_asked_for() {
+fn after_the_end_a_finish_ends_again_and_an_answer_fails_the_read_as_one_nobody_asked_for() {
     let z = stored(b"x");
     let id = hash(ObjectType::Blob, b"x");
     let pack = write_pack(
@@ -297,58 +316,23 @@ fn after_the_end_a_step_ends_again_and_an_answer_fails_the_read_as_one_nobody_as
         }],
         false,
     );
-    let mut ingest = Ingest::new(&pack, common::NO_LIMITS);
+    let mut stream = Stream::new(common::NO_LIMITS);
     let unasked = IngestError::Read(ReadError::UnaskedBase);
-    let done = |objects| grove_format::pack::Batch {
-        objects,
+    let done = Batch {
+        objects: Vec::new(),
+        used: 0,
         next: Next::Done(1),
     };
 
     assert_eq!(
-        ingest.step(&pack, usize::MAX).map(|b| b.objects.len()),
+        stream.feed(&pack, usize::MAX).map(|b| b.objects.len()),
         Ok(1)
     );
-    assert_eq!(ingest.charged(), 1);
-    assert_eq!(ingest.step(&pack, usize::MAX), Ok(done(Vec::new())));
-    assert_eq!(ingest.no_base(), Err(unasked));
-    assert_eq!(ingest.step(&pack, usize::MAX), Err(unasked));
-    assert_eq!(ingest.give_base(ObjectType::Blob, b"x"), Err(unasked));
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Answer {
-    Step(Result<Batch, IngestError>),
-    Base(Result<(), IngestError>),
-}
-
-fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<(Answer, u64)> {
-    let mut ingest = Ingest::new(pack, limits);
-    let mut out = Vec::new();
-
-    if let Some(data) = early {
-        let given = ingest.give_base(ObjectType::Blob, data);
-
-        out.push((Answer::Base(given), ingest.charged()));
-    }
-
-    while out.len() < 8 {
-        let step = ingest.step(pack, usize::MAX);
-        let next = step.as_ref().map(|b| b.next).map_err(|e| *e);
-
-        out.push((Answer::Step(step), ingest.charged()));
-
-        match next {
-            Ok(Next::NeedBase(_)) => {
-                let given = ingest.give_base(ObjectType::Blob, base);
-
-                out.push((Answer::Base(given), ingest.charged()));
-            }
-            Ok(Next::More) => {}
-            Ok(Next::Done(_)) | Err(_) => break,
-        }
-    }
-
-    out
+    assert_eq!(stream.counts().charged, 1);
+    assert_eq!(stream.finish(usize::MAX), Ok(done));
+    assert_eq!(stream.no_base(), Err(unasked));
+    assert_eq!(stream.finish(usize::MAX), Err(unasked));
+    assert_eq!(stream.give_base(ObjectType::Blob, b"x"), Err(unasked));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -358,14 +342,53 @@ enum Seen {
     Refused(IngestError),
 }
 
-fn seen((answer, charged): &(Answer, u64)) -> (Seen, u64) {
-    let seen = match answer {
-        Answer::Step(Ok(b)) => Seen::Step(b.objects.iter().map(|o| o.id).collect(), b.next),
-        Answer::Base(Ok(())) => Seen::Given,
-        Answer::Step(Err(e)) | Answer::Base(Err(e)) => Seen::Refused(*e),
+fn calls(pack: &[u8], limits: Limits, early: Option<&[u8]>, base: &[u8]) -> Vec<(Seen, u64)> {
+    let mut stream = Stream::new(limits);
+    let mut out = Vec::new();
+    let seen = |result: Result<Batch, IngestError>| match result {
+        Ok(b) => Seen::Step(b.objects.iter().map(|o| o.id).collect(), b.next),
+        Err(e) => Seen::Refused(e),
+    };
+    let given = |result: Result<(), IngestError>| match result {
+        Ok(()) => Seen::Given,
+        Err(e) => Seen::Refused(e),
     };
 
-    (seen, *charged)
+    if let Some(data) = early {
+        out.push((
+            given(stream.give_base(ObjectType::Blob, data)),
+            stream.counts().charged,
+        ));
+    }
+
+    let mut next = stream.feed(pack, usize::MAX);
+
+    while out.len() < 10 {
+        let step = next.as_ref().map(|b| b.next).map_err(|e| *e);
+
+        out.push((seen(next), stream.counts().charged));
+
+        match step {
+            Ok(Next::NeedBase(_)) => {
+                out.push((
+                    given(stream.give_base(ObjectType::Blob, base)),
+                    stream.counts().charged,
+                ));
+            }
+            Ok(Next::Read { at, len }) => stream.read(&pack[at..at + len]).unwrap(),
+            Ok(Next::More) => {}
+            Ok(Next::Done(_)) => break,
+            Err(_) => {}
+        }
+
+        if let [.., (Seen::Refused(_), _), (Seen::Refused(_), _)] = out[..] {
+            break;
+        }
+
+        next = stream.finish(usize::MAX);
+    }
+
+    out
 }
 
 fn id(hex: &str) -> ObjectId {
@@ -379,6 +402,10 @@ const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 const X: &str = "c1b0730e0133447badcfd47fd144e254807b06e1";
 const H: &str = "be54354a9433a1e798cf17a5cddffbf581e3afa2";
 const HALLO: &str = "9033296159b99df844df0d5740fc8ea1d2572a84";
+
+const READ_BACK: u64 = 12 + 23;
+
+const DELTA_STREAM: Next = Next::Read { at: 47, len: 23 };
 
 fn thin() -> Vec<u8> {
     let delta = [5, 12, 0x90, 5, 7, b',', b' ', b'w', b'o', b'r', b'l', b'd'];
@@ -396,7 +423,15 @@ fn thin() -> Vec<u8> {
         z: &zd,
     };
 
+    assert_eq!(READ_BACK, delta_size(&delta) + zd.len() as u64);
+
     write_pack(&[whole, delta], false)
+}
+
+fn delta_size(entry: &Entry<'_>) -> u64 {
+    match entry {
+        Entry::Delta { size, .. } | Entry::Whole { size, .. } => *size as u64,
+    }
 }
 
 type Case<'a> = (
@@ -410,9 +445,7 @@ type Case<'a> = (
 
 fn read_cases(cases: Vec<Case<'_>>) {
     for (what, pack, limits, early, base, want) in cases {
-        let got = calls(pack, limits, early, base);
-
-        assert_eq!(got.iter().map(seen).collect::<Vec<_>>(), want, "{what}");
+        assert_eq!(calls(pack, limits, early, base), want, "{what}");
     }
 }
 
@@ -420,7 +453,8 @@ fn refused_base(e: ReadError, charged: u64) -> Vec<(Seen, u64)> {
     let e = IngestError::Read(e);
 
     vec![
-        (Seen::Step(vec![id(X_NL)], Next::NeedBase(id(HELLO))), 26),
+        (Seen::Step(vec![id(X_NL)], Next::More), 14),
+        (Seen::Step(vec![], Next::NeedBase(id(HELLO))), 14),
         (Seen::Refused(e), charged),
         (Seen::Refused(e), charged),
     ]
@@ -428,9 +462,14 @@ fn refused_base(e: ReadError, charged: u64) -> Vec<(Seen, u64)> {
 
 fn read_thin() -> Vec<(Seen, u64)> {
     vec![
-        (Seen::Step(vec![id(X_NL)], Next::NeedBase(id(HELLO))), 26),
-        (Seen::Given, 31),
-        (Seen::Step(vec![id(HELLO_WORLD)], Next::Done(2)), 31),
+        (Seen::Step(vec![id(X_NL)], Next::More), 14),
+        (Seen::Step(vec![], Next::NeedBase(id(HELLO))), 14),
+        (Seen::Given, 19),
+        (Seen::Step(vec![], DELTA_STREAM), 19 + READ_BACK),
+        (
+            Seen::Step(vec![id(HELLO_WORLD)], Next::Done(2)),
+            19 + READ_BACK + 12,
+        ),
     ]
 }
 
@@ -442,7 +481,6 @@ fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
         max_pack_bytes: max,
         ..common::NO_LIMITS
     };
-    let refused = |e| vec![(Seen::Refused(IngestError::Read(e)), 0)];
 
     read_cases(vec![
         (
@@ -451,7 +489,10 @@ fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
             common::NO_LIMITS,
             None,
             b"",
-            vec![(Seen::Step(vec![], Next::Done(0)), 0)],
+            vec![
+                (Seen::Step(vec![], Next::More), 0),
+                (Seen::Step(vec![], Next::Done(0)), 0),
+            ],
         ),
         (
             "one byte",
@@ -459,7 +500,17 @@ fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
             common::NO_LIMITS,
             None,
             b"",
-            refused(ReadError::NotAPack),
+            vec![
+                (Seen::Step(vec![], Next::More), 0),
+                (
+                    Seen::Refused(IngestError::Read(ReadError::Truncated { offset: 1 })),
+                    0,
+                ),
+                (
+                    Seen::Refused(IngestError::Read(ReadError::Truncated { offset: 1 })),
+                    0,
+                ),
+            ],
         ),
         (
             "exactly at its limit",
@@ -475,21 +526,29 @@ fn a_pack_is_checked_against_its_limit_and_read_call_for_call() {
             at(over),
             None,
             b"hello",
-            refused(ReadError::PackTooLarge {
-                len: len as u64,
-                max: over,
-            }),
+            vec![
+                (
+                    Seen::Refused(IngestError::Read(ReadError::PackTooLarge {
+                        len: len as u64,
+                        max: over,
+                    })),
+                    14,
+                ),
+                (
+                    Seen::Refused(IngestError::Read(ReadError::PackTooLarge {
+                        len: len as u64,
+                        max: over,
+                    })),
+                    14,
+                ),
+            ],
         ),
     ]);
 }
 
 #[test]
-fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
-    let (thin, at) = (thin(), At::Base(id(HELLO)));
-    let room = |max| Limits {
-        max_base_bytes: max,
-        ..common::NO_LIMITS
-    };
+fn a_base_given_checks_unasked_total_and_hash_in_order_and_is_asked_again_if_it_was_not_kept() {
+    let thin = thin();
     let total = |max| Limits {
         max_total_bytes: max,
         ..common::NO_LIMITS
@@ -498,7 +557,7 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
         asked: id(HELLO),
         given: id(given),
     };
-    let unasked = || (Seen::Refused(IngestError::Read(ReadError::UnaskedBase)), 26);
+    let unasked = || (Seen::Refused(IngestError::Read(ReadError::UnaskedBase)), 0);
     let ze = stored(&[0, 1, 1, b'x']);
     let on_empty = write_pack(
         &[Entry::Delta {
@@ -510,11 +569,41 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
         false,
     );
     let empty_read = vec![
-        (Seen::Step(vec![], Next::NeedBase(id(EMPTY))), 5),
-        (Seen::Given, 5),
-        (Seen::Step(vec![id(X)], Next::Done(1)), 5),
+        (Seen::Step(vec![], Next::More), 4),
+        (Seen::Step(vec![], Next::NeedBase(id(EMPTY))), 4),
+        (Seen::Given, 4),
+        (
+            Seen::Step(
+                vec![],
+                Next::Read {
+                    at: 33,
+                    len: ze.len(),
+                },
+            ),
+            4 + 4 + ze.len() as u64,
+        ),
+        (
+            Seen::Step(vec![id(X)], Next::Done(1)),
+            4 + 4 + ze.len() as u64 + 1,
+        ),
     ];
     let none = common::NO_LIMITS;
+    let no_cache = Limits {
+        max_base_bytes: 0,
+        ..none
+    };
+    let asked_twice = vec![
+        (Seen::Step(vec![id(X_NL)], Next::More), 14),
+        (Seen::Step(vec![], Next::NeedBase(id(HELLO))), 14),
+        (Seen::Given, 19),
+        (Seen::Step(vec![], Next::NeedBase(id(HELLO))), 19),
+        (Seen::Given, 24),
+        (Seen::Step(vec![], DELTA_STREAM), 24 + READ_BACK),
+        (
+            Seen::Step(vec![id(HELLO_WORLD)], Next::Done(2)),
+            24 + READ_BACK + 12,
+        ),
+    ];
 
     read_cases(vec![
         (
@@ -532,7 +621,7 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
             none,
             None,
             b"",
-            refused_base(wrong(EMPTY), 26),
+            refused_base(wrong(EMPTY), 14),
         ),
         (
             "one byte, not the one",
@@ -540,7 +629,7 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
             none,
             None,
             b"h",
-            refused_base(wrong(H), 27),
+            refused_base(wrong(H), 15),
         ),
         (
             "not the one",
@@ -548,47 +637,37 @@ fn a_base_given_checks_unasked_total_room_and_hash_in_order() {
             none,
             None,
             b"hallo",
-            refused_base(wrong(HALLO), 31),
+            refused_base(wrong(HALLO), 19),
         ),
         (
-            "exactly at the room",
+            "a cache with no room asks for it again",
             &thin,
-            room(5),
+            no_cache,
             None,
             b"hello",
-            read_thin(),
-        ),
-        (
-            "one byte over the room",
-            &thin,
-            room(4),
-            None,
-            b"hello",
-            refused_base(ReadError::BasesTooLarge { at, max: 4 }, 31),
-        ),
-        (
-            "over the room, not the one",
-            &thin,
-            room(4),
-            None,
-            b"hallo",
-            refused_base(ReadError::BasesTooLarge { at, max: 4 }, 31),
+            asked_twice,
         ),
         (
             "exactly at the total",
             &thin,
-            total(31),
+            total(19 + READ_BACK + 12),
             None,
             b"hello",
             read_thin(),
         ),
         (
-            "one byte over the total",
+            "over the total with the base",
             &thin,
-            total(30),
+            total(18),
             None,
             b"hello",
-            refused_base(ReadError::TotalTooLarge { at, max: 30 }, 26),
+            refused_base(
+                ReadError::TotalTooLarge {
+                    at: At::Base(id(HELLO)),
+                    max: 18,
+                },
+                14,
+            ),
         ),
         (
             "nobody asked for",
