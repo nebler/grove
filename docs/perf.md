@@ -66,6 +66,36 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## After step 2 of the storage redesign (2026-11-23, `bcef442`)
+
+A clone of a clean repository now sends its stored packs as they are, and the walk sends stored
+entries in stored order (`docs/design.md`). Same server and scripts; the figures are from the
+branch's first build (`50417b2`), and what changed after it is not on the measured paths.
+
+| express | before the redesign | step 1 | step 2 | plain git |
+|---|---|---|---|---|
+| clone, awake | 2,804 ms | 3,884 ms | 731 ms | 643 ms |
+| clone, asleep | 8,992 ms | 4,147 ms | 979 ms | |
+| 10 clones at once | 20,152 ms | 21,486 ms | 3,972 ms | 2,977 ms |
+| 10 clones at once: peak memory | 1,268 MiB | 628 MiB | 531 MiB | 21 MiB |
+| push, whole repository | 6,513 ms | 2,263 ms | 2,293 ms | 1,005 ms |
+
+| workerd's size (132,563 objects) | before | step 1 | step 2 | plain git |
+|---|---|---|---|---|
+| clone, awake | 17,311 ms | 43,194 ms | 6,692 ms | 6,493 ms |
+| clone, asleep | 109,259 ms | 49,427 ms | 7,499 ms | |
+| 4 clones at once | 52,906 ms | 111,398 ms | 17,561 ms | 15,127 ms |
+| 4 clones at once: peak memory | 1,461 MiB | 1,168 MiB | 970 MiB | 16 MiB |
+| push | 87,392 ms | 17,922 ms | 19,773 ms | 8,689 ms |
+| disk: data dir growth | 2,866 MiB | 271 MiB | 266 MiB | 73 MiB |
+
+Cloudflare's talk on Artifacts gave 27 s for this push and 8 s for this clone. The clone is now the
+client's own `index-pack` (7.5 s for this pack on this server, with nothing in the way).
+
+Sessions and forks, as in the section below: push p50 281 ms, clone p50 260 ms, 220 KiB a session;
+23 forks a second, the slowest of 300 at 1,089 ms; a clone of a fork of express 1,157 ms (26,497 ms
+before the redesign). No operation failed.
+
 ## After step 1 of the storage redesign (2026-11-23, `25b53a7`)
 
 A push is now kept as the pack it arrived as (`docs/design.md`, "Stored packs"). Same server, same
