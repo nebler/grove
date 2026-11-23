@@ -94,21 +94,21 @@ Source: `src/client/raw-utils.ts`, `prepareRetryableInit`, buffers streams. `src
 grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/store/src/git-http.ts) chooses to buffer the bounded push body.
 Can the client wrapper send a stream without first buffering it?
 
-## A cached SQLite statement takes 0.2 ms in an actor; reads after a sleep fetch from the engine
+## SQLite execute latency with no VFS page requests and after actor sleep
 
-In an awaited `c.db.execute` inside an action, `SELECT 1` took 0.220 ms (median of three runs' batch medians; a `node:sqlite` file in the same process, a different binding, SQLite build and storage: 0.006 ms). RivetKit's own per-statement profile put 0.054 to 0.085 ms of it in its native statement path and 0.010 to 0.016 ms in SQLite. With the actor awake, 200 random 300 B slices of rows it had written asked the VFS for no page, at a median of 0.342 ms; after a sleep the median was 4.286 ms and the batch sent 135 get_pages requests to the engine. Only a 32 MiB process page cache made awake slices fetch.
+For `SELECT 1` in an awaited `c.db.execute` inside an action, on a quiet server, the three-run wall and core `total_ns` medians were 0.220 ms and 0.067 ms respectively; these separate medians do not isolate where the remaining call time is spent. A `node:sqlite` file in the same process, a different binding, SQLite build and storage, took 0.006 ms. With the actor awake, batches of 200 random 300 B slices of rows it had written made no VFS page request, at a median of 0.342 ms; after a sleep the median was 4.286 ms and the batch sent 135 get_pages requests. Among the tested configurations, only the two with a 32 MiB process page cache made awake slices fetch pages.
 ```text
 $ node repros/09-small-reads.mjs
-SELECT 1                           median 0.220 ms, sum 52 ms; CPU ms over the batch: main 50, tokio-rt-worker 30, node 10, rivet-engine 10
-    profile: 200 statements; native median 0.054 ms, of it SQLite 0.010 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
-awake, written before, 300 B, random median 0.310 ms, sum 69 ms; CPU ms over the batch: main 40, sqlite-pool 20, node 10, tokio-rt-worker 10, rivetkit-sqlite 10
-    profile: 200 statements; native median 0.156 ms, of it SQLite 0.093 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
-after sleep, 300 B, random         median 4.289 ms, sum 803 ms; CPU ms over the batch: rivet-engine 680, sqlite-pool 120, tokio-rt-worker 110, main 70, rivetkit-sqlite 10
-    profile: 200 statements; native median 3.816 ms, of it SQLite 0.522 ms; pages asked 8289, missed 135; get_pages requests 135, pages returned 10525
+SELECT 1                           median 0.322 ms, sum 111 ms; CPU ms over the batch: main 50, tokio-rt-worker 20, node 10, sqlite-pool 10
+    profile: 200 statements; total_ns median 0.101 ms, sqlite_execution_ns median 0.015 ms; pages asked of the VFS 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 300 B, random median 0.463 ms, sum 116 ms; CPU ms over the batch: main 50, sqlite-pool 40, tokio-rt-worker 20, rivetkit-sqlite 20, node 10
+    profile: 200 statements; total_ns median 0.214 ms, sqlite_execution_ns median 0.106 ms; pages asked of the VFS 0, missed 0; get_pages requests 0, pages returned 0
+after sleep, 300 B, random         median 3.653 ms, sum 815 ms; CPU ms over the batch: rivet-engine 590, sqlite-pool 110, tokio-rt-worker 80, main 50, rivetkit-sqlite 20
+    profile: 200 statements; total_ns median 3.297 ms, sqlite_execution_ns median 0.517 ms; pages asked of the VFS 8289, missed 135; get_pages requests 135, pages returned 10525
 ```
-One run of three; the three-run medians, the conditions and each configuration are in [repros/README.md](../repros/README.md#9-small-reads-the-actor-awake-and-after-a-sleep). Source at tag v3.1.1: a miss is a blocking `get_pages` (`engine/packages/sqlite-embedded/src/vfs/transport.rs:1795`); `PAGE_RANGE_CONCURRENCY` is parsed in `optimization_flags.rs:106-111` and read nowhere else; the tag's `performance-monitoring.mdx` gives the VFS cache 50,000 pages (`:126`, the source 131,072) and names three variables nothing reads (`:150`, `:158`, `:166`).
-grove's [PackWriter](../packages/store/src/packs.ts) keeps the blocks of a push it last wrote or read: without them, a push of workerd's size made 3,078 slice calls of 0.59 ms each and stored 2.1 s slower in each of three rounds ([measurement](perf.md#what-the-writers-blocks-save-on-rivet-2026-11-23-06a76f0)).
-For a statement that reads no page, is the 0.15 ms between the native statement time and the awaited result the expected cost of `c.db.execute`?
+One run of the current script, on a loaded server (another container used about one of four CPUs), so its wall times are higher than the quiet figures above; its counts matched them exactly. Method, conditions, each configuration and what `total_ns` and `sqlite_execution_ns` cover are in [repros/README.md](../repros/README.md#9-small-reads-the-actor-awake-and-after-a-sleep). Source at tag v3.1.1: a miss is a blocking `get_pages` (`engine/packages/sqlite-embedded/src/vfs/transport.rs:1795`); `PAGE_RANGE_CONCURRENCY` is parsed in `engine/packages/sqlite-embedded/src/optimization_flags.rs:106-111` and read nowhere else; the tag's `docs/actors/content/docs/performance-monitoring.mdx` gives the VFS cache 50,000 pages (`:126`; the source, 131,072) and names three variables nothing in the tag reads (`:150`, `:158`, `:166`).
+grove's [PackWriter](../packages/store/src/packs.ts) keeps the blocks of a push it last wrote or read. In three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s ([measurement](perf.md#what-the-writers-blocks-save-on-rivet-2026-11-23-06a76f0)).
+Is about 0.2 ms per awaited `c.db.execute` of a statement that makes no VFS page request the expected cost from an actor?
 
 ## Other observations
 
