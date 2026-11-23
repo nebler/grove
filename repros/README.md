@@ -277,3 +277,42 @@ sleeps. Which allocations make up the retained native memory is not found here.
 
 Question: what holds the request's ArrayBuffers (`external`) after the handler has returned and a GC
 has run, until the actor sleeps?
+
+## 8. A failed serve, and the process after shutdown
+
+`node 08-serve-failure-and-shutdown.mjs`, on macOS (Apple M4 Pro, Node 24.22.0), two runs. Part 1: a
+child awaits `registry.startAndWait()` against a local server that answers `/health` with 200 and
+every other route with 503, with a handler for each outcome, then stays up 40 s. Part 2, on the
+embedded engine: a child starts a registry, makes a client and either calls an action or not,
+disposes it, awaits `registry.shutdown()`; the parent times how long the child lives after that
+resolved, killing it at 60 s.
+
+```
+engine answers /health, fails the rest: child exited 1 after 30158 ms; its lines: []
+shutdown, a client made and disposed, no call: exited 7 ms after shutdown resolved
+shutdown, a client made and disposed, no call: exited 7 ms after shutdown resolved
+shutdown, a client made and disposed, no call: still running 53873 ms after shutdown resolved, killed
+shutdown, a client made and disposed, no call: still running 53628 ms after shutdown resolved, killed
+shutdown, a client made and disposed, no call: exited 5 ms after shutdown resolved
+shutdown, after one client call, client disposed: exited 3103 ms after shutdown resolved
+shutdown, after one client call, client disposed: exited 11347 ms after shutdown resolved
+shutdown, after one client call, client disposed: exited 11196 ms after shutdown resolved
+```
+
+The second run's first line:
+
+```
+engine answers /health, fails the rest: child exited 1 after 30201 ms; its lines: ["HANDLER rejected: __RIVET_ERROR_JSON__:{\"actor\":null,\"code\":\"invalid_state\",\"group\":\"napi\",\"message\":\"Invalid native s","SURVIVED"]
+```
+
+Over both runs, the process with an unused client was still running when killed in 4 of 10, and the
+one after a call lived 3.1 to 11.3 s after shutdown (6 of 6).
+
+The serve promise's `catch` in `#startEnvoy` (`dist/tsup/mod.js:7997-8001`) calls `process.exit(1)`,
+whether `startAndWait()` has rejected by then (its own readiness timeout is 30 s) or not: in the second
+run the handler ran, printed `SURVIVED`, and the process still ended with code 1 within the next 40 s.
+After shutdown, no JavaScript handle is left but stdout and stderr, so what keeps the process alive is
+native.
+
+Question: could an embedded registry's failed serve reject `startAndWait()` without ending the
+process, and could `shutdown()` release whatever keeps the process alive?
