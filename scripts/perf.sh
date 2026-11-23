@@ -97,7 +97,7 @@ measure_server() {
   url=$main
   if [ "$s" = grove ]; then
     api "$NS/express-1" info > "$OUT/grove-info.json"
-    rec grove "disk: objects + deltas (logical)" 1 $(( ($(field storedBytes < "$OUT/grove-info.json") + $(field deltaBytes < "$OUT/grove-info.json")) >> 20 )) MiB
+    rec grove "disk: stored (logical)" 1 $(( $(field storedBytes < "$OUT/grove-info.json") >> 20 )) MiB
   else
     for i in $(seq 1 "$RUNS"); do
       git ls-remote "$url" >/dev/null

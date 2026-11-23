@@ -219,6 +219,40 @@ describe("reads of packed objects", () => {
     }
   });
 
+  it("one read of a thin pack's delta and of another pack's ofs-delta, both cold, resolves both", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    const pushed = async (to: string, from: string | null) =>
+      repo.receive(git.pack(from === null ? [to] : [to, `^${from}`], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: from, to }]);
+
+    try {
+      editedVersions(git, "x", 1);
+      const first = git.run("rev-parse", "HEAD");
+      await pushed(first, null);
+      editedVersions(git, "x", 2);
+
+      for (const v of ["one", "two"]) {
+        git.write("y", Array.from({ length: 3000 }, (_, k) => `line ${k} of y, version ${k === 7 ? v : "any"}`).join("\n"));
+        git.commit(`y ${v}`);
+      }
+
+      await pushed(git.run("rev-parse", "HEAD"), first);
+
+      const deltas = await sql.execute<{ oid: string }>("SELECT lower(hex(oid)) AS oid FROM located WHERE type = 'blob' AND (base IS NOT NULL OR base_at IS NOT NULL) ORDER BY base IS NULL");
+      const cold = dbOf(sql);
+      const read = new Map<string, Buffer>();
+
+      for await (const o of cold.bodies(await cold.lookUp(deltas.map((d) => d.oid)))) read.set(o.oid, o.data);
+
+      assert.equal(deltas.length, 2);
+      assert.deepEqual(read, new Map(deltas.map((d) => [d.oid, git.bytes(Buffer.alloc(0), "cat-file", "blob", d.oid)])));
+    } finally {
+      git.remove();
+    }
+  });
+
   it("a fetch that walks reads each of its pack's 81 chunks once, in the order they are stored, though the pack holds its blobs far from the walk's order", async () => {
     const git = new Git();
     const sql = memorySql();

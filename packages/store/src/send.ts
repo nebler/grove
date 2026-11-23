@@ -4,8 +4,8 @@ import { type Db, type Sendable, type StoredCopy, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
 import { type PackEntry, PACK_HEADER_BYTES, PACK_TRAILER_BYTES, TYPE_NUM } from "./format/pack.js";
-import { entryHeader, ofsBytes, packHeader, packStream } from "./format/pack-write.js";
-import { entryHead } from "./packs.js";
+import { entryHeader, packHeader, packStream } from "./format/pack-write.js";
+import { withDistance } from "./packs.js";
 import { type Entry, selected } from "./format/selected.js";
 import { closeOnStreamEnd } from "./stream.js";
 import { unreachable } from "./select.js";
@@ -91,13 +91,10 @@ const byLocation = (a: Sendable, b: Sendable) => (a.packed?.pack ?? 0) - (b.pack
 async function readyToSend(d: Db, run: Entry[], found: Map<string, Sendable>, bases: Map<string, string | undefined>): Promise<Map<string, PackEntry>> {
   const loose = run.filter((e) => !found.get(e.oid)?.packed);
   const packed = run.flatMap((e) => found.get(e.oid)?.packed ? [found.get(e.oid) ?? missing(e.oid)] : []);
-  const objects = await d.lookUpToSend("objects", loose.flatMap((e) => (e.base === undefined ? [e.oid] : [])));
-  const deltas = await d.lookUpToSend("deltas", loose.flatMap((e) => (e.base === undefined ? [] : [e.oid])));
-  const ready = new Map<string, PackEntry>([...objects.ready, ...deltas.ready].map((e) => [e.oid, e]));
+  const objects = await d.lookUpToSend(loose.map((e) => e.oid));
+  const ready = new Map<string, PackEntry>(objects.ready.map((e) => [e.oid, e]));
 
   for await (const o of d.objectsToSend(objects.later)) ready.set(o.oid, o);
-
-  for (const [oid, delta] of await d.deltas(deltas.later)) ready.set(oid, { oid, ...delta });
 
   for await (const e of d.packedToSend(packed, bases)) ready.set(e.oid, e);
 
@@ -184,14 +181,6 @@ function removedBefore(shifts: { at: number; removed: number }[], at: number): n
   }
 
   return shifts[lo - 1]?.removed ?? 0;
-}
-
-function withDistance(entry: Buffer, distance: number): Buffer {
-  let sizeEnd = 1;
-
-  while ((entry[sizeEnd - 1] ?? 0) & 0x80) sizeEnd++;
-
-  return Buffer.concat([entry.subarray(0, sizeEnd), ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
 }
 
 const missing = (oid: string): never => {

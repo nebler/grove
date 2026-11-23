@@ -562,7 +562,7 @@ if [ "${BIG:-0}" = 1 ]; then
   CG=$(podman inspect -f "{{.State.CgroupPath}}" $C)
   echo "   container memory: now $(( $(cat /sys/fs/cgroup$CG/memory.current) >> 20 )) MiB, peak since start $(( $(cat /sys/fs/cgroup$CG/memory.peak) >> 20 )) MiB"
   check "express: git fsck --full --strict" 'git -C ex fsck --full --strict >/dev/null 2>&1'
-  OUT=$(api $NS/$R-express info); echo "   stored: objects $(( $(echo "$OUT" | field storedBytes) >> 10 )) KiB, the deltas they came as $(( $(echo "$OUT" | field deltaBytes) >> 10 )) KiB beside them"
+  OUT=$(api $NS/$R-express info); echo "   stored: $(( $(echo "$OUT" | field storedBytes) >> 10 )) KiB"
   OUT=$(api $NS fork $R-express $R-express-fork); echo "   Rivet fork of express: $(echo "$OUT" | field forkMs) ms"
   EFT=$(echo "$OUT" | field token)
   check "express fork has the same main" '[ "$(git ls-remote "$(url $EFT $R-express-fork)" refs/heads/main | cut -f1)" = "$(git -C ex rev-parse HEAD)" ]'

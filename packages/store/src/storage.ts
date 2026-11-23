@@ -2,7 +2,7 @@ import { READ_BATCH_IDS } from "./limits.js";
 import { type Body, Db, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
 import { OID_HEX_BYTES, type ObjectType } from "./format/objects.js";
-import type { StoredDelta, StoredObject } from "./format/pack.js";
+import type { StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
 import { compress } from "./format/zlib.js";
 import { unmetered } from "./meter.js";
@@ -10,7 +10,6 @@ import { type Sql } from "./sql.js";
 
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS objects (oid TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS deltas (oid TEXT PRIMARY KEY, base TEXT NOT NULL, size INTEGER NOT NULL, z BLOB NOT NULL)",
   "CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
@@ -71,10 +70,7 @@ async function indexParents(sql: Sql) {
 
 export type ObjectRow = { oid: string; type: ObjectType; size: number; compressedHex: string };
 
-export type DeltaRow = { oid: string; base: string; size: number; compressedHex: string };
-
 export const storedObject = (r: ObjectRow): StoredObject => ({ oid: r.oid, type: r.type, size: r.size, z: Buffer.from(r.compressedHex, "hex") });
-export const storedDelta = (r: DeltaRow): StoredDelta & { oid: string } => ({ oid: r.oid, base: r.base, size: r.size, z: Buffer.from(r.compressedHex, "hex") });
 
 export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Promise<string> {
   const oid = hashObject(type, data);
@@ -116,7 +112,7 @@ export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<nu
 }
 
 export async function markCleanIfSo(d: Tx) {
-  const [found] = await d.all<{ dirty: number }>(`SELECT EXISTS (SELECT 1 FROM quarantine) OR EXISTS (SELECT 1 FROM deltas)
+  const [found] = await d.all<{ dirty: number }>(`SELECT EXISTS (SELECT 1 FROM quarantine)
     OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
     OR EXISTS (SELECT 1 FROM objects o WHERE EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(o.oid)))
     OR EXISTS (SELECT 1 FROM located a JOIN located b ON b.oid = a.oid AND b.pack > a.pack) AS dirty`);
@@ -130,14 +126,11 @@ export interface Metrics {
   objects: number;
   bytes: number;
   storedBytes: number;
-  deltaBytes: number;
 }
 
 export async function metricsOf(d: Sql): Promise<Metrics> {
   const [n] = await d.execute<{ n: number; size: number; stored: number }>(
     "SELECT count(*) AS n, coalesce(sum(size), 0) AS size, coalesce(sum(length(z)), 0) AS stored FROM objects");
-
-  const [dz] = await d.execute<{ stored: number }>("SELECT coalesce(sum(length(z)), 0) AS stored FROM deltas");
 
   const [packed] = await d.execute<{ n: number; size: number }>(
     "SELECT count(*) AS n, coalesce(sum(l.size), 0) AS size FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'");
@@ -148,13 +141,12 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
     objects: (n?.n ?? 0) + (packed?.n ?? 0),
     bytes: (n?.size ?? 0) + (packed?.size ?? 0),
     storedBytes: (n?.stored ?? 0) + (packs?.bytes ?? 0),
-    deltaBytes: dz?.stored ?? 0,
   };
 }
 
 export async function clearAll(d: Db, after: (tx: Tx) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs"]) await tx.run(`DELETE FROM ${table}`);
+    for (const table of ["objects", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs"]) await tx.run(`DELETE FROM ${table}`);
 
     await after(tx);
   });
@@ -171,7 +163,7 @@ export async function initSettings(sql: Sql, s: Settings) {
   }
 
   await sql.execute(`INSERT OR IGNORE INTO meta (k, v) SELECT '${CLEAN}', '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
-    AND NOT EXISTS (SELECT 1 FROM deltas) AND NOT EXISTS (SELECT 1 FROM packs) AND NOT EXISTS (SELECT 1 FROM quarantine)`);
+    AND NOT EXISTS (SELECT 1 FROM packs) AND NOT EXISTS (SELECT 1 FROM quarantine)`);
 }
 
 export async function readSettings(d: Db): Promise<Settings> {

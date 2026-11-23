@@ -60,6 +60,11 @@ export const ANCESTOR_PAGE_IDS = 4096;
 export const GC_PAGE_ROWS = 2000;
 export const GC_DELETE_BATCH_BYTES = 32 << 20;
 export const GC_DELETE_BATCH_ROWS = 500;
+export const SMALL_PACK_BYTES = 1 << 20;
+export const JOIN_PACKS = 16;
+export const REPACK_BYTES = 64 << 20;
+export const REPACK_ROWS = 1 << 20;
+export const REPACK_PACKS = 256;
 
 export const TAG_COMPRESSED_PREFIX_BYTES = 256;
 export const TAG_INFLATED_HEADER_BYTES = 64;

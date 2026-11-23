@@ -1,6 +1,7 @@
 import { PUSH_HELD_BYTES, READ_BACK_ROWS, RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, CHAIN_ROW_BYTES, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
+import { ofsBytes } from "./format/pack-write.js";
 import type { ObjectType } from "./format/objects.js";
 import { decompress } from "./format/zlib.js";
 import type { Db, Tx } from "./db.js";
@@ -282,6 +283,20 @@ export function entryHead(entry: Buffer): EntryHead {
 
 export const isDelta = (code: number) => code === OFS_DELTA || code === REF_DELTA;
 
+const KIND_BITS = 0x70;
+
+export function withDistance(entry: Buffer, distance: number): Buffer {
+  let sizeEnd = 1;
+
+  while ((entry[sizeEnd - 1] ?? 0) & MORE) sizeEnd++;
+
+  const head = Buffer.from(entry.subarray(0, sizeEnd));
+
+  head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (OFS_DELTA << 4);
+
+  return Buffer.concat([head, ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+}
+
 interface Node {
   packed: Packed;
   size: number;
@@ -500,7 +515,7 @@ export class PackReader {
           if (!nodes.has(k)) add(k, packedOf(row), row.size, false);
         }
 
-        walk = deeper.map((d) => (nodes.has(d.k) ? d.k : noBase(d)));
+        for (const d of deeper) walk.push(nodes.has(d.k) ? d.k : noBase(d));
         deeper = [];
       }
 

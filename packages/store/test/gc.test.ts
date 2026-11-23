@@ -242,7 +242,7 @@ async function expectDeferral(t: TestContext, repo: Repository, ms: number, wait
   await Promise.all([gc, reading]);
 }
 
-function assertCollected(outcome: GcOutcome, expected: { reachable: number; deleted: number }) {
+function assertCollected(outcome: GcOutcome, expected: { reachable: number; deleted: number; repacked: number }) {
   assert.ok("ms" in outcome, JSON.stringify(outcome));
 
   const { ms, ...counts } = outcome;
@@ -260,7 +260,7 @@ describe("Repository: gc lock wait", () => {
     assert.equal(await repo.typeOf(gone), "commit");
     assert.equal(await repo.needsGc(), true);
     await chunks.return(undefined);
-    assertCollected(await repo.gc(), { reachable: 3, deleted: 3 });
+    assertCollected(await repo.gc(), { reachable: 3, deleted: 3, repacked: 0 });
     assert.equal(await repo.needsGc(), false);
   });
 
@@ -280,7 +280,7 @@ describe("Repository: gc lock wait", () => {
 
     t.mock.timers.tick(500);
     await chunks.return(undefined);
-    assertCollected(await gc, { reachable: 3, deleted: 3 });
+    assertCollected(await gc, { reachable: 3, deleted: 3, repacked: 0 });
     assert.equal(await read, null);
   });
 });
@@ -308,7 +308,7 @@ describe("Repository: gc excludes other requests", () => {
       assert.deepEqual(await sql.execute("SELECT oid FROM quarantine"), []);
       gate.release();
       assert.equal(await reading, true);
-      assertCollected(await gc, { reachable: 6, deleted: 3 });
+      assertCollected(await gc, { reachable: 6, deleted: 3, repacked: 0 });
     } finally {
       git.remove();
     }
@@ -353,7 +353,7 @@ describe("Repository: gc excludes other requests", () => {
 
       assert.deepEqual(await receive, { unpack: "ok", moved: [change], results: [{ name: change.name, ok: true, change }] });
       assert.deepEqual(outcome, { deferred: "requests under way" });
-      assertCollected(await repo.gc(), { reachable: 9, deleted: 0 });
+      assertCollected(await repo.gc(), { reachable: 9, deleted: 0, repacked: 0 });
       git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
     } finally {
       git.remove();
@@ -369,12 +369,12 @@ describe("Repository: gc excludes other requests", () => {
     const change = { name, from: main, to: null };
 
     await chunks.return(undefined);
-    assertCollected(await gc, { reachable: 3, deleted: 3 });
+    assertCollected(await gc, { reachable: 3, deleted: 3, repacked: 0 });
     assert.deepEqual(await dropping, { results: [{ name, ok: true, change }], moved: [change] });
     assert.deepEqual(await repo.refs(), new Map());
     assert.equal(await repo.typeOf(main), "commit");
     assert.equal(await repo.needsGc(), true);
-    assertCollected(await repo.gc(), { reachable: 0, deleted: 3 });
+    assertCollected(await repo.gc(), { reachable: 0, deleted: 3, repacked: 0 });
     assert.equal(await repo.needsGc(), false);
   });
 });

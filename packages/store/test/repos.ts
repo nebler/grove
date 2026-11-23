@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Db } from "../src/db.js";
@@ -125,5 +126,77 @@ export async function clonesWhole(repo: Repository, tip: string) {
   } finally {
     clone.remove();
     await new Promise((r) => server.close(r));
+  }
+}
+
+export async function storedPack(sql: Sql, pack: number): Promise<Buffer> {
+  const rows = await sql.execute<{ hex: string }>("SELECT hex(z) AS hex FROM pack_chunks WHERE pack = ? ORDER BY seq", pack);
+
+  return Buffer.from(rows.map((r) => r.hex).join(""), "hex");
+}
+
+export async function livePacks(sql: Sql): Promise<number[]> {
+  return (await sql.execute<{ id: number }>("SELECT id FROM packs WHERE state = 'live' ORDER BY id")).map((r) => r.id);
+}
+
+export async function clonedAsGitHas(repo: Repository, git: Git): Promise<void> {
+  const refs = await repo.refs();
+
+  if (refs.size === 0) return assert.equal(git.run("for-each-ref"), "");
+
+  const reached = git.run("rev-list", "--objects", ...new Set(refs.values())).split("\n").map((l) => l.slice(0, 40)).sort();
+
+  const { pack } = await fetchInto(repo, [...new Set(refs.values())]);
+  const clone = new Git();
+
+  try {
+    clone.bytes(pack, "index-pack", "--strict", "--stdin");
+
+    clone.bytes(Buffer.from([...refs].map(([name, oid]) => `update ${name} ${oid}\n`).join("")), "update-ref", "--stdin");
+    clone.run("fsck", "--full", "--strict", "--no-dangling");
+    assert.deepEqual(clone.run("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n").sort(), reached);
+  } finally {
+    clone.remove();
+  }
+}
+
+export async function sideBy(git: Git, repo: Repository, sideBytes: number) {
+  git.write("main.bin", randomBytes(10_000));
+  const main = git.commit("main");
+
+  git.run("checkout", "-q", "-b", "side");
+  git.write("side.bin", randomBytes(sideBytes));
+  const side = git.commit("side");
+
+  git.run("checkout", "-q", "main");
+
+  const had = (await repo.refs()).get("refs/heads/main") ?? null;
+
+  const pushed = await repo.receive(git.pack(had === null ? [main, side] : [main, side, `^${had}`], "--delta-base-offset", "--thin"), [
+    { name: "refs/heads/main", expect: had, to: main },
+    { name: "refs/heads/side", expect: null, to: side },
+  ]);
+
+  assert.deepEqual(pushed.results.map((r) => r.ok), [true, true]);
+
+  return side;
+}
+
+export async function dropSide(git: Git, repo: Repository, side: string) {
+  await repo.updateRefs([{ name: "refs/heads/side", expect: side, to: null }]);
+  git.run("branch", "-q", "-D", "side");
+}
+
+export async function smallPushes(git: Git, repo: Repository, count: number) {
+  const commits = Array.from({ length: count }, (_, i) => `commit refs/heads/main\ncommitter t <t@t> ${i} +0000\ndata 2\nc\nM 644 inline f${i % 7}\ndata ${String(i).length + 1}\n${i}\n`);
+
+  git.bytes(Buffer.from(commits.join("")), "fast-import", "--quiet");
+
+  const tips = git.run("rev-list", "--reverse", "main").split("\n");
+  let had: string | null = null;
+
+  for (const tip of tips) {
+    await repo.receive(git.pack(had === null ? [tip] : [tip, `^${had}`], "--delta-base-offset", "--thin"), [{ name: "refs/heads/main", expect: had, to: tip }]);
+    had = tip;
   }
 }

@@ -1,12 +1,12 @@
 import { TAG_COMPRESSED_PREFIX_BYTES, TAG_INFLATED_HEADER_BYTES, DELTA_BASE_BATCH_IDS, INLINE_OBJECT_BYTES, LOCATED_PAGE_ROWS, OBJECT_INSERT_ROWS, READ_BATCH_IDS, REF_PAGE_ROWS, RUN_BYTES } from "./limits.js";
 import { tagTarget } from "./format/addon.js";
 import type { ObjectType, WalkBodyType } from "./format/objects.js";
-import { type PackEntry, type StoredDelta, type StoredObject, TYPE_NUM } from "./format/pack.js";
+import { type PackEntry, type StoredObject, TYPE_NUM } from "./format/pack.js";
 import { compress, decompress } from "./format/zlib.js";
 import type { Meter } from "./meter.js";
 import { PackCache, type Packed, PackReader, entryHead, isDelta } from "./packs.js";
 import { type Row, type Sql, type SqlValue, chunks, marks } from "./sql.js";
-import { type DeltaRow, type ObjectRow, storedDelta, storedObject } from "./storage.js";
+import { type ObjectRow, storedObject } from "./storage.js";
 
 export const ROOT_COMMIT_PARENT = "";
 
@@ -453,20 +453,19 @@ export class Db {
     }
   }
 
-  async lookUpToSend(table: "objects" | "deltas", oids: string[]): Promise<{ ready: PackEntry[]; later: { oid: string; stored: number; size: number }[] }> {
+  async lookUpToSend(oids: string[]): Promise<{ ready: PackEntry[]; later: { oid: string; stored: number; size: number }[] }> {
     const ready: PackEntry[] = [];
     const later: { oid: string; stored: number; size: number }[] = [];
 
     if (!oids.length) return { ready, later };
 
     const maxInlineBytes = Math.min(INLINE_OBJECT_BYTES, this.#inlineBytesPerId(oids.length));
-    const kind = table === "objects" ? "type, NULL AS base" : "NULL AS type, base";
 
-    const rows = await this.#sql.execute<{ oid: string; type: ObjectType | null; base: string | null; size: number; stored: number; compressedHex: string | null }>(
-      `SELECT oid, ${kind}, size, length(z) AS stored, CASE WHEN length(z) <= ? THEN hex(z) END AS compressedHex FROM ${table} WHERE oid IN (${marks(oids.length)})`,
+    const rows = await this.#sql.execute<{ oid: string; type: ObjectType; size: number; stored: number; compressedHex: string | null }>(
+      `SELECT oid, type, size, length(z) AS stored, CASE WHEN length(z) <= ? THEN hex(z) END AS compressedHex FROM objects WHERE oid IN (${marks(oids.length)})`,
       maxInlineBytes, ...oids);
 
-    for (const { oid, type, base, size, stored, compressedHex } of rows) {
+    for (const { oid, type, size, stored, compressedHex } of rows) {
       if (compressedHex === null) {
         later.push({ oid, stored, size });
         continue;
@@ -474,9 +473,7 @@ export class Db {
 
       this.meter.charge("bytes", stored);
 
-      const z = Buffer.from(compressedHex, "hex");
-
-      ready.push(type === null ? { oid, base: base ?? "", size, z } : { oid, type, size, z });
+      ready.push({ oid, type, size, z: Buffer.from(compressedHex, "hex") });
     }
 
     return { ready, later };
@@ -501,20 +498,6 @@ export class Db {
         if (r) yield storedObject(r);
       }
     }
-  }
-
-  async deltas(items: { oid: string; stored: number }[]): Promise<Map<string, StoredDelta>> {
-    const out = new Map<string, StoredDelta>();
-
-    for (const i of items) this.meter.charge("bytes", i.stored);
-
-    for (const part of chunks(items.map((i) => i.oid), READ_BATCH_IDS)) {
-      const rows = await this.#sql.execute<DeltaRow>(`SELECT oid, base, size, hex(z) AS compressedHex FROM deltas WHERE oid IN (${marks(part.length)})`, ...part);
-
-      for (const r of rows) out.set(r.oid, storedDelta(r));
-    }
-
-    return out;
   }
 
   async* refPages(prefix = "refs/"): AsyncGenerator<{ name: string; oid: string }[]> {
@@ -593,7 +576,6 @@ export class Db {
 
     for (const part of chunks(oids, DELTA_BASE_BATCH_IDS)) {
       const found = await this.#candidates(part, "stored");
-      const loose = found.flatMap((r) => (r.pack === null ? [r.oid] : []));
       const byEntry = found.filter((r) => r.baseAt !== null);
 
       for (const r of found) if (r.base !== null) out.set(r.oid, r.base);
@@ -608,13 +590,6 @@ export class Db {
 
           if (delta) out.set(delta.oid, r.base);
         }
-      }
-
-      if (loose.length) {
-        const rows = await this.#sql.execute<{ oid: string; base: string }>(
-          "SELECT oid, base FROM deltas WHERE oid IN (SELECT value FROM json_each(?))", JSON.stringify(loose));
-
-        for (const r of rows) out.set(r.oid, r.base);
       }
     }
 

@@ -67,6 +67,7 @@ export async function runGc(c: UpkeepCtx, repo: Repository): Promise<GcOutcome> 
     await scheduleGc(c, GC_RETRY_MS);
   } else {
     c.state.gcDeferrals = 0;
+    await gcIfNeeded(c, repo);
   }
 
   return result;

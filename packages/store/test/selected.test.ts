@@ -7,7 +7,7 @@ import { type Entry, type NewSelect, type Selected, rustSelected } from "../src/
 import type { Repository } from "../src/repository.js";
 import type { Row, Sql, SqlValue } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { dbOf, meterOf, newRepo, push, stored } from "./repos.js";
+import { dbOf, editedVersions, meterOf, newRepo, push, stored } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const fetchDb = (sql: Sql) => dbOf(sql, meterOf({ bytes: 64 << 20, items: 100_000 }));
@@ -20,7 +20,7 @@ async function chosen(sql: Sql, select: Selected, wants: string[], common: strin
       const operation = query.includes("AS quarantined, 0 AS rank") ? `lookup objects ${String(JSON.parse(String(params[3])).length)}`
         : query.startsWith("WITH RECURSIVE") ? "expand parents"
         : query.includes("FROM refs") ? "list tags"
-        : query.includes("FROM deltas") || query.startsWith("SELECT j.key AS i") ? "lookup bases"
+        : query.startsWith("SELECT j.key AS i") ? "lookup bases"
         : query.includes("pack_chunks") ? "read chunks"
         : query.includes("JOIN located l ON l.pack =") ? "read bases"
         : query.includes("hex(z) AS compressedHex") ? "read bodies" : query;
@@ -193,8 +193,11 @@ describe("the driver frees its selection and its plan", () => {
   it("on every path: read to the end, closed unread or part read, a commit it cannot read, a database error in the selection or in the bases, and a plan that cannot be made", async () => {
     const sql = memorySql();
     const repo = await newRepo(sql);
+    const git = new Git();
 
-    for (let i = 0; i < 30; i++) await repo.commit({ changes: { [`f${i % 3}`]: String(i) }, message: String(i) });
+    editedVersions(git, "f", 30);
+    await push(git, repo, ["main"]);
+    git.remove();
 
     const main = (await repo.refs()).get("refs/heads/main") ?? "";
     const bad = await stored(sql, "commit", Buffer.from("not a commit\n"));
@@ -258,7 +261,7 @@ describe("the driver frees its selection and its plan", () => {
       parts,
       refused: await outcome(select(fetchDb(sql), [bad], [], opts)),
       selection: await outcome(select(fetchDb(failingAt("WITH RECURSIVE")), [main], [], opts)),
-      bases: await outcome(select(fetchDb(failingAt("FROM deltas")), [main], [], opts)),
+      bases: await outcome(select(fetchDb(failingAt("SELECT j.key AS i")), [main], [], opts)),
       plan: await outcome(
         (async () => {
           failPlan = true;

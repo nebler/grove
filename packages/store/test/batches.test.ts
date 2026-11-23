@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { editedVersions, fetchInto, newRepo, push, readsAsGitDoes } from "./repos.js";
-import { memorySql } from "./sqlite.js";
+import { clonedAsGitHas, dropSide, editedVersions, fetchInto, livePacks, newRepo, push, readsAsGitDoes, sideBy, smallPushes, storedPack } from "./repos.js";
+import { type MemoryOptions, memorySql } from "./sqlite.js";
 
 const FILES = 4500;
 
-function killable(committed?: (rows: number) => void) {
-  const inner = memorySql(committed ? { committed } : {});
+function killable(opts: MemoryOptions = {}) {
+  const inner = memorySql(opts);
   let left = 0;
 
   const sql: Sql = {
@@ -120,64 +123,6 @@ describe("multi-batch steps resume after a failure between any two batches", () 
     assert.ok(failed >= 12, `${failed} boundaries`);
   });
 
-  it("gc removes both batches of dangling deltas whichever transaction fails", async () => {
-    const atFailure: { marker: number; quarantined: number; deltas: number }[] = [];
-
-    const failed = await failAtEach(async () => {
-      const { sql, arm } = killable();
-      const repo = await newRepo(sql);
-      const changes = Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`f${i}`, `live ${i}`]));
-      const { commit: main } = await repo.commit({ changes, message: "main" });
-      const base = "63d8dbd40c23542e740659a7168a0ce3138ea748";
-
-      await sql.execute("INSERT INTO deltas (oid, base, size, z) SELECT oid, ?, 0, X'' FROM objects WHERE type = 'blob'", base);
-
-      const { commit: branch } = await repo.commit({ branch: "gone", changes: { a: "b" }, message: "gone" });
-
-      await repo.updateRefs([{ name: "refs/heads/gone", expect: branch, to: null }]);
-      await sql.execute("INSERT INTO quarantine (oid) VALUES (?)", base);
-      await sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
-
-      return {
-        sql,
-        arm,
-        run: async (repo) => {
-          try {
-            assert.ok("deleted" in await repo.gc());
-          } catch (e) {
-            const [state] = await sql.execute<{ marker: number; quarantined: number; deltas: number }>(`SELECT
-              (SELECT count(*) FROM meta WHERE k = 'gcNeeded') AS marker,
-              (SELECT count(*) FROM quarantine) AS quarantined,
-              (SELECT count(*) FROM deltas) AS deltas`);
-
-            assert.ok(state);
-            atFailure.push({ ...state });
-            assert.equal(await repo.needsGc(), true);
-            throw e;
-          }
-        },
-        whole: async (repo) => {
-          assert.equal((await fetchInto(repo, [main])).objects, 503);
-        },
-        check: async (repo) => {
-          assert.deepEqual(await sql.execute("SELECT oid, base FROM deltas"), []);
-          assert.deepEqual(await repo.refs(), new Map([["refs/heads/main", main]]));
-          assert.equal(await repo.needsGc(), false);
-        },
-      };
-    });
-
-    assert.equal(failed, 6);
-    assert.deepEqual(atFailure, [
-      { marker: 0, quarantined: 1, deltas: 501 },
-      { marker: 1, quarantined: 1, deltas: 501 },
-      { marker: 1, quarantined: 3, deltas: 501 },
-      { marker: 1, quarantined: 0, deltas: 501 },
-      { marker: 1, quarantined: 0, deltas: 1 },
-      { marker: 1, quarantined: 0, deltas: 0 },
-    ]);
-  });
-
   it("a push of several object batches: git's retry lands it whichever transaction failed, and gc then deletes the abandoned copy alone", async () => {
     const git = new Git();
 
@@ -264,6 +209,97 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       assert.ok(boundaries >= 5, `${boundaries} boundaries`);
     } finally {
       git.remove();
+    }
+  });
+
+  it("gc joining 18 packs, one mostly dead, killed at each of its transactions and run again: a fresh repository says gc is needed and clones what git has, and the run that ends leaves one pack git index-pack --strict takes and none needed", async () => {
+    const git = new Git();
+    const dir = mkdtempSync(join(tmpdir(), "grove-repack-"));
+
+    try {
+      const built = memorySql();
+      const repo = await newRepo(built);
+
+      await smallPushes(git, repo, 17);
+      await dropSide(git, repo, await sideBy(git, repo, 20_000));
+      await built.execute("VACUUM INTO ?", join(dir, "db"));
+
+      const failed = await failAtEach(async () => {
+        const { sql, arm } = killable({ from: join(dir, "db") });
+
+        return {
+          sql,
+          arm,
+          run: async (fresh) => {
+            assert.ok("repacked" in await fresh.gc());
+          },
+          whole: async (fresh) => {
+            assert.equal(await fresh.needsGc(), true);
+            await clonedAsGitHas(fresh, git);
+          },
+          check: async (fresh) => {
+            const packs = await livePacks(sql);
+
+            for (const p of packs) git.bytes(await storedPack(sql, p), "index-pack", "--strict", "--fix-thin", "--stdin");
+
+            assert.deepEqual({ packs: packs.length, needsGc: await fresh.needsGc() }, { packs: 1, needsGc: false });
+            await clonedAsGitHas(fresh, git);
+          },
+        };
+      });
+
+      assert.ok(failed >= 60, `${failed} boundaries`);
+    } finally {
+      git.remove();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gc of a push that resent a large blob, killed at each of its transactions: a fresh repository says gc is needed until the run that rewrites the mostly duplicate pack ends", async () => {
+    const git = new Git();
+    const dir = mkdtempSync(join(tmpdir(), "grove-resent-"));
+
+    try {
+      const built = memorySql();
+      const repo = await newRepo(built);
+
+      git.write("big.bin", randomBytes(100_000));
+
+      const first = git.commit("big");
+
+      await repo.receive(git.pack([first], "--delta-base-offset"), [{ name: "refs/heads/main", expect: null, to: first }]);
+      git.write("small.txt", "small\n");
+
+      const tip = git.commit("small");
+
+      assert.deepEqual((await repo.receive(git.pack([tip], "--delta-base-offset"), [{ name: "refs/heads/main", expect: first, to: tip }])).results.map((r) => r.ok), [true]);
+      assert.equal(await repo.needsGc(), true);
+      await built.execute("VACUUM INTO ?", join(dir, "db"));
+
+      const failed = await failAtEach(async () => {
+        const { sql, arm } = killable({ from: join(dir, "db") });
+
+        return {
+          sql,
+          arm,
+          run: async (fresh) => {
+            assert.ok("repacked" in await fresh.gc());
+          },
+          whole: async (fresh) => {
+            assert.equal(await fresh.needsGc(), true);
+            await clonedAsGitHas(fresh, git);
+          },
+          check: async (fresh) => {
+            assert.deepEqual({ packs: (await livePacks(sql)).length, needsGc: await fresh.needsGc() }, { packs: 2, needsGc: false });
+            await clonedAsGitHas(fresh, git);
+          },
+        };
+      });
+
+      assert.ok(failed >= 8, `${failed} boundaries`);
+    } finally {
+      git.remove();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
