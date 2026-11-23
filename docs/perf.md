@@ -142,6 +142,29 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## After step 3 of the storage redesign (2026-11-23, `23fdcb7`)
+
+A push is read as it arrives and nothing a client sends is gathered first. Same server and scripts;
+the figures are from the branch at `3bf0f85`, and what changed after it is charging, not work.
+
+| | step 2 | step 3 |
+|---|---|---|
+| express push, whole repository | 2,293 ms | 2,446 ms |
+| express push: storing objects | 1,273 ms | 1,438 ms |
+| express: process after a push | 288 MiB | 290 MiB |
+| workerd's size: push | 19,773 ms | 18,971 ms |
+| workerd's size: storing objects | 10,016 ms | 10,636 ms |
+| workerd's size: process after the push | 582 MiB | 509 MiB |
+| a session's small push, p50 / p99 | 281 / 429 ms | 303 / 472 ms |
+| memory a push reserves | 469 MiB | 279 MiB |
+
+Clones, forks and sessions' clones are as after step 2. The step buys a reservation 190 MiB smaller,
+so more pushes run at once, and memory that does not grow with the pack; it costs a few percent on
+small pushes. The branch's first build read delta bases back from SQLite 525 times for express and
+3,049 times for the large pack and stored 25 to 37% slower here than step 2, where a local file
+showed no difference: a small read through the engine costs milliseconds. The writer now holds
+16 MiB of blocks last written or read, and those counts are 0 and 3.
+
 ## After step 2 of the storage redesign (2026-11-23, `bcef442`)
 
 A clone of a clean repository now sends its stored packs as they are, and the walk sends stored
