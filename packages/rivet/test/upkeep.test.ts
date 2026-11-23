@@ -46,7 +46,7 @@ function assertCollected(outcome: GcOutcome) {
   const { ms, ...counts } = outcome;
 
   assert.ok(Number.isSafeInteger(ms) && ms >= 0);
-  assert.deepEqual(counts, { reachable: 3, deleted: 3 });
+  assert.deepEqual(counts, { reachable: 3, deleted: 3, repacked: 0 });
 }
 
 for (const schedulerFails of [false, true]) {
@@ -286,6 +286,18 @@ it("a successful gc resets Rivet's deferral count", async () => {
 
   await runGc(context, repo);
   assert.deepEqual(context.state, { gcAt: 0, gcDeferrals: 0 });
+});
+
+it("a gc that leaves work for the next one schedules it 10 minutes on, and one that leaves none schedules nothing", async (t) => {
+  for (const left of [true, false]) {
+    const repo = new Repository(memorySql());
+    const { context, alarms } = upkeep();
+
+    t.mock.method(repo, "gc", async (): Promise<GcOutcome> => ({ reachable: 0, deleted: 0, repacked: 256, ms: 0 }));
+    t.mock.method(repo, "needsGc", async () => left);
+    await runGc(context, repo);
+    assert.deepEqual([...alarms.values()], left ? [{ ms: 10 * 60_000, action: "gc" }] : [], String(left));
+  }
 });
 
 it("a collection error preserves Rivet's deferral count for the next deferral", async (t) => {
