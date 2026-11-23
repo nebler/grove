@@ -16,7 +16,7 @@ use std::ops::Range;
 
 pub const BASE_BYTES: usize = 16 << 20;
 
-pub const READ_BYTES: usize = 256 << 10;
+pub(super) const READ_BYTES: usize = 256 << 10;
 
 const MIN_ENTRY: usize = 9;
 
