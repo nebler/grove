@@ -14,7 +14,7 @@ use flate2::{Crc, Decompress};
 use sha1::{Digest, Sha1};
 use std::ops::Range;
 
-pub const BASE_BYTES: usize = 32 << 20;
+pub const BASE_BYTES: usize = 16 << 20;
 
 pub const READ_BYTES: usize = 256 << 10;
 

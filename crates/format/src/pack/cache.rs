@@ -82,7 +82,7 @@ impl Cache {
     }
 
     pub(super) fn put(&mut self, key: Key, held: Held) -> Result<(), ReadError> {
-        let Some(cost) = cost(held.data.len()).filter(|&cost| cost <= self.max) else {
+        let Some(cost) = cost(held.data.len()).filter(|_| self.keeps(held.data.len())) else {
             return Ok(());
         };
 
@@ -167,10 +167,12 @@ mod tests {
     }
 
     #[test]
-    fn keeps_nothing_larger_than_itself_and_counts_what_it_hands_back() {
+    fn keeps_nothing_larger_than_half_itself_and_counts_what_it_hands_back() {
         let mut cache = Cache::new(1000);
 
-        cache.put(Key::Entry(0), blob(1000)).unwrap();
+        cache
+            .put(Key::Entry(0), blob(1000 / 2 - SLOT_BYTES + 1))
+            .unwrap();
         cache.put(Key::Entry(1), blob(10)).unwrap();
 
         assert!(!cache.has(Key::Entry(0)));
