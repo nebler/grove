@@ -221,6 +221,20 @@ describe("the workspace demo", () => {
     await consistent();
   });
 
+  it("a fork named at an older commit forks there, and the session keeps its newer commits", async () => {
+    const s = await state();
+    const at = s.session.commits[2]?.oid;
+
+    assert.equal((await post(`/fork?${sentAt(s)}&at=${at}`)).status, 200);
+
+    const forked = await consistent();
+
+    assert.deepEqual(forked.forks.map((f) => [f.fork?.at, f.commits.slice(3)]), forked.forks.map(() => [at, s.session.commits.slice(2)]));
+    assert.deepEqual(forked.session.commits, s.session.commits);
+    assert.equal((await keep(forked, forked.forks[1]?.name)).status, 200);
+    await consistent();
+  });
+
   it("an action naming another repository, another run of the server or an inexact version is refused and changes nothing", async () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
