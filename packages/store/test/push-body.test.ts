@@ -161,4 +161,28 @@ describe("a push's body between the socket and the stream", () => {
     assert.deepEqual([once.push?.unpack, never.push?.unpack], ["push is over the limit of 0.0009765625 MiB", "push is over the limit of 0.0009765625 MiB"]);
     assert.ok(sent <= 1024 + 2 * 4096 + 16 * 4096, `${sent} bytes read of a body that inflates to nothing`);
   });
+
+  it("reads the rest of a gzip body it refused for inflating past the limit, within twice the limit, so the client hears the refusal", async () => {
+    const repo = new Repository(memorySql(), { limits: { maxPushBytes: 32 << 10, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 } });
+
+    await repo.init({ defaultBranch: "main" });
+
+    const zipped = gzipSync(Buffer.concat([pkt(`${ZERO} ${ZERO} refs/heads/main\0report-status\n`), FLUSH, Buffer.alloc(48 << 20)]));
+    let at = 0;
+
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (at >= zipped.length) return ctl.close();
+
+        ctl.enqueue(new Uint8Array(zipped.subarray(at, at + 1024)));
+        at += 1024;
+      },
+    });
+
+    // SAFETY: Node supports duplex: "half" for streaming request bodies.
+    const request = new Request("http://x/r.git/git-receive-pack", { method: "POST", headers: { "content-encoding": "gzip" }, body, duplex: "half" } as RequestInit);
+    const { push } = await gitHttp(repo, request, { read: true, write: true });
+
+    assert.deepEqual([push?.unpack, at >= zipped.length], ["push is over the limit of 0.03125 MiB", true]);
+  });
 });

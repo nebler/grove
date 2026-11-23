@@ -308,8 +308,6 @@ export class PushBody {
       if (!(e instanceof TooLargeError)) return;
     }
 
-    if (this.#gzip) return;
-
     try {
       while (!this.#ended && this.#wireBytes <= 2 * this.#max) await this.#next();
     } catch {
