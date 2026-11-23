@@ -297,12 +297,14 @@ function showTab() {
   $("vFile").innerHTML = f ? `<div class="file"><div class="mono">${esc(f.path)}</div><pre class="mono">${f.text.replace(/\n$/, "").split("\n").map((l) => `<span>${esc(l)}</span>`).join("")}</pre></div>` : "";
 }
 
-async function act(path) {
+async function act(path, session) {
   busy = true;
   render();
 
   try {
-    notice((await api("POST", `${path}${path.includes("?") ? "&" : "?"}version=${state.version}`)).message, true);
+    const sent = `version=${state.version}&namespace=${encodeURIComponent(state.namespace)}&session=${encodeURIComponent(session)}`;
+
+    notice((await api("POST", `${path}&${sent}`)).message, true);
   } catch (e) {
     notice(`${e.message}. The page has been refreshed.`, false);
   } finally {
@@ -323,13 +325,13 @@ document.addEventListener("click", (e) => {
 
   if (copy) navigator.clipboard.writeText($(copy.dataset.copy).textContent).then(() => toast("Copied"));
 
-  if (keep) act(`/api/keep?name=${encodeURIComponent(keep.dataset.keep)}`);
+  if (keep) act(`/api/keep?name=${encodeURIComponent(keep.dataset.keep)}`, state.session.name);
 
   if (file) { openFile = file.dataset.file; showTab(); }
 });
 
-$("forkBtn").onclick = () => act("/api/fork");
-$("continueBtn").onclick = () => act(`/api/continue?repo=${encodeURIComponent(selected.repo)}&oid=${selected.oid}`);
+$("forkBtn").onclick = () => act(`/api/fork?at=${state.session.commits[0]?.oid}`, state.session.name);
+$("continueBtn").onclick = () => act(`/api/continue?oid=${selected.oid}`, selected.repo);
 $("tabChanges").onclick = () => { tab = "changes"; showTab(); };
 $("tabFiles").onclick = () => { tab = "files"; showTab(); };
 

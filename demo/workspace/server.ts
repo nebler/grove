@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
 import { join } from "node:path";
 import { startGrove } from "grove-rivet/start";
-import { type Action, DemoError, Session } from "./session.js";
+import { type Action, DemoError, type Sent, Session } from "./session.js";
 
 class BadRequest extends Error {}
 
@@ -15,12 +15,16 @@ const session = new Session(grove.engine, STEP_MS);
 
 await session.start();
 
-function act(url: URL, action: Action) {
+function sentOf(url: URL): Sent {
   const version = url.searchParams.get("version") ?? "";
 
-  if (!/^\d+$/.test(version)) throw new BadRequest("an action names the session version it was sent against: ?version=<n>");
+  if (!/^\d{1,15}$/.test(version)) throw new BadRequest("an action names the session version it was sent against, a whole number of at most 15 digits: ?version=<n>");
 
-  return session.act(action, Number(version));
+  return { namespace: url.searchParams.get("namespace") ?? "", session: url.searchParams.get("session") ?? "", version: Number(version) };
+}
+
+function act(url: URL, action: Action) {
+  return session.act(sentOf(url), action);
 }
 
 async function answer(req: IncomingMessage, url: URL) {
@@ -29,8 +33,8 @@ async function answer(req: IncomingMessage, url: URL) {
   switch (`${req.method} ${url.pathname}`) {
     case "GET /api/state": return session.state();
     case "GET /api/commit": return session.commit(q("repo"), q("oid"));
-    case "POST /api/continue": return act(url, { kind: "continue", repo: q("repo"), oid: q("oid") });
-    case "POST /api/fork": return act(url, { kind: "fork" });
+    case "POST /api/continue": return act(url, { kind: "continue", oid: q("oid") });
+    case "POST /api/fork": return act(url, { kind: "fork", at: q("at") });
     case "POST /api/keep": return act(url, { kind: "keep", name: q("name") });
     default: return undefined;
   }
