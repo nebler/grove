@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Registry } from "grove-rivet";
+import type { Engine } from "grove-rivet/start";
 import type { Change, CommitInfo } from "grove-store";
 import { createClient } from "rivetkit/client";
 import { FORK_PLANS, GOALS, PLANS, type PlanName } from "./agent.js";
@@ -63,8 +64,8 @@ export class Session {
   #queue: Promise<void> = Promise.resolve();
   #last: { key: string; outcome: Promise<Done> } | null = null;
 
-  constructor(endpoint: string, stepMs: number) {
-    this.#client = createClient<Registry>(endpoint);
+  constructor(engine: Engine, stepMs: number) {
+    this.#client = createClient<Registry>(engine);
     this.#stepMs = stepMs;
     this.namespace = `ws-${Date.now().toString(36)}`;
   }
@@ -254,6 +255,7 @@ export class Session {
 
   async close(): Promise<void> {
     await Promise.all(this.lines.map((l) => this.#halt(l)));
+    await this.#client.dispose();
   }
 
   #ns() {

@@ -6,13 +6,12 @@ import { type Action, DemoError, Session } from "./session.js";
 
 class BadRequest extends Error {}
 
-const ENDPOINT = process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420";
 const PORT = Number(process.env.DEMO_PORT ?? 8790);
 const STEP_MS = Number(process.env.STEP_MS ?? 2500);
 const PAGE = readFileSync(join(import.meta.dirname, "page.html"));
 
-const grove = await startGrove(ENDPOINT, 8787, "127.0.0.1");
-const session = new Session(ENDPOINT, STEP_MS);
+const grove = await startGrove(process.env.RIVET_ENDPOINT || undefined, 8787, "127.0.0.1");
+const session = new Session(grove.engine, STEP_MS);
 
 await session.start();
 
