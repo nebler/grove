@@ -59,7 +59,9 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     chmodSync(join(dir, "cli"), 0o755);
     mkdirSync(join(dir, "bin"));
     writeFileSync(join(dir, "bin", "curl"), `#!/bin/sh\nfor url; do :; done\nexec "${process.execPath}" -e 'fetch(process.argv[1]).then(() => process.exit(0), () => process.exit(7))' "$url"\n`);
+    writeFileSync(join(dir, "bin", "bash-without-its-clock"), `#!/bin/sh\nexec bash -c 'unset EPOCHREALTIME; . "$0"' "$@"\n`);
     chmodSync(join(dir, "bin", "curl"), 0o755);
+    chmodSync(join(dir, "bin", "bash-without-its-clock"), 0o755);
 
     const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
 
@@ -391,8 +393,8 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     writeFileSync(join(fakes, "perl"), "#!/bin/sh\nexit 1\n");
     chmodSync(join(fakes, "perl"), 0o755);
 
-    const timed = spawnSync("/bin/bash", ["-c", ". scripts/bench-lib.sh; t=$(now); echo \"now=$? [$t]\"; m=$(ms_since 5); echo \"since=$? [$m]\""], {
-      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(fakes), EPOCHREALTIME: "" },
+    const timed = spawnSync("bash", ["-c", "unset EPOCHREALTIME; . scripts/bench-lib.sh; t=$(now); echo \"now=$? [$t]\"; m=$(ms_since 5); echo \"since=$? [$m]\""], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(fakes) },
     });
 
     assert.equal(timed.stdout, "now=1 []\nsince=1 []\n");
@@ -574,8 +576,8 @@ exec ${real} "$@"
       writeFileSync(join(perl, "perl"), "#!/bin/sh\nexit 1\n");
       chmodSync(join(perl, "perl"), 0o755);
 
-      const out = env("art-clock", { RUNS: "1", BIG_RUNS: "1", CONC: "1", CONC_RUNS: "1", EPOCHREALTIME: "" });
-      const { status } = await run("bench-artifacts.sh", [], { ...out, PATH: `${perl}:${out.PATH}` }, undefined, "/bin/bash");
+      const out = env("art-clock", { RUNS: "1", BIG_RUNS: "1", CONC: "1", CONC_RUNS: "1" });
+      const { status } = await run("bench-artifacts.sh", [], { ...out, PATH: `${perl}:${out.PATH}` }, undefined, join(dir, "bin", "bash-without-its-clock"));
       const runs = readFileSync(join(dir, "art-clock", "runs.tsv"), "utf8");
 
       assert.equal(status, 1);
