@@ -34,7 +34,7 @@ The same Artifacts layer also serves `env.ARTIFACTS` in OpenOrange, Rivet's own 
 
 ### Measurements
 
-Measured on 2026-11-23 at `e4e2913` on a VPS (4 vCPU arm64, 8 GB), client and servers on the same machine.
+Earlier runs on one VPS (4 vCPU arm64, 8 GB), client and servers on the same machine: grove on 2026-11-23 at `e4e2913`; plain git on 2026-11-23 (express) and 2026-11-22 (workerd). Medians; workerd's push is one run.
 
 | Operation | grove | Plain git |
 |---|---|---|
@@ -46,7 +46,7 @@ Measured on 2026-11-23 at `e4e2913` on a VPS (4 vCPU arm64, 8 GB), client and se
 | A session's small push, p50 | 266 ms | |
 | Forks a second, 8 at once | 25 | |
 
-workerd's figures need three limits raised for a test run. [Each figure's source, Cloudflare's published figures, and the command that reruns them](docs/benchmarks.md).
+workerd's figures need three limits raised for a test run. These are not one run; [docs/benchmarks.md](docs/benchmarks.md) gives each figure's source, Cloudflare's published figures, and the command for the single run that will replace them.
 
 ### Try it
 

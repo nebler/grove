@@ -1,38 +1,46 @@
 # Benchmarks
 
 What grove costs against plain git on the same machine, and against Cloudflare Artifacts' published
-figures. `scripts/bench.sh` reruns all of it; [docs/perf.md](perf.md) is the history, with every run since the first.
+figures. `scripts/bench.sh` runs the four workloads below; [docs/perf.md](perf.md) is the history.
 
 ## The figures
 
-| | grove | plain git | Cloudflare Artifacts |
+Every grove and plain-git figure in this table comes from one run of `scripts/bench.sh`, copied from
+its `summary.md` and the parts' `table.md`. That run has not been made yet: the cells marked … wait
+for it.
+
+- Date, grove's commit, machine: … (`summary.md`: `date`, `grove`, `grove's machine`)
+- Sources pushed: … (`summary.md`: `source`, each with its tip, commits, objects reachable and pack size)
+- Command: the server run below.
+
+| | grove | plain git | Cloudflare Artifacts, published [cf] |
 |---|---|---|---|
-| workerd: push | 18.0 s [4] | 8.7 s [r] | 27 s [cf]; refused as one push, 130 s in 8 [h] |
-| workerd: clone | 6.5 s [4] | 6.5 s [r] | 8 s [cf]; 100 s [h] |
-| workerd: clone after 45 s asleep | 7.1 s [4] | no such state | |
-| workerd: memory | 524 MiB, the process after the push [4] | | 40 MB peak [cf] |
-| express: push | 2.5 s [4] | 1.0 s [2] | 17.0 s [h] |
-| express: clone, awake / asleep | 0.71 / 0.94 s [4] | 0.64 s [2] | 4.6 s [h] |
-| express: 10 clones at once | 3.9 s [4] | 3.0 s [2] | 35.0 s [h] |
-| push of one small commit | 118 ms [r] | 69 ms [r] | 294 ms [h] |
-| fetch of one new commit | 138 ms [r] | 60 ms [r] | 1,619 ms [h] |
-| ls-remote | 86 ms [r] | 39 ms [r] | 293 ms [h] |
-| fork: the server's time / the call | 146 ms [r] / 239 ms [1] | no equivalent | 6.4 s, the call [h] |
+| workerd: push, whole repository | … | … | 27 s |
+| workerd: clone, awake | … | … | 8 s |
+| workerd: clone after 45 s idle | … | no such state | |
+| workerd: container anon peak during the push | … | … | 40 MB peak, of what is not published |
+| workerd: grove process RSS 5 s after the push | … | | |
+| workerd: engine process RSS 5 s after the push | … | | |
+| express: push, whole repository | … | … | |
+| express: clone, awake / after 45 s idle | … | … | |
+| express: 10 clones at once | … | … | |
+| express: 10 clones at once, container anon peak | … | … | |
+| express: push of one small commit / fetch of it | … | … | |
+| express: ls-remote | … | … | |
+| express: fork, the server's own time | … | no equivalent | |
+| a session's small push, p50 / p99 | … | | |
+| forks a second, 8 at once / a fork's call, p50 | … | | |
 
-- **[4]** docs/perf.md, "After step 4 of the storage redesign": 2026-11-23, commit `e4e2913`. **[2]**, **[1]**: "After step 2" (`50417b2`) and "After step 1" (`25b53a7`), the same day. **[r]**: "The rerun", 2026-11-22, `a6f997d`, before the storage redesign; grove's small operations have not been measured on the server since.
-- Machine: a VPS with 4 vCPU (arm64) and 8 GB. grove ran in a Podman container limited to 3 GiB with its own Rivet engine and test hooks off; plain git is `git-http-backend` under lighttpd in a container on the same VPS; the client is on the same VPS, over loopback. Medians: express's whole push of 3 runs, its clones and small operations of 5, its asleep and concurrent clones of 2; workerd's push of 1, its clones of 3, its asleep clone of 1.
-- **[h]**: Cloudflare Artifacts measured with `scripts/bench-artifacts.sh` on 2026-11-22 from the same VPS over the internet (TCP connect 16 ms, TLS ready 44 ms, first byte 73 ms, medians of 5); medians of 5 runs, 3 for the clones at once and workerd's clone. workerd's 4 clones at once all failed there, and its 3 forks failed.
-- **[cf]**: Cloudflare's published figures, from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22; their method is not published.
-- workerd is cloudflare/workerd's `main` (132,563 objects in a clone). It is over grove's default limits, which are Cloudflare's; its figures come from a grove with the three test limits below raised.
+- Medians; the run counts are in each `table.md`. With bench.sh's defaults: express's whole push 3 runs, its clones and small operations 5, the idle clone and the 10 clones at once 2; workerd's push 1, its clones 3, its idle clone 1.
+- **Memory, by what was measured.** *Container anon peak*: the largest of samples, taken every 100 ms, of the anonymous memory in the container's cgroup (grove's process and its engine, or lighttpd and git); file-backed memory and page cache are not in it, and a spike shorter than 100 ms can be missed. *Process RSS 5 s after the push*: the resident set of grove's Node process, or of the engine's process, read once.
+- **[cf]**: from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, as reported to this project; neither the talk's method nor the commit of workerd it pushed is published, and the figures were not measured here.
 
-The figures were measured by the earlier copies of these scripts, with the arguments bench.sh now
-uses by default; bench.sh also measures plain git on workerd, which step 4 did not. On the step 4
-server, the same run is:
+The server run (from a checkout, on the machine of docs/perf.md's step 4):
 
 ```sh
 export GROVE_HOST=root@<server> GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_TEST_HOOKS=0
 GROVE_MEMORY=3g GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592 scripts/dev.sh restart
-scripts/dev.sh sh 'BENCH_SOURCES=/root/grove-work scripts/bench.sh'
+scripts/dev.sh sh 'EXPRESS_REPO=/root/grove-work/express WORKERD_REPO=/root/grove-work/workerd.git scripts/bench.sh'
 ```
 
 On a laptop, from a checkout with Docker or Podman:
@@ -43,98 +51,113 @@ scripts/bench.sh --plan     # what it creates, the disk and memory it needs, how
 scripts/bench.sh            # all four parts; or name some: git sessions forks cloudflare
 ```
 
-bench.sh checks free disk and memory and grove's limits before it starts, deletes the repositories
-it makes, removes the plain git container, and writes `summary.md` with the date, grove's revision,
-the machine, the command and each part's table. `BENCH_SMOKE=1` runs one of everything in a few
-minutes, figures not to quote. The test limits are read only when grove starts and are logged; with
-them a push reserves 305 MiB of the 3 GiB admission budget instead of 280, and ten pushes still fit
-at once, so the parts on express measure the same paths.
+Without `EXPRESS_REPO` and `WORKERD_REPO`, bench.sh clones the branches' current tips, so a rerun
+repeats the workloads, not these numbers. It stops before it starts if disk, memory, grove's limits or
+a name it needs (`GIT_CONTAINER`, a namespace) is not free; each part makes its own namespace and
+plain git container and removes only what it made, on success, failure or interrupt; a failed
+operation or a missing figure makes the run exit 1 and `summary.md` list it. `BENCH_SMOKE=1` runs
+one of everything in a few minutes, figures not to quote.
+
+The three test limits are read only when grove starts, and its log names them. They set a push's
+admission reservation to 320,261,248 bytes instead of 293,061,248 (ten pushes still fit in the
+3 GiB budget), an unbundle's (a fork past depth 16) to 588,696,704 instead of 360,170,112, and a
+commit's to 201,326,592 instead of 134,217,728. Of the paths below, only those reservations differ
+from a grove started without them.
 
 ## The four parts
 
 ### cloudflare: the operations Cloudflare published
 
-workerd pushed whole to an empty repository, cloned awake and after 45 s asleep, 4 clones at once,
-memory sampled through the push, the same on plain git (`scripts/perf.sh` on workerd).
+workerd pushed whole to an empty repository, cloned awake, cloned after 45 s idle, 4 clones at once,
+memory sampled through the push; the same on plain git (`scripts/perf.sh` on workerd).
 
-| workerd | grove | plain git | Cloudflare, published |
-|---|---|---|---|
-| push | 18,043 ms [4] | 8,689 ms [r] | 27 s |
-| clone, awake / asleep | 6.5 / 7.1 s [4] | 6,493 ms [r] | 8 s |
-| 4 clones at once | 17,561 ms [2] | 15,127 ms [r] | |
-| 4 clones at once: peak memory of the container | 970 MiB [2] | 16 MiB [r] | |
-| the process after the push | 524 MiB [4] | | 40 MB peak |
-| disk: grove's data dir growth, git's bare repository | 266 MiB [2] | 73 MiB [r] | |
-
-What it does not show: a network. grove and git are measured over loopback, and Cloudflare's 27 s
-and 8 s from a place and with a method it has not published. It is one push (n=1) and one repository.
-The peak memory during grove's push was not sampled before bench.sh; the next run records it.
+What it does not show: a network. grove and git are measured over loopback on one machine, and
+Cloudflare's figures from a place and with a method it has not published. It is one push of one
+repository. "After 45 s idle" is a wait, not an observed state: the scripts do not check that the
+actor slept. Each clone follows an `ls-remote`; plain git's clones follow a `git gc` of its
+repository, and Artifacts' storage state is unknown.
 
 ### sessions: session churn
 
 400 agent sessions, 8 at once. Each makes a repository, pushes 15 small commits one at a time, and
 clones it fresh after every 5th push (`scripts/sessions.sh churn`).
 
-| | grove |
-|---|---|
-| a session's small push, p50 / p99 | 266 / 397 ms [4] |
-| a session's clone, p50 | 235 ms [4] |
-| disk a session | 222 KiB [4] |
-| failed operations | none [2] |
-
-What it does not show: thousands of sessions at once, or a network. The files are a few KiB. The disk
-figure is the engine's data dir, and when the engine compacts moves it more than grove does: two runs
-of the same code measured 373 and 222 KiB a session [4].
+What it does not show: thousands of sessions at once, or a network. The files are a few KiB. Disk a
+session is the growth of the engine's data dir, which moves with when the engine compacts.
 
 ### forks: fork fan-out
 
-express pushed once, forked 300 times 8 at once, one commit pushed to 50 of the forks, one fork
-cloned (`scripts/sessions.sh forks`).
-
-| | grove |
-|---|---|
-| forks a second, 8 at once | 25 [4] |
-| a fork's call, p50 / slowest | 239 / 950 ms [1] |
-| disk a fork | 133 KiB [1] |
-| clone of a fork | 1,157 ms [2] |
+express pushed once, forked 300 times 8 at once, one commit pushed to 50 of the forks 4 at once, one
+fork cloned (`scripts/sessions.sh forks`).
 
 What it does not show: forks of forks. A fork is Rivet's copy-on-write actor fork, which copies
 nothing when it is made, so the cost moves to the first reads through a chain of forks; past 16
 levels a size-capped copy replaces it ([docs/rivet-notes.md](rivet-notes.md#forks-need-transition-retries-and-stop-at-depth-16)).
-The first push to a fork was not recorded before bench.sh.
 
 ### git: grove against plain git
 
-expressjs/express (32,576 objects, 9.9 MiB pack) pushed whole, cloned awake and asleep, 10 clones at
-once, a small commit pushed and fetched, ls-remote and forks (`scripts/perf.sh` on express).
+expressjs/express pushed whole, cloned awake and after 45 s idle, 10 clones at once, a small commit
+pushed and fetched, ls-remote and forks (`scripts/perf.sh` on express).
 
-| express | grove | plain git |
-|---|---|---|
-| push, whole repository | 2,503 ms [4] | 1,005 ms [2] |
-| clone, awake / asleep | 713 / 942 ms [4] | 643 ms [2] |
-| 10 clones at once | 3.9 s [4] | 2,977 ms [2] |
-| 10 clones at once: peak memory of the container | 531 MiB [2] | 21 MiB [2] |
-| the process after a push | 290 MiB (step 3, `3bf0f85`) | |
-| push of one small commit / fetch of it | 118 / 138 ms [r] | 69 / 60 ms [r] |
-
-What it does not show: a network, or a git host's own server. Plain git here is `git-http-backend`,
-the reference; GitHub's and Cloudflare's servers are not it. Its numbers move with the server's load,
-which perf.sh logs.
+What it does not show: a network, or a git host's own server. Plain git here is `git-http-backend`
+under lighttpd, the reference; GitHub's and Cloudflare's servers are not it.
 
 ## Read this before quoting
 
-- **Artifacts is in beta**, and [h] was measured on one day, from one place, over the internet,
-  while grove's figures are over loopback. Artifacts replicates and serves from Cloudflare's network;
-  grove is one process and one engine on one machine, with no replication.
-- **grove's memory is over 13 times Cloudflare's published 40 MB.** The process held 524 MiB after workerd's push
-  and the container peaked at 970 MiB for 4 clones at once. 161 MiB of it is Node and RivetKit idle,
-  and about 150 MiB is RivetKit's native memory, held per awake actor until it sleeps (docs/perf.md,
-  "Where the memory is", 2026-11-18).
-- **The engine is a process of its own,** in the same container: 60 MiB idle, 300 to 480 MiB once
-  a repository is written and read, and it stays there when the actor sleeps (the same section). The
-  container's figures include it; the process's do not. grove's disk is the engine's data dir:
-  workerd's push grew it 266 MiB where git's bare repository is 73 MiB [2].
-- **grove's small operations predate the storage redesign** [r]; bench.sh measures them again.
+- **Artifacts is in beta.** The only measurement of it here (below) was made on one day, from one
+  place, over the internet, while grove's figures are over loopback. Artifacts replicates and serves
+  from Cloudflare's network; grove is one process and one engine on one machine, with no replication.
+- **Cloudflare's 40 MB is a peak of unpublished scope.** grove's figures are a container's anon peak
+  and two processes' RSS after the push; none of them measures what Cloudflare's does, and no ratio
+  between them is given here.
+- **The engine is a process of its own,** in the same container. The container's anon figures include
+  it; the process RSS figures are each process alone. grove's disk is the engine's data dir.
 - **The workerd figures need three limits raised** (`GROVE_TEST_MAX_PUSH_BYTES`, `GROVE_TEST_MAX_OBJECTS`,
-  `GROVE_TEST_MAX_INFLATED_BYTES`, read at start, for tests only). With Cloudflare's limits grove
-  refuses workerd as Artifacts did.
+  `GROVE_TEST_MAX_INFLATED_BYTES`, read at start). With its default limits, which are Cloudflare's,
+  grove refuses workerd.
+
+## Earlier runs
+
+Measured before this page, on the same VPS (4 vCPU arm64, 8 GB, client on the same machine over
+loopback) by the earlier copies of these scripts. They are not one run: each figure has its date and
+commit, and the sections of docs/perf.md hold the rest.
+
+**grove, 2026-11-23, `e4e2913`** ([perf.md, after step 4](perf.md#after-step-4-of-the-storage-redesign-2026-11-23-efe8d0c)):
+grove in a container limited to 3 GiB, with Cloudflare's limits for express, sessions and forks, the
+three limits raised for workerd. express: whole push 2,503 ms (3 runs), clone 713 ms (5), clone after
+45 s idle 942 ms (2), 10 clones at once 3.9 s (2). workerd: push 18,043 ms (1), clone 6.5 s (3), after
+45 s idle 7.1 s (1), grove's process 524 MiB RSS 5 s after the push. Sessions: small push p50 / p99
+266 / 397 ms, clone p50 235 ms, 222 KiB of data dir a session (373 KiB in an earlier run of the same
+step). Forks: 25 a second, 8 at once.
+
+**Plain git, the same VPS:** express on 2026-11-23 at step 2's run, `50417b2`
+([perf.md](perf.md#after-step-2-of-the-storage-redesign-2026-11-23-bcef442)): whole push 1,005 ms, clone
+643 ms (after `git gc`), 10 clones at once 2,977 ms, container anon peak 21 MiB. workerd on
+2026-11-22 ([perf.md, the rerun](perf.md#a-repository-of-cloudflareworkerds-size-2026-11-22-a6f997d-three-limits-raised)):
+push 8,689 ms (1 run), clone 6,493 ms (3), 4 clones at once 15,127 ms with a container anon peak of
+16 MiB, 73 MiB as a bare repository. That source is described there as a 94 MiB pack of 175,319
+objects; steps 1 and 2 describe the workerd they pushed as 132,563 objects. The tips were not recorded.
+
+**grove's small operations, 2026-11-22, `a6f997d`, before the storage redesign**
+([perf.md, the rerun](perf.md#the-rerun-2026-11-22-a6f997d)), grove's container limited to 1,500 MiB,
+medians of 5: push of one small commit 118 ms (plain git 69), fetch of it 138 ms (60), ls-remote
+86 ms (39), a fork's server time 146 ms (its call through `api.ts`, which starts npx, 1,681 ms).
+
+**Forks at fan-out, 2026-11-23, step 1, `25b53a7`**: 300 forks 8 at once, a call's p50 239 ms and
+slowest 950 ms, 133 KiB of data dir a fork; step 2, `50417b2`: a clone of a fork 1,157 ms, and no
+session or fork operation failed.
+
+**Memory on express, 2026-11-18, `a650156`, before the storage redesign**
+([perf.md, where the memory is](perf.md#where-the-memory-is-2026-11-18)): Node and RivetKit idle took
+161 MiB RSS; after a push and a forced GC the process's anonymous memory was 306 MiB against 98 idle
+with about 60 MiB in its heaps, and 105 MiB once the actor slept. The engine's process took 60 MiB
+idle and 300 to 480 MiB once a repository was written and read, and kept it when the actor slept.
+These describe that build on express, not the workerd figures above.
+
+**Cloudflare Artifacts, 2026-11-22**, measured with `scripts/bench-artifacts.sh` from the same VPS over
+the internet (TCP connect 16 ms, TLS ready 44 ms, first byte 73 ms, medians of 5); Artifacts in beta.
+express: whole push 17.0 s, clone 4.6 s, push of one small commit 294 ms, fetch of it 1,619 ms,
+ls-remote 293 ms, a fork's call 6.4 s (medians of 5), 10 clones at once 35.0 s (3). workerd: refused as
+one push, as reported to this project; 8 pushes of its first-parent history took 130.5 s in all (1 run),
+a clone 99.5 s (median of 3, its pack 132,563 objects and 204 MiB); its 4 clones at once all failed,
+and 3 forks failed. The results files are not in this repository.
