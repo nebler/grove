@@ -801,32 +801,7 @@ fn delta_inserting(base: &[u8], copied: usize, insert: &[u8]) -> (ObjectId, Vec<
 }
 
 #[test]
-fn a_copy_of_a_whole_entrys_stream_it_cannot_hold_is_out_of_memory_and_stays_so() {
-    let data = incompressible(1 << 20);
-    let z = deflate(&data).unwrap();
-    let id = hash(ObjectType::Blob, &data);
-    let pack = write_pack(
-        &[PackEntry::Whole {
-            id,
-            kind: ObjectType::Blob,
-            size: data.len(),
-            z: &z,
-        }],
-        true,
-    );
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
-
-    assert!(z.len() > (1 << 20) + 1);
-
-    let step = refusing(z.len(), 0, || ingest.step(&pack, usize::MAX));
-    let error = IngestError::OutOfMemory { size: z.len(), id };
-
-    assert_eq!(step, Err(error));
-    assert_eq!(ingest.step(&pack, usize::MAX), Err(error));
-}
-
-#[test]
-fn an_ingested_blob_without_deltas_does_not_hold_its_inflated_body() {
+fn an_ingested_blob_without_deltas_holds_neither_its_inflated_body_nor_a_copy_of_its_stream() {
     let data = vec![0; 32 << 20];
     let z = deflate(&data).unwrap();
     let id = hash(ObjectType::Blob, &data);
@@ -846,48 +821,15 @@ fn an_ingested_blob_without_deltas_does_not_hold_its_inflated_body() {
     };
 
     assert_eq!(
-        (object.id, object.size, &object.z, &object.content),
-        (id, data.len(), &z, &pack::Content::Blob)
+        (
+            object.id,
+            object.size,
+            object.entry.clone(),
+            &object.content
+        ),
+        (id, data.len(), 12..pack.len() - 20, &pack::Content::Blob)
     );
     assert!(count.peak < 128 << 10, "{count:?}");
-}
-
-#[test]
-fn a_copy_of_a_deltas_stream_it_cannot_hold_is_out_of_memory() {
-    let (made, pack, delta_z) = delta_inserting(b"", 0, &incompressible(1 << 20));
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
-
-    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
-
-    let step = refusing(delta_z, 0, || ingest.step(&pack, 0));
-
-    assert_eq!(
-        step,
-        Err(IngestError::OutOfMemory {
-            size: delta_z,
-            id: made
-        })
-    );
-}
-
-#[test]
-fn a_deltas_result_it_cannot_compress_for_lack_of_memory_is_out_of_memory() {
-    let (made, pack, _) =
-        delta_inserting(&incompressible(1 << 20), 0xffff, &incompressible(1 << 20));
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
-
-    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
-
-    let made_len = 0xffff + (1 << 20);
-    let step = refusing(made_len / 2, 3, || ingest.step(&pack, 0));
-
-    assert_eq!(
-        step,
-        Err(IngestError::OutOfMemory {
-            size: made_len + 271 + 67 + 13,
-            id: made
-        })
-    );
 }
 
 #[test]
@@ -946,15 +888,15 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
         .iter()
         .zip(&streams)
         .map(|(b, z)| PackEntry::Whole {
-            id: hash(ObjectType::Blob, b),
-            kind: ObjectType::Blob,
+            id: hash(ObjectType::Commit, b),
+            kind: ObjectType::Commit,
             size: b.len(),
             z,
         })
         .collect();
     let pack = write_pack(&entries, true);
     let one = streams[0].len();
-    let budget = (one + (64 << 10)) * 7 / 2;
+    let budget = (size_of::<pack::Ingested>() + (64 << 10)) * 7 / 2;
     let mut ingest = Ingest::new(&pack, NO_LIMITS);
     let mut batches = 0;
 
@@ -977,59 +919,6 @@ fn a_step_holds_at_most_its_budget_and_one_object_beside_the_reader() {
     }
 
     assert_eq!(batches, 6);
-}
-
-#[cfg(target_pointer_width = "64")]
-#[test]
-fn a_deltas_result_costs_a_step_no_more_than_its_bytes_say_while_it_is_deflated() {
-    let base = incompressible(1 << 20);
-    let mut delta = [varint(base.len()), varint(base.len() + 1)].concat();
-
-    delta.push(0x80);
-
-    for k in 1..16u8 {
-        delta.extend([0x80 | 0x04, k]);
-    }
-
-    delta.extend([1, b'y']);
-
-    let made = [&base[..], b"y"].concat();
-    let (base_z, delta_z) = (deflate(&base).unwrap(), deflate(&delta).unwrap());
-    let pack = write_pack(
-        &[
-            PackEntry::Whole {
-                id: hash(ObjectType::Blob, &base),
-                kind: ObjectType::Blob,
-                size: base.len(),
-                z: &base_z,
-            },
-            PackEntry::Delta {
-                id: hash(ObjectType::Blob, &made),
-                base: hash(ObjectType::Blob, &base),
-                size: delta.len(),
-                z: &delta_z,
-            },
-        ],
-        false,
-    );
-    let mut ingest = Ingest::new(&pack, NO_LIMITS);
-
-    assert_eq!(ingest.step(&pack, 0).map(|b| b.objects.len()), Ok(1));
-
-    let (batch, count) = counting(|| ingest.step(&pack, 0).unwrap());
-    let [o] = &batch.objects[..] else {
-        panic!("{} objects", batch.objects.len())
-    };
-    let flate2 = 128 << 10;
-
-    assert_eq!(o.id, hash(ObjectType::Blob, &made));
-    assert!(o.z.len() > made.len(), "{}", o.z.len());
-    assert!(
-        count.peak <= o.bytes().unwrap() + flate2,
-        "{} held at most, {} counted",
-        count.peak,
-        o.bytes().unwrap()
-    );
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1082,7 +971,7 @@ fn a_deltas_instructions_are_held_while_it_is_applied_and_not_counted_in_its_byt
         count.peak
     );
     assert!(
-        count.peak <= counted + delta.len() + flate2,
+        count.peak <= made.len() + delta.len() + flate2,
         "{} held at most, {counted} counted",
         count.peak
     );

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type SqliteFile, sqliteFile } from "../../../examples/workspace/sqlite.js";
@@ -17,6 +17,8 @@ const FORKS = 5;
 const SCRATCH_COMMITS = 100;
 const ARTIFACTS_LIMITS: Limits = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 const OVER_OBJECTS = 60_000;
+const PUSHED_COMMITS = 100;
+const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: "b", GIT_AUTHOR_EMAIL: "b@b", GIT_COMMITTER_NAME: "b", GIT_COMMITTER_EMAIL: "b@b", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 
 const dir = mkdtempSync(join(tmpdir(), "workspace-bench-"));
 const started = performance.now();
@@ -143,6 +145,52 @@ async function overObjects() {
   console.log(JSON.stringify({ took, objects: (await repo.metrics()).objects, before, after: peakMiB() }));
 }
 
+function git(cwd: string, ...args: string[]): Buffer {
+  return execFileSync("git", args, { cwd, env: GIT_ENV, maxBuffer: 1 << 30, input: args[0] === "pack-objects" ? "main\n" : "" });
+}
+
+function written(root: string, changes: Record<string, string>) {
+  for (const [path, text] of Object.entries(changes)) {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+}
+
+async function pushedReads(tree: Record<string, string>) {
+  const work = join(dir, "pushed-work");
+
+  mkdirSync(work);
+  git(work, "init", "-q", "-b", "main");
+  written(work, tree);
+  git(work, "add", "-A");
+  git(work, "commit", "-q", "-m", "first tree");
+
+  for (let n = 1; n <= PUSHED_COMMITS; n++) {
+    written(work, smallChange(n));
+    git(work, "commit", "-q", "-a", "-m", `change ${n}`);
+  }
+
+  const pack = git(work, "pack-objects", "--revs", "--stdout", "-q", "--delta-base-offset");
+  const commits = git(work, "rev-list", "main").toString().trim().split("\n");
+  const tip = commits[0] ?? "";
+  const back100 = commits[PUSHED_COMMITS] ?? "";
+  const { repo, file } = await workspace("pushed.db");
+  const pushed = await ms(() => repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: tip }]));
+
+  report(`push of that first tree and ${PUSHED_COMMITS} commits as git packs them (${mib(pack.length)}, ${commits.length} commits)`, once(pushed));
+  report("pushed: database file", `${mib(statSync(file).size)}; ${JSON.stringify(await repo.metrics())}`);
+  report("pushed: read a small file by path at the tip, first read", once(await ms(() => repo.read("main", smallFile()))));
+  report("pushed: read a small file by path at the tip", spread(await samples(SAMPLES, () => repo.read("main", smallFile()))));
+  report(`pushed: read a small file by path, ${PUSHED_COMMITS} commits back`, spread(await samples(SAMPLES, () => repo.read(back100, smallFile()))));
+  report("pushed: read the 4 MiB file at the tip", spread(await samples(10, () => repo.read("main", pathOf(0)))));
+  report("pushed: list a directory of 20 files", spread(await samples(SAMPLES, () => repo.list("main", `src/pkg${below(50)}/mod${below(10)}`))));
+  report("pushed: list the root", spread(await samples(SAMPLES, () => repo.list("main", ""))));
+  report("pushed: stat a file", spread(await samples(SAMPLES, () => repo.stat("main", smallFile()))));
+  report("pushed: log of 50 commits", spread(await samples(20, () => repo.log("main", { limit: 50 }))));
+  report(`pushed: diff of the tip and ${PUSHED_COMMITS} commits back`, spread(await samples(20, () => repo.diff(back100, tip))));
+  report("pushed: a commit of 1 to 5 files on top", spread(await samples(20, async () => repo.commit({ message: "on a pushed tree", changes: smallChange(0) }))));
+}
+
 async function bench() {
   const tree = firstTree();
   const treeBytes = Object.values(tree).reduce((n, s) => n + s.length, 0);
@@ -254,6 +302,8 @@ async function bench() {
   const vacuum = await ms(() => sql.execute("VACUUM"));
 
   report("VACUUM after that gc (outside the store)", `${once(vacuum)}; file ${mib(statSync(file).size)}`);
+
+  await pushedReads(tree);
 
   const over = JSON.parse(execFileSync(process.execPath, [...process.execArgv, process.argv[1] ?? "", "over"], { encoding: "utf8" }));
 

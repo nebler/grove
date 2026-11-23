@@ -9,6 +9,7 @@ import { after, before, describe, test } from "node:test";
 import type { Batch, Ingested, Kind, PackIngest as PackIngestType, PackLimits } from "../../crates/format-napi/index.js";
 import { api as binding, code } from "./binding.js";
 import { bigPack } from "./packs.js";
+import { entryHead } from "../../packages/store/src/packs.js";
 
 const env = {
   ...process.env,
@@ -170,11 +171,11 @@ const SET_BY_THE_BINDING = [
   "id",
   "kind",
   "size",
-  "body",
-  "whole",
-  "delta",
+  "at",
+  "len",
+  "baseAt",
+  "baseId",
   "data",
-  "base",
   "more",
   "need",
   "done",
@@ -187,7 +188,7 @@ const SET_BY_THE_BINDING = [
   ...Array.from({ length: 100 }, (_, i) => String(i)),
 ];
 
-type SetOn = Batch | Batch["next"] | Ingested | NonNullable<Ingested["delta"]> | Ingested[] | Error;
+type SetOn = Batch | Batch["next"] | Ingested | Ingested[] | Error;
 
 type SetTo = SetOn | string | number | boolean | Uint8Array;
 
@@ -262,34 +263,48 @@ const MAX = binding.MAX_SIZE;
       }
     });
 
-    test("keeps a whole entry's own stream and a delta's result deflated, each inflating to git's object", () => {
-      const objects = repo.objects();
-      const pack = repo.pack(["main", "v1"], "--delta-base-offset");
-      const read = readAll(pack, new Map());
-
-      for (const o of read.objects) {
-        assert.deepEqual(inflateSync(o.body), objects.get(o.id)?.data, o.id);
-
-        if (!o.delta) assert.ok(pack.includes(Buffer.from(o.body)), o.id);
-      }
-
-      assert.ok(read.objects.some((o) => o.delta), "no deltas in a pack of an edited file");
-    });
-
-    test("keeps each delta with its base's id, its size and the pack's own stream of it", () => {
+    test("locates each entry in the pack: read where it says, a whole entry inflates to git's object and a delta applied to the base it names makes it", () => {
       const objects = repo.objects();
 
       for (const flags of [["--delta-base-offset"], []]) {
         const pack = repo.pack(["main", "v1"], ...flags);
+        const read = readAll(pack, new Map());
+        const byAt = new Map(read.objects.map((o) => [o.at, o.id]));
 
-        for (const o of readAll(pack, new Map()).objects) {
-          if (!o.delta) continue;
+        for (const o of read.objects) {
+          const entry = Buffer.from(pack.subarray(o.at, o.at + o.len));
+          const head = entryHead(entry);
+          const inflated = inflateSync(entry.subarray(head.payload));
+          const base = "baseAt" in o ? byAt.get(o.baseAt) : "baseId" in o ? o.baseId : undefined;
+          const made = base === undefined ? inflated : binding.applyDelta(objects.get(base)?.data ?? Buffer.alloc(0), inflated, o.size);
 
-          assert.ok(objects.has(o.delta.base), o.id);
-          assert.equal(inflateSync(o.delta.body).length, o.delta.size, o.id);
-          assert.ok(pack.includes(Buffer.from(o.delta.body)), o.id);
+          assert.deepEqual(Buffer.from(made), objects.get(o.id)?.data, o.id);
         }
+
+        assert.ok(read.objects.some((o) => "baseAt" in o), `no deltas in a pack of an edited file (${flags.join(" ")})`);
       }
+    });
+
+    test("applies a delta as git does, and refuses one that copies past its base or makes more than it may, in the core's codes", () => {
+      const base = Buffer.from("hello");
+      const delta = Buffer.from([5, 12, 0x90, 5, 7, ...Buffer.from(", world")]);
+
+      const refusal = (call: () => Uint8Array) => {
+        try {
+          return Buffer.from(call()).toString();
+        } catch (e) {
+          return e instanceof Error && "code" in e && "blame" in e ? `${String(e.code)} ${String(e.blame)}` : String(e);
+        }
+      };
+
+      assert.deepEqual(
+        [
+          refusal(() => binding.applyDelta(base, delta, 12)),
+          refusal(() => binding.applyDelta(base, Buffer.from([5, 12, 0x90, 6]), 12)),
+          refusal(() => binding.applyDelta(base, delta, 11)),
+        ],
+        ["hello, world", "delta.copy_out_of_range input", "delta.too_large limit"],
+      );
     });
 
     test("asks a thin pack's base: given, it reads git's objects; with none, it refuses naming that base", () => {
@@ -299,7 +314,7 @@ const MAX = binding.MAX_SIZE;
       const first = repo.firstBaseOutside(thin);
 
       assert.equal(read.needs[0], first);
-      assert.ok(read.objects.some((o) => o.delta?.base === first));
+      assert.ok(read.objects.some((o) => "baseId" in o && o.baseId === first));
 
       for (const o of read.objects) assert.deepEqual(asRead(o), asGit(o.id, objects.get(o.id) ?? { kind: "blob", data: Buffer.alloc(0) }));
 

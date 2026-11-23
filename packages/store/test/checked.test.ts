@@ -380,7 +380,7 @@ describe("a push's check", () => {
 
     assert.deepEqual(told(r), ["refs/heads/main ok"]);
     assert.equal(r.reads.length, 23);
-    assert.ok(r.reads.some(([q]) => q.includes("FROM objects o LEFT JOIN quarantine")), "some bodies were read back");
+    assert.ok(r.reads.some(([q]) => q.includes("AS quarantined, 0 AS rank")), "some bodies were read back");
   });
 
   it("more than 400 stored objects to look up in one step: a tree of 1,000 blobs in quarantine, one missing", async () => {
@@ -390,7 +390,7 @@ describe("a push's check", () => {
 
     assert.deepEqual(told(r), ["refs/heads/main missing blob <id>"]);
     assert.equal(r.reads.length, 5);
-    assert.equal(r.reads.filter(([q]) => q.includes("FROM objects o LEFT JOIN quarantine")).length, 3);
+    assert.equal(r.reads.filter(([q]) => q.includes("AS quarantined, 0 AS rank")).length, 3);
   });
 });
 
@@ -784,7 +784,7 @@ describe("the check fails closed", () => {
     assert.deepEqual(counts, { made: 1, closed: 1 });
   });
 
-  for (const statement of ["SELECT o.oid", "SELECT oid, type, size, hex(z)", READ_BY, FORGET, "INSERT INTO meta", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
+  for (const statement of ["SELECT j.value AS oid, o.type", "SELECT oid, type, size, hex(z)", READ_BY, FORGET, "INSERT INTO meta", "SELECT oid, kind, problem FROM special", "SELECT type, size", KEEP, "DELETE FROM quarantine", "INSERT INTO refs"]) {
     it(`a database error at ${statement}: the push fails, the database is as it was, and every check is closed`, async () => {
       const { newCheck, counts } = counting(checksOf(addon));
 

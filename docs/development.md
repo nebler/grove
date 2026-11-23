@@ -4,7 +4,7 @@ The direct Node workflow and check instructions previously in the README.
 
 ## Run directly with Node
 
-Needs Node 22+, pnpm and Rust (`cargo`). Build the Rust Node addon first; without `RIVET_ENDPOINT`, RivetKit starts a local engine.
+Needs Node 22, 23 or 24 (`node:sqlite` backs the tests; the store's queries use plain `?` parameters, since Node 23's `node:sqlite` mishandles a numbered one used twice), pnpm and Rust (`cargo`). The store's tests pass on Node 22.23.5, 23.11.1 and 24.22.0, and its stored-pack tests on 23.10.0; the server image is Node 22. Build the Rust Node addon first; without `RIVET_ENDPOINT`, RivetKit starts a local engine.
 
 ```sh
 pnpm install
@@ -36,6 +36,7 @@ grove's git format parsing, strict fsck checks, smart HTTP wire framing, pack in
 | Hashing and `.git` name checks | `format/addon.ts` | `hashObject`, `isDotGit` |
 | A published tag's target (`db.ts`'s `publishedTagTargets`) | `format/addon.ts` | `tagTarget` |
 | A push's reading of its pack | `format/ingest.ts` | `PackIngest` |
+| A stored delta applied to its base (`packs.ts`'s `PackReader`) | `format/addon.ts` | `applyDelta` |
 | Push commands, v2 and v0/v1 fetches, ref names, advertisement, pkt-lines, side-band | `format/requests.ts` | `readPush`, `readFetchV2`, `readFetchV1`, `refsWanted`, `validRefName`, `advertisement`, `pkt`, `sideband`, `FLUSH`, `DELIM` |
 | A fetch's want/have walk | `format/reached.ts` | `ReachWalk` (`history`) |
 | gc's marking of what it keeps | `format/marked.ts` | `ReachWalk` (`everything`) and `mark` |
@@ -134,9 +135,9 @@ Walk handles are driven one `step(maxIds)` at a time: `ReachWalk` returns packed
 
 ### A push's pack (`format/ingest.ts`)
 
-`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. A step's objects cost at most 8 MiB or one larger object. The store's `STEP_BYTES` and `PUSH_BATCH_BYTES` are both 8 MiB. A step's cost counts each object's bytes kept and its size inflated, and for a delta's result the buffer it is deflated into (`deflate_bound`, zlib's `compressBound`: the length plus its 4096th, 16384th and 2^25th parts and 13 bytes). It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges.
+`pack::Ingest` (the addon's `PackIngest`) reads a pack in steps. For each object it hands on its id, type and size, where its entry lies in the pack (`at`, `len`), and its base if it arrived as a delta: the entry the reader resolved it from (`baseAt`, whether the pack named it by offset or by id), or an id outside the pack (`baseId`, a thin pack's base). A commit's, tree's or tag's inflated body comes with it for the push's check; a blob's never does. Nothing is copied from the pack or deflated: the store keeps the pack as it is. A step's objects cost at most 8 MiB or one larger object (`STEP_BYTES`): each object costs its record and its body. It does not count a delta's inflated instructions, which the per-file limit bounds and the meter charges. When the read ends, the reader sorts the ids it handed on and refuses a pack that holds an object twice (`ingest.duplicate`), as `git index-pack --strict` does; a delta that makes its own base is that too.
 
-The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The core deflates a resolved delta's result at level 2 (`flate2`'s pure-Rust backend). It hands each deflated body over with no spare capacity, copied fallibly into a buffer of its length where the encoder left room: the addon hands the vector to V8 as it is (`into_js_uint8_array`) and tells V8 only its length, so spare capacity would be memory nobody counts. `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
+The reading yields to Node's event loop after the constructor and after each step, so a push blocks the loop for one batch at a time. The store writes the pack's chunks after the first step, which is where a refusal of the first pass (checksum, count, limits) surfaces, so such a pack stores nothing. `ingestPack` hands the same pack to the constructor and every step (the reader keeps only its index of it) and closes its `PackIngest` on every path so that index is freed immediately.
 
 #### Its limits
 
@@ -146,7 +147,7 @@ The reading yields to Node's event loop after the constructor and after each ste
 | `max_object_bytes` | `PackLimits.maxObjectBytes` (`Limits.maxFileBytes`), clamped to `2^53 - 1` |
 | `max_objects` | `PackLimits.maxObjects` (`Limits.maxObjects`), clamped to `2^32 - 1` |
 | `max_total_bytes` | what the request's meter (`meter.ts`) has left of `bytes`, clamped to `2^53 - 1` |
-| `max_base_bytes` | `BASE_BYTES`, 128 MiB |
+| `max_base_bytes` | `BASE_BYTES`, 256 MiB |
 
 A fractional setting is floored first; a negative or NaN setting is left for the addon to refuse (`napi.bad_number`).
 
@@ -193,7 +194,7 @@ Every core error carries `blame` (`CodedError`):
 `mark` drives `ReachWalk` (`Scope::Everything`) unmetered while gc holds the repository lock alone:
 
 1. Hands refs in pages of 2,000, steps 400 ids at a time (`lookUp`), answers blobs without reading them (`b`), inflates commits/trees/tags into `Answers` (up to `RUN_BYTES`), and marks absent ids missing.
-2. Pages stored objects (with `type`, asked via `walk.mark`), deltas and quarantine (asked via `walk.reached`).
+2. Pages stored objects, loose and each live pack's index rows (with `type`, asked via `walk.mark`), deltas, the outside bases packed deltas name, and quarantine (asked via `walk.reached`).
 3. The Rust walk has a 256 MiB cap (`GC_WALK_BYTES`, about 8 million objects). The pending changes keep packed IDs and sizes in JavaScript under a separate 256 MiB cap.
 4. Fails closed before any write: corrupt objects (`walk.bad_*`), a stored commit/tree/tag named only as a file (`walk.unfollowed`), or hitting `GC_WALK_BYTES` (`walk.too_large`) abort gc leaving every table and `gcNeeded` unchanged. A `defaultBranchOnly` fork or clone runs gc during `seal` and fails its make if gc refuses.
 

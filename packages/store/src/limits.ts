@@ -5,7 +5,7 @@ export const REACH_BYTES = 256 << 20;
 export const DEFAULT_METER_ITEMS = 1 << 18;
 export const FETCH_ITEMS = 1 << 20;
 
-export const BASE_BYTES = 128 << 20;
+export const BASE_BYTES = 256 << 20;
 export const STEP_BYTES = 8 << 20;
 export const CHECK_BYTES = 64 << 20;
 export const WALK_BYTES = 64 << 20;
@@ -26,12 +26,20 @@ export const PUSH_IDLE_TIMEOUT_MS = 30_000;
 export const STREAM_IDLE_MS = 30_000;
 
 export const PUSH_BATCH_BYTES = 8 << 20;
-export const PUSH_OBJECT_ROW_BYTES = 150;
-export const PACK_INDEX_ENTRY_BYTES = 96;
+export const PACK_INDEX_ENTRY_BYTES = 112;
 export const OBJECT_INSERT_ROWS = 200;
 
 export const READ_BATCH_IDS = 400;
 export const RUN_BYTES = 8 << 20;
+export const CHUNK_BYTES = 256 << 10;
+export const CHUNK_CACHE_BYTES = 8 << 20;
+export const OBJECT_CACHE_BYTES = 8 << 20;
+export const CACHED_OBJECT_BYTES = 256 << 10;
+export const CHUNK_GROUP = RUN_BYTES / CHUNK_BYTES;
+export const CHUNK_WRITE_ROWS = PUSH_BATCH_BYTES / CHUNK_BYTES;
+export const CHUNK_DELETE_ROWS = 256;
+export const DIRECT_READ_CHUNKS = 4;
+export const LOCATED_INSERT_ROWS = 2000;
 export const INLINE_OBJECT_BYTES = Math.floor(RUN_BYTES / READ_BATCH_IDS);
 export const REF_PAGE_ROWS = 2000;
 export const PARENT_ROW_BYTES = 150;

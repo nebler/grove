@@ -113,7 +113,7 @@ it("walks release history and nested files with one read of each body", async ()
 
   const repo = new Repository({
     execute: (query, ...params) => {
-      if (query.includes("FROM objects")) objects++;
+      if (query.includes("FROM objects") || query.includes("JOIN objects")) objects++;
 
       return sql.execute(query, ...params);
     },

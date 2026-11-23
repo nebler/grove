@@ -122,13 +122,13 @@ describe("Admission", () => {
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
     }, {
-      push: 357_121_536,
+      push: 492_139_264,
       fetch: 285_212_672,
       gc: 536_870_912,
       commit: 134_217_728,
       updateRefs: 68_157_440,
-      clone: 642_334_208,
-      minimum: 927_546_880,
+      clone: 777_351_936,
+      minimum: 1_062_564_608,
     });
   });
 
@@ -1110,13 +1110,13 @@ describe("store admission across shared repositories", () => {
 
       const failWriteSql: Sql = {
         execute: (query, ...params) => {
-          if (query.includes("INSERT OR IGNORE INTO objects")) return Promise.reject(new Error("disk full"));
+          if (query.includes("INSERT INTO pack_chunks")) return Promise.reject(new Error("disk full"));
 
           return baseSql.execute(query, ...params);
         },
         transaction: (fn) => baseSql.transaction((tx) => fn({
           execute: (query, ...params) => {
-            if (query.includes("INSERT OR IGNORE INTO objects")) return Promise.reject(new Error("disk full"));
+            if (query.includes("INSERT INTO pack_chunks")) return Promise.reject(new Error("disk full"));
 
             return tx.execute(query, ...params);
           },

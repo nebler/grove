@@ -1,4 +1,4 @@
-import { inflateWalkBody } from "../storage.js";
+import { walkBody } from "../storage.js";
 import { READ_BATCH_IDS, WALK_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
 import { type Addon, addon, withHandle, walksOf } from "./addon.js";
@@ -35,8 +35,8 @@ export function rustReached(newWalk: NewWalk, counted?: (work: number) => void, 
         const affordable = firstOverBudget === -1 ? found : found.slice(0, firstOverBudget);
         const answered = new Set<string>();
 
-        for await (const o of d.objects(affordable)) {
-          const { oid, type, data } = inflateWalkBody(o);
+        for await (const o of d.bodies(affordable)) {
+          const { oid, type, data } = walkBody(o);
 
           answers.body(oid, type, data);
           answered.add(oid);

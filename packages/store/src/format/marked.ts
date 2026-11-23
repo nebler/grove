@@ -1,4 +1,4 @@
-import { inflateWalkBody } from "../storage.js";
+import { walkBody } from "../storage.js";
 import { GC_WALK_BYTES, READ_BATCH_IDS } from "../limits.js";
 import type { Db } from "../db.js";
 import { addon, walksOf, withHandle } from "./addon.js";
@@ -70,8 +70,8 @@ export function rustMark(newWalk: NewWalk, counted?: (work: number) => void, max
           answered.add(s.oid);
         }
 
-        for await (const o of d.objects(found.filter((s) => s.type !== "blob"))) {
-          const { oid, type, data } = inflateWalkBody(o);
+        for await (const o of d.bodies(found.filter((s) => s.type !== "blob"))) {
+          const { oid, type, data } = walkBody(o);
 
           answers.body(oid, type, data);
           answered.add(oid);

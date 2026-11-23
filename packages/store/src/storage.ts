@@ -1,10 +1,10 @@
 import { READ_BATCH_IDS } from "./limits.js";
-import { Db, ROOT_COMMIT_PARENT, type Tx, insertParentRows } from "./db.js";
+import { type Body, Db, ROOT_COMMIT_PARENT, type Tx, type WalkBody, insertParentRows } from "./db.js";
 import { InputError } from "./errors.js";
 import { OID_HEX_BYTES, type ObjectType } from "./format/objects.js";
 import type { StoredDelta, StoredObject } from "./format/pack.js";
 import { addon, asBuffer, hashObject, rustCall } from "./format/addon.js";
-import { compress, decompress } from "./format/zlib.js";
+import { compress } from "./format/zlib.js";
 import { unmetered } from "./meter.js";
 import { type Sql } from "./sql.js";
 
@@ -16,6 +16,11 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS quarantine (oid TEXT PRIMARY KEY)",
   "CREATE TABLE IF NOT EXISTS parents (oid TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (oid, parent)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS special (oid TEXT NOT NULL, kind TEXT NOT NULL, problem TEXT, PRIMARY KEY (oid, kind))",
+  "CREATE TABLE IF NOT EXISTS packs (id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL CHECK (state IN ('quarantine', 'live', 'dead')), bytes INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS pack_chunks (pack INTEGER NOT NULL, seq INTEGER NOT NULL, z BLOB NOT NULL, PRIMARY KEY (pack, seq)) WITHOUT ROWID",
+  `CREATE TABLE IF NOT EXISTS located (pack INTEGER NOT NULL, at INTEGER NOT NULL, oid BLOB NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL,
+    len INTEGER NOT NULL, base_at INTEGER, base BLOB, PRIMARY KEY (pack, at)) WITHOUT ROWID`,
+  "CREATE INDEX IF NOT EXISTS located_oid ON located (oid)",
 ];
 
 export async function migrate(sql: Sql) {
@@ -38,8 +43,7 @@ async function indexParents(sql: Sql) {
   const write = sql.execute.bind(sql);
   const parentPageBytes = OID_HEX_BYTES * READ_BATCH_IDS;
 
-  for await (const commit of d.commitsAfter("")) {
-    const data = inflate(commit);
+  for await (const { oid, data } of d.commitsAfter("")) {
     let packedParents: string;
 
     try {
@@ -50,13 +54,13 @@ async function indexParents(sql: Sql) {
       throw e;
     }
 
-    if (packedParents.length === 0) await insertParentRows(write, [[commit.oid, ROOT_COMMIT_PARENT]]);
+    if (packedParents.length === 0) await insertParentRows(write, [[oid, ROOT_COMMIT_PARENT]]);
 
     for (let start = 0; start < packedParents.length; start += parentPageBytes) {
       const rows: [string, string][] = [];
       const end = Math.min(packedParents.length, start + parentPageBytes);
 
-      for (let offset = start; offset < end; offset += OID_HEX_BYTES) rows.push([commit.oid, packedParents.slice(offset, offset + OID_HEX_BYTES)]);
+      for (let offset = start; offset < end; offset += OID_HEX_BYTES) rows.push([oid, packedParents.slice(offset, offset + OID_HEX_BYTES)]);
 
       await insertParentRows(write, rows);
     }
@@ -80,12 +84,10 @@ export async function putObject(tx: Tx, type: ObjectType, data: Uint8Array): Pro
   return oid;
 }
 
-export const inflate = (o: StoredObject) => decompress(o.z, o.size);
-
-export function inflateWalkBody(object: StoredObject) {
+export function walkBody(object: Body): WalkBody {
   if (object.type === "blob") throw new Error(`the walk did not ask for blob body ${object.oid}`);
 
-  return { oid: object.oid, type: object.type, data: inflate(object) };
+  return { oid: object.oid, type: object.type, data: object.data };
 }
 
 export async function setMeta(d: Tx, k: string, v: string) {
@@ -115,12 +117,22 @@ export async function metricsOf(d: Sql): Promise<Metrics> {
 
   const [dz] = await d.execute<{ stored: number }>("SELECT coalesce(sum(length(z)), 0) AS stored FROM deltas");
 
-  return { objects: n?.n ?? 0, bytes: n?.size ?? 0, storedBytes: n?.stored ?? 0, deltaBytes: dz?.stored ?? 0 };
+  const [packed] = await d.execute<{ n: number; size: number }>(
+    "SELECT count(*) AS n, coalesce(sum(l.size), 0) AS size FROM located l JOIN packs p ON p.id = l.pack AND p.state = 'live'");
+
+  const [packs] = await d.execute<{ bytes: number }>("SELECT coalesce(sum(bytes), 0) AS bytes FROM packs");
+
+  return {
+    objects: (n?.n ?? 0) + (packed?.n ?? 0),
+    bytes: (n?.size ?? 0) + (packed?.size ?? 0),
+    storedBytes: (n?.stored ?? 0) + (packs?.bytes ?? 0),
+    deltaBytes: dz?.stored ?? 0,
+  };
 }
 
 export async function clearAll(d: Db, after: (tx: Tx) => Promise<void>) {
   await d.transaction(async (tx) => {
-    for (const table of ["objects", "deltas", "quarantine", "parents", "special", "refs", "meta"]) await tx.run(`DELETE FROM ${table}`);
+    for (const table of ["objects", "deltas", "quarantine", "parents", "special", "refs", "meta", "located", "pack_chunks", "packs"]) await tx.run(`DELETE FROM ${table}`);
 
     await after(tx);
   });

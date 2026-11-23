@@ -1,7 +1,8 @@
 use super::bases::Base;
 use super::errors::{ReadError, delta_error, zlib_error};
 use super::{
-    At, Delta, Encoding, Indexed, Key, Kind, Object, ReadStep, Reader, Step, bytes_of, copy,
+    At, Delta, DeltaBase, Encoding, Indexed, Key, Kind, Object, ReadStep, Reader, Step, bytes_of,
+    copy,
 };
 use crate::delta;
 use crate::object::{ObjectType, hash};
@@ -154,7 +155,7 @@ impl Reader {
             return Ok(ReadStep::WholeBlob {
                 id,
                 size: e.size,
-                z: e.start..e.end,
+                entry: e.offset..e.end,
             });
         }
 
@@ -165,13 +166,16 @@ impl Reader {
         let inflated = zlib::inflate_sized_with(decoder, z, e.size)
             .map_err(|error| zlib_error(e.offset, error))?
             .data;
-        let object = match e.kind {
-            Kind::Whole(kind, id) => Object {
-                id: id.unwrap_or_else(|| hash(kind, &inflated)),
-                kind,
-                data: inflated,
-                encoding: Some(Encoding::Whole(e.start..e.end)),
-            },
+        let (object, base) = match e.kind {
+            Kind::Whole(kind, id) => (
+                Object {
+                    id: id.unwrap_or_else(|| hash(kind, &inflated)),
+                    kind,
+                    data: inflated,
+                    encoding: Some(Encoding::Whole(e.start..e.end)),
+                },
+                None,
+            ),
             Kind::OfsDelta(offset) => self.apply(e, Key::Offset(offset), &inflated)?,
             Kind::RefDelta(id) => self.apply(e, Key::Id(id), &inflated)?,
         };
@@ -189,17 +193,22 @@ impl Reader {
         }
 
         for key in wanted.into_iter().flatten() {
-            let base = Base {
+            let held = Base {
                 kind: object.kind,
                 id: object.id,
                 data: copy(&object.data, Some(at))?,
+                entry: Some(e.offset),
             };
 
-            self.bases.hold(key, base, at)?;
+            self.bases.hold(key, held, at)?;
             self.ready_the_deltas_already_looked_at(key, at)?;
         }
 
-        Ok(ReadStep::Full(Step::Object(object)))
+        Ok(ReadStep::Resolved {
+            object,
+            entry: e.offset..e.end,
+            base,
+        })
     }
 
     fn room_for_copies_while_its_base_is_still_held(
@@ -224,7 +233,12 @@ impl Reader {
         self.bases.room_for(len, at).map(|_| ())
     }
 
-    fn apply(&self, e: Indexed, key: Key, delta: &[u8]) -> Result<Object, ReadError> {
+    fn apply(
+        &self,
+        e: Indexed,
+        key: Key,
+        delta: &[u8],
+    ) -> Result<(Object, Option<DeltaBase>), ReadError> {
         let base = self
             .bases
             .held
@@ -240,12 +254,20 @@ impl Reader {
             z: e.start..e.end,
         }));
 
-        Ok(Object {
-            id,
-            kind: base.kind,
-            data,
-            encoding,
-        })
+        let stored_base = match (key, base.entry) {
+            (Key::Offset(offset), _) | (Key::Id(_), Some(offset)) => DeltaBase::At(offset),
+            (Key::Id(id), None) => DeltaBase::Id(id),
+        };
+
+        Ok((
+            Object {
+                id,
+                kind: base.kind,
+                data,
+                encoding,
+            },
+            Some(stored_base),
+        ))
     }
 }
 

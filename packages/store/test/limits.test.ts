@@ -175,9 +175,9 @@ describe("limits charged where bytes are read", () => {
     });
   });
 
-  it("5 blobs of 30 MiB, each the base of a delta after all of them: refused as a limit once the bases held pass 128 MiB, in git's report", async () => {
+  it("9 blobs of 30 MiB, each the base of a delta after all of them: refused as a limit once the bases held pass 256 MiB, in git's report", async () => {
     const size = 30 << 20;
-    const blobs = Array.from({ length: 5 }, (_, i) => blobEntry(Buffer.alloc(size, i)));
+    const blobs = Array.from({ length: 9 }, (_, i) => blobEntry(Buffer.alloc(size, i)));
     const delta = deflateSync(Buffer.from([...varint(size), 1, 1, 0x78]));
     const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
     const starts = blobs.map((_, i) => 12 + blobs.slice(0, i).reduce((n, b) => n + length(b), 0));
@@ -194,7 +194,7 @@ describe("limits charged where bytes are read", () => {
     const repo = await newRepo();
     const command = pkt(`${"0".repeat(40)} ${hashObject("blob", Buffer.from("x"))} refs/heads/bases\0report-status\n`);
     const said = await answer(repo, post("git-receive-pack", Buffer.concat([command, FLUSH, pack([...blobs, ...deltas])])));
-    const why = `the pack's delta bases need over 128 MiB held at once, at the entry at ${starts[4]}`;
+    const why = `the pack's delta bases need over 256 MiB held at once, at the entry at ${starts[8]}`;
 
     assert.equal(said, `${pkt(`unpack ${why}\n`).toString()}${pkt(`ng refs/heads/bases ${why}\n`).toString()}0000`);
     assert.deepEqual(await repo.refs(), new Map());
@@ -260,15 +260,16 @@ describe("limits charged where bytes are read", () => {
     await assert.rejects(log(dbOf(sql, meterOf({ items: 10 })), "main", 1, 15), /over 10 pkt-lines, refs, tree entries or commits/);
   });
 
-  it("an entry a pack holds twice is held once as a delta base: two copies of 65 MiB fit 128 MiB", async () => {
-    const big = Buffer.alloc(65 << 20);
+  it("an entry a pack holds twice is held once as a delta base, two copies of 130 MiB within 256 MiB, and the pack is refused at its end as git index-pack --strict refuses it", async () => {
+    const big = Buffer.alloc(130 << 20);
     const oid = hashObject("blob", big);
     const delta = Buffer.from([...varint(big.length), 1, 1, 120]);
     const twice = pack([blobEntry(big), blobEntry(big), [entryHead(7, delta.length), Buffer.from(oid, "hex"), deflateSync(delta)]]);
-    const oids: string[] = [];
 
-    await ingestPack(twice, async () => null, async (o) => void oids.push(o.oid), { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf());
-    assert.deepEqual(oids, [oid, oid, hashObject("blob", Buffer.from("x"))]);
+    await assert.rejects(
+      ingestPack(twice, async () => null, async () => {}, { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf()),
+      new RegExp(`: the object ${oid} appears twice in the pack$`),
+    );
   });
 
   it("refs are read a page at a time, each charged before more are read: a fetch with no haves reads none, one with a have at most one past its allowance", async () => {

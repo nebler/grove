@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { Db } from "../src/db.js";
 import { type Allowance, Meter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
@@ -60,3 +61,22 @@ export async function fetchInto(repo: Repository, want: string[], common: string
   return { objects: stream.objects, pack: Buffer.concat(parts) };
 }
 
+
+export function editedVersions(git: Git, file: string, count: number) {
+  for (let i = 0; i < count; i++) {
+    const text = Array.from({ length: 3000 + 40 * i }, (_, k) => `line ${k} of a file whose lines are edited one at a time`);
+
+    for (let j = 0; j <= i; j++) text[j * 250] = `edited in version ${j}`;
+
+    git.write(file, `${text.join("\n")}\n`);
+    git.commit(`c${i}`);
+  }
+}
+
+export async function readsAsGitDoes(repo: Repository, git: Git, file: string, commits: number) {
+  for (let k = 0; k < commits; k++) {
+    const commit = git.run("rev-parse", `main~${k}`);
+
+    assert.deepEqual(await repo.read(commit, file), git.bytes(Buffer.alloc(0), "show", `${commit}:${file}`), `main~${k}`);
+  }
+}

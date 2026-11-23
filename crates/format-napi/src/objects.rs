@@ -1,10 +1,10 @@
-use super::bytes::{into_js_uint8_array, with_borrowed_bytes};
+use super::bytes::{into_js_uint8_array, with_borrowed_bytes, with_two_borrowed_bytes};
 use super::errors::{catching_panics, thrown};
 use super::values::key;
-use super::values::kind_of;
+use super::values::{kind_of, size};
 use super::walk::hex_of;
-use grove_format::fsck;
 use grove_format::object::{TagHead, hash, parse_commit, tag_head};
+use grove_format::{delta, fsck};
 use napi::{Env, JsBoolean, JsString, JsTypedArray, JsUnknown, Result};
 use napi_derive::napi;
 
@@ -57,5 +57,22 @@ pub fn is_dot_git(env: Env, name: JsTypedArray) -> Result<JsBoolean> {
         let is = with_borrowed_bytes(name, fsck::is_dot_git)?;
 
         env.get_boolean(is)
+    })
+}
+
+#[napi]
+pub fn apply_delta(
+    env: Env,
+    base: JsTypedArray,
+    delta: JsTypedArray,
+    max_bytes: f64,
+) -> Result<JsTypedArray> {
+    catching_panics(env, || {
+        let max = size(max_bytes, "maxBytes").map_err(|e| thrown(env, &e))?;
+        let applied =
+            with_two_borrowed_bytes(base, delta, |base, delta| delta::apply(base, delta, max))?
+                .map_err(|e| thrown(env, &e))?;
+
+        into_js_uint8_array(env, applied)
     })
 }

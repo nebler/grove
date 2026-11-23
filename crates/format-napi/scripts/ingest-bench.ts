@@ -59,8 +59,8 @@ function direct(pack: Buffer): Timed {
 function yieldingSink(): Sink {
   let size = 0;
 
-  return async (o, delta) => {
-    size += o.z.length + (delta?.z.length ?? 0);
+  return async (o) => {
+    size += o.len;
 
     if (size >= STEP_BYTES) {
       size = 0;

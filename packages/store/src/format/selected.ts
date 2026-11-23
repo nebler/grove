@@ -1,4 +1,4 @@
-import { inflateWalkBody } from "../storage.js";
+import { walkBody } from "../storage.js";
 import { ANCESTOR_PAGE_IDS, DELTA_BASE_BATCH_IDS, READ_BATCH_IDS, SELECT_BYTES } from "../limits.js";
 import type { Db } from "../db.js";
 import { chunks } from "../sql.js";
@@ -71,8 +71,8 @@ async function answer(d: Db, walk: SelectWalk, ask: "look" | "expand" | "commits
   const read = (type: ObjectType) => type === "commit" || type === "tag" || (ask === "trees" && type === "tree");
   const answered = new Set<string>();
 
-  for await (const o of d.objects(found.filter((s) => read(s.type)))) {
-    const { oid, type, data } = inflateWalkBody(o);
+  for await (const o of d.bodies(found.filter((s) => read(s.type)))) {
+    const { oid, type, data } = walkBody(o);
 
     answers.body(oid, type, data);
     answered.add(oid);

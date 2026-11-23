@@ -134,6 +134,14 @@ impl Git {
         }
     }
 
+    pub(crate) fn index_pack_strict(&self, pack: &[u8]) -> Result<(), String> {
+        let file = self.dir.join("strict.pack");
+
+        std::fs::write(&file, pack).unwrap();
+        self.try_bytes(b"", &["index-pack", "--strict", file.to_str().unwrap()])
+            .map(drop)
+    }
+
     pub(crate) fn copy(&self) -> Self {
         let other = Self::new();
 

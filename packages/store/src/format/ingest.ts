@@ -3,7 +3,7 @@ import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
 import { type Addon, addon, asBuffer, bytesLimit, withHandle, objectsLimit, rustCall } from "./addon.js";
 import type { ObjectType } from "./objects.js";
-import type { StoredDelta, StoredObject } from "./pack.js";
+import type { NewEntry } from "../packs.js";
 
 export interface PackLimits {
   maxObjectBytes: number;
@@ -17,9 +17,9 @@ export interface Resolved {
 
 export type Lookup = (oid: string) => Promise<Resolved | null>;
 
-export type Sink = (o: StoredObject, delta: StoredDelta | undefined, data: Buffer) => Promise<void>;
+export type Sink = (o: NewEntry, data: Buffer) => Promise<void>;
 
-type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<number>;
+type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter, begin?: () => Promise<void>) => Promise<number>;
 
 export function coreLimits(limits: PackLimits, meter: Meter) {
   return {
@@ -46,7 +46,7 @@ function outcome<T>(call: () => T): Outcome<T> {
 }
 
 export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
-  return async (pack, lookup, sink, limits, meter) => {
+  return async (pack, lookup, sink, limits, meter, begin) => {
     const readerCall = <T>(call: () => T): T => {
       try {
         return rustCall(call);
@@ -64,6 +64,7 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
       await yielded();
 
       let metered = 0;
+      let begun = false;
 
       const charged = <T>(call: () => T, charge: "fromReader" | "alreadyChargedByLookup" = "fromReader"): T => {
         const result = outcome(() => readerCall(call));
@@ -85,13 +86,17 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
       for (;;) {
         const { objects, next } = charged(() => reader.step(pack, STEP_BYTES));
 
+        if (!begun) {
+          begun = true;
+          await begin?.();
+        }
+
         await yielded();
 
         for (const o of objects) {
-          const z = asBuffer(o.body);
-          const delta = o.delta ? { base: o.delta.base, size: o.delta.size, z: asBuffer(o.delta.body) } : undefined;
+          const entry = { oid: o.id, type: o.kind, size: o.size, at: o.at, len: o.len, baseAt: "baseAt" in o ? o.baseAt : null, base: "baseId" in o ? o.baseId : null };
 
-          await sink({ oid: o.id, type: o.kind, size: o.size, z }, delta, o.data ? asBuffer(o.data) : NO_DATA);
+          await sink(entry, o.data ? asBuffer(o.data) : NO_DATA);
         }
 
         if ("done" in next) return next.done;

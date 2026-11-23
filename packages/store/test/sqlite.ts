@@ -15,7 +15,7 @@ export function memorySql(opts: MemoryOptions = {}): Sql {
   if (opts.from !== undefined) {
     db.exec(`ATTACH DATABASE '${opts.from}' AS f`);
 
-    const tables = db.prepare("SELECT name, sql FROM f.sqlite_master WHERE type = 'table'").all();
+    const tables = db.prepare("SELECT name, sql FROM f.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all();
 
     for (const t of tables) {
       db.exec(String(t.sql));

@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { deflateSync } from "node:zlib";
+import { describe, it } from "node:test";
+import { LimitError } from "../src/errors.js";
+import { hashObject } from "../src/format/addon.js";
+import { type NewChecks } from "../src/format/checked.js";
+import { collectGarbage } from "../src/gc.js";
+import { moveRefs } from "../src/refs.js";
+import { PackReader } from "../src/packs.js";
+import { silent } from "../src/seams.js";
+import { Git } from "./oracle.js";
+import { entryHead, pack, varint } from "./packs.js";
+import { dbOf, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
+import { memorySql, spied } from "./sqlite.js";
+
+describe("reads of packed objects", () => {
+  it("a caller can edit a file it was given without changing what the next read gives", async () => {
+    const git = new Git();
+    const repo = await newRepo();
+
+    try {
+      git.write("f", "original\n");
+      git.commit("c");
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const first = await repo.read("main", "f");
+
+      first?.fill(120);
+      assert.equal(text(await repo.read("main", "f")), "original\n");
+      assert.equal(text(await repo.readBlob(hashObject("blob", Buffer.from("original\n")))), "original\n");
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("an object every one of 20 full pushes stored again comes back from each query as one row, read, fetched and collected", async () => {
+    const git = new Git();
+    const blob = hashObject("blob", Buffer.from("same content\n"));
+    let most = 0;
+    const sql = spied(memorySql(), (_q, rows) => void (most = Math.max(most, rows.filter((r) => r.oid === blob || r.base === blob).length)));
+    const repo = await newRepo(sql);
+    let tip: string | null = null;
+
+    try {
+      git.write("f", "same content\n");
+
+      for (let i = 0; i < 20; i++) {
+        git.write("g", String(i));
+
+        const next = git.commit(`c${i}`);
+
+        assert.deepEqual((await repo.receive(git.pack(["main"]), [{ name: "refs/heads/main", expect: tip, to: next }])).results.map((r) => r.ok), [true]);
+        tip = next;
+      }
+
+      most = 0;
+      assert.equal(text(await repo.read("main", "f")), "same content\n");
+      git.verifyPack((await fetchInto(repo, [tip ?? ""])).pack, tip ?? "");
+      assert.ok("deleted" in (await repo.gc()));
+      assert.equal(most, 1);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("gc refuses before it writes when the packs no push published are more than its plan may hold", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      for (let i = 0; i < 50; i++) {
+        git.write("f", String(i));
+
+        const stale = await repo.receive(git.pack([git.commit(`c${i}`)]), [{ name: "refs/heads/main", expect: "1".repeat(40), to: git.run("rev-parse", "HEAD") }]);
+
+        assert.deepEqual(stale.results.map((r) => r.ok), [false]);
+      }
+
+      await assert.rejects(collectGarbage(sql, silent, undefined, 1000), LimitError);
+      assert.deepEqual((await sql.execute<{ n: number }>("SELECT count(*) AS n FROM packs")).map((r) => r.n), [50]);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a delta's loose base is charged before its bytes are read: a meter without room for it refuses with no base bytes selected", async () => {
+    let largest = 0;
+
+    const sql = spied(memorySql(), (_q, rows) => {
+      for (const r of rows) largest = Math.max(largest, ...Object.values(r).map((v) => String(v ?? "").length));
+    });
+
+    const repo = await newRepo(sql);
+    const base = randomBytes(2 << 20);
+    const made = Buffer.concat([base, Buffer.from("y")]);
+    const baseId = await stored(sql, "blob", base);
+    const madeId = hashObject("blob", made);
+    const delta = Buffer.from([...varint(base.length), ...varint(made.length), 0x80 | 0x10 | 0x20 | 0x40, base.length & 0xff, (base.length >> 8) & 0xff, base.length >> 16, 1, 0x79]);
+    const tree = Buffer.concat([Buffer.from("100644 y\0"), Buffer.from(madeId, "hex")]);
+    const commit = Buffer.from(`tree ${hashObject("tree", tree)}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\nm\n`);
+    const entry = (kind: number, data: Buffer) => [entryHead(kind, data.length), deflateSync(data)];
+    const thin = pack([entry(1, commit), entry(2, tree), [entryHead(7, delta.length), Buffer.from(baseId, "hex"), deflateSync(delta)]]);
+
+    await sql.execute("DELETE FROM quarantine");
+    assert.deepEqual((await repo.receive(thin, [{ name: "refs/heads/main", expect: null, to: hashObject("commit", commit) }])).results.map((r) => r.ok), [true]);
+
+    largest = 0;
+    await assert.rejects(dbOf(sql, meterOf({ bytes: 1 << 20 })).object(madeId), LimitError);
+    assert.ok(largest < 1 << 20, `a row of ${largest} characters was selected`);
+  });
+
+  it("a fetch of large packed blobs reads at most one run of 8 MiB ahead of what it has sent", async () => {
+    const git = new Git();
+    const repo = await newRepo();
+    const original = PackReader.prototype.entries;
+    let ahead = 0;
+    let most = 0;
+
+    try {
+      for (let i = 0; i < 12; i++) git.write(`f${i}`, randomBytes(1 << 20));
+
+      const tip = git.commit("files");
+
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const stream = await repo.send([tip], [], { ofs: true, thin: false });
+
+      PackReader.prototype.entries = async function (...args) {
+        const out = await original.apply(this, args);
+
+        ahead += out.reduce((n, b) => n + b.length, 0);
+
+        return out;
+      };
+
+      for await (const _ of stream.chunks) {
+        most = Math.max(most, ahead);
+        ahead = 0;
+      }
+
+      assert.ok(most <= 9 << 20, `${most} bytes read before the first of them was sent`);
+    } finally {
+      PackReader.prototype.entries = original;
+      git.remove();
+    }
+  });
+
+  it("a ref move whose check publishes 200,000 objects lands, as one of the largest pushes does", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+
+    const checked = Array.from({ length: 200_000 }, (_, i) => i.toString(16).padStart(40, "0"));
+    const tip = checked[0] ?? "";
+    const checks: NewChecks = () => ({ check: async () => ({ ok: true, checked, parents: [], oldReached: true }), forget: () => {}, close: () => {} });
+
+    const results = await dbOf(sql).transaction((tx) => moveRefs(tx, [{ name: "refs/heads/main", expect: null, to: tip }], undefined, checks));
+
+    assert.deepEqual(results.map((r) => r.ok), [true]);
+  });
+
+  it("gc plans a live pack of 200,000 dead entries and deletes them all", async () => {
+    const sql = memorySql();
+
+    await newRepo(sql);
+    await sql.execute("INSERT INTO packs (state, bytes) VALUES ('live', 0)");
+    await sql.execute(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+      INSERT INTO located (pack, at, oid, type, size, len) SELECT 1, 12 + 10 * i, unhex(printf('%040x', i)), 'blob', 1, 10 FROM n`);
+
+    const gc = await collectGarbage(sql, silent);
+
+    assert.deepEqual([gc.reachable, gc.deleted, (await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located")).map((r) => r.n)], [0, 200_000, [0]]);
+  });
+
+  it("a live pack is preferred to a dead one however far the pack sequence has run", async () => {
+    const sql = memorySql();
+    const oid = "1".repeat(40);
+    const farPack = 2 ** 32 + 2;
+
+    await newRepo(sql);
+    await sql.execute("INSERT INTO packs(id, state, bytes) VALUES (1, 'dead', 0), (?, 'live', 0)", farPack);
+
+    for (const id of [1, farPack]) await sql.execute("INSERT INTO located(pack, at, oid, type, size, len) VALUES (?, 12, unhex(?), 'blob', 3, 10)", id, oid);
+
+    assert.deepEqual((await dbOf(sql).lookUpForCheck([oid])).map((r) => r.packed?.pack), [farPack]);
+  });
+});

@@ -8,6 +8,7 @@ import { hashObject } from "../src/format/addon.js";
 import { ingestPack } from "../src/format/ingest.js";
 import { encodeCommit, encodeTree, parseCommit, rawEntries } from "../src/format/objects.js";
 import type { PackEntry, StoredDelta, StoredObject } from "../src/format/pack.js";
+import { type NewEntry, entryHead } from "../src/packs.js";
 import { packStream } from "../src/format/pack-write.js";
 import { pkt, sideband } from "../src/format/requests.js";
 import { LimitError } from "../src/errors.js";
@@ -140,18 +141,31 @@ interface Ingested {
   lookups: string[];
 }
 
-async function ingest(pack: Buffer, outside = new Map<string, GitObject>()): Promise<Ingested> {
+async function ingest(source: Git, pack: Buffer, outside = new Map<string, GitObject>()): Promise<Ingested> {
   const got: Ingested = { objects: new Map(), deltas: new Map(), lookups: [] };
+  const entries: NewEntry[] = [];
 
   await ingestPack(pack, async (oid) => {
     got.lookups.push(oid);
 
     return outside.get(oid) ?? null;
-  }, async (o, delta) => {
-    got.objects.set(o.oid, o);
-
-    if (delta) got.deltas.set(o.oid, delta);
+  }, async (o) => {
+    entries.push(o);
   }, { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf());
+
+  const at = new Map(entries.map((e) => [e.at, e.oid]));
+  const known = source.objects();
+
+  for (const e of entries) {
+    const entry = pack.subarray(e.at, e.at + e.len);
+    const head = entryHead(entry);
+    const base = e.baseAt === null ? e.base : at.get(e.baseAt);
+    const data = known.get(e.oid)?.data ?? assert.fail(`${e.oid} is not in the pack`);
+
+    got.objects.set(e.oid, { oid: e.oid, type: e.type, size: e.size, z: base ? deflateSync(data) : entry.subarray(head.payload) });
+
+    if (base) got.deltas.set(e.oid, { base, size: head.size, z: entry.subarray(head.payload) });
+  }
 
   return got;
 }
@@ -197,15 +211,15 @@ describe("reading packs git made", () => {
   };
 
   it("reads a pack of whole objects", async () => {
-    const got = await ingest(git.pack(["main", "v1"], "--window=0"));
+    const got = await ingest(git, git.pack(["main", "v1"], "--window=0"));
 
     assertAllObjects(got, objects);
     assert.equal(got.deltas.size, 0);
   });
 
-  it("reads ofs-deltas and keeps each delta with its base", async () => {
+  it("reads ofs-deltas and names each delta's base", async () => {
     const pack = git.pack(["main", "v1"], "--delta-base-offset");
-    const got = await ingest(pack);
+    const got = await ingest(git, pack);
 
     assertAllObjects(got, objects);
     assert.equal(got.deltas.size, deltasIn(pack));
@@ -215,7 +229,7 @@ describe("reading packs git made", () => {
   });
 
   it("resolves ref-deltas from the same pack without looking them up", async () => {
-    const got = await ingest(git.pack(["main", "v1"]));
+    const got = await ingest(git, git.pack(["main", "v1"]));
 
     assertAllObjects(got, objects);
     assert.ok(got.deltas.size >= 4);
@@ -224,7 +238,7 @@ describe("reading packs git made", () => {
 
   it("reads a thin pack, finding bases outside it", async () => {
     const pack = git.pack(["main", "^main~1"], "--thin");
-    const got = await ingest(pack, objects);
+    const got = await ingest(git, pack, objects);
 
     assert.ok(got.lookups.length > 0, "the thin pack names a base it doesn't hold");
     assert.ok(got.deltas.size > 0);
@@ -233,20 +247,20 @@ describe("reading packs git made", () => {
   });
 
   it("refuses a thin pack whose bases it can't find", async () => {
-    await assert.rejects(ingest(git.pack(["main", "^main~1"], "--thin")), /unresolvable delta/);
+    await assert.rejects(ingest(git, git.pack(["main", "^main~1"], "--thin")), /unresolvable delta/);
   });
 
   it("refuses a bad checksum, something that isn't a pack, and a pack version git doesn't write", async () => {
     const pack = git.pack(["main"]);
 
     pack.writeUInt8(pack.readUInt8(40) ^ 1, 40);
-    await assert.rejects(ingest(pack), /checksum/);
-    await assert.rejects(ingest(Buffer.from("not a pack at all, not at all, no")), /not a packfile/);
+    await assert.rejects(ingest(git, pack), /checksum/);
+    await assert.rejects(ingest(git, Buffer.from("not a pack at all, not at all, no")), /not a packfile/);
 
     const future = git.pack(["main"]);
 
     future.writeUInt32BE(4, 4);
-    await assert.rejects(ingest(future), /pack version 4 is not supported/);
+    await assert.rejects(ingest(git, future), /pack version 4 is not supported/);
   });
 
   it("checks the limits before handing over any object", async () => {
@@ -397,7 +411,7 @@ describe("writing packs git accepts", () => {
   before(async () => {
     git = historyWithDeltas();
     tip = git.run("rev-parse", "main");
-    got = await ingest(git.pack(["main"], "--delta-base-offset"));
+    got = await ingest(git, git.pack(["main"], "--delta-base-offset"));
   });
 
   after(() => git.remove());
@@ -423,8 +437,8 @@ describe("writing packs git accepts", () => {
   });
 
   it("writes a thin pack that git completes from what it has", async () => {
-    const base = await ingest(git.pack(["main~1"]));
-    const thin = await ingest(git.pack(["main", "^main~1"], "--thin"), git.objects());
+    const base = await ingest(git, git.pack(["main~1"]));
+    const thin = await ingest(git, git.pack(["main", "^main~1"], "--thin"), git.objects());
     const entries = entriesBasesFirst(thin, true);
     const pack = await collect(entries.length, entries, true);
     const other = new Git();
@@ -454,7 +468,7 @@ describe("deltas", () => {
 
     try {
       const objects = git.objects();
-      const got = await ingest(git.pack(["main"], "--delta-base-offset"));
+      const got = await ingest(git, git.pack(["main"], "--delta-base-offset"));
 
       for (const [oid, o] of got.objects) assert.equal(o.size, objects.get(oid)?.data.length);
     } finally {

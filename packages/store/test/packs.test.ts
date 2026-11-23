@@ -32,9 +32,9 @@ describe("a pushed pack's bounds", () => {
     assert.equal(r.handed, 0);
   });
 
-  it("5 delta bases of 30 MiB, each waiting for a delta at the end, are refused at 128 MiB held", async () => {
+  it("9 delta bases of 30 MiB, each waiting for a delta at the end, are refused at 256 MiB held", async () => {
     const base = Buffer.alloc(30 << 20);
-    const entries = Array.from({ length: 5 }, () => blobEntry(base));
+    const entries = Array.from({ length: 9 }, () => blobEntry(base));
     const starts: number[] = [];
     let at = 12;
 
@@ -56,7 +56,7 @@ describe("a pushed pack's bounds", () => {
 
     const r = await ingest(pack(entries));
 
-    assert.ok(r.error instanceof LimitError && /over 128 MiB held at once/.test(r.error.message), String(r.error));
+    assert.ok(r.error instanceof LimitError && /over 256 MiB held at once/.test(r.error.message), String(r.error));
   });
 
   it("8,000 ref-deltas in a chain, sent last first, each resolve once, right after their base: linear work", async () => {

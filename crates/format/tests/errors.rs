@@ -234,17 +234,14 @@ fn ingest_errors() -> Vec<(IngestError, &'static str)> {
 
     [
         IngestError::Read(ReadError::NotAPack),
-        IngestError::Deflate {
-            id,
-            error: ZlibError::Deflate,
-        },
+        IngestError::Duplicate(id),
         IngestError::OutOfMemory { size: 1, id },
     ]
     .into_iter()
     .filter_map(|e| {
         let code = match e {
             IngestError::Read(_) => return None,
-            IngestError::Deflate { .. } => "ingest.deflate",
+            IngestError::Duplicate(_) => "ingest.duplicate",
             IngestError::OutOfMemory { .. } => "ingest.out_of_memory",
         };
 
@@ -533,16 +530,6 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
         Some(&DeltaError::ReservedOp)
     );
 
-    let deflate = IngestError::Deflate {
-        id: ObjectId::ZERO,
-        error: ZlibError::Deflate,
-    };
-
-    assert_eq!(
-        deflate.source().and_then(|s| s.downcast_ref::<ZlibError>()),
-        Some(&ZlibError::Deflate)
-    );
-
     let wrappers = ["pack.zlib", "pack.delta"];
     let reads = read_errors().into_iter();
 
@@ -551,11 +538,7 @@ fn a_wrapper_returns_the_error_it_wraps_as_its_source_and_no_other_error_has_one
     assert_no_source(object_errors());
     assert_no_source(zlib_errors());
     assert_no_source(reads.filter(|(_, code)| !wrappers.contains(code)));
-    assert_no_source(
-        ingest_errors()
-            .into_iter()
-            .filter(|(_, code)| *code != "ingest.deflate"),
-    );
+    assert_no_source(ingest_errors());
     assert_no_source(fsck_errors());
     assert_no_source(request_errors());
     assert_no_source(walk_errors().into_iter().filter(|(_, code)| {
@@ -719,7 +702,6 @@ fn every_error_answers_a_binding_with_its_code_its_cause_and_whether_it_is_a_lim
     let causes = [
         ("pack.zlib", "zlib.corrupt"),
         ("pack.delta", "delta.reserved_op"),
-        ("ingest.deflate", "zlib.deflate"),
         ("walk.bad_commit", "object.bad_commit"),
         ("walk.bad_tree", "object.truncated_tree"),
         ("walk.unchecked", "fsck.out_of_memory"),
@@ -820,7 +802,6 @@ fn every_error_says_whose_fault_it_is_as_written_here_and_a_limit_exactly_when_i
         "pack.unasked_base",
         "pack.wrong_base",
         "pack.other_pack",
-        "ingest.deflate",
         "ingest.out_of_memory",
         "fsck.out_of_memory",
         "fsck.invariant",

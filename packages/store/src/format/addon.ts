@@ -59,6 +59,16 @@ export function tagTarget(z: Uint8Array, cut: boolean): string | null | "more" {
   }
 }
 
+export function applyDelta(base: Uint8Array, delta: Uint8Array, maxBytes: number): Buffer {
+  try {
+    return asBuffer(rustCall(() => addon.applyDelta(base, delta, maxBytes)));
+  } catch (e) {
+    if (e instanceof InputError || e instanceof LimitError) throw new Error(`a stored delta cannot be applied: ${e.message}`, { cause: e });
+
+    throw e;
+  }
+}
+
 export function isDotGit(name: Buffer): boolean {
   return rustCall(() => addon.isDotGit(name));
 }
