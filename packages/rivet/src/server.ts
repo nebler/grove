@@ -20,7 +20,7 @@ try {
 
   registry = createRegistry(process.env.GROVE_REQUEST_MEMORY_MIB, limits);
 
-  const line = testLimitsLine(limits);
+  const line = testLimitsLine(process.env);
 
   if (line) console.log(line);
 } catch (e) {

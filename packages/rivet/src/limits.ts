@@ -16,7 +16,7 @@ export function limitsFrom(env: NodeJS.ProcessEnv): Limits {
 
     if (text === undefined || text.trim() === "") continue;
 
-    const value = Number(text);
+    const value = /^\s*[0-9]+\s*$/.test(text) ? Number(text) : Number.NaN;
 
     if (!Number.isSafeInteger(value) || value <= 0) throw new ConfigError(`${name} must be a positive whole number, got ${JSON.stringify(text)}`);
 
@@ -26,8 +26,8 @@ export function limitsFrom(env: NodeJS.ProcessEnv): Limits {
   return limits;
 }
 
-export function testLimitsLine(limits: Limits): string | null {
-  const set = TEST_LIMITS.filter(([, key]) => limits[key] !== LIMITS[key]);
+export function testLimitsLine(env: NodeJS.ProcessEnv): string | null {
+  const set = TEST_LIMITS.flatMap(([name]) => (env[name]?.trim() ? [`${name}=${env[name]?.trim()}`] : []));
 
-  return set.length === 0 ? null : `grove: test limits in effect: ${set.map(([name, key]) => `${name}=${limits[key]}`).join(" ")}`;
+  return set.length === 0 ? null : `grove: test limits in effect: ${set.join(" ")}`;
 }

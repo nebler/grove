@@ -426,18 +426,28 @@ describe("test-only limits read at start", () => {
   const CLOUDFLARE = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
   const RAISED = { GROVE_TEST_MAX_PUSH_BYTES: "134217728", GROVE_TEST_MAX_OBJECTS: "250000", GROVE_TEST_MAX_INFLATED_BYTES: "8589934592" };
 
-  it("are Cloudflare's unless a GROVE_TEST_MAX_* variable is set, and the start line names each one set", () => {
+  it("are Cloudflare's unless a GROVE_TEST_MAX_* variable is set, a blank one counting as unset, and the start line names each one set", () => {
     assert.deepEqual(limitsFrom({}), CLOUDFLARE);
-    assert.equal(testLimitsLine(limitsFrom({ GROVE_TEST_MAX_OBJECTS: " " })), null);
+    assert.deepEqual(limitsFrom({ GROVE_TEST_MAX_OBJECTS: " " }), CLOUDFLARE);
+    assert.equal(testLimitsLine({ GROVE_TEST_MAX_OBJECTS: " " }), null);
     assert.deepEqual(limitsFrom(RAISED), { ...CLOUDFLARE, maxPushBytes: 128 << 20, maxObjects: 250_000, maxPushInflatedBytes: 8 * 2 ** 30 });
+    assert.deepEqual(limitsFrom({ GROVE_TEST_MAX_OBJECTS: "10" }), { ...CLOUDFLARE, maxObjects: 10 });
     assert.equal(
-      testLimitsLine(limitsFrom(RAISED)),
+      testLimitsLine(RAISED),
       "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592",
     );
+    assert.equal(testLimitsLine({ GROVE_TEST_MAX_OBJECTS: "50000" }), "grove: test limits in effect: GROVE_TEST_MAX_OBJECTS=50000");
 
-    for (const bad of ["0", "-1", "1.5", "64MiB", "Infinity", "1e308"]) {
+    for (const bad of ["0", "-1", "1.5", "64MiB", "Infinity", "1e308", "1e3", "0x10", "99999999999999999"]) {
       assert.throws(() => limitsFrom({ GROVE_TEST_MAX_OBJECTS: bad }), ConfigError, bad);
     }
+  });
+
+  it("reserve what Cloudflare's limits reserve unless set, and more for workerd's: a push 293,061,248 bytes or 320,261,248", () => {
+    const reserved = (env: NodeJS.ProcessEnv) => (["push", "unbundle", "commit", "clone"] as const).map((k) => worstCase(k, limitsFrom(env)));
+
+    assert.deepEqual(reserved({}), [293_061_248, 360_170_112, 134_217_728, 645_382_784]);
+    assert.deepEqual(reserved(RAISED), [320_261_248, 588_696_704, 201_326_592, 873_909_376]);
   });
 
   it("reach the repository a request opens", async () => {
