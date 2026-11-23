@@ -1,6 +1,7 @@
 packages:
   - packages/*
   - crates/format-napi
+  - demo/workspace
 
 # esbuild (for tsx) and cbor-extract (RivetKit) build at install, as npm let them.
 onlyBuiltDependencies:
