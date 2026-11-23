@@ -7,6 +7,59 @@ What grove costs next to plain git on the same machine, and where grove's time g
 > carried both the former TypeScript format layer and the Rust core (`crates/format`) behind a
 > mode flag. Only the Rust format layer remains; these numbers are kept as history.
 
+## Step 3 of the storage redesign: the streamed push (2026-11-23, this Mac only)
+
+A push is now read as it arrives (`docs/design.md`, "Push"). Measured on this Mac (Apple M4 Pro,
+Node 24.22, git 2.50.1, the release addon, a `node:sqlite` file in a temp directory), not on the
+server: nothing here ran there. The packs are what git pushes for `main` of expressjs/express
+(32,576 objects, 9.5 MiB) and of cloudflare/workerd (132,655 objects, 68.5 MiB, past the push
+meter's 1 GiB, so pushed with a larger meter and no other limit raised), fed 64 KiB at a time.
+
+**The base cache.** `pnpm --filter grove-format-napi bench:ingest` (the core alone, read-backs
+answered from memory):
+
+| cache | express: time, entries read back | workerd: time, entries read back |
+|---|---|---|
+| 8 MiB | 379 ms, 2,640 (0.8 MiB) | 3,174 ms, 7,657 (13.7 MiB) |
+| 16 MiB | 371 ms, 2,599 (0.7 MiB) | 3,117 ms, 6,711 (7.6 MiB) |
+| 32 MiB | 375 ms, 2,547 (0.6 MiB) | 3,082 ms, 6,297 (4.2 MiB) |
+| 64 MiB | 364 ms, 2,388 (0.6 MiB) | 3,067 ms, 6,153 (2.8 MiB) |
+| 256 MiB | 357 ms, 0 (peak 162 MiB) | 3,108 ms, 5,905 (1.6 MiB) |
+| none | 361 ms, 0 (peak 162 MiB) | 3,354 ms, 0 (peak 2,468 MiB) |
+
+In the order git writes a pack, a delta's base is usually an older object of a chain other objects
+have passed since, so a cache of recently used objects catches few more of them as it grows: 256 MiB
+still reads back 94% of what 32 MiB does. Through the store (`pnpm --filter grove-store bench:push`),
+most read-backs are of bytes still in the 8 MiB write batch: storing workerd at 8, 16, 32 and 64 MiB
+sliced 3,387, 3,173, 3,146 and 3,141 chunks (with the check's slices, at 16 MiB of kept bodies), and
+the push took 7.8, 7.7, 7.6 and 7.6 s. Express's peak RSS grew 100, 124 and 145 MiB at 8, 16 and 32
+MiB, its time 893 to 898 ms at each. With no cache at all, workerd's chains are read back again and
+again until the push passes 8 GiB of inflated bytes and is refused. The cache is 16 MiB.
+
+**The push, against main (`bcef442`, the same method)**, fresh process each run:
+
+| | main | step 3 |
+|---|---|---|
+| express: push | 892–894 ms | 902–910 ms |
+| express: storing (log) | 638–673 ms | 670–697 ms |
+| express: read back from SQLite while storing | | 525 entries |
+| express: heap + external + array buffers, peak over the start | 61 MiB | 60 MiB |
+| express: peak RSS of the process | 259 MiB | 278 MiB |
+| workerd: push | 7,325–7,351 ms | 7,117–7,165 ms |
+| workerd: storing (log) | 5,097–5,118 ms | 4,912–4,957 ms |
+| workerd: the check (log) | 2,160–2,203 ms | 2,205–2,208 ms |
+| workerd: read back from SQLite while storing | | 3,049 entries |
+| workerd: heap + external + array buffers, peak over the start | 291 MiB | 145 MiB |
+| workerd: peak RSS of the process | 932–950 MiB | 839–861 MiB |
+
+The addon reports what it holds to V8, so "external" includes the stream's index and cache. Both
+measuring scripts hold the pack and the body they send (twice workerd's 68.5 MiB) for the whole run,
+which the RSS includes. The bodies kept for the check decide workerd's check: at 16 MiB of them it
+took 2.73–2.81 s and the push 7.6 s, at 32 MiB 2.59 s, at 64 MiB 2.2 s, so they stay at 64 MiB.
+Express's RSS is higher than main's though its counted memory is not: the cache churns through
+express's 158 MiB of inflated objects in small allocations, and RSS followed the cache's size
+above. What a server's push costs in time and in RSS through Rivet was not measured.
+
 ## The store as an agent's workspace (2026-11-22, `cdf61fd`)
 
 `pnpm --filter grove-store bench:workspace` (`packages/store/scripts/workspace-bench.ts`), with the release addon: the store alone, with no git transport and no actor, on a `node:sqlite` file in a temp directory through the example's adapter (`examples/workspace/sqlite.ts`, rollback-journal mode).
