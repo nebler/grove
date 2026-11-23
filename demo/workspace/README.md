@@ -31,7 +31,7 @@ It needs Node 22.13 or later, pnpm, and Rust to build grove's addon. No containe
    449b017 Start wordfreq: a README and a package
    ```
 
-Every action (fork, continue, keep) names the session version the page last saw, as a commit names `expect`. The server runs one action at a time per session; an action sent against an older version is refused, and the page shows the refusal and refreshes; the same action sent twice, from a double click or a second tab, gets the first one's answer instead of running again.
+Every action (fork, continue, keep) names what the page last saw, as a commit names `expect`: this run of the server (its namespace), the session's repository, the session's version, and for a fork the commit to fork at. The server runs actions and reads of the session one at a time, so a version always comes with the view it describes. An action that names anything else than what is current is refused, and the page shows the refusal and refreshes; the same action sent twice, from a double click or a second tab, gets the first one's answer instead of running again. If the agent committed between the page's view and a fork, the forks start at the commit the page showed.
 
 ## What it shows about grove
 
@@ -43,7 +43,7 @@ A workspace per agent is an actor per agent, with its files and their history in
 
 ## The test
 
-`pnpm --dir demo/workspace test` starts the demo server with 1.1 s steps and drives it over HTTP, without a browser: the six commits, the files and diff of an older commit, a fork and a rewind sent at once, the same fork sent twice, keeping a fork while its agents run, a rewind sent against an earlier session, and the same rewind sent twice. After each, it checks that every repository the namespace holds is one the page lists (no actor stranded), that each timeline equals `git log` of a fresh clone, and that `git fsck --strict` passes on a clone of every repository. It takes about 30 s, then deletes the repositories it made and stops the server, which stops the engine; the empty namespace stays in `~/.rivetkit`. It is not part of the root `pnpm test`, since it starts RivetKit's engine and needs ports 6420, 8787 and 8791 free (stop the demo first) and git on the `PATH`.
+`pnpm --dir demo/workspace test` starts the demo server with 1.1 s steps and drives it over HTTP, without a browser: the six commits, the files and diff of an older commit, a fork and a rewind sent at once, the same fork sent twice, keeping a fork while its agents run, state read while a keep runs, a fork named at an older commit, actions naming another repository, another server run or an inexact version, a rewind sent against an earlier session, and the same rewind sent twice. After each, it checks that every repository the namespace holds is one the page lists (no actor stranded), that each timeline equals `git log` of a fresh clone, and that `git fsck --strict` passes on a clone of every repository. It takes about 40 to 50 s, then deletes the repositories it made and stops the server, which stops the engine; the empty namespace stays in `~/.rivetkit`. It is not part of the root `pnpm test`, since it starts RivetKit's engine and needs ports 6420, 8787 and 8791 free (stop the demo first) and git on the `PATH`.
 
 ## Good to know
 
