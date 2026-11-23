@@ -94,6 +94,19 @@ Source: `src/client/raw-utils.ts`, `prepareRetryableInit`, buffers streams. `src
 grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/store/src/git-http.ts) chooses to buffer the bounded push body.
 Can the client wrapper send a stream without first buffering it?
 
+## A statement costs 0.2 ms in the actor; a page it lacks costs the engine 4 ms
+
+On 64 MiB of 256 KiB rows (medians of three runs), `SELECT 1` takes 0.23 ms against 0.01 ms on a plain SQLite file in the same process, and a random 300 B slice of a row just written 0.32 ms against 0.14, with no engine CPU. After a sleep that slice takes 4.0 ms, 3.3 ms of it engine CPU, against 0.14 ms reopened. No `RIVETKIT_SQLITE_OPT_*` setting changed the first; `VFS_PAGE_CACHE_MODE=off` makes the second 42 ms, and a 256 KiB row read in order 670 ms.
+```text
+$ node repros/08-small-reads.mjs
+no page: SELECT 1                    median   0.26 ms, p90   0.91 ms, all   157 ms; CPU node   181 ms, engine   180 ms
+just written, 300 B, random          median   0.30 ms, p90   0.48 ms, all    72 ms; CPU node    93 ms, engine    10 ms
+after sleep, 300 B, random           median   4.08 ms, p90   6.82 ms, all   771 ms; CPU node   272 ms, engine   680 ms
+```
+Source (tag v3.1.1, whose TypeScript is the npm package's): `engine/packages/sqlite-embedded/src/vfs/transport.rs`, `resolve_pages`, blocks SQLite's read on one `get_pages` to the engine for the pages the process lacks; `optimization_flags.rs` reads the seven settings, and `PAGE_RANGE_CONCURRENCY` is used nowhere else. The docs' tuning page names three settings 3.1.1 does not read. `c.db` has `execute` and `transaction`, no batch (`src/common/database/mod.ts`).
+grove's [PackWriter](../packages/store/src/packs.ts) keeps 16 MiB of a push's blocks, because each read-back that reaches SQLite costs about 0.6 ms: without them a push of workerd's size stores 2.1 s slower, engine CPU unchanged ([measurement](perf.md#what-the-writers-blocks-save-on-rivet-2026-11-23-06a76f0)).
+What does a statement spend 0.2 ms on in the actor's process, and can an actor run several reads in one crossing?
+
 ## Other observations
 
 Observed once, not reproduced in `repros/`. Dynamic Apps observations concern 0.3.2.
