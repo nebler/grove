@@ -47,6 +47,7 @@ Rivet costs far more than on this Mac. Counting the queries a push sends while s
 | a window of the last 32 MiB | 0 | 2,817, 4,846 ms |
 | a window of the last 64 MiB | 0 | 0, 4,696 ms |
 | 16 MiB of blocks last written or read, 4 rows a query (chosen) | 0 | 2, 4,620–4,697 ms |
+| the same, 56 blocks and the query's text in the 16 MiB, rows charged first | 0 | 3, 3,087–3,205 ms (the row above, rerun in that session: 2, 3,062–3,065 ms) |
 
 Express's pack is 9.5 MiB, so any window holds nearly all of it. Workerd's read-backs are of bases
 the stream's cache let go, and the cache already holds the ones it used last, so they reach far back
@@ -56,7 +57,7 @@ MiB window fell in 8 of the pack's rows. So the writer keeps one set of 16 MiB o
 those it is writing and the rows read-backs fetched, and drops the one used longest ago that is
 already stored. That is the 2 × 8 MiB the reservation counted for the batch and its copy before, so
 the reservation is unchanged. Ordering or batching read-backs so one query serves many would need
-the stream to ask for several at once; with 2 left, it isn't worth it.
+the stream to ask for several at once; with 3 left, it isn't worth it.
 
 **The push, against main (`bcef442`, the same method)**, fresh process each run:
 
@@ -70,7 +71,7 @@ the stream to ask for several at once; with 2 left, it isn't worth it.
 | workerd: push | 7,325–7,351 ms | 6,776–6,849 ms |
 | workerd: storing (log) | 5,097–5,118 ms | 4,620–4,697 ms |
 | workerd: the check (log) | 2,160–2,203 ms | 2,143 ms |
-| workerd: read back from SQLite while storing | | 2 queries |
+| workerd: read back from SQLite while storing | | 3 queries |
 | workerd: heap + external + array buffers, peak over the start | 291 MiB | 145–146 MiB |
 | workerd: peak RSS of the process | 932–950 MiB | 842 MiB |
 

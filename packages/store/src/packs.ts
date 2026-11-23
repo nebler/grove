@@ -66,7 +66,7 @@ export class PackCache {
   readonly objects = new Lru(OBJECT_CACHE_BYTES);
 }
 
-const HELD_BLOCKS = PUSH_HELD_BYTES / CHUNK_BYTES;
+const HELD_BLOCKS = PUSH_HELD_BYTES / CHUNK_BYTES - 2 * READ_BACK_ROWS;
 
 export class PackWriter {
   readonly #d: Db;
@@ -172,22 +172,37 @@ export class PackWriter {
   }
 
   async #stored(seq: number, last: number): Promise<Buffer> {
-    if (last >= this.#rows) throw new Error(`block ${seq} of a pack is neither held nor stored`);
+    if (seq >= this.#rows) throw new Error(`block ${seq} of a pack is neither held nor stored`);
 
-    const rows = await this.#d.packRows(await this.pack(), seq, Math.min(this.#rows - 1, Math.max(last, seq + READ_BACK_ROWS - 1)));
+    let to = seq;
+
+    while (to + 1 < this.#rows && to + 1 <= Math.max(last, seq + READ_BACK_ROWS - 1) && !this.#blocks.has(to + 1)) to++;
+
+    const needed = Math.min(to, last) - seq + 1;
+    const room = Math.floor(this.#d.meter.left("bytes") / CHUNK_BYTES);
+
+    to = seq + Math.max(needed, Math.min(room, to - seq + 1)) - 1;
+    this.#d.meter.charge("bytes", (to - seq + 1) * CHUNK_BYTES);
+
+    const rows = await this.#d.packRows(await this.pack(), seq, to);
+
+    if (rows.length !== to - seq + 1) throw new Error(`pack ${this.#id} lacks rows between ${seq} and ${to}`);
 
     for (const row of rows) {
-      if (this.#blocks.has(row.seq)) continue;
-
       const block = this.#evicted() ?? Buffer.allocUnsafe(CHUNK_BYTES);
 
-      block.set(row.bytes);
+      if (block.write(row.hex, "hex") !== CHUNK_BYTES) throw new Error(`row ${row.seq} of pack ${this.#id} is not a whole chunk`);
+
       this.#keep(row.seq, block);
     }
 
+    return this.#held(seq);
+  }
+
+  #held(seq: number): Buffer {
     const block = this.#blocks.get(seq);
 
-    if (!block) throw new Error(`block ${seq} of pack ${this.#id} is not stored`);
+    if (!block) throw new Error(`block ${seq} of pack ${this.#id} is not held`);
 
     return block;
   }
@@ -197,19 +212,11 @@ export class PackWriter {
 
     while (this.#rows < rows) {
       const seqs = Array.from({ length: Math.min(CHUNK_WRITE_ROWS, rows - this.#rows) }, (_, i) => this.#rows + i);
-      const params = seqs.flatMap((seq) => [id, seq, this.#written(seq).subarray(0, Math.min(CHUNK_BYTES, this.#length - seq * CHUNK_BYTES))]);
+      const params = seqs.flatMap((seq) => [id, seq, this.#held(seq).subarray(0, Math.min(CHUNK_BYTES, this.#length - seq * CHUNK_BYTES))]);
 
       await this.#d.transaction((tx) => tx.run(`INSERT INTO pack_chunks (pack, seq, z) VALUES ${seqs.map(() => "(?, ?, ?)").join(",")}`, ...params));
       this.#rows += seqs.length;
     }
-  }
-
-  #written(seq: number): Buffer {
-    const block = this.#blocks.get(seq);
-
-    if (!block) throw new Error(`block ${seq} of a pack left before it was stored`);
-
-    return block;
   }
 }
 
@@ -446,10 +453,8 @@ export class PackReader {
     return joined(e, piecesOf(e).map((p, i) => parts[i]?.subarray(p.from, p.to) ?? lost(e)));
   }
 
-  async rows(pack: number, first: number, last: number): Promise<{ seq: number; bytes: Buffer }[]> {
-    const rows = await this.#sql.execute<{ seq: number; hex: string }>("SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, last);
-
-    return rows.map((r) => ({ seq: r.seq, bytes: Buffer.from(r.hex, "hex") }));
+  rows(pack: number, first: number, last: number): Promise<{ seq: number; hex: string }[]> {
+    return this.#sql.execute<{ seq: number; hex: string }>("SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, last);
   }
 
   async *bytesBetween(pack: number, from: number, to: number): AsyncGenerator<Buffer> {

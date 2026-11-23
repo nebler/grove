@@ -104,7 +104,7 @@ describe("a push's body between the socket and the stream", () => {
     assert.deepEqual(Buffer.from(stored?.hex ?? "", "hex"), Buffer.alloc(100_000, 1));
   });
 
-  it("answers read-backs from the 16 MiB of blocks it holds, the newest written or read, and fetches an older block's row once", async () => {
+  it("answers read-backs from the 14 MiB of blocks it holds, the newest written or read, and fetches an older block's row once", async () => {
     const sql = memorySql();
 
     await new Repository(sql).init({ defaultBranch: "main" });
@@ -125,7 +125,7 @@ describe("a push's body between the socket and the stream", () => {
 
     for (let at = 0; at < written.length; at += 65536) await writer.append(written.subarray(at, at + 65536));
 
-    const reads = [[(33 << 20) - (4 << 20), 4 << 20], [(17 << 20) + 5, 1000], [100, 1 << 20], [200, 300 << 10], [(1 << 20) - 7, 7]];
+    const reads = [[(33 << 20) - (3 << 20), 3 << 20], [(20 << 20) + 5, 1000], [100, 1 << 20], [200, 300 << 10], [(1 << 20) - 7, 7]];
     const seen: [boolean, number][] = [];
 
     for (const [at = 0, len = 0] of reads) seen.push([(await writer.read(at, len)).equals(written.subarray(at, at + len)), queries]);

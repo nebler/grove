@@ -205,7 +205,7 @@ export class Db {
     return this.#body(oid, "stored", true);
   }
 
-  packRows(pack: number, first: number, last: number): Promise<{ seq: number; bytes: Buffer }[]> {
+  packRows(pack: number, first: number, last: number): Promise<{ seq: number; hex: string }[]> {
     return this.#packs.rows(pack, first, last);
   }
 
