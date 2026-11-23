@@ -15,11 +15,14 @@ esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/bench-lib.sh"
 
+running() { [ -f "$W/repos" ]; }
 session() {
   local name=$1 d=$W/s-$1 c s url
+  running || return 0
   url=$(url_of "$NS" "$name"); as_repo "$NS" "$name"
   if ! { git init -q -b main "$d" && cd "$d"; }; then echo "$name init" >> "$W/failed"; return; fi
   for c in $(seq 1 "$COMMITS"); do
+    running || return 0
     head -c $((RANDOM % 4000 + 500)) /dev/urandom | base64 > "file$((c % 6)).txt"
     git add -A && git commit -qm "step $c"
     s=$(now)
@@ -35,10 +38,14 @@ session() {
 
 fork_push() {
   local s; s=$(now)
+  running || return 0
   as_repo "$NS" "$1"
   if limited git -C "$W/base" push -q "$(url_of "$NS" "$1")" HEAD:main 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/fpush"; else echo "$1 fork-push" >> "$W/failed"; fi
 }
 
+case $1 in
+  _session|_fork_push) trap 'exit 130' INT; trap 'exit 143' TERM ;;
+esac
 case $1 in
   _session) session "$2"; exit 0 ;;
   _fork_push) fork_push "$2"; exit 0 ;;
@@ -78,7 +85,7 @@ made() {
 created_names() { awk -v ns="$NS" -v k="$1" '$1 == ns && $4 == k { print $2 }' "$W/repos"; }
 figure() { [ "$2" != "-" ] && [ -n "$2" ] || problem "missing: $1"; row "$1" "$3"; }
 
-{ echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"; } > "$OUT/notes.txt"
+{ echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"; echo "namespace: $NS"; } > "$OUT/notes.txt"
 printf '| %s | %s |\n|---|---|\n' "$MODE" "measured" > "$OUT/table.md"
 note "start: $(state)"
 

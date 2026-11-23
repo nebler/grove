@@ -65,7 +65,7 @@ start_work() {
   trap 'exit 143' TERM
 }
 own_repo() { echo "$1 $2 $3 ${4:-repo}" >> "$W/repos"; }
-own_created() { awk -v ns="$1" -v kind="${2:-repo}" '$2 != "-" { print ns, $1, $2, kind; fflush() }' >> "$W/repos"; }
+own_created() { awk -v ns="$1" -v kind="${2:-repo}" '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print ns, $1, $2, kind; fflush() }' >> "$W/repos"; }
 own_container() { echo "$1" >> "$W/containers"; }
 own_image() { echo "$1" >> "$W/images"; }
 token_of() { awk -v ns="$1" -v n="$2" '$1 == ns && $2 == n { print $3; exit }' "$W/repos"; }
@@ -112,11 +112,19 @@ sampler_stop() {
   mv "$W/samplers.left" "$W/samplers"
 }
 
+frozen_tree() {
+  local c
+  kill -STOP "$1" 2>/dev/null || return 0
+  for c in $(pgrep -P "$1"); do frozen_tree "$c"; done
+  echo "$1"
+}
 finish() {
   local status=$? c m p left
   trap - EXIT INT TERM
   while read -r c m p; do "$CLI" exec "$c" rm -f "$m" >/dev/null 2>&1; kill "$p" 2>/dev/null; done < "$W/samplers"
-  for p in $(jobs -p); do kill "$p" 2>/dev/null; done
+  for p in $(jobs -p); do
+    for c in $(frozen_tree "$p"); do kill "$c" 2>/dev/null; kill -CONT "$c" 2>/dev/null; done
+  done
   wait 2>/dev/null
   if [ -s "$W/repos" ]; then
     left=$(delete_owned)

@@ -16,6 +16,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/bench-lib.sh"
 
 if [ "${1:-}" = _push ]; then
+  trap 'exit 130' INT; trap 'exit 143' TERM
+  [ -f "$W/repos" ] || exit 0
   s=$(now); as_repo "$NS" "$2"
   if limited git -C "$W/small" push -q "$(url_of "$NS" "$2")" main:refs/heads/main 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/pms"; else echo "$2 push" >> "$W/failed"; fi
   exit 0

@@ -335,7 +335,7 @@ case $MODE in
     fresh_namespace "$NS" || exit 2
     : > "$OUT/status.txt"
     { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"
-      echo "grove: $C ($CLI) on 127.0.0.1:$P; repository: $SRC ($BRANCH at $(git -C "$SRC" rev-parse --short "$BRANCH"), $(git -C "$SRC" rev-list --count "$BRANCH") commits)"
+      echo "grove: $C ($CLI) on 127.0.0.1:$P, namespace $NS; repository: $SRC ($BRANCH at $(git -C "$SRC" rev-parse --short "$BRANCH"), $(git -C "$SRC" rev-list --count "$BRANCH") commits)"
       echo "runs: SERVERS='$SERVERS' RUNS=$RUNS BIG_RUNS=$BIG_RUNS SLEEP_RUNS=$SLEEP_RUNS CONC=$CONC CONC_RUNS=$CONC_RUNS IDLE=$IDLE"
       echo "load at start: $(load)"; } | tee "$OUT/notes.txt"
     ( while :; do echo "$(date +%s) $(load)" >> "$OUT/load.txt"; sleep 10; done ) &

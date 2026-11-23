@@ -33,7 +33,7 @@ function plan(): Plan {
 
   const [prefix = "", first = "", count = "", atOnce = "", source] = rest;
   const [from = 0, n = 0, workers = 0] = counts([first, count, atOnce]);
-  const wellFormed = verb === "create" ? rest.length === 5 : verb === "fork" && rest.length === 6 && source !== "";
+  const wellFormed = verb === "create" ? rest.length === 4 : verb === "fork" && rest.length === 5 && source !== "";
 
   if (!wellFormed || prefix === "" || !Number.isSafeInteger(from + n) || !(workers >= 1)) refuse();
 
@@ -50,7 +50,7 @@ if (ns === "") refuse();
 const { names, workers } = plan();
 const client = createClient<Registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 const handle = client.namespace.getOrCreate([ns]);
-const source = rest[5] ?? "";
+const source = rest[4] ?? "";
 let failed = 0;
 
 async function one(name: string): Promise<[string, string]> {
