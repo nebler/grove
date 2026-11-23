@@ -157,7 +157,7 @@ sampler_start() {
   local tries=0
   SAMPLER_C=$1; SAMPLER_FILE=$2; SAMPLER_MARK=/tmp/grove-bench-sampling-$RUN_ID-$RANDOM
   "$CLI" exec "$1" sh -c 'touch "$1" || exit 1; n=0; while [ -e "$1" ]; do
-    awk "/^anon / { print int(\$2 / 1048576); f = 1 } END { exit !f }" /sys/fs/cgroup/memory.stat || exit 1
+    awk "/^anon / { printf \"%.0f\\n\", int(\$2 / 1048576); f = 1 } END { exit !f }" /sys/fs/cgroup/memory.stat || exit 1
     sleep 0.1; n=$((n + 1)); [ $n -lt 36000 ] || exit 3; done' sampler "$SAMPLER_MARK" > "$2" &
   SAMPLER_PID=$!
   echo "$SAMPLER_C $SAMPLER_MARK $SAMPLER_PID" >> "$W/samplers"
@@ -211,11 +211,11 @@ finish() {
 }
 
 existing() { local d=$1 up; while [ ! -e "$d" ]; do up=$(dirname "$d") && [ "$up" != "$d" ] || return 1; d=$up; done; echo "$d"; }
-df_pair() { local v; v=$(printf '%s\n' "$1" | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print int($2 / 1024), int($4 / 1024) }'); [[ $v =~ ^[0-9]+\ [0-9]+$ ]] && echo "$v"; }
+df_pair() { local v; v=$(printf '%s\n' "$1" | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { printf "%.0f %.0f\n", int($2 / 1024), int($4 / 1024) }'); [[ $v =~ ^[0-9]+\ [0-9]+$ ]] && echo "$v"; }
 grove_disk() { local v; v=$(inside "$C" 'df -Pk /root/.rivetkit') || return 1; df_pair "$v"; }
 here_disk() { local v; v=$(df -Pk "$(existing "$1")") || return 1; df_pair "$v"; }
 here_free() { local v; v=$(here_disk "$1") || return 1; echo "${v#* }"; }
-mem_available() { local v; v=$(inside "$C" 'cat /proc/meminfo') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "MemAvailable:" { print int($2 / 1024) }')"; }
+mem_available() { local v; v=$(inside "$C" 'cat /proc/meminfo') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "MemAvailable:" { printf "%.0f\n", int($2 / 1024) }')"; }
 mem_max() {
   local v; v=$(inside "$C" 'cat /sys/fs/cgroup/memory.max') || return 1
   if [ "$v" = max ]; then echo max; else num "$v" >/dev/null && echo $(( v / 1048576 )); fi
@@ -223,9 +223,9 @@ mem_max() {
 sizes() {
   local dir=$1 branch=$2 objects listing pack tree
   objects=$(git -C "$dir" count-objects -v) || return 1
-  pack=$(printf '%s\n' "$objects" | awk '$1 == "size:" || $1 == "size-pack:" { k += $2; n++ } END { if (n == 2) print int(k / 1024) + 1 }')
+  pack=$(printf '%s\n' "$objects" | awk '$1 == "size:" || $1 == "size-pack:" { k += $2; n++ } END { if (n == 2) printf "%.0f\n", int(k / 1024) + 1 }')
   listing=$(git -C "$dir" ls-tree -r -l "$branch") || return 1
-  tree=$(printf '%s\n' "$listing" | awk '$4 ~ /^[0-9]+$/ { b += $4 } END { print int(b / 1048576) + 1 }')
+  tree=$(printf '%s\n' "$listing" | awk '$4 ~ /^[0-9]+$/ { b += $4 } END { printf "%.0f\n", int(b / 1048576) + 1 }')
   num "$pack" >/dev/null && num "$tree" >/dev/null && echo "$pack $tree"
 }
 export RUST_IMAGE=docker.io/library/rust:1.99.1-slim-bookworm RUST_IMAGE_MIB=796 NODE_IMAGE=docker.io/library/node:22-bookworm-slim NODE_IMAGE_MIB=251 BUILT_MIB=146 INSTALLED_MIB=341 BUILD_PEAK_MIB=955 INSTALL_PEAK_MIB=1121
@@ -251,19 +251,19 @@ room() {
   [ -z "$problems" ] || { printf "not enough room:%b\n" "$problems" >&2; return 1; }
 }
 
-anon_mib() { local v; v=$(inside "$1" 'cat /sys/fs/cgroup/memory.stat') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "anon" { print int($2 / 1048576) }')"; }
-cpu_ms() { local v; v=$(inside "$1" 'cat /sys/fs/cgroup/cpu.stat') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "usage_usec" { print int($2 / 1000) }')"; }
+anon_mib() { local v; v=$(inside "$1" 'cat /sys/fs/cgroup/memory.stat') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "anon" { printf "%.0f\n", int($2 / 1048576) }')"; }
+cpu_ms() { local v; v=$(inside "$1" 'cat /sys/fs/cgroup/cpu.stat') || return 1; num "$(printf '%s\n' "$v" | awk '$1 == "usage_usec" { printf "%.0f\n", int($2 / 1000) }')"; }
 rss_of() {
   local v
   v=$(inside "$C" "for p in /proc/[0-9]*; do
     [ \"\${p#/proc/}\" = \"\$\$\" ] && continue
-    case \"\$(tr '\\0' ' ' < \$p/cmdline 2>/dev/null)\" in $1) awk '/^VmRSS/ { print int(\$2 / 1024) }' \$p/status; exit ;; esac
+    case \"\$(tr '\\0' ' ' < \$p/cmdline 2>/dev/null)\" in $1) awk '/^VmRSS/ { printf \"%.0f\\n\", int(\$2 / 1024) }' \$p/status; exit ;; esac
   done") || return 1
   num "$v"
 }
 grove_rss() { rss_of '*preflight*src/server.ts*'; }
 engine_rss() { rss_of '*rivet-engine*'; }
-data_kib() { local v; v=$(inside "$C" 'du -sb /root/.rivetkit') || return 1; num "$(printf '%s\n' "$v" | awk 'NR == 1 { print int($1 / 1024) }')"; }
+data_kib() { local v; v=$(inside "$C" 'du -sb /root/.rivetkit') || return 1; num "$(printf '%s\n' "$v" | awk 'NR == 1 { printf "%.0f\n", int($1 / 1024) }')"; }
 kib_now() { data_kib; }
 grown() { local v; [ -n "$1" ] && v=$(data_kib) && echo $(( v - $1 )); }
 delta() { num "$1" >/dev/null && num "$2" >/dev/null && echo $(( $2 - $1 )); }

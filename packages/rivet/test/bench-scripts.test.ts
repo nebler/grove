@@ -386,6 +386,24 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.deepEqual(["tracks . abc", "holds . abc", "serves url abc"].map(check), [1, 1, 1]);
   });
 
+  it("readings of 2^31 and more come out as whole digits, whichever awk the server has", () => {
+    const cli = join(dir, "big-readings");
+
+    writeFileSync(cli, `#!/bin/sh
+case "$*" in
+  *cpu.stat*) echo "usage_usec 3000000000123" ;;
+  *memory.stat*) echo "anon 2251799813685248" ;;
+  *"du -sb"*) echo "2251799813685248 /root/.rivetkit" ;;
+  *meminfo*) echo "MemAvailable: 2251799813685 kB" ;;
+esac
+`);
+    chmodSync(cli, 0o755);
+
+    const read = spawnSync("bash", ["-c", `. scripts/bench-lib.sh; CLI=${cli}; C=c; cpu_ms c; anon_mib c; data_kib; mem_available; df_pair "$(printf 'Filesystem 1024-blocks Used Available\\nfake 4398046511104 0 3298534883328 50%% /\\n')"`], { cwd: ROOT, encoding: "utf8" });
+
+    assert.equal(read.stdout, "3000000000\n2147483648\n2199023255552\n2199023255\n4294967296 3221225472\n");
+  });
+
   it("a clock that fails is a missing figure, never a time", async () => {
     const fakes = join(dir, "broken-perl");
 

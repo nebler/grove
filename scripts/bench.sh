@@ -127,7 +127,7 @@ precheck() {
   done
   d=$(here_disk "$GROVE_DIR") || { echo "not enough room to prepare the server: could not read the free disk in $(existing "$GROVE_DIR")" >&2; exit 1; }
   t=$(here_disk "${TMPDIR:-/tmp}") || { echo "not enough room to prepare the server: could not read the free disk in ${TMPDIR:-/tmp}" >&2; exit 1; }
-  { avail=$(awk '$1 == "MemAvailable:" { print int($2 / 1024) }' "${HOST_MEMINFO:-/proc/meminfo}") && num "$avail" >/dev/null; } ||
+  { avail=$(awk '$1 == "MemAvailable:" { printf "%.0f\n", int($2 / 1024) }' "${HOST_MEMINFO:-/proc/meminfo}") && num "$avail" >/dev/null; } ||
     { echo "not enough room to prepare the server: could not read the memory available" >&2; exit 1; }
   if [ "$d" = "$t" ]; then
     [ "${d#* }" -ge $((build + need_grove + need_here)) ] || problems="$problems; $((build + need_grove + need_here)) MiB of disk needed for the build, grove's data and the work trees, ${d#* } free"

@@ -69,7 +69,7 @@ rmrepo() {
     git) "$CLI" exec "$GC" rm -rf "/srv/git/$2.git" ;;
   esac
 }
-git_mib() { local v; v=$("$CLI" exec "$GC" du -sb "/srv/git/$1.git") || return 1; num "$(printf '%s\n' "$v" | awk 'NR == 1 { print int($1 / 1048576) }')"; }
+git_mib() { local v; v=$("$CLI" exec "$GC" du -sb "/srv/git/$1.git") || return 1; num "$(printf '%s\n' "$v" | awk 'NR == 1 { printf "%.0f\n", int($1 / 1048576) }')"; }
 container() { if [ "$1" = grove ]; then echo "$C"; else echo "$GC"; fi; }
 logline() { "$CLI" logs --since "${2:-60}s" "$C" 2>&1 | grep "msg=\"$1\"" | tail -1; }
 logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
@@ -317,12 +317,12 @@ cmd() {
     awk '{ printf "t%s heap %s/%s ext %s/%s; ", $1, $4, $3, $5, $6; r = $2 } END { if (NR) printf "rss %s MiB (MiB: heap used/total, external/arrayBuffers)\n", r; else { print "unreadable"; exit 1 } }' ||
     failed_step "grove's memory report ($1)"
 }
-host_rss() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { if (r == "" || a == "") exit 1; print r " " a }' "/proc/$1/status" 2>/dev/null; }
+host_rss() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { if (r == "" || a == "") exit 1; printf "%.0f %.0f\n", r, a }' "/proc/$1/status" 2>/dev/null; }
 sample_engine() {
   local cg g e a
   cg=$(podman inspect -f '{{.State.CgroupPath}}' "$C") && [ -n "$cg" ] || return 1
   while [ -e "$2" ]; do
-    g=$(host_rss "$HP") && e=$(host_rss "$EPID") && a=$(awk '/^anon / { print int($2 / 1048576) }' "/sys/fs/cgroup$cg/memory.stat") || return 1
+    g=$(host_rss "$HP") && e=$(host_rss "$EPID") && a=$(awk '/^anon / { printf "%.0f\n", int($2 / 1048576) }' "/sys/fs/cgroup$cg/memory.stat") || return 1
     [[ "$g $e $a" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || return 1
     echo "$g $e $a" >> "$1"; sleep 0.05
   done
