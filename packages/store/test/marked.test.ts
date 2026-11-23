@@ -533,7 +533,10 @@ describe("a gc whose marking fails writes nothing: no row deleted, none out of q
 
       if (store !== "marked") await made.sql.execute("DELETE FROM meta WHERE k = 'gcNeeded'");
 
-      if (store === "nothing needed") await made.sql.execute("DELETE FROM quarantine");
+      if (store === "nothing needed") {
+        await made.sql.execute("DELETE FROM quarantine");
+        await made.sql.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('clean', '1')");
+      }
 
       assert.deepEqual(
         [(await made.sql.execute("SELECT 1 FROM meta WHERE k = 'gcNeeded'")).length, await made.repo.needsGc()],

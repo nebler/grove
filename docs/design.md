@@ -469,8 +469,14 @@ to the next, which needsGc asks for", "a repack with no room in gc's plan refuse
 packs, and with room for the packs alone, before it writes"; "a gc that leaves work for the next one
 schedules it 10 minutes on" (`upkeep.test.ts`).
 
-The host asks `needsGc` on start and after every write: a ref moved off its history, anything in
-quarantine, a pack no push published, or more than 16 live packs under 1 MiB. grove-rivet schedules a gc 10 minutes after a write or after a gc that left work, 1 s after a wake or a seal,
+The host asks `needsGc` on start and after every write: no `clean` mark, a ref moved off its history,
+anything in quarantine, a pack no push published, or more than 16 live packs under 1 MiB. A gc that
+finishes always sets `clean` (step 8 leaves nothing in quarantine, in a pack no push published or
+stored twice), and it forgets the mark before its first write, so a gc stopped at any transaction
+leaves the next start asking for one; so does a push that stores an object again, which forgets the
+mark in its ref transaction. *Tests:* "gc joining 18 packs, one mostly dead, killed at each of its
+transactions …" and "gc of a push that resent a large blob, killed at each of its transactions …"
+(`batches.test.ts`). grove-rivet schedules a gc 10 minutes after a write or after a gc that left work, 1 s after a wake or a seal,
 scheduling any replacement alarm before cancelling the previous one so a scheduling failure never
 leaves the actor without an alarm (`upkeep.ts`). After a push, the repo actor reports `lastPushAt`
 to the namespace actor so `list` never wakes individual repos; if that notification fails, only

@@ -273,7 +273,7 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       const tip = git.commit("small");
 
       assert.deepEqual((await repo.receive(git.pack([tip], "--delta-base-offset"), [{ name: "refs/heads/main", expect: first, to: tip }])).results.map((r) => r.ok), [true]);
-      assert.equal(await repo.needsGc(), false);
+      assert.equal(await repo.needsGc(), true);
       await built.execute("VACUUM INTO ?", join(dir, "db"));
 
       const failed = await failAtEach(async () => {

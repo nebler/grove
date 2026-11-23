@@ -426,7 +426,8 @@ export class Repository {
 
   needsGc(): Promise<boolean> {
     return this.#shared(async () =>
-      (await this.#unmetered().meta("gcNeeded")) !== null || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0
+      (await this.#unmetered().meta("clean")) === null || (await this.#unmetered().meta("gcNeeded")) !== null
+      || (await this.#sql.execute("SELECT 1 FROM quarantine LIMIT 1")).length > 0
       || (await this.#sql.execute("SELECT 1 FROM packs WHERE state <> 'live' LIMIT 1")).length > 0 || (await joinDue(this.#sql)));
   }
 
