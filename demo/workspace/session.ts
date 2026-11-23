@@ -26,6 +26,8 @@ export function actorsOf(client: Client): Actors {
 
 export class DemoError extends Error {}
 
+class Refused extends DemoError {}
+
 export type Action = { kind: "fork"; at: string } | { kind: "continue"; oid: string } | { kind: "keep"; name: string };
 
 export interface Sent {
@@ -79,6 +81,7 @@ export class Session {
   #version = 0;
   #queue: Promise<void> = Promise.resolve();
   #last: { key: string; outcome: Promise<Done> } | null = null;
+  #closed = false;
 
   constructor(actors: Actors, stepMs: number) {
     this.#actors = actors;
@@ -113,6 +116,8 @@ export class Session {
   }
 
   #serial<T>(step: () => Promise<T>): Promise<T> {
+    if (this.#closed) return Promise.reject(new DemoError("the session is closed"));
+
     const done = this.#queue.then(step);
 
     this.#queue = done.then(() => undefined, () => undefined);
@@ -130,13 +135,23 @@ export class Session {
     if (sent.session !== session.name) throw new DemoError(`refused: ${sent.session} is not the session's repository; ${session.name} is`);
 
     try {
-      switch (action.kind) {
-        case "fork": return await this.#fork(action.at);
-        case "continue": return await this.#continueFrom(action.oid);
-        case "keep": return await this.#keep(action.name);
-      }
-    } finally {
+      const done = await this.#perform(action);
+
       this.#version += 1;
+
+      return done;
+    } catch (e) {
+      if (!(e instanceof Refused)) this.#version += 1;
+
+      throw e;
+    }
+  }
+
+  #perform(action: Action): Promise<Done> {
+    switch (action.kind) {
+      case "fork": return this.#fork(action.at);
+      case "continue": return this.#continueFrom(action.oid);
+      case "keep": return this.#keep(action.name);
     }
   }
 
@@ -144,20 +159,25 @@ export class Session {
     const line = this.#unforked();
     const made = this.#made.get(oid);
 
-    if (!(await line.repo.log("main", ALL)).some((c) => c.oid === oid) || made === undefined) throw new DemoError(`${oid} is not on the session's line`);
+    if (!(await line.repo.log("main", ALL)).some((c) => c.oid === oid) || made === undefined) throw new Refused(`${oid} is not on the session's line`);
 
-    if (oid === line.tip) throw new DemoError(`${oid.slice(0, 7)} is already the session's newest commit`);
+    if (oid === line.tip) throw new Refused(`${oid.slice(0, 7)} is already the session's newest commit`);
 
     await this.#halt(line);
 
     const saved = `before-rewind-${++this.#rewinds}`;
 
-    const { results } = await line.repo.updateRefs([
-      { name: `refs/heads/${saved}`, expect: null, to: line.tip },
-      { name: MAIN, expect: line.tip, to: oid },
-    ]);
+    try {
+      const { results } = await line.repo.updateRefs([
+        { name: `refs/heads/${saved}`, expect: null, to: line.tip },
+        { name: MAIN, expect: line.tip, to: oid },
+      ]);
 
-    for (const r of results) if (!r.ok) throw new DemoError(`${r.name}: ${r.reason}`);
+      for (const r of results) if (!r.ok) throw new DemoError(`${r.name}: ${r.reason}`);
+    } catch (e) {
+      this.#work(line, line.next);
+      throw e;
+    }
 
     line.tip = oid;
     line.plan = made.plan;
@@ -169,7 +189,7 @@ export class Session {
   async #fork(at: string): Promise<Done> {
     const from = this.#unforked();
 
-    if (!(await from.repo.log("main", ALL)).some((c) => c.oid === at)) throw new DemoError(`${at} is not on the session's line`);
+    if (!(await from.repo.log("main", ALL)).some((c) => c.oid === at)) throw new Refused(`${at} is not on the session's line`);
 
     await this.#halt(from);
 
@@ -220,7 +240,7 @@ export class Session {
   async #keep(name: string): Promise<Done> {
     const kept = this.forks.find((f) => f.name === name);
 
-    if (kept === undefined) throw new DemoError(`${name} is not one of the forks`);
+    if (kept === undefined) throw new Refused(`${name} is not one of the forks`);
 
     await Promise.all(this.forks.map((f) => (f === kept ? Promise.resolve() : this.#halt(f))));
 
@@ -295,6 +315,8 @@ export class Session {
   }
 
   async close(): Promise<void> {
+    this.#closed = true;
+    await this.#queue;
     await Promise.all(this.lines.map((l) => this.#halt(l)));
   }
 
@@ -309,7 +331,7 @@ export class Session {
   }
 
   #unforked(): Line {
-    if (this.forks.length > 0) throw new DemoError("the workspace is forked: keep one fork first");
+    if (this.forks.length > 0) throw new Refused("the workspace is forked: keep one fork first");
 
     return this.#session();
   }
