@@ -14,14 +14,6 @@ const GIT_HTTP_ROUTE = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9.
 const FORWARDED_REQUEST_HEADERS = ["content-type", "content-encoding", "git-protocol", "accept"];
 const ARTIFACTS_HTTP_STATUS = new Map([["INVALID_REPO_NAME", 400], ["INVALID_INPUT", 400], ["CREATE_IN_PROGRESS", 409], ["FORK_IN_PROGRESS", 409], ["IMPORT_IN_PROGRESS", 409]]);
 
-export function gatewayOf(endpoint: URL): Gateway {
-  return {
-    url: `${endpoint.protocol}//${endpoint.host}`,
-    namespace: decodeURIComponent(endpoint.username) || "default",
-    token: decodeURIComponent(endpoint.password) || process.env.RIVET_TOKEN || "default",
-  };
-}
-
 function forwardedHeaders(req: IncomingMessage): OutgoingHttpHeaders {
   const headers: OutgoingHttpHeaders = {};
 
