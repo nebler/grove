@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
+import { promisify } from "node:util";
 import type { Registry } from "grove-rivet";
 import { createClient } from "rivetkit/client";
 
@@ -56,19 +57,47 @@ const dir = mkdtempSync(join(tmpdir(), "workspace-demo-"));
 let server: ChildProcess;
 let serverLog = "";
 let clones = 0;
+let broken = false;
+
+async function call(method: string, path: string): Promise<Response> {
+  try {
+    return await fetch(`${API}${path}`, { method, signal: AbortSignal.timeout(CALL_MS) });
+  } catch (e) {
+    const err = e instanceof Error ? e : new Error(String(e));
+
+    throw new Error(`${method} ${path}: ${err.message} ${String(err.cause ?? "")}\nthe server's last output:\n${serverLog}`, { cause: err });
+  }
+}
 
 async function post(path: string): Promise<Answer> {
-  const res = await fetch(`${API}${path}`, { method: "POST", signal: AbortSignal.timeout(CALL_MS) });
+  const res = await call("POST", path);
 
   return { status: res.status, body: await res.json() };
 }
 
 async function state(): Promise<State> {
-  const res = await fetch(`${API}/state`, { signal: AbortSignal.timeout(CALL_MS) });
+  const res = await call("GET", "/state");
 
   assert.equal(res.status, 200);
 
   return res.json();
+}
+
+function step(name: string, body: () => Promise<void>) {
+  it(name, async (t) => {
+    if (broken) {
+      t.skip("an earlier step failed");
+
+      return;
+    }
+
+    try {
+      await body();
+    } catch (e) {
+      broken = true;
+      throw e;
+    }
+  });
 }
 
 async function settled(): Promise<State> {
@@ -83,12 +112,14 @@ async function settled(): Promise<State> {
   throw new Error(`the agents did not settle in a minute; the server's last output:\n${serverLog}`);
 }
 
-const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8", timeout: GIT_MS, stdio: ["ignore", "pipe", "pipe"] });
+const run = promisify(execFile);
 
-function clone(url: string): string {
+const git = async (...args: string[]) => (await run("git", args, { encoding: "utf8", timeout: GIT_MS })).stdout;
+
+async function clone(url: string): Promise<string> {
   const to = join(dir, `clone-${++clones}`);
 
-  git("clone", "--quiet", url, to);
+  await git("clone", "--quiet", url, to);
 
   return to;
 }
@@ -114,12 +145,12 @@ async function consistent(): Promise<State> {
 
   for (const line of [s.session, ...s.forks]) {
     assert.equal(line.error, null, `${line.name}: ${line.error}`);
-    assert.deepEqual(git("-C", clone(line.cloneUrl), "log", "--format=%H %s").trim().split("\n"), line.commits.map((c) => `${c.oid} ${c.message}`));
+    assert.deepEqual((await git("-C", await clone(line.cloneUrl), "log", "--format=%H %s")).trim().split("\n"), line.commits.map((c) => `${c.oid} ${c.message}`));
   }
 
   for (const f of s.forks) assert.ok(f.commits.some((c) => c.oid === f.fork?.at), `${f.name} does not hold its fork point`);
 
-  for (const r of s.repositories) git("-C", clone(r.cloneUrl), "fsck", "--strict", "--no-progress");
+  for (const r of s.repositories) await git("-C", await clone(r.cloneUrl), "fsck", "--strict", "--no-progress");
 
   return s;
 }
@@ -146,24 +177,25 @@ describe("the workspace demo", () => {
     if (server.exitCode === null) await once(server, "exit");
 
     rmSync(dir, { recursive: true, force: true });
+    await assert.rejects(fetch("http://127.0.0.1:6420/health", { signal: AbortSignal.timeout(2000) }), "the engine stops with the demo server");
   });
 
-  it("the scripted agent commits its six steps on main", async () => {
+  step("the scripted agent commits its six steps on main", async () => {
     const s = await consistent();
 
     assert.deepEqual(messages(s.session), BUILD);
   });
 
-  it("an older commit shows its files and its diff to the commit before", async () => {
+  step("an older commit shows its files and its diff to the commit before", async () => {
     const s = await state();
-    const res = await fetch(`${API}/commit?repo=workspace&oid=${s.session.commits[3]?.oid}`, { signal: AbortSignal.timeout(CALL_MS) });
+    const res = await call("GET", `/commit?repo=workspace&oid=${s.session.commits[3]?.oid}`);
     const view: { files: { path: string }[]; changes: { path: string; status: string; before: string }[] } = await res.json();
 
     assert.deepEqual(view.files.map((f) => f.path), ["README.md", "package.json", "src/count.js", "src/words.js"]);
     assert.deepEqual(view.changes.map((c) => [c.path, c.status, c.before]), [["src/count.js", "added", ""]]);
   });
 
-  it("a fork and a rewind sent at once: one runs, the other is refused as stale", async () => {
+  step("a fork and a rewind sent at once: one runs, the other is refused as stale", async () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
     const old = s.session.commits[3]?.oid;
@@ -178,7 +210,7 @@ describe("the workspace demo", () => {
     else assert.deepEqual(after.branches.map((b) => b.name), ["before-rewind-1", "main"]);
   });
 
-  it("the same fork sent twice is one fork, and keeping one while its agents run stops the others", async () => {
+  step("the same fork sent twice is one fork, and keeping one while its agents run stops the others", async () => {
     let s = await state();
 
     if (s.forks.length > 0) assert.equal((await keep(s, s.forks[0]?.name)).status, 200);
@@ -202,7 +234,7 @@ describe("the workspace demo", () => {
     assert.deepEqual(messages(kept.session).slice(0, 3), ["Document the command", "Read standard input when no file is given", "Add a wordfreq command"]);
   });
 
-  it("state read while a keep runs pairs each version with the view it was taken at", async () => {
+  step("state read while a keep runs pairs each version with the view it was taken at", async () => {
     const s = await state();
 
     assert.equal((await fork(s)).status, 200);
@@ -221,7 +253,7 @@ describe("the workspace demo", () => {
     await consistent();
   });
 
-  it("a fork named at an older commit forks there, and the session keeps its newer commits", async () => {
+  step("a fork named at an older commit forks there, and the session keeps its newer commits", async () => {
     const s = await state();
     const at = s.session.commits[2]?.oid;
 
@@ -235,7 +267,7 @@ describe("the workspace demo", () => {
     await consistent();
   });
 
-  it("an action naming another repository, another run of the server or an inexact version is refused and changes nothing", async () => {
+  step("an action naming another repository, another run of the server or an inexact version is refused and changes nothing", async () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
     const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
@@ -252,7 +284,7 @@ describe("the workspace demo", () => {
     assert.deepEqual(await consistent(), s);
   });
 
-  it("a rewind sent against an earlier session is refused and changes nothing", async () => {
+  step("a rewind sent against an earlier session is refused and changes nothing", async () => {
     const s = await state();
     const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
     const stale = await post(`/continue?version=${s.version - 1}&namespace=${s.namespace}&session=${earlier}&oid=${s.session.commits[4]?.oid}`);
@@ -262,7 +294,7 @@ describe("the workspace demo", () => {
     assert.deepEqual(await consistent(), s);
   });
 
-  it("the same rewind sent twice saves one branch and rewinds once", async () => {
+  step("the same rewind sent twice saves one branch and rewinds once", async () => {
     const s = await state();
     const tip = s.session.commits[0]?.oid;
     const to = s.session.commits[4]?.oid;
@@ -279,12 +311,12 @@ describe("the workspace demo", () => {
     assert.notEqual(after.session.commits[0]?.oid, tip);
   });
 
-  it("a git clone keeps the kept fork's work, rewound past, on the branch the rewind saved", async () => {
+  step("a git clone keeps the kept fork's work, rewound past, on the branch the rewind saved", async () => {
     const s = await state();
     const saved = `origin/${s.branches.filter((b) => b.name.startsWith("before-rewind-")).at(-1)?.name}`;
-    const at = clone(s.session.cloneUrl);
+    const at = await clone(s.session.cloneUrl);
 
-    assert.ok(git("-C", at, "ls-tree", "-r", "--name-only", saved).trim().split("\n").includes("bin/wordfreq.js"));
-    assert.match(git("-C", at, "show", `${saved}:README.md`), /node bin\/wordfreq\.js book\.txt/);
+    assert.ok((await git("-C", at, "ls-tree", "-r", "--name-only", saved)).trim().split("\n").includes("bin/wordfreq.js"));
+    assert.match(await git("-C", at, "show", `${saved}:README.md`), /node bin\/wordfreq\.js book\.txt/);
   });
 });
