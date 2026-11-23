@@ -163,11 +163,11 @@ Whole pushes: express 2,574 ms (2,574–2,617) as it is and 2,895 ms (2,772–2,
 size 17,299 ms (17,199–17,459) and 19,405 ms (19,274–19,467).
 
 Without the blocks, storing took longer in every round: express by 228, 334 and 289 ms (the medians
-differ by 289 ms, 20%), workerd's size by 2,031, 2,234 and 2,107 ms (21%). Its 3,078 slices took
-1,827 ms, 0.59 ms each. The engine's CPU over the whole push had medians 80 ms apart, with
+differ by 289 ms, 20%), workerd's size by 2,031, 2,234 and 2,107 ms (21%). Its 3,078 slice calls
+had a median total of 1,827 ms, about 0.59 ms per slice. The engine's CPU over the whole push had medians 80 ms apart, with
 overlapping ranges; the slices' pages were not counted in these pushes. `repros/09-small-reads.mjs`
-counts them outside grove: with the actor awake, slices of rows it wrote fetched no page from the
-engine, and each statement still took 0.2 ms or more ([rivet-notes.md](rivet-notes.md#a-cached-sqlite-statement-takes-02-ms-in-an-actor-reads-after-a-sleep-fetch-from-the-engine)).
+counts them outside grove: with the actor awake, slices of rows it wrote made no VFS page request,
+and batch median statement latencies remained about 0.2 ms or more under defaults ([rivet-notes.md](rivet-notes.md#sqlite-execute-latency-with-no-vfs-page-requests-and-after-actor-sleep)).
 The blocks stay at 56: 40 stored workerd's size slower in every round (by 176, 178 and 130 ms; the
 medians differ by 130 ms), with 8 queries for 2, to save 4 MiB of the 279 MiB a push reserves under
 the default limits.
