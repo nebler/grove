@@ -11,7 +11,7 @@ case "${1:-}" in
     echo "clean removes GIT_CONTAINER and the image whatever made them"
     exit 0 ;;
 esac
-HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 1
 . "$HERE/bench-lib.sh"
 GC=${GIT_CONTAINER:-grove-perf-git}
 GP=${GIT_PORT:-8794}
@@ -22,7 +22,6 @@ RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-5}; SLEEP_RUNS=${SLEEP_RUNS:-3}; CONC=${CO
 OUT=${PERF_OUT:-/tmp/grove-perf-$(date +%Y%m%d-%H%M%S)-$$}
 IMAGE=localhost/grove-perf-git
 CHECK=()
-FAILED_STEPS=
 SAMPLED="100 ms samples of the cgroup's anon memory"
 
 if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ]; then
@@ -30,7 +29,6 @@ if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ]; then
   exit 2
 fi
 
-host_cgroup() { echo "/sys/fs/cgroup$(podman inspect -f '{{.State.CgroupPath}}' "$1")"; }
 hpid() { podman top "$1" hpid args 2>/dev/null | awk -v m="$2" 'index($0, m) { print $1; exit }'; }
 grove_pid() { podman top "$C" hpid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }'; }
 rec() {
@@ -83,7 +81,6 @@ timed() {
   if [ $rc -ne 0 ]; then CHECK=(); rec "$s" "$m failed" "$i" "$rc" exit; return $rc; fi
   if [ ${#CHECK[@]} -gt 0 ] && ! "${CHECK[@]}"; then CHECK=(); rec "$s" "$m, which did not do its work, failed" "$i" 1 exit; return 1; fi
   CHECK=()
-FAILED_STEPS=
   rec "$s" "$m" "$i" "$t" ms
   rec "$s" "$m, server cpu" "$i" "$(delta "$c0" "$c1")" ms
 }
@@ -246,10 +243,12 @@ thread_diff() {
     END { for (k in s) printf "%.2f\t%s\n", s[k] / 100, k }' "$1" "$2" | sort -rn
 }
 
+failed_step() { echo "$*" >> "$W/failed_steps"; }
+steps_failed() { [ ! -s "$W/failed_steps" ] || { echo "failed: $(paste -sd ';' "$W/failed_steps")" >&2; return 0; }; return 1; }
 profile_one() {
   local what=$1 url=$2 gp=$3 ep t0 f
-  ep=$(hpid "$C" rivet-engine)
-  threads "$C" > "$W/t0"
+  if ! { ep=$(hpid "$C" rivet-engine) && num "$ep" >/dev/null; }; then failed_step "$what: the engine's process"; ep=; fi
+  threads "$C" > "$W/t0" || failed_step "$what: thread CPU before"
   if command -v perf >/dev/null && [ "${PERF:-1}" = 1 ]; then
     perf record -q -F 499 -p "$gp${ep:+,$ep}" -o "$OUT/$what.perf.data" >/dev/null 2>&1 & PERFPID=$!
   fi
@@ -264,25 +263,27 @@ profile_one() {
   rc=$?
   rm -rf "$W/c"
   if [ "$rc" = 0 ]; then echo "$what: $(shown ms_since "$t0") ms wall" | tee "$OUT/$what-wall.txt"
-  else echo "$what failed (exit $rc)" | tee "$OUT/$what-wall.txt"; FAILED_STEPS="$FAILED_STEPS $what"; fi
-  sleep 1; kill -USR2 "$gp"; sleep 3
-  threads "$C" > "$W/t1"
-  { echo "cpu s	process	thread"; thread_diff "$W/t0" "$W/t1"; } > "$OUT/$what-threads.tsv"
+  else echo "$what failed (exit $rc)" | tee "$OUT/$what-wall.txt"; failed_step "$what (exit $rc)"; fi
+  sleep 1; kill -USR2 "$gp" || failed_step "$what: signalling grove to stop profiling"; sleep 3
+  threads "$C" > "$W/t1" || failed_step "$what: thread CPU after"
+  { echo "cpu s	process	thread"; thread_diff "$W/t0" "$W/t1"; } > "$OUT/$what-threads.tsv" || failed_step "$what: thread CPU"
   if [ -n "${PERFPID:-}" ]; then
     kill -INT "$PERFPID"; wait "$PERFPID" 2>/dev/null
-    [ -s "$OUT/$what.perf.data" ] || echo "perf recorded nothing for $what" >&2
-    perf report -i "$OUT/$what.perf.data" --stdio --sort comm,dso 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25 > "$OUT/$what-perf-dso.txt"
-    perf report -i "$OUT/$what.perf.data" --stdio --sort dso,sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 > "$OUT/$what-perf-sym.txt"
+    if [ -s "$OUT/$what.perf.data" ]; then
+      perf report -i "$OUT/$what.perf.data" --stdio --sort comm,dso 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25 > "$OUT/$what-perf-dso.txt" || failed_step "$what: perf report by library"
+      perf report -i "$OUT/$what.perf.data" --stdio --sort dso,sym 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40 > "$OUT/$what-perf-sym.txt" || failed_step "$what: perf report by symbol"
+    else
+      failed_step "$what: perf recorded nothing"
+    fi
     rm -f "$OUT/$what.perf.data"; PERFPID=
   fi
-  f=$(podman exec "$C" sh -c 'ls -t /tmp/grove-*.cpuprofile 2>/dev/null | head -1')
-  if [ -n "$f" ]; then
-    podman exec "$C" node /w/scripts/perf/cpuprofile.mjs "$f" 30 > "$OUT/$what-profile.txt"
-    podman cp "$C:$f" "$OUT/$what.cpuprofile" && podman exec "$C" rm -f "$f"
+  if f=$(podman exec "$C" sh -c 'ls -t /tmp/grove-*.cpuprofile | head -1') && [ -n "$f" ]; then
+    podman exec "$C" node /w/scripts/perf/cpuprofile.mjs "$f" 30 > "$OUT/$what-profile.txt" || failed_step "$what: summarizing the CPU profile"
+    { podman cp "$C:$f" "$OUT/$what.cpuprofile" && podman exec "$C" rm -f "$f"; } || failed_step "$what: copying the CPU profile"
   else
-    echo "no CPU profile was written for $what" >&2
+    failed_step "$what: no CPU profile was written"
   fi
-  podman logs --since 600s "$C" 2>&1 | grep -E 'msg="(push stored|fetch planned)"' | tail -1 > "$OUT/$what-log.txt"
+  podman logs --since 600s "$C" 2>&1 | grep -E 'msg="(push stored|fetch planned)"' | tail -1 > "$OUT/$what-log.txt" || failed_step "$what: grove's log line"
 }
 
 profile() {
@@ -293,18 +294,18 @@ profile() {
   mk grove prof || exit 1
   url=$URL
   profile_one push "$url" "$gp"
-  git ls-remote "$url" >/dev/null || FAILED_STEPS="$FAILED_STEPS ls-remote"
+  git ls-remote "$url" >/dev/null || failed_step "ls-remote"
   profile_one clone "$url" "$gp"
   if git clone -q "$url" "$W/work" && git clone -q "$url" "$W/fetcher" &&
     (cd "$W/work" && echo perf > perf.txt && git add perf.txt && git commit -qm perf && git push -q origin HEAD:main); then
     profile_one fetch "$url" "$gp"
   else
-    FAILED_STEPS="$FAILED_STEPS fetch-setup"
+    failed_step "the fetch's setup"
   fi
   pause "$IDLE"
   profile_one clone-asleep "$url" "$gp"
   rmrepo grove prof
-  [ -z "$FAILED_STEPS" ] || { echo "failed:$FAILED_STEPS" >&2; exit 1; }
+  ! steps_failed || exit 1
 }
 
 cmd() {
@@ -313,20 +314,35 @@ cmd() {
   sleep 1
   podman exec "$C" sh -c "grep '\"n\":\"$CMDN\"' /tmp/grove-mem-$GPID.out" |
     sed 's/.*"thread":\([0-9]*\).*"rss":\([0-9.]*\),"heapTotal":\([0-9.]*\),"heapUsed":\([0-9.]*\),"external":\([0-9.]*\),"arrayBuffers":\([0-9.]*\).*/\1 \2 \3 \4 \5 \6/' |
-    awk '{ printf "t%s heap %s/%s ext %s/%s; ", $1, $4, $3, $5, $6; r = $2 } END { if (NR) printf "rss %s MiB (MiB: heap used/total, external/arrayBuffers)\n", r; else print "unreadable" }'
+    awk '{ printf "t%s heap %s/%s ext %s/%s; ", $1, $4, $3, $5, $6; r = $2 } END { if (NR) printf "rss %s MiB (MiB: heap used/total, external/arrayBuffers)\n", r; else { print "unreadable"; exit 1 } }' ||
+    failed_step "grove's memory report ($1)"
 }
-host_rss() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { print r " " a }' "/proc/$1/status" 2>/dev/null; }
-sample_engine() { local cg; cg=$(host_cgroup "$C"); while :; do echo "$(host_rss "$HP") $(host_rss "$EPID") $(awk '/^anon / { print int($2 / 1048576) }' "$cg/memory.stat")" >> "$1"; sleep 0.05; done; }
+host_rss() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { if (r == "" || a == "") exit 1; print r " " a }' "/proc/$1/status" 2>/dev/null; }
+sample_engine() {
+  local cg g e a
+  cg=$(podman inspect -f '{{.State.CgroupPath}}' "$C") && [ -n "$cg" ] || return 1
+  while [ -e "$2" ]; do
+    g=$(host_rss "$HP") && e=$(host_rss "$EPID") && a=$(awk '/^anon / { print int($2 / 1048576) }' "/sys/fs/cgroup$cg/memory.stat") || return 1
+    [[ "$g $e $a" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || return 1
+    echo "$g $e $a" >> "$1"; sleep 0.05
+  done
+}
 col_max() { cut -d' ' -f"$2" "$1" | sort -n | tail -1; }
-procs() { echo "grove RSS/anon $(host_rss "$HP" | tr ' ' /) MiB; engine RSS/anon $(host_rss "$EPID" | tr ' ' /) MiB; container anon $(shown anon_mib "$C") MiB"; }
+proc_rss() {
+  local v
+  if v=$(host_rss "$1") && [[ $v =~ ^[0-9]+\ [0-9]+$ ]]; then echo "${v/ //}"; else failed_step "the RSS of process $1"; echo unreadable; fi
+}
+container_anon() { local a; if a=$(anon_mib "$C"); then echo "$a"; else failed_step "the container's anon memory"; echo unreadable; fi; }
+procs() { echo "grove RSS/anon $(proc_rss "$HP") MiB; engine RSS/anon $(proc_rss "$EPID") MiB; container anon $(container_anon) MiB"; }
 mem_step() {
   local label=$1 f=$W/eng sp t; shift
   cmd peak >/dev/null
-  : > "$f"; sample_engine "$f" & sp=$!
+  : > "$f"; : > "$W/sampling"; sample_engine "$f" "$W/sampling" & sp=$!
   t=$(now)
-  limited bash -c "$1" >> "$OUT/client.log" 2>&1 || { echo "$label: failed" | tee -a "$OUT/memory.txt"; FAILED_STEPS="$FAILED_STEPS $label"; }
+  limited bash -c "$1" >> "$OUT/client.log" 2>&1 || { echo "$label: failed" | tee -a "$OUT/memory.txt"; failed_step "$label"; }
   t=$(shown ms_since "$t")
-  kill "$sp"; wait "$sp" 2>/dev/null
+  rm -f "$W/sampling"
+  wait "$sp" || { failed_step "$label: memory samples"; : > "$f"; }
   { echo "== $label: $t ms (load $(shown load))"
     echo "grove peak:     $(cmd peak)"
     echo "peaks: grove RSS/anon $(col_max "$f" 1)/$(col_max "$f" 2) MiB; engine RSS/anon $(col_max "$f" 3)/$(col_max "$f" 4) MiB; container anon $(col_max "$f" 5) MiB"
@@ -349,17 +365,18 @@ memory() {
     mem_step "push $i" "git -C '$SRC' push -q '$URL' '$BRANCH:refs/heads/main'"
     if [ "$i" = 1 ]; then main=$URL; else rmrepo grove "m$i"; fi
   done
-  use grove m1
-  git ls-remote "$main" >/dev/null
+  use grove m1 || exit 1
+  git ls-remote "$main" >/dev/null || failed_step "ls-remote"
   mem_step "clone, awake" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
   mem_step "$CONC clones at once" "p=; for ((k = 1; k <= $CONC; k++)); do git clone -q '$main' '$W/cc'\$k & p=\"\$p \$!\"; done; s=0; for j in \$p; do wait \$j || s=1; done; rm -rf '$W'/cc*; exit \$s"
   pause "$IDLE"
   { echo "== after $IDLE s idle (the actor asleep)"; echo "grove: $(cmd now)"; echo "grove after GC: $(cmd gc)"; procs; } | tee -a "$OUT/memory.txt"
   mem_step "clone, asleep" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
   rmrepo grove m1
-  [ -z "$FAILED_STEPS" ] || { echo "failed:$FAILED_STEPS" >&2; exit 1; }
+  ! steps_failed || exit 1
 }
 
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
 MODE=${1:-measure}
 case $MODE in
   table) table "$2" ;;
