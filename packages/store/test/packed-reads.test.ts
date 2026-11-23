@@ -11,7 +11,7 @@ import { PackReader } from "../src/packs.js";
 import { silent } from "../src/seams.js";
 import { Git } from "./oracle.js";
 import { entryHead, pack, varint } from "./packs.js";
-import { dbOf, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
+import { dbOf, editedVersions, fetchInto, meterOf, newRepo, push, stored, text } from "./repos.js";
 import { memorySql, spied } from "./sqlite.js";
 
 describe("reads of packed objects", () => {
@@ -129,6 +129,53 @@ describe("reads of packed objects", () => {
     largest = 0;
     await assert.rejects(dbOf(sql, meterOf({ bytes: 1 << 20 })).object(madeId), LimitError);
     assert.ok(largest < 1 << 20, `a row of ${largest} characters was selected`);
+  });
+
+  it("a read of the oldest of 41 versions, 16 deltas down git's chain, asks for the chain's index rows in one query, where one a level made 16", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    let asked = 0;
+
+    try {
+      editedVersions(git, "f.txt", 41);
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const oldest = git.run("rev-parse", "main~40");
+      const cold = await newRepo(spied(sql, (q) => (asked += Number(q.includes("JOIN located l ON l.pack")))));
+
+      assert.deepEqual(await cold.read(oldest, "f.txt"), git.bytes(Buffer.alloc(0), "show", `${oldest}:f.txt`));
+      assert.equal(asked, 1);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a fetch that walks reads each of its pack's 81 chunks once, in the order they are stored, though the pack holds its blobs far from the walk's order", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+    let read = 0;
+
+    try {
+      for (let i = 0; i < 1280; i++) git.write(`f${String(i).padStart(4, "0")}`, randomBytes(16 << 10));
+
+      const tip = git.commit("files");
+      const [commit = "", tree = "", ...blobs] = git.run("rev-list", "--objects", tip).split("\n").map((l) => l.slice(0, 40));
+      const scattered = blobs.map((_, i) => blobs[(i * 37) % blobs.length] ?? "");
+      const packed = git.bytes(Buffer.from(`${[commit, tree, ...scattered].join("\n")}\n`), "pack-objects", "--stdout", "-q");
+
+      assert.equal((await repo.receive(packed, ["main", "other"].map((b) => ({ name: `refs/heads/${b}`, expect: null, to: tip })))).unpack, "ok");
+
+      const cold = await newRepo(spied(sql, (q, rows) => (read += q.includes("pack_chunks") ? rows.filter((r) => "hex" in r).length : 0)));
+      const { pack } = await fetchInto(cold, [tip]);
+
+      git.bytes(pack, "index-pack", "--strict", "--stdin");
+      assert.equal((await sql.execute<{ n: number }>("SELECT count(*) AS n FROM pack_chunks"))[0]?.n, 81);
+      assert.equal(read, 81);
+    } finally {
+      git.remove();
+    }
   });
 
   it("a fetch of large packed blobs reads at most one run of 8 MiB ahead of what it has sent", async () => {

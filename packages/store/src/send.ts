@@ -1,3 +1,4 @@
+import { READ_BATCH_IDS, SEND_WINDOW_OBJECTS } from "./limits.js";
 import { type Db, type Sendable, runs } from "./db.js";
 import { InputError } from "./errors.js";
 import { withHandle } from "./format/addon.js";
@@ -7,6 +8,7 @@ import { type Entry, selected } from "./format/selected.js";
 import { closeOnStreamEnd } from "./stream.js";
 import { unreachable } from "./select.js";
 import type { Log } from "./seams.js";
+import { chunks } from "./sql.js";
 
 export interface SendOptions {
   ofs: boolean;
@@ -41,17 +43,41 @@ export async function send(d: Db, log: Log, wants: string[], common: string[], o
 }
 
 async function* entriesOf(d: Db, parts: Iterable<Entry[]>): AsyncGenerator<PackEntry & { isBase: boolean }> {
-  for (const part of parts) {
-    const found = await d.toSend(part.map((e) => e.oid));
-    const bases = new Map(part.map((e) => [e.oid, e.base]));
+  for (const window of windows(parts, SEND_WINDOW_OBJECTS)) {
+    const found = new Map<string, Sendable>();
 
-    for (const run of runs(part, (e) => found.get(e.oid)?.stored ?? 0)) {
-      const ready = await readyToSend(d, run, found, bases);
+    for (const part of chunks(window, READ_BATCH_IDS)) for (const [oid, s] of await d.toSend(part.map((e) => e.oid))) found.set(oid, s);
 
-      for (const e of run) yield { ...(ready.get(e.oid) ?? missing(e.oid)), isBase: e.isBase };
+    const stored = (e: Entry) => found.get(e.oid) ?? missing(e.oid);
+    const packed = window.filter((e) => stored(e).packed).sort((a, b) => byLocation(stored(a), stored(b)));
+    const bases = new Map(window.map((e) => [e.oid, e.base]));
+
+    for (const part of chunks([...packed, ...window.filter((e) => !stored(e).packed)], READ_BATCH_IDS)) {
+      for (const run of runs(part, (e) => stored(e).stored)) {
+        const ready = await readyToSend(d, run, found, bases);
+
+        for (const e of run) yield { ...(ready.get(e.oid) ?? missing(e.oid)), isBase: e.isBase };
+      }
     }
   }
 }
+
+function* windows(parts: Iterable<Entry[]>, size: number): Generator<Entry[]> {
+  let window: Entry[] = [];
+
+  for (const part of parts) {
+    for (const e of part) window.push(e);
+
+    if (window.length >= size) {
+      yield window;
+      window = [];
+    }
+  }
+
+  if (window.length) yield window;
+}
+
+const byLocation = (a: Sendable, b: Sendable) => (a.packed?.pack ?? 0) - (b.packed?.pack ?? 0) || (a.packed?.at ?? 0) - (b.packed?.at ?? 0);
 
 async function readyToSend(d: Db, run: Entry[], found: Map<string, Sendable>, bases: Map<string, string | undefined>): Promise<Map<string, PackEntry>> {
   const loose = run.filter((e) => !found.get(e.oid)?.packed);

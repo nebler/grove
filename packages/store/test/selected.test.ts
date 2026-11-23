@@ -21,8 +21,8 @@ async function chosen(sql: Sql, select: Selected, wants: string[], common: strin
         : query.startsWith("WITH RECURSIVE") ? "expand parents"
         : query.includes("FROM refs") ? "list tags"
         : query.includes("FROM deltas") || query.startsWith("SELECT j.key AS i") ? "lookup bases"
-        : query.includes("FROM pack_chunks") ? "read chunks"
-        : query.includes("JOIN located l ON l.pack = j.value") ? "read bases"
+        : query.includes("pack_chunks") ? "read chunks"
+        : query.includes("JOIN located l ON l.pack =") ? "read bases"
         : query.includes("hex(z) AS compressedHex") ? "read bodies" : query;
 
       statements.push(operation);

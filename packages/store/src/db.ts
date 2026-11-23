@@ -352,7 +352,7 @@ export class Db {
   async *packedToSend(items: Sendable[], bases: Map<string, string | undefined>): AsyncGenerator<PackEntry> {
     for (const run of runs(items, (i) => i.stored)) {
       const located = run.flatMap((i) => (i.packed ? [i.packed] : []));
-      const entries = await this.#packs.entries(located);
+      const entries = await this.#packs.entries(located, true);
 
       for (const [k, i] of run.entries()) {
         const entry = entries[k];
