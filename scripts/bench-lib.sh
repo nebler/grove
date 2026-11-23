@@ -48,7 +48,7 @@ rss_of() {
 }
 grove_rss() { rss_of '*preflight*src/server.ts*'; }
 engine_rss() { rss_of '*rivet-engine*'; }
-data_kib() { inside "$C" 'du -sk /root/.rivetkit | cut -f1'; }
+data_kib() { inside "$C" 'du -sb /root/.rivetkit | awk "{ print int(\$1 / 1024) }"'; }
 load() { inside "$C" 'cut -d" " -f1-3 /proc/loadavg'; }
 machine() {
   inside "$C" 'echo "$(nproc) cpus $(uname -m), $(awk "/^MemTotal/ { print int(\$2 / 1024) }" /proc/meminfo) MiB, container limit $(cat /sys/fs/cgroup/memory.max)"'

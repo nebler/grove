@@ -84,7 +84,7 @@ measure_server() {
       rec grove "disk: data dir growth" "$i" $(( ($(data_kib) - d0) / 1024 )) MiB
     else
       sleep 5
-      rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sm "/srv/git/$name.git" | cut -f1)" MiB
+      rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sb "/srv/git/$name.git" | awk '{ print int($1 / 1048576) }')" MiB
     fi
     rec "$s" "memory after a push: container" "$i" "$(anon_mib "$(container "$s")")" MiB
     if [ "$i" = 1 ]; then main=$url; else rmrepo "$s" "$name"; fi
@@ -100,7 +100,7 @@ measure_server() {
       timed git "clone, before git gc" "$i" git clone -q "$url" "$W/c"; rm -rf "$W/c"
     done
     "$CLI" exec "$GC" git -C /srv/git/express-1.git gc -q
-    rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sm /srv/git/express-1.git | cut -f1)" MiB
+    rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sb /srv/git/express-1.git | awk '{ print int($1 / 1048576) }')" MiB
   fi
 
   for i in $(seq 1 "$RUNS"); do timed "$s" "ls-remote" "$i" git ls-remote "$url"; done
