@@ -66,6 +66,51 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## After step 1 of the storage redesign (2026-11-23, `25b53a7`)
+
+A push is now kept as the pack it arrived as (`docs/design.md`, "Stored packs"). Same server, same
+scripts as the rerun below; express is medians of 3 to 5 runs, the repository of workerd's size is
+one push and three clones with the three limits raised as before.
+
+| express | before (`a6f997d`) | step 1 | plain git |
+|---|---|---|---|
+| push, whole repository | 6,513 ms | 2,263 ms | 970 ms |
+| push: storing objects | 5,467 ms | 1,251 ms | |
+| clone, awake | 2,804 ms | 3,884 ms | 643 ms |
+| clone: planning the pack | | 2,173 ms | |
+| clone, asleep | 8,992 ms | 4,147 ms | |
+| 10 clones at once | 20,152 ms | 21,486 ms | 2,995 ms |
+| 10 clones at once: peak memory | 1,268 MiB | 628 MiB | |
+| process after a push | 352 MiB | 286 MiB | |
+| disk: data dir growth | 124 MiB | 20 MiB | 10 MiB |
+
+| workerd's size (132,563 objects) | before | step 1 |
+|---|---|---|
+| push | 87,392 ms | 17,922 ms |
+| push: storing objects | 73,356 ms | 9,332 ms |
+| clone, awake | 17,311 ms (the first after a push 44,287 to 81,641) | 43,194 ms |
+| clone: planning the pack | 5,886 ms | 9,576 ms |
+| clone, asleep | 109,259 ms | 49,427 ms |
+| 4 clones at once | 52,906 ms, peak 1,461 MiB | 111,398 ms, peak 1,168 MiB |
+| process after the push | 658 MiB | 580 MiB |
+| disk: data dir growth | 2,866 MiB | 271 MiB |
+
+Pushes and disk improved as the design estimated. A warm clone is slower: the fetch still walks every
+object and rebuilds a pack out of the stored one, and it now resolves trees through delta chains to
+do it. Step 2 replaces that path.
+
+Two workloads Cloudflare names for Artifacts, 8 clients at once, no operation failed in either run:
+
+| | before (`f1e4e1c`) | step 1 |
+|---|---|---|
+| 400 sessions of 15 pushes and 3 clones: push p50 / p99 | 232 / 359 ms | 261 / 402 ms |
+| the same: clone p50 / p99 | 232 / 326 ms | 236 / 327 ms |
+| disk a session | 348 KiB | 202 KiB |
+| 300 forks of express: forks a second | 12 | 27 |
+| fork, whole call: p50 / max | 389 / 6,090 ms | 239 / 950 ms |
+| disk a fork | 426 KiB | 133 KiB |
+| clone of a fork | 26,497 ms | 5,062 ms |
+
 ## The rerun (2026-11-22, `a6f997d`)
 
 The same method as every run since the first ("How it was measured" below): an isolated instance
