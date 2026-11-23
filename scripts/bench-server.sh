@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -uo pipefail
+USAGE="usage: GROVE_HOST=<user@server> GROVE_CONTAINER=<name> GROVE_DIR=<dir> GROVE_PORT=<port> scripts/bench-server.sh [--plan] [git] [sessions] [forks] [cloudflare]"
+PASSED="EXPRESS_REPO WORKERD_REPO EXPRESS_URL EXPRESS_BRANCH WORKERD_URL WORKERD_BRANCH BENCH_OUT BENCH_SOURCES BENCH_SMOKE GIT_CONTAINER
+  RUNS BIG_RUNS SLEEP_RUNS CONC CONC_RUNS IDLE CF_RUNS CF_BIG_RUNS CF_SLEEP_RUNS CF_CONC CF_CONC_RUNS SESSIONS AT_ONCE COMMITS FORKS FORK_WRITES FORK_AT_ONCE OP_TIMEOUT"
+case "${1:-}" in
+  -h|--help)
+    echo "$USAGE"
+    echo "restarts grove on the server as GROVE_CONTAINER from this checkout synced into GROVE_DIR, with the test limits workerd needs, then runs scripts/bench.sh there"
+    echo "the run creates, replaces and owns that container and that directory: name ones nothing else uses; the main instance's (grove, /root/grove) are refused"
+    echo "--plan restarts nothing and runs bench.sh --plan; bench.sh's variables ($(echo "$PASSED" | tr -s '\n ' ' ')) are passed on; GROVE_MEMORY=3g"
+    exit 0 ;;
+esac
+for v in GROVE_HOST GROVE_CONTAINER GROVE_DIR GROVE_PORT; do
+  [ -n "${!v:-}" ] || { echo "$USAGE: set $v; the run creates, replaces and owns GROVE_CONTAINER and GROVE_DIR" >&2; exit 2; }
+done
+if [ "$GROVE_CONTAINER" = grove ] || [ "$GROVE_DIR" = /root/grove ]; then
+  echo "GROVE_CONTAINER=grove and GROVE_DIR=/root/grove are the main instance; a benchmark runs on an instance of its own" >&2
+  exit 2
+fi
+case $GROVE_PORT in ''|*[!0-9]*) echo "$USAGE: GROVE_PORT is a port number" >&2; exit 2 ;; esac
+HERE=$(cd "$(dirname "$0")" && pwd)
+export GROVE_HOST GROVE_CONTAINER GROVE_DIR GROVE_PORT
+plan=0
+for a in "$@"; do [ "$a" != --plan ] || plan=1; done
+vars=; args=
+for v in $PASSED; do [ -z "${!v+set}" ] || vars="$vars $v=$(printf '%q' "${!v}")"; done
+for a in "$@"; do args="$args $(printf '%q' "$a")"; done
+if [ "$plan" = 0 ]; then
+  GROVE_TEST_HOOKS=0 GROVE_MEMORY=${GROVE_MEMORY:-3g} GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592 \
+    "$HERE/dev.sh" restart || exit
+fi
+exec "$HERE/dev.sh" sh "env$vars scripts/bench.sh$args"

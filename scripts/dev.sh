@@ -6,11 +6,16 @@ case "$CMD" in
     echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]"
     echo "env: GROVE_CONTAINER=grove GROVE_DIR=/root/grove GROVE_PORT=8787 GROVE_MEMORY=2g GROVE_LOW_MEMORY=0 GROVE_SQLITE_DEFAULTS=0 SELFHOST=0 GROVE_TEST_HOOKS=1"
     echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
+    echo "restart rsyncs with --delete into GROVE_DIR and replaces GROVE_CONTAINER; sh rsyncs too, and needs both named"
     exit 0 ;;
   restart|logs|sh) ;;
   *) echo "usage: GROVE_HOST=root@<server> scripts/dev.sh [restart|logs|sh <cmd>]" >&2; exit 2 ;;
 esac
 HOST=${GROVE_HOST:?set GROVE_HOST to the server, as user@host (ssh)}
+if [ "$CMD" = sh ] && { [ -z "${GROVE_DIR:-}" ] || [ -z "${GROVE_CONTAINER:-}" ]; }; then
+  echo "dev.sh sh syncs with --delete into GROVE_DIR: name it and GROVE_CONTAINER (the main instance: GROVE_CONTAINER=grove GROVE_DIR=/root/grove)" >&2
+  exit 2
+fi
 NAME=${GROVE_CONTAINER:-grove}
 DIR=${GROVE_DIR:-/root/grove}
 PORT=${GROVE_PORT:-8787}
