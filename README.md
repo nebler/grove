@@ -82,7 +82,7 @@ To run directly from a checkout without containers, build the Rust Node addon fi
 5. [Request external memory remains until sleep; storing the body also raises engine memory.](docs/rivet-notes.md#request-memory-remains-until-sleep)
 6. [Forks can need a 100 ms transition retry, stop at depth 16, and show slower first reads with depth.](docs/rivet-notes.md#forks-need-transition-retries-and-stop-at-depth-16)
 7. [The client fetch wrapper buffers stream bodies; the gateway streams into the actor.](docs/rivet-notes.md#the-client-fetch-wrapper-buffers-stream-bodies)
-8. [A SQLite statement costs 0.2 ms in the actor against 0.01 on a file; a page the actor lacks costs the engine 4 ms.](docs/rivet-notes.md#a-statement-costs-02-ms-in-the-actor-a-page-it-lacks-costs-the-engine-4-ms)
+9. [A cached SQLite statement takes 0.2 ms in an actor, against 0.006 ms on a local file; reads after a sleep fetch from the engine.](docs/rivet-notes.md#a-cached-sqlite-statement-takes-02-ms-in-an-actor-reads-after-a-sleep-fetch-from-the-engine)
 
 Each finding has a script in [repros/](repros/README.md).
 

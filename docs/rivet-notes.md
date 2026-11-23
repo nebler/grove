@@ -94,18 +94,21 @@ Source: `src/client/raw-utils.ts`, `prepareRetryableInit`, buffers streams. `src
 grove's [server.ts](../packages/rivet/src/server.ts) pipes git to the gateway; [git-http.ts](../packages/store/src/git-http.ts) chooses to buffer the bounded push body.
 Can the client wrapper send a stream without first buffering it?
 
-## A statement costs 0.2 ms in the actor; a page it lacks costs the engine 4 ms
+## A cached SQLite statement takes 0.2 ms in an actor; reads after a sleep fetch from the engine
 
-On 64 MiB of 256 KiB rows (medians of three runs), `SELECT 1` takes 0.23 ms against 0.01 ms on a plain SQLite file in the same process, and a random 300 B slice of a row just written 0.32 ms against 0.14, with no engine CPU. After a sleep that slice takes 4.0 ms, 3.3 ms of it engine CPU, against 0.14 ms reopened. No `RIVETKIT_SQLITE_OPT_*` setting changed the first; `VFS_PAGE_CACHE_MODE=off` makes the second 42 ms, and a 256 KiB row read in order 670 ms.
+In an awaited `c.db.execute` inside an action, `SELECT 1` took 0.220 ms (median of three runs' batch medians; a `node:sqlite` file in the same process, a different binding, SQLite build and storage: 0.006 ms). RivetKit's own per-statement profile put 0.054 to 0.085 ms of it in its native statement path and 0.010 to 0.016 ms in SQLite. With the actor awake, 200 random 300 B slices of rows it had written asked the VFS for no page, at a median of 0.342 ms; after a sleep the median was 4.286 ms and the batch sent 135 get_pages requests to the engine. Only a 32 MiB process page cache made awake slices fetch.
 ```text
-$ node repros/08-small-reads.mjs
-no page: SELECT 1                    median   0.26 ms, p90   0.91 ms, all   157 ms; CPU node   181 ms, engine   180 ms
-just written, 300 B, random          median   0.30 ms, p90   0.48 ms, all    72 ms; CPU node    93 ms, engine    10 ms
-after sleep, 300 B, random           median   4.08 ms, p90   6.82 ms, all   771 ms; CPU node   272 ms, engine   680 ms
+$ node repros/09-small-reads.mjs
+SELECT 1                           median 0.220 ms, sum 52 ms; CPU ms over the batch: main 50, tokio-rt-worker 30, node 10, rivet-engine 10
+    profile: 200 statements; native median 0.054 ms, of it SQLite 0.010 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 300 B, random median 0.310 ms, sum 69 ms; CPU ms over the batch: main 40, sqlite-pool 20, node 10, tokio-rt-worker 10, rivetkit-sqlite 10
+    profile: 200 statements; native median 0.156 ms, of it SQLite 0.093 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+after sleep, 300 B, random         median 4.289 ms, sum 803 ms; CPU ms over the batch: rivet-engine 680, sqlite-pool 120, tokio-rt-worker 110, main 70, rivetkit-sqlite 10
+    profile: 200 statements; native median 3.816 ms, of it SQLite 0.522 ms; pages asked 8289, missed 135; get_pages requests 135, pages returned 10525
 ```
-Source (tag v3.1.1, whose TypeScript is the npm package's): `engine/packages/sqlite-embedded/src/vfs/transport.rs`, `resolve_pages`, blocks SQLite's read on one `get_pages` to the engine for the pages the process lacks; `optimization_flags.rs` reads the seven settings, and `PAGE_RANGE_CONCURRENCY` is used nowhere else. The docs' tuning page names three settings 3.1.1 does not read. `c.db` has `execute` and `transaction`, no batch (`src/common/database/mod.ts`).
-grove's [PackWriter](../packages/store/src/packs.ts) keeps 16 MiB of a push's blocks, because each read-back that reaches SQLite costs about 0.6 ms: without them a push of workerd's size stores 2.1 s slower, engine CPU unchanged ([measurement](perf.md#what-the-writers-blocks-save-on-rivet-2026-11-23-06a76f0)).
-What does a statement spend 0.2 ms on in the actor's process, and can an actor run several reads in one crossing?
+One run of three; the three-run medians, the conditions and each configuration are in [repros/README.md](../repros/README.md#9-small-reads-the-actor-awake-and-after-a-sleep). Source at tag v3.1.1: a miss is a blocking `get_pages` (`engine/packages/sqlite-embedded/src/vfs/transport.rs:1795`); `PAGE_RANGE_CONCURRENCY` is parsed in `optimization_flags.rs:106-111` and read nowhere else; the tag's `performance-monitoring.mdx` gives the VFS cache 50,000 pages (`:126`, the source 131,072) and names three variables nothing reads (`:150`, `:158`, `:166`).
+grove's [PackWriter](../packages/store/src/packs.ts) keeps the blocks of a push it last wrote or read: without them, a push of workerd's size made 3,078 slice calls of 0.59 ms each and stored 2.1 s slower in each of three rounds ([measurement](perf.md#what-the-writers-blocks-save-on-rivet-2026-11-23-06a76f0)).
+For a statement that reads no page, is the 0.15 ms between the native statement time and the awaited result the expected cost of `c.db.execute`?
 
 ## Other observations
 
