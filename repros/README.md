@@ -10,8 +10,8 @@ npm ci                        # rivetkit 3.1.1, the version and integrity grove'
 node 01-action-bytes.mjs      # each entry below gives its command
 ```
 
-03a, 07 and 08 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (08 on
-2026-11-23, with `--memory 2g --cpus 2` as well), in
+03a, 07 and 09 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (09 on
+2026-11-23, with `--memory 3g --cpus 2`), in
 `docker.io/library/node:22-bookworm-slim` (Node 22.23.5) under Podman with `--memory 2g --cpus 2`, on
 an arm64 server with 4 vCPU and 8 GB:
 
@@ -279,81 +279,124 @@ sleeps. Which allocations make up the retained native memory is not found here.
 Question: what holds the request's ArrayBuffers (`external`) after the handler has returned and a GC
 has run, until the actor sleeps?
 
-## 8. Small reads, just written and after a sleep
+## 9. Small reads, the actor awake and after a sleep
 
-`node 08-small-reads.mjs [mib] [n]`: an actor writes 64 MiB as 256 KiB rows, 32 a transaction, then
-reads 200 slices of each size with `SELECT hex(substr(z, ?, ?)) FROM chunks WHERE seq = ?`, one
-statement a slice, inside one action: first at once, then each line after the actor slept. The same
-on a plain SQLite file (`node:sqlite`) in the same process follows. CPU is this process's (it runs
-the actor's SQLite) and `rivet-engine`'s, over each line.
+`node 09-small-reads.mjs [mib] [n] [noprofile]`: an actor writes 64 MiB as 256 KiB rows, one INSERT
+per 32 rows. Then each batch runs 200 statements in one action, one awaited `c.db.execute` each, timed
+around that call alone: `SELECT 1`, then slices with `SELECT hex(substr(z, ?, ?)) FROM chunks WHERE
+seq = ?`. The first batches run with the actor kept awake since the write; each "after sleep" batch
+runs after its own sleep (`sleepTimeout` 1 s) and warms the cache as it goes. "Row order" walks one
+row 300 B at a time, "random" picks rows and offsets across all 256: different footprints, on
+purpose. The same SQL then runs on a `node:sqlite` file in the same process, after the engine has
+stopped.
+
+The script runs itself as a child with `RIVET_LOG_LEVEL=info` and every statement sampled by
+RivetKit's SQLite profiling (`db({ profiling })`), and sums RivetKit's own "sampled SQLite operation
+profile" lines per batch: "native" is `total_ns`, timed in rivetkit-core around the queued execute
+before the rows become JavaScript (`rivetkit-rust/packages/rivetkit-core/src/actor/sqlite/mod.rs:569`),
+"SQLite" is `sqlite_execution_ns` (`engine/packages/sqlite-embedded/src/worker.rs:1676-1688`); pages
+asked are those SQLite asked the VFS for, missed those no buffer held, and get_pages requests those
+sent to the engine (`engine/packages/sqlite-embedded/src/vfs/transport.rs:1663-1800`). CPU is per
+thread of this process, grouped by name (`main` runs JavaScript), and `rivet-engine`'s, over the batch
+window, from `/proc` at 100 ticks a second: it includes the action around the batch and anything in
+the background, so "nothing, 2 s, awake" is there as a control.
+
+The comparison is a baseline, not a like for like: the actor's database is stored in the engine and
+reached through RivetKit's native worker and JSON conversion of results (SQLite 3.46.0, as
+`transport.rs:1011` says); `node:sqlite` is a synchronous binding over a local file with SQLite 3.54.1,
+and the reopened file is still in the kernel's page cache.
+
+One run of three, defaults:
 
 ```
-actor: 64 MiB in 256 rows of 256 KiB, 200 reads a line; settings: RivetKit's defaults
-written in 993 ms; CPU node 443 ms, engine 1370 ms
-no page: SELECT 1                    median   0.26 ms, p90   0.91 ms, all   157 ms; CPU node   181 ms, engine   180 ms
-just written, 300 B, row order       median   0.36 ms, p90   0.64 ms, all   123 ms; CPU node   139 ms, engine   130 ms
-just written, 300 B, random          median   0.30 ms, p90   0.48 ms, all    72 ms; CPU node    93 ms, engine    10 ms
-just written, 4096 B, row order      median   0.31 ms, p90   0.40 ms, all    64 ms; CPU node    82 ms, engine    10 ms
-just written, 4096 B, random         median   0.34 ms, p90   0.45 ms, all    72 ms; CPU node    89 ms, engine     0 ms
-just written, 65536 B, row order     median   0.77 ms, p90   1.14 ms, all   191 ms; CPU node   206 ms, engine     0 ms
-just written, 65536 B, random        median   0.77 ms, p90   1.08 ms, all   191 ms; CPU node   206 ms, engine     0 ms
-just written, 262144 B, row order    median   1.93 ms, p90   2.89 ms, all   442 ms; CPU node   460 ms, engine    30 ms
-just written, 262144 B, random       median   1.51 ms, p90   2.89 ms, all   381 ms; CPU node   398 ms, engine    20 ms
-after sleep, 300 B, row order        median   0.28 ms, p90   0.39 ms, all    66 ms; CPU node    85 ms, engine    30 ms
-after sleep, 300 B, random           median   4.08 ms, p90   6.82 ms, all   771 ms; CPU node   272 ms, engine   680 ms
-after sleep, 4096 B, row order       median   0.26 ms, p90   0.40 ms, all    76 ms; CPU node    82 ms, engine    50 ms
-after sleep, 4096 B, random          median   4.46 ms, p90   6.71 ms, all   806 ms; CPU node   294 ms, engine   680 ms
-after sleep, 65536 B, row order      median   0.88 ms, p90   2.01 ms, all   355 ms; CPU node   258 ms, engine   190 ms
-after sleep, 65536 B, random         median   5.50 ms, p90   7.77 ms, all   969 ms; CPU node   437 ms, engine   740 ms
-after sleep, 262144 B, row order     median   2.39 ms, p90   4.19 ms, all   922 ms; CPU node   621 ms, engine   540 ms
-after sleep, 262144 B, random        median   7.13 ms, p90  10.00 ms, all  1306 ms; CPU node   748 ms, engine   810 ms
-plain SQLite file, the same 64 MiB
-written in 218 ms
-no page: SELECT 1                    median   0.01 ms, p90   0.01 ms, all     1 ms; CPU node     2 ms
-just written, 300 B, row order       median   0.09 ms, p90   0.13 ms, all    23 ms; CPU node    23 ms
-just written, 300 B, random          median   0.12 ms, p90   0.15 ms, all    27 ms; CPU node    27 ms
-just written, 4096 B, row order      median   0.10 ms, p90   0.13 ms, all    22 ms; CPU node    22 ms
-just written, 4096 B, random         median   0.13 ms, p90   0.16 ms, all    27 ms; CPU node    28 ms
-just written, 65536 B, row order     median   0.31 ms, p90   0.39 ms, all    94 ms; CPU node    96 ms
-just written, 65536 B, random        median   0.33 ms, p90   0.38 ms, all    97 ms; CPU node    98 ms
-just written, 262144 B, row order    median   0.80 ms, p90   0.86 ms, all   211 ms; CPU node   259 ms
-just written, 262144 B, random       median   0.80 ms, p90   0.85 ms, all   205 ms; CPU node   208 ms
-reopened, 300 B, row order           median   0.09 ms, p90   0.13 ms, all    20 ms; CPU node    21 ms
-reopened, 300 B, random              median   0.13 ms, p90   0.16 ms, all    27 ms; CPU node    28 ms
-reopened, 4096 B, row order          median   0.10 ms, p90   0.13 ms, all    22 ms; CPU node    23 ms
-reopened, 4096 B, random             median   0.15 ms, p90   0.18 ms, all    30 ms; CPU node    30 ms
-reopened, 65536 B, row order         median   0.32 ms, p90   0.37 ms, all    88 ms; CPU node    93 ms
-reopened, 65536 B, random            median   0.34 ms, p90   0.40 ms, all   108 ms; CPU node   127 ms
-reopened, 262144 B, row order        median   0.82 ms, p90   0.87 ms, all   210 ms; CPU node   211 ms
-reopened, 262144 B, random           median   0.80 ms, p90   0.86 ms, all   212 ms; CPU node   251 ms
+actor: 64 MiB in 256 rows of 256 KiB, 200 statements a batch, profile on; engine processes 1; settings: RivetKit's defaults
+write                              median 1034.669 ms, sum 1035 ms; CPU ms over the batch: rivet-engine 1290, sqlite-pool 280, tokio-rt-worker 130, main 60
+nothing, 2 s, awake                median 0.000 ms, sum 0 ms; CPU ms over the batch: rivet-engine 80, node 70, main 50
+SELECT 1                           median 0.220 ms, sum 52 ms; CPU ms over the batch: main 50, tokio-rt-worker 30, node 10, rivet-engine 10
+    profile: 200 statements; native median 0.054 ms, of it SQLite 0.010 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 300 B, row order median 0.394 ms, sum 85 ms; CPU ms over the batch: main 60, sqlite-pool 40, node 30, tokio-rt-worker 30, rivet-engine 10
+    profile: 200 statements; native median 0.154 ms, of it SQLite 0.079 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 300 B, random median 0.310 ms, sum 69 ms; CPU ms over the batch: main 40, sqlite-pool 20, node 10, tokio-rt-worker 10, rivetkit-sqlite 10
+    profile: 200 statements; native median 0.156 ms, of it SQLite 0.093 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 4096 B, row order median 0.351 ms, sum 77 ms; CPU ms over the batch: main 30, tokio-rt-worker 30, sqlite-pool 30, rivetkit-sqlite 10, rivet-engine 10
+    profile: 200 statements; native median 0.168 ms, of it SQLite 0.091 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 4096 B, random median 0.366 ms, sum 77 ms; CPU ms over the batch: main 50, tokio-rt-worker 30, sqlite-pool 30, rivetkit-sqlite 10
+    profile: 200 statements; native median 0.188 ms, of it SQLite 0.113 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 65536 B, row order median 0.777 ms, sum 182 ms; CPU ms over the batch: main 100, sqlite-pool 60, tokio-rt-worker 30, node 10, rivetkit-sqlite 10
+    profile: 200 statements; native median 0.379 ms, of it SQLite 0.284 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 65536 B, random median 0.779 ms, sum 185 ms; CPU ms over the batch: main 100, sqlite-pool 90, tokio-rt-worker 40, rivetkit-sqlite 10
+    profile: 200 statements; native median 0.392 ms, of it SQLite 0.300 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 262144 B, row order median 2.059 ms, sum 495 ms; CPU ms over the batch: sqlite-pool 240, main 200, node 70, tokio-rt-worker 40, rivet-engine 20
+    profile: 200 statements; native median 1.235 ms, of it SQLite 1.029 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 262144 B, random median 1.651 ms, sum 424 ms; CPU ms over the batch: sqlite-pool 200, main 190, tokio-rt-worker 40, node 30, rivetkit-sqlite 20
+    profile: 200 statements; native median 0.977 ms, of it SQLite 0.834 ms; pages asked 0, missed 0; get_pages requests 0, pages returned 0
+after sleep, 300 B, row order      median 0.359 ms, sum 81 ms; CPU ms over the batch: main 40, tokio-rt-worker 40, rivet-engine 40, sqlite-pool 30, rivetkit-sqlite 10
+    profile: 200 statements; native median 0.162 ms, of it SQLite 0.085 ms; pages asked 66, missed 2; get_pages requests 2, pages returned 62
+after sleep, 300 B, random         median 4.289 ms, sum 803 ms; CPU ms over the batch: rivet-engine 680, sqlite-pool 120, tokio-rt-worker 110, main 70, rivetkit-sqlite 10
+    profile: 200 statements; native median 3.816 ms, of it SQLite 0.522 ms; pages asked 8289, missed 135; get_pages requests 135, pages returned 10525
+after sleep, 4096 B, row order     median 0.329 ms, sum 96 ms; CPU ms over the batch: main 50, rivet-engine 40, tokio-rt-worker 30, rivetkit-sqlite 10, sqlite-pool 10
+    profile: 200 statements; native median 0.155 ms, of it SQLite 0.091 ms; pages asked 258, missed 4; get_pages requests 4, pages returned 510
+after sleep, 4096 B, random        median 4.536 ms, sum 833 ms; CPU ms over the batch: rivet-engine 710, sqlite-pool 140, tokio-rt-worker 120, main 70, rivetkit-sqlite 10
+    profile: 200 statements; native median 4.174 ms, of it SQLite 0.547 ms; pages asked 9121, missed 151; get_pages requests 151, pages returned 10272
+after sleep, 65536 B, row order    median 0.890 ms, sum 378 ms; CPU ms over the batch: rivet-engine 200, main 120, sqlite-pool 80, tokio-rt-worker 60, node 10
+    profile: 200 statements; native median 0.466 ms, of it SQLite 0.331 ms; pages asked 3208, missed 8; get_pages requests 8, pages returned 3613
+after sleep, 65536 B, random       median 5.296 ms, sum 944 ms; CPU ms over the batch: rivet-engine 740, sqlite-pool 170, tokio-rt-worker 120, main 110, node 20
+    profile: 200 statements; native median 4.798 ms, of it SQLite 0.679 ms; pages asked 9249, missed 156; get_pages requests 156, pages returned 10205
+after sleep, 262144 B, row order   median 2.346 ms, sum 1044 ms; CPU ms over the batch: rivet-engine 930, sqlite-pool 330, main 220, tokio-rt-worker 80, node 70
+    profile: 200 statements; native median 1.513 ms, of it SQLite 1.305 ms; pages asked 12826, missed 17; get_pages requests 17, pages returned 12829
+after sleep, 262144 B, random      median 7.631 ms, sum 1391 ms; CPU ms over the batch: rivet-engine 950, sqlite-pool 340, main 200, tokio-rt-worker 140, rivetkit-sqlite 10
+    profile: 200 statements; native median 6.729 ms, of it SQLite 1.422 ms; pages asked 9185, missed 164; get_pages requests 164, pages returned 9821
+node:sqlite file, the same 64 MiB, the engine stopped
+SELECT 1                           median 0.006 ms, sum 1 ms; CPU ms over the batch: none
+written before, 300 B, row order   median 0.114 ms, sum 25 ms; CPU ms over the batch: main 30
+written before, 300 B, random      median 0.144 ms, sum 31 ms; CPU ms over the batch: main 40
+written before, 4096 B, row order  median 0.132 ms, sum 29 ms; CPU ms over the batch: main 30
+written before, 4096 B, random     median 0.152 ms, sum 33 ms; CPU ms over the batch: main 40
+written before, 65536 B, row order median 0.324 ms, sum 102 ms; CPU ms over the batch: main 100
+written before, 65536 B, random    median 0.330 ms, sum 92 ms; CPU ms over the batch: main 90
+written before, 262144 B, row order median 0.827 ms, sum 237 ms; CPU ms over the batch: main 240
+written before, 262144 B, random   median 0.785 ms, sum 199 ms; CPU ms over the batch: main 200, node 10
+reopened, 300 B, row order         median 0.106 ms, sum 23 ms; CPU ms over the batch: main 30
+reopened, 300 B, random            median 0.133 ms, sum 28 ms; CPU ms over the batch: main 20, node 10
+reopened, 4096 B, row order        median 0.116 ms, sum 27 ms; CPU ms over the batch: main 30
+reopened, 4096 B, random           median 0.140 ms, sum 30 ms; CPU ms over the batch: main 30
+reopened, 65536 B, row order       median 0.312 ms, sum 105 ms; CPU ms over the batch: main 110, node 10
+reopened, 65536 B, random          median 0.341 ms, sum 95 ms; CPU ms over the batch: main 100, node 10
+reopened, 262144 B, row order      median 0.806 ms, sum 222 ms; CPU ms over the batch: main 230
+reopened, 262144 B, random         median 0.813 ms, sum 211 ms; CPU ms over the batch: main 210
 ```
 
-Rows just written cost the engine nothing to read: they are still in SQLite's page cache in this
-process. What they cost over the plain file is the statement itself: `SELECT 1` takes 0.26 ms and
-0.9 ms of this process's CPU against 0.01 ms, and each slice pays it. The engine CPU on the first two
-lines is the engine still taking the write. After a sleep, every page a random slice needs is fetched
-from the engine, 3 to 4 ms of its CPU each; slices in row order are mostly served by the engine's
-read-ahead. The plain file reopened is served by the kernel's page cache, so it is no cold read.
+The same, each configuration three times in a fresh container (`-e RIVETKIT_SQLITE_OPT_...`), medians
+of the batch medians in ms (range of the three), and get_pages requests over the batch's 200
+statements:
 
-The same with each setting set alone (`-e RIVETKIT_SQLITE_OPT_...`), three runs each on the same day;
-medians of the line's median, in ms:
-
-| setting | SELECT 1 | just written, 300 B random | just written, 256 KiB random | after sleep, 300 B random | after sleep, 256 KiB in order |
+| configuration | SELECT 1 | awake, 300 B random | awake, 256 KiB random | after sleep, 300 B random | after sleep, 256 KiB in order |
 |---|---|---|---|---|---|
-| RivetKit's defaults | 0.23 | 0.32 | 1.75 | 3.97 | 2.60 |
-| `VFS_PAGE_CACHE_CAPACITY_PAGES=1024` (grove's `dev.sh`) | 0.30 | 0.32 | 1.92 | 4.54 | 2.71 |
-| that, `PAGER_CACHE_SIZE_KIB=1024`, `PAGER_PROCESS_CACHE_KIB=32768`, `VFS_STAGING_CACHE_TTL_MS=1000` (grove's low memory) | 0.23 | 2.71 | 5.09 | 4.81 | 2.61 |
-| `VFS_PAGE_CACHE_MODE=off` | 0.21 | 0.32 | 1.54 | 42.11 | 669.76 |
-| `PAGER_PROCESS_CACHE_KIB=1048576` | 0.22 | 0.31 | 1.55 | 4.07 | 2.20 |
-| `VFS_STAGING_CACHE_TTL_MS=300000` | 0.23 | 0.34 | 1.84 | 4.35 | 2.42 |
-| `PAGE_RANGE_CONCURRENCY=64` | 0.21 | 0.34 | 1.78 | 4.15 | 2.58 |
+| RivetKit's defaults | 0.220 (0.216–0.270), 0 | 0.342 (0.310–0.353), 0 | 1.651 (1.576–1.925), 0 | 4.286 (4.251–4.289), 135 | 2.346 (2.248–2.531), 17 |
+| defaults, profiling off | 0.205 (0.182–0.240) | 0.307 (0.275–0.378) | 1.749 (1.566–1.785) | 4.019 (3.965–4.407) | 2.372 (2.167–2.401) |
+| `VFS_PAGE_CACHE_CAPACITY_PAGES=1024` (grove's `dev.sh`) | 0.231, 0 | 0.306, 0 | 1.861, 0 | 4.563, 150 | 2.536, 33–34 |
+| `PAGER_PROCESS_CACHE_KIB=32768` | 0.246, 0 | 0.550, 1 | 4.851, 113 | 4.261, 139 | 2.353, 17 |
+| that, `VFS_PAGE_CACHE_CAPACITY_PAGES=1024`, `PAGER_CACHE_SIZE_KIB=1024`, `VFS_STAGING_CACHE_TTL_MS=1000` (grove's `GROVE_LOW_MEMORY`) | 0.240, 0 | 2.492, 107 | 5.028, 127 | 4.671, 154 | 2.359, 33–34 |
+| `PAGER_PROCESS_CACHE_KIB=1048576` | 0.219, 0 | 0.330, 0 | 1.929, 0 | 4.168, 135 | 2.554, 16–17 |
+| `VFS_STAGING_CACHE_TTL_MS=300000` | 0.235, 0 | 0.320, 0 | 1.887, 0 | 3.995, 135 | 2.404, 16–17 |
+| `PAGE_RANGE_CONCURRENCY=64` | 0.239, 0 | 0.354, 0 | 1.888, 0 | 3.856, 135 | 2.258, 16–17 |
+| `VFS_PAGE_CACHE_MODE=off` | 0.217, 0 | 0.348, 0 | 1.907, 0 | 42.751, 8,289 | 644.130, 12,826 |
 
-Only a smaller process page cache makes rows just written miss (32 MiB against the default 256 MiB,
-`DEFAULT_PAGER_PROCESS_CACHE_KIB` in `engine/packages/sqlite-embedded/src/optimization_flags.rs` at
-tag v3.1.1). With the VFS's cache off, the pages the engine sends ahead are dropped, and a 256 KiB
-row read in order costs 622 ms of engine CPU. `PAGE_RANGE_CONCURRENCY` is read in
-`optimization_flags.rs` and used nowhere else in the tag. An actor's `c.db` offers `execute` and
-`transaction` (`src/common/database/mod.ts:115-258`), so each read is one crossing.
+With the actor awake, no slice asked the VFS for a page in any configuration but the two with a 32
+MiB process page cache; there a batch sent 0 to 127 get_pages requests. `SELECT 1` asked for no page
+anywhere. Over the 24 profiled runs its batch median was 0.199 to 0.289 ms of wall time, of which
+the native part was 0.054 to 0.085 ms and SQLite's 0.010 to 0.016 ms; where the rest goes, between
+the native worker and the awaited JavaScript value, is not split further here. After a sleep, 200
+random 300 B slices sent 135 get_pages requests under the defaults, and the engine's CPU over the
+batch was 670 to 700 ms, against 70 to 90 ms over 2 s with nothing running. With the VFS's cache
+off, every page SQLite asks for is a request. The configurations change one setting each except the
+low-memory one, and `IDLE_RELEASE_MS` is not varied. With profiling off, the medians moved by -0.10
+to +0.04 ms, with overlapping ranges.
 
-Question: what does a statement spend its 0.2 ms on in the actor's process, and is there a way for an
-actor to run several reads in one crossing?
+`PAGE_RANGE_CONCURRENCY` is parsed in `engine/packages/sqlite-embedded/src/optimization_flags.rs:106-111`
+(tag v3.1.1) and read nowhere else in the tag. An actor's `c.db` has `execute`, `transaction`, `close`
+and `nativeMetrics` (`rivetkit-typescript/packages/rivetkit/src/common/database/mod.ts:115, 191, 252,
+258`); one SELECT can still return several slices.
+
+Question: is about 0.15 ms between RivetKit's native statement time and the awaited result, for a
+statement that reads no page, what an actor's `c.db.execute` is expected to cost?
