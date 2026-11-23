@@ -6,7 +6,7 @@ import { createClient } from "rivetkit/client";
 import { proxyHttp } from "./proxy.js";
 import type { Registry } from "./registry.js";
 
-const { ConfigError, createRegistry } = await import("./registry.js").catch((e) => {
+const { ConfigError, createRegistry, limitsFrom, testLimitsLine } = await import("./registry.js").catch((e) => {
   if (!(e instanceof AddonLoadError)) throw e;
 
   writeSync(process.stderr.fd, `${e.message}\n`);
@@ -16,7 +16,13 @@ const { ConfigError, createRegistry } = await import("./registry.js").catch((e) 
 let registry: Registry;
 
 try {
-  registry = createRegistry();
+  const limits = limitsFrom(process.env);
+
+  registry = createRegistry(process.env.GROVE_REQUEST_MEMORY_MIB, limits);
+
+  const line = testLimitsLine(limits);
+
+  if (line) console.log(line);
 } catch (e) {
   if (!(e instanceof ConfigError)) throw e;
 

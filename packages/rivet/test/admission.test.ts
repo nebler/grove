@@ -8,7 +8,7 @@ import { Admission, BusyError, Repository, type Row, type Sql, type SqlValue, mi
 import { RivetError } from "rivetkit";
 import { ConfigError, DEFAULT_REQUEST_MEMORY_MIB, createAdmission, requestMemoryBytes } from "../src/admission.js";
 import { rivetHost, sealRepo } from "../src/namespace.js";
-import { createRegistry } from "../src/registry.js";
+import { createRegistry, limitsFrom, testLimitsLine } from "../src/registry.js";
 import { type RepoCtx, type RepoRequestClient, repoRequestHandler } from "../src/repo.js";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -419,5 +419,48 @@ describe("repo actor request handler clone admission", () => {
     assert.equal(usedOnADuringRemoteUnbundle, pushCost);
     assert.equal(admissionA.used, 0);
     assert.equal(admissionB.used, 0);
+  });
+});
+
+describe("test-only limits read at start", () => {
+  const CLOUDFLARE = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
+  const RAISED = { GROVE_TEST_MAX_PUSH_BYTES: "134217728", GROVE_TEST_MAX_OBJECTS: "250000", GROVE_TEST_MAX_INFLATED_BYTES: "8589934592" };
+
+  it("are Cloudflare's unless a GROVE_TEST_MAX_* variable is set, and the start line names each one set", () => {
+    assert.deepEqual(limitsFrom({}), CLOUDFLARE);
+    assert.equal(testLimitsLine(limitsFrom({ GROVE_TEST_MAX_OBJECTS: " " })), null);
+    assert.deepEqual(limitsFrom(RAISED), { ...CLOUDFLARE, maxPushBytes: 128 << 20, maxObjects: 250_000, maxPushInflatedBytes: 8 * 2 ** 30 });
+    assert.equal(
+      testLimitsLine(limitsFrom(RAISED)),
+      "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592",
+    );
+
+    for (const bad of ["0", "-1", "1.5", "64MiB", "Infinity", "1e308"]) {
+      assert.throws(() => limitsFrom({ GROVE_TEST_MAX_OBJECTS: bad }), ConfigError, bad);
+    }
+  });
+
+  it("reach the repository a request opens", async () => {
+    const sql = memorySql();
+    const ctx = makeRepoCtx("repo", sql);
+    const client = makeClient(() => Promise.reject(new Error("unexpected clone")));
+    const limits = limitsFrom(RAISED);
+
+    await seedRepo(sql, "seed");
+    client.namespace.get = () => ({ checkToken: async () => ({ read: true, write: false }), pushed: async () => {} });
+
+    const response = await repoRequestHandler(new Admission(2 ** 32), limits)(ctx, new Request("http://localhost/info/refs?service=git-upload-pack", {
+      headers: { "x-grove-authorization": "Bearer token" },
+    }), client);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(ctx.vars.repo?.limits, limits);
+  });
+
+  it("fail server start with one clear line when one is not a positive whole number", () => {
+    const started = spawnSync("npx", ["tsx", SERVER], { cwd: ROOT, env: { ...process.env, GROVE_TEST_MAX_PUSH_BYTES: "lots" }, encoding: "utf8" });
+
+    assert.equal(started.status, 1);
+    assert.equal(started.stderr.trim(), 'GROVE_TEST_MAX_PUSH_BYTES must be a positive whole number, got "lots"');
   });
 });

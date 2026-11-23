@@ -546,6 +546,12 @@ for 30 days (`KEEP_ENDED_MS`) before being pruned when a new token is issued. Co
 `[path, content]` entry lists as well as plain records because RivetKit's CBOR drops `__proto__`
 keys on plain objects.
 
+For benchmarks only, `grove-rivet` reads three variables when it starts and raises the push's limits
+to them: `GROVE_TEST_MAX_PUSH_BYTES`, `GROVE_TEST_MAX_OBJECTS` and `GROVE_TEST_MAX_INFLATED_BYTES` (the
+push meter's bytes, `Limits.maxPushInflatedBytes`, 1 GiB without it). Its log then has a line naming each
+one set, and a value that is not a positive whole number stops the start. A repository the size of
+cloudflare/workerd needs all three ([docs/benchmarks.md](benchmarks.md)).
+
 The store defines its limits in `packages/store/src/limits.ts`. Each request's meter applies
 the following work allowances.
 

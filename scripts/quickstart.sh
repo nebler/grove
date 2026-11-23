@@ -12,6 +12,7 @@ case "${1:-}" in
   -h|--help)
     echo "usage: scripts/quickstart.sh up | api <target> <action> [args...] | logs | down"
     echo "env: GROVE_QS_PORT=8787 GROVE_QS_RUST_IMAGE CONTAINER_CLI"
+    echo "test only (docs/benchmarks.md): GROVE_TEST_MAX_PUSH_BYTES GROVE_TEST_MAX_OBJECTS GROVE_TEST_MAX_INFLATED_BYTES"
     exit 0 ;;
   up)
     if "$CLI" container inspect "$NAME" >/dev/null 2>&1; then
@@ -27,12 +28,14 @@ case "${1:-}" in
     "$CLI" start -a "$BUILDER"
     "$CLI" create --name "$NAME" -p "127.0.0.1:$PORT:8787" \
       -e GROVE_LISTEN=0.0.0.0 -e "GROVE_PUBLIC_URL=http://127.0.0.1:$PORT" -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+      -e GROVE_TEST_MAX_PUSH_BYTES -e GROVE_TEST_MAX_OBJECTS -e GROVE_TEST_MAX_INFLATED_BYTES \
       -w /w "$IMAGE" sh -c 'corepack enable && pnpm install --frozen-lockfile --reporter=silent && cd packages/rivet && exec npx tsx src/server.ts' >/dev/null
     git archive --prefix=w/ HEAD | "$CLI" cp - "$NAME:/"
     "$CLI" cp "$BUILDER:/w/crates/format-napi/grove-format.node" - | "$CLI" cp - "$NAME:/w/crates/format-napi/"
     "$CLI" rm -f "$BUILDER" >/dev/null 2>&1 || true
     trap - EXIT
     "$CLI" start "$NAME" >/dev/null
+    "$CLI" exec "$NAME" sh -c "echo $(git rev-parse --short HEAD) > /w/.revision"
     echo "installing and starting..."
     for _ in $(seq 1 300); do
       if "$CLI" exec "$NAME" node -e 'Promise.all([fetch("http://127.0.0.1:8787/"), fetch("http://127.0.0.1:6420/health")]).then(([, e]) => process.exit(e.ok ? 0 : 1), () => process.exit(1))' 2>/dev/null; then
