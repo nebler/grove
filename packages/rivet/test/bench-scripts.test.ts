@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -106,5 +106,44 @@ describe("benchmark scripts own what they remove", () => {
     assert.equal(status, 143);
     assert.deepEqual(calls.filter((c) => c.startsWith("deleting")), ["deleting r0"]);
     assert.deepEqual(calls.filter((c) => c.includes("secret-token")), []);
+  });
+
+  it("bench-artifacts.sh makes exactly the operations it plans, 87 by default, deletes included, and puts no token on a command line", async () => {
+    const fakes = join(dir, "fakes");
+    const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "curl"), `#!/bin/sh
+printf '%s\\n' "curl $*" >> "$FAKE_LOG"
+case "$*" in
+  *"-w "*) echo "0.016 0.044 0.073" ;;
+  *"/tokens"*) echo '{"result":{"plaintext":"repo-secret"}}' ;;
+  *"-X POST"*) echo '{"result":{"remote":"https://art.invalid/r.git"}}' ;;
+  *) echo '{}' ;;
+esac
+`);
+    writeFileSync(join(fakes, "git"), `#!/bin/sh
+case "$*" in
+  *art.invalid*|*" origin"*|*"origin HEAD"*)
+    printf '%s\\n' "git $*" >> "$FAKE_LOG"
+    case "$1" in clone) for last; do :; done; ${real} init -q "$last" ;; esac
+    exit 0 ;;
+esac
+exec ${real} "$@"
+`);
+    chmodSync(join(fakes, "curl"), 0o755);
+    chmodSync(join(fakes, "git"), 0o755);
+    writeFileSync(join(dir, "cf-token"), "cf-secret\n");
+
+    const env = { PATH: `${fakes}:${process.env.PATH ?? ""}`, CF_ACCOUNT: "0", CF_TOKEN_FILE: join(dir, "cf-token"), PERF_REPO: join(dir, "src"), PERF_OUT: join(dir, "art-out") };
+    const { status, calls } = await run("bench-artifacts.sh", [], env);
+    const notes = readFileSync(join(dir, "art-out", "notes.txt"), "utf8");
+
+    assert.equal(status, 0);
+    assert.equal(calls.length, 87);
+    assert.match(notes, /87 operations planned/);
+    assert.match(notes, /operations counted, the deletes reserved for every repository made included: 87/);
+    assert.deepEqual(calls.filter((c) => c.includes("secret")), []);
+    assert.equal((await run("bench-artifacts.sh", [], { ...env, MAX_OPS: "86", PERF_OUT: join(dir, "art-out-2") })).calls.length, 0);
   });
 });
