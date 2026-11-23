@@ -41,7 +41,7 @@ for a in "$@"; do
     *) echo "$USAGE" >&2; exit 2 ;;
   esac
 done
-PARTS=${PARTS:-$PARTS_ALL}
+PARTS=${PARTS:- $PARTS_ALL}
 has() { case " $PARTS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 if [ "${BENCH_SMOKE:-0}" = 1 ]; then

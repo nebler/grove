@@ -253,7 +253,7 @@ load() { local v; v=$(inside "$C" 'cat /proc/loadavg') || return 1; v=$(printf '
 machine() {
   local v
   v=$(inside "$C" 'echo "$(nproc) cpus $(uname -m)"; cat /proc/meminfo /sys/fs/cgroup/memory.max') || { echo unreadable; return 0; }
-  echo "$(printf '%s\n' "$v" | awk 'NR == 1 { m = $0 } $1 == "MemTotal:" { t = int($2 / 1024) } END { print m ", " t " MiB" }'), container limit $(shown mem_max) MiB"
+  echo "$(printf '%s\n' "$v" | awk 'NR == 1 { m = $0 } $1 == "MemTotal:" { t = int($2 / 1024) } END { print m ", " t " MiB" }'), container limit $(l=$(shown mem_max); case $l in max) echo none ;; unreadable) echo unreadable ;; *) echo "$l MiB" ;; esac)"
 }
 state() {
   local k
