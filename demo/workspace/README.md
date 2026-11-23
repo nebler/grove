@@ -12,8 +12,8 @@ It needs Node 22.13 or later, pnpm, and Rust to build grove's addon. No containe
 ## What you see
 
 1. **A workspace being worked in.** The agent writes `wordfreq`, a word counter, in six steps. Each step is a `commit` to `main` that names the tip it built on (`expect`), so a writer that had not seen the tip would get a conflict, not overwrite it. The timeline grows as it commits.
-2. **Rewind.** Click a commit: the page shows the files as they were then and the diff to the commit before, read from the store by commit id. *Continue from here* saves the current line as a branch (`before-rewind-1`), moves `main` back to that commit, and the agent goes on from there. The old line is listed under the session's branches.
-3. **Fork into three.** One button forks the workspace's actor three times with Rivet's actor fork, which copies nothing at fork time. Three agents go on at once from the same commit, each with its own plan (tests, a command line, speed). Each column shows what its fork took (122 to 157 ms each in two tries of three at once on an Apple M4 Pro, measured inside the namespace actor; the page also shows the whole call), and the commits below its dashed line are the history the three share, with the same ids.
+2. **Rewind.** Choose a commit (by mouse or keyboard): the page shows the files as they were then and the diff to the commit before, read from the store by commit id. *Continue from here* saves the current line as a branch (`before-rewind-1`), moves `main` back to that commit, and the agent goes on from there. The old line is listed under the session's branches.
+3. **Fork into three.** One button forks the workspace's actor three times with Rivet's copy-on-write actor fork (past Rivet's fork depth of 16, grove makes a full copy instead, and the page says so). Three agents go on at once from the same commit, each with its own plan (tests, a command line, speed). Each column shows what its fork took (103 to 349 ms each across four tries of three at once on a shared Apple M4 Pro, measured inside the namespace actor; the page also shows the whole call), and the commits below its dashed line are the history the three share, with the same ids.
 4. **Keep one.** *Keep this one* makes that fork's actor the session: its line is now the session's main line, and the others stay as they are, each still a repository with its history.
 5. **git.** Every repository, the session and each fork, has a clone URL with a read token on the page. `git clone <url>` gives the timeline's commits, ids included, and the rewound line as `origin/before-rewind-1`:
 
@@ -31,6 +31,8 @@ It needs Node 22.13 or later, pnpm, and Rust to build grove's addon. No containe
    449b017 Start wordfreq: a README and a package
    ```
 
+Every action (fork, continue, keep) names the session version the page last saw, as a commit names `expect`. The server runs one action at a time per session; an action sent against an older version is refused, and the page shows the refusal and refreshes; the same action sent twice, from a double click or a second tab, gets the first one's answer instead of running again.
+
 ## What it shows about grove
 
 The workspace is a [`grove-store`](../../packages/store/README.md) repository inside a Rivet actor's SQLite database ([`grove-rivet`](../../packages/rivet/src/repo.ts)'s repository actor, created and forked through its namespace actor). The demo uses the store's file API as it is: `commit`, `read`, `list`, `log`, `diff`, `readCommit` and `updateRefs`. Rewind is reading by commit id and moving a ref; a fork is the actor's fork, so the workspace's history goes with it; git is the store's own smart HTTP, no export step.
@@ -41,11 +43,12 @@ A workspace per agent is an actor per agent, with its files and their history in
 
 ## The test
 
-`pnpm --dir demo/workspace test` starts the demo server with 1.1 s steps and drives it without a browser: the six commits, the files and diff of an older commit, continue from it, a fork into three, keep one, and a real `git clone` compared with the timeline (about 17 s). It is not part of the root `pnpm test`, since it starts RivetKit's engine and needs ports 6420, 8787 and 8791 free (stop the demo first) and git on the `PATH`.
+`pnpm --dir demo/workspace test` starts the demo server with 1.1 s steps and drives it over HTTP, without a browser: the six commits, the files and diff of an older commit, a fork and a rewind sent at once, the same fork sent twice, keeping a fork while its agents run, a rewind sent against an earlier session, and the same rewind sent twice. After each, it checks that every repository the namespace holds is one the page lists (no actor stranded), that each timeline equals `git log` of a fresh clone, and that `git fsck --strict` passes on a clone of every repository. It takes about 30 s, then deletes the repositories it made and stops the server, which stops the engine; the empty namespace stays in `~/.rivetkit`. It is not part of the root `pnpm test`, since it starts RivetKit's engine and needs ports 6420, 8787 and 8791 free (stop the demo first) and git on the `PATH`.
 
 ## Good to know
 
-- RivetKit's engine and its services process keep running after the demo stops, and keep their data in `~/.rivetkit`. Each start of the demo makes a new namespace (`ws-<id>`), so runs do not meet.
+- Ctrl-C stops the demo, grove's front door and RivetKit's engine and services. The repositories stay in `~/.rivetkit`.
+- The session (which repository is the session, the forks, the agents' progress) lives in the demo server's memory. A restart starts a new session in a new namespace (`ws-<id>`); the earlier repositories stay, and their clone URLs keep working, but the new page does not list them.
 - RivetKit's services process listens on `PORT` if it is set, so the demo's own port is `DEMO_PORT`.
 - The server has no authentication beyond the read tokens in the clone URLs and listens on 127.0.0.1 only.
 - The fork plans write their files on top of wherever the build had got to: forked early, the tests may test a function that is not there yet.
