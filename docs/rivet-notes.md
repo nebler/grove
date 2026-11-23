@@ -119,6 +119,22 @@ Source: not found. `process.getActiveResourcesInfo()` 1 s after shutdown lists o
 grove's `startGrove` makes its client only for a git request; the workspace demo's in-process test runs with `--test-force-exit`.
 What keeps the process alive after shutdown, and can shutdown release it?
 
+## SQLite execute latency with no VFS page requests and after actor sleep
+
+For `SELECT 1` in an awaited `c.db.execute` inside an action, on a quiet server, the three-run wall and core `total_ns` medians were 0.220 ms and 0.067 ms respectively; these separate medians do not isolate where the remaining call time is spent. A `node:sqlite` file in the same process, a different binding, SQLite build and storage, took 0.006 ms. With the actor awake, batches of 200 random 300 B slices of rows it had written made no VFS page request, at a median of 0.342 ms; after a sleep the median was 4.286 ms and the batch sent 135 get_pages requests. Among the tested configurations, only the two with a 32 MiB process page cache made awake slices fetch pages.
+```text
+$ node repros/09-small-reads.mjs
+SELECT 1                           median 0.322 ms, sum 111 ms; CPU ms over the batch: main 50, tokio-rt-worker 20, node 10, sqlite-pool 10
+    profile: 200 statements; total_ns median 0.101 ms, sqlite_execution_ns median 0.015 ms; pages asked of the VFS 0, missed 0; get_pages requests 0, pages returned 0
+awake, written before, 300 B, random median 0.463 ms, sum 116 ms; CPU ms over the batch: main 50, sqlite-pool 40, tokio-rt-worker 20, rivetkit-sqlite 20, node 10
+    profile: 200 statements; total_ns median 0.214 ms, sqlite_execution_ns median 0.106 ms; pages asked of the VFS 0, missed 0; get_pages requests 0, pages returned 0
+after sleep, 300 B, random         median 3.653 ms, sum 815 ms; CPU ms over the batch: rivet-engine 590, sqlite-pool 110, tokio-rt-worker 80, main 50, rivetkit-sqlite 20
+    profile: 200 statements; total_ns median 3.297 ms, sqlite_execution_ns median 0.517 ms; pages asked of the VFS 8289, missed 135; get_pages requests 135, pages returned 10525
+```
+This is one run of the current script on a loaded server (another container used about one of four CPUs). The displayed SELECT 1 and awake-slice medians are higher than the quiet figures above, while the after-sleep median is lower. The displayed VFS requested-page and get_pages-request counts agree with the earlier runs. Method, conditions, each configuration and what `total_ns` and `sqlite_execution_ns` cover are in [repros/README.md](../repros/README.md#9-small-reads-the-actor-awake-and-after-a-sleep). Source at tag v3.1.1: a miss is a blocking `get_pages` (`engine/packages/sqlite-embedded/src/vfs/transport.rs:1795`); `PAGE_RANGE_CONCURRENCY` is parsed in `engine/packages/sqlite-embedded/src/optimization_flags.rs:106-111` and read nowhere else; the tag's `docs/actors/content/docs/performance-monitoring.mdx` gives the VFS cache 50,000 pages (`:126`; the source, 131,072) and names three variables nothing in the tag reads (`:150`, `:158`, `:166`).
+grove's [PackWriter](../packages/store/src/packs.ts) keeps the blocks of a push it last wrote or read. In three rounds, the strategy without retained committed blocks made 3,078 SQLite slice calls per workerd-sized push, with a median batch total of 1,827 ms (about 0.59 ms per slice); storing was slower by 2.031–2.234 s, and the storing medians differed by 2.107 s ([measurement](perf.md#what-the-writers-blocks-save-on-rivet-2026-11-23-06a76f0)).
+Is about 0.2 ms per awaited `c.db.execute` of a statement that makes no VFS page request the expected cost from an actor?
+
 ## Other observations
 
 Observed once, not reproduced in `repros/`. Dynamic Apps observations concern 0.3.2.

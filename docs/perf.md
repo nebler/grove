@@ -142,6 +142,36 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## What the writer's blocks save on Rivet (2026-11-23, `06a76f0`)
+
+Same server and scripts' build (`scripts/dev.sh`, its settings), with the three limits raised for
+both repositories. Each mode got a fresh process and an empty data directory once a round; in it,
+express was pushed, then workerd's size, each to a new repository. The four modes ran in the same
+order every round, three rounds; medians, with the range of the three runs. "Without" holds only the
+8 MiB batch not yet written and reads each stored part of a read-back with one `substr`, as the first
+build of step 3 did: it compares two ways of reading back, not a cache against none in SQLite. The
+stream asked for 2,515 read-backs storing express and 6,718 storing workerd's size in every run.
+
+| the writer holds | express: storing | its SQLite reads | workerd: storing | its SQLite reads | workerd: engine CPU, whole push |
+|---|---|---|---|---|---|
+| 56 blocks, 16 MiB with the query's text (as it is) | 1,430 ms (1,410–1,446) | 0 | 10,079 ms (9,951–10,088) | 2 queries, 12 ms | 9,240 ms (9,200–9,290) |
+| 40 blocks, 12 MiB | 1,458 ms (1,444–1,510) | 0 | 10,209 ms (10,127–10,266) | 8 queries, 36 ms | 9,220 ms (9,210–9,280) |
+| without | 1,719 ms (1,674–1,744) | 525 slices, 259 ms | 12,186 ms (11,982–12,322) | 3,078 slices, 1,827 ms | 9,320 ms (9,180–9,340) |
+| without, and `GROVE_LOW_MEMORY=1` | 1,731 ms (1,720–1,740) | 525 slices, 264 ms | 12,138 ms (12,087–12,195) | 3,078 slices, 1,753 ms | 9,680 ms (9,630–9,710) |
+
+Whole pushes: express 2,574 ms (2,574–2,617) as it is and 2,895 ms (2,772–2,930) without; workerd's
+size 17,299 ms (17,199–17,459) and 19,405 ms (19,274–19,467).
+
+Without the blocks, storing took longer in every round: express by 228, 334 and 289 ms (the medians
+differ by 289 ms, 20%), workerd's size by 2,031, 2,234 and 2,107 ms (21%). Its 3,078 slice calls
+had a median total of 1,827 ms, about 0.59 ms per slice. The engine's CPU over the whole push had medians 80 ms apart, with
+overlapping ranges; the slices' pages were not counted in these pushes. `repros/09-small-reads.mjs`
+counts them outside grove: with the actor awake, slices of rows it wrote made no VFS page request,
+and batch median statement latencies remained about 0.2 ms or more under defaults ([rivet-notes.md](rivet-notes.md#sqlite-execute-latency-with-no-vfs-page-requests-and-after-actor-sleep)).
+The blocks stay at 56: 40 stored workerd's size slower in every round (by 176, 178 and 130 ms; the
+medians differ by 130 ms), with 8 queries for 2, to save 4 MiB of the 279 MiB a push reserves under
+the default limits.
+
 ## After step 4 of the storage redesign (2026-11-23, `efe8d0c`)
 
 gc rewrites a pack half of whose bytes are dead and joins more than 16 packs under 1 MiB; the
@@ -196,7 +226,8 @@ Clones, forks and sessions' clones are as after step 2. The step buys a reservat
 so more pushes run at once, and memory that does not grow with the pack; it costs a few percent on
 small pushes. The branch's first build read delta bases back from SQLite 525 times for express and
 3,049 times for the large pack and stored 25 to 37% slower here than step 2, where a local file
-showed no difference: a small read through the engine costs milliseconds. The writer now holds
+showed no difference. A later experiment (the section above) measured 0.59 ms a slice in the actor's
+process and little change in the engine's CPU over the push. The writer now holds
 16 MiB of blocks last written or read, and those counts are 0 and 3.
 
 ## After step 2 of the storage redesign (2026-11-23, `bcef442`)
