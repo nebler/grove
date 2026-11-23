@@ -397,12 +397,14 @@ export class Db {
 
       if (!state?.clean || state.tips !== state.wanted) return undefined;
 
+      const [live] = await tx.all<{ n: number }>("SELECT count(*) AS n FROM packs WHERE state = 'live'");
+
+      this.meter.charge("items", live?.n ?? 0);
+
       const packs = await tx.all<{ id: number; bytes: number; rows: number; head: string }>(`SELECT id, bytes, (SELECT count(*) FROM located WHERE pack = packs.id) AS rows,
           (SELECT hex(substr(z, 9, 4)) FROM pack_chunks c WHERE c.pack = packs.id AND c.seq = 0) AS head FROM packs WHERE state = 'live' ORDER BY id`);
 
       const [loose] = await tx.all<{ n: number; last: number }>("SELECT count(*) AS n, coalesce(max(rowid), 0) AS last FROM objects");
-
-      this.meter.charge("items", packs.length);
 
       return {
         objects: packs.reduce((n, p) => n + p.rows, loose?.n ?? 0),

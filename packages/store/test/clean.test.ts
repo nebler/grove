@@ -5,8 +5,9 @@ import { Repository } from "../src/repository.js";
 import type { Hooks, Log } from "../src/seams.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
-import { clonesWhole, fetchInto, push } from "./repos.js";
-import { forkSql, memorySql } from "./sqlite.js";
+import { LimitError } from "../src/errors.js";
+import { clonesWhole, dbOf, fetchInto, meterOf, push } from "./repos.js";
+import { forkSql, memorySql, spied } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
 const BAD_MODULES = '[submodule "lib"]\n\tpath = lib\n\turl = -x\n';
@@ -403,6 +404,24 @@ describe("a clean clone: the stored packs as they are", () => {
       const main = reach(git, "main");
 
       assert.deepEqual(await cloned(fork), { path: "stored", objects: main, reachable: main });
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a stored clone admits its pack inventory before reading its rows", async () => {
+    const git = new Git();
+    const w = await watched();
+    let read = false;
+
+    try {
+      history(git, 2);
+      assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
+
+      const d = dbOf(spied(w.sql, (q) => (read ||= q.includes("FROM packs WHERE state = 'live' ORDER BY id"))), meterOf({ items: 0 }));
+
+      await assert.rejects(d.storedCopy([git.run("rev-parse", "main")]), LimitError);
+      assert.equal(read, false);
     } finally {
       git.remove();
     }
