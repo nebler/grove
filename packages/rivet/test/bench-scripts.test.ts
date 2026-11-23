@@ -76,7 +76,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const run = async (script: string, args: string[], env: Record<string, string>, stopWhen?: RegExp) => {
+  const run = async (script: string, args: string[], env: Record<string, string>, stopWhen?: RegExp, shell = "bash") => {
     const n = ++runs;
     const log = join(dir, `log-${n}`);
     const state = join(dir, `server-${n}`);
@@ -84,7 +84,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     writeFileSync(log, "");
     writeFileSync(state, "");
 
-    const child = spawn("bash", [join(ROOT, "scripts", script), ...args], {
+    const child = spawn(shell, [join(ROOT, "scripts", script), ...args], {
       cwd: ROOT, timeout: 120_000,
       env: { ...process.env, CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: log, FAKE_STATE: state, GROVE_PORT: String(port), OUT_DIR: join(dir, `out-${n}`), ...env },
     });
@@ -527,6 +527,22 @@ exec ${real} "$@"
         assert.deepEqual(calls, []);
         assert.match(stderr, /could not plan the operations: master has 1 first-parent commits, fewer than SLICES=2/);
       }
+    });
+
+    it("a clock that fails during a run is a missing timing and a failed run, never a blank figure", async () => {
+      const perl = join(dir, "failing-perl");
+
+      mkdirSync(perl, { recursive: true });
+      writeFileSync(join(perl, "perl"), "#!/bin/sh\nexit 1\n");
+      chmodSync(join(perl, "perl"), 0o755);
+
+      const out = env("art-clock", { RUNS: "1", BIG_RUNS: "1", CONC: "1", CONC_RUNS: "1", EPOCHREALTIME: "" });
+      const { status } = await run("bench-artifacts.sh", [], { ...out, PATH: `${perl}:${out.PATH}` }, undefined, "/bin/bash");
+      const runs = readFileSync(join(dir, "art-clock", "runs.tsv"), "utf8");
+
+      assert.equal(status, 1);
+      assert.doesNotMatch(runs, /\t\t/);
+      assert.match(readFileSync(join(dir, "art-clock", "status.txt"), "utf8"), /^missing: artifacts push, whole repository, run 1 \(got ''\)$/m);
     });
 
     it("a network probe that fails is a failure, not a figure", async () => {

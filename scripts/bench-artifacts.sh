@@ -37,6 +37,7 @@ DRY=1; OPS=0; LIVE=; URL=; W=
 CHECK=()
 rec() {
   [ "$DRY" = 0 ] || return 0
+  case $4 in ''|*[!0-9]*) echo "missing: $1 $2, run $3 (got '$4')" >> "$OUT/status.txt"; return ;; esac
   printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-9s %-28s run %-2s %s %s\n' "$@"
   case $2 in *failed) echo "failed: $2, run $3" >> "$OUT/status.txt" ;; esac
 }
