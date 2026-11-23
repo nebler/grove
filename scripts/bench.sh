@@ -14,7 +14,7 @@ help() {
   echo "              grove must have been started with the test limits docs/benchmarks.md gives"
   echo "  --plan      print what would be created, needed and how long it takes, check, and stop"
   echo "  clean       remove the plain git container and image"
-  echo "env: GROVE_CONTAINER=grove-qs GROVE_PORT=8787 BENCH_OUT=~/grove-bench-<date> BENCH_SOURCES (kept between runs; unset: fetched to a temporary directory)"
+  echo "env: GROVE_CONTAINER=grove-qs GROVE_PORT=8787 BENCH_OUT=~/grove-bench-<date> BENCH_SOURCES (express.git and workerd.git, used as they are if there, kept; unset: fetched to a temporary directory)"
   echo "     BENCH_SMOKE=1 (one of everything, a few minutes; not figures to quote)"
   echo "     EXPRESS_URL=https://github.com/expressjs/express.git EXPRESS_BRANCH=master WORKERD_URL=https://github.com/cloudflare/workerd.git WORKERD_BRANCH=main"
   echo "     git: RUNS=5 BIG_RUNS=3 SLEEP_RUNS=2 CONC=10 CONC_RUNS=2; cloudflare: CF_RUNS=3 CF_BIG_RUNS=1 CF_SLEEP_RUNS=1 CF_CONC=4 CF_CONC_RUNS=1"
@@ -127,9 +127,8 @@ started=$(now)
 
 fetch() {
   local dir=$SOURCES/$1.git
-  if [ -d "$dir" ]; then git -C "$dir" fetch -q origin "+refs/heads/$3:refs/heads/$3" || return 1
-  else git clone -q --bare --single-branch -b "$3" "$2" "$dir" || return 1; fi
-  echo "$1: $2 $3 at $(git -C "$dir" rev-parse --short "$3"), $(git -C "$dir" rev-list --count "$3") commits, $(git -C "$dir" count-objects -v | awk '/^in-pack/ { print $2 }') objects, pack $(git -C "$dir" count-objects -vH | sed -n 's/^size-pack: //p')" | tee -a "$OUT/sources.txt"
+  [ -d "$dir" ] || git clone -q --bare --single-branch -b "$3" "$2" "$dir" || return 1
+  echo "$1: $dir, $3 at $(git -C "$dir" rev-parse --short "$3"), $(git -C "$dir" rev-list --count "$3") commits, $(git -C "$dir" count-objects -v | awk '/^in-pack/ { print $2 }') objects, pack $(git -C "$dir" count-objects -vH | sed -n 's/^size-pack: //p')" | tee -a "$OUT/sources.txt"
 }
 echo "fetching sources into $SOURCES"
 fetch express "$EXPRESS_URL" "$EXPRESS_BRANCH" || { echo "fetching express failed" >&2; exit 1; }
