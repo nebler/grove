@@ -45,7 +45,9 @@ GROVE_HOST=root@<server> GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf G
 The container named by `GROVE_CONTAINER` and the directory named by `GROVE_DIR` are created,
 replaced and owned by the run: `bench-server.sh` syncs the checkout into the directory with
 `--delete`, restarts the container with the test limits and 3 GiB, and refuses an unnamed target and
-the main instance's names (`grove`, `/root/grove`). `--plan` restarts nothing.
+the main instance's names (`grove`, `/root/grove`). With `--plan` it sends bench.sh from this
+checkout over one ssh and runs its checks against the instance as it stands, and syncs, writes and
+restarts nothing; before the first run, with no instance yet, it stops at "no container".
 
 On a laptop, from a checkout with Docker or Podman:
 
@@ -59,22 +61,39 @@ scripts/bench.sh            # all four parts; or name some: git sessions forks c
 the branches' current tips, so a rerun repeats the workloads, not these numbers. It stops before it
 starts if disk, memory, grove's limits, a source or a name it needs (`GIT_CONTAINER`, a namespace) is
 not right. A failed operation or a missing figure makes the run exit 1 and `summary.md` list it;
-`summary.md` is written on every exit, an interrupt included. `BENCH_SMOKE=1` runs one of everything
+once its results directory exists, `summary.md` is written on every exit, an interrupt included; a
+run stopped by its checks before that writes nothing and says why. `BENCH_SMOKE=1` runs one of everything
 in a few minutes, figures not to quote.
 
 What a run removes, on success, failure, Ctrl-C or TERM: the repositories it made, found from its
 own record and by listing each namespace it made, which are then listed again to check they are
 gone; the plain git container; its image if the run built it; its work trees. What stays: the
-results directory; the namespaces themselves (`perf-<id>`, `sessions-<id>`, `forks-<id>`), empty,
+results directory; the namespaces themselves (`perf-<id>`, `churn-<id>`, `forks-<id>`), empty,
 with the engine's data for them; the base images and build caches; sources cloned into
 `BENCH_SOURCES`. A repository, container or image it cannot remove is named at the end and the run
 exits 1. A run killed with SIGKILL removes nothing.
 
 The three test limits are read only when grove starts, and its log names them. They set a push's
 admission reservation to 320,261,248 bytes instead of 293,061,248 (ten pushes still fit in the
-3 GiB budget), an unbundle's (a fork past depth 16) to 588,696,704 instead of 360,170,112, and a
-commit's to 201,326,592 instead of 134,217,728. Of the paths below, only those reservations differ
-from a grove started without them.
+3 GiB budget), an unbundle's (a fork past depth 16) to 588,696,704 instead of 360,170,112, a
+clone's to 873,909,376 instead of 645,382,784, and a commit's to 201,326,592 instead of 134,217,728.
+Of the paths below, only those reservations differ from a grove started without them.
+
+**The room check** asks for what the run will use, from the sources it pushes and the figures
+measured before, not round numbers. Disk: each clone at once the source's checkout plus 2.17 times
+its pack (an Artifacts clone of workerd received a 204 MiB pack for a 94 MiB source pack); each
+whole push 2.83 times the pack in grove's data dir (workerd's push grew it 266 MiB) and 0.78 times
+in plain git's (73 MiB); 373 KiB a session and 133 KiB a fork (the largest measured). Where the
+client and grove's data share a filesystem, the two are summed. Memory: grove's container must be
+allowed the part's measured container anon peak (express 531 MiB, workerd 970 MiB, sessions and
+forks 1,091 MiB, the peak of many.sh with 10 repositories active), and the machine must have that
+peak less what the container holds now, plus 21 MiB for plain git and one pack's size for each clone
+at once. On the step 4 server (8 GB, about 5 GB available, about 7 GB of disk free) the full run
+needs at most 1.5 GB of memory on the machine (1.1 GB with 400 MiB already in grove's container)
+and, with workerd's 94 MiB pack, about 0.7 GB beside grove's data and
+four of workerd's checkouts plus 0.8 GB here: it fits unless that checkout is over 1.4 GB, which the
+check measures on the server. `bench-scripts.test.ts` runs the check with those memory and disk
+figures and small sources, and with too little of each.
 
 ## The four parts
 
