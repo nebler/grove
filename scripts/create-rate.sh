@@ -25,12 +25,12 @@ room "${TMPDIR:-/tmp}" 50 $((most / 2 + 200)) 1500 1024 || exit 1
 start_work
 failed=0
 
-ok() { awk '$2 != "-"' "$@" | wc -l | tr -d ' '; }
+ok() { awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-"' "$@" | wc -l | tr -d ' '; }
 
 for round in $ROUNDS; do
   n=${round%:*}; k=${round#*:}; ns=rate-$RUN_ID-$n-$k
   fresh_namespace "$ns" || exit 2
-  t=$(now); many create "$ns" r 0 "$n" "$k" | tee "$W/out" | own_created "$ns"; t=$(ms_since "$t")
+  t=$(now); many create "$ns" r 0 "$n" "$k" | tee "$W/out" | own_created "$ns"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
   made=$(ok "$W/out"); failed=$((failed + n - made))
   awk '$2 != "-" { print $3 }' "$W/out" > "$W/ms"
   left=$(delete_owned); failed=$((failed + left))
@@ -41,8 +41,8 @@ pids=()
 for k in $(seq 1 "$NAMESPACES"); do fresh_namespace "rate-$RUN_ID-p$k" || exit 2; done
 t=$(now)
 for k in $(seq 1 "$NAMESPACES"); do many create "rate-$RUN_ID-p$k" r 0 "$PER_NAMESPACE" "$PER_AT_ONCE" | tee "$W/p$k" | own_created "rate-$RUN_ID-p$k" & pids+=($!); done
-wait "${pids[@]}"; t=$(ms_since "$t")
-made=$(ok "$W"/p*); failed=$((failed + most - made))
+wait "${pids[@]}"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
+made=$(ok "$W"/p*); failed=$((failed + NAMESPACES * PER_NAMESPACE - made))
 echo "$NAMESPACES namespaces, $PER_AT_ONCE at once each: $made of $((NAMESPACES * PER_NAMESPACE)) created in $t ms = $(( made * 1000 / t ))/s; load $(load)"
 echo "memory and disk: $(state)"
 left=$(delete_owned); failed=$((failed + left))

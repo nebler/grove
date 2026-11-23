@@ -56,14 +56,16 @@ have=0
 for step in $STEPS; do
   t=$(now)
   many create "$NS" r "$have" $((step - have)) 8 | tee "$W/new" | own_created "$NS"
-  awk '$2 != "-" { print $3 }' "$W/new" > "$W/cms"
+  awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $3 }' "$W/new" > "$W/cms"
   made=$(wc -l < "$W/cms" | tr -d ' ')
   [ "$made" = $((step - have)) ] || echo "creates: $((step - have - made)) failed" >> "$W/failed"
   note "== $step repositories"
   note "  create $((step - have)): wall $(ms_since "$t") ms, per create p50 $(pct "$W/cms" 50) ms p95 $(pct "$W/cms" 95) ms, failed $((step - have - made))"
   t=$(now); : > "$W/pms"
-  awk '$2 != "-" { print $1 }' "$W/new" | xargs -P 8 -L 1 "$HERE/many.sh" _push
-  note "  first push to each (8 at once): wall $(ms_since "$t") ms, p50 $(pct "$W/pms" 50) ms p95 $(pct "$W/pms" 95) ms, pushed $(wc -l < "$W/pms" | tr -d ' ')"
+  awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $1 }' "$W/new" | xargs -P 8 -L 1 "$HERE/many.sh" _push
+  pushed=$(grep -c . "$W/pms")
+  [ "$pushed" = "$made" ] || echo "first pushes: $pushed of $made measured" >> "$W/failed"
+  note "  first push to each (8 at once): wall $(ms_since "$t") ms, p50 $(pct "$W/pms" 50) ms p95 $(pct "$W/pms" 95) ms, pushed $pushed"
   have=$step
   note "  right after: $(state)"
   pause "$IDLE"
@@ -83,7 +85,7 @@ for n in $LOADS; do
     ( as_repo "$NS" "r$k"; u=$(url_of "$NS" "r$k")
       limited git clone -q "$u" "$W/w$k" 2>> "$OUT/client.log" || { echo "r$k clone" >> "$W/lf"; exit; }
       while [ "$(date +%s)" -lt "$end" ]; do
-        ( cd "$W/w$k" && echo "$RANDOM $(now)" >> load.txt && git add load.txt && git commit -qm load )
+        ( cd "$W/w$k" && echo "$RANDOM $(now)" >> load.txt && git add load.txt && git commit -qm load ) || { echo "r$k commit" >> "$W/lf"; continue; }
         s=$(now); if limited git -C "$W/w$k" push -q origin HEAD:main 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/lp"; else echo "r$k push" >> "$W/lf"; fi
         s=$(now); if limited git clone -q "$u" "$W/x$k" 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/lc"; else echo "r$k clone" >> "$W/lf"; fi
         rm -rf "$W/x$k"
@@ -91,9 +93,11 @@ for n in $LOADS; do
   done
   wait "${pids[@]}"
   sampler_stop
+  peak=$(peak_of "$W/mem")
+  [ -n "$peak" ] || echo "missing: container anon peak with $n repositories active" >> "$W/failed"
   cat "$W/lf" >> "$W/failed"
   note "== $n repositories active for $LOAD_S s (push then clone, in a loop)"
-  note "  pushes $(wc -l < "$W/lp" | tr -d ' '): p50 $(pct "$W/lp" 50) ms p95 $(pct "$W/lp" 95) ms; clones $(wc -l < "$W/lc" | tr -d ' '): p50 $(pct "$W/lc" 50) ms p95 $(pct "$W/lc" 95) ms; failed $(wc -l < "$W/lf" | tr -d ' '); container anon peak (100 ms samples) $(peak_of "$W/mem") MiB; load $(load)"
+  note "  pushes $(wc -l < "$W/lp" | tr -d ' '): p50 $(pct "$W/lp" 50) ms p95 $(pct "$W/lp" 95) ms; clones $(wc -l < "$W/lc" | tr -d ' '): p50 $(pct "$W/lc" 50) ms p95 $(pct "$W/lc" 95) ms; failed $(wc -l < "$W/lf" | tr -d ' '); container anon peak (100 ms samples) ${peak:-missing} MiB; load $(load)"
   rm -rf "$W"/w*
   note "  right after: $(state)"
 done

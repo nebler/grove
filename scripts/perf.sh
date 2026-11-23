@@ -32,6 +32,7 @@ host_cgroup() { echo "/sys/fs/cgroup$(podman inspect -f '{{.State.CgroupPath}}' 
 hpid() { podman top "$1" hpid args 2>/dev/null | awk -v m="$2" 'index($0, m) { print $1; exit }'; }
 grove_pid() { podman top "$C" hpid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }'; }
 rec() {
+  case ${4#-} in ''|*[!0-9.]*) echo "missing: $1 $2, run $3 (got '$4')" >> "$OUT/status.txt"; return ;; esac
   printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-5s %-28s run %-2s %s %s\n' "$@"
   case $2 in *failed) echo "failed: $1 $2, run $3" >> "$OUT/status.txt" ;; esac
 }
@@ -81,9 +82,9 @@ measure_server() {
   local s=$1 i main='' rc
   echo "== $s"
   for i in $(seq 1 "$BIG_RUNS"); do
-    local d0=0 name=express-$i
+    local d0='' g name=express-$i
     mk "$s" "$name" || { rec "$s" "create failed" "$i" 1 exit; continue; }
-    [ "$s" = grove ] && d0=$(data_kib)
+    [ "$s" = grove ] && d0=$(kib_now)
     sampler_start "$(container "$s")" "$W/mem"
     timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$URL" "$BRANCH:refs/heads/main"; rc=$?
     sampler_stop
@@ -94,7 +95,7 @@ measure_server() {
       sleep 5
       rec grove "5 s after a push: grove process RSS" "$i" "$(grove_rss)" MiB
       rec grove "5 s after a push: engine process RSS" "$i" "$(engine_rss)" MiB
-      rec grove "disk: data dir growth" "$i" $(( ($(data_kib) - d0) / 1024 )) MiB
+      g=$(grown "$d0"); rec grove "disk: data dir growth" "$i" "${g:+$(( g / 1024 ))}" MiB
     else
       sleep 5
       rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sb "/srv/git/$name.git" | awk '{ print int($1 / 1048576) }')" MiB
@@ -106,7 +107,7 @@ measure_server() {
   use "$s" "$main"
   if [ "$s" = grove ]; then
     api "$NS/$main" info > "$OUT/grove-info.json"
-    rec grove "disk: stored (logical)" 1 $(( $(field storedBytes < "$OUT/grove-info.json") >> 20 )) MiB
+    b=$(field storedBytes < "$OUT/grove-info.json"); rec grove "disk: stored (logical)" 1 "$(is_count "$b" && echo $(( b >> 20 )))" MiB
   else
     for i in $(seq 1 "$RUNS"); do
       git ls-remote "$URL" >/dev/null
@@ -178,15 +179,25 @@ measure_server() {
 missing() {
   local s m
   for s in $SERVERS; do
-    for m in "push, whole repository" "push, whole repository: container anon peak ($SAMPLED)" "ls-remote" "clone, awake" \
-      "push, one small commit" "fetch, one new commit" "$CONC clones at once: total" "$CONC clones at once: container anon peak ($SAMPLED)"; do
+    for m in "push, whole repository" "push, whole repository, server cpu" "push, whole repository: container anon peak ($SAMPLED)" \
+      "5 s after a push: container anon" "ls-remote" "clone, awake" "push, one small commit" "fetch, one new commit" \
+      "$CONC clones at once: total" "$CONC clones at once, server cpu" "$CONC clones at once: container anon peak ($SAMPLED)"; do
       [ -n "$(median_of "$OUT/runs.tsv" "$s" "$m")" ] || echo "missing: $s $m" >> "$OUT/status.txt"
     done
   done
+  if has_server git; then
+    for m in "clone, before git gc" "disk: repository as pushed" "disk: repository after git gc"; do
+      [ -n "$(median_of "$OUT/runs.tsv" git "$m")" ] || echo "missing: git $m" >> "$OUT/status.txt"
+    done
+  fi
   if has_server grove; then
-    for m in "5 s after a push: grove process RSS" "fork (server's forkMs)" "clone, after $IDLE s idle"; do
+    for m in "push: storing objects (log)" "5 s after a push: grove process RSS" "5 s after a push: engine process RSS" "disk: data dir growth" \
+      "disk: stored (logical)" "clone: planning the pack (log)" "fetch: planning the pack (log)" "fork (server's forkMs)" "fork (api call through npx, wall)"; do
       [ -n "$(median_of "$OUT/runs.tsv" grove "$m")" ] || echo "missing: grove $m" >> "$OUT/status.txt"
     done
+    if [ "$SLEEP_RUNS" -gt 0 ]; then
+      [ -n "$(median_of "$OUT/runs.tsv" grove "clone, after $IDLE s idle")" ] || echo "missing: grove clone, after $IDLE s idle" >> "$OUT/status.txt"
+    fi
   fi
 }
 

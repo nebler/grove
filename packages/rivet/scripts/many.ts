@@ -6,11 +6,16 @@ const USAGE = [
   "usage: npx tsx scripts/many.ts create <namespace> <name prefix> <first> <count> <at once>",
   "       npx tsx scripts/many.ts fork <namespace> <name prefix> <first> <count> <at once> <source>",
   "       npx tsx scripts/many.ts delete <namespace> <at once>   (names on stdin, one a line)",
+  "       npx tsx scripts/many.ts list <namespace>   (every repository's name, one a line)",
+  "counts are decimal digits: first and count at most 1000000, at once 1 to 256",
   "prints a line as each operation ends: <name> <token, or deleted> <ms> <server's ms or ->, or <name> - <error>; exits 1 if any failed",
 ].join("\n");
 
 const [verb = "", ns = "", ...rest] = process.argv.slice(2);
-const counts = (texts: string[]) => texts.map((t) => (/^[0-9]+$/.test(t) ? Number(t) : Number.NaN));
+const MAX_COUNT = 1_000_000;
+const MAX_WORKERS = 256;
+const counts = (texts: string[]) => texts.map((t) => (/^(0|[1-9][0-9]{0,6})$/.test(t) && Number(t) <= MAX_COUNT ? Number(t) : Number.NaN));
+const workersOk = (n: number) => n >= 1 && n <= MAX_WORKERS;
 
 function refuse(): never {
   console.error(USAGE);
@@ -26,7 +31,7 @@ function plan(): Plan {
   if (verb === "delete" && rest.length === 1) {
     const [workers = 0] = counts(rest);
 
-    if (!(workers >= 1)) refuse();
+    if (!workersOk(workers)) refuse();
 
     return { names: () => createInterface({ input: process.stdin }), workers };
   }
@@ -35,7 +40,7 @@ function plan(): Plan {
   const [from = 0, n = 0, workers = 0] = counts([first, count, atOnce]);
   const wellFormed = verb === "create" ? rest.length === 4 : verb === "fork" && rest.length === 5 && source !== "";
 
-  if (!wellFormed || prefix === "" || !Number.isSafeInteger(from + n) || !(workers >= 1)) refuse();
+  if (!wellFormed || prefix === "" || Number.isNaN(from + n) || !workersOk(workers)) refuse();
 
   return {
     names: async function* () {
@@ -46,6 +51,26 @@ function plan(): Plan {
 }
 
 if (ns === "") refuse();
+
+if (verb === "list" && rest.length === 0) {
+  const listed = createClient<Registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420").namespace.getOrCreate([ns]);
+
+  try {
+    let cursor: string | undefined;
+
+    do {
+      const page = await listed.list(cursor === undefined ? { limit: 200 } : { limit: 200, cursor });
+
+      for (const repo of page.repos) await new Promise((done) => process.stdout.write(`${repo.name}\n`, done));
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : "list failed");
+    process.exit(1);
+  }
+
+  process.exit(0);
+}
 
 const { names, workers } = plan();
 const client = createClient<Registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");

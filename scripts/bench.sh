@@ -73,6 +73,13 @@ for tool in git curl awk; do command -v "$tool" >/dev/null || { echo "bench.sh n
 curl -s -o /dev/null "http://127.0.0.1:$P/" || { echo "grove does not answer on 127.0.0.1:$P (GROVE_PORT)" >&2; exit 1; }
 [ "$(api bench-probe exists)" = false ] || { echo "grove's API does not answer in $C (scripts/quickstart.sh logs)" >&2; exit 1; }
 
+given_source() {
+  local name=$1 path=$2 branch=$3
+  [ -z "$path" ] || git -C "$path" rev-parse -q --verify "$branch^{commit}" >/dev/null 2>&1 || {
+    echo "$name $path is not a repository with branch $branch; a source given is read, never made" >&2; exit 2; }
+}
+given_source EXPRESS_REPO "${EXPRESS_REPO:-}" "$EXPRESS_BRANCH"
+has cloudflare && given_source WORKERD_REPO "${WORKERD_REPO:-}" "$WORKERD_BRANCH"
 source_of() {
   local given=$1 name=$2
   if [ -n "$given" ]; then echo "$given"; elif [ -n "${BENCH_SOURCES:-}" ]; then echo "$BENCH_SOURCES/$name.git"; else echo ""; fi
@@ -111,11 +118,9 @@ echo "it needs about: $need_here MiB of disk here and in ${TMPDIR:-/tmp}, $need_
 echo "  $need_own MiB left in grove's container$( [ "$to_fetch" = 0 ] || echo ", $to_fetch MiB for the sources")"
 echo "it takes: about $minutes minutes on a 4-vCPU server like docs/benchmarks.md's$( [ "$to_fetch" = 0 ] || echo ", plus fetching the sources"); longer on a laptop"
 problems=
-mkdir -p "$(dirname "$OUT")"
 room "$(dirname "$OUT")" "$need_here" "$need_grove" "$need_mem" "$need_own" 2>"${TMPDIR:-/tmp}/grove-bench-room.$$" || problems="$problems\n$(cat "${TMPDIR:-/tmp}/grove-bench-room.$$")"
 rm -f "${TMPDIR:-/tmp}/grove-bench-room.$$"
 if [ "$to_fetch" != 0 ] && [ -n "${BENCH_SOURCES:-}" ]; then
-  mkdir -p "$BENCH_SOURCES"
   [ "$(here_free "$BENCH_SOURCES")" -ge "$to_fetch" ] || problems="$problems\n  $to_fetch MiB of disk needed in $BENCH_SOURCES"
 fi
 if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ] && { has git || has cloudflare; }; then
@@ -131,24 +136,60 @@ if [ -n "$problems" ]; then printf "stopped before starting:%b\n" "$problems" >&
 
 fresh_dir "$OUT" || exit 2
 start_work
+started=$(now)
+: > "$OUT/status.txt"; : > "$OUT/sources.txt"
 TMP_SOURCES=
-on_finish() { [ -z "$TMP_SOURCES" ] || rm -rf "$TMP_SOURCES"; }
 if [ -z "$EXPRESS_SRC" ] || { has cloudflare && [ -z "$WORKERD_SRC" ]; }; then
   TMP_SOURCES=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench-sources.XXXXXX")
   [ -n "$EXPRESS_SRC" ] || EXPRESS_SRC=$TMP_SOURCES/express.git
   [ -n "$WORKERD_SRC" ] || WORKERD_SRC=$TMP_SOURCES/workerd.git
 fi
-started=$(now)
-: > "$OUT/status.txt"
 
-fetch() {
-  local name=$1 dir=$2 url=$3 branch=$4
-  [ -d "$dir" ] || git clone -q --bare --single-branch -b "$branch" "$url" "$dir" || return 1
-  git -C "$dir" rev-parse -q --verify "$branch^{commit}" >/dev/null || return 1
-  echo "$name: $dir, $branch at $(git -C "$dir" rev-parse --short "$branch"), $(git -C "$dir" rev-list --count "$branch") commits, $(git -C "$dir" rev-list --objects "$branch" | wc -l | tr -d ' ') objects reachable, packs $(git -C "$dir" count-objects -vH | sed -n 's/^size-pack: //p')" | tee -a "$OUT/sources.txt"
+m() {
+  local v; v=$(median_of "$OUT/cloudflare/runs.tsv" "$1" "$2")
+  if [ -z "$v" ]; then echo "missing: cloudflare $1 $2" >> "$OUT/status.txt"; echo "missing"; else echo "$v"; fi
 }
-fetch express "$EXPRESS_SRC" "$EXPRESS_URL" "$EXPRESS_BRANCH" || { echo "express: no branch $EXPRESS_BRANCH in $EXPRESS_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }
-if has cloudflare; then fetch workerd "$WORKERD_SRC" "$WORKERD_URL" "$WORKERD_BRANCH" || { echo "workerd: no branch $WORKERD_BRANCH in $WORKERD_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }; fi
+seconds() { if [ "$1" = missing ]; then echo missing; else awk -v v="$1" 'BEGIN { printf "%.1f s", v / 1000 }'; fi; }
+mib() { if [ "$1" = missing ]; then echo missing; else echo "$1 MiB"; fi; }
+cloudflare_table() {
+  echo
+  echo "## workerd: grove, plain git, and Cloudflare's published figures"
+  echo
+  echo "| | grove | plain git | Cloudflare Artifacts, published |"
+  echo "|---|---|---|---|"
+  echo "| push, whole repository | $(seconds "$(m grove "push, whole repository")") | $(seconds "$(m git "push, whole repository")") | 27 s |"
+  echo "| clone, awake | $(seconds "$(m grove "clone, awake")") | $(seconds "$(m git "clone, awake")") | 8 s |"
+  echo "| clone after $PERF_IDLE s idle | $(seconds "$(m grove "clone, after $PERF_IDLE s idle")") | | |"
+  echo "| container anon peak during the push ($SAMPLED) | $(mib "$(m grove "push, whole repository: container anon peak ($SAMPLED)")") | $(mib "$(m git "push, whole repository: container anon peak ($SAMPLED)")") | 40 MB peak, scope not published |"
+  echo "| grove process RSS 5 s after the push | $(mib "$(m grove "5 s after a push: grove process RSS")") | | |"
+  echo "| engine process RSS 5 s after the push | $(mib "$(m grove "5 s after a push: engine process RSS")") | | |"
+  echo
+  echo "Cloudflare's figures are from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, not measured here."
+}
+summary() {
+  local cf=
+  [ ! -f "$OUT/cloudflare/runs.tsv" ] || cf=$(cloudflare_table)
+  echo "# grove benchmarks"
+  echo
+  sed 's/^/- /' "$OUT/run.txt" 2>/dev/null
+  sed 's/^/- source: /' "$OUT/sources.txt"
+  echo "- took: $(( $(ms_since "$started") / 1000 )) s"
+  [ -z "$cf" ] || echo "$cf"
+  echo; echo "## Status"; echo
+  if [ -s "$OUT/status.txt" ]; then echo "The run failed; its figures are partial:"; echo; sed 's/^/- /' "$OUT/status.txt"; else echo "Every part ran and every figure is present."; fi
+  for part in git sessions forks cloudflare; do
+    [ -f "$OUT/$part/table.md" ] || continue
+    echo; echo "## $part"; echo
+    cat "$OUT/$part/table.md"
+  done
+}
+on_finish() {
+  [ -z "$TMP_SOURCES" ] || rm -rf "$TMP_SOURCES"
+  case $1 in 130|143) echo "interrupted (exit $1)" >> "$OUT/status.txt" ;; esac
+  summary > "$OUT/summary.md"
+  echo "summary: $OUT/summary.md"
+  if [ -s "$OUT/status.txt" ]; then echo "the run failed:" >&2; cat "$OUT/status.txt" >&2; return 1; fi
+}
 
 revision=$(inside "$C" 'cat /w/.revision 2>/dev/null')
 { echo "date: $(date -u +%FT%TZ)"
@@ -158,6 +199,15 @@ revision=$(inside "$C" 'cat /w/.revision 2>/dev/null')
   if [ -n "$limits_line" ]; then echo "test limits: $limits_line"; else echo "test limits: none, the defaults (Cloudflare's)"; fi
   echo "command:$COMMAND scripts/bench.sh$PARTS"; } > "$OUT/run.txt"
 cat "$OUT/run.txt"
+
+fetch() {
+  local name=$1 dir=$2 url=$3 branch=$4
+  if [ ! -d "$dir" ]; then mkdir -p "$(dirname "$dir")" && limited git clone -q --bare --single-branch -b "$branch" "$url" "$dir" 2>> "$OUT/fetch.log" || return 1; fi
+  git -C "$dir" rev-parse -q --verify "$branch^{commit}" >/dev/null 2>&1 || return 1
+  echo "$name: $dir, $branch at $(git -C "$dir" rev-parse --short "$branch"), $(git -C "$dir" rev-list --count "$branch") commits, $(git -C "$dir" rev-list --objects "$branch" | wc -l | tr -d ' ') objects reachable, packs $(git -C "$dir" count-objects -vH | sed -n 's/^size-pack: //p')" | tee -a "$OUT/sources.txt"
+}
+fetch express "$EXPRESS_SRC" "$EXPRESS_URL" "$EXPRESS_BRANCH" || { echo "express: could not fetch $EXPRESS_URL ($EXPRESS_BRANCH) into $EXPRESS_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }
+if has cloudflare; then fetch workerd "$WORKERD_SRC" "$WORKERD_URL" "$WORKERD_BRANCH" || { echo "workerd: could not fetch $WORKERD_URL ($WORKERD_BRANCH) into $WORKERD_SRC" | tee -a "$OUT/status.txt" >&2; exit 1; }; fi
 
 part_done() {
   local part=$1 rc=$2
@@ -185,39 +235,4 @@ has git && run_perf git "$EXPRESS_SRC" "$EXPRESS_BRANCH" OP_TIMEOUT="${USER_OP_T
 has sessions && run_sessions sessions churn
 has forks && run_sessions forks forks
 has cloudflare && run_perf cloudflare "$WORKERD_SRC" "$WORKERD_BRANCH" OP_TIMEOUT="${USER_OP_TIMEOUT:-1200}" RUNS="$CF_RUNS" BIG_RUNS="$CF_BIG_RUNS" SLEEP_RUNS="$CF_SLEEP_RUNS" CONC="$CF_CONC" CONC_RUNS="$CF_CONC_RUNS"
-
-m() {
-  local v; v=$(median_of "$OUT/cloudflare/runs.tsv" "$1" "$2")
-  if [ -z "$v" ]; then echo "missing: cloudflare $1 $2" >> "$OUT/status.txt"; echo "missing"; else echo "$v"; fi
-}
-seconds() { if [ "$1" = missing ]; then echo missing; else awk -v v="$1" 'BEGIN { printf "%.1f s", v / 1000 }'; fi; }
-mib() { if [ "$1" = missing ]; then echo missing; else echo "$1 MiB"; fi; }
-{ echo "# grove benchmarks"
-  echo
-  sed 's/^/- /' "$OUT/run.txt"
-  sed 's/^/- source: /' "$OUT/sources.txt"
-  echo "- took: $(( $(ms_since "$started") / 1000 )) s"
-  if [ -f "$OUT/cloudflare/runs.tsv" ]; then
-    echo
-    echo "## workerd: grove, plain git, and Cloudflare's published figures"
-    echo
-    echo "| | grove | plain git | Cloudflare Artifacts, published |"
-    echo "|---|---|---|---|"
-    echo "| push, whole repository | $(seconds "$(m grove "push, whole repository")") | $(seconds "$(m git "push, whole repository")") | 27 s |"
-    echo "| clone, awake | $(seconds "$(m grove "clone, awake")") | $(seconds "$(m git "clone, awake")") | 8 s |"
-    echo "| clone after $PERF_IDLE s idle | $(seconds "$(m grove "clone, after $PERF_IDLE s idle")") | | |"
-    echo "| container anon peak during the push ($SAMPLED) | $(mib "$(m grove "push, whole repository: container anon peak ($SAMPLED)")") | $(mib "$(m git "push, whole repository: container anon peak ($SAMPLED)")") | 40 MB peak, scope not published |"
-    echo "| grove process RSS 5 s after the push | $(mib "$(m grove "5 s after a push: grove process RSS")") | | |"
-    echo "| engine process RSS 5 s after the push | $(mib "$(m grove "5 s after a push: engine process RSS")") | | |"
-    echo
-    echo "Cloudflare's figures are from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, not measured here."
-  fi
-  echo; echo "## Status"; echo
-  if [ -s "$OUT/status.txt" ]; then echo "The run failed; its figures are partial:"; echo; sed 's/^/- /' "$OUT/status.txt"; else echo "Every part ran and every figure is present."; fi
-  for part in git sessions forks cloudflare; do
-    [ -f "$OUT/$part/table.md" ] || continue
-    echo; echo "## $part"; echo
-    cat "$OUT/$part/table.md"
-  done; } > "$OUT/summary.md"
-echo "summary: $OUT/summary.md"
-if [ -s "$OUT/status.txt" ]; then echo "the run failed:" >&2; cat "$OUT/status.txt" >&2; exit 1; fi
+exit 0

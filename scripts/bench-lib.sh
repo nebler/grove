@@ -36,7 +36,7 @@ median_of() {
 whole() {
   local v
   for v in "$@"; do
-    case "${!v:-}" in ''|*[!0-9]*) echo "$v must be a whole number, got '${!v:-}'" >&2; return 2 ;; esac
+    case "${!v:-}" in ''|*[!0-9]*|0?*) echo "$v must be a whole number, got '${!v:-}'" >&2; return 2 ;; esac
   done
 }
 positive() {
@@ -44,7 +44,7 @@ positive() {
   whole "$@" || return 2
   for v in "$@"; do [ "${!v}" -gt 0 ] || { echo "$v must be at least 1" >&2; return 2; }; done
 }
-is_count() { case "$1" in ''|*[!0-9]*|0) return 1 ;; esac; }
+is_count() { case "$1" in ''|*[!0-9]*|0|0?*) return 1 ;; esac; }
 fresh_dir() {
   if [ -e "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; then echo "$1 exists and is not empty: each run writes a directory of its own" >&2; return 2; fi
   mkdir -p "$1"
@@ -55,11 +55,12 @@ api() { "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/api.ts "$@" 2>/dev
 many() { "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/many.ts "$@" 2>/dev/null | sed '/^level=/d'; }
 fresh_namespace() {
   [ "$(api "$1" exists)" = false ] || { echo "namespace $1 exists already, or grove's API does not answer: a run uses only namespaces it makes" >&2; return 2; }
+  echo "$1" >> "$W/namespaces"
 }
 
 start_work() {
   W=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench.XXXXXX") || exit 1
-  : > "$W/repos"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"
+  : > "$W/repos"; : > "$W/namespaces"; : > "$W/unlisted"; : > "$W/containers"; : > "$W/images"; : > "$W/samplers"
   trap finish EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -77,22 +78,43 @@ as_repo() {
 as_nobody() { unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; }
 
 delete_repos() {
-  local ns=$1 out
-  out=$("$CLI" exec -i -w /w/packages/rivet "$C" npx tsx scripts/many.ts delete "$ns" 8 2>/dev/null | sed '/^level=/d')
-  echo "$out" | awk '$2 == "deleted" { print $1 }' > "$W/deleted"
-  awk -v ns="$ns" 'NR == FNR { d[$1] = 1; next } !($1 == ns && ($2 in d))' "$W/deleted" "$W/repos" > "$W/repos.left"
-  mv "$W/repos.left" "$W/repos"
-  echo "$out" | awk '$2 == "-"' | wc -l | tr -d ' '
+  local ns=$1 asked confirmed
+  grep . > "$W/asked"
+  asked=$(grep -c . "$W/asked")
+  [ "$asked" != 0 ] || { echo 0; return 0; }
+  limited "$CLI" exec -i -w /w/packages/rivet "$C" npx tsx scripts/many.ts delete "$ns" 8 < "$W/asked" 2>/dev/null | sed '/^level=/d' > "$W/answers"
+  awk 'FILENAME == ARGV[1] { a[$1] = 1; next } $2 == "deleted" && ($1 in a) { print $1 }' "$W/asked" "$W/answers" | sort -u > "$W/deleted"
+  confirmed=$(grep -c . "$W/deleted")
+  awk -v ns="$ns" 'FILENAME == ARGV[1] { d[$1] = 1; next } !($1 == ns && ($2 in d))' "$W/deleted" "$W/repos" > "$W/repos.left" && mv "$W/repos.left" "$W/repos"
+  echo $(( asked - confirmed ))
+}
+listed() { limited "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/many.ts list "$1" 2>/dev/null | sed '/^level=/d'; }
+reconcile() {
+  local ns=$1
+  case "$(api "$ns" exists)" in
+    false) return 0 ;;
+    true) ;;
+    *) echo "$ns" >> "$W/unlisted"; return 1 ;;
+  esac
+  listed "$ns" > "$W/listed" || { echo "$ns" >> "$W/unlisted"; return 1; }
+  grep '^f' "$W/listed" | delete_repos "$ns" >/dev/null
+  grep -v '^f' "$W/listed" | delete_repos "$ns" >/dev/null
+  listed "$ns" > "$W/listed" || { echo "$ns" >> "$W/unlisted"; return 1; }
+  { awk -v ns="$ns" '$1 != ns' "$W/repos"; awk -v ns="$ns" '{ print ns, $1, "-", "repo" }' "$W/listed"; } > "$W/repos.left" && mv "$W/repos.left" "$W/repos"
 }
 delete_owned() {
-  local ns nss kind f=0
+  local ns nss kind
+  : > "$W/unlisted"
   for kind in fork repo; do
     nss=$(awk -v k="$kind" '$4 == k { print $1 }' "$W/repos" | sort -u)
     for ns in $nss; do
-      f=$(( f + $(awk -v ns="$ns" -v k="$kind" '$1 == ns && $4 == k { print $2 }' "$W/repos" | delete_repos "$ns") ))
+      awk -v ns="$ns" -v k="$kind" '$1 == ns && $4 == k { print $2 }' "$W/repos" | delete_repos "$ns" >/dev/null
     done
   done
-  echo "$f"
+  nss=$(sort -u "$W/namespaces")
+  for ns in $nss; do reconcile "$ns"; done
+  if [ ! -s "$W/repos" ] && [ ! -s "$W/unlisted" ]; then : > "$W/namespaces"; fi
+  echo $(( $(grep -c . "$W/repos") + $(grep -c . "$W/unlisted") ))
 }
 
 sampler_start() {
@@ -120,22 +142,24 @@ frozen_tree() {
 }
 finish() {
   local status=$? c m p left
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   while read -r c m p; do "$CLI" exec "$c" rm -f "$m" >/dev/null 2>&1; kill "$p" 2>/dev/null; done < "$W/samplers"
   for p in $(jobs -p); do
     for c in $(frozen_tree "$p"); do kill "$c" 2>/dev/null; kill -CONT "$c" 2>/dev/null; done
   done
   wait 2>/dev/null
-  if [ -s "$W/repos" ]; then
+  if [ -s "$W/repos" ] || [ -s "$W/namespaces" ]; then
     left=$(delete_owned)
-    if [ "$left" != 0 ] || [ -s "$W/repos" ]; then
-      echo "could not delete $(wc -l < "$W/repos" | tr -d ' ') repositories this run made: $(cut -d' ' -f1,2 "$W/repos" | tr '\n' ' ')" >&2
-      [ "$status" != 0 ] || status=1
+    if [ -s "$W/repos" ]; then
+      echo "could not delete $(grep -c . "$W/repos") repositories this run made: $(awk '{ print $1 "/" $2 }' "$W/repos" | paste -sd ' ' -)" >&2
     fi
+    [ ! -s "$W/unlisted" ] || echo "could not list what is left in namespaces $(paste -sd ' ' "$W/unlisted"), which this run made" >&2
+    [ "$left" = 0 ] || [ "$status" != 0 ] || status=1
   fi
-  while read -r c; do "$CLI" rm -f "$c" >/dev/null 2>&1; done < "$W/containers"
-  while read -r c; do "$CLI" rmi -f "$c" >/dev/null 2>&1; done < "$W/images"
-  if declare -F on_finish >/dev/null; then on_finish; fi
+  while read -r c; do "$CLI" rm -f "$c" >/dev/null 2>&1 || { echo "could not remove container $c, which this run made: $CLI rm -f $c" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/containers"
+  while read -r c; do "$CLI" rmi -f "$c" >/dev/null 2>&1 || { echo "could not remove image $c, which this run made: $CLI rmi -f $c" >&2; [ "$status" != 0 ] || status=1; }; done < "$W/images"
+  if declare -F on_finish >/dev/null; then on_finish "$status" || [ "$status" != 0 ] || status=1; fi
   cd / && rm -rf "$W"
   exit "$status"
 }
@@ -146,7 +170,8 @@ mem_limit() { inside "$C" 'm=$(cat /sys/fs/cgroup/memory.max); [ "$m" = max ] &&
 grove_headroom() {
   inside "$C" 'm=$(cat /sys/fs/cgroup/memory.max); u=$(cat /sys/fs/cgroup/memory.current); [ "$m" = max ] && echo max || echo $(( (m - u) / 1048576 ))'
 }
-here_free() { df -Pk "$1" | awk 'NR == 2 { print int($4 / 1024) }'; }
+existing() { local d=$1; while [ ! -e "$d" ]; do d=$(dirname "$d"); done; echo "$d"; }
+here_free() { df -Pk "$(existing "$1")" | awk 'NR == 2 { print int($4 / 1024) }'; }
 room() {
   local dir=$1 here=$2 grove=$3 mem=$4 own=$5 f problems=
   f=$(here_free "$dir"); [ "${f:-0}" -ge "$here" ] || problems="$problems\n  $here MiB of disk needed in $dir, ${f:-?} free"
@@ -168,6 +193,8 @@ rss_of() {
 grove_rss() { rss_of '*preflight*src/server.ts*'; }
 engine_rss() { rss_of '*rivet-engine*'; }
 data_kib() { inside "$C" 'du -sb /root/.rivetkit | awk "{ print int(\$1 / 1024) }"'; }
+kib_now() { local v; v=$(data_kib); case $v in ''|*[!0-9]*) echo "" ;; *) echo "$v" ;; esac; }
+grown() { local v; v=$(kib_now); if [ -n "$1" ] && [ -n "$v" ]; then echo $(( v - $1 )); fi; }
 load() { inside "$C" 'cut -d" " -f1-3 /proc/loadavg'; }
 machine() {
   inside "$C" 'echo "$(nproc) cpus $(uname -m), $(awk "/^MemTotal/ { print int(\$2 / 1024) }" /proc/meminfo) MiB, container limit $(cat /sys/fs/cgroup/memory.max)"'
