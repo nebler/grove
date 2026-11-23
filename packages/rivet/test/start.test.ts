@@ -5,10 +5,10 @@ import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const START = fileURLToPath(new URL("../src/start.ts", import.meta.url));
-const EXIT_MS = 60_000;
+const EXIT_MS = 30_000;
 
-async function run(script: string): Promise<{ code: number | null; out: string }> {
-  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, RIVET_ENDPOINT: "" } });
+async function run(script: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; out: string }> {
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...env } });
   let out = "";
 
   child.stdout.on("data", (d: Buffer) => (out += d.toString()));
@@ -21,14 +21,14 @@ async function run(script: string): Promise<{ code: number | null; out: string }
   return { code, out };
 }
 
-it("a start against an engine nobody answers rejects, and leaves nothing open that keeps the process alive", async () => {
+it("a start with no engine to use rejects with a ConfigError before it starts anything, and the process then exits on its own", async () => {
   const { code, out } = await run(`
-    const { startGrove } = await import(${JSON.stringify(START)});
-    await startGrove("http://127.0.0.1:1", 0, "127.0.0.1").then(
+    const { ConfigError, startGrove } = await import(${JSON.stringify(START)});
+    await startGrove(undefined, 0, "127.0.0.1").then(
       async (grove) => { console.log("started"); await grove.close(); },
-      () => console.log("rejected"),
+      (e) => console.log(e instanceof ConfigError ? "ConfigError" : "other: " + e.message),
     );
-  `);
+  `, { NODE_ENV: "production", RIVET_ENDPOINT: "" });
 
-  assert.deepEqual({ code, out: out.trim() }, { code: 0, out: "rejected" });
+  assert.deepEqual({ code, out: out.trim() }, { code: 0, out: "ConfigError" });
 });
