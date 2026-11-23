@@ -9,10 +9,15 @@ export { ConfigError, limitsFrom, testLimitsLine };
 
 const RIVET_BARE_MAX_MESSAGE_BYTES = 32 << 20;
 
-export function createRegistry(requestMemoryEnv: string | undefined = process.env.GROVE_REQUEST_MEMORY_MIB, limits = limitsFrom(process.env)) {
+export function createRegistry(
+  requestMemoryEnv: string | undefined = process.env.GROVE_REQUEST_MEMORY_MIB,
+  endpoint: string | undefined = process.env.RIVET_ENDPOINT || undefined,
+  limits = limitsFrom(process.env),
+) {
   const admission = createAdmission(requestMemoryEnv, limits);
 
   return setup({
+    endpoint,
     use: { repo: repoActor(admission, limits), namespace, app: appActor(admission) },
     maxIncomingMessageSize: RIVET_BARE_MAX_MESSAGE_BYTES,
     maxOutgoingMessageSize: RIVET_BARE_MAX_MESSAGE_BYTES,

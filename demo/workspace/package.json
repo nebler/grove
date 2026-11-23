@@ -1,0 +1,18 @@
+{
+  "name": "grove-workspace-demo",
+  "version": "0.0.0",
+  "private": true,
+  "description": "An agent's workspace you can rewind and fork: grove-store on grove-rivet's actors",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "tsx server.ts",
+    "test": "tsx --test --test-reporter=spec --test-concurrency=1 --test-force-exit flow.test.ts fork-failure.test.ts"
+  },
+  "dependencies": {
+    "grove-rivet": "workspace:*",
+    "grove-store": "workspace:*",
+    "rivetkit": "3.1.1",
+    "tsx": "4.19.2"
+  }
+}
