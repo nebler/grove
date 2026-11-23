@@ -57,6 +57,9 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     dir = mkdtempSync(join(tmpdir(), "grove-bench-test-"));
     writeFileSync(join(dir, "cli"), FAKE_CLI);
     chmodSync(join(dir, "cli"), 0o755);
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "curl"), `#!/bin/sh\nfor url; do :; done\nexec "${process.execPath}" -e 'fetch(process.argv[1]).then(() => process.exit(0), () => process.exit(7))' "$url"\n`);
+    chmodSync(join(dir, "bin", "curl"), 0o755);
 
     const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
 
@@ -76,6 +79,8 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     rmSync(dir, { recursive: true, force: true });
   });
 
+  const onPath = (...bins: string[]) => [...bins, join(dir, "bin"), process.env.PATH ?? ""].join(":");
+
   const run = async (script: string, args: string[], env: Record<string, string>, stopWhen?: RegExp, shell = "bash") => {
     const n = ++runs;
     const log = join(dir, `log-${n}`);
@@ -86,7 +91,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     const child = spawn(shell, [join(ROOT, "scripts", script), ...args], {
       cwd: ROOT, timeout: 120_000,
-      env: { ...process.env, CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: log, FAKE_STATE: state, GROVE_PORT: String(port), OUT_DIR: join(dir, `out-${n}`), ...env },
+      env: { ...process.env, PATH: onPath(), CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: log, FAKE_STATE: state, GROVE_PORT: String(port), OUT_DIR: join(dir, `out-${n}`), ...env },
     });
 
     let stdout = "";
@@ -115,7 +120,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     writeFileSync(join(bin, "df"), `#!/bin/sh\nfree=${freeMib * 1024}\ncase "$*" in *tiny-tmp*) free=1024 ;; esac\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "fake ${totalMib * 1024} 0 $free 50% /"\n`);
     chmodSync(join(bin, "df"), 0o755);
 
-    return `${bin}:${process.env.PATH ?? ""}`;
+    return onPath(bin);
   };
 
   const removals = (calls: string[]) => calls.filter((c) => /^(rm|rmi|container rm|image rm)\b/.test(c));
@@ -282,7 +287,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     chmodSync(join(fakes, "rsync"), 0o755);
 
     const { status, calls } = await run("bench-server.sh", ["--plan"], {
-      PATH: `${fakes}:${process.env.PATH ?? ""}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_PORT: "8793",
+      PATH: onPath(fakes), GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_PORT: "8793",
     });
 
     const sent = readFileSync(`${join(dir, `log-${runs}`)}.stdin`, "utf8");
@@ -311,7 +316,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
   it("a container whose removal fails fails the run and is named", () => {
     const done = spawnSync("bash", ["-c", '. scripts/bench-lib.sh; CLI=$CONTAINER_CLI; start_work; own_container c1; exit 0'], {
-      cwd: ROOT, encoding: "utf8", env: { ...process.env, CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: join(dir, "rm-log"), FAKE_RM_FAILS: "1" },
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(), CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: join(dir, "rm-log"), FAKE_RM_FAILS: "1" },
     });
 
     assert.equal(done.status, 1);
@@ -337,7 +342,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
   });
 
   it("counts with a leading zero, or more workers than many.ts takes, are refused", () => {
-    const bench = spawnSync("bash", [join(ROOT, "scripts", "bench.sh"), "--plan"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: join(dir, "zero-log"), RUNS: "08" } });
+    const bench = spawnSync("bash", [join(ROOT, "scripts", "bench.sh"), "--plan"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(), CONTAINER_CLI: join(dir, "cli"), FAKE_LOG: join(dir, "zero-log"), RUNS: "08" } });
     const many = spawnSync(process.execPath, ["--import", "tsx", "scripts/many.ts", "create", "ns", "r", "0", "1", "99999999999999999999"], { cwd: join(ROOT, "packages", "rivet"), encoding: "utf8" });
 
     assert.equal(bench.status, 2);
@@ -374,7 +379,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     writeFileSync(join(fakes, "git"), "#!/bin/sh\nprintf 'abc\\trefs/heads/main\\n'\nexit 1\n");
     chmodSync(join(fakes, "git"), 0o755);
 
-    const check = (fn: string) => spawnSync("bash", ["-c", `. scripts/bench-lib.sh; ${fn}`], { cwd: ROOT, env: { ...process.env, PATH: `${fakes}:${process.env.PATH ?? ""}` } }).status;
+    const check = (fn: string) => spawnSync("bash", ["-c", `. scripts/bench-lib.sh; ${fn}`], { cwd: ROOT, env: { ...process.env, PATH: onPath(fakes) } }).status;
 
     assert.deepEqual(["tracks . abc", "holds . abc", "serves url abc"].map(check), [1, 1, 1]);
   });
@@ -387,7 +392,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     chmodSync(join(fakes, "perl"), 0o755);
 
     const timed = spawnSync("/bin/bash", ["-c", ". scripts/bench-lib.sh; t=$(now); echo \"now=$? [$t]\"; m=$(ms_since 5); echo \"since=$? [$m]\""], {
-      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${fakes}:${process.env.PATH ?? ""}`, EPOCHREALTIME: "" },
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: onPath(fakes), EPOCHREALTIME: "" },
     });
 
     assert.equal(timed.stdout, "now=1 []\nsince=1 []\n");
@@ -413,7 +418,7 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
       writeFileSync(join(host, `meminfo-${availableMib}`), `MemTotal: 8000000 kB\nMemAvailable: ${availableMib * 1024} kB\n`);
 
       return {
-        PATH: `${fakes}:${fakeDf(76000, 7000).split(":")[0]}:${process.env.PATH ?? ""}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"),
+        PATH: onPath(fakes, fakeDf(76000, 7000).split(":")[0]), GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: join(host, "grove-perf"),
         GROVE_PORT: "8793", HOST_MEMINFO: join(host, `meminfo-${availableMib}`), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master",
       };
     };
@@ -440,7 +445,7 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
     writeFileSync(join(bin, "podman"), "#!/bin/sh\nexit 1\n");
     chmodSync(join(bin, "podman"), 0o755);
 
-    return `${bin}:${process.env.PATH ?? ""}`;
+    return onPath(bin);
   };
 
   it("perf.sh's memory mode records every instrumentation failure of a step and discards samples it could not take", () => {
@@ -476,7 +481,7 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
       chmodSync(join(fakes, tool), 0o755);
     }
 
-    const path = `${fakes}:${process.env.PATH ?? ""}`;
+    const path = onPath(fakes);
     const named = { PATH: path, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_PORT: "8793" };
     const unnamed = await run("dev.sh", ["sh", "true"], { PATH: path, GROVE_HOST: "u@h" });
     const partly = await run("bench-server.sh", [], { ...named, GROVE_DIR: "" });
@@ -537,7 +542,7 @@ exec ${real} "$@"
     });
 
     const env = (out: string, more: Record<string, string> = {}) => ({
-      PATH: `${fakes()}:${process.env.PATH ?? ""}`, CF_ACCOUNT: "0", CF_TOKEN_FILE: join(dir, "cf-token"), PERF_REPO: join(dir, "src"), PERF_OUT: join(dir, out), ...more,
+      PATH: onPath(fakes()), CF_ACCOUNT: "0", CF_TOKEN_FILE: join(dir, "cf-token"), PERF_REPO: join(dir, "src"), PERF_OUT: join(dir, out), ...more,
     });
 
     it("makes exactly the operations it plans, 87 by default, deletes included, and puts no token on a command line", async () => {
