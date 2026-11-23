@@ -141,9 +141,10 @@ export async function livePacks(sql: Sql): Promise<number[]> {
 
 export async function clonedAsGitHas(repo: Repository, git: Git): Promise<void> {
   const refs = await repo.refs();
-  const reached = git.run("rev-list", "--objects", "--all").split("\n").filter(Boolean).map((l) => l.slice(0, 40)).sort();
 
-  if (refs.size === 0) return assert.deepEqual(reached, []);
+  if (refs.size === 0) return assert.equal(git.run("for-each-ref"), "");
+
+  const reached = git.run("rev-list", "--objects", ...new Set(refs.values())).split("\n").map((l) => l.slice(0, 40)).sort();
 
   const { pack } = await fetchInto(repo, [...new Set(refs.values())]);
   const clone = new Git();
@@ -151,8 +152,7 @@ export async function clonedAsGitHas(repo: Repository, git: Git): Promise<void> 
   try {
     clone.bytes(pack, "index-pack", "--strict", "--stdin");
 
-    for (const [name, oid] of refs) clone.run("update-ref", name, oid);
-
+    clone.bytes(Buffer.from([...refs].map(([name, oid]) => `update ${name} ${oid}\n`).join("")), "update-ref", "--stdin");
     clone.run("fsck", "--full", "--strict", "--no-dangling");
     assert.deepEqual(clone.run("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n").sort(), reached);
   } finally {
