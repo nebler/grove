@@ -256,13 +256,15 @@ export class Session {
     });
 
     const commits = (log: CommitInfo[]) => log.map((c) => ({ oid: c.oid, message: c.message.trim(), time: commitTime(c), author: c.author.replace(/ <.*/, "") }));
+    const sessionBeforeItsLog = agent(session);
+    const forksBeforeTheirLogs = forks.map(agent);
     const [sessionLog, forkLogs, info] = await Promise.all([session.repo.log("main", ALL), Promise.all(forks.map((l) => l.repo.log("main", ALL))), session.repo.info()]);
 
     return {
       namespace: this.namespace,
       version: this.#version,
-      session: { ...agent(session), commits: commits(sessionLog) },
-      forks: forks.map((f, i) => ({ ...agent(f), commits: commits(forkLogs[i] ?? []) })),
+      session: { ...sessionBeforeItsLog, commits: commits(sessionLog) },
+      forks: forksBeforeTheirLogs.map((f, i) => ({ ...f, commits: commits(forkLogs[i] ?? []) })),
       branches: Object.entries(info.refs).map(([ref, oid]) => ({ name: ref.replace("refs/heads/", ""), oid })),
       repositories: this.lines.map((l) => ({ name: l.name, cloneUrl: l.cloneUrl, role: l.role, error: l.error })),
     };
