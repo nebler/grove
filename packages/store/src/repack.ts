@@ -59,7 +59,7 @@ async function chosen(sql: Sql, spend: (bytes: number) => void, forkedAt: number
     }
   }
 
-  const candidates = small.length > JOIN_PACKS ? [...dead, ...small].sort((a, b) => a.id - b.id) : dead;
+  const candidates = small.length > JOIN_PACKS ? dead.concat(small).sort((a, b) => a.id - b.id) : dead;
   const sources: LivePack[] = [];
   let [bytes, rows] = [0, 0];
 
