@@ -31,6 +31,7 @@ async function planted(objects: Planted[], refs: [string, string][]): Promise<Re
   for (const o of objects) await stored(sql, o.type, o.data);
 
   await sql.execute("DELETE FROM quarantine");
+  await sql.execute("DELETE FROM meta WHERE k = 'clean'");
 
   for (const [name, oid] of refs) await sql.execute("INSERT INTO refs (name, oid) VALUES (?, ?)", name, oid);
 

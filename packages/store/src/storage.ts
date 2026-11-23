@@ -133,6 +133,28 @@ export async function markGcNeeded(d: Tx) {
   await setMeta(d, "gcNeeded", "1");
 }
 
+const CLEAN = "clean";
+
+export async function forgetClean(d: Tx) {
+  await deleteMeta(d, CLEAN);
+}
+
+export async function settleClean(d: Tx, orphaned: boolean, livened: Iterable<number>) {
+  await d.run(`DELETE FROM meta WHERE k = '${CLEAN}' AND (?
+    OR EXISTS (SELECT 1 FROM json_each(?) j JOIN located a ON a.pack = j.value WHERE EXISTS (SELECT 1 FROM objects o WHERE o.oid = lower(hex(a.oid)))
+      OR EXISTS (SELECT 1 FROM located b JOIN packs p ON p.id = b.pack AND p.state = 'live' WHERE b.oid = a.oid AND b.pack <> a.pack)))`,
+  Number(orphaned), JSON.stringify([...livened]));
+}
+
+export async function markCleanIfSo(d: Tx) {
+  const [found] = await d.all<{ dirty: number }>(`SELECT EXISTS (SELECT 1 FROM quarantine) OR EXISTS (SELECT 1 FROM deltas)
+    OR EXISTS (SELECT 1 FROM packs WHERE state <> 'live')
+    OR EXISTS (SELECT 1 FROM objects o WHERE EXISTS (SELECT 1 FROM located l WHERE l.oid = unhex(o.oid)))
+    OR EXISTS (SELECT 1 FROM located a JOIN located b ON b.oid = a.oid AND b.pack > a.pack) AS dirty`);
+
+  if (found && !found.dirty) await setMeta(d, CLEAN, "1");
+}
+
 export const fullRef = (b: string) => (b.startsWith("refs/") ? b : `refs/heads/${b}`);
 
 export interface Metrics {
@@ -178,6 +200,9 @@ export async function initSettings(sql: Sql, s: Settings) {
   for (const [k, v] of [["defaultBranch", s.defaultBranch], ["readOnly", s.readOnly ? "1" : "0"]] as const) {
     await sql.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", k, v);
   }
+
+  await sql.execute(`INSERT OR IGNORE INTO meta (k, v) SELECT '${CLEAN}', '1' WHERE NOT EXISTS (SELECT 1 FROM refs) AND NOT EXISTS (SELECT 1 FROM objects)
+    AND NOT EXISTS (SELECT 1 FROM deltas) AND NOT EXISTS (SELECT 1 FROM packs) AND NOT EXISTS (SELECT 1 FROM quarantine)`);
 }
 
 export async function readSettings(d: Db): Promise<Settings> {

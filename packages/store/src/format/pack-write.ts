@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { type PackEntry, OFS_DELTA, REF_DELTA, TYPE_NUM } from "./pack.js";
+import { type PackEntry, OFS_DELTA, PACK_HEADER_BYTES, REF_DELTA, TYPE_NUM } from "./pack.js";
 
-function entryHeader(kind: number, size: number): Buffer {
+export function entryHeader(kind: number, size: number): Buffer {
   const head: number[] = [];
   let c = (kind << 4) | (size & 15);
   let rest = Math.floor(size / 16);
@@ -17,7 +17,7 @@ function entryHeader(kind: number, size: number): Buffer {
   return Buffer.from(head);
 }
 
-function ofsBytes(distance: number): Buffer {
+export function ofsBytes(distance: number): Buffer {
   const out = [distance & 127];
   let rest = Math.floor(distance / 128);
 
@@ -40,13 +40,20 @@ function packEntryHeader(o: PackEntry, offsets: Map<string, number> | undefined,
   return Buffer.concat([entryHeader(REF_DELTA, o.size), Buffer.from(o.base, "hex")]);
 }
 
-export async function* packStream(count: number, entries: AsyncIterable<PackEntry & { isBase: boolean }>, ofs = true): AsyncGenerator<Buffer> {
-  const sha = createHash("sha1");
-  const header = Buffer.alloc(12);
+export function packHeader(count: number): Buffer {
+  const header = Buffer.alloc(PACK_HEADER_BYTES);
 
   header.write("PACK", 0, "ascii");
   header.writeUInt32BE(2, 4);
   header.writeUInt32BE(count, 8);
+
+  return header;
+}
+
+export async function* packStream(count: number, entries: AsyncIterable<PackEntry & { isBase: boolean }>, ofs = true): AsyncGenerator<Buffer> {
+  const sha = createHash("sha1");
+  const header = packHeader(count);
+
   sha.update(header);
   yield header;
 

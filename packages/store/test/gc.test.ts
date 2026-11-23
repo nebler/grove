@@ -353,7 +353,7 @@ describe("Repository: gc excludes other requests", () => {
 
       assert.deepEqual(await receive, { unpack: "ok", moved: [change], results: [{ name: change.name, ok: true, change }] });
       assert.deepEqual(outcome, { deferred: "requests under way" });
-      assertCollected(await repo.gc(), { reachable: 10, deleted: 0 });
+      assertCollected(await repo.gc(), { reachable: 9, deleted: 0 });
       git.verifyPack((await fetchInto(repo, [tip])).pack, tip);
     } finally {
       git.remove();

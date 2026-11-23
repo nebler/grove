@@ -1,4 +1,4 @@
-import { RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY } from "./limits.js";
+import { RUN_BYTES, CACHED_OBJECT_BYTES, CHUNK_BYTES, CHUNK_CACHE_BYTES, CHUNK_DELETE_ROWS, CHUNK_GROUP, CHUNK_WRITE_ROWS, DIRECT_READ_CHUNKS, LOCATED_INSERT_ROWS, OBJECT_CACHE_BYTES, WHOLE_CHUNK_BYTES, WHOLE_CHUNK_ENTRIES, CHAIN_ROWS_PER_ENTRY, STREAM_READ_CHUNKS } from "./limits.js";
 import { applyDelta } from "./format/addon.js";
 import { OFS_DELTA, REF_DELTA } from "./format/pack.js";
 import type { ObjectType } from "./format/objects.js";
@@ -314,6 +314,27 @@ export class PackReader {
     }
 
     return joined(e, piecesOf(e).map((p, i) => parts[i]?.subarray(p.from, p.to) ?? lost(e)));
+  }
+
+  async *bytesBetween(pack: number, from: number, to: number): AsyncGenerator<Buffer> {
+    const last = Math.floor((to - 1) / CHUNK_BYTES);
+
+    for (let first = Math.floor(from / CHUNK_BYTES); first <= last; first += STREAM_READ_CHUNKS) {
+      const end = Math.min(last, first + STREAM_READ_CHUNKS - 1);
+
+      this.#meter.charge("bytes", (end - first + 1) * CHUNK_BYTES);
+
+      const rows = await this.#sql.execute<{ seq: number; hex: string }>(
+        "SELECT seq, hex(z) AS hex FROM pack_chunks WHERE pack = ? AND seq BETWEEN ? AND ? ORDER BY seq", pack, first, end);
+
+      if (rows.length !== end - first + 1) throw new Error(`pack ${pack} lacks chunks between ${first} and ${end}`);
+
+      for (const r of rows) {
+        const at = r.seq * CHUNK_BYTES;
+
+        yield Buffer.from(r.hex, "hex").subarray(Math.max(0, from - at), Math.min(CHUNK_BYTES, to - at));
+      }
+    }
   }
 
   async resolve(targets: { packed: Packed; size: number }[]): Promise<Buffer[]> {

@@ -6,7 +6,7 @@ import { withHandle } from "./format/addon.js";
 import { type Checked, type Checks, type NewChecks, checks } from "./format/checked.js";
 import { OID_HEX_BYTES, ZERO, isOid } from "./format/objects.js";
 import { validRefName } from "./format/requests.js";
-import { markGcNeeded } from "./storage.js";
+import { markGcNeeded, settleClean } from "./storage.js";
 
 export const overBytes = (s: string, max: number) => s.length > max || Buffer.byteLength(s) > max;
 
@@ -85,9 +85,11 @@ export async function moveRefs(tx: Tx, moves: RefMove[], pushed?: PushedObjects,
     }
   });
 
-  await publishPacks(tx, checked, pushed, unpublished);
+  const livened = await publishPacks(tx, checked, pushed, unpublished);
 
   if (orphans) await markGcNeeded(tx);
+
+  await settleClean(tx, orphans, livened);
 
   return moves.map((m) => results.get(m) ?? { name: m.name, ok: false, reason: "not applied" });
 }
