@@ -13,7 +13,7 @@ type Client = ReturnType<typeof createClient<Registry>>;
 
 type Repo = ReturnType<Client["repo"]["get"]>;
 
-type NamespaceActor = Pick<ReturnType<Client["namespace"]["getOrCreate"]>, "create" | "fork" | "createToken">;
+export type NamespaceActor = Pick<ReturnType<Client["namespace"]["getOrCreate"]>, "create" | "fork" | "createToken">;
 
 export interface Actors {
   namespace(name: string): NamespaceActor;
@@ -52,7 +52,7 @@ interface Line {
   name: string;
   role: Role;
   repo: Repo;
-  cloneUrl: string;
+  cloneUrl: string | null;
   plan: PlanName;
   next: number;
   tip: string | null;
@@ -88,9 +88,10 @@ export class Session {
 
   async start(): Promise<void> {
     const created = await this.#ns().create("workspace");
-    const line = await this.#line(created.name, created.id, "build", null, "session");
+    const line = this.#line(created.name, created.id, "build", null, "session");
 
     this.lines.push(line);
+    await this.#issueCloneUrl(line);
     this.current = line;
     this.#work(line, 0);
   }
@@ -181,12 +182,19 @@ export class Session {
       const started = performance.now();
       const forked = await this.#ns().fork(from.name, `try${round}-${plan}`, { defaultBranchOnly: false });
       const callMs = Math.round(performance.now() - started);
-      const line = await this.#line(forked.name, forked.id, plan, at, "fork");
+      const line = this.#line(forked.name, forked.id, plan, at, "fork");
 
       created.push(line);
       line.fork = { from: from.name, at, forkMs: forked.forkMs, callMs, mode: forked.mode };
 
-      if (at !== tip) await this.#moveMain(line, tip, at);
+      try {
+        await this.#issueCloneUrl(line);
+
+        if (at !== tip) await this.#moveMain(line, tip, at);
+      } catch (e) {
+        line.error = e instanceof Error ? e.message : String(e);
+        throw e;
+      }
     }));
 
     const made = FORK_PLANS.flatMap((plan) => created.filter((l) => l.plan === plan));
@@ -234,9 +242,9 @@ export class Session {
 
   async #snapshot() {
     const session = this.#session();
-    const shown = [session, ...this.forks];
+    const forks = this.forks;
 
-    const agentsBeforeTheLogs = shown.map((line) => ({
+    const agent = (line: Line) => ({
       name: line.name,
       cloneUrl: line.cloneUrl,
       goal: GOALS[line.plan],
@@ -245,22 +253,18 @@ export class Session {
       working: line.run !== null,
       error: line.error,
       fork: line.fork,
-    }));
+    });
 
-    const [logs, info] = await Promise.all([Promise.all(shown.map((l) => l.repo.log("main", ALL))), session.repo.info()]);
-
-    const [sessionView, ...forkViews] = agentsBeforeTheLogs.map((agent, i) => ({
-      ...agent,
-      commits: (logs[i] ?? []).map((c) => ({ oid: c.oid, message: c.message.trim(), time: commitTime(c), author: c.author.replace(/ <.*/, "") })),
-    }));
+    const commits = (log: CommitInfo[]) => log.map((c) => ({ oid: c.oid, message: c.message.trim(), time: commitTime(c), author: c.author.replace(/ <.*/, "") }));
+    const [sessionLog, forkLogs, info] = await Promise.all([session.repo.log("main", ALL), Promise.all(forks.map((l) => l.repo.log("main", ALL))), session.repo.info()]);
 
     return {
       namespace: this.namespace,
       version: this.#version,
-      session: sessionView,
-      forks: forkViews,
+      session: { ...agent(session), commits: commits(sessionLog) },
+      forks: forks.map((f, i) => ({ ...agent(f), commits: commits(forkLogs[i] ?? []) })),
       branches: Object.entries(info.refs).map(([ref, oid]) => ({ name: ref.replace("refs/heads/", ""), oid })),
-      repositories: this.lines.map((l) => ({ name: l.name, cloneUrl: l.cloneUrl, role: l.role })),
+      repositories: this.lines.map((l) => ({ name: l.name, cloneUrl: l.cloneUrl, role: l.role, error: l.error })),
     };
   }
 
@@ -308,16 +312,17 @@ export class Session {
     return this.#session();
   }
 
-  async #line(name: string, id: string, plan: PlanName, tip: string | null, role: Role): Promise<Line> {
-    const token = await this.#ns().createToken(name, "read");
-    const url = new URL(`${GIT_URL}/${this.namespace}/${name}.git`);
+  #line(name: string, id: string, plan: PlanName, tip: string | null, role: Role): Line {
+    return { name, role, repo: this.#actors.repo(this.namespace, id), cloneUrl: null, plan, next: 0, tip, fork: null, stop: new AbortController(), run: null, error: null };
+  }
+
+  async #issueCloneUrl(line: Line): Promise<void> {
+    const token = await this.#ns().createToken(line.name, "read");
+    const url = new URL(`${GIT_URL}/${this.namespace}/${line.name}.git`);
 
     url.username = "x";
     url.password = token.plaintext;
-
-    const line: Line = { name, role, repo: this.#actors.repo(this.namespace, id), cloneUrl: url.href, plan, next: 0, tip, fork: null, stop: new AbortController(), run: null, error: null };
-
-    return line;
+    line.cloneUrl = url.href;
   }
 
   async #paths(repo: Repo, ref: string, dir: string): Promise<string[]> {

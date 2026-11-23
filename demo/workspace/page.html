@@ -188,7 +188,9 @@ function timeline(line, sharedFrom) {
   }).join("");
 }
 
-function copyable(id, url) {
+function copyable(id, url, why) {
+  if (url === null) return `<span class="muted">no clone URL${why ? `: ${esc(why)}` : ""}</span>`;
+
   return `<div class="clone"><code id="${esc(id)}">${esc(url)}</code><button class="ghost" data-key="copy-${esc(id)}" data-copy="${esc(id)}">Copy</button></div>`;
 }
 
@@ -197,7 +199,7 @@ function render() {
   const forked = state.forks.length > 0;
 
   $("sessionName").textContent = s.name;
-  $("sessionUrl").textContent = s.cloneUrl;
+  $("sessionUrl").textContent = s.cloneUrl ?? "";
   $("forkBtn").disabled = busy || forked || s.commits.length === 0;
   $("sessionStatus").className = `status${s.working ? " working" : ""}${s.error ? " error" : ""}`;
   setHtml($("sessionStatus"), forked ? "<span class=\"dot\"></span>paused while forked: keep one fork to go on" : status(s));
@@ -213,7 +215,7 @@ function render() {
     setHtml($("forkCols"), state.forks.map((f) => `<section>
       <h2 class="mono" style="text-transform:none">${esc(f.name)}</h2>
       <div class="meta">${f.fork.mode === "fork" ? "copy-on-write actor fork" : "full copy (past the fork depth limit)"} in ${f.fork.forkMs} ms (${f.fork.callMs} ms for the whole call)</div>
-      ${copyable(`url-${f.name}`, f.cloneUrl)}
+      ${copyable(`url-${f.name}`, f.cloneUrl, f.error)}
       <div class="status${f.working ? " working" : ""}${f.error ? " error" : ""}">${status(f)}</div>
       <button data-key="keep-${esc(f.name)}" data-keep="${esc(f.name)}"${busy ? " disabled" : ""}>Keep this one</button>
       <ol class="timeline" style="margin-top:10px">${timeline(f, f.fork.at)}</ol>
@@ -221,7 +223,7 @@ function render() {
   }
 
   setHtml($("branches"), state.branches.map((b) => `<tr><td class="nowrap mono">${esc(b.name)}</td><td class="mono muted">${short(b.oid)}</td></tr>`).join(""));
-  setHtml($("repos"), state.repositories.map((r) => `<tr><td class="nowrap mono">${esc(r.name)}</td><td class="nowrap muted">${r.role}</td><td class="fill">${copyable(`repo-${r.name}`, r.cloneUrl)}</td></tr>`).join(""));
+  setHtml($("repos"), state.repositories.map((r) => `<tr><td class="nowrap mono">${esc(r.name)}</td><td class="nowrap muted">${r.role}</td><td class="fill">${copyable(`repo-${r.name}`, r.cloneUrl, r.error)}</td></tr>`).join(""));
   renderViewer();
 }
 
