@@ -69,6 +69,50 @@ async function storedBodies(sql: Sql): Promise<Buffer> {
   return Buffer.concat(bodies);
 }
 
+function killable() {
+  const inner = memorySql();
+  let left = 0;
+  const sql: Sql = { execute: (q, ...p) => inner.execute(q, ...p), transaction: (fn) => (left > 0 && --left === 0 ? Promise.reject(new Error("killed")) : inner.transaction(fn)) };
+
+  return { sql, arm: (n: number) => (left = n) };
+}
+
+function branchesOffMain(git: Git, names: string[]): string[] {
+  for (const b of names) {
+    git.run("checkout", "-q", "-b", b, "main");
+    git.write(`${b}.txt`, `${b}\n`);
+    git.commit(b);
+  }
+
+  return names.map((b) => git.run("rev-parse", b));
+}
+
+async function oneMoveRefused(w: Watched, git: Git, main: string, [x = "", y = ""]: string[]) {
+  await w.repo.receive(git.pack([x, y, `^${main}`], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }]);
+}
+
+function versionsAroundADeadBlob(git: Git) {
+  const text = Array.from({ length: 2000 }, (_, k) => `line ${k} of a file that changes a little\n`).join("");
+
+  for (const [i, last] of ["", "one more line\n", "two more lines\n"].entries()) {
+    git.write("f.txt", `${text}${last}`);
+    git.commit(`v${i}`);
+  }
+
+  const tip = git.run("rev-parse", "HEAD");
+
+  git.run("checkout", "-q", "-b", "side");
+  git.write("side.bin", randomBytes(40_000));
+
+  const side = git.commit("side");
+  const [newest = "", ...older] = ["main:f.txt", "main~1:f.txt", "main~2:f.txt"].map((r) => git.run("rev-parse", r));
+  const dead = git.run("rev-parse", "side:side.bin");
+  const others = git.run("rev-list", "--objects", side).split("\n").map((l) => l.slice(0, 40)).filter((id) => ![newest, ...older, dead].includes(id));
+  const pack = git.bytes(Buffer.from(`${[...others, newest, dead, ...older].join("\n")}\n`), "pack-objects", "--stdout", "-q", "--delta-base-offset");
+
+  return { tip, side, older, pack };
+}
+
 function deltaBases(pack: Buffer, ids: string[]): (string | undefined)[] {
   const g = new Git();
 
@@ -184,16 +228,9 @@ describe("a clean clone: the stored packs as they are", () => {
       what: "a push one of whose two moves is refused",
       tips: (git) => [git.run("rev-parse", "main"), git.run("rev-parse", "side"), git.run("rev-parse", "x")],
       event: async (w, git) => {
-        for (const b of ["x", "y"]) {
-          git.run("checkout", "-q", "-b", b, "main");
-          git.write(`${b}.txt`, `${b}\n`);
-          git.commit(b);
-        }
+        const main = git.run("rev-parse", "main");
 
-        const [x, y] = [git.run("rev-parse", "x"), git.run("rev-parse", "y")];
-
-        await w.repo.receive(git.pack([x, y, `^${git.run("rev-parse", "main")}`], "--delta-base-offset"), [
-          { name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }]);
+        await oneMoveRefused(w, git, main, branchesOffMain(git, ["x", "y"]));
       },
     },
     {
@@ -235,24 +272,7 @@ describe("a clean clone: the stored packs as they are", () => {
     const w = await watched();
 
     try {
-      const text = Array.from({ length: 2000 }, (_, k) => `line ${k} of a file that changes a little\n`).join("");
-
-      for (const [i, last] of ["", "one more line\n", "two more lines\n"].entries()) {
-        git.write("f.txt", `${text}${last}`);
-        git.commit(`v${i}`);
-      }
-
-      const tip = git.run("rev-parse", "HEAD");
-
-      git.run("checkout", "-q", "-b", "side");
-      git.write("side.bin", randomBytes(40_000));
-
-      const side = git.commit("side");
-      const versions = ["main:f.txt", "main~1:f.txt", "main~2:f.txt"].map((r) => git.run("rev-parse", r));
-      const sideBlob = git.run("rev-parse", "side:side.bin");
-      const others = git.run("rev-list", "--objects", side).split("\n").map((l) => l.slice(0, 40)).filter((id) => ![...versions, sideBlob].includes(id));
-      const [newest = "", ...older] = versions;
-      const pack = git.bytes(Buffer.from(`${[...others, newest, sideBlob, ...older].join("\n")}\n`), "pack-objects", "--stdout", "-q", "--delta-base-offset");
+      const { tip, side, older, pack } = versionsAroundADeadBlob(git);
 
       assert.equal((await w.repo.receive(pack, [{ name: "refs/heads/main", expect: null, to: tip }, { name: "refs/heads/side", expect: null, to: side }])).unpack, "ok");
       await w.repo.updateRefs([{ name: "refs/heads/side", expect: side, to: null }]);
@@ -315,30 +335,21 @@ describe("a clean clone: the stored packs as they are", () => {
       history(git, 4);
 
       const main = git.run("rev-parse", "main");
-
-      for (const b of ["x", "y"]) {
-        git.run("checkout", "-q", "-b", b, "main");
-        git.write(`${b}.txt`, `${b}\n`);
-        git.commit(b);
-      }
-
-      const [x, y] = [git.run("rev-parse", "x"), git.run("rev-parse", "y")];
-      const n = reach(git, x);
+      const tips = branchesOffMain(git, ["x", "y"]);
+      const n = reach(git, tips[0] ?? "");
       const outcomes: string[] = [];
 
       for (let kill = 1; ; kill++) {
-        const inner = memorySql();
-        let left = 0;
-        const sql: Sql = { execute: (q, ...p) => inner.execute(q, ...p), transaction: (fn) => (left > 0 && --left === 0 ? Promise.reject(new Error("killed")) : inner.transaction(fn)) };
+        const { sql, arm } = killable();
         const w = await watched(sql);
 
         assert.equal((await push(git, w.repo, ["main"])).unpack, "ok");
-        await w.repo.receive(git.pack([x, y, `^${main}`], "--delta-base-offset"), [{ name: "refs/heads/x", expect: null, to: x }, { name: "refs/heads/y", expect: "1".repeat(40), to: y }]);
-        left = kill;
+        await oneMoveRefused(w, git, main, tips);
+        arm(kill);
 
         const died = await w.repo.gc().then(() => false, () => true);
 
-        left = 0;
+        arm(0);
 
         const c = await cloned(await watched(sql));
 
