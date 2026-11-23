@@ -1,4 +1,4 @@
-import { MAX_PKT_LINE_PAYLOAD_BYTES, NEGOTIATION_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_IDLE_TIMEOUT_MS, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
+import { MAX_PKT_LINE_BYTES, MAX_PKT_LINE_PAYLOAD_BYTES, NEGOTIATION_BYTES, PREFIX_FIRST_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_IDLE_TIMEOUT_MS, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
 import { type Release, worstCase } from "./admission.js";
 import { InputError, LimitError, TooLargeError } from "./errors.js";
 import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type Push, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
@@ -280,9 +280,9 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
 
 const BUSY_MESSAGE = "server busy, try again";
 
-interface Commands {
+export interface Commands {
   pushed: Push;
-  tail: Buffer;
+  tail: Uint8Array[];
 }
 
 const NEEDS_MORE = new Set(["pktline.truncated", "request.unflushed"]);
@@ -291,9 +291,9 @@ const needsMore = (e: Error) => e instanceof InputError && "code" in e && NEEDS_
 
 const scratchOf = (meter: Meter) => new Meter({ bytes: meter.left("bytes"), items: meter.left("items"), reach: 0 });
 
-function cutShort(held: Buffer, meter: Meter, maxRefBytes: number): boolean {
+function cutShort(bytes: Uint8Array, meter: Meter, maxRefBytes: number): boolean {
   try {
-    readPush(held, scratchOf(meter), maxRefBytes);
+    readPush(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), scratchOf(meter), maxRefBytes);
 
     return false;
   } catch (e) {
@@ -301,33 +301,75 @@ function cutShort(held: Buffer, meter: Meter, maxRefBytes: number): boolean {
   }
 }
 
-async function commandsOf(chunks: AsyncIterator<Uint8Array>, meter: Meter, maxRefBytes: number): Promise<Commands> {
-  let held = Buffer.alloc(0);
+class Prefix {
+  readonly #room: number;
+  #bytes = Buffer.alloc(0);
+  #length = 0;
+
+  constructor(room: number) {
+    this.#room = room;
+  }
+
+  get length(): number {
+    return this.#length;
+  }
+
+  get full(): boolean {
+    return this.#length === this.#room;
+  }
+
+  get bytes(): Buffer {
+    return this.#bytes.subarray(0, this.#length);
+  }
+
+  take(chunk: Uint8Array): number {
+    const taken = Math.min(chunk.length, this.#room - this.#length);
+
+    if (this.#length + taken > this.#bytes.length) {
+      const grown = Buffer.allocUnsafe(Math.min(this.#room, Math.max(PREFIX_FIRST_BYTES, 2 * (this.#length + taken))));
+
+      grown.set(this.bytes);
+      this.#bytes = grown;
+    }
+
+    this.#bytes.set(chunk.subarray(0, taken), this.#length);
+    this.#length += taken;
+
+    return taken;
+  }
+}
+
+export async function commandsOf(chunks: AsyncIterator<Uint8Array>, meter: Meter, maxRefBytes: number): Promise<Commands> {
+  const prefix = new Prefix(maxRefBytes + MAX_PKT_LINE_BYTES);
   let tried = 0;
 
-  const parsed = () => {
-    const pushed = readPush(held, meter, maxRefBytes);
+  const parsed = (bytes: Uint8Array, rest: Uint8Array[]): Commands => {
+    const pushed = readPush(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), meter, maxRefBytes);
 
-    return { pushed, tail: held.subarray(pushed.end) };
+    return { pushed, tail: [bytes.subarray(pushed.end), ...rest].filter((piece) => piece.length > 0) };
   };
 
   for (;;) {
     const next = await chunks.next();
 
-    if (next.done) return parsed();
+    if (next.done) return parsed(prefix.bytes, []);
 
-    held = Buffer.concat([held, next.value]);
+    const chunk = next.value;
 
-    if (held.length < 2 * tried) continue;
+    if (prefix.length === 0 && !cutShort(chunk, meter, maxRefBytes)) return parsed(chunk, []);
 
-    tried = held.length;
+    const taken = prefix.take(chunk);
 
-    if (!cutShort(held, meter, maxRefBytes)) return parsed();
+    if (!prefix.full && prefix.length < 2 * tried) continue;
+
+    tried = prefix.length;
+
+    if (prefix.full || !cutShort(prefix.bytes, meter, maxRefBytes)) return parsed(prefix.bytes, [chunk.subarray(taken)]);
   }
 }
 
-async function* restOf(tail: Buffer, chunks: AsyncIterator<Uint8Array>): AsyncGenerator<Uint8Array> {
-  if (tail.length) yield tail;
+async function* restOf(tail: Uint8Array[], chunks: AsyncIterator<Uint8Array>): AsyncGenerator<Uint8Array> {
+  for (const piece of tail) yield piece;
 
   for (let next = await chunks.next(); !next.done; next = await chunks.next()) yield next.value;
 }
