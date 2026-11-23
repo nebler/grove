@@ -284,6 +284,14 @@ describe("the workspace demo", () => {
     assert.deepEqual(await consistent(), s);
   });
 
+  step("an action refused for what it asks leaves the session's version where it was", async () => {
+    const s = await state();
+    const answers = await Promise.all([rewind(s, "0".repeat(40)), keep(s, "nobody")]);
+
+    assert.deepEqual(answers.map((a) => a.status), [409, 409]);
+    assert.deepEqual(await consistent(), s);
+  });
+
   step("a rewind sent against an earlier session is refused and changes nothing", async () => {
     const s = await state();
     const earlier = s.repositories.find((r) => r.role === "earlier session")?.name;
