@@ -142,6 +142,31 @@ What using the API this way showed missing or awkward (not changed here):
 - `diff` names paths and their status only. To see what changed in a file, an agent reads both versions.
 - A branch is made with `updateRefs` and a full ref name (`refs/heads/try`), while `commit` takes the short name (`try`).
 
+## What the writer's blocks save on Rivet (2026-11-23, `06a76f0`)
+
+Same server and scripts' build (`scripts/dev.sh`, its settings), with the three limits raised for
+both repositories, a fresh process for each push, the four ways alternating, three rounds; medians.
+"Without" holds only the 8 MiB batch not yet written and reads each stored part of a read-back with
+one `substr`, as the first build of step 3 did. The stream asked for 2,515 read-backs storing
+express and 6,718 storing workerd's size every time.
+
+| the writer holds | express: push, storing | its SQLite reads | workerd: push, storing | its SQLite reads | workerd: engine / node CPU |
+|---|---|---|---|---|---|
+| 16 MiB of blocks (as it is) | 2,574 ms, 1,430 ms | 0 | 17,299 ms, 10,079 ms | 2 queries, 12 ms | 9.2 / 17.4 s |
+| 10 MiB of blocks | 2,588 ms, 1,458 ms | 0 | 17,357 ms, 10,209 ms | 8 queries, 36 ms | 9.2 / 17.6 s |
+| without | 2,895 ms, 1,719 ms | 525 slices, 259 ms | 19,405 ms, 12,186 ms | 3,078 slices, 1,827 ms | 9.3 / 20.6 s |
+| without, and `GROVE_LOW_MEMORY=1` | 2,888 ms, 1,731 ms | 525 slices, 264 ms | 19,633 ms, 12,138 ms | 3,078 slices, 1,753 ms | 9.7 / 20.0 s |
+
+Without the blocks a workerd push stores 2.1 s slower, at 0.59 ms a read-back, and the engine's CPU
+does not move: the rows were written moments before and are still in the actor's own SQLite page
+cache, so a read-back costs the statement's way through RivetKit in the actor's process, not a fetch
+from the engine. `repros/08-small-reads.mjs` shows the same outside grove: a statement that reads no
+page takes 0.22 ms there against 0.01 ms on a plain SQLite file, and a page the process lacks
+(after a sleep) costs 3 to 4 ms of engine CPU ([rivet-notes.md](rivet-notes.md#a-statement-costs-02-ms-in-the-actor-a-page-it-lacks-costs-the-engine-4-ms)).
+None of RivetKit's seven SQLite settings changed a read of rows just written. The blocks stay at
+56 (16 MiB with the query's text): 40 stored workerd's size 130 ms slower in every round, with 8
+queries for 2, to save 4 MiB of the 279 MiB a push reserves under the default limits.
+
 ## After step 4 of the storage redesign (2026-11-23, `efe8d0c`)
 
 gc rewrites a pack half of whose bytes are dead and joins more than 16 packs under 1 MiB; the
@@ -196,7 +221,8 @@ Clones, forks and sessions' clones are as after step 2. The step buys a reservat
 so more pushes run at once, and memory that does not grow with the pack; it costs a few percent on
 small pushes. The branch's first build read delta bases back from SQLite 525 times for express and
 3,049 times for the large pack and stored 25 to 37% slower here than step 2, where a local file
-showed no difference: a small read through the engine costs milliseconds. The writer now holds
+showed no difference: each was a statement through RivetKit, about half a millisecond in the actor's
+process, with no fetch from the engine (measured later, in the section above). The writer now holds
 16 MiB of blocks last written or read, and those counts are 0 and 3.
 
 ## After step 2 of the storage redesign (2026-11-23, `bcef442`)
