@@ -53,8 +53,13 @@ Besides that container and directory, the full run's restart (`scripts/dev.sh re
 throwaway `--rm` containers to build the addon and install the dependencies, pulls
 `rust:1.99.1-slim-bookworm` and `node:22-bookworm-slim` into Podman's storage if they are not there,
 and writes the cargo registry, `target`, `node_modules` and `data` inside the directory; it starts
-grove only once the install succeeded. These are shared caches and stay; nothing removes them, and
-the room check below runs after them, so the build's own disk is not checked first.
+grove only once the install succeeded. These are shared caches and stay; nothing removes them.
+Before any of it, one read-only ssh checks that the server has room for the build, the install and
+the run, and refuses if not. The build and install were measured on 2026-11-23 in the same images,
+arm64, one run each, memory sampled every 1 to 2 s: a release build peaking at 955 MiB and writing
+146 MiB of `target` and cargo registry, an install peaking at 1,121 MiB and writing 341 MiB of
+`node_modules` and its own layer, and the two images unpacking to 796 and 251 MiB. Both containers run
+under `GROVE_MEMORY` (3 GiB), which the check also requires to be above those peaks.
 
 On a laptop, from a checkout with Docker or Podman:
 
