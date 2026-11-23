@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
-USAGE="usage: PERF_REPO=<bare repository> scripts/perf.sh [measure|profile|memory|table DIR|clean]"
+USAGE="usage: PERF_REPO=<repository> scripts/perf.sh [measure|profile|memory|table DIR|clean]"
 case "${1:-}" in
   -h|--help)
     echo "$USAGE"
     echo "env: GROVE_CONTAINER=grove-qs GROVE_PORT=8787 GIT_CONTAINER=grove-perf-git GIT_PORT=8794 GIT_MEMORY=1500m PERF_REPO PERF_BRANCH=master PERF_OUT"
     echo "     SERVERS='git grove' RUNS=5 BIG_RUNS=5 SLEEP_RUNS=3 CONC=10 CONC_RUNS=3 IDLE=45 OP_TIMEOUT=900 PERF_ON_MAIN=0"
     echo "measure runs with Docker or Podman, here or on a server; profile and memory need Podman on Linux"
+    echo "it makes its own namespace, repositories and plain git container and removes only those; it exits 1 if an operation failed or a figure is missing"
+    echo "clean removes GIT_CONTAINER and the image whatever made them"
     exit 0 ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -15,9 +17,11 @@ GC=${GIT_CONTAINER:-grove-perf-git}
 GP=${GIT_PORT:-8794}
 SRC=${PERF_REPO:-}
 BRANCH=${PERF_BRANCH:-master}
+SERVERS=${SERVERS:-git grove}
 RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-5}; SLEEP_RUNS=${SLEEP_RUNS:-3}; CONC=${CONC:-10}; CONC_RUNS=${CONC_RUNS:-3}; IDLE=${IDLE:-45}
-OUT=${PERF_OUT:-/tmp/grove-perf-$(date +%Y%m%d-%H%M%S)}
+OUT=${PERF_OUT:-/tmp/grove-perf-$(date +%Y%m%d-%H%M%S)-$$}
 IMAGE=localhost/grove-perf-git
+SAMPLED="100 ms samples of the cgroup's anon memory"
 
 if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ]; then
   echo "perf.sh measures the instance named by GROVE_CONTAINER; for the main one (grove) set PERF_ON_MAIN=1" >&2
@@ -27,28 +31,37 @@ fi
 host_cgroup() { echo "/sys/fs/cgroup$(podman inspect -f '{{.State.CgroupPath}}' "$1")"; }
 hpid() { podman top "$1" hpid args 2>/dev/null | awk -v m="$2" 'index($0, m) { print $1; exit }'; }
 grove_pid() { podman top "$C" hpid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }'; }
-rec() { printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-5s %-28s run %-2s %s %s\n' "$@"; }
+rec() {
+  printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-5s %-28s run %-2s %s %s\n' "$@"
+  case $2 in *failed) echo "failed: $1 $2, run $3" >> "$OUT/status.txt" ;; esac
+}
 note() { echo "$*" | tee -a "$OUT/notes.txt"; }
+has_server() { case " $SERVERS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 git_up() {
   if ! "$CLI" image inspect "$IMAGE" >/dev/null 2>&1; then
     "$CLI" build -q -t "$IMAGE" -f "$HERE/perf/git.Containerfile" "$HERE/perf" >/dev/null || { echo "building $IMAGE failed" >&2; exit 1; }
+    own_image "$IMAGE"
   fi
-  "$CLI" rm -f "$GC" >/dev/null 2>&1
-  "$CLI" run -d --name "$GC" --memory "${GIT_MEMORY:-1500m}" -p "127.0.0.1:$GP:8080" "$IMAGE" >/dev/null || exit 1
+  "$CLI" run -d --name "$GC" --memory "${GIT_MEMORY:-1500m}" -p "127.0.0.1:$GP:8080" "$IMAGE" >/dev/null || { echo "starting $GC failed" >&2; exit 1; }
+  own_container "$GC"
   for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$GP/" && return; sleep 1; done
   echo "the baseline did not come up" >&2; exit 1
 }
 
 mk() {
   case $1 in
-    grove) local t; t=$(api "$NS" create "$2" | field token); [ -n "$t" ] && echo "http://x:$t@127.0.0.1:$P/$NS/$2.git" ;;
-    git) "$CLI" exec "$GC" git init -q --bare -b main "/srv/git/$2.git" && echo "http://127.0.0.1:$GP/git/$2.git" ;;
+    grove)
+      local t; t=$(api "$NS" create "$2" | field token)
+      [ -n "$t" ] || return 1
+      own_repo "$NS" "$2" "$t"; URL=$(url_of "$NS" "$2"); as_repo "$NS" "$2" ;;
+    git) "$CLI" exec "$GC" git init -q --bare -b main "/srv/git/$2.git" || return 1; URL=http://127.0.0.1:$GP/git/$2.git; as_nobody ;;
   esac
 }
+use() { if [ "$1" = grove ]; then URL=$(url_of "$NS" "$2"); as_repo "$NS" "$2"; else URL=http://127.0.0.1:$GP/git/$2.git; as_nobody; fi; }
 rmrepo() {
   case $1 in
-    grove) api "$NS" delete "$2" >/dev/null ;;
+    grove) [ "$(echo "$2" | delete_repos "$NS")" = 0 ] || rec grove "delete failed" 1 1 exit ;;
     git) "$CLI" exec "$GC" rm -rf "/srv/git/$2.git" ;;
   esac
 }
@@ -65,91 +78,116 @@ timed() {
 }
 
 measure_server() {
-  local s=$1 url i main
+  local s=$1 i main='' rc
   echo "== $s"
   for i in $(seq 1 "$BIG_RUNS"); do
     local d0=0 name=express-$i
-    url=$(mk "$s" "$name") || { rec "$s" "create failed" "$i" 1 exit; continue; }
+    mk "$s" "$name" || { rec "$s" "create failed" "$i" 1 exit; continue; }
     [ "$s" = grove ] && d0=$(data_kib)
     sampler_start "$(container "$s")" "$W/mem"
-    timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$url" "$BRANCH:refs/heads/main"; rc=$?
-    peak=$(sampler_stop "$(container "$s")" "$W/mem")
-    [ $rc = 0 ] || continue
-    rec "$s" "push, whole repository: peak memory" "$i" "$peak" MiB
+    timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$URL" "$BRANCH:refs/heads/main"; rc=$?
+    sampler_stop
+    [ $rc = 0 ] || { rmrepo "$s" "$name"; continue; }
+    rec "$s" "push, whole repository: container anon peak ($SAMPLED)" "$i" "$(peak_of "$W/mem")" MiB
     if [ "$s" = grove ]; then
       rec grove "push: storing objects (log)" "$i" "$(logline "push stored" "$((OP_TIMEOUT + 60))" | logfield ms)" ms
       sleep 5
-      rec grove "memory after a push: process" "$i" "$(grove_rss)" MiB
-      rec grove "memory after a push: engine" "$i" "$(engine_rss)" MiB
+      rec grove "5 s after a push: grove process RSS" "$i" "$(grove_rss)" MiB
+      rec grove "5 s after a push: engine process RSS" "$i" "$(engine_rss)" MiB
       rec grove "disk: data dir growth" "$i" $(( ($(data_kib) - d0) / 1024 )) MiB
     else
       sleep 5
       rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sb "/srv/git/$name.git" | awk '{ print int($1 / 1048576) }')" MiB
     fi
-    rec "$s" "memory after a push: container" "$i" "$(anon_mib "$(container "$s")")" MiB
-    if [ "$i" = 1 ]; then main=$url; else rmrepo "$s" "$name"; fi
+    rec "$s" "5 s after a push: container anon" "$i" "$(anon_mib "$(container "$s")")" MiB
+    if [ -z "$main" ]; then main=$name; else rmrepo "$s" "$name"; fi
   done
-  [ -n "${main:-}" ] || { echo "no repository was pushed to $s"; return; }
-  url=$main
+  [ -n "$main" ] || { echo "no repository was pushed to $s" | tee -a "$OUT/status.txt"; return; }
+  use "$s" "$main"
   if [ "$s" = grove ]; then
-    api "$NS/express-1" info > "$OUT/grove-info.json"
+    api "$NS/$main" info > "$OUT/grove-info.json"
     rec grove "disk: stored (logical)" 1 $(( $(field storedBytes < "$OUT/grove-info.json") >> 20 )) MiB
   else
     for i in $(seq 1 "$RUNS"); do
-      git ls-remote "$url" >/dev/null
-      timed git "clone, before git gc" "$i" git clone -q "$url" "$W/c"; rm -rf "$W/c"
+      git ls-remote "$URL" >/dev/null
+      timed git "clone, before git gc" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
     done
-    "$CLI" exec "$GC" git -C /srv/git/express-1.git gc -q
-    rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sb /srv/git/express-1.git | awk '{ print int($1 / 1048576) }')" MiB
+    "$CLI" exec "$GC" git -C "/srv/git/$main.git" gc -q
+    rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sb "/srv/git/$main.git" | awk '{ print int($1 / 1048576) }')" MiB
   fi
 
-  for i in $(seq 1 "$RUNS"); do timed "$s" "ls-remote" "$i" git ls-remote "$url"; done
+  for i in $(seq 1 "$RUNS"); do timed "$s" "ls-remote" "$i" git ls-remote "$URL"; done
   for i in $(seq 1 "$RUNS"); do
-    git ls-remote "$url" >/dev/null
-    timed "$s" "clone, awake" "$i" git clone -q "$url" "$W/c"
+    git ls-remote "$URL" >/dev/null
+    timed "$s" "clone, awake" "$i" git clone -q "$URL" "$W/c"
     [ "$s" = grove ] && rec grove "clone: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms
     rm -rf "$W/c"
   done
 
-  git clone -q "$url" "$W/work" && git clone -q "$url" "$W/fetcher"
-  for i in $(seq 1 "$RUNS"); do
-    (cd "$W/work" && echo "perf $i $(now)" >> perf.txt && git add perf.txt && git commit -qm "perf $i")
-    timed "$s" "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
-    timed "$s" "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin
-    [ "$s" = grove ] && rec grove "fetch: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms
-  done
+  if limited git clone -q "$URL" "$W/work" >> "$OUT/client.log" 2>&1 && limited git clone -q "$URL" "$W/fetcher" >> "$OUT/client.log" 2>&1; then
+    for i in $(seq 1 "$RUNS"); do
+      (cd "$W/work" && echo "perf $i $(now)" >> perf.txt && git add perf.txt && git commit -qm "perf $i")
+      timed "$s" "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
+      timed "$s" "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin
+      [ "$s" = grove ] && rec grove "fetch: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms
+    done
+  else
+    rec "$s" "clone for the small pushes failed" 1 1 exit
+  fi
   rm -rf "$W/work" "$W/fetcher"
 
   if [ "$s" = grove ]; then
     for i in $(seq 1 "$RUNS"); do
-      local t out; t=$(now); out=$(api "$NS" fork express-1 "fork-$i")
-      rec grove "fork (server's forkMs)" "$i" "$(echo "$out" | field forkMs)" ms
-      rec grove "fork (api call, wall)" "$i" "$(ms_since "$t")" ms
-      rmrepo grove "fork-$i"
+      local t out token
+      t=$(now); out=$(api "$NS" fork "$main" "fork-$i"); token=$(echo "$out" | field token)
+      if [ -n "$token" ]; then
+        own_repo "$NS" "fork-$i" "$token" fork
+        rec grove "fork (server's forkMs)" "$i" "$(echo "$out" | field forkMs)" ms
+        rec grove "fork (api call through npx, wall)" "$i" "$(ms_since "$t")" ms
+        rmrepo grove "fork-$i"
+      else
+        rec grove "fork failed" "$i" 1 exit
+      fi
     done
   fi
 
   for i in $(seq 1 "$CONC_RUNS"); do
     local k t c0 pids=() failed=0
-    git ls-remote "$url" >/dev/null
+    git ls-remote "$URL" >/dev/null
     sampler_start "$(container "$s")" "$W/mem"
     c0=$(cpu_ms "$(container "$s")"); t=$(now)
-    for k in $(seq 1 "$CONC"); do limited git clone -q "$url" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
+    for k in $(seq 1 "$CONC"); do limited git clone -q "$URL" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
     for k in "${pids[@]}"; do wait "$k" || failed=$((failed + 1)); done
     rec "$s" "$CONC clones at once: total" "$i" "$(ms_since "$t")" ms
     rec "$s" "$CONC clones at once, server cpu" "$i" $(( $(cpu_ms "$(container "$s")") - c0 )) ms
-    rec "$s" "$CONC clones at once: peak memory" "$i" "$(sampler_stop "$(container "$s")" "$W/mem")" MiB
-    [ $failed = 0 ] || rec "$s" "$CONC clones at once: failed" "$i" $failed clones
+    sampler_stop
+    rec "$s" "$CONC clones at once: container anon peak ($SAMPLED)" "$i" "$(peak_of "$W/mem")" MiB
+    [ $failed = 0 ] || rec "$s" "$CONC clones at once: $failed clones failed" "$i" $failed clones
     rm -rf "$W"/cc*
   done
 
   if [ "$s" = grove ]; then
     for i in $(seq 1 "$SLEEP_RUNS"); do
-      sleep "$IDLE"
-      timed grove "clone, asleep" "$i" git clone -q "$url" "$W/c"; rm -rf "$W/c"
+      pause "$IDLE"
+      timed grove "clone, after $IDLE s idle" "$i" git clone -q "$URL" "$W/c"; rm -rf "$W/c"
     done
   fi
-  rmrepo "$s" express-1
+  rmrepo "$s" "$main"
+}
+
+missing() {
+  local s m
+  for s in $SERVERS; do
+    for m in "push, whole repository" "push, whole repository: container anon peak ($SAMPLED)" "ls-remote" "clone, awake" \
+      "push, one small commit" "fetch, one new commit" "$CONC clones at once: total" "$CONC clones at once: container anon peak ($SAMPLED)"; do
+      [ -n "$(median_of "$OUT/runs.tsv" "$s" "$m")" ] || echo "missing: $s $m" >> "$OUT/status.txt"
+    done
+  done
+  if has_server grove; then
+    for m in "5 s after a push: grove process RSS" "fork (server's forkMs)" "clone, after $IDLE s idle"; do
+      [ -n "$(median_of "$OUT/runs.tsv" grove "$m")" ] || echo "missing: grove $m" >> "$OUT/status.txt"
+    done
+  fi
 }
 
 table() {
@@ -186,9 +224,9 @@ profile_one() {
   kill -USR2 "$gp"; sleep 0.5
   t0=$(now)
   case $what in
-    push) timeout 900 git -C "$SRC" push -q "$url" "$BRANCH:refs/heads/main" >> "$OUT/client.log" 2>&1 ;;
-    clone|clone-asleep) timeout 900 git clone -q "$url" "$W/c" >> "$OUT/client.log" 2>&1; rm -rf "$W/c" ;;
-    fetch) timeout 900 git -C "$W/fetcher" fetch -q origin >> "$OUT/client.log" 2>&1 ;;
+    push) limited git -C "$SRC" push -q "$url" "$BRANCH:refs/heads/main" >> "$OUT/client.log" 2>&1 ;;
+    clone|clone-asleep) limited git clone -q "$url" "$W/c" >> "$OUT/client.log" 2>&1; rm -rf "$W/c" ;;
+    fetch) limited git -C "$W/fetcher" fetch -q origin >> "$OUT/client.log" 2>&1 ;;
   esac
   echo "$what: $(ms_since "$t0") ms wall" | tee "$OUT/$what-wall.txt"
   sleep 1; kill -USR2 "$gp"; sleep 3
@@ -215,14 +253,15 @@ profile() {
   gp=$(grove_pid)
   tr '\0' '\n' < "/proc/$gp/environ" | grep -q profiler.cjs || {
     echo "grove was not started with the profiler: restart it with GROVE_ENV=\"-e NODE_OPTIONS=--require=/w/scripts/perf/profiler.cjs\"" >&2; exit 2; }
-  url=$(mk grove prof) || exit 1
+  mk grove prof || exit 1
+  url=$URL
   profile_one push "$url" "$gp"
   git ls-remote "$url" >/dev/null
   profile_one clone "$url" "$gp"
   git clone -q "$url" "$W/work" && git clone -q "$url" "$W/fetcher"
   (cd "$W/work" && echo perf > perf.txt && git add perf.txt && git commit -qm perf && git push -q origin HEAD:main)
   profile_one fetch "$url" "$gp"
-  sleep "$IDLE"
+  pause "$IDLE"
   profile_one clone-asleep "$url" "$gp"
   rmrepo grove prof
 }
@@ -244,7 +283,7 @@ mem_step() {
   cmd peak >/dev/null
   : > "$f"; sample_engine "$f" & sp=$!
   t=$(now)
-  timeout "${OP_TIMEOUT:-900}" bash -c "$1" >> "$OUT/client.log" 2>&1 || echo "$label: failed" | tee -a "$OUT/memory.txt"
+  limited bash -c "$1" >> "$OUT/client.log" 2>&1 || echo "$label: failed" | tee -a "$OUT/memory.txt"
   t=$(ms_since "$t")
   kill "$sp"; wait "$sp" 2>/dev/null
   { echo "== $label: $t ms (load $(load))"
@@ -256,21 +295,22 @@ mem_step() {
     procs; } | tee -a "$OUT/memory.txt"
 }
 memory() {
-  local url
+  local main
   HP=$(grove_pid); EPID=$(hpid "$C" rivet-engine)
   tr '\0' '\n' < "/proc/$HP/environ" | grep -q memory.cjs || {
     echo "grove was not started with memory.cjs: restart it with GROVE_ENV=\"-e NODE_OPTIONS=--require=/w/scripts/perf/memory.cjs\"" >&2; exit 2; }
   GPID=$(podman top "$C" pid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }')
   { echo "== idle"; echo "grove: $(cmd now)"; echo "grove after GC: $(cmd gc)"; procs; } | tee -a "$OUT/memory.txt"
   for i in $(seq 1 "${MEM_PUSHES:-2}"); do
-    url=$(mk grove "m$i") || exit 1
-    mem_step "push $i" "git -C '$SRC' push -q '$url' '$BRANCH:refs/heads/main'"
-    if [ "$i" = 1 ]; then main=$url; else rmrepo grove "m$i"; fi
+    mk grove "m$i" || exit 1
+    mem_step "push $i" "git -C '$SRC' push -q '$URL' '$BRANCH:refs/heads/main'"
+    if [ "$i" = 1 ]; then main=$URL; else rmrepo grove "m$i"; fi
   done
+  use grove m1
   git ls-remote "$main" >/dev/null
   mem_step "clone, awake" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
   mem_step "$CONC clones at once" "for k in \$(seq 1 $CONC); do git clone -q '$main' '$W/cc'\$k & done; wait; ls -d '$W'/cc* | wc -l | grep -qx $CONC; s=\$?; rm -rf '$W'/cc*; exit \$s"
-  sleep "$IDLE"
+  pause "$IDLE"
   { echo "== after $IDLE s idle (the actor asleep)"; echo "grove: $(cmd now)"; echo "grove after GC: $(cmd gc)"; procs; } | tee -a "$OUT/memory.txt"
   mem_step "clone, asleep" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
   rmrepo grove m1
@@ -282,23 +322,31 @@ case $MODE in
   clean) for c in docker podman; do command -v "$c" >/dev/null || continue; "$c" rm -f "$GC" >/dev/null 2>&1; "$c" rmi -f "$IMAGE" >/dev/null 2>&1; done; echo "removed $GC and $IMAGE" ;;
   measure|profile|memory)
     git -C "${SRC:-/nonexistent}" rev-parse -q --verify "$BRANCH^{commit}" >/dev/null 2>&1 || { echo "$USAGE: PERF_REPO must be a repository with branch $BRANCH (PERF_BRANCH); scripts/bench.sh fetches one" >&2; exit 2; }
+    positive RUNS BIG_RUNS CONC CONC_RUNS OP_TIMEOUT || exit 2
+    whole SLEEP_RUNS IDLE || exit 2
     find_cli || exit 1
-    mkdir -p "$OUT"
-    W=$(mktemp -d /tmp/grove-perf-work.XXXX)
-    trap 'cd / && rm -rf "$W"; [ -n "${LP:-}" ] && kill "$LP" 2>/dev/null' EXIT
-    NS=perf-r$RANDOM
+    if [ "$MODE" = measure ] && has_server git && "$CLI" container inspect "$GC" >/dev/null 2>&1; then
+      echo "a container named $GC exists already; perf.sh removes only what it creates: remove it, or set GIT_CONTAINER to a free name" >&2
+      exit 2
+    fi
+    fresh_dir "$OUT" || exit 2
+    start_work
+    NS=perf-$RUN_ID
+    fresh_namespace "$NS" || exit 2
+    : > "$OUT/status.txt"
     { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"
       echo "grove: $C ($CLI) on 127.0.0.1:$P; repository: $SRC ($BRANCH at $(git -C "$SRC" rev-parse --short "$BRANCH"), $(git -C "$SRC" rev-list --count "$BRANCH") commits)"
-      echo "runs: SERVERS='${SERVERS:-git grove}' RUNS=$RUNS BIG_RUNS=$BIG_RUNS SLEEP_RUNS=$SLEEP_RUNS CONC=$CONC CONC_RUNS=$CONC_RUNS IDLE=$IDLE"
+      echo "runs: SERVERS='$SERVERS' RUNS=$RUNS BIG_RUNS=$BIG_RUNS SLEEP_RUNS=$SLEEP_RUNS CONC=$CONC CONC_RUNS=$CONC_RUNS IDLE=$IDLE"
       echo "load at start: $(load)"; } | tee "$OUT/notes.txt"
-    ( while :; do echo "$(date +%s) $(load)" >> "$OUT/load.txt"; sleep 10; done ) & LP=$!
+    ( while :; do echo "$(date +%s) $(load)" >> "$OUT/load.txt"; sleep 10; done ) &
     if [ "$MODE" = profile ]; then profile; exit; fi
     if [ "$MODE" = memory ]; then memory; exit; fi
-    case " ${SERVERS:-git grove} " in *" git "*) git_up; note "baseline: $("$CLI" exec "$GC" git --version), $("$CLI" exec "$GC" lighttpd -v 2>&1 | head -1)" ;; esac
-    for s in ${SERVERS:-git grove}; do measure_server "$s"; done
-    "$CLI" rm -f "$GC" >/dev/null 2>&1
+    if has_server git; then git_up; note "baseline: $("$CLI" exec "$GC" git --version), $("$CLI" exec "$GC" lighttpd -v 2>&1 | head -1)"; fi
+    for s in $SERVERS; do measure_server "$s"; done
     note "load at end: $(load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"
     table "$OUT" | tee "$OUT/table.md"
-    echo "results: $OUT" ;;
+    missing
+    echo "results: $OUT"
+    if [ -s "$OUT/status.txt" ]; then cat "$OUT/status.txt" >&2; exit 1; fi ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac

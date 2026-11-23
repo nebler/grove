@@ -1,21 +1,57 @@
+import { createInterface } from "node:readline";
 import { createClient } from "rivetkit/client";
 import type { Registry } from "../src/registry.js";
 
-const USAGE = "usage: npx tsx scripts/many.ts create|fork|delete <namespace> <name prefix> <from> <count> <at once> [fork source]";
+const USAGE = [
+  "usage: npx tsx scripts/many.ts create <namespace> <name prefix> <first> <count> <at once>",
+  "       npx tsx scripts/many.ts fork <namespace> <name prefix> <first> <count> <at once> <source>",
+  "       npx tsx scripts/many.ts delete <namespace> <at once>   (names on stdin, one a line)",
+  "prints a line as each operation ends: <name> <token, or deleted> <ms> <server's ms or ->, or <name> - <error>; exits 1 if any failed",
+].join("\n");
 
-const [verb = "", ns = "", prefix = "", from = "", count = "", atOnce = "", source = ""] = process.argv.slice(2);
-const numbers = [from, count, atOnce].map(Number);
+const [verb = "", ns = "", ...rest] = process.argv.slice(2);
+const counts = (texts: string[]) => texts.map((t) => (/^[0-9]+$/.test(t) ? Number(t) : Number.NaN));
 
-if (!["create", "fork", "delete"].includes(verb) || ns === "" || prefix === "" || !numbers.every(Number.isSafeInteger) || (verb === "fork" && source === "")) {
+function refuse(): never {
   console.error(USAGE);
   process.exit(2);
 }
 
-const [first = 0, n = 0, workers = 1] = numbers;
+interface Plan {
+  names: () => AsyncIterable<string>;
+  workers: number;
+}
+
+function plan(): Plan {
+  if (verb === "delete" && rest.length === 1) {
+    const [workers = 0] = counts(rest);
+
+    if (!(workers >= 1)) refuse();
+
+    return { names: () => createInterface({ input: process.stdin }), workers };
+  }
+
+  const [prefix = "", first = "", count = "", atOnce = "", source] = rest;
+  const [from = 0, n = 0, workers = 0] = counts([first, count, atOnce]);
+  const wellFormed = verb === "create" ? rest.length === 5 : verb === "fork" && rest.length === 6 && source !== "";
+
+  if (!wellFormed || prefix === "" || !Number.isSafeInteger(from + n) || !(workers >= 1)) refuse();
+
+  return {
+    names: async function* () {
+      for (let i = from; i < from + n; i++) yield `${prefix}${i}`;
+    },
+    workers,
+  };
+}
+
+if (ns === "") refuse();
+
+const { names, workers } = plan();
 const client = createClient<Registry>(process.env.RIVET_ENDPOINT ?? "http://127.0.0.1:6420");
 const handle = client.namespace.getOrCreate([ns]);
-const lines: string[] = [];
-let next = first;
+const source = rest[5] ?? "";
+let failed = 0;
 
 async function one(name: string): Promise<[string, string]> {
   if (verb === "create") return [(await handle.create(name)).token, "-"];
@@ -31,23 +67,29 @@ async function one(name: string): Promise<[string, string]> {
   return ["deleted", "-"];
 }
 
-async function worker() {
-  while (next < first + n) {
-    const name = `${prefix}${next++}`;
+const say = (line: string) => new Promise((done) => process.stdout.write(`${line}\n`, done));
+
+async function worker(queue: AsyncIterator<string>) {
+  for (let next = await queue.next(); !next.done; next = await queue.next()) {
+    const name = next.value.trim();
+
+    if (name === "") continue;
+
     const t = performance.now();
 
     try {
       const [answer, serverMs] = await one(name);
 
-      lines.push(`${name} ${answer} ${Math.round(performance.now() - t)} ${serverMs}`);
+      await say(`${name} ${answer} ${Math.round(performance.now() - t)} ${serverMs}`);
     } catch (e) {
-      lines.push(`${name} - ${e instanceof Error ? e.message.replaceAll(/\s+/g, "_") : "error"}`);
+      failed++;
+      await say(`${name} - ${e instanceof Error ? e.message.replaceAll(/\s+/g, "_") : "error"}`);
     }
   }
 }
 
-await Promise.all(Array.from({ length: workers }, worker));
+const queue = names()[Symbol.asyncIterator]();
 
-await new Promise((done) => process.stdout.write(`${lines.join("\n")}\n`, done));
+await Promise.all(Array.from({ length: workers }, () => worker(queue)));
 
-process.exit(0);
+process.exit(failed === 0 ? 0 : 1);
