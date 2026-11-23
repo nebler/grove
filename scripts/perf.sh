@@ -1,49 +1,41 @@
 #!/usr/bin/env bash
 set -uo pipefail
+USAGE="usage: PERF_REPO=<bare repository> scripts/perf.sh [measure|profile|memory|table DIR|clean]"
 case "${1:-}" in
   -h|--help)
-    echo "usage: scripts/perf.sh [measure|profile|memory|table DIR|clean]"
-    echo "env: GROVE_CONTAINER GROVE_PORT GROVE_DIR GIT_CONTAINER GIT_PORT PERF_REPO PERF_BRANCH PERF_OUT RUNS BIG_RUNS SLEEP_RUNS CONC CONC_RUNS IDLE"
+    echo "$USAGE"
+    echo "env: GROVE_CONTAINER=grove-qs GROVE_PORT=8787 GIT_CONTAINER=grove-perf-git GIT_PORT=8794 GIT_MEMORY=1500m PERF_REPO PERF_BRANCH=master PERF_OUT"
+    echo "     SERVERS='git grove' RUNS=5 BIG_RUNS=5 SLEEP_RUNS=3 CONC=10 CONC_RUNS=3 IDLE=45 OP_TIMEOUT=900 PERF_ON_MAIN=0"
+    echo "measure runs with Docker or Podman, here or on a server; profile and memory need Podman on Linux"
     exit 0 ;;
 esac
-C=${GROVE_CONTAINER:-grove}
-P=${GROVE_PORT:-8787}
-DATA=${GROVE_DIR:-$PWD}/data
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/bench-lib.sh"
 GC=${GIT_CONTAINER:-grove-perf-git}
 GP=${GIT_PORT:-8794}
-SRC=${PERF_REPO:-/root/grove-work/express}
+SRC=${PERF_REPO:-}
 BRANCH=${PERF_BRANCH:-master}
 RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-5}; SLEEP_RUNS=${SLEEP_RUNS:-3}; CONC=${CONC:-10}; CONC_RUNS=${CONC_RUNS:-3}; IDLE=${IDLE:-45}
 OUT=${PERF_OUT:-/tmp/grove-perf-$(date +%Y%m%d-%H%M%S)}
 IMAGE=localhost/grove-perf-git
-HERE=$(cd "$(dirname "$0")" && pwd)
-export GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 
 if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ]; then
   echo "perf.sh measures the instance named by GROVE_CONTAINER; for the main one (grove) set PERF_ON_MAIN=1" >&2
   exit 2
 fi
 
-now() { date +%s%N; }
-ms_since() { echo $(( ($(now) - $1) / 1000000 )); }
-field() { sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1; }
-logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
-api() { podman exec -w /w/packages/rivet "$C" npx tsx scripts/api.ts "$@" 2>/dev/null | grep -v '^level='; }
-cgroup() { echo "/sys/fs/cgroup$(podman inspect -f '{{.State.CgroupPath}}' "$1")"; }
-cpu_ms() { awk '/^usage_usec/ { print int($2 / 1000) }' "$(cgroup "$1")/cpu.stat"; }
-anon_mib() { awk '/^anon / { print int($2 / 1048576) }' "$(cgroup "$1")/memory.stat"; }
+host_cgroup() { echo "/sys/fs/cgroup$(podman inspect -f '{{.State.CgroupPath}}' "$1")"; }
 hpid() { podman top "$1" hpid args 2>/dev/null | awk -v m="$2" 'index($0, m) { print $1; exit }'; }
 grove_pid() { podman top "$C" hpid args 2>/dev/null | awk 'index($0, "preflight") && index($0, "src/server.ts") { print $1; exit }'; }
-rss_mib() { awk '/^VmRSS/ { print int($2 / 1024) }' "/proc/$1/status" 2>/dev/null; }
 rec() { printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-5s %-28s run %-2s %s %s\n' "$@"; }
 note() { echo "$*" | tee -a "$OUT/notes.txt"; }
 
 git_up() {
-  if ! podman image exists "$IMAGE"; then
-    podman build -q -t "$IMAGE" -f "$HERE/perf/git.Containerfile" "$HERE/perf" >/dev/null || { echo "building $IMAGE failed" >&2; exit 1; }
+  if ! "$CLI" image inspect "$IMAGE" >/dev/null 2>&1; then
+    "$CLI" build -q -t "$IMAGE" -f "$HERE/perf/git.Containerfile" "$HERE/perf" >/dev/null || { echo "building $IMAGE failed" >&2; exit 1; }
   fi
-  podman rm -f "$GC" >/dev/null 2>&1
-  podman run -d --name "$GC" --memory "${GIT_MEMORY:-1500m}" -p "127.0.0.1:$GP:8080" "$IMAGE" >/dev/null || exit 1
+  "$CLI" rm -f "$GC" >/dev/null 2>&1
+  "$CLI" run -d --name "$GC" --memory "${GIT_MEMORY:-1500m}" -p "127.0.0.1:$GP:8080" "$IMAGE" >/dev/null || exit 1
   for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$GP/" && return; sleep 1; done
   echo "the baseline did not come up" >&2; exit 1
 }
@@ -51,27 +43,26 @@ git_up() {
 mk() {
   case $1 in
     grove) local t; t=$(api "$NS" create "$2" | field token); [ -n "$t" ] && echo "http://x:$t@127.0.0.1:$P/$NS/$2.git" ;;
-    git) podman exec "$GC" git init -q --bare -b main "/srv/git/$2.git" && echo "http://127.0.0.1:$GP/git/$2.git" ;;
+    git) "$CLI" exec "$GC" git init -q --bare -b main "/srv/git/$2.git" && echo "http://127.0.0.1:$GP/git/$2.git" ;;
   esac
 }
 rmrepo() {
   case $1 in
     grove) api "$NS" delete "$2" >/dev/null ;;
-    git) podman exec "$GC" rm -rf "/srv/git/$2.git" ;;
+    git) "$CLI" exec "$GC" rm -rf "/srv/git/$2.git" ;;
   esac
 }
 container() { if [ "$1" = grove ]; then echo "$C"; else echo "$GC"; fi; }
-logline() { podman logs --since "${2:-60}s" "$C" 2>&1 | grep "msg=\"$1\"" | tail -1; }
+logline() { "$CLI" logs --since "${2:-60}s" "$C" 2>&1 | grep "msg=\"$1\"" | tail -1; }
+logfield() { sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 timed() {
   local s=$1 m=$2 i=$3 t c0 rc; shift 3
   c0=$(cpu_ms "$(container "$s")"); t=$(now)
-  timeout "${OP_TIMEOUT:-900}" "$@" >> "$OUT/client.log" 2>&1; rc=$?
+  limited "$@" >> "$OUT/client.log" 2>&1; rc=$?
   if [ $rc -ne 0 ]; then rec "$s" "$m failed" "$i" "$rc" exit; return $rc; fi
   rec "$s" "$m" "$i" "$(ms_since "$t")" ms
   rec "$s" "$m, server cpu" "$i" $(( $(cpu_ms "$(container "$s")") - c0 )) ms
 }
-sample_mem() { local cg; cg=$(cgroup "$2"); while :; do awk '/^anon / { print int($2 / 1048576) }' "$cg/memory.stat" >> "$1"; sleep 0.05; done; }
-load() { cut -d' ' -f1-3 /proc/loadavg; }
 
 measure_server() {
   local s=$1 url i main
@@ -79,16 +70,21 @@ measure_server() {
   for i in $(seq 1 "$BIG_RUNS"); do
     local d0=0 name=express-$i
     url=$(mk "$s" "$name") || { rec "$s" "create failed" "$i" 1 exit; continue; }
-    [ "$s" = grove ] && d0=$(du -sb "$DATA" | cut -f1)
-    timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$url" "$BRANCH:refs/heads/main" || continue
+    [ "$s" = grove ] && d0=$(data_mib)
+    sampler_start "$(container "$s")" "$W/mem"
+    timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$url" "$BRANCH:refs/heads/main"; rc=$?
+    peak=$(sampler_stop "$(container "$s")" "$W/mem")
+    [ $rc = 0 ] || continue
+    rec "$s" "push, whole repository: peak memory" "$i" "$peak" MiB
     if [ "$s" = grove ]; then
-      rec grove "push: storing objects (log)" "$i" "$(logline "push stored" 120 | logfield ms)" ms
+      rec grove "push: storing objects (log)" "$i" "$(logline "push stored" "$((OP_TIMEOUT + 60))" | logfield ms)" ms
       sleep 5
-      rec grove "memory after a push: process" "$i" "$(rss_mib "$(grove_pid)")" MiB
-      rec grove "disk: data dir growth" "$i" $(( ($(du -sb "$DATA" | cut -f1) - d0) >> 20 )) MiB
+      rec grove "memory after a push: process" "$i" "$(grove_rss)" MiB
+      rec grove "memory after a push: engine" "$i" "$(engine_rss)" MiB
+      rec grove "disk: data dir growth" "$i" $(( $(data_mib) - d0 )) MiB
     else
       sleep 5
-      rec git "disk: repository as pushed" "$i" $(( $(podman exec "$GC" du -sb "/srv/git/$name.git" | cut -f1) >> 20 )) MiB
+      rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sm "/srv/git/$name.git" | cut -f1)" MiB
     fi
     rec "$s" "memory after a push: container" "$i" "$(anon_mib "$(container "$s")")" MiB
     if [ "$i" = 1 ]; then main=$url; else rmrepo "$s" "$name"; fi
@@ -103,8 +99,8 @@ measure_server() {
       git ls-remote "$url" >/dev/null
       timed git "clone, before git gc" "$i" git clone -q "$url" "$W/c"; rm -rf "$W/c"
     done
-    podman exec "$GC" git -C /srv/git/express-1.git gc -q
-    rec git "disk: repository after git gc" 1 $(( $(podman exec "$GC" du -sb /srv/git/express-1.git | cut -f1) >> 20 )) MiB
+    "$CLI" exec "$GC" git -C /srv/git/express-1.git gc -q
+    rec git "disk: repository after git gc" 1 "$("$CLI" exec "$GC" du -sm /srv/git/express-1.git | cut -f1)" MiB
   fi
 
   for i in $(seq 1 "$RUNS"); do timed "$s" "ls-remote" "$i" git ls-remote "$url"; done
@@ -134,16 +130,15 @@ measure_server() {
   fi
 
   for i in $(seq 1 "$CONC_RUNS"); do
-    local k t f=$W/mem c0 pids=() failed=0 sp
+    local k t c0 pids=() failed=0
     git ls-remote "$url" >/dev/null
-    : > "$f"; sample_mem "$f" "$(container "$s")" & sp=$!
+    sampler_start "$(container "$s")" "$W/mem"
     c0=$(cpu_ms "$(container "$s")"); t=$(now)
-    for k in $(seq 1 "$CONC"); do timeout "${OP_TIMEOUT:-900}" git clone -q "$url" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
+    for k in $(seq 1 "$CONC"); do limited git clone -q "$url" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
     for k in "${pids[@]}"; do wait "$k" || failed=$((failed + 1)); done
     rec "$s" "$CONC clones at once: total" "$i" "$(ms_since "$t")" ms
     rec "$s" "$CONC clones at once, server cpu" "$i" $(( $(cpu_ms "$(container "$s")") - c0 )) ms
-    kill "$sp"; wait "$sp" 2>/dev/null
-    rec "$s" "$CONC clones at once: peak memory" "$i" "$(sort -n "$f" | tail -1)" MiB
+    rec "$s" "$CONC clones at once: peak memory" "$i" "$(sampler_stop "$(container "$s")" "$W/mem")" MiB
     [ $failed = 0 ] || rec "$s" "$CONC clones at once: failed" "$i" $failed clones
     rm -rf "$W"/cc*
   done
@@ -240,10 +235,10 @@ cmd() {
     sed 's/.*"thread":\([0-9]*\).*"rss":\([0-9.]*\),"heapTotal":\([0-9.]*\),"heapUsed":\([0-9.]*\),"external":\([0-9.]*\),"arrayBuffers":\([0-9.]*\).*/\1 \2 \3 \4 \5 \6/' |
     awk '{ printf "t%s heap %s/%s ext %s/%s; ", $1, $4, $3, $5, $6; r = $2 } END { printf "rss %s MiB (MiB: heap used/total, external/arrayBuffers)\n", r }'
 }
-rss_of() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { print r " " a }' "/proc/$1/status" 2>/dev/null; }
-sample_engine() { local cg; cg=$(cgroup "$C"); while :; do echo "$(rss_of "$HP") $(rss_of "$EPID") $(awk '/^anon / { print int($2 / 1048576) }' "$cg/memory.stat")" >> "$1"; sleep 0.05; done; }
+host_rss() { awk '/^VmRSS/ { r = int($2 / 1024) } /^RssAnon/ { a = int($2 / 1024) } END { print r " " a }' "/proc/$1/status" 2>/dev/null; }
+sample_engine() { local cg; cg=$(host_cgroup "$C"); while :; do echo "$(host_rss "$HP") $(host_rss "$EPID") $(awk '/^anon / { print int($2 / 1048576) }' "$cg/memory.stat")" >> "$1"; sleep 0.05; done; }
 col_max() { cut -d' ' -f"$2" "$1" | sort -n | tail -1; }
-procs() { echo "grove RSS/anon $(rss_of "$HP" | tr ' ' /) MiB; engine RSS/anon $(rss_of "$EPID" | tr ' ' /) MiB; container anon $(anon_mib "$C") MiB"; }
+procs() { echo "grove RSS/anon $(host_rss "$HP" | tr ' ' /) MiB; engine RSS/anon $(host_rss "$EPID" | tr ' ' /) MiB; container anon $(anon_mib "$C") MiB"; }
 mem_step() {
   local label=$1 f=$W/eng sp t; shift
   cmd peak >/dev/null
@@ -258,7 +253,7 @@ mem_step() {
     sleep 5
     echo "grove after 5s: $(cmd now)"
     echo "grove after GC: $(cmd gc)"
-    echo "$(procs)"; } | tee -a "$OUT/memory.txt"
+    procs; } | tee -a "$OUT/memory.txt"
 }
 memory() {
   local url
@@ -270,7 +265,7 @@ memory() {
   for i in $(seq 1 "${MEM_PUSHES:-2}"); do
     url=$(mk grove "m$i") || exit 1
     mem_step "push $i" "git -C '$SRC' push -q '$url' '$BRANCH:refs/heads/main'"
-    [ "$i" = 1 ] && main=$url || rmrepo grove "m$i"
+    if [ "$i" = 1 ]; then main=$url; else rmrepo grove "m$i"; fi
   done
   git ls-remote "$main" >/dev/null
   mem_step "clone, awake" "git clone -q '$main' '$W/c' && rm -rf '$W/c'"
@@ -284,25 +279,26 @@ memory() {
 MODE=${1:-measure}
 case $MODE in
   table) table "$2" ;;
-  clean) podman rm -f "$GC" >/dev/null 2>&1; podman rmi -f "$IMAGE" >/dev/null 2>&1; echo removed "$GC" and "$IMAGE" ;;
+  clean) for c in docker podman; do command -v "$c" >/dev/null || continue; "$c" rm -f "$GC" >/dev/null 2>&1; "$c" rmi -f "$IMAGE" >/dev/null 2>&1; done; echo "removed $GC and $IMAGE" ;;
   measure|profile|memory)
+    git -C "${SRC:-/nonexistent}" rev-parse -q --verify "$BRANCH^{commit}" >/dev/null 2>&1 || { echo "$USAGE: PERF_REPO must be a repository with branch $BRANCH (PERF_BRANCH); scripts/bench.sh fetches one" >&2; exit 2; }
+    find_cli || exit 1
     mkdir -p "$OUT"
     W=$(mktemp -d /tmp/grove-perf-work.XXXX)
     trap 'cd / && rm -rf "$W"; [ -n "${LP:-}" ] && kill "$LP" 2>/dev/null' EXIT
     NS=perf-r$RANDOM
-    { echo "date: $(date -u +%FT%TZ)"; echo "host: $(nproc) cpus, $(free -m | awk '/^Mem/ { print $2 }') MiB"; echo "git client: $(git --version)"
-      echo "grove: $C on 127.0.0.1:$P; repository: $SRC ($BRANCH, $(git -C "$SRC" rev-list --count "$BRANCH") commits)"
-      echo "runs: RUNS=$RUNS BIG_RUNS=$BIG_RUNS SLEEP_RUNS=$SLEEP_RUNS CONC=$CONC CONC_RUNS=$CONC_RUNS IDLE=$IDLE"
-      echo "load at start: $(load)"; echo "containers:"; podman stats --no-stream --format '  {{.Name}} cpu {{.CPUPerc}} mem {{.MemUsage}}' 2>/dev/null; } | tee "$OUT/notes.txt"
+    { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"
+      echo "grove: $C ($CLI) on 127.0.0.1:$P; repository: $SRC ($BRANCH at $(git -C "$SRC" rev-parse --short "$BRANCH"), $(git -C "$SRC" rev-list --count "$BRANCH") commits)"
+      echo "runs: SERVERS='${SERVERS:-git grove}' RUNS=$RUNS BIG_RUNS=$BIG_RUNS SLEEP_RUNS=$SLEEP_RUNS CONC=$CONC CONC_RUNS=$CONC_RUNS IDLE=$IDLE"
+      echo "load at start: $(load)"; } | tee "$OUT/notes.txt"
     ( while :; do echo "$(date +%s) $(load)" >> "$OUT/load.txt"; sleep 10; done ) & LP=$!
     if [ "$MODE" = profile ]; then profile; exit; fi
     if [ "$MODE" = memory ]; then memory; exit; fi
-    git_up
-    note "baseline: $(podman exec "$GC" git --version), $(podman exec "$GC" lighttpd -v 2>&1 | head -1)"
+    case " ${SERVERS:-git grove} " in *" git "*) git_up; note "baseline: $("$CLI" exec "$GC" git --version), $("$CLI" exec "$GC" lighttpd -v 2>&1 | head -1)" ;; esac
     for s in ${SERVERS:-git grove}; do measure_server "$s"; done
-    podman rm -f "$GC" >/dev/null
+    "$CLI" rm -f "$GC" >/dev/null 2>&1
     note "load at end: $(load); 1-min load during the run: min/median/max $(awk '{ print $2 }' "$OUT/load.txt" | sort -n | awk '{ v[NR] = $1 } END { print v[1] "/" v[int((NR + 1) / 2)] "/" v[NR] }')"
     table "$OUT" | tee "$OUT/table.md"
     echo "results: $OUT" ;;
-  *) echo "usage: scripts/perf.sh [measure|profile|memory|table DIR|clean]" >&2; exit 2 ;;
+  *) echo "$USAGE" >&2; exit 2 ;;
 esac
