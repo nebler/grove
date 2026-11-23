@@ -167,7 +167,7 @@ export class Db {
 
     const [data] = await this.#packs.resolve([{ packed, size: found.size }]);
 
-    return data ? { type: found.type, data: Buffer.from(data) } : null;
+    return data ? { type: found.type, data } : null;
   }
 
   protected async writeStatement(query: string, ...params: SqlValue[]): Promise<void> {

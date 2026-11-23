@@ -210,8 +210,9 @@ Node's zlib and applies each delta in Rust (`applyDelta`). It reads a base whate
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
 on the object asked for, not on its bases. It charges the meter for each chunk it reads and each
 body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
-The walks read the cache's buffers as they are; a public read (`read`, `readBlob`) hands its caller a
-copy, so a caller that edits what it was given changes no later read.
+Every read inside the store (the walks, a thin pack's bases, the check's special files) takes the
+cache's buffers as they are; only the public reads (`read`, `readBlob`, in `repository.ts`) hand their
+caller a copy, so a caller that edits what it was given changes no later read.
 
 Every host's `Sql` implementation runs transactions one at a time. Standalone statements wait
 for an open transaction to finish, run atomically, and are seen in the order the caller awaits

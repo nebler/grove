@@ -28,7 +28,27 @@ describe("reads of packed objects", () => {
 
       first?.fill(120);
       assert.equal(text(await repo.read("main", "f")), "original\n");
+      (await repo.readBlob(hashObject("blob", Buffer.from("original\n"))))?.fill(120);
       assert.equal(text(await repo.readBlob(hashObject("blob", Buffer.from("original\n")))), "original\n");
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("an internal read of a packed object hands out the cached bytes themselves, with no copy", async () => {
+    const git = new Git();
+    const sql = memorySql();
+    const repo = await newRepo(sql);
+
+    try {
+      git.write("f", "original\n");
+      git.commit("c");
+      assert.equal((await push(git, repo, ["main"])).unpack, "ok");
+
+      const d = dbOf(sql);
+      const oid = hashObject("blob", Buffer.from("original\n"));
+
+      assert.equal((await d.publishedObject(oid))?.data, (await d.publishedObject(oid))?.data);
     } finally {
       git.remove();
     }
