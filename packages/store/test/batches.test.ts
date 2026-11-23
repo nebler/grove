@@ -21,6 +21,29 @@ function killable(committed?: (rows: number) => void) {
   return { sql, arm: (n: number) => (left = n) };
 }
 
+function dying() {
+  const disk = memorySql();
+  let left = 0;
+  let dead = false;
+
+  const die = () => {
+    dead = true;
+
+    return Promise.reject(new Error("killed"));
+  };
+
+  const sql: Sql = {
+    execute: (q, ...p) => (dead ? die() : disk.execute(q, ...p)),
+    transaction: (fn) => (dead || (left > 0 && --left === 0) ? die() : disk.transaction(fn)),
+  };
+
+  return { sql, disk, arm: (n: number) => (left = n), dead: () => dead };
+}
+
+async function* inPieces(bytes: Buffer, size: number): AsyncGenerator<Uint8Array> {
+  for (let at = 0; at < bytes.length; at += size) yield bytes.subarray(at, at + size);
+}
+
 interface Case {
   sql: Sql;
   arm(n: number): void;
@@ -194,6 +217,51 @@ describe("multi-batch steps resume after a failure between any two batches", () 
       });
 
       assert.ok(failed >= 3, `${failed} boundaries`);
+    } finally {
+      git.remove();
+    }
+  });
+
+  it("a streamed push whose process dies at each of its transactions leaves no ref moved and a pack gc deletes whole, and git's retry lands", async () => {
+    const git = new Git();
+
+    try {
+      for (const f of ["a", "b", "c"]) git.write(f, randomBytes(5 << 20));
+
+      const tip = git.commit("15 MiB that doesn't compress");
+      const sent = git.pack(["main"], "--delta-base-offset");
+      const moves = [{ name: "refs/heads/main", expect: null, to: tip }];
+      let boundaries = 0;
+
+      for (let n = 1; ; n++) {
+        const { sql, disk, arm, dead } = dying();
+        const repo = await newRepo(sql);
+
+        arm(n);
+
+        const landed = await repo.receive(inPieces(sent, 64 << 10), moves).then((r) => r.unpack === "ok", () => false);
+
+        if (!dead()) {
+          assert.ok(landed);
+          break;
+        }
+
+        boundaries++;
+
+        const after = await newRepo(disk);
+        const states = (await disk.execute<{ state: string }>("SELECT state FROM packs")).map((p) => p.state);
+
+        assert.deepEqual([(await after.refs()).size, states.every((s) => s === "quarantine"), await after.needsGc()], [0, true, states.length > 0], `died at ${n}`);
+        await after.gc();
+
+        const [rows] = await disk.execute<{ n: number }>("SELECT (SELECT count(*) FROM packs) + (SELECT count(*) FROM pack_chunks) + (SELECT count(*) FROM located) AS n");
+
+        assert.equal(rows?.n, 0, `died at ${n}`);
+        assert.equal((await (await newRepo(disk)).receive(inPieces(sent, 64 << 10), moves)).unpack, "ok", `died at ${n}`);
+        git.verifyPack((await fetchInto(await newRepo(disk), [tip])).pack, tip);
+      }
+
+      assert.ok(boundaries >= 5, `${boundaries} boundaries`);
     } finally {
       git.remove();
     }

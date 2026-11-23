@@ -404,6 +404,67 @@ fn a_stream_refused_any_allocation_it_makes_is_out_of_memory_from_then_on() {
     assert!(refused >= 20, "{refused} allocations refused in turn");
 }
 
+fn peak_fed_in_pieces(blobs: usize) -> usize {
+    let data: Vec<Vec<u8>> = (0..blobs)
+        .map(|i| {
+            let mut b = incompressible(1 << 20);
+
+            b[0] = i as u8;
+            b[1] = (i >> 8) as u8;
+            b
+        })
+        .collect();
+    let zs: Vec<Vec<u8>> = data.iter().map(|b| deflate(b).unwrap()).collect();
+    let entries: Vec<PackEntry<'_>> = data
+        .iter()
+        .zip(&zs)
+        .map(|(b, z)| PackEntry::Whole {
+            id: hash(ObjectType::Blob, b),
+            kind: ObjectType::Blob,
+            size: b.len(),
+            z,
+        })
+        .collect();
+    let pack = write_pack(&entries, true);
+    let mut stream = Stream::new(Limits {
+        max_base_bytes: BASE_BYTES,
+        ..NO_LIMITS
+    });
+    let (count, peak) = counting(|| {
+        for piece in pack.chunks(64 << 10) {
+            let mut rest = piece;
+
+            while !rest.is_empty() {
+                let batch = stream.feed(rest, 8 << 20).unwrap();
+
+                rest = &rest[batch.used..];
+            }
+        }
+
+        stream.finish(8 << 20).unwrap().next
+    });
+
+    assert_eq!(count, Next::Done(blobs as u32));
+
+    peak.peak
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn what_a_stream_holds_grows_with_its_index_alone_however_many_bytes_it_is_fed() {
+    let (fewer, more) = (peak_fed_in_pieces(32), peak_fed_in_pieces(96));
+    let index = (96 - 32) * (88 + size_of::<pack::Ingested>());
+
+    assert!(
+        fewer <= BASE_BYTES + (2 << 20),
+        "{fewer} bytes at the peak of 32 MiB"
+    );
+    assert!(
+        more <= fewer + index,
+        "{more} bytes at the peak of 96 MiB against {fewer} of 32"
+    );
+}
+
 #[test]
 fn a_commits_parents_it_cannot_hold_are_out_of_memory() {
     let parent = format!("parent {}\n", ObjectId([1; 20]));
