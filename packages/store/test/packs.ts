@@ -54,7 +54,7 @@ export function varint(n: number): number[] {
 export function ofsBytes(distance: number): Buffer {
   const out = [distance & 0x7f];
 
-  for (let rest = Math.floor(distance / 128); rest > 0; rest = Math.floor(rest / 128)) out.unshift(((rest - 1) & 0x7f) | 0x80);
+  for (let rest = Math.floor(distance / 128); rest > 0; rest = Math.floor((rest - 1) / 128)) out.unshift(((rest - 1) & 0x7f) | 0x80);
 
   return Buffer.from(out);
 }
