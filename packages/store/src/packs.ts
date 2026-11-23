@@ -283,12 +283,18 @@ export function entryHead(entry: Buffer): EntryHead {
 
 export const isDelta = (code: number) => code === OFS_DELTA || code === REF_DELTA;
 
+const KIND_BITS = 0x70;
+
 export function withDistance(entry: Buffer, distance: number): Buffer {
   let sizeEnd = 1;
 
   while ((entry[sizeEnd - 1] ?? 0) & MORE) sizeEnd++;
 
-  return Buffer.concat([entry.subarray(0, sizeEnd), ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
+  const head = Buffer.from(entry.subarray(0, sizeEnd));
+
+  head[0] = ((head[0] ?? 0) & ~KIND_BITS) | (OFS_DELTA << 4);
+
+  return Buffer.concat([head, ofsBytes(distance), entry.subarray(entryHead(entry).payload)]);
 }
 
 interface Node {

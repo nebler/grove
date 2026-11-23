@@ -96,7 +96,7 @@ describe("gc rewrites packs", () => {
     assert.deepEqual(outcomes, [{ sideBytes: 20_000, source: [2], fork: [1] }, { sideBytes: 40_000, source: [2], fork: [2] }]);
   });
 
-  it("more than 16 live packs under 1 MiB are joined into one git index-pack --strict takes, each delta against the same base, and 16 are left as they are", async () => {
+  it("more than 16 live packs under 1 MiB are joined into one git index-pack --strict takes, each delta against the same base and found by its offset, and 16 are left as they are", async () => {
     const outcomes = [];
 
     for (const count of [16, 17]) {
@@ -118,13 +118,18 @@ describe("gc rewrites packs", () => {
         for (const p of packs) judged(git, await storedPack(sql, p));
 
         await clonedAsGitHas(await newRepo(sql), git);
-        outcomes.push({ count, needed, repacked: "repacked" in gc ? gc.repacked : gc, packs: packs.length, after: await repo.needsGc() });
+        const [refDeltas] = await sql.execute<{ n: number }>("SELECT count(*) AS n FROM located WHERE base IS NOT NULL");
+
+        outcomes.push({ count, needed, repacked: "repacked" in gc ? gc.repacked : gc, packs: packs.length, refDeltas: refDeltas?.n, after: await repo.needsGc() });
       } finally {
         git.remove();
       }
     }
 
-    assert.deepEqual(outcomes, [{ count: 16, needed: false, repacked: 0, packs: 16, after: false }, { count: 17, needed: true, repacked: 17, packs: 1, after: false }]);
+    assert.deepEqual(outcomes, [
+      { count: 16, needed: false, repacked: 0, packs: 16, refDeltas: 13, after: false },
+      { count: 17, needed: true, repacked: 17, packs: 1, refDeltas: 0, after: false },
+    ]);
   });
 
   it("one gc joins at most 256 packs and leaves the rest to the next, which needsGc asks for", async () => {

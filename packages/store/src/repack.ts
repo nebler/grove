@@ -76,12 +76,14 @@ async function chosen(sql: Sql, spend: (bytes: number) => void, forkedAt: number
   return { sources, more: sources.length < candidates.length };
 }
 
-type Row = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null };
+type Row = { at: number; oid: string; type: ObjectType; size: number; len: number; baseAt: number | null; base: string | null; basePack: number | null; baseEntry: number | null };
 
 async function* rowsOf(sql: Sql, pack: number): AsyncGenerator<Row[]> {
   for (let after = -1; ;) {
-    const page = await sql.execute<Row>(`SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base
-      FROM located WHERE pack = ? AND at > ? ORDER BY at LIMIT ?`, pack, after, LOCATED_PAGE_ROWS);
+    const page = await sql.execute<Row>(`SELECT at, lower(hex(oid)) AS oid, type, size, len, base_at AS baseAt, nullif(lower(hex(base)), '') AS base,
+        (SELECT b.pack FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS basePack,
+        (SELECT b.at FROM located b WHERE b.oid = l.base ORDER BY b.pack LIMIT 1) AS baseEntry
+      FROM located l WHERE pack = ? AND at > ? ORDER BY at LIMIT ?`, pack, after, LOCATED_PAGE_ROWS);
 
     if (page.length) yield page;
 
@@ -128,9 +130,19 @@ class Offsets {
   }
 }
 
-async function copied(sql: Sql, d: Db, writer: PackWriter, pack: LivePack, append: (b: Buffer) => Promise<void>) {
-  const offsets = new Offsets(pack.rows);
+function copiedBase(r: Row, pack: number, offsets: Map<number, Offsets>): number | null {
+  if (r.baseAt !== null) return offsets.get(pack)?.of(r.baseAt) ?? null;
+
+  if (r.basePack === null || r.baseEntry === null || (r.basePack === pack && r.baseEntry > r.at)) return null;
+
+  return offsets.get(r.basePack)?.of(r.baseEntry) ?? null;
+}
+
+async function copied(sql: Sql, d: Db, writer: PackWriter, pack: LivePack, offsets: Map<number, Offsets>, append: (b: Buffer) => Promise<void>) {
+  const own = new Offsets(pack.rows);
   const id = await writer.pack();
+
+  offsets.set(pack.id, own);
 
   for await (const page of rowsOf(sql, pack.id)) {
     const located: NewEntry[] = [];
@@ -144,19 +156,21 @@ async function copied(sql: Sql, d: Db, writer: PackWriter, pack: LivePack, appen
         if (!entry) throw new Error(`the entry at ${r.at} of pack ${pack.id} was not read`);
 
         const at = writer.length;
-        const baseAt = r.baseAt === null ? null : offsets.of(r.baseAt);
+        const baseAt = copiedBase(r, pack.id, offsets);
         const bytes = baseAt === null ? entry : withDistance(entry, at - baseAt);
 
+        if (r.baseAt !== null && baseAt === null) throw new Error(`the base of the entry at ${r.at} of pack ${pack.id} was not copied`);
+
         await append(bytes);
-        offsets.add(r.at, at);
-        located.push({ oid: r.oid, type: r.type, size: r.size, at, len: bytes.length, baseAt, base: r.base });
+        own.add(r.at, at);
+        located.push({ oid: r.oid, type: r.type, size: r.size, at, len: bytes.length, baseAt, base: baseAt === null ? r.base : null });
       }
     }
 
     await d.transaction((tx) => putLocated(tx, id, located));
   }
 
-  if (offsets.length !== pack.rows) throw new Error(`pack ${pack.id} holds ${offsets.length} entries, not the ${pack.rows} gc counted`);
+  if (own.length !== pack.rows) throw new Error(`pack ${pack.id} holds ${own.length} entries, not the ${pack.rows} gc counted`);
 }
 
 export async function repack(sql: Sql, d: Db, spend: (bytes: number) => void, forkedAt: number): Promise<Repacked> {
@@ -174,7 +188,9 @@ export async function repack(sql: Sql, d: Db, spend: (bytes: number) => void, fo
 
   await append(packHeader(sources.reduce((n, p) => n + p.rows, 0)));
 
-  for (const p of sources) await copied(sql, d, writer, p, append);
+  const offsets = new Map<number, Offsets>();
+
+  for (const p of sources) await copied(sql, d, writer, p, offsets, append);
 
   await writer.append(sha.digest());
 
