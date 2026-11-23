@@ -10,7 +10,8 @@ npm ci                        # rivetkit 3.1.1, the version and integrity grove'
 node 01-action-bytes.mjs      # each entry below gives its command
 ```
 
-03a and 07 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18, in
+03a, 07 and 08 read `/proc`, so they need Linux. The outputs below are from one run each on 2026-11-18 (08 on
+2026-11-23, with `--memory 2g --cpus 2` as well), in
 `docker.io/library/node:22-bookworm-slim` (Node 22.23.5) under Podman with `--memory 2g --cpus 2`, on
 an arm64 server with 4 vCPU and 8 GB:
 
@@ -277,3 +278,82 @@ sleeps. Which allocations make up the retained native memory is not found here.
 
 Question: what holds the request's ArrayBuffers (`external`) after the handler has returned and a GC
 has run, until the actor sleeps?
+
+## 8. Small reads, just written and after a sleep
+
+`node 08-small-reads.mjs [mib] [n]`: an actor writes 64 MiB as 256 KiB rows, 32 a transaction, then
+reads 200 slices of each size with `SELECT hex(substr(z, ?, ?)) FROM chunks WHERE seq = ?`, one
+statement a slice, inside one action: first at once, then each line after the actor slept. The same
+on a plain SQLite file (`node:sqlite`) in the same process follows. CPU is this process's (it runs
+the actor's SQLite) and `rivet-engine`'s, over each line.
+
+```
+actor: 64 MiB in 256 rows of 256 KiB, 200 reads a line; settings: RivetKit's defaults
+written in 993 ms; CPU node 443 ms, engine 1370 ms
+no page: SELECT 1                    median   0.26 ms, p90   0.91 ms, all   157 ms; CPU node   181 ms, engine   180 ms
+just written, 300 B, row order       median   0.36 ms, p90   0.64 ms, all   123 ms; CPU node   139 ms, engine   130 ms
+just written, 300 B, random          median   0.30 ms, p90   0.48 ms, all    72 ms; CPU node    93 ms, engine    10 ms
+just written, 4096 B, row order      median   0.31 ms, p90   0.40 ms, all    64 ms; CPU node    82 ms, engine    10 ms
+just written, 4096 B, random         median   0.34 ms, p90   0.45 ms, all    72 ms; CPU node    89 ms, engine     0 ms
+just written, 65536 B, row order     median   0.77 ms, p90   1.14 ms, all   191 ms; CPU node   206 ms, engine     0 ms
+just written, 65536 B, random        median   0.77 ms, p90   1.08 ms, all   191 ms; CPU node   206 ms, engine     0 ms
+just written, 262144 B, row order    median   1.93 ms, p90   2.89 ms, all   442 ms; CPU node   460 ms, engine    30 ms
+just written, 262144 B, random       median   1.51 ms, p90   2.89 ms, all   381 ms; CPU node   398 ms, engine    20 ms
+after sleep, 300 B, row order        median   0.28 ms, p90   0.39 ms, all    66 ms; CPU node    85 ms, engine    30 ms
+after sleep, 300 B, random           median   4.08 ms, p90   6.82 ms, all   771 ms; CPU node   272 ms, engine   680 ms
+after sleep, 4096 B, row order       median   0.26 ms, p90   0.40 ms, all    76 ms; CPU node    82 ms, engine    50 ms
+after sleep, 4096 B, random          median   4.46 ms, p90   6.71 ms, all   806 ms; CPU node   294 ms, engine   680 ms
+after sleep, 65536 B, row order      median   0.88 ms, p90   2.01 ms, all   355 ms; CPU node   258 ms, engine   190 ms
+after sleep, 65536 B, random         median   5.50 ms, p90   7.77 ms, all   969 ms; CPU node   437 ms, engine   740 ms
+after sleep, 262144 B, row order     median   2.39 ms, p90   4.19 ms, all   922 ms; CPU node   621 ms, engine   540 ms
+after sleep, 262144 B, random        median   7.13 ms, p90  10.00 ms, all  1306 ms; CPU node   748 ms, engine   810 ms
+plain SQLite file, the same 64 MiB
+written in 218 ms
+no page: SELECT 1                    median   0.01 ms, p90   0.01 ms, all     1 ms; CPU node     2 ms
+just written, 300 B, row order       median   0.09 ms, p90   0.13 ms, all    23 ms; CPU node    23 ms
+just written, 300 B, random          median   0.12 ms, p90   0.15 ms, all    27 ms; CPU node    27 ms
+just written, 4096 B, row order      median   0.10 ms, p90   0.13 ms, all    22 ms; CPU node    22 ms
+just written, 4096 B, random         median   0.13 ms, p90   0.16 ms, all    27 ms; CPU node    28 ms
+just written, 65536 B, row order     median   0.31 ms, p90   0.39 ms, all    94 ms; CPU node    96 ms
+just written, 65536 B, random        median   0.33 ms, p90   0.38 ms, all    97 ms; CPU node    98 ms
+just written, 262144 B, row order    median   0.80 ms, p90   0.86 ms, all   211 ms; CPU node   259 ms
+just written, 262144 B, random       median   0.80 ms, p90   0.85 ms, all   205 ms; CPU node   208 ms
+reopened, 300 B, row order           median   0.09 ms, p90   0.13 ms, all    20 ms; CPU node    21 ms
+reopened, 300 B, random              median   0.13 ms, p90   0.16 ms, all    27 ms; CPU node    28 ms
+reopened, 4096 B, row order          median   0.10 ms, p90   0.13 ms, all    22 ms; CPU node    23 ms
+reopened, 4096 B, random             median   0.15 ms, p90   0.18 ms, all    30 ms; CPU node    30 ms
+reopened, 65536 B, row order         median   0.32 ms, p90   0.37 ms, all    88 ms; CPU node    93 ms
+reopened, 65536 B, random            median   0.34 ms, p90   0.40 ms, all   108 ms; CPU node   127 ms
+reopened, 262144 B, row order        median   0.82 ms, p90   0.87 ms, all   210 ms; CPU node   211 ms
+reopened, 262144 B, random           median   0.80 ms, p90   0.86 ms, all   212 ms; CPU node   251 ms
+```
+
+Rows just written cost the engine nothing to read: they are still in SQLite's page cache in this
+process. What they cost over the plain file is the statement itself: `SELECT 1` takes 0.26 ms and
+0.9 ms of this process's CPU against 0.01 ms, and each slice pays it. The engine CPU on the first two
+lines is the engine still taking the write. After a sleep, every page a random slice needs is fetched
+from the engine, 3 to 4 ms of its CPU each; slices in row order are mostly served by the engine's
+read-ahead. The plain file reopened is served by the kernel's page cache, so it is no cold read.
+
+The same with each setting set alone (`-e RIVETKIT_SQLITE_OPT_...`), three runs each on the same day;
+medians of the line's median, in ms:
+
+| setting | SELECT 1 | just written, 300 B random | just written, 256 KiB random | after sleep, 300 B random | after sleep, 256 KiB in order |
+|---|---|---|---|---|---|
+| RivetKit's defaults | 0.23 | 0.32 | 1.75 | 3.97 | 2.60 |
+| `VFS_PAGE_CACHE_CAPACITY_PAGES=1024` (grove's `dev.sh`) | 0.30 | 0.32 | 1.92 | 4.54 | 2.71 |
+| that, `PAGER_CACHE_SIZE_KIB=1024`, `PAGER_PROCESS_CACHE_KIB=32768`, `VFS_STAGING_CACHE_TTL_MS=1000` (grove's low memory) | 0.23 | 2.71 | 5.09 | 4.81 | 2.61 |
+| `VFS_PAGE_CACHE_MODE=off` | 0.21 | 0.32 | 1.54 | 42.11 | 669.76 |
+| `PAGER_PROCESS_CACHE_KIB=1048576` | 0.22 | 0.31 | 1.55 | 4.07 | 2.20 |
+| `VFS_STAGING_CACHE_TTL_MS=300000` | 0.23 | 0.34 | 1.84 | 4.35 | 2.42 |
+| `PAGE_RANGE_CONCURRENCY=64` | 0.21 | 0.34 | 1.78 | 4.15 | 2.58 |
+
+Only a smaller process page cache makes rows just written miss (32 MiB against the default 256 MiB,
+`DEFAULT_PAGER_PROCESS_CACHE_KIB` in `engine/packages/sqlite-embedded/src/optimization_flags.rs` at
+tag v3.1.1). With the VFS's cache off, the pages the engine sends ahead are dropped, and a 256 KiB
+row read in order costs 622 ms of engine CPU. `PAGE_RANGE_CONCURRENCY` is read in
+`optimization_flags.rs` and used nowhere else in the tag. An actor's `c.db` offers `execute` and
+`transaction` (`src/common/database/mod.ts:115-258`), so each read is one crossing.
+
+Question: what does a statement spend its 0.2 ms on in the actor's process, and is there a way for an
+actor to run several reads in one crossing?
