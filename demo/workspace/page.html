@@ -6,8 +6,8 @@
 <title>Workspace demo</title>
 <link rel="icon" href="data:,">
 <style>
-  :root { --bg: #f7f7f5; --fg: #1d1d1b; --muted: #6d6b66; --line: #e1dfda; --card: #fff; --accent: #2f5d8a; --accent-bg: #e8eef5; --add: #1f6f3f; --add-bg: #e6f3ea; --del: #a3302a; --del-bg: #f8e6e4; --shared: #a9a69f; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #18181a; --fg: #ececea; --muted: #9a9892; --line: #34343a; --card: #202024; --accent: #8db4dc; --accent-bg: #243243; --add: #7fcf98; --add-bg: #1d3226; --del: #ee8f88; --del-bg: #3b2222; --shared: #66645f; } }
+  :root { --bg: #f7f7f5; --fg: #1d1d1b; --muted: #6d6b66; --line: #e1dfda; --card: #fff; --accent: #2f5d8a; --accent-bg: #e8eef5; --add: #1f6f3f; --add-bg: #e6f3ea; --del: #a3302a; --del-bg: #f8e6e4; --shared: #6d6b66; --point: #a9a69f; --notice-bg: #fbf3df; --notice: #6b4a00; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #18181a; --fg: #ececea; --muted: #9a9892; --line: #34343a; --card: #202024; --accent: #8db4dc; --accent-bg: #243243; --add: #7fcf98; --add-bg: #1d3226; --del: #ee8f88; --del-bg: #3b2222; --shared: #9a9892; --point: #66645f; --notice-bg: #3a3214; --notice: #f3d27a; } }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
   main { max-width: 1280px; margin: 0 auto; padding: 24px; }
@@ -29,14 +29,17 @@
   .grid.one { grid-template-columns: minmax(0, 1fr); }
   @media (max-width: 900px) { .grid, .forks { grid-template-columns: minmax(0, 1fr); } }
   ol.timeline { list-style: none; margin: 0; padding: 0; }
-  ol.timeline li { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; padding: 5px 6px; border-top: 1px solid var(--line); cursor: pointer; border-radius: 4px; }
+  ol.timeline li { border-top: 1px solid var(--line); }
   ol.timeline li:first-child { border-top: 0; }
-  ol.timeline li:hover { background: var(--bg); }
-  ol.timeline li.sel { background: var(--accent-bg); }
-  ol.timeline li.shared { color: var(--shared); }
-  ol.timeline li.point { border-top: 2px dashed var(--shared); }
-  ol.timeline .oid { color: var(--accent); }
-  ol.timeline li.shared .oid { color: var(--shared); }
+  ol.timeline li.point { border-top: 2px dashed var(--point); }
+  button.commit { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; width: 100%; text-align: left; padding: 5px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--fg); font-size: 15px; white-space: normal; }
+  button.commit:hover { background: var(--bg); }
+  button.commit[aria-pressed="true"] { background: var(--accent-bg); }
+  li.shared button.commit, li.shared button.commit .oid { color: var(--shared); }
+  button.commit .oid { color: var(--accent); }
+  .forks ol.timeline { max-height: 340px; overflow-y: auto; }
+  #notice { margin: 0 0 16px; padding: 8px 12px; border-radius: 6px; background: var(--notice-bg); color: var(--notice); font-size: 14px; }
+  #notice.ok { background: var(--accent-bg); color: var(--accent); }
   .status { font-size: 13px; color: var(--muted); margin: 4px 0 10px; }
   .status .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--shared); margin-right: 6px; vertical-align: 1px; }
   .status.working .dot { background: var(--add); animation: pulse 1.2s infinite; }
@@ -52,8 +55,8 @@
   .tabs { display: flex; gap: 4px; margin: 10px 0 0; }
   .tabs button { padding: 2px 10px; }
   .files { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
-  .files a { color: var(--accent); cursor: pointer; text-decoration: none; }
-  .files a.on { text-decoration: underline; }
+  .files button { padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 13px; }
+  .files button[aria-pressed="true"] { text-decoration: underline; }
   table { border-collapse: collapse; width: 100%; }
   td { padding: 4px 8px 4px 0; border-top: 1px solid var(--line); vertical-align: baseline; }
   tr:first-child td { border-top: 0; }
@@ -67,18 +70,20 @@
 <body>
 <main>
   <h1>An agent's workspace you can rewind and fork</h1>
-  <p class="lede">A scripted agent edits a small project and commits after every step into grove, a file store with history inside a Rivet actor's SQLite database. Click a commit to rewind, fork the workspace into three actors, keep one, and clone any of them with git.</p>
+  <p class="lede">A scripted agent edits a small project and commits after every step into grove, a file store with history inside a Rivet actor's SQLite database. Choose a commit to rewind, fork the workspace into three actors, keep one, and clone any of them with git.</p>
 
   <section>
     <div class="bar">
       <div class="grow">
         <h2>Session workspace <span id="sessionName" class="mono" style="text-transform:none"></span></h2>
-        <div class="clone"><code id="sessionUrl"></code><button class="ghost" data-copy="sessionUrl">Copy</button></div>
+        <div class="clone"><code id="sessionUrl"></code><button class="ghost" data-key="copy-sessionUrl" data-copy="sessionUrl">Copy</button></div>
       </div>
       <button id="forkBtn">Fork into three</button>
     </div>
     <p class="note" style="margin:8px 0 0">Clone it: <code>git clone &lt;url&gt; workspace &amp;&amp; git -C workspace log --oneline</code> lists the timeline below.</p>
   </section>
+
+  <p id="notice" role="status" hidden></p>
 
   <div id="forked" hidden>
     <p class="note" id="forkNote"></p>
@@ -93,7 +98,7 @@
     </section>
     <section id="viewer">
       <h2>Rewind</h2>
-      <p class="muted" id="viewerEmpty">Click a commit to see the workspace as it was then.</p>
+      <p class="muted" id="viewerEmpty">Choose a commit to see the workspace as it was then.</p>
       <div id="viewerBody" hidden>
         <div class="bar"><div class="grow"><strong id="vMessage"></strong><div class="meta" id="vMeta"></div></div><button id="continueBtn">Continue from here</button></div>
         <div class="tabs"><button id="tabChanges">Changes</button><button id="tabFiles" class="ghost">Files</button></div>
@@ -106,12 +111,12 @@
   <div class="grid">
     <section>
       <h2>Branches of the session</h2>
-      <p class="note" style="margin:0 0 6px">Continue from an older commit saves the old line as a branch first: nothing is lost.</p>
+      <p class="note" style="margin:0 0 6px">Continue from an older commit first saves the newer line as a branch, so it stays in the repository and in every clone.</p>
       <table id="branches"></table>
     </section>
     <section>
       <h2>Every repository in this session</h2>
-      <p class="note" style="margin:0 0 6px">Each is its own actor; forks not kept are still there, with their history.</p>
+      <p class="note" style="margin:0 0 6px">Each is its own actor; forks not kept are still there, with their history. The session itself lives in the demo server's memory: a restart starts a new one, and these repositories stay in the engine, their clone URLs still working.</p>
       <table id="repos"></table>
     </section>
   </div>
@@ -126,11 +131,18 @@ let state = null;
 let selected = null;
 let tab = "changes";
 let openFile = null;
+let busy = false;
 
 function toast(text) {
   $("toast").textContent = text;
   $("toast").classList.add("on");
   setTimeout(() => $("toast").classList.remove("on"), 2500);
+}
+
+function notice(text, ok) {
+  $("notice").textContent = text;
+  $("notice").className = ok ? "ok" : "";
+  $("notice").hidden = false;
 }
 
 async function api(method, path) {
@@ -140,6 +152,19 @@ async function api(method, path) {
   if (!res.ok) throw new Error(body.error);
 
   return body;
+}
+
+const rendered = new WeakMap();
+
+function setHtml(el, html) {
+  if (rendered.get(el) === html) return;
+
+  const key = el.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
+
+  el.innerHTML = html;
+  rendered.set(el, html);
+
+  if (key !== undefined) el.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
 }
 
 function status(line) {
@@ -156,10 +181,15 @@ function timeline(line, sharedFrom) {
 
     shared ||= point;
 
-    const cls = [selected?.oid === c.oid && selected?.repo === line.name ? "sel" : "", shared ? "shared" : "", point ? "point" : ""].join(" ");
+    const pressed = selected?.oid === c.oid && selected?.repo === line.name;
+    const key = `${line.name}:${c.oid}`;
 
-    return `<li class="${cls}" data-repo="${esc(line.name)}" data-oid="${c.oid}"><span class="oid mono">${short(c.oid)}</span><span>${esc(c.message)} <span class="muted">· ${esc(c.author)}</span></span><span class="muted mono">${clock(c.time)}</span></li>`;
+    return `<li class="${shared ? "shared" : ""} ${point ? "point" : ""}"><button class="commit" data-key="${esc(key)}" data-repo="${esc(line.name)}" data-oid="${c.oid}" aria-pressed="${pressed}"><span class="oid mono">${short(c.oid)}</span><span>${esc(c.message)} <span class="muted">· ${esc(c.author)}</span></span><span class="muted mono">${clock(c.time)}</span></button></li>`;
   }).join("");
+}
+
+function copyable(id, url) {
+  return `<div class="clone"><code id="${esc(id)}">${esc(url)}</code><button class="ghost" data-key="copy-${esc(id)}" data-copy="${esc(id)}">Copy</button></div>`;
 }
 
 function render() {
@@ -168,10 +198,10 @@ function render() {
 
   $("sessionName").textContent = s.name;
   $("sessionUrl").textContent = s.cloneUrl;
-  $("forkBtn").disabled = forked || s.commits.length === 0;
+  $("forkBtn").disabled = busy || forked || s.commits.length === 0;
   $("sessionStatus").className = `status${s.working ? " working" : ""}${s.error ? " error" : ""}`;
-  $("sessionStatus").innerHTML = forked ? "<span class=\"dot\"></span>paused while forked: keep one fork to go on" : status(s);
-  $("sessionTimeline").innerHTML = timeline(s, null);
+  setHtml($("sessionStatus"), forked ? "<span class=\"dot\"></span>paused while forked: keep one fork to go on" : status(s));
+  setHtml($("sessionTimeline"), timeline(s, null));
   $("forked").hidden = !forked;
   $("sessionCol").hidden = forked;
   $("mainGrid").classList.toggle("one", forked);
@@ -179,19 +209,37 @@ function render() {
   if (forked) {
     const f0 = state.forks[0].fork;
 
-    $("forkNote").innerHTML = `Forked <span class="mono">${esc(f0.from)}</span> at <span class="mono">${short(f0.at)}</span> into three actors. Each agent goes on from the same commit with its own plan; grey commits below the dashed line are the history they share, with the same ids.`;
-    $("forkCols").innerHTML = state.forks.map((f) => `<section>
+    setHtml($("forkNote"), `Forked <span class="mono">${esc(f0.from)}</span> at <span class="mono">${short(f0.at)}</span> into three actors. Each agent goes on from the same commit with its own plan; the dimmer commits below the dashed line are the history they share, with the same ids.`);
+    setHtml($("forkCols"), state.forks.map((f) => `<section>
       <h2 class="mono" style="text-transform:none">${esc(f.name)}</h2>
-      <div class="meta">${f.fork.mode === "fork" ? "actor fork" : "copy"} in ${f.fork.forkMs} ms (${f.fork.callMs} ms for the whole call)</div>
-      <div class="clone"><code id="url-${esc(f.name)}">${esc(f.cloneUrl)}</code><button class="ghost" data-copy="url-${esc(f.name)}">Copy</button></div>
+      <div class="meta">${f.fork.mode === "fork" ? "copy-on-write actor fork" : "full copy (past the fork depth limit)"} in ${f.fork.forkMs} ms (${f.fork.callMs} ms for the whole call)</div>
+      ${copyable(`url-${f.name}`, f.cloneUrl)}
       <div class="status${f.working ? " working" : ""}${f.error ? " error" : ""}">${status(f)}</div>
-      <button data-keep="${esc(f.name)}">Keep this one</button>
+      <button data-key="keep-${esc(f.name)}" data-keep="${esc(f.name)}"${busy ? " disabled" : ""}>Keep this one</button>
       <ol class="timeline" style="margin-top:10px">${timeline(f, f.fork.at)}</ol>
-    </section>`).join("");
+    </section>`).join(""));
   }
 
-  $("branches").innerHTML = state.branches.map((b) => `<tr><td class="nowrap mono">${esc(b.name)}</td><td class="mono muted">${short(b.oid)}</td></tr>`).join("");
-  $("repos").innerHTML = state.repositories.map((r) => `<tr><td class="nowrap mono">${esc(r.name)}</td><td class="nowrap muted">${r.role}</td><td class="fill"><div class="clone"><code id="repo-${esc(r.name)}">${esc(r.cloneUrl)}</code><button class="ghost" data-copy="repo-${esc(r.name)}">Copy</button></div></td></tr>`).join("");
+  setHtml($("branches"), state.branches.map((b) => `<tr><td class="nowrap mono">${esc(b.name)}</td><td class="mono muted">${short(b.oid)}</td></tr>`).join(""));
+  setHtml($("repos"), state.repositories.map((r) => `<tr><td class="nowrap mono">${esc(r.name)}</td><td class="nowrap muted">${r.role}</td><td class="fill">${copyable(`repo-${r.name}`, r.cloneUrl)}</td></tr>`).join(""));
+  renderViewer();
+}
+
+function renderViewer() {
+  const c = selected?.commit;
+
+  $("viewerEmpty").hidden = Boolean(c);
+  $("viewerBody").hidden = !c;
+
+  if (!c) return;
+
+  const inSession = selected.repo === state.session.name && state.forks.length === 0;
+  const newest = state.session.commits[0]?.oid === c.oid;
+  const where = inSession ? (newest ? " · the session's newest commit" : "") : " · not the session's repository: view only";
+
+  $("vMeta").innerHTML = `<span class="mono">${short(c.oid)}</span> in <span class="mono">${esc(selected.repo)}</span> · ${c.files.length} files · ${c.parent ? `changes from <span class="mono">${short(c.parent)}</span>` : "the first commit"}${esc(where)}`;
+  $("continueBtn").hidden = !inSession || newest;
+  $("continueBtn").disabled = busy;
 }
 
 function diffLines(a, b) {
@@ -220,17 +268,13 @@ async function show(repo, oid) {
 
   const c = await api("GET", `/api/commit?repo=${encodeURIComponent(repo)}&oid=${oid}`);
 
-  if (selected?.oid !== oid) return;
+  if (selected?.oid !== oid || selected?.repo !== repo) return;
 
   selected.commit = c;
-  $("viewerEmpty").hidden = true;
-  $("viewerBody").hidden = false;
   $("vMessage").textContent = c.message;
-  $("vMeta").innerHTML = `<span class="mono">${short(c.oid)}</span> in <span class="mono">${esc(repo)}</span> · ${c.files.length} files · ${c.parent ? `changes from <span class="mono">${short(c.parent)}</span>` : "the first commit"}`;
-  $("continueBtn").hidden = repo !== state.session.name || state.forks.length > 0;
-  $("continueBtn").disabled = state.session.commits[0]?.oid === oid;
   $("vChanges").innerHTML = c.changes.map((ch) => `<div class="file"><div><span class="mono">${esc(ch.path)}</span> <span class="muted">${ch.status}</span></div><pre class="mono">${diffLines(ch.before, ch.after)}</pre></div>`).join("") || "<p class=\"muted\">No changes.</p>";
   openFile = c.files.some((f) => f.path === openFile) ? openFile : c.files[0]?.path ?? null;
+  renderViewer();
   showTab();
 }
 
@@ -239,27 +283,30 @@ function showTab() {
 
   $("tabChanges").className = tab === "changes" ? "" : "ghost";
   $("tabFiles").className = tab === "files" ? "" : "ghost";
+  $("tabChanges").setAttribute("aria-pressed", tab === "changes");
+  $("tabFiles").setAttribute("aria-pressed", tab === "files");
   $("vChanges").hidden = tab !== "changes";
   $("vFiles").hidden = tab !== "files";
 
   if (!c) return;
 
-  $("vFileList").innerHTML = c.files.map((f) => `<a class="mono${f.path === openFile ? " on" : ""}" data-file="${esc(f.path)}">${esc(f.path)}</a>`).join("");
+  setHtml($("vFileList"), c.files.map((f) => `<button class="mono" data-key="file-${esc(f.path)}" data-file="${esc(f.path)}" aria-pressed="${f.path === openFile}">${esc(f.path)}</button>`).join(""));
 
   const f = c.files.find((f) => f.path === openFile);
 
   $("vFile").innerHTML = f ? `<div class="file"><div class="mono">${esc(f.path)}</div><pre class="mono">${f.text.replace(/\n$/, "").split("\n").map((l) => `<span>${esc(l)}</span>`).join("")}</pre></div>` : "";
 }
 
-async function act(fn) {
-  document.querySelectorAll("button").forEach((b) => b.disabled = true);
+async function act(path) {
+  busy = true;
+  render();
 
   try {
-    await fn();
+    notice((await api("POST", `${path}${path.includes("?") ? "&" : "?"}version=${state.version}`)).message, true);
   } catch (e) {
-    toast(e.message);
+    notice(`${e.message}. The page has been refreshed.`, false);
   } finally {
-    document.querySelectorAll("button").forEach((b) => b.disabled = false);
+    busy = false;
     await poll();
 
     if (selected) await show(selected.repo, selected.oid).catch(() => undefined);
@@ -267,26 +314,22 @@ async function act(fn) {
 }
 
 document.addEventListener("click", (e) => {
-  const li = e.target.closest("li[data-oid]");
+  const commit = e.target.closest("button[data-oid]");
   const copy = e.target.closest("[data-copy]");
   const keep = e.target.closest("[data-keep]");
   const file = e.target.closest("[data-file]");
 
-  if (li) show(li.dataset.repo, li.dataset.oid).catch((err) => toast(err.message));
+  if (commit) show(commit.dataset.repo, commit.dataset.oid).catch((err) => notice(err.message, false));
 
   if (copy) navigator.clipboard.writeText($(copy.dataset.copy).textContent).then(() => toast("Copied"));
 
-  if (keep) act(async () => { await api("POST", `/api/keep?name=${encodeURIComponent(keep.dataset.keep)}`); toast(`${keep.dataset.keep} is now the session`); });
+  if (keep) act(`/api/keep?name=${encodeURIComponent(keep.dataset.keep)}`);
 
   if (file) { openFile = file.dataset.file; showTab(); }
 });
 
-$("forkBtn").onclick = () => act(async () => { await api("POST", "/api/fork"); });
-$("continueBtn").onclick = () => act(async () => {
-  const { saved } = await api("POST", `/api/continue?oid=${selected.oid}`);
-
-  toast(`The old line is kept as branch ${saved}; the agent goes on from ${short(selected.oid)}`);
-});
+$("forkBtn").onclick = () => act("/api/fork");
+$("continueBtn").onclick = () => act(`/api/continue?repo=${encodeURIComponent(selected.repo)}&oid=${selected.oid}`);
 $("tabChanges").onclick = () => { tab = "changes"; showTab(); };
 $("tabFiles").onclick = () => { tab = "files"; showTab(); };
 
