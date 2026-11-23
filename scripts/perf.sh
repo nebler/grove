@@ -21,6 +21,7 @@ SERVERS=${SERVERS:-git grove}
 RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-5}; SLEEP_RUNS=${SLEEP_RUNS:-3}; CONC=${CONC:-10}; CONC_RUNS=${CONC_RUNS:-3}; IDLE=${IDLE:-45}
 OUT=${PERF_OUT:-/tmp/grove-perf-$(date +%Y%m%d-%H%M%S)-$$}
 IMAGE=localhost/grove-perf-git
+CHECK=()
 SAMPLED="100 ms samples of the cgroup's anon memory"
 
 if [ "$C" = grove ] && [ "${PERF_ON_MAIN:-0}" != 1 ]; then
@@ -73,8 +74,11 @@ timed() {
   local s=$1 m=$2 i=$3 t c0 rc; shift 3
   c0=$(cpu_ms "$(container "$s")"); t=$(now)
   limited "$@" >> "$OUT/client.log" 2>&1; rc=$?
-  if [ $rc -ne 0 ]; then rec "$s" "$m failed" "$i" "$rc" exit; return $rc; fi
-  rec "$s" "$m" "$i" "$(ms_since "$t")" ms
+  t=$(ms_since "$t")
+  if [ $rc -ne 0 ]; then CHECK=(); rec "$s" "$m failed" "$i" "$rc" exit; return $rc; fi
+  if [ ${#CHECK[@]} -gt 0 ] && ! "${CHECK[@]}"; then CHECK=(); rec "$s" "$m, which did not do its work, failed" "$i" 1 exit; return 1; fi
+  CHECK=()
+  rec "$s" "$m" "$i" "$t" ms
   rec "$s" "$m, server cpu" "$i" $(( $(cpu_ms "$(container "$s")") - c0 )) ms
 }
 
@@ -127,10 +131,15 @@ measure_server() {
 
   if limited git clone -q "$URL" "$W/work" >> "$OUT/client.log" 2>&1 && limited git clone -q "$URL" "$W/fetcher" >> "$OUT/client.log" 2>&1; then
     for i in $(seq 1 "$RUNS"); do
-      (cd "$W/work" && echo "perf $i $(now)" >> perf.txt && git add perf.txt && git commit -qm "perf $i")
-      timed "$s" "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
-      timed "$s" "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin
-      [ "$s" = grove ] && rec grove "fetch: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms
+      local new
+      if new=$(small_commit "$W/work" "$i"); then
+        CHECK=(tracks "$W/work" "$new"); timed "$s" "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
+        CHECK=(tracks "$W/fetcher" "$new")
+        timed "$s" "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin &&
+          { [ "$s" != grove ] || rec grove "fetch: planning the pack (log)" "$i" "$(logline "fetch planned" 60 | logfield ms)" ms; }
+      else
+        rec "$s" "commit for a small push failed" "$i" 1 exit
+      fi
     done
   else
     rec "$s" "clone for the small pushes failed" 1 1 exit

@@ -62,8 +62,12 @@ if [ "$MODE" = forks ] && ! git -C "${SRC:-/nonexistent}" rev-parse -q --verify 
   exit 2
 fi
 find_cli || exit 1
-if [ "$MODE" = churn ]; then room "${TMPDIR:-/tmp}" $((K * 10 + 50)) $((N / 2 + 200)) 1500 1024 || exit 1
-else room "${TMPDIR:-/tmp}" 200 $((FORKS / 2 + 300)) 1500 1024 || exit 1; fi
+if [ "$MODE" = churn ]; then room "${TMPDIR:-/tmp}" $((K * 2)) $((N * SESSION_KIB / 1024 + 1)) "$PEAK_SESSIONS" "$K" || exit 1
+else
+  SRC_SIZES=$(sizes "$SRC" "$BRANCH" 10 10)
+  room "${TMPDIR:-/tmp}" $((2 * $(clone_mib "${SRC_SIZES% *}" "${SRC_SIZES#* }"))) $(( $(pushed_mib "${SRC_SIZES% *}") + FORKS * FORK_KIB / 1024 + 1 )) \
+    "$PEAK_SESSIONS" $((FORK_AT_ONCE * ${SRC_SIZES% *})) || exit 1
+fi
 fresh_dir "$OUT" || exit 2
 start_work
 NS=$MODE-$RUN_ID

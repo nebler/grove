@@ -21,7 +21,7 @@ for round in $ROUNDS; do
   [ "${round%:*}" -le "$most" ] || most=${round%:*}
 done
 find_cli || exit 1
-room "${TMPDIR:-/tmp}" 50 $((most / 2 + 200)) 1500 1024 || exit 1
+room "${TMPDIR:-/tmp}" 1 $((most * MANY_KIB / 1024 + 1)) "$PEAK_SESSIONS" 0 || exit 1
 start_work
 failed=0
 

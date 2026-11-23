@@ -31,7 +31,7 @@ last=0
 for v in $STEPS $LOADS; do is_count "$v" || { echo "STEPS and LOADS are lists of counts of at least 1" >&2; exit 2; }; done
 for v in $STEPS; do [ "$v" -gt "$last" ] || { echo "STEPS must grow" >&2; exit 2; }; last=$v; done
 find_cli || exit 1
-room "${TMPDIR:-/tmp}" 100 $((last + 500)) 2000 1536 || exit 1
+room "${TMPDIR:-/tmp}" 16 $((last * MANY_KIB / 1024 + 1)) "$PEAK_MANY" 50 || exit 1
 fresh_dir "$OUT" || exit 2
 start_work
 NS=many-$RUN_ID

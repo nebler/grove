@@ -34,6 +34,7 @@ whole MAX_OPS || exit 2
 API=https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT:-}/artifacts/namespaces
 
 DRY=1; OPS=0; LIVE=; URL=; W=
+CHECK=()
 rec() {
   [ "$DRY" = 0 ] || return 0
   printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-9s %-28s run %-2s %s %s\n' "$@"
@@ -82,8 +83,9 @@ mk() {
   URL=$(echo "$out" | field remote)
   [ -z "$URL" ] || LIVE="$LIVE $1"
   [ "$ok" = 0 ] && [ -n "$URL" ] || { echo "create $1 failed: $(echo "$out" | hidden)" >&2; return 1; }
-  token=$(cf POST "/$NS/tokens" --data "{\"repo\":\"$1\",\"scope\":\"write\",\"ttl\":7200}" | field plaintext)
-  [ -n "$token" ] || { echo "no token for $1" >&2; return 1; }
+  out=$(cf POST "/$NS/tokens" --data "{\"repo\":\"$1\",\"scope\":\"write\",\"ttl\":7200}"); ok=$?
+  token=$(echo "$out" | field plaintext)
+  [ "$ok" = 0 ] && [ -n "$token" ] || { echo "no token for $1: $(echo "$out" | hidden)" >&2; return 1; }
   as_repo_token "$token"
 }
 rmrepo() {
@@ -98,7 +100,9 @@ timed() {
   local m=$1 i=$2 t rc; shift 2
   t=$(now)
   git_op "$@"; rc=$?
-  if [ $rc -ne 0 ]; then rec artifacts "$m failed" "$i" "$rc" exit; return $rc; fi
+  if [ $rc -ne 0 ]; then CHECK=(); rec artifacts "$m failed" "$i" "$rc" exit; return $rc; fi
+  if [ "$DRY" = 0 ] && [ ${#CHECK[@]} -gt 0 ] && ! "${CHECK[@]}"; then CHECK=(); rec artifacts "$m, which did not do its work, failed" "$i" 1 exit; return 1; fi
+  CHECK=()
   rec artifacts "$m" "$i" "$(ms_since "$t")" ms
 }
 network() {
@@ -146,7 +150,7 @@ at_once() {
 }
 
 measure() {
-  local i name main='' mainurl='' maintoken=''
+  local i name new main='' mainurl='' maintoken=''
   for i in $(seq 1 "$BIG_RUNS"); do
     name=express-$i-$RANDOM
     mk "$name" || { rec artifacts "create failed" "$i" 1 exit; continue; }
@@ -160,9 +164,13 @@ measure() {
   clones
   if git_op git clone -q "$URL" "$W/work" && git_op git clone -q "$URL" "$W/fetcher"; then
     for i in $(seq 1 "$RUNS"); do
-      [ "$DRY" = 1 ] || (cd "$W/work" && echo "perf $i $(now)" >> perf.txt && git add perf.txt && git commit -qm "perf $i")
-      timed "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
-      timed "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin
+      new=dry
+      if [ "$DRY" = 1 ] || new=$(small_commit "$W/work" "$i"); then
+        CHECK=(tracks "$W/work" "$new"); timed "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
+        CHECK=(tracks "$W/fetcher" "$new"); timed "fetch, one new commit" "$i" git -C "$W/fetcher" fetch -q origin
+      else
+        rec artifacts "commit for a small push failed" "$i" 1 exit
+      fi
     done
   else
     rec artifacts "clone for the small pushes failed" 1 1 exit

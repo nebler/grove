@@ -14,7 +14,8 @@ help() {
   echo "              grove must have been started with the test limits docs/benchmarks.md gives"
   echo "  --plan      print what would be created, needed and how long it takes, check, and stop"
   echo "  clean       remove the plain git container and image, whatever made them (scripts/perf.sh clean)"
-  echo "each part makes and removes only its own namespaces, repositories and plain git container; the run exits 1 if any part failed or a figure is missing"
+  echo "each part makes its own namespace and plain git container and removes only the repositories and container it made; the empty namespaces stay;"
+  echo "the run exits 1 if any part failed or a figure is missing"
   echo "env: GROVE_CONTAINER=grove-qs GROVE_PORT=8787 GIT_CONTAINER=grove-perf-git BENCH_OUT=~/grove-bench-<date> (must be new or empty)"
   echo "     EXPRESS_REPO, WORKERD_REPO: repositories to push as they are; else BENCH_SOURCES/express.git and workerd.git, used as they are if there,"
   echo "     cloned there if not (BENCH_SOURCES unset: a temporary directory, removed)"
@@ -86,40 +87,46 @@ source_of() {
 }
 EXPRESS_SRC=$(source_of "${EXPRESS_REPO:-}" express)
 WORKERD_SRC=$(source_of "${WORKERD_REPO:-}" workerd)
+EXPRESS_SIZES=$(sizes "$EXPRESS_SRC" "$EXPRESS_BRANCH" 10 10); EXPRESS_PACK=${EXPRESS_SIZES% *}; EXPRESS_TREE=${EXPRESS_SIZES#* }
+WORKERD_SIZES=$(sizes "$WORKERD_SRC" "$WORKERD_BRANCH" 94 94); WORKERD_PACK=${WORKERD_SIZES% *}; WORKERD_TREE=${WORKERD_SIZES#* }
 to_fetch=0
-{ [ -n "$EXPRESS_SRC" ] && [ -d "$EXPRESS_SRC" ]; } || to_fetch=$((to_fetch + 50))
-has cloudflare && { { [ -n "$WORKERD_SRC" ] && [ -d "$WORKERD_SRC" ]; } || to_fetch=$((to_fetch + 400)); }
+{ [ -n "$EXPRESS_SRC" ] && [ -d "$EXPRESS_SRC" ]; } || to_fetch=$((to_fetch + EXPRESS_PACK))
+has cloudflare && { { [ -n "$WORKERD_SRC" ] && [ -d "$WORKERD_SRC" ]; } || to_fetch=$((to_fetch + WORKERD_PACK)); }
 
-need_here=0; need_grove=0; need_mem=0; need_own=0; minutes=0
+need_here=0; need_grove=0; need_peak=0; need_extra=0; minutes=0
 plan_part() {
-  local here=$1 grove=$2 mem=$3 own=$4 s=$5
-  need_here=$((need_here + here)); need_grove=$((need_grove + grove)); minutes=$((minutes + (s + 59) / 60))
-  [ "$mem" -le "$need_mem" ] || need_mem=$mem
-  [ "$own" -le "$need_own" ] || need_own=$own
+  local here=$1 grove=$2 peak=$3 extra=$4 s=$5
+  need_grove=$((need_grove + grove)); minutes=$((minutes + (s + 59) / 60))
+  [ "$here" -le "$need_here" ] || need_here=$here
+  [ "$peak" -le "$need_peak" ] || need_peak=$peak
+  [ "$extra" -le "$need_extra" ] || need_extra=$extra
 }
-has git && plan_part $(( (CONC + 3) * 30 )) $(( BIG_RUNS * 150 + 200 )) 2500 1536 \
-  $(( 2 * (BIG_RUNS * 12 + RUNS * 4 + CONC_RUNS * 8) + SLEEP_RUNS * (PERF_IDLE + 2) + 60 ))
-has sessions && plan_part $(( AT_ONCE * 10 + 50 )) $(( SESSIONS / 2 + 200 )) 1500 1024 $(( SESSIONS * COMMITS * 35 / 100 / AT_ONCE + SESS_IDLE + 60 ))
-has forks && plan_part 200 $(( FORKS / 2 + 300 )) 1500 1024 $(( FORKS / 20 + FORK_WRITES / FORK_AT_ONCE + 60 ))
-has cloudflare && plan_part $(( (CF_CONC + 3) * 600 )) $(( CF_BIG_RUNS * 600 + 500 )) 4500 3072 \
+has git && plan_part $(( CONC * $(clone_mib "$EXPRESS_PACK" "$EXPRESS_TREE") )) $(( BIG_RUNS * $(pushed_mib "$EXPRESS_PACK") )) \
+  "$PEAK_EXPRESS" $(( PEAK_PLAIN_GIT + CONC * EXPRESS_PACK )) $(( 2 * (BIG_RUNS * 12 + RUNS * 4 + CONC_RUNS * 8) + SLEEP_RUNS * (PERF_IDLE + 2) + 60 ))
+has sessions && plan_part $(( AT_ONCE * 2 )) $(( SESSIONS * SESSION_KIB / 1024 + 1 )) "$PEAK_SESSIONS" "$AT_ONCE" \
+  $(( SESSIONS * COMMITS * 35 / 100 / AT_ONCE + SESS_IDLE + 60 ))
+has forks && plan_part $(( 2 * $(clone_mib "$EXPRESS_PACK" "$EXPRESS_TREE") )) $(( $(pushed_mib "$EXPRESS_PACK") + FORKS * FORK_KIB / 1024 + 1 )) \
+  "$PEAK_SESSIONS" $(( FORK_AT_ONCE * EXPRESS_PACK )) $(( FORKS / 20 + FORK_WRITES / FORK_AT_ONCE + 60 ))
+has cloudflare && plan_part $(( (CF_CONC > 2 ? CF_CONC : 2) * $(clone_mib "$WORKERD_PACK" "$WORKERD_TREE") )) $(( CF_BIG_RUNS * $(pushed_mib "$WORKERD_PACK") )) \
+  "$PEAK_WORKERD" $(( PEAK_PLAIN_GIT + CF_CONC * WORKERD_PACK )) \
   $(( 2 * (CF_BIG_RUNS * 45 + CF_RUNS * 25 + CF_CONC_RUNS * 40) + CF_SLEEP_RUNS * (PERF_IDLE + 10) + 120 ))
+need_here=$((need_here + to_fetch))
 
 limits_line=$("$CLI" logs "$C" 2>&1 | grep '^grove: test limits in effect:' | tail -1)
 limit_of() { echo "$limits_line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 at_least() { local v; v=$(limit_of "$1"); is_count "$v" && [ "$v" -ge "$2" ]; }
 echo "parts:$PARTS"
 echo "it creates, and removes when each part ends, whether it succeeds or not:"
-echo "  namespaces perf-<id>, sessions-<id> and forks-<id> on grove ($C), and the repositories in them"
+echo "  repositories in namespaces perf-<id>, churn-<id> and forks-<id> on grove ($C); the namespaces stay, empty"
 { has git || has cloudflare; } && echo "  a plain git server: container $GC, and image $IMAGE if it is not there already ($CLI)"
 echo "  work trees under ${TMPDIR:-/tmp}"
 [ "$to_fetch" = 0 ] || echo "  clones of the sources it lacks, in ${BENCH_SOURCES:-a temporary directory, removed}"
 echo "  $OUT, the results, kept"
-echo "it needs about: $need_here MiB of disk here and in ${TMPDIR:-/tmp}, $need_grove MiB beside grove's data, $need_mem MiB of memory on grove's machine,"
-echo "  $need_own MiB left in grove's container$( [ "$to_fetch" = 0 ] || echo ", $to_fetch MiB for the sources")"
+echo "it needs, from the sizes of the sources and the peaks measured before (docs/benchmarks.md): $need_here MiB of disk here, $need_grove MiB beside grove's data,"
+echo "  grove's container allowed $need_peak MiB, and the machine that much less what the container holds now, plus $need_extra MiB$( [ "$to_fetch" = 0 ] || echo "; $to_fetch MiB of that disk is for the sources")"
 echo "it takes: about $minutes minutes on a 4-vCPU server like docs/benchmarks.md's$( [ "$to_fetch" = 0 ] || echo ", plus fetching the sources"); longer on a laptop"
 problems=
-room "$(dirname "$OUT")" "$need_here" "$need_grove" "$need_mem" "$need_own" 2>"${TMPDIR:-/tmp}/grove-bench-room.$$" || problems="$problems\n$(cat "${TMPDIR:-/tmp}/grove-bench-room.$$")"
-rm -f "${TMPDIR:-/tmp}/grove-bench-room.$$"
+short=$(room "$(dirname "$OUT")" "$need_here" "$need_grove" "$need_peak" "$need_extra" 2>&1) || problems="$problems\n$short"
 if [ "$to_fetch" != 0 ] && [ -n "${BENCH_SOURCES:-}" ]; then
   [ "$(here_free "$BENCH_SOURCES")" -ge "$to_fetch" ] || problems="$problems\n  $to_fetch MiB of disk needed in $BENCH_SOURCES"
 fi

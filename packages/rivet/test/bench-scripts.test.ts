@@ -13,29 +13,33 @@ const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const FAKE_CLI = `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_LOG"
 case "$*" in
-  "container inspect grove-qs"|"container inspect grove-perf-git"|"image inspect "*) exit 0 ;;
+  "container inspect grove-perf-git") [ -z "$FAKE_NO_GIT" ]; exit ;;
+  "container inspect "*|"image inspect "*) exit 0 ;;
+  "logs "*) [ -z "$FAKE_LIMITS" ] || echo "grove: test limits in effect: GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592"; exit 0 ;;
   "rm -f "*|"rmi -f "*) [ -z "$FAKE_RM_FAILS" ]; exit ;;
   *" exists") for a; do ns=$last; last=$a; done; if grep -qx "$ns" "$FAKE_STATE.ns" 2>/dev/null; then echo true; else echo false; fi; exit 0 ;;
   *"many.ts create "*|*"many.ts fork "*)
     set -- $(printf '%s' "$*" | sed 's/.*many\\.ts [a-z]* //')
     echo "$1" >> "$FAKE_STATE.ns"
     i=$3
-    while [ "$i" -lt $(($3 + $4)) ]; do echo "$2$i" >> "$FAKE_STATE"; echo "$2$i secret-token-$i 5 -"; i=$((i + 1)); done
-    for n in $FAKE_LOST; do echo "$n" >> "$FAKE_STATE"; done
+    while [ "$i" -lt $(($3 + $4)) ]; do echo "$1 $2$i" >> "$FAKE_STATE"; echo "$2$i secret-token-$i 5 -"; i=$((i + 1)); done
+    for n in $FAKE_LOST; do echo "$1 $n" >> "$FAKE_STATE"; done
     exit 0 ;;
-  *"many.ts list "*) [ -z "$FAKE_DOWN" ] || exit 1; cat "$FAKE_STATE" 2>/dev/null; exit 0 ;;
+  *"many.ts list "*) [ -z "$FAKE_DOWN" ] || exit 1; for a; do ns=$a; done; awk -v ns="$ns" '$1 == ns { print $2 }' "$FAKE_STATE"; exit 0 ;;
   *"many.ts delete "*)
     [ -z "$FAKE_DOWN" ] || exit 1
+    for a; do ns=$prev; prev=$a; done
     failed=0
     while read -r n; do
       echo "deleting $n" >> "$FAKE_LOG"
       if [ "$n" = "$FAKE_REFUSE" ]; then echo "$n - refused"; failed=1; continue; fi
-      grep -vx "$n" "$FAKE_STATE" > "$FAKE_STATE.left"; mv "$FAKE_STATE.left" "$FAKE_STATE"; echo "$n deleted 1 -"
+      grep -vx "$ns $n" "$FAKE_STATE" > "$FAKE_STATE.left"; mv "$FAKE_STATE.left" "$FAKE_STATE"; echo "$n deleted 1 -"
     done
     exit $failed ;;
-  *MemAvailable*) echo 99999; exit 0 ;;
-  *memory.max*) echo max; exit 0 ;;
-  *"df -Pk"*) echo 99999; exit 0 ;;
+  *MemAvailable*) echo "\${FAKE_MEM_AVAILABLE:-99999}"; exit 0 ;;
+  *memory.max*) echo "\${FAKE_MEM_MAX:-max}"; exit 0 ;;
+  *memory.stat*) echo "\${FAKE_ANON-100}"; exit 0 ;;
+  *"df -Pk"*) echo "\${FAKE_DISK:-999999 999999}"; exit 0 ;;
 esac
 exit 1
 `;
@@ -98,7 +102,17 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     const lines = (file: string) => readFileSync(file, "utf8").split("\n").filter((l) => l !== "");
 
-    return { status, stdout, stderr, calls: lines(log), left: lines(state) };
+    return { status, stdout, stderr, calls: lines(log), left: lines(state).map((l) => l.split(" ")[1] ?? l) };
+  };
+
+  const fakeDf = (totalMib: number, freeMib: number) => {
+    const bin = join(dir, `df-${totalMib}-${freeMib}`);
+
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "df"), `#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "fake ${totalMib * 1024} 0 ${freeMib * 1024} 50% /"\n`);
+    chmodSync(join(bin, "df"), 0o755);
+
+    return `${bin}:${process.env.PATH ?? ""}`;
   };
 
   const removals = (calls: string[]) => calls.filter((c) => /^(rm|rmi|container rm|image rm)\b/.test(c));
@@ -154,11 +168,56 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
   it("sessions.sh run to its end reports an empty memory sample as a missing figure and exits 1", async () => {
     const out = join(dir, "sess-full");
-    const { status, left } = await run("sessions.sh", ["churn"], { SESSIONS: "1", COMMITS: "1", IDLE: "0", SESS_OUT: out });
+    const { status, left } = await run("sessions.sh", ["churn"], { SESSIONS: "1", COMMITS: "1", IDLE: "0", SESS_OUT: out, FAKE_ANON: "" });
 
     assert.equal(status, 1);
     assert.match(readFileSync(join(out, "status.txt"), "utf8"), /^missing: container anon peak \(100 ms samples\)$/m);
     assert.deepEqual(left, []);
+  });
+
+  it("the documented server run passes its room check on an 8 GB server with 5 GB available and 7 GB of disk free, and is refused with too little", async () => {
+    const server = {
+      GROVE_CONTAINER: "grove-perf", EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master", FAKE_NO_GIT: "1", FAKE_LIMITS: "1",
+      FAKE_MEM_AVAILABLE: "5000", FAKE_MEM_MAX: "3072", FAKE_ANON: "400", FAKE_DISK: "76000 7000", PATH: fakeDf(76000, 7000),
+    };
+
+    const fits = await run("bench.sh", ["--plan"], server);
+
+    assert.equal(fits.status, 0, fits.stderr);
+    assert.match(fits.stdout, /checks passed; nothing was created/);
+
+    for (const [short, why] of [
+      [{ FAKE_MEM_AVAILABLE: "600" }, /MiB of memory needed on grove's machine, 600 available/],
+      [{ FAKE_MEM_MAX: "900" }, /MiB of memory needed in grove's container at its peak, its limit is 900/],
+      [{ FAKE_DISK: "76000 5", PATH: fakeDf(76000, 5) }, /MiB of disk needed on the one filesystem here and beside grove's data, 5 free/],
+    ] as const) {
+      const refused = await run("bench.sh", ["--plan"], { ...server, ...short });
+
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, why);
+    }
+  });
+
+  it("bench-server.sh --plan runs bench.sh's checks over one ssh from this checkout, and syncs, writes and restarts nothing", async () => {
+    const fakes = join(dir, "plan-fakes");
+
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "ssh"), `#!/bin/sh\nprintf '%s\\n' "ssh $*" >> "$FAKE_LOG"\ncat > "$FAKE_LOG.stdin"\n`);
+    writeFileSync(join(fakes, "rsync"), `#!/bin/sh\nprintf '%s\\n' "rsync $*" >> "$FAKE_LOG"\n`);
+    chmodSync(join(fakes, "ssh"), 0o755);
+    chmodSync(join(fakes, "rsync"), 0o755);
+
+    const { status, calls } = await run("bench-server.sh", ["--plan"], {
+      PATH: `${fakes}:${process.env.PATH ?? ""}`, GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: "/root/grove-perf", GROVE_PORT: "8793",
+    });
+
+    const sent = readFileSync(`${join(dir, `log-${runs}`)}.stdin`, "utf8");
+
+    assert.equal(status, 0);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 bash -s -- --plan$/);
+    assert.ok(sent.includes(readFileSync(join(ROOT, "scripts", "bench-lib.sh"), "utf8")));
+    assert.ok(!sent.includes('. "$HERE/bench-lib.sh"'));
   });
 
   it("create-rate.sh counts each round against its own size: every create made, no failure", async () => {
@@ -166,6 +225,14 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     assert.match(stdout, /^failed in all: 0$/m);
     assert.equal(status, 0);
+  });
+
+  it("a delete the server refuses fails a run that otherwise succeeded, and names the repository", async () => {
+    const { status, stderr, left } = await run("create-rate.sh", [], { ROUNDS: "1:1", NAMESPACES: "1", PER_NAMESPACE: "1", PER_AT_ONCE: "1", FAKE_REFUSE: "r0" });
+
+    assert.equal(status, 1);
+    assert.match(stderr, /could not delete 2 repositories this run made: rate-[0-9]+-1-1\/r0 rate-[0-9]+-p1\/r0\n/);
+    assert.deepEqual(left, ["r0", "r0"]);
   });
 
   it("a container whose removal fails fails the run and is named", () => {
@@ -219,7 +286,6 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     const unnamed = await run("dev.sh", ["sh", "true"], { PATH: path, GROVE_HOST: "u@h" });
     const partly = await run("bench-server.sh", [], { ...named, GROVE_DIR: "" });
     const main = await run("bench-server.sh", [], { ...named, GROVE_CONTAINER: "grove", GROVE_DIR: "/root/grove" });
-    const full = await run("bench-server.sh", ["--plan"], named);
 
     assert.equal(unnamed.status, 2);
     assert.match(unnamed.stderr, /dev\.sh sh syncs with --delete into GROVE_DIR: name it/);
@@ -229,9 +295,6 @@ describe("benchmark scripts own what they remove and report what failed", () => 
     assert.equal(main.status, 2);
     assert.match(main.stderr, /the main instance/);
     assert.deepEqual(main.calls, []);
-    assert.equal(full.status, 0);
-    assert.deepEqual(full.calls.map((c) => c.split(" ")[0]), ["rsync", "ssh", "ssh"]);
-    assert.match(full.calls[2] ?? "", /cd \/root\/grove-perf && GROVE_CONTAINER=grove-perf GROVE_DIR=\/root\/grove-perf GROVE_PORT=8793 .*scripts\/bench\.sh --plan/);
   });
 
   describe("bench-artifacts.sh", () => {
@@ -253,15 +316,22 @@ case "$(cat "$FAKE_LOG" | tail -1)" in
       broken) echo 'gateway' > "$body"; printf 502 ;;
       *) echo '{"success":true,"result":{}}' > "$body"; printf 200 ;;
     esac ;;
-  *"/tokens"*) echo '{"success":true,"result":{"plaintext":"repo-secret"}}' > "$body"; printf 200 ;;
+  *"/tokens"*)
+    if [ -n "$FAKE_TOKEN_REFUSED" ]; then echo '{"success":false,"result":{"plaintext":"repo-secret"}}' > "$body"; printf 403
+    else echo '{"success":true,"result":{"plaintext":"repo-secret"}}' > "$body"; printf 200; fi ;;
   *) echo '{"success":true,"result":{"remote":"https://art.invalid/r.git"}}' > "$body"; printf 200 ;;
 esac
 `);
       writeFileSync(join(fakes(), "git"), `#!/bin/sh
 case "$*" in
+  commit*|*" commit "*) [ -z "$FAKE_COMMIT_FAILS" ] || exit 1 ;;
   *art.invalid*|*" origin"*|*"origin HEAD"*)
     printf '%s\\n' "git $*" >> "$FAKE_LOG"
-    case "$1" in clone) for last; do :; done; ${real} init -q "$last" ;; esac
+    case "$*" in
+      clone*) for last; do :; done; ${real} init -q "$last" ;;
+      *" push -q origin HEAD:main") ${real} -C "$2" update-ref refs/remotes/origin/main HEAD; echo "$2" > "$FAKE_LOG.pushed" ;;
+      *" fetch -q origin") ${real} -C "$2" fetch -q "$(cat "$FAKE_LOG.pushed")" HEAD:refs/remotes/origin/main ;;
+    esac
     exit 0 ;;
 esac
 exec ${real} "$@"
@@ -285,6 +355,23 @@ exec ${real} "$@"
       assert.match(notes, /operations counted, the deletes reserved for every repository made included: 87/);
       assert.deepEqual(calls.filter((c) => c.includes("secret")), []);
       assert.equal((await run("bench-artifacts.sh", [], env("art-out-2", { MAX_OPS: "86" }))).calls.length, 0);
+    });
+
+    it("a token call the API refuses fails the run, and nothing is pushed with that token", async () => {
+      const { status, calls } = await run("bench-artifacts.sh", [], env("art-token", { FAKE_TOKEN_REFUSED: "1" }));
+
+      assert.equal(status, 1);
+      assert.deepEqual(calls.filter((c) => c.startsWith("git")), []);
+      assert.match(readFileSync(join(dir, "art-token", "status.txt"), "utf8"), /^failed: create failed, run 1$/m);
+    });
+
+    it("a setup commit that fails records no small push or fetch timing, only failures", async () => {
+      const { status } = await run("bench-artifacts.sh", [], env("art-commit", { FAKE_COMMIT_FAILS: "1" }));
+      const runs = readFileSync(join(dir, "art-commit", "runs.tsv"), "utf8");
+
+      assert.equal(status, 1);
+      assert.doesNotMatch(runs, /\t(push, one small commit|fetch, one new commit)\t/);
+      assert.match(runs, /\tcommit for a small push failed\t1\t/);
     });
 
     it("a delete the API refuses or answers with an HTTP error fails the run, and each repository left is listed with the command to delete it", async () => {
