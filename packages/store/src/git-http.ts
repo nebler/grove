@@ -1,9 +1,9 @@
-import { MAX_PKT_LINE_PAYLOAD_BYTES, NEGOTIATION_BYTES, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
+import { MAX_PKT_LINE_PAYLOAD_BYTES, NEGOTIATION_BYTES, PUSH_BODY_TIMEOUT_MS, PUSH_IDLE_TIMEOUT_MS, SIDEBAND_BATCH_BYTES, STATUS_REASON_CHARS, UPLOAD_ERROR_CHARS } from "./limits.js";
 import { type Release, worstCase } from "./admission.js";
-import { InputError, LimitError } from "./errors.js";
-import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
-import { type BodyDeadline, BodyTimeoutError, discardBody, readBody } from "./http-body.js";
-import { type Meter, fetchMeter, pushMeter } from "./meter.js";
+import { InputError, LimitError, TooLargeError } from "./errors.js";
+import { type AdvertisedRef, DELIM, FLUSH, type FetchV2, type Push, type PushCommand, advertisement, pkt, readFetchV1, readFetchV2, readPush, sideband } from "./format/requests.js";
+import { type BodyDeadline, BodyTimeoutError, PushBody, discardBody, readBody } from "./http-body.js";
+import { Meter, fetchMeter, pushMeter } from "./meter.js";
 import { type ReceiveResult, refused, tooLargePush } from "./receive.js";
 import type { RefMove } from "./refs.js";
 import type { Repository } from "./repository.js";
@@ -27,7 +27,7 @@ interface GitHttpRepository extends Pick<Repository, "admission" | "limits" | "s
   peelMany(oids: string[], meter: Meter): ReturnType<Repository["peelMany"]>;
   have(haves: string[], meter: Meter): ReturnType<Repository["have"]>;
   send(wants: string[], common: string[], options: SendOptions, meter: Meter, admitted?: Release): Promise<PackStream>;
-  receive(pack: Buffer, moves: RefMove[], meter: Meter): Promise<ReceiveResult>;
+  receive(pack: AsyncIterable<Uint8Array>, moves: RefMove[], meter: Meter): Promise<ReceiveResult>;
 }
 
 function serviceOf(url: URL): { service: Service; advertisement: boolean } | null {
@@ -280,49 +280,112 @@ function streamResponse(before: Buffer, pack: PackStream, framing: Framing): Res
 
 const BUSY_MESSAGE = "server busy, try again";
 
-async function receivePackBody(repo: GitHttpRepository, request: Request, deadline?: BodyDeadline): Promise<GitHttpResult> {
+interface Commands {
+  pushed: Push;
+  tail: Buffer;
+}
+
+const NEEDS_MORE = new Set(["pktline.truncated", "request.unflushed"]);
+
+const needsMore = (e: Error) => e instanceof InputError && "code" in e && NEEDS_MORE.has(String(e.code));
+
+const scratchOf = (meter: Meter) => new Meter({ bytes: meter.left("bytes"), items: meter.left("items"), reach: 0 });
+
+function cutShort(held: Buffer, meter: Meter, maxRefBytes: number): boolean {
+  try {
+    readPush(held, scratchOf(meter), maxRefBytes);
+
+    return false;
+  } catch (e) {
+    return e instanceof Error && needsMore(e);
+  }
+}
+
+async function commandsOf(chunks: AsyncIterator<Uint8Array>, meter: Meter, maxRefBytes: number): Promise<Commands> {
+  let held = Buffer.alloc(0);
+  let tried = 0;
+
+  const parsed = () => {
+    const pushed = readPush(held, meter, maxRefBytes);
+
+    return { pushed, tail: held.subarray(pushed.end) };
+  };
+
+  for (;;) {
+    const next = await chunks.next();
+
+    if (next.done) return parsed();
+
+    held = Buffer.concat([held, next.value]);
+
+    if (held.length < 2 * tried) continue;
+
+    tried = held.length;
+
+    if (!cutShort(held, meter, maxRefBytes)) return parsed();
+  }
+}
+
+async function* restOf(tail: Buffer, chunks: AsyncIterator<Uint8Array>): AsyncGenerator<Uint8Array> {
+  if (tail.length) yield tail;
+
+  for (let next = await chunks.next(); !next.done; next = await chunks.next()) yield next.value;
+}
+
+async function receivePackBody(repo: GitHttpRepository, request: Request, deadline: BodyDeadline): Promise<GitHttpResult> {
   const meter = pushMeter();
-  const { body, tooLarge } = await readBody(request, { maxBytes: repo.limits.maxPushBytes, plainOverflow: "drain", deadline });
-  let pushed;
+  const body = new PushBody(request, repo.limits.maxPushBytes, deadline);
+  const chunks = body.chunks();
 
   try {
-    pushed = readPush(body, meter, repo.limits.maxRefBytes);
-  } catch (e) {
-    const push = e instanceof LimitError ? refused([], e.message, e.message) : tooLarge && e instanceof InputError ? tooLargePush([], repo.limits.maxPushBytes) : undefined;
+    let commands: Commands;
 
-    if (!push) throw e;
+    try {
+      commands = await commandsOf(chunks, meter, repo.limits.maxRefBytes);
+    } catch (e) {
+      const push = e instanceof TooLargeError ? tooLargePush([], e.max) : e instanceof LimitError ? refused([], e.message, e.message) : undefined;
 
-    return { response: report(push, []), push };
+      if (!push) throw e;
+
+      await body.drain(chunks);
+
+      return { response: report(push, []), push };
+    }
+
+    const { pushed, tail } = commands;
+    const moves: RefMove[] = pushed.commands.flatMap((c) => (c.text === null ? [] : [{ name: c.text, expect: c.old, to: c.new }]));
+    const received = await repo.receive(restOf(tail, chunks), moves, meter);
+
+    await body.drain(chunks);
+
+    const push = body.over ? tooLargePush(moves, repo.limits.maxPushBytes) : received;
+
+    return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
+  } finally {
+    await chunks.return(undefined);
+    await body.close();
   }
-
-  const moves: RefMove[] = pushed.commands.flatMap((c) => (c.text === null ? [] : [{ name: c.text, expect: c.old, to: c.new }]));
-  const push = tooLarge ? tooLargePush(moves, repo.limits.maxPushBytes) : await repo.receive(body.subarray(pushed.end), moves, meter);
-
-  return { response: report(push, pushed.commands.filter((c) => c.text === null)), push };
 }
 
 async function receivePack(repo: GitHttpRepository, request: Request): Promise<GitHttpResult> {
   const admission = repo.admission;
-
-  if (!admission) return receivePackBody(repo, request);
-
-  const admit = await admission.enter(worstCase("push", repo.limits), admission.requestWaitMs);
+  const admit = admission ? await admission.enter(worstCase("push", repo.limits), admission.requestWaitMs) : undefined;
 
   if (admit === null) {
-    await discardBody(request, 2 * repo.limits.maxPushBytes, admission.drainMs);
+    await discardBody(request, 2 * repo.limits.maxPushBytes, admission?.drainMs ?? 0);
     const push = refused([], BUSY_MESSAGE, BUSY_MESSAGE);
 
     return { response: report(push, []), push };
   }
 
   try {
-    return await receivePackBody(repo, request, { totalMs: admission.pushBodyMs, idleMs: admission.pushIdleMs });
+    return await receivePackBody(repo, request, { totalMs: admission?.pushBodyMs ?? PUSH_BODY_TIMEOUT_MS, idleMs: admission?.pushIdleMs ?? PUSH_IDLE_TIMEOUT_MS });
   } catch (e) {
     if (e instanceof BodyTimeoutError) return { response: text(e.message, 408) };
 
     throw e;
   } finally {
-    admit();
+    admit?.();
   }
 }
 

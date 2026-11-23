@@ -2,10 +2,11 @@ import { LOCATED_INSERT_ROWS } from "./limits.js";
 import { BodyBytes } from "./body.js";
 import { PushedObjects } from "./connected.js";
 import type { Db } from "./db.js";
-import { LimitError } from "./errors.js";
+import { LimitError, TooLargeError } from "./errors.js";
 import { parseBundle } from "./format/bundle.js";
 import { ingestPack } from "./format/ingest.js";
-import { type NewEntry, newPack, putLocated } from "./packs.js";
+import { BodyTimeoutError } from "./http-body.js";
+import { type NewEntry, PackWriter, putLocated } from "./packs.js";
 import { type RefChange, type RefMove, type RefResult, changesOf, checkMoves, moveRefs } from "./refs.js";
 import type { Hooks, Limits, Log } from "./seams.js";
 
@@ -21,23 +22,17 @@ interface Context {
   limits: Limits;
 }
 
-async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer, pushed: PushedObjects): Promise<void> {
-  if (pack.length === 0) return;
-
+async function storePack(d: Db, { log, hooks, limits }: Context, body: AsyncIterable<Uint8Array>, pushed: PushedObjects): Promise<void> {
   const t = performance.now();
-  let id = 0;
+  const writer = new PackWriter(d);
   let batches = 0;
   let batch: NewEntry[] = [];
-
-  const begin = async () => {
-    id = await newPack(d, pack);
-    pushed.pack = id;
-  };
 
   const flush = async () => {
     if (!batch.length) return;
 
     const rows = batch;
+    const id = await writer.pack();
 
     batch = [];
     await d.transaction((tx) => putLocated(tx, id, rows));
@@ -45,21 +40,41 @@ async function storePack(d: Db, { log, hooks, limits }: Context, pack: Buffer, p
     await hooks.afterObjectBatch?.(rows.length);
   };
 
-  const objectCount = await ingestPack(pack, (oid) => d.publishedObject(oid), async (o, data) => {
-    pushed.add(o.oid, o.type, data);
-    batch.push(o);
+  try {
+    const read = await ingestPack(body, writer, (oid) => d.publishedObject(oid), async (o, data) => {
+      pushed.add(o.oid, o.type, data);
+      batch.push(o);
 
-    if (batch.length >= LOCATED_INSERT_ROWS) await flush();
-  }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter, begin);
+      if (batch.length >= LOCATED_INSERT_ROWS) await flush();
+    }, { maxObjectBytes: limits.maxFileBytes, maxObjects: limits.maxObjects }, d.meter);
 
-  await flush();
-  log.info("push stored", { objects: objectCount, transactions: batches, ms: Math.round(performance.now() - t) });
+    pushed.pack = await writer.end();
+    await flush();
+
+    if (pushed.pack === undefined) return;
+
+    log.info("push stored", { objects: read.objects, transactions: batches, rereads: read.rereads, bases: read.peakBaseBytes, ms: Math.round(performance.now() - t) });
+  } catch (e) {
+    pushed.pack = undefined;
+    await writer.discard().catch(() => undefined);
+    throw e;
+  }
 }
 
-async function abandon(d: Db, pushed: PushedObjects) {
-  const pack = pushed.pack;
+export async function* bytesOf(pack: Uint8Array): AsyncGenerator<Uint8Array> {
+  if (pack.length) yield pack;
+}
 
-  if (pack !== undefined) await d.transaction((tx) => tx.run("UPDATE packs SET state = 'dead' WHERE id = ? AND state = 'quarantine'", pack));
+export async function* within(body: AsyncIterable<Uint8Array>, max: number): AsyncGenerator<Uint8Array> {
+  let bytes = 0;
+
+  for await (const chunk of body) {
+    bytes += chunk.length;
+
+    if (bytes > max) throw new TooLargeError(max);
+
+    yield chunk;
+  }
 }
 
 export const refused = (moves: RefMove[], unpack: string, reason: string): ReceiveResult => ({
@@ -76,15 +91,15 @@ export function tooLargePush(moves: RefMove[], max: number): ReceiveResult {
   return refused(moves, why, why);
 }
 
-export async function receive(d: Db, ctx: Context, pack: Buffer, moves: RefMove[]): Promise<ReceiveResult> {
-  if (pack.length > ctx.limits.maxPushBytes) return tooLargePush(moves, ctx.limits.maxPushBytes);
-
+export async function receive(d: Db, ctx: Context, pack: AsyncIterable<Uint8Array>, moves: RefMove[]): Promise<ReceiveResult> {
   const pushed = new PushedObjects();
 
   try {
-    await storePack(d, ctx, pack, pushed);
+    await storePack(d, ctx, within(pack, ctx.limits.maxPushBytes), pushed);
   } catch (e) {
-    await abandon(d, pushed).catch(() => undefined);
+    if (e instanceof BodyTimeoutError) throw e;
+
+    if (e instanceof TooLargeError) return tooLargePush(moves, e.max);
 
     if (e instanceof LimitError) return refused(moves, e.message, e.message);
 
@@ -122,7 +137,7 @@ export async function receiveBundle(d: Db, ctx: Context, chunks: AsyncIterable<U
   checkMoves(moves, ctx.limits.maxRefBytes);
   const pushed = new PushedObjects();
 
-  await storePack(d, ctx, pack, pushed);
+  await storePack(d, ctx, bytesOf(pack), pushed);
   const results = await d.transaction((tx) => moveRefs(tx, moves, pushed));
   const refused = results.find((r) => !r.ok);
 

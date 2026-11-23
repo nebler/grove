@@ -1,5 +1,22 @@
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
+import { type Lookup, type PackLimits, type PackStore, type Sink, ingestPack } from "../src/format/ingest.js";
+import type { Meter } from "../src/meter.js";
+import { bytesOf } from "../src/receive.js";
+
+export function memoryStore(): PackStore & { bytes(): Buffer } {
+  const parts: Buffer[] = [];
+
+  return {
+    append: async (bytes) => void parts.push(Buffer.from(bytes)),
+    read: async (at, len) => Buffer.concat(parts).subarray(at, at + len),
+    bytes: () => Buffer.concat(parts),
+  };
+}
+
+export async function ingestBuffer(pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter): Promise<number> {
+  return (await ingestPack(bytesOf(pack), memoryStore(), lookup, sink, limits, meter)).objects;
+}
 
 export function pack(entries: Buffer[][]): Buffer {
   const head = Buffer.alloc(12);

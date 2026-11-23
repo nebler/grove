@@ -1,5 +1,11 @@
 export class LimitError extends Error {}
 
+export class TooLargeError extends LimitError {
+  constructor(readonly max: number) {
+    super(`push is over the limit of ${max / 2 ** 20} MiB`);
+  }
+}
+
 export class BusyError extends LimitError {
   constructor(message = "server busy, try again") {
     super(message);

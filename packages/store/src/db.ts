@@ -205,6 +205,10 @@ export class Db {
     return this.#body(oid, "stored", true);
   }
 
+  readBack(pack: number, at: number, len: number): Promise<Buffer> {
+    return this.#packs.slice(pack, at, len);
+  }
+
   async publishedTagTargets(oids: string[]): Promise<Map<string, string | null>> {
     const found = await this.#publishedTagPrefixes(oids);
     const tags = found.filter((t) => t.pack === null);

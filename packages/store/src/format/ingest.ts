@@ -1,4 +1,4 @@
-import { BASE_BYTES, NO_LIMIT_BYTES, STEP_BYTES } from "../limits.js";
+import { BASE_BYTES, FEED_BYTES, NO_LIMIT_BYTES, STEP_BYTES } from "../limits.js";
 import { LimitError } from "../errors.js";
 import type { Meter } from "../meter.js";
 import { type Addon, addon, asBuffer, bytesLimit, withHandle, objectsLimit, rustCall } from "./addon.js";
@@ -19,7 +19,20 @@ export type Lookup = (oid: string) => Promise<Resolved | null>;
 
 export type Sink = (o: NewEntry, data: Buffer) => Promise<void>;
 
-type IngestPack = (pack: Buffer, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter, begin?: () => Promise<void>) => Promise<number>;
+export interface PackStore {
+  append(bytes: Uint8Array): Promise<void>;
+  read(at: number, len: number): Promise<Buffer>;
+}
+
+export interface Ingested {
+  objects: number;
+  rereads: number;
+  peakBaseBytes: number;
+}
+
+type Batch = ReturnType<InstanceType<Addon["PackStream"]>["feed"]>;
+
+type IngestPack = (body: AsyncIterable<Uint8Array>, store: PackStore, lookup: Lookup, sink: Sink, limits: PackLimits, meter: Meter) => Promise<Ingested>;
 
 export function coreLimits(limits: PackLimits, meter: Meter) {
   return {
@@ -45,8 +58,8 @@ function outcome<T>(call: () => T): Outcome<T> {
   }
 }
 
-export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
-  return async (pack, lookup, sink, limits, meter, begin) => {
+export function rustIngestPack(binding: Pick<Addon, "PackStream">): IngestPack {
+  return async (body, store, lookup, sink, limits, meter) => {
     const readerCall = <T>(call: () => T): T => {
       try {
         return rustCall(call);
@@ -57,18 +70,15 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
       }
     };
 
-    const reader = readerCall(() => new binding.PackIngest(coreLimits(limits, meter), pack));
-    const close = () => readerCall(() => reader.close());
+    const stream = readerCall(() => new binding.PackStream(coreLimits(limits, meter)));
+    const close = () => readerCall(() => stream.close());
 
     return withHandle(close, async () => {
-      await yielded();
-
       let metered = 0;
-      let begun = false;
 
       const charged = <T>(call: () => T, charge: "fromReader" | "alreadyChargedByLookup" = "fromReader"): T => {
         const result = outcome(() => readerCall(call));
-        const now = outcome(() => readerCall(() => reader.charged()));
+        const now = outcome(() => readerCall(() => stream.charged()));
 
         if (!now.threw) {
           if (charge === "fromReader") meter.charge("bytes", now.value - metered);
@@ -83,30 +93,65 @@ export function rustIngestPack(binding: Pick<Addon, "PackIngest">): IngestPack {
         return result.value;
       };
 
-      for (;;) {
-        const { objects, next } = charged(() => reader.step(pack, STEP_BYTES));
-
-        if (!begun) {
-          begun = true;
-          await begin?.();
-        }
-
-        await yielded();
-
-        for (const o of objects) {
+      const handOn = async (batch: Batch) => {
+        for (const o of batch.objects) {
           const entry = { oid: o.id, type: o.kind, size: o.size, at: o.at, len: o.len, baseAt: "baseAt" in o ? o.baseAt : null, base: "baseId" in o ? o.baseId : null };
 
           await sink(entry, o.data ? asBuffer(o.data) : NO_DATA);
         }
+      };
 
-        if ("done" in next) return next.done;
+      const answer = async (next: Batch["next"]): Promise<boolean> => {
+        if ("read" in next) {
+          const bytes = await store.read(next.read, next.len);
+
+          charged(() => stream.read(bytes));
+
+          return true;
+        }
 
         if ("need" in next) {
           const base = await lookup(next.need);
 
-          if (base) charged(() => reader.giveBase(base.type, base.data), "alreadyChargedByLookup");
-          else charged(() => reader.noBase());
+          if (base) charged(() => stream.giveBase(base.type, base.data), "alreadyChargedByLookup");
+          else charged(() => stream.noBase());
+
+          return true;
         }
+
+        return false;
+      };
+
+      for await (const chunk of body) {
+        for (let from = 0; from < chunk.length; from += FEED_BYTES) {
+          let rest = chunk.subarray(from, from + FEED_BYTES);
+          let answered = false;
+
+          while (rest.length || answered) {
+            const batch = charged(() => stream.feed(rest, STEP_BYTES));
+
+            await store.append(rest.subarray(0, batch.used));
+            rest = rest.subarray(batch.used);
+            await handOn(batch);
+            answered = await answer(batch.next);
+            await yielded();
+          }
+        }
+      }
+
+      for (;;) {
+        const batch = charged(() => stream.finish(STEP_BYTES));
+
+        await handOn(batch);
+
+        if ("done" in batch.next) {
+          const counts = readerCall(() => stream.counts());
+
+          return { objects: batch.next.done, rereads: counts.rereads, peakBaseBytes: counts.peakBaseBytes };
+        }
+
+        await answer(batch.next);
+        await yielded();
       }
     });
   };

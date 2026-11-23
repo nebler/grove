@@ -5,14 +5,15 @@ export const REACH_BYTES = 256 << 20;
 export const DEFAULT_METER_ITEMS = 1 << 18;
 export const FETCH_ITEMS = 1 << 20;
 
-export const BASE_BYTES = 256 << 20;
+export const BASE_BYTES = 16 << 20;
 export const STEP_BYTES = 8 << 20;
+export const FEED_BYTES = 1 << 20;
 export const CHECK_BYTES = 64 << 20;
 export const WALK_BYTES = 64 << 20;
 export const SELECT_BYTES = 256 << 20;
 export const GC_WALK_BYTES = 256 << 20;
 export const GC_PLAN_BYTES = 256 << 20;
-export const PUSHED_BODY_BYTES = 64 << 20;
+export const PUSHED_BODY_BYTES = 16 << 20;
 export const FIRST_ANSWER_BUFFER_BYTES = 64 << 10;
 export const SINGLE_BODY_BUFFER_BYTES = 64 << 20;
 
@@ -26,7 +27,8 @@ export const PUSH_IDLE_TIMEOUT_MS = 30_000;
 export const STREAM_IDLE_MS = 30_000;
 
 export const PUSH_BATCH_BYTES = 8 << 20;
-export const PACK_INDEX_ENTRY_BYTES = 112;
+export const PACK_INDEX_ENTRY_BYTES = 136;
+export const PUSH_OBJECTS_IN_FLIGHT = 3;
 export const OBJECT_INSERT_ROWS = 200;
 
 export const READ_BATCH_IDS = 400;

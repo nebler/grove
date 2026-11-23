@@ -6,7 +6,6 @@ import { deflateSync, gzipSync } from "node:zlib";
 import { InputError, LimitError } from "../src/errors.js";
 import { listDir, readFile } from "../src/files.js";
 import { hashObject } from "../src/format/addon.js";
-import { ingestPack } from "../src/format/ingest.js";
 import { type Commit, encodeCommit, encodeTree } from "../src/format/objects.js";
 import { DELIM, FLUSH, pkt, readFetchV2, readPush } from "../src/format/requests.js";
 import { gitHttp } from "../src/git-http.js";
@@ -14,7 +13,7 @@ import { diff, log } from "../src/history.js";
 import { READ_BATCH_IDS } from "../src/limits.js";
 import { pushMeter } from "../src/meter.js";
 import { Repository } from "../src/repository.js";
-import { blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
+import { blobEntry, entryHead, ingestBuffer, ofsBytes, pack, varint } from "./packs.js";
 import { author, dbOf, meterOf, newRepo, push, source, stored } from "./repos.js";
 import { counted, memorySql, spied } from "./sqlite.js";
 
@@ -48,7 +47,7 @@ async function countedRepo(limits = LIMITS) {
 const ingestAll = async (p: Buffer) => {
   const oids = new Set<string>();
 
-  await ingestPack(p, async () => null, async (o) => void oids.add(o.oid), { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf());
+  await ingestBuffer(p, async () => null, async (o) => void oids.add(o.oid), { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf());
 
   return oids;
 };
@@ -139,10 +138,10 @@ describe("limits charged where bytes are read", () => {
   it("delta results are charged before they are made: 35 deltas copying one 30 MiB base pass 1 GiB", async () => {
     const size = 30 << 20;
     const base = Buffer.alloc(size);
-    const delta = Buffer.from([...varint(size), ...varint(size + 1), 0x80 | 0x40, size >> 16, 1, 0x79]);
+    const delta = Buffer.from([...varint(size), ...varint(size + 1), 0x80 | 0x40, 0xf0, 0x80 | 0x04 | 0x40, 0xf0, 0xf0, 1, 0x79]);
     const deltas = Array.from({ length: 35 }, () => [entryHead(7, delta.length), Buffer.from(hashObject("blob", base), "hex"), deflateSync(delta)]);
 
-    await assert.rejects(ingestPack(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), (e) => e instanceof LimitError && e.message === "the request inflates to over 1024 MiB");
+    await assert.rejects(ingestBuffer(pack([blobEntry(base), ...deltas]), async () => null, async () => {}, { maxObjectBytes: 32 << 20, maxObjects: 50_000 }, pushMeter()), (e) => e instanceof LimitError && e.message === "the request inflates to over 1024 MiB");
   });
 
   it("100 blobs of 30 MiB of zeros and a delta of each, pushed as git does: refused in the first pass at 1 GiB in the meter's words, nothing stored", async () => {
@@ -175,29 +174,28 @@ describe("limits charged where bytes are read", () => {
     });
   });
 
-  it("9 blobs of 30 MiB, each the base of a delta after all of them: refused as a limit once the bases held pass 256 MiB, in git's report", async () => {
+  it("9 blobs of 30 MiB, each the base of a delta after all of them, are read back as their deltas come: the push lands, in git's report", async () => {
     const size = 30 << 20;
     const blobs = Array.from({ length: 9 }, (_, i) => blobEntry(Buffer.alloc(size, i)));
-    const delta = deflateSync(Buffer.from([...varint(size), 1, 1, 0x78]));
     const length = (entry: Buffer[]) => entry.reduce((n, b) => n + b.length, 0);
     const starts = blobs.map((_, i) => 12 + blobs.slice(0, i).reduce((n, b) => n + length(b), 0));
     const deltas: Buffer[][] = [];
     let at = 12 + blobs.reduce((n, b) => n + length(b), 0);
 
-    for (const start of starts) {
-      const entry = [entryHead(6, 7), ofsBytes(at - start), delta];
+    for (const [i, start] of starts.entries()) {
+      const entry = [entryHead(6, 7), ofsBytes(at - start), deflateSync(Buffer.from([...varint(size), 1, 1, 0x61 + i]))];
 
       deltas.push(entry);
       at += length(entry);
     }
 
     const repo = await newRepo();
-    const command = pkt(`${"0".repeat(40)} ${hashObject("blob", Buffer.from("x"))} refs/heads/bases\0report-status\n`);
+    const a = hashObject("blob", Buffer.from("a"));
+    const command = pkt(`${"0".repeat(40)} ${a} refs/tags/bases\0report-status\n`);
     const said = await answer(repo, post("git-receive-pack", Buffer.concat([command, FLUSH, pack([...blobs, ...deltas])])));
-    const why = `the pack's delta bases need over 256 MiB held at once, at the entry at ${starts[8]}`;
 
-    assert.equal(said, `${pkt(`unpack ${why}\n`).toString()}${pkt(`ng refs/heads/bases ${why}\n`).toString()}0000`);
-    assert.deepEqual(await repo.refs(), new Map());
+    assert.equal(said, `${pkt("unpack ok\n").toString()}${pkt("ok refs/tags/bases\n").toString()}0000`);
+    assert.deepEqual(await repo.refs(), new Map([["refs/tags/bases", a]]));
   });
 
   it("a commit's message and author count toward its size: an empty commit or a one-byte file over a push's limit is refused", async () => {
@@ -267,7 +265,7 @@ describe("limits charged where bytes are read", () => {
     const twice = pack([blobEntry(big), blobEntry(big), [entryHead(7, delta.length), Buffer.from(oid, "hex"), deflateSync(delta)]]);
 
     await assert.rejects(
-      ingestPack(twice, async () => null, async () => {}, { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf()),
+      ingestBuffer(twice, async () => null, async () => {}, { maxObjectBytes: Infinity, maxObjects: Infinity }, meterOf()),
       new RegExp(`: the object ${oid} appears twice in the pack$`),
     );
   });

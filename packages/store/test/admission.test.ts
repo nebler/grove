@@ -1,4 +1,4 @@
-import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
+import { BASE_BYTES, CHECK_BYTES, GC_PLAN_BYTES, GC_WALK_BYTES, NEGOTIATION_BYTES, PACK_INDEX_ENTRY_BYTES, PUSHED_BODY_BYTES, PUSH_BATCH_BYTES, PUSH_OBJECTS_IN_FLIGHT, RUN_BYTES, SELECT_BYTES, STEP_BYTES, WALK_BYTES } from "../src/limits.js";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -88,17 +88,20 @@ describe("Admission", () => {
   it("computes each operation's worst case from the store's limit constants and rejects non-finite limits", () => {
     assert.equal(
       worstCase("push", PROD_LIMITS),
-      PROD_LIMITS.maxPushBytes + PROD_LIMITS.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + STEP_BYTES + PUSH_BATCH_BYTES,
+      PROD_LIMITS.maxRefBytes + 2 * PUSH_BATCH_BYTES + PROD_LIMITS.maxObjects * PACK_INDEX_ENTRY_BYTES + BASE_BYTES + PUSH_OBJECTS_IN_FLIGHT * PROD_LIMITS.maxFileBytes
+        + STEP_BYTES + PUSHED_BODY_BYTES + CHECK_BYTES + RUN_BYTES,
     );
+    assert.equal(worstCase("unbundle", PROD_LIMITS), worstCase("push", PROD_LIMITS) + PROD_LIMITS.maxPushBytes);
     assert.equal(worstCase("fetch", PROD_LIMITS), NEGOTIATION_BYTES + Math.max(WALK_BYTES, SELECT_BYTES + RUN_BYTES));
     assert.equal(worstCase("gc", PROD_LIMITS), GC_WALK_BYTES + GC_PLAN_BYTES);
     assert.equal(worstCase("commit", PROD_LIMITS), PROD_LIMITS.maxPushBytes + CHECK_BYTES);
     assert.equal(worstCase("updateRefs", PROD_LIMITS), CHECK_BYTES + PROD_LIMITS.maxRefBytes);
-    assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("push", PROD_LIMITS));
+    assert.equal(worstCase("clone", PROD_LIMITS), worstCase("fetch", PROD_LIMITS) + worstCase("unbundle", PROD_LIMITS));
     assert.equal(minBudget(PROD_LIMITS), worstCase("clone", PROD_LIMITS) + worstCase("fetch", PROD_LIMITS));
 
     assert.throws(() => worstCase("push", unlimited), /maxPushBytes/);
     assert.throws(() => worstCase("updateRefs", { ...PROD_LIMITS, maxRefBytes: Infinity }), /maxRefBytes/);
+    assert.throws(() => worstCase("push", { ...PROD_LIMITS, maxFileBytes: Infinity }), /maxFileBytes/);
 
     const defaults = new Admission(minBudget(PROD_LIMITS));
 
@@ -115,6 +118,7 @@ describe("Admission", () => {
   it("reserves the documented byte totals under the Artifacts limits", () => {
     assert.deepEqual({
       push: worstCase("push", PROD_LIMITS),
+      unbundle: worstCase("unbundle", PROD_LIMITS),
       fetch: worstCase("fetch", PROD_LIMITS),
       gc: worstCase("gc", PROD_LIMITS),
       commit: worstCase("commit", PROD_LIMITS),
@@ -122,13 +126,14 @@ describe("Admission", () => {
       clone: worstCase("clone", PROD_LIMITS),
       minimum: minBudget(PROD_LIMITS),
     }, {
-      push: 492_139_264,
+      push: 242_729_600,
+      unbundle: 309_838_464,
       fetch: 285_212_672,
       gc: 536_870_912,
       commit: 134_217_728,
       updateRefs: 68_157_440,
-      clone: 777_351_936,
-      minimum: 1_062_564_608,
+      clone: 595_051_136,
+      minimum: 880_263_808,
     });
   });
 
@@ -139,13 +144,15 @@ describe("Admission", () => {
     assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxPushBytes: Infinity } }), /maxPushBytes/);
     assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxRefBytes: Infinity } }), /maxRefBytes/);
     assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxObjects: Infinity } }), /maxObjects/);
+    assert.throws(() => new Repository(memorySql(), { admission, limits: { ...PROD_LIMITS, maxFileBytes: Infinity } }), /maxFileBytes/);
   });
 
-  it("counts a push's body once up to the size held in one buffer, and twice past it", () => {
-    const rest = worstCase("push", { ...PROD_LIMITS, maxPushBytes: 0 });
+  it("counts no push body, and an unbundle's once up to the size held in one buffer and twice past it", () => {
+    const rest = worstCase("unbundle", { ...PROD_LIMITS, maxPushBytes: 0 });
 
-    assert.equal(worstCase("push", { ...PROD_LIMITS, maxPushBytes: 64 << 20 }), rest + (64 << 20));
-    assert.equal(worstCase("push", { ...PROD_LIMITS, maxPushBytes: 65 << 20 }), rest + 2 * (65 << 20));
+    assert.equal(worstCase("push", { ...PROD_LIMITS, maxPushBytes: 1 }), worstCase("push", { ...PROD_LIMITS, maxPushBytes: 1 << 30 }));
+    assert.equal(worstCase("unbundle", { ...PROD_LIMITS, maxPushBytes: 64 << 20 }), rest + (64 << 20));
+    assert.equal(worstCase("unbundle", { ...PROD_LIMITS, maxPushBytes: 65 << 20 }), rest + 2 * (65 << 20));
   });
 
   it("a gc waits for the budget no longer than the wait it was given", async () => {
@@ -1266,10 +1273,10 @@ describe("store admission across shared repositories", () => {
 
 });
 
-describe("real git against HTTP with a budget of two pushes", () => {
+describe("real git against HTTP with a budget that two pushes fill and one fetch fits", () => {
   it("refuses the third concurrent push with a reason, exits non-zero, and succeeds on retry after the first two finish", { timeout: 30_000 }, async () => {
     const pushCost = worstCase("push", TEST_LIMITS);
-    const admission = new Admission(2 * pushCost, { requestWaitMs: 150 });
+    const admission = new Admission(Math.max(2 * pushCost, worstCase("fetch", TEST_LIMITS)), { requestWaitMs: 150 });
     const releaseFirstTwo = gate();
     let paused = 0;
     const bothPaused = gate();

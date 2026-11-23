@@ -4,7 +4,8 @@ import { deflateSync } from "node:zlib";
 import { LimitError } from "../src/errors.js";
 import { hashObject } from "../src/format/addon.js";
 import { ingestPack } from "../src/format/ingest.js";
-import { appendDelta, blobEntry, entryHead, ofsBytes, pack, varint } from "./packs.js";
+import { bytesOf } from "../src/receive.js";
+import { appendDelta, blobEntry, entryHead, ingestBuffer, memoryStore, ofsBytes, pack, varint } from "./packs.js";
 import { pushMeter } from "../src/meter.js";
 
 const limits = { maxObjectBytes: 32 << 20, maxObjects: 50_000 };
@@ -13,7 +14,7 @@ async function ingest(p: Buffer): Promise<{ handed: number; order: string[]; err
   const order: string[] = [];
 
   try {
-    await ingestPack(p, async () => null, async (o) => {
+    await ingestBuffer(p, async () => null, async (o) => {
       order.push(o.oid);
     }, limits, pushMeter());
 
@@ -32,31 +33,28 @@ describe("a pushed pack's bounds", () => {
     assert.equal(r.handed, 0);
   });
 
-  it("9 delta bases of 30 MiB, each waiting for a delta at the end, are refused at 256 MiB held", async () => {
-    const base = Buffer.alloc(30 << 20);
-    const entries = Array.from({ length: 9 }, () => blobEntry(base));
+  it("9 delta bases of 30 MiB, each waiting for a delta after all of them, are each read back from the stored pack, never held at once", async () => {
+    const bases = Array.from({ length: 9 }, (_, i) => blobEntry(Buffer.alloc(30 << 20, i)));
     const starts: number[] = [];
     let at = 12;
 
-    for (const e of entries) {
+    for (const e of bases) {
       starts.push(at);
       at += Buffer.concat(e).length;
     }
 
-    const delta = Buffer.from([...varint(30 << 20), ...varint(1), 1, 0x78]);
+    const deltas = starts.map((start, i) => {
+      const delta = Buffer.from([...varint(30 << 20), ...varint(1), 1, 0x61 + i]);
+      const entry = [entryHead(6, delta.length), ofsBytes(at - start), deflateSync(delta)];
 
-    for (const start of starts) {
-      const head = Buffer.concat([entryHead(6, delta.length), ofsBytes(at - start)]);
+      at += Buffer.concat(entry).length;
 
-      const z = deflateSync(delta);
+      return entry;
+    });
 
-      entries.push([head, z]);
-      at += head.length + z.length;
-    }
+    const read = await ingestPack(bytesOf(pack([...bases, ...deltas])), memoryStore(), async () => null, async () => {}, limits, pushMeter());
 
-    const r = await ingest(pack(entries));
-
-    assert.ok(r.error instanceof LimitError && /over 256 MiB held at once/.test(r.error.message), String(r.error));
+    assert.deepEqual(read, { objects: 18, rereads: 18, peakBaseBytes: 9 * (1 + 128) });
   });
 
   it("8,000 ref-deltas in a chain, sent last first, each resolve once, right after their base: linear work", async () => {
