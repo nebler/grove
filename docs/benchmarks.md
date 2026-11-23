@@ -35,13 +35,17 @@ for it.
 - **Memory, by what was measured.** *Container anon peak*: the largest of samples, taken every 100 ms, of the anonymous memory in the container's cgroup (grove's process and its engine, or lighttpd and git); file-backed memory and page cache are not in it, and a spike shorter than 100 ms can be missed. *Process RSS 5 s after the push*: the resident set of grove's Node process, or of the engine's process, read once.
 - **[cf]**: from Dillon Mulroy's talk at Cloudflare Connect, 2026-10-22, as reported to this project; neither the talk's method nor the commit of workerd it pushed is published, and the figures were not measured here.
 
-The server run (from a checkout, on the machine of docs/perf.md's step 4):
+The server run, from a checkout, on the machine of docs/perf.md's step 4:
 
 ```sh
-export GROVE_HOST=root@<server> GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 GROVE_TEST_HOOKS=0
-GROVE_MEMORY=3g GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592 scripts/dev.sh restart
-scripts/dev.sh sh 'EXPRESS_REPO=/root/grove-work/express WORKERD_REPO=/root/grove-work/workerd.git scripts/bench.sh'
+GROVE_HOST=root@<server> GROVE_CONTAINER=grove-perf GROVE_DIR=/root/grove-perf GROVE_PORT=8793 \
+  EXPRESS_REPO=/root/grove-work/express WORKERD_REPO=/root/grove-work/workerd.git scripts/bench-server.sh
 ```
+
+The container named by `GROVE_CONTAINER` and the directory named by `GROVE_DIR` are created,
+replaced and owned by the run: `bench-server.sh` syncs the checkout into the directory with
+`--delete`, restarts the container with the test limits and 3 GiB, and refuses an unnamed target and
+the main instance's names (`grove`, `/root/grove`). `--plan` restarts nothing.
 
 On a laptop, from a checkout with Docker or Podman:
 
@@ -51,12 +55,20 @@ scripts/bench.sh --plan     # what it creates, the disk and memory it needs, how
 scripts/bench.sh            # all four parts; or name some: git sessions forks cloudflare
 ```
 
-Without `EXPRESS_REPO` and `WORKERD_REPO`, bench.sh clones the branches' current tips, so a rerun
-repeats the workloads, not these numbers. It stops before it starts if disk, memory, grove's limits or
-a name it needs (`GIT_CONTAINER`, a namespace) is not free; each part makes its own namespace and
-plain git container and removes only what it made, on success, failure or interrupt; a failed
-operation or a missing figure makes the run exit 1 and `summary.md` list it. `BENCH_SMOKE=1` runs
-one of everything in a few minutes, figures not to quote.
+`EXPRESS_REPO` and `WORKERD_REPO` are read as they are and must exist; without them bench.sh clones
+the branches' current tips, so a rerun repeats the workloads, not these numbers. It stops before it
+starts if disk, memory, grove's limits, a source or a name it needs (`GIT_CONTAINER`, a namespace) is
+not right. A failed operation or a missing figure makes the run exit 1 and `summary.md` list it;
+`summary.md` is written on every exit, an interrupt included. `BENCH_SMOKE=1` runs one of everything
+in a few minutes, figures not to quote.
+
+What a run removes, on success, failure, Ctrl-C or TERM: the repositories it made, found from its
+own record and by listing each namespace it made, which are then listed again to check they are
+gone; the plain git container; its image if the run built it; its work trees. What stays: the
+results directory; the namespaces themselves (`perf-<id>`, `sessions-<id>`, `forks-<id>`), empty,
+with the engine's data for them; the base images and build caches; sources cloned into
+`BENCH_SOURCES`. A repository, container or image it cannot remove is named at the end and the run
+exits 1. A run killed with SIGKILL removes nothing.
 
 The three test limits are read only when grove starts, and its log names them. They set a push's
 admission reservation to 320,261,248 bytes instead of 293,061,248 (ten pushes still fit in the
@@ -74,8 +86,9 @@ memory sampled through the push; the same on plain git (`scripts/perf.sh` on wor
 What it does not show: a network. grove and git are measured over loopback on one machine, and
 Cloudflare's figures from a place and with a method it has not published. It is one push of one
 repository. "After 45 s idle" is a wait, not an observed state: the scripts do not check that the
-actor slept. Each clone follows an `ls-remote`; plain git's clones follow a `git gc` of its
-repository, and Artifacts' storage state is unknown.
+actor slept. Each awake clone, and each batch of clones at once, follows an `ls-remote`; the idle
+clone does not. Plain git's clones follow a `git gc` of its repository, and Artifacts' storage state
+is unknown.
 
 ### sessions: session churn
 
@@ -130,12 +143,14 @@ three limits raised for workerd. express: whole push 2,503 ms (3 runs), clone 71
 266 / 397 ms, clone p50 235 ms, 222 KiB of data dir a session (373 KiB in an earlier run of the same
 step). Forks: 25 a second, 8 at once.
 
-**Plain git, the same VPS:** express on 2026-11-23 at step 2's run, `50417b2`
-([perf.md](perf.md#after-step-2-of-the-storage-redesign-2026-11-23-bcef442)): whole push 1,005 ms, clone
-643 ms (after `git gc`), 10 clones at once 2,977 ms, container anon peak 21 MiB. workerd on
-2026-11-22 ([perf.md, the rerun](perf.md#a-repository-of-cloudflareworkerds-size-2026-11-22-a6f997d-three-limits-raised)):
-push 8,689 ms (1 run), clone 6,493 ms (3), 4 clones at once 15,127 ms with a container anon peak of
-16 MiB, 73 MiB as a bare repository. That source is described there as a 94 MiB pack of 175,319
+**Plain git, the same VPS**, `git-http-backend` in a container limited to 1,500 MiB: express on
+2026-11-23 at step 2's run, `50417b2`
+([perf.md](perf.md#after-step-2-of-the-storage-redesign-2026-11-23-bcef442)): whole push 1,005 ms (3
+runs), clone 643 ms (5, after `git gc`), 10 clones at once 2,977 ms (2) with a container anon peak of
+21 MiB (50 ms samples). workerd on 2026-11-22
+([perf.md, the rerun](perf.md#a-repository-of-cloudflareworkerds-size-2026-11-22-a6f997d-three-limits-raised)):
+push 8,689 ms (1 run), clone 6,493 ms (3), 4 clones at once 15,127 ms (1) with a container anon peak
+of 16 MiB, 73 MiB as a bare repository. That source is described there as a 94 MiB pack of 175,319
 objects; steps 1 and 2 describe the workerd they pushed as 132,563 objects. The tips were not recorded.
 
 **grove's small operations, 2026-11-22, `a6f997d`, before the storage redesign**
@@ -143,12 +158,13 @@ objects; steps 1 and 2 describe the workerd they pushed as 132,563 objects. The 
 medians of 5: push of one small commit 118 ms (plain git 69), fetch of it 138 ms (60), ls-remote
 86 ms (39), a fork's server time 146 ms (its call through `api.ts`, which starts npx, 1,681 ms).
 
-**Forks at fan-out, 2026-11-23, step 1, `25b53a7`**: 300 forks 8 at once, a call's p50 239 ms and
-slowest 950 ms, 133 KiB of data dir a fork; step 2, `50417b2`: a clone of a fork 1,157 ms, and no
-session or fork operation failed.
+**Forks at fan-out, 2026-11-23, step 1, `25b53a7`**, grove's container limited to 3 GiB, one run of
+300 forks 8 at once: a call's p50 239 ms and slowest 950 ms, 133 KiB of data dir a fork. Step 2,
+`50417b2`, the same: one clone of a fork, 1,157 ms, and no session or fork operation failed.
 
 **Memory on express, 2026-11-18, `a650156`, before the storage redesign**
-([perf.md, where the memory is](perf.md#where-the-memory-is-2026-11-18)): Node and RivetKit idle took
+([perf.md, where the memory is](perf.md#where-the-memory-is-2026-11-18)), grove's container limited to
+1,500 MiB, one run of each step, peaks sampled every 25 ms in the process and 50 ms outside it: Node and RivetKit idle took
 161 MiB RSS; after a push and a forced GC the process's anonymous memory was 306 MiB against 98 idle
 with about 60 MiB in its heaps, and 105 MiB once the actor slept. The engine's process took 60 MiB
 idle and 300 to 480 MiB once a repository was written and read, and kept it when the actor slept.

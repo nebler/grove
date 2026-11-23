@@ -25,7 +25,7 @@ On an Apple M4 Pro shared with other work, with a project of 10,000 files (79 Mi
 ## The Artifacts API on Rivet
 
 Here grove is a git server that keeps each repository's objects and refs in a Rivet actor's SQLite database, behind Cloudflare's Artifacts API.
-An agent's repository can be forked in about 150 ms.
+Forking express took the server 146 ms on 2026-11-22; with 8 forks at once a fork's whole call took 239 ms at the median on 2026-11-23 ([earlier runs](docs/benchmarks.md#earlier-runs)).
 
 - [`grove-artifacts`](packages/artifacts/src/index.ts) adds namespaces, repository lifecycle, tokens, reads, limits and error codes over the store and a host interface.
 - [`grove-rivet`](packages/rivet/src/registry.ts) hosts namespace and repository actors on SQLite, forks actors, sleeps idle repositories and schedules garbage collection. A front door routes git HTTP to repository actors.
@@ -87,13 +87,13 @@ An app's source and deployed release can be remixed or rolled back without a reb
 
 ## What it does not do
 
-A push is capped at 64 MiB and 50,000 objects; a file at 32 MiB. The copy past the fork-depth limit has the push cap.
+By default a push is capped at 64 MiB and 50,000 objects (three variables read at start raise them for benchmarks); a file at 32 MiB. The copy past the fork-depth limit has the push cap.
 Release artifacts are capped at 10 MiB; remixes past the fork-depth limit are refused.
 Release hooks trust their caller. The demo server has no authentication.
 
 No `import()`, REST API, shallow clones, durable events, push protocol v2, Cloudflare folder-entry quotas or per-repository quotas.
 Disconnected listeners miss broadcasts. Fetches reuse pushed deltas; grove computes no new ones.
-There is no comparison with Cloudflare's service; its API shapes and declarations are the reference.
+Cloudflare's service was measured once, on 2026-11-22, from one server ([docs/benchmarks.md](docs/benchmarks.md#earlier-runs)); its API shapes and declarations are the reference for behavior.
 [Unconfirmed behavior](docs/design.md#not-confirmed-against-cloudflare) includes read errors, path handling and size refusals.
 
 Older database layouts have migration limits.
