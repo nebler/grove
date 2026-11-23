@@ -18,7 +18,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 if [ "${1:-}" = _push ]; then
   trap 'exit 130' INT; trap 'exit 143' TERM
   [ -f "$W/repos" ] || exit 0
-  s=$(now); as_repo "$NS" "$2"
+  s=$(now); as_repo "$NS" "$2" || { echo "$2 token" >> "$W/failed"; exit 0; }
   if limited git -C "$W/small" push -q "$(url_of "$NS" "$2")" main:refs/heads/main 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/pms"; else echo "$2 push" >> "$W/failed"; fi
   exit 0
 fi
@@ -41,11 +41,11 @@ export CLI C P W OUT NS OP_TIMEOUT
 
 note() { echo "$*" | tee -a "$OUT/report.txt"; }
 pick() { awk -v k="$1" -v n="$2" 'BEGIN { srand(); while (c < k && c < n) { r = int(rand() * n); if (!(r in s)) { s[r] = 1; c++; print r } } }'; }
-timed_clone() { local s; s=$(now); ( as_repo "$NS" "r$1"; limited git clone -q "$(url_of "$NS" "r$1")" "$W/c" 2>> "$OUT/client.log" ) && ms_since "$s" >> "$2" || echo "r$1 clone" >> "$W/failed"; rm -rf "$W/c"; }
+timed_clone() { local s; s=$(now); ( as_repo "$NS" "r$1" && limited git clone -q "$(url_of "$NS" "r$1")" "$W/c" 2>> "$OUT/client.log" ) && ms_since "$s" >> "$2" || echo "r$1 clone" >> "$W/failed"; rm -rf "$W/c"; }
 
 ( git init -q -b main "$W/small" && cd "$W/small" || exit 1
-  for c in $(seq 1 20); do
-    for f in $(seq 1 10); do
+  for ((c = 1; c <= 20; c++)); do
+    for ((f = 1; f <= 10; f++)); do
       mkdir -p "d$((f % 5))" && head -c 2048 /dev/urandom | base64 > "d$((f % 5))/f$c-$f.txt" || exit 1
     done
     git add -A && git commit -qm "c$c" || exit 1
@@ -62,12 +62,12 @@ for step in $STEPS; do
   made=$(wc -l < "$W/cms" | tr -d ' ')
   [ "$made" = $((step - have)) ] || echo "creates: $((step - have - made)) failed" >> "$W/failed"
   note "== $step repositories"
-  note "  create $((step - have)): wall $(ms_since "$t") ms, per create p50 $(pct "$W/cms" 50) ms p95 $(pct "$W/cms" 95) ms, failed $((step - have - made))"
+  note "  create $((step - have)): wall $(shown ms_since "$t") ms, per create p50 $(pct "$W/cms" 50) ms p95 $(pct "$W/cms" 95) ms, failed $((step - have - made))"
   t=$(now); : > "$W/pms"
   awk '$1 ~ /^[a-z]+[0-9]+$/ && NF == 4 && $2 != "-" { print $1 }' "$W/new" | xargs -P 8 -L 1 "$HERE/many.sh" _push || echo "first pushes for $step: xargs exit $?" >> "$W/failed"
   pushed=$(grep -c . "$W/pms")
   [ "$pushed" = "$made" ] || echo "first pushes: $pushed of $made measured" >> "$W/failed"
-  note "  first push to each (8 at once): wall $(ms_since "$t") ms, p50 $(pct "$W/pms" 50) ms p95 $(pct "$W/pms" 95) ms, pushed $pushed"
+  note "  first push to each (8 at once): wall $(shown ms_since "$t") ms, p50 $(pct "$W/pms" 50) ms p95 $(pct "$W/pms" 95) ms, pushed $pushed"
   have=$step
   note "  right after: $(state)"
   pause "$IDLE"
@@ -84,7 +84,7 @@ for n in $LOADS; do
   end=$(( $(date +%s) + LOAD_S ))
   pids=()
   for k in $(pick "$n" "$have"); do
-    ( as_repo "$NS" "r$k"; u=$(url_of "$NS" "r$k")
+    ( as_repo "$NS" "r$k" || { echo "r$k token" >> "$W/lf"; exit; }; u=$(url_of "$NS" "r$k")
       limited git clone -q "$u" "$W/w$k" 2>> "$OUT/client.log" || { echo "r$k clone" >> "$W/lf"; exit; }
       while [ "$(date +%s)" -lt "$end" ]; do
         ( cd "$W/w$k" && echo "$RANDOM $(now)" >> load.txt && git add load.txt && git commit -qm load ) || { echo "r$k commit" >> "$W/lf"; continue; }

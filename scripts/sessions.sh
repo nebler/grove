@@ -19,9 +19,9 @@ running() { [ -f "$W/repos" ]; }
 session() {
   local name=$1 d=$W/s-$1 c s url
   running || return 0
-  url=$(url_of "$NS" "$name"); as_repo "$NS" "$name"
+  url=$(url_of "$NS" "$name"); as_repo "$NS" "$name" || { echo "$name token" >> "$W/failed"; return; }
   if ! { git init -q -b main "$d" && cd "$d"; }; then echo "$name init" >> "$W/failed"; return; fi
-  for c in $(seq 1 "$COMMITS"); do
+  for ((c = 1; c <= COMMITS; c++)); do
     running || return 0
     if ! head -c $((RANDOM % 4000 + 500)) /dev/urandom | base64 > "file$((c % 6)).txt"; then echo "$name write $c" >> "$W/failed"; continue; fi
     if ! { git add -A && git commit -qm "step $c"; }; then echo "$name commit $c" >> "$W/failed"; continue; fi
@@ -39,7 +39,7 @@ session() {
 fork_push() {
   local s; s=$(now)
   running || return 0
-  as_repo "$NS" "$1"
+  as_repo "$NS" "$1" || { echo "$1 token" >> "$W/failed"; return; }
   if limited git -C "$W/base" push -q "$(url_of "$NS" "$1")" HEAD:main 2>> "$OUT/client.log"; then ms_since "$s" >> "$W/fpush"; else echo "$1 fork-push" >> "$W/failed"; fi
 }
 
@@ -103,18 +103,18 @@ if [ "$MODE" = churn ]; then
   sampler_start "$C" "$W/mem"
   t=$(now)
   created_names repo | xargs -P "$K" -L 1 "$HERE/sessions.sh" _session || problem "the session workers failed (xargs exit $?)"
-  t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1; sampler_stop; peak=$(peak_of "$W/mem")
+  t=$(elapsed "$t") || { problem "the clock failed"; t=; }; sampler_stop; peak=$(peak_of "$W/mem")
   ops=$(( $(wc -l < "$W/push") + $(wc -l < "$W/clone") ))
   failed=$(wc -l < "$W/failed" | tr -d ' ')
   [ "$failed" = 0 ] || problem "git operations: $failed failed (first: $(head -1 "$W/failed"))"
   measured "$W/push" $((ok * COMMITS)) "pushes"
   measured "$W/clone" $((ok * (COMMITS / 5))) "clones"
   grew=$(grown "$d0")
-  note "  wall $t ms = $(( ok * 60000 / t )) sessions a minute, $(( ops * 1000 / t )) git operations a second; server cpu $(c1=$(cpu_ms "$C") && d=$(delta "$c0" "$c1") && echo $(( d / 1000 )) || echo unreadable) s; git operations failed $failed"
+  note "  wall ${t:-unreadable} ms = $(per_second "$((ok * 60))" "$t") sessions a minute, $(per_second "$ops" "$t") git operations a second; server cpu $(c1=$(cpu_ms "$C") && d=$(delta "$c0" "$c1") && echo $(( d / 1000 )) || echo unreadable) s; git operations failed $failed"
   note "  push: $(pcts "$W/push")"
   note "  clone: $(pcts "$W/clone")"
   note "  container anon peak (100 ms samples) ${peak:-missing} MiB; data dir grew ${grew:-?} KiB"
-  row "sessions, $K at once" "$ok of $N, $COMMITS pushes and $((COMMITS / 5)) clones each, in $t ms"
+  figure "sessions, $K at once" "$t" "$ok of $N, $COMMITS pushes and $((COMMITS / 5)) clones each, in $t ms"
   figure "a session's small push, p50 / p99" "$(pct "$W/push" 50)" "$(pct "$W/push" 50) / $(pct "$W/push" 99) ms"
   figure "a session's clone, p50 / p99" "$(pct "$W/clone" 50)" "$(pct "$W/clone" 50) / $(pct "$W/clone" 99) ms"
   figure "container anon peak (100 ms samples)" "$peak" "$peak MiB"
@@ -124,27 +124,27 @@ if [ "$MODE" = churn ]; then
   if [ -z "$r" ]; then problem "missing: clone of a session idle for $IDLE s, no session was made"
   else
     s=$(now)
-    if ( as_repo "$NS" "$r"; limited git clone -q "$(url_of "$NS" "$r")" "$W/idle" 2>> "$OUT/client.log" ); then
-      ms=$(ms_since "$s"); note "  clone of a session idle for $IDLE s: $ms ms"; row "clone of a session idle for $IDLE s" "$ms ms"
+    if ( as_repo "$NS" "$r" && limited git clone -q "$(url_of "$NS" "$r")" "$W/idle" 2>> "$OUT/client.log" ); then
+      ms=$(ms_since "$s"); note "  clone of a session idle for $IDLE s: ${ms:-unreadable} ms"; figure "clone of a session idle for $IDLE s" "$ms" "$ms ms"
     else problem "clone of an idle session failed"; fi
   fi
 else
   note "== fork fan-out: $BRANCH of $SRC pushed once, forked $FORKS times $K at once, one commit pushed to $FORK_WRITES of the forks $FORK_AT_ONCE at a time"
   many create "$NS" r 0 1 1 | tee "$W/created" | own_created "$NS" || problem "making the baseline: the command failed"
   [ "$(made repositories 1 "$W/created")" = 1 ] || exit 1
-  as_repo "$NS" r0
+  as_repo "$NS" r0 || { problem "no token is recorded for the baseline"; exit 1; }
   s=$(now)
   limited git -C "$SRC" push -q "$(url_of "$NS" r0)" "$BRANCH:refs/heads/main" 2>> "$OUT/client.log" || { problem "the baseline push failed"; exit 1; }
-  ms=$(ms_since "$s"); note "  baseline push: $ms ms"; row "baseline push ($(shown git -C "$SRC" rev-list --count "$BRANCH") commits)" "$ms ms"
+  ms=$(ms_since "$s"); note "  baseline push: ${ms:-unreadable} ms"; figure "baseline push ($(shown git -C "$SRC" rev-list --count "$BRANCH") commits)" "$ms" "$ms ms"
   pause 5; d0=$(kib_now); note "  before forks: $(state)"
-  t=$(now); many fork "$NS" f 0 "$FORKS" "$K" r0 | tee "$W/forks" | own_created "$NS" fork || problem "forking: the command failed"; t=$(ms_since "$t"); [ "$t" -gt 0 ] || t=1
+  t=$(now); many fork "$NS" f 0 "$FORKS" "$K" r0 | tee "$W/forks" | own_created "$NS" fork || problem "forking: the command failed"; t=$(elapsed "$t") || { problem "the clock failed"; t=; }
   ok=$(made forks "$FORKS" "$W/forks")
   awk '$2 != "-" { print $3 }' "$W/forks" > "$W/fk"; awk '$2 != "-" && $4 != "-" { print $4 }' "$W/forks" > "$W/fks"
-  note "  $ok of $FORKS forks in $t ms, $K at once = $(( ok * 1000 / t )) a second"
+  note "  $ok of $FORKS forks in ${t:-unreadable} ms, $K at once = $(per_second "$ok" "$t") a second"
   note "  fork, whole call: $(pcts "$W/fk")"; note "  fork, server's own time: $(pcts "$W/fks")"
   pause 5; grew=$(grown "$d0")
   note "  data dir grew ${grew:-?} KiB for the forks"
-  row "forks, $K at once, the client's start included" "$ok of $FORKS in $t ms = $(( ok * 1000 / t )) a second"
+  figure "forks, $K at once, the client's start included" "$t" "$ok of $FORKS in $t ms = $(per_second "$ok" "$t") a second"
   figure "a fork's call, $K at once: p50 / slowest" "$(pct "$W/fk" 50)" "$(pct "$W/fk" 50) / $(pct "$W/fk" 100) ms"
   figure "a fork, the server's own time: p50" "$(pct "$W/fks" 50)" "$(pct "$W/fks" 50) ms"
   figure "disk a fork (the data dir's growth)" "$grew" "$([ -z "$grew" ] || echo "$(( grew / FORKS )) KiB")"
@@ -165,8 +165,8 @@ else
   if [ -z "$r" ]; then problem "missing: clone of a fork, no fork was made"
   else
     s=$(now)
-    if ( as_repo "$NS" "$r"; limited git clone -q "$(url_of "$NS" "$r")" "$W/fc" 2>> "$OUT/client.log" ); then
-      ms=$(ms_since "$s"); note "  clone of a fork: $ms ms"; row "clone of a fork" "$ms ms"
+    if ( as_repo "$NS" "$r" && limited git clone -q "$(url_of "$NS" "$r")" "$W/fc" 2>> "$OUT/client.log" ); then
+      ms=$(ms_since "$s"); note "  clone of a fork: ${ms:-unreadable} ms"; figure "clone of a fork" "$ms" "$ms ms"
     else problem "the clone of a fork failed"; fi
   fi
 fi

@@ -40,6 +40,7 @@ rec() {
   printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$OUT/runs.tsv"; printf '   %-9s %-28s run %-2s %s %s\n' "$@"
   case $2 in *failed) echo "failed: $2, run $3" >> "$OUT/status.txt" ;; esac
 }
+failure() { if [ "$DRY" = 1 ]; then echo "$*" >&2; else echo "failed: $*" >> "$OUT/status.txt"; fi; }
 hidden() { sed -e 's/"token": *"[^"]*"/"token":"-"/g' -e 's/"plaintext": *"[^"]*"/"plaintext":"-"/g'; }
 cf() {
   local m=$1 p=$2 code; shift 2
@@ -112,7 +113,7 @@ network() {
   op 5
   [ "$DRY" = 0 ] || return 0
   local times
-  for i in $(seq 1 5); do
+  for ((i = 1; i <= 5; i++)); do
     if times=$(curl -s -o /dev/null -w '%{time_connect} %{time_appconnect} %{time_starttransfer}\n' "https://$host/") && [[ $times =~ ^[0-9.]+\ [0-9.]+\ [0-9.]+$ ]]; then
       printf '%s\n' "$times" | awk -v i="$i" '{ printf "network\ttcp connect\t%s\t%d\tms\nnetwork\ttls ready\t%s\t%d\tms\nnetwork\tfirst byte\t%s\t%d\tms\n", i, $1 * 1000, i, $2 * 1000, i, $3 * 1000 }' >> "$OUT/runs.tsv"
     else
@@ -122,7 +123,7 @@ network() {
 }
 clones() {
   local i
-  for i in $(seq 1 "$RUNS"); do
+  for ((i = 1; i <= RUNS; i++)); do
     timed "clone, awake" "$i" git clone -q "$URL" "$W/c"
     [ "$DRY" = 1 ] || [ "$i" != 1 ] || [ ! -d "$W/c" ] || echo "clone: $(git -C "$W/c" count-objects -v | tr '\n' ' ')" >> "$OUT/notes.txt"
     [ "$DRY" = 1 ] || rm -rf "$W/c"
@@ -130,7 +131,7 @@ clones() {
 }
 forks() {
   local i t f out ok ms
-  for i in $(seq 1 "$RUNS"); do
+  for ((i = 1; i <= RUNS; i++)); do
     f=fork-$i-$RANDOM
     op 2; t=$(now); out=$(cf POST "/$NS/repos/$1/fork" --data "{\"name\":\"$f\"}"); ok=$?
     ms=$(ms_since "$t")
@@ -142,11 +143,11 @@ forks() {
 }
 at_once() {
   local i k t pids failed
-  for i in $(seq 1 "$1"); do
+  for ((i = 1; i <= $1; i++)); do
     op "$CONC"
     [ "$DRY" = 0 ] || continue
     pids=(); failed=0; t=$(now)
-    for k in $(seq 1 "$CONC"); do limited git clone -q "$URL" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
+    for ((k = 1; k <= CONC; k++)); do limited git clone -q "$URL" "$W/cc$k" >> "$OUT/client.log" 2>&1 & pids+=($!); done
     for k in "${pids[@]}"; do wait "$k" || failed=$((failed + 1)); done
     t=$(ms_since "$t")
     if [ $failed = 0 ]; then rec artifacts "$CONC clones at once: total" "$i" "$t" ms
@@ -157,19 +158,19 @@ at_once() {
 
 measure() {
   local i name new main='' mainurl='' maintoken=''
-  for i in $(seq 1 "$BIG_RUNS"); do
+  for ((i = 1; i <= BIG_RUNS; i++)); do
     name=express-$i-$RANDOM
     mk "$name" || { rec artifacts "create failed" "$i" 1 exit; continue; }
     [ "$i" = 1 ] && network
     timed "push, whole repository" "$i" git -C "$SRC" push -q "$URL" "$BRANCH:refs/heads/main" || { rmrepo "$name"; continue; }
     if [ -z "$main" ]; then main=$name; mainurl=$URL; maintoken=$GIT_CONFIG_VALUE_0; else rmrepo "$name"; fi
   done
-  [ -n "$main" ] || { echo "no repository was pushed" | tee -a "$OUT/status.txt"; return 1; }
+  [ -n "$main" ] || { failure "no repository was pushed"; return 1; }
   URL=$mainurl; export GIT_CONFIG_VALUE_0=$maintoken
-  for i in $(seq 1 "$RUNS"); do timed "ls-remote" "$i" git ls-remote "$URL"; done
+  for ((i = 1; i <= RUNS; i++)); do timed "ls-remote" "$i" git ls-remote "$URL"; done
   clones
   if git_op git clone -q "$URL" "$W/work" && git_op git clone -q "$URL" "$W/fetcher"; then
-    for i in $(seq 1 "$RUNS"); do
+    for ((i = 1; i <= RUNS; i++)); do
       new=dry
       if [ "$DRY" = 1 ] || new=$(small_commit "$W/work" "$i"); then
         CHECK=(tracks "$W/work" "$new"); timed "push, one small commit" "$i" git -C "$W/work" push -q origin HEAD:main
@@ -188,17 +189,18 @@ measure() {
 }
 
 sliced() {
-  local name=sliced-$RANDOM n k c t0 total=0
+  local name=sliced-$RANDOM n k c d t0 total=0
   mk "$name" || { rec artifacts "create failed" 1 1 exit; return 1; }
-  git -C "$SRC" rev-list --first-parent --reverse "$BRANCH" > "$1" || { echo "failed: reading $BRANCH's history" >> "$OUT/status.txt"; rmrepo "$name"; return 1; }
+  git -C "$SRC" rev-list --first-parent --reverse "$BRANCH" > "$1" || { failure "reading $BRANCH's history"; rmrepo "$name"; return 1; }
   n=$(grep -c . "$1")
-  [ "$n" -ge "$SLICES" ] || { echo "failed: $BRANCH has $n first-parent commits, fewer than SLICES=$SLICES" >> "$OUT/status.txt"; rmrepo "$name"; return 1; }
-  for k in $(seq 1 "$SLICES"); do
+  [ "$n" -ge "$SLICES" ] || { failure "$BRANCH has $n first-parent commits, fewer than SLICES=$SLICES"; rmrepo "$name"; return 1; }
+  for ((k = 1; k <= SLICES; k++)); do
     c=$(sed -n "$((n * k / SLICES))p" "$1")
-    [[ $c =~ ^[0-9a-f]{40}$ ]] || { echo "failed: slice $k of $BRANCH's history" >> "$OUT/status.txt"; rmrepo "$name"; return 1; }
+    [[ $c =~ ^[0-9a-f]{40}$ ]] || { failure "slice $k of $BRANCH's history"; rmrepo "$name"; return 1; }
     t0=$(now)
     timed "push, slice of history" "$k" git -C "$SRC" push -q "$URL" "$c:refs/heads/main" || { rmrepo "$name"; return 1; }
-    total=$((total + $(ms_since "$t0")))
+    d=$(ms_since "$t0") || { failure "the clock, slice $k"; rmrepo "$name"; return 1; }
+    total=$((total + d))
   done
   rec artifacts "push, whole history in $SLICES slices" 1 "$total" ms
   clones
@@ -209,9 +211,11 @@ sliced() {
 steps() { if [ -n "$SLICES" ]; then sliced "$1"; else measure; fi; }
 
 plan_file=$(mktemp "${TMPDIR:-/tmp}/artifacts-plan.XXXXXX") || { echo "could not make a file for the plan" >&2; exit 1; }
-planned=$( steps "$plan_file" >/dev/null 2>&1; echo "$OPS" )
-rm -f "$plan_file"
-num "$planned" >/dev/null || { echo "could not plan the operations" >&2; exit 1; }
+plan_errors=$(mktemp "${TMPDIR:-/tmp}/artifacts-plan.XXXXXX") || { echo "could not make a file for the plan" >&2; rm -f "$plan_file"; exit 1; }
+planned=$( steps "$plan_file" 2> "$plan_errors" >/dev/null && echo "$OPS" )
+why=$(head -1 "$plan_errors")
+rm -f "$plan_file" "$plan_errors"
+num "$planned" >/dev/null || { echo "could not plan the operations: ${why:-the dry pass failed}" >&2; exit 1; }
 echo "operations planned: $planned (MAX_OPS=$MAX_OPS)"
 [ "$PLAN_ONLY" = 0 ] || exit 0
 [ "$planned" -le "$MAX_OPS" ] || { echo "stopped before starting: $planned operations planned, over MAX_OPS=$MAX_OPS" >&2; exit 3; }

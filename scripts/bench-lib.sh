@@ -18,10 +18,12 @@ if [ -n "${EPOCHREALTIME:-}" ]; then
   now() { local t=${EPOCHREALTIME//[.,]/}; echo $(( t / 1000 )); }
 else
   command -v perl >/dev/null || { echo "the benchmark scripts need bash 5 or perl for their clock" >&2; exit 1; }
-  now() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+  now() { local v; v=$(perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000') || return 1; num "$v"; }
 fi
-ms_since() { echo $(( $(now) - $1 )); }
+ms_since() { local n; n=$(now) || return 1; echo $(( n - $1 )); }
 pause() { sleep "$1" & wait $!; }
+elapsed() { local v; v=$(ms_since "$1") && num "$v" >/dev/null && [ "$v" -gt 0 ] && echo "$v"; }
+per_second() { if num "$2" >/dev/null && [ "$2" -gt 0 ]; then echo $(( $1 * 1000 / $2 )); else echo unreadable; fi; }
 small_commit() {
   local before after
   before=$(git -C "$1" rev-parse -q --verify HEAD)
@@ -29,20 +31,20 @@ small_commit() {
   after=$(git -C "$1" rev-parse -q --verify HEAD) || return 1
   [ "$after" != "$before" ] && echo "$after"
 }
-tracks() { [ "$(git -C "$1" rev-parse -q --verify refs/remotes/origin/main)" = "$2" ]; }
-holds() { [ "$(git -C "$1" rev-parse -q --verify HEAD)" = "$2" ]; }
+tracks() { local v; v=$(git -C "$1" rev-parse -q --verify refs/remotes/origin/main) || return 1; [ "$v" = "$2" ]; }
+holds() { local v; v=$(git -C "$1" rev-parse -q --verify HEAD) || return 1; [ "$v" = "$2" ]; }
 clones_at_once() {
   local d=$1 url=$2 tip=$3 n=$4 k t failed=0 pids=() codes=()
   t=$(now)
-  for k in $(seq 1 "$n"); do limited git clone -q "$url" "$d/cc$k" >> "${CLIENT_LOG:-/dev/null}" 2>&1 & pids+=($!); done
-  for k in $(seq 1 "$n"); do wait "${pids[$((k - 1))]}"; codes+=($?); done
+  for ((k = 1; k <= n; k++)); do limited git clone -q "$url" "$d/cc$k" >> "${CLIENT_LOG:-/dev/null}" 2>&1 & pids+=($!); done
+  for ((k = 1; k <= n; k++)); do wait "${pids[$((k - 1))]}"; codes+=($?); done
   t=$(ms_since "$t")
-  for k in $(seq 1 "$n"); do { [ "${codes[$((k - 1))]}" = 0 ] && holds "$d/cc$k" "$tip"; } || failed=$((failed + 1)); done
+  for ((k = 1; k <= n; k++)); do { [ "${codes[$((k - 1))]}" = 0 ] && holds "$d/cc$k" "$tip"; } || failed=$((failed + 1)); done
   echo "ms $t"
   echo "failed $failed"
   [ "$failed" = 0 ]
 }
-serves() { [ "$(git ls-remote "$1" refs/heads/main 2>/dev/null | cut -f1)" = "$2" ]; }
+serves() { local v; v=$(git ls-remote "$1" refs/heads/main 2>> "${CLIENT_LOG:-/dev/null}") || return 1; [ "${v%%[[:space:]]*}" = "$2" ]; }
 
 limited() {
   if command -v timeout >/dev/null; then timeout "$OP_TIMEOUT" "$@"; else perl -e 'alarm shift; exec @ARGV or exit 127' "$OP_TIMEOUT" "$@"; fi
@@ -82,7 +84,8 @@ inside() { "$CLI" exec "$1" sh -c "$2"; }
 api() { "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/api.ts "$@" 2>/dev/null | sed '/^level=/d'; }
 many() { "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/many.ts "$@" 2>/dev/null | sed '/^level=/d'; }
 fresh_namespace() {
-  [ "$(api "$1" exists)" = false ] || { echo "namespace $1 exists already, or grove's API does not answer: a run uses only namespaces it makes" >&2; return 2; }
+  local answer
+  { answer=$(api "$1" exists) && [ "$answer" = false ]; } || { echo "namespace $1 exists already, or grove's API does not answer: a run uses only namespaces it makes" >&2; return 2; }
   echo "$1" >> "$W/namespaces"
 }
 
@@ -101,25 +104,28 @@ token_of() { awk -v ns="$1" -v n="$2" '$1 == ns && $2 == n { print $3; exit }' "
 url_of() { echo "http://127.0.0.1:$P/$1/$2.git"; }
 as_repo() {
   local token; token=$(token_of "$1" "$2")
+  [ -n "$token" ] || { echo "no token is recorded for $1/$2" >&2; return 1; }
   export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Bearer $token"
 }
 as_nobody() { unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; }
 
+count_lines() { local n; n=$(grep -c . "$1"); [ $? -le 1 ] && num "$n"; }
 delete_repos() {
   local ns=$1 asked confirmed
   grep . > "$W/asked"
-  asked=$(grep -c . "$W/asked")
+  asked=$(count_lines "$W/asked") || return 1
   [ "$asked" != 0 ] || { echo 0; return 0; }
   limited "$CLI" exec -i -w /w/packages/rivet "$C" npx tsx scripts/many.ts delete "$ns" 8 < "$W/asked" 2>/dev/null | sed '/^level=/d' > "$W/answers"
   awk 'FILENAME == ARGV[1] { a[$1] = 1; next } $2 == "deleted" && ($1 in a) { print $1 }' "$W/asked" "$W/answers" | sort -u > "$W/deleted"
-  confirmed=$(grep -c . "$W/deleted")
+  confirmed=$(count_lines "$W/deleted") || return 1
   awk -v ns="$ns" 'FILENAME == ARGV[1] { d[$1] = 1; next } !($1 == ns && ($2 in d))' "$W/deleted" "$W/repos" > "$W/repos.left" && mv "$W/repos.left" "$W/repos"
   echo $(( asked - confirmed ))
 }
 listed() { limited "$CLI" exec -w /w/packages/rivet "$C" npx tsx scripts/many.ts list "$1" 2>/dev/null | sed '/^level=/d'; }
 reconcile() {
-  local ns=$1
-  case "$(api "$ns" exists)" in
+  local ns=$1 answer
+  answer=$(api "$ns" exists) || answer=unreadable
+  case "$answer" in
     false) return 0 ;;
     true) ;;
     *) echo "$ns" >> "$W/unlisted"; return 1 ;;
@@ -142,25 +148,33 @@ delete_owned() {
   nss=$(sort -u "$W/namespaces")
   for ns in $nss; do reconcile "$ns"; done
   if [ ! -s "$W/repos" ] && [ ! -s "$W/unlisted" ]; then : > "$W/namespaces"; fi
-  echo $(( $(grep -c . "$W/repos") + $(grep -c . "$W/unlisted") ))
+  local r u
+  { r=$(count_lines "$W/repos") && u=$(count_lines "$W/unlisted"); } || { echo 1; return; }
+  echo $(( r + u ))
 }
 
 sampler_start() {
   local tries=0
-  SAMPLER_C=$1; SAMPLER_MARK=/tmp/grove-bench-sampling-$RUN_ID-$RANDOM
-  "$CLI" exec "$1" sh -c 'touch "$1"; n=0; while [ -e "$1" ] && [ $n -lt 36000 ]; do
-    awk "/^anon / { print int(\$2 / 1048576) }" /sys/fs/cgroup/memory.stat; sleep 0.1; n=$((n + 1)); done' sampler "$SAMPLER_MARK" > "$2" &
+  SAMPLER_C=$1; SAMPLER_FILE=$2; SAMPLER_MARK=/tmp/grove-bench-sampling-$RUN_ID-$RANDOM
+  "$CLI" exec "$1" sh -c 'touch "$1" || exit 1; n=0; while [ -e "$1" ]; do
+    awk "/^anon / { print int(\$2 / 1048576); f = 1 } END { exit !f }" /sys/fs/cgroup/memory.stat || exit 1
+    sleep 0.1; n=$((n + 1)); [ $n -lt 36000 ] || exit 3; done' sampler "$SAMPLER_MARK" > "$2" &
   SAMPLER_PID=$!
   echo "$SAMPLER_C $SAMPLER_MARK $SAMPLER_PID" >> "$W/samplers"
   while [ ! -s "$2" ] && [ $tries -lt 100 ]; do sleep 0.1; tries=$((tries + 1)); done
 }
 peak_of() { sort -n "$1" | tail -1; }
 sampler_stop() {
-  "$CLI" exec "$SAMPLER_C" rm -f "$SAMPLER_MARK" ||
-    { echo "could not stop the memory sampler in $SAMPLER_C; it stops by itself within an hour" >&2; kill "$SAMPLER_PID" 2>/dev/null; }
-  wait "$SAMPLER_PID" 2>/dev/null
-  awk -v p="$SAMPLER_PID" '$3 != p' "$W/samplers" > "$W/samplers.left"
-  mv "$W/samplers.left" "$W/samplers"
+  local stopped=0 code
+  "$CLI" exec "$SAMPLER_C" rm -f "$SAMPLER_MARK" || stopped=1
+  [ "$stopped" = 0 ] || kill "$SAMPLER_PID" 2>/dev/null
+  wait "$SAMPLER_PID" 2>/dev/null; code=$?
+  awk -v p="$SAMPLER_PID" '$3 != p' "$W/samplers" > "$W/samplers.left" && mv "$W/samplers.left" "$W/samplers"
+  if [ "$stopped" != 0 ] || [ "$code" != 0 ]; then
+    echo "the memory sampler in $SAMPLER_C failed (exit $code); its samples are discarded" >&2
+    : > "$SAMPLER_FILE"
+    return 1
+  fi
 }
 
 frozen_tree() {
@@ -173,7 +187,10 @@ finish() {
   local status=$? c m p left
   trap - EXIT
   trap '' INT TERM
-  while read -r c m p; do "$CLI" exec "$c" rm -f "$m" >/dev/null 2>&1; kill "$p" 2>/dev/null; done < "$W/samplers"
+  while read -r c m p; do
+    "$CLI" exec "$c" rm -f "$m" >/dev/null 2>&1 || echo "could not stop the memory sampler in $c ($m); it stops by itself within an hour" | tee -a "$W/finish.txt" >&2
+    kill "$p" 2>/dev/null
+  done < "$W/samplers"
   for p in $(jobs -p); do
     for c in $(frozen_tree "$p"); do kill "$c" 2>/dev/null; kill -CONT "$c" 2>/dev/null; done
   done
@@ -194,7 +211,7 @@ finish() {
 }
 
 existing() { local d=$1; while [ ! -e "$d" ]; do d=$(dirname "$d"); done; echo "$d"; }
-df_pair() { local v; v=$(printf '%s\n' "$1" | awk 'NR == 2 { print int($2 / 1024), int($4 / 1024) }'); [[ $v =~ ^[0-9]+\ [0-9]+$ ]] && echo "$v"; }
+df_pair() { local v; v=$(printf '%s\n' "$1" | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print int($2 / 1024), int($4 / 1024) }'); [[ $v =~ ^[0-9]+\ [0-9]+$ ]] && echo "$v"; }
 grove_disk() { local v; v=$(inside "$C" 'df -Pk /root/.rivetkit') || return 1; df_pair "$v"; }
 here_disk() { local v; v=$(df -Pk "$(existing "$1")") || return 1; df_pair "$v"; }
 here_free() { local v; v=$(here_disk "$1") || return 1; echo "${v#* }"; }

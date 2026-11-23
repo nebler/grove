@@ -161,17 +161,6 @@ fi
 if [ -n "$problems" ]; then printf "stopped before starting:%b\n" "$problems" >&2; exit 1; fi
 [ "$PLAN" = 0 ] || { echo "checks passed; nothing was created"; exit 0; }
 
-fresh_dir "$OUT" || exit 2
-start_work
-started=$(now)
-: > "$OUT/status.txt"; : > "$OUT/sources.txt"
-TMP_SOURCES=
-if [ -z "$EXPRESS_SRC" ] || { has cloudflare && [ -z "$WORKERD_SRC" ]; }; then
-  TMP_SOURCES=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench-sources.XXXXXX") || { echo "could not make a directory for the sources" | tee -a "$OUT/status.txt" >&2; exit 1; }
-  [ -n "$EXPRESS_SRC" ] || EXPRESS_SRC=$TMP_SOURCES/express.git
-  [ -n "$WORKERD_SRC" ] || WORKERD_SRC=$TMP_SOURCES/workerd.git
-fi
-
 m() {
   local v; v=$(median_of "$OUT/cloudflare/runs.tsv" "$1" "$2")
   if [ -z "$v" ]; then echo "missing: cloudflare $1 $2" >> "$OUT/status.txt"; echo "missing"; else echo "$v"; fi
@@ -200,7 +189,7 @@ summary() {
   echo
   sed 's/^/- /' "$OUT/run.txt" 2>/dev/null
   sed 's/^/- source: /' "$OUT/sources.txt"
-  echo "- took: $(( $(ms_since "$started") / 1000 )) s"
+  echo "- took: $(t=$(ms_since "${started:-x}" 2>/dev/null) && echo "$(( t / 1000 )) s" || echo unreadable)"
   [ -z "$cf" ] || echo "$cf"
   echo; echo "## Status"; echo
   if [ -s "$OUT/status.txt" ]; then echo "The run failed; its figures are partial:"; echo; sed 's/^/- /' "$OUT/status.txt"; else echo "Every part ran and every figure is present."; fi
@@ -211,13 +200,26 @@ summary() {
   done
 }
 on_finish() {
-  [ -z "$TMP_SOURCES" ] || rm -rf "$TMP_SOURCES"
+  [ -z "$TMP_SOURCES" ] || rm -rf "$TMP_SOURCES" || echo "could not remove $TMP_SOURCES" >> "$W/finish.txt"
   sed 's/^/cleanup: /' "$W/finish.txt" >> "$OUT/status.txt"
   case $1 in 130|143) echo "interrupted (exit $1)" >> "$OUT/status.txt" ;; esac
   summary > "$OUT/summary.md"
   echo "summary: $OUT/summary.md"
   if [ -s "$OUT/status.txt" ]; then echo "the run failed:" >&2; cat "$OUT/status.txt" >&2; return 1; fi
 }
+
+TMP_SOURCES=
+started=$(now) || started=
+fresh_dir "$OUT" || exit 2
+{ : > "$OUT/status.txt" && : > "$OUT/sources.txt"; } || { echo "could not write in $OUT" >&2; exit 1; }
+start_work
+[ -n "$started" ] || echo "the clock failed" >> "$OUT/status.txt"
+if [ -z "$EXPRESS_SRC" ] || { has cloudflare && [ -z "$WORKERD_SRC" ]; }; then
+  TMP_SOURCES=$(mktemp -d "${TMPDIR:-/tmp}/grove-bench-sources.XXXXXX") || { echo "could not make a directory for the sources" | tee -a "$OUT/status.txt" >&2; exit 1; }
+  [ -n "$EXPRESS_SRC" ] || EXPRESS_SRC=$TMP_SOURCES/express.git
+  [ -n "$WORKERD_SRC" ] || WORKERD_SRC=$TMP_SOURCES/workerd.git
+fi
+
 
 revision=$(inside "$C" 'cat /w/.revision 2>/dev/null')
 { echo "date: $(date -u +%FT%TZ)"
