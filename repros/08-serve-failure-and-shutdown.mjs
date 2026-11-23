@@ -1,7 +1,8 @@
 // Part 1, an engine that answers /health with 200 and every other route with 503: a child process
 // awaits registry.startAndWait() pointed at it, with a handler for both outcomes, and reports which
 // ran. Part 2, the embedded engine: a child starts a registry, makes one client call (or none),
-// awaits registry.shutdown(), and the parent times how long the child lives after shutdown resolved.
+// awaits registry.shutdown(), and the parent times how long the child lives after shutdown resolved;
+// a child still alive 1 s after shutdown prints process.getActiveResourcesInfo().
 // Usage: node 08-serve-failure-and-shutdown.mjs
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -35,6 +36,7 @@ if (process.argv[2] === "shutdown") {
 
   await registry.shutdown();
   console.log("SHUTDOWN");
+  setTimeout(() => console.log(`RESOURCES ${process.getActiveResourcesInfo().join(",")}`), 1000).unref();
 }
 
 if (process.argv[2] === undefined) {
@@ -52,7 +54,7 @@ if (process.argv[2] === undefined) {
     });
     p.on("exit", (code, signal) => {
       clearTimeout(timer);
-      resolve({ code, signal, ms: Math.round(performance.now() - t0), afterShutdown: shutdownAt === null ? null : Math.round(performance.now() - shutdownAt), lines: out.split("\n").filter((l) => /^(HANDLER|SURVIVED|SHUTDOWN)/.test(l)) });
+      resolve({ code, signal, out, ms: Math.round(performance.now() - t0), afterShutdown: shutdownAt === null ? null : Math.round(performance.now() - shutdownAt), lines: out.split("\n").filter((l) => /^(HANDLER|SURVIVED|SHUTDOWN)/.test(l)) });
     });
   });
 
@@ -67,7 +69,8 @@ if (process.argv[2] === undefined) {
 
   for (const mode of ["none", "none", "none", "none", "none", "call", "call", "call"]) {
     const r = await child(["shutdown", mode], 60_000);
+    const resources = /RESOURCES (.*)/.exec(r.out)?.[1];
 
-    console.log(`shutdown, ${mode === "call" ? "after one client call, client disposed" : "a client made and disposed, no call"}: ${r.signal === "SIGKILL" ? `still running ${r.afterShutdown} ms after shutdown resolved, killed` : `exited ${r.afterShutdown} ms after shutdown resolved`}`);
+    console.log(`shutdown, ${mode === "call" ? "after one client call, client disposed" : "a client made and disposed, no call"}: ${r.signal === "SIGKILL" ? `still running ${r.afterShutdown} ms after shutdown resolved, killed` : `exited ${r.afterShutdown} ms after shutdown resolved`}${resources === undefined ? "" : `; active resources 1 s after shutdown: ${resources || "none"}`}`);
   }
 }

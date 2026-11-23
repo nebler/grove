@@ -96,7 +96,7 @@ Can the client wrapper send a stream without first buffering it?
 
 ## A failed serve ends the process
 
-An engine that answers `/health` but refuses the node pool ends the process with code 1 about 30 s into `startAndWait()`, in 2 of 2 runs; in one, `startAndWait()` had already rejected and its caller had gone on.
+An engine that answers `/health` but refuses the node pool ends the process with code 1 about 30 s into `startAndWait()`, in 3 of 3 runs; in two, `startAndWait()` had already rejected and its caller had gone on.
 ```text
 $ node repros/08-serve-failure-and-shutdown.mjs
 engine answers /health, fails the rest: child exited 1 after 30158 ms; its lines: []
@@ -108,14 +108,14 @@ Could an embedded registry reject `startAndWait()` and leave the process to its 
 
 ## Shutdown can leave the process running
 
-After `registry.shutdown()` resolves, a process that made a client and disposed it without a call stays alive until killed in 4 of 10 runs; after one call, it lives 3.1 to 11.3 s more (6 runs).
+After `registry.shutdown()` resolves, a process that made a client and disposed it without a call stays alive until killed in 6 of 15 runs; after one call, it lives 2.8 to 11.3 s more (9 runs).
 ```text
 $ node repros/08-serve-failure-and-shutdown.mjs
-shutdown, a client made and disposed, no call: still running 53873 ms after shutdown resolved, killed
-shutdown, a client made and disposed, no call: exited 7 ms after shutdown resolved
-shutdown, after one client call, client disposed: exited 11347 ms after shutdown resolved
+shutdown, a client made and disposed, no call: still running 54766 ms after shutdown resolved, killed; active resources 1 s after shutdown: PipeWrap,Timeout
+shutdown, a client made and disposed, no call: exited 5 ms after shutdown resolved
+shutdown, after one client call, client disposed: exited 11040 ms after shutdown resolved; active resources 1 s after shutdown: PipeWrap
 ```
-Source: not found. No JavaScript handle is left (`process.getActiveResourcesInfo()` lists only stdout and stderr), so the hold is in the native runtime.
+Source: not found. `process.getActiveResourcesInfo()` 1 s after shutdown lists only the child's stdout pipe (`PipeWrap`) in the processes that exit seconds later, and the pipe and one `Timeout`, whose owner was not identified, in the ones that never exit. That the native runtime holds the first kind is an inference; the second kind has a JavaScript timer left.
 grove's `startGrove` makes its client only for a git request; the workspace demo's in-process test runs with `--test-force-exit`.
 What keeps the process alive after shutdown, and can shutdown release it?
 
