@@ -11,7 +11,8 @@ case "${1:-}" in
     echo "the restart also runs throwaway --rm build and install containers, may pull rust:1.99.1-slim-bookworm and node:22-bookworm-slim, and keeps"
     echo "the cargo registry, target, node_modules and data inside GROVE_DIR; before any of it, one read-only ssh checks there is room"
     echo "for the build and install (their containers get GROVE_MEMORY too) and for the run, and refuses if not; HOST_MEMINFO names the memory file it reads"
-    echo "--plan sends bench.sh from this checkout over one ssh and runs its checks there; it syncs, writes and restarts nothing; bench.sh's variables ($(echo "$PASSED" | tr -s '\n ' ' ')) are passed on; GROVE_MEMORY=3g"
+    echo "--plan sends bench.sh from this checkout over one ssh and runs that check and bench.sh's own there, before the first run too, and says what the run"
+    echo "would create; it syncs, writes and restarts nothing; grove's answer and its limits are checked when the run starts; bench.sh's variables ($(echo "$PASSED" | tr -s '\n ' ' ')) are passed on; GROVE_MEMORY=3g"
     exit 0 ;;
 esac
 for v in GROVE_HOST GROVE_CONTAINER GROVE_DIR GROVE_PORT; do
@@ -35,10 +36,10 @@ remote_bench() {
   sed '/^\. "\$HERE\/bench-lib\.sh"$/d' "$HERE/bench.sh" | cat "$HERE/bench-lib.sh" - |
     ssh "$GROVE_HOST" "env GROVE_CONTAINER=$(printf '%q' "$GROVE_CONTAINER") GROVE_PORT=$GROVE_PORT$extra$vars bash -s --$args"
 }
-if [ "$plan" = 1 ]; then remote_bench ""; exit; fi
-seen=" BENCH_PRECHECK=1 GROVE_DIR=$(printf '%q' "$GROVE_DIR") GROVE_MEMORY=$(printf '%q' "$GROVE_MEMORY")"
+seen=" GROVE_DIR=$(printf '%q' "$GROVE_DIR") GROVE_MEMORY=$(printf '%q' "$GROVE_MEMORY")"
 [ -z "${HOST_MEMINFO:-}" ] || seen="$seen HOST_MEMINFO=$(printf '%q' "$HOST_MEMINFO")"
-remote_bench "$seen" || exit 1
+if [ "$plan" = 1 ]; then remote_bench " BENCH_PRECHECK=plan$seen"; exit; fi
+remote_bench " BENCH_PRECHECK=1$seen" || exit 1
 GROVE_TEST_HOOKS=0 GROVE_MEMORY=$GROVE_MEMORY GROVE_TEST_MAX_PUSH_BYTES=134217728 GROVE_TEST_MAX_OBJECTS=250000 GROVE_TEST_MAX_INFLATED_BYTES=8589934592 \
   "$HERE/dev.sh" restart || exit
 exec "$HERE/dev.sh" sh "env$vars scripts/bench.sh$args"

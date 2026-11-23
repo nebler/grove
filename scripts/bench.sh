@@ -117,11 +117,34 @@ plan_part() {
 }
 needs "$to_fetch"
 
+describe() {
+  echo "parts:$PARTS"
+  echo "it creates, and removes when each part ends, whether it succeeds or not:"
+  echo "  repositories in namespaces perf-<id>, churn-<id> and forks-<id> on grove ($C); the namespaces stay, empty"
+  { has git || has cloudflare; } && echo "  a plain git server: container $GC, and image $IMAGE if it is not there already ($CLI)"
+  echo "  work trees under ${TMPDIR:-/tmp}"
+  [ "$to_fetch" = 0 ] || echo "  clones of the sources it lacks, in ${BENCH_SOURCES:-a temporary directory, removed}"
+  echo "  $OUT, the results, kept"
+  echo "it needs, from the sizes of the sources and the peaks measured before (docs/benchmarks.md): $need_here MiB of disk here, $need_grove MiB beside grove's data,"
+  echo "  grove's container allowed $need_peak MiB, and the machine that much less what the container holds now, plus $need_extra MiB$( [ "$to_fetch" = 0 ] || echo "; $to_fetch MiB of that disk is for the sources")"
+  echo "it takes: about $minutes minutes on a 4-vCPU server like docs/benchmarks.md's$( [ "$to_fetch" = 0 ] || echo ", plus fetching the sources"); longer on a laptop"
+}
+there() { if "$@" >/dev/null 2>&1; then echo "${there_now:-there}"; else echo "${not_there:-not there, created}"; fi; }
+restart_plan() {
+  local img
+  echo "the restart (scripts/dev.sh restart) creates or replaces, and keeps:"
+  echo "  container $C, grove with the test limits, under $1 MiB: $(there_now="there, replaced" there podman container exists "$C")"
+  echo "  directory $GROVE_DIR, this checkout synced into it with --delete, and the cargo registry, target, node_modules and data inside it: $(there_now="there, synced over" there test -d "$GROVE_DIR")"
+  for img in "$RUST_IMAGE" "$NODE_IMAGE"; do echo "  image $img: $(not_there="not there, pulled" there podman image exists "$img")"; done
+  echo "  and runs two throwaway --rm containers, under $1 MiB each, that build the addon and install the dependencies"
+}
 mib_of() { case $1 in *[gG]) num "${1%[gG]}" >/dev/null && echo $(( ${1%[gG]} * 1024 )) ;; *[mM]) num "${1%[mM]}" ;; *) return 1 ;; esac; }
 precheck() {
   local limit build=$((BUILT_MIB + INSTALLED_MIB)) d t avail problems='' img
   limit=$(mib_of "${GROVE_MEMORY:-}") || { echo "GROVE_MEMORY must be a size such as 3g or 1500m, got '${GROVE_MEMORY:-}'" >&2; exit 2; }
   [ -d "${GROVE_DIR:-}" ] || [ -d "$(dirname "${GROVE_DIR:-/nonexistent}")" ] || { echo "GROVE_DIR's parent does not exist" >&2; exit 2; }
+  command -v podman >/dev/null || { echo "the server needs podman, which scripts/dev.sh runs grove with" >&2; exit 1; }
+  if [ "$BENCH_PRECHECK" = plan ]; then CLI=podman; restart_plan "$limit"; describe; fi
   for img in "$RUST_IMAGE:$RUST_IMAGE_MIB" "$NODE_IMAGE:$NODE_IMAGE_MIB"; do
     podman image exists "${img%:*}" 2>/dev/null || build=$((build + ${img##*:}))
   done
@@ -140,8 +163,11 @@ precheck() {
   [ "$limit" -ge "$need_peak" ] || problems="$problems; grove's container needs $need_peak MiB, GROVE_MEMORY allows $limit"
   [ "$limit" -ge "$INSTALL_PEAK_MIB" ] && [ "$limit" -ge "$BUILD_PEAK_MIB" ] ||
     problems="$problems; the build and install measured $BUILD_PEAK_MIB and $INSTALL_PEAK_MIB MiB, more than GROVE_MEMORY's $limit"
+  { has git || has cloudflare; } && podman container exists "$GC" 2>/dev/null &&
+    problems="$problems; a container named $GC exists already; the run removes only what it creates: remove it, or set GIT_CONTAINER to a free name"
   [ -z "$problems" ] || { echo "not enough room to prepare the server: ${problems#; }" >&2; exit 1; }
   echo "the server has room to build, install and run: $build MiB of disk for the build and install, $limit MiB of memory for their containers"
+  [ "$BENCH_PRECHECK" != plan ] || echo "checks passed; nothing was created; grove's answer and its limits are checked when the run starts, after the restart that sets them"
 }
 if [ -n "${BENCH_PRECHECK:-}" ]; then precheck; exit 0; fi
 
@@ -160,16 +186,7 @@ log=$("$CLI" logs "$C" 2>&1) || { echo "could not read grove's log ($CLI logs $C
 limits_line=$(printf '%s\n' "$log" | grep '^grove: test limits in effect:' | tail -1)
 limit_of() { echo "$limits_line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 at_least() { local v; v=$(limit_of "$1"); is_count "$v" && [ "$v" -ge "$2" ]; }
-echo "parts:$PARTS"
-echo "it creates, and removes when each part ends, whether it succeeds or not:"
-echo "  repositories in namespaces perf-<id>, churn-<id> and forks-<id> on grove ($C); the namespaces stay, empty"
-{ has git || has cloudflare; } && echo "  a plain git server: container $GC, and image $IMAGE if it is not there already ($CLI)"
-echo "  work trees under ${TMPDIR:-/tmp}"
-[ "$to_fetch" = 0 ] || echo "  clones of the sources it lacks, in ${BENCH_SOURCES:-a temporary directory, removed}"
-echo "  $OUT, the results, kept"
-echo "it needs, from the sizes of the sources and the peaks measured before (docs/benchmarks.md): $need_here MiB of disk here, $need_grove MiB beside grove's data,"
-echo "  grove's container allowed $need_peak MiB, and the machine that much less what the container holds now, plus $need_extra MiB$( [ "$to_fetch" = 0 ] || echo "; $to_fetch MiB of that disk is for the sources")"
-echo "it takes: about $minutes minutes on a 4-vCPU server like docs/benchmarks.md's$( [ "$to_fetch" = 0 ] || echo ", plus fetching the sources"); longer on a laptop"
+describe
 problems=
 short=$(room "${TMPDIR:-/tmp}" "$need_here" "$need_grove" "$need_peak" "$need_extra" 2>&1) || problems="$problems\n$short"
 free=$(here_free "$(dirname "$OUT")") || free=

@@ -301,7 +301,7 @@ describe("benchmark scripts own what they remove and report what failed", () => 
 
     assert.equal(status, 0);
     assert.equal(calls.length, 1);
-    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 bash -s -- --plan$/);
+    assert.match(calls[0] ?? "", /^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan GROVE_DIR=\/root\/grove-perf GROVE_MEMORY=3g bash -s -- --plan$/);
     assert.ok(sent.includes(readFileSync(join(ROOT, "scripts", "bench-lib.sh"), "utf8")));
     assert.ok(!sent.includes('. "$HERE/bench-lib.sh"'));
   });
@@ -474,6 +474,54 @@ case "$*" in *"bash -s"*) exec sh -c "$*" ;; esac
     assert.equal(room.calls[1]?.startsWith("rsync "), true);
     assert.equal(builds.length, 2);
     assert.ok(builds.every((c) => c.includes("--memory 3g")), builds.join("\n"));
+  });
+
+  it("bench-server.sh --plan before the first run, with no container, directory or image there, says what the run creates and whether it fits, and creates nothing", async () => {
+    const fakes = join(dir, "first-plan-fakes");
+    const target = join(dir, "first-plan-host", "grove-perf");
+
+    mkdirSync(join(dir, "first-plan-host"), { recursive: true });
+    mkdirSync(fakes, { recursive: true });
+    writeFileSync(join(fakes, "ssh"), `#!/bin/sh\nprintf '%s\\n' "ssh $*" >> "$FAKE_LOG"\nshift\nexec sh -c "$*"\n`);
+    writeFileSync(join(fakes, "rsync"), `#!/bin/sh\nprintf '%s\\n' "rsync $*" >> "$FAKE_LOG"\n`);
+    writeFileSync(join(fakes, "podman"), `#!/bin/sh\nprintf '%s\\n' "podman $*" >> "$FAKE_LOG"\nexit 1\n`);
+
+    for (const tool of ["ssh", "rsync", "podman"]) chmodSync(join(fakes, tool), 0o755);
+
+    const plan = async (availableMib: number) => {
+      writeFileSync(join(dir, `first-plan-meminfo-${availableMib}`), `MemTotal: 8000000 kB\nMemAvailable: ${availableMib * 1024} kB\n`);
+
+      return run("bench-server.sh", ["--plan"], {
+        PATH: onPath(fakes, fakeDf(76000, 7000).split(":")[0]), GROVE_HOST: "u@h", GROVE_CONTAINER: "grove-perf", GROVE_DIR: target, GROVE_PORT: "8793",
+        HOST_MEMINFO: join(dir, `first-plan-meminfo-${availableMib}`), EXPRESS_REPO: join(dir, "src"), WORKERD_REPO: join(dir, "src"), WORKERD_BRANCH: "master",
+      });
+    };
+
+    const fits = await plan(5000);
+    const short = await plan(2000);
+    const restart = [
+      "the restart (scripts/dev.sh restart) creates or replaces, and keeps:",
+      "  container grove-perf, grove with the test limits, under 3072 MiB: not there, created",
+      `  directory ${target}, this checkout synced into it with --delete, and the cargo registry, target, node_modules and data inside it: not there, created`,
+      "  image docker.io/library/rust:1.99.1-slim-bookworm: not there, pulled",
+      "  image docker.io/library/node:22-bookworm-slim: not there, pulled",
+      "  and runs two throwaway --rm containers, under 3072 MiB each, that build the addon and install the dependencies",
+    ].join("\n");
+
+    assert.equal(fits.status, 0, fits.stderr);
+    assert.ok(fits.stdout.startsWith(`${restart}\nparts: git sessions forks cloudflare\n`), fits.stdout);
+    assert.match(fits.stdout, /^ {2}a plain git server: container grove-perf-git, and image localhost\/grove-perf-git if it is not there already \(podman\)$/m);
+    assert.match(fits.stdout, /^the server has room to build, install and run: 1534 MiB of disk for the build and install, 3072 MiB of memory for their containers$/m);
+    assert.match(fits.stdout, /^checks passed; nothing was created; grove's answer and its limits are checked when the run starts, after the restart that sets them$/m);
+    assert.equal(short.status, 1);
+    assert.ok(short.stdout.startsWith(restart), short.stdout);
+    assert.match(short.stderr, /^not enough room to prepare the server: 3072 MiB of memory needed for the build and install containers' limit, 2000 available/m);
+
+    for (const { calls } of [fits, short]) {
+      assert.deepEqual(calls.filter((c) => !/^ssh u@h env GROVE_CONTAINER=grove-perf GROVE_PORT=8793 BENCH_PRECHECK=plan |^podman (image|container) exists /.test(c)), []);
+    }
+
+    assert.equal(existsSync(target), false);
   });
 
   const failingPodman = () => {

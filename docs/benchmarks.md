@@ -46,8 +46,10 @@ The container named by `GROVE_CONTAINER` and the directory named by `GROVE_DIR` 
 replaced and owned by the run: `bench-server.sh` syncs the checkout into the directory with
 `--delete`, restarts the container with the test limits and 3 GiB, and refuses an unnamed target and
 the main instance's names (`grove`, `/root/grove`). With `--plan` it sends bench.sh from this
-checkout over one ssh and runs its checks against the instance as it stands, and syncs, writes and
-restarts nothing; before the first run, with no instance yet, it stops at "no container".
+checkout over one ssh, says what the run would create or replace (the container, the directory, the
+images it would pull, what bench.sh makes) and runs the room check below, and syncs, writes and
+restarts nothing. It needs no instance, so it can be run before the first run; grove's answer and
+its test limits are checked when the run starts, after the restart that sets them.
 
 Besides that container and directory, the full run's restart (`scripts/dev.sh restart`) runs two
 throwaway `--rm` containers to build the addon and install the dependencies, pulls
