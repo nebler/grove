@@ -85,13 +85,17 @@ deleting any. A crash during deletion then leaves no published object whose depe
 removed. If the plan contains deletions, GC sets `gcNeeded` before deleting those rows. It deletes
 a pack's index rows before its chunks, so a crash between leaves chunks no row reaches, which the
 next gc deletes. GC removes deltas whose bases are gone before clearing the marker, so wake
-recovery finds deltas left by an interrupted deletion. A make (create,
+recovery finds deltas left by an interrupted deletion. The `clean` mark (Fetch, below) changes only in
+the transaction that changes what it describes, and gc forgets it before its first write and sets it
+only in its last, so a crash at any step leaves it unset or true. A make (create,
 fork, clone) that fails or loses its runner is abandoned. Its incarnation becomes a tombstone
 and is destroyed. A retry starts on a new one (`namespace.ts`, `flows.ts` in grove-artifacts). Both hosts run one recovery,
 `finishDeletes`: it destroys every tombstone `doomed` names, and `doomed` first makes a tombstone of
 every make whose lease lapsed. *Tests:* "a push killed between its objects and its refs"
 (`gc.test.ts`); "whichever of its transactions fails" for gc and a push, and "gc of an amended,
-force-pushed history, killed at each of its transactions and run again" (`batches.test.ts`); "a
+force-pushed history, killed at each of its transactions and run again" (`batches.test.ts`); "gc
+killed at each of its transactions, with a refused move's objects left in a live pack, never leaves a
+stored copy that sends them" (`clean.test.ts`); "a
 failed make is destroyed at once, and a retry starts over on a new incarnation" and "a make whose
 runner died is destroyed by the host's next recovery once its lease lapses, though nobody asks for
 its name" (`lifecycle.test.ts`); e2e "crash: the server is SIGKILLed in the middle of a push".
@@ -154,7 +158,7 @@ request's `Db` (`db.ts`) carries it, and its methods are the only way below the 
 none returns bytes the meter has no room for. A method charges before the query that returns the
 bytes, or, where one query sizes and reads loose objects (`object`, `lookUp`, `lookUpToSend`), the
 query returns a body only if it fits what the meter has left and the method charges it then; a
-pack's chunks are charged whole before the query that reads them. The pkt-line reader, the pack reader
+pack's chunks are charged whole, or a slice of one by its length, before the query that reads them. The pkt-line reader, the pack reader
 and a push's check, for each body it walks in memory, charge the same meter. The rest of a request's
 work goes with what it was charged for, because each walk meets an object once: the moves of one
 push share one walk (`Checks`, `format/checked.ts`). Each fetch walk visits a given commit once,
@@ -170,7 +174,7 @@ memory, refused before it is trusted".
 | Table | Holds | Why it exists |
 |---|---|---|
 | `packs` | id, state (`quarantine`, `live`, `dead`), bytes | one a push: the pack as it arrived. In quarantine while its push stores and checks it, live once a move it carries lands, dead if none does, until gc deletes it |
-| `pack_chunks` | pack, seq, 256 KiB of the pack | the pack's bytes, header and trailer included, never updated: deleted whole with their pack |
+| `pack_chunks` | pack, seq, 256 KiB of the pack | the pack's bytes, header and trailer included, never updated: deleted whole with their pack. A table with rowids (below) |
 | `located` | pack, at, oid, type, size, len, base_at or base | one row an entry: where it lies in its pack, and, for a delta, the entry it was resolved from (`base_at`) or the id outside the pack it was resolved against (`base`, a thin pack's) |
 | `objects` | oid, type, size, zlib-compressed body | a loose object: what the file API writes, what repositories made before stored packs hold, and what gc stores whole when a delta's base dies |
 | `deltas` | oid, base, delta, compressed | the delta an older push brought for a loose object, so a fetch can send it as one; no write adds rows |
@@ -178,7 +182,7 @@ memory, refused before it is trusted".
 | `quarantine` | oid | loose objects no ref move has checked, and objects of a published pack that none did (invariant 1) |
 | `parents` | commit, parent | indexed when a checked commit leaves quarantine so a clone can read its history in one recursive query |
 | `special` | blob, kind, problem | the verdict of checking a blob as `.gitmodules` or `.gitattributes`, so each is parsed once (`verdictsBy` in `meta` records `"rust"`; verdicts written by older versions without it or by the former TypeScript layer are deleted and judged again on the next push) |
-| `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy` |
+| `meta` | key, value | settings (`defaultBranch`, `readOnly`), `gcNeeded`, `emptied`, `verdictsBy`, `clean` (the clean clone, below) |
 
 Queries return stored bodies and chunks as `hex(z)`. RivetKit 3.1.1 returns a BLOB as a
 JavaScript array of numbers: 32 MiB took 5.9 s that way and 0.22 s as hex (step 0 of the storage
@@ -193,7 +197,12 @@ a thin one). 256 KiB rows read fastest cold in step 0's measurements through Riv
 2 MiB. Ids in `located` are 20-byte BLOBs (`unhex`, SQLite 3.41; RivetKit has 3.46), half the size of
 hex. Index rows go in 2,000 a statement as one JSON parameter, which step 0 measured 2.4 times as
 fast as bound parameters. A pack's id is `AUTOINCREMENT`, never reused, because a repository keeps
-its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each).
+its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each). `pack_chunks` has
+rowids: in a table `WITHOUT ROWID` a row lives in an index b-tree, whose overflow pages SQLite walks
+without its cache, and on this Mac (node:sqlite) a whole 256 KiB chunk took 611 µs there against
+284 µs, a 300-byte `substr` of one 375 µs against 45 µs. `migrate` moves an older repository's chunks
+to the table with rowids 32 at a time, each move one transaction, and renames it at the end, so a
+start stopped half-way moves the rest the next time.
 
 An object can be stored more than once: loose and packed, or in two packs, when a push resends what
 the store has. Every read takes one row for an id: the loose one, else the oldest live pack's entry,
@@ -202,11 +211,17 @@ chose, so however many pushes stored an object again, a lookup hands JavaScript 
 `git index-pack --strict` does), so within a pack an id is one entry and the reader's order of
 resolving gives an order of bases; a base outside the pack was published before the pack came, so
 it is loose or in an older pack. Following bases therefore only goes back, loose objects are whole,
-and no chain loops. `PackReader` (`packs.ts`) resolves a batch of entries a level at a time: one
-query for the base entries of a level's deltas, one for its bases named by id (a loose base's size
-first, its bytes after, in runs the meter has admitted), chunks read 8 MiB at a time through the
-cache, an entry over 1 MiB read on its own past the cache; it inflates each entry in
-Node's zlib and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
+and no chain loops. `PackReader` (`packs.ts`) resolves a batch of entries: one recursive query
+brings the index rows of their chains of `base_at`, 16 levels an entry a query (`CHAIN_ROWS_PER_ENTRY`,
+so that rows past a base already in the object cache stay few), and one query their bases named by id
+(a loose base's size first, its bytes after, in runs the meter has admitted); then the entries of the
+whole batch are read in one pass in stored order, an entry over 1 MiB on its own past the cache. A
+chunk is read whole into the cache while the cache has room, or when the batch wants more than 8 of
+its entries or 32 KiB of it; otherwise its entries are read with `substr`, so a walk that touches a
+few small trees in every chunk of a pack larger than the cache does not read each chunk again and
+again (on workerd's `main`, 132,651 objects: 34,135 chunk rows read for one clone before, 2,040 and
+19,928 slices after). A fetch's stream reads its chunks whole. It inflates each entry in Node's zlib
+and applies each delta in Rust (`applyDelta`). It reads a base whatever `quarantine`
 says, so a delta whose base gc has put back into quarantine stays readable; publication is checked
 on the object asked for, not on its bases. It charges the meter for each chunk it reads and each
 body it inflates or makes, so a pusher who builds absurd chains makes only its own reads refuse.
@@ -272,16 +287,21 @@ and tells the pusher that the pack could not be stored.
 **Fetch** (`git clone`, `git fetch`)
 1. `gitHttp` answers the advertisement; under protocol v2, `ls-refs` lists the refs.
 2. `fetch`: `repo.have` (`select.ts`, `commonCommits`) finds which haves a ref reaches.
-3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`), choose the objects
+3. `repo.send` (`send.ts`): refuse a want no ref reaches (`unreachable`). Then, for a clone of a
+   clean repository, send the stored copy (below). Otherwise walk: choose the objects
    (`format/selected.ts`: the commits the client lacks, walked down to where they meet its history, then
    the trees and blobs it lacks), add the tags if asked, plan which go as stored deltas, and stream
-   each object's stored bytes (`format/pack-write.ts`): 400 objects at a time, one query finds
-   where each is stored, then runs of at most 8 MiB of stored bytes (or one larger object) in the
-   plan's order, each read and sent before the next is read; a packed entry's stream is sent as it is, whole or as the delta it arrived
+   each object's stored bytes (`format/pack-write.ts`): 65,536 planned objects at a time
+   (`SEND_WINDOW_OBJECTS`), 400 a query to find where each is stored, the packed ones sorted into the
+   order they are stored and the loose ones after, so the window reads its chunks in sequence rather
+   than in the walk's order (on workerd's `main` the walk's order read the pack's chunks 60 times
+   over); then runs of at most 8 MiB of stored bytes (or one larger object), each read and sent before
+   the next is read. A packed entry's stream is sent as it is, whole or as the delta it arrived
    as, unless the plan sends a packed delta whole (its base is neither sent nor the client's, or its
-   chain is past 50), when it is resolved and deflated; loose objects and their old deltas come as
-   before, one query for the objects and one for the deltas bring the small ones' bytes, the larger
-   are read 8 MiB a query.
+   chain is past 50), when it is resolved and deflated; a delta whose base comes later goes as a
+   `REF_DELTA`, which git resolves wherever in the pack its base is. Loose objects and their old
+   deltas come as before, one query for the objects and one for the deltas bring the small ones'
+   bytes, the larger are read 8 MiB a query.
    A selection sends more or fails, never less than the wants reach and the common commits do
    not: its walk of the wants stops only at a commit a common commit reaches, the commit-time
    cutoff only leaves fewer commits had. What it needs to send the wants and cannot read (a
@@ -290,6 +310,47 @@ and tells the pusher that the pack could not be stored.
    (a commit at the border of what the client has, or a tree of the client's, that is missing or
    is not what its name says) makes it send more instead. A tag include-tag might add whose
    header does not parse is left out, and the fetch goes on.
+
+**The clean clone.** `meta.clean` says that every object a ref reaches is stored once, loose or in a
+live pack, and nothing else is published: no object stored twice, nothing unreachable, no old
+`deltas`. A fetch takes the stored copy when it has no common commits, the client speaks
+`ofs-delta`, its wants include the object of every ref (as `git clone` asks; a fetch of some
+branches, or of `refs/heads/` and `refs/tags/` alone in a repository with other refs, walks), and,
+read in one transaction (`Db.storedCopy`), the repository is marked clean and has nothing in
+`quarantine`. That transaction also reads the live packs (their ids, sizes, index rows and the object
+count in each pack's own header) and the highest rowid of `objects`. The stream writes a header with
+the sum, then each of those packs' entries: a pack whose rows are all still there as its chunks are
+(`PACK_HEADER_BYTES` to the trailer, 4 chunks a query, past the cache), a pack gc deleted entries from
+by its rows in order, each ofs distance rewritten to the bytes now between the entry and its base
+(`spliced`); then the loose objects up to that rowid, whole; then the SHA-1. Pushes and file-API
+commits share the lock with the stream: what lands while it is read is a new pack or a higher rowid,
+so the count and the bytes stay the snapshot's (the review's O2). Its deltas are the stored ones, so
+its chains are as deep as the pushers made them, which git's index-pack takes.
+
+When the mark changes, all in the transaction of the change, so a crash never leaves a stale mark:
+- An empty repository is clean (`initSettings`). A repository made before the mark is not until gc.
+- Every ref transaction (`moveRefs`: pushes, file-API commits, `updateRefs`, a seal's drops, a
+  clone's bundle) ends with one statement (`settleClean`) that forgets the mark if a move left history
+  no ref reaches (a deletion, a force-push: the moves that set `gcNeeded`), or if a pack it made live
+  holds an object stored elsewhere (git resends an object that only older history reaches, such as a
+  file reverted to an old version). A push or a file-API commit that leaves objects in quarantine
+  (a move refused) keeps the mark but makes the stored copy refuse until gc, by the `quarantine` test
+  of the snapshot. A push stopped before its refs leaves a pack in quarantine, which no snapshot reads.
+- gc forgets the mark, if set, before its first write, and its last transaction sets it if nothing is
+  left in quarantine, in `deltas` or in a pack no push published, and no object is stored twice. gc
+  makes that so: it deletes the index rows of every entry whose object is stored loose or in an older
+  live pack (a copy), and stores whole first what leans on a copy, as on a dead entry.
+- A fork's database is its source's, mark and all, and as true for it; a seal that keeps the default
+  branch only deletes refs (forgetting the mark) and runs gc (setting it again).
+- `clear` deletes `meta`.
+
+*Tests:* `clean.test.ts`: "a clone of what two pushes stored is their packs' entries byte for byte
+under a new header", one test for each event that forgets the mark ("the next clone walks, and after gc
+the stored copy is exactly what the refs reach", git's fsck and its count of objects the judge), "a
+pack gc deleted entries from is sent without them, each ofs distance across the gap and past a header it
+shortened rewritten", "a file-API commit and a push that land while a clean clone streams change
+neither its count nor its bytes", "gc killed at each of its transactions … never leaves a stored copy
+that sends them", "a push stopped before its refs leaves the repository clean", and the fork's.
 
 Tag peeling usually reads at most 256 compressed bytes of a loose tag; a packed tag's entry is read
 whole through the chunk cache, and a tag stored as a delta is resolved. The core needs up to 64 inflated bytes
@@ -321,12 +382,14 @@ clone whose request fails starts over once, on a new incarnation.
    tree or tag that trees name only as a file, which the walk never reads) stops gc here, before its
    first write: the database is as it was, the `gcNeeded` mark included
    ([development.md](development.md)). GC also refuses before writing if its separate plan of
-   pending changes exceeds 256 MiB. For each live pack the plan follows every live entry's chain of
-   bases down to its end: an entry whose chain reaches a dead entry, or a base named by an id that is
-   dead, however far down, will lose its base (a force-push of history git sent whole deltas the old
-   versions against the newest, so one dead tip can hold up a long chain).
-2. Store those entries whole as loose objects, in batches, then delete their index rows. The loose
-   row is the one reads take, so nothing changes for a reader.
+   pending changes exceeds 256 MiB. A live entry whose object is also stored loose or in an older live
+   pack is a copy. For each live pack the plan follows every other live entry's chain of
+   bases down to its end: an entry whose chain reaches a dead entry or a copy, or a base named by an id
+   that is dead, however far down, will lose its base (a force-push of history git sent whole deltas
+   the old versions against the newest, so one dead tip can hold up a long chain).
+2. Forget the `clean` mark if it is set. Store the entries that will lose their base whole as loose
+   objects, in batches, then delete their index rows and the copies' rows. The loose row, or the older
+   pack's, is the one reads take, so nothing changes for a reader.
 3. Put the dead back into quarantine.
 4. Take the live objects in quarantine out of it.
 5. Delete the dead from every table, in batches of up to 500 rows and 32 MiB of inflated object
@@ -335,7 +398,8 @@ clone whose request fails starts over once, on a new incarnation.
    their index rows, then their chunks 256 at a time (64 MiB, under Rivet's 128 MiB of changed pages a
    transaction), then the pack's row. gc never changes a chunk, so a fork, whose pages are its
    source's until written, copies only the rows it deletes.
-7. Clear the `gcNeeded` mark.
+7. Clear the `gcNeeded` mark and, in the same transaction, set `clean` if nothing is left in
+   quarantine, in `deltas` or in a pack no push published, and no object is stored twice.
 
 The host asks `needsGc` on start and after every write: a ref moved off its history, anything in
 quarantine, or a pack no push published. grove-rivet schedules a gc 10 minutes after a write, 1 s after a wake or a seal,
@@ -392,7 +456,7 @@ depend on the order of the changes.
 | a push's ref transaction | nothing of it (all or nothing) | the pack waits in quarantine, as above |
 | a file-API commit, `updateRefs` | an interrupted transaction rolls back. A file commit refused by the push check can leave objects in quarantine | the commit action schedules gc even when it throws. After a crash, `needsGc` brings collection forward on wake |
 | a publish (grove-releases), between storing the release and moving `active` | the release on `releases`, in history, not active; the old one still served | a retry with the same buildId and hash finds it the newest release and only moves `active`: nothing is stored twice |
-| a gc step | some entries stored whole as loose objects (their index rows maybe still there: the loose row is read first), some dead back in quarantine, some deleted, a pack's index rows gone and its chunks not; the mark | the next gc marks again from what is stored and finishes |
+| a gc step | some entries stored whole as loose objects (their index rows maybe still there: the loose row is read first), some dead back in quarantine, some deleted, a pack's index rows gone and its chunks not; the mark; no `clean` mark, so clones walk | the next gc marks again from what is stored and finishes |
 | a seal | some refs dropped | the make fails and its repository is destroyed; if its runner died, as the next row |
 | a make (create, fork, clone) whose runner died | a row whose lease lapses within 60 s, maybe a half-filled repository | grove-rivet: the namespace's next wake makes it a tombstone at once (its runners died with it) and destroys it. OpenOrange: the first binding call after the lease lapsed makes it a tombstone (`doomed`), and the recovery beside that call destroys it. On either host a request for the name after the lease lapsed does the same, and starts over on a new id |
 | a delete, or the destroy of a failed make | a tombstone | the host's next recovery destroys it: grove-rivet's on the namespace's next wake, OpenOrange's beside its next binding call |
@@ -419,7 +483,8 @@ the following work allowances.
 
 Also: a `log` returns up to 1,000 commits whose combined text is at most 64 MiB of characters,
 which may take up to three times as many UTF-8 bytes.
-The `.gitmodules` limit is 1 MiB and sent delta chains are at most 50 deep. The default GC lock
+The `.gitmodules` limit is 1 MiB and the walk's sent delta chains are at most 50 deep (a clean clone
+sends the stored chains as they are). The default GC lock
 wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 
 | Store memory limit | Value |
@@ -438,6 +503,10 @@ wait is 15 s. Rivet uses 1 s until 60 deferrals since the last successful GC.
 | Fetch reach walk state (`WALK_BYTES`) | 64 MiB |
 | Fetch selection and plan state (`SELECT_BYTES`) | 256 MiB |
 | Stored object read run (`RUN_BYTES`) | 8 MiB, or one larger object |
+| Index rows of a delta chain a query (`CHAIN_ROWS_PER_ENTRY`) | 16 an entry asked for |
+| A chunk read whole rather than in slices (`WHOLE_CHUNK_ENTRIES`, `WHOLE_CHUNK_BYTES`) | more than 8 entries or 32 KiB of it wanted, or room in the chunk cache |
+| Planned objects a fetch's stream sorts into stored order (`SEND_WINDOW_OBJECTS`) | 65,536 |
+| Chunks a clean clone reads a query (`STREAM_READ_CHUNKS`) | 4 (1 MiB) |
 | GC walk state (`GC_WALK_BYTES`) and pending changes (`GC_PLAN_BYTES`) | 256 MiB each |
 
 A push over the delta base cap gets `unpack the pack's delta bases need over 256 MiB held at once`.
@@ -512,7 +581,11 @@ This order prevents a deadlock between the repository lock and admission. Strict
 later requests from overtaking `gc`.
 
 The JavaScript offsets map is outside `SELECT_BYTES` and the process reservation, and can hold
-nearly one offset per object when a pack consists of deep delta chains.
+nearly one offset per object when a pack consists of deep delta chains. So is the window a fetch's
+stream sorts into stored order: 65,536 planned objects with where each is stored, some 20 MiB of
+JavaScript objects. A clean clone holds a query's 4 chunks and the list of live packs; sampled after a
+forced collection every 50 chunks, its live JavaScript memory stayed under 8 MiB on this Mac for
+express's and workerd's clones alike.
 
 **Clones in one process and across two processes.** A clone takes a slot in the process's clone
 gate before it reserves its push share. The gate charges each clone `fetch + push` against
@@ -606,12 +679,17 @@ or values whose byte count overflows safe integers).
   deleted only when no row is left in it. A repack of mostly dead packs is not built, so a
   repository that force-pushes often holds more than its history.
 - **An object a push resends is stored again** in that push's pack (git resends what the server's
-  refs do not show it has). Reads take one row for it; the copy's bytes stay until its pack goes.
+  refs do not show it has). Reads take one row for it, and clones walk until gc deletes the copy's
+  row; its bytes stay until its pack goes.
+- **The clean clone wants every ref.** A fetch that leaves out a ref (a single branch, or `git clone`
+  of a repository with refs outside `refs/heads/` and `refs/tags/`), a client without `ofs-delta`, and
+  a repository made before stored packs (its `deltas`) walk.
 - **Repositories made before stored packs** keep their loose rows: they are read and sent as before,
   whole or as their old deltas, until a conversion (not built) packs them.
 - **A file read on a pushed repository resolves delta chains.** Measured by `bench:workspace` on this
-  Mac, warm: a small file at the tip 0.52 ms against 0.25 ms loose, a diff of 100 commits 34 ms
-  against 21 ms. Each level of a chain is a query for its base rows.
+  Mac, warm, under a load of 4 to 5: a small file at the tip 0.71 ms against 0.24 ms loose (0.64 ms on
+  main in the same hour), a diff of 100 commits 48 ms against 21 ms (49 ms on main). A chain's index
+  rows come 16 levels a query, and none for a base already in the object cache.
 - **Stricter than git** in a few corners (an uppercase oid, a zero-padded date, file modes other than
   git's and `100664`, a `.gitattributes` that is a symlink, a `.gitmodules` over 1 MiB, non-UTF-8
   ref names): refused here ([development.md](development.md#where-grove-differs-from-git)).
