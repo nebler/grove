@@ -198,11 +198,9 @@ a thin one). 256 KiB rows read fastest cold in step 0's measurements through Riv
 hex. Index rows go in 2,000 a statement as one JSON parameter, which step 0 measured 2.4 times as
 fast as bound parameters. A pack's id is `AUTOINCREMENT`, never reused, because a repository keeps
 its chunks and resolved objects in memory by pack id (`PackCache`, 8 MiB each). `pack_chunks` has
-rowids: in a table `WITHOUT ROWID` a row lives in an index b-tree, whose overflow pages SQLite walks
-without its cache, and on this Mac (node:sqlite) a whole 256 KiB chunk took 611 µs there against
-284 µs, a 300-byte `substr` of one 375 µs against 45 µs. `migrate` moves an older repository's chunks
-to the table with rowids 32 at a time, each move one transaction, and renames it at the end, so a
-start stopped half-way moves the rest the next time.
+rowids, as it has had since stored packs existed: in a table `WITHOUT ROWID` a row lives in an index
+b-tree, whose overflow pages SQLite walks without its cache, and on this Mac (node:sqlite) a whole
+256 KiB chunk took 611 µs there against 284 µs, a 300-byte `substr` of one 375 µs against 45 µs.
 
 An object can be stored more than once: loose and packed, or in two packs, when a push resends what
 the store has. Every read takes one row for an id: the loose one, else the oldest live pack's entry,

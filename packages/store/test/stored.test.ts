@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { describe, it } from "node:test";
 import { hashObject } from "../src/format/addon.js";
@@ -9,7 +8,7 @@ import { Repository } from "../src/repository.js";
 import type { Sql } from "../src/sql.js";
 import { Git } from "./oracle.js";
 import { blobEntry, entryHead, pack } from "./packs.js";
-import { clonesWhole, editedVersions, fetchInto, meterOf, newRepo, push, readsAsGitDoes, served, text } from "./repos.js";
+import { clonesWhole, editedVersions, fetchInto, meterOf, newRepo, readsAsGitDoes, served, text } from "./repos.js";
 import { memorySql } from "./sqlite.js";
 
 const LIMITS = { maxPushBytes: 64 << 20, maxObjects: 50_000, maxFileBytes: 32 << 20, maxRefBytes: 1 << 20 };
@@ -25,25 +24,6 @@ async function storedPacks(sql: Sql): Promise<{ state: string; bytes: Buffer }[]
   }
 
   return out;
-}
-
-function killable() {
-  const inner = memorySql();
-  let left = 0;
-
-  const sql: Sql = {
-    execute: (q, ...p) => inner.execute(q, ...p),
-    transaction: (fn) => (left > 0 && --left === 0 ? Promise.reject(new Error("killed")) : inner.transaction(fn)),
-  };
-
-  return { sql, arm: (n: number) => (left = n) };
-}
-
-async function withoutRowids(sql: Sql) {
-  await sql.execute("CREATE TABLE old_chunks (pack INTEGER NOT NULL, seq INTEGER NOT NULL, z BLOB NOT NULL, PRIMARY KEY (pack, seq)) WITHOUT ROWID");
-  await sql.execute("INSERT INTO old_chunks SELECT pack, seq, z FROM pack_chunks");
-  await sql.execute("DROP TABLE pack_chunks");
-  await sql.execute("ALTER TABLE old_chunks RENAME TO pack_chunks");
 }
 
 function judged(git: Git, packs: { bytes: Buffer }[]): void {
@@ -246,53 +226,6 @@ describe("pushes stored as packs", () => {
       assert.ok("deleted" in (await repo.gc()));
       git.verifyPack((await fetchInto(repo, [commitId])).pack, commitId);
       judged(git, await storedPacks(sql));
-    } finally {
-      git.remove();
-    }
-  });
-
-  it("chunks stored in the table without rowids that step 1 made are moved to one with rowids by the next start, whichever of its transactions fails, and every pack reads back whole", async () => {
-    const git = new Git();
-
-    try {
-      git.write("big.bin", randomBytes(900_000));
-      git.commit("big");
-
-      const tip = git.run("rev-parse", "HEAD");
-      let failed = 0;
-
-      for (let n = 1; ; n++) {
-        const { sql, arm } = killable();
-        const repo = await newRepo(sql);
-
-        assert.equal((await push(git, repo, ["main"])).unpack, "ok");
-        await withoutRowids(sql);
-        arm(n);
-
-        let died = false;
-
-        try {
-          await repo.migrate();
-        } catch (e) {
-          if (!(e instanceof Error && e.message === "killed")) throw e;
-
-          died = true;
-        }
-
-        arm(0);
-
-        const again = await newRepo(sql);
-
-        assert.match((await sql.execute<{ sql: string }>("SELECT sql FROM sqlite_master WHERE name = 'pack_chunks'"))[0]?.sql ?? "", /^(?!.*WITHOUT ROWID)/s);
-        judged(git, await storedPacks(sql));
-        await clonesWhole(again, tip);
-
-        if (!died) break;
-
-        failed++;
-      }
-
-      assert.equal(failed, 3);
     } finally {
       git.remove();
     }
