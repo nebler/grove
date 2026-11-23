@@ -458,7 +458,7 @@ describe("test-only limits read at start", () => {
   });
 
   it("fail server start with one clear line when one is not a positive whole number", () => {
-    const started = spawnSync("npx", ["tsx", SERVER], { cwd: ROOT, env: { ...process.env, GROVE_TEST_MAX_PUSH_BYTES: "lots" }, encoding: "utf8" });
+    const started = spawnSync(process.execPath, ["--import", "tsx", SERVER], { cwd: ROOT, env: { ...process.env, GROVE_TEST_MAX_PUSH_BYTES: "lots" }, encoding: "utf8" });
 
     assert.equal(started.status, 1);
     assert.equal(started.stderr.trim(), 'GROVE_TEST_MAX_PUSH_BYTES must be a positive whole number, got "lots"');
