@@ -24,7 +24,7 @@ for round in $ROUNDS; do
   n=${round%:*}; k=${round#*:}; ns=rate-r$RANDOM
   t=$(now); many create "$ns" r 0 "$n" "$k" | grep '^r[0-9]' > "$W/out"; t=$(ms_since "$t")
   awk '$2 != "-" { print $3 }' "$W/out" > "$W/ms"
-  echo "1 namespace, $k at once: $(ok "$W/out") of $n created in $t ms (includes about 1 s of client start) = $(( $(ok "$W/out") * 1000 / t ))/s; per create p50 $(pct "$W/ms" 50) ms p95 $(pct "$W/ms" 95) ms; load $(load); delete failed $(clean "$ns" "$n")"
+  echo "1 namespace, $k at once: $(ok "$W/out") of $n created in $t ms, the client's start included, = $(( $(ok "$W/out") * 1000 / t ))/s; per create p50 $(pct "$W/ms" 50) ms p95 $(pct "$W/ms" 95) ms; load $(load); delete failed $(clean "$ns" "$n")"
 done
 
 base=rate-p$RANDOM; t=$(now); pids=()

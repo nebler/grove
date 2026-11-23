@@ -60,7 +60,7 @@ pcts() { sort -n "$1" | awk '{ v[NR] = $1 } END { if (!NR) { print "none"; exit 
 note() { echo "$*" | tee -a "$OUT/report.txt"; }
 row() { printf '| %s | %s |\n' "$1" "$2" >> "$OUT/table.md"; }
 created() { awk '$2 != "-" { print $1, $2 }' "$1"; }
-failures() { awk '$2 == "-" { print $3 }' "$1" | sort | uniq -c | head -3 | tr '\n' ' '; }
+failures() { awk '$2 == "-" { print $3 }' "$1" | sort | uniq -c | head -3 | tr '\n' ' ' | grep . || echo none; }
 remove() { many delete "$1" "$2" 0 "$3" "$K" | awk '$2 == "-"' | wc -l | tr -d ' '; }
 
 { echo "date: $(date -u +%FT%TZ)"; echo "grove's machine: $(machine)"; echo "client: $(uname -sm), $(git --version)"; } > "$OUT/notes.txt"
@@ -71,7 +71,7 @@ if [ "$MODE" = churn ]; then
   note "== session churn: $N sessions, $K at once; each: $COMMITS commits pushed one by one, a fresh clone after every 5th"
   many create "$NS" r 0 "$N" "$K" | grep '^r[0-9]' > "$OUT/repos.txt"
   note "  created $(created "$OUT/repos.txt" | wc -l | tr -d ' ') repositories; failed: $(failures "$OUT/repos.txt")"
-  d0=$(data_mib); c0=$(cpu_ms "$C"); : > "$W/push"; : > "$W/clone"
+  d0=$(data_kib); c0=$(cpu_ms "$C"); : > "$W/push"; : > "$W/clone"
   sampler_start "$C" "$W/mem"
   t=$(now)
   created "$OUT/repos.txt" | while read -r name token; do echo "$name $(repo_url "$NS" "$name" "$token")"; done |
@@ -79,17 +79,17 @@ if [ "$MODE" = churn ]; then
   t=$(ms_since "$t"); peak=$(sampler_stop "$C" "$W/mem")
   ops=$(( $(wc -l < "$W/push") + $(wc -l < "$W/clone") ))
   failed=$(cat "$OUT/failed.txt" 2>/dev/null | wc -l | tr -d ' ')
-  grew=$(( $(data_mib) - d0 ))
+  grew=$(( $(data_kib) - d0 ))
   note "  wall $t ms = $(( N * 60000 / t )) sessions a minute, $(( ops * 1000 / t )) git operations a second; server cpu $(( ($(cpu_ms "$C") - c0) / 1000 )) s; failed $failed"
   note "  push: $(pcts "$W/push")"
   note "  clone: $(pcts "$W/clone")"
-  note "  peak container memory $peak MiB; data dir grew $grew MiB = $(( grew * 1024 / N )) KiB a session"
-  row "sessions, $K at once" "$N, $COMMITS pushes and $((COMMITS / 5)) clones each, in $((t / 1000)) s"
+  note "  peak container memory $peak MiB; data dir grew $((grew / 1024)) MiB = $((grew / N)) KiB a session"
+  row "sessions, $K at once" "$N, $COMMITS pushes and $((COMMITS / 5)) clones each, in $t ms"
   row "a session's small push, p50 / p99" "$(pct "$W/push" 50) / $(pct "$W/push" 99) ms"
   row "a session's clone, p50 / p99" "$(pct "$W/clone" 50) / $(pct "$W/clone" 99) ms"
   row "failed operations" "$failed"
   row "peak container memory" "$peak MiB"
-  row "disk a session" "$(( grew * 1024 / N )) KiB"
+  row "disk a session" "$((grew / N)) KiB"
   note "  right after: $(state)"; sleep "$IDLE"; note "  after $IDLE s idle: $(state)"
   r=$(created "$OUT/repos.txt" | sed -n 7p)
   s=$(now)
@@ -105,18 +105,18 @@ else
   s=$(now)
   git -C "$SRC" push -q "$bu" "$BRANCH:refs/heads/main" 2>> "$OUT/client.log" || { note "the baseline push failed"; exit 1; }
   ms=$(ms_since "$s"); note "  baseline push: $ms ms"; row "baseline push ($(git -C "$SRC" rev-list --count "$BRANCH") commits)" "$ms ms"
-  sleep 5; d0=$(data_mib); note "  before forks: $(state)"
+  sleep 5; d0=$(data_kib); note "  before forks: $(state)"
   t=$(now); many fork "$NS" f 0 "$FORKS" "$K" r0 | grep '^f[0-9]' > "$OUT/forks.txt"; t=$(ms_since "$t")
   awk '$2 != "-" { print $3 }' "$OUT/forks.txt" > "$W/fk"; awk '$2 != "-" && $4 != "-" { print $4 }' "$OUT/forks.txt" > "$W/fks"
   ok=$(wc -l < "$W/fk" | tr -d ' ')
   note "  $ok of $FORKS forks in $t ms, $K at once = $(( ok * 1000 / t )) a second; failed: $(failures "$OUT/forks.txt")"
   note "  fork, whole call: $(pcts "$W/fk")"; note "  fork, server's own time: $(pcts "$W/fks")"
-  sleep 5; grew=$(( $(data_mib) - d0 ))
-  note "  data dir grew $grew MiB for the forks = $(( grew * 1024 / FORKS )) KiB a fork"
-  row "forks, $K at once" "$ok of $FORKS in $((t / 1000)) s = $(( ok * 1000 / t )) a second"
+  sleep 5; grew=$(( $(data_kib) - d0 ))
+  note "  data dir grew $((grew / 1024)) MiB for the forks = $((grew / FORKS)) KiB a fork"
+  row "forks, $K at once, with the client's start" "$ok of $FORKS in $t ms = $(( ok * 1000 / t )) a second"
   row "fork, whole call: p50 / max" "$(pct "$W/fk" 50) / $(pct "$W/fk" 100) ms"
   row "fork, server's own time: p50" "$(pct "$W/fks" 50) ms"
-  row "disk a fork" "$(( grew * 1024 / FORKS )) KiB"
+  row "disk a fork" "$((grew / FORKS)) KiB"
   note "  after forks: $(state)"
   git clone -q "$bu" "$W/base" 2>> "$OUT/client.log" && (cd "$W/base" && echo change > agent.txt && git add agent.txt && git commit -qm agent)
   : > "$W/fpush"

@@ -17,9 +17,13 @@ help() {
   echo "env: GROVE_CONTAINER=grove-qs GROVE_PORT=8787 BENCH_OUT=~/grove-bench-<date> BENCH_SOURCES (kept between runs; unset: fetched to a temporary directory)"
   echo "     BENCH_SMOKE=1 (one of everything, a few minutes; not figures to quote)"
   echo "     EXPRESS_URL=https://github.com/expressjs/express.git EXPRESS_BRANCH=master WORKERD_URL=https://github.com/cloudflare/workerd.git WORKERD_BRANCH=main"
-  echo "     git: RUNS=5 BIG_RUNS=3 SLEEP_RUNS=2 CONC=10 CONC_RUNS=2 IDLE=45; cloudflare: CF_RUNS=3 CF_BIG_RUNS=1 CF_SLEEP_RUNS=1 CF_CONC=4 CF_CONC_RUNS=1"
-  echo "     sessions: SESSIONS=400 AT_ONCE=8 COMMITS=15; forks: FORKS=300 FORK_WRITES=50; OP_TIMEOUT=1200"
+  echo "     git: RUNS=5 BIG_RUNS=3 SLEEP_RUNS=2 CONC=10 CONC_RUNS=2; cloudflare: CF_RUNS=3 CF_BIG_RUNS=1 CF_SLEEP_RUNS=1 CF_CONC=4 CF_CONC_RUNS=1"
+  echo "     sessions: SESSIONS=400 AT_ONCE=8 COMMITS=15; forks: FORKS=300 FORK_WRITES=50"
+  echo "     IDLE (seconds idle before a clone asleep: 45 in git and cloudflare, 60 in sessions) OP_TIMEOUT (900 in git, 1200 in cloudflare)"
 }
+COMMAND=
+for v in $TUNABLES; do [ -z "${!v+set}" ] || COMMAND="$COMMAND $v=${!v}"; done
+USER_IDLE=${IDLE:-}; USER_OP_TIMEOUT=${OP_TIMEOUT:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/bench-lib.sh"
 
@@ -37,13 +41,13 @@ PARTS=${PARTS:-$PARTS_ALL}
 has() { case " $PARTS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 if [ "${BENCH_SMOKE:-0}" = 1 ]; then
-  : "${RUNS:=1}" "${BIG_RUNS:=1}" "${SLEEP_RUNS:=1}" "${CONC:=2}" "${CONC_RUNS:=1}" "${IDLE:=15}" "${SESSIONS:=8}" "${COMMITS:=5}" "${FORKS:=8}" "${FORK_WRITES:=4}"
+  : "${RUNS:=1}" "${BIG_RUNS:=1}" "${SLEEP_RUNS:=1}" "${CONC:=2}" "${CONC_RUNS:=1}" "${SESSIONS:=8}" "${COMMITS:=5}" "${FORKS:=8}" "${FORK_WRITES:=4}"
   : "${CF_RUNS:=1}" "${CF_CONC:=2}"
 fi
-RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-3}; SLEEP_RUNS=${SLEEP_RUNS:-2}; CONC=${CONC:-10}; CONC_RUNS=${CONC_RUNS:-2}; IDLE=${IDLE:-45}
+RUNS=${RUNS:-5}; BIG_RUNS=${BIG_RUNS:-3}; SLEEP_RUNS=${SLEEP_RUNS:-2}; CONC=${CONC:-10}; CONC_RUNS=${CONC_RUNS:-2}
+PERF_IDLE=${USER_IDLE:-45}; SESS_IDLE=${USER_IDLE:-60}
 CF_RUNS=${CF_RUNS:-3}; CF_BIG_RUNS=${CF_BIG_RUNS:-1}; CF_SLEEP_RUNS=${CF_SLEEP_RUNS:-1}; CF_CONC=${CF_CONC:-4}; CF_CONC_RUNS=${CF_CONC_RUNS:-1}
 SESSIONS=${SESSIONS:-400}; AT_ONCE=${AT_ONCE:-8}; COMMITS=${COMMITS:-15}; FORKS=${FORKS:-300}; FORK_WRITES=${FORK_WRITES:-50}
-OP_TIMEOUT=${OP_TIMEOUT:-1200}
 EXPRESS_URL=${EXPRESS_URL:-https://github.com/expressjs/express.git}; EXPRESS_BRANCH=${EXPRESS_BRANCH:-master}
 WORKERD_URL=${WORKERD_URL:-https://github.com/cloudflare/workerd.git}; WORKERD_BRANCH=${WORKERD_BRANCH:-main}
 OUT=${BENCH_OUT:-$HOME/grove-bench-$(date +%Y%m%d-%H%M%S)}
@@ -71,10 +75,10 @@ plan_part() {
   [ "$mem" -le "$need_mem" ] || need_mem=$mem
   [ "$limit" -le "$need_limit" ] || need_limit=$limit
 }
-has git && plan_part 500 500 2500 1536 $(( 2 * (BIG_RUNS * 12 + RUNS * 4 + CONC_RUNS * 8) + SLEEP_RUNS * (IDLE + 2) + 60 ))
-has sessions && plan_part 200 1000 1500 1536 $(( SESSIONS * COMMITS * 35 / 100 / AT_ONCE + IDLE + 60 ))
+has git && plan_part 500 500 2500 1536 $(( 2 * (BIG_RUNS * 12 + RUNS * 4 + CONC_RUNS * 8) + SLEEP_RUNS * (PERF_IDLE + 2) + 60 ))
+has sessions && plan_part 200 1000 1500 1536 $(( SESSIONS * COMMITS * 35 / 100 / AT_ONCE + SESS_IDLE + 60 ))
 has forks && plan_part 200 500 1500 1536 $(( FORKS / 20 + FORK_WRITES / 8 + 60 ))
-has cloudflare && plan_part 3000 2000 4500 3072 $(( 2 * (CF_BIG_RUNS * 45 + CF_RUNS * 25 + CF_CONC_RUNS * 40) + CF_SLEEP_RUNS * (IDLE + 10) + 120 ))
+has cloudflare && plan_part 3000 2000 4500 3072 $(( 2 * (CF_BIG_RUNS * 45 + CF_RUNS * 25 + CF_CONC_RUNS * 40) + CF_SLEEP_RUNS * (PERF_IDLE + 10) + 120 ))
 
 mkdir -p "$(dirname "$OUT")"
 SOURCES=${BENCH_SOURCES:-}
@@ -137,26 +141,26 @@ revision=$(inside "$C" 'cat /w/.revision 2>/dev/null')
   echo "grove's machine: $(machine)"
   echo "client: $(uname -sm), $(git --version)"
   if [ -n "$limits_line" ]; then echo "test limits: $limits_line"; else echo "test limits: none, the defaults (Cloudflare's)"; fi
-  printf 'command:'; for v in $TUNABLES; do [ -z "${!v+set}" ] || printf ' %s=%s' "$v" "${!v}"; done; echo " scripts/bench.sh$PARTS"; } > "$OUT/run.txt"
+  echo "command:$COMMAND scripts/bench.sh$PARTS"; } > "$OUT/run.txt"
 cat "$OUT/run.txt"
 
 run_perf() {
   local part=$1 repo=$2 branch=$3; shift 3
   echo "== $part"
-  env "$@" GROVE_CONTAINER="$C" GROVE_PORT="$P" OP_TIMEOUT="$OP_TIMEOUT" IDLE="$IDLE" PERF_REPO="$SOURCES/$repo.git" PERF_BRANCH="$branch" PERF_OUT="$OUT/$part" \
+  env "$@" GROVE_CONTAINER="$C" GROVE_PORT="$P" IDLE="$PERF_IDLE" PERF_REPO="$SOURCES/$repo.git" PERF_BRANCH="$branch" PERF_OUT="$OUT/$part" \
     "$HERE/perf.sh" measure 2>&1 | grep -v '^fatal' > "$OUT/$part.log"
   cat "$OUT/$part/table.md" 2>/dev/null || echo "$part: no table; see $OUT/$part.log"
 }
 run_sessions() {
   echo "== $1"
-  env GROVE_CONTAINER="$C" GROVE_PORT="$P" IDLE="$IDLE" SESSIONS="$SESSIONS" AT_ONCE="$AT_ONCE" COMMITS="$COMMITS" FORKS="$FORKS" FORK_WRITES="$FORK_WRITES" \
+  env GROVE_CONTAINER="$C" GROVE_PORT="$P" IDLE="$SESS_IDLE" SESSIONS="$SESSIONS" AT_ONCE="$AT_ONCE" COMMITS="$COMMITS" FORKS="$FORKS" FORK_WRITES="$FORK_WRITES" \
     PERF_REPO="$SOURCES/express.git" PERF_BRANCH="$EXPRESS_BRANCH" SESS_OUT="$OUT/$1" "$HERE/sessions.sh" "$2" > "$OUT/$1.log" 2>&1
   cat "$OUT/$1/table.md" 2>/dev/null || echo "$1: no table; see $OUT/$1.log"
 }
-has git && run_perf git express "$EXPRESS_BRANCH" RUNS="$RUNS" BIG_RUNS="$BIG_RUNS" SLEEP_RUNS="$SLEEP_RUNS" CONC="$CONC" CONC_RUNS="$CONC_RUNS"
+has git && run_perf git express "$EXPRESS_BRANCH" OP_TIMEOUT="${USER_OP_TIMEOUT:-900}" RUNS="$RUNS" BIG_RUNS="$BIG_RUNS" SLEEP_RUNS="$SLEEP_RUNS" CONC="$CONC" CONC_RUNS="$CONC_RUNS"
 has sessions && run_sessions sessions churn
 has forks && run_sessions forks forks
-has cloudflare && run_perf cloudflare workerd "$WORKERD_BRANCH" RUNS="$CF_RUNS" BIG_RUNS="$CF_BIG_RUNS" SLEEP_RUNS="$CF_SLEEP_RUNS" CONC="$CF_CONC" CONC_RUNS="$CF_CONC_RUNS"
+has cloudflare && run_perf cloudflare workerd "$WORKERD_BRANCH" OP_TIMEOUT="${USER_OP_TIMEOUT:-1200}" RUNS="$CF_RUNS" BIG_RUNS="$CF_BIG_RUNS" SLEEP_RUNS="$CF_SLEEP_RUNS" CONC="$CF_CONC" CONC_RUNS="$CF_CONC_RUNS"
 
 seconds() { [ -n "$1" ] && awk -v v="$1" 'BEGIN { printf "%.1f s", v / 1000 }'; }
 mib() { [ -n "$1" ] && echo "$1 MiB"; }
@@ -165,7 +169,7 @@ m() { median_of "$OUT/cloudflare/runs.tsv" "$1" "$2"; }
   echo
   sed 's/^/- /' "$OUT/run.txt"
   sed 's/^/- source: /' "$OUT/sources.txt"
-  echo "- took: $(( $(ms_since "$started") / 60000 )) minutes"
+  echo "- took: $(( $(ms_since "$started") / 1000 )) s"
   if [ -f "$OUT/cloudflare/runs.tsv" ]; then
     echo
     echo "## workerd: grove, plain git, and Cloudflare's published figures"

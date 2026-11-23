@@ -42,18 +42,19 @@ anon_mib() { inside "$1" 'awk "/^anon / { print int(\$2 / 1048576) }" /sys/fs/cg
 cpu_ms() { inside "$1" 'awk "/^usage_usec/ { print int(\$2 / 1000) }" /sys/fs/cgroup/cpu.stat'; }
 rss_of() {
   inside "$C" "for p in /proc/[0-9]*; do
+    [ \"\${p#/proc/}\" = \"\$\$\" ] && continue
     case \"\$(tr '\\0' ' ' < \$p/cmdline 2>/dev/null)\" in $1) awk '/^VmRSS/ { print int(\$2 / 1024) }' \$p/status; exit ;; esac
   done"
 }
 grove_rss() { rss_of '*preflight*src/server.ts*'; }
 engine_rss() { rss_of '*rivet-engine*'; }
-data_mib() { inside "$C" 'du -sk /root/.rivetkit | awk "{ print int(\$1 / 1024) }"'; }
+data_kib() { inside "$C" 'du -sk /root/.rivetkit | cut -f1'; }
 load() { inside "$C" 'cut -d" " -f1-3 /proc/loadavg'; }
 machine() {
   inside "$C" 'echo "$(nproc) cpus $(uname -m), $(awk "/^MemTotal/ { print int(\$2 / 1024) }" /proc/meminfo) MiB, container limit $(cat /sys/fs/cgroup/memory.max)"'
 }
 state() {
-  echo "container anon $(anon_mib "$C") MiB, grove RSS $(grove_rss) MiB, engine RSS $(engine_rss) MiB, data dir $(data_mib) MiB"
+  echo "container anon $(anon_mib "$C") MiB, grove RSS $(grove_rss) MiB, engine RSS $(engine_rss) MiB, data dir $(( $(data_kib) / 1024 )) MiB"
 }
 
 sampler_start() {

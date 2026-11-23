@@ -70,7 +70,7 @@ measure_server() {
   for i in $(seq 1 "$BIG_RUNS"); do
     local d0=0 name=express-$i
     url=$(mk "$s" "$name") || { rec "$s" "create failed" "$i" 1 exit; continue; }
-    [ "$s" = grove ] && d0=$(data_mib)
+    [ "$s" = grove ] && d0=$(data_kib)
     sampler_start "$(container "$s")" "$W/mem"
     timed "$s" "push, whole repository" "$i" git -C "$SRC" push -q "$url" "$BRANCH:refs/heads/main"; rc=$?
     peak=$(sampler_stop "$(container "$s")" "$W/mem")
@@ -81,7 +81,7 @@ measure_server() {
       sleep 5
       rec grove "memory after a push: process" "$i" "$(grove_rss)" MiB
       rec grove "memory after a push: engine" "$i" "$(engine_rss)" MiB
-      rec grove "disk: data dir growth" "$i" $(( $(data_mib) - d0 )) MiB
+      rec grove "disk: data dir growth" "$i" $(( ($(data_kib) - d0) / 1024 )) MiB
     else
       sleep 5
       rec git "disk: repository as pushed" "$i" "$("$CLI" exec "$GC" du -sm "/srv/git/$name.git" | cut -f1)" MiB
