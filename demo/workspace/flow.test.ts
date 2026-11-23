@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -219,10 +219,12 @@ describe("the workspace demo", () => {
     assert.notEqual(after.session.commits[0]?.oid, tip);
   });
 
-  it("a git clone of the kept fork has its command and the README that shows how to run it", async () => {
-    const at = clone((await state()).session.cloneUrl);
+  it("a git clone keeps the kept fork's work, rewound past, on the branch the rewind saved", async () => {
+    const s = await state();
+    const saved = `origin/${s.branches.filter((b) => b.name.startsWith("before-rewind-")).at(-1)?.name}`;
+    const at = clone(s.session.cloneUrl);
 
-    assert.ok(git("-C", at, "ls-files").trim().split("\n").includes("bin/wordfreq.js"));
-    assert.match(readFileSync(join(at, "README.md"), "utf8"), /node bin\/wordfreq\.js book\.txt/);
+    assert.ok(git("-C", at, "ls-tree", "-r", "--name-only", saved).trim().split("\n").includes("bin/wordfreq.js"));
+    assert.match(git("-C", at, "show", `${saved}:README.md`), /node bin\/wordfreq\.js book\.txt/);
   });
 });
